@@ -672,6 +672,35 @@ pub fn land_random_pos(
     })
 }
 
+/// `LandRandomPos.getPos(mob, xz, y, predicate)` avec un score explicite :
+/// 10 candidats (direction aléatoire, remontée hors sol, hors eau/malus, sol
+/// stable) ; le meilleur score strictement supérieur l'emporte (`score`
+/// peut renvoyer `f64::NEG_INFINITY` pour rejeter, ex. `MoveThroughVillageGoal`
+/// et `StrollThroughVillageGoal`).
+pub fn land_random_pos_scored(
+    world: &World,
+    kind: MobKind,
+    from: Vector3<f32>,
+    rng: &mut u32,
+    xz: i32,
+    y: i32,
+    mut score: impl FnMut(&World, (i32, i32, i32)) -> f64,
+) -> Option<Vector3<f32>> {
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best: Option<(i32, i32, i32)> = None;
+    for _ in 0..10 {
+        let dir = random_direction(rng, xz, y);
+        if let Some(p) = land_random_pos_candidate(world, kind, from, rng, xz, y, dir) {
+            let s = score(world, p);
+            if s > best_score {
+                best_score = s;
+                best = Some(p);
+            }
+        }
+    }
+    best.map(|(x, y, z)| Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5))
+}
+
 /// `LandRandomPos.getPosTowards` / `getPosAway` (via
 /// `RandomPos.generateRandomDirectionWithinRadians`).
 pub fn land_random_pos_towards(

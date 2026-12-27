@@ -150,8 +150,12 @@
 //     `TargetGoalKind::HealableRaider` (`NearestHealableRaiderTargetGoal`,
 //     prédicat `RaidHealable` sur `mob.raid_active`) + `WitchNotDrinking`
 //     (boisson et cooldown de soin) ;
-//   - **systèmes absents** : villages/raids (`MoveThroughVillageGoal`,
-//     `PathfindToRaidGoal`), perroquet (`LandOnOwnersShoulderGoal`), lit,
+//   - **villages** : `MoveThroughVillageGoal` (zombie, `Goal::MoveThroughVillage`)
+//     et `StrollThroughVillageGoal` / `FoxStrollThroughVillageGoal`
+//     (`Goal::StrollThroughVillage`) sont portés ; restent absents
+//     `PathfindToRaidGoal`/`RaiderMoveThroughVillageGoal` (raids),
+//     `GolemRandomStrollInVillageGoal` exact, perroquet
+//     (`LandOnOwnersShoulderGoal`), lit,
 //     commerce générique, jardinage,
 //     œufs de tortue, pillage de blocs (enderman) ;
 //     la caravane de lamas est portée par
@@ -416,6 +420,28 @@ pub enum Goal {
     /// (×1.2 jusqu'à 3.0) puis abandonne si la distance persiste. Drapeau
     /// MOVE, sans `requiresUpdateEveryTick`.
     LlamaFollowCaravan,
+    /// Vanilla `MoveThroughVillageGoal` (`MoveThroughVillageGoal.java`,
+    /// 1.20.1, zombie/husk/zombie-villageois priorité 6 : vitesse 1.0,
+    /// `onlyAtNight = true`, `distanceToPoi = 4`, `canDealWithDoors` =
+    /// `canBreakDoors`) : la nuit dans un village (`isCloseToVillage(6)`),
+    /// choisit un POI de village occupé non visité via
+    /// `LandRandomPos(15, 7)` scoré `-distSqr(poi, mob)`, marche jusqu'à
+    /// `bbWidth + 4` blocs et mémorise le POI visité (15 derniers) pour ne
+    /// pas le reprendre. Écart : `canDealWithDoors` ne recalcule pas le
+    /// chemin autour des portes (l'A* moteur les considère bloquantes) ;
+    /// `isVehicle`/navigation terrestre supposés vrais.
+    MoveThroughVillage,
+    /// Vanilla `StrollThroughVillageGoal` + `Fox.FoxStrollThroughVillageGoal`
+    /// (`Fox.java:176`, priorité 9 : intervalle 200 réduit = 100,
+    /// `onlyAtNight`) : la nuit près d'un village (`isCloseToVillage(6)`),
+    /// choisit par `LandRandomPos(15, 7)` la position dont la section est la
+    /// moins éloignée du centre de village (`-sectionsToVillage`), puis
+    /// marche vers un point situé 10 blocs au-delà d'un point à 40 % du
+    /// chemin vers la cible, sur la hauteur `MOTION_BLOCKING_NO_LEAVES`,
+    /// sinon erre 16×16 autour de lui (Vitesse 1.0) ; pour le renard, exige
+    /// `canFoxMove` (ni endormi, ni assis, ni en défense, sans cible) et
+    /// `Fox.clearStates()` au démarrage. Écart : `isVehicle` non modélisé.
+    StrollThroughVillage,
     /// Vanilla `BegGoal` (`BegGoal.java`) : le loup regarde le joueur qui tient
     /// de la nourriture (ou un os s'il est apprivoisé) dans 8 blocs.
     Beg,
@@ -566,6 +592,7 @@ impl GoalMeta for Goal {
             Goal::FollowOwner => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::FollowMob => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::LlamaFollowCaravan => GoalFlags::MOVE,
+            Goal::MoveThroughVillage | Goal::StrollThroughVillage => GoalFlags::MOVE,
             Goal::Beg => GoalFlags::LOOK,
             Goal::PandaSit => GoalFlags::MOVE,
             Goal::PandaLieOnBack | Goal::PandaSneeze => GoalFlags::NONE,
@@ -2250,6 +2277,8 @@ mod tests {
             (Goal::FollowOwner, GoalFlags::MOVE | GoalFlags::LOOK, false),
             (Goal::FollowMob, GoalFlags::MOVE | GoalFlags::LOOK, false),
             (Goal::LlamaFollowCaravan, GoalFlags::MOVE, false),
+            (Goal::MoveThroughVillage, GoalFlags::MOVE, false),
+            (Goal::StrollThroughVillage, GoalFlags::MOVE, false),
             (Goal::Beg, GoalFlags::LOOK, false),
         ];
         for (goal, flags, every_tick) in cases {
@@ -2304,16 +2333,28 @@ mod tests {
                 (7, Goal::RandomLookAround),
             ]
         );
-        // Zombie.java:96-112 (ZombieAttackGoal 2, WaterAvoidingRandomStroll 7).
+        // Zombie.java:96-112 (ZombieAttackGoal 2, MoveThroughVillage 6,
+        // WaterAvoidingRandomStroll 7) ; ZombifiedPiglin n'a pas le but 6.
         assert_eq!(
             priorities(MobKind::Zombie),
             vec![
                 (2, Goal::MeleeAttack),
+                (6, Goal::MoveThroughVillage),
                 (7, Goal::Wander),
                 (8, Goal::LookAtPlayer),
                 (8, Goal::RandomLookAround),
             ]
         );
+        assert_eq!(
+            priorities(MobKind::Husk),
+            priorities(MobKind::Zombie),
+            "Husk hérite de Zombie"
+        );
+        assert!(
+            !priorities(MobKind::ZombifiedPiglin).contains(&(6, Goal::MoveThroughVillage))
+        );
+        // Fox.java:176 : FoxStrollThroughVillageGoal 9.
+        assert!(priorities(MobKind::Fox).contains(&(9, Goal::StrollThroughVillage)));
         // Creeper.java:58-71 : SwellGoal priorité 2, MeleeAttackGoal priorité 4.
         let creeper = priorities(MobKind::Creeper);
         assert!(creeper.contains(&(2, Goal::Swell)));

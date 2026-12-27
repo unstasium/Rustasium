@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### IA villages : `MoveThroughVillageGoal` (zombies) et `StrollThroughVillageGoal` (renards)
+- **`Goal::MoveThroughVillage`** (`entity/ai/mod.rs`, `entity/mob.rs`,
+  `entity/ai/tables.rs`) : but Vanilla 1.20.1 des zombies/husks/zombies
+  villageois (priorité 6, vitesse 1.0, `onlyAtNight`, `distanceToPoi = 4`) —
+  la nuit près d'un village (`isCloseToVillage(6)`), `LandRandomPos(15, 7)`
+  scoré par `-distSqr(poi de village occupé non visité, mob)` (POI à ≤ 10
+  blocs, `PoiTypeTags.VILLAGE` occupés), chemin A* vers le POI, arrêt à
+  `bbWidth + 4`, mémorisation des 15 derniers POI visités (FIFO) et ajout à
+  la visite à l'arrêt (< 4 blocs du centre ou chemin terminé). Table dédiée
+  `ZOMBIFIED_PIGLIN` (surcharge`addBehaviourGoals` sans ce but).
+- **`Goal::StrollThroughVillage`** (`FoxStrollThroughVillageGoal` priorité 9,
+  `Fox.java:176/1181`) : la nuit près d'un village, intervalle 200 réduit =
+  100, `LandRandomPos(15, 7)` scoré `-sectionsToVillage(section du candidat)`
+  (distance Manhattan aux centres de village occupés), cible
+  `wantedPos` ; tick Vanilla : si navigation terminée et cible à ≥ 10 blocs,
+  point à 40 % du chemin vers la cible puis 10 blocs au-delà, hauteur
+  `MOTION_BLOCKING_NO_LEAVES` (feuilles exclues), sinon erreur ±8×±8 ;
+  `canFoxMove` (ni endormi, ni assis, ni en défense, sans cible) et
+  `Fox.clearStates()` au `start`.
+- **Helper** `behaviors::land_random_pos_scored` : port de
+  `LandRandomPos.getPos(mob, xz, y, ToDoubleFunction<BlockPos>)` (10
+  candidats, meilleur score strict).
+- **Écarts documentés** : pas de repli `DefaultRandomPos.getPosTowards` ni
+  de contrôle des portes en bois sur le chemin de `MoveThroughVillageGoal`
+  (l'A* moteur traite les portes fermées comme bloquantes) ; `isVehicle` non
+  modélisé.
+- **Tests** : `entity::ai::` **33 passés** (1 ignoré), priorités Zombie/Husk/
+  ZombifiedPiglin/Fox ; `entity::mob::tests::zombie_move_through_village_nuit_poi_et_visites`,
+  `renard_stroll_through_village_nuit_et_can_fox_move` ; filtre `renard_`
+  **15 passés** ; filtre `zombie` **3 passés** (dont les deux nouveaux).
+
 ### Moteur villages : `sectionsToVillage` fidèle (POI occupés, Manhattan 3D par sections)
 - **`World::sections_to_village` / `is_village_at` / `is_close_to_village`**
   (`world/world.rs`) : portage du `PoiManager.DistanceTracker` /

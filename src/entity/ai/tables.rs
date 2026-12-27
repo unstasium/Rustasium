@@ -280,11 +280,13 @@ const PANDA: &[GoalSpec] = &[
 
 /// Fox.java:148-183 : table portée (priorités Vanilla, ordre d'insertion).
 /// `ClimbOnTopOfPowderSnowGoal` 0 (escalade de la poudreuse) est porté.
-/// Non portés (documentés) : `FoxStrollThroughVillageGoal` 9
-/// (`StrollThroughVillageGoal` villageois approximé seulement) et
-/// `FoxSearchForItemsGoal` 11 (la recherche d'items au sol vit côté app,
-/// `app::mobs::fox_pickup_items`, sans but dédié). Les sélecteurs de cible
-/// sont dans [`super::target_goals_for_fox`].
+/// `FoxStrollThroughVillageGoal` 9 (`StrollThroughVillageGoal`) est porté
+/// par `Goal::StrollThroughVillage` (intervalle 200 réduit, nuit, village,
+/// `LandRandomPos(15, 7)` scoré par `-sectionsToVillage`, `canFoxMove`).
+/// Non porté (documenté) : `FoxSearchForItemsGoal` 11 (la recherche d'items
+/// au sol vit côté app, `app::mobs::fox_pickup_items` : la cible d'item à 11
+/// et `FoxSearchForItemsGoal` restent hors sélecteur). Les sélecteurs de
+/// cible sont dans [`super::target_goals_for_fox`].
 const FOX: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(0, Goal::ClimbOnTopOfPowderSnow),
@@ -298,6 +300,7 @@ const FOX: &[GoalSpec] = &[
     g(7, Goal::MeleeAttack),
     g(7, Goal::FoxSleep),
     g(8, Goal::FollowParent),
+    g(9, Goal::StrollThroughVillage),
     g(10, Goal::FoxEatBerries),
     g(10, Goal::Leap),
     g(11, Goal::Wander),
@@ -607,10 +610,23 @@ const WITHER_SKELETON: &[GoalSpec] = &[
 /// ZombieVillager et ZombifiedPiglin (ZombifiedPiglin.java:71-78 ; Drowned a
 /// sa propre table `DROWNED`).
 /// `BreakDoorGoal` (hard) est porté par `MeleeAttack` (casse de la porte qui
-/// bloque le chemin). Non portables : ZombieAttackTurtleEggGoal 4,
-/// MoveThroughVillageGoal 6. `MeleeAttack` du ZombifiedPiglin n'agit qu'en
-/// colère (neutre, gate moteur).
+/// bloque le chemin). `MoveThroughVillageGoal` 6 est porté par
+/// `Goal::MoveThroughVillage` (vitesse 1.0, nuit seulement, distance 4,
+/// POI de village occupés non visités). Non portable : ZombieAttackTurtleEggGoal
+/// 4. `MeleeAttack` du ZombifiedPiglin n'agit qu'en colère (neutre, gate
+/// moteur) ; ZombifiedPiglin surcharge `addBehaviourGoals` sans
+/// MoveThroughVillageGoal → table dédiée `ZOMBIFIED_PIGLIN`.
 const ZOMBIE: &[GoalSpec] = &[
+    g(2, Goal::MeleeAttack),
+    g(6, Goal::MoveThroughVillage),
+    g(7, Goal::Wander),
+    g(8, Goal::LookAtPlayer),
+    g(8, Goal::RandomLookAround),
+];
+
+/// ZombifiedPiglin.java:71-78 (`addBehaviourGoals` : `ZombieAttackGoal` 2,
+/// `WaterAvoidingRandomStrollGoal` 7 ; ni TurtleEgg ni MoveThroughVillage).
+const ZOMBIFIED_PIGLIN: &[GoalSpec] = &[
     g(2, Goal::MeleeAttack),
     g(7, Goal::Wander),
     g(8, Goal::LookAtPlayer),
@@ -1023,7 +1039,7 @@ pub fn goals_for(kind: MobKind) -> &'static [GoalSpec] {
         MobKind::Zombie => ZOMBIE,
         MobKind::ZombieHorse => DEAD_HORSE,
         MobKind::ZombieVillager => ZOMBIE,
-        MobKind::ZombifiedPiglin => ZOMBIE,
+        MobKind::ZombifiedPiglin => ZOMBIFIED_PIGLIN,
     }
 }
 

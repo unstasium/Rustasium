@@ -3022,6 +3022,13 @@ pub struct AiState {
     pub caravan_speed: f32,
     /// `LlamaFollowCaravanGoal.distCheckCounter` (`reducedTickDelay(40)` = 20).
     pub caravan_dist_check: i32,
+    /// `MoveThroughVillageGoal.poiPos` : POI de village occupé visé par le
+    /// zombie (`Goal::MoveThroughVillage`).
+    pub village_poi: Option<[i32; 3]>,
+    /// `MoveThroughVillageGoal.visited` (15 derniers POI visités, FIFO).
+    pub village_visited: Vec<[i32; 3]>,
+    /// `StrollThroughVillageGoal.wantedPos` (fox, `Goal::StrollThroughVillage`).
+    pub village_stroll_pos: Option<[i32; 3]>,
     /// `BegGoal.lookTime` (`adjustedTickDelay(40 + nextInt(40))`).
     pub beg_look_time: i32,
     /// `Wolf.setIsInterested` (`BegGoal.start`/`stop`).
@@ -3314,6 +3321,9 @@ impl AiState {
             caravan_head: None,
             caravan_speed: 2.1,
             caravan_dist_check: 0,
+            village_poi: None,
+            village_visited: Vec::new(),
+            village_stroll_pos: None,
             beg_look_time: 0,
             wolf_interested: false,
             player_holding_bone: false,
@@ -25699,6 +25709,146 @@ impl Mob {
                     }
                 }
             }
+            Goal::MoveThroughVillage => {
+                // `MoveThroughVillageGoal.canUse` (l. 56-106) :
+                // updateVisited (garde les 15 derniers) ; onlyAtNight
+                // (`isDay` faux) ; `isCloseToVillage(mob, 6)` ;
+                // `LandRandomPos(15, 7)` dont le score n'est fini que si le
+                // candidat est dans un village et qu'un POI de village
+                // occupé non visité est à ≤ 10 blocs (score = −distSqr(poi,
+                // bloc du mob)) ; puis POI le plus proche du candidat à ≤ 10
+                // blocs.
+                if self.ai.village_visited.len() > 15 {
+                    self.ai.village_visited.remove(0);
+                }
+                if self.world_daytime {
+                    return false;
+                }
+                let bx = self.position.x.floor() as i32;
+                let by = self.position.y.floor() as i32;
+                let bz = self.position.z.floor() as i32;
+                if !world.is_close_to_village(
+                    crate::world::gen::feature::Pos::new(bx, by, bz),
+                    6,
+                ) {
+                    return false;
+                }
+                let mob_block = [bx, by, bz];
+                let visited = self.ai.village_visited.clone();
+                let kind = self.kind;
+                let cand = behaviors::land_random_pos_scored(
+                    world,
+                    kind,
+                    self.position,
+                    &mut self.rng,
+                    15,
+                    7,
+                    |world, p| {
+                        if !world.is_village_at(crate::world::gen::feature::Pos::new(
+                            p.0, p.1, p.2,
+                        )) {
+                            return f64::NEG_INFINITY;
+                        }
+                        match Mob::village_poi_unvisited(world, [p.0, p.1, p.2], 10, &visited) {
+                            Some(poi) => {
+                                let dx = (poi[0] - mob_block[0]) as f64;
+                                let dy = (poi[1] - mob_block[1]) as f64;
+                                let dz = (poi[2] - mob_block[2]) as f64;
+                                -(dx * dx + dy * dy + dz * dz)
+                            }
+                            None => f64::NEG_INFINITY,
+                        }
+                    },
+                );
+                let Some(cand) = cand else { return false };
+                let cand_block = [
+                    cand.x.floor() as i32,
+                    cand.y.floor() as i32,
+                    cand.z.floor() as i32,
+                ];
+                let Some(poi) = Self::village_poi_unvisited(world, cand_block, 10, &visited)
+                else {
+                    return false;
+                };
+                // `GroundPathNavigation.createPath(poiPos, 0)` : l'A* moteur
+                // remplace le repli `DefaultRandomPos.getPosTowards` (écart
+                // documenté : pas de repli aléatoire ni de contrôle des
+                // portes en bois sur le chemin).
+                let center = Vector3::new(
+                    poi[0] as f32 + 0.5,
+                    poi[1] as f32,
+                    poi[2] as f32 + 0.5,
+                );
+                self.ai.nav.stop();
+                let Some(path) = crate::entity::pathfinding::find_path(
+                    world,
+                    self.width(),
+                    self.height(),
+                    crate::entity::pathfinding::Node::from_pos(self.position),
+                    crate::entity::pathfinding::Node::from_pos(center),
+                ) else {
+                    return false;
+                };
+                self.ai.village_poi = Some(poi);
+                self.ai.walk_target = Some(center);
+                self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                self.ai.nav.path = Some(path);
+                self.ai.nav.last_goal =
+                    Some(crate::entity::pathfinding::Node::from_pos(center));
+                true
+            }
+            Goal::StrollThroughVillage => {
+                // `StrollThroughVillageGoal.canUse` (l. 30-55) +
+                // `Fox.FoxStrollThroughVillageGoal.canUse` (l. 1191-1193).
+                if self.world_daytime {
+                    return false;
+                }
+                let interval = ai::reduced_tick_delay(200).max(1) as u32;
+                if rand_int(&mut self.rng, interval) != 0 {
+                    return false;
+                }
+                let bx = self.position.x.floor() as i32;
+                let by = self.position.y.floor() as i32;
+                let bz = self.position.z.floor() as i32;
+                if !world.is_close_to_village(
+                    crate::world::gen::feature::Pos::new(bx, by, bz),
+                    6,
+                ) {
+                    return false;
+                }
+                let kind = self.kind;
+                let cand = behaviors::land_random_pos_scored(
+                    world,
+                    kind,
+                    self.position,
+                    &mut self.rng,
+                    15,
+                    7,
+                    |world, p| {
+                        -(world.sections_to_village((p.0 >> 4, p.1 >> 4, p.2 >> 4))
+                            as f64)
+                    },
+                );
+                self.ai.village_stroll_pos = cand.map(|v| {
+                    [
+                        v.x.floor() as i32,
+                        v.y.floor() as i32,
+                        v.z.floor() as i32,
+                    ]
+                });
+                if self.ai.village_stroll_pos.is_none() {
+                    return false;
+                }
+                if self.kind == MobKind::Fox
+                    && !( !self.fox_is_sleeping()
+                        && !self.sitting
+                        && !self.fox_is_defending()
+                        && self.ai.target.is_none())
+                {
+                    return false;
+                }
+                true
+            }
             Goal::UseInvisibility => {
                 // `WanderingTrader.registerGoals` l. 63-65 :
                 // `level.isNight() && !mob.isInvisible()`.
@@ -26348,6 +26498,55 @@ impl Mob {
             Goal::FlyingWander => {
                 self.ai.walk_target.is_some() && self.ai.walk_timeout > 0
             }
+            Goal::MoveThroughVillage => {
+                // `MoveThroughVillageGoal.canContinueToUse` (l. 108-114) :
+                // navigation non terminée et distance au centre du POI
+                // ≥ `bbWidth + distanceToPoi` (4).
+                let Some(poi) = self.ai.village_poi else {
+                    return false;
+                };
+                let nav_done = self
+                    .ai
+                    .nav
+                    .path
+                    .as_ref()
+                    .map_or(true, |p| p.is_done());
+                if nav_done {
+                    return false;
+                }
+                let cx = poi[0] as f32 + 0.5;
+                let cy = poi[1] as f32 + 0.5;
+                let cz = poi[2] as f32 + 0.5;
+                let d2 = (self.position.x - cx).powi(2)
+                    + (self.position.y - cy).powi(2)
+                    + (self.position.z - cz).powi(2);
+                let limit = self.width() + 4.0;
+                d2 >= limit * limit
+            }
+            Goal::StrollThroughVillage => {
+                // `StrollThroughVillageGoal.canContinueToUse` (l. 57-59) :
+                // `wantedPos != null && !nav.isDone() && nav.targetPos ==
+                // wantedPos` (+ `canFoxMove` pour le renard).
+                if self.kind == MobKind::Fox
+                    && !( !self.fox_is_sleeping()
+                        && !self.sitting
+                        && !self.fox_is_defending()
+                        && self.ai.target.is_none())
+                {
+                    return false;
+                }
+                let Some(wanted) = self.ai.village_stroll_pos else {
+                    return false;
+                };
+                let Some(path) = self.ai.nav.path.as_ref() else {
+                    return false;
+                };
+                if path.is_done() {
+                    return false;
+                }
+                path.last()
+                    .is_some_and(|n| n.x == wanted[0] && n.y == wanted[1] && n.z == wanted[2])
+            }
             Goal::UseInvisibility | Goal::UseMilk => {
                 // `UseItemGoal.canContinueToUse` : `mob.isUsingItem()`.
                 self.ai.using_item
@@ -26886,6 +27085,18 @@ impl Mob {
                 self.horse_play_ambient_stand_sound(world);
             }
             Goal::OcelotAttack => {}
+            Goal::StrollThroughVillage => {
+                // `Fox.FoxStrollThroughVillageGoal.start` : `clearStates()`
+                // (pas de `start` dans `StrollThroughVillageGoal` de base).
+                if self.kind == MobKind::Fox {
+                    self.fox_clear_states();
+                }
+            }
+            Goal::MoveThroughVillage => {
+                // `MoveThroughVillageGoal.start` : `navigation.moveTo(path,
+                // speedModifier)` — le chemin est déjà chargé par `canUse`.
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
             Goal::FoxFaceplant => {
                 // `Fox.FaceplantGoal.start` : `adjustedTickDelay(40)` = 20.
                 if let Some(st) = self.fox_anim.as_mut() {
@@ -27046,6 +27257,32 @@ impl Mob {
                 self.ai.nav.stop();
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
             }
+            Goal::MoveThroughVillage => {
+                // `MoveThroughVillageGoal.stop` (l. 120-124) : si la
+                // navigation est terminée ou que le POI est à < 4 blocs du
+                // centre du mob, mémorise le POI visité.
+                if let Some(poi) = self.ai.village_poi {
+                    let nav_done = self
+                        .ai
+                        .nav
+                        .path
+                        .as_ref()
+                        .map_or(true, |p| p.is_done());
+                    let cx = poi[0] as f32 + 0.5;
+                    let cy = poi[1] as f32 + 0.5;
+                    let cz = poi[2] as f32 + 0.5;
+                    let d2 = (self.position.x - cx).powi(2)
+                        + (self.position.y - cy).powi(2)
+                        + (self.position.z - cz).powi(2);
+                    if nav_done || d2 < 16.0 {
+                        self.ai.village_visited.push(poi);
+                    }
+                }
+                self.ai.nav.stop();
+                self.ai.walk_target = None;
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
+            Goal::StrollThroughVillage => {}
             Goal::Swell => {}
             Goal::Pufferfish => {
                 // `PufferfishPuffGoal.stop` : inflateCounter = 0.
@@ -27434,6 +27671,79 @@ impl Mob {
             Goal::FlyingWander => {
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
                 self.run_wander(world);
+                None
+            }
+            Goal::MoveThroughVillage => {
+                // `MoveThroughVillageGoal.tick` : rien de propre ; la
+                // navigation (`Path`) avance à chaque tick.
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                let speed = self.movement_speed() * 1.0;
+                self.step_existing_nav(speed);
+                None
+            }
+            Goal::StrollThroughVillage => {
+                // `StrollThroughVillageGoal.tick` (l. 61-79).
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                if let Some(w) = self.ai.village_stroll_pos {
+                    let nav_done = self
+                        .ai
+                        .nav
+                        .path
+                        .as_ref()
+                        .map_or(true, |p| p.is_done());
+                    let cx = w[0] as f32 + 0.5;
+                    let cy = w[1] as f32 + 0.5;
+                    let cz = w[2] as f32 + 0.5;
+                    let d2 = (self.position.x - cx).powi(2)
+                        + (self.position.y - cy).powi(2)
+                        + (self.position.z - cz).powi(2);
+                    if nav_done && d2 >= 100.0 {
+                        // `Vec3.atBottomCenterOf(wantedPos)`, puis point à
+                        // 40 % depuis la cible vers le mob, puis 10 blocs
+                        // au-delà dans la direction opposée.
+                        let mut target = Vector3::new(cx, w[1] as f32, cz);
+                        let mob_pos = self.position;
+                        target = (mob_pos - target) * 0.4 + target;
+                        let delta = target - mob_pos;
+                        let speed = self.movement_speed() * 1.0;
+                        if delta.magnitude2() > 1.0e-8 {
+                            let far = delta.normalize() * 10.0 + mob_pos;
+                            let bx = far.x.floor() as i32;
+                            let bz = far.z.floor() as i32;
+                            let by = Self::heightmap_motion_blocking_no_leaves(
+                                world, bx, bz,
+                            );
+                            let dest = Vector3::new(
+                                bx as f32 + 0.5,
+                                by as f32,
+                                bz as f32 + 0.5,
+                            );
+                            if !self.follow_target(world, dest, speed) {
+                                // `moveRandomly` : ±8 blocs, hauteur
+                                // MOTION_BLOCKING_NO_LEAVES.
+                                let rx = rand_int(&mut self.rng, 16) as i32 - 8;
+                                let rz = rand_int(&mut self.rng, 16) as i32 - 8;
+                                let mbx = self.position.x.floor() as i32 + rx;
+                                let mbz = self.position.z.floor() as i32 + rz;
+                                let mby = Self::heightmap_motion_blocking_no_leaves(
+                                    world, mbx, mbz,
+                                );
+                                let rdest = Vector3::new(
+                                    mbx as f32 + 0.5,
+                                    mby as f32,
+                                    mbz as f32 + 0.5,
+                                );
+                                if !self.follow_target(world, rdest, speed) {
+                                    self.steer_directly(rdest, speed);
+                                }
+                            }
+                        }
+                    } else if !nav_done {
+                        // `PathNavigation.tick` poursuit le chemin courant.
+                        let speed = self.movement_speed() * 1.0;
+                        self.step_existing_nav(speed);
+                    }
+                }
                 None
             }
             Goal::UseInvisibility | Goal::UseMilk => None,
@@ -29241,6 +29551,89 @@ impl Mob {
         player
             .map(|p| self.distance_to_player(p) <= 4.0)
             .unwrap_or(false)
+    }
+
+    /// Avance sur le chemin A* déjà chargé dans `ai.nav` (sans recalcul) :
+    /// utilisé par les buts qui pilotent directement leur `Path` (`moveTo`).
+    fn step_existing_nav(&mut self, speed: f32) -> bool {
+        let (desired, jump) =
+            self.ai
+                .nav
+                .follow(self.position, self.on_ground, speed, self.width());
+        self.ai.jump = jump;
+        if desired.magnitude2() > 1.0e-6 {
+            self.ai.desired = desired;
+            self.yaw = yaw_between(self.position, self.position + desired);
+        }
+        true
+    }
+
+    /// `Level.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, pos)` :
+    /// premier Y libre au-dessus du bloc solide/fluide le plus haut de la
+    /// colonne, en excluant les feuilles (`#minecraft:leaves` : noms
+    /// `*_leaves` du registre 1.20.1).
+    fn heightmap_motion_blocking_no_leaves(world: &World, x: i32, z: i32) -> i32 {
+        let min_y = world.dimension.min_y();
+        let max_y = min_y + world.dimension.height();
+        for y in (min_y..max_y).rev() {
+            let id = world.get_block_world(x, y, z);
+            if id == BLOCK_AIR {
+                continue;
+            }
+            if crate::minecraft_data::block_name(id).ends_with("leaves") {
+                continue;
+            }
+            let solid = crate::minecraft_data::collision_boxes(id)
+                .map(|boxes| !boxes.is_empty())
+                .unwrap_or(false);
+            if solid || crate::minecraft_data::is_fluid(id) {
+                return y + 1;
+            }
+        }
+        min_y
+    }
+
+    /// `PoiManager.find(…, PoiTypeTags.VILLAGE, hasNotVisited, from, radius,
+    /// Occupancy.IS_OCCUPIED)` : POI de village occupé non visité dans la
+    /// boîte `|dx|,|dz| <= radius` et à distance euclidienne ≤ `radius`
+    /// (choix déterministe : distance² puis position).
+    fn village_poi_unvisited(
+        world: &World,
+        from: [i32; 3],
+        radius: i32,
+        visited: &[[i32; 3]],
+    ) -> Option<[i32; 3]> {
+        let r2 = (radius * radius) as i64;
+        let mut best: Option<(i64, [i32; 3])> = None;
+        for rec in world.pois.iter() {
+            if !matches!(
+                rec.kind,
+                crate::world::poi::PoiType::Home
+                    | crate::world::poi::PoiType::Meeting
+                    | crate::world::poi::PoiType::JobSite
+            ) || rec.free_tickets == rec.max_tickets
+            {
+                continue;
+            }
+            let p = [rec.pos.x, rec.pos.y, rec.pos.z];
+            if visited.contains(&p) {
+                continue;
+            }
+            if (p[0] - from[0]).abs() > radius || (p[2] - from[2]).abs() > radius {
+                continue;
+            }
+            let dx = (p[0] - from[0]) as i64;
+            let dy = (p[1] - from[1]) as i64;
+            let dz = (p[2] - from[2]) as i64;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 > r2 {
+                continue;
+            }
+            if best.map_or(true, |(bd, bp)| d2 < bd || (d2 == bd && p < bp)) {
+                best = Some((d2, p));
+            }
+        }
+        best.map(|(_, p)| p)
     }
 
     /// Suit le chemin A* vers `target` (recalculé par `PathNavigation`) ; pose
@@ -43436,4 +43829,187 @@ mod brain_v3_tests {
         assert_eq!(restored.ai.wander_target, Some([3, 64, -7]));
     }
 
+
+    /// Village plat : ajoute un POI de rassemblement occupé à `(24, 300, 24)`
+    /// (section `(1, 18, 1)`) sur `flat_world`.
+    fn village_world() -> World {
+        let mut world = flat_world();
+        let poi = [24, 300, 24];
+        world
+            .pois
+            .add_default(
+                crate::world::gen::feature::Pos::new(poi[0], poi[1], poi[2]),
+                crate::world::poi::PoiType::Meeting,
+            )
+            .unwrap();
+        world
+            .pois
+            .reserve(crate::world::gen::feature::Pos::new(poi[0], poi[1], poi[2]))
+            .unwrap();
+        world
+    }
+
+    /// `Goal::MoveThroughVillage` : refusé de jour et hors village ; de nuit
+    /// choisit un POI de village occupé non visité, charge un chemin, avance
+    /// et mémorise le POI visité à l'arrêt (`bbWidth + 4` / 4 blocs).
+    #[test]
+    fn zombie_move_through_village_nuit_poi_et_visites() {
+        assert!(crate::minecraft_data::init());
+        let view = EntityView::default();
+        let world = village_world();
+
+        // Jour : refusé (onlyAtNight = true).
+        let mut zombie = spawn(MobKind::Zombie, 16.5, 300.0, 16.5);
+        zombie.world_daytime = true;
+        assert!(!zombie.goal_can_use(
+            &world,
+            Goal::MoveThroughVillage,
+            false,
+            None,
+            false,
+            &view,
+            DEFAULT_DIFFICULTY,
+        ));
+
+        // Nuit, village occupé : LandRandomPos(15, 7) scoré trouve le POI.
+        zombie.world_daytime = false;
+        let mut found = false;
+        for _ in 0..80 {
+            if zombie.goal_can_use(
+                &world,
+                Goal::MoveThroughVillage,
+                false,
+                None,
+                false,
+                &view,
+                DEFAULT_DIFFICULTY,
+            ) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "MoveThroughVillage doit trouver le POI occupé");
+        assert_eq!(zombie.ai.village_poi, Some([24, 300, 24]));
+        assert!(
+            zombie.ai.nav.path.as_ref().is_some_and(|p| !p.is_done()),
+            "un chemin A* vers le POI est chargé"
+        );
+        assert!(zombie.goal_can_continue(
+            &world,
+            Goal::MoveThroughVillage,
+            false,
+            None,
+            false,
+            &view,
+            DEFAULT_DIFFICULTY,
+        ));
+        let mut world = world;
+        zombie.goal_start(&mut world, Goal::MoveThroughVillage, None, false, &view);
+        let start_x = zombie.position.x;
+        for _ in 0..10 {
+            zombie.goal_tick(
+                &mut world,
+                Goal::MoveThroughVillage,
+                None,
+                false,
+                false,
+                DEFAULT_DIFFICULTY,
+                &view,
+            );
+        }
+        assert!(
+            (zombie.position.x - start_x).abs() > 0.05
+                || zombie.ai.desired.magnitude2() > 0.0,
+            "le zombie avance vers le POI"
+        );
+        // Déjà à moins de 4 blocs du centre du POI : `stop` mémorise la visite.
+        zombie.position = Vector3::new(24.5, 300.0, 24.5);
+        zombie.goal_stop(Goal::MoveThroughVillage);
+        assert!(zombie.ai.village_visited.contains(&[24, 300, 24]));
+        assert!(zombie.ai.nav.path.is_none());
+
+        // Sans POI occupé (villageois libre) : refusé.
+        let mut empty = flat_world();
+        empty
+            .pois
+            .add_default(
+                crate::world::gen::feature::Pos::new(24, 300, 24),
+                crate::world::poi::PoiType::Meeting,
+            )
+            .unwrap();
+        let mut zombie2 = spawn(MobKind::Zombie, 16.5, 300.0, 16.5);
+        zombie2.world_daytime = false;
+        for _ in 0..20 {
+            assert!(!zombie2.goal_can_use(
+                &empty,
+                Goal::MoveThroughVillage,
+                false,
+                None,
+                false,
+                &view,
+                DEFAULT_DIFFICULTY,
+            ));
+        }
+    }
+
+    /// `Goal::StrollThroughVillage` (renard) : la nuit près d'un village,
+    /// intervalle 200 réduit = 100, choisit une position scorée
+    /// `-sectionsToVillage`, démarre par `Fox.clearStates()` et exige
+    /// `canFoxMove` (non endormi/assis/en défense/sans cible).
+    #[test]
+    fn renard_stroll_through_village_nuit_et_can_fox_move() {
+        assert!(crate::minecraft_data::init());
+        let view = EntityView::default();
+        let mut world = village_world();
+        let mut fox = spawn(MobKind::Fox, 16.5, 300.0, 16.5);
+        fox.world_daytime = true;
+        assert!(!fox.goal_can_use(
+            &world,
+            Goal::StrollThroughVillage,
+            false,
+            None,
+            false,
+            &view,
+            DEFAULT_DIFFICULTY,
+        ));
+        fox.world_daytime = false;
+        let mut found = false;
+        for _ in 0..1200 {
+            if fox.goal_can_use(
+                &world,
+                Goal::StrollThroughVillage,
+                false,
+                None,
+                false,
+                &view,
+                DEFAULT_DIFFICULTY,
+            ) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "le renard doit finir par choisir une errance de village");
+        assert!(fox.ai.village_stroll_pos.is_some());
+        // `start` pour le renard : `clearStates`.
+        fox.fox_set_sleeping(true);
+        fox.sitting = true;
+        fox.fox_set_defending(true);
+        fox.goal_start(&mut world, Goal::StrollThroughVillage, None, false, &view);
+        assert!(!fox.fox_is_sleeping());
+        assert!(!fox.sitting);
+        assert!(!fox.fox_is_defending());
+        // `canFoxMove` faux (cible active) → canContinue faux.
+        fox.fox_set_defending(false);
+        fox.sitting = false;
+        fox.ai.target = Some(EntityId::PLAYER);
+        assert!(!fox.goal_can_continue(
+            &world,
+            Goal::StrollThroughVillage,
+            false,
+            None,
+            false,
+            &view,
+            DEFAULT_DIFFICULTY,
+        ));
+    }
 }
