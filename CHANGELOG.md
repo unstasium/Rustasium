@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Moteur : révisions LOD agrégées O(1), cache de balayage et tampons de particules réutilisés
+- **Révision LOD par colonne** (`world/world.rs`) : `World::lod_revisions`
+  maintient la révision agrégée en O(1) à chaque `store_section_mesh`
+  (ajout, remplacement, passage à un mesh vide) et `store_mesh`, et la retire
+  au déchargement. `lod_column_revision` ne relit plus les 24 entrées de
+  `section_mesh_revisions` par colonne à chaque frame.
+- **Mesure reproductible** (`bench_lod_revision_agregee`, ignoré, même poste) :
+  6 500 chunks × 200 passages — ancien parcours 734,76 ms → agrégé 16,79 ms
+  (×43,8), sommes identiques.
+- **Cache de balayage LOD** (`render/lod_render.rs`) : le balayage des chunks
+  chargés (élagage + collecte/tri des candidats) n'est relancé que si le
+  centre, les réglages, le nombre de chunks ou `section_mesh_generation`
+  changent, si des candidats restent en attente (budget) ou tous les 60 frames
+  (rescan de sécurité) ; tampons `doomed_scratch`/`candidates_scratch`
+  réutilisés entre frames. Test `needs_loaded_scan_evite_le_balayage_au_repos`.
+- **Particules** (`render/particles.rs`) : `ParticleRenderer::prepare` réutilise
+  deux tampons d'instances persistants (`normal_scratch`/`item_scratch`) et
+  écrit directement les tranches normales puis éclats d'item dans le buffer
+  GPU (plus de `Vec` temporaires ni de recopie dans un troisième vecteur par
+  frame). Extraction pure `fill_particle_instances` testée sans GPU
+  (`fill_particle_instances_reutilise_les_tampons` : contenus, ordre, alpha,
+  lumière et capacités inchangées après deux passes).
+- **Tests** : `lod_column_revision_agregee_suit_les_meshs_et_le_dechargement`,
+  `needs_loaded_scan_evite_le_balayage_au_repos`,
+  `fill_particle_instances_reutilise_les_tampons` ; 32 tests `lod` ciblés verts.
+
+
 ### Entités : explosion complète du creeper et allumage au briquet/charge de feu
 - **Explosion Vanilla** (`entity/mob.rs`, `app/mobs.rs`) : `Creeper.explodeCreeper`
   publie une `CreeperExplosionRequest` (position + rayon `explosionRadius ×

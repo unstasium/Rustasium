@@ -300,6 +300,35 @@ pub fn effective_settings(settings: LodSettings, render_distance: i32) -> LodSet
     s.sanitized()
 }
 
+/// Clé de l'état dont dépend le balayage des chunks chargés (colonnes LOD
+/// pleine résolution). Quand elle n'a pas changé (et qu'aucun candidat n'est
+/// resté en attente), `sync` n'itère plus sur tous les chunks chargés.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoadedScanKey {
+    center: ChunkKey,
+    settings: LodSettings,
+    render_distance: i32,
+    section_mesh_generation: u64,
+    chunk_count: usize,
+}
+
+/// Re-balayage périodique de sécurité (frames) : rattrape le cas rare d'un
+/// déchargement et d'un chargement simultanés qui conserveraient le même
+/// nombre de chunks sans nouveau mesh.
+const LOADED_RESCAN_INTERVAL: u32 = 60;
+
+/// Décide si `sync` doit refaire le balayage des chunks chargés.
+fn needs_loaded_scan(
+    last: Option<LoadedScanKey>,
+    current: LoadedScanKey,
+    frames_since_scan: u32,
+    pending: bool,
+) -> bool {
+    pending
+        || last != Some(current)
+        || frames_since_scan >= LOADED_RESCAN_INTERVAL
+}
+
 /// Couche LOD du renderer : colonnes GPU, origines compactées et visibilité.
 pub struct LodLayer {
     settings: LodSettings,
@@ -331,6 +360,15 @@ pub struct LodLayer {
     pub drawn_columns: usize,
     pub culled_columns: usize,
     pub drawn_triangles: usize,
+    /// Dernière clé de balayage des chunks chargés et compteur de frames
+    /// depuis ce balayage (cache du coût O(chunks) de `sync`).
+    loaded_scan_last: Option<LoadedScanKey>,
+    loaded_scan_frames: u32,
+    /// Vrai si des candidats chargés restent à construire (budget atteint).
+    loaded_scan_pending: bool,
+    /// Tampons réutilisés entre frames (évite les allocations de `sync`).
+    doomed_scratch: Vec<ChunkKey>,
+    candidates_scratch: Vec<(i64, ChunkKey, u8, u64)>,
 }
 
 impl Default for LodLayer {
@@ -361,6 +399,11 @@ impl LodLayer {
             drawn_columns: 0,
             culled_columns: 0,
             drawn_triangles: 0,
+            loaded_scan_last: None,
+            loaded_scan_frames: 0,
+            loaded_scan_pending: false,
+            doomed_scratch: Vec::new(),
+            candidates_scratch: Vec::new(),
         }
     }
 
@@ -430,69 +473,103 @@ impl LodLayer {
             self.distant_ring = settings.near_radius + 1;
         }
 
-        // Élagage : colonnes hors rayon, stride changé, ou colonne chargée
-        // déchargée (une colonne lointaine survit sans chunk, une colonne
-        // chargée est remplacée par la version lointaine au déchargement).
-        let doomed: Vec<ChunkKey> = self
-            .columns
-            .iter()
-            .filter_map(|(key, col)| {
+        // Élagage + candidats des chunks chargés : ne refait le balayage (et
+        // les allocations/tris) que si le centre, les réglages, le nombre de
+        // chunks ou la génération des meshes ont changé ; sinon les colonnes
+        // déjà construites restent valides et `sync` ne coûte rien.
+        let scan_key = LoadedScanKey {
+            center,
+            settings,
+            render_distance,
+            section_mesh_generation: world.section_mesh_generation,
+            chunk_count: world.chunks.len(),
+        };
+        let do_loaded_scan = needs_loaded_scan(
+            self.loaded_scan_last,
+            scan_key,
+            self.loaded_scan_frames,
+            self.loaded_scan_pending,
+        );
+        if do_loaded_scan {
+            self.loaded_scan_last = Some(scan_key);
+            self.loaded_scan_frames = 0;
+            self.loaded_scan_pending = false;
+        } else {
+            self.loaded_scan_frames = self.loaded_scan_frames.saturating_add(1);
+        }
+
+        let mut built = 0usize;
+        if do_loaded_scan {
+            // Élagage : colonnes hors rayon, stride changé, ou colonne chargée
+            // déchargée (une colonne lointaine survit sans chunk, une colonne
+            // chargée est remplacée par la version lointaine au déchargement).
+            let mut doomed = std::mem::take(&mut self.doomed_scratch);
+            doomed.clear();
+            doomed.extend(self.columns.iter().filter_map(|(key, col)| {
                 let stride_ok = settings.stride_for_key(center, *key) == Some(col.stride);
                 let loaded = world.chunks.contains_key(key);
                 let keep = settings.enabled
                     && stride_ok
                     && (loaded || col.distant);
                 (!keep).then_some(*key)
-            })
-            .collect();
-        if !doomed.is_empty() {
-            for key in doomed {
-                self.columns.remove(&key);
+            }));
+            if !doomed.is_empty() {
+                for &key in &doomed {
+                    self.columns.remove(&key);
+                }
+                self.order_dirty = true;
             }
-            self.order_dirty = true;
-        }
+            self.doomed_scratch = doomed;
 
-        // Candidats à construire (absents ou révision obsolète), triés par
-        // distance croissante pour mailler d'abord ce qui est le plus proche.
-        let mut candidates: Vec<(i64, ChunkKey, u8, u64)> = Vec::new();
-        if self.settings.enabled {
-            for &key in world.chunks.keys() {
-                let Some(stride) = settings.stride_for_key(center, key) else {
+            // Candidats à construire (absents ou révision obsolète), triés par
+            // distance croissante pour mailler d'abord ce qui est le plus proche.
+            let mut candidates = std::mem::take(&mut self.candidates_scratch);
+            candidates.clear();
+            if self.settings.enabled {
+                for &key in world.chunks.keys() {
+                    let Some(stride) = settings.stride_for_key(center, key) else {
+                        continue;
+                    };
+                    let revision = world.lod_column_revision(key);
+                    let stale = self.columns.get(&key).is_none_or(|c| {
+                        c.distant || c.revision != revision || c.stride != stride
+                    });
+                    if !stale {
+                        continue;
+                    }
+                    let dx = (key.0 - center.0) as i64;
+                    let dz = (key.1 - center.1) as i64;
+                    candidates.push((dx * dx + dz * dz, key, stride, revision));
+                }
+            }
+            candidates.sort_unstable_by_key(|&(dist, key, _, _)| (dist, key));
+            let candidate_count = candidates.len();
+            let take = budget.min(candidate_count);
+            for &(_, key, stride, revision) in &candidates[..take] {
+                if self.columns.len() >= MAX_LOD_COLUMNS && !self.columns.contains_key(&key) {
+                    self.loaded_scan_pending = true;
+                    break;
+                }
+                let Some(mesh) = world.build_lod_column(key, stride, revision) else {
                     continue;
                 };
-                let revision = world.lod_column_revision(key);
-                let stale = self.columns.get(&key).is_none_or(|c| {
-                    c.distant || c.revision != revision || c.stride != stride
-                });
-                if !stale {
-                    continue;
+                let column = upload_column(device, key, &mesh);
+                if let Some(buffers) = &column.buffers {
+                    self.uploaded_bytes += (mesh.vertices.len()
+                        * std::mem::size_of::<LodVertex>()
+                        + mesh.indices.len() * std::mem::size_of::<u32>())
+                        as u64;
+                    self.uploaded_columns += 1;
+                    let _ = buffers;
                 }
-                let dx = (key.0 - center.0) as i64;
-                let dz = (key.1 - center.1) as i64;
-                candidates.push((dx * dx + dz * dz, key, stride, revision));
+                self.columns.insert(key, column);
+                self.order_dirty = true;
+                built += 1;
             }
-        }
-        candidates.sort_unstable_by_key(|&(dist, key, _, _)| (dist, key));
-
-        let mut built = 0usize;
-        for (_, key, stride, revision) in candidates.into_iter().take(budget) {
-            if self.columns.len() >= MAX_LOD_COLUMNS && !self.columns.contains_key(&key) {
-                break;
+            if candidate_count > take {
+                self.loaded_scan_pending = true;
             }
-            let Some(mesh) = world.build_lod_column(key, stride, revision) else {
-                continue;
-            };
-            let column = upload_column(device, key, &mesh);
-            if let Some(buffers) = &column.buffers {
-                self.uploaded_bytes += (mesh.vertices.len() * std::mem::size_of::<LodVertex>()
-                    + mesh.indices.len() * std::mem::size_of::<u32>())
-                    as u64;
-                self.uploaded_columns += 1;
-                let _ = buffers;
-            }
-            self.columns.insert(key, column);
-            self.order_dirty = true;
-            built += 1;
+            self.candidates_scratch = candidates;
         }
 
         // Colonnes lointaines : la génération worldgen est déportée sur les
@@ -783,6 +860,48 @@ pub fn upload_column(device: &wgpu::Device, key: ChunkKey, mesh: &LodMesh) -> Lo
 mod tests {
     use super::*;
     use crate::world::lod::{LodSettings, LodVertex, LOD_VERTEX_BYTES};
+
+    /// Le balayage des chunks chargés n'est relancé que sur changement
+    /// d'état, candidat en attente ou intervalle de sécurité écoulé.
+    #[test]
+    fn needs_loaded_scan_evite_le_balayage_au_repos() {
+        let key = LoadedScanKey {
+            center: (0, 0),
+            settings: LodSettings::default(),
+            render_distance: 12,
+            section_mesh_generation: 5,
+            chunk_count: 625,
+        };
+        assert!(needs_loaded_scan(None, key, 0, false));
+        assert!(!needs_loaded_scan(Some(key), key, 0, false));
+        assert!(!needs_loaded_scan(Some(key), key, 59, false));
+        assert!(needs_loaded_scan(Some(key), key, 60, false), "rescan périodique");
+        assert!(needs_loaded_scan(Some(key), key, 1, true), "candidats en attente");
+        assert!(needs_loaded_scan(
+            Some(key),
+            LoadedScanKey { center: (1, 0), ..key },
+            0,
+            false
+        ));
+        assert!(needs_loaded_scan(
+            Some(key),
+            LoadedScanKey { section_mesh_generation: 6, ..key },
+            0,
+            false
+        ));
+        assert!(needs_loaded_scan(
+            Some(key),
+            LoadedScanKey { chunk_count: 626, ..key },
+            0,
+            false
+        ));
+        assert!(needs_loaded_scan(
+            Some(key),
+            LoadedScanKey { render_distance: 16, ..key },
+            0,
+            false
+        ));
+    }
 
     #[test]
     fn vertex_layout_compact_16_octets() {

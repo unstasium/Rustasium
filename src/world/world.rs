@@ -343,6 +343,11 @@ pub struct World {
     /// Incrémenté à chaque changement de mesh de section (ajout/retrait) ;
     /// permet au renderer d'éviter le plan O(sections) quand rien n'a bougé.
     pub section_mesh_generation: u64,
+    /// Révision LOD agrégée par colonne (`lod_column_revision`) : maintenue
+    /// en O(1) à chaque stockage/suppression de mesh de section ou de colonne,
+    /// au lieu de relire les 24 entrées de `section_mesh_revisions` par
+    /// colonne à chaque frame.
+    pub lod_revisions: HashMap<ChunkKey, u64>,
     /// Sections déjà maillées, y compris les sections vides (aucun mesh stocké
     /// mais aucune requête de maillage en boucle).
     pub meshed_sections: HashSet<SectionKey>,
@@ -840,6 +845,7 @@ impl World {
             section_meshes: HashMap::new(),
             section_mesh_revisions: HashMap::new(),
             section_mesh_generation: 0,
+            lod_revisions: HashMap::new(),
             meshed_sections: HashSet::new(),
             meshed_chunks: HashSet::new(),
             dirty_sections: HashSet::new(),
@@ -3106,6 +3112,7 @@ impl World {
             let unloaded: HashSet<ChunkKey> = to_unload.iter().copied().collect();
             for key in &to_unload {
                 self.chunks.remove(key);
+                self.lod_revisions.remove(key);
                 self.portal_chunks.remove(key);
                 self.meshes.remove(key);
                 self.mesh_revisions.remove(key);
@@ -3180,6 +3187,7 @@ impl World {
             .replace(mesh);
         self.next_mesh_revision += 1;
         self.mesh_revisions.insert(key, self.next_mesh_revision);
+        self.lod_revisions.insert(key, self.next_mesh_revision);
         // Mesh collecté après le déchargement de son chunk : la clé n'existe
         // plus dans `chunks`, le nettoyage des maps latérales devra la retirer.
         if !self.chunks.contains_key(&key) {
@@ -3204,7 +3212,13 @@ impl World {
         }
         if mesh.vertex_count == 0 {
             self.section_meshes.remove(&key);
-            self.section_mesh_revisions.remove(&key);
+            if self.section_mesh_revisions.remove(&key).is_some() {
+                // La section disparaît : la colonne change d'état LOD même si
+                // aucune autre section n'a été touchée.
+                self.next_mesh_revision += 1;
+                self.lod_revisions
+                    .insert(key.chunk_key(), self.next_mesh_revision);
+            }
             return;
         }
         self.section_meshes
@@ -3216,6 +3230,8 @@ impl World {
         self.next_mesh_revision += 1;
         self.section_mesh_revisions
             .insert(key, self.next_mesh_revision);
+        self.lod_revisions
+            .insert(key.chunk_key(), self.next_mesh_revision);
         if !self.chunks.contains_key(&key.chunk_key()) {
             self.orphan_meshes += 1;
         }
@@ -3641,21 +3657,12 @@ impl World {
         total
     }
 
-    /// Révision LOD d'une colonne : maximum des révisions de mesh de ses
-    /// sections (et de l'ancien mesh pleine colonne). Sert à invalider les
-    /// buffers GPU de `render::lod_render` après une édition/re-maillage.
+    /// Révision LOD agrégée d'une colonne (O(1) : [`Self::lod_revisions`]).
+    /// Change à chaque ajout/modification/suppression de mesh de section ou
+    /// de mesh de colonne ; sert à invalider les buffers GPU de
+    /// `render::lod_render` après une édition/re-maillage.
     pub fn lod_column_revision(&self, key: ChunkKey) -> u64 {
-        let sections = (CHUNK_SIZE_Y / 16).min(u8::MAX as usize) as usize;
-        let mut rev = self.mesh_revisions.get(&key).copied().unwrap_or(0);
-        for sy in 0..sections {
-            if let Some(&r) = self
-                .section_mesh_revisions
-                .get(&SectionKey::at(key.0, key.1, sy))
-            {
-                rev = rev.max(r);
-            }
-        }
-        rev
+        self.lod_revisions.get(&key).copied().unwrap_or(0)
     }
 
     /// Récupère le mesh d'un chunk (pour le rendu)
@@ -4959,6 +4966,94 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(mesher.in_flight(), 0);
+    }
+
+    /// Révision LOD agrégée : O(1) par colonne, mise à jour au stockage,
+    /// remplacement par un mesh vide et déchargement.
+    #[test]
+    fn lod_column_revision_agregee_suit_les_meshs_et_le_dechargement() {
+        use crate::world::mesher::GreedyMesher;
+        use crate::world::world::NeighborBorders;
+        let mut world = World::with_seed(1);
+        let arc = world.get_or_create_chunk(0, 0);
+        let key = SectionKey::at(0, 0, 0);
+        assert_eq!(world.lod_column_revision((0, 0)), 0);
+        let mesh = {
+            let chunk = arc.lock().unwrap();
+            GreedyMesher::mesh_section_with_borders(&chunk, &NeighborBorders::default(), 0)
+        };
+        world.store_section_mesh(key, mesh);
+        let r1 = world.lod_column_revision((0, 0));
+        assert!(r1 > 0, "premier mesh de section : révision LOD non nulle");
+        // Une autre colonne n'est pas affectée.
+        assert_eq!(world.lod_column_revision((1, 1)), 0);
+        // Section remplacée par un mesh vide : la révision change encore,
+        // même si aucun mesh n'est conservé.
+        world.store_section_mesh(key, GreedyMesh::default_for_test());
+        let r2 = world.lod_column_revision((0, 0));
+        assert!(r2 > r1, "suppression de section : révision LOD bumpée");
+        assert!(!world.section_mesh_revisions.contains_key(&key));
+
+        // Déchargement loin du chunk : la révision LOD disparaît.
+        let arc = world.get_or_create_chunk(1, 0);
+        let mesh = {
+            let chunk = arc.lock().unwrap();
+            GreedyMesher::mesh_section_with_borders(&chunk, &NeighborBorders::default(), 0)
+        };
+        world.store_section_mesh(SectionKey::at(1, 0, 0), mesh);
+        assert!(world.lod_column_revision((1, 0)) > 0);
+        world.render_distance = 0;
+        world.update_around_player(Point3::new(5.0 * CHUNK_SIZE_X as f32 + 0.5, 70.0, 0.5));
+        assert_eq!(world.lod_column_revision((1, 0)), 0);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : coût de `lod_column_revision`
+    /// agrégé O(1) contre l'ancien parcours des 24 sections sur 6 500 chunks.
+    /// `cargo test --bin minecraft_rs --profile test bench_lod_revision_agregee -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_lod_revision_agregee() {
+        use crate::world::world::SectionKey;
+        let chunks: Vec<ChunkKey> = (0..6500).map(|i| (i % 100, i / 100)).collect();
+        let mut sections: HashMap<SectionKey, u64> = HashMap::new();
+        let mut lod: HashMap<ChunkKey, u64> = HashMap::new();
+        let mut rev = 0u64;
+        for &(cx, cz) in &chunks {
+            for sy in 0..24usize {
+                rev += 1;
+                sections.insert(SectionKey::at(cx, cz, sy), rev);
+            }
+            lod.insert((cx, cz), rev);
+        }
+        let iters = 200usize;
+        let t0 = std::time::Instant::now();
+        let mut sum_old = 0u64;
+        for _ in 0..iters {
+            for &key in &chunks {
+                let mut r = 0u64;
+                for sy in 0..24usize {
+                    if let Some(&v) = sections.get(&SectionKey::at(key.0, key.1, sy)) {
+                        r = r.max(v);
+                    }
+                }
+                sum_old = sum_old.wrapping_add(r);
+            }
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        let mut sum_new = 0u64;
+        for _ in 0..iters {
+            for &key in &chunks {
+                sum_new = sum_new.wrapping_add(lod.get(&key).copied().unwrap_or(0));
+            }
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(sum_old, sum_new);
+        println!(
+            "[LOD-REV] {} chunks × {iters} passages : ancien {old_ms:.2} ms, agrégé {new_ms:.2} ms, gain ×{:.1}",
+            chunks.len(),
+            old_ms / new_ms.max(1e-6)
+        );
     }
 
     /// `store_mesh` bump la révision, et le déchargement d'un chunk retire

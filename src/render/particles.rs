@@ -2800,6 +2800,72 @@ pub struct ParticleRenderer {
     item_count: u32,
     count: u32,
     atlas: ParticleAtlas,
+    /// Tampons d'instances réutilisés chaque frame (aucune allocation après
+    /// la première frame pleine) : normales puis éclats d'item.
+    normal_scratch: Vec<ParticleInstance>,
+    item_scratch: Vec<ParticleInstance>,
+}
+
+/// Remplit les deux listes d'instances (normales puis éclats d'item) à partir
+/// des données de rendu, sans allocation si `normal`/`items` ont déjà la
+/// capacité. Pure (hors GPU) : testée et partagée avec [`ParticleRenderer::prepare`].
+#[allow(clippy::too_many_arguments)]
+fn fill_particle_instances<F, L>(
+    data: &[ParticleRenderData],
+    camera: [f32; 3],
+    uv_for: F,
+    light_at: L,
+    normal: &mut Vec<ParticleInstance>,
+    items: &mut Vec<ParticleInstance>,
+) where
+    F: Fn(&ParticleRenderData) -> ([f32; 2], [f32; 2]),
+    L: Fn(i32, i32, i32) -> u8,
+{
+    let limit = data.len().min(MAX_PARTICLES);
+    if normal.capacity() < limit {
+        normal.reserve(limit - normal.len());
+    }
+    if items.capacity() < limit {
+        items.reserve(limit - items.len());
+    }
+    for d in data.iter().take(limit) {
+        let (uv_min, uv_max) = uv_for(d);
+        // L'alpha est déjà calculé par `ParticleSystem::render_data`
+        // (fondu du feu de camp) : plus de fondu générique inventé.
+        let alpha = d.color[3].clamp(0.0, 1.0);
+        let base_light = light_at(
+            d.position.x.floor() as i32,
+            d.position.y.floor() as i32,
+            d.position.z.floor() as i32,
+        );
+        let packed = particle_light_color(d.kind, d.age01, base_light);
+        let instance = ParticleInstance {
+            position: [
+                d.position.x - camera[0],
+                d.position.y - camera[1],
+                d.position.z - camera[2],
+            ],
+            size: d.size.max(0.0),
+            color: [d.color[0], d.color[1], d.color[2], alpha],
+            uv_min,
+            uv_max,
+            light: [
+                block_light_of(packed) as f32,
+                sky_light_of(packed) as f32,
+            ],
+        };
+        // `Item` et `BlockBreak` échantillonnent l'atlas des blocs/items
+        // (deuxième bind group) ; les autres restent sur l'atlas de
+        // `textures/particle/*`.
+        if matches!(
+            d.kind,
+            ParticleKind::Item { .. } | ParticleKind::BlockBreak { .. }
+        ) {
+            items.push(instance);
+        } else {
+            normal.push(instance);
+        }
+    }
 }
 
 impl ParticleRenderer {
@@ -3009,6 +3075,8 @@ impl ParticleRenderer {
             item_count: 0,
             count: 0,
             atlas,
+            normal_scratch: Vec::new(),
+            item_scratch: Vec::new(),
         }
     }
 
@@ -3069,64 +3137,36 @@ impl ParticleRenderer {
         fog_start: f32,
         fog_end: f32,
     ) {
-        let limit = data.len().min(MAX_PARTICLES);
-        let mut normal: Vec<ParticleInstance> = Vec::new();
-        let mut items: Vec<ParticleInstance> = Vec::new();
+        let mut normal = std::mem::take(&mut self.normal_scratch);
+        let mut items = std::mem::take(&mut self.item_scratch);
+        normal.clear();
+        items.clear();
         // Un seul verrou du monde pour échantillonner `get_light_world` de
         // toutes les particules (`Particle.getLightColor`).
         let bound = bound_world();
         let world_guard = bound.as_ref().and_then(|w| w.lock().ok());
-        for d in data.iter().take(limit) {
-            let (uv_min, uv_max) = self.instance_uv(d);
-            // L'alpha est déjà calculé par `ParticleSystem::render_data`
-            // (fondu du feu de camp) : plus de fondu générique inventé.
-            let alpha = d.color[3].clamp(0.0, 1.0);
-            let base_light = match world_guard.as_ref() {
-                Some(world) => world.get_light_world(
-                    d.position.x.floor() as i32,
-                    d.position.y.floor() as i32,
-                    d.position.z.floor() as i32,
-                ),
+        fill_particle_instances(
+            data,
+            camera,
+            |d| self.instance_uv(d),
+            |x, y, z| match world_guard.as_ref() {
+                Some(world) => world.get_light_world(x, y, z),
                 None => FULL_SKY,
-            };
-            let packed = particle_light_color(d.kind, d.age01, base_light);
-            let instance = ParticleInstance {
-                position: [
-                    d.position.x - camera[0],
-                    d.position.y - camera[1],
-                    d.position.z - camera[2],
-                ],
-                size: d.size.max(0.0),
-                color: [d.color[0], d.color[1], d.color[2], alpha],
-                uv_min,
-                uv_max,
-                light: [
-                    block_light_of(packed) as f32,
-                    sky_light_of(packed) as f32,
-                ],
-            };
-            // `Item` et `BlockBreak` échantillonnent l'atlas des blocs/items
-            // (deuxième bind group) ; les autres restent sur l'atlas de
-            // `textures/particle/*`.
-            if matches!(
-                d.kind,
-                ParticleKind::Item { .. } | ParticleKind::BlockBreak { .. }
-            ) {
-                items.push(instance);
-            } else {
-                normal.push(instance);
-            }
-        }
+            },
+            &mut normal,
+            &mut items,
+        );
         self.normal_count = normal.len() as u32;
         self.item_count = items.len() as u32;
         self.count = self.normal_count + self.item_count;
         if self.count == 0 {
+            self.normal_scratch = normal;
+            self.item_scratch = items;
             return;
         }
-        let instances: Vec<ParticleInstance> =
-            normal.into_iter().chain(items.into_iter()).collect();
-        if instances.len() > self.instance_capacity {
-            self.instance_capacity = instances.len().next_power_of_two();
+        let total = normal.len() + items.len();
+        if total > self.instance_capacity {
+            self.instance_capacity = total.next_power_of_two();
             self.instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Particle Instance Buffer (grown)"),
                 size: (self.instance_capacity * std::mem::size_of::<ParticleInstance>()) as u64,
@@ -3134,7 +3174,21 @@ impl ParticleRenderer {
                 mapped_at_creation: false,
             });
         }
-        queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
+        // Écriture directe des deux tranches (normales à l'offset 0, éclats
+        // d'item ensuite) sans recopier dans un troisième Vec.
+        let stride = std::mem::size_of::<ParticleInstance>();
+        if !normal.is_empty() {
+            queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&normal));
+        }
+        if !items.is_empty() {
+            queue.write_buffer(
+                &self.instance_buffer,
+                (normal.len() * stride) as u64,
+                bytemuck::cast_slice(&items),
+            );
+        }
+        self.normal_scratch = normal;
+        self.item_scratch = items;
         // Base caméra : colonnes 0..2 de `mvp` (rotation × projection) ; les
         // lignes correspondantes donnent les axes écran en espace monde.
         let row = |r: usize| {
@@ -3205,6 +3259,73 @@ mod tests {
             gravity: 0.0,
             friction: DEFAULT_FRICTION,
         }
+    }
+
+    /// `fill_particle_instances` remplit les tampons réutilisés sans
+    /// réallouer : normales d'abord, éclats d'item ensuite, positions
+    /// relatives à la caméra et alpha borné.
+    #[test]
+    fn fill_particle_instances_reutilise_les_tampons() {
+        let mut data = Vec::new();
+        for i in 0..100 {
+            data.push(ParticleRenderData {
+                kind: if i % 2 == 0 { ParticleKind::Smoke } else { ParticleKind::Flame },
+                position: v(i as f32, 64.0, -2.0),
+                size: 0.25,
+                color: [0.2, 0.4, 0.6, 1.5],
+                age01: 0.5,
+            });
+        }
+        for i in 0..20 {
+            data.push(ParticleRenderData {
+                kind: ParticleKind::Item { item_id: 1, u: i % 4, v: 0 },
+                position: v(100.0 + i as f32, 65.0, 0.0),
+                size: 0.5,
+                color: [1.0, 1.0, 1.0, -0.2],
+                age01: 0.0,
+            });
+        }
+        let mut normal: Vec<ParticleInstance> = Vec::with_capacity(200);
+        let mut items: Vec<ParticleInstance> = Vec::with_capacity(200);
+        let uv = ([0.25f32, 0.25], [0.5f32, 0.5]);
+        let run = |normal: &mut Vec<ParticleInstance>, items: &mut Vec<ParticleInstance>| {
+            normal.clear();
+            items.clear();
+            fill_particle_instances(
+                &data,
+                [10.0, 64.0, -2.0],
+                |_| uv,
+                |_, _, _| FULL_SKY,
+                normal,
+                items,
+            );
+        };
+        run(&mut normal, &mut items);
+        let cap_n = normal.capacity();
+        let cap_i = items.capacity();
+        assert_eq!(normal.capacity(), cap_n);
+        assert_eq!(items.capacity(), cap_i);
+        assert_eq!(normal.len(), 100);
+        assert_eq!(items.len(), 20);
+        assert_eq!(normal[0].position, [-10.0, 0.0, 0.0]);
+        assert_eq!(normal[0].color[3], 1.0, "alpha borné à 1");
+        assert_eq!(normal[0].uv_min, uv.0);
+        assert_eq!(normal[99].position[0], 89.0);
+        assert_eq!(items[0].position[0], 90.0);
+        assert_eq!(items[0].color[3], 0.0, "alpha borné à 0");
+        assert_eq!(normal[0].light, [0.0, 15.0], "plein ciel par défaut (block 0, sky 15)");
+
+        // Une deuxième passe ne réalloue pas (mêmes capacités, mêmes
+        // pointeurs de tampon) et produit exactement le même résultat.
+        let ptr_n = normal.as_ptr();
+        let ptr_i = items.as_ptr();
+        run(&mut normal, &mut items);
+        assert_eq!(normal.capacity(), cap_n);
+        assert_eq!(items.capacity(), cap_i);
+        assert_eq!(normal.as_ptr(), ptr_n);
+        assert_eq!(items.as_ptr(), ptr_i);
+        assert_eq!(normal.len(), 100);
+        assert_eq!(items.len(), 20);
     }
 
     #[test]
