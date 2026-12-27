@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Moteur : déchargement ciblé, collisions groupées, cache d'env et ticks de sections
+- **Déchargement des chunks** (`world/world.rs`, `update_around_player`) : au
+  lieu de 5 `retain` balayant toutes les sections du monde à chaque
+  déchargement, retrait ciblé des `SECTION_COUNT` clés de chaque colonne
+  déchargée (`section_mesh_revisions`, `section_meshes`, `meshed_sections`,
+  `dirty_sections`, `mesh_requested_sections`, `mesh_complete_chunks`).
+  Complexité O(déchargés × sections) au lieu de O(sections totales) ; la
+  génération de mesh de section n'est incrémentée que par colonne ayant
+  effectivement une révision (même sémantique qu'avant).
+- **Collisions** (`physics/collision.rs`, `check_aabb_collision`) : lecture
+  groupée des états de la boîte via `World::fill_states_box` (un verrou par
+  chunk touché au lieu d'un verrou + hachage par voxel), formes connectées
+  (barrières/murets/vitres) résolues depuis la grille de pile avec repli
+  `get_state_world` hors boîte — même résultat que l'accesseur voxel par
+  voxel (utilisé par `maybe_back_off_from_edge` et `try_step_up_ctx`).
+- **Frame** (`app/frame.rs`) : `MC_NO_SYNC_MESH`, `MC_PERF` et `MC_STATS` lus
+  une seule fois (`OnceLock`) au lieu d'un `std::env::var` + allocation par
+  frame ; le `HashSet` des chunks sales n'est plus construit quand le tick ne
+  signale aucune clé (filtré sur ces seules clés, file entière toujours
+  consultée).
+- **Sections modifiées** (`world/world.rs`, `prepare_changed_sections`) : le
+  drapeau `dirty` du chunk et les sections sales sont posés sous le verrou
+  déjà pris (plus de second verrou/hachage par section via
+  `prepare_section_remesh`).
+- **Tests** : nouveau
+  `world::world::tests::dechargement_retire_ciblement_les_sections_du_chunk`
+  (toutes les maps de sections purgées pour la colonne déchargée, voisin
+  conservé) ; `world::world` **48 passés** (5 ignorés), `physics::collision`
+  **21 passés** (1 ignoré), `app::frame` **20 passés** (3 ignorés).
+
 ### Moteur : lectures bloc+état+lumière des block entities groupées par chunk
 - **`World::block_state_light_world_batch`** (`world/world.rs`) : variante
   groupée de `block_state_light_world` pour le rendu des block entities ; les

@@ -460,6 +460,12 @@ pub fn can_place_state_at(player: &Aabb, pos: (i32, i32, i32), state: u16) -> bo
 }
 
 /// Vérifie si l'AABB intersecte une boîte de collision d'un bloc.
+///
+/// Les états de la boîte sont lus **groupés** (`World::fill_states_box`, un
+/// verrou par chunk touché) puis les formes connectées (barrières/murets/
+/// vitres) résolues depuis la grille de pile, avec repli `get_state_world`
+/// pour les voisins hors boîte — même résultat que l'ancienne lecture voxel
+/// par voxel (`block_collision_boxes_for_state_at`).
 fn check_aabb_collision(world: &World, aabb: &Aabb) -> bool {
     let min_x = (aabb.min.x - EPSILON).floor() as i32;
     let max_x = (aabb.max.x + EPSILON).floor() as i32;
@@ -468,10 +474,44 @@ fn check_aabb_collision(world: &World, aabb: &Aabb) -> bool {
     let min_z = (aabb.min.z - EPSILON).floor() as i32;
     let max_z = (aabb.max.z + EPSILON).floor() as i32;
 
+    let nx = (max_x - min_x + 1) as usize;
+    let ny = (max_y - min_y + 1) as usize;
+    let nz = (max_z - min_z + 1) as usize;
+    let cells = nx.saturating_mul(ny).saturating_mul(nz);
+    let mut grid = [0u16; SWEEP_GRID_MAX_CELLS];
+    let use_grid = cells <= SWEEP_GRID_MAX_CELLS;
+    if use_grid {
+        world.fill_states_box([min_x, min_y, min_z], [max_x, max_y, max_z], &mut grid[..cells]);
+    }
+    let grid_index = |x: i32, y: i32, z: i32| -> usize {
+        ((x - min_x) as usize * ny + (y - min_y) as usize) * nz + (z - min_z) as usize
+    };
+
     for x in min_x..=max_x {
         for y in min_y..=max_y {
             for z in min_z..=max_z {
-                for b in block_collision_boxes_for_state_at(world, x, y, z) {
+                let boxes = if use_grid {
+                    let state = grid[grid_index(x, y, z)];
+                    boxes_for_state_ctx(state, y, None, |dx, dy, dz| {
+                        let qx = x + dx;
+                        let qy = y + dy;
+                        let qz = z + dz;
+                        if qx >= min_x
+                            && qx <= max_x
+                            && qy >= min_y
+                            && qy <= max_y
+                            && qz >= min_z
+                            && qz <= max_z
+                        {
+                            grid[grid_index(qx, qy, qz)]
+                        } else {
+                            world.get_state_world(qx, qy, qz)
+                        }
+                    })
+                } else {
+                    block_collision_boxes_for_state_at(world, x, y, z)
+                };
+                for b in boxes {
                     let block_aabb = Aabb {
                         min: Point3::new(x as f32 + b[0], y as f32 + b[1], z as f32 + b[2]),
                         max: Point3::new(x as f32 + b[3], y as f32 + b[4], z as f32 + b[5]),

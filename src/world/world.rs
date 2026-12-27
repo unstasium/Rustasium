@@ -3623,7 +3623,11 @@ impl World {
             .collect();
         self.chunk_sweeps += 1;
         if !to_unload.is_empty() {
-            let unloaded: HashSet<ChunkKey> = to_unload.iter().copied().collect();
+            // Retrait **ciblé** par colonne : seules les `SECTION_COUNT` clés
+            // de chaque chunk déchargé sont retirées des maps de sections
+            // (O(déchargés × sections) au lieu de 5 `retain` balayant toutes
+            // les sections du monde à chaque franchissement de chunk).
+            let mut sections_unloaded = 0usize;
             for key in &to_unload {
                 self.chunks.remove(key);
                 self.lod_revisions.remove(key);
@@ -3635,33 +3639,26 @@ impl World {
                 self.carving_masks.remove(key);
                 self.light_pending.remove(key);
                 self.decorate_candidates.remove(key);
-            }
-            // Une seule passe : compte les colonnes qui avaient au moins une
-            // révision de section (équivalent exact de l'ancien bump par clé).
-            let mut sections_unloaded: HashSet<ChunkKey> = HashSet::new();
-            self.section_mesh_revisions.retain(|sk, _| {
-                let key = sk.chunk_key();
-                if unloaded.contains(&key) {
-                    sections_unloaded.insert(key);
-                    false
-                } else {
-                    true
+                let mut had_section_revision = false;
+                for sy in 0..SECTION_COUNT {
+                    let sk = SectionKey::at(key.0, key.1, sy);
+                    if self.section_mesh_revisions.remove(&sk).is_some() {
+                        had_section_revision = true;
+                    }
+                    self.section_meshes.remove(&sk);
+                    self.meshed_sections.remove(&sk);
+                    self.dirty_sections.remove(&sk);
+                    self.mesh_requested_sections.remove(&sk);
                 }
-            });
-            self.section_meshes
-                .retain(|sk, _| !unloaded.contains(&sk.chunk_key()));
-            self.meshed_sections
-                .retain(|sk| !unloaded.contains(&sk.chunk_key()));
-            self.dirty_sections
-                .retain(|sk| !unloaded.contains(&sk.chunk_key()));
-            self.mesh_complete_chunks
-                .retain(|key| !unloaded.contains(key));
-            self.mesh_requested_sections
-                .retain(|sk| !unloaded.contains(&sk.chunk_key()));
-            if !sections_unloaded.is_empty() {
+                self.mesh_complete_chunks.remove(key);
+                if had_section_revision {
+                    sections_unloaded += 1;
+                }
+            }
+            if sections_unloaded > 0 {
                 self.section_mesh_generation = self
                     .section_mesh_generation
-                    .wrapping_add(sections_unloaded.len() as u64);
+                    .wrapping_add(sections_unloaded as u64);
             }
             self.light_known_len = self.light_known_len.saturating_sub(to_unload.len());
             self.decorate_known_len = self.decorate_known_len.saturating_sub(to_unload.len());
@@ -3800,7 +3797,7 @@ impl World {
         let Some(arc) = self.chunks.get(&key).cloned() else {
             return Vec::new();
         };
-        let Ok(chunk) = arc.lock() else {
+        let Ok(mut chunk) = arc.lock() else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -3813,9 +3810,14 @@ impl World {
                 out.push(sk);
             }
         }
-        drop(chunk);
-        for sk in &out {
-            self.prepare_section_remesh(*sk);
+        // Le verrou du chunk est déjà tenu : marquer `dirty` et les sections
+        // ici évite un second verrou (et un second hachage) par section via
+        // `prepare_section_remesh`.
+        if !out.is_empty() {
+            chunk.dirty = true;
+            for sk in &out {
+                self.dirty_sections.insert(*sk);
+            }
         }
         out
     }
@@ -4995,6 +4997,58 @@ mod tests {
         let g = world.section_mesh_generation;
         world.update_around_player(Point3::new(0.5, 64.0, 0.5));
         assert!(world.section_mesh_generation > g, "chunk déchargé");
+    }
+
+    /// Déchargement ciblé : toutes les maps de sections (`revisions`,
+    /// `section_meshes`, `meshed_sections`, `dirty_sections`,
+    /// `mesh_requested_sections`, `mesh_complete_chunks`) perdent exactement
+    /// les sections de la colonne déchargée, sans toucher celles du voisin
+    /// resté à portée.
+    #[test]
+    fn dechargement_retire_ciblement_les_sections_du_chunk() {
+        use crate::world::mesher::GreedyMesher;
+        let mut world = World::with_seed(1);
+        world.render_distance = 1;
+        world.stream_margin = 0;
+        let _ = world.get_or_create_chunk(0, 0);
+        let far = world.get_or_create_chunk(10, 0);
+        let near_sk = SectionKey::at(0, 0, 2);
+        let far_sk = SectionKey::at(10, 0, 2);
+        let far_sk_b = SectionKey::at(10, 0, 5);
+        let mesh = {
+            let c = far.lock().unwrap();
+            GreedyMesher::mesh_section_with_borders(&c, &NeighborBorders::default(), 0)
+        };
+        world.set_block_world(0, 32, 0, BLOCK_STONE);
+        let near_mesh = {
+            let c = world.get_chunk(0, 0).unwrap();
+            let c = c.lock().unwrap();
+            GreedyMesher::mesh_section_with_borders(&c, &NeighborBorders::default(), 2)
+        };
+        assert!(near_mesh.vertex_count > 0, "mesh témoin non vide");
+        world.store_section_mesh(near_sk, near_mesh);
+        world.store_section_mesh(far_sk, GreedyMesh::default_for_test());
+        world.store_section_mesh(far_sk_b, mesh);
+        world.dirty_sections.insert(far_sk);
+        world.meshed_sections.insert(far_sk);
+        world.mesh_requested_sections.insert(far_sk_b);
+        world.mesh_complete_chunks.insert((10, 0));
+
+        world.update_around_player(Point3::new(0.5, 64.0, 0.5));
+
+        assert!(!world.chunks.contains_key(&(10, 0)), "colonne retirée");
+        for sk in [far_sk, far_sk_b] {
+            assert!(!world.section_mesh_revisions.contains_key(&sk));
+            assert!(!world.section_meshes.contains_key(&sk));
+            assert!(!world.meshed_sections.contains(&sk));
+            assert!(!world.dirty_sections.contains(&sk));
+            assert!(!world.mesh_requested_sections.contains(&sk));
+        }
+        assert!(!world.mesh_complete_chunks.contains(&(10, 0)));
+        // Le voisin conservé garde ses entrées.
+        assert!(world.section_mesh_revisions.contains_key(&near_sk));
+        assert!(world.section_meshes.contains_key(&near_sk));
+        assert!(world.meshed_sections.contains(&near_sk));
     }
 
     /// Une édition dans une fenêtre de run vertical (4 sections) doit salir

@@ -1,6 +1,23 @@
 // app/frame.rs - traitement d'une frame de rendu (WindowEvent::RedrawRequested).
 use crate::*;
 
+/// Drapeaux d'environnement lus **une seule fois** (évite `std::env::var` +
+/// allocation + verrou d'environnement à chaque frame ou à chaque tick).
+fn env_no_sync_mesh() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("MC_NO_SYNC_MESH").is_err())
+}
+
+fn env_perf() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("MC_PERF").is_ok())
+}
+
+fn env_stats() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("MC_STATS").is_ok())
+}
+
 /// Essence d'un panneau depuis le nom de bloc (`oak_sign`, `oak_wall_sign`,
 /// `oak_hanging_sign`, `oak_wall_hanging_sign`…).
 /// Inconnue → `Oak` (repli documenté, jamais de panic).
@@ -965,7 +982,7 @@ impl App {
         if let Some(renderer) = &mut self.renderer {
             renderer.record_debug_frame(frame_dt * 1000.0);
         }
-        if std::env::var("MC_PERF").is_ok() {
+        if env_perf() {
             self.perf_frames.push_back((now, frame_dt * 1000.0));
             while self
                 .perf_frames
@@ -1699,13 +1716,20 @@ impl App {
                         let center = world
                             .streaming_center()
                             .unwrap_or((0, 0));
-                        let all_dirty_chunks: std::collections::HashSet<
-                            crate::world::world::ChunkKey,
-                        > = world
-                            .dirty_sections
-                            .iter()
-                            .map(|s| s.chunk_key())
-                            .collect();
+                        // Ne collecte les clés de chunks sales que si le tick
+                        // en a signalé (évite un `HashSet` + un parcours de
+                        // toute la file à chaque tick au repos).
+                        let dirty_keys: Vec<crate::world::world::ChunkKey> =
+                            if keys.is_empty() {
+                                Vec::new()
+                            } else {
+                                world
+                                    .dirty_sections
+                                    .iter()
+                                    .map(|s| s.chunk_key())
+                                    .filter(|k| keys.contains(k))
+                                    .collect()
+                            };
                         let precise = world.take_dirty_sections_prioritized(
                             center,
                             crate::world::streaming::MESH_REQUESTS_PER_FRAME,
@@ -1718,7 +1742,7 @@ impl App {
                         // section précise encore en attente suffit à éviter le
                         // re-maillage massif de la colonne.
                         for key in &keys {
-                            if all_dirty_chunks.contains(key) {
+                            if dirty_keys.contains(key) {
                                 continue;
                             }
                             for section in world.prepare_changed_sections(*key) {
@@ -2749,7 +2773,7 @@ impl App {
             // Appelée à chaque frame en jeu : `update_world` ci-dessus peut
             // décharger des chunks n'importe quand et le parcours est O(chunks
             // chargés) sans le moindre travail GPU quand rien n'a bougé.
-            if std::env::var("MC_NO_SYNC_MESH").is_err() {
+            if env_no_sync_mesh() {
                 if let (Some(renderer), Ok(mut world)) = (&mut self.renderer, self.world.lock()) {
                     let sync = renderer.sync_chunk_meshes(&mut world);
                     renderer.sync_lod_meshes(&world);
@@ -4084,7 +4108,7 @@ impl App {
         // FPS counter (écran F3 ouvert, ou mesure MC_PERF=1 pour les benchmarks)
         self.frame_count += 1;
         if self.last_fps_time.elapsed().as_secs_f32() >= 1.0 {
-            let perf = std::env::var("MC_PERF").is_ok();
+            let perf = env_perf();
             // Console silencieuse par défaut : le FPS périodique n'est écrit
             // que pour les benchmarks (`MC_PERF`) ou en mode verbeux
             // (`--verbose`/`MC_VERBOSE`/`RUST_LOG=debug`). L'overlay F3 à
@@ -4339,7 +4363,7 @@ impl App {
                 Some(Ok(loaded)) => {
                     let elapsed = self.worlds.loading.take().map(|l| l.started.elapsed());
                     if let Some(portal) = self.worlds.portal_load.take() {
-                        if std::env::var("MC_PERF").is_ok() || std::env::var("MC_STATS").is_ok() {
+                        if env_perf() || env_stats() {
                             eprintln!(
                                 "[PORTAL] dimension prête en {:?} (arrière-plan)",
                                 elapsed.unwrap_or_default()
@@ -4349,7 +4373,7 @@ impl App {
                             self.grab_mouse();
                         }
                     } else {
-                        if std::env::var("MC_PERF").is_ok() || std::env::var("MC_STATS").is_ok() {
+                        if env_perf() || env_stats() {
                             eprintln!(
                                 "[LOAD] monde prêt en {:?} (écran de chargement)",
                                 elapsed.unwrap_or_default()
