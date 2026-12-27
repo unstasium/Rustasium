@@ -936,6 +936,22 @@ impl App {
             crate::world::game_event::GameEvent::ContainerOpen,
             key,
         );
+        // `ChestBlock.use` → `getOpenChestStat()` : `OPEN_CHEST`, ou
+        // `TRIGGER_TRAPPED_CHEST` pour un coffre piégé.
+        let trapped = self
+            .world
+            .lock()
+            .ok()
+            .map(|w| {
+                crate::minecraft_data::block_name(w.get_block_world(pos.0, pos.1, pos.2))
+                    .ends_with("trapped_chest")
+            })
+            .unwrap_or(false);
+        crate::statistics::stats().add_interaction(if trapped {
+            crate::statistics::Interaction::TriggerTrappedChest
+        } else {
+            crate::statistics::Interaction::OpenChest
+        });
         self.release_mouse();
     }
 
@@ -970,6 +986,8 @@ impl App {
         self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
+        // `HopperBlock.use` : `Stats.INSPECT_HOPPER`.
+        crate::statistics::stats().add_interaction(crate::statistics::Interaction::InspectHopper);
         self.release_mouse();
     }
 
@@ -1032,6 +1050,8 @@ impl App {
             crate::world::game_event::GameEvent::ContainerOpen,
             pos,
         );
+        // `BarrelBlock.use` : `Stats.OPEN_BARREL`.
+        crate::statistics::stats().add_interaction(crate::statistics::Interaction::OpenBarrel);
         self.release_mouse();
     }
 
@@ -1120,6 +1140,9 @@ impl App {
             crate::world::game_event::GameEvent::ContainerOpen,
             pos,
         );
+        // `ShulkerBoxBlock.use` : `Stats.OPEN_SHULKER_BOX`.
+        crate::statistics::stats()
+            .add_interaction(crate::statistics::Interaction::OpenShulkerBox);
         self.release_mouse();
     }
 
@@ -1169,6 +1192,9 @@ impl App {
             crate::world::game_event::GameEvent::ContainerOpen,
             pos,
         );
+        // `EnderChestBlock.use` : `Stats.OPEN_ENDERCHEST`.
+        crate::statistics::stats()
+            .add_interaction(crate::statistics::Interaction::OpenEnderChest);
         self.release_mouse();
     }
 
@@ -1237,11 +1263,18 @@ impl App {
                 self.advancement_container_loot(&table);
             }
         }
+        let is_dropper = state.dropper;
         let mut c = Container::new_dispenser(pos, state);
         c.refresh();
         self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
+        // `DispenserBlock.use` : `INSPECT_DROPPER` / `INSPECT_DISPENSER`.
+        crate::statistics::stats().add_interaction(if is_dropper {
+            crate::statistics::Interaction::InspectDropper
+        } else {
+            crate::statistics::Interaction::InspectDispenser
+        });
         self.release_mouse();
     }
 
@@ -1281,6 +1314,8 @@ impl App {
         self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
+        // `BeaconBlock.use` : `Stats.INTERACT_WITH_BEACON`.
+        crate::statistics::stats().add_interaction(crate::statistics::Interaction::Beacon);
         self.release_mouse();
     }
 
@@ -5380,6 +5415,10 @@ impl App {
         if !applied && !slots_changed {
             return;
         }
+        if applied {
+            // `EnchantmentMenu.clickMenuButton` : `Stats.ENCHANT_ITEM`.
+            crate::statistics::stats().add_enchant_item();
+        }
         let pos = c.enchanting_pos;
         let prev_seed = before.enchant_seed;
         let new_seed = if applied {
@@ -6305,6 +6344,8 @@ impl App {
             }
         }
         if let Some(item) = traded {
+            // `MerchantResultSlot.onTake` : `Stats.TRADED_WITH_VILLAGER`.
+            crate::statistics::stats().add_traded_with_villager();
             let _ = self.advancement_villager_traded(item);
         }
         if let Some(item) = enchanted {
@@ -6425,6 +6466,8 @@ impl App {
             return false;
         };
         self.drop_stack_with_meta(stack, meta);
+        // `ServerPlayer.drop` par le joueur : `Stats.DROP`.
+        crate::statistics::stats().add_item_dropped();
         true
     }
 
@@ -6446,6 +6489,7 @@ impl App {
         };
         if !dropped.is_empty() {
             self.drop_stack_with_meta(dropped, meta);
+            crate::statistics::stats().add_item_dropped();
         }
     }
 
@@ -7603,6 +7647,125 @@ mod tests {
             Some(BlockEntity::Chest(c)) => assert_eq!(c.slots[0].count, 5),
             other => panic!("coffre attendu, obtenu {other:?}"),
         }
+    }
+
+    /// Statistiques d'ouverture : `open_chest` (coffre simple/piégé),
+    /// `open_hopper` (`inspect_hopper`), `open_barrel`, `open_shulker_box`,
+    /// `open_dispenser`/`open_dropper`, `open_beacon`, `open_ender_chest`.
+    #[test]
+    fn open_containers_increment_vanilla_stats() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        let base = (400, 64, 400); // chunk (25, 25)
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(25, 25);
+            for x in (base.0 - 2)..=(base.0 + 20) {
+                for y in (base.1 - 1)..=(base.1 + 3) {
+                    for z in (base.2 - 2)..=(base.2 + 2) {
+                        w.set_block_world(x, y, z, crate::world::chunk::BLOCK_AIR);
+                    }
+                }
+            }
+        }
+        let before = crate::statistics::snapshot();
+
+        // Coffre simple.
+        let chest = crate::minecraft_data::id_by_name("chest").unwrap();
+        app.world.lock().unwrap().set_block_world(base.0, base.1, base.2, chest);
+        app.open_chest(base);
+        app.close_container();
+        assert_eq!(
+            crate::statistics::snapshot().open_chest,
+            before.open_chest + 1
+        );
+
+        // Coffre piégé → `trigger_trapped_chest`, pas `open_chest`.
+        let trapped = crate::minecraft_data::id_by_name("trapped_chest").unwrap();
+        let pos = (base.0 + 2, base.1, base.2);
+        app.world.lock().unwrap().set_block_world(pos.0, pos.1, pos.2, trapped);
+        app.open_chest(pos);
+        app.close_container();
+        let s = crate::statistics::snapshot();
+        assert_eq!(s.open_chest, before.open_chest + 1);
+        assert_eq!(s.trigger_trapped_chest, before.trigger_trapped_chest + 1);
+
+        // Entonnoir.
+        let hopper = crate::world::block_entity::hopper::hopper_block_id();
+        let pos = (base.0 + 4, base.1, base.2);
+        app.world.lock().unwrap().set_block_world(pos.0, pos.1, pos.2, hopper);
+        app.open_hopper(pos);
+        app.close_container();
+        assert_eq!(
+            crate::statistics::snapshot().inspect_hopper,
+            before.inspect_hopper + 1
+        );
+
+        // Tonneau.
+        let barrel = crate::minecraft_data::id_by_name("barrel").unwrap();
+        let pos = (base.0 + 6, base.1, base.2);
+        app.world.lock().unwrap().set_block_world(pos.0, pos.1, pos.2, barrel);
+        app.open_barrel(pos);
+        app.close_container();
+        assert_eq!(
+            crate::statistics::snapshot().open_barrel,
+            before.open_barrel + 1
+        );
+
+        // Boîte de shulker.
+        let shulker = crate::minecraft_data::id_by_name("shulker_box").unwrap();
+        let pos = (base.0 + 8, base.1, base.2);
+        app.world.lock().unwrap().set_block_world(pos.0, pos.1, pos.2, shulker);
+        app.open_shulker_box(pos);
+        app.close_container();
+        assert_eq!(
+            crate::statistics::snapshot().open_shulker_box,
+            before.open_shulker_box + 1
+        );
+
+        // Distributeur et goutteur.
+        let dispenser = crate::minecraft_data::id_by_name("dispenser").unwrap();
+        let dropper = crate::minecraft_data::id_by_name("dropper").unwrap();
+        let p1 = (base.0 + 10, base.1, base.2);
+        let p2 = (base.0 + 12, base.1, base.2);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_block_world(p1.0, p1.1, p1.2, dispenser);
+            w.set_block_world(p2.0, p2.1, p2.2, dropper);
+        }
+        app.open_dispenser(p1);
+        app.close_container();
+        app.open_dispenser(p2);
+        app.close_container();
+        let s = crate::statistics::snapshot();
+        assert_eq!(s.inspect_dispenser, before.inspect_dispenser + 1);
+        assert_eq!(s.inspect_dropper, before.inspect_dropper + 1);
+
+        // Balise.
+        let beacon = crate::minecraft_data::id_by_name("beacon").unwrap();
+        let pos = (base.0 + 14, base.1, base.2);
+        app.world.lock().unwrap().set_block_world(pos.0, pos.1, pos.2, beacon);
+        app.open_beacon(pos);
+        app.close_container();
+        assert_eq!(
+            crate::statistics::snapshot().interact_with_beacon,
+            before.interact_with_beacon + 1
+        );
+
+        // Coffre de l'Ender (air au-dessus).
+        let ender = crate::minecraft_data::id_by_name("ender_chest").unwrap();
+        let pos = (base.0 + 16, base.1, base.2);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_block_world(pos.0, pos.1, pos.2, ender);
+            w.set_block_world(pos.0, pos.1 + 1, pos.2, crate::world::chunk::BLOCK_AIR);
+        }
+        app.open_ender_chest(pos);
+        app.close_container();
+        assert_eq!(
+            crate::statistics::snapshot().open_enderchest,
+            before.open_enderchest + 1
+        );
     }
 
     /// Le coffre ouvert est replié dans le registre avant chaque rendu

@@ -3017,6 +3017,8 @@ impl App {
                     if !target.by_player {
                         continue;
                     }
+                    // `TargetBlock.onProjectileHit` : `Stats.TARGET_HIT`.
+                    crate::statistics::stats().add_target_hit();
                     let snapshot = EntitySnapshotFull {
                         base: EntitySnapshot {
                             kind: target.projectile_kind.to_string(),
@@ -3541,9 +3543,13 @@ impl App {
         let Some((index, _)) = best else { return false };
 
         let mob = &mut self.mobs[index];
+        let health_before_hit = mob.health;
         if !mob.hurt_from_player(1.0) {
             return false;
         }
+        // `Player.attack` : `Stats.DAMAGE_DEALT` = PV réellement retirés.
+        let dealt = (health_before_hit - mob.health).max(0.0);
+        crate::statistics::stats().add_damage_dealt(dealt);
         // `LivingEntity.hurt` → `knockback(0.4, attaquant − victime)` :
         // demi-vitesse courante + impulsion, verticale seulement au sol
         // (`min(0.4, v/2 + 0.4)`).
@@ -6606,6 +6612,8 @@ impl App {
                             // L'effet est consommé par le raid.
                             self.worlds.bad_omen = 0;
                             self.worlds.effects.remove("minecraft:bad_omen");
+                            // `Raids.createOrExtendRaid` : `Stats.RAID_TRIGGER`.
+                            crate::statistics::stats().add_raid_trigger();
                         }
                     }
                 }
@@ -6657,6 +6665,10 @@ impl App {
             match status {
                 RaidStatus::Victory => {
                     self.worlds.raid_events.push(RaidEvent::Victory { level });
+                    // `Raid.tick` : `Stats.RAID_WIN` pour chaque héros.
+                    if is_hero {
+                        crate::statistics::stats().add_raid_win();
+                    }
                     // `Raid.tick` : effet appliqué aux seuls `heroesOfTheVillage`
                     // (`MobEffects.HERO_OF_THE_VILLAGE, 48000, level - 1`).
                     if is_hero {
@@ -7774,6 +7786,9 @@ impl App {
         }
         self.worlds.open_villager = Some(i);
         self.open_villager(state);
+        // `Villager.mobInteract` → `TALKED_TO_VILLAGER` (via l'ouverture du
+        // menu marchand, `Stats.TALKED_TO_VILLAGER`).
+        crate::statistics::stats().add_talked_to_villager();
         true
     }
 

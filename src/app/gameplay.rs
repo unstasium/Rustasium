@@ -5337,6 +5337,8 @@ impl App {
             self.inventory.slots[slot].count -= 1;
         }
         self.drop_stack_with_meta(stack, meta);
+        // `ServerPlayer.drop(..., true)` : `Stats.DROP`.
+        crate::statistics::stats().add_item_dropped();
         true
     }
 
@@ -8086,30 +8088,44 @@ impl App {
                 }
                 "brewing_stand" => {
                     self.open_brewing(hit.block_pos);
+                    statistics::stats()
+                        .add_interaction(statistics::Interaction::BrewingStand);
                     return;
                 }
                 "stonecutter" => {
                     self.open_stonecutter(hit.block_pos);
+                    statistics::stats()
+                        .add_interaction(statistics::Interaction::Stonecutter);
                     return;
                 }
                 "smithing_table" => {
                     self.open_smithing(hit.block_pos);
+                    statistics::stats()
+                        .add_interaction(statistics::Interaction::SmithingTable);
                     return;
                 }
                 "grindstone" => {
                     self.open_grindstone(hit.block_pos);
+                    statistics::stats()
+                        .add_interaction(statistics::Interaction::Grindstone);
                     return;
                 }
                 "loom" => {
                     self.open_loom(hit.block_pos);
+                    statistics::stats()
+                        .add_interaction(statistics::Interaction::Loom);
                     return;
                 }
                 "cartography_table" => {
                     self.open_cartography_table(hit.block_pos);
+                    statistics::stats()
+                        .add_interaction(statistics::Interaction::CartographyTable);
                     return;
                 }
                 "anvil" | "chipped_anvil" | "damaged_anvil" => {
                     self.open_anvil(hit.block_pos);
+                    statistics::stats()
+                        .add_interaction(statistics::Interaction::Anvil);
                     return;
                 }
                 _ => {}
@@ -10461,6 +10477,8 @@ impl App {
                     self.worlds
                         .fishing_events
                         .push(FishingEvent::Catch(caught.clone()));
+                    // `FishingHook.retrieve` : `Stats.FISH_CAUGHT`.
+                    crate::statistics::stats().add_fish_caught();
                     if caught.rod_broken {
                         self.worlds.fishing_events.push(FishingEvent::RodBroke);
                     }
@@ -12131,6 +12149,7 @@ impl App {
         if fire_aspect_pending {
             mob.set_seconds_on_fire(1);
         }
+        let health_before_hit = mob.health;
         if !mob.hurt_from_player(damage) {
             if fire_aspect_pending {
                 mob.extinguish_fire();
@@ -12144,6 +12163,10 @@ impl App {
             }
             return false;
         }
+        // `Player.attack` : `awardStat(Stats.DAMAGE_DEALT, Math.round((f4 -
+        // target.getHealth()) * 10))` — dégâts effectivement retirés.
+        let dealt = (health_before_hit - mob.health).max(0.0);
+        statistics::stats().add_damage_dealt(dealt);
         if fire_aspect_level > 0 {
             // `p_36347_.setSecondsOnFire(j * 4)` (4 s/niveau, cumulé au max).
             mob.set_seconds_on_fire(fire_aspect_level * 4);
@@ -14824,6 +14847,8 @@ impl App {
             }
             // `ServerPlayer.startSleepInBed` : `SLEPT_IN_BED.trigger(this)`.
             self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::SleptInBed);
+            // `ServerPlayer.startSleepInBed` : `Stats.SLEEP_IN_BED`.
+            crate::statistics::stats().add_sleep_in_bed();
         }
         result
     }
@@ -15704,6 +15729,8 @@ impl App {
             if !self.game_mode.is_creative_like() {
                 self.inventory.consume_held();
             }
+            // `RecordItem.useOn` : `Stats.PLAY_RECORD` à l'insertion.
+            crate::statistics::stats().add_play_record();
             for key in world.redstone_neighbor_changed((bx, by, bz)) {
                 if let Some(mesher) = &self.mesher {
                     mesher.request_mesh(key);
@@ -15890,6 +15917,16 @@ impl App {
         // `CauldronInteraction` (potion/bouteille/seau) :
         // `awardStat(Stats.ITEM_USED.get(item))` sur l'interaction réussie.
         self.award_stat_item_used(held);
+        // `emptyBucket` (versement d'un seau plein) → `FILL_CAULDRON` ;
+        // `fillBucket`/bouteilles → `USE_CAULDRON`.
+        if matches!(
+            name,
+            "water_bucket" | "lava_bucket" | "powder_snow_bucket"
+        ) {
+            crate::statistics::stats().add_fill_cauldron();
+        } else {
+            crate::statistics::stats().add_use_cauldron();
+        }
         let sound = match name {
             "potion" => crate::audio::SoundEvent::BottleEmpty,
             "glass_bottle" => crate::audio::SoundEvent::BottleFill,
@@ -15980,6 +16017,8 @@ impl App {
             self.inventory.slots[slot] = ItemStack::new_item(plain, 1);
             self.inventory.set_meta(slot, meta_opt);
             self.request_remesh(bx, bz);
+            crate::statistics::stats()
+                .add_clean_cauldron_item(crate::statistics::CleanCauldronItem::ShulkerBox);
             return Some(true);
         }
         if is_banner {
@@ -16023,6 +16062,8 @@ impl App {
                 }
             }
             self.request_remesh(bx, bz);
+            crate::statistics::stats()
+                .add_clean_cauldron_item(crate::statistics::CleanCauldronItem::Banner);
             return Some(true);
         }
         // Cuir : `DyeableLeatherItem.hasCustomColor` puis `clearColor`.
@@ -16043,6 +16084,8 @@ impl App {
             self.inventory.set_meta(slot, Some(meta));
         }
         self.request_remesh(bx, bz);
+        crate::statistics::stats()
+            .add_clean_cauldron_item(crate::statistics::CleanCauldronItem::Armor);
         Some(true)
     }
 
@@ -16356,6 +16399,8 @@ impl App {
         }
         crate::world::block_entity::bell::ring_at(world, (bx, by, bz), face);
         world.pending_bells.push((bx, by, bz));
+        // `BellBlock.onHit` : `Stats.BELL_RING` sur un coup valide.
+        crate::statistics::stats().add_bell_ring();
         let dirty: Vec<(i32, i32)> = Vec::new();
         let sneaking = self.player.map(|p| p.sneaking).unwrap_or(false);
         crate::world::game_event::emit(
@@ -16392,7 +16437,11 @@ impl App {
         let (bx, by, bz) = pos;
         // `LecternBlock.use` : HAS_BOOK → `openScreen` (menus serveur).
         if block_lectern::has_book(state) {
-            self.open_lectern(pos);
+            if self.open_lectern(pos) {
+                // `LecternBlock.openScreen` : `Stats.INTERACT_WITH_LECTERN`.
+                crate::statistics::stats()
+                    .add_interaction(crate::statistics::Interaction::Lectern);
+            }
             return true;
         }
         let held = self.inventory.selected_stack();
@@ -16469,6 +16518,8 @@ impl App {
                 return true;
             };
             world.set_state_world(bx, by, bz, default_state(potted_id));
+            // `FlowerPotBlock.use` : `Stats.POT_FLOWER` à l'insertion.
+            crate::statistics::stats().add_pot_flower();
             if !self.game_mode.is_creative_like() {
                 self.inventory.consume_held();
             }
@@ -17060,8 +17111,10 @@ impl App {
         if !can_eat {
             return false;
         }
-        // `FoodData.eat(2, 0.1F)`.
+        // `FoodData.eat(2, 0.1F)` + `CakeBlock.eat` :
+        // `awardStat(Stats.EAT_CAKE_SLICE)`.
         self.player_health.food.eat(2, 0.1);
+        crate::statistics::stats().add_eat_cake_slice();
         let center = [bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5];
         let sneaking = self.player.map(|p| p.sneaking).unwrap_or(false);
         crate::world::game_event::emit(
@@ -17129,6 +17182,8 @@ impl App {
             }
         }
         self.player_health.food.eat(2, 0.1);
+        // `CandleCakeBlock.use` → `CakeBlock.eat` : part mangée.
+        crate::statistics::stats().add_eat_cake_slice();
         let sneaking = self.player.map(|p| p.sneaking).unwrap_or(false);
         crate::world::game_event::emit(
             world,
@@ -17342,6 +17397,10 @@ impl App {
         if campfire.get_cookable_recipe(held).is_some()
             && campfire.place_food(held, CAMPFIRE_COOK_TIME)
         {
+            // `CampfireBlock.use` : `Stats.INTERACT_WITH_CAMPFIRE` après
+            // `placeFood` réussi.
+            crate::statistics::stats()
+                .add_interaction(crate::statistics::Interaction::Campfire);
             if !self.game_mode.is_creative_like() {
                 self.inventory.consume_held();
             }
@@ -22332,6 +22391,79 @@ mod tests {
         app.close_container();
         crate::container::furnace::forget((bx, by, bz));
         crate::container::furnace::forget((bx + 1, by, bz));
+    }
+
+    /// Clic droit réel sur les stations artisanales : chaque ouverture
+    /// incrémente sa statistique Vanilla dédiée (`interact_with_*`).
+    #[test]
+    fn clic_droit_stations_incrementent_statistiques() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        let mut app = App::new();
+        let base_x = 4;
+        let base_z = 3;
+        let by = 92;
+        let player = {
+            let mut p = PlayerPhysics::new(Point3::new(
+                base_x as f32 + 0.5,
+                91.0,
+                base_z as f32 + 2.5,
+            ));
+            p.camera.yaw = 270.0;
+            // Légèrement vers le bas : le taille-pierre (9/16 de haut) et le
+            // brasero ne sont pas des cubes pleins.
+            p.camera.pitch = 15.0;
+            p
+        };
+        app.player = Some(player);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            for x in base_x..base_x + 10 {
+                for y in by..=by + 1 {
+                    for z in base_z..=base_z + 3 {
+                        w.set_block_world(x, y, z, crate::world::chunk::BLOCK_AIR);
+                    }
+                }
+            }
+        }
+        let cases: [(&str, fn(&crate::statistics::Statistics) -> u64); 8] = [
+            ("stonecutter", |s| s.interact_with_stonecutter),
+            ("smithing_table", |s| s.interact_with_smithing_table),
+            ("grindstone", |s| s.interact_with_grindstone),
+            ("loom", |s| s.interact_with_loom),
+            ("cartography_table", |s| s.interact_with_cartography_table),
+            ("anvil", |s| s.interact_with_anvil),
+            ("brewing_stand", |s| s.interact_with_brewingstand),
+            ("beacon", |s| s.interact_with_beacon),
+        ];
+        app.input_state.pressed_mouse.insert(MouseButton::Right);
+        for (i, (name, get)) in cases.iter().enumerate() {
+            let x = base_x + i as i32;
+            let block = crate::minecraft_data::id_by_name(name).unwrap();
+            app.world
+                .lock()
+                .unwrap()
+                .set_block_world(x, by, base_z, block);
+            app.right_click_delay = 0;
+            {
+                let p = app.player.as_mut().unwrap();
+                p.position.x = x as f32 + 0.5;
+                p.prev_position.x = p.position.x;
+            }
+            let before = get(&crate::statistics::snapshot());
+            app.process_actions(&[]);
+            assert!(
+                app.container.is_some(),
+                "{name} : fenêtre ouverte au clic droit"
+            );
+            let after = get(&crate::statistics::snapshot());
+            assert!(
+                after >= before + 1,
+                "{name} : statistique d'interaction incrémentée ({after} vs {before})"
+            );
+            app.close_container();
+        }
     }
 
     // ── Faim : manger (`ItemStack.use`) et exhaustion par action ─────────────

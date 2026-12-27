@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Statistiques Vanilla : interactions, ouvertures et actions du joueur câblées
+- **Module `statistics.rs` / `saves.rs`** : ajout des compteurs `minecraft:custom`
+  1.20.1 encore absents du General (`interact_with_{anvil,beacon,brewingstand,campfire,cartography_table,grindstone,lectern,loom,smithing_table,stonecutter}`,
+  `inspect_{dropper,hopper,dispenser}`, `open_{chest,barrel,enderchest,shulker_box}`,
+  `trigger_trapped_chest`, `play_record`, `sleep_in_bed`, `bell_ring`,
+  `target_hit`, `eat_cake_slice`, `fill_cauldron`, `use_cauldron`,
+  `clean_{armor,banner,shulker_box}`, `pot_flower`,
+  `talked_to_villager`, `traded_with_villager`, `enchant_item`,
+  `raid_trigger`, `raid_win`), persistés dans `progress.json`
+  (`SavedStatistics`, rétrocompatible via `serde(default)`) et affichés dans
+  l'onglet General (libellés `stat.minecraft.*` triés).
+- **Câblage fidèle** :
+  · `app/containers.rs` : ouverture coffre/coffre piégé (`getOpenChestStat`),
+  entonnoir (`inspect_hopper`), tonneau, boîte de shulker, coffre de l'Ender,
+  distributeur/goutteur (`inspect_*`), balise, enchantement appliqué
+  (`enchant_item`), commerce prélevé (`traded_with_villager`) ;
+  · `app/gameplay.rs` : stations artisanales (`interact_with_*` sauf table
+  d'enchantement, absente de `Stats.java`), pupitre, cloche, pot de fleurs,
+  part de gâteau (gâteau et gâteau-bougie), juke-box (`play_record`),
+  feu de camp (nourriture placée), chaudron (`fill_cauldron`/`use_cauldron` et
+  `clean_*`), lit (`sleep_in_bed`), pêche (`fish_caught`), objet jeté par le
+  joueur (`drop` : touche Q, clic hors fenêtre, curseur), dégâts infligés au
+  corps à corps (`damage_dealt`, retirés réels comme `Player.attack`) ;
+  · `app/mobs.rs` : villageois ouvert (`talked_to_villager`), cible touchée à
+  l'arc (`target_hit`), raid déclenché/gagné (`raid_trigger`/`raid_win`),
+  coup de poing de secours (`damage_dealt`).
+- **Tests** : `statistics::tests::statistiques_interactions_et_actions_completes`,
+  `app::containers::tests::open_containers_increment_vanilla_stats`,
+  `app::gameplay::tests::clic_droit_stations_incrementent_statistiques`.
+
 ### Artisanat : restes d'ingrédients des recettes ordinaires (`craftRemainder`)
 - **Module `container/special_recipes.rs` / `container/mod.rs`** :
   `crafting_remainder` porte les cinq `Item.Properties.craftRemainder` de

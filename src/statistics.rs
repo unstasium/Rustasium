@@ -298,13 +298,40 @@ pub enum MoveMode {
     Walk,
 }
 
-/// Interaction comptée (`Stats.INTERACT_WITH_*`).
+/// Interaction comptée (`Stats.INTERACT_WITH_*`, `INSPECT_*`, `OPEN_*`,
+/// `TRIGGER_TRAPPED_CHEST`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interaction {
     CraftingTable,
     Furnace,
     BlastFurnace,
     Smoker,
+    Anvil,
+    Beacon,
+    BrewingStand,
+    Campfire,
+    CartographyTable,
+    Grindstone,
+    Lectern,
+    Loom,
+    SmithingTable,
+    Stonecutter,
+    InspectDropper,
+    InspectHopper,
+    InspectDispenser,
+    OpenBarrel,
+    OpenChest,
+    OpenEnderChest,
+    OpenShulkerBox,
+    TriggerTrappedChest,
+}
+
+/// Objet lavé dans un chaudron (`CauldronInteraction`: `CLEAN_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanCauldronItem {
+    Armor,
+    Banner,
+    ShulkerBox,
 }
 
 /// Observation d'un conteneur ouvert, pour la détection des crafts prélevés
@@ -360,6 +387,74 @@ pub struct Statistics {
     pub interact_with_blast_furnace: u64,
     /// Interactions avec un fumoir — `minecraft:interact_with_smoker`.
     pub interact_with_smoker: u64,
+    /// Enclume — `minecraft:interact_with_anvil`.
+    pub interact_with_anvil: u64,
+    /// Balise — `minecraft:interact_with_beacon`.
+    pub interact_with_beacon: u64,
+    /// Alambic — `minecraft:interact_with_brewingstand` (id Vanilla sans `_`).
+    pub interact_with_brewingstand: u64,
+    /// Feu de camp — `minecraft:interact_with_campfire`.
+    pub interact_with_campfire: u64,
+    /// Table de cartographie — `minecraft:interact_with_cartography_table`.
+    pub interact_with_cartography_table: u64,
+    /// Meule — `minecraft:interact_with_grindstone`.
+    pub interact_with_grindstone: u64,
+    /// Pupitre — `minecraft:interact_with_lectern`.
+    pub interact_with_lectern: u64,
+    /// Métier à tisser — `minecraft:interact_with_loom`.
+    pub interact_with_loom: u64,
+    /// Table de forge — `minecraft:interact_with_smithing_table`.
+    pub interact_with_smithing_table: u64,
+    /// Tailleur de pierre — `minecraft:interact_with_stonecutter`.
+    pub interact_with_stonecutter: u64,
+    /// Goutteur inspecté — `minecraft:inspect_dropper`.
+    pub inspect_dropper: u64,
+    /// Entonnoir inspecté — `minecraft:inspect_hopper`.
+    pub inspect_hopper: u64,
+    /// Distributeur inspecté — `minecraft:inspect_dispenser`.
+    pub inspect_dispenser: u64,
+    /// Tonneau ouvert — `minecraft:open_barrel`.
+    pub open_barrel: u64,
+    /// Coffre ouvert — `minecraft:open_chest`.
+    pub open_chest: u64,
+    /// Coffre de l'Ender ouvert — `minecraft:open_enderchest`.
+    pub open_enderchest: u64,
+    /// Boîte de shulker ouverte — `minecraft:open_shulker_box`.
+    pub open_shulker_box: u64,
+    /// Coffre piégé déclenché — `minecraft:trigger_trapped_chest`.
+    pub trigger_trapped_chest: u64,
+    /// Disques joués dans un juke-box — `minecraft:play_record`.
+    pub play_record: u64,
+    /// Nuits passées dans un lit — `minecraft:sleep_in_bed`.
+    pub sleep_in_bed: u64,
+    /// Cloches sonnées — `minecraft:bell_ring`.
+    pub bell_ring: u64,
+    /// Cibles touchées — `minecraft:target_hit`.
+    pub target_hit: u64,
+    /// Parts de gâteau mangées — `minecraft:eat_cake_slice`.
+    pub eat_cake_slice: u64,
+    /// Chaudrons remplis — `minecraft:fill_cauldron`.
+    pub fill_cauldron: u64,
+    /// Utilisations de chaudron — `minecraft:use_cauldron`.
+    pub use_cauldron: u64,
+    /// Armures lavées au chaudron — `minecraft:clean_armor`.
+    pub clean_armor: u64,
+    /// Bannières lavées — `minecraft:clean_banner`.
+    pub clean_banner: u64,
+    /// Boîtes de shulker décolorées — `minecraft:clean_shulker_box`.
+    pub clean_shulker_box: u64,
+    /// Plantes placées en pot — `minecraft:pot_flower`.
+    pub pot_flower: u64,
+    /// Villageois avec qui le joueur a parlé — `minecraft:talked_to_villager`.
+    pub talked_to_villager: u64,
+    /// Échanges marchands — `minecraft:traded_with_villager`.
+    pub traded_with_villager: u64,
+    /// Items enchantés à la table — `minecraft:enchant_item`.
+    pub enchant_item: u64,
+    /// Raids déclenchés — `minecraft:raid_trigger`.
+    pub raid_trigger: u64,
+    /// Raids gagnés — `minecraft:raid_win`.
+    pub raid_win: u64,
     /// Blocs de note accordés — `minecraft:tune_noteblock`.
     pub tune_noteblock: u64,
     /// Blocs de note joués — `minecraft:play_noteblock`.
@@ -414,6 +509,40 @@ impl Statistics {
             interact_with_furnace: 0,
             interact_with_blast_furnace: 0,
             interact_with_smoker: 0,
+            interact_with_anvil: 0,
+            interact_with_beacon: 0,
+            interact_with_brewingstand: 0,
+            interact_with_campfire: 0,
+            interact_with_cartography_table: 0,
+            interact_with_grindstone: 0,
+            interact_with_lectern: 0,
+            interact_with_loom: 0,
+            interact_with_smithing_table: 0,
+            interact_with_stonecutter: 0,
+            inspect_dropper: 0,
+            inspect_hopper: 0,
+            inspect_dispenser: 0,
+            open_barrel: 0,
+            open_chest: 0,
+            open_enderchest: 0,
+            open_shulker_box: 0,
+            trigger_trapped_chest: 0,
+            play_record: 0,
+            sleep_in_bed: 0,
+            bell_ring: 0,
+            target_hit: 0,
+            eat_cake_slice: 0,
+            fill_cauldron: 0,
+            use_cauldron: 0,
+            clean_armor: 0,
+            clean_banner: 0,
+            clean_shulker_box: 0,
+            pot_flower: 0,
+            talked_to_villager: 0,
+            traded_with_villager: 0,
+            enchant_item: 0,
+            raid_trigger: 0,
+            raid_win: 0,
             tune_noteblock: 0,
             play_noteblock: 0,
             items_crafted: 0,
@@ -500,7 +629,105 @@ impl Statistics {
             Interaction::Furnace => self.interact_with_furnace += 1,
             Interaction::BlastFurnace => self.interact_with_blast_furnace += 1,
             Interaction::Smoker => self.interact_with_smoker += 1,
+            Interaction::Anvil => self.interact_with_anvil += 1,
+            Interaction::Beacon => self.interact_with_beacon += 1,
+            Interaction::BrewingStand => self.interact_with_brewingstand += 1,
+            Interaction::Campfire => self.interact_with_campfire += 1,
+            Interaction::CartographyTable => self.interact_with_cartography_table += 1,
+            Interaction::Grindstone => self.interact_with_grindstone += 1,
+            Interaction::Lectern => self.interact_with_lectern += 1,
+            Interaction::Loom => self.interact_with_loom += 1,
+            Interaction::SmithingTable => self.interact_with_smithing_table += 1,
+            Interaction::Stonecutter => self.interact_with_stonecutter += 1,
+            Interaction::InspectDropper => self.inspect_dropper += 1,
+            Interaction::InspectHopper => self.inspect_hopper += 1,
+            Interaction::InspectDispenser => self.inspect_dispenser += 1,
+            Interaction::OpenBarrel => self.open_barrel += 1,
+            Interaction::OpenChest => self.open_chest += 1,
+            Interaction::OpenEnderChest => self.open_enderchest += 1,
+            Interaction::OpenShulkerBox => self.open_shulker_box += 1,
+            Interaction::TriggerTrappedChest => self.trigger_trapped_chest += 1,
         }
+    }
+
+    /// Poisson pêché (`minecraft:fish_caught`).
+    pub fn add_fish_caught(&mut self) {
+        self.fish_caught += 1;
+    }
+
+    /// Disque inséré dans un juke-box (`minecraft:play_record`).
+    pub fn add_play_record(&mut self) {
+        self.play_record += 1;
+    }
+
+    /// Nuit commencée dans un lit (`minecraft:sleep_in_bed`).
+    pub fn add_sleep_in_bed(&mut self) {
+        self.sleep_in_bed += 1;
+    }
+
+    /// Cloche sonnée (`minecraft:bell_ring`).
+    pub fn add_bell_ring(&mut self) {
+        self.bell_ring += 1;
+    }
+
+    /// Cible touchée (`minecraft:target_hit`).
+    pub fn add_target_hit(&mut self) {
+        self.target_hit += 1;
+    }
+
+    /// Part de gâteau mangée (`minecraft:eat_cake_slice`).
+    pub fn add_eat_cake_slice(&mut self) {
+        self.eat_cake_slice += 1;
+    }
+
+    /// Chaudron rempli à l'eau (`minecraft:fill_cauldron`).
+    pub fn add_fill_cauldron(&mut self) {
+        self.fill_cauldron += 1;
+    }
+
+    /// Chaudron utilisé (bouteille/seau) (`minecraft:use_cauldron`).
+    pub fn add_use_cauldron(&mut self) {
+        self.use_cauldron += 1;
+    }
+
+    /// Nettoyage au chaudron (`clean_armor` / `clean_banner` /
+    /// `clean_shulker_box`).
+    pub fn add_clean_cauldron_item(&mut self, kind: CleanCauldronItem) {
+        match kind {
+            CleanCauldronItem::Armor => self.clean_armor += 1,
+            CleanCauldronItem::Banner => self.clean_banner += 1,
+            CleanCauldronItem::ShulkerBox => self.clean_shulker_box += 1,
+        }
+    }
+
+    /// Plante déposée dans un pot (`minecraft:pot_flower`).
+    pub fn add_pot_flower(&mut self) {
+        self.pot_flower += 1;
+    }
+
+    /// Villageois ouvert en commerce (`minecraft:talked_to_villager`).
+    pub fn add_talked_to_villager(&mut self) {
+        self.talked_to_villager += 1;
+    }
+
+    /// Échange marchand prélevé (`minecraft:traded_with_villager`).
+    pub fn add_traded_with_villager(&mut self) {
+        self.traded_with_villager += 1;
+    }
+
+    /// Enchantement appliqué à la table (`minecraft:enchant_item`).
+    pub fn add_enchant_item(&mut self) {
+        self.enchant_item += 1;
+    }
+
+    /// Raid déclenché (`minecraft:raid_trigger`).
+    pub fn add_raid_trigger(&mut self) {
+        self.raid_trigger += 1;
+    }
+
+    /// Raid gagné (`minecraft:raid_win`).
+    pub fn add_raid_win(&mut self) {
+        self.raid_win += 1;
     }
 
     /// Un bloc de note accordé (`Stats.TUNE_NOTEBLOCK`).
@@ -630,6 +857,40 @@ impl Statistics {
             interact_with_furnace: self.interact_with_furnace,
             interact_with_blast_furnace: self.interact_with_blast_furnace,
             interact_with_smoker: self.interact_with_smoker,
+            interact_with_anvil: self.interact_with_anvil,
+            interact_with_beacon: self.interact_with_beacon,
+            interact_with_brewingstand: self.interact_with_brewingstand,
+            interact_with_campfire: self.interact_with_campfire,
+            interact_with_cartography_table: self.interact_with_cartography_table,
+            interact_with_grindstone: self.interact_with_grindstone,
+            interact_with_lectern: self.interact_with_lectern,
+            interact_with_loom: self.interact_with_loom,
+            interact_with_smithing_table: self.interact_with_smithing_table,
+            interact_with_stonecutter: self.interact_with_stonecutter,
+            inspect_dropper: self.inspect_dropper,
+            inspect_hopper: self.inspect_hopper,
+            inspect_dispenser: self.inspect_dispenser,
+            open_barrel: self.open_barrel,
+            open_chest: self.open_chest,
+            open_enderchest: self.open_enderchest,
+            open_shulker_box: self.open_shulker_box,
+            trigger_trapped_chest: self.trigger_trapped_chest,
+            play_record: self.play_record,
+            sleep_in_bed: self.sleep_in_bed,
+            bell_ring: self.bell_ring,
+            target_hit: self.target_hit,
+            eat_cake_slice: self.eat_cake_slice,
+            fill_cauldron: self.fill_cauldron,
+            use_cauldron: self.use_cauldron,
+            clean_armor: self.clean_armor,
+            clean_banner: self.clean_banner,
+            clean_shulker_box: self.clean_shulker_box,
+            pot_flower: self.pot_flower,
+            talked_to_villager: self.talked_to_villager,
+            traded_with_villager: self.traded_with_villager,
+            enchant_item: self.enchant_item,
+            raid_trigger: self.raid_trigger,
+            raid_win: self.raid_win,
             tune_noteblock: self.tune_noteblock,
             play_noteblock: self.play_noteblock,
             items_crafted: self.items_crafted,
@@ -671,6 +932,40 @@ impl Statistics {
         stats.interact_with_furnace = saved.interact_with_furnace;
         stats.interact_with_blast_furnace = saved.interact_with_blast_furnace;
         stats.interact_with_smoker = saved.interact_with_smoker;
+        stats.interact_with_anvil = saved.interact_with_anvil;
+        stats.interact_with_beacon = saved.interact_with_beacon;
+        stats.interact_with_brewingstand = saved.interact_with_brewingstand;
+        stats.interact_with_campfire = saved.interact_with_campfire;
+        stats.interact_with_cartography_table = saved.interact_with_cartography_table;
+        stats.interact_with_grindstone = saved.interact_with_grindstone;
+        stats.interact_with_lectern = saved.interact_with_lectern;
+        stats.interact_with_loom = saved.interact_with_loom;
+        stats.interact_with_smithing_table = saved.interact_with_smithing_table;
+        stats.interact_with_stonecutter = saved.interact_with_stonecutter;
+        stats.inspect_dropper = saved.inspect_dropper;
+        stats.inspect_hopper = saved.inspect_hopper;
+        stats.inspect_dispenser = saved.inspect_dispenser;
+        stats.open_barrel = saved.open_barrel;
+        stats.open_chest = saved.open_chest;
+        stats.open_enderchest = saved.open_enderchest;
+        stats.open_shulker_box = saved.open_shulker_box;
+        stats.trigger_trapped_chest = saved.trigger_trapped_chest;
+        stats.play_record = saved.play_record;
+        stats.sleep_in_bed = saved.sleep_in_bed;
+        stats.bell_ring = saved.bell_ring;
+        stats.target_hit = saved.target_hit;
+        stats.eat_cake_slice = saved.eat_cake_slice;
+        stats.fill_cauldron = saved.fill_cauldron;
+        stats.use_cauldron = saved.use_cauldron;
+        stats.clean_armor = saved.clean_armor;
+        stats.clean_banner = saved.clean_banner;
+        stats.clean_shulker_box = saved.clean_shulker_box;
+        stats.pot_flower = saved.pot_flower;
+        stats.talked_to_villager = saved.talked_to_villager;
+        stats.traded_with_villager = saved.traded_with_villager;
+        stats.enchant_item = saved.enchant_item;
+        stats.raid_trigger = saved.raid_trigger;
+        stats.raid_win = saved.raid_win;
         stats.tune_noteblock = saved.tune_noteblock;
         stats.play_noteblock = saved.play_noteblock;
         stats.items_crafted = saved.items_crafted;
@@ -786,6 +1081,40 @@ enum StatCounter {
     FurnaceInteractions,
     BlastFurnaceInteractions,
     SmokerInteractions,
+    AnvilInteractions,
+    BeaconInteractions,
+    BrewingStandInteractions,
+    CampfireInteractions,
+    CartographyTableInteractions,
+    GrindstoneInteractions,
+    LecternInteractions,
+    LoomInteractions,
+    SmithingTableInteractions,
+    StonecutterInteractions,
+    InspectDropper,
+    InspectHopper,
+    InspectDispenser,
+    OpenBarrel,
+    OpenChest,
+    OpenEnderChest,
+    OpenShulkerBox,
+    TriggerTrappedChest,
+    PlayRecord,
+    SleepInBed,
+    BellRing,
+    TargetHit,
+    EatCakeSlice,
+    FillCauldron,
+    UseCauldron,
+    CleanArmor,
+    CleanBanner,
+    CleanShulkerBox,
+    PotFlower,
+    TalkedToVillager,
+    TradedWithVillager,
+    EnchantItem,
+    RaidTrigger,
+    RaidWin,
     TuneNoteblock,
     PlayNoteblock,
     Crafted,
@@ -815,6 +1144,40 @@ impl StatCounter {
             StatCounter::FurnaceInteractions => s.interact_with_furnace,
             StatCounter::BlastFurnaceInteractions => s.interact_with_blast_furnace,
             StatCounter::SmokerInteractions => s.interact_with_smoker,
+            StatCounter::AnvilInteractions => s.interact_with_anvil,
+            StatCounter::BeaconInteractions => s.interact_with_beacon,
+            StatCounter::BrewingStandInteractions => s.interact_with_brewingstand,
+            StatCounter::CampfireInteractions => s.interact_with_campfire,
+            StatCounter::CartographyTableInteractions => s.interact_with_cartography_table,
+            StatCounter::GrindstoneInteractions => s.interact_with_grindstone,
+            StatCounter::LecternInteractions => s.interact_with_lectern,
+            StatCounter::LoomInteractions => s.interact_with_loom,
+            StatCounter::SmithingTableInteractions => s.interact_with_smithing_table,
+            StatCounter::StonecutterInteractions => s.interact_with_stonecutter,
+            StatCounter::InspectDropper => s.inspect_dropper,
+            StatCounter::InspectHopper => s.inspect_hopper,
+            StatCounter::InspectDispenser => s.inspect_dispenser,
+            StatCounter::OpenBarrel => s.open_barrel,
+            StatCounter::OpenChest => s.open_chest,
+            StatCounter::OpenEnderChest => s.open_enderchest,
+            StatCounter::OpenShulkerBox => s.open_shulker_box,
+            StatCounter::TriggerTrappedChest => s.trigger_trapped_chest,
+            StatCounter::PlayRecord => s.play_record,
+            StatCounter::SleepInBed => s.sleep_in_bed,
+            StatCounter::BellRing => s.bell_ring,
+            StatCounter::TargetHit => s.target_hit,
+            StatCounter::EatCakeSlice => s.eat_cake_slice,
+            StatCounter::FillCauldron => s.fill_cauldron,
+            StatCounter::UseCauldron => s.use_cauldron,
+            StatCounter::CleanArmor => s.clean_armor,
+            StatCounter::CleanBanner => s.clean_banner,
+            StatCounter::CleanShulkerBox => s.clean_shulker_box,
+            StatCounter::PotFlower => s.pot_flower,
+            StatCounter::TalkedToVillager => s.talked_to_villager,
+            StatCounter::TradedWithVillager => s.traded_with_villager,
+            StatCounter::EnchantItem => s.enchant_item,
+            StatCounter::RaidTrigger => s.raid_trigger,
+            StatCounter::RaidWin => s.raid_win,
             StatCounter::TuneNoteblock => s.tune_noteblock,
             StatCounter::PlayNoteblock => s.play_noteblock,
             StatCounter::Crafted => s.items_crafted,
@@ -849,7 +1212,7 @@ struct GeneralStat {
 /// Statistiques générales affichées : sous-ensemble suivi par le moteur des
 /// stats `minecraft:custom` 1.20.1 (les non suivies restent à 0). L'ordre de
 /// l'écran est reconstruit par tri alphabétique dans [`general_rows`].
-const GENERAL_STATS: [GeneralStat; 23] = [
+const GENERAL_STATS: [GeneralStat; 57] = [
     GeneralStat {
         id: "minecraft:play_time",
         label_key: None,
@@ -944,6 +1307,176 @@ const GENERAL_STATS: [GeneralStat; 23] = [
         id: "minecraft:interact_with_smoker",
         label_key: None,
         counter: StatCounter::SmokerInteractions,
+    },
+    GeneralStat {
+        id: "minecraft:interact_with_anvil",
+        label_key: None,
+        counter: StatCounter::AnvilInteractions,
+    },
+    GeneralStat {
+        id: "minecraft:interact_with_beacon",
+        label_key: None,
+        counter: StatCounter::BeaconInteractions,
+    },
+    GeneralStat {
+        id: "minecraft:interact_with_brewingstand",
+        label_key: None,
+        counter: StatCounter::BrewingStandInteractions,
+    },
+    GeneralStat {
+        id: "minecraft:interact_with_campfire",
+        label_key: None,
+        counter: StatCounter::CampfireInteractions,
+    },
+    GeneralStat {
+        id: "minecraft:interact_with_cartography_table",
+        label_key: None,
+        counter: StatCounter::CartographyTableInteractions,
+    },
+    GeneralStat {
+        id: "minecraft:interact_with_grindstone",
+        label_key: None,
+        counter: StatCounter::GrindstoneInteractions,
+    },
+    GeneralStat {
+        id: "minecraft:interact_with_lectern",
+        label_key: None,
+        counter: StatCounter::LecternInteractions,
+    },
+    GeneralStat {
+        id: "minecraft:interact_with_loom",
+        label_key: None,
+        counter: StatCounter::LoomInteractions,
+    },
+    GeneralStat {
+        id: "minecraft:interact_with_smithing_table",
+        label_key: None,
+        counter: StatCounter::SmithingTableInteractions,
+    },
+    GeneralStat {
+        id: "minecraft:interact_with_stonecutter",
+        label_key: None,
+        counter: StatCounter::StonecutterInteractions,
+    },
+    GeneralStat {
+        id: "minecraft:inspect_dropper",
+        label_key: None,
+        counter: StatCounter::InspectDropper,
+    },
+    GeneralStat {
+        id: "minecraft:inspect_hopper",
+        label_key: None,
+        counter: StatCounter::InspectHopper,
+    },
+    GeneralStat {
+        id: "minecraft:inspect_dispenser",
+        label_key: None,
+        counter: StatCounter::InspectDispenser,
+    },
+    GeneralStat {
+        id: "minecraft:open_barrel",
+        label_key: None,
+        counter: StatCounter::OpenBarrel,
+    },
+    GeneralStat {
+        id: "minecraft:open_chest",
+        label_key: None,
+        counter: StatCounter::OpenChest,
+    },
+    GeneralStat {
+        id: "minecraft:open_enderchest",
+        label_key: None,
+        counter: StatCounter::OpenEnderChest,
+    },
+    GeneralStat {
+        id: "minecraft:open_shulker_box",
+        label_key: None,
+        counter: StatCounter::OpenShulkerBox,
+    },
+    GeneralStat {
+        id: "minecraft:trigger_trapped_chest",
+        label_key: None,
+        counter: StatCounter::TriggerTrappedChest,
+    },
+    GeneralStat {
+        id: "minecraft:play_record",
+        label_key: None,
+        counter: StatCounter::PlayRecord,
+    },
+    GeneralStat {
+        id: "minecraft:sleep_in_bed",
+        label_key: None,
+        counter: StatCounter::SleepInBed,
+    },
+    GeneralStat {
+        id: "minecraft:bell_ring",
+        label_key: None,
+        counter: StatCounter::BellRing,
+    },
+    GeneralStat {
+        id: "minecraft:target_hit",
+        label_key: None,
+        counter: StatCounter::TargetHit,
+    },
+    GeneralStat {
+        id: "minecraft:eat_cake_slice",
+        label_key: None,
+        counter: StatCounter::EatCakeSlice,
+    },
+    GeneralStat {
+        id: "minecraft:fill_cauldron",
+        label_key: None,
+        counter: StatCounter::FillCauldron,
+    },
+    GeneralStat {
+        id: "minecraft:use_cauldron",
+        label_key: None,
+        counter: StatCounter::UseCauldron,
+    },
+    GeneralStat {
+        id: "minecraft:clean_armor",
+        label_key: None,
+        counter: StatCounter::CleanArmor,
+    },
+    GeneralStat {
+        id: "minecraft:clean_banner",
+        label_key: None,
+        counter: StatCounter::CleanBanner,
+    },
+    GeneralStat {
+        id: "minecraft:clean_shulker_box",
+        label_key: None,
+        counter: StatCounter::CleanShulkerBox,
+    },
+    GeneralStat {
+        id: "minecraft:pot_flower",
+        label_key: None,
+        counter: StatCounter::PotFlower,
+    },
+    GeneralStat {
+        id: "minecraft:talked_to_villager",
+        label_key: None,
+        counter: StatCounter::TalkedToVillager,
+    },
+    GeneralStat {
+        id: "minecraft:traded_with_villager",
+        label_key: None,
+        counter: StatCounter::TradedWithVillager,
+    },
+    GeneralStat {
+        id: "minecraft:enchant_item",
+        label_key: None,
+        counter: StatCounter::EnchantItem,
+    },
+    GeneralStat {
+        id: "minecraft:raid_trigger",
+        label_key: None,
+        counter: StatCounter::RaidTrigger,
+    },
+    GeneralStat {
+        id: "minecraft:raid_win",
+        label_key: None,
+        counter: StatCounter::RaidWin,
     },
     GeneralStat {
         id: "minecraft:tune_noteblock",
@@ -2811,5 +3344,89 @@ mod tests {
             restored.mob_kills_by_kind.get("minecraft:future_mob"),
             Some(&6)
         );
+    }
+
+    /// Statistiques d'interaction et d'action complétées (1.20.1) :
+    /// incréments, lignes General associées et persistance `SavedStatistics`.
+    #[test]
+    fn statistiques_interactions_et_actions_completes() {
+        let mut s = Statistics::new();
+        for i in [
+            Interaction::Anvil,
+            Interaction::Beacon,
+            Interaction::BrewingStand,
+            Interaction::Campfire,
+            Interaction::CartographyTable,
+            Interaction::Grindstone,
+            Interaction::Lectern,
+            Interaction::Loom,
+            Interaction::SmithingTable,
+            Interaction::Stonecutter,
+            Interaction::InspectDropper,
+            Interaction::InspectHopper,
+            Interaction::InspectDispenser,
+            Interaction::OpenBarrel,
+            Interaction::OpenChest,
+            Interaction::OpenEnderChest,
+            Interaction::OpenShulkerBox,
+            Interaction::TriggerTrappedChest,
+        ] {
+            s.add_interaction(i);
+        }
+        assert_eq!(s.interact_with_anvil, 1);
+        assert_eq!(s.interact_with_beacon, 1);
+        assert_eq!(s.interact_with_brewingstand, 1);
+        assert_eq!(s.interact_with_campfire, 1);
+        assert_eq!(s.interact_with_cartography_table, 1);
+        assert_eq!(s.interact_with_grindstone, 1);
+        assert_eq!(s.interact_with_lectern, 1);
+        assert_eq!(s.interact_with_loom, 1);
+        assert_eq!(s.interact_with_smithing_table, 1);
+        assert_eq!(s.interact_with_stonecutter, 1);
+        assert_eq!(s.inspect_dropper, 1);
+        assert_eq!(s.inspect_hopper, 1);
+        assert_eq!(s.inspect_dispenser, 1);
+        assert_eq!(s.open_barrel, 1);
+        assert_eq!(s.open_chest, 1);
+        assert_eq!(s.open_enderchest, 1);
+        assert_eq!(s.open_shulker_box, 1);
+        assert_eq!(s.trigger_trapped_chest, 1);
+        s.add_fish_caught();
+        s.add_play_record();
+        s.add_sleep_in_bed();
+        s.add_bell_ring();
+        s.add_target_hit();
+        s.add_eat_cake_slice();
+        s.add_fill_cauldron();
+        s.add_use_cauldron();
+        s.add_clean_cauldron_item(CleanCauldronItem::Armor);
+        s.add_clean_cauldron_item(CleanCauldronItem::Banner);
+        s.add_clean_cauldron_item(CleanCauldronItem::ShulkerBox);
+        s.add_pot_flower();
+        s.add_talked_to_villager();
+        s.add_traded_with_villager();
+        s.add_enchant_item();
+        s.add_raid_trigger();
+        s.add_raid_win();
+        assert_eq!(s.fish_caught, 1);
+        assert_eq!(s.play_record, 1);
+        assert_eq!(s.sleep_in_bed, 1);
+        assert_eq!(s.bell_ring, 1);
+        assert_eq!(s.target_hit, 1);
+        assert_eq!(s.eat_cake_slice, 1);
+        assert_eq!(s.fill_cauldron, 1);
+        assert_eq!(s.use_cauldron, 1);
+        assert_eq!((s.clean_armor, s.clean_banner, s.clean_shulker_box), (1, 1, 1));
+        assert_eq!(s.pot_flower, 1);
+        assert_eq!(s.talked_to_villager, 1);
+        assert_eq!(s.traded_with_villager, 1);
+        assert_eq!(s.enchant_item, 1);
+        assert_eq!((s.raid_trigger, s.raid_win), (1, 1));
+        let saved = s.to_saved();
+        let back: crate::saves::SavedStatistics =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(back, saved);
+        let restored = Statistics::from_saved(&back);
+        assert_eq!(restored.to_saved(), saved);
     }
 }
