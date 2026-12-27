@@ -125,7 +125,7 @@ impl App {
                 }
                 c.boat_entity = Some(i);
                 c.refresh();
-                self.container = Some(c);
+                self.install_container(c);
                 self.inventory.open = true;
                 self.game_state = GameState::Furnace;
                 self.release_mouse();
@@ -178,13 +178,21 @@ impl App {
                 }
                 c.minecart_entity = Some(i);
                 c.refresh();
-                self.container = Some(c);
+                self.install_container(c);
                 self.inventory.open = true;
                 self.game_state = GameState::Furnace;
                 self.release_mouse();
                 true
             }
         }
+    }
+
+    /// Installe une fenêtre ouverte en lui transmettant le mode créatif du
+    /// joueur (`Player.isCreative()`, lu par `ArmorSlot.mayPickup` pour la
+    /// malédiction du lien).
+    fn install_container(&mut self, mut c: Container) {
+        c.set_station_creative(self.game_mode.is_creative_like());
+        self.container = Some(c);
     }
 
     /// Ouvre une fenêtre de conteneur (inventaire 2×2, établi 3×3, fourneau,
@@ -207,7 +215,7 @@ impl App {
         self.recipe_book_prologue();
         let mut c = Container::new(kind);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = match kind {
             ContainerKind::PlayerInventory => GameState::Inventory,
@@ -281,7 +289,7 @@ impl App {
         self.recipe_book_prologue();
         let mut c = Container::new_furnace_kind(pos, kind);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -311,7 +319,7 @@ impl App {
         c.set_enchanting_context(bookshelves, levels, creative);
         c.set_station_creative(creative);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -333,7 +341,7 @@ impl App {
         c.levels = self.worlds.experience.level;
         c.set_station_creative(self.game_mode.is_creative_like());
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -348,7 +356,7 @@ impl App {
         let mut c = Container::new_stonecutter(pos);
         c.levels = self.worlds.experience.level;
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -363,7 +371,7 @@ impl App {
         let mut c = Container::new_smithing(pos);
         c.levels = self.worlds.experience.level;
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -380,7 +388,7 @@ impl App {
         c.levels = self.worlds.experience.level;
         c.set_station_creative(self.game_mode.is_creative_like());
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -395,7 +403,7 @@ impl App {
         let mut c = Container::new_grindstone(pos);
         c.levels = self.worlds.experience.level;
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -410,7 +418,7 @@ impl App {
         let mut c = Container::new_loom(pos);
         c.levels = self.worlds.experience.level;
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -426,7 +434,7 @@ impl App {
         let mut c = Container::new_cartography_table(pos);
         c.levels = self.worlds.experience.level;
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -462,7 +470,7 @@ impl App {
         self.recipe_book_prologue();
         let mut c = Container::new_villager(villager_state);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -901,7 +909,7 @@ impl App {
             }
         }
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         // `ChestBlockEntity.startOpen` : son d'ouverture + vibration
@@ -944,7 +952,7 @@ impl App {
         };
         let mut c = Container::new_hopper(pos, state);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -995,7 +1003,7 @@ impl App {
         }
         let mut c = Container::new_barrel(pos, state);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         // `BarrelBlockEntity.startOpen` : son (décalé selon `facing`),
@@ -1084,7 +1092,7 @@ impl App {
         state.start_open();
         let mut c = Container::new_shulker_box(pos, state);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         if let Some(a) = &mut self.audio {
@@ -1131,7 +1139,7 @@ impl App {
         let state = self.ender_chests.take(player);
         let mut c = Container::new_ender_chest(pos, player, state);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         // `EnderChestBlockEntity.startOpen` → `blockEvent(1, 1)`.
@@ -1216,7 +1224,7 @@ impl App {
         }
         let mut c = Container::new_dispenser(pos, state);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -1255,7 +1263,7 @@ impl App {
         }
         let mut c = Container::new_beacon(pos, state.levels, state.primary, state.secondary);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -1316,7 +1324,7 @@ impl App {
         let mut c = Container::new_sign(pos, state);
         c.sign_front = front;
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -1342,7 +1350,7 @@ impl App {
         crate::ui::screens::lectern::open(pos, self.game_mode.can_place());
         let mut c = Container::new(ContainerKind::Hopper);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -1371,7 +1379,7 @@ impl App {
         crate::ui::screens::book::open_editor(slot, pages);
         let mut c = Container::new(ContainerKind::Hopper);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -1407,7 +1415,7 @@ impl App {
         crate::ui::screens::lectern::open_item(&stack, meta.as_ref());
         let mut c = Container::new(ContainerKind::Hopper);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -1663,7 +1671,7 @@ impl App {
         crate::ui::screens::structure::open_editor(pos, state);
         let mut c = Container::new(ContainerKind::Hopper);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -1841,7 +1849,7 @@ impl App {
         crate::ui::screens::command_block::open_editor(pos, edit, last_output);
         let mut c = Container::new(ContainerKind::Hopper);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -1954,7 +1962,7 @@ impl App {
         crate::ui::screens::jigsaw::open_editor(pos, state, front_vertical);
         let mut c = Container::new(ContainerKind::Hopper);
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
@@ -2138,7 +2146,7 @@ impl App {
         self.recipe_book_prologue();
         let mut c = Container::new_creative();
         c.refresh();
-        self.container = Some(c);
+        self.install_container(c);
         if std::env::var("MC_STATS").is_ok() {
             // Diagnostic de test : prouve que le picker s'ouvre, que sa grille
             // se construit (registre d'items chargé) et que les icônes des

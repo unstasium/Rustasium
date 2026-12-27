@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Inventaire : malédiction du lien (`ArmorSlot.mayPickup`)
+- **`Container::player_creative`** (`container/mod.rs`, `stations.rs`) :
+  `set_station_creative` mémorise le mode créatif du joueur et
+  `App::install_container` (`app/containers.rs`) le transmet désormais à
+  **toutes** les fenêtres ouvertes (`Container::is_player_creative` =
+  `player_creative || creative.is_some()`).
+- **`cursed_armor_locked`** : une pièce dans un slot d'armure (`Player(36..40)`)
+  non vide portant `binding_curse` est verrouillée en survie, fidèle à
+  `InventoryMenu.ArmorSlot.mayPickup` : refusée au clic (`PICKUP`), au
+  shift-clic (`QUICK_MOVE`), à l'échange hotbar/off-hand (`SWAP`), au jet
+  (`THROW`) et au ramassage double-clic (`PICKUP_ALL`) ; elle reste retirable
+  en créatif.
+- **Tests** : `binding_curse_verrouille_armure_en_survie_seulement` (survie,
+  créatif, objet maudit hors armure), `container::tests` + `ui::container`
+  97 verts, `app::containers` 100 verts.
 ### Gameplay : toile d'araignée et Jump Boost sur les dégâts de chute
 - **Toile d'araignée** (`world/block/environment.rs`) : `stuck_multiplier_for_block`
   renvoie le facteur `WebBlock.entityInside` `(0.25, 0.05, 0.25)` pour toute

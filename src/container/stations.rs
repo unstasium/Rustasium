@@ -466,8 +466,10 @@ impl Container {
         true
     }
 
-    /// Active/désactive le contournement créatif (enchantement et enclume).
+    /// Active/désactive le contournement créatif (enchantement et enclume) et
+    /// mémorise le mode créatif du joueur pour `ArmorSlot.mayPickup`.
     pub fn set_station_creative(&mut self, creative: bool) {
+        self.player_creative = creative;
         self.anvil.set_creative(creative);
         self.enchanting.set_creative(creative);
     }

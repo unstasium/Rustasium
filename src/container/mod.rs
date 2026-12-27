@@ -871,6 +871,11 @@ pub struct Container {
     /// ouverte (`kind` reste `PlayerInventory`, pour les slots du joueur et les
     /// clics de l'inventaire normal).
     pub creative: Option<CreativeState>,
+    /// Joueur en mode créatif (`Player.isCreative()`), indispensable à
+    /// `ArmorSlot.mayPickup` : la malédiction du lien n'empêche pas de retirer
+    /// une pièce maudite en créatif. Renseigné par `set_station_creative` et
+    /// par l'app à l'ouverture de chaque fenêtre.
+    pub player_creative: bool,
     /// Dernier clic `(slot, bouton droit, instant)` — détection du double-clic
     /// (`ClickType.PICKUP_ALL`, ramassage de tous les exemplaires identiques).
     last_click: Option<(SlotRef, bool, Instant)>,
@@ -946,6 +951,7 @@ impl Container {
             pending_xp: 0,
             ghost: GhostRecipe::default(),
             creative: None,
+            player_creative: false,
             last_click: None,
             quick_craft: None,
             skip_next_release: false,
@@ -2061,6 +2067,11 @@ impl Container {
 
     /// Gère un clic (gauche/droite) sur un slot — `ClickType.PICKUP`.
     pub fn click(&mut self, slot: SlotRef, right: bool, inv: &mut Inventory) {
+        // `AbstractContainerMenu.doClick` : un slot non vide dont
+        // `mayPickup` est faux (armure maudite en survie) ignore le clic.
+        if self.cursed_armor_locked(slot, inv) {
+            return;
+        }
         let track_meta = Self::slot_has_meta_state(slot);
         let before_slot = if track_meta {
             self.slot_stack(slot, inv)
@@ -2536,6 +2547,10 @@ impl Container {
 
     /// Transfert rapide (shift-clic) — `AbstractContainerMenu.quickMoveStack`.
     pub fn quick_move(&mut self, slot: SlotRef, inv: &mut Inventory) {
+        // `ClickType.QUICK_MOVE` : `slot.mayPickup(player)` obligatoire.
+        if self.cursed_armor_locked(slot, inv) {
+            return;
+        }
         // Un clic sur une case de craft efface le fantôme (`slotClicked`).
         if matches!(
             slot,
@@ -2715,6 +2730,10 @@ impl Container {
         if hotbar >= crate::inventory::HOTBAR_SIZE && hotbar != crate::inventory::OFFHAND_SLOT {
             return;
         }
+        // `ClickType.SWAP` : `slot.mayPickup(player)` pour retirer/échanger.
+        if self.cursed_armor_locked(slot, inv) {
+            return;
+        }
         // `AbstractContainerScreen.checkHotbarKeyPressed` n'envoie `SWAP` que
         // si le curseur est vide.
         if !self.cursor.is_empty() {
@@ -2878,6 +2897,10 @@ impl Container {
         if matches!(slot, SlotRef::Result | SlotRef::VillagerResult) {
             return None;
         }
+        // `Slot.safeTake` → `tryRemove` → `mayPickup`.
+        if self.cursed_armor_locked(slot, inv) {
+            return None;
+        }
         let stack = self.slot_stack(slot, inv);
         if stack.is_empty() {
             return None;
@@ -2965,9 +2988,40 @@ impl Container {
         std::mem::take(&mut self.skip_next_release)
     }
 
+    /// Vrai si le joueur de cette fenêtre est en créatif
+    /// (`Player.isCreative()`).
+    fn is_player_creative(&self) -> bool {
+        self.player_creative || self.creative.is_some()
+    }
+
+    /// `InventoryMenu.ArmorSlot.mayPickup` : une pièce d'armure
+    /// (`SlotRef::Player(36..40)`) non vide portant la malédiction du lien
+    /// (`binding_curse`) ne peut être retirée qu'en créatif. Refuse donc prise,
+    /// échange, shift-clic, touche 1-9/F et jet.
+    fn cursed_armor_locked(&self, slot: SlotRef, inv: &Inventory) -> bool {
+        if self.is_player_creative() {
+            return false;
+        }
+        let SlotRef::Player(i) = slot else {
+            return false;
+        };
+        if !(36..40).contains(&i) {
+            return false;
+        }
+        let stack = inv.slots.get(i).copied().unwrap_or(ItemStack::EMPTY);
+        if stack.is_empty() {
+            return false;
+        }
+        inv.meta(i).is_some_and(|m| m.level("binding_curse") > 0)
+    }
+
     /// Un slot peut-il être vidé par un clic (`Slot.mayPickup`) ? Les boutons
-    /// d'offre du marchand et les lignes de recettes ne sont pas des slots.
-    fn may_pickup(&self, slot: SlotRef) -> bool {
+    /// d'offre du marchand et les lignes de recettes ne sont pas des slots ;
+    /// l'armure maudite en survie suit `ArmorSlot.mayPickup`.
+    fn may_pickup(&self, slot: SlotRef, inv: &Inventory) -> bool {
+        if self.cursed_armor_locked(slot, inv) {
+            return false;
+        }
         !matches!(
             slot,
             SlotRef::EnchantOffer(_)
@@ -3019,7 +3073,7 @@ impl Container {
         // Condition Vanilla : le slot double-cliqué doit être vide ou non
         // prélevable (après le premier clic d'un double-clic).
         let clicked = self.slot_stack(slot, inv);
-        if !clicked.is_empty() && self.may_pickup(slot) {
+        if !clicked.is_empty() && self.may_pickup(slot, inv) {
             return false;
         }
         let order = self.menu_slots();
@@ -3037,7 +3091,7 @@ impl Container {
                     break;
                 }
                 let target_slot = order[i];
-                if !Self::can_pick_all_slot(target_slot) || !self.may_pickup(target_slot) {
+                if !Self::can_pick_all_slot(target_slot) || !self.may_pickup(target_slot, inv) {
                     continue;
                 }
                 let target = self.slot_stack(target_slot, inv);
@@ -4019,6 +4073,85 @@ mod tests {
         assert!(!c.may_place(SlotRef::Player(38), item("carved_pumpkin", 1)));
         assert!(c.may_place(SlotRef::Player(38), item("elytra", 1)));
         assert!(!c.may_place(SlotRef::Player(39), item("elytra", 1)));
+    }
+
+    /// `InventoryMenu.ArmorSlot.mayPickup` : une pièce d'armure maudite
+    /// (`binding_curse`) reste verrouillée en survie (clic, échange de
+    /// curseur, shift-clic, touche hotbar/off-hand, jet, PICKUP_ALL), mais se
+    /// retire en créatif (`Player.isCreative()`). Un objet maudit hors armure
+    /// n'est pas concerné.
+    #[test]
+    fn binding_curse_verrouille_armure_en_survie_seulement() {
+        if !crate::minecraft_data::init() {
+            return;
+        }
+        let mut inv = empty_inventory();
+        let helmet = item("diamond_helmet", 1);
+        inv.slots[39] = helmet;
+        let mut curse = ItemMeta::new();
+        assert!(curse.add("binding_curse", 1));
+        inv.set_meta(39, Some(curse.clone()));
+        let mut c = Container::new(ContainerKind::PlayerInventory);
+
+        // Clic main vide : la pièce reste dans le casque.
+        c.click(SlotRef::Player(39), false, &mut inv);
+        assert!(c.cursor.is_empty());
+        assert_eq!(inv.slots[39], helmet);
+        // Clic avec curseur : ni prise ni échange.
+        inv.slots[9] = item("iron_helmet", 1);
+        c.cursor = inv.slots[9];
+        inv.slots[9] = ItemStack::EMPTY;
+        c.click(SlotRef::Player(39), false, &mut inv);
+        assert_eq!(c.cursor, item("iron_helmet", 1));
+        assert_eq!(inv.slots[39], helmet);
+        // Shift-clic : refuse de sortir l'armure maudite.
+        c.cursor = ItemStack::EMPTY;
+        c.quick_move(SlotRef::Player(39), &mut inv);
+        assert_eq!(inv.slots[39], helmet);
+        assert!(
+            inv.slots
+                .iter()
+                .enumerate()
+                .all(|(i, s)| i == 39 || *s == ItemStack::EMPTY),
+            "aucun transfert"
+        );
+        // Touche hotbar / F (off-hand) : refusé.
+        c.swap_with_hotbar(SlotRef::Player(39), 0, &mut inv);
+        assert_eq!(inv.slots[39], helmet);
+        assert!(inv.slots[0].is_empty());
+        c.swap_with_offhand(SlotRef::Player(39), &mut inv);
+        assert_eq!(inv.slots[39], helmet);
+        assert!(inv.slots[crate::inventory::OFFHAND_SLOT].is_empty());
+        // Jet (Q) : refusé.
+        assert!(c.throw_slot(SlotRef::Player(39), &mut inv, false).is_none());
+        assert_eq!(inv.slots[39], helmet);
+        // PICKUP_ALL : l'armure maudite n'est pas aspirée dans le curseur.
+        c.cursor = helmet;
+        inv.slots[9] = ItemStack::EMPTY;
+        let mut c2 = Container::new(ContainerKind::PlayerInventory);
+        c2.cursor = helmet;
+        c2.pickup_all(SlotRef::Player(9), false, &mut inv);
+        assert_eq!(c2.cursor, helmet, "pas de doublon depuis le casque maudit");
+        assert_eq!(inv.slots[39], helmet);
+
+        // Créatif : la même pièce maudite se retire normalement.
+        let mut inv = empty_inventory();
+        inv.slots[39] = helmet;
+        inv.set_meta(39, Some(curse.clone()));
+        let mut c = Container::new(ContainerKind::PlayerInventory);
+        c.set_station_creative(true);
+        c.click(SlotRef::Player(39), false, &mut inv);
+        assert!(inv.slots[39].is_empty(), "créatif : pièce retirée");
+        assert_eq!(c.cursor, helmet);
+        assert_eq!(c.slot_meta(SlotRef::Player(39), &inv), None);
+
+        // Objet maudit hors armure (slot 9) : jamais verrouillé.
+        let mut inv = empty_inventory();
+        inv.slots[9] = helmet;
+        inv.set_meta(9, Some(curse));
+        let mut c = Container::new(ContainerKind::PlayerInventory);
+        c.quick_move(SlotRef::Player(9), &mut inv);
+        assert!(inv.slots[9].is_empty());
     }
 
     /// Shift-clic hotbar → sac principal.
