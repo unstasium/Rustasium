@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Moteur chargement : `Chunk::from_states` en une seule passe
+- **Import Anvil** (`world/chunk.rs`) : `Chunk::from_states` construisait la
+  palette en un premier parcours de 98 304 états puis refaisait un second
+  parcours avec une recherche `HashMap` et une division par section par voxel.
+  Le chunk est désormais construit en **une seule passe** par section : la
+  palette (état → index) et les indices 8/16 bits sont écrits ensemble, la
+  bascule 16 bits (> 256 états) recopie le préfixe déjà écrit, et les compteurs
+  `section_non_air`/`section_non_air_counts` sont accumulés par section sans
+  division. Ordre de palette et invariant « air à l'index 0 » inchangés.
+- **Mesure reproductible** (`world::chunk::tests::bench_palette_chunk`,
+  `--ignored`, 50 × 98 304 états, même machine/profil test, mesures alternées) :
+  `from_states` **0,87 ms → 0,72 ms** par chunk (≈ −17 %).
+- **Tests** : `world::chunk::tests` **13 passés** (dont
+  `from_states_builds_palette_and_16bit`), `world::java::` **30 passés**.
+
 ### Statistiques Vanilla : interactions, ouvertures et actions du joueur câblées
 - **Module `statistics.rs` / `saves.rs`** : ajout des compteurs `minecraft:custom`
   1.20.1 encore absents du General (`interact_with_{anvil,beacon,brewingstand,campfire,cartography_table,grindstone,lectern,loom,smithing_table,stonecutter}`,

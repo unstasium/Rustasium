@@ -458,6 +458,8 @@ impl Chunk {
             states.len()
         );
 
+        // Une seule passe : la palette et les indices sont écrits ensemble
+        // (évite un second parcours de 98 304 états avec `HashMap` par voxel).
         let mut unique: PaletteIndex16 =
             PaletteIndex16::with_capacity_and_hasher(64, Default::default());
         let mut palette: Vec<u16> = Vec::with_capacity(64);
@@ -465,41 +467,57 @@ impl Chunk {
         unique.insert(BLOCK_AIR, 0);
         palette.push(BLOCK_AIR);
         palette_blocks.push(crate::world::block::block_of_state(BLOCK_AIR));
-        for &state in states {
-            if !unique.contains_key(&state) {
-                let idx = palette.len() as u16;
-                unique.insert(state, idx);
-                palette.push(state);
-                palette_blocks.push(crate::world::block::block_of_state(state));
-            }
-        }
-
-        let use16 = palette.len() > u8::MAX as usize + 1;
-        let mut indices = if use16 {
-            Vec::new()
-        } else {
-            vec![0u8; VOXEL_COUNT]
-        };
-        let mut indices16 = if use16 {
-            Some(vec![0u16; VOXEL_COUNT])
-        } else {
-            None
-        };
+        let mut indices = vec![0u8; VOXEL_COUNT];
+        let mut indices16: Option<Vec<u16>> = None;
         let mut section_non_air = 0u32;
         let mut section_non_air_counts = [0u16; 32];
-        for (i, &state) in states.iter().enumerate() {
-            let idx = unique[&state];
-            if palette_blocks[idx as usize] != 0 {
-                let sy = i / (16 * 16 * 16);
-                section_non_air |= 1u32 << sy;
-                section_non_air_counts[sy] = section_non_air_counts[sy].saturating_add(1);
+        for (sy, count) in section_non_air_counts
+            .iter_mut()
+            .enumerate()
+            .take(VOXEL_COUNT / 4096)
+        {
+            let base = sy * 4096;
+            let mut non_air = 0u16;
+            let mut any = false;
+            for i in base..base + 4096 {
+                let state = states[i];
+                let idx = match unique.get(&state) {
+                    Some(&idx) => idx,
+                    None => {
+                        let idx = palette.len() as u16;
+                        palette.push(state);
+                        let block = crate::world::block::block_of_state(state);
+                        palette_blocks.push(block);
+                        unique.insert(state, idx);
+                        // Dépassement de la palette 8 bits : bascule vers des
+                        // indices 16 bits en conservant le préfixe déjà écrit.
+                        if indices16.is_none() && palette.len() > u8::MAX as usize + 1 {
+                            let mut v = vec![0u16; VOXEL_COUNT];
+                            for (slot, &old) in v.iter_mut().zip(indices[..i].iter()) {
+                                *slot = old as u16;
+                            }
+                            indices16 = Some(v);
+                            indices = Vec::new();
+                        }
+                        idx
+                    }
+                };
+                if let Some(v) = indices16.as_mut() {
+                    v[i] = idx;
+                } else {
+                    indices[i] = idx as u8;
+                }
+                if palette_blocks[idx as usize] != 0 {
+                    non_air = non_air.saturating_add(1);
+                    any = true;
+                }
             }
-            if let Some(v) = indices16.as_mut() {
-                v[i] = idx;
-            } else {
-                indices[i] = idx as u8;
+            *count = non_air;
+            if any {
+                section_non_air |= 1u32 << sy;
             }
         }
+        let use16 = indices16.is_some();
         let (palette_index, palette_index16) = if use16 {
             (PaletteIndex8::default(), unique)
         } else {
