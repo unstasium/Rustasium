@@ -109,6 +109,10 @@ pub struct StructureDef {
     pub step_index: usize,
     pub terrain_adaptation: TerrainAdjustment,
     pub kind: structures::StructureKind,
+    /// `Structure.StructureSettings.spawn_overrides` brut (JSON) : surcharges
+    /// de mobs par catégorie, consommées par `NaturalSpawner.getMobsAt`
+    /// (forteresse, monument, avant-poste, hutte des marais, cité ancienne…).
+    pub spawn_overrides: Value,
 }
 
 /// `StructureStart` : pièces générées pour un chunk de départ.
@@ -343,6 +347,10 @@ impl StructureRegistry {
                 step_index: 0,
                 terrain_adaptation,
                 kind,
+                spawn_overrides: json
+                    .get("spawn_overrides")
+                    .cloned()
+                    .unwrap_or(Value::Null),
             });
         }
         // `l` : index de la structure parmi toutes celles de son étape, dans

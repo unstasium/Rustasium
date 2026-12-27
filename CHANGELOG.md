@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Spawn naturel : surcharges de structures (`spawn_overrides`) et `mobSpawnCost`
+- **`entity::spawn::spawners_at`** : `structure_spawn_override` (port de
+  `StructureManager.getAllStructuresAt` + `ChunkGenerator.getMobsAt`) consulte
+  les starts de structure référencés par le chunk et applique
+  `spawn_overrides[catégorie]` (forteresse du Nether : blaze, zombified
+  piglin, wither skeleton, squelette, magma cube ; monument : guardian ;
+  avant-poste : pillager ; hutte des marais : chat/sorcière ; listes vides de
+  la cité ancienne et des catégories interdites du monument) avec
+  `bounding_box` `piece` (`structureHasPieceAt` par boîte de pièce) ou `full`
+  (boîte du start) en coordonnées worldgen Vanilla. Les surcharges sont
+  lues depuis le JSON `structure/*.json` (`StructureDef::spawn_overrides`).
+- **Profils de structure** : `structure_spawn_profile` porte
+  `SpawnPlacements` + règles Vanilla pour les mobs absents du spawn naturel
+  en biome (WitherSkeleton, Guardian/ElderGuardian, Pillager avec
+  `SpawnLight::Patrolling` : difficulté non paisible et lumière de bloc ≤ 8,
+  Cat) ; `can_spawn_at` les utilise via `spawn_rules_profile` sans changer
+  `spawn_profile` (tests existants préservés).
+- **`mobSpawnCost`** : lecture de `spawn_costs` des biomes
+  (`energy_budget`, `charge`) et port de `PotentialCalculator` /
+  `NaturalSpawner.SpawnState` (`SpawnPotential`) : charges initiales des mobs
+  existants non persistants, refus si `charge × Σ(charge_i / distance) >
+  energy_budget` (infini à distance nulle), ajout de la charge après
+  apparition.
+- **Écarts documentés** : `LocalMobCapCalculator` (plafond local par chunk)
+  non porté ; ordre déterministe des structures ; `Slime.checkSlimeSpawnRules`
+  (slime chunks) reste simplifié en `BASE_MONSTER` ; `getMobsAt` ne parcourt
+  que les starts référencés par le chunk courant (équivalent pratique à
+  `getAllStructuresAt` pour les boîtes qui intersectent le chunk).
+- **Tests** : `entity::spawn` **23 passés** ciblés `entity::spawn::tests`
+  (nouveaux `surcharges_de_structure_parsee_et_profils_associes`,
+  `couts_de_spawn_du_biome_et_energie_potentielle`,
+  `forteresse_nether_surcharge_les_spawns_du_biome`).
+
 ### Moteur : profileur continu et pie chart F3+Maj (`ContinuousProfiler`/`renderFpsMeter`)
 - **`render::profiler`** : portage de `ContinuousProfiler`/`ActiveProfiler`/
   `FilledProfileResults`/`ResultField` (1.20.1). Collecte hiérarchique par

@@ -55,9 +55,24 @@
 //     Overworld/End `block_light_limit = 0`, test `uniform 0..=7` ; Nether
 //     `block_light_limit = 15`, test constant `7`. Un chunk non chargé rend
 //     `FULL_SKY` (contrat de `World::get_light_world`, documenté) ;
-//   - **pas de génération de structures** : `isInNetherFortressBounds` et les
-//     listes de mobs de structure sont ignorées ;
-//   - **pas de `mobSpawnCost`** (`PotentialCalculator`/`MobSpawnCost`) ;
+//   - **surcharges de structures** (`spawn_overrides`) : `getMobsAt` consulte
+//     les starts référencés par le chunk (`structure_starts_for_chunk`) et
+//     applique la surcharge de la catégorie (`fortress` monster : blaze,
+//     zombified_piglin, wither_skeleton, skeleton, magma_cube ;
+//     `monument` guardian ; `pillager_outpost` pillager ; `swamp_hut`
+//     cat/witch ; listes vides de `ancient_city`/`monument`) avec
+//     `bounding_box = piece` ou `full` (bornes worldgen converties en
+//     coordonnées Vanilla). Profils de placement/lumière de secours portés
+//     par [`structure_spawn_profile`] (WitherSkeleton, Guardian,
+//     ElderGuardian, Pillager, Cat) ; ordre des structures déterministe
+//     (ordre des starts) au lieu du `HashMap` Java non ordonné ;
+//   - **`mobSpawnCost`** : `spawn_costs` des biomes (`energy_budget`,
+//     `charge`) + `PotentialCalculator` de `NaturalSpawner.SpawnState` :
+//     charges initiales des mobs existants non persistants, test
+//     `énergie <= budget` avant chaque apparition, ajout de la charge après ;
+//     `LocalMobCapCalculator` (plafond local par chunk) reste non porté ;
+//   - `Slime.checkSlimeSpawnRules` (chunks slime / marais la nuit) garde le
+//     profil générique `BASE_MONSTER` (simplification déjà documentée) ;
 //   - **`finalizeSpawn` simplifié** : pas de bébés ni de `SpawnGroupData`
 //     (variante de lapin par biome portée au spawn naturel via
 //     `rabbit_variant_for_biome`) ;
@@ -408,6 +423,9 @@ pub enum SpawnLight {
     GlowDeep,
     /// `Husk`/`Stray` : monstre sombre + ciel visible.
     DarkSky,
+    /// `PatrollingMonster.checkPatrollingMonsterSpawnRules` (pillager) :
+    /// difficulté non paisible et lumière de bloc ≤ 8, sans test de ciel.
+    Patrolling,
 }
 
 /// Blocs porteurs simplifiés : les tags Vanilla sont approchés par les blocs
@@ -1366,6 +1384,72 @@ pub fn initial_mob_spawns_for_chunk(
     out
 }
 
+/// Profil de placement/lumière d'un mob qui n'a pas de spawn naturel en
+/// biome mais apparaît dans une **surcharge de structure** (`spawn_overrides` :
+/// `NetherFortressStructure.FORTRESS_ENEMIES`, `OceanMonument`, `SwampHut`,
+/// `PillagerOutpost`…). Reprend `SpawnPlacements` + `checkSpawnRules` Vanilla ;
+/// les poids/groupes viennent du JSON de la structure, pas d'ici.
+pub fn structure_spawn_profile(kind: MobKind) -> Option<SpawnProfile> {
+    let profile = match kind {
+        // `SpawnPlacements`: ON_GROUND, `Monster.checkMonsterSpawnRules`.
+        MobKind::WitherSkeleton => SpawnProfile {
+            group: (5, 5),
+            weight: 8,
+            spawn_category: MobCategory::Monster,
+            placement: SpawnPlacement::OnGround,
+            light: SpawnLight::Dark,
+            ground: GroundRule::Solid,
+            cluster: 4,
+            biome: BiomeRule::Any,
+            dimension: Dimension::Nether,
+        },
+        // `Guardian.checkGuardianSpawnRules` : IN_WATER + difficulté non
+        // paisible (l'eau aux pieds/buste reste contrôlée par `placement_ok`).
+        MobKind::Guardian | MobKind::ElderGuardian => SpawnProfile {
+            group: (2, 4),
+            weight: 1,
+            spawn_category: MobCategory::Monster,
+            placement: SpawnPlacement::InWater,
+            light: SpawnLight::Any,
+            ground: GroundRule::Solid,
+            cluster: 4,
+            biome: BiomeRule::Any,
+            dimension: Dimension::Overworld,
+        },
+        // `PatrollingMonster.checkPatrollingMonsterSpawnRules`.
+        MobKind::Pillager => SpawnProfile {
+            group: (1, 1),
+            weight: 1,
+            spawn_category: MobCategory::Monster,
+            placement: SpawnPlacement::OnGround,
+            light: SpawnLight::Patrolling,
+            ground: GroundRule::Solid,
+            cluster: 4,
+            biome: BiomeRule::Any,
+            dimension: Dimension::Overworld,
+        },
+        // `Animal.checkAnimalSpawnRules` (chat de hutte des marais).
+        MobKind::Cat => SpawnProfile {
+            group: (1, 1),
+            weight: 1,
+            spawn_category: MobCategory::Creature,
+            placement: SpawnPlacement::OnGround,
+            light: SpawnLight::Bright,
+            ground: GroundRule::Grass,
+            cluster: 4,
+            biome: BiomeRule::Any,
+            dimension: Dimension::Overworld,
+        },
+        _ => return None,
+    };
+    Some(profile)
+}
+
+/// Profil utilisé par `can_spawn_at` (naturel ou surcharge de structure).
+fn spawn_rules_profile(kind: MobKind) -> Option<SpawnProfile> {
+    spawn_profile(kind).or_else(|| structure_spawn_profile(kind))
+}
+
 /// Vrai si la règle de biome autorise la clé donnée.
 pub fn biome_allows(rule: BiomeRule, key: &str) -> bool {
     match rule {
@@ -1630,6 +1714,13 @@ fn light_check_ok(
             // `canSeeSky(pos)` : skylight 15 (`BlockAndTintGetter.canSeeSky`).
             crate::world::chunk::light::sky_light_of(packed) >= 15
         }
+        SpawnLight::Patrolling => {
+            if env.difficulty == 0 {
+                return false;
+            }
+            let packed = world.get_light_world(x, y, z);
+            crate::world::chunk::light::block_light_of(packed) <= 8
+        }
     }
 }
 
@@ -1675,7 +1766,7 @@ pub fn can_spawn_at(
     env: SpawnEnv,
     rng: &mut u32,
 ) -> bool {
-    let Some(profile) = spawn_profile(kind) else {
+    let Some(profile) = spawn_rules_profile(kind) else {
         return false;
     };
     if !placement_ok(world, kind, x, y, z) {
@@ -1716,14 +1807,8 @@ fn biome_key_at(world: &World, x: i32, y: i32, z: i32) -> Option<&'static str> {
 /// `weight`, `minCount`, `maxCount`). Les entités non implémentées sont
 /// ignorées ; une entrée absente ou vide donne une liste vide (catégorie
 /// silencieuse dans ce biome).
-fn parse_spawners(spawners: &Value, category: MobCategory) -> Vec<SpawnerData> {
+fn parse_spawner_list(list: &[Value]) -> Vec<SpawnerData> {
     let mut out = Vec::new();
-    let Some(list) = spawners
-        .get(category_name(category))
-        .and_then(|v| v.as_array())
-    else {
-        return out;
-    };
     for entry in list {
         let Some(kind) = entry
             .get("type")
@@ -1751,6 +1836,157 @@ fn parse_spawners(spawners: &Value, category: MobCategory) -> Vec<SpawnerData> {
         });
     }
     out
+}
+
+fn parse_spawners(spawners: &Value, category: MobCategory) -> Vec<SpawnerData> {
+    let Some(list) = spawners
+        .get(category_name(category))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    parse_spawner_list(list)
+}
+
+/// Surcharge `spawn_overrides[catégorie]` d'une structure :
+/// `(bounding_box_piece, spawns)`. `bounding_box_piece = true` pour `"piece"`
+/// (`structureHasPieceAt`), faux pour `"full"` (boîte du start).
+fn parse_spawn_override(
+    overrides: &Value,
+    category: MobCategory,
+) -> Option<(bool, Vec<SpawnerData>)> {
+    let entry = overrides.get(category_name(category))?;
+    if entry.is_null() {
+        return None;
+    }
+    let piece = entry.get("bounding_box").and_then(|v| v.as_str()) == Some("piece");
+    let spawns = entry
+        .get("spawns")
+        .and_then(|v| v.as_array())
+        .map(|list| parse_spawner_list(list))
+        .unwrap_or_default();
+    Some((piece, spawns))
+}
+
+/// `StructureManager.getAllStructuresAt(pos)` + `ChunkGenerator.getMobsAt` :
+/// première surcharge de structure qui contient `(x, y, z)` (coordonnées
+/// moteur, `y` local converti en `Y` Vanilla pour les boîtes worldgen) pour
+/// la catégorie demandée. `Some(vec![])` = catégorie explicitement interdite
+/// dans cette structure (cité ancienne, monument…).
+fn structure_spawn_override(
+    world: &World,
+    x: i32,
+    y: i32,
+    z: i32,
+    category: MobCategory,
+) -> Option<Vec<SpawnerData>> {
+    let seed = world.generator.seed() as i64;
+    let dimension = world.dimension;
+    crate::world::gen::with_world_gen_dim(seed, dimension, |g| {
+        let vy = y + g.settings.min_y;
+        let cx = x >> 4;
+        let cz = z >> 4;
+        for start in g.structure_starts_for_chunk(cx, cz) {
+            let def = &g.structures.structures[start.structure];
+            let Some((piece_mode, spawns)) =
+                parse_spawn_override(&def.spawn_overrides, category)
+            else {
+                continue;
+            };
+            let inside = if piece_mode {
+                start
+                    .pieces
+                    .iter()
+                    .any(|piece| piece.base().bounding_box.is_inside(x, vy, z))
+            } else {
+                start.bounding_box.is_inside(x, vy, z)
+            };
+            if inside {
+                return Some(spawns);
+            }
+        }
+        None
+    })
+    .flatten()
+}
+
+// ── `MobSpawnCost` / `PotentialCalculator` (`NaturalSpawner.SpawnState`) ────
+
+/// `MobSpawnSettings.MobSpawnCost` : `(energy_budget, charge)`.
+fn biome_mob_spawn_cost(biome: &Biome, kind: MobKind) -> Option<(f64, f64)> {
+    let entry = biome.spawn_costs.get(kind.name())?;
+    let energy_budget = entry.get("energy_budget")?.as_f64()?;
+    let charge = entry.get("charge")?.as_f64()?;
+    Some((energy_budget, charge))
+}
+
+fn spawn_cost_at(world: &World, kind: MobKind, x: i32, y: i32, z: i32) -> Option<(f64, f64)> {
+    let biome = biome_record_at(world, x, y, z)?;
+    biome_mob_spawn_cost(biome, kind)
+}
+
+/// `PotentialCalculator` + charges accumulées par `NaturalSpawner.SpawnState`
+/// pendant un cycle de spawn. Les charges des mobs existants (non persistants)
+/// sont initialisées une fois par cycle ; chaque apparition ajoute la sienne.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SpawnPotential {
+    /// `(x, y, z, charge)` (coordonnées bloc).
+    charges: Vec<(i32, i32, i32, f64)>,
+}
+
+impl SpawnPotential {
+    fn new(mobs: &[Mob], world: &World) -> Self {
+        let mut out = Self::default();
+        for mob in mobs {
+            if mob.persistence_required
+                || mob.kind.category() == MobCategory::Misc
+                || mob.java_uuid.is_some()
+            {
+                // `isPersistenceRequired() || requiresCustomPersistence()` ;
+                // les mobs importés/chefs de raid sont persistants.
+                continue;
+            }
+            let x = mob.position.x.floor() as i32;
+            let y = mob.position.y.floor() as i32;
+            let z = mob.position.z.floor() as i32;
+            out.add_charge(world, mob.kind, x, y, z);
+        }
+        out
+    }
+
+    /// `PotentialCalculator.getPotentialEnergyChange(pos, charge)`.
+    fn potential_energy_change(&self, x: i32, y: i32, z: i32, charge: f64) -> f64 {
+        if charge == 0.0 {
+            return 0.0;
+        }
+        let mut total = 0.0f64;
+        for &(cx, cy, cz, c) in &self.charges {
+            let dx = (cx - x) as f64;
+            let dy = (cy - y) as f64;
+            let dz = (cz - z) as f64;
+            let dist2 = dx * dx + dy * dy + dz * dz;
+            if dist2 == 0.0 {
+                return f64::INFINITY;
+            }
+            total += c / dist2.sqrt();
+        }
+        total * charge
+    }
+
+    fn can_spawn(&self, world: &World, kind: MobKind, x: i32, y: i32, z: i32) -> bool {
+        let Some((budget, charge)) = spawn_cost_at(world, kind, x, y, z) else {
+            return true;
+        };
+        self.potential_energy_change(x, y, z, charge) <= budget
+    }
+
+    fn add_charge(&mut self, world: &World, kind: MobKind, x: i32, y: i32, z: i32) {
+        if let Some((_, charge)) = spawn_cost_at(world, kind, x, y, z) {
+            if charge != 0.0 {
+                self.charges.push((x, y, z, charge));
+            }
+        }
+    }
 }
 
 /// Table de référence (repli sans données worldgen) : les mobs de la catégorie
@@ -1785,6 +2021,10 @@ fn spawners_at(
     category: MobCategory,
     rng: &mut u32,
 ) -> Vec<SpawnerData> {
+    // `ChunkGenerator.getMobsAt` : surcharge de structure prioritaire.
+    if let Some(override_list) = structure_spawn_override(world, x, y, z, category) {
+        return override_list;
+    }
     let record = biome_record_at(world, x, y, z);
     if let Some(biome) = record {
         if !biome.spawners.is_null() {
@@ -1862,6 +2102,7 @@ fn spawn_category_for_position(
     pos: (i32, i32, i32),
     rng: &mut u32,
     counts: &mut [usize; 8],
+    potential: &mut SpawnPotential,
 ) -> usize {
     let (start_x, y, start_z) = pos;
     // `!blockstate.isRedstoneConductor` : le bloc de départ ne doit pas être
@@ -1902,6 +2143,10 @@ fn spawn_category_for_position(
             if counts[idx] >= cap {
                 return spawned; // plafond par catégorie (`canSpawnForCategory`)
             }
+            // `SpawnState.canSpawn` : budget d'énergie `spawn_costs` du biome.
+            if !potential.can_spawn(world, entry.kind, x, y, z) {
+                continue;
+            }
             if !can_spawn_at(world, entry.kind, x, y, z, env, rng) {
                 continue;
             }
@@ -1930,6 +2175,7 @@ fn spawn_category_for_position(
             }
             mobs.push(mob);
             counts[idx] += 1; // `afterSpawn` : mobCategoryCounts.addTo
+            potential.add_charge(world, entry.kind, x, y, z);
             spawned += 1;
             if spawned >= cluster {
                 return spawned; // `j >= mob.getMaxSpawnClusterSize()`
@@ -1951,6 +2197,7 @@ pub fn spawn_tick(
     rng: &mut u32,
 ) -> usize {
     let mut counts = category_counts(mobs);
+    let mut potential = SpawnPotential::new(mobs, world);
     let mut spawned = 0;
     for category in SPAWNING_CATEGORIES {
         let idx = category_index(category);
@@ -1968,6 +2215,7 @@ pub fn spawn_tick(
                 pos,
                 rng,
                 &mut counts,
+                &mut potential,
             );
         }
     }
@@ -2933,6 +3181,162 @@ mod tests {
             crate::world::gen::chunk_gen::NoiseGeneratorSettings::load(root, "overworld")
                 .expect("overworld settings");
         assert!(!overworld.disable_mob_generation);
+    }
+
+    /// Surcharges de structure (`spawn_overrides`) : lecture du JSON de la
+    /// forteresse (5 mobs) et de la cité ancienne (liste vide = aucun spawn).
+    #[test]
+    fn surcharges_de_structure_parsee_et_profils_associes() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let root = std::path::Path::new(crate::world::gen::router::DEFAULT_DATA_ROOT);
+        let load = |name: &str| -> Value {
+            let text = std::fs::read_to_string(root.join("structure").join(name))
+                .expect("structure JSON");
+            serde_json::from_str(&text).expect("JSON structure")
+        };
+        let fortress = load("fortress.json");
+        let overrides = fortress.get("spawn_overrides").unwrap();
+        let (piece, spawns) =
+            parse_spawn_override(overrides, MobCategory::Monster).expect("monster override");
+        assert!(piece, "forteresse : bounding_box = piece");
+        assert_eq!(spawns.len(), 5);
+        let blaze = spawns.iter().find(|s| s.kind == MobKind::Blaze).unwrap();
+        assert_eq!((blaze.weight, blaze.min, blaze.max), (10, 2, 3));
+        let wither = spawns
+            .iter()
+            .find(|s| s.kind == MobKind::WitherSkeleton)
+            .unwrap();
+        assert_eq!((wither.weight, wither.min, wither.max), (8, 5, 5));
+        assert!(parse_spawn_override(overrides, MobCategory::Creature).is_none());
+
+        let ancient = load("ancient_city.json");
+        let overrides = ancient.get("spawn_overrides").unwrap();
+        let (full, spawns) =
+            parse_spawn_override(overrides, MobCategory::Monster).expect("monster override");
+        assert!(!full, "cité ancienne : bounding_box = full");
+        assert!(spawns.is_empty(), "aucun monstre naturel dans la cité ancienne");
+
+        // Profils de secours pour mobs hors spawn naturel : autorisés par
+        // `can_spawn_at` (les tests de `spawn_profile` restent None).
+        for kind in [
+            MobKind::WitherSkeleton,
+            MobKind::Guardian,
+            MobKind::Pillager,
+            MobKind::Cat,
+        ] {
+            assert!(spawn_profile(kind).is_none(), "{kind:?} hors spawn naturel");
+            assert!(
+                structure_spawn_profile(kind).is_some(),
+                "{kind:?} profil de structure"
+            );
+            assert!(spawn_rules_profile(kind).is_some());
+        }
+        assert!(structure_spawn_profile(MobKind::Warden).is_none());
+    }
+
+    /// `MobSpawnSettings.MobSpawnCost` : lecture des `spawn_costs` du biome et
+    /// calcul `PotentialCalculator` (charge / distance, infini sur place).
+    #[test]
+    fn couts_de_spawn_du_biome_et_energie_potentielle() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let reg = crate::world::gen::biome::biome_registry().expect("registre biomes");
+        let soul = crate::world::gen::biome::biome(reg.id("minecraft:soul_sand_valley").unwrap())
+            .unwrap();
+        assert_eq!(
+            biome_mob_spawn_cost(soul, MobKind::Enderman),
+            Some((0.15, 0.7))
+        );
+        assert_eq!(biome_mob_spawn_cost(soul, MobKind::Cow), None);
+        let warped =
+            crate::world::gen::biome::biome(reg.id("minecraft:warped_forest").unwrap()).unwrap();
+        assert_eq!(
+            biome_mob_spawn_cost(warped, MobKind::Enderman),
+            Some((0.12, 1.0))
+        );
+        let plains = crate::world::gen::biome::biome(reg.id("minecraft:plains").unwrap()).unwrap();
+        assert_eq!(biome_mob_spawn_cost(plains, MobKind::Zombie), None);
+
+        let potential = SpawnPotential {
+            charges: vec![(0, 0, 0, 0.7), (10, 0, 0, 0.7)],
+        };
+        // Point (3,4,0) : distance 5 et sqrt(65) à (10,0,0).
+        let expected = 0.7 * (0.7 / 5.0 + 0.7 / 65f64.sqrt());
+        let got = potential.potential_energy_change(3, 4, 0, 0.7);
+        assert!((got - expected).abs() < 1e-12, "{got} vs {expected}");
+        // Charge nulle : énergie nulle (même sur une charge existante).
+        assert_eq!(potential.potential_energy_change(0, 0, 0, 0.0), 0.0);
+        // Distance nulle : infini.
+        assert!(potential
+            .potential_energy_change(0, 0, 0, 0.7)
+            .is_infinite());
+    }
+
+    /// Intégration : dans une forteresse du Nether (graine 42), la surcharge
+    /// `monster` remplace la liste du biome par les ennemis de forteresse.
+    #[test]
+    fn forteresse_nether_surcharge_les_spawns_du_biome() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let seed = 42i64;
+        let nether = crate::world::gen::world_gen_rc_dim(seed, Dimension::Nether)
+            .expect("générateur Nether");
+        let set = *nether
+            .structures
+            .set_by_short
+            .get("nether_complexes")
+            .expect("set nether_complexes");
+        let spacing = nether.structures.sets[set].placement.spacing().max(1);
+        let cells = (80 * 27) / spacing.max(1);
+        let mut found = None;
+        'outer: for i in -cells..=cells {
+            for j in -cells..=cells {
+                let (cx, cz) = nether.structures.sets[set].placement.potential_chunk(
+                    nether.structures.seed,
+                    i * spacing,
+                    j * spacing,
+                );
+                if let Some(start) = nether.structure_start_for_set(set, cx, cz) {
+                    if nether.structures.structures[start.structure].short == "fortress" {
+                        found = Some(start);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let start = found.expect("forteresse graine 42");
+        let piece = start
+            .pieces
+            .iter()
+            .find(|p| {
+                let b = p.base().bounding_box;
+                b.max_x > b.min_x && b.max_y > b.min_y && b.max_z > b.min_z
+            })
+            .expect("pièce non vide");
+        let bbox = piece.base().bounding_box;
+        let x = (bbox.min_x + bbox.max_x) / 2;
+        let vy = (bbox.min_y + bbox.max_y) / 2;
+        let z = (bbox.min_z + bbox.max_z) / 2;
+        let world = World::with_seed_and_dimension(seed as u32, Dimension::Nether);
+        let local_y = vy - nether.settings.min_y;
+        let list = structure_spawn_override(
+            &world,
+            x,
+            local_y,
+            z,
+            MobCategory::Monster,
+        )
+        .expect("surcharge de forteresse");
+        assert!(list.iter().any(|s| s.kind == MobKind::Blaze));
+        assert!(list.iter().any(|s| s.kind == MobKind::WitherSkeleton));
+        assert!(list.iter().any(|s| s.kind == MobKind::ZombifiedPiglin));
+        // Au-dessus de toutes les pièces (y hors boîtes), pas de surcharge.
+        assert!(structure_spawn_override(
+            &world,
+            x,
+            10_000,
+            z,
+            MobCategory::Monster
+        )
+        .is_none());
     }
 
 }
