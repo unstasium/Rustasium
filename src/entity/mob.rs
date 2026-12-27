@@ -2673,6 +2673,11 @@ pub enum MobParticleKind {
     /// `levelEvent(2001)` (`BlockBreak`) : particules de destruction du bloc
     /// dont l'état est porté par `MobParticle::color` (`state as u32`).
     BlockBreak,
+    /// `ParticleTypes.SNEEZE` (`Panda.afterSneeze`).
+    Sneeze,
+    /// `ParticleTypes.ITEM` (`BreakingItemParticle`) : id d'item dans
+    /// `MobParticle::color` (`Panda.addEatingParticles`).
+    Item,
 }
 
 /// Une particule différée du tick (position + éventuelle couleur RGB).
@@ -11373,7 +11378,23 @@ impl Mob {
             st.sneeze_counter += 1;
             if st.sneeze_counter > 20 {
                 st.set_sneeze(false);
-                // `afterSneeze` (Panda.java:478-506).
+                // `afterSneeze` (Panda.java:478-506) : particule `SNEEZE` à
+                // `getX − (w+1)·0.5·sin(yBodyRot)`, `getEyeY − 0.1`,
+                // `getZ + (w+1)·0.5·cos(yBodyRot)` (soit devant le panda en
+                // convention moteur) avec la vitesse horizontale courante.
+                let half = (self.width() + 1.0) * 0.5;
+                let (sin_yaw, cos_yaw) = self.yaw.to_radians().sin_cos();
+                let v = self.velocity;
+                self.pending_particles.push(MobParticle {
+                    kind: MobParticleKind::Sneeze,
+                    position: Vector3::new(
+                        self.position.x + cos_yaw * half,
+                        self.position.y + self.height() * 0.85 - 0.1,
+                        self.position.z + sin_yaw * half,
+                    ),
+                    color: 0,
+                    velocity: Vector3::new(v.x, 0.0, v.z),
+                });
                 self.push_sound_event("entity.panda.sneeze", 1.0, 1.0);
                 self.panda_sneeze_pending = true;
                 if self.world_do_mob_loot && rand_int(&mut self.rng, 700) == 0 {
@@ -11471,6 +11492,61 @@ impl Mob {
                 let f2 = rand01(&mut self.rng);
                 let pitch = (f1 - f2) * 0.2 + 1.0;
                 self.push_sound_event("entity.panda.eat", volume, pitch);
+                // `addEatingParticles` (Panda.java:407-423) : 6 éclats `ITEM`
+                // de la pile en main. Les tirages `this.random` suivent
+                // l'ordre Java (`nextFloat` pour vec3.x/z, d0 puis vec31.x/z) ;
+                // `Math.random()` (unique composante Y de `vec3`, client non
+                // déterministe) est remplacé par un flux local dérivé de
+                // l'uid et du compteur de repas (écart documenté).
+                let stack = self.equipment.main_hand.stack;
+                if !stack.is_empty() {
+                    let item_id = if stack.item {
+                        stack.id
+                    } else {
+                        crate::minecraft_data::item_for_block(stack.id)
+                            .unwrap_or(stack.id)
+                    };
+                    let java_yaw = self.yaw.to_radians() - std::f32::consts::FRAC_PI_2;
+                    let pitch_rad = self.head_pitch.to_radians();
+                    let (sp, cp) = (-pitch_rad).sin_cos();
+                    let (sy, cy) = (-java_yaw).sin_cos();
+                    let (sby, cby) = (-java_yaw).sin_cos();
+                    let mut fx = (self.uid as u32)
+                        .wrapping_mul(0x9E37_79B9)
+                        ^ (self.panda.as_ref().map_or(0, |p| p.eat_counter) as u32)
+                            .wrapping_mul(0x85EB_CA6B);
+                    for _ in 0..6 {
+                        let vx0 = (rand01(&mut self.rng) - 0.5) * 0.1;
+                        fx ^= fx << 13;
+                        fx ^= fx >> 17;
+                        fx ^= fx << 5;
+                        let vy0 = (fx as f32 / u32::MAX as f32) * 0.1 + 0.1;
+                        let vz0 = (rand01(&mut self.rng) - 0.5) * 0.1;
+                        // vec3.xRot(-xRot)
+                        let y1 = vy0 * cp + vz0 * sp;
+                        let z1 = vz0 * cp - vy0 * sp;
+                        // vec3.yRot(-yRot)
+                        let vx = vx0 * cy + z1 * sy;
+                        let vz = z1 * cy - vx0 * sy;
+                        let vy = y1 + 0.05;
+                        let d0 = -rand01(&mut self.rng) * 0.6 - 0.3;
+                        let px = (rand01(&mut self.rng) - 0.5) * 0.8;
+                        let pz = 1.0 + (rand01(&mut self.rng) - 0.5) * 0.4;
+                        // vec31.yRot(-yBodyRot) puis add(x, getEyeY()+1, z)
+                        let wx = px * cby + pz * sby;
+                        let wz = pz * cby - px * sby;
+                        self.pending_particles.push(MobParticle {
+                            kind: MobParticleKind::Item,
+                            position: Vector3::new(
+                                self.position.x + wx,
+                                self.position.y + self.height() * 0.85 + 1.0 + d0,
+                                self.position.z + wz,
+                            ),
+                            color: item_id as u32,
+                            velocity: Vector3::new(vx, vy, vz),
+                        });
+                    }
+                }
             }
             if st.eat_counter > 80 && rand_int(&mut self.rng, 20) == 1 {
                 let holding_food = {
@@ -40200,6 +40276,63 @@ mod brain_v3_tests {
         let v = p.render_visuals_at(0.5);
         assert!((v.animation.panda_sit_amount - 0.5).abs() < 1e-5);
         assert_eq!(v.animation.partial_tick, 0.5);
+    }
+
+    #[test]
+    fn panda_particules_repas_et_eternuement() {
+        data();
+        let mut world = world_with_floor(block("grass_block"));
+        let mut p = spawn(MobKind::Panda, 8.5, 300.0, 8.5);
+        p.yaw = 0.0; // regard +X
+        p.head_pitch = 20.0;
+        p.equipment.main_hand.stack = ItemStack::new(block("bamboo"), 1);
+        let expected_item =
+            crate::minecraft_data::item_for_block(block("bamboo")).unwrap();
+        {
+            let st = p.panda.as_mut().unwrap();
+            st.set_sit(true);
+            st.set_eat(true);
+            st.eat_counter = 5;
+        }
+        p.tick(&mut world, None);
+        let items: Vec<_> = p
+            .pending_particles
+            .iter()
+            .filter(|q| q.kind == MobParticleKind::Item)
+            .collect();
+        assert_eq!(items.len(), 6, "6 éclats ITEM à eatCounter % 5 == 0");
+        for q in &items {
+            assert_eq!(q.color, expected_item as u32);
+            // Position Vanilla : dans un rayon de 2 blocs autour des yeux +1.
+            let d = q.position - p.position;
+            assert!(d.x.abs() < 3.0 && d.z.abs() < 3.0 && d.y > 0.5 && d.y < 3.5, "{d:?}");
+            assert!(q.velocity.y > 0.05, "vec3.y + 0.05 : {q:?}");
+        }
+        p.pending_particles.clear();
+
+        // `afterSneeze` : particule SNEEZE devant le panda (yaw 0 → +X),
+        // à getEyeY − 0.1, vitesse horizontale courante.
+        p.velocity = Vector3::new(0.2, 0.5, -0.1);
+        {
+            let st = p.panda.as_mut().unwrap();
+            st.set_eat(false);
+            st.set_sit(false);
+            st.set_sneeze(true);
+            st.sneeze_counter = 20;
+        }
+        p.tick(&mut world, None);
+        let sneeze = p
+            .pending_particles
+            .iter()
+            .find(|q| q.kind == MobParticleKind::Sneeze)
+            .expect("particule SNEEZE");
+        let half = (p.width() + 1.0) * 0.5;
+        assert!((sneeze.position.x - (p.position.x + half)).abs() < 1e-4);
+        assert!((sneeze.position.z - p.position.z).abs() < 1e-4);
+        // `afterSneeze` transmet `deltaMovement` horizontal, Y forcé à 0.
+        assert_eq!(sneeze.velocity.y, 0.0);
+        assert!((sneeze.velocity.x - p.velocity.x).abs() < 1e-6);
+        assert!((sneeze.velocity.z - p.velocity.z).abs() < 1e-6);
     }
 
     #[test]

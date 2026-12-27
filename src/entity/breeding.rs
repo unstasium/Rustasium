@@ -145,8 +145,11 @@
 //     gènes hérités et rendus, état `PandaState` (compteurs `unhappy`/
 //     `sneeze`/`eat`, drapeaux, animations, `gotBamboo`/`didBite`), buts
 //     `PandaSitGoal`/`PandaLieOnBackGoal`/`PandaSneezeGoal`/`PandaRollGoal`,
-//     interaction bambou/gâteau et ramassage (particules `ITEM`/`SNEEZE`
-//     encore non émises, gel du `PandaPanicGoal` non modélisé côté mobs) ;
+//     interaction bambou/gâteau et ramassage (particules `ITEM` de
+//     `addEatingParticles` et `SNEEZE` de `afterSneeze` émises par
+//     `Mob::tick_panda` vers `MobParticleKind::Item`/`Sneeze` ; `Math.random()`
+//     de la composante Y du `vec3` est approché par un flux local déterministe,
+//     gel du `PandaPanicGoal` non modélisé côté mobs) ;
 //   · seaux de mobs (`Bucketable.bucketMobPickup`) : capture, relâchement et
 //     `BucketTag` portés, y compris `Health`, `NoAI`, `Silent`, `NoGravity`,
 //     `Glowing`, `Invulnerable` et le nom personnalisé (`setHoverName` →

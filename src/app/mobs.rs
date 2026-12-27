@@ -1723,6 +1723,20 @@ impl App {
                             p.velocity,
                         );
                     }
+                    MobParticleKind::Sneeze => {
+                        particles.spawn_with_velocity(
+                            ParticleKind::Sneeze,
+                            p.position,
+                            p.velocity,
+                        );
+                    }
+                    MobParticleKind::Item => {
+                        particles.spawn_item_particle(
+                            p.color as u16,
+                            p.position,
+                            p.velocity,
+                        );
+                    }
                     MobParticleKind::BlockBreak => {
                         // `levelEvent(2001)` : état de bloc stocké dans `color`.
                         let state = p.color as u16;

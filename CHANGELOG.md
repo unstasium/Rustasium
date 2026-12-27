@@ -16,6 +16,24 @@
 - **Tests** : `recherches_successives_sans_etat_residuel` (mêmes chemins après
   des recherches successives) ; 18 tests `entity::pathfinding::tests` verts.
 
+### Entités et rendu : particules de repas et d'éternuement du panda (`ITEM`/`SNEEZE`)
+- **`ParticleKind::Sneeze`** (`render/particles.rs`) : `PlayerCloudParticle` /
+  `SneezeProvider` fidèle — frames `sneeze.json` `generic_7 → generic_0`,
+  teinte `(200, 50, 120)`, alpha 0.4, friction 0.96, gravité nulle,
+  durée `max((int)(8/(r·0.8+0.3)) × 2.5, 1)` = 17..65, largeur
+  0.375..0.75 et courbe `clamp(t·32)`.
+- **Panda** (`entity/mob.rs`) : `addEatingParticles` émet 6 éclats `ITEM` de
+  la pile en main à `eatCounter % 5 == 0` (mêmes tirages/rotations
+  `xRot`/`yRot`/`yBodyRot` et vitesse qu'en Java ; `Math.random()` de la
+  composante Y est remplacé par un flux local déterministe, écart documenté) ;
+  `afterSneeze` émet `SNEEZE` devant le panda à `getEyeY − 0.1` avec la
+  vitesse horizontale courante.
+- **Câblage** (`MobParticleKind::Sneeze`/`Item` → `app::mobs`) vers
+  `ParticleSystem::spawn_with_velocity`/`spawn_item_particle`.
+- **Tests** : `particule_eternuement_sneeze_fidele`,
+  `panda_particules_repas_et_eternuement` ; 65 tests particules/pathfinding/panda
+  ciblés verts.
+
 ### Correctifs : brûlure `ON_FIRE` hors armure et attentes d'armure des mobs
 - **`DamageKind::OnFire`** (`entity/mob.rs`) : la brûlure continue
   (`LivingEntity.tick` → `hurt(1.0F, on_fire)`) suit le tag Vanilla

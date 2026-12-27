@@ -22,6 +22,7 @@
 //   `CampfireSmokeParticle`, `WaxOnParticle`, `WaxOffParticle`,
 //   `SculkSoulParticle`, `ElectricSparkParticle`, `TotemParticle`,
 //   `DragonBreathParticle`, `AttackSweepParticle`, `DustParticle`,
+//   `PlayerCloudParticle.SneezeProvider` (`ParticleTypes.SNEEZE`),
 //   `BreakingItemParticle` (`ParticleTypes.ITEM`), `DripParticle` (miel, larme
 //   d'obsidienne, spore de fleur de spore), `ReversePortalParticle`,
 //   `BubbleColumnUpParticle`, `WaterCurrentDownParticle`, `SuspendedParticle`
@@ -208,6 +209,10 @@ pub enum ParticleKind {
     Lava,
     /// Portail du Nether : `PortalParticle`.
     Portal,
+    /// Éternuement de panda : `PlayerCloudParticle.SneezeProvider`
+    /// (`ParticleTypes.SNEEZE`, `sneeze.json` generic_7 → generic_0, teinte
+    /// (200, 50, 120), alpha 0.4).
+    Sneeze,
     /// Note de jukebox : `NoteParticle` (couleur aléatoire par note).
     Note,
     /// Cœur : `HeartParticle`.
@@ -500,6 +505,18 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             gravity: 0.75,
             friction: 0.999,
             curve: SizeCurve::Shrink(1.0),
+        },
+        // `PlayerCloudParticle` (`SneezeProvider`) : friction 0.96, gravité
+        // nulle, `quadSize` par défaut (0.1..0.2) × 1.875, durée
+        // `max((int)(8/(r·0.8+0.3)) × 2.5, 1)` (17..65), couleur
+        // `setColor(200, 50, 120)` + alpha 0.4, courbe `clamp(t·32)`.
+        Sneeze => KindSpec {
+            lifetime: (17, 65),
+            size: (0.375, 0.75),
+            color: [200.0 / 255.0, 50.0 / 255.0, 120.0 / 255.0, 0.4],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Grow32,
         },
         // `PortalParticle` : `quadSize = 0.1·(r·0.2+0.5)`,
         // `lifetime = r·10+40`, couleur `(0.9f, 0.3f, f)`.
@@ -2383,6 +2400,17 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         Lava => &["lava"],
         // `portal.json` : generic_0..generic_7, tiré au hasard par particule.
         Portal => &["generic_0"],
+        // `sneeze.json` : generic_7 → generic_0 (`setSpriteFromAge`).
+        Sneeze => &[
+            "generic_7",
+            "generic_6",
+            "generic_5",
+            "generic_4",
+            "generic_3",
+            "generic_2",
+            "generic_1",
+            "generic_0",
+        ],
         Note => &["note"],
         Heart => &["heart"],
         // `happy_villager.json` : glint.png.
@@ -3473,6 +3501,7 @@ mod tests {
             ParticleKind::Flame,
             ParticleKind::Lava,
             ParticleKind::Portal,
+            ParticleKind::Sneeze,
             ParticleKind::Note,
             ParticleKind::Heart,
             ParticleKind::HappyVillager,
@@ -3510,6 +3539,41 @@ mod tests {
             let path = dir.join(format!("{name}.png"));
             assert!(path.is_file(), "texture manquante pour {kind:?} : {name}");
         }
+    }
+
+    /// `ParticleTypes.SNEEZE` (`sneeze.json` : generic_7 → generic_0,
+    /// `PlayerCloudParticle.SneezeProvider`) : teinte, alpha, friction et
+    /// courbe `clamp(t·32)` fidèles.
+    #[test]
+    fn particule_eternuement_sneeze_fidele() {
+        assert_eq!(
+            kind_texture_frames(ParticleKind::Sneeze),
+            &[
+                "generic_7", "generic_6", "generic_5", "generic_4",
+                "generic_3", "generic_2", "generic_1", "generic_0",
+            ]
+        );
+        // Ordre du JSON `assets/minecraft/particles/sneeze.json`.
+        let json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string("assets/minecraft/particles/sneeze.json").unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&str> = json["textures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().trim_start_matches("minecraft:"))
+            .collect();
+        assert_eq!(names, kind_texture_frames(ParticleKind::Sneeze));
+        let spec = kind_spec(ParticleKind::Sneeze);
+        assert_eq!(spec.lifetime, (17, 65));
+        assert_eq!(spec.size, (0.375, 0.75));
+        assert_eq!(spec.friction, 0.96);
+        assert_eq!(spec.gravity, 0.0);
+        assert_eq!(spec.color, [200.0 / 255.0, 50.0 / 255.0, 120.0 / 255.0, 0.4]);
+        assert_eq!(spec.curve.scale(0.0), 0.0);
+        assert_eq!(spec.curve.scale(0.01), 0.32);
+        assert_eq!(spec.curve.scale(0.5), 1.0);
     }
 
     /// Toutes les frames d'animation référencées existent (pas seulement la
