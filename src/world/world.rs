@@ -1394,6 +1394,98 @@ impl World {
         None
     }
 
+    /// `Raid.findRandomSpawnPos` : hauteur `WORLD_SURFACE` (premier air au
+    /// dessus du bloc le plus haut) d'une colonne où un raid peut apparaître.
+    ///
+    /// Conditions Vanilla : `hasChunksAt(x-10, z-10, x+10, z+10)` (tous les
+    /// chunks de la boîte chargés), puis
+    /// `NaturalSpawner.isSpawnPositionOk(ON_GROUND, ..., RAVAGER)` ou sol en
+    /// neige avec air au-dessus. Renvoie `None` si la colonne est invalide.
+    pub fn raid_spawn_y(&self, x: i32, z: i32) -> Option<i32> {
+        let cx0 = (x - 10).div_euclid(CHUNK_SIZE_X as i32);
+        let cx1 = (x + 10).div_euclid(CHUNK_SIZE_X as i32);
+        let cz0 = (z - 10).div_euclid(CHUNK_SIZE_Z as i32);
+        let cz1 = (z + 10).div_euclid(CHUNK_SIZE_Z as i32);
+        for cx in cx0..=cx1 {
+            for cz in cz0..=cz1 {
+                if !self.chunks.contains_key(&(cx, cz)) {
+                    return None;
+                }
+            }
+        }
+        let y = crate::world::wandering_trader::world_surface_y(self, x, z);
+        if crate::world::wandering_trader::spawn_position_ok(self, x, y, z) {
+            return Some(y);
+        }
+        let below = crate::minecraft_data::block_name(self.get_block_world(x, y - 1, z));
+        let at = crate::minecraft_data::block_name(self.get_block_world(x, y, z));
+        (below == "snow" && at == "air").then_some(y)
+    }
+
+    /// `ServerLevel.isVillage(BlockPos)` (approximation documentée de
+    /// `PoiManager.sectionsToVillage <= 1`) : un POI de village
+    /// (`home`/`meeting`/`job_site`, tag `PoiTypeTags.VILLAGE`) existe dans la
+    /// section 16³ de `pos` ou une section adjacente par une face.
+    ///
+    /// Écart documenté : seuls les POI chargés de `world.pois` comptent (pas de
+    /// BFS au-delà d'une section, pas de chargement à la demande).
+    pub fn is_village_at(&self, pos: Pos) -> bool {
+        let sx = pos.x >> 4;
+        let sy = pos.y >> 4;
+        let sz = pos.z >> 4;
+        self.pois.iter().any(|record| {
+            matches!(record.kind, PoiType::Home | PoiType::Meeting | PoiType::JobSite)
+                && ((record.pos.x >> 4) - sx).abs()
+                    + ((record.pos.y >> 4) - sy).abs()
+                    + ((record.pos.z >> 4) - sz).abs()
+                    <= 1
+        })
+    }
+
+    /// `Raid.moveRaidCenterToNearbyVillageSection` : centre de section
+    /// (`SectionPos.center()`, `sx*16+8, sy*16+8, sz*16+8`) d'une section de
+    /// village (`isVillage` : à ≤ 1 section d'un POI de village) dans le cube
+    /// de ±2 sections autour de `center`, la plus proche de `center`.
+    pub fn nearby_village_section_center(&self, center: Pos) -> Option<Pos> {
+        let csx = center.x >> 4;
+        let csy = center.y >> 4;
+        let csz = center.z >> 4;
+        let mut best: Option<(i64, Pos)> = None;
+        for record in self.pois.iter() {
+            if !matches!(record.kind, PoiType::Home | PoiType::Meeting | PoiType::JobSite) {
+                continue;
+            }
+            let rsx = record.pos.x >> 4;
+            let rsy = record.pos.y >> 4;
+            let rsz = record.pos.z >> 4;
+            for (dx, dy, dz) in [
+                (0, 0, 0),
+                (1, 0, 0),
+                (-1, 0, 0),
+                (0, 1, 0),
+                (0, -1, 0),
+                (0, 0, 1),
+                (0, 0, -1),
+            ] {
+                let sx = rsx + dx;
+                let sy = rsy + dy;
+                let sz = rsz + dz;
+                if (sx - csx).abs() > 2 || (sy - csy).abs() > 2 || (sz - csz).abs() > 2 {
+                    continue;
+                }
+                let cand = Pos::new(sx * 16 + 8, sy * 16 + 8, sz * 16 + 8);
+                let dx = i64::from(cand.x - center.x);
+                let dy = i64::from(cand.y - center.y);
+                let dz = i64::from(cand.z - center.z);
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if best.is_none_or(|(best_d2, _)| d2 < best_d2) {
+                    best = Some((d2, cand));
+                }
+            }
+        }
+        best.map(|(_, pos)| pos)
+    }
+
     /// Starts de village visibles depuis `(cx, cz)` (lecture seule).
     ///
     /// Utilise le `StructureManager` réel (set `villages` uniquement) : même
@@ -6529,5 +6621,62 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod raid_world_tests {
+    use super::*;
+
+    /// `World::raid_spawn_y`, `is_village_at` et
+    /// `nearby_village_section_center` : hauteur `WORLD_SURFACE`, chunks
+    /// chargés requis, POI de village dans la section ou une face adjacente.
+    #[test]
+    fn raid_spawn_et_village_suivent_les_poi_et_les_chunks() {
+        let mut world = World::with_seed(41);
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        // Colonne plate : pierre à y=100, air jusqu'au sommet.
+        for x in -20..=20 {
+            for z in -20..=20 {
+                for y in 101..crate::world::chunk::CHUNK_SIZE_Y as i32 {
+                    world.set_block_world(x, y, z, 0);
+                }
+                world.set_block_world(x, 100, z, crate::world::chunk::BLOCK_STONE);
+            }
+        }
+        assert_eq!(world.raid_spawn_y(0, 0), Some(101));
+        // Chunk lointain absent : `hasChunksAt(±10)` échoue.
+        assert_eq!(world.raid_spawn_y(1000, 1000), None);
+
+        let center = Pos::new(0, 101, 0);
+        assert!(!world.is_village_at(center));
+        assert!(world.nearby_village_section_center(center).is_none());
+
+        // POI de rassemblement dans la section (0, 6, 0) : village dans la
+        // section elle-même et les 6 sections adjacentes par une face.
+        let poi = Pos::new(2, 101, 2);
+        world
+            .pois
+            .add_default(poi, PoiType::Meeting)
+            .expect("POI ajouté");
+        assert!(world.is_village_at(center));
+        assert!(!world.is_village_at(Pos::new(32, 101, 32)), "section diagonale hors village");
+        assert!(world.is_village_at(Pos::new(16, 101, 0)), "section +X adjacente");
+
+        // Recherche du centre de section de village le plus proche dans ±2
+        // sections : centre de la section (0, 6, 0) = (8, 104, 8).
+        assert_eq!(
+            world.nearby_village_section_center(Pos::new(0, 101, 0)),
+            Some(Pos::new(8, 104, 8))
+        );
+        // Au-delà du cube de ±2 sections : aucune section candidate.
+        assert_eq!(
+            world.nearby_village_section_center(Pos::new(200, 101, 200)),
+            None
+        );
     }
 }

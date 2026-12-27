@@ -95,6 +95,24 @@ use crate::world::raid::{
     ominous_banner_meta, BadOmen, Difficulty, HeroOfTheVillage, RaidStatus, RaidWave,
     BAD_OMEN_DURATION_TICKS,
 };
+
+/// Contexte monde pour le tick des raids (`Raid.tick` : villages POI,
+/// déplacement du centre, résolution du point de spawn).
+struct AppRaidWorld<'a> {
+    world: std::sync::MutexGuard<'a, World>,
+}
+
+impl crate::world::raid::RaidWorld for AppRaidWorld<'_> {
+    fn raid_spawn_y(&self, x: i32, z: i32) -> Option<i32> {
+        self.world.raid_spawn_y(x, z)
+    }
+    fn is_village(&self, pos: Pos) -> bool {
+        self.world.is_village_at(pos)
+    }
+    fn nearby_village_section_center(&self, center: Pos) -> Option<Pos> {
+        self.world.nearby_village_section_center(center)
+    }
+}
 use crate::world::vehicle::{
     Boat, BoatKind, Minecart, MinecartKind, VehicleEvent, VehicleRef,
     PLAYER_MY_RIDING_OFFSET,
@@ -6562,8 +6580,17 @@ impl App {
             }
         }
 
-        // Vagues suivantes (délai de 300 ticks géré par `raid.rs`).
-        for (center, wave) in self.worlds.raids.tick_all() {
+        // Vagues suivantes (délai de 300 ticks géré par `raid.rs`) avec le
+        // contexte monde : villages POI, déplacement du centre et hauteur de
+        // spawn réelle (`AppRaidWorld`).
+        let waves = {
+            let Ok(world) = self.world.lock() else {
+                return;
+            };
+            let adapter = AppRaidWorld { world };
+            self.worlds.raids.tick_all_in(&adapter)
+        };
+        for (center, wave) in waves {
             let odds = self
                 .worlds
                 .raids
@@ -6747,10 +6774,19 @@ impl App {
         let seed = crate::entity::rand_int(&mut rng, u32::MAX - 1) as u64 + 1;
         self.rng = rng;
         let difficulty = Difficulty::from_u8(self.worlds.difficulty.min(3) as u8);
-        let wave = self
-            .worlds
-            .raids
-            .start_raid_with_difficulty(center, bad_omen_level, difficulty, seed)?;
+        let wave = {
+            let Ok(world) = self.world.lock() else {
+                return None;
+            };
+            let adapter = AppRaidWorld { world };
+            self.worlds.raids.start_raid_with_difficulty_in(
+                center,
+                bad_omen_level,
+                difficulty,
+                seed,
+                &adapter,
+            )?
+        };
         let odds = crate::world::raid::Raid::enchant_odds_for_level(
             bad_omen_level.min(crate::world::raid::MAX_BAD_OMEN_LEVEL),
         );
@@ -6780,12 +6816,14 @@ impl App {
         }
     }
 
-    /// Relaie la mort d'un villageois (défaite immédiate du raid).
+    /// Signale la mort d'un villageois près d'un raid actif.
+    ///
+    /// `Raid.tick` décide de la défaite à partir du village (POI) ; tuer un
+    /// villageois ne met plus le raid en `LOSS` immédiatement (écart historique
+    /// retiré).
     fn relay_raid_villager_death(&mut self, position: Vector3<f32>) {
-        if let Some(center) = self.nearest_active_raid_center(position) {
-            if self.worlds.raids.on_villager_killed_at(center) {
-                self.worlds.raid_events.push(RaidEvent::VillagerKilled);
-            }
+        if self.nearest_active_raid_center(position).is_some() {
+            self.worlds.raid_events.push(RaidEvent::VillagerKilled);
         }
     }
 
@@ -12420,6 +12458,7 @@ mod tests {
     #[test]
     fn raid_captain_carries_and_drops_ominous_banner() {
         let mut app = combat_app();
+        seed_village_at_player(&mut app);
         app.worlds.difficulty = 2; // NORMAL : un raid démarre
         app.worlds.bad_omen = 1;
         app.update_mobs();
@@ -12536,9 +12575,23 @@ mod tests {
         assert_eq!(app.worlds.bad_omen, 3);
     }
 
+    /// POI de village occupé (cloche/rassemblement) à la position du joueur :
+    /// `ServerLevel.isVillage(center)` rend le raid valide.
+    fn seed_village_at_player(app: &mut App) {
+        let p = app.player.unwrap().position;
+        let pos = Pos::new(
+            p.x.floor() as i32,
+            p.y.floor() as i32,
+            p.z.floor() as i32,
+        );
+        let mut world = app.world.lock().unwrap();
+        let _ = world.pois.add_default(pos, crate::world::poi::PoiType::Meeting);
+    }
+
     #[test]
     fn bad_omen_effect_triggers_raid_with_amplifier_plus_one() {
         let mut app = combat_app();
+        seed_village_at_player(&mut app);
         app.worlds.difficulty = 2; // NORMAL
         app.worlds.effects.add(crate::entity::effect::ActiveEffect {
             id: "minecraft:bad_omen".to_string(),
@@ -12565,6 +12618,7 @@ mod tests {
     fn disable_raids_and_peaceful_block_raid_start() {
         // `disableRaids` : le déclenchement est bloqué, Bad Omen conservé.
         let mut app = combat_app();
+        seed_village_at_player(&mut app);
         app.worlds.difficulty = 2;
         app.game_rules.set("disableRaids", 1);
         app.worlds.bad_omen = 1;
@@ -12592,6 +12646,7 @@ mod tests {
     #[test]
     fn raid_triggers_waves_and_ends_with_hero() {
         let mut app = combat_app();
+        seed_village_at_player(&mut app);
         app.worlds.difficulty = 2; // NORMAL
         // Bad Omen actif : le tick déclenche un raid au centre déterministe
         // (aucun village garanti dans le monde de test).

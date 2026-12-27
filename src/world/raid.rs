@@ -48,8 +48,12 @@
 //   remplit pendant l'attente.
 // - Victoire : après la dernière vague, `POST_RAID_TICKS` (40 ticks) puis
 //   `RaidStatus::Victory` (les héros reçoivent l'effet).
-// - Défaite : `on_villager_killed` (approximation applicative ; Vanilla passe
-//   en `LOSS` quand le centre n'est plus un village).
+// - Défaite : quand le centre n'est plus un village (`Raid.tick` : centre
+//   déplacé vers une section de village proche dans un cube de ±2 sections,
+//   sinon `LOSS` si des groupes sont apparus, `stop` sinon). Les raiders sont
+//   placés sur une colonne valide (`WORLD_SURFACE`, chunks chargés,
+//   `isSpawnPositionOk`) via [`RaidWorld`]. `on_villager_killed` reste une
+//   commodité de test/administration.
 // - `stop()` : raid inactif, retiré par `RaidManager::remove_finished`.
 //
 // ## Aléa
@@ -420,6 +424,42 @@ impl RaidRng {
 /// sont ajoutés par [`Raid::spawn_wave`] et retirés par
 /// [`Raid::on_illager_killed`]. L'application n'a donc pas à maintenir une
 /// seconde liste, mais reste libre d'ignorer ce champ si elle suit ses entités.
+
+/// Contexte monde consulté par le tick d'un raid (Vanilla `ServerLevel` :
+/// `getHeight(WORLD_SURFACE)`, `hasChunksAt`, `isSpawnPositionOk`,
+/// `isVillage`, `moveRaidCenterToNearbyVillageSection`).
+///
+/// Le module reste pur : les tests sans monde utilisent [`PureRaidWorld`]
+/// (hauteur du centre, village toujours présent, aucun déplacement).
+pub trait RaidWorld {
+    /// Hauteur de spawn valide pour une colonne `(x, z)` (`WORLD_SURFACE` +
+    /// chunks chargés + `isSpawnPositionOk`), ou `None`.
+    fn raid_spawn_y(&self, x: i32, z: i32) -> Option<i32>;
+    /// `ServerLevel.isVillage(BlockPos)`.
+    fn is_village(&self, pos: Pos) -> bool;
+    /// `Raid.moveRaidCenterToNearbyVillageSection` : centre de section d'un
+    /// village dans `SectionPos.cube(center, 2)`, le plus proche.
+    fn nearby_village_section_center(&self, center: Pos) -> Option<Pos>;
+}
+
+/// Monde factice des appels purs (`Raid::spawn_wave`, `Raid::tick`,
+/// `Raid::start`) : hauteur du centre, aucune perte faute de village.
+struct PureRaidWorld {
+    center_y: i32,
+}
+
+impl RaidWorld for PureRaidWorld {
+    fn raid_spawn_y(&self, _x: i32, _z: i32) -> Option<i32> {
+        Some(self.center_y)
+    }
+    fn is_village(&self, _pos: Pos) -> bool {
+        true
+    }
+    fn nearby_village_section_center(&self, _center: Pos) -> Option<Pos> {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Raid {
     /// Centre du village (position de bloc, généralement la cloche).
@@ -690,11 +730,19 @@ impl Raid {
     /// Renvoie `None` si le niveau de Bad Omen est 0 ou la difficulté
     /// paisible.
     pub fn start(&mut self) -> Option<RaidWave> {
+        let world = PureRaidWorld {
+            center_y: self.center.y,
+        };
+        self.start_in(&world)
+    }
+
+    /// [`Raid::start`] avec contexte monde (résolution du point de spawn).
+    pub fn start_in(&mut self, world: &dyn RaidWorld) -> Option<RaidWave> {
         if !self.begin() {
             return None;
         }
         self.pre_raid_ticks = 0;
-        self.spawn_wave()
+        self.spawn_wave_in(world)
     }
 
     /// Fait apparaître la prochaine vague sans attendre le délai.
@@ -704,6 +752,17 @@ impl Raid {
     /// apparaître. Utile aux tests et aux commandes d'administration ; le
     /// chemin normal est [`Raid::tick`].
     pub fn spawn_wave(&mut self) -> Option<RaidWave> {
+        let world = PureRaidWorld {
+            center_y: self.center.y,
+        };
+        self.spawn_wave_in(&world)
+    }
+
+    /// [`Raid::spawn_wave`] avec résolution du point de spawn dans le monde.
+    ///
+    /// `Raid.spawnWave` : jusqu'à 4 tentatives (`findRandomSpawnPos(k, 20)`,
+    /// `k = 0..=3`) ; si aucune colonne valide n'existe, `stop()`.
+    pub fn spawn_wave_in(&mut self, world: &dyn RaidWorld) -> Option<RaidWave> {
         if !self.started
             || self.stopped
             || self.status != RaidStatus::Ongoing
@@ -718,7 +777,17 @@ impl Raid {
 
         let wave_no = self.wave + 1;
         let bonus_wave = self.wave == self.num_groups && self.has_bonus_wave();
-        let spawn_pos = self.find_random_spawn_pos(0, 20);
+        let mut spawn_pos = None;
+        for attempt in 0..=3u32 {
+            if let Some(pos) = self.find_random_spawn_pos_in(attempt, 20, world) {
+                spawn_pos = Some(pos);
+                break;
+            }
+        }
+        let Some(spawn_pos) = spawn_pos else {
+            self.stop();
+            return None;
+        };
         let mut spawns = Vec::new();
         let mut passengers = Vec::new();
         let mut captain_assigned = false;
@@ -797,6 +866,15 @@ impl Raid {
     ///
     /// Renvoie la vague éventuellement créée.
     pub fn tick(&mut self) -> Option<RaidWave> {
+        let world = PureRaidWorld {
+            center_y: self.center.y,
+        };
+        self.tick_in(&world)
+    }
+
+    /// [`Raid::tick`] avec contexte monde : déplacement du centre vers un
+    /// village proche, défaite/arrêt hors village et spawn sur colonne valide.
+    pub fn tick_in(&mut self, world: &dyn RaidWorld) -> Option<RaidWave> {
         if self.stopped {
             return None;
         }
@@ -815,6 +893,23 @@ impl Raid {
             return None;
         }
 
+        // `Raid.tick` : hors village, rapprocher le centre d'une section de
+        // village dans un cube de ±2 sections ; s'il n'y en a toujours pas,
+        // défaite si des groupes sont apparus, arrêt sinon.
+        if !world.is_village(self.center) {
+            if let Some(center) = world.nearby_village_section_center(self.center) {
+                self.center = center;
+            }
+        }
+        if !world.is_village(self.center) {
+            if self.wave > 0 {
+                self.status = RaidStatus::Loss;
+            } else {
+                self.stop();
+            }
+            return None;
+        }
+
         self.ticks = self.ticks.saturating_add(1);
         if self.ticks >= RAID_TIMEOUT_TICKS {
             self.stop();
@@ -830,7 +925,7 @@ impl Raid {
                 self.pre_raid_ticks -= 1;
             }
             if self.pre_raid_ticks == 0 {
-                if let Some(wave) = self.spawn_wave() {
+                if let Some(wave) = self.spawn_wave_in(world) {
                     return Some(wave);
                 }
             }
@@ -1027,14 +1122,21 @@ impl Raid {
     }
 
     /// `Raid.findRandomSpawnPos` : angle aléatoire, rayon `32 * i` où
-    /// `i = 2` (tentative 0), `1` (tentative 1) ou `0` (tentative 2), plus un
-    /// jitter `nextInt(5)` sur X et Z. La hauteur est celle du centre (le
-    /// heightmap n'est pas disponible dans ce module pur).
-    fn find_random_spawn_pos(&mut self, attempt: u32, tries: u32) -> Pos {
+    /// `i = 2` (tentative 0), `1` (tentative 1), `0` (tentative 2), `-1`
+    /// (tentative 3), plus un jitter `nextInt(5)` sur X et Z. Chaque candidat
+    /// est résolu par le monde (`WORLD_SURFACE`, chunks chargés,
+    /// `isSpawnPositionOk`) ; en tentatives 0/1 la position ne doit pas être
+    /// dans un village (`!isVillage(blockpos) || attempt >= 2`).
+    fn find_random_spawn_pos_in(
+        &mut self,
+        attempt: u32,
+        tries: u32,
+        world: &dyn RaidWorld,
+    ) -> Option<Pos> {
         let factor = if attempt == 0 {
             2.0
         } else {
-            2.0 - attempt.min(2) as f32
+            2.0 - attempt as f32
         };
         for _ in 0..tries {
             let angle = self.position_rng.next_f32() * (PI * 2.0);
@@ -1042,16 +1144,16 @@ impl Raid {
                 + self.position_rng.next_i32(5);
             let dz = (angle.sin() * SPAWN_BASE_RADIUS * factor).floor() as i32
                 + self.position_rng.next_i32(5);
-            // Vanilla vérifie `hasChunksAt`/`isPositionEntityTicking` et
-            // `NaturalSpawner.isSpawnPositionOk` ; ce module pur n'a pas accès
-            // au monde et accepte donc la position calculée.
-            return Pos::new(
-                self.center.x.saturating_add(dx),
-                self.center.y,
-                self.center.z.saturating_add(dz),
-            );
+            let x = self.center.x.saturating_add(dx);
+            let z = self.center.z.saturating_add(dz);
+            if let Some(y) = world.raid_spawn_y(x, z) {
+                let pos = Pos::new(x, y, z);
+                if attempt >= 2 || !world.is_village(pos) {
+                    return Some(pos);
+                }
+            }
         }
-        self.center
+        None
     }
 
     fn remove_illager<F>(&mut self, mut predicate: F) -> bool
@@ -1395,6 +1497,22 @@ impl RaidManager {
         difficulty: Difficulty,
         seed: u64,
     ) -> Option<RaidWave> {
+        let world = PureRaidWorld {
+            center_y: center.y,
+        };
+        self.start_raid_with_difficulty_in(center, bad_omen_level, difficulty, seed, &world)
+    }
+
+    /// [`RaidManager::start_raid_with_difficulty`] avec contexte monde : la
+    /// vague 1 est placée sur une colonne valide (`Raid::start_in`).
+    pub fn start_raid_with_difficulty_in(
+        &mut self,
+        center: Pos,
+        bad_omen_level: u8,
+        difficulty: Difficulty,
+        seed: u64,
+        world: &dyn RaidWorld,
+    ) -> Option<RaidWave> {
         let key = chunk_key(center);
         if self
             .raids
@@ -1404,7 +1522,7 @@ impl RaidManager {
             return None;
         }
         let mut raid = Raid::new_with_difficulty(center, bad_omen_level, difficulty, seed);
-        let wave = raid.start()?;
+        let wave = raid.start_in(world)?;
         self.raids.insert(key, raid);
         Some(wave)
     }
@@ -1439,6 +1557,32 @@ impl RaidManager {
         for raid in self.raids.values_mut() {
             if let Some(wave) = raid.tick() {
                 waves.push((raid.center, wave));
+            }
+        }
+        waves.sort_by_key(|(center, _)| (center.x, center.y, center.z));
+        waves
+    }
+
+    /// [`RaidManager::tick_all`] avec contexte monde. Si
+    /// `moveRaidCenterToNearbyVillageSection` déplace le centre vers un autre
+    /// chunk, le raid est réindexé sous le chunk de son nouveau centre.
+    pub fn tick_all_in(&mut self, world: &dyn RaidWorld) -> Vec<(Pos, RaidWave)> {
+        let keys: Vec<(i32, i32)> = self.raids.keys().copied().collect();
+        let mut waves = Vec::new();
+        for key in keys {
+            let Some(raid) = self.raids.get_mut(&key) else {
+                continue;
+            };
+            let wave = raid.tick_in(world);
+            let center = raid.center;
+            let new_key = chunk_key(center);
+            if new_key != key {
+                if let Some(raid) = self.raids.remove(&key) {
+                    self.raids.insert(new_key, raid);
+                }
+            }
+            if let Some(wave) = wave {
+                waves.push((center, wave));
             }
         }
         waves.sort_by_key(|(center, _)| (center.x, center.y, center.z));
@@ -2186,6 +2330,122 @@ mod tests {
             let raid = Raid::new(Pos::new(0, 64, 0), level, 7);
             assert_eq!(raid.enchant_odds(), Raid::enchant_odds_for_level(level));
         }
+    }
+
+    /// Monde factice pour `RaidWorld` : hauteur fixe ou nulle par colonne,
+    /// village à un centre donné, déplacement optionnel vers un autre centre.
+    struct FakeRaiderWorld {
+        y: Option<i32>,
+        village: Option<Pos>,
+        moved_center: Option<Pos>,
+        spawn_calls: std::cell::Cell<usize>,
+        fail_first: usize,
+    }
+
+    impl RaidWorld for FakeRaiderWorld {
+        fn raid_spawn_y(&self, _x: i32, _z: i32) -> Option<i32> {
+            let call = self.spawn_calls.get() + 1;
+            self.spawn_calls.set(call);
+            if call <= self.fail_first {
+                None
+            } else {
+                self.y
+            }
+        }
+        fn is_village(&self, pos: Pos) -> bool {
+            self.village == Some(pos)
+        }
+        fn nearby_village_section_center(&self, _center: Pos) -> Option<Pos> {
+            self.moved_center
+        }
+    }
+
+    #[test]
+    fn spawn_wave_in_utilise_la_hauteur_du_monde_et_echoue_proprement() {
+        let center = Pos::new(0, 64, 0);
+        // Hauteur fournie par le monde : les raiders sont placés à y=73.
+        let world = FakeRaiderWorld {
+            y: Some(73),
+            village: None,
+            moved_center: None,
+            spawn_calls: std::cell::Cell::new(0),
+            fail_first: 0,
+        };
+        let mut raid = Raid::new(center, 1, 42);
+        let wave = raid.start_in(&world).expect("vague 1");
+        assert!(!wave.spawns.is_empty());
+        assert!(wave.spawns.iter().all(|s| s.pos.y == 73));
+        assert!(wave.passengers.iter().all(|s| s.pos.y == 73));
+
+        // Aucune colonne valide après 4 × 20 essais : le raid s'arrête.
+        let blocking = FakeRaiderWorld {
+            y: Some(73),
+            village: None,
+            moved_center: None,
+            spawn_calls: std::cell::Cell::new(0),
+            fail_first: 10_000,
+        };
+        let mut raid = Raid::new(center, 1, 42);
+        assert!(raid.start_in(&blocking).is_none());
+        assert!(raid.is_stopped());
+
+        // Échecs initiaux : le tirage de repli avance dans le RNG position.
+        let retry = FakeRaiderWorld {
+            y: Some(80),
+            village: None,
+            moved_center: None,
+            spawn_calls: std::cell::Cell::new(0),
+            fail_first: 3,
+        };
+        let mut raid = Raid::new(center, 1, 42);
+        let wave = raid.start_in(&retry).expect("vague après rejets");
+        assert!(wave.spawns.iter().all(|s| s.pos.y == 80));
+        assert_eq!(retry.spawn_calls.get(), 4);
+    }
+
+    #[test]
+    fn tick_in_deplace_vers_village_et_perd_hors_village() {
+        let center = Pos::new(0, 64, 0);
+        let moved = Pos::new(24, 72, 24);
+        // Centre hors village : déplacé vers la section de village proche.
+        let world = FakeRaiderWorld {
+            y: Some(72),
+            village: Some(moved),
+            moved_center: Some(moved),
+            spawn_calls: std::cell::Cell::new(0),
+            fail_first: 0,
+        };
+        let mut raid = Raid::new(center, 1, 7);
+        assert!(raid.begin());
+        raid.tick_in(&world);
+        assert_eq!(raid.center, moved);
+        assert_eq!(raid.status, RaidStatus::Ongoing);
+
+        // Plus aucun village : avant toute vague le raid s'arrête.
+        let empty = FakeRaiderWorld {
+            y: Some(64),
+            village: None,
+            moved_center: None,
+            spawn_calls: std::cell::Cell::new(0),
+            fail_first: 0,
+        };
+        let mut raid = Raid::new(center, 1, 7);
+        assert!(raid.start_in(&FakeRaiderWorld {
+            y: Some(64),
+            village: Some(center),
+            moved_center: None,
+            spawn_calls: std::cell::Cell::new(0),
+            fail_first: 0,
+        }).is_some());
+        assert!(raid.is_stopped() == false);
+        raid.tick_in(&empty);
+        assert_eq!(raid.status, RaidStatus::Loss, "groupes déjà apparus → défaite");
+
+        let mut fresh = Raid::new(center, 1, 7);
+        assert!(fresh.begin());
+        fresh.tick_in(&empty);
+        assert!(fresh.is_stopped());
+        assert_eq!(fresh.status, RaidStatus::Ongoing);
     }
 }
 

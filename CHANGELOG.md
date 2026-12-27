@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Raids : spawn sur la surface réelle et défaite liée au village
+- **Résolution du point de spawn** (`world/raid.rs` `RaidWorld`,
+  `Raid::spawn_wave_in`/`tick_in`/`start_in`, `world/world.rs`
+  `World::raid_spawn_y`) : `findRandomSpawnPos` tire jusqu'à 20 candidats par
+  tentative (0..=3, facteur `2 - k`, jitter `nextInt(5)`), chacun résolu
+  comme Vanilla : `hasChunksAt(±10)` (tous les chunks chargés),
+  `WORLD_SURFACE`, `isSpawnPositionOk(ON_GROUND)` (ou neige sous air), et
+  rejet des deux premières tentatives à l'intérieur d'un village
+  (`!isVillage(blockpos) || attempt >= 2`). Sans colonne valide le raid
+  s'arrête (`Raid.stop`). Les raiders ne sont plus enterrés au Y du centre.
+- **Village et défaite** (`World::is_village_at`,
+  `World::nearby_village_section_center`, `Raid::tick_in`) : approximation de
+  `ServerLevel.isVillage` par les POI de village (`home`/`meeting`/`job_site`)
+  de la section ou d'une section adjacente par une face ; hors village, le
+  centre est déplacé vers la section de village la plus proche dans un cube
+  de ±2 sections (`Raid.moveRaidCenterToNearbyVillageSection`), puis, s'il
+  n'est toujours pas dans un village : `LOSS` si des groupes sont apparus,
+  arrêt sinon. `RaidManager::tick_all_in` réindexe le raid si le centre change
+  de chunk. Tuer un villageois ne provoque plus de défaite immédiate.
+- **Câblage** (`app/mobs.rs` `AppRaidWorld`) : `tick_raids` et `start_raid_at`
+  utilisent le monde réel. Écart documenté : seuls les POI chargés de
+  `world.pois` comptent (pas de chargement à la demande ni de BFS > 1 section).
+- **Tests** : `spawn_wave_in_utilise_la_hauteur_du_monde_et_echoue_proprement`,
+  `tick_in_deplace_vers_village_et_perd_hors_village`,
+  `raid_spawn_et_village_suivent_les_poi_et_les_chunks` ; `world::raid` 28
+  verts, filtre `raid` 42 verts, `bad_omen` 5 verts.
+
 ### Table d'enchantement : graine joueur persistée, recomptage des bibliothèques et nouvelles offres
 - **`Player.XpSeed`** (`app/containers.rs` `ensure_enchantment_seed`,
   `container/enchanting.rs` `next_enchantment_seed`) : la table lit désormais la
