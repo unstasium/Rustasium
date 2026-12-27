@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Moteur : accès aux blocs/états/lumière sans divisions ni bornes redondantes
+- **Décomposition rapide des coordonnées** (`world/world.rs`,
+  `chunk_local_16`) : `get_state_world`, `get_block_world`, `get_light_world`,
+  `shadow_cell_world` et `block_state_light_world` remplacent
+  `div_euclid`/`rem_euclid(16)` par un décalage arithmétique et un masque
+  (`>> 4`, `& 15`, exact pour les coordonnées négatives), retournent tôt hors
+  bornes verticales sans verrouiller le chunk, et lisent la palette via les
+  accesseurs **déjà validés** (`state_in_bounds`, `block_in_bounds`,
+  `light_in_bounds`, `state_and_block_in_bounds`) au lieu de refaire les
+  contrôles de bornes à chaque appel.
+- **Balayage groupé** (`World::fill_states_box`, `Chunk::
+  state_at_index_in_bounds`) : la boucle interne parcourt les lignes `z` en
+  incrémentant l'index linéaire de `+16` (plus de `get_state` borné ni de
+  multiplication par voxel), avec écriture contiguë dans la sortie ; équivalence
+  exacte vérifiée par `fill_states_box_equivaut_get_state_world`.
+- **Mesure reproductible** (`bench_acces_bloc_monde`, `--ignored`) : sur la
+  même machine et 2 000 000 d'appels, `get_state_world` passe de 15,6 à
+  13,4 ns/appel (−14 %) et `get_block_world` de 14,5 à 12,9 ns/appel (−11 %).
+- **Tests** : `fill_states_box_equivaut_get_state_world`, `neighbor_borders_*`
+  (3 verts), `world::world::tests` verts.
+
 ### Persistance native : orbes d'expérience et blocs tombants dans `entities.json`
 - **Schéma** (`saves.rs`) : `SavedEntities` gagne `xp_orbs` (valeur, `count`,
   `health`, âge, position, vélocité, `on_ground`) et `falling_blocks`

@@ -803,6 +803,16 @@ impl Chunk {
         self.get_at(Self::index(x, y, z))
     }
 
+    /// État d'un **index linéaire** déjà validé (`0..VOXEL_COUNT`) : chemin
+    /// chaud des balayages groupés (`World::fill_states_box`) qui parcourent
+    /// une ligne en incrémentant l'index (pas de multiplication ni de bornes
+    /// par voxel).
+    #[inline]
+    pub(crate) fn state_at_index_in_bounds(&self, i: usize) -> u16 {
+        debug_assert!(i < VOXEL_COUNT);
+        self.get_at(i)
+    }
+
     /// Bloc d'une position locale **déjà validée** (`palette_blocks`).
     #[inline]
     pub(crate) fn block_in_bounds(&self, x: usize, y: usize, z: usize) -> u16 {

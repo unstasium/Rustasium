@@ -301,6 +301,15 @@ pub struct EggSpawn {
     pub home_pos: Option<(i32, i32, i32)>,
 }
 
+/// Décomposition rapide d'une coordonnée monde en `(chunk, local)` pour les
+/// chunks de 16 blocs : équivalent exact de `div_euclid(16)` / `rem_euclid(16)`
+/// (décalage arithmétique et masque, y compris pour les coordonnées négatives)
+/// sans division ni branche.
+#[inline]
+fn chunk_local_16(v: i32) -> (i32, usize) {
+    (v >> 4, (v & 15) as usize)
+}
+
 pub struct World {
     pub chunks: ChunkMap,
     /// Index des chunks dont la palette contient un bloc `end_portal` ou
@@ -2933,14 +2942,14 @@ impl World {
 
     /// Obtient un bloc en coordonnées monde (niveau **bloc**)
     pub fn get_block_world(&self, x: i32, y: i32, z: i32) -> u16 {
-        let chunk_x = x.div_euclid(CHUNK_SIZE_X as i32);
-        let chunk_z = z.div_euclid(CHUNK_SIZE_Z as i32);
-        let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
-        let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
-
+        if y < 0 || y as usize >= CHUNK_SIZE_Y {
+            return 0;
+        }
+        let (chunk_x, lx) = chunk_local_16(x);
+        let (chunk_z, lz) = chunk_local_16(z);
         if let Some(chunk_arc) = self.chunks.get(&(chunk_x, chunk_z)) {
             if let Ok(chunk) = chunk_arc.lock() {
-                return chunk.get_block(lx, y as usize, lz);
+                return chunk.block_in_bounds(lx, y as usize, lz);
             }
         }
         0
@@ -2949,14 +2958,14 @@ impl World {
     /// Obtient un **état** de bloc en coordonnées monde (0 = air si le chunk
     /// n'est pas chargé).
     pub fn get_state_world(&self, x: i32, y: i32, z: i32) -> u16 {
-        let chunk_x = x.div_euclid(CHUNK_SIZE_X as i32);
-        let chunk_z = z.div_euclid(CHUNK_SIZE_Z as i32);
-        let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
-        let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
-
+        if y < 0 || y as usize >= CHUNK_SIZE_Y {
+            return 0;
+        }
+        let (chunk_x, lx) = chunk_local_16(x);
+        let (chunk_z, lz) = chunk_local_16(z);
         if let Some(chunk_arc) = self.chunks.get(&(chunk_x, chunk_z)) {
             if let Ok(chunk) = chunk_arc.lock() {
-                return chunk.get_state(lx, y as usize, lz);
+                return chunk.state_in_bounds(lx, y as usize, lz);
             }
         }
         0
@@ -2986,10 +2995,10 @@ impl World {
         if y0 > y1 {
             return;
         }
-        let cx0 = min[0].div_euclid(CHUNK_SIZE_X as i32);
-        let cx1 = max[0].div_euclid(CHUNK_SIZE_X as i32);
-        let cz0 = min[2].div_euclid(CHUNK_SIZE_Z as i32);
-        let cz1 = max[2].div_euclid(CHUNK_SIZE_Z as i32);
+        let (cx0, _) = chunk_local_16(min[0]);
+        let (cx1, _) = chunk_local_16(max[0]);
+        let (cz0, _) = chunk_local_16(min[2]);
+        let (cz1, _) = chunk_local_16(max[2]);
         for cx in cx0..=cx1 {
             let x_start = (cx * CHUNK_SIZE_X as i32).max(min[0]);
             let x_end = ((cx + 1) * CHUNK_SIZE_X as i32 - 1).min(max[0]);
@@ -3002,15 +3011,24 @@ impl World {
                 };
                 let z_start = (cz * CHUNK_SIZE_Z as i32).max(min[2]);
                 let z_end = ((cz + 1) * CHUNK_SIZE_Z as i32 - 1).min(max[2]);
+                let lz_start = (z_start - cz * CHUNK_SIZE_Z as i32) as usize;
+                let z_count = (z_end - z_start + 1) as usize;
+                let out_z0 = (z_start - min[2]) as usize;
                 for x in x_start..=x_end {
                     let lx = (x - cx * CHUNK_SIZE_X as i32) as usize;
                     let out_x = (x - min[0]) as usize;
                     for y in y0..=y1 {
                         let ly = y as usize;
-                        let base = (out_x * ny + (y - min[1]) as usize) * nz;
-                        for z in z_start..=z_end {
-                            let lz = (z - cz * CHUNK_SIZE_Z as i32) as usize;
-                            out[base + (z - min[2]) as usize] = chunk.get_state(lx, ly, lz);
+                        let out_base =
+                            (out_x * ny + (y - min[1]) as usize) * nz + out_z0;
+                        // Index linéaire local `((y·16 + z)·16 + x)` : z avance
+                        // de +1 → +16 (pas de multiplication par voxel).
+                        let mut idx =
+                            (ly * CHUNK_SIZE_X + lz_start) * CHUNK_SIZE_X + lx;
+                        let dst = &mut out[out_base..out_base + z_count];
+                        for slot in dst {
+                            *slot = chunk.state_at_index_in_bounds(idx);
+                            idx += CHUNK_SIZE_X;
                         }
                     }
                 }
@@ -3027,13 +3045,11 @@ impl World {
         if y < 0 || y >= CHUNK_SIZE_Y as i32 {
             return FULL_SKY;
         }
-        let chunk_x = x.div_euclid(CHUNK_SIZE_X as i32);
-        let chunk_z = z.div_euclid(CHUNK_SIZE_Z as i32);
-        let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
-        let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+        let (chunk_x, lx) = chunk_local_16(x);
+        let (chunk_z, lz) = chunk_local_16(z);
         if let Some(chunk_arc) = self.chunks.get(&(chunk_x, chunk_z)) {
             if let Ok(chunk) = chunk_arc.lock() {
-                return chunk.get_light(lx, y as usize, lz);
+                return chunk.light_in_bounds(lx, y as usize, lz);
             }
         }
         FULL_SKY
@@ -3046,18 +3062,16 @@ impl World {
         if y < 0 || y as usize >= CHUNK_SIZE_Y {
             return None;
         }
-        let chunk_x = x.div_euclid(CHUNK_SIZE_X as i32);
-        let chunk_z = z.div_euclid(CHUNK_SIZE_Z as i32);
-        let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
-        let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+        let (chunk_x, lx) = chunk_local_16(x);
+        let (chunk_z, lz) = chunk_local_16(z);
         let chunk_arc = self.chunks.get(&(chunk_x, chunk_z))?;
         let chunk = chunk_arc.lock().ok()?;
         let below = if y == 0 {
             0
         } else {
-            chunk.get_state(lx, (y - 1) as usize, lz)
+            chunk.state_in_bounds(lx, (y - 1) as usize, lz)
         };
-        let light = chunk.get_light(lx, y as usize, lz);
+        let light = chunk.light_in_bounds(lx, y as usize, lz);
         Some((below, light))
     }
 
@@ -3069,18 +3083,17 @@ impl World {
     /// `FULL_SKY`, comme les accesseurs séparés.
     pub fn block_state_light_world(&self, x: i32, y: i32, z: i32) -> (u16, u16, u8) {
         use crate::world::chunk::light::FULL_SKY;
-        let chunk_x = x.div_euclid(CHUNK_SIZE_X as i32);
-        let chunk_z = z.div_euclid(CHUNK_SIZE_Z as i32);
-        let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
-        let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+        if y < 0 || y as usize >= CHUNK_SIZE_Y {
+            return (crate::world::chunk::BLOCK_AIR, 0, FULL_SKY);
+        }
+        let (chunk_x, lx) = chunk_local_16(x);
+        let (chunk_z, lz) = chunk_local_16(z);
         if let Some(chunk_arc) = self.chunks.get(&(chunk_x, chunk_z)) {
             if let Ok(chunk) = chunk_arc.lock() {
-                if y >= 0 && (y as usize) < CHUNK_SIZE_Y {
-                    let (state, block) = chunk.get_state_and_block(lx, y as usize, lz);
-                    let light = chunk.get_light(lx, y as usize, lz);
-                    return (block, state, light);
-                }
-                return (crate::world::chunk::BLOCK_AIR, 0, FULL_SKY);
+                let (state, block) =
+                    chunk.state_and_block_in_bounds(lx, y as usize, lz);
+                let light = chunk.light_in_bounds(lx, y as usize, lz);
+                return (block, state, light);
             }
         }
         (crate::world::chunk::BLOCK_AIR, 0, FULL_SKY)
