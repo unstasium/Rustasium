@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Moteur chargement : `Chunk::from_states` par table dense réutilisée (×2,0)
+- **`world::chunk::Chunk::from_states`** : la construction de palette depuis
+  98 304 états n'utilise plus de `HashMap` par voxel. Une table d'identités
+  dense `u16 → index` (65 536 entrées `u32`, estampille de génération 16 bits)
+  vit en `thread_local` par worker et est recyclée d'un chunk à l'autre (purge
+  complète à la 65 535ᵉ génération) ; la table `état → index` de `set_state`
+  est ensuite construite depuis la seule palette finale (8 bits ou 16 bits),
+  au lieu d'un second `HashMap` intermédiaire.
+- **Mesure reproductible** (`bench_palette_chunk`, profil test) :
+  `from_states` sur un chunk réel de 98 304 états passe de **0,55 ms à 0,28
+  ms/opération** (×1,96) ; `set_state` reste à ~15 ns/édition.
+- **Tests** : `world::chunk::tests` **13 passés** (1 ignoré, bench), dont
+  `from_states_builds_palette_and_16bit` (palette 8 bits, bascule 16 bits,
+  unicité, air en index 0).
+
 ### Moteur : voyage de portail chargé en arrière-plan (fin du gel de 2–4 s)
 - **Chargement asynchrone des dimensions** (`app/session.rs`, `app/frame.rs`,
   `main.rs`) : `try_portal_travel` ne bloque plus le thread de rendu. Après

@@ -458,37 +458,59 @@ impl Chunk {
             states.len()
         );
 
-        // Une seule passe : la palette et les indices sont écrits ensemble
-        // (évite un second parcours de 98 304 états avec `HashMap` par voxel).
-        let mut unique: PaletteIndex16 =
-            PaletteIndex16::with_capacity_and_hasher(64, Default::default());
-        let mut palette: Vec<u16> = Vec::with_capacity(64);
-        let mut palette_blocks: Vec<u16> = Vec::with_capacity(64);
-        unique.insert(BLOCK_AIR, 0);
-        palette.push(BLOCK_AIR);
-        palette_blocks.push(crate::world::block::block_of_state(BLOCK_AIR));
-        let mut indices = vec![0u8; VOXEL_COUNT];
-        let mut indices16: Option<Vec<u16>> = None;
-        let mut section_non_air = 0u32;
-        let mut section_non_air_counts = [0u16; 32];
-        for (sy, count) in section_non_air_counts
-            .iter_mut()
-            .enumerate()
-            .take(VOXEL_COUNT / 4096)
-        {
-            let base = sy * 4096;
-            let mut non_air = 0u16;
-            let mut any = false;
-            for i in base..base + 4096 {
-                let state = states[i];
-                let idx = match unique.get(&state) {
-                    Some(&idx) => idx,
-                    None => {
+        // Passe unique : table dense `état -> index` réutilisée par thread
+        // (génération estampillée sur 16 bits) au lieu d'un `HashMap` par
+        // voxel — ~98 304 divisions/hachages supprimées par chunk.
+        struct StateLookup {
+            slots: Vec<u32>,
+            generation: u16,
+        }
+        thread_local! {
+            static LOOKUP: std::cell::RefCell<StateLookup> = std::cell::RefCell::new(
+                StateLookup { slots: vec![0u32; 1 << 16], generation: 0 }
+            );
+        }
+        LOOKUP.with(|cell| {
+            let mut lookup = cell.borrow_mut();
+            let generation = if lookup.generation == u16::MAX {
+                lookup.slots.fill(0);
+                1u16
+            } else {
+                lookup.generation + 1
+            };
+            lookup.generation = generation;
+            let gen_tag = (generation as u32) << 16;
+            let slots = &mut lookup.slots;
+
+            let mut palette: Vec<u16> = Vec::with_capacity(32);
+            let mut palette_blocks: Vec<u16> = Vec::with_capacity(32);
+            palette.push(BLOCK_AIR);
+            palette_blocks.push(crate::world::block::block_of_state(BLOCK_AIR));
+            slots[BLOCK_AIR as usize] = gen_tag;
+            let mut indices = vec![0u8; VOXEL_COUNT];
+            let mut indices16: Option<Vec<u16>> = None;
+            let mut section_non_air = 0u32;
+            let mut section_non_air_counts = [0u16; 32];
+            for (sy, count) in section_non_air_counts
+                .iter_mut()
+                .enumerate()
+                .take(VOXEL_COUNT / 4096)
+            {
+                let base = sy * 4096;
+                let mut non_air = 0u16;
+                let mut any = false;
+                for i in base..base + 4096 {
+                    let state = states[i];
+                    let mut entry = slots[state as usize];
+                    let idx = if entry >> 16 == generation as u32 {
+                        (entry & 0xFFFF) as u16
+                    } else {
                         let idx = palette.len() as u16;
                         palette.push(state);
                         let block = crate::world::block::block_of_state(state);
                         palette_blocks.push(block);
-                        unique.insert(state, idx);
+                        entry = gen_tag | idx as u32;
+                        slots[state as usize] = entry;
                         // Dépassement de la palette 8 bits : bascule vers des
                         // indices 16 bits en conservant le préfixe déjà écrit.
                         if indices16.is_none() && palette.len() > u8::MAX as usize + 1 {
@@ -500,61 +522,65 @@ impl Chunk {
                             indices = Vec::new();
                         }
                         idx
+                    };
+                    if let Some(v) = indices16.as_mut() {
+                        v[i] = idx;
+                    } else {
+                        indices[i] = idx as u8;
                     }
-                };
-                if let Some(v) = indices16.as_mut() {
-                    v[i] = idx;
-                } else {
-                    indices[i] = idx as u8;
+                    if palette_blocks[idx as usize] != 0 {
+                        non_air = non_air.saturating_add(1);
+                        any = true;
+                    }
                 }
-                if palette_blocks[idx as usize] != 0 {
-                    non_air = non_air.saturating_add(1);
-                    any = true;
+                *count = non_air;
+                if any {
+                    section_non_air |= 1u32 << sy;
                 }
             }
-            *count = non_air;
-            if any {
-                section_non_air |= 1u32 << sy;
-            }
-        }
-        let use16 = indices16.is_some();
-        let (palette_index, palette_index16) = if use16 {
-            (PaletteIndex8::default(), unique)
-        } else {
-            (
-                unique
-                    .into_iter()
-                    .map(|(state, idx)| (state, idx as u8))
-                    .collect(),
-                PaletteIndex16::default(),
-            )
-        };
+            let use16 = indices16.is_some();
+            let (palette_index, palette_index16) = if use16 {
+                let table: PaletteIndex16 = palette
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &state)| (state, i as u16))
+                    .collect();
+                (PaletteIndex8::default(), table)
+            } else {
+                let table: PaletteIndex8 = palette
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &state)| (state, i as u8))
+                    .collect();
+                (table, PaletteIndex16::default())
+            };
 
-        Self {
-            palette,
-            palette_blocks,
-            palette_index,
-            indices,
-            indices16,
-            palette_index16,
-            section_non_air,
-            section_non_air_counts,
-            rt_section_known: [0; 2],
-            rt_section_candidates: [0; 2],
-            light: vec![0u8; VOXEL_COUNT].into_boxed_slice(),
-            light_init: false,
-            light_stale: false,
-            chunk_x,
-            chunk_z,
-            dirty: true,
-            java: None,
-            cauldron_cache: None,
-            structure_entity_spawns: Vec::new(),
-            structure_item_spawns: Vec::new(),
-            structure_template_entity_spawns: Vec::new(),
-            pending_end_gateways: Vec::new(),
-            biome_overrides: HashMap::new(),
-        }
+            Self {
+                palette,
+                palette_blocks,
+                palette_index,
+                indices,
+                indices16,
+                palette_index16,
+                section_non_air,
+                section_non_air_counts,
+                rt_section_known: [0; 2],
+                rt_section_candidates: [0; 2],
+                light: vec![0u8; VOXEL_COUNT].into_boxed_slice(),
+                light_init: false,
+                light_stale: false,
+                chunk_x,
+                chunk_z,
+                dirty: true,
+                java: None,
+                cauldron_cache: None,
+                structure_entity_spawns: Vec::new(),
+                structure_item_spawns: Vec::new(),
+                structure_template_entity_spawns: Vec::new(),
+                pending_end_gateways: Vec::new(),
+                biome_overrides: HashMap::new(),
+            }
+        })
     }
 
     /// Surcharge de biome d'une cellule quart **locale** (`qx`/`qz` dans
