@@ -116,6 +116,10 @@ pub struct NoiseGeneratorSettings {
     pub aquifers_enabled: bool,
     pub ore_veins_enabled: bool,
     pub use_legacy_random_source: bool,
+    /// `NoiseGeneratorSettings.disableMobGeneration()` (JSON
+    /// `disable_mob_generation`, vrai pour l'End) : coupe
+    /// `ChunkGenerator.spawnOriginalMobs` à la génération du chunk.
+    pub disable_mob_generation: bool,
     pub default_block: String,
     pub default_fluid: String,
     pub spawn_target: Vec<ParameterPoint>,
@@ -190,6 +194,10 @@ impl NoiseGeneratorSettings {
                 .unwrap_or(true),
             use_legacy_random_source: json
                 .get("legacy_random_source")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            disable_mob_generation: json
+                .get("disable_mob_generation")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
             default_block: name_of("default_block")?,

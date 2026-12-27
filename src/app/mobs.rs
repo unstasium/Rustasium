@@ -384,6 +384,9 @@ impl App {
         // la déduplication de `spawn_pending_village_villagers` évite les
         // doublons.
         self.spawn_pending_structure_entities();
+        // `ChunkStatus.SPAWN` : créatures nées avec la génération des chunks
+        // (vaches, moutons, chevaux…) — indépendantes de `doMobSpawning`.
+        self.spawn_pending_initial_mobs();
         // Villages : les chunks chargés depuis le dernier tick ont mis leurs
         // starts en attente (`World::register_village_chunk`). On les
         // instancie avant le cycle de spawn naturel (les villageois sont
@@ -4821,6 +4824,50 @@ impl App {
         }
         self.rng = rng;
         out
+    }
+
+    /// Instancie les créatures initiales de génération de chunk
+    /// (`ChunkStatus.SPAWN`, `NaturalSpawner.spawnMobsForChunkGeneration`) :
+    /// retire la file du monde et crée chaque `Mob` avec sa position, son lacet,
+    /// son âge (`AgeableMob` bébé 5 %, lapin/renard) et sa variante de biome.
+    /// Indépendant de `doMobSpawning` (comme la génération Vanilla).
+    pub fn spawn_pending_initial_mobs(&mut self) -> usize {
+        let spawns = match self.world.lock() {
+            Ok(mut world) => world.drain_pending_initial_mob_spawns(),
+            Err(_) => return 0,
+        };
+        if spawns.is_empty() {
+            return 0;
+        }
+        let mut rng = self.rng;
+        let mut spawned = 0usize;
+        for s in spawns {
+            let position = Vector3::new(s.position.0, s.position.1, s.position.2);
+            let mut mob = Mob::new(s.kind, position, &mut rng);
+            mob.yaw = s.yaw;
+            mob.prev_yaw = s.yaw;
+            mob.head_yaw = s.yaw;
+            mob.prev_head_yaw = s.yaw;
+            if s.baby {
+                mob.set_baby(true);
+            }
+            if let Some(v) = s.rabbit_variant {
+                mob.variants.rabbit = Some(v);
+            }
+            if let Some(v) = s.fox_variant {
+                mob.variants.fox = Some(v);
+                mob.fox_refresh_target_selector();
+            }
+            if let Some(v) = s.frog_variant {
+                if let Some(st) = mob.frog.as_mut() {
+                    st.variant = v;
+                }
+            }
+            self.mobs.push(mob);
+            spawned += 1;
+        }
+        self.rng = rng;
+        spawned
     }
 
     /// Instancie les entités et objets repères des structures générées
@@ -16483,6 +16530,60 @@ mod tests {
             "turtle_egg",
             "sans mobGriefing, l'œuf reste en place"
         );
+    }
+
+    /// `spawn_pending_initial_mobs` : crée les mobs du `ChunkStatus.SPAWN` avec
+    /// leur âge/variantes et vide la file du monde.
+    #[test]
+    fn app_spawn_pending_initial_mobs_applique_age_et_variantes() {
+        use crate::entity::drops::FrogVariant;
+        use crate::entity::registry::MobKind;
+        use crate::entity::spawn::InitialMobSpawn;
+        use crate::render::entity::variants::{FoxVariant, RabbitVariant};
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut app = App::new();
+        app.audio = None;
+        app.mobs.clear();
+        {
+            let mut world = app.world.lock().unwrap();
+            world.push_initial_mob_spawn_for_test(InitialMobSpawn {
+                kind: MobKind::Rabbit,
+                position: (12.0, 65.0, -20.0),
+                yaw: 123.0,
+                baby: true,
+                rabbit_variant: Some(RabbitVariant::Gold),
+                fox_variant: None,
+                frog_variant: None,
+            });
+            world.push_initial_mob_spawn_for_test(InitialMobSpawn {
+                kind: MobKind::Fox,
+                position: (4.0, 65.0, -28.0),
+                yaw: 0.0,
+                baby: false,
+                rabbit_variant: None,
+                fox_variant: Some(FoxVariant::Snow),
+                frog_variant: None,
+            });
+            world.push_initial_mob_spawn_for_test(InitialMobSpawn {
+                kind: MobKind::Frog,
+                position: (5.0, 65.0, -29.0),
+                yaw: 45.0,
+                baby: false,
+                rabbit_variant: None,
+                fox_variant: None,
+                frog_variant: Some(FrogVariant::Warm),
+            });
+        }
+        assert_eq!(app.spawn_pending_initial_mobs(), 3);
+        assert_eq!(app.spawn_pending_initial_mobs(), 0, "file vide");
+        let rabbit = app.mobs.iter().find(|m| m.kind == MobKind::Rabbit).unwrap();
+        assert!(rabbit.baby, "lapin bébé");
+        assert_eq!(rabbit.variants.rabbit, Some(RabbitVariant::Gold));
+        assert!((rabbit.yaw - 123.0).abs() < 1e-4);
+        let fox = app.mobs.iter().find(|m| m.kind == MobKind::Fox).unwrap();
+        assert_eq!(fox.variants.fox, Some(FoxVariant::Snow));
+        let frog = app.mobs.iter().find(|m| m.kind == MobKind::Frog).unwrap();
+        assert_eq!(frog.frog.as_ref().map(|f| f.variant), Some(FrogVariant::Warm));
     }
 
 }

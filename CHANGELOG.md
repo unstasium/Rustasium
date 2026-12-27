@@ -1,5 +1,48 @@
 ## [Unreleased]
 
+### Génération de monde : créatures initiales de chunk (`spawnMobsForChunkGeneration`)
+- **`entity::spawn::initial_mob_spawns_for_chunk`** : portage fidèle de
+  `NoiseBasedChunkGenerator.spawnOriginalMobs` / `NaturalSpawner.
+  spawnMobsForChunkGeneration` (`ChunkStatus.SPAWN`, 1.20.1). Tirage des
+  groupes avec le `WorldgenRandom` Legacy re-semencé par
+  `setDecorationSeed(graine, minX, minZ)`, boucle `while nextFloat() <
+  creature_spawn_probability`, tirage pondéré dans `spawners.creature` du
+  biome (`creature_spawn_probability` désormais parsé dans
+  `world::gen::biome::Biome`, défaut 0,1), groupe `minCount..=maxCount`,
+  marche aléatoire `±5`/4 tentatives par membre avec retour dans le chunk
+  (`j1`/`k1`), hauteur `MOTION_BLOCKING_NO_LEAVES` (+ descente sous toit du
+  Nether), clamp horizontal `width/2`, règles de placement/blocs du profil
+  (`ON_GROUND`/`IN_LAVA`, `Strider.checkStriderSpawnRules` sur toute la
+  colonne de lave), puis `finalizeSpawn` : bébés `AgeableMob` 5 % à partir
+  du 2ᵉ membre, lapin 100 % + variante de biome, renard `FoxGroupData`
+  (bébé à partir du 3ᵉ), variante de grenouille. Flux de finalisation
+  séparé (équivalent `ServerLevel.random`) pour ne pas perturber la
+  séquence des positions.
+- **Moteur/monde** : `NoiseGeneratorSettings::disable_mob_generation` parsé
+  (`disable_mob_generation`, vrai pour l'End → aucune créature) ;
+  `World::spawn_initial_mobs_for_chunk` appelé après la décoration
+  synchrone et asynchrone (`finish_decoration`), file
+  `pending_initial_mob_spawns` drainée par
+  `App::spawn_pending_initial_mobs` dans `update_mobs` (indépendant de
+  `doMobSpawning`, comme la génération Vanilla) avec application du lacet,
+  de l'âge et des variantes ; exclus pour les mondes Java/dimensions
+  custom/superflat.
+- **Écarts documentés** : lumière de surface supposée 15 (les créatures ne
+  naissent qu'au sommet `MOTION_BLOCKING_NO_LEAVES` ; pas de test de
+  luminosité/biome secondaire) ; `isPathfindable(LAND)` approché par
+  `is_passable` hors lave ; `finalizeSpawn` des variantes utilise un flux
+  Legacy déterministe dérivé de la graine de décoration au lieu du
+  `ServerLevel.random` non déterministe ; groupes `FoxGroupData`/
+  `RabbitGroupData` réduits aux règles d'âge et de variante (pas de
+  `SpawnGroupData` partagé entre entités d'un même groupe au-delà) ;
+  génération initiale non rejouée pour un chunk importé/chargé depuis une
+  sauvegarde.
+- **Tests** : `entity::spawn` **30 passés** (nouveau
+  `creatures_initiales_du_chunk_plaines`), `app::mobs` **111 passés**
+  (1 ignoré ; nouveau
+  `app_spawn_pending_initial_mobs_applique_age_et_variantes`),
+  `world::gen::tests` **167 passés** (5 ignorés).
+
 ### Échafaudage : stabilité, waterlogging, chute et collision contextuelle (`ScaffoldingBlock`)
 - **`world::block::scaffolding`** : portage fidèle de `ScaffoldingBlock` 1.20.1 —
   `getDistance` (`distance` 0..7 depuis le dessous rigide ou les voisins

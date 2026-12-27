@@ -893,6 +893,10 @@ pub struct World {
     /// d'instanciation par l'app (NBT complet, position exacte, rotation).
     pending_structure_template_spawns:
         Vec<crate::world::gen::structure::StructureEntitySpawn>,
+    /// Créatures initiales nées avec la génération/décoration d'un chunk
+    /// (`ChunkStatus.SPAWN` → `spawnMobsForChunkGeneration`), en attente
+    /// d'instanciation par l'app.
+    pending_initial_mob_spawns: Vec<crate::entity::spawn::InitialMobSpawn>,
     /// Starts de village déjà mis en attente/instanciés (dédup reload/régén).
     village_starts_seen: HashSet<(i32, i32)>,
     /// Chunks dont les POI de village ont déjà été scannés (dédup).
@@ -1089,6 +1093,7 @@ impl World {
             pending_structure_entity_spawns: Vec::new(),
             pending_structure_item_spawns: Vec::new(),
             pending_structure_template_spawns: Vec::new(),
+            pending_initial_mob_spawns: Vec::new(),
             village_starts_seen: HashSet::new(),
             village_chunks_scanned: HashSet::new(),
         }
@@ -1819,6 +1824,65 @@ impl World {
         std::mem::take(&mut self.pending_structure_template_spawns)
     }
 
+    /// Retire et renvoie les créatures initiales de génération de chunk en
+    /// attente (`ChunkStatus.SPAWN`).
+    pub fn drain_pending_initial_mob_spawns(
+        &mut self,
+    ) -> Vec<crate::entity::spawn::InitialMobSpawn> {
+        std::mem::take(&mut self.pending_initial_mob_spawns)
+    }
+
+    /// File une créature initiale (usage des tests de l'app : le chemin réel
+    /// est `spawn_initial_mobs_for_chunk`).
+    #[cfg(test)]
+    pub(crate) fn push_initial_mob_spawn_for_test(
+        &mut self,
+        spawn: crate::entity::spawn::InitialMobSpawn,
+    ) {
+        self.pending_initial_mob_spawns.push(spawn);
+    }
+
+    /// `ChunkStatus.SPAWN` (Overworld/Nether natif, hors superflat/Java) :
+    /// génère les créatures initiales du chunk `key` désormais décoré
+    /// (`NoiseBasedChunkGenerator.spawnOriginalMobs` →
+    /// `NaturalSpawner.spawnMobsForChunkGeneration`) et les met en file pour
+    /// l'app. Ne fait rien si `disable_mob_generation` (End) ou si le biome
+    /// n'a pas de créatures.
+    pub(crate) fn spawn_initial_mobs_for_chunk(&mut self, key: ChunkKey) {
+        if self.java_world.is_some() || self.superflat || self.custom_dimension {
+            return;
+        }
+        let seed = self.generator.seed();
+        let dimension = self.dimension;
+        let Some(generator) = crate::world::gen::world_gen_rc_dim(seed, dimension) else {
+            return;
+        };
+        if generator.gen_settings.disable_mob_generation {
+            return;
+        }
+        let min_x = key.0 * CHUNK_SIZE_X as i32;
+        let min_z = key.1 * CHUNK_SIZE_Z as i32;
+        let max_y = generator.settings.min_y + generator.settings.height;
+        let biome_id = generator.biome_at(min_x, max_y - 1, min_z);
+        let Some(biome) = crate::world::gen::biome::biome(biome_id) else {
+            return;
+        };
+        let Some(arc) = self.chunks.get(&key).cloned() else {
+            return;
+        };
+        let spawns = {
+            let Ok(chunk) = arc.lock() else {
+                return;
+            };
+            crate::entity::spawn::initial_mob_spawns_for_chunk(
+                &chunk, seed, dimension, biome,
+            )
+        };
+        if !spawns.is_empty() {
+            self.pending_initial_mob_spawns.extend(spawns);
+        }
+    }
+
     /// Vide les spawns d'entités/objets de structures portés par le chunk
     /// `key` dans les files d'attente du monde. Idempotent : les vecteurs du
     /// chunk sont drainés, un second appel ne duplique rien.
@@ -2394,6 +2458,7 @@ impl World {
         // dépendre du budget du balayage.
         self.mark_chunk_sections_dirty(key);
         crate::world::block_entity::end_gateway::adopt_pending_gateways_around(self, key);
+        self.spawn_initial_mobs_for_chunk(key);
         for &k in written {
             if !self.chunks.contains_key(&k) {
                 continue;
@@ -2553,6 +2618,8 @@ impl World {
                     crate::world::block_entity::end_gateway::adopt_pending_gateways_around(
                         self, key,
                     );
+                    // `ChunkStatus.SPAWN` : créatures initiales du chunk.
+                    self.spawn_initial_mobs_for_chunk(key);
                 }
             }
         }

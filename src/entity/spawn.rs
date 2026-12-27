@@ -89,9 +89,10 @@ use serde_json::Value;
 
 use crate::physics::collision::is_passable;
 use crate::world::chunk::{
-    BLOCK_AIR, BLOCK_DIRT, BLOCK_GRASS_BLOCK, BLOCK_LAVA, BLOCK_SAND, BLOCK_SNOW, BLOCK_SNOW_BLOCK,
-    BLOCK_STONE, BLOCK_WATER, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z,
+    Chunk, BLOCK_AIR, BLOCK_DIRT, BLOCK_GRASS_BLOCK, BLOCK_LAVA, BLOCK_SAND, BLOCK_SNOW,
+    BLOCK_SNOW_BLOCK, BLOCK_STONE, BLOCK_WATER, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z,
 };
+use crate::world::gen::rng::LegacyRandomSource;
 use crate::world::gen::biome::Biome;
 use crate::world::gen::dimension::Dimension;
 use crate::world::world::World;
@@ -962,6 +963,407 @@ pub fn spawn_profile(kind: MobKind) -> Option<SpawnProfile> {
         // `Mule` (croisement), `Giant` (inutilisé en Vanilla).
         _ => None,
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Génération initiale des créatures avec le chunk
+// (`ChunkStatus.SPAWN` → `ChunkGenerator.spawnOriginalMobs` →
+// `NaturalSpawner.spawnMobsForChunkGeneration`, 1.20.1)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Une créature née avec la génération du chunk (`spawnMobsForChunkGeneration`).
+///
+/// Les positions sont **locales au monde moteur** (`y` 0..383, comme les
+/// entités de structures et les spawns de mobs) ; `x`/`z` sont des coordonnées
+/// monde. `yaw` est celui tiré par `Entity.moveTo(..., random.nextFloat()*360)`.
+/// Les variantes sont déjà résolues avec le flux `finalizeSpawn` (le
+/// `ServerLevel.random` de Vanilla) pour que l'app n'ait qu'à construire le
+/// `Mob` et appliquer les champs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InitialMobSpawn {
+    pub kind: MobKind,
+    pub position: (f32, f32, f32),
+    pub yaw: f32,
+    pub baby: bool,
+    pub rabbit_variant: Option<RabbitVariant>,
+    pub fox_variant: Option<FoxVariant>,
+    pub frog_variant: Option<FrogVariant>,
+}
+
+/// Bloc d'un chunk en coordonnées **monde** ; hors du chunk, air (contrat
+/// `WorldGenRegion` mono-chunk de `ChunkStatus.SPAWN`).
+fn chunk_block_at(chunk: &Chunk, min_x: i32, min_z: i32, x: i32, y: i32, z: i32) -> u16 {
+    if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+        return BLOCK_AIR;
+    }
+    let lx = x - min_x;
+    let lz = z - min_z;
+    if !(0..CHUNK_SIZE_X as i32).contains(&lx) || !(0..CHUNK_SIZE_Z as i32).contains(&lz) {
+        return BLOCK_AIR;
+    }
+    chunk.get_block(lx as usize, y as usize, lz as usize)
+}
+
+/// `BlockState.isPathfindable(..., LAND)` simplifié : non plein
+/// (`!collision_shape_full`), la lave restant non pathfindable
+/// (`LiquidBlock.isPathfindable`).
+fn pathfindable_land(block: u16) -> bool {
+    block != BLOCK_LAVA && is_passable(block)
+}
+
+/// `BlockState.isCollisionShapeFullBlock` simplifié pour le heightmap
+/// `MOTION_BLOCKING_NO_LEAVES` : solide ou fluide, hors feuilles.
+fn is_motion_blocking_no_leaves(block: u16) -> bool {
+    let fluid = crate::minecraft_data::is_fluid(block);
+    let solid = Chunk::is_solid(block);
+    let leaves = crate::minecraft_data::block_name(block).ends_with("_leaves");
+    (solid || fluid) && !leaves
+}
+
+/// `NaturalSpawner.getTopNonCollidingPos(region, type, x, z)` sur le chunk
+/// central. Renvoie une ordonnée **locale** (`y` moteur).
+fn chunk_top_non_colliding_pos(
+    chunk: &Chunk,
+    min_x: i32,
+    min_z: i32,
+    kind: MobKind,
+    dimension: Dimension,
+    x: i32,
+    z: i32,
+) -> i32 {
+    // `Heightmap.getFirstAvailable` : premier y libre au-dessus du plus haut
+    // bloc `MOTION_BLOCKING_NO_LEAVES` (y local).
+    let mut height = 0i32;
+    if (0..CHUNK_SIZE_X as i32).contains(&(x - min_x))
+        && (0..CHUNK_SIZE_Z as i32).contains(&(z - min_z))
+    {
+        let lx = (x - min_x) as usize;
+        let lz = (z - min_z) as usize;
+        for y in (0..CHUNK_SIZE_Y as i32).rev() {
+            let block = chunk.get_block(lx, y as usize, lz);
+            if is_motion_blocking_no_leaves(block) {
+                height = y + 1;
+                break;
+            }
+        }
+    }
+    let mut y = height;
+    // `DimensionType.hasCeiling()` : Nether (le toit de bedrock est ignoré en
+    // descendant d'abord jusqu'au premier bloc non-air puis jusqu'au premier
+    // bloc non-air sous le toit, comme `NaturalSpawner.getTopNonCollidingPos`).
+    if dimension == Dimension::Nether {
+        loop {
+            y -= 1;
+            if y <= 0 || chunk_block_at(chunk, min_x, min_z, x, y, z) != BLOCK_AIR {
+                break;
+            }
+        }
+        loop {
+            y -= 1;
+            if y <= 0 {
+                break;
+            }
+            let block = chunk_block_at(chunk, min_x, min_z, x, y, z);
+            if block != BLOCK_AIR {
+                break;
+            }
+        }
+        y = y.max(0);
+    }
+    if spawn_profile(kind).map(|p| p.placement) == Some(SpawnPlacement::OnGround) {
+        let below = y - 1;
+        if below >= 0 {
+            let b = chunk_block_at(chunk, min_x, min_z, x, below, z);
+            if pathfindable_land(b) {
+                return below;
+            }
+        }
+    }
+    y
+}
+
+/// `NaturalSpawner.isSpawnPositionOk` + `noCollision` sur le chunk.
+fn chunk_spawn_position_ok(
+    chunk: &Chunk,
+    min_x: i32,
+    min_z: i32,
+    kind: MobKind,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    let Some(profile) = spawn_profile(kind) else {
+        return false;
+    };
+    // `LevelReader.getWorldBorder().isWithinBounds` : pas de bordure ici (le
+    // monde sans bordure ne restreint rien), bornes verticales seulement.
+    if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+        return false;
+    }
+    let block_at = |xx: i32, yy: i32, zz: i32| {
+        chunk_block_at(chunk, min_x, min_z, xx, yy, zz)
+    };
+    let pos_block = block_at(x, y, z);
+    match profile.placement {
+        SpawnPlacement::OnGround => {
+            let below = block_at(x, y - 1, z);
+            if is_passable(below) || !profile.ground.allows(below) {
+                return false;
+            }
+            if !is_empty_spawn_block(pos_block) || !is_empty_spawn_block(block_at(x, y + 1, z)) {
+                return false;
+            }
+        }
+        SpawnPlacement::InWater => {
+            if pos_block != BLOCK_WATER || !is_open_block(block_at(x, y + 1, z)) {
+                return false;
+            }
+        }
+        SpawnPlacement::InLava => {
+            if pos_block != BLOCK_LAVA || !is_open_block(block_at(x, y + 1, z)) {
+                return false;
+            }
+            // `Strider.checkStriderSpawnRules` : remonter toute la colonne de
+            // lave et exiger de l'air au-dessus.
+            if kind == MobKind::Strider {
+                let mut yy = y + 1;
+                while yy < CHUNK_SIZE_Y as i32 && block_at(x, yy, z) == BLOCK_LAVA {
+                    yy += 1;
+                }
+                if block_at(x, yy, z) != BLOCK_AIR {
+                    return false;
+                }
+            }
+        }
+    }
+    // `noCollision(type.getAABB(center))` : AABB du mob à l'intérieur du chunk.
+    let half = kind.width() / 2.0;
+    let x0 = (x as f32 + 0.5 - half).floor() as i32;
+    let x1 = (x as f32 + 0.5 + half).floor() as i32;
+    let z0 = (z as f32 + 0.5 - half).floor() as i32;
+    let z1 = (z as f32 + 0.5 + half).floor() as i32;
+    let y1 = (y as f32 + kind.height() - 1.0e-4).floor() as i32;
+    for by in y..=y1 {
+        for bx in x0..=x1 {
+            for bz in z0..=z1 {
+                if !is_open_block(block_at(bx, by, bz)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// `WeightedRandomList.getRandom` sur le `LegacyRandomSource` du worldgen.
+fn weighted_pick_legacy(rng: &mut LegacyRandomSource, list: &[SpawnerData]) -> Option<SpawnerData> {
+    let total: i32 = list.iter().map(|e| e.weight as i32).sum();
+    if total <= 0 {
+        return None;
+    }
+    let mut roll = rng.next_int_bounded(total);
+    for entry in list {
+        let w = entry.weight as i32;
+        if roll < w {
+            return Some(*entry);
+        }
+        roll -= w;
+    }
+    list.last().copied()
+}
+
+/// `Rabbit.getRandomRabbitVariant` à partir d'un tirage déjà effectué
+/// (`nextInt(100)` du `RandomSource` de finalisation).
+fn rabbit_variant_from_roll(biome_key: &str, i: i32) -> RabbitVariant {
+    const WHITE_RABBIT_BIOMES: &[&str] = &[
+        "minecraft:snowy_plains",
+        "minecraft:ice_spikes",
+        "minecraft:frozen_ocean",
+        "minecraft:snowy_taiga",
+        "minecraft:frozen_river",
+        "minecraft:snowy_beach",
+        "minecraft:frozen_peaks",
+        "minecraft:jagged_peaks",
+        "minecraft:snowy_slopes",
+        "minecraft:grove",
+    ];
+    if WHITE_RABBIT_BIOMES.contains(&biome_key) {
+        if i < 80 {
+            RabbitVariant::White
+        } else {
+            RabbitVariant::WhiteSplotched
+        }
+    } else if biome_key == "minecraft:desert" {
+        RabbitVariant::Gold
+    } else if i < 50 {
+        RabbitVariant::Brown
+    } else if i < 90 {
+        RabbitVariant::Salt
+    } else {
+        RabbitVariant::Black
+    }
+}
+
+/// `NaturalSpawner.spawnMobsForChunkGeneration(region, biome, chunkPos, random)`
+/// — créatures initiales du chunk (`ChunkStatus.SPAWN`).
+///
+/// Aléa : `WorldgenRandom(new LegacyRandomSource(…))` re-semencé par
+/// `setDecorationSeed(seed, minBlockX, minBlockZ)` pour le tirage du groupe,
+/// les déplacements `±5` et le lacet ; les tests d'apparition (lumière, blocs,
+/// espace libre) et `finalizeSpawn` (bébés 5 %, lapin 100 %, renard, variantes
+/// de biome) utilisent un flux séparé comme le `ServerLevel.random` Vanilla.
+/// La lumière du sommet est supposée 15 (`checkAnimalSpawnRules` est toujours
+/// vrai en surface, les créatures n'apparaissant pas en profondeur) ; les
+/// règles de bloc restent celles de [`spawn_profile`] (tags simplifiés déjà
+/// documentés).
+pub fn initial_mob_spawns_for_chunk(
+    chunk: &Chunk,
+    seed: i64,
+    dimension: Dimension,
+    biome: &Biome,
+) -> Vec<InitialMobSpawn> {
+    let mut out = Vec::new();
+    let probability = biome.creature_spawn_probability;
+    if !(probability > 0.0) {
+        return out;
+    }
+    let creature = parse_spawners(&biome.spawners, MobCategory::Creature);
+    if creature.is_empty() {
+        return out;
+    }
+    let min_x = chunk.chunk_x * CHUNK_SIZE_X as i32;
+    let min_z = chunk.chunk_z * CHUNK_SIZE_Z as i32;
+    // `WorldgenRandom.setDecorationSeed` sur un LegacyRandomSource (aléa des
+    // positions/groupes/lacet, indépendant du flux de finalisation).
+    let mut rng = LegacyRandomSource::new(seed);
+    let i = rng.next_long() as i64 | 1;
+    let j = rng.next_long() as i64 | 1;
+    let k = (min_x as i64)
+        .wrapping_mul(i)
+        .wrapping_add((min_z as i64).wrapping_mul(j))
+        ^ seed;
+    rng.set_seed(k);
+    // Flux `finalizeSpawn` (`ServerLevel.random` en Java) : graine dérivée de
+    // `k` pour rester déterministe sans perturber la séquence du worldgen.
+    let mut finalize_rng = LegacyRandomSource::new(k ^ 0x5DEECE66D);
+
+    while rng.next_float() < probability {
+        let Some(data) = weighted_pick_legacy(&mut rng, &creature) else {
+            break;
+        };
+        let kind = data.kind;
+        if spawn_profile(kind).is_none() {
+            continue;
+        }
+        // `minCount + nextInt(1 + maxCount - minCount)`.
+        let count = data.min as i32
+            + rng.next_int_bounded(1 + (data.max - data.min) as i32);
+        let mut l = min_x + rng.next_int_bounded(16);
+        let mut m = min_z + rng.next_int_bounded(16);
+        let j1 = l;
+        let k1 = m;
+        // `AgeableMobGroupData` / `RabbitGroupData` / `FoxGroupData`.
+        let mut group_size = 0i32;
+        let mut rabbit_variant: Option<RabbitVariant> = None;
+        let mut fox_variant: Option<FoxVariant> = None;
+        for _ in 0..count {
+            let mut flag = false;
+            for _attempt in 0..4 {
+                if flag {
+                    break;
+                }
+                let block_y = chunk_top_non_colliding_pos(
+                    chunk, min_x, min_z, kind, dimension, l, m,
+                );
+                let in_chunk = (min_x..min_x + CHUNK_SIZE_X as i32).contains(&l)
+                    && (min_z..min_z + CHUNK_SIZE_Z as i32).contains(&m);
+                if in_chunk
+                    && chunk_spawn_position_ok(chunk, min_x, min_z, kind, l, block_y, m)
+                {
+                    // `Mth.clamp(l, minX + width, minX + 16 - width)`.
+                    let f = kind.width();
+                    let d0 = (l as f32).clamp(
+                        min_x as f32 + f,
+                        min_x as f32 + 16.0 - f,
+                    );
+                    let d1 = (m as f32).clamp(
+                        min_z as f32 + f,
+                        min_z as f32 + 16.0 - f,
+                    );
+                    let bx = d0.floor() as i32;
+                    let bz = d1.floor() as i32;
+                    if bx != l || bz != m {
+                        if !chunk_spawn_position_ok(
+                            chunk, min_x, min_z, kind, bx, block_y, bz,
+                        ) {
+                            // `continue` Java : saute la mise à jour `±5` de
+                            // `l`/`i1` (l'est consommé au tick suivant).
+                            continue;
+                        }
+                    }
+                    let yaw = rng.next_float() * 360.0;
+                    // `finalizeSpawn` : variantes + âge.
+                    let (baby, rabbit, fox, frog) = match kind {
+                        MobKind::Rabbit => {
+                            let variant = match rabbit_variant {
+                                Some(v) => v,
+                                None => {
+                                    let roll = finalize_rng.next_int_bounded(100);
+                                    let v = rabbit_variant_from_roll(biome.key, roll);
+                                    rabbit_variant = Some(v);
+                                    v
+                                }
+                            };
+                            (group_size > 0, Some(variant), None, None)
+                        }
+                        MobKind::Fox => {
+                            let v = match fox_variant {
+                                Some(v) => v,
+                                None => {
+                                    let v = fox_variant_for_biome(biome.key);
+                                    fox_variant = Some(v);
+                                    v
+                                }
+                            };
+                            // `FoxGroupData(shouldSpawnBaby=false)` : bébé à
+                            // partir du 3ᵉ renard (`groupSize >= 2`).
+                            (group_size >= 2, None, Some(v), None)
+                        }
+                        MobKind::Frog => (
+                            group_size > 0 && finalize_rng.next_float() <= 0.05,
+                            None,
+                            None,
+                            Some(frog_variant_for_biome(biome.key)),
+                        ),
+                        _ => (
+                            group_size > 0 && finalize_rng.next_float() <= 0.05,
+                            None,
+                            None,
+                            None,
+                        ),
+                    };
+                    group_size += 1;
+                    out.push(InitialMobSpawn {
+                        kind,
+                        position: (d0, block_y as f32, d1),
+                        yaw,
+                        baby,
+                        rabbit_variant: rabbit,
+                        fox_variant: fox,
+                        frog_variant: frog,
+                    });
+                    flag = true;
+                }
+                l += rng.next_int_bounded(5) - rng.next_int_bounded(5);
+                m += rng.next_int_bounded(5) - rng.next_int_bounded(5);
+                while l < min_x || l >= min_x + 16 || m < min_z || m >= min_z + 16 {
+                    l = j1 + rng.next_int_bounded(5) - rng.next_int_bounded(5);
+                    m = k1 + rng.next_int_bounded(5) - rng.next_int_bounded(5);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Vrai si la règle de biome autorise la clé donnée.
@@ -2456,6 +2858,81 @@ mod tests {
         ] {
             assert_eq!(fox_variant_for_biome(key), FoxVariant::Red, "{key}");
         }
+    }
+
+    /// `spawnMobsForChunkGeneration` : un chunk plat d'herbe (`y=64`) produit
+    /// des créatures du biome `plains`, déterministes, posées sur le dessus du
+    /// sol, avec groupes/bébés/variantes valides.
+    #[test]
+    fn creatures_initiales_du_chunk_plaines() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let reg = crate::world::gen::biome::biome_registry().expect("registre biomes");
+        let plains_id = reg.id("minecraft:plains").expect("plains");
+        let plains = crate::world::gen::biome::biome(plains_id).unwrap();
+        assert!((plains.creature_spawn_probability - 0.1).abs() < 1e-6);
+        let snowy_id = reg.id("minecraft:snowy_plains").unwrap();
+        let snowy = crate::world::gen::biome::biome(snowy_id).unwrap();
+        assert!((snowy.creature_spawn_probability - 0.07).abs() < 1e-6);
+
+        let grass_state =
+            crate::world::block::default_state(crate::world::chunk::BLOCK_GRASS_BLOCK);
+        let mut chunk = Chunk::new(3, -2);
+        for x in 0..CHUNK_SIZE_X {
+            for z in 0..CHUNK_SIZE_Z {
+                chunk.set_state(x, 64, z, grass_state);
+            }
+        }
+        // Cherche une graine qui produit au moins un groupe sur ce chunk.
+        let mut found = None;
+        for seed in 0..500i64 {
+            let spawns =
+                initial_mob_spawns_for_chunk(&chunk, seed, Dimension::Overworld, plains);
+            if !spawns.is_empty() {
+                found = Some((seed, spawns));
+                break;
+            }
+        }
+        let (seed, spawns) = found.expect("au moins une graine avec créatures");
+        let again = initial_mob_spawns_for_chunk(&chunk, seed, Dimension::Overworld, plains);
+        assert_eq!(spawns, again, "déterminisme par graine");
+        let min_x = 3 * 16;
+        let min_z = -2 * 16;
+        for s in &spawns {
+            assert_eq!(s.position.1, 65.0, "dessus du bloc d'herbe local y=64");
+            assert!(
+                s.position.0 >= min_x as f32 && s.position.0 < min_x as f32 + 16.0,
+                "x dans le chunk : {}",
+                s.position.0
+            );
+            assert!(
+                s.position.2 >= min_z as f32 && s.position.2 < min_z as f32 + 16.0,
+                "z dans le chunk : {}",
+                s.position.2
+            );
+            let profile = spawn_profile(s.kind).expect("créature du profil");
+            assert_eq!(profile.spawn_category, MobCategory::Creature);
+            assert!(s.yaw >= 0.0 && s.yaw < 360.0);
+            assert!(!s.baby || profile.placement == SpawnPlacement::OnGround);
+        }
+        // Probabilité nulle (biome vide) : aucune créature.
+        let mut empty_biome = plains.clone();
+        empty_biome.creature_spawn_probability = 0.0;
+        assert!(initial_mob_spawns_for_chunk(
+            &chunk,
+            seed,
+            Dimension::Overworld,
+            &empty_biome
+        )
+        .is_empty());
+        // `disable_mob_generation` : vrai pour l'End, faux pour l'Overworld.
+        let root = std::path::Path::new(crate::world::gen::router::DEFAULT_DATA_ROOT);
+        let end = crate::world::gen::chunk_gen::NoiseGeneratorSettings::load(root, "end")
+            .expect("end settings");
+        assert!(end.disable_mob_generation);
+        let overworld =
+            crate::world::gen::chunk_gen::NoiseGeneratorSettings::load(root, "overworld")
+                .expect("overworld settings");
+        assert!(!overworld.disable_mob_generation);
     }
 
 }

@@ -2083,6 +2083,10 @@ pub struct Biome {
     /// `spawners` et `spawn_costs` conservés bruts (P2d : apparition des mobs).
     pub spawners: Value,
     pub spawn_costs: Value,
+    /// `MobSpawnSettings.getCreatureProbability()` (JSON
+    /// `creature_spawn_probability`, défaut 0,1 comme
+    /// `MobSpawnSettings.CODEC`).
+    pub creature_spawn_probability: f32,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2342,6 +2346,10 @@ fn parse_biome(key: &'static str, json: &Value) -> Result<Biome, String> {
         features,
         spawners: json.get("spawners").cloned().unwrap_or(Value::Null),
         spawn_costs: json.get("spawn_costs").cloned().unwrap_or(Value::Null),
+        creature_spawn_probability: json
+            .get("creature_spawn_probability")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.1) as f32,
     })
 }
 
