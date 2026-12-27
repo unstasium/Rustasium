@@ -1,25 +1,288 @@
-// render/shadows.rs - Ombres portées des entités (quad `misc/shadow.png`).
+// render/shadows.rs - Ombres portées des entités (`misc/shadow.png`).
 //
-// Vanilla `EntityRenderDispatcher.renderShadow` projette l'ombre sur les
-// blocs voisins (plusieurs quads, atténuation par distance/lightmap) ; ce
-// module est une **simplification de portage** : un seul quad horizontal au
-// sol sous l'entité, texturé par `textures/misc/shadow.png`. Le rayon suit
-// `shadowRadius` des renderers, mais le `SHADOW_LIFT` (0.02) et l'absence de
-// projection multi-blocs sont des écarts documentés, pas des valeurs Vanilla.
+// Portage fidèle de `EntityRenderDispatcher.renderShadow` /
+// `renderBlockShadow` (1.20.1) :
+//   · atténuation par distance à la caméra :
+//     `f = (1 - d²/256) * shadowStrength` (0 = aucune ombre) ;
+//   · rayon `shadowRadius` du renderer (table `mob_shadow_radius`), réduit de
+//     moitié pour un bébé (`Mob.isBaby()`) ;
+//   · une ombre par **colonne de blocs** dans un disque de rayon `r` et sur
+//     les couches `floor(y - min(f/0.5, r))..=floor(y)` : bloc du dessous en
+//     collision pleine (`isCollisionShapeFullBlock` approché par
+//     `is_full_cube`), lumière locale > 3
+//     (`max(blockLight, skyLight - skyDarken)`), atténuation verticale
+//     `f2 = f - (y - couche) * 0.5` ;
+//   · alpha du sommet = `clamp(f2 * 0.5 * brightness, 0, 1)` où `brightness`
+//     est `LightTexture.getBrightness(ambientLight, rawBrightness)` ;
+//   · UV projetées autour de l'entité : `-Δ/(2r) + 0.5`, quad au sommet du
+//     bloc (y de la couche, X/Z du bloc entier), couleur noire × alpha.
 //
-// Les positions sont envoyées en **espace monde** (comme les entités). Pas de
-// dépendance UI.
+// La géométrie est construite sur CPU en espace monde par
+// [`build_shadow_quads`] (un seul verrou de chunk par cellule via
+// `World::shadow_cell_world`), puis uploadée dans un unique draw indexé.
+// Écart documenté : le `RenderShape.INVISIBLE` de quelques blocs pleins sans
+// rendu (barrière, structure void, lumière) est filtré par nom ; l'ordre des
+// blocs suit z → x → y comme la boucle Java.
 
-/// Demi-taille par défaut d'une ombre (rayon Vanilla d'un mob humanoïde).
-pub const DEFAULT_SHADOW_RADIUS: f32 = 0.5;
-/// Décalage vertical du décalque (évite le z-fighting avec le sol).
-pub const SHADOW_LIFT: f32 = 0.02;
+/// `EntityRenderDispatcher` : portée de base de l'atténuation (`d² < 256`).
+pub const SHADOW_DISTANCE_SQR: f32 = 256.0;
+/// `EntityRenderer.shadowStrength` par défaut.
+pub const DEFAULT_SHADOW_STRENGTH: f32 = 1.0;
+
+/// Une entité projetant une ombre (position des pieds interpolée).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowCaster {
+    /// Pieds de l'entité en espace monde (`Entity.getPosition(partialTick)`).
+    pub position: [f32; 3],
+    /// `EntityRenderer.shadowRadius` (0 = pas d'ombre).
+    pub radius: f32,
+    /// `Mob.isBaby()` : le rayon est réduit de moitié dans `renderShadow`.
+    pub baby: bool,
+    /// `EntityRenderer.shadowStrength` (1.0 par défaut, 0.75 items/orbes).
+    pub strength: f32,
+}
+
+/// Un quad d'ombre (4 sommets monde, UV et alpha Vanilla).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowQuad {
+    /// Sommets dans l'ordre de `renderBlockShadow` : (x0,z0), (x0,z1),
+    /// (x1,z1), (x1,z0), tous au Y de la couche.
+    pub positions: [[f32; 3]; 4],
+    /// UV `-Δ/(2r)+0.5` correspondantes.
+    pub uvs: [[f32; 2]; 4],
+    /// Alpha de sommet (`f2 * 0.5 * brightness`, borné à 1).
+    pub alpha: f32,
+}
+
+/// `EntityRenderer.shadowRadius` des renderers de mobs (1.20.1).
+///
+/// Source : constructeurs `LivingEntityRenderer`/`MobRenderer` des renderers
+/// (`mob_shadow_radius`), valeur dynamique pour Slime/MagmaCube
+/// (`0.25 * size`) et Pufferfish (`0.1 + 0.1 * puffState`). Le bébé est
+/// appliqué ensuite par [`build_shadow_quads`].
+pub fn mob_shadow_radius(mob: &crate::entity::mob::Mob) -> f32 {
+    use crate::entity::registry::MobKind::*;
+    match mob.kind {
+        Allay => 0.4,
+        Axolotl => 0.5,
+        Bat => 0.25,
+        Bee => 0.4,
+        Blaze => 0.5,
+        Camel => 0.7,
+        Cat => 0.4,
+        CaveSpider => 0.8,
+        Chicken => 0.3,
+        Cod => 0.3,
+        Cow => 0.7,
+        Creeper => 0.5,
+        Dolphin => 0.7,
+        Donkey => 0.87,
+        Drowned => 0.5,
+        ElderGuardian => 1.2,
+        EnderDragon => 0.5,
+        Enderman => 0.5,
+        Endermite => 0.3,
+        Evoker => 0.5,
+        Fox => 0.4,
+        Frog => 0.3,
+        Ghast => 1.5,
+        Giant => 3.0,
+        GlowSquid => 0.7,
+        Goat => 0.7,
+        Guardian => 0.5,
+        Hoglin => 0.7,
+        Horse => 1.1,
+        Husk => 0.5,
+        Illusioner => 0.5,
+        IronGolem => 0.7,
+        Llama => 0.7,
+        MagmaCube => 0.25 * mob.size as f32,
+        Mooshroom => 0.7,
+        Mule => 0.92,
+        Ocelot => 0.4,
+        Panda => 0.9,
+        Parrot => 0.3,
+        Phantom => 0.75,
+        Pig => 0.7,
+        Piglin => 0.5,
+        PiglinBrute => 0.5,
+        Pillager => 0.5,
+        PolarBear => 0.9,
+        Pufferfish => {
+            0.1 + 0.1 * mob.puffer.as_ref().map_or(0, |p| p.puff_state) as f32
+        }
+        Rabbit => 0.3,
+        Ravager => 1.1,
+        Salmon => 0.4,
+        Sheep => 0.7,
+        Shulker => 0.0,
+        Silverfish => 0.3,
+        Skeleton => 0.5,
+        SkeletonHorse => 1.0,
+        Slime => 0.25 * mob.size as f32,
+        Sniffer => 1.1,
+        SnowGolem => 0.5,
+        Spider => 0.8,
+        Squid => 0.7,
+        Stray => 0.5,
+        Strider => 0.5,
+        Tadpole => 0.14,
+        TraderLlama => 0.7,
+        TropicalFish => 0.15,
+        Turtle => 0.7,
+        Vex => 0.3,
+        Villager => 0.5,
+        Vindicator => 0.5,
+        WanderingTrader => 0.5,
+        Warden => 0.9,
+        Witch => 0.5,
+        Wither => 1.0,
+        WitherSkeleton => 0.5,
+        Wolf => 0.5,
+        Zoglin => 0.7,
+        Zombie => 0.5,
+        ZombieHorse => 1.0,
+        ZombieVillager => 0.5,
+        ZombifiedPiglin => 0.5,
+    }
+}
+
+/// `Level.skyDarken` entier (0..11) dérivé de `sky_darken` (0.2..1.0) :
+/// `(1 - sky_darken) * 11` (nuit 0.2 → 8, midi 1.0 → 0).
+pub fn sky_darken_int(sky_darken: f32) -> i32 {
+    ((1.0 - sky_darken.clamp(0.0, 1.0)) * 11.0) as i32
+}
+
+/// `LevelLightEngine.getRawBrightness(pos, skyDarken)` : lumière brute 0..15
+/// à partir de la lumière packée (`sky << 4 | block`).
+pub fn raw_brightness(light: u8, sky_darken: f32) -> u8 {
+    let sky = i32::from(light >> 4);
+    let block = i32::from(light & 0x0F);
+    let darken = sky_darken_int(sky_darken);
+    let sky_part = if darken > 0 { (sky - darken).max(0) } else { sky };
+    block.max(sky_part).clamp(0, 15) as u8
+}
+
+/// `RenderShape.INVISIBLE` de quelques blocs pleins (sinon exclus par
+/// `is_full_cube`).
+fn has_invisible_render_shape(block: u16) -> bool {
+    matches!(
+        crate::minecraft_data::block_name(block),
+        "barrier" | "structure_void" | "light" | "air" | "cave_air" | "void_air"
+    )
+}
+
+/// Construit les quads d'ombre de toutes les entités pour `world`.
+///
+/// Équivalent CPU de `EntityRenderDispatcher.renderShadow` /
+/// `renderBlockShadow` : boucles z → x → y, atténuation distance/verticale,
+/// filtre de bloc plein, lumière > 3 puis brightness lightmap.
+pub fn build_shadow_quads(
+    world: &crate::world::world::World,
+    camera: [f32; 3],
+    sky_darken: f32,
+    casters: &[ShadowCaster],
+) -> Vec<ShadowQuad> {
+    use crate::render::lightmap::get_brightness;
+    use crate::world::block::block_of_state;
+    // `DimensionType.ambientLight` (LightTexture) : 0.1 au Nether, 0.0 ailleurs
+    // (distinct de `Dimension::ambient_light` du moteur, qui vaut 1.0 pour
+    // `constantAmbientLight` de l'Overworld/End).
+    let ambient = match world.dimension {
+        crate::world::gen::dimension::Dimension::Nether => 0.1,
+        _ => 0.0,
+    };
+    let mut quads = Vec::new();
+    for caster in casters {
+        let pos = caster.position;
+        let dx = f64::from(pos[0] - camera[0]);
+        let dy = f64::from(pos[1] - camera[1]);
+        let dz = f64::from(pos[2] - camera[2]);
+        let f = ((1.0 - (dx * dx + dy * dy + dz * dz) / 256.0) as f32)
+            * caster.strength;
+        if f <= 0.0 || caster.radius <= 0.0 {
+            continue;
+        }
+        let radius = if caster.baby {
+            caster.radius * 0.5
+        } else {
+            caster.radius
+        };
+        if radius <= 0.0 {
+            continue;
+        }
+        let f1 = (f / 0.5).min(radius);
+        let x_min = (pos[0] - radius).floor() as i32;
+        let x_max = (pos[0] + radius).floor() as i32;
+        let y_min = (pos[1] - f1).floor() as i32;
+        let y_max = pos[1].floor() as i32;
+        let z_min = (pos[2] - radius).floor() as i32;
+        let z_max = (pos[2] + radius).floor() as i32;
+        for bz in z_min..=z_max {
+            for bx in x_min..=x_max {
+                for by in y_min..=y_max {
+                    let f2 = f - (pos[1] - by as f32) * 0.5;
+                    let Some((state_below, light)) = world.shadow_cell_world(bx, by, bz)
+                    else {
+                        continue;
+                    };
+                    let block = block_of_state(state_below);
+                    // `BlockState.isCollisionShapeFullBlock` : une seule boîte
+                    // de collision pleine [0,0,0..1,1,1].
+                    let boxes =
+                        crate::physics::collision::block_collision_boxes_for_state(state_below);
+                    let full_cube = boxes.len() == 1
+                        && boxes[0]
+                            .iter()
+                            .zip([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+                            .all(|(a, b)| (*a - b).abs() < 1e-4);
+                    if has_invisible_render_shape(block) || !full_cube {
+                        continue;
+                    }
+                    let raw = raw_brightness(light, sky_darken);
+                    if raw <= 3 {
+                        continue;
+                    }
+                    let brightness = get_brightness(ambient, raw);
+                    let mut alpha = f2 * 0.5 * brightness;
+                    if alpha < 0.0 {
+                        continue;
+                    }
+                    if alpha > 1.0 {
+                        alpha = 1.0;
+                    }
+                    let x0 = bx as f32;
+                    let x1 = x0 + 1.0;
+                    let z0 = bz as f32;
+                    let z1 = z0 + 1.0;
+                    let y = by as f32;
+                    let u0 = -(x0 - pos[0]) / (2.0 * radius) + 0.5;
+                    let u1 = -(x1 - pos[0]) / (2.0 * radius) + 0.5;
+                    let v0 = -(z0 - pos[2]) / (2.0 * radius) + 0.5;
+                    let v1 = -(z1 - pos[2]) / (2.0 * radius) + 0.5;
+                    quads.push(ShadowQuad {
+                        positions: [
+                            [x0, y, z0],
+                            [x0, y, z1],
+                            [x1, y, z1],
+                            [x1, y, z0],
+                        ],
+                        uvs: [[u0, v0], [u0, v1], [u1, v1], [u1, v0]],
+                        alpha,
+                    });
+                }
+            }
+        }
+    }
+    quads
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct ShadowVertex {
     position: [f32; 3],
     uv: [f32; 2],
+    alpha: f32,
 }
 
 impl ShadowVertex {
@@ -37,6 +300,11 @@ impl ShadowVertex {
                     offset: 12,
                     shader_location: 1,
                     format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 20,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32,
                 },
             ],
         }
@@ -59,13 +327,8 @@ pub struct ShadowRenderer {
     index_buffer: wgpu::Buffer,
     index_capacity: usize,
     index_count: u32,
-    /// Positions au sol des entités (pieds) et rayons.
-    shadows: Vec<([f32; 3], f32)>,
-    /// Piles d'items au sol (`ItemEntityRenderer.shadowRadius = 0.15`).
-    items: Vec<([f32; 3], f32)>,
-    /// Entités non-vivantes (`TntRenderer`/`FallingBlockRenderer` : 0.5).
-    projectiles: Vec<([f32; 3], f32)>,
-    player: Option<[f32; 3]>,
+    /// Quads d'ombre de la frame (géométrie monde).
+    quads: Vec<ShadowQuad>,
 }
 
 impl ShadowRenderer {
@@ -263,108 +526,42 @@ impl ShadowRenderer {
             index_buffer,
             index_capacity: 384,
             index_count: 0,
-            shadows: Vec::new(),
-            items: Vec::new(),
-            projectiles: Vec::new(),
-            player: None,
+            quads: Vec::new(),
         }
     }
 
-    /// Remplace la liste des ombres d'entités (positions = pieds, échelle).
-    pub fn set_entities(
+    /// Remplace les quads d'ombre de la frame (empreinte : aucun upload si
+    /// identique à la frame précédente).
+    pub fn set_quads(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        entities: &[crate::render::entity::EntityRenderData],
+        quads: &[ShadowQuad],
     ) {
-        self.shadows.clear();
-        self.shadows.extend(
-            entities
-                .iter()
-                .map(|e| (e.position, DEFAULT_SHADOW_RADIUS * e.scale.max(0.1))),
-        );
-        self.rebuild(device, queue);
-    }
-
-    /// Ombres des piles d'items au sol (`ItemEntityRenderer.shadowRadius`).
-    pub fn set_items(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        items: &[crate::entity::ItemEntity],
-        partial: f32,
-    ) {
-        self.items.clear();
-        self.items.extend(items.iter().map(|it| {
-            (
-                crate::render::models::lerp_render_position(
-                    [it.prev_position.x, it.prev_position.y, it.prev_position.z],
-                    [it.position.x, it.position.y, it.position.z],
-                    partial,
-                ),
-                0.15,
-            )
-        }));
-        self.rebuild(device, queue);
-    }
-
-    /// Ombres des entités non-vivantes (`TNT`/blocs tombants : rayon 0.5).
-    /// Les projectiles (flèches, œufs…) n'ont pas d'ombre Vanilla
-    /// (`EntityRenderer.shadowRadius` par défaut = 0).
-    pub fn set_projectiles(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        shadows: &[([f32; 3], f32)],
-    ) {
-        if self.projectiles.len() == shadows.len()
-            && self.projectiles.iter().zip(shadows).all(|(a, b)| a == b)
-        {
+        if self.quads == quads {
             return;
         }
-        self.projectiles.clear();
-        self.projectiles.extend_from_slice(shadows);
+        self.quads.clear();
+        self.quads.extend_from_slice(quads);
         self.rebuild(device, queue);
     }
 
-    /// Ombre du joueur (vue 3ᵉ personne), `None` pour la retirer.
-    pub fn set_player(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        feet: Option<[f32; 3]>,
-    ) {
-        self.player = feet;
-        self.rebuild(device, queue);
-    }
-
-    /// Nombre d'ombres à dessiner.
+    /// Nombre d'ombres (quads) à dessiner.
     pub fn count(&self) -> u32 {
         self.index_count / 6
     }
 
     fn rebuild(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let mut verts: Vec<ShadowVertex> = Vec::new();
-        let mut indices: Vec<u32> = Vec::new();
-        let all = self
-            .shadows
-            .iter()
-            .copied()
-            .chain(self.items.iter().copied())
-            .chain(self.projectiles.iter().copied())
-            .chain(self.player.map(|p| (p, DEFAULT_SHADOW_RADIUS * 1.6)));
-        for (pos, radius) in all {
-            let y = pos[1] + SHADOW_LIFT;
-            let r = radius.max(0.05);
+        let mut verts: Vec<ShadowVertex> = Vec::with_capacity(self.quads.len() * 4);
+        let mut indices: Vec<u32> = Vec::with_capacity(self.quads.len() * 6);
+        for quad in &self.quads {
             let base = verts.len() as u32;
-            let corners = [
-                ([pos[0] - r, y, pos[2] + r], [0.0f32, 0.0]),
-                ([pos[0] + r, y, pos[2] + r], [1.0, 0.0]),
-                ([pos[0] + r, y, pos[2] - r], [1.0, 1.0]),
-                ([pos[0] - r, y, pos[2] - r], [0.0, 1.0]),
-            ];
-            for (p, uv) in corners {
-                verts.push(ShadowVertex { position: p, uv });
+            for (p, uv) in quad.positions.iter().zip(quad.uvs.iter()) {
+                verts.push(ShadowVertex {
+                    position: *p,
+                    uv: *uv,
+                    alpha: quad.alpha,
+                });
             }
             indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
@@ -409,5 +606,113 @@ impl ShadowRenderer {
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..self.index_count, 0, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat_world() -> crate::world::world::World {
+        let mut world = crate::world::world::World::with_seed(41);
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        for x in 0..=16 {
+            for z in 0..=16 {
+                for y in 151..crate::world::chunk::CHUNK_SIZE_Y as i32 {
+                    world.set_block_world(x, y, z, 0);
+                }
+                world.set_block_world(x, 150, z, crate::world::chunk::BLOCK_STONE);
+            }
+        }
+        world.flush_light();
+        world
+    }
+
+    fn approx(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-4, "{a} != {b}");
+    }
+
+    #[test]
+    fn ombre_projetee_sur_blocs_pleins_avec_uv_et_alpha_vanilla() {
+        let world = flat_world();
+        let caster = ShadowCaster {
+            position: [8.5, 151.0, 8.5],
+            radius: 0.5,
+            baby: false,
+            strength: 1.0,
+        };
+        let quads = build_shadow_quads(&world, [8.5, 151.0, 8.5], 1.0, &[caster]);
+        assert_eq!(quads.len(), 4, "rayon 0.5 → 2×2 colonnes au soleil");
+        for q in &quads {
+            assert_eq!(q.positions[0][1], 151.0, "quad au sommet du bloc de sol");
+            approx(q.alpha, 0.5);
+        }
+        // Colonne (8, 8) : UV `-Δ/(2r)+0.5` (u décroît avec x).
+        let q = quads
+            .iter()
+            .find(|q| q.positions[0][0] == 8.0 && q.positions[0][2] == 8.0)
+            .expect("quad (8,8)");
+        assert_eq!(
+            q.positions,
+            [
+                [8.0, 151.0, 8.0],
+                [8.0, 151.0, 9.0],
+                [9.0, 151.0, 9.0],
+                [9.0, 151.0, 8.0]
+            ]
+        );
+        approx(q.uvs[0][0], 1.0);
+        approx(q.uvs[0][1], 1.0);
+        approx(q.uvs[2][0], 0.0);
+        approx(q.uvs[2][1], 0.0);
+    }
+
+    #[test]
+    fn ombre_atténuée_par_distance_bébé_et_lumière() {
+        let world = flat_world();
+        let caster = ShadowCaster {
+            position: [8.5, 151.0, 8.5],
+            radius: 0.5,
+            baby: false,
+            strength: 1.0,
+        };
+        // À 8 blocs : `f = 1 - 64/256 = 0.75` → alpha 0.375.
+        let quads = build_shadow_quads(&world, [16.5, 151.0, 8.5], 1.0, &[caster]);
+        assert!(!quads.is_empty());
+        assert!(quads.iter().all(|q| (q.alpha - 0.375).abs() < 1e-4));
+        // À 16 blocs : `f = 0`, aucune ombre.
+        assert!(build_shadow_quads(&world, [24.5, 151.0, 8.5], 1.0, &[caster]).is_empty());
+
+        // Bébé : rayon 0.5 × 0.5 = 0.25 → une seule colonne (x=8, z=8).
+        let baby = ShadowCaster { baby: true, ..caster };
+        let quads = build_shadow_quads(&world, [8.5, 151.0, 8.5], 1.0, &[baby]);
+        assert_eq!(quads.len(), 1);
+
+        // Force 0.75 (items/orbes) : alpha 0.375 au plein jour.
+        let item = ShadowCaster { strength: 0.75, ..caster };
+        let quads = build_shadow_quads(&world, [8.5, 151.0, 8.5], 1.0, &[item]);
+        assert!(quads.iter().all(|q| (q.alpha - 0.375).abs() < 1e-4));
+
+        // Nuit (`sky_darken = 0.2` → skyDarken 8) : lumière brute 7.
+        assert_eq!(raw_brightness(15 << 4, 0.2), 7);
+        assert_eq!(raw_brightness(15 << 4, 1.0), 15);
+        assert_eq!(raw_brightness(4 << 4, 0.2), 0, "ciel 4 - 8 borné à 0");
+        assert_eq!(raw_brightness((12 << 4) | 5, 0.2), 5);
+        let night = build_shadow_quads(&world, [8.5, 151.0, 8.5], 0.2, &[caster]);
+        assert!(!night.is_empty());
+        let expected = 0.5 * crate::render::lightmap::get_brightness(0.0, 7);
+        assert!(
+            night.iter().all(|q| (q.alpha - expected).abs() < 1e-4),
+            "night alphas={:?} expected={expected}",
+            night.iter().map(|q| q.alpha).collect::<Vec<_>>()
+        );
+        // Lumière brute ≤ 3 : pas d'ombre (`getMaxLocalRawBrightness > 3`).
+        assert!(raw_brightness(3 << 4, 1.0) <= 3);
+        assert_eq!(sky_darken_int(1.0), 0);
+        assert_eq!(sky_darken_int(0.2), 8);
     }
 }

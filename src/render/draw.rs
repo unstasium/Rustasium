@@ -2818,8 +2818,6 @@ impl Renderer {
             return;
         }
         self.item_fingerprint = fingerprint;
-        // Ombre Vanilla des piles (`ItemEntityRenderer.shadowRadius = 0.15`).
-        self.shadows.set_items(&self.device, &self.queue, items, partial);
         self.write_aux_origin(1, self.item_origin);
 
         // UV d'atlas des icônes d'items purs (quad plat, cf. `build_item_vertices`).
@@ -2872,6 +2870,12 @@ impl Renderer {
             .write_buffer(&self.item_index_buffer, 0, bytemuck::cast_slice(&i));
     }
 
+    /// Remplace les quads d'ombre portée de toutes les entités de la frame
+    /// (géométrie construite par `render::shadows::build_shadow_quads`).
+    pub fn set_entity_shadows(&mut self, quads: &[crate::render::shadows::ShadowQuad]) {
+        self.shadows.set_quads(&self.device, &self.queue, quads);
+    }
+
     /// Définit les entités non-vivantes à rendre : projectiles (flèches,
     /// spectrales, œufs/boules de neige/perles/potions…), TNT amorcé et blocs
     /// tombants. Géométrie packée comme les items au sol (atlas dynamique,
@@ -2900,46 +2904,8 @@ impl Renderer {
                 &self.queue,
                 &crate::render::entity::glint::GlintMesh::default(),
             );
-            self.shadows
-                .set_projectiles(&self.device, &self.queue, &[]);
             return;
         }
-        // Ombres : TNT et blocs tombants (`shadowRadius = 0.5`), pas les
-        // projectiles (rayon Vanilla 0 par défaut). Orbes d'expérience :
-        // `ExperienceOrbRenderer.shadowRadius = 0.15`.
-        let mut shadows: Vec<([f32; 3], f32)> = Vec::with_capacity(
-            frame.primed_tnt.len() + frame.falling_blocks.len() + frame.experience_orbs.len(),
-        );
-        for tnt in frame.primed_tnt {
-            shadows.push(([tnt.position.x, tnt.position.y, tnt.position.z], 0.5));
-        }
-        for falling in frame.falling_blocks {
-            shadows.push((
-                [falling.position.x, falling.position.y, falling.position.z],
-                0.5,
-            ));
-        }
-        for orb in frame.experience_orbs {
-            shadows.push((
-                [orb.position.x, orb.position.y, orb.position.z],
-                0.15,
-            ));
-        }
-        // Bateaux (`BoatRenderer.shadowRadius = 0.8`) et wagonnets (0.7).
-        for boat in frame.boats {
-            shadows.push((
-                [boat.position.x, boat.position.y, boat.position.z],
-                crate::render::entity::vehicle::BOAT_SHADOW_RADIUS,
-            ));
-        }
-        for cart in frame.minecarts {
-            shadows.push((
-                [cart.position.x, cart.position.y, cart.position.z],
-                crate::render::entity::vehicle::MINECART_SHADOW_RADIUS,
-            ));
-        }
-        self.shadows
-            .set_projectiles(&self.device, &self.queue, &shadows);
         // Même origine centrée que les items au sol (fenêtre du vertex).
         let origin = packed_entity_origin(self.camera_pos);
         let (v, i) = {
@@ -3043,8 +3009,6 @@ impl Renderer {
 
         let (v, i, ranges) = crate::render::entity::entities_vertices_ext(entities, visuals);
         self.entity_draw_ranges = ranges;
-        self.shadows
-            .set_entities(&self.device, &self.queue, entities);
         if v.is_empty() || i.is_empty() {
             return;
         }

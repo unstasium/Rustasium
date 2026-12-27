@@ -3039,6 +3039,28 @@ impl World {
         FULL_SKY
     }
 
+    /// Cellule d'ombre : bloc du dessous (`y - 1`) et lumière packée à `y`,
+    /// lus sous un seul verrou de chunk (`render/shadow.rs`). `None` si le
+    /// chunk n'est pas chargé ou `y` hors bornes.
+    pub fn shadow_cell_world(&self, x: i32, y: i32, z: i32) -> Option<(u16, u8)> {
+        if y < 0 || y as usize >= CHUNK_SIZE_Y {
+            return None;
+        }
+        let chunk_x = x.div_euclid(CHUNK_SIZE_X as i32);
+        let chunk_z = z.div_euclid(CHUNK_SIZE_Z as i32);
+        let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
+        let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+        let chunk_arc = self.chunks.get(&(chunk_x, chunk_z))?;
+        let chunk = chunk_arc.lock().ok()?;
+        let below = if y == 0 {
+            0
+        } else {
+            chunk.get_state(lx, (y - 1) as usize, lz)
+        };
+        let light = chunk.get_light(lx, y as usize, lz);
+        Some((below, light))
+    }
+
     /// Bloc, état et lumière d'une position monde lus sous **un seul verrou**
     /// de chunk (un seul hachage). Utilisé par le rendu des block entities et
     /// des décorations, qui lisait auparavant bloc, état et lumière par trois

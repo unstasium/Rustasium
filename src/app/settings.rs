@@ -25,6 +25,9 @@
 //    biomeBlendRadius`, 0..7) : rayon du mélange (2r+1)² des couleurs de
 //    biome (`ClientLevel.calculateBlockTint`) ; un changement remaile les
 //    sections, comme `levelRenderer.allChanged()` dans le callback Vanilla.
+//  * EntityShadows → `Renderer::set_entity_shadows_enabled` : lorsque désactivée,
+//    aucune ombre portée d'entité n'est construite ni dessinée
+//    (`EntityRenderDispatcher.render` : `options.entityShadows().get()`).
 //
 // ─── Options stockées sans effet (différées, aucune cible moteur actuelle) ───
 //  * Audio : MusicVol/RecordsVol/WeatherVol/HostileVol/NeutralVol/PlayerVol/
@@ -33,7 +36,7 @@
 //    SoundDevice (aucun périphérique listé).
 //  * Video : PrioritizeChunks, SimulationDistance, SmoothLighting,
 //    MaxFramerate, ViewBobbing, AttackIndicator, Brightness, Clouds, Particles,
-//    Mipmaps, EntityShadows, ScreenEffectScale, EntityDistance, FovEffects,
+//    Mipmaps, ScreenEffectScale, EntityDistance, FovEffects,
 //    ShowAutosave, GlintSpeed, GlintStrength.
 //  * Chat : visibilité/couleurs/liens/opacité/échelle/largeur/hauteurs/délai,
 //    Narrator (pas de synthèse vocale), suggestions, HideMatchedNames,
@@ -117,6 +120,9 @@ impl App {
         let vsync = self.opts.index(options::Opt::VSync) == 1;
         if let Some(r) = &mut self.renderer {
             crate::render::init::apply_vsync(r, vsync);
+            r.set_entity_shadows_enabled(
+                self.opts.index(options::Opt::EntityShadows) == 1,
+            );
             // `Brightness` (gamma 0..1) → lightmap `LightTexture`.
             r.set_brightness(self.opts.get(options::Opt::Brightness) as f32);
             // Reflet d'enchantement (`GlintSpeed`/`GlintStrength` Vanilla).

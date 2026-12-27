@@ -2752,6 +2752,9 @@ impl App {
                 .map(|p| (p.camera.yaw - 90.0, p.camera.pitch))
                 .unwrap_or((0.0, 0.0))
         };
+        // Ombres portées des entités de la frame (`EntityRenderDispatcher`
+        // `renderShadow`) : casters collectés puis résolus dans le monde.
+        let mut shadow_casters: Vec<crate::render::shadows::ShadowCaster> = Vec::new();
         // L'état du conteneur ouvert vit dans la fenêtre, pas dans le
         // registre : le replier avant le snapshot, sinon le bloc disparaît
         // dès l'ouverture (coffre, fourneau, tonneau, hopper, panneau).
@@ -2902,6 +2905,15 @@ impl App {
                 _ => crate::world::chunk::light::FULL_SKY,
             };
             renderer.set_player_pose(pvis, &player_pose, player_light);
+            if pvis && !player_pose.first_person {
+                // `PlayerRenderer` : `shadowRadius = 0.5`, force 1.0.
+                shadow_casters.push(crate::render::shadows::ShadowCaster {
+                    position: player_pose.position,
+                    radius: 0.5,
+                    baby: false,
+                    strength: crate::render::shadows::DEFAULT_SHADOW_STRENGTH,
+                });
+            }
             // Équipement visible sur le modèle 3ᵉ personne : armure réelle +
             // objets tenus main principale/secondaire (`HumanoidArmorLayer`,
             // `ItemInHandLayer`).
@@ -3048,6 +3060,20 @@ impl App {
                 Err(_) => Vec::new(),
             };
             renderer.set_items_lit(&self.items, partial, &item_lights);
+            // `ItemEntityRenderer` : rayon 0.15, force 0.75.
+            for it in &self.items {
+                let p = crate::render::models::lerp_render_position(
+                    [it.prev_position.x, it.prev_position.y, it.prev_position.z],
+                    [it.position.x, it.position.y, it.position.z],
+                    partial,
+                );
+                shadow_casters.push(crate::render::shadows::ShadowCaster {
+                    position: p,
+                    radius: 0.15,
+                    baby: false,
+                    strength: 0.75,
+                });
+            }
 
             // Mobs vivants (P5a) : pose du tick interpolée
             // (`Entity.getPosition(partialTick)` + `Mth.rotLerp` de
@@ -3088,6 +3114,18 @@ impl App {
                 .iter()
                 .map(|&index| self.mobs[index].render_data_at(partial))
                 .collect();
+            for (slot, &mob_index) in visible_mobs.iter().enumerate() {
+                let mob = &self.mobs[mob_index];
+                let radius = crate::render::shadows::mob_shadow_radius(mob);
+                if radius > 0.0 {
+                    shadow_casters.push(crate::render::shadows::ShadowCaster {
+                        position: entity_data[slot].position,
+                        radius,
+                        baby: mob.baby,
+                        strength: crate::render::shadows::DEFAULT_SHADOW_STRENGTH,
+                    });
+                }
+            }
             // Variantes/animation étendues (villageois, creeper, nage, repas…)
             // sans changer `EntityRenderData` : `EntityVisualData::default()`
             // reproduit exactement l'ancienne géométrie pour les autres mobs.
@@ -3672,6 +3710,65 @@ impl App {
                     crate::render::entity::projectile::CameraBasis::from_forward([f.x, f.y, f.z])
                 })
                 .unwrap_or_default();
+            // Casters d'ombres des entités non-vivantes :
+            // `TntRenderer`/`FallingBlockRenderer` 0.5, `ExperienceOrbRenderer`
+            // 0.15 (force 0.75), `BoatRenderer` 0.8, `MinecartRenderer` 0.7.
+            for tnt in &primed_tnt {
+                shadow_casters.push(crate::render::shadows::ShadowCaster {
+                    position: [tnt.position.x, tnt.position.y, tnt.position.z],
+                    radius: 0.5,
+                    baby: false,
+                    strength: crate::render::shadows::DEFAULT_SHADOW_STRENGTH,
+                });
+            }
+            for falling in &falling_blocks {
+                shadow_casters.push(crate::render::shadows::ShadowCaster {
+                    position: [falling.position.x, falling.position.y, falling.position.z],
+                    radius: 0.5,
+                    baby: false,
+                    strength: crate::render::shadows::DEFAULT_SHADOW_STRENGTH,
+                });
+            }
+            for orb in &xp_orbs {
+                shadow_casters.push(crate::render::shadows::ShadowCaster {
+                    position: [orb.position.x, orb.position.y, orb.position.z],
+                    radius: 0.15,
+                    baby: false,
+                    strength: 0.75,
+                });
+            }
+            for boat in &self.worlds.boats {
+                shadow_casters.push(crate::render::shadows::ShadowCaster {
+                    position: [boat.position.x, boat.position.y, boat.position.z],
+                    radius: crate::render::entity::vehicle::BOAT_SHADOW_RADIUS,
+                    baby: false,
+                    strength: crate::render::shadows::DEFAULT_SHADOW_STRENGTH,
+                });
+            }
+            for cart in &self.worlds.minecarts {
+                shadow_casters.push(crate::render::shadows::ShadowCaster {
+                    position: [cart.position.x, cart.position.y, cart.position.z],
+                    radius: crate::render::entity::vehicle::MINECART_SHADOW_RADIUS,
+                    baby: false,
+                    strength: crate::render::shadows::DEFAULT_SHADOW_STRENGTH,
+                });
+            }
+            // Géométrie des ombres (option `entityShadows`, atténuation
+            // distance/lumière, projection sur les blocs pleins).
+            let shadow_quads = if renderer.entity_shadows_enabled() && !shadow_casters.is_empty() {
+                match self.world.lock() {
+                    Ok(world) => crate::render::shadows::build_shadow_quads(
+                        &world,
+                        [camera_pos.x, camera_pos.y, camera_pos.z],
+                        renderer.sky_darken(),
+                        &shadow_casters,
+                    ),
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            renderer.set_entity_shadows(&shadow_quads);
             renderer.set_projectiles(
                 &crate::render::entity::projectile::ProjectileFrame {
                     projectiles: &projectile_data,

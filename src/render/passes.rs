@@ -81,12 +81,6 @@ impl Renderer {
         self.player_first_person = data.first_person;
         // Le bras 1ʳᵉ personne ne projette pas l'ombre du joueur (il est à la
         // caméra, pas aux pieds).
-        let shadow = if visible && !data.first_person {
-            Some(data.position)
-        } else {
-            None
-        };
-        self.shadows.set_player(&self.device, &self.queue, shadow);
         if !visible {
             return;
         }
@@ -390,8 +384,6 @@ impl Renderer {
         for (path, item_atlas) in &layers {
             self.ensure_entity_layer_bind_group(path, *item_atlas);
         }
-        self.shadows
-            .set_entities(&self.device, &self.queue, &self.entity_cull_scratch);
         if vertices.is_empty() || indices.is_empty() {
             return;
         }

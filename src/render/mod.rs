@@ -638,6 +638,8 @@ pub struct Renderer {
     particle_scratch: Vec<particles::ParticleRenderData>,
     // Ombres portées des entités (quad `misc/shadow.png` au sol)
     shadows: shadows::ShadowRenderer,
+    /// Option `entityShadows` (activée par défaut, Vanilla `Options`).
+    entity_shadows: bool,
     // Overlays plein écran (eau, lave, poudre de neige, portail, vignette)
     overlay: overlay::OverlayRenderer,
     /// Distance de rendu en chunks (fin du brouillard linéaire).
@@ -1263,6 +1265,7 @@ impl Renderer {
             particle_renderer,
             particle_scratch: Vec::new(),
             shadows,
+            entity_shadows: true,
             overlay,
             render_distance: 12,
             dimension: crate::world::gen::dimension::Dimension::Overworld,
@@ -1771,6 +1774,17 @@ impl Renderer {
             transparent_draws: self.transparent_draws_last_frame,
             gpu_ms: self.gpu_ms_last_frame,
         }
+    }
+
+    /// Option `entityShadows` : les ombres d'entités sont-elles dessinées ?
+    pub fn entity_shadows_enabled(&self) -> bool {
+        self.entity_shadows
+    }
+
+    /// Applique l'option `entityShadows` (`renderShadow` n'est pas appelé
+    /// quand elle est désactivée).
+    pub fn set_entity_shadows_enabled(&mut self, enabled: bool) {
+        self.entity_shadows = enabled;
     }
 
     /// `ClientLevel.getSkyDarken` courant (0.2 nuit … 1.0 midi).

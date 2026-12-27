@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### Rendu : ombres portées des entités fidèles (`EntityRenderDispatcher.renderShadow`)
+- **Géométrie CPU** (`render/shadows.rs` `ShadowCaster`, `ShadowQuad`,
+  `build_shadow_quads`, `World::shadow_cell_world`) : remplace le quad unique
+  cuit sous l'entité par le portage de `renderShadow`/`renderBlockShadow` :
+  atténuation par distance `f = (1 - d²/256) × shadowStrength`, rayon
+  `shadowRadius` du renderer (moitié pour les bébés), boucles z → x → y sur
+  les couches `floor(y - min(f/0.5, r))..=floor(y)`, filtre
+  `isCollisionShapeFullBlock` (une boîte de collision pleine) et lumière
+  locale brute > 3 (`max(blockLight, skyLight - skyDarken)` avec
+  `skyDarken = (1 - sky_darken) × 11`), alpha `clamp(f2 × 0.5 × brightness)`
+  via `LightTexture.getBrightness`, UV `-Δ/(2r) + 0.5` et quad au sommet du
+  bloc du dessous. `RenderShape.INVISIBLE` (barrière, structure void, lumière)
+  filtré par nom (écart documenté).
+- **Rayons Vanilla** (`mob_shadow_radius`) : table complète des `shadowRadius`
+  des renderers de mobs (Allay 0.4, Ravager 1.1, Ghast 1.5, Wither 1.0,
+  Horse 1.1, ChestedHorse 0.87/0.92, ElderGuardian 1.2, Panda 0.9, Warden 0.9,
+  Shulker/ArmorStand 0, Slime/MagmaCube `0.25 × taille`, Pufferfish
+  `0.1 + 0.1 × puffState`, etc.), force 0.75 pour items/orbes, 1.0 sinon.
+- **Shader et GPU** (`render/shadow.wgsl`, `render/shadows.rs`) : attribut
+  d'alpha par sommet, texture noire × alpha de sommet (suppression du `0.55`
+  inventé), `set_quads` avec empreinte (aucun upload si inchangé).
+- **Câblage** (`app/frame.rs`, `render/draw.rs`, `render/passes.rs`,
+  `app/settings.rs`) : casters collectés pour joueur 3ᵉ personne, mobs
+  visibles, piles d'items, TNT, blocs tombants, orbes d'XP, bateaux et
+  wagonnets ; option **`EntityShadows`** désormais appliquée
+  (`Renderer::set_entity_shadows_enabled`) et documentée dans `app/settings.rs`
+  (retirée des options sans effet).
+- **Tests** : `ombre_projetee_sur_blocs_pleins_avec_uv_et_alpha_vanilla`,
+  `ombre_atténuée_par_distance_bébé_et_lumière` ; `render::shadows` 2 verts,
+  `render::entity::tests` 22 verts, `app::settings` 4 verts.
+
 ### Raids : spawn sur la surface réelle et défaite liée au village
 - **Résolution du point de spawn** (`world/raid.rs` `RaidWorld`,
   `Raid::spawn_wave_in`/`tick_in`/`start_in`, `world/world.rs`
