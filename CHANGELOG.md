@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Échafaudage : stabilité, waterlogging, chute et collision contextuelle (`ScaffoldingBlock`)
+- **`world::block::scaffolding`** : portage fidèle de `ScaffoldingBlock` 1.20.1 —
+  `getDistance` (`distance` 0..7 depuis le dessous rigide ou les voisins
+  horizontaux), `bottom`, `waterlogged` à la pose, `canSurvive` (`distance < 7`),
+  `onPlace`/`updateShape` (tick de stabilité à 1 tick + tick d'eau 5 ticks si
+  waterloggé), `tick` (recalcul `distance`/`bottom` ; distance 7 avec ancienne
+  distance 7 → `FallingBlockEntity.fall` avec `waterlogged=false` et état de
+  fluide « legacy » ; sinon `destroyBlock(pos, true)` → butin, son
+  `block.scaffolding.break`, `GameEvent.BLOCK_DESTROY`).
+- **`physics::collision`** : `getCollisionShape` contextuel de l'échafaudage —
+  forme stable (plateau supérieur + 4 coins) si l'entité est au-dessus et ne
+  descend pas ; plaque de fond 2/16 si `distance != 0 && bottom` et au-dessus du
+  bloc inférieur ; vide sinon (on descend à travers en s'accroupissant). Le
+  contexte réutilise `EntityCollisionContext` (`descending`, `entity_bottom`).
+- **Câblage app** : `resolve_placement` (`getStateForPlacement`), remplacement
+  d'un échafaudage cliqué par un échafaudage tenu (`canBeReplaced`),
+  `placement_can_survive`, `onPlace` à la pose et à l'atterrissage d'un bloc
+  tombant, drainage de `World::pending_scaffolding_drops` vers
+  `spawn_drops_state`.
+- **Écarts documentés** : contour visuel/`getShape` dépendant de l'objet tenu
+  non distingué (les appels sans contexte utilisent la forme stable),
+  particules `levelEvent(2001)` de casse non émises par le module.
+- **Tests** : `world::block::scaffolding` **10 passés**, test app
+  `pose_echafaudage_distance_bottom_waterlogged_et_tick`, `world::block` **197
+  passés** (1 ignoré), `physics::collision` **21 passés** (1 ignoré),
+  `world::tick` **20 passés** (1 ignoré).
+
 ### Distributeur : `BucketTag` complet et nom personnalisé des seaux/œufs
 - **`world::block_entity::dispenser`** (`Behavior::MobBucket`) : le
   distributeur relit désormais le `ItemMeta` du slot comme l'utilisation

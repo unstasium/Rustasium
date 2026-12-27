@@ -2253,6 +2253,16 @@ fn resolve_placement(
         return Some(simple(state));
     }
 
+    // Échafaudage : `ScaffoldingBlock.getStateForPlacement` (`distance`,
+    // `bottom`, `waterlogged` selon le fluide présent).
+    if crate::world::block::scaffolding::is_scaffolding(held_id) {
+        let state = crate::world::block::scaffolding::state_for_placement(
+            world,
+            (px, py, pz),
+        )?;
+        return Some(simple(state));
+    }
+
     // `CampfireBlock.getStateForPlacement` (CampfireBlock.java:104-109) :
     // `facing = getHorizontalDirection()` (**sans** `getOpposite()`), eau de
     // la case → `waterlogged=true, lit=false`, `signal_fire` si le bloc en
@@ -2380,6 +2390,8 @@ fn placement_can_survive(
         }
         // `FrogspawnBlock.canSurvive` : eau dessous, fluide vide dans le bloc.
         "frogspawn" => crate::world::block::frogspawn::can_survive(world, (x, y, z)),
+        // `ScaffoldingBlock.canSurvive` : `getDistance(level, pos) < 7`.
+        "scaffolding" => crate::world::block::scaffolding::can_survive(world, (x, y, z)),
         // `BaseRailBlock.canSurvive` : face supérieure rigide dessous ; une
         // pente ascendante exige aussi le support du côté vers lequel elle
         // monte (`shouldBeRemoved`).
@@ -3069,6 +3081,13 @@ impl App {
                                 world.set_state_world(x, y, z, place_state);
                                 // Persistance : l'état posé est un bloc modifié.
                                 self.modified_blocks.insert((x, y, z), place_state);
+                                // `ScaffoldingBlock.onPlace` (posé par
+                                // `FallingBlockEntity`) : tick de stabilité.
+                                crate::world::block::scaffolding::on_place(
+                                    &mut world,
+                                    (x, y, z),
+                                    block_id,
+                                );
                                 // Le bloc posé peut à son tour libérer un voisin
                                 // (sable empilé), et il faut re-mailler la cellule.
                                 falling_block::schedule_fall_check(x, y + 1, z, 2);
@@ -14381,7 +14400,12 @@ impl App {
             && crate::world::block::turtle_egg::is_turtle_egg_state(clicked_state)
             && !player.sneaking
             && crate::world::block::turtle_egg::eggs(clicked_state) < 4;
-        let replace_clicked = egg_stack || is_replaceable_clicked(clicked_id);
+        // `ScaffoldingBlock.canBeReplaced` : un échafaudage tenu remplace
+        // l'échafaudage cliqué (`getItemInHand().is(this.asItem())`).
+        let scaffolding_stack = crate::world::block::scaffolding::is_scaffolding(held_id)
+            && crate::world::block::scaffolding::is_scaffolding(clicked_id);
+        let replace_clicked =
+            egg_stack || scaffolding_stack || is_replaceable_clicked(clicked_id);
         let (fx, fy, fz) = face.normal();
         let (place_x, place_y, place_z) = if replace_clicked {
             (bx, by, bz)
@@ -14391,7 +14415,7 @@ impl App {
 
         // Vanilla : remplacer si la cible est air ou « replaceable ».
         let current = world.get_block_world(place_x, place_y, place_z);
-        if !(egg_stack || can_replace_at(current)) {
+        if !(egg_stack || scaffolding_stack || can_replace_at(current)) {
             return false;
         }
 
@@ -14501,6 +14525,12 @@ impl App {
             placement.block_id,
         );
         crate::world::block::sniffer_egg::on_place(
+            world,
+            (place_x, place_y, place_z),
+            placement.block_id,
+        );
+        // `ScaffoldingBlock.onPlace` : tick planifié de stabilité à 1 tick.
+        crate::world::block::scaffolding::on_place(
             world,
             (place_x, place_y, place_z),
             placement.block_id,
@@ -19410,6 +19440,75 @@ mod tests {
     /// Pose orientée du pot décoré et de la bibliothèque sculptée :
     /// `getHorizontalDirection()` pour le pot, son **opposé** pour la
     /// bibliothèque (les deux regardent le joueur).
+    /// Échafaudage (`ScaffoldingBlock`) : pose avec `distance`/`bottom`/
+    /// `waterlogged`, refus sans support ni voisin à moins de 7, tick de
+    /// stabilité après retrait du support (drop).
+    #[test]
+    fn pose_echafaudage_distance_bottom_waterlogged_et_tick() {
+        data();
+        let scaffolding = crate::minecraft_data::id_by_name("scaffolding").unwrap();
+        let scaffolding_item =
+            crate::minecraft_data::item_id_by_name("scaffolding").unwrap() as u16;
+        let mut app = App::new();
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        app.inventory.slots[0] = crate::inventory::ItemStack::new_item(scaffolding_item, 8);
+        app.inventory.hotbar_selected = 0;
+        let player = PlayerPhysics::new(Point3::new(100.0, 100.0, 100.0));
+        let world_arc = app.world.clone();
+        let mut w = world_arc.lock().unwrap();
+        w.get_or_create_chunk(0, 0);
+        // Sol rigide pour la pose : distance 0, bottom false.
+        w.set_block_world(1, 90, 1, BLOCK_STONE);
+        w.set_block_world(1, 91, 1, BLOCK_AIR);
+        assert!(app.place_block(&mut w, &flat_hit((1, 90, 1), Face::Up), &player));
+        let base = w.get_state_world(1, 91, 1);
+        assert_eq!(crate::world::block::block_of_state(base), scaffolding);
+        assert_eq!(crate::world::block::property(base, "distance"), Some("0"));
+        assert_eq!(crate::world::block::property(base, "bottom"), Some("false"));
+        assert_eq!(crate::world::block::property(base, "waterlogged"), Some("false"));
+        assert_eq!(app.inventory.selected_stack().count, 7);
+
+        // Voie latérale au même niveau (sans sol dessous) : posée depuis le
+        // flanc d'un bloc voisin, distance 1 et bottom true.
+        w.set_block_world(2, 90, 1, BLOCK_AIR);
+        w.set_block_world(2, 91, 1, BLOCK_AIR);
+        w.set_block_world(3, 91, 1, BLOCK_STONE);
+        assert!(app.place_block(&mut w, &flat_hit((3, 91, 1), Face::West), &player));
+        let side = w.get_state_world(2, 91, 1);
+        assert_eq!(crate::world::block::property(side, "distance"), Some("1"));
+        assert_eq!(crate::world::block::property(side, "bottom"), Some("true"));
+        w.set_block_world(3, 91, 1, BLOCK_AIR);
+
+        // Sans support ni échafaudage voisin : distance 7 → pose refusée.
+        w.set_block_world(4, 90, 1, BLOCK_STONE);
+        w.set_block_world(4, 91, 1, BLOCK_AIR);
+        // On pose en hauteur au-dessus d'une cellule vide (pas de sol proche).
+        w.set_block_world(6, 90, 1, BLOCK_STONE);
+        w.set_block_world(6, 91, 1, BLOCK_AIR);
+        w.set_block_world(6, 92, 1, BLOCK_AIR);
+        assert!(!app.place_block(&mut w, &flat_hit((6, 91, 1), Face::Up), &player));
+        assert_eq!(w.get_block_world(6, 92, 1), BLOCK_AIR);
+
+        // Dans l'eau (case remplaçable) : waterlogged=true.
+        w.set_block_world(8, 90, 1, BLOCK_STONE);
+        w.set_block_world(8, 91, 1, BLOCK_WATER);
+        assert!(app.place_block(&mut w, &flat_hit((8, 90, 1), Face::Up), &player));
+        let wet = w.get_state_world(8, 91, 1);
+        assert_eq!(crate::world::block::block_of_state(wet), scaffolding);
+        assert_eq!(crate::world::block::property(wet, "waterlogged"), Some("true"));
+
+        // Retrait du support de la base (et du voisin latéral) : le tick
+        // planifié calcule distance 7 avec ancienne distance 0 → destruction
+        // + drop.
+        w.set_block_world(2, 91, 1, BLOCK_AIR);
+        w.set_block_world(1, 90, 1, BLOCK_AIR);
+        let _ = crate::world::block::scaffolding::scheduled_tick(&mut w, (1, 91, 1));
+        assert_eq!(w.get_block_world(1, 91, 1), BLOCK_AIR);
+        let drops = w.take_scaffolding_drops();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].1, base);
+    }
+
     #[test]
     fn placement_state_pot_et_bibliotheque() {
         data();

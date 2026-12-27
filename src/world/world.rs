@@ -543,6 +543,9 @@ pub struct World {
     /// Blocs détruits par un piston (`PistonBaseBlock.moveBlocks` →
     /// `dropResources`), à convertir en items au sol par l'app.
     pub pending_piston_drops: Vec<((i32, i32, i32), u16)>,
+    /// Échafaudages détruits par `ScaffoldingBlock.tick` (distance 7 après
+    /// `destroyBlock(pos, true)`), état d'origine à convertir en items au sol.
+    pub pending_scaffolding_drops: Vec<((i32, i32, i32), u16)>,
     /// `LavaFluid.beforeDestroyingBlock` : `levelEvent(1501)` (fizz) émis quand
     /// la lave détruit un bloc ; drainé par l'app (fumée + son).
     pub pending_fluid_fizz: Vec<(i32, i32, i32)>,
@@ -1008,6 +1011,7 @@ impl World {
             pending_entity_pushes: Vec::new(),
             pending_fluid_drops: Vec::new(),
             pending_piston_drops: Vec::new(),
+            pending_scaffolding_drops: Vec::new(),
             pending_fluid_fizz: Vec::new(),
             pending_bells: Vec::new(),
             pending_block_sounds: Vec::new(),
@@ -1693,6 +1697,12 @@ impl World {
     /// en items au sol par l'app (`spawn_drops_state`).
     pub fn take_piston_drops(&mut self) -> Vec<((i32, i32, i32), u16)> {
         std::mem::take(&mut self.pending_piston_drops)
+    }
+
+    /// Échafaudages détruits au tick planifié (`ScaffoldingBlock.tick`) à
+    /// convertir en items au sol par l'app (`spawn_drops_state`).
+    pub fn take_scaffolding_drops(&mut self) -> Vec<((i32, i32, i32), u16)> {
+        std::mem::take(&mut self.pending_scaffolding_drops)
     }
 
     /// `levelEvent(1501)` de la lave (`LavaFluid.beforeDestroyingBlock`) :

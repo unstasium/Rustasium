@@ -63,6 +63,7 @@ pub mod portal;
 pub mod redstone_ore;
 pub mod registry;
 pub mod sapling;
+pub mod scaffolding;
 pub mod sniffer_egg;
 pub mod state;
 pub mod turtle_egg;
@@ -244,6 +245,8 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
         frogspawn::scheduled_tick(world, pos)
     } else if sniffer_egg::is_sniffer_egg_block(block) {
         sniffer_egg::scheduled_tick(world, pos)
+    } else if scaffolding::is_scaffolding(block) {
+        scaffolding::scheduled_tick(world, pos)
     } else if matches!(
         crate::minecraft_data::block_name(block),
         "farmland" | "dirt_path"
@@ -313,6 +316,8 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         chorus::neighbor_update(world, pos)
     } else if frogspawn::is_frogspawn_block(block) {
         frogspawn::neighbor_update(world, pos)
+    } else if scaffolding::is_scaffolding(block) {
+        scaffolding::neighbor_update(world, pos)
     } else if matches!(
         crate::minecraft_data::block_name(block),
         "farmland" | "dirt_path"

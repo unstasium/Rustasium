@@ -294,6 +294,9 @@ struct FastStateCollision {
     boxes: &'static [[f32; 6]],
     connect: Option<crate::world::block_model::ConnectFamily>,
     powder_snow: bool,
+    /// Échafaudage : `Some((distance != 0, bottom))` (forme contextuelle
+    /// `ScaffoldingBlock.getCollisionShape`).
+    scaffolding: Option<(bool, bool)>,
 }
 
 static FAST_STATE_COLLISION: std::sync::OnceLock<Vec<FastStateCollision>> =
@@ -313,10 +316,19 @@ fn fast_state_collision(state: u16) -> Option<FastStateCollision> {
             .map(|s| {
                 let state = s as u16;
                 let block = block_of_state(state);
+                let scaffolding = if crate::world::block::scaffolding::is_scaffolding(block) {
+                    Some((
+                        crate::world::block::scaffolding::distance_of(state) != 0,
+                        crate::world::block::scaffolding::bottom_of(state),
+                    ))
+                } else {
+                    None
+                };
                 FastStateCollision {
                     boxes: compute_collision_boxes_for_state(state),
                     connect: crate::world::block_model::connect_family(block),
                     powder_snow: block == BLOCK_POWDER_SNOW,
+                    scaffolding,
                 }
             })
             .collect()
@@ -338,6 +350,18 @@ where
     F: Fn(i32, i32, i32) -> u16,
 {
     if let Some(info) = fast_state_collision(state) {
+        if let Some((distance_nonzero, bottom)) = info.scaffolding {
+            if let Some(ctx) = ctx {
+                return crate::world::block::scaffolding::collision_shape_for_context(
+                    state,
+                    y,
+                    ctx.descending,
+                    ctx.entity_bottom as f64,
+                );
+            }
+            let _ = (distance_nonzero, bottom);
+            return info.boxes;
+        }
         if let Some(ctx) = ctx {
             if info.powder_snow {
                 if ctx.fall_distance > 2.5 {
@@ -361,6 +385,17 @@ where
                 .unwrap_or_else(|| block_collision_boxes_for_state(virtual_state));
         }
         return info.boxes;
+    }
+    if crate::world::block::scaffolding::is_scaffolding(block_of_state(state)) {
+        if let Some(ctx) = ctx {
+            return crate::world::block::scaffolding::collision_shape_for_context(
+                state,
+                y,
+                ctx.descending,
+                ctx.entity_bottom as f64,
+            );
+        }
+        return block_collision_boxes_for_state(state);
     }
     if let Some(ctx) = ctx {
         if block_of_state(state) == BLOCK_POWDER_SNOW {
