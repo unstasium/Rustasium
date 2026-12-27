@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Sauvegarde native : heure du monde, météo et point de spawn persistés
+- **`level.json` enrichi** (`saves.rs`) : `WorldSave` porte désormais
+  `world_time` (heure en ticks, `DayTime`/`Time`), `weather` (0 clair,
+  1 pluie, 2 orage), `weather_time` (`rainTime`/`thunderTime`, défaut -1) et
+  `spawn` (point de spawn/réapparition en coordonnées moteur, `None` = spawn
+  généré). Tous ont des défauts Vanilla (`serde(default)`) : les anciens
+  `level.json` restent lisibles.
+- **Import Java** (`saves.rs`) : `load_java_save` lit `DayTime`/`Time`,
+  `raining`/`thundering`, `rainTime`/`thunderTime` et `SpawnX/Y/Z` (convertis
+  en coordonnées moteur `y + 64`) dans le `WorldSave` en lecture seule.
+- **Session** (`app/session.rs`) : `finish_world_load` restaure l'horloge, la
+  météo (avec `WeatherLevels::prepare_weather`) et le point de spawn (utilisé
+  pour le joueur et l'autoplay) ; `save_world` réécrit ces champs dans
+  `level.json` et le cache `world_saves` (lit, ancre, `/setworldspawn` et
+  sommeil comprises). Les mondes Java restent en lecture seule.
+- **Tests** : `save_world_persiste_heure_meteo_et_spawn` (aller-retour disque
+  et compatibilité d'un `level.json` sans champs).
+
 ### Physique : friction, vitesse et saut des blocs (glace, slime, sable des âmes, miel)
 - **Propriétés Vanilla des blocs** (`world/block/mod.rs`) : `block_friction`
   (glace/glace compactée/glace givrée 0,98, glace bleue 0,989, bloc de slime

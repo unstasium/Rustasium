@@ -194,6 +194,23 @@ pub struct WorldSave {
     /// `BorderCenterX/Z`, `BorderSize`, `BorderSafeZone`, …).
     #[serde(default)]
     pub border: crate::world::world_border::WorldBorderSettings,
+    /// Heure du monde en ticks (`PrimaryLevelData` : `DayTime`/`Time` ;
+    /// 0 = début du jour, 6000 = midi, 13000 = nuit). Défaut 0.
+    #[serde(default)]
+    pub world_time: i64,
+    /// Météo courante : 0 = clair, 1 = pluie, 2 = orage (`raining`/
+    /// `thundering` de `level.dat`). Défaut 0.
+    #[serde(default)]
+    pub weather: u8,
+    /// Durée restante de la météo en ticks (`rainTime`/`thunderTime` ;
+    /// -1 = durée par défaut Vanilla). Défaut -1.
+    #[serde(default = "default_weather_time")]
+    pub weather_time: i64,
+    /// Point de réapparition / spawn du monde en coordonnées **moteur**
+    /// (`SpawnX/Y/Z` + 64 en Y ; lit, ancre, `/setworldspawn`). `None` =
+    /// spawn calculé à la génération.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<[f32; 3]>,
     /// Format d'origine (défaut `Native` : anciens `level.json` lisibles).
     #[serde(default)]
     pub format: WorldFormat,
@@ -217,6 +234,9 @@ fn default_true() -> bool {
 fn default_data_packs() -> Vec<String> {
     vec!["vanilla".to_string()]
 }
+fn default_weather_time() -> i64 {
+    -1
+}
 
 impl Default for WorldSave {
     /// Défauts Vanilla (utilisé par les tests et `Re-Create`).
@@ -237,6 +257,10 @@ impl Default for WorldSave {
             data_packs: default_data_packs(),
             experiments: Vec::new(),
             border: crate::world::world_border::WorldBorderSettings::default(),
+            world_time: 0,
+            weather: 0,
+            weather_time: -1,
+            spawn: None,
             format: WorldFormat::Native,
             data_version: 0,
             path: PathBuf::new(),
@@ -549,6 +573,50 @@ fn parse_java_save(path: &Path, dir: &str) -> Option<WorldSave> {
     let border = crate::world::world_border::WorldBorderSettings::default()
         .with_nbt(|key| border_number(data, key));
 
+    // Heure et météo (`PrimaryLevelData` : `DayTime`/`Time`, `raining`,
+    // `thundering`, `rainTime`, `thunderTime`). Un monde Java est en lecture
+    // seule : ces valeurs sont importées pour l'affichage, jamais réécrites.
+    let world_time = data
+        .get("DayTime")
+        .and_then(|t| t.as_i64())
+        .or_else(|| data.get("Time").and_then(|t| t.as_i64()))
+        .unwrap_or(0);
+    let raining = data
+        .get("raining")
+        .and_then(|t| t.as_i8())
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    let thundering = data
+        .get("thundering")
+        .and_then(|t| t.as_i8())
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    let weather = if thundering {
+        2
+    } else if raining {
+        1
+    } else {
+        0
+    };
+    let weather_time = if thundering {
+        data.get("thunderTime").and_then(|t| t.as_i32())
+    } else if raining {
+        data.get("rainTime").and_then(|t| t.as_i32())
+    } else {
+        None
+    }
+    .map(|v| v as i64)
+    .unwrap_or(-1);
+    // `SpawnX/Y/Z` (monde) → coordonnées moteur (`y + 64`, centre du bloc).
+    let spawn = match (
+        data.get("SpawnX").and_then(|t| t.as_i32()),
+        data.get("SpawnY").and_then(|t| t.as_i32()),
+        data.get("SpawnZ").and_then(|t| t.as_i32()),
+    ) {
+        (Some(x), Some(y), Some(z)) => Some([x as f32 + 0.5, (y + 64) as f32, z as f32 + 0.5]),
+        _ => None,
+    };
+
     Some(WorldSave {
         name,
         seed,
@@ -565,6 +633,10 @@ fn parse_java_save(path: &Path, dir: &str) -> Option<WorldSave> {
         data_packs,
         experiments,
         border,
+        world_time,
+        weather,
+        weather_time,
+        spawn,
         format: WorldFormat::Java,
         data_version,
         path: path.to_path_buf(),
@@ -821,6 +893,10 @@ pub fn create_from(c: &WorldCreation) -> Option<WorldSave> {
         data_packs: c.data_packs.clone(),
         experiments: c.experiments.clone(),
         border: crate::world::world_border::WorldBorderSettings::default(),
+        world_time: 0,
+        weather: 0,
+        weather_time: -1,
+        spawn: None,
         format: WorldFormat::Native,
         data_version: 0,
         path,

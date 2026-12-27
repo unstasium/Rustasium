@@ -303,6 +303,20 @@ impl App {
         let save = loaded.save;
         let mut world = loaded.world;
         let loaded_dimension = world.dimension;
+        // Heure, météo et point de spawn du monde (`level.json` / `level.dat`) :
+        // restaurés avant la création du joueur pour que son spawn et l'horloge
+        // reprennent là où la session précédente les avait laissés.
+        self.world_time = save.world_time;
+        self.weather = save.weather.min(2);
+        self.weather_time = save.weather_time;
+        self.weather_levels = crate::render::weather::WeatherLevels::new();
+        self.weather_levels
+            .prepare_weather(self.weather >= 1, self.weather == 2);
+        let loaded_spawn = save
+            .spawn
+            .map(|[x, y, z]| Point3::new(x, y, z))
+            .unwrap_or(loaded.spawn_pos);
+        self.spawn_pos = loaded_spawn;
         // Cartes remplies (`data/map_<id>.dat` + `data/idcounts.dat`) : le
         // registre est process-global, on le remet à zéro puis on relit le
         // monde ouvert. Un monde Java est lu **en lecture seule** ici ; son
@@ -433,7 +447,7 @@ impl App {
         // Valeurs = **états** de bloc (format 2 de `states.json`).
         self.adopt_saved_states(&loaded.modified_blocks);
 
-        let mut player = PlayerPhysics::new(loaded.spawn_pos);
+        let mut player = PlayerPhysics::new(loaded_spawn);
         player.camera.settings.sensitivity =
             (0.30 * self.opts.get(options::Opt::Sensitivity) as f32).max(0.01);
         player.camera.settings.fov_base = self.opts.get(options::Opt::Fov) as f32;
@@ -471,7 +485,7 @@ impl App {
 
         // Mobs (P5a) : nouveau monde → population vidée, puis outil de test
         // `MC_AUTOPLAY` (3 mobs devant le spawn, cf. `app/mobs.rs`).
-        self.spawn_autoplay_mobs(&world, loaded.spawn_pos);
+        self.spawn_autoplay_mobs(&world, loaded_spawn);
 
         // L'upload GPU se fait désormais par sections, sous budget, dans la
         // boucle de frame (`sync_chunk_meshes`). On n'uploade pas des dizaines
@@ -1128,6 +1142,26 @@ impl App {
                 save.data_packs = self.worlds.data_packs.clone();
                 changed = true;
             }
+            // Heure, météo et point de spawn (`PrimaryLevelData`) : persistés à
+            // la fermeture / sortie de dimension.
+            if save.world_time != self.world_time {
+                save.world_time = self.world_time;
+                changed = true;
+            }
+            let weather = self.weather.min(2);
+            if save.weather != weather {
+                save.weather = weather;
+                changed = true;
+            }
+            if save.weather_time != self.weather_time {
+                save.weather_time = self.weather_time;
+                changed = true;
+            }
+            let spawn = [self.spawn_pos.x, self.spawn_pos.y, self.spawn_pos.z];
+            if save.spawn != Some(spawn) {
+                save.spawn = Some(spawn);
+                changed = true;
+            }
             if changed {
                 let _ = saves::write(&save);
             }
@@ -1135,6 +1169,10 @@ impl App {
                 entry.game_mode = index;
                 entry.border = save.border;
                 entry.data_packs = save.data_packs.clone();
+                entry.world_time = save.world_time;
+                entry.weather = save.weather;
+                entry.weather_time = save.weather_time;
+                entry.spawn = save.spawn;
             }
         }
         // État joueur et progression (`player.json` / `progress.json`) : monde
@@ -2753,6 +2791,44 @@ mod tests {
             300,
             "cooldown de changement de dimension"
         );
+        cleanup(&dir);
+    }
+
+    /// `save_world` persiste l'heure, la météo et le point de spawn dans
+    /// `level.json` (et un ancien `level.json` sans ces champs garde les
+    /// défauts Vanilla : 0h, clair, durée -1, pas de spawn explicite).
+    #[test]
+    fn save_world_persiste_heure_meteo_et_spawn() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut save = saves::WorldSave {
+            name: "SaveTime".into(),
+            seed: 11,
+            ..saves::WorldSave::default()
+        };
+        let dir = temp_world("savetime", &mut save);
+        let mut app = test_app();
+        app.world_dir = Some(dir.clone());
+        app.world = Arc::new(Mutex::new(World::with_seed(11)));
+        app.world_time = 18_000;
+        app.weather = 2;
+        app.weather_time = 1234;
+        app.spawn_pos = Point3::new(12.5, 70.0, -4.5);
+        app.save_world();
+        let raw = std::fs::read_to_string(saves::world_path(&dir).join("level.json")).unwrap();
+        let saved: saves::WorldSave = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved.world_time, 18_000);
+        assert_eq!(saved.weather, 2);
+        assert_eq!(saved.weather_time, 1234);
+        assert_eq!(saved.spawn, Some([12.5, 70.0, -4.5]));
+        // Compatibilité : absence des champs → défauts.
+        let legacy: saves::WorldSave = serde_json::from_str(
+            r#"{"name":"Old","seed":1,"game_mode":0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.world_time, 0);
+        assert_eq!(legacy.weather, 0);
+        assert_eq!(legacy.weather_time, -1);
+        assert!(legacy.spawn.is_none());
         cleanup(&dir);
     }
 
