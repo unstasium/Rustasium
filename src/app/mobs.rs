@@ -10084,6 +10084,9 @@ fn place_fight_gateway(world: &mut World, origin: [i32; 3]) {
 fn xp_reward_for(mob: &Mob) -> i32 {
     if mob.baby {
         0
+    } else if mob.kind == MobKind::Chicken && mob.chicken_jockey {
+        // `Chicken.getExperienceReward` (Chicken.java:131-134) : jockey → 10.
+        10
     } else {
         mob.kind.xp_points_sized(mob.size)
     }

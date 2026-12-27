@@ -1454,6 +1454,41 @@ impl MobKind {
         matches!(self, MobKind::EnderDragon | MobKind::Wither)
     }
 
+    /// `AgeableMob` côté Java 1.20.1 : espèces dont `setBaby` passe par
+    /// `AgeableMob.setAge` et dont les bébés grandissent (`aiStep`). Les
+    /// autres bébés (zombies, piglins, hoglin/zoglin) restent bébés.
+    pub const fn is_ageable(self) -> bool {
+        matches!(
+            self,
+            MobKind::Axolotl
+                | MobKind::Bee
+                | MobKind::Camel
+                | MobKind::Cat
+                | MobKind::Chicken
+                | MobKind::Cow
+                | MobKind::Donkey
+                | MobKind::Fox
+                | MobKind::Frog
+                | MobKind::Goat
+                | MobKind::Hoglin
+                | MobKind::Horse
+                | MobKind::Llama
+                | MobKind::Mooshroom
+                | MobKind::Ocelot
+                | MobKind::Panda
+                | MobKind::Parrot
+                | MobKind::Pig
+                | MobKind::PolarBear
+                | MobKind::Rabbit
+                | MobKind::Sheep
+                | MobKind::Sniffer
+                | MobKind::Strider
+                | MobKind::TraderLlama
+                | MobKind::Turtle
+                | MobKind::Wolf
+        )
+    }
+
     /// Instance de `Zombie` (ou sous-classe) côté Java 1.20.1 :
     /// `Drowned`, `Husk`, `ZombieVillager`, `ZombifiedPiglin` (Giant n'hérite
     /// pas de `Zombie`). Sert notamment à `TurtleEggBlock.fallOn` (les zombies

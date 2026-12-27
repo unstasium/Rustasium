@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Apparition naturelle : bébés zombies, jockeys poulet/araignée, effets d'araignée et squelettes armés
+- **`Zombie.finalizeSpawn` / `ZombieGroupData`** : tirage bébé 5 %
+  (`nextFloat() < 0.05`) partagé par le groupe (`zombie_baby`), tirage
+  `canPickUpLoot` (`55 % × specialMultiplier`), `canBreakDoors`
+  (`supportsBreakDoorGoal` hors Drowned, `special × 0,1`), jockeys poulet
+  (`5 %` sur une poule existante vivante/non montée/non montante dans l'AABB
+  gonflée `(5, 3, 5)` → `Chicken.isChickenJockey = true` et bébé zombie
+  dessus ; sinon `5 %` de créer une nouvelle poule compagnon finalisée à la
+  position du zombie et marquée jockey).
+- **`Chicken`** : champ `chicken_jockey` persisté NBT `IsChickenJockey`
+  (import/export), `removeWhenFarAway = isChickenJockey` (une poule normale
+  reste, une poule jockey peut se désépawn) et XP de mort 10 pour un jockey.
+- **`Spider.finalizeSpawn`** : squelette cavalier `1 %` (`nextInt(100) == 0`)
+  équipé et monté sur l'araignée ; `SpiderEffectsGroupData` en difficulté
+  Hard (`10 % × specialMultiplier`) : effet infini vitesse/force/
+  régénération/invisibilité partagé par le groupe (`Spider` et `CaveSpider`).
+- **Squelettes armés** : `AbstractSkeleton.populateDefaultEquipmentSlots` →
+  arc en main (`Skeleton`, `Stray`) ; `WitherSkeleton` → épée en pierre.
+- **Bébés non `AgeableMob`** : `MobKind::is_ageable()` (partagé avec
+  `entity::spawn`) — un bébé zombie/piglin/hoglin ne grandit plus au tick
+  (`AgeableMob.aiStep` réservé aux vrais `AgeableMob`).
+- **Écarts restants documentés** : `Zombie.handleAttributes` (bonus de
+  résistance/recul/portée/leader, renforts), décorations Halloween, tirage
+  d'armes propre à `Zombie`/`AbstractSkeleton` (toujours via
+  `apply_spawn_equipment`).
+- **Tests** : `entity::spawn::tests` **30 passés** (nouveau
+  `finalize_spawn_jockeys_et_effets_araignee`), `entity::mob::tests` **257
+  passés** (nouveau `bebe_zombie_ne_grandit_pas_et_chicken_jockey_nbt`),
+  `app::mobs::tests` **111 passés** (1 ignoré).
+
 ### Désépawn des mobs : `Mob.checkDespawn` fidèle (distance par catégorie, `noActionTime`, Paix)
 - **`entity::mob`** : port de `Mob.checkDespawn` / `Mob.removeWhenFarAway` /
   `Mob.requiresCustomPersistence` / `Mob.shouldDespawnInPeaceful` et des

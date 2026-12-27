@@ -100,9 +100,17 @@
 //     gènes de panda, couleur de mouton `getRandomSheepColor`), taille des
 //     slimes/magma cubes (`Slime.finalizeSpawn` : `nextInt(3)` + bonus de
 //     difficulté locale). Restent hors de ce chemin les équipements/objets
-//     de `finalizeSpawn` (coquille de nautile du noyé, armures/armes
-//     d'`apply_spawn_equipment` déjà posées par `Mob::new`, jockeys
-//     zombie/poulet/araignée, effets d'araignée, renforts de zombie) ;
+//     de `finalizeSpawn` : coquille de nautile du noyé et armes/armures
+//     (`apply_spawn_equipment` via `Mob::new`), bébés zombies
+//     (`ZombieGroupData` 5 % partagé + jockeys poulet sur poule existante ou
+//     nouvelle poule, `IsChickenJockey`), araignées (squelette cavalier 1 %,
+//     `SpiderEffectsGroupData` vitesse/force/régénération/invisibilité en
+//     Hard 10 % × special, partagé) et équipement des squelettes
+//     (`AbstractSkeleton` arc, `WitherSkeleton` épée en pierre). Restent
+//     hors de ce chemin : `Zombie.handleAttributes` (bonus aléatoires de
+//     résistance/recul/portée/leader, renforts), décorations Halloween
+//     (citrouille le 31/10), ramassage d'objets (`canPickUpLoot` 55 % ×
+//     special) et tirage d'armes propre à `Zombie`/`AbstractSkeleton`.
 //   - **règles de biome minimales** (`BiomeRule::Only`, ensembles exacts de
 //     clés issues des JSON) ; sans données worldgen le filtre est désactivé ;
 //     blocs alternatifs des ours polaires ignorés ; `REDUCED_WATER_AMBIENT_SPAWNS`
@@ -2419,6 +2427,36 @@ struct NaturalGroup {
     group_size: i32,
     /// Variante partagée par le groupe (lapin / renard).
     variant: Option<NaturalGroupVariant>,
+    /// `Zombie.ZombieGroupData.isBaby` : tirage 5 % du premier zombie du
+    /// groupe, partagé par les suivants (`canSpawnJockey` toujours vrai).
+    zombie_baby: Option<bool>,
+    /// `Spider.SpiderEffectsGroupData.effect` (difficulté Hard, partagé).
+    spider_effect: Option<&'static str>,
+    /// Le groupe d'araignées a déjà tiré ses effets (`SpiderEffectsGroupData`
+    /// n'est créé qu'au premier membre).
+    spider_effect_rolled: bool,
+}
+
+impl Default for NaturalGroup {
+    fn default() -> Self {
+        Self {
+            should_spawn_baby: false,
+            baby_chance: 0.05,
+            group_size: 0,
+            variant: None,
+            zombie_baby: None,
+            spider_effect: None,
+            spider_effect_rolled: false,
+        }
+    }
+}
+
+/// Compagnons créés par `finalizeSpawn` (`Zombie` jockey, squelette
+/// d'araignée) et poule existante à marquer comme jockey.
+#[derive(Default)]
+struct FinalizeExtras {
+    companions: Vec<Mob>,
+    mark_chicken: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2430,35 +2468,7 @@ enum NaturalGroupVariant {
 /// Mobs `AgeableMob` (animaux et villageois) : le groupe suit
 /// `AgeableMob.finalizeSpawn`.
 fn is_ageable_kind(kind: MobKind) -> bool {
-    matches!(
-        kind,
-        MobKind::Axolotl
-            | MobKind::Bee
-            | MobKind::Camel
-            | MobKind::Cat
-            | MobKind::Chicken
-            | MobKind::Cow
-            | MobKind::Donkey
-            | MobKind::Fox
-            | MobKind::Frog
-            | MobKind::Goat
-            | MobKind::Hoglin
-            | MobKind::Horse
-            | MobKind::Llama
-            | MobKind::Mooshroom
-            | MobKind::Ocelot
-            | MobKind::Panda
-            | MobKind::Parrot
-            | MobKind::Pig
-            | MobKind::PolarBear
-            | MobKind::Rabbit
-            | MobKind::Sheep
-            | MobKind::Sniffer
-            | MobKind::Strider
-            | MobKind::TraderLlama
-            | MobKind::Turtle
-            | MobKind::Wolf
-    )
+    kind.is_ageable()
 }
 
 /// `NaturalSpawner` → `mob.finalizeSpawn(...)` pour un mob naturellement
@@ -2471,7 +2481,10 @@ fn finalize_natural_spawn(
     env: SpawnEnv,
     group: &mut Option<NaturalGroup>,
     rng: &mut u32,
-) {
+    existing_chicken: Option<usize>,
+    current_index: usize,
+) -> FinalizeExtras {
+    let mut extras = FinalizeExtras::default();
     let kind = mob.kind;
     if matches!(kind, MobKind::Slime | MobKind::MagmaCube) {
         // `Slime.finalizeSpawn` (Slime.java:298-307).
@@ -2489,7 +2502,7 @@ fn finalize_natural_spawn(
         }
         let size = 1 << i;
         mob.set_slime_size(size, true);
-        return;
+        return extras;
     }
     if kind == MobKind::Sheep {
         // `Sheep.finalizeSpawn` : `setColor(getRandomSheepColor(random))`.
@@ -2514,8 +2527,112 @@ fn finalize_natural_spawn(
             st.variant = frog_variant_at_world(world, mob.position);
         }
     }
+    if kind.is_zombie() {
+        // `Zombie.finalizeSpawn` (Zombie.java:414-463) + `ZombieGroupData`.
+        let (_, special) = crate::ui::hud::difficulty_instance(
+            env.difficulty as i32,
+            env.day_time,
+            0,
+            crate::ui::hud::moon_brightness(env.day_time),
+        );
+        if rand01(rng) < 0.55 * special {
+            mob.can_pick_up_loot = true;
+        }
+        let baby = match group.as_ref().and_then(|g| g.zombie_baby) {
+            Some(b) => b,
+            None => {
+                let b = rand01(rng) < 0.05;
+                let g = group.get_or_insert(NaturalGroup {
+                    zombie_baby: Some(b),
+                    ..NaturalGroup::default()
+                });
+                g.zombie_baby = Some(b);
+                b
+            }
+        };
+        if baby {
+            mob.set_baby(true);
+            // `canSpawnJockey` (toujours vrai pour `ZombieGroupData`) :
+            // 5 % sur une poule existante libre, sinon 5 % de créer une poule.
+            if rand01(rng) < 0.05 {
+                if let Some(idx) = existing_chicken {
+                    mob.ai.riding = Some(idx);
+                    extras.mark_chicken = Some(idx);
+                }
+            } else if rand01(rng) < 0.05 {
+                let mut chicken = Mob::new(MobKind::Chicken, mob.position, rng);
+                chicken.yaw = mob.yaw;
+                chicken.prev_yaw = mob.yaw;
+                chicken.head_yaw = mob.yaw;
+                chicken.prev_head_yaw = mob.yaw;
+                chicken.prev_position = mob.position;
+                chicken.chicken_jockey = true;
+                mob.ai.riding = Some(current_index + 1);
+                extras.companions.push(chicken);
+            }
+        }
+        // `supportsBreakDoorGoal` : `Drowned` renvoie faux (pas de tirage) ;
+        // les autres zombies tirent `nextFloat() < f × 0.1`.
+        if kind != MobKind::Drowned {
+            mob.ai.can_break_doors = rand01(rng) < special * 0.1;
+        }
+        return extras;
+    }
+    if matches!(kind, MobKind::Spider | MobKind::CaveSpider) {
+        // `Spider.finalizeSpawn` (Spider.java:141-168).
+        if rand_int(rng, 100) == 0 {
+            let mut skeleton = Mob::new(MobKind::Skeleton, mob.position, rng);
+            skeleton.yaw = mob.yaw;
+            skeleton.prev_yaw = mob.yaw;
+            skeleton.head_yaw = mob.yaw;
+            skeleton.prev_head_yaw = mob.yaw;
+            skeleton.prev_position = mob.position;
+            skeleton.ai.riding = Some(current_index);
+            extras.companions.push(skeleton);
+        }
+        let rolled = group.as_ref().is_some_and(|g| g.spider_effect_rolled);
+        let effect = if !rolled {
+            let mut chosen = None;
+            if env.difficulty == 3 {
+                let (_, special) = crate::ui::hud::difficulty_instance(
+                    env.difficulty as i32,
+                    env.day_time,
+                    0,
+                    crate::ui::hud::moon_brightness(env.day_time),
+                );
+                if rand01(rng) < 0.1 * special {
+                    chosen = Some(match rand_int(rng, 5) {
+                        0 | 1 => "minecraft:speed",
+                        2 => "minecraft:strength",
+                        3 => "minecraft:regeneration",
+                        _ => "minecraft:invisibility",
+                    });
+                }
+            }
+            let g = group.get_or_insert(NaturalGroup {
+                spider_effect: chosen,
+                ..NaturalGroup::default()
+            });
+            g.spider_effect = chosen;
+            g.spider_effect_rolled = true;
+            chosen
+        } else {
+            group.as_ref().and_then(|g| g.spider_effect)
+        };
+        if let Some(id) = effect {
+            mob.add_effect(crate::entity::effect::ActiveEffect {
+                id: id.to_string(),
+                amplifier: 0,
+                duration: -1,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+            });
+        }
+        return extras;
+    }
     if !is_ageable_kind(kind) {
-        return;
+        return extras;
     }
 
     let p = mob.position;
@@ -2539,6 +2656,7 @@ fn finalize_natural_spawn(
                 baby_chance: 1.0,
                 group_size: 0,
                 variant: None,
+                ..NaturalGroup::default()
             });
             g.should_spawn_baby = true;
             g.baby_chance = 1.0;
@@ -2554,6 +2672,7 @@ fn finalize_natural_spawn(
                 baby_chance: 0.05,
                 group_size: 0,
                 variant: None,
+                ..NaturalGroup::default()
             });
             let variant = match g.variant {
                 Some(NaturalGroupVariant::Fox(v)) => v,
@@ -2575,6 +2694,7 @@ fn finalize_natural_spawn(
                 baby_chance: 0.2,
                 group_size: 0,
                 variant: None,
+                ..NaturalGroup::default()
             });
             g.baby_chance = 0.2;
         }
@@ -2584,6 +2704,7 @@ fn finalize_natural_spawn(
                 baby_chance: 1.0,
                 group_size: 0,
                 variant: None,
+                ..NaturalGroup::default()
             });
             g.baby_chance = 1.0;
         }
@@ -2593,6 +2714,7 @@ fn finalize_natural_spawn(
                 baby_chance: 0.05,
                 group_size: 0,
                 variant: None,
+                ..NaturalGroup::default()
             });
             g.should_spawn_baby = false;
         }
@@ -2602,6 +2724,7 @@ fn finalize_natural_spawn(
                 baby_chance: 0.05,
                 group_size: 0,
                 variant: None,
+                ..NaturalGroup::default()
             });
         }
     }
@@ -2617,6 +2740,7 @@ fn finalize_natural_spawn(
         }
         g.group_size += 1;
     }
+    extras
 }
 
 /// `spawnCategoryForPosition` (`NaturalSpawner.java:129-195`) : 3 tentatives de
@@ -2687,8 +2811,56 @@ fn spawn_category_for_position(
                 Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5),
                 rng,
             );
-            finalize_natural_spawn(&mut mob, world, env, &mut group, rng);
+            // Poule existante libre dans l'AABB gonflée (5,3,5), comme
+            // `getEntitiesOfClass(Chicken.class, ...)` + `ENTITY_NOT_BEING_RIDDEN`
+            // (`isAlive && !isVehicle && !isPassenger`).
+            let existing_chicken = if mob.kind.is_zombie() {
+                let b = mob.aabb();
+                let mut found = None;
+                for (i, other) in mobs.iter().enumerate() {
+                    if other.kind != MobKind::Chicken
+                        || !other.is_alive()
+                        || other.ai.riding.is_some()
+                    {
+                        continue;
+                    }
+                    let ob = other.aabb();
+                    let inflated_ok = ob.max.x > b.min.x - 5.0
+                        && ob.min.x < b.max.x + 5.0
+                        && ob.max.y > b.min.y - 3.0
+                        && ob.min.y < b.max.y + 3.0
+                        && ob.max.z > b.min.z - 5.0
+                        && ob.min.z < b.max.z + 5.0;
+                    if !inflated_ok {
+                        continue;
+                    }
+                    let has_passenger = mobs.iter().any(|m| m.ai.riding == Some(i));
+                    if !has_passenger {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                found
+            } else {
+                None
+            };
+            let current_index = mobs.len();
+            let extras = finalize_natural_spawn(
+                &mut mob,
+                world,
+                env,
+                &mut group,
+                rng,
+                existing_chicken,
+                current_index,
+            );
             mobs.push(mob);
+            if let Some(idx) = extras.mark_chicken {
+                if let Some(c) = mobs.get_mut(idx) {
+                    c.chicken_jockey = true;
+                }
+            }
+            mobs.extend(extras.companions);
             counts[idx] += 1; // `afterSpawn` : mobCategoryCounts.addTo
             potential.add_charge(world, entry.kind, x, y, z);
             spawned += 1;
@@ -4121,6 +4293,124 @@ mod tests {
         assert!(!light_rule(sea + 1), "au-dessus de la mer");
     }
 
+    /// `Zombie.finalizeSpawn` restauré : groupe bébé partagé, jockeys
+    /// poulet (poule existante marquée ou nouvelle poule compagnon) et
+    /// `Spider.finalizeSpawn` (squelette 1 %, effets partagés en Hard).
+    #[test]
+    fn finalize_spawn_jockeys_et_effets_araignee() {
+        let world = big_world();
+        let env = SpawnEnv {
+            difficulty: 3,
+            sky_darken: 11,
+            thunder_level: 0.0,
+            day_time: 0,
+        };
+        let pos = Vector3::new(8.0, 200.0, 8.0);
+        let mut rng = 0x1357u32;
+
+        // Groupe bébé : `zombie_baby` déjà vrai → tous les zombies bébés.
+        let mut group = Some(NaturalGroup {
+            zombie_baby: Some(true),
+            ..NaturalGroup::default()
+        });
+        let mut z = Mob::new(MobKind::Zombie, pos, &mut rng);
+        let _ = finalize_natural_spawn(&mut z, &world, env, &mut group, &mut rng, None, 0);
+        assert!(z.baby, "ZombieGroupData.isBaby → bébé");
+
+        // Groupe adulte : `zombie_baby` faux → jamais bébé.
+        let mut group = Some(NaturalGroup {
+            zombie_baby: Some(false),
+            ..NaturalGroup::default()
+        });
+        for seed in 1..50u32 {
+            let mut z = Mob::new(MobKind::Zombie, pos, &mut rng);
+            let mut r = seed;
+            let _ = finalize_natural_spawn(&mut z, &world, env, &mut group, &mut r, None, 0);
+            assert!(!z.baby, "ZombieGroupData.isBaby=false → adulte");
+        }
+
+        // Jockey sur une poule existante (index 7).
+        let mut found_existing = false;
+        for seed in 1..5000u32 {
+            let mut z = Mob::new(MobKind::Zombie, pos, &mut rng);
+            let mut g = Some(NaturalGroup {
+                zombie_baby: Some(true),
+                ..NaturalGroup::default()
+            });
+            let mut r = seed;
+            let extras = finalize_natural_spawn(&mut z, &world, env, &mut g, &mut r, Some(7), 10);
+            if extras.mark_chicken == Some(7) {
+                assert_eq!(z.ai.riding, Some(7), "le bébé zombie monte la poule");
+                assert!(extras.companions.is_empty());
+                found_existing = true;
+                break;
+            }
+        }
+        assert!(found_existing, "un tirage 5 % de jockey sur poule existante existe");
+
+        // Jockey avec nouvelle poule compagnon : index `current_index + 1`.
+        let mut found_new = false;
+        for seed in 1..5000u32 {
+            let mut z = Mob::new(MobKind::Zombie, pos, &mut rng);
+            let mut g = Some(NaturalGroup {
+                zombie_baby: Some(true),
+                ..NaturalGroup::default()
+            });
+            let mut r = seed;
+            let extras = finalize_natural_spawn(&mut z, &world, env, &mut g, &mut r, None, 10);
+            if let Some(chicken) = extras.companions.first() {
+                assert_eq!(chicken.kind, MobKind::Chicken);
+                assert!(chicken.chicken_jockey, "poule marquée IsChickenJockey");
+                assert_eq!(z.ai.riding, Some(11), "bébé zombie monte la poule au-dessus");
+                found_new = true;
+                break;
+            }
+        }
+        assert!(found_new, "un tirage 5 % de nouvelle poule jockey existe");
+
+        // Araignée : squelette cavalier 1 % (véhicule = current_index).
+        let mut found_spider = false;
+        for seed in 1..5000u32 {
+            let mut sp = Mob::new(MobKind::Spider, pos, &mut rng);
+            let mut g: Option<NaturalGroup> = None;
+            let mut r = seed;
+            let extras = finalize_natural_spawn(&mut sp, &world, env, &mut g, &mut r, None, 5);
+            if let Some(skel) = extras.companions.first() {
+                assert_eq!(skel.kind, MobKind::Skeleton);
+                assert_eq!(skel.ai.riding, Some(5), "squelette monte l'araignée");
+                assert!(
+                    !skel.equipment.main_hand.stack.is_empty(),
+                    "squelette équipé d'un arc (AbstractSkeleton.finalizeSpawn)"
+                );
+                found_spider = true;
+                break;
+            }
+        }
+        assert!(found_spider, "un tirage 1 % de squelette cavalier existe");
+
+        // Effets d'araignée en Hard : tirage partagé, durée infinie.
+        let mut effect_id = None;
+        for seed in 1..5000u32 {
+            let mut sp = Mob::new(MobKind::Spider, pos, &mut rng);
+            let mut g: Option<NaturalGroup> = None;
+            let mut r = seed;
+            let _ = finalize_natural_spawn(&mut sp, &world, env, &mut g, &mut r, None, 0);
+            if let Some(id) = g.as_ref().and_then(|g| g.spider_effect) {
+                assert!(sp.has_effect(id), "effet {id} appliqué à l'araignée");
+                effect_id = Some(id);
+                // Deuxième membre : même effet (pas de re-tirage).
+                let mut sp2 = Mob::new(MobKind::Spider, pos, &mut rng);
+                let mut r2 = 12345u32;
+                let _ = finalize_natural_spawn(
+                    &mut sp2, &world, env, &mut g, &mut r2, None, 0,
+                );
+                assert!(sp2.has_effect(id), "effet partagé par le groupe");
+                break;
+            }
+        }
+        assert!(effect_id.is_some(), "tirage d'effet Hard (10 % × special) existe");
+    }
+
     /// `finalizeSpawn` naturel : groupes/bébés (`AgeableMobGroupData`,
     /// `RabbitGroupData`, `FoxGroupData`), variantes, couleur de mouton,
     /// gènes de panda et taille des slimes.
@@ -4141,7 +4431,7 @@ mod tests {
         let mut rabbits = Vec::new();
         for _ in 0..3 {
             let mut mob = Mob::new(MobKind::Rabbit, pos, &mut rng);
-            finalize_natural_spawn(&mut mob, &world, env, &mut group, &mut rng);
+            finalize_natural_spawn(&mut mob, &world, env, &mut group, &mut rng, None, 0);
             rabbits.push(mob);
         }
         assert!(!rabbits[0].baby, "premier lapin adulte");
@@ -4154,7 +4444,7 @@ mod tests {
         let mut foxes = Vec::new();
         for _ in 0..3 {
             let mut mob = Mob::new(MobKind::Fox, pos, &mut rng);
-            finalize_natural_spawn(&mut mob, &world, env, &mut group, &mut rng);
+            finalize_natural_spawn(&mut mob, &world, env, &mut group, &mut rng, None, 0);
             foxes.push(mob);
         }
         assert!(!foxes[0].baby && !foxes[1].baby, "renards 1-2 adultes");
@@ -4175,10 +4465,11 @@ mod tests {
             baby_chance: 0.05,
             group_size: 1,
             variant: None,
+            ..NaturalGroup::default()
         });
         let mut chick = Mob::new(MobKind::Chicken, pos, &mut rng);
         let mut r = low;
-        finalize_natural_spawn(&mut chick, &world, env, &mut group, &mut r);
+        finalize_natural_spawn(&mut chick, &world, env, &mut group, &mut r, None, 0);
         assert!(chick.baby, "tirage <= 5 % → bébé");
         assert_eq!(group.unwrap().group_size, 2);
         let mut group = Some(NaturalGroup {
@@ -4186,23 +4477,24 @@ mod tests {
             baby_chance: 0.05,
             group_size: 1,
             variant: None,
+            ..NaturalGroup::default()
         });
         let mut chick = Mob::new(MobKind::Chicken, pos, &mut rng);
         let mut r = high;
-        finalize_natural_spawn(&mut chick, &world, env, &mut group, &mut r);
+        finalize_natural_spawn(&mut chick, &world, env, &mut group, &mut r, None, 0);
         assert!(!chick.baby, "tirage > 5 % → adulte");
 
         // Perroquet : variante tirée, jamais de bébé (`AgeableMobGroupData(false)`).
         let mut group = None;
         let mut r = 7u32;
         let mut parrot = Mob::new(MobKind::Parrot, pos, &mut rng);
-        finalize_natural_spawn(&mut parrot, &world, env, &mut group, &mut r);
+        finalize_natural_spawn(&mut parrot, &world, env, &mut group, &mut r, None, 0);
         assert!(parrot.variants.parrot.is_some());
         assert!(!parrot.baby);
         let mut group = group;
         for _ in 0..5 {
             let mut p = Mob::new(MobKind::Parrot, pos, &mut rng);
-            finalize_natural_spawn(&mut p, &world, env, &mut group, &mut r);
+            finalize_natural_spawn(&mut p, &world, env, &mut group, &mut r, None, 0);
             assert!(!p.baby, "un perroquet n'est jamais bébé au spawn");
         }
 
@@ -4210,7 +4502,7 @@ mod tests {
         let mut panda = Mob::new(MobKind::Panda, pos, &mut rng);
         let mut group = None;
         let mut r = 42u32;
-        finalize_natural_spawn(&mut panda, &world, env, &mut group, &mut r);
+        finalize_natural_spawn(&mut panda, &world, env, &mut group, &mut r, None, 0);
         let main = panda.variants.panda_main_gene.expect("gène principal");
         let hidden = panda.variants.panda_hidden_gene.expect("gène caché");
         assert_eq!(panda.health, panda.max_health());
@@ -4229,7 +4521,7 @@ mod tests {
         assert!(counts.get(&SheepColor::Black).copied().unwrap_or(0) > 40);
         let mut sheep = Mob::new(MobKind::Sheep, pos, &mut rng);
         let mut group = None;
-        finalize_natural_spawn(&mut sheep, &world, env, &mut group, &mut r);
+        finalize_natural_spawn(&mut sheep, &world, env, &mut group, &mut r, None, 0);
         assert!(sheep.variants.sheep_color.is_some());
 
         // Slime : tailles 1/2/4 issues de `nextInt(3)` + bonus de difficulté.
@@ -4238,7 +4530,7 @@ mod tests {
         for _ in 0..200 {
             let mut slime = Mob::new(MobKind::Slime, pos, &mut r);
             let mut group = None;
-            finalize_natural_spawn(&mut slime, &world, env, &mut group, &mut r);
+            finalize_natural_spawn(&mut slime, &world, env, &mut group, &mut r, None, 0);
             assert!(matches!(slime.size, 1 | 2 | 4), "taille {}", slime.size);
             assert_eq!(slime.health, (slime.size * slime.size) as f32);
             sizes.insert(slime.size);

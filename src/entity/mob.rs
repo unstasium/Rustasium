@@ -4666,6 +4666,9 @@ pub struct Mob {
     /// miroir runtime posé par l'app depuis `RaidManager` avant le tick
     /// (alimente `NearestHealableRaiderTargetGoal` de la sorcière).
     pub raid_active: bool,
+    /// `Chicken.isChickenJockey` (NBT `IsChickenJockey`) : poule montée par un
+    /// bébé zombie (elle ne pond plus et `removeWhenFarAway` vaut vrai).
+    pub chicken_jockey: bool,
     /// Chef de patrouille / capitaine de raid (`PatrollingMonster.patrolLeader`,
     /// `Raider.isPatrolLeader`) : porte la bannière funeste en tête.
     pub patrol_leader: bool,
@@ -7628,6 +7631,7 @@ impl Mob {
             boss_id: None,
             raid: false,
             raid_active: false,
+            chicken_jockey: false,
             patrol_leader: false,
             hurt_by_player: false,
             last_damage_kind: DamageKind::Generic,
@@ -7917,6 +7921,19 @@ impl Mob {
                 // `Illusioner.finalizeSpawn` (l. 82-85) : arc en main
                 // principale.
                 if let Some(stack) = item_stack_by_name("bow", 1) {
+                    self.equipment.main_hand.stack = stack;
+                }
+            }
+            MobKind::Skeleton | MobKind::Stray => {
+                // `AbstractSkeleton.populateDefaultEquipmentSlots`
+                // (AbstractSkeleton.java:128-131) : arc en main principale.
+                if let Some(stack) = item_stack_by_name("bow", 1) {
+                    self.equipment.main_hand.stack = stack;
+                }
+            }
+            MobKind::WitherSkeleton => {
+                // `WitherSkeleton.populateDefaultEquipmentSlots` (l. 69-71).
+                if let Some(stack) = item_stack_by_name("stone_sword", 1) {
                     self.equipment.main_hand.stack = stack;
                 }
             }
@@ -10911,14 +10928,15 @@ impl Mob {
         }
         // `AgeableMob.aiStep` (AgeableMob.java:127-136) : serveur, un bébé
         // vieillit de +1/tick (−age → 0) ; un adulte en cooldown décrémente
-        // de 1/tick.
-        if self.baby {
+        // de 1/tick. Les bébés non-`AgeableMob` (zombies, piglins…) restent
+        // bébés (`Zombie.setBaby` ne change que le drapeau).
+        if self.baby && self.kind.is_ageable() {
             self.baby_age -= 1;
             if self.baby_age <= 0 {
                 self.baby_age = 0;
                 self.baby = false;
             }
-        } else if self.breed_cooldown > 0 {
+        } else if !self.baby && self.breed_cooldown > 0 {
             self.breed_cooldown -= 1;
         }
         // `Animal.aiStep` (Animal.java:53-69) : `inLove` est remis à 0 tant
@@ -18537,9 +18555,8 @@ impl Mob {
             | MobKind::Turtle
             | MobKind::Wolf
             | MobKind::ZombieHorse => false,
-            // Chicken : `isChickenJockey()` ; les jockeys zombie ne sont pas
-            // engendrés par le moteur (écart documenté), donc faux.
-            MobKind::Chicken => false,
+            // `Chicken.java:151-153` : `isChickenJockey()`.
+            MobKind::Chicken => self.chicken_jockey,
             // `AbstractFish.java:54-56`, `Axolotl.java:440-442` : restent
             // si sortis d'un seau ou nommés.
             MobKind::Cod
@@ -20082,6 +20099,10 @@ impl Mob {
         if let Some(bat) = self.bat.as_ref() {
             nbt.set("BatFlags", Tag::Byte(if bat.resting { 1 } else { 0 }));
         }
+        // `Chicken.addAdditionalSaveData` (Chicken.java:144-149).
+        if self.kind == MobKind::Chicken {
+            nbt.set("IsChickenJockey", Tag::Byte(self.chicken_jockey as i8));
+        }
         if self.ai.anger_ticks > 0 {
             nbt.set("AngerTime", Tag::Int(self.ai.anger_ticks));
         } else {
@@ -20291,6 +20312,12 @@ impl Mob {
         if let Some(bat) = self.bat.as_mut() {
             if let Some(flags) = raw.get("BatFlags").and_then(|t| t.as_i8()) {
                 bat.resting = (flags & 1) != 0;
+            }
+        }
+        // `Chicken.readAdditionalSaveData` (Chicken.java:137-139).
+        if self.kind == MobKind::Chicken {
+            if let Some(v) = raw.get("IsChickenJockey").and_then(|t| t.as_i8()) {
+                self.chicken_jockey = v != 0;
             }
         }
         if let Some(anger) = raw
@@ -44303,5 +44330,36 @@ mod brain_v3_tests {
         no_ai.world_sky_darken = 0;
         no_ai.tick(&mut world, Some(&player));
         assert_eq!(no_ai.no_action_time, 2);
+    }
+
+    /// Bébés non-`AgeableMob` (zombie) : ne grandissent pas au tick, alors
+    /// qu'un bébé animal (`Cow`) vieillit ; `IsChickenJockey` NBT round-trip.
+    #[test]
+    fn bebe_zombie_ne_grandit_pas_et_chicken_jockey_nbt() {
+        let mut world = flat_world();
+        let player = player_at(20.0, 300.0, 20.0);
+        let mut rng = 7u32;
+        let mut zombie = Mob::new_baby(MobKind::Zombie, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        for _ in 0..60 {
+            zombie.tick(&mut world, Some(&player));
+        }
+        assert!(zombie.baby, "un bébé zombie reste bébé");
+        let mut cow = Mob::new_baby(MobKind::Cow, Vector3::new(10.5, 300.0, 8.5), &mut rng);
+        cow.baby_age = 2;
+        for _ in 0..5 {
+            cow.tick(&mut world, Some(&player));
+        }
+        assert!(!cow.baby, "un bébé Animal grandit (AgeableMob.aiStep)");
+
+        let mut chicken = Mob::new(MobKind::Chicken, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        assert!(!chicken.remove_when_far_away(300.0 * 300.0));
+        chicken.chicken_jockey = true;
+        assert!(chicken.remove_when_far_away(300.0 * 300.0));
+        let mut nbt = Tag::Compound(vec![]);
+        chicken.write_goal_nbt(&mut nbt);
+        assert_eq!(nbt.get("IsChickenJockey").and_then(Tag::as_i8), Some(1));
+        let mut loaded = Mob::new(MobKind::Chicken, Vector3::new(0.5, 300.0, 0.5), &mut rng);
+        loaded.apply_goal_nbt(&nbt);
+        assert!(loaded.chicken_jockey);
     }
 }
