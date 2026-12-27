@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Moteur : voyage de portail chargé en arrière-plan (fin du gel de 2–4 s)
+- **Chargement asynchrone des dimensions** (`app/session.rs`, `app/frame.rs`,
+  `main.rs`) : `try_portal_travel` ne bloque plus le thread de rendu. Après
+  détection du portail, cooldown et sauvegarde de la dimension quittée, il
+  soumet le chargement (génération 5×5 + maillage + import Java éventuel) au
+  worker du canal de monde, pose le nouvel état `WorldsUi::portal_load` et
+  affiche l'écran modal `multiplayer.downloadingTerrain` (« Loading
+  terrain... », `ReceivingLevelScreen`). `update_world_screens` récupère le
+  monde sans bloquer puis `finish_portal_load` calcule le portail de sortie,
+  téléporte le joueur, réinitialise l'état dynamique de la dimension et
+  rétablit la capture souris.
+- **Modalité réelle** : pendant le chargement, la boucle de physique 20 Hz, les
+  entrées clavier/souris/molette, le glissement de conteneurs, les fourneaux,
+  la synchro des bibliothèques et `MC_AUTOPLAY_CMDS` sont suspendus ; le
+  brouillard/chargement reste animé au rythme des frames. En cas d'échec du
+  worker, la dimension courante est conservée (retour en `Playing` pour un
+  portail, menu pour un chargement initial).
+- **Tests** : `app::session::tests`
+  `portal_travel_java_overworld_vers_nether` (vérifie le démarrage
+  asynchrone : la dimension courante reste Overworld avant la pompe de frames
+  puis devient Nether) et `overworld_end_portal_travels_to_end_platform` ;
+  `portal_cooldown_decroit_a_chaque_tick` inchangé ; les **29** tests
+  `portal`/session ciblés passent (1 ignoré).
+
 ### Moteur mesher : grille de fenêtre recyclée et boucle greedy sans index
 - **`world::mesher::greedy`** : la `MeshGrid` d'une fenêtre (18 × H+2 × 18,
   quatre vecteurs : états, blocs, lumière, opacité) est mise en scratch

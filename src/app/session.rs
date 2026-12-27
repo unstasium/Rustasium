@@ -676,18 +676,14 @@ impl App {
     }
 
     /// Voyage inter-dimensions (`PortalForcer`) : si le joueur est dans un bloc
-    /// de portail, sauvegarde la dimension courante, charge la dimension
-    /// d'arrivée, cherche (ou crée) le portail de sortie puis téléporte le
-    /// joueur. Renvoie `true` si le monde a changé (l'appelant doit interrompre
-    /// le tick en cours).
-    ///
-    /// Le chargement de la dimension d'arrivée est **synchrone** (génération
-    /// 5×5 + maillage, ~2-4 s) : gel documenté, à passer en tâche de fond avec
-    /// l'écran « Generating world… » dans un prochain lot.
+    /// de portail, sauvegarde la dimension courante, lance en **arrière-plan**
+    /// le chargement de la dimension d'arrivée puis affiche l'écran
+    /// `multiplayer.downloadingTerrain` (`ReceivingLevelScreen`). Renvoie
+    /// `true` si le voyage a démarré (l'appelant interrompt le tick en cours) ;
+    /// l'installation réelle a lieu dans [`Self::finish_portal_load`] quand le
+    /// worker a terminé, sans gel du thread de rendu.
     pub fn try_portal_travel(&mut self) -> bool {
         use crate::world::gen::dimension::Dimension;
-        use crate::world::mesher::GreedyMesh;
-        use crate::world::world::{SectionKey, SECTION_COUNT};
 
         // `Entity.processPortalCooldown()` : le délai de 300 ticks est décompté
         // **chaque tick**, même hors portail. Sans ce tick le cooldown posé au
@@ -723,17 +719,17 @@ impl App {
         if from_dim == Dimension::End && !in_end_portal {
             return false;
         }
-        if self.portal_state.in_cooldown() {
+        if self.portal_state.in_cooldown() || self.worlds.loading.is_some() {
             return false;
         }
 
         // 2. Sauvegarde de la dimension courante avant de changer.
         self.save_world();
 
-        // 3. Chargement de la dimension d'arrivée. Le **type de bloc** traversé
-        // décide de la destination : `end_portal` → End (depuis l'Overworld ou
-        // le Nether) / Overworld (sortie du podium) ; portail d'obsidienne →
-        // Overworld ↔ Nether (`PortalForcer`).
+        // 3. Chargement (asynchrone) de la dimension d'arrivée. Le **type de
+        // bloc** traversé décide de la destination : `end_portal` → End (depuis
+        // l'Overworld ou le Nether) / Overworld (sortie du podium) ; portail
+        // d'obsidienne → Overworld ↔ Nether (`PortalForcer`).
         let Some(target_dim) = from_dim.portal_destination_for(in_end_portal) else {
             return false;
         };
@@ -752,7 +748,41 @@ impl App {
         else {
             return false;
         };
-        let loaded = load_dimension_blocking(save, target_dim, self.render_distance);
+        let rx = App::spawn_world_load_key(
+            save,
+            crate::world::dimension_key::DimensionKey::from_builtin(target_dim),
+            self.render_distance,
+        );
+        self.worlds.portal_load = Some(crate::PortalLoad {
+            target_dim,
+            from_dim,
+            in_end_portal,
+            pos: Point3::new(pos.x as f64, pos.y as f64, pos.z as f64),
+        });
+        self.worlds.loading = Some(WorldLoadState {
+            rx,
+            origin: GameState::Playing,
+            title: crate::ui::lang_or("multiplayer.downloadingTerrain", "Loading terrain..."),
+            started: Instant::now(),
+        });
+        self.release_mouse();
+        true
+    }
+
+    /// Installe la dimension d'arrivée d'un portail une fois son chargement
+    /// terminé (worker en arrière-plan) : portail de sortie, téléportation,
+    /// remise à zéro de l'état dynamique, block entities/entités de la
+    /// dimension et progression du joueur.
+    pub fn finish_portal_load(&mut self, loaded: LoadedWorld, portal: crate::PortalLoad) -> bool {
+        use crate::world::gen::dimension::Dimension;
+        if let Some(error) = loaded.java_error {
+            eprintln!("[JAVA] import impossible : {error}");
+            self.chat_messages
+                .push(chatscreen::ChatLine::system(format!(
+                    "Import Java impossible : {error}"
+                )));
+            return false;
+        }
         let mut to_world = loaded.world;
 
         // 4. Portail d'arrivée : le plus proche, sinon créé
@@ -765,7 +795,7 @@ impl App {
             let Ok(from_world) = self.world.lock() else {
                 return false;
             };
-            if from_dim == Dimension::End {
+            if portal.from_dim == Dimension::End {
                 let spawn_xz = (
                     loaded.spawn_pos.x.floor() as i32,
                     loaded.spawn_pos.z.floor() as i32,
@@ -776,7 +806,7 @@ impl App {
                     &mut to_world,
                     spawn_xz,
                 )
-            } else if in_end_portal {
+            } else if portal.in_end_portal {
                 // Entrée dans l'End (`EndPortalBlock` d'un stronghold ou d'un
                 // monde Java) : `ServerLevel.makeObsidianPlatform` a déjà posé
                 // la plateforme au chargement (`load_dimension_blocking`), le
@@ -792,7 +822,7 @@ impl App {
                     &mut self.portal_state,
                     &from_world,
                     &mut to_world,
-                    (pos.x as f64, pos.y as f64, pos.z as f64),
+                    (portal.pos.x, portal.pos.y, portal.pos.z),
                 )
             }
         };
@@ -830,22 +860,22 @@ impl App {
         } else {
             self.java_block_entity_raw.clear();
             self.java_entity_raw.clear();
-            let entities = saves::load_block_entities_dim(&loaded.save.dir, target_dim);
+            let entities = saves::load_block_entities_dim(&loaded.save.dir, portal.target_dim);
             self.restore_block_entities(&entities);
         }
         self.items.clear();
         self.mobs.clear();
         if !loaded.save.is_java() {
-            let saved_pois = saves::load_pois_dim(&loaded.save.dir, target_dim);
+            let saved_pois = saves::load_pois_dim(&loaded.save.dir, portal.target_dim);
             if let Ok(mut world) = self.world.lock() {
                 saves::restore_pois(world.pois_mut(), &saved_pois);
             }
-            let native = saves::load_entities_dim(&loaded.save.dir, target_dim);
+            let native = saves::load_entities_dim(&loaded.save.dir, portal.target_dim);
             self.restore_native_entities(&native);
         }
         // `Data.DragonFight` d'un monde Java (lecture seule) : état du combat
         // relu à l'entrée dans l'End, sans jamais écrire dans `level.dat`.
-        self.install_java_dragon_fight(&loaded.save, target_dim);
+        self.install_java_dragon_fight(&loaded.save, portal.target_dim);
         self.java_entity_raw = loaded
             .java_entities
             .iter()
@@ -884,7 +914,7 @@ impl App {
         // `CriteriaTriggers.CHANGED_DIMENSION`) : une seule fois par voyage
         // réussi, la progression Java (`worlds.java_advancements`) suit
         // immédiatement.
-        self.advancement_dimension_changed(target_dim.dir_name());
+        self.advancement_dimension_changed(portal.target_dim.dir_name());
         // Monde natif : la dimension et la position d'arrivée sont écrites
         // tout de suite dans `player.json`/`progress.json` (sinon un crash
         // avant la prochaine sauvegarde rouvrirait l'ancienne dimension avec
@@ -2087,6 +2117,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(saves::world_path(dir));
     }
 
+    /// Pompe la frame en attendant la fin du chargement asynchrone d'un portail.
+    fn wait_portal_load(app: &mut App) {
+        for _ in 0..10_000 {
+            app.update_world_screens();
+            if app.worlds.loading.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("chargement de dimension de portail non terminé");
+    }
+
     /// Voyage de portail Java : Overworld → Nether avec sauvegarde en place.
     #[test]
     fn portal_travel_java_overworld_vers_nether() {
@@ -2124,6 +2166,16 @@ mod tests {
             app.try_portal_travel(),
             "le portail doit déclencher le voyage"
         );
+        assert!(
+            app.worlds.loading.is_some() && app.worlds.portal_load.is_some(),
+            "chargement d'arrière-plan + écran de terrain"
+        );
+        assert_eq!(
+            app.world.lock().unwrap().dimension,
+            crate::world::gen::dimension::Dimension::Overworld,
+            "la dimension courante reste active tant que le worker n'a pas fini"
+        );
+        wait_portal_load(&mut app);
         assert_eq!(
             app.world.lock().unwrap().dimension,
             crate::world::gen::dimension::Dimension::Nether
@@ -2950,6 +3002,7 @@ mod tests {
             app.try_portal_travel(),
             "un end_portal actif doit déclencher le voyage"
         );
+        wait_portal_load(&mut app);
         let world = app.world.lock().unwrap();
         assert_eq!(world.dimension, Dimension::End, "arrivée dans l'End");
         assert_eq!(

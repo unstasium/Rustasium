@@ -159,6 +159,17 @@ struct LoadedWorld {
     java_error: Option<String>,
 }
 
+/// Voyage de portail en cours : la dimension d'arrivée est chargée dans le
+/// worker du canal de `WorldLoadState`, puis `App::finish_portal_load` calcule
+/// le portail de sortie et installe le monde (le thread de rendu reste fluide
+/// pendant la génération, écran `multiplayer.downloadingTerrain`).
+struct PortalLoad {
+    target_dim: crate::world::gen::dimension::Dimension,
+    from_dim: crate::world::gen::dimension::Dimension,
+    in_end_portal: bool,
+    pos: Point3<f64>,
+}
+
 /// Chargement de monde en cours (`GenericDirtMessageScreen`).
 ///
 /// Le worker envoie le monde prêt sur le canal ; `app/frame.rs` le récupère
@@ -262,6 +273,8 @@ struct WorldsUi {
     rules_snapshot: Option<gamerules::GameRules>,
     /// Chargement de monde en arrière-plan (`GenericDirtMessageScreen`).
     loading: Option<WorldLoadState>,
+    /// Voyage de portail associé au chargement en cours (sinon création/ouverture).
+    portal_load: Option<PortalLoad>,
     /// Difficulté du monde courant (0..3) — persistée et relue, pas encore
     /// simulée par le gameplay (aucun dégât de mob).
     difficulty: usize,

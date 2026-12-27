@@ -12,6 +12,12 @@ impl App {
         pressed: bool,
         text: Option<&str>,
     ) -> bool {
+        // Écran de chargement (monde ou dimension de portail) : modal,
+        // `shouldCloseOnEsc() = false`, aucune touche ne doit atteindre le jeu
+        // ou l'écran sous-jacent.
+        if self.worlds.loading.is_some() {
+            return true;
+        }
         // `options.renderFpsChart` = `renderDebug && Screen.hasAltDown()`
         // (`KeyboardHandler.java:395`) : le graphe n'est visible que tant que
         // F3 et Alt sont maintenus, ce n'est pas un basculeur persistant.

@@ -896,10 +896,15 @@ impl App {
 
         // Fourneaux : la cuisson continue même quand un écran de conteneur gèle
         // la boucle de ticks 20 Hz (fourneau ouvert → tick par frame, sans cumul).
-        if matches!(
-            self.game_state,
-            GameState::Playing | GameState::Inventory | GameState::Crafting | GameState::Furnace
-        ) {
+        if self.worlds.loading.is_none()
+            && matches!(
+                self.game_state,
+                GameState::Playing
+                    | GameState::Inventory
+                    | GameState::Crafting
+                    | GameState::Furnace
+            )
+        {
             self.tick_furnaces_frame(frame_dt);
         }
 
@@ -909,10 +914,15 @@ impl App {
         // les piles sans passer par `Level.setBlock` : cette passe réaligne
         // l'état après le tick des block entities et remaaille les sections
         // touchées.
-        if matches!(
-            self.game_state,
-            GameState::Playing | GameState::Inventory | GameState::Crafting | GameState::Furnace
-        ) {
+        if self.worlds.loading.is_none()
+            && matches!(
+                self.game_state,
+                GameState::Playing
+                    | GameState::Inventory
+                    | GameState::Crafting
+                    | GameState::Furnace
+            )
+        {
             if self.mesher.is_some() {
                 if let Ok(mut world) = self.world.lock() {
                     crate::world::block_entity::chiseled_bookshelf::sync_block_states(
@@ -962,6 +972,7 @@ impl App {
             || self.game_state == GameState::Inventory)
             && !self.chat_open
             && !self.dead
+            && self.worlds.loading.is_none()
         {
             let actions = input_to_actions(&self.input_state, &self.prev_input_state);
             self.prev_input_state = self.input_state.clone();
@@ -1047,6 +1058,7 @@ impl App {
 
         if (self.game_state == GameState::Playing || self.game_state == GameState::Inventory)
             && !self.chat_open
+            && self.worlds.loading.is_none()
         {
             let scroll = self.input_state.consume_scroll();
             if scroll != 0.0 {
@@ -1264,7 +1276,10 @@ impl App {
             }
         }
 
-        if self.game_state == GameState::Playing && !self.dead {
+        if self.game_state == GameState::Playing
+            && !self.dead
+            && self.worlds.loading.is_none()
+        {
             // ===== Physique à TICK FIXE (20 TPS, comme Minecraft) =====
             self.tick_accumulator += frame_dt;
             let mut steps = 0;
@@ -4187,18 +4202,38 @@ impl App {
             match self.worlds.loading.as_ref().map(|l| l.rx.try_recv()) {
                 Some(Ok(loaded)) => {
                     let elapsed = self.worlds.loading.take().map(|l| l.started.elapsed());
-                    if std::env::var("MC_PERF").is_ok() || std::env::var("MC_STATS").is_ok() {
-                        eprintln!(
-                            "[LOAD] monde prêt en {:?} (écran de chargement)",
-                            elapsed.unwrap_or_default()
-                        );
+                    if let Some(portal) = self.worlds.portal_load.take() {
+                        if std::env::var("MC_PERF").is_ok() || std::env::var("MC_STATS").is_ok() {
+                            eprintln!(
+                                "[PORTAL] dimension prête en {:?} (arrière-plan)",
+                                elapsed.unwrap_or_default()
+                            );
+                        }
+                        if self.finish_portal_load(loaded, portal) {
+                            self.grab_mouse();
+                        }
+                    } else {
+                        if std::env::var("MC_PERF").is_ok() || std::env::var("MC_STATS").is_ok() {
+                            eprintln!(
+                                "[LOAD] monde prêt en {:?} (écran de chargement)",
+                                elapsed.unwrap_or_default()
+                            );
+                        }
+                        self.finish_world_load(loaded);
                     }
-                    self.finish_world_load(loaded);
                 }
                 Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                     eprintln!("[LOAD] échec : le worker de génération s'est arrêté");
+                    let was_portal = self.worlds.portal_load.take().is_some();
                     self.worlds.loading = None;
-                    self.game_state = GameState::MainMenu;
+                    self.game_state = if was_portal {
+                        GameState::Playing
+                    } else {
+                        GameState::MainMenu
+                    };
+                    if was_portal {
+                        self.grab_mouse();
+                    }
                 }
                 _ => {}
             }
@@ -4303,7 +4338,10 @@ impl App {
     fn maybe_run_autoplay_commands(&mut self) {
         use std::sync::atomic::{AtomicBool, Ordering};
         static DONE: AtomicBool = AtomicBool::new(false);
-        if DONE.load(Ordering::Relaxed) || self.game_state != GameState::Playing {
+        if DONE.load(Ordering::Relaxed)
+            || self.game_state != GameState::Playing
+            || self.worlds.loading.is_some()
+        {
             return;
         }
         if let Ok(script) = std::env::var("MC_AUTOPLAY_CMDS") {

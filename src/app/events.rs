@@ -267,7 +267,10 @@ impl ApplicationHandler for App {
         event: DeviceEvent,
     ) {
         if let DeviceEvent::MouseMotion { delta } = event {
-            if self.mouse_grabbed && self.game_state == GameState::Playing {
+            if self.mouse_grabbed
+                && self.game_state == GameState::Playing
+                && self.worlds.loading.is_none()
+            {
                 if let Some(player) = &mut self.player {
                     player.camera.apply_mouse_delta(delta.0, delta.1);
                 }
@@ -303,6 +306,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 handle_mouse_motion(&mut self.input_state, position.x, position.y);
+                if self.worlds.loading.is_some() {
+                    return;
+                }
                 // Glissement de l'arbre des advancements
                 // (`AdvancementsScreen.mouseDragged` → `AdvancementTab.scroll`).
                 if self.game_state == GameState::Advancements
@@ -357,6 +363,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => match delta {
+                _ if self.worlds.loading.is_some() => {}
                 winit::event::MouseScrollDelta::LineDelta(_, y) => {
                     if !self.spectator_wheel(*y) {
                         handle_scroll(&mut self.input_state, *y)
@@ -403,6 +410,9 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseInput { button, state, .. } => {
+                if self.worlds.loading.is_some() {
+                    return;
+                }
                 // `GameModeSwitcherScreen` (F3+F4) capte la souris : survol
                 // (`GameModeSlot.isHoveredOrFocused`) et clic gauche (son
                 // `ui.button.click`, sélection de l'icône). Aucun clic ne part
