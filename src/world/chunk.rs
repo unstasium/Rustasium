@@ -1356,36 +1356,43 @@ impl Chunk {
         y0: usize,
         y1: usize,
         blocks: &mut [u16],
+        states: &mut [u16],
         light: &mut [u8],
     ) {
         debug_assert_eq!(blocks.len(), CHUNK_SIZE_Y * CHUNK_SIZE_Z);
+        debug_assert_eq!(states.len(), CHUNK_SIZE_Y * CHUNK_SIZE_Z);
         debug_assert_eq!(light.len(), CHUNK_SIZE_Y * CHUNK_SIZE_Z);
         let y1 = y1.min(CHUNK_SIZE_Y);
         if y0 >= y1 || x >= CHUNK_SIZE_X {
             return;
         }
         let pal = &self.palette_blocks;
+        let spal = &self.palette;
         if pal.len() == 1 {
             let value = pal[0];
+            let svalue = spal[0];
             for y in y0..y1 {
                 for z in 0..CHUNK_SIZE_Z {
                     blocks[z * CHUNK_SIZE_Y + y] = value;
+                    states[z * CHUNK_SIZE_Y + y] = svalue;
                 }
             }
         } else if let Some(indices16) = &self.indices16 {
             for y in y0..y1 {
                 let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + x;
                 for z in 0..CHUNK_SIZE_Z {
-                    blocks[z * CHUNK_SIZE_Y + y] =
-                        pal[indices16[base + z * CHUNK_SIZE_X] as usize];
+                    let pi = indices16[base + z * CHUNK_SIZE_X] as usize;
+                    blocks[z * CHUNK_SIZE_Y + y] = pal[pi];
+                    states[z * CHUNK_SIZE_Y + y] = spal[pi];
                 }
             }
         } else {
             for y in y0..y1 {
                 let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + x;
                 for z in 0..CHUNK_SIZE_Z {
-                    blocks[z * CHUNK_SIZE_Y + y] =
-                        pal[self.indices[base + z * CHUNK_SIZE_X] as usize];
+                    let pi = self.indices[base + z * CHUNK_SIZE_X] as usize;
+                    blocks[z * CHUNK_SIZE_Y + y] = pal[pi];
+                    states[z * CHUNK_SIZE_Y + y] = spal[pi];
                 }
             }
         }
@@ -1406,34 +1413,43 @@ impl Chunk {
         y0: usize,
         y1: usize,
         blocks: &mut [u16],
+        states: &mut [u16],
         light: &mut [u8],
     ) {
         debug_assert_eq!(blocks.len(), CHUNK_SIZE_Y * CHUNK_SIZE_X);
+        debug_assert_eq!(states.len(), CHUNK_SIZE_Y * CHUNK_SIZE_X);
         debug_assert_eq!(light.len(), CHUNK_SIZE_Y * CHUNK_SIZE_X);
         let y1 = y1.min(CHUNK_SIZE_Y);
         if y0 >= y1 || z >= CHUNK_SIZE_Z {
             return;
         }
         let pal = &self.palette_blocks;
+        let spal = &self.palette;
         if pal.len() == 1 {
             let value = pal[0];
+            let svalue = spal[0];
             for y in y0..y1 {
                 for x in 0..CHUNK_SIZE_X {
                     blocks[x * CHUNK_SIZE_Y + y] = value;
+                    states[x * CHUNK_SIZE_Y + y] = svalue;
                 }
             }
         } else if let Some(indices16) = &self.indices16 {
             for y in y0..y1 {
                 let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + z * CHUNK_SIZE_X;
                 for x in 0..CHUNK_SIZE_X {
-                    blocks[x * CHUNK_SIZE_Y + y] = pal[indices16[base + x] as usize];
+                    let pi = indices16[base + x] as usize;
+                    blocks[x * CHUNK_SIZE_Y + y] = pal[pi];
+                    states[x * CHUNK_SIZE_Y + y] = spal[pi];
                 }
             }
         } else {
             for y in y0..y1 {
                 let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + z * CHUNK_SIZE_X;
                 for x in 0..CHUNK_SIZE_X {
-                    blocks[x * CHUNK_SIZE_Y + y] = pal[self.indices[base + x] as usize];
+                    let pi = self.indices[base + x] as usize;
+                    blocks[x * CHUNK_SIZE_Y + y] = pal[pi];
+                    states[x * CHUNK_SIZE_Y + y] = spal[pi];
                 }
             }
         }

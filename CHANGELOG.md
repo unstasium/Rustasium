@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur lumière : bordures par état et recalcul complet propagé aux voisins chargés
+- **Bordures inter-chunks par état** (`world/chunk.rs`, `world/world.rs`,
+  `world/light.rs`) : `copy_border_column`/`copy_border_row` copient aussi
+  les **états** (`palette`) en plus des blocs, exposés dans
+  `NeighborBorders` (`neg_x_state`, `pos_x_state`, `neg_z_state`,
+  `pos_z_state`) ; `FocusGrid::border_cell`/`filter_at` lisent le filtre par
+  état (`state_light_filter`) avec repli sur le bloc si l'état manque.
+- **Propagation complète au recalcul** (`world/light.rs`) : après une passe,
+  la seconde passe inclut désormais **tous les chunks chargés** ayant reçu
+  une écriture de bordure (pas seulement ceux de la file), donc une source
+  allumée en bordure d'un chunk recalculé éclaire l'intérieur du voisin déjà
+  chargé. Un chunk **déjà éclairé** recalculé (écriture directe, décoration,
+  aplatissement) réinclut ses 4 voisins chargés dans la même passe : les
+  baisses inter-chunks (fourneau/source retiré en bordure) ne laissent plus
+  de lumière résiduelle. Le chargement initial et le budget progressif ne
+  s'étendent pas aux voisins non éclairés (comportement des budgets inchangé).
+- **Tests** : `recalcul_bordure_eclaire_le_voisin_charge` (fourneau `lit=true`
+  en bordure → blocklight 12/7/2 dans le voisin, puis extinction → 0 partout) ;
+  `world::chunk::light` **17 passés** (1 ignoré, mesure manuelle).
+
 ### Moteur worldgen : boucle `fillFromNoise` accélérée (densité directe, aquifères précalculés, gradients paresseux)
 - **Densité finale lue directement** (`world/gen/noise_chunk.rs`,
   `world/gen/chunk_gen.rs`) : le cache dense `cache_all_in_cell` de la

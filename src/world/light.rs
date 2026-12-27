@@ -30,11 +30,15 @@
 //     évaluée : le filtre est celui du **bloc** (`filterLight` de
 //     `blocks.json` : 0/1/15) — un escalier/dalle laisse passer la lumière
 //     comme sa table l'indique ;
-//   - les bordures inter-chunks échangent le **bloc** (pas l'état) : un
-//     fourneau allumé en bordure de chunk est vu éteint par le voisin ;
-//   - un recalcul complet de chunk ne propage que des **augmentations** vers
-//     les voisins (les baisses passent par le chemin incrémental des éditions ;
-//     décoration/aplatissement ne font que dégager le ciel).
+//   - les bordures inter-chunks portent **bloc + état** (`NeighborBorders`
+//     `*_state`) : le filtre est lu par état (`state_light_filter`), plus de
+//     repli sur le seul bloc ;
+//   - un recalcul complet de chunk propage ses écritures de bordure vers les
+//     voisins **déjà chargés** (seconde passe sur toutes les clés chargées
+//     ayant reçu une écriture, pas seulement celles de la file) ; si le chunk
+//     recalculé était déjà éclairé (écriture directe, décoration), ses 4
+//     voisins chargés sont réinclus dans la même passe pour propager aussi
+//     les baisses (source retirée en bordure).
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 
@@ -725,39 +729,40 @@ impl FocusGrid {
         Some((y as usize * CHUNK_SIZE_X + lz as usize) * CHUNK_SIZE_X + lx as usize)
     }
 
-    /// `(bloc, lumière)` d'une cellule d'une **bordure voisine** du focus
+    /// `(bloc, état, lumière)` d'une cellule d'une **bordure voisine** du focus
     /// (indexation de `NeighborBorders` : colonnes `[z*384+y]`, lignes
     /// `[x*384+y]`). `None` = pas de données (diagonale de coin, voisin non
     /// chargé, hors monde).
-    fn border_cell(&self, x: i32, y: i32, z: i32) -> Option<(u16, u8)> {
+    fn border_cell(&self, x: i32, y: i32, z: i32) -> Option<(u16, Option<u16>, u8)> {
         if y < 0 || y >= CHUNK_SIZE_Y as i32 {
             return None;
         }
         let lx = x - self.key.0 * CHUNK_SIZE_X as i32;
         let lz = z - self.key.1 * CHUNK_SIZE_Z as i32;
         let yi = y as usize;
-        let (blocks, lights, idx) =
+        let (blocks, states, lights, idx) =
             if lz >= 0 && lz < CHUNK_SIZE_Z as i32 && (lx == -1 || lx == CHUNK_SIZE_X as i32) {
                 let idx = lz as usize * CHUNK_SIZE_Y + yi;
                 if lx < 0 {
-                    (&self.nb.neg_x, &self.nb.neg_x_light, idx)
+                    (&self.nb.neg_x, &self.nb.neg_x_state, &self.nb.neg_x_light, idx)
                 } else {
-                    (&self.nb.pos_x, &self.nb.pos_x_light, idx)
+                    (&self.nb.pos_x, &self.nb.pos_x_state, &self.nb.pos_x_light, idx)
                 }
             } else if lx >= 0 && lx < CHUNK_SIZE_X as i32 && (lz == -1 || lz == CHUNK_SIZE_Z as i32)
             {
                 let idx = lx as usize * CHUNK_SIZE_Y + yi;
                 if lz < 0 {
-                    (&self.nb.neg_z, &self.nb.neg_z_light, idx)
+                    (&self.nb.neg_z, &self.nb.neg_z_state, &self.nb.neg_z_light, idx)
                 } else {
-                    (&self.nb.pos_z, &self.nb.pos_z_light, idx)
+                    (&self.nb.pos_z, &self.nb.pos_z_state, &self.nb.pos_z_light, idx)
                 }
             } else {
                 return None;
             };
         let block = blocks.as_ref()?[idx];
+        let state = states.as_ref().map(|s| s[idx]);
         let light = lights.as_ref().map_or(0, |l| l[idx]);
-        Some((block, light))
+        Some((block, state, light))
     }
 
     /// Filtre de lumière d'une cellule (`None` = pas de propagation possible).
@@ -768,8 +773,11 @@ impl FocusGrid {
         if let Some(i) = self.local_index(x, y, z) {
             return Some(self.filter[i]);
         }
-        if let Some((block, _)) = self.border_cell(x, y, z) {
-            return Some(block_light_filter(block));
+        if let Some((block, state, _)) = self.border_cell(x, y, z) {
+            return Some(match state {
+                Some(s) => state_light_filter(s),
+                None => block_light_filter(block),
+            });
         }
         None // diagonale de coin / voisin absent : pas d'échange
     }
@@ -783,7 +791,7 @@ impl FocusGrid {
                 Layer::Block => block_light_of(l),
             };
         }
-        if let Some((_, light)) = self.border_cell(x, y, z) {
+        if let Some((_, _, light)) = self.border_cell(x, y, z) {
             return match layer {
                 Layer::Sky => sky_light_of(light),
                 Layer::Block => block_light_of(light),
@@ -903,7 +911,7 @@ impl FocusGrid {
                                 } else {
                                     let wx = cx * CHUNK_SIZE_X as i32 + nx;
                                     let wz = cz * CHUNK_SIZE_Z as i32 + nz;
-                                    if let Some((_, l)) = self.border_cell(wx, y, wz) {
+                                    if let Some((_, _, l)) = self.border_cell(wx, y, wz) {
                                         if sky_light_of(l) < LIGHT_MAX {
                                             seed = true;
                                             break;
@@ -1176,6 +1184,38 @@ impl World {
         }
         let sky_enabled = self.dimension.has_skylight();
 
+        // Recalcul d'un chunk **déjà éclairé** (écriture directe, décoration,
+        // aplatissement) : ses voisins chargés peuvent contenir de la lumière
+        // dérivée de son ancien état ; on les remet dans la même passe pour que
+        // les baisses (source retirée en bordure) se propagent aussi, et pas
+        // seulement les augmentations. Un chunk jamais éclairé (chargement
+        // initial, budget progressif) n'étale pas la file à ses voisins.
+        let mut expanded = pending;
+        {
+            let mut in_list: HashSet<ChunkKey> = expanded.iter().copied().collect();
+            let stale_initialized: Vec<ChunkKey> = expanded
+                .iter()
+                .copied()
+                .filter(|&key| {
+                    self.chunks
+                        .get(&key)
+                        .and_then(|arc| arc.lock().ok())
+                        .map(|c| c.light_init())
+                        .unwrap_or(false)
+                })
+                .collect();
+            for key in stale_initialized {
+                for (dx, dz) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                    let nk = (key.0 + dx, key.1 + dz);
+                    if self.chunks.contains_key(&nk) && in_list.insert(nk) {
+                        expanded.push(nk);
+                    }
+                }
+            }
+            expanded.sort_unstable();
+        }
+        let mut pending = expanded;
+
         let Some(budget) = budget else {
             for &key in &pending {
                 if let Some(arc) = self.chunks.get(&key).cloned() {
@@ -1185,15 +1225,12 @@ impl World {
                 }
             }
             let first = self.compute_light_pass(&pending, sky_enabled);
-            // Seconde passe : seuls les chunks qui ont reçu une écriture de
-            // bordure peuvent avoir manqué la lumière d'un voisin (les autres
-            // ont déjà leur état final : leur instantané de bordures ne
-            // changera plus).
-            let second: Vec<ChunkKey> = pending
-                .iter()
-                .copied()
-                .filter(|key| first.received.contains(key))
-                .collect();
+            // Seconde passe : les chunks qui ont reçu une écriture de bordure
+            // pendant la première (qu'ils soient dans `pending` ou voisins
+            // déjà chargés) peuvent avoir manqué la lumière d'un voisin. Inclure
+            // les voisins hors `pending` propage aussi les augmentations vers
+            // leur intérieur (une source en bordure de chunk recalculé).
+            let second = self.received_loaded_keys(&first.received);
             if !second.is_empty() {
                 self.compute_light_pass(&second, sky_enabled);
             }
@@ -1225,11 +1262,7 @@ impl World {
                 }
             }
             let first = self.compute_light_pass(batch, sky_enabled);
-            let second: Vec<ChunkKey> = batch
-                .iter()
-                .copied()
-                .filter(|key| first.received.contains(key))
-                .collect();
+            let second = self.received_loaded_keys(&first.received);
             if !second.is_empty() {
                 self.compute_light_pass(&second, sky_enabled);
             }
@@ -1255,6 +1288,18 @@ impl World {
             self.light_dirty = !self.light_pending.is_empty() || self.light_scan_needed;
         }
         restored + processed.len()
+    }
+
+    /// Clés des chunks chargés ayant reçu une écriture de bordure, triées
+    /// (ordre déterministe, comme le premier passage).
+    fn received_loaded_keys(&self, received: &HashSet<ChunkKey>) -> Vec<ChunkKey> {
+        let mut keys: Vec<ChunkKey> = received
+            .iter()
+            .copied()
+            .filter(|key| self.chunks.contains_key(key))
+            .collect();
+        keys.sort_unstable();
+        keys
     }
 
     fn compute_light_pass(&mut self, keys: &[ChunkKey], sky_enabled: bool) -> LightPass {
@@ -2054,6 +2099,49 @@ mod tests {
             assert_eq!(ca.block_light(10, 50, 8), 8, "propagation dans A");
             assert_eq!(ca.block_light(0, 50, 8), 0, "portée 14");
         }
+        assert!(world.light_pending_chunks().is_empty());
+    }
+
+    /// Une source allumée **en bordure** d'un chunk recalculé (fourneau
+    /// `lit=true` posé par écriture directe, sans passer par l'édition
+    /// incrémentale) propage son blocklight dans l'intérieur du chunk voisin
+    /// déjà chargé : la seconde passe inclut le voisin qui a reçu l'écriture.
+    #[test]
+    fn recalcul_bordure_eclaire_le_voisin_charge() {
+        data();
+        use crate::world::block::state_with;
+        let mut world = World::with_seed(21);
+        let a = empty_chunk(&mut world, 0, 0);
+        let b = empty_chunk(&mut world, 1, 0);
+        world.flush_light();
+        // Écriture directe dans B à x local 0 (monde 16), juste à côté de A.
+        let lit = state_with(BLOCK_FURNACE, &[("lit", "true")]).unwrap();
+        {
+            let mut cb = b.lock().unwrap();
+            cb.set_state(0, 50, 8, lit);
+        }
+        world.flush_light();
+        {
+            let ca = a.lock().unwrap();
+            assert_eq!(ca.block_light(15, 50, 8), 12, "bordure de A éclairée");
+            assert_eq!(ca.block_light(10, 50, 8), 7, "propagation dans A");
+            assert_eq!(ca.block_light(5, 50, 8), 2);
+            assert_eq!(ca.block_light(0, 50, 8), 0);
+        }
+        {
+            let cb = b.lock().unwrap();
+            assert_eq!(cb.block_light(0, 50, 8), 13, "émission du fourneau");
+            assert_eq!(cb.block_light(1, 50, 8), 12);
+        }
+        // Casse directe : le fourneau redevient éteint, stale → recalcul de B
+        // qui doit retirer la lumière du voisin (écriture de bordure à 0).
+        {
+            let mut cb = b.lock().unwrap();
+            cb.set_state(0, 50, 8, crate::world::block::default_state(BLOCK_FURNACE));
+        }
+        world.flush_light();
+        assert_eq!(a.lock().unwrap().block_light(15, 50, 8), 0);
+        assert_eq!(a.lock().unwrap().block_light(10, 50, 8), 0);
         assert!(world.light_pending_chunks().is_empty());
     }
 

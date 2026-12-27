@@ -282,6 +282,13 @@ pub struct NeighborBorders {
     pub pos_x_light: Option<Box<[u8]>>,
     pub neg_z_light: Option<Box<[u8]>>,
     pub pos_z_light: Option<Box<[u8]>>,
+    /// États de bloc des mêmes bordures (même indexation que les blocs) : le
+    /// moteur de lumière y lit le filtre et l'émission **par état** (un
+    /// fourneau `lit=true` en bordure émet pour son voisin, comme Vanilla).
+    pub neg_x_state: Option<Box<[u16]>>,
+    pub pos_x_state: Option<Box<[u16]>>,
+    pub neg_z_state: Option<Box<[u16]>>,
+    pub pos_z_state: Option<Box<[u16]>>,
 }
 
 /// World gérant plusieurs chunks
@@ -2896,12 +2903,12 @@ impl World {
         y1: usize,
     ) -> NeighborBorders {
         let (cx, cz) = key;
-        let (neg_x, neg_x_light) =
+        let (neg_x, neg_x_state, neg_x_light) =
             self.border_column_both(cx - 1, cz, CHUNK_SIZE_X - 1, y0, y1);
-        let (pos_x, pos_x_light) = self.border_column_both(cx + 1, cz, 0, y0, y1);
-        let (neg_z, neg_z_light) =
+        let (pos_x, pos_x_state, pos_x_light) = self.border_column_both(cx + 1, cz, 0, y0, y1);
+        let (neg_z, neg_z_state, neg_z_light) =
             self.border_row_both(cx, cz - 1, CHUNK_SIZE_Z - 1, y0, y1);
-        let (pos_z, pos_z_light) = self.border_row_both(cx, cz + 1, 0, y0, y1);
+        let (pos_z, pos_z_state, pos_z_light) = self.border_row_both(cx, cz + 1, 0, y0, y1);
         NeighborBorders {
             neg_x,
             pos_x,
@@ -2911,6 +2918,10 @@ impl World {
             pos_x_light,
             neg_z_light,
             pos_z_light,
+            neg_x_state,
+            pos_x_state,
+            neg_z_state,
+            pos_z_state,
         }
     }
 
@@ -2923,17 +2934,22 @@ impl World {
         x: usize,
         y0: usize,
         y1: usize,
-    ) -> (Option<Box<[u16]>>, Option<Box<[u8]>>) {
+    ) -> (Option<Box<[u16]>>, Option<Box<[u16]>>, Option<Box<[u8]>>) {
         let Some(arc) = self.chunks.get(&(cx, cz)) else {
-            return (None, None);
+            return (None, None, None);
         };
         let Ok(chunk) = arc.lock() else {
-            return (None, None);
+            return (None, None, None);
         };
         let mut blocks = vec![0u16; CHUNK_SIZE_Y * CHUNK_SIZE_Z];
+        let mut states = vec![0u16; CHUNK_SIZE_Y * CHUNK_SIZE_Z];
         let mut light = vec![0u8; CHUNK_SIZE_Y * CHUNK_SIZE_Z];
-        chunk.copy_border_column(x, y0, y1, &mut blocks, &mut light);
-        (Some(blocks.into_boxed_slice()), Some(light.into_boxed_slice()))
+        chunk.copy_border_column(x, y0, y1, &mut blocks, &mut states, &mut light);
+        (
+            Some(blocks.into_boxed_slice()),
+            Some(states.into_boxed_slice()),
+            Some(light.into_boxed_slice()),
+        )
     }
 
     /// Ligne `z` d'un voisin (`[x * CHUNK_SIZE_Y + y]`), blocs + lumière sous
@@ -2945,17 +2961,22 @@ impl World {
         z: usize,
         y0: usize,
         y1: usize,
-    ) -> (Option<Box<[u16]>>, Option<Box<[u8]>>) {
+    ) -> (Option<Box<[u16]>>, Option<Box<[u16]>>, Option<Box<[u8]>>) {
         let Some(arc) = self.chunks.get(&(cx, cz)) else {
-            return (None, None);
+            return (None, None, None);
         };
         let Ok(chunk) = arc.lock() else {
-            return (None, None);
+            return (None, None, None);
         };
         let mut blocks = vec![0u16; CHUNK_SIZE_Y * CHUNK_SIZE_X];
+        let mut states = vec![0u16; CHUNK_SIZE_Y * CHUNK_SIZE_X];
         let mut light = vec![0u8; CHUNK_SIZE_Y * CHUNK_SIZE_X];
-        chunk.copy_border_row(z, y0, y1, &mut blocks, &mut light);
-        (Some(blocks.into_boxed_slice()), Some(light.into_boxed_slice()))
+        chunk.copy_border_row(z, y0, y1, &mut blocks, &mut states, &mut light);
+        (
+            Some(blocks.into_boxed_slice()),
+            Some(states.into_boxed_slice()),
+            Some(light.into_boxed_slice()),
+        )
     }
 
     /// Obtient un bloc en coordonnées monde (niveau **bloc**)
