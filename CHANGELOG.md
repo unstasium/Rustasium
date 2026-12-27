@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### Véhicules : wagonnet-fourneau (`MinecartFurnace`) complet
+- **Interaction** (`world/vehicle.rs` `Minecart::furnace_interact`,
+  `app/mobs.rs` `App::interact_nearest_furnace_minecart`, appelée par
+  `app/gameplay.rs` avant la montée des véhicules) : charbon/charbon de bois
+  → `+3600` ticks de carburant si `fuel + 3600 <= 32000`, consommé hors
+  créatif, puis poussée `(xPush, zPush) = wagonnet − joueur` si `fuel > 0` ;
+  une main vide réoriente la poussée sans consommer. Le wagonnet-fourneau ne
+  se monte plus (`MinecartFurnace.interact` ne délègue pas à
+  `super.interact` en 1.20.1) : `board_nearest_vehicle` l'ignore.
+- **Tick et physique** : carburant décroissant de 1/tick, poussée remise à
+  zéro à l'épuisement, `getMaxSpeed` fourneau `4/20` (`3/20` dans l'eau),
+  `applyNaturalSlowdown` fourneau (poussée normalisée ajoutée à
+  `vitesse × 0.8`, `×0.1` dans l'eau, puis friction commune `0.997/0.96` et
+  `×0.95` dans l'eau, sinon `vitesse × 0.98`), réalignement de la poussée sur
+  la direction du mouvement (`moveAlongTrack`), déplacement borné par la
+  vitesse maximale. `VehicleEvent::Smoke` à `(x, y + 0.8, z)` tiré à 1/4
+  (`nextTick(4) == 0`), consommé par `app/frame.rs` en `LARGE_SMOKE`.
+- **Rendu** (`render/entity/vehicle.rs`) : `MinecartRenderData::lit` =
+  `has_fuel()`, `display_state()` applique `lit=true` au fourneau de display,
+  et `append_display_block_state` résout la variante de blockstate
+  (`furnace_on`) au lieu du modèle par défaut.
+- **Tests** : `furnace_interact_ajoute_carburant_et_orientee_poussee`,
+  `furnace_carburant_decremente_poussee_et_fumee`,
+  `furnace_vitesse_max_et_poussee_sur_rail`,
+  `furnace_minecart_interact_et_non_montable`, état `lit` du rendu ;
+  `world::vehicle` 21 verts, `render::entity::vehicle` 16 verts, filtre
+  `vehicle` 42 verts.
+
 ### Moteur de rendu : lecture groupée bloc+état+lumière des block entities
 - **`World::block_state_light_world`** (`world/world.rs`) : un seul hachage
   de chunk et un seul verrou donnent `(bloc, état, lumière)` ; équivalent exact

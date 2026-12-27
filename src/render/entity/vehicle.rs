@@ -175,6 +175,9 @@ pub struct MinecartRenderData {
     pub damage: f32,
     /// `MinecartTNT.getFuse()` (`None` = non amorcé).
     pub fuse: Option<u8>,
+    /// `MinecartFurnace.hasFuel()` : fourneau allumé (`lit=true` sur le bloc
+    /// de display, `MinecartFurnace.getDefaultDisplayBlockState`).
+    pub lit: bool,
 }
 
 impl MinecartRenderData {
@@ -189,12 +192,25 @@ impl MinecartRenderData {
             hurt_dir: cart.hurt_dir,
             damage: cart.damage,
             fuse: cart.fuse,
+            lit: cart.has_fuel(),
         }
     }
 
     /// `true` si un bloc de display est rendu (`RenderShape != INVISIBLE`).
     pub fn display_block(&self) -> Option<u16> {
         default_display(self.kind)
+    }
+
+    /// État du bloc de display (`getDefaultDisplayBlockState`) : fourneau
+    /// `lit=true` quand le wagonnet-fourneau a du carburant.
+    pub fn display_state(&self) -> Option<u16> {
+        let id = self.display_block()?;
+        let base = crate::world::block::default_state(id);
+        if self.kind == MinecartKind::Furnace && self.lit {
+            crate::world::block::state_with_over(base, &[("lit", "true")]).or(Some(base))
+        } else {
+            Some(base)
+        }
     }
 
     /// `getDisplayOffset()` (6 par défaut, 8 coffre, 1 entonnoir).
@@ -431,10 +447,10 @@ pub fn minecart_geometry(
         None => (1.0, 1.0),
     };
 
-    if let Some(block_id) = data.display_block() {
+    if let Some(state) = data.display_state() {
         let display = minecart_display_transform(data, jitter, fuse_scale);
-        append_display_block(
-            vertices, indices, block_id, &display, flash, light, origin, lookup,
+        append_display_block_state(
+            vertices, indices, state, &display, flash, light, origin, lookup,
         );
     }
 
@@ -584,8 +600,27 @@ pub fn append_display_block(
     origin: [f32; 3],
     lookup: &dyn Fn(&str) -> Option<UvRect>,
 ) {
+    let state = crate::world::block::default_state(block_id);
+    append_display_block_state(
+        vertices, indices, state, transform, flash, light, origin, lookup,
+    );
+}
+
+/// Variante par **état** de bloc de [`append_display_block`] : résout la
+/// variante de blockstate (`furnace[lit=true]` → `furnace_on`).
+pub fn append_display_block_state(
+    vertices: &mut Vec<GreedyVertex>,
+    indices: &mut Vec<u32>,
+    state: u16,
+    transform: &Mat4,
+    flash: f32,
+    light: u8,
+    origin: [f32; 3],
+    lookup: &dyn Fn(&str) -> Option<UvRect>,
+) {
+    let block_id = crate::world::block::block_of_state(state);
     let block_name = crate::minecraft_data::block_by_id(block_id).map(|b| b.name.clone());
-    let props = crate::world::block::state_properties(crate::world::block::default_state(block_id));
+    let props = crate::world::block::state_properties(state);
     if let Some(name) = block_name.as_deref() {
         // Modèles rendus par un BlockEntityRenderer en Vanilla (coffre…).
         if let Some(model) = crate::world::block_model::code_model(name, props) {
@@ -593,6 +628,22 @@ pub fn append_display_block(
                 vertices,
                 indices,
                 &model,
+                block_id,
+                transform,
+                flash,
+                light,
+                origin,
+                lookup,
+            );
+            return;
+        }
+    }
+    if let Some(variant) = crate::world::mesher::state_variant(block_id, state) {
+        if variant.rot_x == 0.0 && variant.rot_y == 0.0 {
+            append_block_model(
+                vertices,
+                indices,
+                &variant.model,
                 block_id,
                 transform,
                 flash,
@@ -1101,6 +1152,7 @@ mod tests {
             hurt_dir: 0,
             damage: 0.0,
             fuse: None,
+            lit: false,
         };
         let lookup = |name: &str| (name == MINECART_TEXTURE).then(uv);
         let mut v = Vec::new();
@@ -1168,12 +1220,30 @@ mod tests {
             hurt_dir: 0,
             damage: 0.0,
             fuse: None,
+            lit: false,
         };
         assert_eq!(cart(MinecartKind::Chest).display_offset(), 8);
         assert_eq!(cart(MinecartKind::Hopper).display_offset(), 1);
         assert_eq!(cart(MinecartKind::Tnt).display_offset(), 6);
         assert_eq!(cart(MinecartKind::Rideable).display_block(), None);
         assert!(cart(MinecartKind::Tnt).display_block().is_some());
+        // Fourneau allumé : état `lit=true` ( modèle `furnace_on`).
+        let mut furnace = Minecart::new(MinecartKind::Furnace, Vector3::new(0.0, 0.0, 0.0));
+        assert_eq!(
+            crate::world::block::property(furnace_render_state(&furnace), "lit"),
+            Some("false")
+        );
+        furnace.fuel = 3;
+        assert_eq!(
+            crate::world::block::property(furnace_render_state(&furnace), "lit"),
+            Some("true")
+        );
+    }
+
+    fn furnace_render_state(cart: &Minecart) -> u16 {
+        MinecartRenderData::from_minecart(cart)
+            .display_state()
+            .expect("état de display fourneau")
     }
 
     /// Le bloc de display est bien ajouté (le wagonnet vide n'a que 5 boîtes).
@@ -1191,6 +1261,7 @@ mod tests {
             hurt_dir: 0,
             damage: 0.0,
             fuse: None,
+            lit: false,
         };
         let lookup = |_: &str| Some(uv());
         let mut v = Vec::new();

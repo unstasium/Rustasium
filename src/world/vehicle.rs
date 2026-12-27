@@ -147,6 +147,18 @@ pub const MINECART_GROUND_FRICTION: f32 = 0.50;
 pub const MINECART_AIR_FRICTION: f32 = 0.95;
 /// `AbstractMinecart.comeOffTrack` : clamp de la vitesse hors rail.
 pub const MINECART_COME_OFF_CLAMP: f32 = 0.40;
+/// `MinecartFurnace` : ticks de carburant ajoutés par charbon/charbon de bois
+/// (`MinecartFurnace.java:114` : `this.fuel += 3600`).
+pub const FURNACE_FUEL_PER_COAL: i32 = 3600;
+/// `MinecartFurnace.interact` : plafond d'ajout (`fuel + 3600 <= 32000`).
+pub const FURNACE_FUEL_MAX_ADD: i32 = 32_000;
+/// `MinecartFurnace.getMaxSpeed()` hors eau : `4.0 / 20.0`
+/// (`MinecartFurnace.java:70`).
+pub const FURNACE_MAX_SPEED: f32 = 0.20;
+/// `MinecartFurnace.getMaxSpeed()` dans l'eau : `3.0 / 20.0`.
+pub const FURNACE_MAX_SPEED_WATER: f32 = 0.15;
+/// `MinecartFurnace` : dénominateur du tirage de fumée (`nextInt(4) == 0`).
+pub const FURNACE_SMOKE_DENOMINATOR: u32 = 4;
 /// `MinecartTNT` : seuil de vitesse horizontale au carré qui déclenche
 /// l'explosion à l'impact (`MinecartTNT.java:57`).
 pub const MINECART_TNT_IMPACT_SPEED_SQR: f32 = 0.01;
@@ -462,6 +474,9 @@ pub enum VehicleEvent {
     Activate { kind: MinecartKind },
     /// Un passager a été éjecté (siège vide).
     Eject { passenger: PassengerId },
+    /// Fumée d'un wagonnet-fourneau allumé (`MinecartFurnace.tick` :
+    /// `ParticleTypes.LARGE_SMOKE` à `(x, y + 0.8, z)`).
+    Smoke { position: Vector3<f32> },
 }
 
 /// Type de rail détecté sous un wagonnet.
@@ -1280,6 +1295,39 @@ impl Minecart {
         }
     }
 
+    /// Vrai si le wagonnet-fourneau a du carburant (`MinecartFurnace.hasFuel`
+    /// = `fuel > 0`). Faux pour les autres types.
+    pub fn has_fuel(&self) -> bool {
+        self.kind == MinecartKind::Furnace && self.fuel > 0
+    }
+
+    /// `MinecartFurnace.interact` : ajoute 3600 ticks de carburant si l'item
+    /// tenu est du charbon/charbon de bois et que `fuel + 3600 <= 32000` (sans
+    /// consommer en créatif), puis, si le réservoir n'est pas vide, oriente la
+    /// poussée du wagonnet à partir de la position du joueur. Retourne `true`
+    /// si un item doit être consommé (hors créatif).
+    pub fn furnace_interact(
+        &mut self,
+        player_position: Vector3<f32>,
+        is_coal: bool,
+        creative: bool,
+    ) -> bool {
+        let mut consume = false;
+        if is_coal
+            && (self.fuel as i32) + FURNACE_FUEL_PER_COAL <= FURNACE_FUEL_MAX_ADD
+        {
+            if !creative {
+                consume = true;
+            }
+            self.fuel = (self.fuel as i32 + FURNACE_FUEL_PER_COAL) as i16;
+        }
+        if self.fuel > 0 {
+            self.push_x = self.position.x as f64 - player_position.x as f64;
+            self.push_z = self.position.z as f64 - player_position.z as f64;
+        }
+        consume
+    }
+
     /// `ContainerEntity.unpackChestVehicleLootTable` : tire la table de butin
     /// en attente (`LootTable.fill` dans les 27/5 slots) puis efface la table.
     /// Le seed non nul est utilisé comme graine ; sinon `rng` est consommé.
@@ -1619,14 +1667,21 @@ impl Minecart {
                 RailKind::Rail | RailKind::Powered => {}
             }
 
-            // `applyNaturalSlowdown` (`AbstractMinecart.java:553-562`).
-            speed *= if self.passenger_count() > 0 {
+            // `applyNaturalSlowdown` (`AbstractMinecart.java:553-562`) :
+            // le wagonnet-fourneau surcharge la méthode (poussée de carburant
+            // ajoutée avant le ralentissement commun), cf. plus bas.
+            let furnace = self.kind == MinecartKind::Furnace;
+            let in_water = self.in_water(world);
+            let friction = if self.passenger_count() > 0 {
                 MINECART_VEHICLE_FRICTION
             } else {
                 MINECART_EMPTY_FRICTION
             };
-            if self.in_water(world) {
-                speed *= MINECART_WATER_SLOWDOWN;
+            if !furnace {
+                speed *= friction;
+                if in_water {
+                    speed *= MINECART_WATER_SLOWDOWN;
+                }
             }
 
             // Rail propulsé alimenté : `+0.06` **après** le ralentissement
@@ -1641,7 +1696,13 @@ impl Minecart {
             }
 
             // `move` : `d24 * vitesse` borné par `getMaxSpeed()`.
-            let max_speed = if self.in_water(world) {
+            let max_speed = if furnace {
+                if in_water {
+                    FURNACE_MAX_SPEED_WATER
+                } else {
+                    FURNACE_MAX_SPEED
+                }
+            } else if in_water {
                 MINECART_MAX_SPEED_WATER
             } else {
                 MINECART_MAX_SPEED
@@ -1652,9 +1713,52 @@ impl Minecart {
                 1.0
             };
             let travel = (speed * d24).clamp(-max_speed, max_speed);
-            self.velocity.x = dx * travel;
-            self.velocity.z = dz * travel;
-            self.velocity.y = 0.0;
+            if furnace {
+                // `MinecartFurnace.applyNaturalSlowdown` puis
+                // `AbstractMinecart.applyNaturalSlowdown`.
+                let mut vx = dx as f64 * travel as f64;
+                let mut vz = dz as f64 * travel as f64;
+                let push_sqr = self.push_x * self.push_x + self.push_z * self.push_z;
+                if push_sqr > 1.0e-7 {
+                    let mag = push_sqr.sqrt();
+                    self.push_x /= mag;
+                    self.push_z /= mag;
+                    vx = vx * 0.8 + self.push_x;
+                    vz = vz * 0.8 + self.push_z;
+                    if in_water {
+                        vx *= 0.1;
+                        vz *= 0.1;
+                    }
+                } else {
+                    vx *= 0.98;
+                    vz *= 0.98;
+                }
+                vx *= friction as f64;
+                vz *= friction as f64;
+                if in_water {
+                    vx *= MINECART_WATER_SLOWDOWN as f64;
+                    vz *= MINECART_WATER_SLOWDOWN as f64;
+                }
+                // `MinecartFurnace.moveAlongTrack` : réaligne la poussée sur la
+                // direction réelle du mouvement en conservant sa norme.
+                let v_sqr = vx * vx + vz * vz;
+                let push_sqr = self.push_x * self.push_x + self.push_z * self.push_z;
+                if push_sqr > 1.0e-4 && v_sqr > 0.001 {
+                    let v_mag = v_sqr.sqrt();
+                    let p_mag = push_sqr.sqrt();
+                    self.push_x = vx / v_mag * p_mag;
+                    self.push_z = vz / v_mag * p_mag;
+                }
+                // Le déplacement réel est borné par `move` (`getMaxSpeed()`,
+                // ici 4/20 ou 3/20) axe par axe, comme les autres wagonnets.
+                self.velocity.x = vx.clamp(-max_speed as f64, max_speed as f64) as f32;
+                self.velocity.z = vz.clamp(-max_speed as f64, max_speed as f64) as f32;
+                self.velocity.y = 0.0;
+            } else {
+                self.velocity.x = dx * travel;
+                self.velocity.z = dz * travel;
+                self.velocity.y = 0.0;
+            }
         } else {
             // `comeOffTrack` (`AbstractMinecart.java:370-383`).
             let clamp = MINECART_COME_OFF_CLAMP;
@@ -1691,6 +1795,28 @@ impl Minecart {
         }
 
         self.position += self.velocity;
+
+        // `MinecartFurnace.tick` (après `super.tick()`).
+        if self.kind == MinecartKind::Furnace {
+            if self.fuel > 0 {
+                self.fuel -= 1;
+            }
+            if self.fuel <= 0 {
+                self.push_x = 0.0;
+                self.push_z = 0.0;
+            }
+            if self.has_fuel()
+                && crate::entity::rand_int(&mut self.rng, FURNACE_SMOKE_DENOMINATOR) == 0
+            {
+                events.push(VehicleEvent::Smoke {
+                    position: Vector3::new(
+                        self.position.x,
+                        self.position.y + 0.8,
+                        self.position.z,
+                    ),
+                });
+            }
+        }
 
         if (self.position - from).magnitude2() > 1.0e-8 {
             events.push(VehicleEvent::Move {
@@ -2230,5 +2356,148 @@ mod tests {
         let before = rng3;
         assert!(cart0.unpack_loot(&mut rng3));
         assert_ne!(rng3, before, "RNG consommé quand le seed est 0");
+    }
+
+    /// `MinecartFurnace.interact` : charbon/charbon de bois → +3600 ticks
+    /// (plafond `fuel + 3600 <= 32000`), consommé hors créatif, puis poussée
+    /// orientée du joueur vers le wagonnet si `fuel > 0` ; une main vide
+    /// n'ajoute rien mais réoriente la poussée.
+    #[test]
+    fn furnace_interact_ajoute_carburant_et_orientee_poussee() {
+        let mut cart = Minecart::new(MinecartKind::Furnace, Vector3::new(2.5, 64.0, 0.5));
+        assert!(!cart.has_fuel());
+        let player = Vector3::new(0.5, 64.0, 0.5);
+        assert!(cart.furnace_interact(player, true, false), "charbon consommé");
+        assert_eq!(cart.fuel, FURNACE_FUEL_PER_COAL as i16);
+        assert!(cart.has_fuel());
+        assert!((cart.push_x - 2.0).abs() < 1e-6);
+        assert!((cart.push_z - 0.0).abs() < 1e-6);
+
+        // Créatif : ajoute sans consommer.
+        assert!(!cart.furnace_interact(player, true, true));
+        assert_eq!(cart.fuel, 2 * FURNACE_FUEL_PER_COAL as i16);
+
+        // Main vide avec carburant : pas d'ajout, poussée recalculée.
+        let other_player = Vector3::new(2.5, 64.0, 1.5);
+        assert!(!cart.furnace_interact(other_player, false, false));
+        assert_eq!(cart.fuel, 2 * FURNACE_FUEL_PER_COAL as i16);
+        assert!((cart.push_x - 0.0).abs() < 1e-6);
+        assert!((cart.push_z + 1.0).abs() < 1e-6);
+
+        // Plafond `fuel + 3600 <= 32000`.
+        cart.fuel = 28_400;
+        assert!(cart.furnace_interact(player, true, false));
+        assert_eq!(cart.fuel as i32, 32_000);
+        cart.fuel = 28_401;
+        assert!(!cart.furnace_interact(player, true, false));
+        assert_eq!(cart.fuel, 28_401);
+
+        // Sans carburant et sans charbon : rien ne change.
+        let mut empty = Minecart::new(MinecartKind::Furnace, Vector3::new(0.0, 64.0, 0.0));
+        assert!(!empty.furnace_interact(player, false, false));
+        assert_eq!(empty.fuel, 0);
+        assert_eq!((empty.push_x, empty.push_z), (0.0, 0.0));
+
+        // Seul le wagonnet-fourneau a du carburant.
+        let mut chest = Minecart::new(MinecartKind::Chest, Vector3::new(0.0, 64.0, 0.0));
+        chest.fuel = 100;
+        assert!(!chest.has_fuel());
+    }
+
+    /// `MinecartFurnace.tick` : le carburant décroît de 1/tick, la poussée est
+    /// remise à zéro à l'épuisement, et la fumée `LARGE_SMOKE` est tirée à
+    /// 1/4 (`nextInt(4) == 0`) tant que `fuel > 0` après décrément.
+    #[test]
+    fn furnace_carburant_decremente_poussee_et_fumee() {
+        let world = empty_world();
+        let mut cart = Minecart::new(MinecartKind::Furnace, Vector3::new(2.5, 90.0, 2.5));
+        cart.fuel = 3;
+        cart.push_x = 1.0;
+        cart.push_z = 0.5;
+        let mut smoke = 0usize;
+        for _ in 0..2 {
+            for e in cart.tick(&world) {
+                if matches!(e, VehicleEvent::Smoke { .. }) {
+                    smoke += 1;
+                }
+            }
+        }
+        assert_eq!(cart.fuel, 1);
+        assert_eq!((cart.push_x, cart.push_z), (1.0, 0.5));
+        let _ = cart.tick(&world);
+        assert_eq!(cart.fuel, 0);
+        assert_eq!((cart.push_x, cart.push_z), (0.0, 0.0));
+        assert!(!cart.has_fuel());
+
+        // Longue durée : fumée ~1/4 des ticks avec carburant.
+        let mut long = Minecart::new(MinecartKind::Furnace, Vector3::new(2.5, 90.0, 2.5));
+        long.fuel = 1000;
+        let mut smokes = 0usize;
+        for _ in 0..400 {
+            for e in long.tick(&world) {
+                if let VehicleEvent::Smoke { position } = e {
+                    smokes += 1;
+                    assert!((position.y - (long.position.y + 0.8)).abs() < 1.0, "y+0.8");
+                }
+            }
+        }
+        assert!(smokes > 40 && smokes < 160, "fumée ~1/4 : {smokes}");
+        let _ = smoke;
+    }
+
+    /// `MinecartFurnace.getMaxSpeed` (4/20 hors eau, 3/20 dans l'eau) et
+    /// `applyNaturalSlowdown` (poussée normalisée ajoutée avant friction).
+    #[test]
+    fn furnace_vitesse_max_et_poussee_sur_rail() {
+        let mut world = empty_world();
+        set_block(&mut world, 0, 62, 0, "stone");
+        for x in 0..8 {
+            set_rail(&mut world, x, 63, 0, "east_west", false);
+        }
+        let mut cart = Minecart::new(MinecartKind::Furnace, Vector3::new(0.5, 63.0625, 0.5));
+        cart.fuel = 100;
+        cart.push_x = 1.0;
+        cart.velocity = Vector3::new(0.2, 0.0, 0.0);
+        let before = cart.position.x;
+        cart.tick(&world);
+        assert!(cart.position.x > before, "la poussée fait avancer");
+        assert!(cart.velocity.x > 0.0);
+        assert!(
+            cart.velocity.x <= FURNACE_MAX_SPEED + 1.0e-6,
+            "plafond fourneau 4/20"
+        );
+
+        // Sans poussée : décroissance Vanilla (`×0.98` puis friction `×0.96`).
+        let mut coast = Minecart::new(MinecartKind::Furnace, Vector3::new(0.5, 63.0625, 0.5));
+        coast.velocity = Vector3::new(0.2, 0.0, 0.0);
+        coast.tick(&world);
+        let expected = 0.2_f64 * 0.98 * 0.96;
+        assert!(
+            (coast.velocity.x as f64 - expected).abs() < 1.0e-5,
+            "vitesse en roue libre : {} vs {expected}",
+            coast.velocity.x
+        );
+
+        // Dans l'eau (rail waterloggé) : plafond 3/20.
+        let mut water = empty_world();
+        set_block(&mut water, 0, 62, 0, "stone");
+        let rail_id = crate::minecraft_data::id_by_name("rail").unwrap();
+        let wet_rail = crate::world::block::state_with(
+            rail_id,
+            &[("shape", "east_west"), ("waterlogged", "true")],
+        )
+        .expect("rail waterloggé");
+        water.set_state_world(0, 63, 0, wet_rail);
+        let mut wet = Minecart::new(MinecartKind::Furnace, Vector3::new(0.5, 63.0625, 0.5));
+        wet.fuel = 100;
+        wet.push_x = 1.0;
+        wet.velocity = Vector3::new(0.2, 0.0, 0.0);
+        wet.tick(&water);
+        assert!(wet.in_water(&water), "le rail waterloggé compte comme eau");
+        assert!(
+            wet.velocity.x <= FURNACE_MAX_SPEED_WATER + 1.0e-6,
+            "plafond fourneau dans l'eau 3/20 : {}",
+            wet.velocity.x
+        );
     }
 }

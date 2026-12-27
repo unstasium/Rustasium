@@ -1310,6 +1310,39 @@ impl App {
                 // est invulnérable en amont (`update_mobs` renvoie `None`).
                 crate::entity::breeding::begin_advancement_capture();
                 let mob_damage = self.update_mobs();
+                // Fumée des wagonnets-fourneaux allumés (`MinecartFurnace.tick` :
+                // `LARGE_SMOKE` à `(x, y + 0.8, z)`), sortie dans les événements
+                // de véhicule puis consommée ici.
+                if self
+                    .worlds
+                    .vehicle_events
+                    .iter()
+                    .any(|e| matches!(e, crate::world::vehicle::VehicleEvent::Smoke { .. }))
+                {
+                    let smokes: Vec<cgmath::Vector3<f32>> = self
+                        .worlds
+                        .vehicle_events
+                        .iter()
+                        .filter_map(|e| match e {
+                            crate::world::vehicle::VehicleEvent::Smoke { position } => {
+                                Some(*position)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    self.worlds
+                        .vehicle_events
+                        .retain(|e| !matches!(e, crate::world::vehicle::VehicleEvent::Smoke { .. }));
+                    if let Some(renderer) = &mut self.renderer {
+                        for position in smokes {
+                            renderer.particles_mut().spawn_with_velocity(
+                                crate::render::particles::ParticleKind::LargeSmoke,
+                                position,
+                                cgmath::Vector3::new(0.0, 0.0, 0.0),
+                            );
+                        }
+                    }
+                }
                 self.apply_breeding_advancements();
                 if let Some(dmg) = mob_damage {
                     self.player_health.apply_damage(dmg);

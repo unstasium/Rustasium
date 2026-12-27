@@ -7842,6 +7842,44 @@ impl App {
         true
     }
 
+    /// `MinecartFurnace.interact` : clic droit sur un wagonnet-fourneau à
+    /// portée (≤ 3 blocs). Le wagonnet-fourneau Vanilla ne monte pas le
+    /// joueur : il accepte charbon/charbon de bois (`+3600` ticks de
+    /// carburant, plafond `fuel + 3600 <= 32000`, consommé hors créatif),
+    /// puis, si du carburant reste, oriente sa poussée du joueur vers le
+    /// wagonnet. Retourne toujours `true` (interaction consommée).
+    pub fn interact_nearest_furnace_minecart(&mut self) -> bool {
+        let Some(player) = self.player else {
+            return false;
+        };
+        let p = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let mut best: Option<(usize, f32)> = None;
+        for (i, cart) in self.worlds.minecarts.iter().enumerate() {
+            if cart.kind != crate::world::vehicle::MinecartKind::Furnace {
+                continue;
+            }
+            let d2 = (cart.position - p).magnitude2();
+            if d2 <= 3.0 * 3.0 && best.map_or(true, |(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
+        let Some((index, _)) = best else {
+            return false;
+        };
+        let stack = self.inventory.selected_stack();
+        let is_coal = stack.item
+            && matches!(
+                crate::minecraft_data::item_name_by_id(stack.id as u32),
+                Some("coal" | "charcoal")
+            );
+        let creative = self.game_mode.is_creative_like();
+        let consume = self.worlds.minecarts[index].furnace_interact(p, is_coal, creative);
+        if consume {
+            self.inventory.consume_held();
+        }
+        true
+    }
+
     pub fn board_nearest_vehicle(&mut self) -> bool {
         if self.player.is_some_and(|p| p.riding.is_some()) {
             return false;
@@ -7862,7 +7900,9 @@ impl App {
             }
         }
         for (i, minecart) in self.worlds.minecarts.iter().enumerate() {
-            if minecart.passenger_count() >= 1 {
+            if minecart.passenger_count() >= 1
+                || minecart.kind == crate::world::vehicle::MinecartKind::Furnace
+            {
                 continue;
             }
             let d2 = (minecart.position - p).magnitude2();
@@ -12638,6 +12678,44 @@ mod tests {
             .expect("entrée Java kill_a_mob");
         assert!(entry.done);
         assert!(entry.criteria.contains_key("minecraft:zombie"));
+    }
+
+    /// Wagonnet-fourneau (`MinecartFurnace.interact`) : le clic droit avec du
+    /// charbon ajoute 3600 ticks et consomme un charbon, oriente la poussée du
+    /// joueur vers le wagonnet ; main vide = pas de consommation mais poussée
+    /// réorientée ; le wagonnet-fourneau ne se monte pas.
+    #[test]
+    fn furnace_minecart_interact_et_non_montable() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        app.worlds.minecarts.push(
+            crate::world::vehicle::Minecart::new(
+                crate::world::vehicle::MinecartKind::Furnace,
+                Vector3::new(p.x + 1.5, p.y, p.z),
+            ),
+        );
+        let coal = crate::minecraft_data::item_id_by_name("coal")
+            .and_then(|i| u16::try_from(i).ok())
+            .expect("coal");
+        app.inventory.hotbar_selected = 0;
+        app.inventory.slots[0] = ItemStack::new_item(coal, 2);
+        assert!(app.interact_nearest_furnace_minecart());
+        assert_eq!(app.worlds.minecarts[0].fuel, 3600);
+        assert_eq!(app.inventory.slots[0].count, 1, "un charbon consommé");
+        assert!((app.worlds.minecarts[0].push_x - 1.5).abs() < 1e-5);
+        assert!(app.player.unwrap().riding.is_none());
+
+        // Main vide : carburant conservé, poussée recalculée.
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        app.player.as_mut().unwrap().position.x = p.x + 2.5;
+        assert!(app.interact_nearest_furnace_minecart());
+        assert_eq!(app.worlds.minecarts[0].fuel, 3600);
+        assert!((app.worlds.minecarts[0].push_x + 1.0).abs() < 1e-5);
+
+        // Le wagonnet-fourneau ne se monte pas (`board_nearest_vehicle`).
+        app.player.as_mut().unwrap().position.x = p.x;
+        assert!(!app.board_nearest_vehicle());
+        assert!(app.player.unwrap().riding.is_none());
     }
 
     #[test]

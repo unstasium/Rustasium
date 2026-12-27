@@ -8259,6 +8259,12 @@ impl App {
         if self.interact_nearest_steerable() {
             return true;
         }
+        // Wagonnet-fourneau : `MinecartFurnace.interact` (charbon + poussée),
+        // prioritaire sur la montée (il ne se monte pas, ne délègue pas à
+        // `super.interact` en Vanilla 1.20.1).
+        if self.interact_nearest_furnace_minecart() {
+            return true;
+        }
         // Véhicules : un clic droit près d'un bateau/wagonnet libre fait monter
         // le joueur (id local `0`), comme `Entity.interact` Vanilla.
         if self.board_nearest_vehicle() {
