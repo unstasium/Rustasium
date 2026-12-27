@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Moteur : états de blocs lus par boîte en un verrou par chunk (collisions)
+- **`World::fill_states_box`** (`world/world.rs`) : remplit une boîte inclusive
+  d'états de blocs en regroupant par chunk (un seul hachage et un seul verrou
+  par colonne touchée), résultat identique à `get_state_world` y compris
+  chunks absents et `y` hors bornes.
+- **Balayage de collision** (`physics/collision.rs` `sweep_axis_ctx`) : les
+  états de la boîte balayée (marge d'un bloc Vanilla) sont lus dans un tampon
+  de pile (≤ 1024 cellules, fallback voxel par voxel au-delà) ; les formes
+  contextuelles poudreuse et les connexions virtuelles de clôtures/murets/
+  vitres consultent la grille et retombent sur le monde hors grille. Aucun
+  changement de résultat : même marge, même epsilon, même ordre.
+- **Mesure reproductible** (`bench_collision_marche_et_obstacles`, ignoré,
+  même poste) : 200 000 `resolve_collision` 791,83 ms → 528,76 ms
+  (0,0040 → 0,0026 ms/appel, ×1,50), checksum identique `1287151.9`.
+- **Tests** : `fill_states_box_equivaut_get_state_world` (bords de chunk,
+  chunks absents, `y` négatif/≥384), `physics::` 90 verts (1 ignoré).
+
 ### Véhicules : wagonnet-fourneau (`MinecartFurnace`) complet
 - **Interaction** (`world/vehicle.rs` `Minecart::furnace_interact`,
   `app/mobs.rs` `App::interact_nearest_furnace_minecart`, appelée par

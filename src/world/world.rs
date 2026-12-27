@@ -2870,6 +2870,62 @@ impl World {
         0
     }
 
+    /// Remplit `out` avec les états de blocs de la boîte **inclusive**
+    /// `min..=max` (index `((x-min[0])*ny + (y-min[1]))*nz + (z-min[2])`),
+    /// en verrouillant chaque chunk touché **une seule fois** au lieu d'un
+    /// hachage + verrou par voxel. Équivalent exact de `get_state_world`
+    /// (air `0` pour un chunk absent ou hors bornes verticales).
+    ///
+    /// Utilisé par les balayages de collision (`physics::collision`), qui
+    /// lisaient auparavant des dizaines de voxels par appel.
+    pub fn fill_states_box(&self, min: [i32; 3], max: [i32; 3], out: &mut [u16]) {
+        if max[0] < min[0] || max[1] < min[1] || max[2] < min[2] {
+            return;
+        }
+        let nx = (max[0] - min[0] + 1) as usize;
+        let ny = (max[1] - min[1] + 1) as usize;
+        let nz = (max[2] - min[2] + 1) as usize;
+        if out.len() < nx * ny * nz {
+            return;
+        }
+        out[..nx * ny * nz].fill(0);
+        let y0 = min[1].max(0);
+        let y1 = max[1].min(CHUNK_SIZE_Y as i32 - 1);
+        if y0 > y1 {
+            return;
+        }
+        let cx0 = min[0].div_euclid(CHUNK_SIZE_X as i32);
+        let cx1 = max[0].div_euclid(CHUNK_SIZE_X as i32);
+        let cz0 = min[2].div_euclid(CHUNK_SIZE_Z as i32);
+        let cz1 = max[2].div_euclid(CHUNK_SIZE_Z as i32);
+        for cx in cx0..=cx1 {
+            let x_start = (cx * CHUNK_SIZE_X as i32).max(min[0]);
+            let x_end = ((cx + 1) * CHUNK_SIZE_X as i32 - 1).min(max[0]);
+            for cz in cz0..=cz1 {
+                let Some(chunk_arc) = self.chunks.get(&(cx, cz)) else {
+                    continue;
+                };
+                let Ok(chunk) = chunk_arc.lock() else {
+                    continue;
+                };
+                let z_start = (cz * CHUNK_SIZE_Z as i32).max(min[2]);
+                let z_end = ((cz + 1) * CHUNK_SIZE_Z as i32 - 1).min(max[2]);
+                for x in x_start..=x_end {
+                    let lx = (x - cx * CHUNK_SIZE_X as i32) as usize;
+                    let out_x = (x - min[0]) as usize;
+                    for y in y0..=y1 {
+                        let ly = y as usize;
+                        let base = (out_x * ny + (y - min[1]) as usize) * nz;
+                        for z in z_start..=z_end {
+                            let lz = (z - cz * CHUNK_SIZE_Z as i32) as usize;
+                            out[base + (z - min[2]) as usize] = chunk.get_state(lx, ly, lz);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Lumière packée (`skylight << 4 | blocklight`) en coordonnées monde.
     ///
     /// Utilisé par le rendu des entités/items/block entities (lightmap
@@ -6415,5 +6471,63 @@ mod tests {
             ms_full / n as f64,
             ms_band / n as f64
         );
+    }
+
+    /// `World::fill_states_box` : lecture groupée (un verrou par chunk) —
+    /// équivalence exacte avec `get_state_world` sur les bords de chunk, les
+    /// chunks absents et les bornes verticales.
+    #[test]
+    fn fill_states_box_equivaut_get_state_world() {
+        assert!(crate::minecraft_data::init());
+        let mut world = World::new();
+        for (cx, cz) in [(0, 0), (1, 0), (-1, 0)] {
+            world
+                .chunks
+                .insert((cx, cz), Arc::new(std::sync::Mutex::new(Chunk::new(cx, cz))));
+        }
+        let stone = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("stone").unwrap(),
+        );
+        let glass = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("glass").unwrap(),
+        );
+        let coords = [
+            (0, 0, 0, stone),
+            (15, 0, 15, glass),
+            (16, 0, 0, stone),
+            (16, 2, 16, glass),
+            (-1, 1, 5, stone),
+            (31, 383, 0, stone),
+        ];
+        for (x, y, z, st) in coords {
+            world.set_state_world(x, y, z, st);
+        }
+        let cases = [
+            ([0, -1, 0], [16, 3, 16]),
+            ([14, 0, 0], [17, 2, 16]),
+            ([-2, 0, 0], [2, 384, 4]),
+            ([15, 383, 15], [16, 400, 16]),
+            ([10, 0, 10], [10, 0, 10]),
+        ];
+        for (min, max) in cases {
+            let nx = (max[0] - min[0] + 1) as usize;
+            let ny = (max[1] - min[1] + 1) as usize;
+            let nz = (max[2] - min[2] + 1) as usize;
+            let mut out = vec![0xFFFFu16; nx * ny * nz];
+            world.fill_states_box(min, max, &mut out);
+            for x in min[0]..=max[0] {
+                for y in min[1]..=max[1] {
+                    for z in min[2]..=max[2] {
+                        let idx = ((x - min[0]) as usize * ny + (y - min[1]) as usize) * nz
+                            + (z - min[2]) as usize;
+                        assert_eq!(
+                            out[idx],
+                            world.get_state_world(x, y, z),
+                            "écart en ({x}, {y}, {z}) boîte {min:?}..={max:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

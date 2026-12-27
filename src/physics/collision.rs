@@ -281,6 +281,24 @@ pub fn block_collision_boxes_for_state_at_ctx(
     ctx: Option<&EntityCollisionContext>,
 ) -> &'static [[f32; 6]] {
     let state = world.get_state_world(x, y, z);
+    boxes_for_state_ctx(state, y, ctx, |dx, dy, dz| {
+        world.get_state_world(x + dx, y + dy, z + dz)
+    })
+}
+
+/// Boîtes de collision d'un état déjà lu, avec la forme contextuelle poudreuse
+/// et les connexions virtuelles (barrières/murets/vitres) résolues par
+/// `neighbor` (deltas relatifs à la cellule courante).
+#[inline]
+fn boxes_for_state_ctx<F>(
+    state: u16,
+    y: i32,
+    ctx: Option<&EntityCollisionContext>,
+    neighbor: F,
+) -> &'static [[f32; 6]]
+where
+    F: Fn(i32, i32, i32) -> u16,
+{
     if let Some(ctx) = ctx {
         if block_of_state(state) == BLOCK_POWDER_SNOW {
             if ctx.fall_distance > 2.5 {
@@ -298,11 +316,14 @@ pub fn block_collision_boxes_for_state_at_ctx(
     if crate::world::block_model::state_connect_family(state).is_none() {
         return block_collision_boxes_for_state(state);
     }
-    let virtual_state = crate::world::block_model::connected_state(state, |dx, dy, dz| {
-        world.get_state_world(x + dx, y + dy, z + dz)
-    });
+    let virtual_state = crate::world::block_model::connected_state(state, neighbor);
     block_collision_boxes_for_state(virtual_state)
 }
+
+/// Nombre maximal de voxels lus dans le tampon de pile d'un balayage ; au-delà
+/// (très grandes entités), le balayage retombe sur les lectures voxel par
+/// voxel (`get_state_world`) sans changer le résultat.
+const SWEEP_GRID_MAX_CELLS: usize = 1024;
 
 /// Vanilla `Level.isUnobstructed` pour un **état** précis : vrai si aucune
 /// boîte de collision du bloc posé (forme réelle de l'état) n'intersecte
@@ -483,12 +504,49 @@ pub fn sweep_axis_ctx(
         1 => [0, 2],
         _ => [0, 1],
     };
+    // Lecture groupée des états de la boîte (un verrou par chunk touché au lieu
+    // d'un hachage + verrou par voxel). Le tampon vit sur la pile : un joueur
+    // tient dans ~80 cellules, très loin du plafond.
+    let nx = (max_b[0] - min_b[0] + 1) as usize;
+    let ny = (max_b[1] - min_b[1] + 1) as usize;
+    let nz = (max_b[2] - min_b[2] + 1) as usize;
+    let cells = nx.saturating_mul(ny).saturating_mul(nz);
+    let mut grid = [0u16; SWEEP_GRID_MAX_CELLS];
+    let use_grid = cells <= SWEEP_GRID_MAX_CELLS;
+    if use_grid {
+        world.fill_states_box(min_b, max_b, &mut grid[..cells]);
+    }
+    let grid_index = |x: i32, y: i32, z: i32| -> usize {
+        ((x - min_b[0]) as usize * ny + (y - min_b[1]) as usize) * nz
+            + (z - min_b[2]) as usize
+    };
     let mut d = delta;
     for x in min_b[0]..=max_b[0] {
         for y in min_b[1]..=max_b[1] {
             for z in min_b[2]..=max_b[2] {
                 let origin = [x as f32, y as f32, z as f32];
-                for b in block_collision_boxes_for_state_at_ctx(world, x, y, z, ctx) {
+                let boxes = if use_grid {
+                    let state = grid[grid_index(x, y, z)];
+                    boxes_for_state_ctx(state, y, ctx, |dx, dy, dz| {
+                        let qx = x + dx;
+                        let qy = y + dy;
+                        let qz = z + dz;
+                        if qx >= min_b[0]
+                            && qx <= max_b[0]
+                            && qy >= min_b[1]
+                            && qy <= max_b[1]
+                            && qz >= min_b[2]
+                            && qz <= max_b[2]
+                        {
+                            grid[grid_index(qx, qy, qz)]
+                        } else {
+                            world.get_state_world(qx, qy, qz)
+                        }
+                    })
+                } else {
+                    block_collision_boxes_for_state_at_ctx(world, x, y, z, ctx)
+                };
+                for b in boxes {
                     let bmin = [origin[0] + b[0], origin[1] + b[1], origin[2] + b[2]];
                     let bmax = [origin[0] + b[3], origin[1] + b[4], origin[2] + b[5]];
 
