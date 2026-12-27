@@ -1,5 +1,39 @@
 ## [Unreleased]
 
+### Moteur : mise à jour générique des formes de blocs au voisinage (`updateShape`)
+- **Moteur vivant** (`world/fluid/sim.rs`, `world/gen/shape_update.rs`) :
+  `World::on_neighbor_changed` applique désormais `Block.updateFromNeighbourShapes`
+  (`shape_update::update_from_neighbour_shapes` via la vue lecture seule
+  `ReadOnlyShapeWorld`) à la position éditée et à ses 6 voisins, comme
+  `Level.setBlock(..., 3)` → `updateNeighbourShapes`/`updateOrDestroy` :
+  connexions des barrières/murets/barreaux/vignes, formes des escaliers,
+  coffres doubles, portes/plantes, supports (torches, boutons, panneaux,
+  neige…). Un état devenant de l'air dépose son butin
+  (`World::pending_piston_drops`, équivalent `destroyBlock(pos, true)`) ; une
+  forme modifiée est réécrite via `set_state_world_no_update`, marque le chunk
+  sale et se propage par la file de neighbor updates (itératif, sans
+  récursion). Les poses du joueur, `/setblock`/`/fill`/`/clone`, pistons et
+  éditions de blocs bénéficient ainsi des formes de connexion exactes.
+- **Pose joueur / commandes** : `shape_for_placement` (`BlockInput.place`
+  avec repli sur l'état demandé si le résultat est de l'air) applique
+  `updateFromNeighbourShapes` à la pose joueur (`app::gameplay`), `/setblock`
+  et `/fill` ; `/clone` conserve la forme copiée mais les voisins sont mis à
+  jour par le monde. Un bloc retiré par `updateShape` libère son block entity
+  (`block_entity::take`) et dépose son butin.
+- **Robustesse** : destruction groupée d'explosion drainée après le lot
+  (`defer_neighbor_updates`) pour que les blocs tombés par support restent
+  dans `destroyed`/`drops` ; `hear_bells` ignore les cloches du registre
+  global absentes du `World` courant (cloche de test/monde précédent) ;
+  `MangrovePropaguleBlock.canSurvive` suspendue vérifie bien les feuilles
+  **au-dessus** (`pos.above()`).
+- **Tests** : `voisinage_met_a_jour_les_formes_de_connexion` (barrière
+  connectée/déconnectée, escalier `outer_right`, forme de pose),
+  `casser_le_support_d_une_torche_la_retire_avec_butin` ; fixtures de tests
+  recâlées sur des états Vanilla valides (porte haute/basse, lit tête/pied,
+  supports des plantes, panneau suspendu, ramassage d'XP à ticks échelonnés) ;
+  suite complète du binaire moteur : **4 878 tests passés, 0 échec**
+  (33 ignorés).
+
 ### Redstone : `canSurvive` des composants (support, butin et retrait)
 - **Formes de support** (`world/gen/shape_update.rs`) : helpers publics
   `is_face_sturdy`, `is_face_rigid` et `can_support_center_state` (exclusion

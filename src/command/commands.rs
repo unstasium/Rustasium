@@ -8390,6 +8390,7 @@ fn exec_setblock(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxE
     // faux quand le bloc est déjà celui demandé (`air destroy`).
     let mut flag = true;
     let mut changed = false;
+    let mut placed_state = input.state;
     {
         let world_arc = app.world.clone();
         let mut world = world_arc
@@ -8425,11 +8426,21 @@ fn exec_setblock(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxE
             // `Clearable.tryClear(blockentity)`.
             crate::world::block_entity::take((p[0], p[1], p[2]));
         }
-        // `BlockInput.place` : `Level.setBlock` ne compte que les **changements**.
+        // `BlockInput.place` : `Block.updateFromNeighbourShapes` (repli sur
+        // l'état demandé si le résultat est de l'air), puis `Level.setBlock`
+        // ne compte que les **changements**.
+        {
+            let view = crate::world::gen::shape_update::ReadOnlyShapeWorld(&world);
+            placed_state = crate::world::gen::shape_update::shape_for_placement(
+                input.state,
+                &view,
+                (p[0], p[1], p[2]),
+            );
+        }
         let old_state = world.get_state_world(p[0], p[1], p[2]);
-        changed = old_state != input.state;
+        changed = old_state != placed_state;
         if changed {
-            world.set_state_world(p[0], p[1], p[2], input.state);
+            world.set_state_world(p[0], p[1], p[2], placed_state);
         }
     }
     if let Some((old_id, old_state)) = old_drop {
@@ -8445,8 +8456,8 @@ fn exec_setblock(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxE
     if let Some(nbt) = &input.nbt {
         load_block_nbt(app, p, input.block, nbt);
     }
-    // `modified_blocks` stocke des **états**.
-    app.modified_blocks.insert((p[0], p[1], p[2]), input.state);
+    // `modified_blocks` stocke des **états** (état réellement posé, formé).
+    app.modified_blocks.insert((p[0], p[1], p[2]), placed_state);
     let mut keys = HashSet::new();
     keys.insert(key);
     request_remesh(app, &keys);
@@ -8596,12 +8607,23 @@ fn exec_fill(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExcep
                     }
                     // `Clearable.tryClear(blockentity)`.
                     crate::world::block_entity::take((x, y, z));
-                    // `BlockInput.place` : `Level.setBlock` ne compte que les
+                    // `BlockInput.place` : formes de voisinage
+                    // (`Block.updateFromNeighbourShapes`, repli air → état
+                    // demandé), puis `Level.setBlock` ne compte que les
                     // **changements** d'état.
+                    let placed_state = {
+                        let view =
+                            crate::world::gen::shape_update::ReadOnlyShapeWorld(&world);
+                        crate::world::gen::shape_update::shape_for_placement(
+                            target.state,
+                            &view,
+                            (x, y, z),
+                        )
+                    };
                     let old_state = world.get_state_world(x, y, z);
-                    if old_state != target.state {
-                        world.set_state_world(x, y, z, target.state);
-                        modified.push(((x, y, z), target.state));
+                    if old_state != placed_state {
+                        world.set_state_world(x, y, z, placed_state);
+                        modified.push(((x, y, z), placed_state));
                         count += 1;
                         if let Some(nbt) = &target.nbt {
                             nbt_jobs.push(([x, y, z], target.block, nbt.clone()));

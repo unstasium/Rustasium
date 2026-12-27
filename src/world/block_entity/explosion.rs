@@ -353,6 +353,12 @@ fn explode_impl(
     let mut destroyed: Vec<Pos> = Vec::with_capacity(to_blow.len());
     let mut drops: Vec<ExplosionDrop> = Vec::new();
     let mut dirty: Vec<ChunkKey> = Vec::new();
+    // Destruction groupée : les neighbor updates (et donc les `updateShape`
+    // des voisins) sont drainés à la fin, comme le lot d'`Explosion.explode`
+    // — sinon retirer le sol avant un panneau/tapie le ferait tomber hors du
+    // lot d'explosion (butin dupliqué/absent de `destroyed`).
+    let prev_defer = world.defer_neighbor_updates;
+    world.defer_neighbor_updates = true;
 
     for pos in to_blow {
         let state = world.get_state_world(pos.0, pos.1, pos.2);
@@ -399,6 +405,14 @@ fn explode_impl(
         }
         destroy_block(world, pos, &mut dirty);
         destroyed.push(pos);
+    }
+    world.defer_neighbor_updates = prev_defer;
+    if !prev_defer {
+        for key in world.flush_neighbor_updates() {
+            if !dirty.contains(&key) {
+                dirty.push(key);
+            }
+        }
     }
 
     world.random_tick_rng = rng;

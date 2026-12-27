@@ -1667,8 +1667,11 @@ mod tests {
         let ice = crate::minecraft_data::id_by_name("ice").expect("ice");
         // Section haute (au-dessus du terrain généré) : ciel ouvert.
         fill_section(&world, key, crate::world::block::default_state(ice), 19);
-        // Torche juste sous la section : lumière de bloc 13 sur la glace.
+        // Torche juste sous la section (supportée par une pierre) : lumière
+        // de bloc 13 sur la glace.
         let torch = crate::minecraft_data::id_by_name("torch").expect("torch");
+        let stone = crate::minecraft_data::id_by_name("stone").expect("stone");
+        world.set_block_world(8, 302, 8, stone);
         world.set_block_world(8, 303, 8, torch);
         world.flush_light();
         world.set_random_tick_speed(64);

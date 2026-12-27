@@ -36149,8 +36149,18 @@ mod tests {
     fn piglin_ouvre_les_portes() {
         let mut world = flat_world();
         let door = BLOCK_OAK_DOOR;
-        world.set_block_world(9, 300, 8, door);
-        world.set_block_world(9, 301, 8, door);
+        let lower = crate::world::block::state_with(
+            door,
+            &[("half", "lower"), ("facing", "north"), ("open", "false")],
+        )
+        .unwrap();
+        let upper = crate::world::block::state_with(
+            door,
+            &[("half", "upper"), ("facing", "north"), ("open", "false")],
+        )
+        .unwrap();
+        world.set_state_world(9, 300, 8, lower);
+        world.set_state_world(9, 301, 8, upper);
         let mut piglin = spawn(MobKind::Piglin, 8.5, 300.0, 8.5);
         assert!(piglin.can_open_doors());
         let target = Vector3::new(11.5, 300.0, 8.5);

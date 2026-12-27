@@ -644,4 +644,106 @@ mod tests {
         // En l'air sans support ni voisin inflammable : refusé.
         assert!(!place_fire_at(&mut world, (5, 305, 5)), "sans support");
     }
+    /// `BlockState.updateShape` vivant : les barrières se connectent au bloc
+    /// adjacent posé par le joueur (ou une commande) et se déconnectent quand
+    /// il disparaît ; un escalier prend sa forme par rapport à l'escalier
+    /// voisin.
+    #[test]
+    fn voisinage_met_a_jour_les_formes_de_connexion() {
+        data();
+        let mut world = World::with_seed(4);
+        world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(std::sync::Mutex::new(crate::world::chunk::Chunk::new(0, 0))),
+        );
+        let stone = crate::world::block::default_state(BLOCK_STONE);
+        let air = crate::world::block::default_state(0);
+        let fence = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("oak_fence").unwrap(),
+        );
+        // La barrière est posée d'abord ; la pierre voisine posée ensuite
+        // déclenche `updateShape` de la barrière (comme `setBlock(..., 3)`).
+        world.set_state_world(9, 300, 8, fence);
+        world.set_state_world(8, 300, 8, stone);
+        assert_eq!(
+            property(world.get_state_world(9, 300, 8), "west"),
+            Some("true"),
+            "barrière connectée à la pierre ouest"
+        );
+        // Un second bloc de pierre à l'est : la barrière suit.
+        world.set_state_world(10, 300, 8, stone);
+        assert_eq!(
+            property(world.get_state_world(9, 300, 8), "east"),
+            Some("true")
+        );
+        // Retrait de la pierre ouest : la connexion ouest disparaît.
+        world.set_state_world(8, 300, 8, air);
+        assert_eq!(
+            property(world.get_state_world(9, 300, 8), "west"),
+            Some("false")
+        );
+
+        // Escalier : forme `outer_right` quand l'escalier devant est
+        // perpendiculaire (`StairBlock.getStairsShape`).
+        let stairs_east = crate::world::block::state_with(
+            crate::minecraft_data::id_by_name("oak_stairs").unwrap(),
+            &[("facing", "east"), ("half", "bottom")],
+        )
+        .unwrap();
+        let stairs_south = crate::world::block::state_with(
+            crate::minecraft_data::id_by_name("oak_stairs").unwrap(),
+            &[("facing", "south"), ("half", "bottom")],
+        )
+        .unwrap();
+        world.set_state_world(0, 300, 0, stairs_east);
+        world.set_state_world(1, 300, 0, stairs_south);
+        assert_eq!(
+            property(world.get_state_world(0, 300, 0), "shape"),
+            Some("outer_right")
+        );
+        // Pose par le joueur / commande : l'état lui-même est formé avant
+        // écriture (`shape_for_placement`).
+        let shaped = {
+            let view = crate::world::gen::shape_update::ReadOnlyShapeWorld(&world);
+            crate::world::gen::shape_update::shape_for_placement(fence, &view, (9, 300, 8))
+        };
+        assert_eq!(property(shaped, "east"), Some("true"));
+    }
+
+    /// Support vivant : casser le bloc sous une torche la retire et dépose son
+    /// butin (`updateOrDestroy` → `destroyBlock`).
+    #[test]
+    fn casser_le_support_d_une_torche_la_retire_avec_butin() {
+        data();
+        let mut world = World::with_seed(5);
+        world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(std::sync::Mutex::new(crate::world::chunk::Chunk::new(0, 0))),
+        );
+        let stone = crate::world::block::default_state(BLOCK_STONE);
+        let air = crate::world::block::default_state(0);
+        let torch = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("torch").unwrap(),
+        );
+        world.set_state_world(8, 299, 8, stone);
+        world.set_state_world(8, 300, 8, torch);
+        assert_eq!(
+            crate::minecraft_data::block_name(world.get_block_world(8, 300, 8)),
+            "torch"
+        );
+        world.set_state_world(8, 299, 8, air);
+        assert_eq!(
+            crate::minecraft_data::block_name(world.get_block_world(8, 300, 8)),
+            "air",
+            "torche sans support retirée"
+        );
+        assert!(
+            world
+                .pending_piston_drops
+                .iter()
+                .any(|(p, st)| *p == (8, 300, 8) && *st == torch),
+            "butin de la torche"
+        );
+    }
+
 }

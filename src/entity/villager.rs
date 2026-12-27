@@ -4781,6 +4781,16 @@ pub fn hear_bells(mobs: &mut [Mob], world: &World) -> usize {
     let positions = block_entity::positions_of(BlockEntityKind::Bell);
     let mut ringing: Vec<Vector3<f32>> = Vec::new();
     for pos in positions {
+        // Le registre des block entities est global au processus : ignorer une
+        // cloche enregistrée dans un autre monde (ou un bloc devenu autre
+        // chose) pour ne faire entendre que les cloches réellement présentes
+        // dans ce `World`.
+        let state = world.get_state_world(pos.0, pos.1, pos.2);
+        if !crate::world::block_entity::bell::is_bell_block(
+            crate::world::block::block_of_state(state),
+        ) {
+            continue;
+        }
         if let Some(BlockEntity::Bell(b)) = block_entity::get(pos) {
             if b.shaking && b.ticks <= 1 {
                 ringing.push(Vector3::new(
@@ -7784,8 +7794,18 @@ mod tests {
         );
         // Lit Vanilla : pied en (12,65,8), tête en (12,65,7) (facing=north).
         let bed = crate::minecraft_data::id_by_name("red_bed").expect("lit");
-        world.set_block_world(12, 65, 8, bed);
-        world.set_block_world(12, 65, 7, bed);
+        let foot = crate::world::block::state_with(
+            bed,
+            &[("part", "foot"), ("facing", "north"), ("occupied", "false")],
+        )
+        .unwrap();
+        let head = crate::world::block::state_with(
+            bed,
+            &[("part", "head"), ("facing", "north"), ("occupied", "false")],
+        )
+        .unwrap();
+        world.set_state_world(12, 65, 8, foot);
+        world.set_state_world(12, 65, 7, head);
         let home = pos(12, 65, 8);
         world.pois.add_default(home, PoiType::Home).unwrap();
         world.pois.reserve(home).unwrap();
@@ -9994,7 +10014,12 @@ mod tests {
                 },
             ),
         );
-        let world = flat_world();
+        let mut world = flat_world();
+        // Bloc cloche réel dans le monde (`hear_bells` ignore un block entity
+        // global dont le bloc correspondant n'est pas une cloche).
+        world.get_or_create_chunk(18, 18);
+        let bell_id = crate::minecraft_data::id_by_name("bell").unwrap();
+        world.set_block_world(bell_pos.0, bell_pos.1, bell_pos.2, bell_id);
         let mut rng = 0x8888u32;
         let mut mob = spawn_villager(
             Profession::Farmer,

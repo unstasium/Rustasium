@@ -10864,6 +10864,9 @@ mod tests {
                     break;
                 };
                 app.player.as_mut().unwrap().position = Point3::new(pos.x, pos.y, pos.z);
+                // Un tick de joueur entre deux ramassages (décrément de
+                // `takeXpDelay` dans `update_physics`).
+                app.player.as_mut().unwrap().take_xp_delay = 0;
                 app.update_experience_orbs();
             }
             app.player.as_mut().unwrap().position = saved;

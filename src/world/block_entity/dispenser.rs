@@ -7535,6 +7535,8 @@ mod tests {
             &[("age", "1")],
         )
         .unwrap();
+        let dirt = crate::minecraft_data::id_by_name("dirt").unwrap();
+        world.set_block_world(front.0, front.1 - 1, front.2, dirt);
         world.set_state_world(front.0, front.1, front.2, berry);
         let mut be = DispenserState::new(false);
         be.slots[0] = named_item("bone_meal", 1);
@@ -7559,6 +7561,10 @@ mod tests {
             &[("age", "0")],
         )
         .unwrap();
+        let jungle_log = crate::minecraft_data::id_by_name("jungle_log").unwrap();
+        for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            world.set_block_world(front.0 + dx, front.1, front.2 + dz, jungle_log);
+        }
         world.set_state_world(front.0, front.1, front.2, cocoa);
         let mut be = DispenserState::new(false);
         be.slots[0] = named_item("bone_meal", 1);
@@ -7583,6 +7589,8 @@ mod tests {
             &[("flower_amount", "2")],
         )
         .unwrap();
+        let dirt = crate::minecraft_data::id_by_name("dirt").unwrap();
+        world.set_block_world(front.0, front.1 - 1, front.2, dirt);
         world.set_state_world(front.0, front.1, front.2, petals);
         let mut be = DispenserState::new(false);
         be.slots[0] = named_item("bone_meal", 1);
@@ -7680,6 +7688,8 @@ mod tests {
         // Fleur haute (`sunflower`) : butin d'un item sur place.
         clear_dispensed_items();
         let mut world = empty_world(89);
+        let dirt = crate::minecraft_data::id_by_name("dirt").unwrap();
+        world.set_block_world(front.0, front.1 - 1, front.2, dirt);
         world.set_block_world(
             front.0,
             front.1,

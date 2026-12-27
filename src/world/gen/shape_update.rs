@@ -62,6 +62,7 @@ use super::feature::WorldGenRegion;
 use super::structure::piece::StructureWorld;
 use super::tags;
 use crate::minecraft_data::block_name;
+use crate::world::world::World;
 use crate::physics::collision::block_collision_boxes_for_state;
 use crate::world::block::{block_of_state, is_air_state, property, state_with_over};
 use crate::world::block_model::{face_slice_contains, is_face_full};
@@ -80,6 +81,19 @@ impl ShapeWorld for dyn StructureWorld + '_ {
     fn set_state(&mut self, x: i32, y: i32, z: i32, state: u16) {
         StructureWorld::set_state(self, x, y, z, state)
     }
+}
+
+/// Vue **lecture seule** d'un `World` vivant pour `updateShape` /
+/// `updateFromNeighbourShapes` (`Block.updateFromNeighbourShapes` sur une
+/// édition de bloc). `updateShape` est pur et n'appelle jamais `set_state` ;
+/// l'écriture des états mis à jour est faite par l'appelant.
+pub struct ReadOnlyShapeWorld<'a>(pub &'a World);
+
+impl ShapeWorld for ReadOnlyShapeWorld<'_> {
+    fn get_state(&self, x: i32, y: i32, z: i32) -> u16 {
+        self.0.get_state_world(x, y, z)
+    }
+    fn set_state(&mut self, _x: i32, _y: i32, _z: i32, _state: u16) {}
 }
 
 impl ShapeWorld for WorldGenRegion<'_> {
@@ -334,6 +348,22 @@ pub fn update_shape_at_edge<W: ShapeWorld + ?Sized>(
         if state1 != state3 {
             world.set_state(npos.0, npos.1, npos.2, state3);
         }
+    }
+}
+
+/// `BlockInput.place` / pose joueur : `Block.updateFromNeighbourShapes` avec
+/// repli sur l'état d'origine si la forme obtenue est de l'air (`BlockInput.
+/// place` : `if (blockstate.isAir()) blockstate = this.state`).
+pub fn shape_for_placement<W: ShapeWorld + ?Sized>(
+    state: u16,
+    world: &W,
+    pos: (i32, i32, i32),
+) -> u16 {
+    let shaped = update_from_neighbour_shapes(state, world, pos);
+    if is_air_state(shaped) {
+        state
+    } else {
+        shaped
     }
 }
 
@@ -1565,7 +1595,10 @@ fn bush_can_survive<W: ShapeWorld + ?Sized>(
         "mangrove_propagule" => {
             let hanging = property(state, "hanging") == Some("true");
             if hanging {
-                below_name == "mangrove_leaves"
+                // `MangrovePropaguleBlock.canSurvive` : feuilles de palétuvier
+                // **au-dessus** (`pos.above()`), pas en dessous.
+                let above = world.get_state(pos.0, pos.1 + 1, pos.2);
+                block_name(block_of_state(above)) == "mangrove_leaves"
             } else {
                 is_dirt_or_farmland(block_of_state(below)) || below_name == "clay"
             }

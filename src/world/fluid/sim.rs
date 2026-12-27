@@ -191,12 +191,71 @@ impl World {
         seeds.push(pos);
         seeds.extend(NEIGHBORS_6.iter().map(|d| add(pos, *d)));
         let mut dirty = self.process_fluid_updates(seeds.clone());
-        // Hook minimal des blocs de ce lot (`updateShape` non générique dans
-        // le moteur) : dripstone, cristaux d'améthyste, propagule de
-        // mangrove. Les écritures éventuelles repassent par la file de
-        // neighbor updates (bornée, state stable → convergence).
-        for seed in seeds {
+        // Hooks spécifiques des blocs de ce lot (dripstone, améthyste,
+        // propagule de mangrove, cultures, cloches…) : les écritures
+        // éventuelles repassent par la file de neighbor updates (bornée,
+        // state stable → convergence).
+        for seed in seeds.iter().copied() {
             for key in crate::world::block::block_neighbor_update(self, seed) {
+                if !dirty.contains(&key) {
+                    dirty.push(key);
+                }
+            }
+        }
+        // `BlockState.updateShape(dir, neighborState)` générique sur les 6
+        // voisins de la position éditée (`Level.setBlock` →
+        // `updateNeighbourShapes` + `updateOrDestroy`) : pour chaque voisin,
+        // seule la direction vers le bloc modifié est évaluée, comme Vanilla
+        // (`NeighborUpdater.executeShapeUpdate`). Connexions des barrières/
+        // murets/barreaux/vignes, formes des escaliers, coffres doubles,
+        // portes/demi-blocs, plantes et supports (torches, boutons, panneaux,
+        // neige…). L'état d'air produit dépose le butin (`destroyBlock(pos,
+        // true)`). La position éditée elle-même garde son état (Vanilla ne
+        // rappelle pas `updateShape` sur le bloc posé ; `BlockInput.place` et
+        // la pose joueur appliquent `updateFromNeighbourShapes` avant
+        // l'écriture, cf. `shape_update::shape_for_placement`).
+        let center_state = self.state_at(pos);
+        for d in NEIGHBORS_6 {
+            let seed = add(pos, d);
+            let old = self.state_at(seed);
+            if crate::world::block::is_air_state(old) {
+                continue;
+            }
+            let dir = match d {
+                (0, -1, 0) => crate::world::gen::block_predicate::Dir::Up,
+                (0, 1, 0) => crate::world::gen::block_predicate::Dir::Down,
+                (0, 0, -1) => crate::world::gen::block_predicate::Dir::South,
+                (0, 0, 1) => crate::world::gen::block_predicate::Dir::North,
+                (-1, 0, 0) => crate::world::gen::block_predicate::Dir::East,
+                _ => crate::world::gen::block_predicate::Dir::West,
+            };
+            let next = {
+                let view = crate::world::gen::shape_update::ReadOnlyShapeWorld(self);
+                crate::world::gen::shape_update::update_shape(
+                    old,
+                    dir,
+                    center_state,
+                    &view,
+                    seed,
+                    pos,
+                )
+            };
+            if next == old {
+                continue;
+            }
+            if crate::world::block::is_air_state(next) {
+                // `Block.updateOrDestroy` → `destroyBlock(pos, true, null)` :
+                // butin déposé avant le retrait, block entity retiré
+                // (`LevelChunk.setBlockState` → `removeBlockEntity`).
+                self.pending_piston_drops.push((seed, old));
+                crate::world::block_entity::take(seed);
+            }
+            if self.set_state_world_no_update(seed.0, seed.1, seed.2, next) {
+                // Les formes modifiées (connexions, supports) notifient leur
+                // propre voisinage au prochain passage de la file ; pas de
+                // récursion : la file est drainée par `flush_neighbor_updates`.
+                self.neighbor_updates.push(seed);
+                let key = chunk_key_of(seed);
                 if !dirty.contains(&key) {
                     dirty.push(key);
                 }

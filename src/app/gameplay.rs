@@ -12374,6 +12374,24 @@ impl App {
     fn break_signs_losing_support(&mut self, world: &mut World, changed: (i32, i32, i32)) {
         use crate::world::block::{block_of_state, default_state};
         use crate::world::block_entity::sign;
+        // Les `updateShape` génériques du monde ont déjà retiré les panneaux
+        // suspendus dont le support a disparu et mis leur butin en file ;
+        // cette méthode traite aussi les panneaux restants (mise à jour
+        // différée ou support non couvert par `updateShape`).
+        let queued = world.take_piston_drops();
+        for (pos, state) in queued {
+            let id = block_of_state(state);
+            if sign::is_sign_block(id) || sign::is_hanging_sign_block(id) {
+                self.modified_blocks.insert(pos, default_state(crate::world::chunk::BLOCK_AIR));
+                self.drop_contents_with_partner(pos, None);
+                if !self.game_mode.is_creative_like() {
+                    self.spawn_drops_state(id, state, None, pos.0, pos.1, pos.2);
+                }
+                self.request_remesh(pos.0, pos.2);
+            } else {
+                world.pending_piston_drops.push((pos, state));
+            }
+        }
         let mut queue = vec![changed];
         let mut guard = 0usize;
         while let Some(source) = queue.pop() {
@@ -14223,7 +14241,7 @@ impl App {
 
         // Bloc/état posés (torche murale, couche de neige fusionnée, double
         // bloc porte/lit compris).
-        let Some(placement) = resolve_placement(
+        let Some(mut placement) = resolve_placement(
             world,
             held_id,
             (place_x, place_y, place_z),
@@ -14237,6 +14255,19 @@ impl App {
         ) else {
             return false;
         };
+
+        // Formes de connexion/voisinage de l'état posé (`BlockItem` :
+        // `getStateForPlacement` de barrières/murets/escaliers calcule les
+        // connexions ; `BlockInput.place` passe par `updateFromNeighbourShapes`
+        // avec repli sur l'état d'origine si le résultat est de l'air).
+        {
+            let view = crate::world::gen::shape_update::ReadOnlyShapeWorld(world);
+            placement.state = crate::world::gen::shape_update::shape_for_placement(
+                placement.state,
+                &view,
+                (place_x, place_y, place_z),
+            );
+        }
 
         // `BlockItem.place` : l'état posé doit survivre sur son support
         // (`Block.canSurvive`). Empêche notamment de poser graines/cultures
