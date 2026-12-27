@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Moteur lumière : BFS incrémental par lots de chunk
+- **`LightGrid::increase` / `LightGrid::decrease`** (`world/light.rs`) : la
+  diffusion et le retrait de lumière verrouillaient le mutex du chunk à
+  **chaque** voisin (`spread_cell` / `decrease_neighbor`) — plusieurs milliers
+  de verrous par torche sur 384 blocs de hauteur. Les voisins d'un même chunk
+  sont désormais traités sous **un seul verrou** (filtre, niveau et écriture en
+  accès direct, émission de bloc restaurée dans le même verrou pour
+  `decrease`) ; seuls les voisins de bordure passent encore par le chemin
+  inter-chunk, après libération du verrou courant (jamais deux verrous de chunk
+  tenus simultanément). Le point fixe maximal obtenu est identique à la
+  diffusion Vanilla (`LightEngine.propagateIncrease`/`propagateDecrease`).
+- **Mesure reproductible** (`world::chunk::light::tests::bench_incremental_torch_toggle`,
+  `--ignored`, 500 allers-retours pose/casse d'une torche au centre d'une
+  région 3×3 de chunks éclairés, même machine/profil test) : **310,4 ms →
+  76,2–86,5 ms** (0,621 ms → 0,152–0,173 ms par aller-retour, ≈ ×3,6 à ×4,1).
+  La colonne de ciel reste à ~26 ms (0,052 ms/aller-retour).
+- **Tests** : `world::chunk::light::tests` **17 passés** (2 ignorés : benches),
+  dont `pose_et_casse_de_torche_mise_a_jour_incrementale`,
+  `blocklight_inter_chunks`, `flush_parallele_propage_entre_chunks` et
+  `colonne_de_ciel_pose_et_casse`.
+
 ### Gameplay : résistance au recul (netherite et attributs des mobs) et amortissement d'explosion
 - **Résistance au recul** (`LivingEntity.knockback`, `LivingEntity.java:1388`) :
   la force est multipliée par `1 − KNOCKBACK_RESISTANCE` avant la formule

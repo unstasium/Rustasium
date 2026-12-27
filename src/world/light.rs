@@ -522,23 +522,88 @@ impl<'w> LightGrid<'w> {
 
     /// Diffusion d'augmentation (Vanilla `LightEngine.propagateIncrease`) :
     /// `nouveau = niveau - max(1, filtre)` dans les 6 directions.
+    ///
+    /// **Lot par chunk** : une torche (niveau 14) touche des milliers de
+    /// cellules, dont l'écrasante majorité dans le même chunk que la source.
+    /// L'ancien chemin verrouillait le mutex du chunk à chaque voisin
+    /// (`spread_cell`). Ici, les voisins du chunk courant sont diffusés sous
+    /// **un seul verrou** (lecture du filtre, lumière et écriture en accès
+    /// direct) ; seuls les voisins de bordure passent encore par
+    /// [`LightGrid::spread_cell`], après libération du verrou courant (jamais
+    /// deux verrous de chunk tenus simultanément). Le résultat final est le
+    /// même point fixe maximal que le BFS Vanilla.
     fn increase(&mut self, layer: Layer, seeds: Vec<(i32, i32, i32, u8)>) {
-        // Capacité initiale : un BFS de torche explore quelques dizaines de
-        // cellules ; évite les réallocations du VecDeque.
         let mut queue: VecDeque<(i32, i32, i32, u8)> =
             VecDeque::with_capacity(seeds.len().max(64));
         queue.extend(seeds);
-        while let Some((x, y, z, level)) = queue.pop_front() {
-            if level <= 1 {
+        let mut local: VecDeque<(i32, i32, i32, u8)> = VecDeque::with_capacity(64);
+        let mut boundary: Vec<(i32, i32, i32, u8)> = Vec::with_capacity(16);
+        while let Some((sx, sy, sz, slevel)) = queue.pop_front() {
+            if slevel <= 1 {
                 continue;
             }
-            for (dx, dy, dz) in DIRS {
-                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                match self.spread_cell(nx, ny, nz, layer, level) {
-                    (SpreadStep::Propagate, new) => {
-                        queue.push_back((nx, ny, nz, new));
+            let key = chunk_key_of(sx, sz);
+            let Some(mutex) = self.chunk_lock(key) else {
+                continue;
+            };
+            local.clear();
+            boundary.clear();
+            let mut wrote_chunk = false;
+            {
+                let Ok(mut chunk) = mutex.lock() else {
+                    continue;
+                };
+                local.push_back((sx, sy, sz, slevel));
+                while let Some((x, y, z, level)) = local.pop_front() {
+                    if level <= 1 {
+                        continue;
                     }
-                    _ => {}
+                    for (dx, dy, dz) in DIRS {
+                        let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                        if ny < 0 || ny >= CHUNK_SIZE_Y as i32 {
+                            continue;
+                        }
+                        if chunk_key_of(nx, nz) != key {
+                            boundary.push((nx, ny, nz, level));
+                            continue;
+                        }
+                        let (lx, lz) = local_coords(nx, nz);
+                        let ly = ny as usize;
+                        let filter = state_light_filter(chunk.get_state(lx, ly, lz));
+                        let new = level.saturating_sub(filter.max(1));
+                        if new == 0 {
+                            continue;
+                        }
+                        let cur = chunk.get_light(lx, ly, lz);
+                        let cur_n = match layer {
+                            Layer::Sky => sky_light_of(cur),
+                            Layer::Block => block_light_of(cur),
+                        };
+                        if new <= cur_n {
+                            continue;
+                        }
+                        let next = match layer {
+                            Layer::Sky => with_sky_light(cur, new),
+                            Layer::Block => with_block_light(cur, new),
+                        };
+                        if !chunk.set_light(lx, ly, lz, next) {
+                            continue;
+                        }
+                        wrote_chunk = true;
+                        if new > 1 {
+                            local.push_back((nx, ny, nz, new));
+                        }
+                    }
+                }
+            }
+            if wrote_chunk {
+                self.touched.insert(key);
+            }
+            for (nx, ny, nz, level) in boundary.drain(..) {
+                if let (SpreadStep::Propagate, new) =
+                    self.spread_cell(nx, ny, nz, layer, level)
+                {
+                    queue.push_back((nx, ny, nz, new));
                 }
             }
         }
@@ -643,6 +708,11 @@ impl<'w> LightGrid<'w> {
     /// Retrait de lumière (Vanilla `LightEngine.propagateDecrease`) : retire la
     /// descendance des cellules en tête (niveau stocké avant retrait) et
     /// re-diffuse depuis les voisins restés plus forts.
+    ///
+    /// Même **lot par chunk** que [`LightGrid::increase`] : les voisins du
+    /// chunk courant sont éteints sous un seul verrou (émission de bloc
+    /// restaurée dans le même verrou), les cellules de bordure passant par
+    /// [`LightGrid::decrease_neighbor`] après libération du verrou.
     fn decrease(&mut self, layer: Layer, seeds: Vec<(i32, i32, i32, u8)>) {
         let mut queue: VecDeque<(i32, i32, i32, u8)> =
             VecDeque::with_capacity(seeds.len().max(64));
@@ -657,17 +727,80 @@ impl<'w> LightGrid<'w> {
             queue.push_back((x, y, z, level));
             self.restore_emission(x, y, z, layer, &mut increases);
         }
-        while let Some((x, y, z, level)) = queue.pop_front() {
-            for (dx, dy, dz) in DIRS {
-                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                if let Some(nl) = self.decrease_neighbor(
-                    nx,
-                    ny,
-                    nz,
-                    layer,
-                    level,
-                    &mut increases,
-                ) {
+        let mut local: VecDeque<(i32, i32, i32, u8)> = VecDeque::with_capacity(64);
+        let mut boundary: Vec<(i32, i32, i32, u8)> = Vec::with_capacity(16);
+        while let Some((sx, sy, sz, slevel)) = queue.pop_front() {
+            if slevel == 0 {
+                continue;
+            }
+            let key = chunk_key_of(sx, sz);
+            let Some(mutex) = self.chunk_lock(key) else {
+                continue;
+            };
+            local.clear();
+            boundary.clear();
+            let mut wrote_chunk = false;
+            {
+                let Ok(mut chunk) = mutex.lock() else {
+                    continue;
+                };
+                local.push_back((sx, sy, sz, slevel));
+                while let Some((x, y, z, level)) = local.pop_front() {
+                    for (dx, dy, dz) in DIRS {
+                        let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                        if ny < 0 || ny >= CHUNK_SIZE_Y as i32 {
+                            continue;
+                        }
+                        if chunk_key_of(nx, nz) != key {
+                            boundary.push((nx, ny, nz, level));
+                            continue;
+                        }
+                        let (lx, lz) = local_coords(nx, nz);
+                        let ly = ny as usize;
+                        let cur = chunk.get_light(lx, ly, lz);
+                        let nl = match layer {
+                            Layer::Sky => sky_light_of(cur),
+                            Layer::Block => block_light_of(cur),
+                        };
+                        if nl == 0 {
+                            continue;
+                        }
+                        if nl < level {
+                            let next = match layer {
+                                Layer::Sky => with_sky_light(cur, 0),
+                                Layer::Block => with_block_light(cur, 0),
+                            };
+                            if !chunk.set_light(lx, ly, lz, next) {
+                                continue;
+                            }
+                            let mut emitted = 0u8;
+                            if layer == Layer::Block {
+                                // `restore_emission` sous le même verrou.
+                                emitted = state_light_emission(chunk.get_state(lx, ly, lz));
+                                if emitted > 0 {
+                                    let restored = with_block_light(next, emitted);
+                                    chunk.set_light(lx, ly, lz, restored);
+                                }
+                            }
+                            wrote_chunk = true;
+                            if emitted > 0 {
+                                increases.push((nx, ny, nz, emitted));
+                            }
+                            local.push_back((nx, ny, nz, nl));
+                        } else if nl > 0 {
+                            // Voisin resté plus clair : graine d'augmentation.
+                            increases.push((nx, ny, nz, nl));
+                        }
+                    }
+                }
+            }
+            if wrote_chunk {
+                self.touched.insert(key);
+            }
+            for (nx, ny, nz, level) in boundary.drain(..) {
+                if let Some(nl) =
+                    self.decrease_neighbor(nx, ny, nz, layer, level, &mut increases)
+                {
                     queue.push_back((nx, ny, nz, nl));
                 }
             }
