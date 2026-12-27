@@ -28,8 +28,10 @@
 //! - `feature_pool_element` (décor des villages : arbres/fleurs/meules ;
 //!   sculk de l'ancienne cité) : la `PlacedFeature` est posée via
 //!   `StructureWorld::place_feature` dans une vue `WorldGenRegion` mono-chunk
-//!   (les écritures hors du chunk courant sont ignorées, comme pour les
-//!   templates de structures — approximation documentée) ;
+//!   au worldgen (les écritures hors du chunk courant sont ignorées, comme
+//!   pour les templates de structures — approximation documentée) ; en vue
+//!   vivante (`runtime.rs`), une région 3×3 sur les chunks chargés est
+//!   utilisée quand ils sont tous présents (sinon repli mono-chunk) ;
 //! - `pool_aliases`/`dimension_padding` : absents du format 1.20.1
 //!   (`JigsawStructure.CODEC` n'a pas ces champs) ;
 //! - entités des templates (villageois, animaux, piglins…) : chargées depuis

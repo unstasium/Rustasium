@@ -19,11 +19,13 @@
 //!     (`y` local = `y Vanilla - min_y`) puis déposées dans les chunks et
 //!     drainées par `App::spawn_pending_structure_entities` (comme au
 //!     worldgen), `finalize_spawn` inclus.
-//!
-//! Écart documenté : `FeaturePoolElement.place` (décor `place_feature`) n'est
-//! pas exécuté dans la vue vivante (la pose de features exige une
-//! `WorldGenRegion` 3×3) — les templates, block entities et entités sont
-//! posés.
+//!   · `FeaturePoolElement.place` (décor des villages, sculk de l'ancienne
+//!     cité) : la `PlacedFeature` est posée via `place_feature_in_world` dans
+//!     une `WorldGenRegion` 3×3 construite sur les chunks **déjà chargés**
+//!     autour du point d'origine (repli mono-chunk si un voisin manque) ; les
+//!     états modifiés sont ensuite ré-appliqués via le chemin normal des
+//!     éditions du `World` (lumière incrémentale, block entities, maillage)
+//!     pour ne pas contourner le moteur.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -33,6 +35,7 @@ use super::piece::StructureWorld;
 use super::template::StructureTemplate;
 use super::{StructureEntitySpawn};
 use crate::world::gen::chunk_gen::{HeightmapKind, OverworldGenerator};
+use crate::world::chunk::{Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
 use crate::world::gen::rng::Rng;
 use crate::world::world::World;
 
@@ -163,6 +166,13 @@ impl StructureWorld for LiveJigsawWorld<'_> {
         self.gen.template(short).ok()
     }
 
+    /// `FeaturePoolElement.place` : pose la `PlacedFeature` désignée dans le
+    /// monde vivant avec le RNG de la pièce (même ordre d'aléa que le
+    /// worldgen, `place_placed_without_biome` sans filtre de biome).
+    fn place_feature(&mut self, name: &str, rng: &mut Rng, pos: (i32, i32, i32)) -> bool {
+        place_feature_in_world(&mut *self.world, self.gen, name, rng, pos)
+    }
+
     fn set_block_entity(
         &mut self,
         x: i32,
@@ -220,6 +230,191 @@ impl StructureWorld for LiveJigsawWorld<'_> {
         }
         self.spawns.push(spawn);
     }
+}
+
+/// Instantané des états d'un chunk pour la plage `0..scan_height` des Y
+/// locaux, dans l'ordre `(y, z, x)` (même ordre que le balayage de
+/// [`restore_and_collect_changes`]).
+fn snapshot_chunk_states(chunk: &Chunk, scan_height: usize) -> Vec<u16> {
+    let mut out = Vec::with_capacity(scan_height * CHUNK_SIZE_X * CHUNK_SIZE_Z);
+    for y in 0..scan_height {
+        for z in 0..CHUNK_SIZE_Z {
+            for x in 0..CHUNK_SIZE_X {
+                out.push(chunk.get_state(x, y, z));
+            }
+        }
+    }
+    out
+}
+
+/// Compare un chunk à son instantané, restaure les anciens états dans le chunk
+/// (pour que le `World` voie la vraie transition) et renvoie les changements
+/// `(x monde, y local, z monde, nouvel état)`.
+fn restore_and_collect_changes(
+    chunk: &mut Chunk,
+    before: &[u16],
+    key: (i32, i32),
+    scan_height: usize,
+    was_stale: bool,
+) -> Vec<(i32, i32, i32, u16)> {
+    let mut changes = Vec::new();
+    let mut i = 0usize;
+    for y in 0..scan_height {
+        for z in 0..CHUNK_SIZE_Z {
+            for x in 0..CHUNK_SIZE_X {
+                let state = chunk.get_state(x, y, z);
+                let old = before[i];
+                i += 1;
+                if state != old {
+                    chunk.set_state(x, y, z, old);
+                    changes.push((
+                        key.0 * CHUNK_SIZE_X as i32 + x as i32,
+                        y as i32,
+                        key.1 * CHUNK_SIZE_Z as i32 + z as i32,
+                        state,
+                    ));
+                }
+            }
+        }
+    }
+    // `Chunk::set_state` direct pose `light_stale` quand les propriétés de
+    // lumière changent : on rétablit l'état d'avant la pose pour que le chemin
+    // `World::set_state_world_no_update` fasse la mise à jour incrémentale.
+    if !changes.is_empty() && !was_stale {
+        chunk.clear_light_stale();
+    }
+    changes
+}
+
+/// Pose une `PlacedFeature` dans un `World` vivant (`FeaturePoolElement.place`
+/// de `/place` / bouton Generate). La région 3×3 utilise les chunks chargés
+/// autour de l'origine (repli sur le seul chunk central si un voisin manque) ;
+/// les écritures sont rejouées ensuite par `World::set_state_world_no_update`
+/// (block entities libérées sur changement de bloc, lumière incrémentale,
+/// révisions de maillage).
+pub fn place_feature_in_world(
+    world: &mut World,
+    gen: &OverworldGenerator,
+    name: &str,
+    rng: &mut Rng,
+    pos: (i32, i32, i32),
+) -> bool {
+    use crate::world::gen::feature::{
+        place_placed_without_biome, Pos, WorldGenRegion,
+    };
+    let full = if name.contains(':') {
+        name.to_string()
+    } else {
+        format!("minecraft:{name}")
+    };
+    let Some(placed) = gen.features.placed_all.get(&full).cloned() else {
+        return false;
+    };
+    let min_y = gen.settings.min_y;
+    let height = gen.settings.height;
+    let scan_height = height.min(CHUNK_SIZE_Y as i32).max(0) as usize;
+    let center = (pos.0.div_euclid(16), pos.2.div_euclid(16));
+    let origin = Pos::new(pos.0, pos.1, pos.2);
+
+    // 3×3 autour du chunk central, uniquement si les 9 chunks sont chargés.
+    let mut keys = [(0i32, 0i32); 9];
+    let mut arcs = Vec::with_capacity(9);
+    let mut all_loaded = true;
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let key = (center.0 + dx, center.1 + dz);
+            keys[((dx + 1) + (dz + 1) * 3) as usize] = key;
+            match world.chunks.get(&key).cloned() {
+                Some(arc) => arcs.push((key, arc)),
+                None => all_loaded = false,
+            }
+        }
+    }
+    let mask = crate::world::gen::carver::CarvingMask::new(min_y, height);
+    let mut changed: Vec<Vec<(i32, i32, i32, u16)>> = Vec::new();
+    let placed_ok;
+    if all_loaded {
+        let guards: Vec<_> = arcs
+            .iter()
+            .map(|(key, arc)| {
+                arc.lock().unwrap_or_else(|_| panic!("chunk {:?} verrouillé", key))
+            })
+            .collect();
+        let before: Vec<Vec<u16>> = guards
+            .iter()
+            .map(|chunk| snapshot_chunk_states(chunk, scan_height))
+            .collect();
+        let stale: Vec<bool> = guards.iter().map(|chunk| chunk.light_stale()).collect();
+        let mut region =
+            WorldGenRegion::new(guards, keys, center, gen, &mask);
+        placed_ok = place_placed_without_biome(&mut region, &placed, rng, origin);
+        let written = region.written_chunks();
+        drop(region);
+        // Restaure/rejoue toute écriture, même si la feature renvoie `false`
+        // après avoir posé des blocs partiels.
+        for key in written {
+            let Some(index) = keys.iter().position(|k| *k == key) else {
+                continue;
+            };
+            let lock = arcs[index].1.lock();
+            if let Ok(mut chunk) = lock {
+                let changes = restore_and_collect_changes(
+                    &mut chunk,
+                    &before[index],
+                    key,
+                    scan_height,
+                    stale[index],
+                );
+                if !changes.is_empty() {
+                    changed.push(changes);
+                }
+            }
+        }
+    } else if let Some(arc) = world.chunks.get(&center).cloned() {
+        let mut chunk = match arc.lock() {
+            Ok(chunk) => chunk,
+            Err(_) => return false,
+        };
+        let before = snapshot_chunk_states(&chunk, scan_height);
+        let was_stale = chunk.light_stale();
+        let mut region =
+            WorldGenRegion::new_single(&mut *chunk, center, gen, &mask);
+        placed_ok = place_placed_without_biome(&mut region, &placed, rng, origin);
+        let written = region.written_chunks();
+        drop(region);
+        if !written.is_empty() {
+            let changes = restore_and_collect_changes(
+                &mut chunk,
+                &before,
+                center,
+                scan_height,
+                was_stale,
+            );
+            drop(chunk);
+            if !changes.is_empty() {
+                changed.push(changes);
+            }
+        }
+    } else {
+        return false;
+    }
+
+    drop(arcs);
+    // Rejoue les changements par le chemin normal des éditions du monde :
+    // changement de bloc → retrait du block entity, puis état + lumière +
+    // révisions de maillage.
+    for changes in changed {
+        for (x, ly, z, state) in changes {
+            let old_state = world.get_state_world(x, ly, z);
+            if crate::world::block::block_of_state(old_state)
+                != crate::world::block::block_of_state(state)
+            {
+                crate::world::block_entity::take((x, ly, z));
+            }
+            world.set_state_world_no_update(x, ly, z, state);
+        }
+    }
+    placed_ok
 }
 
 /// `JigsawPlacement.generateJigsaw` : construit les pièces à partir de
@@ -434,6 +629,150 @@ mod tests {
             &mut rng4,
         ));
         let _ = default_state(jigsaw_id);
+        crate::world::block_entity::clear_registry();
+    }
+
+    /// `FeaturePoolElement.place` en monde vivant : une `PlacedFeature` est
+    /// réellement posée dans les chunks chargés (`pile_hay` → ballots de
+    /// paille), y compris via le repli mono-chunk quand les voisins manquent ;
+    /// nom inconnu ou chunk central absent → `false` sans panique.
+    #[test]
+    fn place_feature_in_world_pose_et_ecrit_dans_le_monde() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let _guard = crate::world::block_entity::test_lock();
+        crate::world::block_entity::clear_registry();
+        let gen = crate::world::gen::world_gen_rc(123).expect("générateur");
+        let min_y = gen.settings.min_y;
+        let scan_height = gen.settings.height.min(CHUNK_SIZE_Y as i32) as usize;
+        let stone = default_state(crate::world::gen::blocks::BLOCK_STONE);
+        let grass =
+            default_state(crate::minecraft_data::id_by_name("grass_block").unwrap());
+        let hay = crate::minecraft_data::id_by_name("hay_block").unwrap();
+        let fill_terrain = |world: &mut World| {
+            for arc in world.chunks.values() {
+                let mut chunk = arc.lock().unwrap();
+                for x in 0..CHUNK_SIZE_X {
+                    for z in 0..CHUNK_SIZE_Z {
+                        for ly in 0..scan_height {
+                            let wy = ly as i32 + min_y;
+                            let state = if wy < 63 {
+                                stone
+                            } else if wy == 63 {
+                                grass
+                            } else {
+                                0
+                            };
+                            chunk.set_state(x, ly, z, state);
+                        }
+                    }
+                }
+            }
+        };
+        let count_hay = |world: &World| -> usize {
+            let mut n = 0;
+            for arc in world.chunks.values() {
+                let chunk = arc.lock().unwrap();
+                for ly in 0..scan_height {
+                    for z in 0..CHUNK_SIZE_Z {
+                        for x in 0..CHUNK_SIZE_X {
+                            if crate::world::block::block_of_state(
+                                chunk.get_state(x, ly, z),
+                            ) == hay
+                            {
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            n
+        };
+
+        // 3×3 chargé : pose dans la région 3×3.
+        let mut world = empty_world(123, 1);
+        fill_terrain(&mut world);
+        let mut rng = Rng::legacy_seed(7);
+        assert!(place_feature_in_world(
+            &mut world,
+            &gen,
+            "minecraft:pile_hay",
+            &mut rng,
+            (4, 64, 4),
+        ));
+        assert!(count_hay(&world) > 0, "ballots de paille posés");
+        // La révision d'édition et le maillage suivent le chemin normal.
+        assert!(world.edit_revision_value() > 0, "éditions enregistrées");
+
+        // Origine sur la bordure est du chunk central : la région 3×3 écrit
+        // aussi dans le chunk voisin (x = 16..17) et ces écritures sont
+        // rejouées par le `World` (révision incrémentée).
+        let mut world_neighbor = empty_world(123, 1);
+        fill_terrain(&mut world_neighbor);
+        let rev_before = world_neighbor.edit_revision_value();
+        let mut rng_n = Rng::legacy_seed(7);
+        assert!(place_feature_in_world(
+            &mut world_neighbor,
+            &gen,
+            "minecraft:pile_hay",
+            &mut rng_n,
+            (15, 64, 4),
+        ));
+        let neighbor_hay = {
+            let chunk = world_neighbor.chunks.get(&(1, 0)).unwrap().lock().unwrap();
+            let mut n = 0usize;
+            for ly in 0..scan_height {
+                for z in 0..CHUNK_SIZE_Z {
+                    for x in 0..CHUNK_SIZE_X {
+                        if crate::world::block::block_of_state(
+                            chunk.get_state(x, ly, z),
+                        ) == hay
+                        {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            n
+        };
+        assert!(
+            neighbor_hay > 0,
+            "décor débordant dans le chunk voisin ({neighbor_hay})"
+        );
+        assert!(
+            world_neighbor.edit_revision_value() > rev_before,
+            "éditions du voisin enregistrées"
+        );
+        assert!(!place_feature_in_world(
+            &mut world,
+            &gen,
+            "minecraft:feature_inexistante",
+            &mut rng,
+            (4, 64, 4),
+        ));
+
+        // Voisins absents : repli mono-chunk sur le chunk central chargé.
+        let mut world_single = empty_world(123, 0);
+        fill_terrain(&mut world_single);
+        let mut rng2 = Rng::legacy_seed(7);
+        assert!(place_feature_in_world(
+            &mut world_single,
+            &gen,
+            "minecraft:pile_hay",
+            &mut rng2,
+            (4, 64, 4),
+        ));
+        assert!(count_hay(&world_single) > 0, "repli mono-chunk");
+
+        // Chunk central absent : rien n'est posé.
+        let mut world_empty = World::with_seed(123);
+        let mut rng3 = Rng::legacy_seed(7);
+        assert!(!place_feature_in_world(
+            &mut world_empty,
+            &gen,
+            "minecraft:pile_hay",
+            &mut rng3,
+            (4, 64, 4),
+        ));
         crate::world::block_entity::clear_registry();
     }
 }

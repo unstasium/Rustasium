@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Jigsaw vivant : `FeaturePoolElement` posé réellement (décor des villages et sculk)
+- **`world::gen::structure::runtime`** : `LiveJigsawWorld::place_feature`
+  n'est plus un no-op. Le nouveau `place_feature_in_world` résout la
+  `PlacedFeature` du registre (`minecraft:oak`, `flower_plain`, `pile_hay`,
+  `sculk_patch_ancient_city`…) et la pose avec le RNG de la pièce via
+  `place_placed_without_biome` (même aléa que le worldgen). Une
+  `WorldGenRegion` 3×3 est construite sur les chunks **déjà chargés** autour
+  de l'origine (repli sur le chunk central seul si un voisin manque, échec
+  propre si le chunk central est absent). Les écritures sont ensuite
+  restaurées puis rejouées par le chemin normal des éditions du `World`
+  (`set_state_world_no_update` : retrait des block entities au changement de
+  bloc, lumière incrémentale, révisions de maillage et `edit_revision`), avec
+  préservation de `light_stale` pour ne pas forcer un recalcul complet.
+- **Écarts restants** : le worldgen (génération de chunks) garde sa vue
+  `WorldGenRegion` mono-chunk documentée (écritures hors chunk ignorées comme
+  pour les templates) ; la vue vivante couvre désormais les voisins chargés.
+- **Tests** : `world::gen::structure::runtime::tests`
+  (`place_feature_in_world_pose_et_ecrit_dans_le_monde` : `pile_hay` en 3×3,
+  débordement dans le chunk voisin avec révision d'édition, repli mono-chunk,
+  chunk central absent, nom inconnu ; plus le test existant
+  `generate_jigsaw_in_world_pose_pieces_et_keep_jigsaws`) et les **51**
+  tests `world::gen::structure` passent.
+
 ### Dragon de l'End : phase `Dying` fidèle et destruction du nuage de souffle
 - **`DragonDeathPhase`** (`entity/boss.rs`) : la phase `Dying` exécute
   désormais le vrai comportement Vanilla au lieu de sauter directement à
