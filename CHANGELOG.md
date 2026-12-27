@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur et pêche : balayage de collision complet et bouchon sur formes réelles
+- **Balayage directionnel + marge Vanilla** (`physics/collision.rs`,
+  `sweep_axis_ctx`) : la requête de boîtes est étendue selon le signe du
+  déplacement puis d'un bloc de chaque côté, comme `BlockCollisions`
+  (`floor(min)-1 .. floor(max)+1`, `BlockCollisions.java:47-51`). Les formes
+  de collision qui dépassent leur cellule (clôture/muret hauts de 1,5 bloc,
+  pointe de stalagmite…) ne sont plus manquées par le balayage.
+- **Bouchon de pêche** (`world/fishing.rs`) : `move_bobber` utilise
+  `sweep_movement` sur l'AABB Vanilla `0,25 × 0,25` (`EntityType.FISHING_BOBBER`)
+  au lieu de l'ancienne boîte pleine approchée par pas de 0,2 ; dalles,
+  escaliers et clôtures sont respectés et les drapeaux `on_ground` /
+  `horizontal_collision` suivent `Entity.move`. `open_water_type_for_block`
+  vérifie désormais la forme de collision vide et l'eau source **ou**
+  waterloggée (`FishingHook.getOpenWaterTypeForBlock`).
+- **Tests** : `collision_formes_fines_cloture_et_dalle` (sommet de clôture à
+  1,5 et dalle à 0,5), `world::fishing` 20 verts, `physics::` 90 verts
+  (1 ignoré), `world::mesher` 77 verts.
+
 ### Moteur : teintes de biome en un passage et configuration worldgen sans verrou
 - **`ChunkBiomeTints::resolve`** (`world/mesher/biome_color.rs`) calcule les
   teintes herbe/feuillage/eau dans un **seul** parcours de la grille

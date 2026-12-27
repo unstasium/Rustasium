@@ -453,17 +453,29 @@ pub fn sweep_axis_ctx(
     let amin = [aabb.min.x, aabb.min.y, aabb.min.z];
     let amax = [aabb.max.x, aabb.max.y, aabb.max.z];
 
-    let reach = delta.abs() + EPSILON;
-    let e = |i: usize| if i == axis { reach } else { EPSILON };
+    // `AABB.expandTowards(delta).inflate(EPSILON)` : l'expansion est
+    // **directionnelle**.
+    let mut lo = amin;
+    let mut hi = amax;
+    if delta > 0.0 {
+        hi[axis] += delta;
+    } else {
+        lo[axis] += delta;
+    }
+    // `BlockCollisions` (Vanilla) élargit la requête d'un bloc de chaque côté
+    // (`floor(min)-1 .. floor(max)+1`) : les formes de collision peuvent
+    // dépasser la cellule (`FenceBlock`/`WallBlock` hauts de 1,5 bloc,
+    // `PointedDripstone`, etc.). Sans cette marge, un balayage manquait le
+    // sommet d'une clôture avant d'avoir pénétré sa base.
     let min_b = [
-        (amin[0] - e(0)).floor() as i32,
-        (amin[1] - e(1)).floor() as i32,
-        (amin[2] - e(2)).floor() as i32,
+        (lo[0] - EPSILON).floor() as i32 - 1,
+        (lo[1] - EPSILON).floor() as i32 - 1,
+        (lo[2] - EPSILON).floor() as i32 - 1,
     ];
     let max_b = [
-        (amax[0] + e(0)).floor() as i32,
-        (amax[1] + e(1)).floor() as i32,
-        (amax[2] + e(2)).floor() as i32,
+        (hi[0] + EPSILON).floor() as i32 + 1,
+        (hi[1] + EPSILON).floor() as i32 + 1,
+        (hi[2] + EPSILON).floor() as i32 + 1,
     ];
 
     let other: [usize; 2] = match axis {

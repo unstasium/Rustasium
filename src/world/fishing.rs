@@ -44,12 +44,11 @@
 // tirage supplémentaire sur le PRNG de jeu) ; `app::mobs::tick_fishing` les
 // injecte dans le `ParticleSystem`.
 //
-// Écarts restants documentés : collision du bouchon approchée par une boîte
-// `0,25` sur les blocs pleins (pas de formes fines) ; test d'accroche par
-// proximité du point bouchon (pas de raycast swept exact) ; la canne changée
-// en main n'est pas vérifiée par ce module (l'app peut remonter via `reel_in`) ;
-// angle `fishAngle`, file de particules et pitch de touche non persistés dans
-// `entities.json` (un bouchon rechargé repart avec un angle nul).
+// Écarts restants documentés : test d'accroche par proximité du point bouchon
+// (pas de raycast swept exact) ; la canne changée en main n'est pas vérifiée
+// par ce module (l'app peut remonter via `reel_in`) ; angle `fishAngle`, file
+// de particules et pitch de touche non persistés dans `entities.json` (un
+// bouchon rechargé repart avec un angle nul).
 //
 // ## Règles Vanilla (1.20.1) reprises
 //
@@ -109,6 +108,10 @@ pub const MAX_OWNER_DISTANCE: f32 = 32.0;
 pub const WATER_SURFACE_HEIGHT: f32 = 8.0 / 9.0;
 /// Durée au sol avant remontée automatique (`FishingHook` : 1200 ticks).
 pub const MAX_GROUND_LIFE: u32 = 1200;
+/// Largeur de l'AABB du bouchon (`EntityType.FISHING_BOBBER.sized(0.25F, 0.25F)`).
+pub const BOBBER_WIDTH: f32 = 0.25;
+/// Hauteur de l'AABB du bouchon (`EntityType.FISHING_BOBBER`).
+pub const BOBBER_HEIGHT: f32 = 0.25;
 
 /// Catalogue de poissons (table `gameplay/fishing/fish`).
 pub const FISH_CATALOG: &[&str] = &["cod", "salmon", "tropical_fish", "pufferfish"];
@@ -669,53 +672,36 @@ impl FishingState {
         false
     }
 
-    /// Déplacement par axe avec collision sur les blocs solides (boîte 0,25).
+    /// Déplacement avec collisions balayées sur les **formes réelles** des
+    /// blocs (`Entity.move(MoverType.SELF, ...)` d'un `FishingHook`, AABB
+    /// `0,25 × 0,25` comme `EntityType.FISHING_BOBBER`).
     ///
-    /// Le déplacement est découpé en pas ≤ 0,2 bloc (balayage) pour ne pas
-    /// traverser un bloc à grande vitesse (un lancer peut dépasser 5 blocs/tick).
+    /// Le balayage continu ([`crate::physics::collision::sweep_movement`])
+    /// remplace l'ancienne boîte pleine approchée : dalles, escaliers,
+    /// clôtures (hauteur 1,5) et ouvertures sont respectés, et un lancer rapide
+    /// ne traverse plus un bloc entre deux pas. Les drapeaux `on_ground` /
+    /// `horizontal_collision` suivent `Entity.move` (Y puis axe horizontal
+    /// dominant) et la vitesse bloquée est annulée sur le même axe.
     fn move_bobber(&mut self, world: &World) -> (bool, bool) {
-        let mut p = self.bobber_pos;
-        let mut v = self.bobber_velocity;
-        let mut on_ground = false;
-        let mut horizontal = false;
-        let speed = v.magnitude();
-        let steps = ((speed / 0.2).ceil() as usize).max(1);
-        let dx = v.x / steps as f32;
-        let dy = v.y / steps as f32;
-        let dz = v.z / steps as f32;
-        for _ in 0..steps {
-            if v.x != 0.0 {
-                let old_x = p.x;
-                p.x += dx;
-                if bobber_collides(world, p) {
-                    p.x = old_x;
-                    v.x = 0.0;
-                    horizontal = true;
-                }
-            }
-            if v.z != 0.0 {
-                let old_z = p.z;
-                p.z += dz;
-                if bobber_collides(world, p) {
-                    p.z = old_z;
-                    v.z = 0.0;
-                    horizontal = true;
-                }
-            }
-            if v.y != 0.0 {
-                let old_y = p.y;
-                p.y += dy;
-                if bobber_collides(world, p) {
-                    p.y = old_y;
-                    if v.y < 0.0 {
-                        on_ground = true;
-                    }
-                    v.y = 0.0;
-                }
-            }
-        }
-        self.bobber_pos = p;
-        self.bobber_velocity = v;
+        let p = self.bobber_pos;
+        let v = self.bobber_velocity;
+        let aabb = crate::physics::collision::Aabb::new(
+            cgmath::Point3::new(p.x, p.y, p.z),
+            BOBBER_WIDTH,
+            BOBBER_HEIGHT,
+        );
+        let delta = crate::physics::collision::sweep_movement(world, &aabb, v);
+        let horizontal =
+            (delta.x - v.x).abs() > crate::physics::EPSILON
+                || (delta.z - v.z).abs() > crate::physics::EPSILON;
+        let vertical_blocked = (delta.y - v.y).abs() > crate::physics::EPSILON;
+        let on_ground = v.y < 0.0 && vertical_blocked;
+        self.bobber_pos = Vector3::new(p.x + delta.x, p.y + delta.y, p.z + delta.z);
+        self.bobber_velocity = Vector3::new(
+            delta.x,
+            if vertical_blocked { 0.0 } else { delta.y },
+            delta.z,
+        );
         (on_ground, horizontal)
     }
 
@@ -1222,28 +1208,6 @@ pub fn rod_sound_pitch(rng: &mut u32) -> f32 {
 }
 
 /// Collision ponctuelle du bouchon (boîte 0,25×0,25×0,25 centrée en x/z,
-/// pieds à `pos.y`) contre les blocs solides.
-fn bobber_collides(world: &World, p: Vector3<f32>) -> bool {
-    const H: f32 = 0.125;
-    let x0 = (p.x - H).floor() as i32;
-    let x1 = (p.x + H).floor() as i32;
-    let y0 = p.y.floor() as i32;
-    let y1 = (p.y + 2.0 * H).floor() as i32;
-    let z0 = (p.z - H).floor() as i32;
-    let z1 = (p.z + H).floor() as i32;
-    for x in x0..=x1 {
-        for y in y0..=y1 {
-            for z in z0..=z1 {
-                let id = world.get_block_world(x, y, z);
-                if crate::world::chunk::Chunk::is_solid(id) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Surface absolue de la colonne d'eau contiguë contenant `(x, y, z)` : haut
 /// du dernier bloc d'eau + `8/9` (`FlowingFluid.getHeight` d'un sommet de
 /// colonne). `0` si le bloc n'est pas de l'eau.
@@ -1299,8 +1263,15 @@ fn open_water_type_for_block(state: u16) -> OpenWaterType {
     if name == "lily_pad" {
         return OpenWaterType::AboveWater;
     }
-    // `FluidState.isSource()` : `level == 0` pour l'eau Vanilla.
-    if name == "water" && crate::world::block::property(state, "level") == Some("0") {
+    // `FluidState.isSource()` : `level == 0` pour l'eau Vanilla, ou bloc
+    // waterloggé (`waterlogged=true` → eau source) ; la forme de collision
+    // doit être vide (`getCollisionShape(...).isEmpty()`).
+    let water_source = (name == "water"
+        && crate::world::block::property(state, "level") == Some("0"))
+        || crate::world::block::property(state, "waterlogged") == Some("true");
+    if water_source
+        && crate::physics::collision::block_collision_boxes_for_state(state).is_empty()
+    {
         return OpenWaterType::InsideWater;
     }
     OpenWaterType::Invalid
@@ -2095,5 +2066,68 @@ mod tests {
         let pos = anchored.bobber_pos;
         anchored.tick(&pool);
         assert_eq!(anchored.bobber_pos, pos);
+    }
+
+    /// Collisions sur les **formes réelles** : le bouchon s'arrête au sommet
+    /// d'une clôture (1,5 bloc, Vanilla `FenceBlock`), pas à `y+1`, et sur une
+    /// dalle (`0,5`).
+    #[test]
+    fn collision_formes_fines_cloture_et_dalle() {
+        use crate::physics::collision::block_collision_boxes_for_state_at;
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let fence = crate::minecraft_data::id_by_name("oak_fence").unwrap();
+        let mut world = empty_world();
+        world.set_block_world(0, 60, 0, stone);
+        world.set_block_world(0, 61, 0, fence);
+        let fence_top = 61.0
+            + block_collision_boxes_for_state_at(&world, 0, 61, 0)
+                .iter()
+                .map(|b| b[4])
+                .fold(0.0f32, f32::max);
+        assert!(
+            fence_top > 62.0,
+            "clôture Vanilla > 1 bloc (top {fence_top})"
+        );
+        let mut f = FishingState::new(0, 0, 5);
+        f.start_cast(Vector3::new(0.5, 63.0, 0.5));
+        f.bobber_pos = Vector3::new(0.5, 63.0, 0.5);
+        f.bobber_velocity = Vector3::new(0.0, 0.0, 0.0);
+        f.bobber_physics = true;
+        f.bobber_bobbing = false;
+        for _ in 0..60 {
+            f.tick_with_owner(&world, Some(Vector3::new(0.5, 64.0, 0.5)));
+        }
+        assert!(
+            (f.bobber_pos.y - fence_top).abs() < 0.02,
+            "bouchon sur clôture : y={} attendu {fence_top}",
+            f.bobber_pos.y
+        );
+        assert!(f.bobber_life > 0, "posé au sol sur la clôture");
+
+        // Dalle : sommet à mi-bloc (ou celui de l'état par défaut).
+        let mut slab_world = empty_world();
+        let slab = crate::minecraft_data::id_by_name("oak_slab").unwrap();
+        slab_world.set_block_world(0, 59, 0, stone);
+        slab_world.set_block_world(0, 60, 0, slab);
+        let slab_top = 60.0
+            + block_collision_boxes_for_state_at(&slab_world, 0, 60, 0)
+                .iter()
+                .map(|b| b[4])
+                .fold(0.0f32, f32::max);
+        assert!(slab_top < 61.0, "dalle sous un bloc plein (top {slab_top})");
+        let mut g = FishingState::new(0, 0, 6);
+        g.start_cast(Vector3::new(0.5, 62.0, 0.5));
+        g.bobber_pos = Vector3::new(0.5, 62.0, 0.5);
+        g.bobber_velocity = Vector3::new(0.0, 0.0, 0.0);
+        g.bobber_physics = true;
+        g.bobber_bobbing = false;
+        for _ in 0..60 {
+            g.tick_with_owner(&slab_world, Some(Vector3::new(0.5, 64.0, 0.5)));
+        }
+        assert!(
+            (g.bobber_pos.y - slab_top).abs() < 0.02,
+            "bouchon sur dalle : y={} attendu {slab_top}",
+            g.bobber_pos.y
+        );
     }
 }
