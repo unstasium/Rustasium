@@ -475,15 +475,17 @@ fn build_block_entity_render_data_partial(
     use crate::render::block_entity as rb;
     use crate::world::block_entity as wb;
 
+    // Bloc + état + lumière groupés par chunk : un seul verrou de chunk pour
+    // toutes les block entities d'un même chunk (au lieu d'un verrou et d'un
+    // hachage par entrée et par frame).
+    let positions: Vec<(i32, i32, i32)> = snapshot.iter().map(|(p, _)| *p).collect();
+    let lookups = world.map(|w| w.block_state_light_world_batch(&positions));
     let mut out = Vec::new();
-    for (pos, be) in snapshot {
+    for (index, (pos, be)) in snapshot.iter().enumerate() {
         let (x, y, z) = *pos;
-        // Bloc + état + lumière sous un seul verrou de chunk (au lieu de
-        // trois hachages/verrous `get_block_world`/`get_state_world`/
-        // `get_light_world` par block entity et par frame).
-        let (block, state, light) = match world {
-            Some(w) => {
-                let (id, st, li) = w.block_state_light_world(x, y, z);
+        let (block, state, light) = match &lookups {
+            Some(rows) => {
+                let (id, st, li) = rows[index];
                 (Some(id), st, li)
             }
             None => (None, 0, crate::world::chunk::light::FULL_SKY),
@@ -6009,5 +6011,89 @@ mod spawner_display_tests {
         // Retrait du bloc : plus aucune entité affichée pour cette position.
         wb::forget(pos);
         wb::spawner::remove_client_spin(pos);
+    }
+}
+
+#[cfg(test)]
+mod block_entity_batch_lookup_tests {
+    use crate::world::chunk::CHUNK_SIZE_Y;
+    use crate::world::world::World;
+
+    /// La lecture groupée des block entities donne exactement le même résultat
+    /// que l'accesseur unitaire, y compris hors hauteur et chunk absent.
+    #[test]
+    fn batch_lookup_identique_au_lookup_unitaire() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = World::with_seed(17);
+        for (cx, cz) in [(0, 0), (1, 0), (0, 1)] {
+            world.get_or_create_chunk(cx, cz);
+        }
+        let positions: Vec<(i32, i32, i32)> = vec![
+            (0, 64, 0),
+            (8, 70, 8),
+            (16 + 3, 80, 5),
+            (2, 90, 16 + 7),
+            (31, 0, 31),
+            (4, -1, 4),
+            (4, CHUNK_SIZE_Y as i32, 4),
+            (100, 64, 100),
+        ];
+        let batch = world.block_state_light_world_batch(&positions);
+        assert_eq!(batch.len(), positions.len());
+        for (i, &(x, y, z)) in positions.iter().enumerate() {
+            assert_eq!(batch[i], world.block_state_light_world(x, y, z), "pos {x},{y},{z}");
+        }
+        assert!(world.block_state_light_world_batch(&[]).is_empty());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 2048 lectures bloc+état+lumière
+    /// réparties sur 4×4 chunks — boucle unitaire (1 verrou/hachage par
+    /// position) vs lot groupé par chunk (1 verrou par chunk).
+    /// `cargo test --bin minecraft_rs --profile test bench_be_lookup_batch -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_be_lookup_batch() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = World::with_seed(23);
+        for cx in 0..4 {
+            for cz in 0..4 {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        let positions: Vec<(i32, i32, i32)> = (0..2048)
+            .map(|i| {
+                (
+                    (i % 64) as i32,
+                    40 + ((i / 64) % 40) as i32,
+                    ((i * 7) % 64) as i32,
+                )
+            })
+            .collect();
+        let rounds = 100usize;
+        let mut acc = 0usize;
+        let mut best_sep = f64::MAX;
+        let mut best_batch = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for _ in 0..rounds {
+                for &(x, y, z) in &positions {
+                    let (b, st, li) = world.block_state_light_world(x, y, z);
+                    acc += b as usize + st as usize + li as usize;
+                }
+            }
+            best_sep = best_sep.min(t.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
+            let t = std::time::Instant::now();
+            for _ in 0..rounds {
+                for (b, st, li) in world.block_state_light_world_batch(&positions) {
+                    acc += b as usize + st as usize + li as usize;
+                }
+            }
+            best_batch = best_batch.min(t.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
+        }
+        println!(
+            "[BE-BATCH] 2048 lectures : unitaire {best_sep:.3} ms, groupé {best_batch:.3} ms (×{:.1}, acc={acc})",
+            best_sep / best_batch.max(1e-6)
+        );
+        assert!(best_batch < best_sep);
     }
 }

@@ -3359,6 +3359,52 @@ impl World {
         (crate::world::chunk::BLOCK_AIR, 0, FULL_SKY)
     }
 
+    /// Variante groupée de [`Self::block_state_light_world`] pour une liste de
+    /// positions (rendu des block entities) : les positions sont regroupées
+    /// par chunk et chaque chunk n'est verrouillé qu'**une fois** (au lieu
+    /// d'un verrou + hachage de chunk par position). Résultat dans le même
+    /// ordre que `positions` ; une position hors hauteur ou dans un chunk
+    /// absent donne `(BLOCK_AIR, 0, FULL_SKY)` comme l'accesseur unitaire.
+    pub fn block_state_light_world_batch(
+        &self,
+        positions: &[(i32, i32, i32)],
+    ) -> Vec<(u16, u16, u8)> {
+        use crate::world::chunk::light::FULL_SKY;
+        let mut out = vec![(crate::world::chunk::BLOCK_AIR, 0, FULL_SKY); positions.len()];
+        // Groupes à plat (recherche linéaire sur les seuls chunks présents) :
+        // moins coûteux qu'une `HashMap` quand la liste couvre quelques chunks.
+        let mut groups: Vec<((i32, i32), Vec<(usize, usize, usize, usize)>)> =
+            Vec::new();
+        for (index, &(x, y, z)) in positions.iter().enumerate() {
+            if y < 0 || y as usize >= CHUNK_SIZE_Y {
+                continue;
+            }
+            let (chunk_x, lx) = chunk_local_16(x);
+            let (chunk_z, lz) = chunk_local_16(z);
+            let key = (chunk_x, chunk_z);
+            let entry = (index, lx as usize, y as usize, lz as usize);
+            if let Some((_, entries)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                entries.push(entry);
+            } else {
+                groups.push((key, vec![entry]));
+            }
+        }
+        for (key, entries) in groups {
+            let Some(chunk_arc) = self.chunks.get(&key) else {
+                continue;
+            };
+            let Ok(chunk) = chunk_arc.lock() else {
+                continue;
+            };
+            for (index, lx, y, lz) in entries {
+                let (state, block) = chunk.state_and_block_in_bounds(lx, y, lz);
+                let light = chunk.light_in_bounds(lx, y, lz);
+                out[index] = (block, state, light);
+            }
+        }
+        out
+    }
+
     /// Obtient la hauteur du terrain à une position monde (X, Z) : hauteur
     /// Vanilla de la dimension (`getBaseHeight`), repli FBM historique.
     ///

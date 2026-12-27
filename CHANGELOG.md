@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Moteur : lectures bloc+état+lumière des block entities groupées par chunk
+- **`World::block_state_light_world_batch`** (`world/world.rs`) : variante
+  groupée de `block_state_light_world` pour le rendu des block entities ; les
+  positions sont regroupées par chunk (liste à plat, recherche linéaire sur
+  les seuls chunks présents) et chaque chunk n'est verrouillé qu'une fois au
+  lieu d'un verrou + hachage de chunk par position. Même résultat que
+  l'accesseur unitaire (position hors hauteur ou chunk absent → `air`, lumière
+  plein ciel) et ordre d'entrée conservé.
+- **`app/frame.rs`** : `build_block_entity_render_data_partial` lit bloc, état
+  et lumière en un appel groupé par frame (plus de second `Vec` intermédiaire) ;
+  suppression des verrous répétés par entrée du snapshot.
+- **Mesure reproductible** (`bench_be_lookup_batch`, ignoré, même poste) :
+  2048 lectures réparties sur 16 chunks — unitaire **0,027 ms**, groupé
+  **0,022 ms** (×1,2 ; jusqu'à davantage sur un registre concentré dans
+  quelques chunks).
+- **Tests** : nouveau
+  `app::frame::block_entity_batch_lookup_tests::batch_lookup_identique_au_lookup_unitaire`
+  (égalité stricte avec l'accesseur unitaire, y compris Y hors bornes et chunk
+  absent) ; `app::frame` **20 passés** (3 ignorés), `world::world` **53 passés**
+  (5 ignorés).
+
 ### Rendu : entité affichée et particules des générateurs de monstres (`SpawnerRenderer`)
 - **`world::block_entity::spawner`** : rotation cliente fidèle à
   `BaseSpawner.clientTick` dans une table latérale (`spin`/`oSpin`, sans
