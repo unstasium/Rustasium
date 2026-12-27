@@ -220,6 +220,8 @@ pub fn is_raining_at(world: &World, pos: Pos) -> bool {
 pub const SWEET_BERRY_BUSH_STUCK_SPEED: Vector3<f32> = Vector3::new(0.8, 0.75, 0.8);
 /// `PowderSnowBlock.entityInside` : `(0.9F, 1.5D, 0.9F)`.
 pub const POWDER_SNOW_STUCK_SPEED: Vector3<f32> = Vector3::new(0.9, 1.5, 0.9);
+/// `WebBlock.entityInside` : `(0.25F, 0.05D, 0.25F)` pour toute entité.
+pub const COBWEB_STUCK_SPEED: Vector3<f32> = Vector3::new(0.25, 0.05, 0.25);
 /// Seuil de `Entity.move` (`stuckSpeedMultiplier.lengthSqr() > 1.0E-7D`).
 pub const STUCK_SPEED_EPSILON: f32 = 1.0e-7;
 
@@ -237,6 +239,7 @@ pub fn stuck_multiplier_for_block(
     match block_name {
         "sweet_berry_bush" if is_living && !is_fox_or_bee => Some(SWEET_BERRY_BUSH_STUCK_SPEED),
         "powder_snow" if !is_living || feet_block_is_powder_snow => Some(POWDER_SNOW_STUCK_SPEED),
+        "cobweb" => Some(COBWEB_STUCK_SPEED),
         _ => None,
     }
 }
@@ -1275,6 +1278,15 @@ mod tests {
             stuck_multiplier_for_block("powder_snow", false, false, false),
             Some(Vector3::new(0.9, 1.5, 0.9)),
             "non-LivingEntity : toujours ralentie"
+        );
+        assert_eq!(
+            stuck_multiplier_for_block("cobweb", true, true, false),
+            Some(Vector3::new(0.25, 0.05, 0.25)),
+            "WebBlock.entityInside : 0,25/0,05/0,25 pour toute entité"
+        );
+        assert_eq!(
+            stuck_multiplier_for_block("cobweb", false, false, false),
+            Some(Vector3::new(0.25, 0.05, 0.25))
         );
 
         // `Entity.move` : multiplication puis remise à zéro du facteur.

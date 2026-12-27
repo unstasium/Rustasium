@@ -1070,17 +1070,23 @@ pub fn armor_durability_damage(raw_damage: f32) -> u16 {
     ((raw_damage / 4.0).max(1.0)) as u16
 }
 
-/// `LivingEntity.calculateFallDamage` (l.1497) : `ceil((distance − 3) × mult)`.
-/// `mult` vient du bloc d'atterrissage (`Block.fallOn` : 1,0 par défaut,
-/// `HayBlock` 0,2, `BedBlock` 0,5). Un boost de saut (`MobEffects.JUMP`) n'est
-/// pas porté (pas d'effets). 0 sous 3 blocs.
-pub fn fall_damage(distance: f32, multiplier: f32) -> i32 {
-    let raw = (distance - 3.0) * multiplier;
+/// `LivingEntity.calculateFallDamage` (l.1497) :
+/// `ceil((distance − 3 − jump_boost) × mult)` (`jump_boost` = niveau de
+/// `MobEffects.JUMP`, `amplifier + 1`, 0 sans effet). `mult` vient du bloc
+/// d'atterrissage (`Block.fallOn` : 1,0 par défaut, `HayBlock` 0,2,
+/// `BedBlock` 0,5). 0 sous le seuil.
+pub fn fall_damage_with_jump_boost(distance: f32, multiplier: f32, jump_boost: f32) -> i32 {
+    let raw = (distance - 3.0 - jump_boost) * multiplier;
     if raw <= 0.0 {
         0
     } else {
         raw.ceil() as i32
     }
+}
+
+/// Variante sans boost de saut (`fall_damage_with_jump_boost(.., 0.0)`).
+pub fn fall_damage(distance: f32, multiplier: f32) -> i32 {
+    fall_damage_with_jump_boost(distance, multiplier, 0.0)
 }
 
 #[cfg(test)]
@@ -1381,6 +1387,12 @@ mod tests {
         // Foin : 10 blocs → ceil(7 × 0,2) = 2 ; lit → ceil(3,5) = 4.
         assert_eq!(fall_damage(10.0, 0.2), 2);
         assert_eq!(fall_damage(10.0, 0.5), 4);
+        // `MobEffects.JUMP` (amplifier + 1) : Jump Boost I soustrait 1,
+        // 10 blocs → ceil(10 − 3 − 1) = 6, 4 blocs → 0 ; II → 5.
+        assert_eq!(fall_damage_with_jump_boost(10.0, 1.0, 1.0), 6);
+        assert_eq!(fall_damage_with_jump_boost(4.0, 1.0, 1.0), 0);
+        assert_eq!(fall_damage_with_jump_boost(10.0, 1.0, 2.0), 5);
+        assert_eq!(fall_damage_with_jump_boost(10.0, 2.0, 1.0), 12);
     }
 
     // ── Feu (`Entity.remainingFireTicks`) ───────────────────────────────────

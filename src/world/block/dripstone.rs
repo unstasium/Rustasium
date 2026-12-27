@@ -729,6 +729,17 @@ pub fn stalagmite_fall_damage(fall_distance: f32) -> i32 {
     crate::entity::health::fall_damage(fall_distance + 2.0, 2.0)
 }
 
+/// `PointedDripstoneBlock.fallOn` → `causeFallDamage(distance + 2, 2)` avec
+/// `MobEffects.JUMP` (`amplifier + 1`) soustrait par
+/// `LivingEntity.calculateFallDamage`.
+pub fn stalagmite_fall_damage_with_jump_boost(fall_distance: f32, jump_boost: f32) -> i32 {
+    crate::entity::health::fall_damage_with_jump_boost(
+        fall_distance + 2.0,
+        2.0,
+        jump_boost,
+    )
+}
+
 /// Vrai si l'état est une stalagmite qui blesse à la chute.
 pub fn is_hurting_stalagmite(state: u16) -> bool {
     is_stalagmite(state) && thickness_of(state) == "tip"

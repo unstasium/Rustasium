@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Gameplay : toile d'araignée et Jump Boost sur les dégâts de chute
+- **Toile d'araignée** (`world/block/environment.rs`) : `stuck_multiplier_for_block`
+  renvoie le facteur `WebBlock.entityInside` `(0.25, 0.05, 0.25)` pour toute
+  entité (joueur et mobs via `stuck_multiplier_in_aabb`/`consume_stuck_speed`),
+  au lieu de ne rien faire.
+- **Jump Boost** (`entity/effect.rs`, `entity/health.rs`, `app/gameplay.rs`) :
+  `jump_boost_fall_bonus` (`amplifier + 1`, 0 si absent) est soustrait par
+  `fall_damage_with_jump_boost` = `LivingEntity.calculateFallDamage`
+  `ceil((distance − 3 − boost) × mult)`, y compris sur stalagmite
+  (`stalagmite_fall_damage_with_jump_boost` = `causeFallDamage(distance + 2, 2)`).
+- **Tests** : facteur `cobweb` (entité vivante ou non) dans
+  `facteurs_make_stuck_in_block_vanilla`, barème `fall_damage_with_jump_boost`,
+  et `jump_boost_reduit_les_degats_de_chute` (bloc normal, Jump Boost I/II,
+  stalagmite) ; 18 tests « chute » verts.
 ### Entités : persistance native des TNT amorcés
 - **`SavedPrimedTnt`** (`saves.rs`, `entities.json` `primed_tnt`) : position,
   vélocité, `fuse` et `on_ground` sont sérialisés (`serde(default)`,

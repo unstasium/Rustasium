@@ -2,7 +2,7 @@
 use crate::app::mobs::arrow_item_id;
 use crate::entity::enchant_effects::{respiration_air_keep_chance, DamageType};
 use crate::entity::health::{
-    armor_durability_damage, fall_damage, CACTUS_DAMAGE, CRAMMING_DAMAGE, EXHAUSTION_CACTUS,
+    armor_durability_damage, fall_damage_with_jump_boost, CACTUS_DAMAGE, CRAMMING_DAMAGE, EXHAUSTION_CACTUS,
     EXHAUSTION_DROWN, EXHAUSTION_FALL, EXHAUSTION_HOT_FLOOR, EXHAUSTION_IN_FIRE,
     EXHAUSTION_LAVA, EXHAUSTION_ON_FIRE, EXHAUSTION_OUT_OF_WORLD, EXHAUSTION_SWEET_BERRY_BUSH,
     IN_FIRE_DAMAGE, IN_WALL_DAMAGE, LAVA_DAMAGE, LAVA_FIRE_SECONDS, MAGMA_DAMAGE,
@@ -7509,10 +7509,18 @@ impl App {
             }
             if fall_distance > 0.0 && !climbable {
                 let name = crate::minecraft_data::block_name(landing_block);
+                // `LivingEntity.calculateFallDamage` : `MobEffects.JUMP`
+                // (`amplifier + 1`) soustrait à la distance, y compris pour
+                // la stalagmite (`PointedDripstoneBlock.fallOn`).
+                let jump_boost =
+                    crate::entity::effect::jump_boost_fall_bonus(&self.worlds.effects);
                 let damage = if crate::world::block::dripstone::is_hurting_stalagmite(
                     landing_state,
                 ) {
-                    crate::world::block::dripstone::stalagmite_fall_damage(fall_distance)
+                    crate::world::block::dripstone::stalagmite_fall_damage_with_jump_boost(
+                        fall_distance,
+                        jump_boost,
+                    )
                 } else {
                     // `HayBlock.fallOn` ×0,2, `BedBlock.fallOn` ×0,5,
                     // `Block.fallOn` ×1,0.
@@ -7523,7 +7531,7 @@ impl App {
                     } else {
                         1.0
                     };
-                    fall_damage(fall_distance, mult)
+                    fall_damage_with_jump_boost(fall_distance, mult, jump_boost)
                 };
                 if damage > 0 {
                     self.apply_environment_damage(
@@ -24065,6 +24073,73 @@ mod tests {
         }
         app.update_environment();
         assert_eq!(app.player_health.health, 19.0);
+    }
+
+    /// **Jump Boost** (`LivingEntity.calculateFallDamage`) : `MobEffects.JUMP`
+    /// (`amplifier + 1`) soustrait à la distance de chute, sur bloc normal
+    /// comme sur stalagmite (`PointedDripstoneBlock.fallOn`).
+    #[test]
+    fn jump_boost_reduit_les_degats_de_chute() {
+        data();
+        // Chute de 5 blocs sans effet : ceil((5 − 3) × 1) = 2.
+        let mut app = env_app(300.0);
+        {
+            let p = app.player.as_mut().unwrap();
+            p.on_ground = true;
+            p.fall_distance = 5.0;
+        }
+        app.update_environment();
+        assert_eq!(app.player_health.health, 18.0);
+
+        // Jump Boost I (amplifier 0 → +1) : ceil((5 − 3 − 1)) = 1.
+        let mut app = env_app(300.0);
+        add_effect(&mut app, crate::entity::effect::JUMP_BOOST_EFFECT, 0);
+        {
+            let p = app.player.as_mut().unwrap();
+            p.on_ground = true;
+            p.fall_distance = 5.0;
+        }
+        app.update_environment();
+        assert_eq!(app.player_health.health, 19.0, "Jump Boost I : 1 dégât");
+        assert_eq!(app.player.unwrap().fall_distance, 0.0);
+
+        // Jump Boost II (amplifier 1 → +2) : 4 blocs → ceil((4 − 3 − 2)) = 0.
+        let mut app = env_app(300.0);
+        add_effect(&mut app, crate::entity::effect::JUMP_BOOST_EFFECT, 1);
+        {
+            let p = app.player.as_mut().unwrap();
+            p.on_ground = true;
+            p.fall_distance = 4.0;
+        }
+        app.update_environment();
+        assert_eq!(app.player_health.health, 20.0, "Jump Boost II : rien");
+
+        // Stalagmite : causeFallDamage(4 + 2, 2) avec Jump Boost I →
+        // ceil((4 + 2 − 3 − 1) × 2) = 4 au lieu de 6.
+        let mut app = env_app(300.0);
+        add_effect(&mut app, crate::entity::effect::JUMP_BOOST_EFFECT, 0);
+        let drip = crate::minecraft_data::id_by_name("pointed_dripstone").unwrap();
+        let stalagmite = crate::world::block::state_with(
+            drip,
+            &[
+                ("vertical_direction", "up"),
+                ("thickness", "tip"),
+                ("waterlogged", "false"),
+            ],
+        )
+        .unwrap();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_block_world(8, 298, 8, BLOCK_STONE);
+            w.set_state_world(8, 299, 8, stalagmite);
+        }
+        {
+            let p = app.player.as_mut().unwrap();
+            p.on_ground = true;
+            p.fall_distance = 4.0;
+        }
+        app.update_environment();
+        assert_eq!(app.player_health.health, 16.0, "stalagmite + Jump Boost I");
     }
 
     /// L'eau annule la chute (`updateInWaterStateAndDoWaterCurrentPushing` →

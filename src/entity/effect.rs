@@ -669,6 +669,7 @@ pub const WEAKNESS_EFFECT: &str = "minecraft:weakness";
 pub const RESISTANCE_EFFECT: &str = "minecraft:resistance";
 pub const HEALTH_BOOST_EFFECT: &str = "minecraft:health_boost";
 pub const DOLPHINS_GRACE_EFFECT: &str = "minecraft:dolphins_grace";
+pub const JUMP_BOOST_EFFECT: &str = "minecraft:jump_boost";
 pub const LEVITATION_EFFECT: &str = "minecraft:levitation";
 pub const SLOW_FALLING_EFFECT: &str = "minecraft:slow_falling";
 pub const INVISIBILITY_EFFECT: &str = "minecraft:invisibility";
@@ -758,6 +759,14 @@ pub fn levitation_level(effects: &ActiveEffects) -> i32 {
     effects
         .get(LEVITATION_EFFECT)
         .map_or(0, |effect| effect.amplifier.max(0) + 1)
+}
+
+/// Décalage de seuil de chute (`LivingEntity.calculateFallDamage`) offert par
+/// `MobEffects.JUMP` : `amplifier + 1` (0 si absent), soustrait à la distance.
+pub fn jump_boost_fall_bonus(effects: &ActiveEffects) -> f32 {
+    effects
+        .get(JUMP_BOOST_EFFECT)
+        .map_or(0.0, |effect| (effect.amplifier.max(0) + 1) as f32)
 }
 
 /// `Entity.hasEffect(MobEffects.DOLPHINS_GRACE)`.
