@@ -5762,10 +5762,33 @@ impl App {
                 }
                 _ => None,
             };
+            // `DragonDeathPhase` : cible = `Vec3.atBottomCenterOf(
+            // getHeightmapPos(MOTION_BLOCKING, EndPodiumFeature.getLocation(
+            // fightOrigin)))` — calculée depuis le monde réel.
+            let podium = if is_dragon {
+                let origin = self
+                    .worlds
+                    .end_fight
+                    .as_ref()
+                    .map(|fight| fight.origin)
+                    .unwrap_or([0, 0, 0]);
+                self.world.lock().ok().and_then(|world| {
+                    motion_blocking_heightmap_y(&world, origin[0], origin[2]).map(|y| {
+                        Vector3::new(
+                            origin[0] as f32 + 0.5,
+                            y as f32,
+                            origin[2] as f32 + 0.5,
+                        )
+                    })
+                })
+            } else {
+                None
+            };
             let ctx = BossContext {
                 target,
                 crystals: &fight_crystals,
                 arena_crystals: fight_crystals_alive,
+                podium,
             };
             let events = runtime.boss.tick(&ctx);
             runtime.last_phase = runtime.boss.phase();
@@ -5840,6 +5863,9 @@ impl App {
                         velocity,
                     } => {
                         boss_particles.push((particle, position, velocity));
+                    }
+                    BossEvent::DismissBreathCloud => {
+                        crate::entity::boss::dismiss_dragon_breath_clouds();
                     }
                     BossEvent::BreathAttack { origin, direction } => {
                         // `DragonSittingFlamingPhase.doServerTick` (l.75-98) : le
@@ -9718,7 +9744,9 @@ fn motion_blocking_heightmap_y(world: &World, x: i32, z: i32) -> Option<i32> {
     let min_y = dim.min_y();
     let max_y = min_y + dim.height() - 1;
     for y in (min_y..=max_y).rev() {
-        let state = world.get_state_world(x, y, z);
+        // `World::get_state_world` attend le y local (`to_local_y`).
+        let local_y = dim.to_local_y(y);
+        let state = world.get_state_world(x, local_y, z);
         let block = crate::world::block::block_of_state(state);
         let solid = crate::minecraft_data::collision_boxes(block)
             .map(|boxes| !boxes.is_empty())

@@ -1,5 +1,39 @@
 ## [Unreleased]
 
+### Dragon de l'End : phase `Dying` fidèle et destruction du nuage de souffle
+- **`DragonDeathPhase`** (`entity/boss.rs`) : la phase `Dying` exécute
+  désormais le vrai comportement Vanilla au lieu de sauter directement à
+  `tickDeath`. Cible de vol = bas-centre du podium
+  (`Vec3.atBottomCenterOf(getHeightmapPos(MOTION_BLOCKING,
+  EndPodiumFeature.getLocation(fightOrigin)))`) fournie par
+  `BossContext::podium` (repli `perch`), calculée par l'App depuis le monde
+  réel (`motion_blocking_heightmap_y`) ; à chaque tick où le dragon est
+  vivant, la santé vaut 1 si la distance² au podium est dans `[100, 22500]`
+  (sans collisions horizontale/verticale, dragon `noPhysics`), sinon 0. Le
+  dragon vole donc vers le podium (`aiStep` + `getFlyTargetLocation`,
+  vitesse 3.0) et ne déclenche `tickDeath` qu'une fois à moins de 10 blocs
+  (ou hors de la fenêtre). Les PV à 0 entrent bien dans la branche
+  `isDeadOrDying()` sans re-exécuter `doServerTick`.
+- **`DragonSittingFlamingPhase.end()`** : le nuage de souffle créé au tick 10
+  est détruit dès que la phase se termine (`Takeoff` ou `SittingScanning`) :
+  nouvel événement `BossEvent::DismissBreathCloud`, marqueur `breath_cloud`
+  sur `AreaEffectCloud` et `dismiss_dragon_breath_clouds()` appelé par
+  `app::mobs` — les nuages de `DragonFireball.onHit` ne sont pas touchés.
+- **Hauteur `MOTION_BLOCKING`** (`app/mobs.rs`) : `motion_blocking_heightmap_y`
+  convertit les Y Vanilla en Y local moteur par `Dimension::to_local_y` /
+  `to_vanilla_y` (Overworld `+64`, Nether/End inchangé) ; corrige la hauteur
+  de l'œuf du dragon et la cible de mort dans l'End et l'Overworld.
+- **Écarts documentés** : collisions horizontale/verticale supposées fausses
+  pendant `Dying` ; `DragonDeathPhase.doClientTick` (`EXPLOSION_EMITTER` tous
+  les 10 ticks de phase) reste couvert par l'émetteur serveur `tickDeath`
+  180..200 (pas de doublon).
+- **Tests** : `entity::boss::tests` **56 passés** dont
+  `dragon_dying_phase_podium_et_bascule_de_sante`,
+  `sitting_flaming_end_dismisses_only_breath_cloud`,
+  `dragon_death_animation_emits_xp_12000` (mort forcée via santé 0) ;
+  `app::mobs::tests` **110 passés** (1 ignoré), dont les 4 tests `dragon_*`
+  et `end_fight_*`.
+
 ### Export/import Java : Y local moteur par dimension (Nether/End sans décalage)
 - **Export Anvil** (`world/java_chunk_export.rs`) :
   `engine_local_y_start(dimension, section_y)` utilise désormais

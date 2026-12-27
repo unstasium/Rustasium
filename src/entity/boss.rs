@@ -102,13 +102,17 @@
 //       rugissement d'ambiance aléatoire (`growlTime = 100`, `200 + rand(200)`)
 //       hors phases assises ; le rugissement de `SittingAttacking` est
 //       représenté par un `BossEvent::Sound` (`DragonGrowl`) par tick ;
-//     - `DragonSittingFlamingPhase.end()` ne peut pas détruire son nuage
-//       (`AreaEffectCloud` vit dans le registre de l'App) : il vit ses 200
-//       ticks complets ;
-//     - `DragonDeathPhase` : la phase `Dying` conserve le modèle 200 ticks
-//       existant (`tickDeath`, santé 1→0, XP fractionné, œuf) sans le
-//       déplacement vers le podium ni le basculement de santé par distance ;
-//       `fly_speed()` vaut 3.0 comme dans la référence ;
+//     - `DragonSittingFlamingPhase.end()` détruit son nuage : émis en
+//       `BossEvent::DismissBreathCloud`, l'App retire du registre les nuages
+//       marqués `breath_cloud` (`dismiss_dragon_breath_clouds`) ; les nuages de
+//       `DragonFireball.onHit` restent intacts ;
+//     - `DragonDeathPhase` : la phase `Dying` suit `doServerTick` (cible
+//       bas-centre du podium fournie par `BossContext::podium`, repli `perch` ;
+//       santé = 1 si distance² dans `[100, 22500]`, sinon 0) et le vol
+//       `aiStep` vers cette cible (`fly_speed` 3.0) ; les collisions
+//       horizontale/verticale sont supposées fausses (dragon `noPhysics`),
+//       et `doClientTick` (`EXPLOSION_EMITTER` tous les 10 ticks de phase) est
+//       couvert par l'émetteur de `tickDeath` 180..200 (pas de doublon) ;
 //     - `DragonHoldingPatternPhase.onCrystalDestroyed` est déclenché par
 //       `on_crystal_destroyed` ou par la baisse du nombre de cristaux vivants
 //       observée au tick (`tick_crystal_loss`) ;
@@ -872,6 +876,10 @@ pub enum BossEvent {
         origin: Vector3<f32>,
         direction: Vector3<f32>,
     },
+    /// `DragonSittingFlamingPhase.end()` : le nuage de souffle créé par la
+    /// phase est détruit (`discard`) dès qu'elle se termine (y compris en
+    /// passant à `Takeoff` ou `SittingScanning`).
+    DismissBreathCloud,
     /// Dégâts de collision du dragon sur une cible (AABB joueur).
     CollisionDamage {
         target: Vector3<f32>,
@@ -978,6 +986,11 @@ pub struct BossContext<'a> {
     /// par le combat (`updateCrystalCount`). Si `None`, le modèle retombe sur
     /// le nombre de cristaux vivants de `crystals` (API pure / tests).
     pub arena_crystals: Option<i32>,
+    /// Position **exacte** de la cible de `DragonDeathPhase` :
+    /// `Vec3.atBottomCenterOf(getHeightmapPos(MOTION_BLOCKING, podium))`,
+    /// calculée par l'App depuis le monde (`motion_blocking_heightmap_y`).
+    /// `None` (modèle pur/tests) retombe sur `EnderDragon::perch`.
+    pub podium: Option<Vector3<f32>>,
 }
 
 impl<'a> Default for BossContext<'a> {
@@ -986,6 +999,7 @@ impl<'a> Default for BossContext<'a> {
             target: None,
             crystals: &[],
             arena_crystals: None,
+            podium: None,
         }
     }
 }
@@ -1002,6 +1016,7 @@ impl<'a> BossContext<'a> {
             target: Some(target),
             crystals: &[],
             arena_crystals: None,
+            podium: None,
         }
     }
 
@@ -1011,6 +1026,7 @@ impl<'a> BossContext<'a> {
             target,
             crystals,
             arena_crystals: None,
+            podium: None,
         }
     }
 }
@@ -1694,6 +1710,16 @@ pub struct EnderDragon {
     /// `EnderDragon.inWall` : `checkWalls` a rencontré un bloc bloquant
     /// (non `dragon_transparent` non cassé).
     in_wall: bool,
+    /// `DragonDeathPhase.targetLocation` : cible de vol de la phase `Dying`
+    /// (bas-centre du podium, `getHeightmapPos(MOTION_BLOCKING)`).
+    death_target: Option<Vector3<f32>>,
+    /// Un nuage de souffle a été demandé par la phase `SittingFlaming`
+    /// courante (son `end()` doit le détruire).
+    breath_cloud_active: bool,
+    /// `DragonSittingFlamingPhase.end()` a mis le nuage en attente de
+    /// destruction (émis en `DismissBreathCloud` dans le tick courant ou le
+    /// suivant si `set_phase` est appelé hors tick).
+    pending_breath_dismiss: bool,
 }
 
 impl EnderDragon {
@@ -1755,6 +1781,9 @@ impl EnderDragon {
             collision_cooldown: 0,
             last_crystal_count: 0,
             in_wall: false,
+            death_target: None,
+            breath_cloud_active: false,
+            pending_breath_dismiss: false,
         }
     }
 
@@ -1957,12 +1986,22 @@ impl EnderDragon {
         self.begin_phase(phase);
     }
 
-    /// `DragonPhaseInstance.end()` (seul `SittingFlaming` a un effet :
-    /// `flame.discard()`, non applicable au registre de l'App — écart documenté).
+    /// `DragonPhaseInstance.end()` : seul `SittingFlaming` a un effet
+    /// (`flame.discard()` + `flame = null`). Le nuage vit dans le registre
+    /// thread-local de l'App : `end()` marque la destruction, émise en
+    /// [`BossEvent::DismissBreathCloud`] dès le tick courant.
     fn end_phase(&mut self, phase: DragonPhase) {
-        if phase == DragonPhase::SittingFlaming {
-            // Le nuage vit dans le registre thread-local de l'App et ne peut
-            // pas être identifié/retiré ici (écart documenté).
+        if phase == DragonPhase::SittingFlaming && self.breath_cloud_active {
+            self.breath_cloud_active = false;
+            self.pending_breath_dismiss = true;
+        }
+    }
+
+    /// Vide le marqueur de `SittingFlamingPhase.end()` en un événement.
+    fn flush_pending_breath_dismiss(&mut self, events: &mut Vec<BossEvent>) {
+        if self.pending_breath_dismiss {
+            self.pending_breath_dismiss = false;
+            events.push(BossEvent::DismissBreathCloud);
         }
     }
 
@@ -1997,6 +2036,8 @@ impl EnderDragon {
             DragonPhase::SittingFlaming => {
                 self.flame_ticks = 0;
                 self.flame_count += 1;
+                // `flame` est remis à null au `end()` précédent.
+                self.breath_cloud_active = false;
             }
             DragonPhase::SittingScanning => {
                 self.scanning_time = 0;
@@ -2011,6 +2052,7 @@ impl EnderDragon {
             DragonPhase::Dying => {
                 self.death_ticks = 0;
                 self.death_event_emitted = false;
+                self.death_target = None;
             }
             DragonPhase::Hovering => {
                 self.hover_target_location = None;
@@ -2030,7 +2072,7 @@ impl EnderDragon {
             | DragonPhase::SittingScanning
             | DragonPhase::SittingAttacking => None,
             DragonPhase::ChargingPlayer => self.charge_target_location,
-            DragonPhase::Dying => None,
+            DragonPhase::Dying => self.death_target,
             DragonPhase::Hovering => self.hover_target_location,
         }
     }
@@ -2305,9 +2347,16 @@ impl EnderDragon {
         // Notifie les changements de phase faits hors tick (dégâts, API).
         self.report_phase(&mut events);
 
-        // Phase de mort : plus aucun soin ni déplacement piloté.
-        if self.phase == DragonPhase::Dying {
+        // `LivingEntity.baseTick` puis `EnderDragon.aiStep` : quand la phase
+        // `Dying` a déjà mis les PV à 0, `tickDeath` s'exécute et `aiStep`
+        // prend la branche `isDeadOrDying()` (pas de `doServerTick`, pas de
+        // vol). Si les PV sont encore à 1, `aiStep` exécute `doServerTick`
+        // (bascule de santé selon la distance au podium) puis le vol vers
+        // `DragonDeathPhase.getFlyTargetLocation()`.
+        if self.phase == DragonPhase::Dying && self.health <= 0.0 {
             self.tick_death(&mut events);
+            self.flush_pending_breath_dismiss(&mut events);
+            self.report_phase(&mut events);
             return events;
         }
 
@@ -2347,6 +2396,7 @@ impl EnderDragon {
 
         self.tick_collision(ctx, &mut events);
         self.tick_client_effects(&mut events);
+        self.flush_pending_breath_dismiss(&mut events);
         self.report_phase(&mut events);
         events
     }
@@ -2467,7 +2517,7 @@ impl EnderDragon {
             DragonPhase::SittingScanning => self.tick_sitting_scanning(ctx),
             DragonPhase::SittingAttacking => self.tick_sitting_attacking(events),
             DragonPhase::ChargingPlayer => self.tick_charging_player(),
-            DragonPhase::Dying => {}
+            DragonPhase::Dying => self.tick_dying_phase(ctx),
             DragonPhase::Hovering => self.tick_hovering(),
         }
     }
@@ -2960,6 +3010,28 @@ impl EnderDragon {
         Vector3::new(yaw.sin() * x.cos(), -x.sin(), yaw.cos() * x.cos())
     }
 
+    // ── Dying ────────────────────────────────────────────────────────────
+
+    /// `DragonDeathPhase.doServerTick()` : au premier tick de la phase, cible
+    /// = bas-centre du podium (`Vec3.atBottomCenterOf(getHeightmapPos(
+    /// MOTION_BLOCKING, EndPodiumFeature.getLocation(fightOrigin)))`, fourni
+    /// par `BossContext::podium`, repli `perch`) ; puis santé = 1 si la
+    /// distance² au podium est dans `[100, 22500]` sans collision
+    /// horizontale/verticale (le dragon du moteur est `noPhysics` : les deux
+    /// collisions sont supposées fausses, écart documenté), sinon 0.
+    fn tick_dying_phase(&mut self, ctx: &BossContext) {
+        if self.death_target.is_none() {
+            let target = ctx.podium.unwrap_or(self.perch);
+            self.death_target = Some(target);
+        }
+        let d0 = distance_sq(self.death_target.unwrap(), self.position);
+        if !(d0 < 100.0) && !(d0 > 22500.0) {
+            self.health = 1.0;
+        } else {
+            self.health = 0.0;
+        }
+    }
+
     // ── Sitting phases ───────────────────────────────────────────────────
 
     /// `DragonSittingFlamingPhase.doServerTick()`.
@@ -2980,6 +3052,7 @@ impl EnderDragon {
             ));
             // L'App crée le nuage `dragon_breath_cloud` (rayon 5, durée 200,
             // waitTime 20, HARM I) à partir de l'événement.
+            self.breath_cloud_active = true;
             events.push(BossEvent::BreathAttack {
                 origin: head,
                 direction,
@@ -4835,6 +4908,9 @@ pub struct AreaEffectCloud {
     /// `Map<Entity, Integer>` : id de cible → tick d'expiration.
     victims: Vec<(u64, i32)>,
     rng: BossRng,
+    /// Nuage créé par `DragonSittingFlamingPhase` (détruit par son `end()`)
+    /// — distinct des nuages de `DragonFireball.onHit` (durée 600, rayon 3).
+    breath_cloud: bool,
 }
 
 impl AreaEffectCloud {
@@ -4858,6 +4934,7 @@ impl AreaEffectCloud {
             effects: Vec::new(),
             victims: Vec::new(),
             rng: BossRng::new(seed),
+            breath_cloud: false,
         }
     }
 
@@ -4945,6 +5022,12 @@ impl AreaEffectCloud {
     pub fn set_fixed_color(&mut self, color: u32) {
         self.fixed_color = true;
         self.color = color & 0x00FF_FFFF;
+    }
+
+    /// Vrai pour le nuage de `DragonSittingFlamingPhase` (rayon 5, durée 200,
+    /// `HARM` I), qui est détruit par `DragonSittingFlamingPhase.end()`.
+    pub fn is_breath_cloud(&self) -> bool {
+        self.breath_cloud
     }
 
     /// `getParticle` / `setParticle`.
@@ -5223,6 +5306,7 @@ pub fn dragon_breath_cloud(position: Vector3<f32>, seed: u32) -> AreaEffectCloud
     cloud.set_radius(DRAGON_BREATH_CLOUD_RADIUS);
     cloud.set_duration(DRAGON_BREATH_CLOUD_DURATION);
     cloud.add_effect(CloudEffect::harm(0));
+    cloud.breath_cloud = true;
     cloud
 }
 
@@ -5257,6 +5341,12 @@ pub fn push_area_effect_cloud(cloud: AreaEffectCloud) {
             clouds.push(cloud);
         }
     });
+}
+
+/// `DragonSittingFlamingPhase.end()` : retire du registre les nuages de
+/// souffle du dragon (`discard`), sans toucher aux nuages de `DragonFireball`.
+pub fn dismiss_dragon_breath_clouds() {
+    with_area_effect_clouds_mut(|clouds| clouds.retain(|cloud| !cloud.is_breath_cloud()));
 }
 
 /// Vide le registre (changement de monde, tests).
@@ -5648,6 +5738,10 @@ mod tests {
         assert!(dragon.damage(10_000.0));
         assert_eq!(dragon.phase(), DragonPhase::Die);
         assert_eq!(dragon.health(), 1.0);
+        // Entre dans `tickDeath` : la branche `isDeadOrDying()` n'est prise
+        // qu'avec des PV nuls (en jeu, `DragonDeathPhase` les met à 0 quand le
+        // dragon atteint le podium, ou l'App les synchronise à 0).
+        dragon.set_health(0.0);
 
         let ctx = BossContext::default();
         let events = step(&mut dragon, &ctx, DRAGON_DEATH_TICKS as usize);
@@ -5707,6 +5801,7 @@ mod tests {
         let mut dragon = dragon();
         dragon.set_xp_reward(DRAGON_RESPAWN_XP);
         assert!(dragon.damage(10_000.0));
+        dragon.set_health(0.0);
         let events = step(&mut dragon, &BossContext::default(), DRAGON_DEATH_TICKS as usize);
         let xp_parts: Vec<i32> = events
             .iter()
@@ -5720,6 +5815,68 @@ mod tests {
         assert!(xp_parts[..10].iter().all(|&a| a == 40));
         assert_eq!(xp_parts[10], 100);
         assert_eq!(xp_parts.iter().sum::<i32>(), DRAGON_RESPAWN_XP);
+    }
+
+    /// `DragonDeathPhase.doServerTick` : santé 1 si la distance² au podium
+    /// est dans `[100, 22500]` (le dragon vole vers le podium), sinon 0
+    /// (la mort par `tickDeath` démarre) ; la cible vient de
+    /// `BossContext::podium` (repli `perch`).
+    #[test]
+    fn dragon_dying_phase_podium_et_bascule_de_sante() {
+        // Trop près (< 10 blocs) : santé 0 immédiatement, pas de vol long.
+        let mut near = dragon().with_targets(v(0.0, 100.0, 0.0), v(0.0, 100.0, 0.0));
+        assert!(near.damage(10_000.0));
+        assert_eq!(near.phase(), DragonPhase::Dying);
+        near.tick(&BossContext::default());
+        assert_eq!(near.health(), 0.0, "d² = 0 < 100 → santé 0");
+
+        // Trop loin (> 150 blocs) : santé 0 immédiatement.
+        let mut far = dragon().with_targets(v(0.0, 300.0, 0.0), v(0.0, 300.0, 0.0));
+        assert!(far.damage(10_000.0));
+        far.tick(&BossContext::default());
+        assert_eq!(far.health(), 0.0, "d² = 40 000 > 22 500 → santé 0");
+
+        // Dans la fenêtre : santé 1, vol vers le podium (y descend), puis la
+        // santé bascule à 0 à moins de 10 blocs et la mort commence.
+        let mut flying = dragon().with_targets(v(0.0, 100.0, 0.0), v(0.0, 80.0, 0.0));
+        assert!(flying.damage(10_000.0));
+        let ctx = BossContext::default();
+        flying.tick(&ctx);
+        assert_eq!(flying.health(), 1.0, "d² = 400 ∈ [100, 22500]");
+        assert!(flying.position().y < 100.0, "vole vers le podium");
+        let mut switched = false;
+        for _ in 0..400 {
+            flying.tick(&ctx);
+            if flying.health() == 0.0 {
+                let d = distance_sq(flying.position(), v(0.0, 80.0, 0.0));
+                assert!(d < 100.0 || d > 22500.0, "bascule hors fenêtre : d²={d}");
+                switched = true;
+                break;
+            }
+        }
+        assert!(switched, "le dragon finit par basculer en santé 0");
+        assert_eq!(flying.phase(), DragonPhase::Dying);
+        // Le tick suivant entre dans `tickDeath` (mort à 200 ticks).
+        let mut died = false;
+        for _ in 0..(DRAGON_DEATH_TICKS + 20) {
+            let events = flying.tick(&ctx);
+            if events.iter().any(|e| matches!(e, BossEvent::Die { .. })) {
+                died = true;
+                break;
+            }
+        }
+        assert!(died, "animation de mort terminée après la bascule");
+
+        // `BossContext::podium` prime sur `perch`.
+        let mut via_ctx = dragon().with_targets(v(0.0, 80.0, 0.0), v(0.0, 80.0, 0.0));
+        assert!(via_ctx.damage(10_000.0));
+        let target = v(0.0, 100.0, 0.0);
+        let ctx_podium = BossContext {
+            podium: Some(target),
+            ..BossContext::default()
+        };
+        via_ctx.tick(&ctx_podium);
+        assert_eq!(via_ctx.health(), 0.0, "podium (d²=0) prime sur perch");
     }
 
     #[test]
@@ -5892,6 +6049,7 @@ mod tests {
             target: None,
             crystals: &crystals,
             arena_crystals: Some(0),
+            podium: None,
         };
         // Avec `crystalsAlive = 2` : `nextInt(5) != 0` → pas d'atterrissage
         // (les 5 cristaux du contexte ne doivent pas être comptés).
@@ -5901,6 +6059,7 @@ mod tests {
             target: None,
             crystals: &crystals,
             arena_crystals: Some(2),
+            podium: None,
         };
         a.tick(&ctx_a);
         b.tick(&ctx_b);
@@ -7212,6 +7371,59 @@ mod tests {
         let hits = cloud.tick(&targets).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].instant_damage, 3.0);
+    }
+
+    /// `DragonSittingFlamingPhase.end()` : le nuage de souffle est détruit en
+    /// quittant la phase (`DismissBreathCloud`), sans toucher au nuage d'une
+    /// boule de feu ; aucun événement si la phase n'a pas atteint le tick 10.
+    #[test]
+    fn sitting_flaming_end_dismisses_only_breath_cloud() {
+        clear_area_effect_clouds();
+        // Sans nuage créé (ticks < 10) : pas de Dismiss.
+        let mut early = dragon();
+        early.set_phase(DragonPhase::SittingFlaming);
+        let ctx = BossContext::default();
+        for _ in 0..5 {
+            early.tick(&ctx);
+        }
+        early.set_phase(DragonPhase::SittingScanning);
+        let events = early.tick(&ctx);
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, BossEvent::DismissBreathCloud)));
+
+        // Jusqu'au tick 10 : BreathAttack émis, le nuage marqué breath_cloud.
+        let mut dragon = dragon();
+        dragon.set_phase(DragonPhase::SittingFlaming);
+        let mut breath = 0usize;
+        for _ in 0..10 {
+            let events = dragon.tick(&ctx);
+            if events.iter().any(|e| matches!(e, BossEvent::DismissBreathCloud)) {
+                panic!("pas de dismiss avant la fin de la phase");
+            }
+            breath += events
+                .iter()
+                .filter(|e| matches!(e, BossEvent::BreathAttack { .. }))
+                .count();
+        }
+        assert_eq!(breath, 1, "un BreathAttack au tick 10");
+        push_area_effect_cloud(dragon_breath_cloud(v(0.0, 70.0, 0.0), 1));
+        push_area_effect_cloud(dragon_fireball_cloud(v(50.0, 70.0, 0.0), 2));
+        assert!(with_area_effect_clouds(|c| c[0].is_breath_cloud()));
+        assert!(!with_area_effect_clouds(|c| c[1].is_breath_cloud()));
+
+        // Sortie de phase : end() émet DismissBreathCloud au tick suivant,
+        // l'App appelle dismiss_dragon_breath_clouds → seul le nuage de boule
+        // de feu survit.
+        dragon.set_phase(DragonPhase::SittingScanning);
+        let events = dragon.tick(&ctx);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, BossEvent::DismissBreathCloud)));
+        dismiss_dragon_breath_clouds();
+        assert_eq!(with_area_effect_clouds(|c| c.len()), 1);
+        assert!(!with_area_effect_clouds(|c| c[0].is_breath_cloud()));
+        clear_area_effect_clouds();
     }
 
     #[test]
