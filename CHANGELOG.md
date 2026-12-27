@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### Moteur météo : précipitation et hauteur de ciel accélérées (cache de chaudrons, tables denses)
+- **Précipitation** (`world/block/mod.rs`, `world/block/cauldron.rs`,
+  `world/chunk.rs`) : `precipitation_tick` ne trie plus toutes les clés de
+  chunks chargés ni ne rescanne 98 304 voxels par chunk à chaudron et par
+  tick ; il filtre d'abord les chunks par palette (`Chunk::contains_any_block_ids`,
+  qui lit `palette_blocks` sans repasser par `block_of_state`), trie seulement
+  ces clés (même ordre de tirages RNG que Vanilla) et lit les positions de
+  chaudrons dans un cache par chunk (`Chunk::cauldron_positions`, invalidé par
+  `set_state` quand un chaudron est posé ou retiré, seulement si le cache
+  existe). Ajout de `cauldron::block_ids()` et d'une table dense
+  `cauldron::is_cauldron` (au lieu d'une recherche de nom de bloc par appel).
+- **Hauteur de ciel** (`world/block/environment.rs`, `world/chunk.rs`) :
+  `ice_and_snow_tick` utilise `Chunk::highest_motion_blocking_y` (saut des
+  sections 16³ vides) au lieu de balayer ~300 blocs d'air au-dessus du relief ;
+  `sky_open` parcourt la colonne depuis le sommet en sautant les sections
+  vides et s'arrête dès qu'il passe sous `y` (équivalent exact, y compris pour
+  un cauldron à `y = 300`).
+- **Mesure reproductible** (`world::block::environment::tests::bench_precipitation_et_neige`,
+  `--ignored`, 10×10 chunks, terrain 80 blocs, 25 chaudrons, 100 ticks, même
+  machine/profil test) : précipitation **3,717 ms/tick → 0,140 ms/tick**
+  (≈ ×26) à suite RNG et état de chaudron identiques à l'ancien algorithme ;
+  neige/glace 0,018 ms/tick.
+- **Tests** : `world::block::` **187 passés** (1 ignoré),
+  `world::chunk::` **30 passés** (2 ignorés), `world::tick::` **20 passés**
+  (1 ignoré), `weather` **20 passés**, dont
+  `cache_positions_chaudron_invalide_aux_editions` et
+  `world::block::cauldron::tests::world_tick_applique_la_pluie`.
+
 ### Artisanat : recette spéciale du pot décoré (`DecoratedPotRecipe`)
 - **Module `container/decorated_pot.rs`** : portage fidèle de
   `DecoratedPotRecipe` (3×3 uniquement, cases en croix 1/3/5/7 avec un item du

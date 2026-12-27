@@ -388,6 +388,13 @@ pub struct Chunk {
     /// sans feature `end_gateway`.
     pub pending_end_gateways: Vec<((i32, i32, i32), Option<(i32, i32, i32)>, bool)>,
 
+    /// Cache des positions locales `(x, y, z)` des blocs de chaudron
+    /// (`CauldronBlock` n'a pas de block entity). Calculé paresseusement par
+    /// [`Chunk::cauldron_positions`] et invalidé par `set_state` dès qu'un
+    /// chaudron est posé ou retiré. `None` tant qu'aucune précipitation n'a
+    /// eu lieu dans le chunk.
+    cauldron_cache: Option<Vec<(u16, u16, u16)>>,
+
     /// Surcharges de biomes par cellule quart 4×4×4 (`/fillbiome`,
     /// `LevelChunk.fillBiomesFromNoise`). Index local = `(qy * 4 + qz) * 4 +
     /// qx` avec `qx`/`qz` dans `0..4` et `qy` dans `0..96` (y moteur / 4).
@@ -426,6 +433,7 @@ impl Chunk {
             chunk_z,
             dirty: true,
             java: None,
+            cauldron_cache: None,
             structure_entity_spawns: Vec::new(),
             structure_item_spawns: Vec::new(),
             structure_template_entity_spawns: Vec::new(),
@@ -522,6 +530,7 @@ impl Chunk {
             chunk_z,
             dirty: true,
             java: None,
+            cauldron_cache: None,
             structure_entity_spawns: Vec::new(),
             structure_item_spawns: Vec::new(),
             structure_template_entity_spawns: Vec::new(),
@@ -798,6 +807,40 @@ impl Chunk {
         None
     }
 
+    /// Coordonnée `y` locale du bloc **bloquant le mouvement** le plus haut
+    /// d'une colonne (`Heightmap.Types.MOTION_BLOCKING` : solide ou fluide,
+    /// les plantes/neige fine non solides sont ignorées), ou `None` si la
+    /// colonne n'a aucun bloc.
+    ///
+    /// Les sections 16³ vides au-dessus du terrain sont sautées via
+    /// `section_non_air` : équivalent exact de la boucle descendante sur
+    /// `0..CHUNK_SIZE_Y` utilisée par `ice_and_snow_tick`, sans balayer les
+    /// ~300 blocs d'air au-dessus du relief à chaque échantillon pluvieux.
+    pub fn highest_motion_blocking_y(&self, x: usize, z: usize) -> Option<usize> {
+        if x >= CHUNK_SIZE_X || z >= CHUNK_SIZE_Z {
+            return None;
+        }
+        for sy in (0..CHUNK_SIZE_Y / 16).rev() {
+            if self.section_is_empty(sy) {
+                continue;
+            }
+            let base = sy * 16;
+            for y in (base..base + 16).rev() {
+                let b = self.get_block(x, y, z);
+                if b == BLOCK_AIR {
+                    continue;
+                }
+                let solid = crate::minecraft_data::collision_boxes(b)
+                    .map(|boxes| !boxes.is_empty())
+                    .unwrap_or(false);
+                if solid || crate::minecraft_data::is_fluid(b) {
+                    return Some(y);
+                }
+            }
+        }
+        None
+    }
+
     pub fn get_state(&self, x: usize, y: usize, z: usize) -> u16 {
         if x >= CHUNK_SIZE_X || y >= CHUNK_SIZE_Y || z >= CHUNK_SIZE_Z {
             return 0;
@@ -822,6 +865,12 @@ impl Chunk {
             if old != state {
                 let old_block = self.get_block_at(i);
                 let new_block = self.set_at(i, state);
+                if self.cauldron_cache.is_some()
+                    && (crate::world::block::cauldron::is_cauldron(old_block)
+                        || crate::world::block::cauldron::is_cauldron(new_block))
+                {
+                    self.cauldron_cache = None;
+                }
                 let sy = i / (16 * 16 * 16);
                 let old_non_air = old_block != 0;
                 let new_non_air = new_block != 0;
@@ -1258,9 +1307,69 @@ impl Chunk {
     /// parcours des 98 304 voxels (tick des cultures, recherches de blocs…).
     #[inline]
     pub fn contains_block(&self, block_id: u16) -> bool {
-        self.palette
+        self.palette_blocks.contains(&block_id)
+    }
+
+    /// Vrai si la palette contient l'un des blocs de `block_ids` (`palette_blocks`
+    /// est lue directement, sans repasser par `block_of_state`).
+    #[inline]
+    pub fn contains_any_block_ids(&self, block_ids: &[u16]) -> bool {
+        if block_ids.is_empty() {
+            return false;
+        }
+        self.palette_blocks
             .iter()
-            .any(|&state| block_of_state(state) == block_id)
+            .any(|block| block_ids.contains(block))
+    }
+
+    /// Positions locales `(x, y, z)` de tous les blocs de chaudron du chunk.
+    ///
+    /// Le résultat est **mis en cache** (les chaudrons n'ont pas de block
+    /// entity) et invalidé par `set_state` quand un chaudron est posé ou
+    /// retiré. Le premier calcul filtre la palette puis ne parcourt que les
+    /// sections 16³ non vides ; les ticks de pluie suivants sont O(nombre de
+    /// chaudrons) au lieu de scanner 98 304 voxels par chunk et par tick.
+    pub fn cauldron_positions(&mut self) -> &[(u16, u16, u16)] {
+        if self.cauldron_cache.is_none() {
+            let ids = crate::world::block::cauldron::block_ids();
+            let mut out: Vec<(u16, u16, u16)> = Vec::new();
+            if !ids.is_empty() && self.section_non_air != 0 {
+                let pal_ok: Vec<bool> = self
+                    .palette_blocks
+                    .iter()
+                    .map(|block| ids.contains(block))
+                    .collect();
+                for sy in 0..(CHUNK_SIZE_Y / 16) {
+                    if self.section_non_air & (1u32 << sy) == 0 {
+                        continue;
+                    }
+                    let start = sy * 4096;
+                    let end = start + 4096;
+                    match &self.indices16 {
+                        Some(indices16) => {
+                            for i in start..end {
+                                if pal_ok[indices16[i] as usize] {
+                                    let x = i % 16;
+                                    let yz = i / 16;
+                                    out.push((x as u16, (yz / 16) as u16, (yz % 16) as u16));
+                                }
+                            }
+                        }
+                        None => {
+                            for i in start..end {
+                                if pal_ok[self.indices[i] as usize] {
+                                    let x = i % 16;
+                                    let yz = i / 16;
+                                    out.push((x as u16, (yz / 16) as u16, (yz % 16) as u16));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.cauldron_cache = Some(out);
+        }
+        self.cauldron_cache.as_deref().unwrap_or(&[])
     }
 
     /// Pré-filtre par palette pour une **liste triée** d'IDs de blocs

@@ -366,9 +366,25 @@ pub fn sky_open(world: &World, pos: Pos) -> bool {
     };
     let lx = x.rem_euclid(16) as usize;
     let lz = z.rem_euclid(16) as usize;
-    for ly in (y + 1)..CHUNK_SIZE_Y as i32 {
-        if blocks_sky(chunk.get_block(lx, ly as usize, lz)) {
-            return false;
+    // Parcours **descendant** depuis le sommet en sautant les sections 16³
+    // vides : le premier bloc occultant trouvé est le plus haut de la colonne.
+    // S'il est sous `y` (aucun bloc au-dessus), la colonne est ouverte ; s'il
+    // est au-dessus, elle est fermée. Équivalent exact de la montée
+    // `(y+1)..CHUNK_SIZE_Y` précédente, sans balayer tout l'air au-dessus du
+    // relief à chaque appel (précipitation, particules de pluie).
+    for sy in (0..CHUNK_SIZE_Y / 16).rev() {
+        let base = sy * 16;
+        if base + 16 <= y as usize {
+            // Toutes les sections restantes sont sous `y` : rien au-dessus.
+            return true;
+        }
+        if chunk.section_is_empty(sy) {
+            continue;
+        }
+        for ly in (base..base + 16).rev() {
+            if blocks_sky(chunk.get_block(lx, ly, lz)) {
+                return ly as i32 <= y;
+            }
         }
     }
     true
@@ -1451,6 +1467,161 @@ mod tests {
         assert!(!powder_snow_breaks_on_fire(false, true, true, true));
         assert!(!powder_snow_breaks_on_fire(true, true, true, false));
     }
+
+    /// Positions de chaudron en cache : exactes après pose/retrait (avec les
+    /// variantes remplies) et invalidées quand un chaudron change de bloc.
+    #[test]
+    fn cache_positions_chaudron_invalide_aux_editions() {
+        data();
+        let mut chunk = Chunk::new(0, 0);
+        assert!(chunk.cauldron_positions().is_empty());
+        let empty = default_state(crate::minecraft_data::id_by_name("cauldron").unwrap());
+        let water = state_with(
+            crate::minecraft_data::id_by_name("water_cauldron").unwrap(),
+            &[("level", "2")],
+        )
+        .unwrap();
+        chunk.set_state(3, 70, 4, empty);
+        chunk.set_state(3, 70, 4, empty);
+        assert_eq!(chunk.cauldron_positions(), &[(3, 70, 4)]);
+        chunk.set_state(15, 70, 4, water);
+        chunk.set_state(0, 200, 0, empty);
+        let mut got = chunk.cauldron_positions().to_vec();
+        got.sort_unstable();
+        assert_eq!(got, vec![(0, 200, 0), (3, 70, 4), (15, 70, 4)]);
+        // Remplacer un chaudron par de l'air retire sa position.
+        chunk.set_state(3, 70, 4, BLOCK_AIR);
+        let mut got = chunk.cauldron_positions().to_vec();
+        got.sort_unstable();
+        assert_eq!(got, vec![(0, 200, 0), (15, 70, 4)]);
+        // Remplacer un bloc voisin par de la pierre ne l'ajoute pas.
+        chunk.set_state(2, 70, 4, BLOCK_STONE);
+        assert_eq!(chunk.cauldron_positions().len(), 2);
+    }
+
+    fn build_bench_world() -> World {
+        let mut world = World::with_seed(11);
+        let stone = default_state(
+            crate::minecraft_data::id_by_name("stone").unwrap(),
+        );
+        let cauldron = default_state(
+            crate::minecraft_data::id_by_name("cauldron").unwrap(),
+        );
+        for cx in -5..5 {
+            for cz in -5..5 {
+                let mut chunk = Chunk::new(cx, cz);
+                for y in 0..80 {
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            chunk.set_block(x, y, z, stone);
+                        }
+                    }
+                }
+                if (cx + cz).rem_euclid(4) == 0 {
+                    chunk.set_state(8, 300, 8, cauldron);
+                }
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(Mutex::new(chunk)));
+            }
+        }
+        world
+    }
+
+    /// Ancienne implémentation de `precipitation_tick` (balayage complet des
+    /// voxels de chaque chunk à chaudron), conservée pour la mesure avant/après.
+    fn old_precipitation_tick(world: &mut World, rng: &mut u32) -> Vec<crate::world::world::ChunkKey> {
+        let mut dirty = Vec::new();
+        let mut keys: Vec<_> = world.chunks.keys().copied().collect();
+        keys.sort_unstable();
+        for key in keys {
+            let Some(arc) = world.get_chunk(key.0, key.1) else {
+                continue;
+            };
+            let positions: Vec<(i32, i32, i32)> = {
+                let Ok(chunk) = arc.lock() else {
+                    continue;
+                };
+                let has = ["cauldron", "water_cauldron", "lava_cauldron", "powder_snow_cauldron"]
+                    .into_iter()
+                    .filter_map(crate::minecraft_data::id_by_name)
+                    .any(|id| chunk.contains_block(id));
+                if !has {
+                    continue;
+                }
+                let mut out = Vec::new();
+                for y in 0..crate::world::chunk::CHUNK_SIZE_Y {
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            if crate::world::block::cauldron::is_cauldron(
+                                chunk.get_block(x, y, z),
+                            ) {
+                                out.push((
+                                    key.0 * 16 + x as i32,
+                                    y as i32,
+                                    key.1 * 16 + z as i32,
+                                ));
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            for pos in positions {
+                for key in crate::world::block::cauldron::handle_precipitation(
+                    world, pos, rng,
+                ) {
+                    if !dirty.contains(&key) {
+                        dirty.push(key);
+                    }
+                }
+            }
+        }
+        dirty
+    }
+
+    /// **Bench (ignoré)** : coût des phases de précipitation et de neige/glace
+    /// pluvieuses sur 10×10 chunks (terrain 80 blocs, 25 chunks avec un chaudron).
+    /// `cargo test --bin minecraft_rs --profile test bench_precipitation_et_neige -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "mesure manuelle"]
+    fn bench_precipitation_et_neige() {
+        data();
+        set_raining(true);
+        let iterations = 100usize;
+        let mut world_old = build_bench_world();
+        let mut rng_old = 12345u32;
+        let t_old_precip = std::time::Instant::now();
+        for _ in 0..iterations {
+            let _ = old_precipitation_tick(&mut world_old, &mut rng_old);
+        }
+        let old_precip = t_old_precip.elapsed().as_secs_f64() * 1000.0;
+        let mut world = build_bench_world();
+        let mut rng = 12345u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iterations {
+            let _ = crate::world::block::precipitation_tick(&mut world, &mut rng);
+        }
+        let precip = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(rng, rng_old, "même suite de tirages RNG");
+        assert_eq!(
+            world_old.get_state_world(8, 300, 8),
+            world.get_state_world(8, 300, 8),
+            "même résultat de remplissage"
+        );
+        let t1 = std::time::Instant::now();
+        for _ in 0..iterations {
+            let _ = ice_and_snow_tick(&mut world, &mut rng);
+        }
+        let snow = t1.elapsed().as_secs_f64() * 1000.0;
+        set_raining(false);
+        println!(
+            "[METEO] {iterations} ticks : précipitation avant={:.3} ms/tick → après={:.3} ms/tick ; neige/glace après={:.3} ms/tick (rng={rng})",
+            old_precip / iterations as f64,
+            precip / iterations as f64,
+            snow / iterations as f64
+        );
+    }
 }
 
 /// `ServerLevel.tickChunk` — phase `iceandsnow` : un échantillon 1/16 par chunk
@@ -1490,27 +1661,17 @@ pub fn ice_and_snow_tick(
         let Some(arc) = world.get_chunk(key.0, key.1) else {
             continue;
         };
-        let mut ground: Option<i32> = None;
-        {
+        let ground: Option<i32> = {
             let Ok(chunk) = arc.lock() else {
                 continue;
             };
             // `Heightmap.Types.MOTION_BLOCKING` : blocs **solides** ou fluides
             // uniquement (le feu, les plantes, la neige fine ne bloquent pas).
-            for y in (0..CHUNK_SIZE_Y).rev() {
-                let b = chunk.get_block(lx as usize, y, lz as usize);
-                if b == BLOCK_AIR {
-                    continue;
-                }
-                let solid = crate::minecraft_data::collision_boxes(b)
-                    .map(|boxes| !boxes.is_empty())
-                    .unwrap_or(false);
-                if solid || crate::minecraft_data::is_fluid(b) {
-                    ground = Some(y as i32);
-                    break;
-                }
-            }
-        }
+            // Saute les sections 16³ vides (air au-dessus du relief).
+            chunk
+                .highest_motion_blocking_y(lx as usize, lz as usize)
+                .map(|y| y as i32)
+        };
         let Some(gy) = ground else {
             continue;
         };

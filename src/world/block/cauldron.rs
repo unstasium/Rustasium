@@ -77,13 +77,66 @@ fn id(name: &str) -> Option<u16> {
     crate::minecraft_data::id_by_name(name)
 }
 
+/// Table dense `bloc -> chaudron ?` (4 blocs sur ~1 000) : `is_cauldron` est
+/// interrogé par voxel lors des balayages et par `set_state` pour invalider
+/// le cache de positions ; sans table, chaque appel ferait une recherche de
+/// nom de bloc (`block_name` + comparaison de chaînes).
+fn cauldron_table() -> Option<&'static [bool]> {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<Option<Box<[bool]>>> = OnceLock::new();
+    if !is_installed() {
+        return None;
+    }
+    TABLE
+        .get_or_init(|| {
+            let count = crate::minecraft_data::block_count();
+            if count == 0 {
+                return None;
+            }
+            Some(
+                (0..count)
+                    .map(|b| {
+                        matches!(
+                            crate::minecraft_data::block_name(b as u16),
+                            "cauldron"
+                                | "water_cauldron"
+                                | "lava_cauldron"
+                                | "powder_snow_cauldron"
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .as_deref()
+}
+
 /// Vrai si `block` est un chaudron (vide ou rempli).
+#[inline]
 pub fn is_cauldron(block: u16) -> bool {
-    is_installed()
-        && matches!(
-            crate::minecraft_data::block_name(block),
-            "cauldron" | "water_cauldron" | "lava_cauldron" | "powder_snow_cauldron"
-        )
+    cauldron_table()
+        .and_then(|table| table.get(block as usize))
+        .copied()
+        .unwrap_or(false)
+}
+
+/// IDs (triés) des quatre blocs de chaudron Vanilla. Utilisé par les
+/// balayages groupés (`Chunk::cauldron_positions`, précipitation) pour
+/// filtrer la palette sans parcourir les noms par voxel.
+pub fn block_ids() -> &'static [u16] {
+    use std::sync::OnceLock;
+    static IDS: OnceLock<Vec<u16>> = OnceLock::new();
+    if !is_installed() {
+        return &[];
+    }
+    IDS.get_or_init(|| {
+        let mut ids: Vec<u16> = ["cauldron", "water_cauldron", "lava_cauldron", "powder_snow_cauldron"]
+            .into_iter()
+            .filter_map(crate::minecraft_data::id_by_name)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    })
 }
 
 /// Type de chaudron d'un état.

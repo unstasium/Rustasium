@@ -337,41 +337,44 @@ pub fn precipitation_tick(world: &mut World, rng: &mut u32) -> Vec<ChunkKey> {
     if !is_installed() || !environment::is_raining() {
         return Vec::new();
     }
+    let cauldron_ids = cauldron::block_ids();
+    if cauldron_ids.is_empty() {
+        return Vec::new();
+    }
     let mut dirty: Vec<ChunkKey> = Vec::new();
-    let mut keys: Vec<ChunkKey> = world.chunks.keys().copied().collect();
-    keys.sort_unstable();
-    for key in keys {
-        let Some(arc) = world.get_chunk(key.0, key.1) else {
-            continue;
-        };
+    // Ne retenir que les chunks dont la palette contient un chaudron (filtre
+    // O(palette)), puis trier ces seules clés : l'ordre des tirages RNG reste
+    // exactement l'ordre trié de Vanilla, sans trier tous les chunks chargés.
+    let mut keys: Vec<_> = world
+        .chunks
+        .iter()
+        .filter(|(_, arc)| {
+            arc.lock()
+                .map(|chunk| chunk.contains_any_block_ids(cauldron_ids))
+                .unwrap_or(false)
+        })
+        .map(|(&key, arc)| (key, std::sync::Arc::clone(arc)))
+        .collect();
+    keys.sort_unstable_by_key(|(key, _)| *key);
+    for (key, arc) in keys {
+        // Positions en cache dans le chunk (invalidées à chaque pose/retrait
+        // de chaudron) : les ticks de pluie ne re-scannent plus les 98 304
+        // voxels du chunk.
         let positions: Vec<(i32, i32, i32)> = {
-            let Ok(chunk) = arc.lock() else {
+            let Ok(mut chunk) = arc.lock() else {
                 continue;
             };
-            let has = crate::minecraft_data::id_by_name("cauldron")
-                .into_iter()
-                .chain(crate::minecraft_data::id_by_name("water_cauldron"))
-                .chain(crate::minecraft_data::id_by_name("lava_cauldron"))
-                .chain(crate::minecraft_data::id_by_name("powder_snow_cauldron"))
-                .any(|id| chunk.contains_block(id));
-            if !has {
-                continue;
-            }
-            let mut out = Vec::new();
-            for y in 0..CHUNK_SIZE_Y {
-                for z in 0..CHUNK_SIZE_Z {
-                    for x in 0..CHUNK_SIZE_X {
-                        if cauldron::is_cauldron(chunk.get_block(x, y, z)) {
-                            out.push((
-                                key.0 * CHUNK_SIZE_X as i32 + x as i32,
-                                y as i32,
-                                key.1 * CHUNK_SIZE_Z as i32 + z as i32,
-                            ));
-                        }
-                    }
-                }
-            }
-            out
+            chunk
+                .cauldron_positions()
+                .iter()
+                .map(|&(x, y, z)| {
+                    (
+                        key.0 * CHUNK_SIZE_X as i32 + x as i32,
+                        y as i32,
+                        key.1 * CHUNK_SIZE_Z as i32 + z as i32,
+                    )
+                })
+                .collect()
         };
         for pos in positions {
             for key in cauldron::handle_precipitation(world, pos, rng) {
