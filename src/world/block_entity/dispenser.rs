@@ -3490,10 +3490,10 @@ fn pitcher_lower_half(world: &World, pos: Pos, state: u16) -> Option<(Pos, u16)>
     }
 }
 
-/// `PitcherCropBlock.sufficientLight` : `getRawBrightness >= 8 ||
-/// canSeeSky(pos)` (lumière approchée du moteur, comme `sapling`).
+/// `PitcherCropBlock.sufficientLight` : `getRawBrightness(pos, 0) >= 8 ||
+/// canSeeSky(pos)` (lumière réelle du moteur, repli ciel/heure non éclairé).
 fn pitcher_sufficient_light(world: &World, pos: Pos) -> bool {
-    if crate::world::block::environment::light_at(world, pos) >= 8 {
+    if crate::world::block::environment::raw_brightness_at(world, pos) >= 8 {
         return true;
     }
     // `canSeeSky(pos)` : aucune obstruction au-dessus dans la colonne.

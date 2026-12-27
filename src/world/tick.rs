@@ -1654,8 +1654,9 @@ mod tests {
         assert!(dirty.contains(&key), "le chunk est renvoyé sale");
     }
 
-    /// Random ticks **monde** : la glace à ciel ouvert fond en eau au jour
-    /// (lumière approchée 15 > 11).
+    /// Random ticks **monde** : la glace près d'une source de lumière de bloc
+    /// fond en eau (Vanilla : `blockLight > 11 - getLightBlock`, pas le
+    /// soleil).
     #[test]
     fn random_tick_monde_glace_fond() {
         data();
@@ -1666,6 +1667,10 @@ mod tests {
         let ice = crate::minecraft_data::id_by_name("ice").expect("ice");
         // Section haute (au-dessus du terrain généré) : ciel ouvert.
         fill_section(&world, key, crate::world::block::default_state(ice), 19);
+        // Torche juste sous la section : lumière de bloc 13 sur la glace.
+        let torch = crate::minecraft_data::id_by_name("torch").expect("torch");
+        world.set_block_world(8, 303, 8, torch);
+        world.flush_light();
         world.set_random_tick_speed(64);
         let before = count_block_name(&world, key, "water");
 

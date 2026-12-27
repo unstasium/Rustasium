@@ -76,7 +76,7 @@ use crate::world::gen::rng::Rng;
 use crate::world::tick::Pos;
 use crate::world::world::{ChunkKey, World};
 
-use super::environment::light_at;
+use super::environment::max_local_raw_brightness;
 
 /// Pousses classiques (`SaplingBlock`) : `stage` 0/1.
 const SAPLING_NAMES: &[&str] = &[
@@ -305,10 +305,11 @@ pub fn random_tick(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<ChunkKey> 
         mangrove_random_tick(world, pos, state, rng, &mut dirty);
         return dirty;
     }
-    // `getMaxLocalRawBrightness(above) >= 9 && random.nextInt(7) == 0` : la
-    // lumière est approchée à la position de la pousse (un bloc plein
-    // au-dessus occulte le ciel → 0, comme Vanilla).
-    if light_at(world, pos) < 9 || rand_int(rng, 7) != 0 {
+    // `getMaxLocalRawBrightness(pos.above()) >= 9 && random.nextInt(7) == 0`
+    // (lumière réelle du moteur, repli ciel/heure pour un chunk non éclairé).
+    if max_local_raw_brightness(world, (pos.0, pos.1 + 1, pos.2)) < 9
+        || rand_int(rng, 7) != 0
+    {
         return dirty;
     }
     if property(state, "stage") != Some("1") {

@@ -21,13 +21,20 @@
 //     lumière au-dessus est ≥ 9, 4 tentatives d'extension sur une terre
 //     voisine (offsets `rand(3)-1, rand(5)-3, rand(3)-1`).
 //
-// **Lumière approchée (pas de light engine)** : le moteur n'a ni skylight ni
-// block light. La lumière est approchée par « colonne ouverte au ciel +
-// heure du jour » ([`light_at`]) : 15 le jour, 4 la nuit, 0 sous un bloc
-// occultant ou dans une dimension sans ciel. Vanilla lit la **block light**
-// (`LightLayer.BLOCK`) pour la fonte — l'approximation par ciel visible +
-// heure du jour est documentée (elle rend la fonte diurne, pas la fonte à la
-// torche) ; `getLightBlock` de la glace est pris à 0.
+// **Lumière réelle** (moteur `world::light`) : les random ticks lisent la
+// lumière du chunk quand elle est initialisée (`Chunk::light_init`) :
+//   · `IceBlock.randomTick` / `SnowLayerBlock.randomTick` lisent la
+//     **block light** (`LightLayer.BLOCK`) — la glace fond si
+//     `blockLight > 11 - getLightBlock` (filtre d'état) et la neige si
+//     `blockLight > 11` (Vanilla ne fond pas au soleil) ;
+//   · `SpreadingSnowyDirtBlock` / `SaplingBlock` lisent
+//     `getMaxLocalRawBrightness` (max(blockLight, skyLight − skyDarken)) et
+//     `CropBlock`/`StemBlock`/`Bamboo`/baies `getRawBrightness(pos, 0)` ;
+//   · `canBeGrass` exige seulement que le bloc au-dessus ne soit pas un
+//     occultant plein (`getLightBlockInto < 15`), pas un ciel dégagé.
+// Repli documenté pour les chunks non éclairés (tests, chargement partiel) :
+// lumière du ciel approchée « colonne ouverte au ciel + heure du jour »
+// (15 jour, 4 nuit, 0 sous un bloc occultant), block light 0.
 //
 // **Météo / horloge** : `World` ne porte ni heure ni météo (elles vivent dans
 // la boucle de jeu) ; l'état est **thread-local** ([`set_daytime`],
@@ -367,20 +374,75 @@ pub fn sky_open(world: &World, pos: Pos) -> bool {
     true
 }
 
-/// Lumière approchée à `pos` (0..15) : ciel visible + heure du jour, la
-/// lumière des blocs (torches) n'étant pas modélisée.
-pub fn light_at(world: &World, pos: Pos) -> u8 {
-    if !world.dimension.has_skylight() {
-        return 0;
-    }
-    if !sky_open(world, pos) {
-        return 0;
-    }
+/// Vrai si la lumière du chunk contenant `pos` est déjà initialisée
+/// (`Chunk::light_init`). Sinon les accesseurs retombent sur l'approximation
+/// de repli documentée de ce module.
+fn chunk_light_ready(world: &World, pos: Pos) -> bool {
+    let cx = pos.0.div_euclid(16);
+    let cz = pos.2.div_euclid(16);
+    let Some(arc) = world.get_chunk(cx, cz) else {
+        return false;
+    };
+    let ready = match arc.lock() {
+        Ok(chunk) => chunk.light_init(),
+        Err(_) => false,
+    };
+    ready
+}
+
+/// `Level.getSkyDarken()` approché par le drapeau jour/nuit (`set_daytime`) :
+/// 0 le jour, 11 la nuit (le ciel de 15 tombe alors à 4).
+pub fn sky_darken() -> u8 {
     if daytime() {
-        15
+        0
     } else {
-        4
+        11
     }
+}
+
+/// `Level.getBrightness(LightLayer.BLOCK, pos)` : lumière des blocs (0..15)
+/// lue dans le moteur de lumière ; 0 tant que le chunk n'est pas éclairé.
+pub fn block_light_at(world: &World, pos: Pos) -> u8 {
+    if !chunk_light_ready(world, pos) {
+        return 0;
+    }
+    crate::world::chunk::light::block_light_of(world.get_light_world(pos.0, pos.1, pos.2))
+}
+
+/// `Level.getBrightness(LightLayer.SKY, pos)` : lumière du ciel (0..15).
+/// Repli non éclairé : 15 si la dimension a un ciel et que la colonne est
+/// ouverte au ciel, 0 sinon.
+pub fn sky_light_at(world: &World, pos: Pos) -> u8 {
+    if chunk_light_ready(world, pos) {
+        return crate::world::chunk::light::sky_light_of(
+            world.get_light_world(pos.0, pos.1, pos.2),
+        );
+    }
+    if !world.dimension.has_skylight()
+        || blocks_sky(world.get_block_world(pos.0, pos.1, pos.2))
+        || !sky_open(world, pos)
+    {
+        return 0;
+    }
+    15
+}
+
+/// `LevelReader.getRawBrightness(pos, 0)` : max(lumière des blocs, lumière du
+/// ciel sans assombrissement).
+pub fn raw_brightness_at(world: &World, pos: Pos) -> u8 {
+    block_light_at(world, pos).max(sky_light_at(world, pos))
+}
+
+/// `LevelReader.getMaxLocalRawBrightness(pos)` :
+/// `getRawBrightness(pos, getSkyDarken())` = max(bloc, ciel − assombrissement).
+pub fn max_local_raw_brightness(world: &World, pos: Pos) -> u8 {
+    let sky = sky_light_at(world, pos).saturating_sub(sky_darken());
+    block_light_at(world, pos).max(sky)
+}
+
+/// Ancien nom de [`max_local_raw_brightness`] (compatibilité des appelants).
+pub fn light_at(world: &World, pos: Pos) -> u8 {
+    max_local_raw_brightness(world, pos)
 }
 
 // ─────────────────────────── Blocs et pré-filtre ─────────────────────────────
@@ -457,8 +519,10 @@ pub fn melt_ice(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     if block_of_state(state) != ice_block() {
         return dirty;
     }
-    // `getLightBlock` de la glace = 0 (bloc translucide).
-    if light_at(world, pos) > 11 {
+    // `IceBlock.randomTick` : `getBrightness(LightLayer.BLOCK, pos) >
+    // 11 - state.getLightBlock(level, pos)`.
+    let filter = crate::world::chunk::light::state_light_filter(state);
+    if block_light_at(world, pos) > 11u8.saturating_sub(filter) {
         if world.dimension == crate::world::gen::dimension::Dimension::Nether {
             edit_world(world, pos, crate::world::chunk::BLOCK_AIR, &mut dirty);
         } else {
@@ -481,7 +545,10 @@ pub fn melt_snow(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     if block_of_state(state) != snow_block() {
         return dirty;
     }
-    if light_at(world, pos) > 11 {
+    // `SnowLayerBlock.randomTick` : `getBrightness(LightLayer.BLOCK, pos) > 11`
+    // puis `dropResources(state, pos)` avant le retrait.
+    if block_light_at(world, pos) > 11 {
+        world.pending_piston_drops.push((pos, state));
         edit_world(world, pos, crate::world::chunk::BLOCK_AIR, &mut dirty);
     }
     dirty
@@ -678,7 +745,10 @@ fn can_be_grass(world: &World, pos: Pos) -> bool {
     if fluid_of_state(state) == Some(FluidKind::Water) && state_amount(state) == 8 {
         return false;
     }
-    light_at(world, pos) >= 4
+    // `LightEngine.getLightBlockInto(..., UP, aboveState.getLightBlock)` :
+    // l'occultation pleine du bloc au-dessus (filtre 15) tue l'herbe ; un sol
+    // sombre sous un toit mais dégagé au-dessus la laisse vivre.
+    crate::world::chunk::light::state_light_filter(state) < 15
 }
 
 /// `canPropagate` : `canBeGrass` sur la cible et pas d'eau (même partielle)
@@ -707,7 +777,7 @@ pub fn tick_grass(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<ChunkKey> {
         return dirty;
     }
     let above = (pos.0, pos.1 + 1, pos.2);
-    if light_at(world, above) >= 9 {
+    if max_local_raw_brightness(world, above) >= 9 {
         for _ in 0..4 {
             let dx = rand_int(rng, 3) as i32 - 1;
             let dy = rand_int(rng, 5) as i32 - 3;
@@ -738,7 +808,8 @@ mod tests {
     use super::*;
     use crate::world::block::{random_tick_dispatch, state_with, RandomTickKind};
     use crate::world::chunk::{
-        Chunk, BLOCK_AIR, BLOCK_OAK_LEAVES, BLOCK_SNOW, BLOCK_STONE, BLOCK_WATER, BLOCK_WHEAT,
+        Chunk, BLOCK_AIR, BLOCK_OAK_LEAVES, BLOCK_SNOW, BLOCK_STONE, BLOCK_TORCH, BLOCK_WATER,
+        BLOCK_WHEAT,
     };
     use crate::world::fluid::fluid_source_state;
     use std::sync::{Arc, Mutex};
@@ -820,38 +891,47 @@ mod tests {
         assert_eq!(world.get_block_world(8, 300, 8), farmland_block());
     }
 
-    /// La glace fond au random tick quand le ciel est visible et qu'il fait
-    /// jour (lumière 15 > 11), pas la nuit ni sous un toit.
+    /// `IceBlock.randomTick` : la glace fond à la **lumière de bloc**
+    /// (`blockLight > 11 - getLightBlock`), pas au soleil ; la nuit ou sous
+    /// un toit sans source, elle reste.
     #[test]
-    fn glace_fond_au_jour_pas_la_nuit() {
+    fn glace_fond_a_la_lumiere_de_bloc_et_pas_au_soleil() {
         data();
         set_daytime(true);
         set_raining(false);
+        // Jour, ciel dégagé, aucune source : pas de fonte (Vanilla).
         let mut world = empty_world(1);
+        world.flush_light();
         world.set_block_world(8, 299, 8, BLOCK_STONE);
         world.set_state_world(8, 300, 8, ice_state());
+        assert!(random_tick(&mut world, (8, 300, 8), &mut 7).is_empty());
+        assert_eq!(world.get_block_world(8, 300, 8), ice_block());
+
+        // Nuit sans source : pas de fonte non plus.
+        set_daytime(false);
+        let mut world = empty_world(2);
+        world.flush_light();
+        world.set_block_world(8, 299, 8, BLOCK_STONE);
+        world.set_state_world(8, 300, 8, ice_state());
+        assert!(random_tick(&mut world, (8, 300, 8), &mut 7).is_empty());
+        set_daytime(true);
+
+        // Torche voisine (lumière de bloc 13 > 11) : la glace fond en eau
+        // source.
+        let mut world = empty_world(3);
+        world.flush_light();
+        world.set_block_world(8, 299, 8, BLOCK_STONE);
+        world.set_state_world(8, 300, 8, ice_state());
+        world.set_block_world(8, 300, 9, BLOCK_TORCH);
         let dirty = random_tick(&mut world, (8, 300, 8), &mut 7);
         assert_eq!(dirty, vec![(0, 0)]);
         let state = world.get_state_world(8, 300, 8);
         assert_eq!(fluid_of_state(state), Some(FluidKind::Water), "eau");
         assert_eq!(state_amount(state), 8, "eau source (level 0)");
 
-        // Nuit : lumière 4 → pas de fonte.
-        set_daytime(false);
-        let mut world = empty_world(2);
-        world.set_block_world(8, 299, 8, BLOCK_STONE);
-        world.set_state_world(8, 300, 8, ice_state());
-        assert!(random_tick(&mut world, (8, 300, 8), &mut 7).is_empty());
-        assert_eq!(world.get_block_world(8, 300, 8), ice_block());
-        set_daytime(true);
-    }
-
-    /// Glace sous un toit : le ciel est masqué → pas de fonte.
-    #[test]
-    fn glace_sous_un_toit_ne_fond_pas() {
-        data();
-        set_daytime(true);
-        let mut world = empty_world(3);
+        // Sous un toit sans source : pas de fonte.
+        let mut world = empty_world(4);
+        world.flush_light();
         world.set_block_world(8, 299, 8, BLOCK_STONE);
         world.set_state_world(8, 300, 8, ice_state());
         world.set_block_world(8, 301, 8, BLOCK_STONE);
@@ -859,24 +939,37 @@ mod tests {
         assert_eq!(world.get_block_world(8, 300, 8), ice_block());
     }
 
-    /// La neige disparaît au jour, reste la nuit.
+    /// `SnowLayerBlock.randomTick` : la neige ne fond qu'à la lumière de bloc
+    /// > 11 (pas au soleil), avec dépôt du butin (`dropResources`) au
+    /// retrait.
     #[test]
-    fn neige_fond_au_jour() {
+    fn neige_fond_a_la_lumiere_de_bloc_et_pas_au_soleil() {
         data();
         set_daytime(true);
-        let mut world = empty_world(4);
-        world.set_block_world(8, 299, 8, BLOCK_STONE);
         let snow = state_with(BLOCK_SNOW, &[("layers", "3")]).unwrap();
-        world.set_state_world(8, 300, 8, snow);
-        assert_eq!(random_tick(&mut world, (8, 300, 8), &mut 7), vec![(0, 0)]);
-        assert_eq!(world.get_block_world(8, 300, 8), BLOCK_AIR);
-
-        set_daytime(false);
-        let mut world = empty_world(5);
+        // Jour sans source : reste.
+        let mut world = empty_world(4);
+        world.flush_light();
         world.set_block_world(8, 299, 8, BLOCK_STONE);
         world.set_state_world(8, 300, 8, snow);
         assert!(random_tick(&mut world, (8, 300, 8), &mut 7).is_empty());
         assert_eq!(world.get_block_world(8, 300, 8), BLOCK_SNOW);
+
+        // Torche voisine : fond et pousse le butin (butin en attente).
+        let mut world = empty_world(5);
+        world.flush_light();
+        world.set_block_world(8, 299, 8, BLOCK_STONE);
+        world.set_state_world(8, 300, 8, snow);
+        world.set_block_world(8, 300, 9, BLOCK_TORCH);
+        assert_eq!(random_tick(&mut world, (8, 300, 8), &mut 7), vec![(0, 0)]);
+        assert_eq!(world.get_block_world(8, 300, 8), BLOCK_AIR);
+        assert!(
+            world
+                .pending_piston_drops
+                .iter()
+                .any(|(p, st)| *p == (8, 300, 8) && *st == snow),
+            "dropResources de la couche de neige"
+        );
         set_daytime(true);
     }
 

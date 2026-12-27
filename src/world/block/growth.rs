@@ -117,7 +117,7 @@ pub trait GrowthView {
     fn state_at(&self, pos: Pos) -> u16;
 
     /// Lumière brute au-dessus de `pos` (`getRawBrightness`) : 15 par défaut,
-    /// 0..15 dans [`World`] via [`super::environment::light_at`].
+    /// 0..15 dans [`World`] via [`super::environment::raw_brightness_at`].
     fn brightness_at(&self, _pos: Pos) -> u8 {
         15
     }
@@ -160,7 +160,7 @@ impl GrowthView for World {
     }
 
     fn brightness_at(&self, pos: Pos) -> u8 {
-        super::environment::light_at(self, pos)
+        super::environment::raw_brightness_at(self, pos)
     }
 
     fn min_build_height(&self) -> i32 {

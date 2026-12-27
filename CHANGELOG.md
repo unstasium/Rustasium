@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Environnement : random ticks sur la lumière réelle du moteur
+- **Lumière réelle** (`world/block/environment.rs`) : `block_light_at`,
+  `sky_light_at`, `raw_brightness_at` et `max_local_raw_brightness` lisent le
+  moteur `world::light` (packed `sky<<4|block`) quand le chunk est éclairé
+  (`Chunk::light_init`), avec repli documenté « colonne ouverte au ciel +
+  heure du jour » (15 jour / 4 nuit, 0 sous un occultant) pour les chunks non
+  éclairés.
+- **Glace / neige fidèles** : `IceBlock.randomTick` fond à la **lumière de
+  bloc** (`blockLight > 11 - getLightBlock`, filtre d'état
+  `state_light_filter`) et non plus au soleil ; `SnowLayerBlock.randomTick`
+  fond si `blockLight > 11` avec dépôt du butin (`dropResources` →
+  `World::pending_piston_drops`) avant retrait ; la glace ne fond plus au jour
+  sans source et fond près d'une torche.
+- **Végétation** : `canBeGrass` ne tue plus l'herbe sous un toit mais dégagée
+  au-dessus (seule l'occultation pleine du bloc au-dessus compte,
+  `state_light_filter < 15`) ; l'extension herbe/mycelium, les pousses
+  (`SaplingBlock`, position au-dessus), la croissance des cultures/tiges
+  (`GrowthView::brightness_at`) et `PitcherCropBlock.sufficientLight` lisent
+  la lumière réelle (`getMaxLocalRawBrightness` / `getRawBrightness(pos, 0)`).
+- **Tests** : `glace_fond_a_la_lumiere_de_bloc_et_pas_au_soleil`,
+  `neige_fond_a_la_lumiere_de_bloc_et_pas_au_soleil` (jour sans fonte, torche
+  → eau/air + butin, toit), `random_tick_monde_glace_fond` (torche + flush) ;
+  `environment` 13 verts, `sapling` 16 verts, `growth` 17 verts, `tick` 20
+  verts, `dispenser` 49 verts.
+
 ### Moteur : accès aux blocs/états/lumière sans divisions ni bornes redondantes
 - **Décomposition rapide des coordonnées** (`world/world.rs`,
   `chunk_local_16`) : `get_state_world`, `get_block_world`, `get_light_world`,
