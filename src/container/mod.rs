@@ -36,6 +36,7 @@ pub mod recipe;
 pub mod recipe_book;
 pub mod shield;
 pub mod smithing;
+pub mod special_recipes;
 pub mod stations;
 pub mod stonecutter;
 pub mod suspicious_stew;
@@ -749,8 +750,13 @@ pub struct Container {
     /// Résultat de craft courant (id de bloc, quantité) — `None` si aucun.
     pub result: Option<ItemStack>,
     /// Métadonnées du résultat de craft (décoration de bouclier : `Patterns`
-    /// + `Base`). `None` pour les recettes ordinaires.
+    /// + `Base`, recettes spéciales : NBT du résultat). `None` pour les
+    /// recettes ordinaires.
     pub result_meta: Option<ItemMeta>,
+    /// Restes rendus dans la grille par la recette courante
+    /// (`Recipe.getRemainingItems` → `ResultSlot.onTake`) : `(case, pile, NBT)`.
+    /// Utilisé par la duplication de bannière et la copie de livre écrit.
+    pub craft_remaining: Vec<(usize, ItemStack, Option<ItemMeta>)>,
     /// Fourneau : slots + valeurs de cuisson (`ContainerKind::Furnace`).
     pub furnace: FurnaceState,
     /// Métadonnées latérales des slots du fourneau.
@@ -900,6 +906,7 @@ impl Container {
             cursor_meta: None,
             result: None,
             result_meta: None,
+            craft_remaining: Vec::new(),
             furnace: FurnaceState::new(kind.furnace_kind().unwrap_or_default()),
             furnace_meta: std::array::from_fn(|_| None),
             furnace_pos: None,
@@ -1419,6 +1426,7 @@ impl Container {
     /// Recalcule le résultat de craft à partir de la grille (équivalent `slotsChanged`).
     /// Sans effet pour les fenêtres sans grille (fourneau, coffre, hopper).
     pub fn refresh(&mut self) {
+        self.craft_remaining.clear();
         if let Some(merchant) = &mut self.merchant {
             merchant.refresh();
             self.result = None;
@@ -1467,6 +1475,17 @@ impl Container {
         if let Some(pot) = crate::container::decorated_pot::match_decorated_pot(&cells, d) {
             self.result = Some(pot.stack);
             self.result_meta = Some(pot.meta);
+            return;
+        }
+        // Recettes spéciales Vanilla (`CustomRecipe`) : teinture d'armure,
+        // duplication de bannière, copie de livre, feux d'artifice, cartes,
+        // réparation, coloration de boîte de shulker, flèches imprégnées.
+        if let Some(special) = crate::container::special_recipes::match_special_recipe(
+            &cells, &metas, d,
+        ) {
+            self.result = Some(special.stack);
+            self.result_meta = special.meta;
+            self.craft_remaining = special.remaining;
             return;
         }
         self.result = crate::minecraft_data::match_any_crafting(&cells, d).map(|r| r.to_stack());
@@ -2304,13 +2323,13 @@ impl Container {
         } else {
             self.cursor.count += take;
         }
-        // Décoration de bouclier : le NBT (`BlockEntityTag.Patterns` + `Base`)
+        // NBT du résultat (bouclier décoré, recettes spéciales) : il
         // accompagne la pile prise. Les recettes ordinaires n'en produisent pas.
         if let Some(meta) = self.result_meta.clone() {
             self.cursor_meta = Some(meta);
         }
 
-        self.consume_craft_ingredients();
+        self.consume_craft_ingredients(inv);
         self.refresh();
         // Obtenir l'item crafté débloque les recettes qui l'utilisent comme
         // ingrédient (`ServerRecipeBook`, acquisition).
@@ -2363,8 +2382,14 @@ impl Container {
         std::mem::take(&mut self.pending_xp)
     }
 
-    /// Consomme un ingrédient par case non vide de la grille (`ResultSlot.onTake`).
-    fn consume_craft_ingredients(&mut self) {
+    /// Consomme un ingrédient par case non vide de la grille (`ResultSlot.onTake`)
+    /// puis réapplique les restes de la recette (`getRemainingItems`) :
+    ///   · case vide après consommation → le reste y est posé ;
+    ///   · même item et mêmes métadonnées que ce qui reste → compteurs cumulés ;
+    ///   · sinon le reste part dans l'inventaire du joueur (écart documenté :
+    ///     l'excédent d'un inventaire plein n'est pas jeté au sol ici).
+    fn consume_craft_ingredients(&mut self, inv: &mut Inventory) {
+        let remaining = std::mem::take(&mut self.craft_remaining);
         for i in 0..self.grid_len() {
             let s = &mut self.grid[i];
             if !s.is_empty() {
@@ -2372,6 +2397,21 @@ impl Container {
                 if s.count == 0 {
                     *s = ItemStack::EMPTY;
                 }
+            }
+        }
+        for (i, rem, rem_meta) in remaining {
+            if i >= self.grid_len() || rem.is_empty() {
+                continue;
+            }
+            if self.grid[i].is_empty() {
+                self.grid[i] = rem;
+                self.grid_meta[i] = rem_meta;
+            } else if self.grid[i].same_kind(rem)
+                && self.grid_meta[i].as_ref() == rem_meta.as_ref()
+            {
+                self.grid[i].count = self.grid[i].count.saturating_add(rem.count);
+            } else {
+                let _ = inv.add_stack_with_meta_remainder(rem, rem_meta);
             }
         }
     }
@@ -2669,7 +2709,7 @@ impl Container {
                 recipe_book::note_stack(result);
             }
             self.clear_ghost();
-            self.consume_craft_ingredients();
+            self.consume_craft_ingredients(inv);
         }
         if self.kind.grid_dim() > 0 {
             self.refresh();
@@ -2694,7 +2734,7 @@ impl Container {
             inv.slots[slot] = result;
             inv.set_meta(slot, Some(meta));
             recipe_book::note_stack(result);
-            self.consume_craft_ingredients();
+            self.consume_craft_ingredients(inv);
             self.refresh();
             return true;
         }
@@ -2714,7 +2754,7 @@ impl Container {
                 inv.slots[*i] = stacks[k];
             }
             recipe_book::note_stack(result);
-            self.consume_craft_ingredients();
+            self.consume_craft_ingredients(inv);
             self.refresh();
             crafted = true;
         }
@@ -2788,7 +2828,7 @@ impl Container {
                     }
                     recipe_book::note_stack(slot_stack);
                     self.clear_ghost();
-                    self.consume_craft_ingredients();
+                    self.consume_craft_ingredients(inv);
                     self.refresh();
                 }
             }
@@ -5817,6 +5857,70 @@ mod tests {
         assert_eq!(llama.variants.llama_decor, None);
         assert_eq!(llama.horse_storage.len(), 9);
         assert_eq!(llama.horse_storage[2].count, 4);
+    }
+
+    /// Recettes spéciales intégrées à la grille 2×2 / 3×3 : les restes
+    /// (`getRemainingItems`) sont rendus dans la grille après la prise.
+    #[test]
+    fn recettes_speciales_duplication_banniere_et_copie_livre() {
+        if !crate::minecraft_data::init() {
+            return;
+        }
+        use crate::minecraft_data::BannerPatternInstance;
+        let mut inv = Inventory::default();
+        let mut c = Container::new(ContainerKind::Crafting);
+        let red_banner = ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("red_banner").unwrap(),
+            1,
+        );
+        c.grid[0] = red_banner;
+        c.grid[1] = red_banner;
+        c.grid_meta[0] = Some(ItemMeta {
+            patterns: vec![BannerPatternInstance::new("cre", 15)],
+            ..ItemMeta::default()
+        });
+        c.refresh();
+        assert_eq!(c.result.map(|s| s.id), Some(red_banner.id));
+        assert_eq!(c.result_meta.as_ref().unwrap().patterns.len(), 1);
+        c.click(SlotRef::Result, false, &mut inv);
+        assert_eq!(c.cursor.same_kind(red_banner), true);
+        assert_eq!(c.cursor.count, 1);
+        assert_eq!(
+            c.cursor_meta.as_ref().unwrap().patterns.len(),
+            1,
+            "motifs sur le curseur"
+        );
+        assert!(!c.grid[0].is_empty(), "bannière à motifs rendue");
+        assert_eq!(c.grid_meta[0].as_ref().unwrap().patterns.len(), 1);
+        assert!(c.grid[1].is_empty(), "bannière unie consommée");
+        assert!(c.result.is_none());
+
+        // Copie de livre écrit : 2 exemplaires, génération +1, l'original reste.
+        let mut c = Container::new(ContainerKind::Crafting);
+        let written = ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("written_book").unwrap(),
+            1,
+        );
+        let writable = ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("writable_book").unwrap(),
+            1,
+        );
+        c.grid[0] = written;
+        c.grid[1] = writable;
+        c.grid[2] = writable;
+        c.grid_meta[0] = Some(ItemMeta {
+            book_title: Some("Notes".into()),
+            book_pages: vec!["p".into()],
+            ..ItemMeta::default()
+        });
+        c.refresh();
+        assert_eq!(c.result.map(|s| s.count), Some(2));
+        c.click(SlotRef::Result, false, &mut inv);
+        assert_eq!(c.cursor.count, 2);
+        assert_eq!(c.cursor_meta.as_ref().unwrap().book_generation, 1);
+        assert_eq!(c.cursor_meta.as_ref().unwrap().book_title.as_deref(), Some("Notes"));
+        assert!(!c.grid[0].is_empty(), "livre écrit original rendu");
+        assert!(c.grid[1].is_empty() && c.grid[2].is_empty());
     }
 
 }

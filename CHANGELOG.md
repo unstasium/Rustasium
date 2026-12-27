@@ -1,5 +1,41 @@
 ## [Unreleased]
 
+### Artisanat : recettes spéciales Vanilla (teinture, bannières, livres, feux d'artifice, cartes, réparation, shulker, flèches)
+- **Module `container/special_recipes.rs`** : portage fidèle des 11 recettes
+  spéciales `CustomRecipe` encore non simulées (14/14 avec bouclier, ragoût et
+  pot décoré) :
+  · `ArmorDyeRecipe` + `DyeableLeatherItem.dyeArmor` (armure en cuir et armure
+    de cheval en cuir, table diffuse exacte, moyenne pondérée par le canal max,
+    couleur existante incluse) ;
+  · `BannerDuplicateRecipe` (même couleur, ≤ 6 motifs, bannière à motifs rendue
+    dans la grille par `getRemainingItems`) ;
+  · `BookCloningRecipe` (3×3, 1 livre écrit tagué + N livres vierges → N copies
+    `generation + 1`, livre écrit original rendu, génération ≥ 2 refusée) ;
+  · `FireworkRocketRecipe` (papier + 1..3 poudres + étoiles : ×3 fusées,
+    `Flight` = poudre, explosions des étoiles dans l'ordre de la grille) ;
+  · `FireworkStarRecipe` (forme `fire_charge`/`feather`/`gold_nugget`/têtes,
+    `Trail` diamant, `Flicker` poussière lumineuse, `Colors` des teintures) ;
+  · `FireworkStarFadeRecipe` (étoile + teintures → `FadeColors`, reste copié) ;
+  · `MapCloningRecipe` (3×3, carte remplie + N cartes vierges → N+1 copies) ;
+  · `MapExtendingRecipe` (couronne de 8 papiers + carte remplie échelle < 4 non
+    d'exploration → `map_scale_direction = 1`) ;
+  · `RepairItemRecipe` (deux outils/armures identiques non empilés :
+    `damage = max − (a + b + 5 % max)`, seules les malédictions fusionnées au
+    niveau max) ;
+  · `ShulkerBoxColoring` (boîte + teinture → boîte colorée, tag/`ItemMeta`
+    recopié) ;
+  · `TippedArrowRecipe` (grille 3×3 exacte 8 flèches + potion persistante
+    centrale → 8 flèches imprégnées `Potion` + `CustomPotionEffects`).
+- **Conteneur** (`container/mod.rs`) : `Container::refresh` évalue ces recettes
+  avant le matcher générique ; nouveau champ `craft_remaining` et
+  `consume_craft_ingredients(inv)` reproduisent `ResultSlot.onTake` +
+  `getRemainingItems` (reste remis dans la case vidée, cumulé si identique,
+  sinon versé à l'inventaire). `advancement_craft_snapshot` transmet la
+  source `<recette>.json` de ces recettes à `RecipeCraftedTrigger`.
+- **Tests** : `container::special_recipes::tests` **7 passés**,
+  `container::tests::recettes_speciales_duplication_banniere_et_copie_livre`,
+  `container::` **241 passés**, `advancement` **97 passés**.
+
 ### Moteur mesher : bordures de voisins compactées sur la bande de section
 - **Fenêtre compacte** (`world/world.rs`, `world/chunk.rs`, `world/mesher/greedy.rs`,
   `world/light.rs`) : `NeighborBorders` porte `y0`/`rows` et

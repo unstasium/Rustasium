@@ -6163,6 +6163,7 @@ impl App {
         }
         let d = c.dim();
         let mut cells: [Option<ItemStack>; 9] = [None; 9];
+        let mut metas: [Option<crate::minecraft_data::ItemMeta>; 9] = std::array::from_fn(|_| None);
         let mut ingredients = Vec::new();
         let mut row = 0;
         while row < d {
@@ -6172,6 +6173,7 @@ impl App {
                 let stack = c.grid[index];
                 if !stack.is_empty() {
                     cells[row * 3 + col] = Some(stack);
+                    metas[row * 3 + col] = c.grid_meta[index].clone();
                     if let Some(snapshot) =
                         Self::advancement_item_snapshot(stack, c.grid_meta[index].as_ref())
                     {
@@ -6187,6 +6189,10 @@ impl App {
         // avec les quatre ingrédients de la croix (cases 1, 3, 5, 7).
         let source = if crate::container::decorated_pot::matches(&cells, d) {
             Some("minecraft:decorated_pot.json")
+        } else if let Some(special) =
+            crate::container::special_recipes::match_special_recipe(&cells, &metas, d)
+        {
+            Some(special.source)
         } else {
             crate::minecraft_data::match_crafting_recipe(&cells, d)
                 .map(|recipe| recipe.source.as_str())
