@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Désépawn des mobs : `Mob.checkDespawn` fidèle (distance par catégorie, `noActionTime`, Paix)
+- **`entity::mob`** : port de `Mob.checkDespawn` / `Mob.removeWhenFarAway` /
+  `Mob.requiresCustomPersistence` / `Mob.shouldDespawnInPeaceful` et des
+  surcharges 1.20.1 (`WitherBoss`, `EnderDragon`, `Raider`, `Cat`, `Ocelot`,
+  `ZombieVillager`, `AbstractFish`, `Axolotl`, `Animal`, `AbstractGolem`,
+  `Villager`, `WanderingTrader`, `Allay`, `Warden`…).
+  - Champs `Mob::no_action_time` et `Mob::world_sky_darken` ; incréments
+    `Monster.updateNoActionTime` (+2 si `getLightLevelDependentMagicValue`
+    > 0,5, surcharges Blaze/Vex), `Raider.updateNoActionTime` (+2), remise à
+    zéro par `LivingEntity.hurt`, cible joueur/golem d'un raider et
+    `Piglin.onCrossbowAttackPerformed`, `Mob.serverAiStep` (+1) ;
+  - distance de désépawn par catégorie (`MobCategory::despawn_distance` :
+    64 pour `WaterAmbient`, 128 sinon ; `no_despawn_distance` = 32), retrait
+    instantané au-delà, tirage 1/800 après 600 ticks sans action, reset sous
+    32 blocs ; persistance `PersistenceRequired`/`requiresCustomPersistence`
+    (passager, enderman porteur de bloc, poisson/axolotl sorti d'un seau,
+    raider en raid, UUID Java conservé par politique d'import) ;
+  - Paix : retrait des monstres (exceptions `Piglin`, `Hoglin`, `Shulker`,
+    `EnderDragon`, slime de taille 0) ; le Wither n'est retiré qu'en Paix
+    (sinon `noActionTime = 0`), le dragon ignore le désépawn.
+- **`app::mobs`** : `check_despawn` appelé avant le tick de chaque mob (comme
+  `ServerLevel.tickNonPassenger`), avec `sky_darken` du tick ; suppression de
+  l'ancien `spawn::despawn_far` (seuils 128/160 et 1/800 non fidèles).
+- **Écarts documentés** : jockeys poulet et patrouilles non engendrés
+  (`Chicken`/`PatrollingMonster.removeWhenFarAway` simplifiés) ; mobs à UUID
+  Java protégés ; cible golem de fer du `Raider` lue via le snapshot de tick.
+- **Tests** : `entity::spawn::tests` **29 passés** (nouveaux
+  `despawn_a_distance`, `despawn_paisible_et_exceptions`,
+  `despawn_persistance_et_surcharges`, `villageois_ne_despawn_pas`),
+  `entity::mob::tests` **256 passés** (nouveau
+  `no_action_time_increments_et_blessure`), `app::mobs::tests` **111 passés**
+  (1 ignoré).
+
 ### Moteur météo et ticks : chunks ticking de simulation, cache palette chaudron, tampon de clés
 - **`world::tick::collect_tick_chunk_keys`** : liste triée des clés à ticker —
   carré `(2·simulation_distance+1)²` autour de `simulation_center` s'il est

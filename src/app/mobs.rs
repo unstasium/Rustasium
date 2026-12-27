@@ -492,6 +492,14 @@ impl App {
         // Difficulté du monde (id Vanilla 0..3) : inaccuracy des flèches de
         // squelette (`14 − 4 × difficulté`, AbstractSkeleton.java:181).
         let difficulty = self.worlds.difficulty.min(3) as i32;
+        let player_pos = Vector3::new(player.position.x, player.position.y, player.position.z);
+        // `Level.updateSkyBrightness` : `skyDarken` 0..11 du tick, utilisé par
+        // `Monster.updateNoActionTime` et le spawn naturel.
+        let sky_darken = spawn::sky_darken_for_time(
+            self.world_time,
+            self.weather_levels.rain_level(),
+            self.weather_levels.thunder_level(),
+        );
         // Nuit Vanilla (`world_time` 12000..24000) : poussée dans l'état des
         // villageois pour qu'ils rejoignent leur lit (cf. `entity::villager`).
         let night = self.world_time.rem_euclid(24000) >= 12000;
@@ -623,6 +631,14 @@ impl App {
                 let cz = (mob.position.z.floor() as i32).div_euclid(
                     crate::world::chunk::CHUNK_SIZE_Z as i32,
                 );
+                // `ServerLevel.tickNonPassenger` → `checkDespawn` (avant le
+                // test de chunk tickable dans Vanilla) : désépawn de distance
+                // par catégorie, désépawn aléatoire 1/800 après 600 ticks sans
+                // action, et désépawn des monstres en Paix.
+                mob.check_despawn(Some(player_pos), difficulty);
+                if mob.discarded {
+                    continue;
+                }
                 // Exception : un cadavre (`is_dead`) continue son animation de
                 // mort de 20 ticks (`LivingEntity.tickDeath`) sans physique,
                 // même si son chunk n'est plus chargé — sinon le retrait
@@ -631,6 +647,7 @@ impl App {
                     continue;
                 }
                 mob.world_daytime = daytime;
+                mob.world_sky_darken = sky_darken;
                 mob.raid_active = mob.raid && any_active_raid;
                 mob.world_raining = self.weather >= 1;
                 mob.world_thundering = self.weather >= 2;
@@ -1942,7 +1959,7 @@ impl App {
                 // .award(level, position, xp)` → orbes au sol, ramassées par
                 // le joueur (`update_experience_orbs`). Bébés : 0
                 // (`shouldDropExperience`) ; slime/magma cube : `size`.
-                // Un désépawn (`spawn::despawn_far`) ne passe jamais ici : 0 XP.
+                // Un désépawn (`Mob::check_despawn`) ne passe jamais ici : 0 XP.
                 // Boss : l'XP vient de `BossEvent::Die` (évite un double crédit).
                 // `Creeper.explodeCreeper` fait `discard()` sans passer par
                 // `die()` : ni XP, ni butin, ni événement `ENTITY_DIE`.
@@ -2325,7 +2342,6 @@ impl App {
         self.inherit_new_horse_foals(mob_len_before);
 
         let player_pos = Vector3::new(player.position.x, player.position.y, player.position.z);
-        spawn::despawn_far(&mut self.mobs, player_pos, &mut rng);
 
         self.mob_spawn_cooldown -= 1;
         if spawning && self.mob_spawn_cooldown <= 0 {
@@ -2334,13 +2350,7 @@ impl App {
             let spawned_before = self.mobs.len();
             // `Level.skyDarken` (server) + `getThunderLevel(1.0)` : la lumière de
             // spawn réelle lit la lightmap du monde et ces deux valeurs.
-            let rain_level = self.weather_levels.rain_level();
             let thunder_level = self.weather_levels.get_thunder_level(1.0);
-            let sky_darken = spawn::sky_darken_for_time(
-                self.world_time,
-                rain_level,
-                self.weather_levels.thunder_level(),
-            );
             let env = spawn::SpawnEnv {
                 difficulty: self.worlds.difficulty.min(3) as u8,
                 sky_darken,
@@ -4647,7 +4657,7 @@ impl App {
     ///
     /// Appelé à chaque tick fixe par [`App::update_mobs`] : les chunks chargés
     /// en streaming alimentent la file sans blocage. Les villageois sont
-    /// persistants (`MobCategory.Misc` : `spawn::despawn_far` et la purge
+    /// persistants (`MobCategory.Misc` : `Mob::check_despawn` et la purge
     /// `doMobSpawning=false` les conservent) et ne sont jamais dupliqués : la
     /// déduplication par start vit dans [`World`]. Retourne le nombre créé.
     pub fn spawn_pending_village_villagers(&mut self) -> usize {
@@ -5365,7 +5375,7 @@ impl App {
     /// Attribue un UUID Java + un template NBT aux mobs **natifs** apparus
     /// pendant une partie Java (`/summon`, reproduction, œufs), pour qu'ils
     /// soient exportés (`new_mob_nbt`). Sans effet dans un monde natif : un UUID
-    /// Java protégerait le mob du déséspawn (`spawn::despawn_far`) et de la
+    /// Java protégerait le mob du déséspawn (`Mob::check_despawn`) et de la
     /// purge `doMobSpawning=false`.
     pub fn assign_java_uuids_to_new_mobs(&mut self) {
         if !self.is_java_world() {
@@ -10211,6 +10221,9 @@ mod tests {
         // par `do_mob_spawning_false_*` et `do_mob_spawning_reactive_*`.
         app.game_rules.set("doMobSpawning", 1);
         app.mob_spawning_purged = false;
+        // Difficulté Normal (2) : un monde chargé a cette difficulté par
+        // défaut ; en Paix (0) Vanilla retire les monstres (`Mob.checkDespawn`).
+        app.worlds.difficulty = 2;
         let mut world = World::with_seed(41);
         for cx in -3..=3 {
             for cz in -3..=3 {
@@ -10724,7 +10737,7 @@ mod tests {
         let mut app = flat_app();
         let mut rng = 3u32;
         let start = Vector3::new(400.5, 70.0, 400.5); // chunk (25, 25) non chargé
-        // UUID Java : le mob est persistant (`despawn_far` ne le retire pas),
+        // UUID Java : le mob est persistant (`Mob::check_despawn` ne le retire pas),
         // comme les entités importées/villageois de la sauvegarde du joueur.
         let mut mob = Mob::new(MobKind::Zombie, start, &mut rng);
         mob.java_uuid = Some([1, 2, 3, 4]);
@@ -11063,17 +11076,27 @@ mod tests {
         assert_eq!(orb_total(), 0, "bébé : aucune orbe");
         assert_eq!(app.worlds.experience.total, 10, "bébé : aucune XP");
 
-        // Désépawn (> 160 blocs) : retiré sans XP.
+        // Désépawn (> 128 blocs, `Mob.checkDespawn`) : un monstre est retiré
+        // sans XP ; un animal (`Animal.removeWhenFarAway` false) reste.
         let mut cow = Mob::new(MobKind::Cow, Vector3::new(p.x + 200.0, p.y, p.z), &mut rng);
         cow.health = cow.health.max(1.0);
         app.mobs.push(cow);
+        let far_zombie = Mob::new(MobKind::Zombie, Vector3::new(p.x + 200.0, p.y, p.z), &mut rng);
+        app.mobs.push(far_zombie);
         app.update_mobs();
         assert!(
-            app.mobs.iter().all(|m| m.kind != MobKind::Cow),
-            "la vache lointaine est désépawnée"
+            app.mobs
+                .iter()
+                .all(|m| m.kind != MobKind::Zombie || m.is_dead()),
+            "le zombie lointain est désépawné"
+        );
+        assert!(
+            app.mobs.iter().any(|m| m.kind == MobKind::Cow),
+            "la vache lointaine reste (Animal.removeWhenFarAway = false)"
         );
         assert_eq!(orb_total(), 0, "désépawn : aucune orbe");
         assert_eq!(app.worlds.experience.total, 10, "désépawn : aucune XP");
+        app.mobs.retain(|m| m.kind != MobKind::Cow);
 
         // Slime : XP = taille (`Slime.setSize`), pas la valeur du registre.
         let mut slime = Mob::new(MobKind::Slime, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);

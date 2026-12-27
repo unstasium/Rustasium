@@ -69,8 +69,8 @@
 // tirage 0,8 de `FloatGoal.tick`/`Swim.tick` (`float_jump`) ; `Panic` ne
 // modélise pas l'incendie/le gel ; `Avoid` ne modélise pas `canScare` de
 // `AvoidEntityGoal` (le `canScare` de `TemptGoal` chat/ocelot est porté par
-// `goal_can_continue`) ; `Wander`/`Swim` gardent la garde `on_ground`/pause
-// et l'absence de `noActionTime` ; `LookAtPlayer` porte `onlyHorizontal`
+// `goal_can_continue`) ; `Wander`/`Swim` gardent la garde `on_ground`/pause ;
+// `noActionTime` est porté (`Mob.checkDespawn`, `Monster.updateNoActionTime`) ; `LookAtPlayer` porte `onlyHorizontal`
 // (shulker) ; `FollowMob` (perroquet) suit le premier mob non-perroquet à
 // ≤ 7 blocs ;
 // `RangedBowAttackGoal`/`RangedCrossbowAttackGoal` restent hors sélecteur
@@ -4558,6 +4558,15 @@ pub struct Mob {
     /// `WalkAnimationState.speedO` : amplitude au tick précédent.
     pub prev_limb_swing_amount: f32,
     pub age_ticks: i32,
+    /// `LivingEntity.noActionTime` (1.20.1) : compteur de ticks sans action,
+    /// incrémenté par `Mob.serverAiStep` (+1) et par `Monster.updateNoActionTime`
+    /// (+2, lumière > 0,5 ; `Raider` toujours +2), remis à 0 par `hurt`, un
+    /// joueur à moins de 32 blocs ou un raid actif. Pilote le désépawn
+    /// aléatoire 1/800 après 600 ticks (`Mob.checkDespawn`).
+    pub no_action_time: i32,
+    /// `Level.skyDarken` (0..11) courant, posé par l'app avant le tick pour
+    /// `Monster.updateNoActionTime` (`getLightLevelDependentMagicValue`).
+    pub world_sky_darken: u8,
     /// `Entity.getId()` pour la parité de cadence du `Mob.serverAiStep`
     /// (`(tick du monde + id) % 2`, Mob.java:721-728). Le moteur n'a pas de
     /// compteur global d'IDs d'entités : 0 par défaut (écart documenté) ;
@@ -4753,7 +4762,7 @@ pub struct Mob {
     /// écart documenté).
     pub can_pick_up_loot: bool,
     /// `Mob.persistenceRequired` (`setPersistenceRequired`) : jamais
-    /// désépawné (`spawn::despawn_far`).
+    /// désépawné (`Mob::check_despawn`).
     pub persistence_required: bool,
     /// `Creeper.DATA_IS_POWERED` (Creeper.java:46, 181-183) : foudre.
     pub powered: bool,
@@ -7581,6 +7590,8 @@ impl Mob {
             limb_swing_amount: 0.0,
             prev_limb_swing_amount: 0.0,
             age_ticks: 0,
+            no_action_time: 0,
+            world_sky_darken: 0,
             entity_id: 0,
             uid: super::ai::entity_view::next_mob_uid(),
             rng: seed,
@@ -10094,6 +10105,9 @@ impl Mob {
         {
             return false;
         }
+        // `LivingEntity.hurt` (LivingEntity.java:1052) : toute blessure
+        // acceptée remet `noActionTime` à zéro avant le calcul des dégâts.
+        self.no_action_time = 0;
         // `LivingEntity.hurt` (l. 1077-1091) : fenêtre d'invulnérabilité.
         // `(float)invulnerableTime > 10` et source sans `BYPASSES_COOLDOWN`
         // (aucun type du moteur n'en porte : `out_of_world`/`generic_kill` ne
@@ -10795,6 +10809,9 @@ impl Mob {
             self.tick_death();
             return None;
         }
+        // `Monster.aiStep` → `updateNoActionTime` + `Mob.serverAiStep` :
+        // compteur de désépawn (avant la physique/les buts ce tick).
+        self.tick_no_action_time(world, view);
         // `LivingEntity.tick` : `oAttackAnim = attackAnim` puis
         // `LivingEntity.aiStep` → `updateSwingTime()`. Placé avant l'IA :
         // un coup déclenché par un but ce tick démarre son animation au tick
@@ -18437,11 +18454,244 @@ impl Mob {
         self.ai.carried_block = block.filter(|id| *id != BLOCK_AIR);
     }
 
-    /// `EnderMan.requiresCustomPersistence` (EnderMan.java:379-381) : un
-    /// enderman qui porte un bloc ne se désépawn pas.
+    /// `Mob.requiresCustomPersistence` (Mob.java:682-684) et ses surcharges :
+    /// passager (`isPassenger`), enderman portant un bloc
+    /// (`EnderMan.java:379-381`), poisson/axolotl sorti d'un seau
+    /// (`AbstractFish.java:50-52`, `Axolotl.java:377-379`) et raider d'un raid
+    /// actif (`Raider.java:250-252`). Écart documenté : un mob à UUID Java
+    /// (`java_uuid`, import/export) reste protégé pour ne pas perdre les
+    /// entités d'un monde importé (politique du moteur).
     pub fn requires_custom_persistence(&self) -> bool {
-        (self.kind == MobKind::Enderman && self.ai.carried_block.is_some())
+        self.ai.riding.is_some()
+            || (self.kind == MobKind::Enderman && self.ai.carried_block.is_some())
+            || (matches!(
+                self.kind,
+                MobKind::Cod
+                    | MobKind::Salmon
+                    | MobKind::TropicalFish
+                    | MobKind::Pufferfish
+                    | MobKind::Tadpole
+                    | MobKind::Axolotl
+            ) && self.from_bucket)
+            || (is_raider_kind(self.kind) && self.raid)
             || self.java_uuid.is_some()
+    }
+
+    /// `Monster` (classe Java) et non simplement la catégorie de spawn :
+    /// `Hoglin`/`Slime`/`MagmaCube`/`Shulker`/`Ghast`/`Phantom`/`EnderDragon`
+    /// n'en héritent pas (pas de `updateNoActionTime`, `shouldDespawnInPeaceful`
+    /// différent).
+    fn is_monster_class(&self) -> bool {
+        self.kind.category() == crate::entity::registry::MobCategory::Monster
+            && !matches!(
+                self.kind,
+                MobKind::Hoglin
+                    | MobKind::Slime
+                    | MobKind::MagmaCube
+                    | MobKind::Shulker
+                    | MobKind::Ghast
+                    | MobKind::Phantom
+                    | MobKind::EnderDragon
+            )
+    }
+
+    /// `Mob.shouldDespawnInPeaceful` (Mob.java:686-688) et surcharges :
+    /// `Monster` (sauf `Piglin`), `Ghast`, `Phantom`, `Wither` et les slimes de
+    /// taille > 0 (`Slime.java:116-118`). `Hoglin` (Animal), `Shulker`
+    /// (AbstractGolem), `Piglin` et `EnderDragon` renvoient faux.
+    pub fn should_despawn_in_peaceful(&self) -> bool {
+        if matches!(self.kind, MobKind::Slime | MobKind::MagmaCube) {
+            return self.size > 0;
+        }
+        self.is_monster_class()
+            && !matches!(self.kind, MobKind::Piglin)
+    }
+
+    /// `Mob.removeWhenFarAway(double)` (Mob.java:678-680) et surcharges
+    /// 1.20.1. `d2` est la distance **au carré** au joueur.
+    pub fn remove_when_far_away(&self, d2: f64) -> bool {
+        match self.kind {
+            // Animal (Animal.java:115-117) : jamais de désépawn à distance
+            // (sauf chat/ocelot/chicken/axolotl/hoglin, ci-dessous).
+            MobKind::Bee
+            | MobKind::Camel
+            | MobKind::Cow
+            | MobKind::Donkey
+            | MobKind::Fox
+            | MobKind::Frog
+            | MobKind::Goat
+            | MobKind::Horse
+            | MobKind::Llama
+            | MobKind::Mooshroom
+            | MobKind::Mule
+            | MobKind::Panda
+            | MobKind::Parrot
+            | MobKind::Pig
+            | MobKind::PolarBear
+            | MobKind::Rabbit
+            | MobKind::Sheep
+            | MobKind::SkeletonHorse
+            | MobKind::Sniffer
+            | MobKind::Strider
+            | MobKind::TraderLlama
+            | MobKind::Turtle
+            | MobKind::Wolf
+            | MobKind::ZombieHorse => false,
+            // Chicken : `isChickenJockey()` ; les jockeys zombie ne sont pas
+            // engendrés par le moteur (écart documenté), donc faux.
+            MobKind::Chicken => false,
+            // `AbstractFish.java:54-56`, `Axolotl.java:440-442` : restent
+            // si sortis d'un seau ou nommés.
+            MobKind::Cod
+            | MobKind::Salmon
+            | MobKind::TropicalFish
+            | MobKind::Pufferfish
+            | MobKind::Tadpole
+            | MobKind::Axolotl => !self.from_bucket && self.custom_name.is_none(),
+            // `Cat.java:423-425`, `Ocelot.java:125-127` : au-delà de 2400
+            // ticks pour un chat non apprivoisé / ocelot non confiant.
+            MobKind::Cat => !self.tame && self.age_ticks > 2400,
+            MobKind::Ocelot => !self.trusting && self.age_ticks > 2400,
+            // `ZombieVillager.java:162-164`.
+            MobKind::ZombieVillager => {
+                !self.is_converting()
+                    && self
+                        .zombie_conversion
+                        .as_ref()
+                        .map_or(0, |c| c.villager_xp)
+                        == 0
+            }
+            // `PatrollingMonster.java:90-92` + `Raider.java:246-248` : un
+            // raider d'un raid ne disparaît pas ; sans raid, `!patrolling`
+            // (les patrouilles ne sont pas engendrées par le moteur) → vrai.
+            MobKind::Pillager
+            | MobKind::Vindicator
+            | MobKind::Evoker
+            | MobKind::Illusioner
+            | MobKind::Witch
+            | MobKind::Ravager => self.raid && !(d2 > 16384.0),
+            // `Mob.java` défaut ; `Villager`/`WanderingTrader`/
+            // `AbstractGolem`/`Allay`/`Warden` surchargent à faux.
+            MobKind::Allay
+            | MobKind::IronGolem
+            | MobKind::SnowGolem
+            | MobKind::Shulker
+            | MobKind::Villager
+            | MobKind::WanderingTrader
+            | MobKind::Warden => false,
+            // `Hoglin.java:171-173` / `Piglin.java:174-176` :
+            // `!isPersistenceRequired()`, toujours vrai dans `checkDespawn`
+            // qui n'appelle `removeWhenFarAway` que hors persistance.
+            _ => true,
+        }
+    }
+
+    /// `Entity.getLightLevelDependentMagicValue` (Entity.java:1327-1329,
+    /// LevelReader.java:114-118) pour `Monster.updateNoActionTime`, avec les
+    /// surcharges `Blaze`/`Vex` (`MagmaCube` n'est pas un `Monster`).
+    /// `ambientLight` : 0,1 dans le Nether, 0 ailleurs.
+    fn light_level_dependent_magic_value(
+        &self,
+        world: &World,
+        sky_darken: u8,
+    ) -> f32 {
+        if matches!(self.kind, MobKind::Blaze | MobKind::Vex) {
+            return 1.0;
+        }
+        let eye = self.eye_position();
+        let bx = eye.x.floor() as i32;
+        let by = eye.y.floor() as i32;
+        let bz = eye.z.floor() as i32;
+        let cx = bx.div_euclid(crate::world::chunk::CHUNK_SIZE_X as i32);
+        let cz = bz.div_euclid(crate::world::chunk::CHUNK_SIZE_Z as i32);
+        if world.get_chunk(cx, cz).is_none() {
+            return 0.0;
+        }
+        let packed = world.get_light_world(bx, by, bz);
+        let raw = crate::entity::spawn::raw_brightness(packed, sky_darken);
+        let f = raw as f32 / 15.0;
+        let f1 = f / (4.0 - 3.0 * f);
+        let ambient = match world.dimension {
+            crate::world::gen::dimension::Dimension::Nether => 0.1,
+            _ => 0.0,
+        };
+        f1 + (1.0 - f1) * ambient
+    }
+
+    /// `Monster.aiStep` → `updateNoActionTime` (Monster.java:39-50) et
+    /// `Raider.java:105-108`, puis `Mob.serverAiStep` → `++noActionTime`
+    /// (Mob.java:718) si l'IA effective ; le reset `Raider.java:96-99` a lieu
+    /// avant (cible joueur ou golem de fer).
+    fn tick_no_action_time(
+        &mut self,
+        world: &World,
+        view: Option<&EntityView>,
+    ) {
+        if is_raider_kind(self.kind) {
+            let target_ok = self.ai.target.is_some_and(|id| {
+                id.is_player()
+                    || view
+                        .and_then(|v| v.find(id))
+                        .is_some_and(|s| s.kind == Some(MobKind::IronGolem))
+            });
+            if target_ok {
+                self.no_action_time = 0;
+            }
+        }
+        if is_raider_kind(self.kind) {
+            // `Raider.updateNoActionTime` : +2 inconditionnel.
+            self.no_action_time = self.no_action_time.saturating_add(2);
+        } else if self.is_monster_class()
+            && self.light_level_dependent_magic_value(world, self.world_sky_darken) > 0.5
+        {
+            self.no_action_time = self.no_action_time.saturating_add(2);
+        }
+        if !self.no_ai {
+            self.no_action_time = self.no_action_time.saturating_add(1);
+        }
+    }
+
+    /// `Mob.checkDespawn` (Mob.java:690-715) + surcharges `WitherBoss`
+    /// (WitherBoss.java:449-455 : Paix → discard, sinon `noActionTime = 0`)
+    /// et `EnderDragon` (EnderDragon.java:746-748 : vide). Retourne vrai si
+    /// ce tick a marqué le mob `discarded`.
+    pub fn check_despawn(&mut self, player: Option<Vector3<f32>>, difficulty: i32) -> bool {
+        if matches!(self.kind, MobKind::EnderDragon) {
+            return false;
+        }
+        if difficulty == 0 && self.should_despawn_in_peaceful() {
+            self.discarded = true;
+            return true;
+        }
+        if matches!(self.kind, MobKind::Wither) {
+            self.no_action_time = 0;
+            return false;
+        }
+        if !self.persistence_required && !self.requires_custom_persistence() {
+            if let Some(pp) = player {
+                let d2 = (self.position - pp).magnitude2() as f64;
+                let dist = self.kind.category().despawn_distance();
+                let far = (dist * dist) as f64;
+                if d2 > far && self.remove_when_far_away(d2) {
+                    self.discarded = true;
+                }
+                let near = (32 * 32) as f64;
+                if self.no_action_time > 600
+                    && crate::entity::rand_int(&mut self.rng, 800) == 0
+                    && d2 > near
+                    && self.remove_when_far_away(d2)
+                {
+                    self.discarded = true;
+                    return true;
+                } else if d2 < near {
+                    self.no_action_time = 0;
+                }
+                return self.discarded;
+            }
+        } else {
+            self.no_action_time = 0;
+        }
+        self.discarded
     }
 
     /// `EnderMan.setTarget(null)` (EnderMan.java:112-126) puis
@@ -19480,6 +19730,10 @@ impl Mob {
                     self.rng = rng;
                     self.ai.pending_projectile = Some(arrow);
                     self.pending_sounds.push("item.crossbow.shoot");
+                    // `Piglin.onCrossbowAttackPerformed` (Piglin.java:282-284).
+                    if self.kind == MobKind::Piglin {
+                        self.no_action_time = 0;
+                    }
                     self.ai.crossbow = CrossbowAttackState::default();
                     self.ai.crossbow_see_time = 0;
                 }
@@ -44011,5 +44265,43 @@ mod brain_v3_tests {
             &view,
             DEFAULT_DIFFICULTY,
         ));
+    }
+
+    /// `noActionTime` : `Monster.updateNoActionTime` (+2 si la luminosité
+    /// `getLightLevelDependentMagicValue` dépasse 0,5, Blaze/Vex toujours),
+    /// `Raider.updateNoActionTime` (+2), `Mob.serverAiStep` (+1), et remise à
+    /// zéro par `LivingEntity.hurt`.
+    #[test]
+    fn no_action_time_increments_et_blessure() {
+        let mut world = flat_world();
+        let player = player_at(9.0, 300.0, 8.5);
+        // Plein ciel (lumière 15, skyDarken 0) : monstre +2 +1 = +3/tick.
+        let mut zombie = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
+        zombie.world_sky_darken = 0;
+        zombie.tick(&mut world, Some(&player));
+        assert_eq!(zombie.no_action_time, 3);
+        // Nuit (skyDarken 11) : lumière brute 4 → magic < 0,5 → +1 seul.
+        zombie.world_sky_darken = 11;
+        zombie.tick(&mut world, Some(&player));
+        assert_eq!(zombie.no_action_time, 4);
+        // Blaze : magic = 1,0 toujours → +3 même la nuit.
+        let mut blaze = spawn(MobKind::Blaze, 8.5, 300.0, 8.5);
+        blaze.world_sky_darken = 11;
+        blaze.tick(&mut world, Some(&player));
+        assert_eq!(blaze.no_action_time, 3);
+        // Raider (`Raider.updateNoActionTime`) : +2 +1 = +3 par défaut.
+        let mut pillager = spawn(MobKind::Pillager, 8.5, 300.0, 8.5);
+        pillager.world_sky_darken = 11;
+        pillager.tick(&mut world, Some(&player));
+        assert_eq!(pillager.no_action_time, 3);
+        // `LivingEntity.hurt` remet `noActionTime` à zéro.
+        assert!(zombie.hurt_kind(1.0, DamageKind::Player));
+        assert_eq!(zombie.no_action_time, 0);
+        // NoAI : pas de `serverAiStep` (+1), mais `Monster.aiStep` garde +2.
+        let mut no_ai = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
+        no_ai.no_ai = true;
+        no_ai.world_sky_darken = 0;
+        no_ai.tick(&mut world, Some(&player));
+        assert_eq!(no_ai.no_action_time, 2);
     }
 }

@@ -177,6 +177,20 @@ impl MobCategory {
             _ => true,
         }
     }
+
+    /// `MobCategory.getDespawnDistance()` (Vanilla 1.20.1) : 64 pour les
+    /// ambiants aquatiques, 128 pour toutes les autres catégories.
+    pub const fn despawn_distance(self) -> i32 {
+        match self {
+            MobCategory::WaterAmbient => 64,
+            _ => 128,
+        }
+    }
+
+    /// `MobCategory.getNoDespawnDistance()` (Vanilla) : 32 blocs.
+    pub const fn no_despawn_distance(self) -> i32 {
+        32
+    }
 }
 
 /// Fiche d'un mob (constante, zéro allocation).

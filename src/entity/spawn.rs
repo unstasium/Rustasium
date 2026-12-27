@@ -37,10 +37,20 @@
 //     sans collision), `light_rule_ok` (`Monster.java:81-102`,
 //     `Animal.java:103-109`, `Bat.java:199-213`, `GlowSquid.java:88-90`,
 //     `Husk.java:24-26`, `Stray.java:24-32`), `biome_allows` ;
-//   - **désépawn** : au-delà de 128 blocs, une chance sur 800 par tick ; au-delà
-//     de 160 blocs, désépawn instantané. Vanilla (`Mob.checkDespawn`,
-//     `Mob.java:690-712`) : 128 blocs instantané et 1/800 au-delà de 32 blocs
-//     après 600 ticks sans action — le moteur ne suit pas `noActionTime`.
+//   - **désépawn** (`Mob.check_despawn` dans `entity::mob`, appelé avant le
+//     tick de chaque mob dans `app::mobs`) : port de `Mob.checkDespawn`
+//     (`Mob.java:690-715`) — distance de catégorie (128 blocs, 64 pour les
+//     ambiants aquatiques `MobCategory.getDespawnDistance`, `noDespawnDistance`
+//     32), `removeWhenFarAway` par espèce (animaux, villageois, golems,
+//     allays, shulkers, gardien…), `noActionTime > 600` → tirage 1/800 par
+//     tick (PRNG du mob), persistance (`PersistenceRequired`,
+//     `requiresCustomPersistence` : passager, enderman porteur de bloc,
+//     poisson/axolotl sorti d'un seau, raider en raid), `shouldDespawnInPeaceful`
+//     (monstres, ghast, phantom, wither, slimes non nuls ; exceptions Piglin,
+//     Hoglin, Shulker, EnderDragon) et surcharges `WitherBoss`/`EnderDragon`.
+//     Écarts documentés : les mobs à UUID Java restent protégés (politique
+//     d'import), les jockeys poulet et patrouilles ne sont pas engendrés
+//     (`removeWhenFarAway` de `Chicken`/`PatrollingMonster` simplifié).
 //
 // Simplifications documentées :
 //   - **moteur de lumière réel** : les règles `checkSpawnRules` lisent la
@@ -315,12 +325,9 @@ pub const SPAWN_ATTEMPTS_PER_CYCLE: u32 = 16;
 pub const SPAWN_MIN_DISTANCE: f32 = 24.0;
 /// Rayon de spawn maximal autour du joueur (blocs).
 pub const SPAWN_MAX_DISTANCE: f32 = 48.0;
-/// Distance de désépawn « douce » : au-delà, 1 chance sur 800 par tick.
+/// Distance de désépawn de référence (`MobCategory.getDespawnDistance` des
+/// catégories courantes, 128 blocs) — réutilisée par les projectiles.
 pub const DESPAWN_DISTANCE: f32 = 128.0;
-/// Distance de désépawn instantané (blocs).
-pub const DESPAWN_DISTANCE_HARD: f32 = 160.0;
-/// Probabilité de désépawn par tick au-delà de `DESPAWN_DISTANCE`.
-const FAR_DESPAWN_ROLL: u32 = 800;
 /// Niveau de la mer en y **local** du moteur : Vanilla 63 + 64 (le moteur
 /// indexe les chunks de 0 à 383, `min_y` = −64).
 pub const SEA_LEVEL: i32 = 127;
@@ -2730,35 +2737,6 @@ pub fn spawn_tick(
     spawned
 }
 
-/// Désépawn des mobs trop loin du joueur (cf. doc de module). Retourne le
-/// nombre de mobs retirés.
-pub fn despawn_far(mobs: &mut Vec<Mob>, player: Vector3<f32>, rng: &mut u32) -> usize {
-    let before = mobs.len();
-    mobs.retain(|m| {
-        // Les mobs importés d'un monde Java ne sont jamais déséspawnés par
-        // l'IA : leur suppression serait persistée à la sauvegarde. Les
-        // villageois (`MobCategory.Misc`, Vanilla `removeWhenFarAway` false)
-        // sont eux aussi persistants, même sans UUID Java.
-        if m.java_uuid.is_some()
-            || m.villager.is_some()
-            || m.persistence_required
-            || m.from_bucket
-            || m.kind == crate::entity::registry::MobKind::Tadpole
-        {
-            return true;
-        }
-        let d2 = (m.position - player).magnitude2();
-        if d2 > DESPAWN_DISTANCE_HARD * DESPAWN_DISTANCE_HARD {
-            return false; // instantané au-delà de 160 blocs
-        }
-        if d2 > DESPAWN_DISTANCE * DESPAWN_DISTANCE {
-            return rand_int(rng, FAR_DESPAWN_ROLL) != 0; // 1/800 par tick
-        }
-        true
-    });
-    before - mobs.len()
-}
-
 /// Cherche une hauteur d'apparition valide : sol porteur en dessous, deux
 /// blocs d'air au-dessus (pieds + tête), dans une fenêtre autour de la hauteur
 /// de surface du générateur. Utilisé par `autoplay_mobs`.
@@ -3466,38 +3444,112 @@ mod tests {
         assert!(!a.is_empty(), "au moins un mob apparaît");
     }
 
-    /// Désépawn : instantané au-delà de 160 blocs, aucun au-delà de rien de
-    /// proche, et > 128 blocs finit par disparaître (1/800 par tick).
+    /// Désépawn fidèle `Mob.checkDespawn` : au-delà de la distance de
+    /// catégorie (128 blocs) retrait instantané, entre 32 et 128 blocs
+    /// seulement après `noActionTime > 600` avec 1/800 par tick ; les animaux
+    /// et les villageois ne se désépawnent jamais.
     #[test]
     fn despawn_a_distance() {
         let mut rng = 0xABCDu32;
         let player = Vector3::new(0.0, 64.0, 0.0);
-        let mut mobs = vec![
-            Mob::new(MobKind::Cow, Vector3::new(50.0, 64.0, 0.0), &mut rng), // proche : reste
-            Mob::new(MobKind::Pig, Vector3::new(200.0, 64.0, 0.0), &mut rng), // > 160 : part
-            Mob::new(MobKind::Zombie, Vector3::new(130.0, 64.0, 0.0), &mut rng), // > 128 : aléatoire
-        ];
-        let removed = despawn_far(&mut mobs, player, &mut rng);
-        assert_eq!(removed, 1, "seul le mob à 200 blocs part instantanément");
-        assert_eq!(mobs.len(), 2);
-        assert_eq!(mobs[0].kind, MobKind::Cow);
-
-        // Le mob à 130 blocs finit par disparaître (probabilité 1/800/tick).
-        let mut ticks = 0;
-        while mobs.len() > 1 && ticks < 20_000 {
-            despawn_far(&mut mobs, player, &mut rng);
-            ticks += 1;
+        let mut cow = Mob::new(MobKind::Cow, Vector3::new(200.0, 64.0, 0.0), &mut rng);
+        let mut far_zombie = Mob::new(MobKind::Zombie, Vector3::new(130.0, 64.0, 0.0), &mut rng);
+        let mut near_zombie = Mob::new(MobKind::Zombie, Vector3::new(100.0, 64.0, 0.0), &mut rng);
+        let mut close_zombie = Mob::new(MobKind::Zombie, Vector3::new(20.0, 64.0, 0.0), &mut rng);
+        // Au-delà de 128 : retrait instantané ; en dessous : conservé.
+        assert!(far_zombie.check_despawn(Some(player), 2));
+        assert!(!near_zombie.check_despawn(Some(player), 2));
+        assert!(!close_zombie.check_despawn(Some(player), 2));
+        assert!(!cow.check_despawn(Some(player), 2), "un animal ne désépawns pas");
+        // noActionTime ≤ 600 : pas de tirage aléatoire.
+        near_zombie.no_action_time = 600;
+        assert!(!near_zombie.check_despawn(Some(player), 2));
+        // > 600 : 1/800 par tick, finit par disparaître.
+        near_zombie.no_action_time = 7000;
+        let mut removed = false;
+        for _ in 0..50_000 {
+            if near_zombie.check_despawn(Some(player), 2) {
+                removed = true;
+                break;
+            }
         }
-        assert_eq!(
-            mobs.len(),
-            1,
-            "le mob à 130 blocs doit finir par disparaître"
-        );
-        assert_eq!(mobs[0].kind, MobKind::Cow);
+        assert!(removed, "le zombie à 100 blocs doit finir par disparaître");
+        // À moins de 32 blocs, `noActionTime` est remis à zéro.
+        close_zombie.no_action_time = 500;
+        assert!(!close_zombie.check_despawn(Some(player), 2));
+        assert_eq!(close_zombie.no_action_time, 0);
     }
 
-    /// Les villageois sont persistants (`MobCategory.Misc`,
-    /// `removeWhenFarAway` false) : jamais de désépawn, même à 200 blocs.
+    /// Paix : les monstres sont retirés, avec les exceptions Vanilla
+    /// (`Piglin`, `Hoglin`, `Shulker`, `EnderDragon`, slime taille 0), et le
+    /// Wither est retiré en Paix seulement.
+    #[test]
+    fn despawn_paisible_et_exceptions() {
+        let mut rng = 0x9191u32;
+        let player = Vector3::new(0.0, 64.0, 0.0);
+        let p = Vector3::new(4.0, 64.0, 0.0);
+        let mut zombie = Mob::new(MobKind::Zombie, p, &mut rng);
+        let mut piglin = Mob::new(MobKind::Piglin, p, &mut rng);
+        let mut hoglin = Mob::new(MobKind::Hoglin, p, &mut rng);
+        let mut shulker = Mob::new(MobKind::Shulker, p, &mut rng);
+        let mut dragon = Mob::new(MobKind::EnderDragon, p, &mut rng);
+        let mut slime0 = Mob::new(MobKind::Slime, p, &mut rng);
+        slime0.size = 0;
+        let mut slime1 = Mob::new(MobKind::Slime, p, &mut rng);
+        slime1.size = 1;
+        let mut wither = Mob::new(MobKind::Wither, p, &mut rng);
+        wither.no_action_time = 900;
+        assert!(zombie.check_despawn(Some(player), 0));
+        assert!(!piglin.check_despawn(Some(player), 0));
+        assert!(!hoglin.check_despawn(Some(player), 0));
+        assert!(!shulker.check_despawn(Some(player), 0));
+        assert!(!dragon.check_despawn(Some(player), 0));
+        assert!(!slime0.check_despawn(Some(player), 0));
+        assert!(slime1.check_despawn(Some(player), 0));
+        assert!(wither.check_despawn(Some(player), 0));
+        // Hors Paix : le Wither ne se désépawns jamais à distance et remet
+        // `noActionTime` à zéro.
+        let mut wither2 = Mob::new(MobKind::Wither, p, &mut rng);
+        wither2.no_action_time = 900;
+        assert!(!wither2.check_despawn(Some(player), 2));
+        assert_eq!(wither2.no_action_time, 0);
+        // Le dragon ignore aussi le désépawn de distance.
+        assert!(!dragon.check_despawn(Some(Vector3::new(5000.0, 64.0, 0.0)), 2));
+    }
+
+    /// Persistance et surcharges `removeWhenFarAway` : animal, villageois,
+    /// chat non apprivoisé après 2400 ticks, poisson sorti d'un seau, raider
+    /// en raid, et distance réduite des ambiants aquatiques (64 blocs).
+    #[test]
+    fn despawn_persistance_et_surcharges() {
+        let mut rng = 0x2323u32;
+        let player = Vector3::new(0.0, 64.0, 0.0);
+        let far = Vector3::new(300.0, 64.0, 0.0);
+        let mut villager = Mob::new(MobKind::Villager, far, &mut rng);
+        let mut cow = Mob::new(MobKind::Cow, far, &mut rng);
+        let mut cat_young = Mob::new(MobKind::Cat, far, &mut rng);
+        let mut cat_old = Mob::new(MobKind::Cat, far, &mut rng);
+        cat_old.age_ticks = 2401;
+        let mut cod_bucket = Mob::new(MobKind::Cod, Vector3::new(70.0, 64.0, 0.0), &mut rng);
+        cod_bucket.from_bucket = true;
+        let mut cod = Mob::new(MobKind::Cod, Vector3::new(70.0, 64.0, 0.0), &mut rng);
+        let mut raid_pillager = Mob::new(MobKind::Pillager, far, &mut rng);
+        raid_pillager.raid = true;
+        let mut persistent = Mob::new(MobKind::Zombie, far, &mut rng);
+        persistent.persistence_required = true;
+        assert!(!villager.check_despawn(Some(player), 2));
+        assert!(!cow.check_despawn(Some(player), 2));
+        assert!(!cat_young.check_despawn(Some(player), 2));
+        assert!(cat_old.check_despawn(Some(player), 2));
+        // 70 blocs : au-delà des 64 blocs de `WaterAmbient`, mais dans les 128.
+        assert!(!cod_bucket.check_despawn(Some(player), 2));
+        assert!(cod.check_despawn(Some(player), 2));
+        assert!(!raid_pillager.check_despawn(Some(player), 2));
+        assert!(!persistent.check_despawn(Some(player), 2));
+    }
+
+    /// Les villageois (`removeWhenFarAway` false) sont persistants : jamais
+    /// de désépawn, même à 200 blocs.
     #[test]
     fn villageois_ne_despawn_pas() {
         use crate::entity::villager::spawn_villager;
@@ -3513,7 +3565,10 @@ mod tests {
         let mut mobs = vec![villager];
         let player = Vector3::new(0.0, 64.0, 0.0);
         for _ in 0..1000 {
-            despawn_far(&mut mobs, player, &mut rng);
+            for m in &mut mobs {
+                m.check_despawn(Some(player), 2);
+            }
+            mobs.retain(|m| !m.is_discarded());
         }
         assert_eq!(mobs.len(), 1, "un villageois ne désépawn jamais");
         assert!(mobs[0].villager.is_some());
