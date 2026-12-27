@@ -520,21 +520,30 @@ const VEX: &[GoalSpec] = &[
     g(10, Goal::LookAtMob),
 ];
 
-/// WanderingTrader.java:57-... `DespawnDelay` (48000 au spawn naturel,
-/// décrémenté hors commerce, `Mob::tick_ctx_with_view`) et le spawner
+/// WanderingTrader.java:57-80 `registerGoals()` complet : `FloatGoal` 0,
+/// deux `UseItemGoal` 0 (potion d'invisibilité la nuit / seau de lait le
+/// jour), `TradeWithPlayerGoal` 1, `AvoidEntityGoal` (zombie 8, évocateur/
+/// illusioner 12, vindicateur/vex 8, pillager 15, zoglin 10 — vitesses
+/// 0.5/0.5, via `behaviors::avoid_specs`), `PanicGoal` 1 (0.5),
+/// `LookAtTradingPlayerGoal` 1, `WanderToPositionGoal` 2 (2.0, 0.35),
+/// `MoveTowardsRestrictionGoal` 4 (0.35), `WaterAvoidingRandomStrollGoal` 8
+/// (0.35), `InteractGoal` 9 (joueur, 3.0, 1.0) et `LookAtPlayerGoal<Mob>` 10.
+/// `DespawnDelay` (48000 au spawn naturel) et le spawner
 /// (`world::wandering_trader`, `WanderingTraderSpawner`) sont portés.
-/// Non portables : UseItemGoal 0 (invisibilité), TradeWithPlayerGoal 1,
-/// LookAtTradingPlayerGoal 1, WanderToPositionGoal 2 (home),
-/// MoveTowardsRestrictionGoal 4, InteractGoal 9 ; `LookAtPlayerGoal<Mob>` 10
-/// est porté par `Goal::LookAtMob`.
-/// `Avoid` 1 porte les `AvoidEntityGoal`
-/// Zombie/Evoker/Vindicator/Vex/Pillager/Illusioner/Zoglin (l. 66-72, via
+/// `Avoid` 1 porte les `AvoidEntityGoal` (l. 66-72, via
 /// `behaviors::avoid_specs`).
 const WANDERING_TRADER: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(0, Goal::UseInvisibility),
+    g(0, Goal::UseMilk),
+    g(1, Goal::TradeWithPlayer),
     g(1, Goal::Avoid),
     g(1, Goal::Panic),
+    g(1, Goal::LookAtTradingPlayer),
+    g(2, Goal::WanderToPosition),
+    g(4, Goal::MoveTowardsRestriction),
     g(8, Goal::Wander),
+    g(9, Goal::Interact),
     g(10, Goal::LookAtMob),
 ];
 

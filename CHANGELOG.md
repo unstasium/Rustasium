@@ -1,5 +1,51 @@
 ## [Unreleased]
 
+### Marchand errant : buts Vanilla complets (`WanderingTrader.registerGoals`) et restriction
+- **Table de buts** (`entity/ai/mod.rs`, `entity/ai/tables.rs`) :
+  `WANDERING_TRADER` reprend l'ordre et les priorités de
+  `WanderingTrader.registerGoals()` — `FloatGoal` 0, `UseItemGoal` potion
+  d'invisibilité 0 (nuit && non invisible), `UseItemGoal` seau de lait 0
+  (jour && invisible), `TradeWithPlayerGoal` 1, `AvoidEntityGoal` 1,
+  `PanicGoal` 1, `LookAtTradingPlayerGoal` 1, `WanderToPositionGoal` 2
+  (arrêt 2.0, vitesse 0.35), `MoveTowardsRestrictionGoal` 4 (0.35),
+  `WaterAvoidingRandomStrollGoal` 8 (0.35), `InteractGoal` 9 (portée 3,
+  probabilité 1) et `LookAtPlayerGoal<Mob>` 10. Nouveaux buts
+  `Goal::UseInvisibility`, `UseMilk`, `TradeWithPlayer`,
+  `LookAtTradingPlayer`, `WanderToPosition`, `MoveTowardsRestriction`,
+  `Interact` avec drapeaux Vanilla (`TradeWithPlayer` JUMP|MOVE,
+  `Interact` LOOK|MOVE, `LookAtTradingPlayer` LOOK, etc.).
+- **Consommation d'objet** (`entity/mob.rs`) : port `LivingEntity.
+  updatingUsingItem`/`completeUsingItem` (`start_using_item`,
+  `stop_using_item`, `tick_using_item`) avec durée 32 ticks, sons
+  `entity.wandering_trader.drink_potion`/`drink_milk` tous les 4 ticks
+  (volume 0.5, pitch `rand·0.1+0.9`), effet Invisibilité 3600 ticks pour la
+  potion, `removeAllEffects` pour le lait, sons `disappeared`/`reappeared` au
+  `stop` du `UseItemGoal` (volume 1.0, pitch `rand·0.2+0.9`) ; l'objet en main
+  est équipé puis vidé, l'animation `using_item` (bras levé) est alimentée.
+- **Commerce et regard** : `TradeWithPlayerGoal` immobilise le marchand au sol
+  à ≤ 4 blocs du joueur qui commerce (vivant, hors eau, non blessé) et remet
+  `trading=false` à l'arrêt ; `LookAtTradingPlayerGoal` et `InteractGoal`
+  tournent la tête vers le joueur (regard actif dans `update_head`).
+- **Restriction / `WanderTarget`** : `Mob::restrict_to`/`clear_restriction`/
+  `is_within_restriction` (centre + rayon), `MoveTowardsRestrictionGoal` via
+  `behaviors::default_random_pos_towards_restricted` (10 tentatives
+  `DefaultRandomPos.getPosTowards`, rapprochement du centre, stabilité au sol,
+  `GoalUtils.hasMalus`), filtre de restriction dans `pick_wander_target`
+  (`GoalUtils.mobRestricted`) et vitesse d'errance 0.35 du marchand ;
+  `WanderTarget` est persisté en NBT Java (`write_goal_nbt`/`apply_goal_nbt`)
+  et `entities.json` (`SavedMob::wander_target`). À l'apparition,
+  `App::tick_wandering_trader` applique `setWanderTarget` +
+  `restrictTo(pos, 16)` comme `WanderingTraderSpawner.spawn`.
+- **Brain villageois** : `villager::run_brain` est désormais réservé à
+  `MobKind::Villager` ; le marchand errant (qui a `registerGoals` en Vanilla)
+  passe par son `GoalSelector`.
+- **Tests** : `marchand_errant_potion_invisibilite_et_lait`,
+  `marchand_errant_commerce_et_regard`,
+  `marchand_errant_wander_target_et_restriction`,
+  `marchand_errant_wander_target_nbt`, drapeaux des nouveaux buts dans
+  `flags_et_requires_every_tick_vanilla` ; `entity::ai::` 33 verts,
+  `marchand_errant` 6 verts.
+
 ### Moteur : mise à jour générique des formes de blocs au voisinage (`updateShape`)
 - **Moteur vivant** (`world/fluid/sim.rs`, `world/gen/shape_update.rs`) :
   `World::on_neighbor_changed` applique désormais `Block.updateFromNeighbourShapes`

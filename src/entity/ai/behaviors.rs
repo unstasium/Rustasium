@@ -117,6 +117,38 @@ pub fn pick_random_target(
     tries: u32,
     allow_water: bool,
 ) -> Option<Vector3<f32>> {
+    pick_random_target_filtered(
+        world,
+        from,
+        width,
+        height,
+        rng,
+        range,
+        min_dist,
+        vertical,
+        tries,
+        allow_water,
+        |_| true,
+    )
+}
+
+/// Variante de [`pick_random_target`] avec filtre de position (`GoalUtils.
+/// mobRestricted` : le candidat doit rester dans la zone de restriction du
+/// mob quand `DefaultRandomPos.getPos` l'impose).
+#[allow(clippy::too_many_arguments)]
+pub fn pick_random_target_filtered(
+    world: &World,
+    from: Vector3<f32>,
+    width: f32,
+    height: f32,
+    rng: &mut u32,
+    range: f32,
+    min_dist: f32,
+    vertical: i32,
+    tries: u32,
+    allow_water: bool,
+    allow_pos: impl Fn([i32; 3]) -> bool,
+) -> Option<Vector3<f32>> {
     let start = Node::from_pos(from);
     for _ in 0..tries {
         let target = random_candidate(from, rng, range, min_dist, vertical);
@@ -125,6 +157,9 @@ pub fn pick_random_target(
             target.y.floor() as i32,
             target.z.floor() as i32,
         );
+        if !allow_pos([bx, by, bz]) {
+            continue;
+        }
         let feet = world.get_block_world(bx, by, bz);
         let above = world.get_block_world(bx, by + 1, bz);
         let below = world.get_block_world(bx, by - 1, bz);
@@ -255,6 +290,78 @@ pub fn default_random_pos_towards_scored(
         }
     }
     best.map(|((x, y, z), _)| Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5))
+}
+
+/// `DefaultRandomPos.getPosTowards(mob, xz, y, target, maxAngle)` (1.20.1)
+/// avec restriction : `generateRandomPos` fait 10 tentatives,
+/// `generateRandomDirectionWithinRadians` puis
+/// `generateRandomPosTowardDirection` (qui rapproche le déplacement du centre
+/// de restriction quand `hasRestriction()`), filtre `isOutsideLimits`,
+/// `isRestricted`, `isNotStable` (bloc plein dessous) et `hasMalus`.
+///
+/// `restriction` = `Some((centre, rayon))` si le mob a une restriction,
+/// `restricted_flag` = `GoalUtils.mobRestricted(mob, xz)`. Le score
+/// `getWalkTargetValue` (0 par défaut pour `WanderingTrader`) retient la
+/// première position acceptée (`d1 > d0`). Retourne le centre bas du bloc
+/// (`Vec3.atBottomCenterOf`).
+#[allow(clippy::too_many_arguments)]
+pub fn default_random_pos_towards_restricted(
+    world: &World,
+    from: Vector3<f32>,
+    rng: &mut u32,
+    xz: i32,
+    y: i32,
+    target: Vector3<f32>,
+    max_angle: f32,
+    restriction: Option<([i32; 3], f32)>,
+    restricted_flag: bool,
+) -> Option<Vector3<f32>> {
+    let dir = target - from;
+    let within = |p: [i32; 3]| -> bool {
+        match restriction {
+            None => true,
+            Some((c, r)) => {
+                let dx = (p[0] - c[0]) as f64;
+                let dy = (p[1] - c[1]) as f64;
+                let dz = (p[2] - c[2]) as f64;
+                dx * dx + dy * dy + dz * dz < (r as f64) * (r as f64)
+            }
+        }
+    };
+    for _ in 0..10 {
+        let Some(mut offset) =
+            random_direction_within_radians(rng, xz, y, 0, dir.x, dir.z, max_angle)
+        else {
+            continue;
+        };
+        // `RandomPos.generateRandomPosTowardDirection` : rapprochement du
+        // centre de restriction (tirages `nextInt(xz / 2)`).
+        if let (Some((center, _)), true) = (restriction, xz > 1) {
+            let half = (xz / 2).max(1) as u32;
+            if from.x > center[0] as f32 {
+                offset.0 -= rand_int(rng, half) as i32;
+            } else {
+                offset.0 += rand_int(rng, half) as i32;
+            }
+            if from.z > center[2] as f32 {
+                offset.2 -= rand_int(rng, half) as i32;
+            } else {
+                offset.2 += rand_int(rng, half) as i32;
+            }
+        }
+        let p = random_pos_toward_direction(from, offset);
+        if outside_limits(world, p) || has_malus_at(world, p) {
+            continue;
+        }
+        if restricted_flag && !within([p.0, p.1, p.2]) {
+            continue;
+        }
+        if !is_solid_at(world, (p.0, p.1 - 1, p.2)) {
+            continue;
+        }
+        return Some(Vector3::new(p.0 as f32 + 0.5, p.1 as f32, p.2 as f32 + 0.5));
+    }
+    None
 }
 
 // ── Positions aléatoires de vol (`entity.ai.util`) ──────────────────────────

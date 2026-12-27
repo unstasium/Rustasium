@@ -330,6 +330,10 @@ impl App {
             &mut self.rng,
         );
         trader.despawn_delay = wt::TRADER_DESPAWN_DELAY;
+        // `WanderingTraderSpawner.spawn` (l. 115-116) : `setWanderTarget`
+        // puis `restrictTo(blockpos1, 16)`.
+        trader.ai.wander_target = Some([pos.0, pos.1, pos.2]);
+        trader.restrict_to([pos.0, pos.1, pos.2], wt::TRADER_RESTRICT_RADIUS);
         self.mobs.push(trader);
         // `tryToSpawnLlamaFor(level, trader, 4)` × 2 : `TraderLlama.spawn`.
         for _ in 0..wt::TRADER_LLAMA_COUNT {

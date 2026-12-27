@@ -41,11 +41,14 @@
 //     sont pas distingués bloc par bloc ;
 //   · `GameRules.doTraderSpawning` et `doMobSpawning` sont lus par l'appelant
 //     et passés à [`WanderingTraderSpawner::tick_decision`] ;
-//   · l'objectif `UseItemGoal` (potion d'invisibilité la nuit / seau de lait le
-//     jour), `WanderToPositionGoal`, `MoveTowardsRestrictionGoal` et
-//     `TradeWithPlayerGoal` du marchand restent hors de la table de buts
-//     (`entity/ai/tables.rs`, écart préexistant) ; seule la disparition
-//     (`DespawnDelay`) est portée.
+//   · les buts Vanilla du marchand (`UseItemGoal` invisibilité/lait,
+//     `TradeWithPlayerGoal`, `LookAtTradingPlayerGoal`,
+//     `WanderToPositionGoal`, `MoveTowardsRestrictionGoal`, `InteractGoal`,
+//     `LookAtPlayerGoal<Mob>`) sont portés par `GoalSelector`
+//     (`entity/ai/tables.rs`, `entity/mob.rs`) ; le marchand n'utilise plus le
+//     Brain villageois (`Mob::tick_ctx_with_view` réserve `villager::run_brain`
+//     à `MobKind::Villager`). `restrictTo(pos, 16)` est appliqué au spawn par
+//     l'appelant ; `WanderTarget` est persisté (`entities.json` et NBT Java).
 
 use cgmath::Vector3;
 

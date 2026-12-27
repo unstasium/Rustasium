@@ -2953,6 +2953,19 @@ pub struct AiState {
     pub walk_timeout: i32,
     /// Pause restante avant de reprendre une errance (ticks).
     pub wander_pause: i32,
+    /// `WanderingTrader.wanderTarget` (NBT `WanderTarget`) : cible de
+    /// `WanderingTrader.WanderToPositionGoal`, `None` sinon.
+    pub wander_target: Option<[i32; 3]>,
+    /// `Mob.restrictCenter` / `restrictRadius` (`Mob.restrictTo`, rayon -1 =
+    /// aucune restriction) : zone de `MoveTowardsRestrictionGoal` et
+    /// `GoalUtils.mobRestricted`.
+    pub restriction_center: [i32; 3],
+    pub restriction_radius: f32,
+    /// `LivingEntity.isUsingItem` + `useItemRemaining`/durée : utilisé par
+    /// `UseItemGoal` du marchand errant (potion d'invisibilité / lait).
+    pub using_item: bool,
+    pub use_item_duration: i32,
+    pub use_item_remaining: i32,
     /// `Silverfish.SilverfishWakeUpFriendsGoal.lookForFriends` : ticks
     /// restants avant le scan des blocs infestés voisins (0 = inactif).
     pub silverfish_look_for_friends: i32,
@@ -3267,6 +3280,12 @@ impl AiState {
             walk_target: None,
             walk_timeout: 0,
             wander_pause: 0,
+            wander_target: None,
+            restriction_center: [0; 3],
+            restriction_radius: -1.0,
+            using_item: false,
+            use_item_duration: 0,
+            use_item_remaining: 0,
             silverfish_look_for_friends: 0,
             silverfish_merge_dir: None,
             silverfish_merge: false,
@@ -10769,6 +10788,9 @@ impl Mob {
         if self.health > self.max_health() {
             self.health = self.max_health();
         }
+        // `LivingEntity.tick` → `updatingUsingItem` (avant `aiStep`/IA) :
+        // consommation d'un objet en main par `UseItemGoal` (marchand errant).
+        self.tick_using_item();
         // `IronGolem.aiStep` (l. 100-113) : décrément des animations d'attaque
         // et d'offrande de fleur. `aiStep` tourne aussi sur un cadavre ? Non :
         // `isDeadOrDying` est sorti plus haut, comme `LivingEntity.tick`.
@@ -11222,11 +11244,13 @@ impl Mob {
         // hors sélecteur (suspendent les buts génériques le temps du tir) ;
         // les buts migrés (dont `RangedAttackGoal`, `MeleeAttackGoal`,
         // `SwellGoal`, `SlimeJump`) ont déjà été tickés par le sélecteur.
-        if self.villager.is_some() {
+        if self.kind == MobKind::Villager && self.villager.is_some() {
             // IA villageoise (métiers, POI, sommeil, commerce) : elle remplace
             // le sélecteur de buts générique (la table Vanilla de `Villager`
             // est un `Brain`, sans `registerGoals`). `run_brain` pose
             // `desired`/`yaw` ; physique et regard restent inchangés.
+            // Le marchand errant (`WanderingTrader`) garde ses `registerGoals`
+            // (`GoalSelector`) et son état `villager` (offres/`trading`).
             super::villager::run_brain(self, world, player);
             damage = None;
         } else if self.ranged_attack_tick(world, player, difficulty) {
@@ -19696,6 +19720,21 @@ impl Mob {
         // `DespawnDelay` (Int, toujours écrit pour un marchand errant).
         if self.kind == MobKind::WanderingTrader {
             nbt.set("DespawnDelay", Tag::Int(self.despawn_delay));
+            // `WanderingTrader.addAdditionalSaveData` (l. 132-134) :
+            // `WanderTarget` (NbtUtils.writeBlockPos → compound X/Y/Z) si non nul.
+            match self.ai.wander_target {
+                Some([x, y, z]) => nbt.set(
+                    "WanderTarget",
+                    Tag::Compound(vec![
+                        ("X".to_string(), Tag::Int(x)),
+                        ("Y".to_string(), Tag::Int(y)),
+                        ("Z".to_string(), Tag::Int(z)),
+                    ]),
+                ),
+                None => {
+                    nbt.remove("WanderTarget");
+                }
+            }
         }
         // `IronGolem.addAdditionalSaveData` (l. 132-136) : `PlayerCreated`
         // toujours écrit (`putBoolean` → octet).
@@ -19895,6 +19934,17 @@ impl Mob {
         if self.kind == MobKind::WanderingTrader {
             if let Some(delay) = raw.get("DespawnDelay").and_then(|t| t.as_i32()) {
                 self.despawn_delay = delay;
+            }
+            // `WanderingTrader.readAdditionalSaveData` (l. 144-146) :
+            // `WanderTarget` (`NbtUtils.readBlockPos`).
+            if let Some(t) = raw.get("WanderTarget") {
+                if let (Some(x), Some(y), Some(z)) = (
+                    t.get("X").and_then(|v| v.as_i32()),
+                    t.get("Y").and_then(|v| v.as_i32()),
+                    t.get("Z").and_then(|v| v.as_i32()),
+                ) {
+                    self.ai.wander_target = Some([x, y, z]);
+                }
             }
             let age = self.get_age();
             self.set_age(age.max(0));
@@ -25534,6 +25584,75 @@ impl Mob {
                     }
                 }
             }
+            Goal::UseInvisibility => {
+                // `WanderingTrader.registerGoals` l. 63-65 :
+                // `level.isNight() && !mob.isInvisible()`.
+                !self.world_daytime && !self.has_effect(crate::entity::effect::INVISIBILITY_EFFECT)
+            }
+            Goal::UseMilk => {
+                // l. 66-68 : `level.isDay() && mob.isInvisible()`.
+                self.world_daytime && self.has_effect(crate::entity::effect::INVISIBILITY_EFFECT)
+            }
+            Goal::TradeWithPlayer => self.trade_with_player_can_use(in_water, player),
+            Goal::LookAtTradingPlayer => {
+                // `LookAtTradingPlayerGoal.canUse` : `isTrading()` → lookAt =
+                // tradingPlayer (le joueur local).
+                self.villager.as_ref().is_some_and(|st| st.trading) && player.is_some()
+            }
+            Goal::WanderToPosition => self
+                .ai
+                .wander_target
+                .is_some_and(|t| self.too_far_from_block(t, 2.0)),
+            Goal::MoveTowardsRestriction => {
+                // `MoveTowardsRestrictionGoal.canUse` : hors restriction puis
+                // `DefaultRandomPos.getPosTowards(this, 16, 7,
+                // Vec3.atBottomCenterOf(getRestrictCenter()), PI / 2)`.
+                if !self.has_restriction() || self.is_within_restriction_here() {
+                    return false;
+                }
+                let center = self.ai.restriction_center;
+                let radius = self.ai.restriction_radius;
+                let cx = center[0] as f64;
+                let cy = center[1] as f64;
+                let cz = center[2] as f64;
+                let dx = self.position.x as f64 - cx;
+                let dy = self.position.y as f64 - cy;
+                let dz = self.position.z as f64 - cz;
+                let restricted_flag = dx * dx + dy * dy + dz * dz
+                    < ((radius as f64) + 16.0 + 1.0) * ((radius as f64) + 16.0 + 1.0);
+                let target = Vector3::new(
+                    center[0] as f32 + 0.5,
+                    center[1] as f32,
+                    center[2] as f32 + 0.5,
+                );
+                match behaviors::default_random_pos_towards_restricted(
+                    world,
+                    self.position,
+                    &mut self.rng,
+                    16,
+                    7,
+                    target,
+                    std::f32::consts::FRAC_PI_2,
+                    Some((center, radius)),
+                    restricted_flag,
+                ) {
+                    Some(pos) => {
+                        self.ai.walk_target = Some(pos);
+                        self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            Goal::Interact => {
+                // `InteractGoal` = `LookAtPlayerGoal<Player>(3.0F, 1.0F)` :
+                // `nextFloat() >= 1.0F` est toujours faux (tirage consommé),
+                // puis joueur le plus proche à ≤ 3 blocs.
+                let _ = rand01(&mut self.rng);
+                player
+                    .map(|p| self.distance_to_player(p) <= 3.0)
+                    .unwrap_or(false)
+            }
             Goal::RandomLookAround => {
                 // `RandomLookAroundGoal.canUse` (l. 606) : `nextFloat() < 0.02`.
                 rand01(&mut self.rng) < RANDOM_LOOK_PROBABILITY
@@ -26114,6 +26233,41 @@ impl Mob {
             Goal::FlyingWander => {
                 self.ai.walk_target.is_some() && self.ai.walk_timeout > 0
             }
+            Goal::UseInvisibility | Goal::UseMilk => {
+                // `UseItemGoal.canContinueToUse` : `mob.isUsingItem()`.
+                self.ai.using_item
+            }
+            Goal::TradeWithPlayer => self.trade_with_player_can_use(in_water, player),
+            Goal::LookAtTradingPlayer => {
+                // `LookAtPlayerGoal.canContinueToUse` : joueur vivant à ≤ 8
+                // blocs et `lookTime > 0`.
+                self.villager.as_ref().is_some_and(|st| st.trading)
+                    && player
+                        .map(|p| self.distance_to_player(p) <= 8.0)
+                        .unwrap_or(false)
+                    && self.ai.look_at_time > 0
+            }
+            Goal::WanderToPosition => self
+                .ai
+                .wander_target
+                .is_some_and(|t| self.too_far_from_block(t, 2.0)),
+            Goal::MoveTowardsRestriction => {
+                // `MoveTowardsRestrictionGoal.canContinueToUse` =
+                // `!navigation.isDone()`.
+                self.ai.walk_target.is_some()
+                    && self
+                        .ai
+                        .nav
+                        .path
+                        .as_ref()
+                        .is_some_and(|p| !p.is_done())
+            }
+            Goal::Interact => {
+                player
+                    .map(|p| self.distance_to_player(p) <= 3.0)
+                    .unwrap_or(false)
+                    && self.ai.look_at_time > 0
+            }
             Goal::RandomLookAround => self.ai.look_ticks >= 0,
             Goal::LookAtPlayer => {
                 if self.kind == MobKind::Fox
@@ -26431,6 +26585,44 @@ impl Mob {
                 }
                 self.ai.follow_parent_recalc = 0;
             }
+            Goal::UseInvisibility | Goal::UseMilk => {
+                // `UseItemGoal.start` (`UseItemGoal.java:39-42`) :
+                // `setItemSlot(MAINHAND, item.copy())` puis `startUsingItem`.
+                let item = if goal == Goal::UseMilk {
+                    "milk_bucket"
+                } else {
+                    "potion"
+                };
+                if let Some(stack) = item_stack_by_name(item, 1) {
+                    self.equipment.main_hand.stack = stack;
+                    self.equipment.main_hand.meta = None;
+                    self.equipment.main_hand.raw = None;
+                    self.start_using_item();
+                }
+            }
+            Goal::TradeWithPlayer => {
+                // `TradeWithPlayerGoal.start` : `navigation.stop()`.
+                self.ai.nav.stop();
+                self.ai.walk_target = None;
+                self.ai.walk_timeout = 0;
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
+            Goal::WanderToPosition => {
+                self.ai.walk_target = None;
+                self.ai.walk_timeout = 0;
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                self.ai.nav.stop();
+            }
+            Goal::MoveTowardsRestriction => {
+                // `MoveTowardsRestrictionGoal.start` :
+                // `getNavigation().moveTo(x, y, z, 0.35D)`.
+                if let Some(target) = self.ai.walk_target {
+                    let speed = self.kind.speed() * 0.35;
+                    if !self.follow_target(world, target, speed) {
+                        self.ai.walk_target = None;
+                    }
+                }
+            }
             Goal::RandomLookAround => {
                 // `RandomLookAroundGoal.start` (l. 613-618) : direction
                 // aléatoire (`cos`, `sin` d'un angle 0..2π) et
@@ -26439,7 +26631,7 @@ impl Mob {
                 self.ai.look_dir = Vector3::new(ang.cos(), 0.0, ang.sin());
                 self.ai.look_ticks = 20 + rand_int(&mut self.rng, 20) as i32;
             }
-            Goal::LookAtPlayer | Goal::LookAtMob => {
+            Goal::LookAtPlayer | Goal::LookAtMob | Goal::LookAtTradingPlayer | Goal::Interact => {
                 // `LookAtPlayerGoal.start` (l. 88-90) :
                 // `adjustedTickDelay(40 + nextInt(40))` (requires false →
                 // `reducedTickDelay`).
@@ -26761,7 +26953,47 @@ impl Mob {
                 self.ai.follow_parent_recalc = 0;
                 self.ai.nav.stop();
             }
-            Goal::LookAtPlayer => {
+            Goal::UseInvisibility => {
+                // `UseItemGoal.stop` (`UseItemGoal.java:44-49`) :
+                // main vide, `stopUsingItem`, son `WANDERING_TRADER_DISAPPEARED`
+                // volume 1.0 pitch `rand * 0.2 + 0.9`.
+                self.equipment.main_hand.stack = ItemStack::EMPTY;
+                self.equipment.main_hand.meta = None;
+                self.equipment.main_hand.raw = None;
+                self.stop_using_item();
+                let pitch = rand01(&mut self.rng) * 0.2 + 0.9;
+                self.push_sound_event("entity.wandering_trader.disappeared", 1.0, pitch);
+            }
+            Goal::UseMilk => {
+                self.equipment.main_hand.stack = ItemStack::EMPTY;
+                self.equipment.main_hand.meta = None;
+                self.equipment.main_hand.raw = None;
+                self.stop_using_item();
+                let pitch = rand01(&mut self.rng) * 0.2 + 0.9;
+                self.push_sound_event("entity.wandering_trader.reappeared", 1.0, pitch);
+            }
+            Goal::TradeWithPlayer => {
+                // `TradeWithPlayerGoal.stop` : `setTradingPlayer(null)`.
+                if let Some(state) = self.villager.as_mut() {
+                    state.trading = false;
+                }
+            }
+            Goal::WanderToPosition => {
+                // `WanderToPositionGoal.stop` : `setWanderTarget(null)`,
+                // `navigation.stop()`.
+                self.ai.wander_target = None;
+                self.ai.nav.stop();
+                self.ai.walk_target = None;
+                self.ai.walk_timeout = 0;
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
+            Goal::MoveTowardsRestriction => {
+                self.ai.nav.stop();
+                self.ai.walk_target = None;
+                self.ai.walk_timeout = 0;
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
+            Goal::LookAtPlayer | Goal::LookAtTradingPlayer | Goal::Interact => {
                 // `LookAtPlayerGoal.stop` (l. 92-94) : lookAt = null.
                 self.ai.look_at_time = 0;
             }
@@ -27087,6 +27319,70 @@ impl Mob {
             Goal::FlyingWander => {
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
                 self.run_wander(world);
+                None
+            }
+            Goal::UseInvisibility | Goal::UseMilk => None,
+            Goal::TradeWithPlayer => None,
+            Goal::LookAtTradingPlayer | Goal::Interact => {
+                if player.is_some() {
+                    self.ai.look_at_time -= 1;
+                }
+                None
+            }
+            Goal::WanderToPosition => {
+                // `WanderingTrader.WanderToPositionGoal.tick` (l. 242-254).
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                let Some(block) = self.ai.wander_target else {
+                    return None;
+                };
+                let nav_done = self
+                    .ai
+                    .nav
+                    .path
+                    .as_ref()
+                    .map_or(true, |p| p.is_done());
+                if nav_done || self.ai.walk_target.is_none() {
+                    let center = Vector3::new(
+                        block[0] as f32 + 0.5,
+                        block[1] as f32 + 0.5,
+                        block[2] as f32 + 0.5,
+                    );
+                    let dest = if self.too_far_from_block(block, 10.0) {
+                        let v = center - self.position;
+                        let len = v.magnitude();
+                        if len > 1.0e-4 {
+                            self.position + v * (10.0 / len)
+                        } else {
+                            center
+                        }
+                    } else {
+                        center
+                    };
+                    self.ai.walk_target = Some(dest);
+                    self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                }
+                if let Some(dest) = self.ai.walk_target {
+                    self.ai.walk_timeout -= 1;
+                    if self.ai.walk_timeout <= 0 {
+                        self.ai.walk_target = None;
+                        self.ai.nav.stop();
+                    } else {
+                        let speed = self.kind.speed() * 0.35;
+                        if !self.follow_target(world, dest, speed) {
+                            self.steer_directly(dest, speed);
+                        }
+                    }
+                }
+                None
+            }
+            Goal::MoveTowardsRestriction => {
+                // `MoveTowardsRestrictionGoal` : la navigation a déjà reçu
+                // `moveTo` au `start` ; le suivi de chemin l'avance.
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                if let Some(target) = self.ai.walk_target {
+                    let speed = self.kind.speed() * 0.35;
+                    let _ = self.follow_target(world, target, speed);
+                }
                 None
             }
             Goal::RandomLookAround => {
@@ -28515,7 +28811,13 @@ impl Mob {
     /// varie de 0.4 à 1.0 selon le mob — écart documenté), pause de 1-3 s à
     /// l'arrivée. Un délai de 200 ticks abandonne une cible inaccessible.
     fn run_wander(&mut self, world: &World) {
-        self.run_wander_at(world, 0.75);
+        // `WanderingTrader` : `WaterAvoidingRandomStrollGoal(this, 0.35D)`.
+        let speed = if self.kind == MobKind::WanderingTrader {
+            0.35
+        } else {
+            0.75
+        };
+        self.run_wander_at(world, speed);
     }
 
     /// Variante de [`Mob::run_wander`] avec le multiplicateur de vitesse du
@@ -28763,7 +29065,36 @@ impl Mob {
     /// l'eau, validés par une recherche A* (un trou > 4 blocs ou un mur sans
     /// passage est rejeté).
     fn pick_wander_target(&mut self, world: &World) -> Option<Vector3<f32>> {
-        behaviors::pick_random_target(
+        // `GoalUtils.mobRestricted` : quand le mob a une restriction et qu'il
+        // en est proche (`rayon + range + 1`), `DefaultRandomPos.getPos` exige
+        // que le candidat reste dans `isWithinRestriction`.
+        let restricted_flag = if self.has_restriction() {
+            let c = self.ai.restriction_center;
+            let dx = self.position.x as f64 - c[0] as f64;
+            let dy = self.position.y as f64 - c[1] as f64;
+            let dz = self.position.z as f64 - c[2] as f64;
+            let lim = self.ai.restriction_radius as f64 + WANDER_RANGE as f64 + 1.0;
+            dx * dx + dy * dy + dz * dz < lim * lim
+        } else {
+            false
+        };
+        let restriction = if restricted_flag {
+            Some((self.ai.restriction_center, self.ai.restriction_radius))
+        } else {
+            None
+        };
+        let within = |p: [i32; 3]| -> bool {
+            match restriction {
+                None => true,
+                Some((c, r)) => {
+                    let dx = (p[0] - c[0]) as f64;
+                    let dy = (p[1] - c[1]) as f64;
+                    let dz = (p[2] - c[2]) as f64;
+                    dx * dx + dy * dy + dz * dz < (r as f64) * (r as f64)
+                }
+            }
+        };
+        behaviors::pick_random_target_filtered(
             world,
             self.position,
             self.width(),
@@ -28774,7 +29105,23 @@ impl Mob {
             0,
             WANDER_TARGET_TRIES,
             false,
+            within,
         )
+    }
+
+    /// `TradeWithPlayerGoal.canUse` (`TradeWithPlayerGoal.java:19-40`) :
+    /// vivant, hors eau, au sol, non blessé (`!hurtMarked`), joueur en
+    /// commerce à ≤ 4 blocs (`distanceToSqr <= 16`), menu ouvert.
+    fn trade_with_player_can_use(&self, in_water: bool, player: Option<&PlayerPhysics>) -> bool {
+        if !self.is_alive() || in_water || !self.on_ground || self.hurt_time != 0 {
+            return false;
+        }
+        if !self.villager.as_ref().is_some_and(|st| st.trading) {
+            return false;
+        }
+        player
+            .map(|p| self.distance_to_player(p) <= 4.0)
+            .unwrap_or(false)
     }
 
     /// Suit le chemin A* vers `target` (recalculé par `PathNavigation`) ; pose
@@ -29623,6 +29970,8 @@ impl Mob {
                 && player.is_some())
             || ((self.ai.goal_is_active(Goal::MeleeAttack)
                 || self.ai.goal_is_active(Goal::LookAtPlayer)
+                || self.ai.goal_is_active(Goal::LookAtTradingPlayer)
+                || self.ai.goal_is_active(Goal::Interact)
                 || self.ai.goal_is_active(Goal::Stare)
                 || self.ai.goal_is_active(Goal::FollowOwner)
                 || self.ai.goal_is_active(Goal::Beg))
@@ -30055,6 +30404,139 @@ impl Mob {
     /// mooshroom) restent dans [`Mob::variants`] (voir le rapport de lot).
     /// Nom court de l'item en main principale (`None` si main vide ou item
     /// inconnu du registre).
+    /// `Mob.restrictTo(BlockPos, int)` : centre et rayon de restriction.
+    pub fn restrict_to(&mut self, center: [i32; 3], radius: i32) {
+        self.ai.restriction_center = center;
+        self.ai.restriction_radius = radius as f32;
+    }
+
+    /// `Mob.clearRestriction()` : rayon -1.
+    pub fn clear_restriction(&mut self) {
+        self.ai.restriction_radius = -1.0;
+    }
+
+    /// `Mob.hasRestriction()`.
+    pub fn has_restriction(&self) -> bool {
+        self.ai.restriction_radius != -1.0
+    }
+
+    /// `Mob.getRestrictCenter()`.
+    pub fn restrict_center(&self) -> [i32; 3] {
+        self.ai.restriction_center
+    }
+
+    /// `Mob.getRestrictRadius()`.
+    pub fn restrict_radius(&self) -> f32 {
+        self.ai.restriction_radius
+    }
+
+    /// `Mob.isWithinRestriction(BlockPos)` : `distSqr < radius²`.
+    pub fn is_within_restriction(&self, pos: [i32; 3]) -> bool {
+        if self.ai.restriction_radius == -1.0 {
+            return true;
+        }
+        let c = self.ai.restriction_center;
+        let dx = (pos[0] - c[0]) as f64;
+        let dy = (pos[1] - c[1]) as f64;
+        let dz = (pos[2] - c[2]) as f64;
+        dx * dx + dy * dy + dz * dz
+            < (self.ai.restriction_radius as f64) * (self.ai.restriction_radius as f64)
+    }
+
+    /// `Mob.isWithinRestriction()` sur le bloc courant.
+    pub fn is_within_restriction_here(&self) -> bool {
+        self.is_within_restriction([
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        ])
+    }
+
+    /// `WanderingTrader.WanderToPositionGoal.isTooFarAway(pos, distance)` :
+    /// distance du centre du bloc à la position du mob ≥ `distance`.
+    fn too_far_from_block(&self, block: [i32; 3], distance: f64) -> bool {
+        let dx = block[0] as f64 + 0.5 - self.position.x as f64;
+        let dy = block[1] as f64 + 0.5 - self.position.y as f64;
+        let dz = block[2] as f64 + 0.5 - self.position.z as f64;
+        dx * dx + dy * dy + dz * dz >= distance * distance
+    }
+
+    /// `LivingEntity.startUsingItem(MAIN_HAND)` (`LivingEntity.java:2875`) :
+    /// la durée est celle de l'objet en main (`PotionItem`/`MilkBucketItem` =
+    /// 32 ticks).
+    pub fn start_using_item(&mut self) {
+        if self.equipment.main_hand.stack.is_empty() || self.ai.using_item {
+            return;
+        }
+        let name = self
+            .main_hand_item_name()
+            .map(|n| n.strip_prefix("minecraft:").unwrap_or(n))
+            .unwrap_or("");
+        let duration = match name {
+            "potion" | "milk_bucket" => 32,
+            _ => return,
+        };
+        self.ai.using_item = true;
+        self.ai.use_item_duration = duration;
+        self.ai.use_item_remaining = duration;
+    }
+
+    /// `LivingEntity.stopUsingItem()` : `useItem = EMPTY`,
+    /// `useItemRemaining = 0`, drapeau `USING_ITEM` effacé.
+    pub fn stop_using_item(&mut self) {
+        self.ai.using_item = false;
+        self.ai.use_item_duration = 0;
+        self.ai.use_item_remaining = 0;
+    }
+
+    /// `LivingEntity.tick` → `updatingUsingItem`/`updateUsingItem`
+    /// (`LivingEntity.java:2834-2843`) : sons de consommation tous les 4 ticks
+    /// à partir de `durée - 7`, puis `completeUsingItem` à 0 (`finishUsingItem`
+    /// : potion → Invisibilité 3600 ticks ; lait → `removeAllEffects`).
+    fn tick_using_item(&mut self) {
+        if !self.ai.using_item {
+            return;
+        }
+        let name = self
+            .main_hand_item_name()
+            .map(|n| n.strip_prefix("minecraft:").unwrap_or(n))
+            .unwrap_or("");
+        let drink_sound = match name {
+            "potion" => "entity.wandering_trader.drink_potion",
+            "milk_bucket" => "entity.wandering_trader.drink_milk",
+            _ => {
+                self.stop_using_item();
+                return;
+            }
+        };
+        let remaining = self.ai.use_item_remaining;
+        let duration = self.ai.use_item_duration;
+        if remaining <= duration - 7 && remaining % 4 == 0 {
+            let pitch = rand01(&mut self.rng) * 0.1 + 0.9;
+            self.push_sound_event(drink_sound, 0.5, pitch);
+        }
+        self.ai.use_item_remaining -= 1;
+        if self.ai.use_item_remaining <= 0 {
+            // `completeUsingItem` → `triggerItemUseEffects(useItem, 16)` puis
+            // `finishUsingItem`.
+            let pitch = rand01(&mut self.rng) * 0.1 + 0.9;
+            self.push_sound_event(drink_sound, 0.5, pitch);
+            if name == "milk_bucket" {
+                self.effects.clear();
+            } else if name == "potion" {
+                self.effects.add(ActiveEffect {
+                    id: crate::entity::effect::INVISIBILITY_EFFECT.to_string(),
+                    amplifier: 0,
+                    duration: 3600,
+                    ambient: false,
+                    show_particles: true,
+                    show_icon: true,
+                });
+            }
+            self.stop_using_item();
+        }
+    }
+
     fn main_hand_item_name(&self) -> Option<&'static str> {
         if self.equipment.main_hand.stack.is_empty() {
             return None;
@@ -30423,8 +30905,11 @@ impl Mob {
         animation.main_hand_bow = main_name == Some("bow");
         let crossbow_charging = self.ai.crossbow.state == CrossbowState::Charging;
         let witch_drinking = self.witch.as_ref().is_some_and(|w| w.drinking);
-        animation.using_item =
-            self.ai.ranged.charging || crossbow_charging || witch_drinking;
+        let mob_using_item = self.ai.using_item;
+        animation.using_item = self.ai.ranged.charging
+            || crossbow_charging
+            || witch_drinking
+            || mob_using_item;
         if self.ai.ranged.charging {
             // `getTicksUsingItem` de l'arc (RangedBowAttackGoal).
             animation.use_item_ticks = self.ai.ranged.charge_ticks.max(0) as f32;
@@ -30434,6 +30919,11 @@ impl Mob {
             animation.use_item_duration = 25.0;
         } else if let Some(w) = self.witch.as_ref().filter(|_| witch_drinking) {
             animation.use_item_ticks = (WITCH_DRINK_TICKS - w.using_time).max(0) as f32;
+        } else if mob_using_item {
+            // `getTicksUsingItem()` = durée − restant (UseItemGoal).
+            animation.use_item_duration = self.ai.use_item_duration.max(1) as f32;
+            animation.use_item_ticks =
+                (self.ai.use_item_duration - self.ai.use_item_remaining).max(0) as f32;
         }
         if self.kind == MobKind::Drowned
             && animation.aggressive
@@ -42405,6 +42895,292 @@ mod brain_v3_tests {
             }
         }
         assert!(seen, "le but de regard vers un mob doit finir par démarrer (p=0.02/tick)");
+    }
+
+
+    // ── Marchand errant : buts Vanilla (`WanderingTrader.registerGoals`) ────
+
+    fn trader_at(x: f32, y: f32, z: f32) -> Mob {
+        let mut rng = 7u32;
+        let mut trader = crate::entity::villager::spawn_villager_kind(
+            MobKind::WanderingTrader,
+            crate::minecraft_data::Profession::None,
+            Some("plains"),
+            Vector3::new(x, y, z),
+            &mut rng,
+        );
+        trader.on_ground = true;
+        trader
+    }
+
+    #[test]
+    fn marchand_errant_potion_invisibilite_et_lait() {
+        let mut world = flat_world();
+        let mut trader = trader_at(8.5, 300.0, 8.5);
+        trader.world_daytime = false; // nuit
+        // Isole les buts d'utilisation d'objet (les autres buts peuvent cohabiter).
+        trader
+            .ai
+            .goal_selector
+            .remove_all_goals(|g| !matches!(g, Goal::UseInvisibility | Goal::UseMilk));
+        let mut drank = false;
+        for _ in 0..120 {
+            trader.tick_ctx(&mut world, None, false, 2);
+            if trader.has_effect(crate::entity::effect::INVISIBILITY_EFFECT) {
+                drank = true;
+                break;
+            }
+        }
+        assert!(drank, "la potion d'invisibilité doit être bue la nuit");
+        let eff = trader
+            .effects
+            .get(crate::entity::effect::INVISIBILITY_EFFECT)
+            .expect("effet invisibilité");
+        assert!(eff.duration > 3500 && eff.duration <= 3600, "durée={}", eff.duration);
+        // Le but s'arrête après consommation : main vide, plus d'utilisation.
+        for _ in 0..5 {
+            trader.tick_ctx(&mut world, None, false, 2);
+        }
+        assert!(trader.equipment.main_hand.is_empty(), "main vide après UseItemGoal");
+        assert!(!trader.ai.using_item);
+        assert!(!trader
+            .ai
+            .goal_selector
+            .is_running_goal(&Goal::UseInvisibility));
+
+        // Jour : le seau de lait retire l'invisibilité.
+        trader.world_daytime = true;
+        let mut milk_started = false;
+        for _ in 0..60 {
+            trader.tick_ctx(&mut world, None, false, 2);
+            if trader
+                .ai
+                .goal_selector
+                .is_running_goal(&Goal::UseMilk)
+                && trader.ai.using_item
+            {
+                milk_started = true;
+                break;
+            }
+        }
+        assert!(milk_started, "le lait doit être bu de jour quand invisible");
+        assert_eq!(
+            trader.main_hand_item_name(),
+            Some("milk_bucket"),
+            "seau de lait en main pendant la consommation"
+        );
+        let mut cleared = false;
+        for _ in 0..120 {
+            trader.tick_ctx(&mut world, None, false, 2);
+            if !trader.has_effect(crate::entity::effect::INVISIBILITY_EFFECT) {
+                cleared = true;
+                break;
+            }
+        }
+        assert!(cleared, "le lait dissipe l'invisibilité");
+        assert!(trader.equipment.main_hand.is_empty());
+        assert!(!trader.ai.using_item);
+        let sounds = trader.take_sound_events();
+        let names: Vec<_> = sounds.iter().map(|s| s.name).collect();
+        assert!(
+            names.contains(&"entity.wandering_trader.disappeared"),
+            "son disappeared: {names:?}"
+        );
+        assert!(
+            names.contains(&"entity.wandering_trader.reappeared"),
+            "son reappeared: {names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .filter(|n| **n == "entity.wandering_trader.drink_potion")
+                .count()
+                >= 6,
+            "sons de dégustation de potion: {names:?}"
+        );
+    }
+
+    #[test]
+    fn marchand_errant_commerce_et_regard() {
+        let mut world = flat_world();
+        let mut trader = trader_at(8.5, 300.0, 8.5);
+        let near = player_at(10.5, 300.0, 8.5);
+        let far = player_at(14.5, 300.0, 8.5);
+        let view = EntityView::default();
+        assert!(!trader.goal_can_use(
+            &world,
+            Goal::TradeWithPlayer,
+            false,
+            Some(&near),
+            false,
+            &view,
+            2
+        ));
+        trader.villager.as_mut().unwrap().trading = true;
+        assert!(trader.goal_can_use(
+            &world,
+            Goal::TradeWithPlayer,
+            false,
+            Some(&near),
+            false,
+            &view,
+            2
+        ));
+        assert!(
+            !trader.goal_can_use(
+                &world,
+                Goal::TradeWithPlayer,
+                false,
+                Some(&far),
+                false,
+                &view,
+                2
+            ),
+            "au-delà de 4 blocs le commerce cesse"
+        );
+        assert!(!trader.goal_can_use(
+            &world,
+            Goal::TradeWithPlayer,
+            true,
+            Some(&near),
+            false,
+            &view,
+            2
+        ));
+        trader.goal_start(&mut world, Goal::TradeWithPlayer, Some(&near), false, &view);
+        trader.ai.walk_target = Some(Vector3::new(1.0, 300.0, 1.0));
+        trader.goal_start(&mut world, Goal::TradeWithPlayer, Some(&near), false, &view);
+        assert!(trader.ai.walk_target.is_none());
+        trader.goal_stop(Goal::TradeWithPlayer);
+        assert!(!trader.villager.as_ref().unwrap().trading);
+
+        // `LookAtTradingPlayerGoal` + `InteractGoal`.
+        trader.villager.as_mut().unwrap().trading = true;
+        assert!(trader.goal_can_use(
+            &world,
+            Goal::LookAtTradingPlayer,
+            false,
+            Some(&near),
+            false,
+            &view,
+            2
+        ));
+        trader.goal_start(&mut world, Goal::LookAtTradingPlayer, Some(&near), false, &view);
+        assert!((20..=39).contains(&trader.ai.look_at_time));
+        trader.goal_tick(
+            &mut world,
+            Goal::LookAtTradingPlayer,
+            Some(&near),
+            false,
+            false,
+            2,
+            &view,
+        );
+        assert!((19..=38).contains(&trader.ai.look_at_time));
+        trader.update_head(Some(&near));
+        let diff = (trader.head_yaw - 0.0_f32).rem_euclid(360.0);
+        let diff = if diff > 180.0 { 360.0 - diff } else { diff };
+        assert!(diff < 2.0, "regard vers le joueur à l'est: {}", trader.head_yaw);
+        trader.goal_stop(Goal::LookAtTradingPlayer);
+        assert_eq!(trader.ai.look_at_time, 0);
+
+        trader.villager.as_mut().unwrap().trading = false;
+        assert!(trader.goal_can_use(
+            &world,
+            Goal::Interact,
+            false,
+            Some(&near),
+            false,
+            &view,
+            2
+        ));
+        assert!(!trader.goal_can_use(
+            &world,
+            Goal::Interact,
+            false,
+            Some(&far),
+            false,
+            &view,
+            2
+        ));
+    }
+
+    #[test]
+    fn marchand_errant_wander_target_et_restriction() {
+        let mut world = flat_world();
+        let mut trader = trader_at(4.5, 300.0, 8.5);
+        trader
+            .ai
+            .goal_selector
+            .remove_all_goals(|g| *g != Goal::WanderToPosition);
+        trader.ai.wander_target = Some([12, 300, 8]);
+        let start_d2 = (trader.position
+            - Vector3::new(12.5, 300.5, 8.5))
+        .magnitude();
+        let mut reached = false;
+        for _ in 0..400 {
+            trader.tick_ctx(&mut world, None, false, 2);
+            if trader.ai.wander_target.is_none() {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "WanderToPosition s'arrête à ≤ 2 blocs et efface la cible");
+        let end = Vector3::new(12.5, trader.position.y, 8.5);
+        assert!(
+            (trader.position - end).magnitude() < start_d2,
+            "le marchand s'est rapproché de sa cible"
+        );
+
+        // Restriction (`restrictTo(centre, 4)`).
+        let mut trader = trader_at(16.5, 300.0, 8.5);
+        trader
+            .ai
+            .goal_selector
+            .remove_all_goals(|g| *g != Goal::MoveTowardsRestriction);
+        trader.restrict_to([8, 300, 8], 4);
+        assert!(trader.has_restriction());
+        assert!(!trader.is_within_restriction_here());
+        let dist0 = ((trader.position.x - 8.5).powi(2) + (trader.position.z - 8.5).powi(2)).sqrt();
+        let mut moved = false;
+        for _ in 0..500 {
+            trader.tick_ctx(&mut world, None, false, 2);
+            let d = ((trader.position.x - 8.5).powi(2) + (trader.position.z - 8.5).powi(2)).sqrt();
+            if d < dist0 - 0.1 {
+                moved = true;
+            }
+            if trader.is_within_restriction_here() {
+                break;
+            }
+        }
+        assert!(moved, "MoveTowardsRestriction rapproche le marchand du centre");
+        assert!(
+            trader.is_within_restriction_here(),
+            "position finale dans la restriction: {:?}",
+            trader.position
+        );
+        trader.clear_restriction();
+        assert!(!trader.has_restriction());
+        assert!(trader.is_within_restriction_here());
+    }
+
+    #[test]
+    fn marchand_errant_wander_target_nbt() {
+        let trader = trader_at(1.5, 300.0, 2.5);
+        let mut nbt = Tag::Compound(Vec::new());
+        trader.write_goal_nbt(&mut nbt);
+        assert!(nbt.get("WanderTarget").is_none());
+        let mut trader = trader;
+        trader.ai.wander_target = Some([3, 64, -7]);
+        let mut nbt = Tag::Compound(Vec::new());
+        trader.write_goal_nbt(&mut nbt);
+        let w = nbt.get("WanderTarget").expect("WanderTarget écrit");
+        assert_eq!(w.get("X").and_then(|t| t.as_i32()), Some(3));
+        assert_eq!(w.get("Y").and_then(|t| t.as_i32()), Some(64));
+        assert_eq!(w.get("Z").and_then(|t| t.as_i32()), Some(-7));
+        let mut restored = trader_at(0.0, 300.0, 0.0);
+        restored.apply_goal_nbt(&nbt);
+        assert_eq!(restored.ai.wander_target, Some([3, 64, -7]));
     }
 
 }

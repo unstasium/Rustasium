@@ -2463,6 +2463,10 @@ pub struct SavedMob {
     /// spawn par le spawner, décrémenté hors commerce.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub despawn_delay: i32,
+    /// `WanderingTrader.wanderTarget` (NBT Java `WanderTarget`) : cible de
+    /// `WanderToPositionGoal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wander_target: Option<[i32; 3]>,
     /// `ActiveEffects` complet encodé en NBT hexadécimal
     /// (`ActiveEffects::to_nbt`/`from_nbt` : chaînes `hiddenEffect` et
     /// `FactorCalculationData` incluses).
@@ -3947,6 +3951,7 @@ impl SavedMob {
             fire_ticks: mob.fire_ticks,
             fall_distance: mob.fall_distance,
             despawn_delay: mob.despawn_delay,
+            wander_target: mob.ai.wander_target,
             active_effects_nbt: {
                 let tag = mob.effects.to_nbt();
                 let has = tag.as_list().is_some_and(|list| !list.is_empty());
@@ -4119,6 +4124,7 @@ impl SavedMob {
         mob.fire_ticks = self.fire_ticks;
         mob.fall_distance = self.fall_distance.max(0.0);
         mob.despawn_delay = self.despawn_delay;
+        mob.ai.wander_target = self.wander_target;
         if let Some(tag) = self
             .active_effects_nbt
             .as_deref()

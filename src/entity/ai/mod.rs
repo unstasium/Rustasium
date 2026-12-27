@@ -152,11 +152,16 @@
 //     (boisson et cooldown de soin) ;
 //   - **systèmes absents** : villages/raids (`MoveThroughVillageGoal`,
 //     `PathfindToRaidGoal`), perroquet (`LandOnOwnersShoulderGoal`), lit,
-//     commerce, jardinage,
-//     œufs de tortue, pillage de blocs (enderman),
-//     home/restriction ; la caravane de lamas est portée par
+//     commerce générique, jardinage,
+//     œufs de tortue, pillage de blocs (enderman) ;
+//     la caravane de lamas est portée par
 //     `Goal::LlamaFollowCaravan` ; `RestrictSunGoal`/`FleeSunGoal` (squelette) et
 //     `StriderGoToLavaGoal`/`StriderPathNavigation` (lave) sont portés ;
+//     **marchand errant** : table `WANDERING_TRADER` complète (UseItem
+//     invisibilité/lait, TradeWithPlayer, Avoid/Panic, LookAtTradingPlayer,
+//     WanderToPosition, MoveTowardsRestriction, Wander, Interact, LookAtMob) et
+//     restriction `Mob::restrict_to` appliquée par `pick_wander_target` et
+//     `MoveTowardsRestriction` ;
 //     les portes sont portées dans `mob.rs` (casse zombie en hard, ouverture
 //     villageois/vindicator/piglin) ;
 //   - **regard** : `LookAtPlayerGoal<Player>` cible le joueur ; le second
@@ -354,6 +359,33 @@ pub enum Goal {
     /// (`look_at_mob_range` : 15 pour le Pillager, 8 sinon), `getEyeY()` de la
     /// cible, drapeau LOOK, sans `requiresUpdateEveryTick`.
     LookAtMob,
+    /// Vanilla `UseItemGoal` du marchand errant (`WanderingTrader.java:63-65`)
+    /// pour la potion d'invisibilité : `isNight() && !isInvisible()`. Aucun
+    /// drapeau (comme `UseItemGoal`), `stop` joue `disappeared`.
+    UseInvisibility,
+    /// Vanilla `UseItemGoal` du marchand errant pour le seau de lait :
+    /// `isDay() && isInvisible()`. Aucun drapeau, `stop` joue `reappeared`.
+    UseMilk,
+    /// Vanilla `TradeWithPlayerGoal` (`TradeWithPlayerGoal.java:14`) : le
+    /// marchand reste immobile au sol tant que le joueur commerce à ≤ 4 blocs,
+    /// drapeaux JUMP|MOVE, `stop` remet `trading=false`.
+    TradeWithPlayer,
+    /// Vanilla `LookAtTradingPlayerGoal` : regarde le joueur qui commerce
+    /// (portée 8, drapeau LOOK, contourne le tirage de probabilité).
+    LookAtTradingPlayer,
+    /// Vanilla `WanderingTrader.WanderToPositionGoal`
+    /// (`WanderingTrader.java:221-257`) : rejoint `WanderTarget` à ≤ 2 blocs
+    /// (vitesse 0.35), en marchant d'abord de 10 blocs vers la cible si elle
+    /// est à plus de 10 blocs, drapeau MOVE.
+    WanderToPosition,
+    /// Vanilla `MoveTowardsRestrictionGoal` (`MoveTowardsRestrictionGoal.java`)
+    /// : hors de la zone de restriction (`restrictTo`), choisit une position
+    /// par `DefaultRandomPos.getPosTowards(16, 7, centre, π/2)` et y marche
+    /// à la vitesse 0.35, drapeau MOVE.
+    MoveTowardsRestriction,
+    /// Vanilla `InteractGoal` (`InteractGoal.java`, marchand errant priorité 9) :
+    /// `LookAtPlayerGoal<Player>(3.0F, 1.0F)` avec drapeaux LOOK|MOVE.
+    Interact,
     /// Vanilla `EnderMan.EndermanTakeBlockGoal` (`EnderMan.java:544-579`) :
     /// ramasse un bloc `ENDERMAN_HOLDABLE` et le porte (`carriedBlock`).
     TakeBlock,
@@ -522,7 +554,13 @@ impl GoalMeta for Goal {
             Goal::Wander => GoalFlags::MOVE,
             Goal::FlyingWander => GoalFlags::MOVE, // RandomStrollGoal.setFlags(MOVE)
             Goal::RandomLookAround => GoalFlags::MOVE | GoalFlags::LOOK,
-            Goal::LookAtPlayer | Goal::LookAtMob => GoalFlags::LOOK,
+            Goal::LookAtPlayer | Goal::LookAtMob | Goal::LookAtTradingPlayer => {
+                GoalFlags::LOOK
+            }
+            Goal::UseInvisibility | Goal::UseMilk => GoalFlags::NONE,
+            Goal::TradeWithPlayer => GoalFlags::JUMP | GoalFlags::MOVE,
+            Goal::WanderToPosition | Goal::MoveTowardsRestriction => GoalFlags::MOVE,
+            Goal::Interact => GoalFlags::LOOK | GoalFlags::MOVE,
             Goal::TakeBlock | Goal::LeaveBlock => GoalFlags::NONE,
             Goal::SitWhenOrderedToGoal => GoalFlags::JUMP | GoalFlags::MOVE,
             Goal::FollowOwner => GoalFlags::MOVE | GoalFlags::LOOK,
@@ -2171,6 +2209,13 @@ mod tests {
             (Goal::RandomLookAround, GoalFlags::MOVE | GoalFlags::LOOK, true),
             (Goal::LookAtPlayer, GoalFlags::LOOK, false),
             (Goal::LookAtMob, GoalFlags::LOOK, false),
+            (Goal::UseInvisibility, GoalFlags::NONE, false),
+            (Goal::UseMilk, GoalFlags::NONE, false),
+            (Goal::TradeWithPlayer, GoalFlags::JUMP | GoalFlags::MOVE, false),
+            (Goal::LookAtTradingPlayer, GoalFlags::LOOK, false),
+            (Goal::WanderToPosition, GoalFlags::MOVE, false),
+            (Goal::MoveTowardsRestriction, GoalFlags::MOVE, false),
+            (Goal::Interact, GoalFlags::LOOK | GoalFlags::MOVE, false),
             (Goal::TakeBlock, GoalFlags::NONE, false), // aucun setFlags Java
             (Goal::LeaveBlock, GoalFlags::NONE, false), // aucun setFlags Java
             (
