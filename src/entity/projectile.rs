@@ -4400,7 +4400,8 @@ mod tests {
             ticks += 1;
         }
         assert!(p.is_removed(), "la flèche se retire à l'impact");
-        assert_eq!(mobs[0].health, hp - 3.0, "ceil(1.5 × 2.0) = 3 dégâts");
+        // 3 bruts ; Zombie `ARMOR` 2 → 3 × (1 − 0,5/25) = 2,94.
+        assert!((mobs[0].health - (hp - 2.94)).abs() < 1e-4, "2,94 nets : {}", mobs[0].health);
         // Recul `LivingEntity.knockback(0.4)` : poussé **loin du tireur**
         // (à l'ouest, x = 8.5) → vers +X.
         assert!(mobs[0].velocity.x > 0.2, "recul : {:?}", mobs[0].velocity);
@@ -4937,7 +4938,12 @@ mod tests {
         ];
         p.potion_hit(None, Some(EntityHit::Mob(0)), &mut mobs, None);
         assert_eq!(mobs[0].health, 8.0, "soin 4 (4 << 0)");
-        assert_eq!(mobs[1].health, 4.0, "zombie : 6 dégâts");
+        // 6 bruts ; Zombie `ARMOR` 2 → 6 × (1 − 0,4/25) = 5,904.
+        assert!(
+            (mobs[1].health - 4.096).abs() < 1e-4,
+            "zombie : 5,904 nets ({})",
+            mobs[1].health
+        );
     }
 
     /// Eau (`applyWater`) : 1 dégât aux entités sensibles, pas les autres.
@@ -5150,7 +5156,10 @@ mod tests {
         assert_eq!(mobs[0].fire_ticks, 100, "5 s = 100 ticks");
         assert!(mobs[0].is_on_fire());
         let after_arrow = mobs[0].health;
-        assert!(after_arrow <= 17.0, "dégâts de la flèche appliqués");
+        assert!(
+            (after_arrow - (20.0 - 2.94)).abs() < 1e-4,
+            "dégâts de la flèche (2,94 nets) : {after_arrow}"
+        );
         for _ in 0..100 {
             mobs[0].tick(&mut world, None);
         }
@@ -5713,9 +5722,11 @@ mod tests {
             assert!(p.is_removed(), "level {level} : retirée sur l'entité en trop");
             let limite = (level + 1) as usize;
             for (i, m) in mobs.iter().enumerate().take(limite) {
-                assert_eq!(
-                    m.health, 10.0,
-                    "level {level} : entité {i} blessée une seule fois (5 × 2 = 10)"
+                // 10 bruts ; Zombie `ARMOR` 2 → 9,84 nets.
+                assert!(
+                    (m.health - 10.16).abs() < 1e-4,
+                    "level {level} : entité {i} blessée une seule fois (9,84 nets : {})",
+                    m.health
                 );
             }
             assert_eq!(
@@ -5750,7 +5761,8 @@ mod tests {
         let mut no_hit = |_d: f32, _k: Vector3<f32>, _f: bool| true;
         p.tick(&world, None, &mut mobs, &mut no_hit);
         assert!(p.is_removed());
-        assert_eq!(mobs[0].health, 10.0);
+        // 10 bruts ; Zombie `ARMOR` 2 → 9,84 nets.
+        assert!((mobs[0].health - 10.16).abs() < 1e-4, "{}", mobs[0].health);
         assert_eq!(mobs[1].health, 20.0, "sans percement, 2e entité intacte");
     }
 
@@ -5785,13 +5797,13 @@ mod tests {
         assert_eq!(out, TickOutcome::Hit);
         assert!(!p.is_removed(), "perce : la flèche continue en vol");
         assert!(!p.in_ground);
-        assert_eq!(mobs[0].health, 12.0, "8 dégâts (4 × 2), une seule fois");
+        assert!((mobs[0].health - 12.128).abs() < 1e-4, "8 bruts → 7,872 nets ({})", mobs[0].health);
         assert_eq!(p.pierced_mobs, vec![0]);
         assert!(p.position.x > 5.0, "la flèche a dépassé sa cible");
         // Tick suivant : la même entité est ignorée (`canHitEntity`), pas de
         // second impact.
         p.tick(&world, None, &mut mobs, &mut no_hit);
-        assert_eq!(mobs[0].health, 12.0, "pas de re-touche");
+        assert!((mobs[0].health - 12.128).abs() < 1e-4, "pas de re-touche");
         assert!(!p.is_removed());
     }
 
@@ -5969,7 +5981,7 @@ mod tests {
         fleche_trempee_sur_premier_mob(&world, &mut mobs, Some("poison"), &custom);
         assert!(mobs[0].effects.get("minecraft:poison").is_none());
         assert!(mobs[0].effects.get("minecraft:regeneration").is_none());
-        assert_eq!(mobs[0].health, 7.0, "seuls les 3 dégâts de flèche");
+        assert!((mobs[0].health - 7.06).abs() < 1e-4, "3 bruts → 2,94 nets ({})", mobs[0].health);
 
         // Harming sur zombie : inversion → soin 4 (pas 6).
         let mut mobs = vec![Mob::new(
@@ -5979,7 +5991,8 @@ mod tests {
         )];
         mobs[0].health = 10.0;
         fleche_trempee_sur_premier_mob(&world, &mut mobs, Some("harming"), &[]);
-        assert_eq!(mobs[0].health, 11.0, "10 − 3 + 4 (soin inversé)");
+        // 3 bruts → 2,94 nets ; puis soin inversé 4 (pas d'armure sur le soin).
+        assert!((mobs[0].health - 11.06).abs() < 1e-4, "10 − 2,94 + 4 ({})", mobs[0].health);
 
         // Healing sur zombie : inversion → 6 bruts dans la fenêtre de la
         // flèche (différence 3) : 10 → 10 − 3 − 3 = 4.
@@ -5990,7 +6003,12 @@ mod tests {
         )];
         mobs[0].health = 10.0;
         fleche_trempee_sur_premier_mob(&world, &mut mobs, Some("healing"), &[]);
-        assert_eq!(mobs[0].health, 4.0, "10 − 3 − 3 (différence inversée)");
+        // 3 bruts → 2,94 nets, puis différence 3 bruts → 2,94 nets.
+        assert!(
+            (mobs[0].health - 4.12).abs() < 1e-4,
+            "10 − 2,94 − 2,94 (différence inversée) ({})",
+            mobs[0].health
+        );
 
         // Effet existant plus fort et plus long : non écrasé par l'effet de
         // base plus faible de la flèche (`ActiveEffects::add`).
@@ -6076,7 +6094,7 @@ mod tests {
                 .get("minecraft:glowing")
                 .expect("glowing");
             assert_eq!((glowing.duration, glowing.amplifier), (200, 0));
-            assert_eq!(mobs[i].health, 10.0, "dégâts normaux de flèche");
+            assert!((mobs[i].health - 10.16).abs() < 1e-4, "10 bruts → 9,84 nets ({})", mobs[i].health);
         }
         assert!(mobs[2].effects.get("minecraft:glowing").is_none());
         assert_eq!(mobs[2].health, 20.0);

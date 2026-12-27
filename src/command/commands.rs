@@ -20514,7 +20514,8 @@ mod tests {
         ));
         let lines = run_command(&mut app, "/damage @e[type=zombie,limit=1] 5");
         assert_eq!(plain(&lines[0]), "Applied 5.0 damage to Zombie");
-        assert_eq!(app.mobs[0].health, 15.0);
+        // 5 bruts ; Zombie `ARMOR` 2 → 4,92 nets.
+        assert!((app.mobs[0].health - 15.08).abs() < 1e-4, "{}", app.mobs[0].health);
         let lines = run_command(&mut app, "/damage @e[type=zombie] 5");
         assert_eq!(
             plain(&lines[0]),
@@ -20527,7 +20528,8 @@ mod tests {
             "/damage @e[type=zombie,limit=1] 1 minecraft:player_attack by @s",
         );
         assert_eq!(plain(&lines[0]), "Applied 1.0 damage to Zombie");
-        assert_eq!(app.mobs[0].health, 14.0);
+        // 1 brut ; Zombie `ARMOR` 2 → 0,94 net → 15,08 − 0,94 = 14,14.
+        assert!((app.mobs[0].health - 14.14).abs() < 1e-4, "{}", app.mobs[0].health);
         assert!(app.mobs[0].hurt_by_player);
     }
 

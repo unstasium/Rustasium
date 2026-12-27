@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Correctifs : brûlure `ON_FIRE` hors armure et attentes d'armure des mobs
+- **`DamageKind::OnFire`** (`entity/mob.rs`) : la brûlure continue
+  (`LivingEntity.tick` → `hurt(1.0F, on_fire)`) suit le tag Vanilla
+  `BYPASSES_ARMOR` (`DamageTypes.ON_FIRE`) et ignore désormais l'armure (les
+  dégâts `in_fire`/`lava` restent réduits par l'armure, comme Vanilla).
+- **Tests ajustés** pour l'armure de base Vanilla du Zombie (2 points) :
+  projectiles (flèches, percement, flèche spectrale, flèche trempée, potion
+  instantanée, flèche Flamme), mêlée (attribut `ATTACK_DAMAGE`, balayage,
+  critique et Climbable/passager) et `/damage` — valeurs nettes via
+  `damage_after_armor` ou chiffres documentés.
+
 ### Moteur : `EntityView` sans allocation par requête et hachage rapide
 - **Tampon de candidats réutilisé** (`entity/ai/entity_view.rs`) :
   `for_each_in_aabb` ne crée plus de `Vec` à chaque requête ; un tampon

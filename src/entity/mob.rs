@@ -1252,6 +1252,9 @@ pub enum DamageKind {
     /// Chute (`DamageTypes.FALL` / `STALAGMITE`) : `BYPASSES_ARMOR`, EPF
     /// `Feather Falling` + `Protection` (`DamageTypeTags.IS_FALL`).
     Fall,
+    /// Brûlure continue (`DamageTypes.ON_FIRE`) : `BYPASSES_ARMOR` et
+    /// `IS_FIRE` (Résistance au feu gérée par l'appelant du tick de feu).
+    OnFire,
     Generic,
 }
 
@@ -9068,7 +9071,7 @@ impl Mob {
                 && !self.in_lava(world)
                 && !self.has_effect("minecraft:fire_resistance")
             {
-                self.hurt_kind(1.0, DamageKind::Generic);
+                self.hurt_kind(1.0, DamageKind::OnFire);
             }
             self.fire_ticks -= 1;
         }
@@ -10070,7 +10073,10 @@ impl Mob {
         // surcharge) : aucune usure ici.
         // `BYPASSES_ARMOR` : eau (noyade/gel) et chute (`DamageTypes.FALL`,
         // `STALAGMITE`) ignorent les points d'armure mais gardent les EPF.
-        let amount = if matches!(kind, DamageKind::Water | DamageKind::Fall) {
+        let amount = if matches!(
+            kind,
+            DamageKind::Water | DamageKind::Fall | DamageKind::OnFire
+        ) {
             amount
         } else {
             let (armor, toughness) = self.armor_defense();
@@ -10172,6 +10178,7 @@ impl Mob {
                 }
                 DamageKind::Water
                 | DamageKind::Fall
+                | DamageKind::OnFire
                 | DamageKind::Generic
                 | DamageKind::Lightning
                 | DamageKind::Mob => {

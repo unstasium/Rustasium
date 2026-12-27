@@ -25526,9 +25526,12 @@ mod tests {
         let before = app.mobs[0].health;
         app.player.as_mut().unwrap().attack_strength_ticker = 100;
         assert!(app.attack_mob_with_item(), "zombie touché");
+        // 11 bruts ; Zombie `ARMOR` 2 → 10,824 nets.
+        let attendu = crate::entity::enchant_effects::damage_after_armor(11.0, 2.0, 0.0);
         assert!(
-            (before - app.mobs[0].health - 11.0).abs() < 1e-4,
-            "11 dégâts attendus, obtenu {}",
+            (before - app.mobs[0].health - attendu).abs() < 1e-4,
+            "11 bruts → {} nets, obtenu {}",
+            attendu,
             before - app.mobs[0].health
         );
 
@@ -25583,9 +25586,12 @@ mod tests {
         ));
         let before = app.mobs[0].health;
         assert!(app.attack_mob_with_item(), "mob à 2 blocs");
+        // 7 bruts ; Zombie `ARMOR` 2 → 7 × (1 − 0,4/25) = 6,888 nets.
+        let zombie_armes = crate::entity::enchant_effects::damage_after_armor(7.0, 2.0, 0.0);
         assert!(
-            (before - app.mobs[0].health - 7.0).abs() < 1e-4,
-            "7 dégâts d'épée"
+            (before - app.mobs[0].health - zombie_armes).abs() < 1e-4,
+            "6,888 dégâts d'épée ({})",
+            before - app.mobs[0].health
         );
         assert_eq!(app.inventory.selected_stack().damage, 1, "épée : 1 point");
 
@@ -25806,8 +25812,10 @@ mod tests {
         app.inventory.set_meta(0, Some(meta));
         push_front_mob(&mut app, MobKind::Zombie);
         assert!(app.attack_mob_with_item());
+        // 10 bruts ; Zombie `ARMOR` 2 → 9,84 nets.
+        let armor = crate::entity::enchant_effects::damage_after_armor(10.0, 2.0, 0.0);
         assert!(
-            (20.0 - app.mobs[0].health - 10.0).abs() < 1e-4,
+            (20.0 - app.mobs[0].health - armor).abs() < 1e-4,
             "Tranchant V pleine charge : {}",
             app.mobs[0].health
         );
@@ -25827,6 +25835,7 @@ mod tests {
         push_front_mob(&mut app, MobKind::Zombie);
         assert!(app.attack_mob_with_item());
         let attendu = 7.0 * (0.2 + f2 * f2 * 0.8) + 3.0 * f2;
+        let attendu = crate::entity::enchant_effects::damage_after_armor(attendu, 2.0, 0.0);
         assert!(
             (20.0 - app.mobs[0].health - attendu).abs() < 1e-4,
             "charge partielle f2={f2} : {} au lieu de {attendu}",
@@ -25843,9 +25852,11 @@ mod tests {
         hold_item(&mut app, "diamond_sword", 1);
         push_front_mob(&mut app, MobKind::Zombie);
         assert!(app.attack_mob_with_item());
+        let critique = crate::entity::enchant_effects::damage_after_armor(10.5, 2.0, 0.0);
         assert!(
-            (20.0 - app.mobs[0].health - 10.5).abs() < 1e-4,
-            "critique : 7 × 1,5 = 10,5 ({})",
+            (20.0 - app.mobs[0].health - critique).abs() < 1e-4,
+            "critique : 7 × 1,5 = 10,5 bruts → {} nets ({})",
+            critique,
             app.mobs[0].health
         );
 
@@ -25857,9 +25868,11 @@ mod tests {
         app.inventory.set_meta(0, Some(meta));
         push_front_mob(&mut app, MobKind::Zombie);
         assert!(app.attack_mob_with_item());
+        let chatiment = crate::entity::enchant_effects::damage_after_armor(19.5, 2.0, 0.0);
         assert!(
-            (20.0 - app.mobs[0].health - 19.5).abs() < 1e-4,
-            "Châtiment V : 19,5 ({})",
+            (20.0 - app.mobs[0].health - chatiment).abs() < 1e-4,
+            "Châtiment V : 19,5 bruts → {} nets ({})",
+            chatiment,
             app.mobs[0].health
         );
 
@@ -25983,9 +25996,11 @@ mod tests {
 
         let mut app = critical_app();
         assert!(app.attack_mob_with_item());
+        let critique = crate::entity::enchant_effects::damage_after_armor(10.5, 2.0, 0.0);
         assert!(
-            (20.0 - app.mobs[0].health - 10.5).abs() < 1e-4,
-            "critique de base : 10,5 ({})",
+            (20.0 - app.mobs[0].health - critique).abs() < 1e-4,
+            "critique de base : 10,5 bruts → {} nets ({})",
+            critique,
             app.mobs[0].health
         );
 
@@ -26004,9 +26019,11 @@ mod tests {
             );
         }
         assert!(app.attack_mob_with_item());
+        let normal = crate::entity::enchant_effects::damage_after_armor(7.0, 2.0, 0.0);
         assert!(
-            (20.0 - app.mobs[0].health - 7.0).abs() < 1e-4,
-            "onClimbable annule le critique ({})",
+            (20.0 - app.mobs[0].health - normal).abs() < 1e-4,
+            "onClimbable annule le critique : 7 bruts → {} nets ({})",
+            normal,
             app.mobs[0].health
         );
 
@@ -26016,8 +26033,9 @@ mod tests {
             Some(crate::world::vehicle::VehicleRef::Horse(0));
         assert!(app.attack_mob_with_item());
         assert!(
-            (20.0 - app.mobs[0].health - 7.0).abs() < 1e-4,
-            "isPassenger annule le critique ({})",
+            (20.0 - app.mobs[0].health - normal).abs() < 1e-4,
+            "isPassenger annule le critique : 7 bruts → {} nets ({})",
+            normal,
             app.mobs[0].health
         );
     }
@@ -26058,7 +26076,9 @@ mod tests {
         let mut app = sweep_app();
         let before: Vec<f32> = app.mobs.iter().map(|m| m.health).collect();
         assert!(app.attack_mob_with_item(), "cible à 2 blocs");
-        assert!((before[0] - app.mobs[0].health - 7.0).abs() < 1e-4);
+        let cible = crate::entity::enchant_effects::damage_after_armor(7.0, 2.0, 0.0);
+        assert!((before[0] - app.mobs[0].health - cible).abs() < 1e-4,
+            "cible zombie : 7 bruts → {} nets ({})", cible, before[0] - app.mobs[0].health);
         assert!(
             (before[1] - app.mobs[1].health - 6.25).abs() < 1e-4,
             "voisin : 1 + 0.75×7 = 6.25 (obtenu {})",
@@ -26133,9 +26153,12 @@ mod tests {
         let cow_before = app.mobs[1].health;
         let cow_velocity = app.mobs[1].velocity;
         assert!(app.attack_mob_with_item());
+        let cible = crate::entity::enchant_effects::damage_after_armor(7.0, 2.0, 0.0);
         assert!(
-            (20.0 - app.mobs[0].health - 7.0).abs() < 1e-4,
-            "cible principale touchée : 7,0"
+            (20.0 - app.mobs[0].health - cible).abs() < 1e-4,
+            "cible principale (zombie) : 7 bruts → {} nets ({})",
+            cible,
+            20.0 - app.mobs[0].health
         );
         assert_eq!(app.mobs[1].health, cow_before, "allié épargné");
         assert_eq!(app.mobs[1].velocity, cow_velocity, "allié non repoussé");
