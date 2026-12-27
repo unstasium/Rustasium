@@ -177,16 +177,15 @@
 //       · **enderman** : la téléportation de fuite sur projectile est portée
 //         (`hurt_kind_sourced` pose `enderman_teleport_tries` = 64 pour un
 //         projectile, consommée par `Mob::tick_ctx` → `enderman_teleport`) ;
-//       · **collision mob→mob** : `ProjectileOwner::Mob` ne touche que le
-//         joueur (vanilla `canHitEntity` n'exclut que le tireur), sauf une
-//         boule de neige de golem de neige (`owner_index` renseigné par
-//         `Mob::ranged_goal_tick`) et un crachat de lama
-//         (`LlamaAttackWolfGoal`, `owner_index` du lama) qui peuvent aussi
-//         toucher les autres mobs — exceptions limitées à ces espèces ; pour
-//         les autres projectiles de mob (flèches, trident, shulker), une
-//         cible monstre n'est pas touchable ; l'index du tireur/des cibles
-//         est un index de slice, même écart de compactage que
-//         `pierced_mobs` ;
+//       · **collision mob→mob** : comme Vanilla (`Projectile.canHitEntity`
+//         n'exclut que le tireur et les entités déjà percées), un projectile
+//         de mob touche le joueur **et** les autres mobs vivants (flèches,
+//         trident, shulker, boule de neige, crachat de lama, boule de feu,
+//         potion…) ; `owner_index` (posé par `update_mobs` sur tout projectile
+//         de mob, et par les déclencheurs lama/golem) exclut le tireur ; sans
+//         lui (constructeur direct), le mob parti de `owner_pos` est ignoré ;
+//         l'index du tireur/des cibles est un index de slice, même écart de
+//         compactage que `pierced_mobs` ;
 //   - effets : statistiques `ITEM_PICKED_UP` (Vanilla ne les compte que pour
 //     `ItemEntity`, pas pour les flèches — `Player.take`) ; les sons
 //     `entity.arrow.shoot` (`BowShoot`) et `entity.arrow.hit` (`ArrowHit`)
@@ -536,15 +535,10 @@ impl ProjectileKind {
 }
 
 /// Tireur du projectile (`Projectile.getOwner`) : décide qui peut être touché
-/// et qui peut ramasser. Le moteur n'a pas d'identité d'entité stable : une
-/// flèche de mob ne touche **que le joueur** et une flèche de joueur **que les
-/// mobs** — simplification documentée (Vanilla `canHitEntity` n'exclut que le
-/// tireur ; le tir allié entre mobs n'est pas modélisé).
-///
-/// Exception : une boule de neige de golem de neige (`owner_index` renseigné)
-/// et un crachat de lama (`LlamaAttackWolfGoal`, `owner_index` renseigné)
-/// touchent le joueur **et** les autres mobs (hors tireur), afin que leur
-/// ciblage mob ait un effet.
+/// et qui peut ramasser. Une flèche de joueur touche les mobs ; un projectile
+/// de mob touche le joueur **et** les autres mobs (Vanilla
+/// `Projectile.canHitEntity` n'exclut que le tireur, représenté par
+/// `owner_index`/`owner_pos`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjectileOwner {
     Player,
@@ -3717,34 +3711,28 @@ impl Projectile {
                         }
                     }
                 }
-                // Exception documentée (cf. en-tête) : une boule de neige de
-                // golem de neige et un crachat de lama (`LlamaAttackWolfGoal`)
-                // peuvent toucher les autres mobs. `owner_index` exclut le
-                // tireur exactement ; sans lui (constructeur direct), le mob
-                // parti de `owner_pos` (le tireur) est ignoré.
-                if matches!(
-                    self.kind,
-                    ProjectileKind::Snowball | ProjectileKind::LlamaSpit
-                ) {
-                    for (i, mob) in mobs.iter().enumerate() {
-                        if mob.is_dead() {
+                // `Projectile.canHitEntity` : tous les mobs vivants sauf le
+                // tireur (`owner_index` exact, sinon repli sur `owner_pos`)
+                // et les entités déjà percées. Les impacts choisis remplacent
+                // le joueur s'ils sont plus proches.
+                for (i, mob) in mobs.iter().enumerate() {
+                    if mob.is_dead() || self.pierced_mobs.contains(&i) {
+                        continue;
+                    }
+                    if let Some(owner) = self.owner_index {
+                        if i == owner {
                             continue;
                         }
-                        if let Some(owner) = self.owner_index {
-                            if i == owner {
-                                continue;
-                            }
-                        } else if (mob.position - self.owner_pos).magnitude2() < 0.25 {
-                            continue;
-                        }
-                        let eb = inflate(mob.aabb(), 0.3);
-                        if !search.intersects(&eb) {
-                            continue;
-                        }
-                        if let Some(t) = clip_segment(from, to, &eb) {
-                            if best.as_ref().map_or(true, |(bt, _)| t < *bt) {
-                                best = Some((t, EntityHit::Mob(i)));
-                            }
+                    } else if (mob.position - self.owner_pos).magnitude2() < 0.25 {
+                        continue;
+                    }
+                    let eb = inflate(mob.aabb(), 0.3);
+                    if !search.intersects(&eb) {
+                        continue;
+                    }
+                    if let Some(t) = clip_segment(from, to, &eb) {
+                        if best.as_ref().map_or(true, |(bt, _)| t < *bt) {
+                            best = Some((t, EntityHit::Mob(i)));
                         }
                     }
                 }
@@ -4479,6 +4467,75 @@ mod tests {
         }
         assert!(bounced, "impact refusé → rebond");
         assert!(!p.is_removed(), "la flèche survit au rebond");
+    }
+
+    /// Flèche de mob → autre mob (`Projectile.canHitEntity` n'exclut que le
+    /// tireur) : le mob tireur (index 0) traversé est ignoré, le mob cible
+    /// (index 1) est blessé et la flèche se retire.
+    #[test]
+    fn fleche_de_mob_touche_un_autre_mob_et_ignore_le_tireur() {
+        let world = flat_world();
+        let mut rng = 17u32;
+        let shooter = Mob::new(MobKind::Skeleton, Vector3::new(2.5, 300.0, 8.5), &mut rng);
+        let mut tireur = shooter.clone();
+        tireur.position = Vector3::new(6.5, 300.0, 8.5);
+        let mut zombie = Mob::new(MobKind::Zombie, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        zombie.health = 20.0;
+        let player = PlayerPhysics::new(Point3::new(2.5, 300.0, 8.5));
+        let mut p = Projectile::arrow_from_mob(&shooter, &player, 2, &mut rng);
+        p.owner_index = Some(0);
+        p.position = Vector3::new(6.5, 300.6, 8.5);
+        p.velocity = Vector3::new(1.6, 0.0, 0.0);
+        p.crit = false;
+        p.base_damage = 2.0;
+        let mut mobs = vec![tireur, zombie];
+        let mut no_hit = |_dmg: f32, _kb: Vector3<f32>, _on_fire: bool| true;
+        let mut ticks = 0;
+        while !p.is_removed() && ticks < 40 {
+            p.tick(&world, None, &mut mobs, &mut no_hit);
+            ticks += 1;
+        }
+        assert!(p.is_removed(), "la flèche se retire sur le mob cible");
+        assert_eq!(mobs[0].health, 20.0, "le tireur (index 0) n'est pas touché");
+        assert!(mobs[1].health < 20.0, "la cible mob est blessée : {}", mobs[1].health);
+        assert!(mobs[1].velocity.x > 0.0, "recul loin du tireur : {:?}", mobs[1].velocity);
+    }
+
+    /// Boule de feu magique de mob (`LargeFireball`) : touche un autre mob
+    /// et publie l'explosion (auparavant limitée au joueur).
+    #[test]
+    fn boule_de_feu_de_mob_touche_un_autre_mob() {
+        let world = flat_world();
+        let mut rng = 23u32;
+        let mut p = Projectile::large_fireball_from_mob(
+            Vector3::new(2.5, 300.8, 8.5),
+            1.0,
+            0.0,
+            0.0,
+            1,
+            &mut rng,
+        );
+        p.owner_index = Some(0);
+        p.position = Vector3::new(7.5, 300.8, 8.5);
+        p.velocity = Vector3::new(1.0, 0.0, 0.0);
+        let tireur = Mob::new(MobKind::Ghast, Vector3::new(2.5, 300.0, 8.5), &mut rng);
+        let tireur_hp = tireur.health;
+        let mut zombie = Mob::new(MobKind::Zombie, Vector3::new(9.5, 300.0, 8.5), &mut rng);
+        zombie.health = 20.0;
+        let mut mobs = vec![tireur, zombie];
+        let mut no_hit = |_dmg: f32, _kb: Vector3<f32>, _on_fire: bool| true;
+        let mut outcome = TickOutcome::None;
+        for _ in 0..20 {
+            outcome = p.tick(&world, None, &mut mobs, &mut no_hit);
+            if p.is_removed() {
+                break;
+            }
+        }
+        assert_eq!(outcome, TickOutcome::Hit);
+        assert!(p.is_removed());
+        assert_eq!(mobs[0].health, tireur_hp, "tireur ignoré");
+        assert!(mobs[1].health < 20.0, "cible mob blessée par la boule de feu");
+        assert!(p.take_fireball_explosion().is_some(), "explosion publiée");
     }
 
     /// Boule de neige : retirée au premier impact (mur), dégâts 0.

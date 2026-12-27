@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Projectiles : collisions mob→mob complètes (`Projectile.canHitEntity`)
+- **`entity::projectile::Projectile::find_hit_entity`** : la branche
+  `ProjectileOwner::Mob` ne se limite plus au joueur ni aux exceptions
+  boule de neige/crachat de lama. Comme Vanilla (`Projectile.canHitEntity`
+  n'exclut que le tireur et les entités déjà percées), tout projectile de mob
+  (flèches, trident du noyé, flèche d'arbalète, projectile de shulker, boules
+  de feu, potion…) touche désormais les autres mobs vivants, en plus du
+  joueur : le tireur est exclu par `owner_index` (repli `owner_pos` pour un
+  constructeur direct) et `pierced_mobs` est respecté ; le joueur et les mobs
+  sont comparés par distance de clip.
+- **`app::mobs::update_mobs`** : `owner_index` est renseigné sur **tous** les
+  projectiles de mob au moment du `take_pending_projectile` (auparavant seuls
+  le lama et le golem de neige le posaient), ce qui permet d'exclure le
+  tireur pour les flèches, tridents, shulkers et potions.
+- **Écart restant documenté** : `owner_index`/`pierced_mobs` restent des index
+  de slice `mobs` (pas d'UUID d'entité stable), sensibles au compactage des
+  mobs entre deux ticks, comme avant.
+- **Tests** : `entity::mob::projectile` **60 passés** (nouveaux
+  `fleche_de_mob_touche_un_autre_mob_et_ignore_le_tireur`,
+  `boule_de_feu_de_mob_touche_un_autre_mob`), tests `fleche_` **28 passés**,
+  `app::mobs::tests` **110 passés** (1 ignoré).
+
 ### Moteur chargement : `Chunk::from_states` par table dense réutilisée (×2,0)
 - **`world::chunk::Chunk::from_states`** : la construction de palette depuis
   98 304 états n'utilise plus de `HashMap` par voxel. Une table d'identités

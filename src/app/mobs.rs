@@ -980,7 +980,16 @@ impl App {
                 }
                 // Tir à distance (`RangedBowAttackGoal`) : la flèche produite ce
                 // tick entre dans le registre (`Level.addFreshEntity`).
-                if let Some(arrow) = mob.take_pending_projectile() {
+                if let Some(mut arrow) = mob.take_pending_projectile() {
+                    // Vanilla exclut le tireur via son UUID (`ownedBy`) ; le
+                    // registre de projectiles n'a pas d'UUID d'entité, il
+                    // porte l'index du tireur dans la slice `mobs` (comme
+                    // `pierced_mobs`). Posé ici pour *tous* les projectiles
+                    // de mob (flèches, trident, shulker, potions…), pas
+                    // seulement les boules de neige/crachats.
+                    if arrow.owner_index.is_none() {
+                        arrow.owner_index = Some(mob_index);
+                    }
                     projectile::spawn_projectile(arrow);
                 }
                 // Crocs d'Evoker (`EvokerAttackSpellGoal`).
