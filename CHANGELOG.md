@@ -1,5 +1,45 @@
 ## [Unreleased]
 
+### Orbes d'expérience : physique, fusion, `Count`, `takeXpDelay` et Mending fidèles
+- **Physique** (`entity/xp_orb.rs`) : portage complet de `ExperienceOrb.tick` :
+  œil dans l'eau → poussée `(×0,99, +0,0005 borné à 0,06, ×0,99)` sans
+  gravité (`isEyeInFluid(WATER)` via l'état de fluide réel, œil à
+  `height × 0,85` = 0,425) ; gravité `-0,03` sinon ; bloc des pieds dans la
+  lave → vitesse aléatoire `(rand−rand)×0,2, 0,2, (rand−rand)×0,2` (PRNG avancé
+  de 4 tirages) ; déplacement par axes avec collision (`sweep_axis`), friction
+  du bloc sous les pieds (`getOnPos(0,999999F)` : glace 0,98, blue ice 0,989,
+  slime 0,8, défaut 0,6, `× 0,98` au sol), rebond vertical `× −0,9`, âge
+  incrémenté après le déplacement (`>= 6000` → retrait).
+- **Fusion et état** : `XpOrb` porte désormais `health` (5 par défaut),
+  `count` (1 par défaut) et `on_ground` ; la fusion (`ExperienceOrb.merge`)
+  n'accepte que la **même valeur** et additionne `count` en gardant l'âge
+  minimum (au lieu d'additionner les valeurs) ; `experience_orb_nbt` écrit et
+  relit `Health`/`Count`/`Age`/`Value` (bornes Vanilla, `Count` minimum 1).
+- **Ramassage** (`app/gameplay.rs`, `physics/player.rs`) : `Player.takeXpDelay`
+  porté (décrémenté au début de `update_physics`, posé à 2 par
+  `ExperienceOrb.playerTouch`) : un seul ramassage par fenêtre de 2 ticks,
+  `orb.count` décrémenté et orbe conservée tant que `count > 0`. L'orbe tick
+  avant le test de ramassage ; `ExperienceOrb.award` reste découpé aux paliers
+  Vanilla.
+- **Mending** (`inventory.rs`, `app/gameplay.rs`) : `repair_mending_items`
+  reproduit `ExperienceOrb.repairPlayerItems` + `EnchantmentHelper.
+  getRandomItemWith(MENDING, …)`: tirage aléatoire parmi les six emplacements
+  d'équipement endommagés (main principale, secondaire, pieds, jambes, torse,
+  tête), réparation `min(value × 2, damage)`, coût `durabilité / 2`, récursion
+  sur le reliquat avec le quirk Vanilla (bornage par la valeur de l'orbe), et
+  seul le reliquat est crédité en XP. Mending ne s'applique plus au minage ni
+  à la pêche (Vanilla ne le fait que sur les orbes) ; `apply_mending` et
+  `mending_with_xp` (réparation sur l'XP bancaire, main + armure en ordre fixe)
+  sont remplacés.
+- **Tests** : `water_buoyancy_matches_experience_orb_tick`,
+  `lava_gives_random_upward_pop`, `ground_friction_and_bounce_follow_block`,
+  `merge_same_position_orbs` (mise à jour),
+  `mending_repere_l_outil_avec_l_xp_d_une_orbe`,
+  `mending_choisit_au_hasard_et_suit_le_quirk_du_java`,
+  `mending_consomme_de_l_xp_et_repare_deux_points_par_xp` (mise à jour),
+  `experience_orb_nbt_aller_retour` (Health/Count) ; `xp_orb` 14 verts,
+  `mending` 5 verts, `experience_orb` 6 verts, `java_entity::tests` 54 verts.
+
 ### Rails : formes `RailState` fidèles (courbes, pentes, carrefours) et support
 - **`RailState`/`BaseRailBlock`** (`redstone/rail.rs`) : portage de
   `RailState.updateConnections`/`removeSoftConnections`/`hasNeighborRail`/

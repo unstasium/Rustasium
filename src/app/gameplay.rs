@@ -3156,7 +3156,7 @@ impl App {
     /// Le spectateur ne ramasse pas (`GameMode::can_pick_up_items`).
     pub fn update_experience_orbs(&mut self) {
         use crate::entity::xp_orb::{self, XpOrbTick};
-        let Some(player) = self.player else {
+        let Some(mut player) = self.player else {
             return;
         };
         let can_pick_up = self.game_mode.can_pick_up_items();
@@ -3164,48 +3164,66 @@ impl App {
         // Fusion locale (`merge_orbs`, simplification documentée dans
         // `entity/xp_orb.rs` ; Vanilla `scanForEntities` toutes les 20 ticks).
         xp_orb::merge_orbs(&mut orbs);
-        let mut picked = 0i32;
-        let mut pickup_sounds: Vec<[f32; 3]> = Vec::new();
+        let mut picked: Option<(i32, [f32; 3])> = None;
+        let mut rng = self.rng;
 
         if let Ok(world) = self.world.lock() {
             let mut kept = Vec::with_capacity(orbs.len());
             for mut orb in orbs.drain(..) {
-                if can_pick_up && orb.can_pickup(&player) {
-                    picked += orb.value;
-                    pickup_sounds.push([orb.position.x, orb.position.y, orb.position.z]);
+                if orb.tick(&world, Some(&player), &mut rng) == XpOrbTick::Expired {
                     continue;
                 }
-                if orb.tick(&world, Some(&player)) == XpOrbTick::Alive {
+                // `ExperienceOrb.playerTouch` : `takeXpDelay == 0` requis, puis
+                // délai posé à 2 (un seul ramassage par fenêtre de 2 ticks).
+                if can_pick_up
+                    && player.take_xp_delay == 0
+                    && orb.can_pickup(&player)
+                {
+                    player.take_xp_delay = 2;
+                    picked = Some((
+                        orb.value,
+                        [orb.position.x, orb.position.y, orb.position.z],
+                    ));
+                    orb.count -= 1;
+                }
+                if orb.count > 0 {
                     kept.push(orb);
                 }
             }
             orbs = kept;
         }
         xp_orb::put_xp_orbs(orbs);
+        self.rng = rng;
+        if let Some(p) = &mut self.player {
+            p.take_xp_delay = player.take_xp_delay;
+        }
 
-        if picked > 0 {
-            let levels = self.worlds.experience.add_points(picked);
-            // `Player.giveExperienceLevels` : `PLAYER_LEVELUP` tous les 5
-            // niveaux, volume `f × 0.75` (`f = min(niveau, 30) / 30`).
-            if levels > 0 && self.worlds.experience.level % 5 == 0 {
-                let level = self.worlds.experience.level;
-                let f = if level > 30 { 1.0 } else { level as f32 / 30.0 };
-                if let Some(a) = &mut self.audio {
-                    a.play_at_varied(
-                        crate::audio::SoundEvent::PlayerLevelUp,
-                        [player.position.x, player.position.y, player.position.z],
-                        f * 0.75,
-                        1.0,
-                    );
+        if let Some((value, pos)) = picked {
+            // `ExperienceOrb.playerTouch` → `repairPlayerItems(player, value)` :
+            // Mending pioche un item endommagé au hasard ; le reliquat d'XP
+            // seulement est crédité (`giveExperiencePoints`).
+            let mut rng = self.rng;
+            let leftover = self.inventory.repair_mending_items(value, &mut rng);
+            self.rng = rng;
+            if leftover > 0 {
+                let levels = self.worlds.experience.add_points(leftover);
+                // `Player.giveExperienceLevels` : `PLAYER_LEVELUP` tous les 5
+                // niveaux, volume `f × 0.75` (`f = min(niveau, 30) / 30`).
+                if levels > 0 && self.worlds.experience.level % 5 == 0 {
+                    let level = self.worlds.experience.level;
+                    let f = if level > 30 { 1.0 } else { level as f32 / 30.0 };
+                    if let Some(a) = &mut self.audio {
+                        a.play_at_varied(
+                            crate::audio::SoundEvent::PlayerLevelUp,
+                            [player.position.x, player.position.y, player.position.z],
+                            f * 0.75,
+                            1.0,
+                        );
+                    }
                 }
             }
-            // `ExperienceOrb.playerTouch` → `repairPlayerItems(player, value)` :
-            // le moteur consomme l'XP disponible (Mending, 2 durabilité / XP).
-            self.apply_mending();
             if let Some(a) = &mut self.audio {
-                for pos in pickup_sounds {
-                    a.play_at(crate::audio::SoundEvent::XpPickup, pos);
-                }
+                a.play_at(crate::audio::SoundEvent::XpPickup, pos);
             }
         }
     }
@@ -6086,6 +6104,12 @@ impl App {
         if self.right_click_delay > 0 {
             self.right_click_delay -= 1;
         }
+        // `Player.tick` : `if (takeXpDelay > 0) --takeXpDelay`.
+        if let Some(p) = &mut self.player {
+            if p.take_xp_delay > 0 {
+                p.take_xp_delay -= 1;
+            }
+        }
         // Riptide (auto-spin) + effets différés des tridents (retour Loyalty,
         // Channeling) produits par `update_projectiles` au tick précédent.
         tick_riptide_spin();
@@ -6563,21 +6587,6 @@ impl App {
         };
         self.rng = rng;
         damage
-    }
-
-    /// Mending : consomme l'XP disponible (`worlds.experience.total`) pour
-    /// réparer l'item tenu puis l'armure (2 durabilité / XP). Retourne l'XP
-    /// consommée. Appelé après tout gain d'XP (minage, pêche).
-    pub fn apply_mending(&mut self) -> i32 {
-        let available = self.worlds.experience.total;
-        if available <= 0 {
-            return 0;
-        }
-        let used = self.inventory.mending_with_xp(available);
-        if used > 0 {
-            self.worlds.experience.add_points(-used);
-        }
-        used
     }
 
     /// `LocalPlayer.handleNetherPortalClient` : avance une fois par tick
@@ -10403,7 +10412,6 @@ impl App {
                     }
                     self.worlds.fishing_xp = self.worlds.fishing_xp.saturating_add(caught.xp);
                     self.worlds.experience.add_points(caught.xp as i32);
-                    self.apply_mending();
                     // `FishingHook.retrieve` : le butin garde son `ItemMeta`
                     // (enchantements du trésor, durabilité `set_damage`,
                     // potion) comme une `ItemEntity` Java avant ramassage.
@@ -18684,15 +18692,18 @@ mod tests {
         assert!((0..=2).contains(&xp), "charbon : 0-2 XP en orbe ({xp})");
         assert_eq!(app.worlds.experience.total, before, "XP au ramassage");
         // Ramassage : le joueur rejoint les orbes puis `update_experience_orbs`
-        // (toutes au centre du bloc, une passe les ramasse).
+        // (`takeXpDelay` 2 ticks entre deux prises, `Player.tick` décrémente).
         let saved = app.player.as_ref().unwrap().position;
-        for _ in 0..8 {
+        for _ in 0..16 {
             let Some(pos) =
                 crate::entity::xp_orb::with_xp_orbs(|l| l.first().map(|o| o.position))
             else {
                 break;
             };
             app.player.as_mut().unwrap().position = Point3::new(pos.x, pos.y, pos.z);
+            if let Some(p) = &mut app.player {
+                p.take_xp_delay = (p.take_xp_delay - 1).max(0);
+            }
             app.update_experience_orbs();
         }
         app.player.as_mut().unwrap().position = saved;
@@ -25524,23 +25535,46 @@ mod tests {
         assert!((380..=520).contains(&hits), "Épines III : {hits}/1000");
     }
 
-    /// **Mending** branché sur l'XP du monde : `apply_mending` répare l'outil
-    /// tenu (2 durabilité / XP) et retire l'XP consommée.
+    /// **Mending** depuis une orbe : `playerTouch` répare l'outil de Mending
+    /// avec la valeur de l'orbe (2 durabilité / XP) et crédite le reliquat ;
+    /// `takeXpDelay = 2` espace les ramassages et `Count` décrémente l'orbe.
     #[test]
-    fn mending_repere_l_outil_avec_l_xp_du_monde() {
+    fn mending_repere_l_outil_avec_l_xp_d_une_orbe() {
         data();
         let mut app = App::new();
         app.audio = None;
+        falling_world(&mut app);
+        app.player = Some(PlayerPhysics::new(Point3::new(8.5, 300.0, 8.5)));
         hold_item(&mut app, "diamond_pickaxe", 1);
         let mut meta = crate::minecraft_data::ItemMeta::new();
         assert!(meta.add("mending", 1));
         meta.damage = 10;
         app.inventory.set_meta(0, Some(meta));
         app.worlds.experience = crate::entity::experience::Experience::default();
-        app.worlds.experience.add_points(3);
-        assert_eq!(app.apply_mending(), 3);
+        let pos = app.player.unwrap().position;
+        crate::entity::xp_orb::clear_xp_orbs();
+        let mut orb = crate::entity::xp_orb::XpOrb::new(
+            3,
+            cgmath::Vector3::new(pos.x, pos.y, pos.z),
+        );
+        orb.count = 2;
+        crate::entity::xp_orb::spawn_xp_orb(orb);
+        app.update_experience_orbs();
         assert_eq!(app.inventory.slots[0].damage, 4, "3 XP → 6 durabilité");
         assert_eq!(app.worlds.experience.total, 0);
+        assert_eq!(app.player.unwrap().take_xp_delay, 2);
+        assert_eq!(crate::entity::xp_orb::with_xp_orbs(|l| l.len()), 1, "Count restant 1");
+        // Pendant le délai, aucune seconde prise.
+        app.update_experience_orbs();
+        assert_eq!(app.inventory.slots[0].damage, 4);
+        // Après le délai, la seconde unité est prise : 4 dégâts réparés
+        // (coût 2), reliquat 1 crédité en XP.
+        app.player.as_mut().unwrap().take_xp_delay = 0;
+        app.update_experience_orbs();
+        assert_eq!(app.inventory.slots[0].damage, 0);
+        assert_eq!(app.worlds.experience.total, 1);
+        assert_eq!(crate::entity::xp_orb::xp_orb_count(), 0);
+        crate::entity::xp_orb::clear_xp_orbs();
     }
 
     /// **Durabilité** : pioche bois (59 usages) intacte après 58 points, casse
@@ -27362,10 +27396,22 @@ mod tests {
             cgmath::Vector3::new(8.5, 300.5, 8.5),
             &mut rng,
         ));
-        app.update_experience_orbs();
+        // award(5) = 3 + 1 + 1 : trois orbes, ramassées à 2 ticks d'intervalle.
+        for _ in 0..8 {
+            if let Some(p) = &mut app.player {
+                p.take_xp_delay = (p.take_xp_delay - 1).max(0);
+            }
+            app.update_experience_orbs();
+            if crate::entity::xp_orb::xp_orb_count() == 0 {
+                break;
+            }
+        }
         assert_eq!(app.worlds.experience.total - before, 5);
-        assert_eq!(crate::entity::xp_orb::xp_orb_count(), 0, "orbe ramassée");
+        assert_eq!(crate::entity::xp_orb::xp_orb_count(), 0, "orbes ramassées");
         // Une seconde passe ne crédite plus rien.
+        if let Some(p) = &mut app.player {
+            p.take_xp_delay = 0;
+        }
         app.update_experience_orbs();
         assert_eq!(app.worlds.experience.total - before, 5);
     }

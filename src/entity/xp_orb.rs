@@ -24,16 +24,28 @@
 //
 // Fusion : Vanilla ne fusionne qu'à l'émission (`ExperienceOrb.award` →
 // `tryMergeToExisting` : même `value`, id congru à 40, boîte 1×1×1) et
-// rafraîchit l'âge de l'orbe absorbée. Le modèle ne suit pas les ids ; sa
-// fusion par proximité (`merge_orbs`) est donc une **simplification locale**
-// explicitement non revendiquée comme Vanilla.
+// rafraîchit l'âge de l'orbe absorbée, en comptant `Count`. Le modèle ne suit
+// pas les ids ; sa fusion par proximité (`merge_orbs`) conserve la règle
+// **même valeur → `count += autre.count`, âge = min**, mais se déclenche à
+// chaque tick au lieu du scan Vanilla toutes les 20 ticks (écart documenté).
+//
+// Physique fidèle (`ExperienceOrb.tick`) : œil dans l'eau → poussée
+// `(×0.99, +0.0005 borné à 0.06, ×0.99)` sans gravité ; sinon gravité `-0.03`.
+// Bloc de pieds dans la lave → vitesse aléatoire `(rand−rand)×0.2, 0.2,
+// (rand−rand)×0.2`. Déplacement par axes avec collision, puis friction du
+// bloc sous les pieds (`f = friction × 0.98` au sol, `0.98` en l'air),
+// `velocity ×= (f, 0.98, f)` et rebond `y ×= −0.9` au sol. `age` avance après
+// le déplacement (`>= 6000` → retrait). `health` (défaut 5) et `count`
+// (défaut 1) sont portés pour le NBT et le ramassage multi-orbe : `playerTouch`
+// décrémente `count` à chaque passage et ne retire l'orbe qu'à zéro, avec
+// `Player.takeXpDelay = 2` imposé par l'app.
 
 use cgmath::{InnerSpace, Point3, Vector3};
 
 use crate::entity::rand_int;
 use crate::entity::registry::MobKind;
 use crate::physics::{self, Aabb, PlayerPhysics, EPSILON, PLAYER_EYE_HEIGHT};
-use crate::world::chunk::BLOCK_WATER;
+use crate::world::fluid::{fluid_of_state_or_waterlogged, FluidKind};
 use crate::world::world::World;
 
 /// Gravité par tick (`ExperienceOrb.tick`).
@@ -53,6 +65,10 @@ pub const XP_ORB_LIFETIME: i32 = 6000;
 /// Dimensions `EntityType.EXPERIENCE_ORB` (0.5 × 0.5).
 pub const XP_ORB_WIDTH: f32 = 0.5;
 pub const XP_ORB_HEIGHT: f32 = 0.5;
+/// Hauteur des yeux par défaut d'`EntityDimensions` (`height × 0.85`).
+pub const XP_ORB_EYE_HEIGHT: f32 = XP_ORB_HEIGHT * 0.85;
+/// Santé par défaut (`ExperienceOrb.health = 5`).
+pub const XP_ORB_DEFAULT_HEALTH: i32 = 5;
 /// Distance sous laquelle deux orbes sont considérés « à la même position »
 /// et fusionnables (simplification locale, cf. doc de module).
 pub const XP_ORB_MERGE_DISTANCE: f32 = 0.5;
@@ -79,6 +95,13 @@ pub struct XpOrb {
     pub velocity: Vector3<f32>,
     /// Ticks écoulés (`ExperienceOrb.age`).
     pub age: i32,
+    /// Santé (`ExperienceOrb.health`, 5 par défaut ; `hurt` retire l'orbe à 0).
+    pub health: i32,
+    /// Nombre d'orbes fusionnées à l'émission (`ExperienceOrb.count`) : chaque
+    /// ramassage crédite `value` et décrémente `count`.
+    pub count: i32,
+    /// `Entity.onGround` du dernier tick.
+    pub on_ground: bool,
 }
 
 impl XpOrb {
@@ -90,6 +113,9 @@ impl XpOrb {
             prev_position: position,
             velocity: Vector3::new(0.0, 0.0, 0.0),
             age: 0,
+            health: XP_ORB_DEFAULT_HEALTH,
+            count: 1,
+            on_ground: false,
         }
     }
 
@@ -139,27 +165,58 @@ impl XpOrb {
 
     /// Un tick de physique (1/20 s) — `ExperienceOrb.tick` (1.20.1).
     ///
-    /// `player` est le joueur le plus proche (None : aucune attraction). Le
-    /// monde sert uniquement à la collision et au test d'eau.
-    pub fn tick(&mut self, world: &World, player: Option<&PlayerPhysics>) -> XpOrbTick {
-        // `ExperienceOrb.tick` (l. 56) : `xo/yo/zo = getX/Y/Z()`.
+    /// `player` est le joueur le plus proche (None : aucune attraction) ;
+    /// `rng` est avancé uniquement lorsque le bloc des pieds est dans la lave.
+    pub fn tick(
+        &mut self,
+        world: &World,
+        player: Option<&PlayerPhysics>,
+        rng: &mut u32,
+    ) -> XpOrbTick {
+        // `ExperienceOrb.tick` : `xo/yo/zo = getX/Y/Z()`.
         self.prev_position = self.position;
-        self.age += 1;
-        if self.expired() {
-            return XpOrbTick::Expired;
+
+        let fx = self.position.x.floor() as i32;
+        let fy = self.position.y.floor() as i32;
+        let fz = self.position.z.floor() as i32;
+        let eye_y = (self.position.y + XP_ORB_EYE_HEIGHT).floor() as i32;
+
+        // `isEyeInFluid(WATER)` → `setUnderwaterMovement` ; sinon gravité.
+        let eye_state = world.get_state_world(fx, eye_y, fz);
+        if fluid_of_state_or_waterlogged(eye_state) == Some(FluidKind::Water) {
+            self.velocity.x *= 0.99;
+            self.velocity.y = (self.velocity.y + 0.0005).min(0.06);
+            self.velocity.z *= 0.99;
+        } else {
+            self.velocity.y -= XP_ORB_GRAVITY;
         }
 
-        self.velocity.y -= XP_ORB_GRAVITY;
+        // `getFluidState(blockPosition()).is(LAVA)` : secousse aléatoire.
+        let feet_state = world.get_state_world(fx, fy, fz);
+        if fluid_of_state_or_waterlogged(feet_state) == Some(FluidKind::Lava) {
+            let rx = rand01(rng) - rand01(rng);
+            let rz = rand01(rng) - rand01(rng);
+            self.velocity = Vector3::new(rx * 0.2, 0.2, rz * 0.2);
+        }
 
-        // Traînée avant le déplacement, comme `ExperienceOrb.tick`.
-        let drag = if self.in_water(world) {
-            XP_ORB_WATER_DRAG
-        } else {
-            XP_ORB_DRAG
-        };
-        self.velocity *= drag;
+        let landed = self.move_and_collide(world);
+        self.on_ground = landed;
 
-        self.move_and_collide(world);
+        // Friction du bloc sous les pieds (`getOnPos(0.999999F)`).
+        let mut f = XP_ORB_DRAG;
+        if landed {
+            let below_y = (self.position.y - 0.999999_f32).floor() as i32;
+            let friction = crate::world::vehicle::block_friction(
+                world.get_block_world(fx, below_y, fz),
+            );
+            f = friction * XP_ORB_DRAG;
+        }
+        self.velocity.x *= f;
+        self.velocity.y *= XP_ORB_DRAG;
+        self.velocity.z *= f;
+        if landed {
+            self.velocity.y *= -0.9;
+        }
 
         // Attraction Vanilla : joueur le plus proche à ≤ 8 blocs, impulsion
         // quadratique décroissante vers le milieu des yeux.
@@ -178,6 +235,10 @@ impl XpOrb {
             }
         }
 
+        self.age += 1;
+        if self.expired() {
+            return XpOrbTick::Expired;
+        }
         XpOrbTick::Alive
     }
 
@@ -193,40 +254,34 @@ impl XpOrb {
             && self.position.z <= box_.max.z + XP_ORB_PICKUP_RADIUS
     }
 
-    /// Deux orbes sont-elles assez proches pour fusionner (simplification
-    /// locale, cf. doc de module) ?
+    /// Condition `canMerge` de Vanilla (hors congruence d'id) : même valeur et
+    /// distance ≤ [`XP_ORB_MERGE_DISTANCE`].
     pub fn can_merge(&self, other: &XpOrb) -> bool {
-        (self.position - other.position).magnitude() <= XP_ORB_MERGE_DISTANCE
+        self.value == other.value
+            && (self.position - other.position).magnitude() <= XP_ORB_MERGE_DISTANCE
     }
 
-    /// Fusionne `other` dans `self` : somme saturante des valeurs, âge le plus
-    /// ancien conservé (l'orbe fusionnée ne rajeunit pas). Renvoie faux si les
-    /// positions sont trop éloignées.
+    /// Fusionne `other` dans `self` (`ExperienceOrb.merge`) : même valeur
+    /// obligatoire, `count += other.count`, âge le plus ancien conservé.
     pub fn merge(&mut self, other: &XpOrb) -> bool {
         if !self.can_merge(other) {
             return false;
         }
-        self.value = self.value.saturating_add(other.value);
+        self.count = self.count.saturating_add(other.count);
         self.age = self.age.min(other.age);
         true
     }
 
-    /// `ExperienceOrb.isInWater` (approché : bloc d'eau au centre, comme
-    /// `ItemEntity`).
-    fn in_water(&self, world: &World) -> bool {
-        world.get_block_world(
-            self.position.x.floor() as i32,
-            self.position.y.floor() as i32,
-            self.position.z.floor() as i32,
-        ) == BLOCK_WATER
-    }
-
-    /// Déplacement + collisions axe par axe (Y → X → Z), même schéma que
-    /// `ItemEntity`.
-    fn move_and_collide(&mut self, world: &World) {
+    /// Déplacement + collisions axe par axe (Y → X → Z). Comme `Entity.move`,
+    /// seules les composantes horizontales bloquées sont annulées ; la vitesse
+    /// verticale est conservée pour le rebond. Retourne `onGround`
+    /// (`verticalCollisionBelow` : déplacement demandé vers le bas et borné).
+    fn move_and_collide(&mut self, world: &World) -> bool {
         let aabb = self.aabb();
-        let dy = physics::sweep_axis(world, &aabb, self.velocity.y, 1);
+        let wanted_y = self.velocity.y;
+        let dy = physics::sweep_axis(world, &aabb, wanted_y, 1);
         self.position.y += dy;
+        let landed = wanted_y < 0.0 && (dy - wanted_y).abs() > EPSILON;
 
         let aabb = self.aabb();
         let dx = physics::sweep_axis(world, &aabb, self.velocity.x, 0);
@@ -242,17 +297,15 @@ impl XpOrb {
         if (dz - self.velocity.z).abs() > EPSILON {
             self.velocity.z = 0.0;
         }
-        if (dy - self.velocity.y).abs() > EPSILON {
-            self.velocity.y = 0.0;
-        }
+        landed
     }
 }
 
-/// Fusionne en place toutes les orbes à la même position (distance
+/// Fusionne en place les orbes de même valeur à la même position (distance
 /// [`XP_ORB_MERGE_DISTANCE`]). Renvoie le nombre d'orbes retirées.
 ///
 /// L'ordre est stable : l'orbe d'indice le plus petit absorbe les suivantes
-/// (même résultat de valeur quel que soit l'ordre, l'âge étant le minimum).
+/// (`count +=`, âge minimum) ; une valeur différente n'est jamais fusionnée.
 pub fn merge_orbs(orbs: &mut Vec<XpOrb>) -> usize {
     let mut removed = 0;
     let mut i = 0;
@@ -444,22 +497,25 @@ mod tests {
         world
     }
 
-    /// Fusion d'orbes à la même position : valeurs additionnées, une seule
-    /// orbe restante, âge le plus ancien conservé.
+    /// Fusion d'orbes de même valeur à la même position : `count` s'additionne,
+    /// la valeur reste identique, âge le plus ancien conservé ; une valeur
+    /// différente n'est jamais fusionnée.
     #[test]
     fn merge_same_position_orbs() {
         let mut orbs = vec![
-            XpOrb::new(3, Vector3::new(1.5, 64.0, 1.5)),
+            XpOrb::new(7, Vector3::new(1.5, 64.0, 1.5)),
+            XpOrb::new(7, Vector3::new(1.5, 64.0, 1.5)),
             XpOrb::new(7, Vector3::new(1.5, 64.0, 1.5)),
             XpOrb::new(17, Vector3::new(1.5, 64.0, 1.5)),
         ];
         orbs[1].age = 40;
         orbs[2].age = 10;
         assert_eq!(merge_orbs(&mut orbs), 2);
-        assert_eq!(orbs.len(), 1);
-        assert_eq!(orbs[0].value, 27);
+        assert_eq!(orbs.len(), 2);
+        assert_eq!(orbs[0].value, 7);
+        assert_eq!(orbs[0].count, 3);
         assert_eq!(orbs[0].age, 0, "âge minimum des trois");
-        assert!(orbs[0].value == 3 + 7 + 17);
+        assert_eq!(orbs[1].value, 17);
     }
 
     #[test]
@@ -469,6 +525,7 @@ mod tests {
         assert!(!a.can_merge(&b));
         assert!(!a.merge(&b));
         assert_eq!(a.value, 5);
+        assert_eq!(a.count, 1);
     }
 
     /// Ramassage : rayon horizontal 1.0 autour de l'AABB du joueur, 0.5 en Y.
@@ -490,8 +547,9 @@ mod tests {
     fn attraction_points_toward_player_within_8_blocks() {
         let world = flat_world();
         let player = PlayerPhysics::new(Point3::new(5.0, 300.0, 0.0));
+        let mut rng = 1u32;
         let mut near = XpOrb::new(3, Vector3::new(0.0, 300.5, 0.0));
-        near.tick(&world, Some(&player));
+        near.tick(&world, Some(&player), &mut rng);
         assert!(
             near.velocity.x > 0.0,
             "l'orbe doit être attirée vers +X : {:?}",
@@ -500,7 +558,7 @@ mod tests {
 
         let mut far = XpOrb::new(3, Vector3::new(-10.0, 300.5, 0.0));
         let before = far.velocity.x;
-        far.tick(&world, Some(&player));
+        far.tick(&world, Some(&player), &mut rng);
         assert!(
             (far.velocity.x - before).abs() < 1e-6,
             "aucune attraction au-delà de 8 blocs : {:?}",
@@ -512,9 +570,10 @@ mod tests {
     #[test]
     fn despawns_at_6000_ticks() {
         let world = flat_world();
+        let mut rng = 1u32;
         let mut orb = XpOrb::new(3, Vector3::new(4.5, 300.5, 4.5));
         orb.age = XP_ORB_LIFETIME - 1;
-        assert_eq!(orb.tick(&world, None), XpOrbTick::Expired);
+        assert_eq!(orb.tick(&world, None, &mut rng), XpOrbTick::Expired);
         assert_eq!(orb.age, XP_ORB_LIFETIME);
         assert!(orb.expired());
     }
@@ -524,15 +583,77 @@ mod tests {
     #[test]
     fn falls_with_gravity_and_drag() {
         let world = World::with_seed(21);
+        let mut rng = 1u32;
         let mut orb = XpOrb::new(1, Vector3::new(0.5, 100.0, 0.5));
         let y0 = orb.position.y;
         for _ in 0..10 {
-            assert_eq!(orb.tick(&world, None), XpOrbTick::Alive);
+            assert_eq!(orb.tick(&world, None, &mut rng), XpOrbTick::Alive);
         }
         assert!(orb.position.y < y0, "l'orbe tombe");
         assert_eq!(orb.age, 10);
         // Vitesse après traînée : (v − 0.03) × 0.98, négative.
         assert!(orb.velocity.y < 0.0);
+    }
+
+    /// Eau : l'œil dans l'eau remplace la gravité par la poussée Vanilla
+    /// (`+0.0005` borné à `0.06`, traînée horizontale 0.99) et l'orbe remonte.
+    #[test]
+    fn water_buoyancy_matches_experience_orb_tick() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = World::with_seed(21);
+        world.get_or_create_chunk(0, 0);
+        for y in 295..305 {
+            world.set_state_world(0, y, 0, crate::world::fluid::fluid_source_state(
+                FluidKind::Water,
+            ));
+        }
+        let mut rng = 1u32;
+        let mut orb = XpOrb::new(3, Vector3::new(0.5, 300.0, 0.5));
+        for _ in 0..120 {
+            orb.tick(&world, None, &mut rng);
+        }
+        assert!(orb.velocity.y > 0.0, "poussée d'eau positive : {:?}", orb.velocity.y);
+        assert!(orb.velocity.y <= 0.06 + 1e-5);
+        assert!(orb.position.y > 300.0);
+    }
+
+    /// Lave sous les pieds : vitesse aléatoire Vanilla `(±0.2, 0.2, ±0.2)`,
+    /// PRNG avancé exactement 4 tirages.
+    #[test]
+    fn lava_gives_random_upward_pop() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = World::with_seed(21);
+        world.get_or_create_chunk(0, 0);
+        world.set_state_world(0, 300, 0, crate::world::fluid::fluid_source_state(FluidKind::Lava));
+        let mut rng = 12345u32;
+        let mut orb = XpOrb::new(3, Vector3::new(0.5, 300.5, 0.5));
+        orb.velocity = Vector3::new(0.0, -1.0, 0.0);
+        let rng_before = rng;
+        orb.tick(&world, None, &mut rng);
+        assert_ne!(rng, rng_before);
+        assert!((orb.velocity.y - 0.2 * 0.98).abs() < 1e-4, "0.2 puis traînée 0.98 : {:?}", orb.velocity);
+        assert!(orb.velocity.x.abs() <= 0.2 + 1e-4);
+    }
+
+    /// Au sol, friction du bloc (glace 0.98 → 0.9604, pierre 0.6 → 0.588) et
+    /// rebond `y ×= −0.9` sur la vitesse verticale.
+    #[test]
+    fn ground_friction_and_bounce_follow_block() {
+        let mut world = flat_world();
+        world.set_block_world(4, 299, 4, crate::minecraft_data::id_by_name("ice").unwrap_or(1));
+        let mut rng = 1u32;
+        let mut orb = XpOrb::new(3, Vector3::new(4.5, 300.0, 4.5));
+        orb.velocity = Vector3::new(1.0, -0.5, 0.0);
+        orb.tick(&world, None, &mut rng);
+        assert!(orb.on_ground);
+        let expected_f = 0.98 * 0.98;
+        assert!((orb.velocity.x - expected_f).abs() < 1e-4, "glace : {:?}", orb.velocity);
+        assert!(orb.velocity.y > 0.0, "rebond positif : {:?}", orb.velocity.y);
+
+        let mut stone = XpOrb::new(3, Vector3::new(0.5, 300.0, 0.5));
+        stone.velocity = Vector3::new(1.0, -0.5, 0.0);
+        stone.tick(&world, None, &mut rng);
+        assert!((stone.velocity.x - 0.6 * 0.98).abs() < 1e-4, "pierre : {:?}", stone.velocity);
     }
 
     /// XP Vanilla depuis le registre des mobs (bornes `getExperienceReward`).

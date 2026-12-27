@@ -567,6 +567,9 @@ pub struct PlayerPhysics {    /// Position des pieds (bas de l'AABB) — positio
     /// (`isUsingItem()`, bouclier/arc/nourriture…) réduit les impulsions
     /// d'entrée à 20 % (`input.leftImpulse *= 0.2F`).
     pub using_item: bool,
+    /// `Player.takeXpDelay` : délai de 2 ticks entre deux ramassages d'orbe
+    /// (`ExperienceOrb.playerTouch` le pose à 2, `Player.tick` le décrémente).
+    pub take_xp_delay: i32,
     /// Multiplicateur Speed/Slowness du tick (`movement_multiplier`), appliqué
     /// à la marche/sprint — 1,0 sans effet. Rempli par `update_physics`.
     pub movement_multiplier: f32,
@@ -718,6 +721,7 @@ impl PlayerPhysics {
             dolphins_grace: false,
             elytra_wear: false,
             fly_into_wall_damage: 0.0,
+            take_xp_delay: 0,
             movement_multiplier: 1.0,
             jump_power: JUMP_VELOCITY,
             body_yaw: 0.0,

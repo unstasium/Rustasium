@@ -27,8 +27,7 @@
 
 use crate::entity::effect::{dig_speed_multiplier, ActiveEffects};
 use crate::entity::enchant_effects::{
-    efficiency_mining_speed, epf_for, level_of, mending_applies,
-    mending_repair as mending_durability, mining_speed_underwater, unbreaking_damage_for,
+    efficiency_mining_speed, epf_for, level_of, mining_speed_underwater, unbreaking_damage_for,
     DamageType, MENDING_DURABILITY_PER_XP,
 };
 use crate::minecraft_data::ItemMeta;
@@ -1235,60 +1234,69 @@ impl Inventory {
         self.damage_slot_unbreaking(self.hotbar_selected, amount, rng)
     }
 
-    /// Mending : répare les items endommagés portant l'enchantement en
-    /// consommant au plus `xp_available` points d'XP (`2` durabilité / XP,
-    /// plafonné à la durabilité manquante). Ordre : item tenu puis pièces
-    /// d'armure. Retourne l'XP **effectivement consommée** (l'appelant la
-    /// retire de `worlds.experience`).
-    pub fn mending_with_xp(&mut self, xp_available: i32) -> i32 {
-        if xp_available <= 0 {
-            return 0;
+    /// `ExperienceOrb.repairPlayerItems(player, value)` (1.20.1) : répare les
+    /// items endommagés portant **Mending** choisis **au hasard** parmi les
+    /// six emplacements d'équipement (`EquipmentSlot.values()` : main
+    /// principale, main secondaire, pieds, jambes, torse, tête), avec
+    /// `EnchantmentHelper.getRandomItemWith(MENDING, player, ItemStack::isDamaged)`.
+    ///
+    /// Chaque itération répare `min(value × 2, damage)` points (2 durabilité
+    /// par XP d'**orbe**, `value` = valeur de l'orbe, pas le reste, fidèle à
+    /// `repairPlayerItems` qui lit `this.value`), puis calcule
+    /// `j = remaining − réparé / 2` ; si `j > 0`, recommence avec `j`, sinon
+    /// renvoie `0`. Sans item endommagé, renvoie `remaining` (XP à créditer au
+    /// joueur). `rng` est avancé d'un `nextInt(nombre de candidats)` par
+    /// itération.
+    pub fn repair_mending_items(&mut self, value: i32, rng: &mut u32) -> i32 {
+        let mut remaining = value;
+        if remaining <= 0 {
+            return remaining;
         }
-        let mut remaining = xp_available;
+        // `EquipmentSlot.values()` : main principale (slot sélectionné),
+        // main secondaire, pieds, jambes, torse, tête.
         let selected = self.hotbar_selected;
-        let repaired_held = self.mending_repair_slot(selected, &mut remaining);
-        // Rien à réparer en main : Vanilla répartit sur l'équipement.
-        let _ = repaired_held;
-        for i in 0..4 {
-            if remaining <= 0 {
-                break;
+        let candidates_slots = [
+            selected,
+            OFFHAND_SLOT,
+            Self::armor_slot(0),
+            Self::armor_slot(1),
+            Self::armor_slot(2),
+            Self::armor_slot(3),
+        ];
+        for _ in 0..64 {
+            let candidates: Vec<usize> = candidates_slots
+                .iter()
+                .copied()
+                .filter(|&slot| {
+                    let level = self.slot_enchant_level(slot, "mending");
+                    let damaged = self
+                        .slots
+                        .get(slot)
+                        .is_some_and(|stack| stack.damage > 0 && !stack.is_empty());
+                    level > 0 && damaged
+                })
+                .collect();
+            if candidates.is_empty() {
+                return remaining;
             }
-            self.mending_repair_slot(Self::armor_slot(i), &mut remaining);
-        }
-        xp_available - remaining
-    }
-
-    /// Réparé par Mending sur un slot, consomme `*xp` au besoin. Retourne la
-    /// durabilité restaurée.
-    fn mending_repair_slot(&mut self, slot: usize, xp: &mut i32) -> i32 {
-        if *xp <= 0 {
-            return 0;
-        }
-        let level = self.slot_enchant_level(slot, "mending");
-        let Some(stack) = self.slots.get(slot).copied() else {
-            return 0;
-        };
-        if !mending_applies(level, stack.damage as i32) {
-            return 0;
-        }
-        let missing = stack.max_damage().saturating_sub(stack.damage) as i32;
-        if missing <= 0 {
-            return 0;
-        }
-        // Vanilla répare 2 points par XP ; le dernier point manquant coûte
-        // quand même 1 XP (pas de remboursement fractionnaire).
-        let needed = (missing + MENDING_DURABILITY_PER_XP - 1) / MENDING_DURABILITY_PER_XP;
-        let used = (*xp).min(needed);
-        let repaired = mending_durability(used, level).min(missing);
-        if repaired > 0 {
+            let pick = crate::entity::rand_int(rng, candidates.len() as u32) as usize;
+            let slot = candidates[pick];
+            let damage = self.slots[slot].damage as i32;
+            let repair = value
+                .saturating_mul(MENDING_DURABILITY_PER_XP)
+                .min(damage);
             let stack = &mut self.slots[slot];
-            stack.damage = stack.damage.saturating_sub(repaired as u16);
-            *xp -= used;
+            stack.damage = (damage - repair).max(0) as u16;
             if let Some(meta) = &mut self.metas[slot] {
                 meta.damage = stack.damage as i32;
             }
+            let leftover = remaining - repair / 2;
+            if leftover <= 0 {
+                return 0;
+            }
+            remaining = leftover;
         }
-        repaired
+        remaining
     }
 
     /// `ItemStack.hurtAndBreak` sur un slot : ajoute les points de dégâts et,
@@ -2606,15 +2614,71 @@ mod tests {
         meta.damage = 10;
         inv.set_meta(0, Some(meta));
         assert_eq!(inv.slots[0].damage, 10);
+        let mut rng = 1u32;
 
-        // 3 XP → 6 durabilité (2/XP), pas plus que l'XP fournie.
-        assert_eq!(inv.mending_with_xp(3), 3);
+        // 3 XP d'orbe → 6 durabilité (2/XP), reliquat 3 − 3 = 0.
+        assert_eq!(inv.repair_mending_items(3, &mut rng), 0);
         assert_eq!(inv.slots[0].damage, 4);
-        // 1 XP → 2 durabilité.
-        assert_eq!(inv.mending_with_xp(1), 1);
+        // 1 XP d'orbe : répare min(2, 4) = 2, coût 1 → 0 restant.
+        assert_eq!(inv.repair_mending_items(1, &mut rng), 0);
         assert_eq!(inv.slots[0].damage, 2);
-        // Item sans Mending : aucune XP consommée.
+        // 5 XP pour 2 dégâts : répare 2 (coût 1), reliquat 5 − 1 = 4 crédité.
+        assert_eq!(inv.repair_mending_items(5, &mut rng), 4);
+        assert_eq!(inv.slots[0].damage, 0);
+        // Item sans Mending : toute l'XP est rendue.
         inv.set_meta(0, None);
-        assert_eq!(inv.mending_with_xp(10), 0);
+        assert_eq!(inv.repair_mending_items(10, &mut rng), 10);
+    }
+
+    /// Sélection aléatoire parmi les emplacements (main/secondaire/armure) et
+    /// quirk Vanilla : la durabilité réparée est bornée par `value × 2` de
+    /// l'orbe (pas par le reliquat) ; un item à 1 dégât coûte 0 XP
+    /// (`1 / 2 = 0`).
+    #[test]
+    fn mending_choisit_au_hasard_et_suit_le_quirk_du_java() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut inv = Inventory::new();
+        for slot in [0usize, Inventory::armor_slot(3)] {
+            inv.slots[slot] = ItemStack::new_item(item("diamond_helmet"), 1);
+            let mut meta = ItemMeta::new();
+            assert!(meta.add("mending", 1));
+            meta.damage = 20;
+            inv.set_meta(slot, Some(meta));
+        }
+        let mut rng = 0x1234_5678u32;
+        let mut repaired = [0i32; 2];
+        for _ in 0..20 {
+            inv.slots[0].damage = 20;
+            inv.slots[Inventory::armor_slot(3)].damage = 20;
+            let mut m0 = ItemMeta::new();
+            assert!(m0.add("mending", 1));
+            m0.damage = 20;
+            inv.set_meta(0, Some(m0));
+            let mut m3 = ItemMeta::new();
+            assert!(m3.add("mending", 1));
+            m3.damage = 20;
+            inv.set_meta(Inventory::armor_slot(3), Some(m3));
+            inv.repair_mending_items(2, &mut rng);
+            if inv.slots[0].damage < 20 {
+                repaired[0] += 1;
+            }
+            if inv.slots[Inventory::armor_slot(3)].damage < 20 {
+                repaired[1] += 1;
+            }
+        }
+        assert!(repaired[0] > 0 && repaired[1] > 0, "les deux emplacements sont tirés : {repaired:?}");
+
+        // Reliquat : value=10, deux items endommagés de 20 et 1.
+        // 1er tirage (déterministe avec rng=0) répare le premier ; le quirk
+        // `min(value×2, damage)` et le coût `repair/2` sont vérifiés séparément.
+        let mut inv2 = Inventory::new();
+        inv2.slots[0] = ItemStack::new_item(item("diamond_pickaxe"), 1);
+        let mut meta = ItemMeta::new();
+        assert!(meta.add("mending", 1));
+        meta.damage = 20;
+        inv2.set_meta(0, Some(meta));
+        let mut r2 = 0u32;
+        assert_eq!(inv2.repair_mending_items(10, &mut r2), 0);
+        assert_eq!(inv2.slots[0].damage, 0, "value×2 = 20");
     }
 }

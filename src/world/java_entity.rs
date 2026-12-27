@@ -4041,9 +4041,8 @@ pub fn falling_block_from_java(
 
 /// NBT Java d'une orbe d'expérience (`ExperienceOrb.addAdditionalSaveData`).
 ///
-/// Vanilla écrit `Health`/`Age`/`Value` en Short et `Count` en Int ; le moteur
-/// ne modélise ni `Health` (défaut 5) ni `Count` (défaut 1), conservés du NBT
-/// d'origine s'ils y figurent.
+/// Vanilla écrit `Health`/`Age`/`Value` en Short et `Count` en Int ; les
+/// quatre champs sont portés par [`crate::entity::xp_orb::XpOrb`].
 pub fn experience_orb_nbt(
     raw: Option<&Tag>,
     uuid: [i32; 4],
@@ -4061,12 +4060,11 @@ pub fn experience_orb_nbt(
     if nbt.get("OnGround").is_none() {
         nbt.set("OnGround", Tag::Byte(0));
     }
-    if nbt.get("Health").is_none() {
-        nbt.set("Health", Tag::Short(5));
-    }
-    if nbt.get("Count").is_none() {
-        nbt.set("Count", Tag::Int(1));
-    }
+    nbt.set(
+        "Health",
+        Tag::Short(orb.health.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+    );
+    nbt.set("Count", Tag::Int(orb.count.max(1)));
     nbt.set(
         "Age",
         Tag::Short(orb.age.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
@@ -4079,8 +4077,8 @@ pub fn experience_orb_nbt(
 }
 
 /// Convertit une entité Java `minecraft:experience_orb` en
-/// [`crate::entity::xp_orb::XpOrb`]. `Health`/`Count` ne sont pas portés par la
-/// structure moteur (écart documenté, le runtime ne blesse pas les orbes).
+/// [`crate::entity::xp_orb::XpOrb`] (`Health` défaut 5, `Count` minimum 1
+/// comme `ExperienceOrb.readAdditionalSaveData`).
 pub fn experience_orb_from_java(
     entity: &crate::world::java::JavaEntity,
 ) -> Option<crate::entity::xp_orb::XpOrb> {
@@ -4095,6 +4093,9 @@ pub fn experience_orb_from_java(
         prev_position: position,
         velocity: motion_from_nbt(&entity.raw),
         age: entity.raw.get("Age").and_then(nbt_int).unwrap_or(0),
+        health: entity.raw.get("Health").and_then(nbt_int).unwrap_or(5),
+        count: entity.raw.get("Count").and_then(nbt_int).unwrap_or(1).max(1),
+        on_ground: false,
     })
 }
 
@@ -7525,6 +7526,8 @@ mod tests {
         let mut orb = XpOrb::new(7, Vector3::new(1.5, 70.0, -2.5));
         orb.age = 123;
         orb.velocity = Vector3::new(-0.1, 0.2, 0.3);
+        orb.health = 3;
+        orb.count = 4;
         let raw = Tag::Compound(vec![(
             "UnknownKeep".to_string(),
             Tag::String("ok".into()),
@@ -7534,10 +7537,10 @@ mod tests {
             out.get("id").and_then(Tag::as_str),
             Some("minecraft:experience_orb")
         );
-        assert_eq!(out.get("Health"), Some(&Tag::Short(5)));
+        assert_eq!(out.get("Health"), Some(&Tag::Short(3)));
         assert_eq!(out.get("Age"), Some(&Tag::Short(123)));
         assert_eq!(out.get("Value"), Some(&Tag::Short(7)));
-        assert_eq!(out.get("Count"), Some(&Tag::Int(1)));
+        assert_eq!(out.get("Count"), Some(&Tag::Int(4)));
         assert_eq!(out.get("UnknownKeep").and_then(Tag::as_str), Some("ok"));
         let pos = out.get("Pos").and_then(Tag::as_list).unwrap();
         assert_eq!(pos[1], Tag::Double(6.0), "y Java = 70 − 64");
@@ -7546,6 +7549,8 @@ mod tests {
         let back = experience_orb_from_java(&entity).expect("XpOrb");
         assert_eq!(back.value, 7);
         assert_eq!(back.age, 123);
+        assert_eq!(back.health, 3);
+        assert_eq!(back.count, 4);
         assert!((back.position.x - 1.5).abs() < 1e-4);
         assert!((back.position.y - 70.0).abs() < 1e-4);
         assert!((back.velocity.z - 0.3).abs() < 1e-4);
