@@ -61,10 +61,15 @@ use dimension::{Dimension, WorldPreset};
 // le générateur contient des `Rc`, et la génération de chunk est appelée depuis
 // le thread principal ; un `Option` mémorise les échecs de chargement pour ne
 // pas relire les JSON à chaque chunk).
+type WorldGenKey = (u8, i64, WorldPreset, Option<BiomeId>);
+type WorldGenSlot = Option<Rc<OverworldGenerator>>;
+
 thread_local! {
-    static WORLDGEN: RefCell<
-        HashMap<(u8, i64, WorldPreset, Option<BiomeId>), Option<Rc<OverworldGenerator>>>,
-    > = RefCell::new(HashMap::new());
+    static WORLDGEN: RefCell<HashMap<WorldGenKey, WorldGenSlot>> = RefCell::new(HashMap::new());
+    /// Cache à une entrée du dernier générateur résolu : `biome_at_fiddled` et
+    /// les teintes de biome du mesher demandent le même générateur des milliers
+    /// de fois par colonne. Évite le hachage de la table à chaque appel.
+    static LAST_WORLDGEN: RefCell<Option<(WorldGenKey, WorldGenSlot)>> = const { RefCell::new(None) };
 }
 
 /// Clé du cache : la dimension est un petit entier stable.
@@ -101,8 +106,7 @@ pub fn with_world_gen<R>(seed: i64, f: impl FnOnce(&OverworldGenerator) -> R) ->
 /// monde normal, un monde `large_biomes`, un monde `amplified` et un monde
 /// « biome unique » de même graine ne partagent jamais leur générateur.
 pub fn world_gen_rc_dim(seed: i64, dim: Dimension) -> Option<Rc<OverworldGenerator>> {
-    let fixed = chunk_gen::fixed_biome_for(seed, dim);
-    let preset = chunk_gen::world_preset_for(seed, dim);
+    let (preset, fixed) = chunk_gen::world_gen_config_for(seed, dim);
     world_gen_rc_dim_with_preset(seed, dim, preset, fixed)
 }
 
@@ -113,7 +117,7 @@ pub fn world_gen_rc_dim_with_fixed_biome(
     dim: Dimension,
     fixed_biome: Option<BiomeId>,
 ) -> Option<Rc<OverworldGenerator>> {
-    let preset = chunk_gen::world_preset_for(seed, dim);
+    let (preset, _) = chunk_gen::world_gen_config_for(seed, dim);
     world_gen_rc_dim_with_preset(seed, dim, preset, fixed_biome)
 }
 
@@ -124,10 +128,19 @@ pub fn world_gen_rc_dim_with_preset(
     preset: WorldPreset,
     fixed_biome: Option<BiomeId>,
 ) -> Option<Rc<OverworldGenerator>> {
-    WORLDGEN.with(|cell| {
+    let key = (dimension_cache_key(dim), seed, preset, fixed_biome);
+    if let Some(hit) = LAST_WORLDGEN.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|(last_key, _)| *last_key == key)
+            .map(|(_, slot)| slot.clone())
+    }) {
+        return hit;
+    }
+    let slot = WORLDGEN.with(|cell| {
         let mut cache = cell.borrow_mut();
         cache
-            .entry((dimension_cache_key(dim), seed, preset, fixed_biome))
+            .entry(key)
             .or_insert_with(|| {
                 OverworldGenerator::load_dimension_with_preset_and_fixed_biome(
                     seed,
@@ -139,7 +152,11 @@ pub fn world_gen_rc_dim_with_preset(
                 .map(Rc::new)
             })
             .clone()
-    })
+    });
+    LAST_WORLDGEN.with(|cell| {
+        *cell.borrow_mut() = Some((key, slot.clone()));
+    });
+    slot
 }
 
 /// `Rc` du générateur de l'Overworld de `seed` (compatibilité P2).

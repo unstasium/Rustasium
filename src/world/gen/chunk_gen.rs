@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
@@ -677,6 +678,7 @@ fn fixed_biomes() -> &'static Mutex<HashMap<(u8, i64), BiomeId>> {
 /// monde `(dimension, graine)` pour les prochains chargements de générateur.
 pub fn set_fixed_biome(seed: i64, dimension: Dimension, biome: Option<BiomeId>) {
     if let Ok(mut map) = fixed_biomes().lock() {
+        GEN_CONFIG_REVISION.fetch_add(1, Ordering::AcqRel);
         let key = (dimension_flag_key(dimension), seed);
         match biome {
             Some(id) => {
@@ -712,6 +714,7 @@ fn world_presets() -> &'static Mutex<HashMap<(u8, i64), WorldPreset>> {
 /// même graine ne partagent jamais leur générateur.
 pub fn set_world_preset(seed: i64, dimension: Dimension, preset: WorldPreset) {
     if let Ok(mut presets) = world_presets().lock() {
+        GEN_CONFIG_REVISION.fetch_add(1, Ordering::AcqRel);
         let key = (dimension_flag_key(dimension), seed);
         if preset == WorldPreset::Normal {
             presets.remove(&key);
@@ -728,6 +731,60 @@ pub fn world_preset_for(seed: i64, dimension: Dimension) -> WorldPreset {
         .ok()
         .and_then(|presets| presets.get(&(dimension_flag_key(dimension), seed)).copied())
         .unwrap_or(WorldPreset::Normal)
+}
+
+/// Révision globale des réglages de générateur (`world_preset`/`fixed_biome`).
+/// Chaque mutation l'incrémente ; le cache thread-local de
+/// [`world_gen_config_for`] se compare à elle sans prendre de verrou.
+static GEN_CONFIG_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// Snapshot par thread du dernier couple (preset, biome fixe) résolu.
+struct GenConfigCache {
+    revision: u64,
+    dimension: u8,
+    seed: i64,
+    preset: WorldPreset,
+    fixed: Option<BiomeId>,
+}
+
+thread_local! {
+    static LAST_GEN_CONFIG: std::cell::RefCell<Option<GenConfigCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Couple `(preset, biome fixe)` actif pour `(dimension, graine)`.
+///
+/// Chemin chaud de `gen::world_gen_rc_dim` (appelé pour chaque échantillon de
+/// biome du mesher et de la LOD) : un cache thread-local à une entrée évite les
+/// deux verrous globaux dès que la configuration n'a pas changé. La révision
+/// atomique invalide le cache de tous les threads à chaque
+/// `set_world_preset`/`set_fixed_biome`.
+pub(crate) fn world_gen_config_for(
+    seed: i64,
+    dimension: Dimension,
+) -> (WorldPreset, Option<BiomeId>) {
+    let revision = GEN_CONFIG_REVISION.load(Ordering::Acquire);
+    let dim = dimension_flag_key(dimension);
+    if let Some(hit) = LAST_GEN_CONFIG.with(|cell| {
+        cell.borrow().as_ref().and_then(|c| {
+            (c.revision == revision && c.dimension == dim && c.seed == seed)
+                .then_some((c.preset, c.fixed))
+        })
+    }) {
+        return hit;
+    }
+    let preset = world_preset_for(seed, dimension);
+    let fixed = fixed_biome_for(seed, dimension);
+    LAST_GEN_CONFIG.with(|cell| {
+        *cell.borrow_mut() = Some(GenConfigCache {
+            revision,
+            dimension: dim,
+            seed,
+            preset,
+            fixed,
+        });
+    });
+    (preset, fixed)
 }
 
 impl OverworldGenerator {
@@ -1509,10 +1566,13 @@ impl OverworldGenerator {
     /// global Mutex provoquait une contention massive dans le worldgen ; ici
     /// chaque worker rayon garde ses propres quarts (aucun verrou).
     pub fn biome_at_quart_cached(&self, quart_x: i32, quart_y: i32, quart_z: i32) -> BiomeId {
+        type QuartMap = HashMap<
+            (Dimension, i64, WorldPreset, u16, i32, i32, i32),
+            BiomeId,
+            std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>,
+        >;
         thread_local! {
-            static CACHE: std::cell::RefCell<
-                HashMap<(Dimension, i64, WorldPreset, u16, i32, i32, i32), BiomeId>,
-            > = std::cell::RefCell::new(HashMap::new());
+            static CACHE: std::cell::RefCell<QuartMap> = std::cell::RefCell::new(QuartMap::default());
         }
         const MAX: usize = 8192;
         let key = (
@@ -1524,18 +1584,21 @@ impl OverworldGenerator {
             quart_y,
             quart_z,
         );
-        if let Some(value) = CACHE.with(|cache| cache.borrow().get(&key).copied()) {
-            return value;
-        }
-        let value = self.biome_at_quart(quart_x, quart_y, quart_z);
+        // Un seul emprunt : lecture, calcul hors insertion puis écriture. Le
+        // hachage rapide (`ChunkHasher`) remplace SipHash sur ce chemin appelé
+        // 8 fois par échantillon `biome_at_fiddled`.
         CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
+            if let Some(value) = cache.get(&key) {
+                return *value;
+            }
+            let value = self.biome_at_quart(quart_x, quart_y, quart_z);
             if cache.len() >= MAX {
                 cache.clear();
             }
             cache.insert(key, value);
-        });
-        value
+            value
+        })
     }
 
     pub fn biome_at_quart(&self, quart_x: i32, quart_y: i32, quart_z: i32) -> BiomeId {

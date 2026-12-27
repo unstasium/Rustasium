@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur : teintes de biome en un passage et configuration worldgen sans verrou
+- **`ChunkBiomeTints::resolve`** (`world/mesher/biome_color.rs`) calcule les
+  teintes herbe/feuillage/eau dans un **seul** parcours de la grille
+  `(2r+1)²` (au lieu de trois appels indépendants à `calculate_block_tint`) :
+  chaque biome est lu une fois et les trois canaux RVB sont cumulés, résultat
+  identique bit à bit (division entière Vanilla par `(2r+1)²`). Le mémo de
+  biomes utilise `ChunkHasher` et le générateur `Rc<OverworldGenerator>` est
+  résolu une seule fois par chunk au lieu d'un `world_gen_rc` par échantillon.
+- **Configuration worldgen sans verrou** (`gen/chunk_gen.rs`) :
+  `world_gen_config_for` met en cache par thread le couple
+  `(preset, biome fixe)` et l'invalide par révision atomique à chaque
+  `set_world_preset`/`set_fixed_biome` ; `biome_at_quart_cached` utilise un
+  hachage rapide et un seul emprunt ; `world_gen_rc_dim_with_preset`
+  (`gen/mod.rs`) garde un cache à une entrée du dernier générateur.
+- **Mesure reproductible** (`bench_teintes_froides_16_chunks`, ignorée, même
+  poste) : 16 chunks / 4 096 colonnes, teintes à froid 2,89 → 2,43 ms/chunk
+  (46,22 → 38,94 ms au total, ×1,19).
+- **Tests** : `world::mesher` 77 verts (3 ignorés), presets 4, biome unique 1,
+  goldens 4 (dont isolation des caches par preset/graine).
+
 ### Correctifs : test de persistance du creeper allumé
 - `saved_mob_persistance_etendue` (`saves.rs`) marque désormais le creeper
   `ignited` avant l'aller-retour : `Creeper.readAdditionalSaveData` rétablit

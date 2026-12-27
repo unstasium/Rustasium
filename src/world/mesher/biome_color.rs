@@ -376,6 +376,10 @@ pub struct ColumnTint {
 ///
 /// C'est l'équivalent du `BiomeManager.getBiome` du client aux positions de
 /// surface.
+/// Table de mémo des biomes par colonne, hachage rapide (les 25 échantillons
+/// du blending sont relus pour chaque colonne du chunk).
+type BiomeMemo = HashMap<(i32, i32, i32), Option<&'static Biome>, std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>>;
+
 pub struct ChunkBiomeTints<'a> {
     chunk: &'a Chunk,
     seed: Option<i64>,
@@ -385,7 +389,10 @@ pub struct ChunkBiomeTints<'a> {
     /// Mémo des biomes de génération par `(x, y local, z)` : les fenêtres 5×5
     /// des colonnes voisines partagent la majorité de leurs 25 échantillons
     /// (et les trois teintes herbe/feuillage/eau réutilisent le même biome).
-    biome_memo: std::cell::RefCell<HashMap<(i32, i32, i32), Option<&'static Biome>>>,
+    biome_memo: std::cell::RefCell<BiomeMemo>,
+    /// Générateur résolu une seule fois par chunk maillé (au lieu d'un
+    /// `world_gen_rc` par échantillon de biome).
+    worldgen: OnceCell<Option<std::rc::Rc<crate::world::gen::chunk_gen::OverworldGenerator>>>,
 }
 
 impl<'a> ChunkBiomeTints<'a> {
@@ -397,7 +404,8 @@ impl<'a> ChunkBiomeTints<'a> {
             seed,
             java_sections: OnceCell::new(),
             columns: std::array::from_fn(|_| OnceCell::new()),
-            biome_memo: std::cell::RefCell::new(HashMap::new()),
+            biome_memo: std::cell::RefCell::new(BiomeMemo::default()),
+            worldgen: OnceCell::new(),
         }
     }
 
@@ -449,26 +457,76 @@ impl<'a> ChunkBiomeTints<'a> {
         // n'exposent pas les palettes des chunks voisins ; on garde alors la
         // colonne exacte (pas de mélange) plutôt que d'utiliser la graine du
         // moteur (biomes potentiellement faux).
-        let blended_color = |resolver: &dyn Fn(&Biome, i32, i32) -> Option<u32>| {
-            if !blend {
-                return resolver(biome, wx, wz);
+        //
+        // Les trois résolveurs (herbe, feuillage, eau) partagent le même carré
+        // de biomes : un seul parcours de `(2r+1)²` (au lieu de trois) lit
+        // chaque biome une seule fois et cumule les trois canaux RVB. Le
+        // résultat est identique bit à bit à trois appels indépendants.
+        let (grass_color, foliage_color, water_color) = if !blend || radius == 0 {
+            // Rayon 0 (ou chunk Java) : `getColor(getBiome(pos), x, z)`.
+            (
+                grass_color_of(biome, wx, wz),
+                foliage_color_of(biome),
+                water_color_of(biome),
+            )
+        } else {
+            let r = radius.clamp(0, MAX_BIOME_BLEND_RADIUS);
+            let side = r * 2 + 1;
+            let total = (side * side) as u32;
+            let mut grass = (0u32, 0u32, 0u32);
+            let mut foliage = (0u32, 0u32, 0u32);
+            let mut water = (0u32, 0u32, 0u32);
+            let mut grass_ok = true;
+            let mut foliage_ok = true;
+            let mut water_ok = true;
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    let (px, pz) = (wx + dx, wz + dz);
+                    let Some(b) = self.worldgen_biome(local_y, px, pz) else {
+                        grass_ok = false;
+                        foliage_ok = false;
+                        water_ok = false;
+                        continue;
+                    };
+                    match grass_color_of(b, px, pz) {
+                        Some(c) => {
+                            grass.0 += (c >> 16) & 0xFF;
+                            grass.1 += (c >> 8) & 0xFF;
+                            grass.2 += c & 0xFF;
+                        }
+                        None => grass_ok = false,
+                    }
+                    match foliage_color_of(b) {
+                        Some(c) => {
+                            foliage.0 += (c >> 16) & 0xFF;
+                            foliage.1 += (c >> 8) & 0xFF;
+                            foliage.2 += c & 0xFF;
+                        }
+                        None => foliage_ok = false,
+                    }
+                    let c = water_color_of(b);
+                    water.0 += (c >> 16) & 0xFF;
+                    water.1 += (c >> 8) & 0xFF;
+                    water.2 += c & 0xFF;
+                }
             }
-            if radius == 0 {
-                // Rayon 0 : `getColor(getBiome(pos), x, z)` (biome de la colonne).
-                return resolver(biome, wx, wz);
-            }
-            calculate_block_tint(radius, |dx, dz| {
-                let b = self.worldgen_biome(local_y, wx + dx, wz + dz)?;
-                resolver(b, wx + dx, wz + dz)
-            })
+            let avg = |(r, g, b): (u32, u32, u32)| -> u32 {
+                ((r / total) << 16) | ((g / total) << 8) | (b / total)
+            };
+            (
+                grass_ok.then(|| avg(grass)),
+                foliage_ok.then(|| avg(foliage)),
+                if water_ok {
+                    avg(water)
+                } else {
+                    water_color_of(biome)
+                },
+            )
         };
         let tint = ColumnTint {
-            grass: blended_color(&|b, x, z| grass_color_of(b, x, z)).map(color_tint),
-            foliage: blended_color(&|b, _, _| foliage_color_of(b)).map(color_tint),
-            water: color_tint(
-                blended_color(&|b, _, _| Some(water_color_of(b)))
-                    .unwrap_or_else(|| water_color_of(biome)),
-            ),
+            grass: grass_color.map(color_tint),
+            foliage: foliage_color.map(color_tint),
+            water: color_tint(water_color),
             biome: biome.key,
         };
         if let Some(key) = native_key {
@@ -528,9 +586,12 @@ impl<'a> ChunkBiomeTints<'a> {
         let seed = self.seed?;
         // `biome_at_fiddled` attend un y **Vanilla** (-64..319) ; les chunks du
         // moteur sont indexés de 0 à 383 (`min_y`).
-        let min_y = crate::world::gen::world_gen_rc(seed)?.settings.min_y;
-        let biome_id =
-            crate::world::gen::worldgen_biome_at_fiddled(seed, wx, local_y as i32 + min_y, wz)?;
+        let gen = self
+            .worldgen
+            .get_or_init(|| crate::world::gen::world_gen_rc(seed))
+            .clone()?;
+        let min_y = gen.settings.min_y;
+        let biome_id = gen.biome_at_fiddled(wx, local_y as i32 + min_y, wz);
         let biome = biome::biome(biome_id);
         self.biome_memo.borrow_mut().insert(key, biome);
         biome
@@ -968,6 +1029,52 @@ mod tests {
             }
         }
         assert!(checked > 0, "aucune colonne Nether résolue");
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : résolution à froid des teintes
+    /// (5×5 `biomeBlendRadius` par défaut) sur 16 chunks natifs distincts
+    /// (256 colonnes chacun). À lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_teintes_froides_16_chunks -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_teintes_froides_16_chunks() {
+        use std::time::Instant;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        if let Ok(mut cache) = native_column_cache().lock() {
+            cache.clear();
+        }
+        // 16 colonnes préparées avec une surface à y=100, coordonnées fraîches.
+        let mut chunks = Vec::new();
+        for cz in 0..4 {
+            for cx in 0..4 {
+                let mut chunk = Chunk::new(1000 + cx, 1000 + cz);
+                for x in 0..CHUNK_SIZE_X {
+                    for z in 0..CHUNK_SIZE_Z {
+                        chunk.set_block(x, 100, z, crate::world::gen::blocks::BLOCK_STONE);
+                    }
+                }
+                chunks.push(chunk);
+            }
+        }
+        let t = Instant::now();
+        let mut resolved = 0usize;
+        for chunk in &chunks {
+            let tints = ChunkBiomeTints::new(chunk, Some(42));
+            for x in 0..CHUNK_SIZE_X {
+                for z in 0..CHUNK_SIZE_Z {
+                    if let Some(col) = tints.column(x, z) {
+                        std::hint::black_box(col);
+                        resolved += 1;
+                    }
+                }
+            }
+        }
+        let elapsed = t.elapsed();
+        println!(
+            "bench teintes froides : 16 chunks ({resolved} colonnes) en {elapsed:?} ({:.2} ms/chunk)",
+            elapsed.as_secs_f64() * 1000.0 / 16.0
+        );
+        assert_eq!(resolved, 16 * CHUNK_SIZE_X * CHUNK_SIZE_Z);
     }
 
     /// Liste brute `sections` du NBT du chunk (0,0) d'une région.
