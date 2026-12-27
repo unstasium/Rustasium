@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Table d'enchantement : graine joueur persistée, recomptage des bibliothèques et nouvelles offres
+- **`Player.XpSeed`** (`app/containers.rs` `ensure_enchantment_seed`,
+  `container/enchanting.rs` `next_enchantment_seed`) : la table lit désormais la
+  graine persistée du joueur (`worlds.xp_seed`) au lieu d'une graine 0 fixe ;
+  absente ou nulle (Vanilla `Player.readAdditionalSaveData` la retient comme
+  non initialisée), une graine non nulle est dérivée de la graine du monde et
+  de l'XP, mémorisée puis sauvegardée dans `player.json`. Au chargement,
+  `XpSeed == 0` est normalisé en absence.
+- **`EnchantmentMenu.slotsChanged`** (`sync_enchanting_after_action`) : tout
+  changement de l'item ou du lapis dans la table ouverte recompte les
+  bibliothèques autour de la table (le résultat n'est plus figé à
+  l'ouverture) et régénère les offres ; après application d'une offre
+  (`Player.onEnchantmentPerformed`), une nouvelle graine joueur est tirée,
+  persistée et reportée sur la table (au lieu de `graine + 1`).
+- **Tags** (`world/gen/tags.rs`) : `#minecraft:enchantment_power_provider`
+  (bookshelf, chiseled_bookshelf) utilisé par le comptage ; le transmetteur
+  reste `is_air_state` (air, cave_air, void_air).
+- **Écart documenté** : le `RandomSource` du joueur Java n'étant ni persisté ni
+  suivi, les nouveaux tirages sont dérivés de la graine précédente et d'un sel
+  (XP, position de la table) plutôt que non déterministes.
+- **Tests** : `table_enchantement_graine_joueur_recompte_et_change_apres_offre`,
+  `enchantment_power_tags_resolve` ; `app::containers` 101 verts,
+  `container::` 230 verts, `app::session` 39 verts (1 ignoré).
+
 ### Moteur : états de blocs lus par boîte en un verrou par chunk (collisions)
 - **`World::fill_states_box`** (`world/world.rs`) : remplit une boîte inclusive
   d'états de blocs en regroupant par chunk (un seul hachage et un seul verrou

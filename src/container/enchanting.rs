@@ -656,10 +656,32 @@ impl JavaRandom {
         }
     }
 
+    /// `java.util.Random.nextInt()` (sans borne) : `next(32)`.
+    pub fn next_i32(&mut self) -> i32 {
+        self.next(32)
+    }
+
     /// `java.util.Random.nextFloat` : `next(24) / (float)(1 << 24)`.
     pub fn next_float(&mut self) -> f32 {
         self.next(24) as f32 / (1 << 24) as f32
     }
+}
+
+/// Nouvelle graine d'enchantement du joueur (`Player.onEnchantmentPerformed` :
+/// `enchantmentSeed = random.nextInt()`).
+///
+/// Écart documenté : le `RandomSource` du joueur Java n'est ni persisté ni
+/// suivi par le moteur ; on dérive le tirage de façon déterministe de la
+/// graine précédente et d'un sel (XP totale / graine du monde), en évitant
+/// `0` que Vanilla réinterprète comme absent au chargement (`Player.readAdditionalSaveData`).
+pub fn next_enchantment_seed(previous: i64, salt: i64) -> i32 {
+    let mut rng = JavaRandom::new(
+        (previous as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(salt as u64) as i64,
+    );
+    let seed = rng.next_i32();
+    if seed == 0 { 1 } else { seed }
 }
 
 // ─────────────────── Noms des boutons (`EnchantmentNames`) ──────────────────

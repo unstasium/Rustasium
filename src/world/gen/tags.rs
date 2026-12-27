@@ -36,6 +36,12 @@ fn tag_names(tag: &str) -> Option<&'static [&'static str]> {
             "muddy_mangrove_roots",
         ],
         "sand" => &["sand", "red_sand", "suspicious_sand"],
+        // `data/minecraft/tags/blocks/enchantment_power_provider.json`
+        // (1.20.1) : comptage des bibliothèques de
+        // `EnchantmentTableBlock.isValidBookShelf`. Le tag transmetteur ne
+        // contient que les trois airs (id 0, filtré comme « inconnu » ici) :
+        // les appelants utilisent `world::block::is_air_state`.
+        "enchantment_power_provider" => &["bookshelf", "chiseled_bookshelf"],
         // `data/minecraft/tags/blocks/sniffer_egg_hatch_boost.json` (1.20.1).
         "sniffer_egg_hatch_boost" => &["moss_block"],
         "terracotta" => &[
@@ -755,6 +761,14 @@ mod tests {
         }
         assert!(!is_in_tag("minecraft:logs", block_id("stone")));
         assert!(!is_in_tag("minecraft:leaves", block_id("stone")));
+    }
+
+    #[test]
+    fn enchantment_power_tags_resolve() {
+        assert!(crate::minecraft_data::init());
+        assert!(is_in_tag("enchantment_power_provider", block_id("bookshelf")));
+        assert!(is_in_tag("minecraft:enchantment_power_provider", block_id("chiseled_bookshelf")));
+        assert!(!is_in_tag("enchantment_power_provider", block_id("stone")));
     }
 
     #[test]

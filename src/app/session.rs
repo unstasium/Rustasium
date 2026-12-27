@@ -562,7 +562,9 @@ impl App {
                 player_save.experience.progress,
                 player_save.experience.total,
             );
-            self.worlds.xp_seed = player_save.experience.xp_seed;
+            // `Player.readAdditionalSaveData` : `XpSeed == 0` vaut graine absente
+        // (retirée ici ; `ensure_enchantment_seed` en tirera une nouvelle).
+        self.worlds.xp_seed = player_save.experience.xp_seed.filter(|seed| *seed != 0);
             if let Some(tag) = player_save
                 .attributes_nbt
                 .as_deref()

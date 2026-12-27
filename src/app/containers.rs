@@ -29,6 +29,14 @@ struct ContainerAdvancementSnapshot {
     merchant_sells: Vec<ItemStack>,
     /// Nombre d'enchantements appliqués par la table.
     enchant_applied: usize,
+    /// Entrée item, métadonnées et lapis de la table avant l'action : tout
+    /// changement déclenche `EnchantmentMenu.slotsChanged` (recomptage des
+    /// bibliothèques et recalcul des offres).
+    enchant_item: ItemStack,
+    enchant_item_meta: Option<crate::minecraft_data::ItemMeta>,
+    enchant_lapis: ItemStack,
+    /// Graine de la table avant l'action (`Player.XpSeed`).
+    enchant_seed: i64,
     /// Résultat de l'enclume avant l'action.
     anvil_result: Option<ItemStack>,
     /// Curseur et inventaire (détection d'un résultat d'enclume déplacé).
@@ -314,9 +322,12 @@ impl App {
             }
             _ => None,
         };
+        let seed = self.ensure_enchantment_seed();
         let mut c = Container::new_enchanting(pos);
         c.enchanting_title = title;
         c.set_enchanting_context(bookshelves, levels, creative);
+        // `EnchantmentMenu` : `enchantmentSeed.set(player.getEnchantmentSeed())`.
+        c.enchanting.set_seed(seed as i64);
         c.set_station_creative(creative);
         c.refresh();
         self.install_container(c);
@@ -736,7 +747,7 @@ impl App {
     /// `#enchantment_power_provider` et bloqueur d'air
     /// `#enchantment_power_transmitter` à mi-chemin en X/Z).
     fn count_bookshelves(&self, pos: Pos) -> usize {
-        use crate::world::block::{block_of_state, is_air_state};
+        use crate::world::block::block_of_state;
         let Ok(world) = self.world.lock() else {
             return 0;
         };
@@ -752,9 +763,11 @@ impl App {
                         pos.1 + dy,
                         pos.2 + dz,
                     );
-                    let name =
-                        crate::minecraft_data::block_name(block_of_state(provider));
-                    if !matches!(name, "bookshelf" | "chiseled_bookshelf") {
+                    let provider_block = block_of_state(provider);
+                    if !crate::world::gen::tags::is_in_tag(
+                        "enchantment_power_provider",
+                        provider_block,
+                    ) {
                         continue;
                     }
                     let transmitter = world.get_state_world(
@@ -762,7 +775,9 @@ impl App {
                         pos.1 + dy,
                         pos.2 + dz / 2,
                     );
-                    if is_air_state(transmitter) {
+                    // `#enchantment_power_transmitter` (1.20.1) = air,
+                    // cave_air, void_air (`is_air_state`).
+                    if crate::world::block::is_air_state(transmitter) {
                         count += 1;
                     }
                 }
@@ -5316,6 +5331,71 @@ impl App {
         }
     }
 
+    /// Graine d'enchantement du joueur (`Player.XpSeed`), initialisée au
+    /// chargement ou à la première utilisation si absente/nulle
+    /// (`Player.readAdditionalSaveData` : `XpSeed == 0` → tirage).
+    ///
+    /// Écart documenté : le tirage initial est dérivé de la graine du monde
+    /// et de l'expérience plutôt que d'un `RandomSource` non persisté.
+    fn ensure_enchantment_seed(&mut self) -> i32 {
+        if let Some(seed) = self.worlds.xp_seed.filter(|seed| *seed != 0) {
+            return seed;
+        }
+        let world_seed = self
+            .world
+            .lock()
+            .map(|world| world.generator.seed() as i64)
+            .unwrap_or(0);
+        let seed = crate::container::enchanting::next_enchantment_seed(
+            world_seed,
+            (self.worlds.experience.total as i64) ^ (self.worlds.experience.level as i64),
+        );
+        self.worlds.xp_seed = Some(seed);
+        seed
+    }
+
+    /// Synchronise la table d'enchantement ouverte après une action :
+    ///   · `EnchantmentMenu.slotsChanged` recompte les bibliothèques du monde
+    ///     et régénère les offres dès que l'item ou le lapis change ;
+    ///   · `Player.onEnchantmentPerformed` tire une nouvelle graine joueur
+    ///     (`XpSeed`, persistée) après une offre appliquée.
+    fn sync_enchanting_after_action(&mut self, before: &ContainerAdvancementSnapshot) {
+        let Some(c) = self.container.as_ref() else {
+            return;
+        };
+        if c.kind != crate::container::ContainerKind::Enchanting {
+            return;
+        }
+        let applied = c.enchanting.applied.len() > before.enchant_applied;
+        let slots_changed = c.enchanting.item != before.enchant_item
+            || c.enchanting.item_meta != before.enchant_item_meta
+            || c.enchanting.lapis != before.enchant_lapis;
+        if !applied && !slots_changed {
+            return;
+        }
+        let pos = c.enchanting_pos;
+        let prev_seed = before.enchant_seed;
+        let new_seed = if applied {
+            let salt = (self.worlds.experience.total as i64)
+                ^ (self.worlds.experience.level as i64)
+                ^ pos
+                    .map(|(x, _, z)| ((x as i64) << 32) ^ (z as i64 & 0xFFFF_FFFF))
+                    .unwrap_or(0);
+            let seed = crate::container::enchanting::next_enchantment_seed(prev_seed, salt);
+            self.worlds.xp_seed = Some(seed);
+            Some(seed)
+        } else {
+            None
+        };
+        let bookshelves = pos.map(|p| self.count_bookshelves(p)).unwrap_or(0);
+        if let Some(c) = self.container.as_mut() {
+            if let Some(seed) = new_seed {
+                c.enchanting.set_seed(seed as i64);
+            }
+            c.enchanting.set_bookshelves(bookshelves);
+        }
+    }
+
     /// Effets communs après une action de conteneur (niveaux d'enclume /
     /// enchantement, XP de fonte, advancements).
     fn finish_container_action(
@@ -5333,6 +5413,7 @@ impl App {
                     - crate::entity::experience::Experience::total_xp_for_level(before_level),
             );
         }
+        self.sync_enchanting_after_action(before);
         // Fonte : expérience accumulée versée à la prise du résultat.
         self.drain_container_xp();
         // NBT de l'offre du marchand (enchantements, potion, carte au trésor)
@@ -6007,6 +6088,10 @@ impl App {
                 merchant_uses: Vec::new(),
                 merchant_sells: Vec::new(),
                 enchant_applied: 0,
+                enchant_item: ItemStack::EMPTY,
+                enchant_item_meta: None,
+                enchant_lapis: ItemStack::EMPTY,
+                enchant_seed: 0,
                 anvil_result: None,
                 cursor: ItemStack::EMPTY,
                 inventory: self.inventory.slots.to_vec(),
@@ -6041,6 +6126,10 @@ impl App {
             merchant_uses,
             merchant_sells,
             enchant_applied: c.enchanting.applied.len(),
+            enchant_item: c.enchanting.item,
+            enchant_item_meta: c.enchanting.item_meta.clone(),
+            enchant_lapis: c.enchanting.lapis,
+            enchant_seed: c.enchanting.seed,
             anvil_result: c.anvil.result().map(|result| result.item.stack),
             cursor: c.cursor,
             inventory: self.inventory.slots.to_vec(),
@@ -10188,6 +10277,113 @@ mod tests {
         assert_eq!(c.enchanting.enchant_clue, [-1; 3]);
         assert_eq!(c.enchanting.level_clue, [-1; 3]);
         assert!((0..3).all(|i| c.enchanting.clue(i).is_none()));
+    }
+
+    /// Table d'enchantement : `Player.XpSeed` initialisée et persistée,
+    /// bibliothèques recomptées à chaque changement des slots item/lapis
+    /// (`EnchantmentMenu.slotsChanged`), et nouvelle graine tirée après une
+    /// offre appliquée (`Player.onEnchantmentPerformed`).
+    #[test]
+    fn table_enchantement_graine_joueur_recompte_et_change_apres_offre() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        crate::world::block_entity::clear_registry();
+        for s in app.inventory.slots.iter_mut() {
+            *s = ItemStack::EMPTY;
+        }
+        let pos = (3, 64, 3);
+        let table = crate::minecraft_data::id_by_name("enchanting_table").unwrap();
+        let shelf = crate::minecraft_data::id_by_name("bookshelf").unwrap();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            for dx in -2i32..=2 {
+                for dz in -2i32..=2 {
+                    for dy in 0..=1 {
+                        w.set_block_world(
+                            pos.0 + dx,
+                            pos.1 + dy,
+                            pos.2 + dz,
+                            crate::world::chunk::BLOCK_AIR,
+                        );
+                    }
+                }
+            }
+            w.set_block_world(pos.0, pos.1, pos.2, table);
+        }
+        app.worlds.experience.set_from_java(30, 0.0, 1395);
+        app.open_enchanting(pos);
+        let seed = app.worlds.xp_seed.expect("XpSeed initialisée à l'ouverture");
+        assert_ne!(seed, 0, "0 est réservé à « graine absente »");
+        {
+            let c = app.container.as_ref().unwrap();
+            assert_eq!(c.enchanting.seed, seed as i64);
+            assert_eq!(c.enchanting.bookshelves, 0);
+        }
+
+        // Pose 15 bibliothèques pendant que la table est ouverte, puis changement
+        // de l'item : le recomptage a lieu sur `slotsChanged`.
+        {
+            let mut w = app.world.lock().unwrap();
+            let mut placed = 0;
+            'outer: for dy in 0..=1 {
+                for dx in -2i32..=2 {
+                    for dz in -2i32..=2 {
+                        if dx.abs() <= 1 && dz.abs() <= 1 {
+                            continue;
+                        }
+                        w.set_block_world(pos.0 + dx, pos.1 + dy, pos.2 + dz, shelf);
+                        placed += 1;
+                        if placed >= 15 {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        let sword = ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("diamond_sword").unwrap() as u16,
+            1,
+        );
+        let before_level = app.worlds.experience.level;
+        let before = app.container_advancement_snapshot();
+        app.container.as_mut().unwrap().enchanting.set_item(sword);
+        app.finish_container_action(before_level, &before, Some(SlotRef::EnchantItem));
+        let (slot, old_seed) = {
+            let c = app.container.as_ref().unwrap();
+            assert_eq!(c.enchanting.bookshelves, 15, "bibliothèques recomptées");
+            assert_eq!(c.enchanting.seed, seed as i64, "graine conservée");
+            let slot = (0..crate::container::enchanting::OFFER_COUNT)
+                .find(|i| {
+                    c.enchanting
+                        .offer(*i)
+                        .is_some_and(|o| !o.enchantments.is_empty())
+                })
+                .expect("au moins une offre avec 15 bibliothèques");
+            (slot, c.enchanting.seed)
+        };
+        app.container.as_mut().unwrap().enchanting.set_lapis(ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("lapis_lazuli").unwrap() as u16,
+            64,
+        ));
+        let (x, y) = slot_center(&mut app, SlotRef::EnchantOffer(slot));
+        app.on_container_click_full(x, y, false, false);
+        let new_seed = app.worlds.xp_seed.expect("nouvelle graine joueur");
+        assert_ne!(new_seed, 0);
+        assert_ne!(new_seed as i64, old_seed, "nouvelle graine après enchantement");
+        {
+            let c = app.container.as_ref().unwrap();
+            assert_eq!(c.enchanting.seed, new_seed as i64, "table synchronisée sur XpSeed");
+            assert!(!c.enchanting.applied.is_empty(), "enchantement appliqué");
+            assert_eq!(c.enchanting.bookshelves, 15, "bibliothèques recomptées après offre");
+            assert!(c.enchanting.offers.iter().all(|o| o.is_none()) || c.enchanting.offer(slot).is_none());
+        }
+        assert_eq!(
+            app.worlds.experience.level,
+            30 - (slot as i32 + 1),
+            "niveaux débités reportés sur l'expérience du joueur"
+        );
+        crate::world::block_entity::clear_registry();
     }
 
     /// Table d'enchantement : le BE enregistré fournit le titre
