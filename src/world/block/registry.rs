@@ -194,18 +194,37 @@ pub fn state_with_over(state: u16, props: &[(&str, &str)]) -> Option<u16> {
     }
     // Décode les indices courants directement depuis l'offset d'état
     // (encodage mixte Prismarine), sans passer par les chaînes de propriétés.
-    let mut indices = vec![0usize; def.properties.len()];
-    let mut data = (state - def.min_state) as u32;
-    for i in (0..def.properties.len()).rev() {
-        let n = def.properties[i].num_values.max(1) as u32;
-        indices[i] = (data % n) as usize;
-        data /= n;
+    // Les blocs Vanilla ont au plus 7 propriétés : tableau sur la pile (zéro
+    // allocation dans le chemin chaud des connexions/collisions).
+    let prop_count = def.properties.len();
+    let mut stack = [0usize; 16];
+    if prop_count <= stack.len() {
+        let indices = &mut stack[..prop_count];
+        let mut data = (state - def.min_state) as u32;
+        for i in (0..prop_count).rev() {
+            let n = def.properties[i].num_values.max(1) as u32;
+            indices[i] = (data % n) as usize;
+            data /= n;
+        }
+        for (name, value) in props {
+            let i = def.properties.iter().position(|p| p.name == *name)?;
+            indices[i] = def.properties[i].index_of(value)?;
+        }
+        Some(def.encode(indices))
+    } else {
+        let mut indices = vec![0usize; prop_count];
+        let mut data = (state - def.min_state) as u32;
+        for i in (0..prop_count).rev() {
+            let n = def.properties[i].num_values.max(1) as u32;
+            indices[i] = (data % n) as usize;
+            data /= n;
+        }
+        for (name, value) in props {
+            let i = def.properties.iter().position(|p| p.name == *name)?;
+            indices[i] = def.properties[i].index_of(value)?;
+        }
+        Some(def.encode(&indices))
     }
-    for (name, value) in props {
-        let i = def.properties.iter().position(|p| p.name == *name)?;
-        indices[i] = def.properties[i].index_of(value)?;
-    }
-    Some(def.encode(&indices))
 }
 
 /// Toutes les propriétés d'un état : `&[(nom, valeur)]` dans l'ordre de

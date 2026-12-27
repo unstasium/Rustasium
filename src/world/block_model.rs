@@ -561,6 +561,19 @@ fn boxes_cover_cube(boxes: &[[f32; 6]]) -> bool {
     if boxes.is_empty() {
         return false;
     }
+    // Rejet O(n) avant les allocations de `axis_coords` : une union qui ne
+    // couvre pas tout le cube sur un axe ne peut pas le recouvrir.
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for b in boxes {
+        for a in 0..3 {
+            lo[a] = lo[a].min(b[a]);
+            hi[a] = hi[a].max(b[a + 3]);
+        }
+    }
+    if lo.iter().zip(hi.iter()).any(|(l, h)| *l > CONNECT_EPS || *h < 1.0 - CONNECT_EPS) {
+        return false;
+    }
     let xs = axis_coords(boxes, 0);
     let ys = axis_coords(boxes, 1);
     let zs = axis_coords(boxes, 2);
@@ -664,10 +677,43 @@ pub fn is_face_full(boxes: &[[f32; 6]], dir: Face) -> bool {
     if boxes.is_empty() {
         return false;
     }
+    let (axis, positive) = face_axis(dir);
+    if boxes.len() == 1 {
+        // Cas le plus fréquent (cube plein, dalle, escalier simple) : aucun
+        // recouvrement de projections à calculer, pas d'allocation.
+        let b = boxes[0];
+        let full_axis = b[axis] <= CONNECT_EPS && b[axis + 3] >= 1.0 - CONNECT_EPS;
+        let full_cube = full_axis
+            && b[0] <= CONNECT_EPS
+            && b[3] >= 1.0 - CONNECT_EPS
+            && b[1] <= CONNECT_EPS
+            && b[4] >= 1.0 - CONNECT_EPS
+            && b[2] <= CONNECT_EPS
+            && b[5] >= 1.0 - CONNECT_EPS;
+        if full_cube {
+            return true;
+        }
+        // `boxes.iter().all(spans full axis)` → tranche non pleine → faux.
+        if full_axis {
+            return false;
+        }
+        let reaches = if positive {
+            b[axis + 3] >= 1.0 - CONNECT_EPS
+        } else {
+            b[axis] <= CONNECT_EPS
+        };
+        if !reaches {
+            return false;
+        }
+        let (u, v) = other_axes(axis);
+        return b[u] <= CONNECT_EPS
+            && b[u + 3] >= 1.0 - CONNECT_EPS
+            && b[v] <= CONNECT_EPS
+            && b[v + 3] >= 1.0 - CONNECT_EPS;
+    }
     if boxes_cover_cube(boxes) {
         return true;
     }
-    let (axis, positive) = face_axis(dir);
     if boxes
         .iter()
         .all(|b| b[axis] <= CONNECT_EPS && b[axis + 3] >= 1.0 - CONNECT_EPS)
@@ -849,8 +895,47 @@ fn bars_attachs_to(neighbor: u16, sturdy: bool) -> bool {
 /// (`is_exception_for_connection`), et les barrières de clôture se connectent
 /// par leur `facing` (`connectsToDirection`), pas par leur support.
 fn neighbor_face_sturdy(neighbor_state: u16, dir: Face) -> bool {
-    let boxes = crate::physics::collision::block_collision_boxes_for_state(neighbor_state);
-    is_face_full(boxes, dir)
+    state_face_full(neighbor_state, dir)
+}
+
+/// `BlockState.isFaceSturdy(..., dir, SupportType.FULL)` précalculé par état
+/// (table dense `[état][face]`) : le chemin des connexions (collision, mesher)
+/// l'appelait à chaque voisin de chaque barrière/muret/vitre, avec allocations
+/// de projections. Repli direct si le registre n'est pas installé.
+static STATE_FACE_FULL: std::sync::OnceLock<Vec<[bool; 6]>> = std::sync::OnceLock::new();
+
+#[inline]
+pub fn state_face_full(state: u16, dir: Face) -> bool {
+    if let Some(table) = STATE_FACE_FULL.get() {
+        if let Some(entry) = table.get(state as usize) {
+            return entry[dir as usize];
+        }
+    }
+    let count = crate::world::block::state_count();
+    if count == 0 {
+        let boxes = crate::physics::collision::block_collision_boxes_for_state(state);
+        return is_face_full(boxes, dir);
+    }
+    let table = STATE_FACE_FULL.get_or_init(|| {
+        (0..count)
+            .map(|s| {
+                let state = s as u16;
+                let boxes = crate::physics::collision::block_collision_boxes_for_state(state);
+                [
+                    is_face_full(boxes, Face::North),
+                    is_face_full(boxes, Face::South),
+                    is_face_full(boxes, Face::West),
+                    is_face_full(boxes, Face::East),
+                    is_face_full(boxes, Face::Down),
+                    is_face_full(boxes, Face::Up),
+                ]
+            })
+            .collect()
+    });
+    table
+        .get(state as usize)
+        .map(|entry| entry[dir as usize])
+        .unwrap_or(false)
 }
 
 // ── État virtuel connecté ───────────────────────────────────────────────────
@@ -872,11 +957,14 @@ const POST_TEST: [f32; 6] = [7.0 / 16.0, 0.0, 7.0 / 16.0, 9.0 / 16.0, 1.0, 9.0 /
 /// N'encode un nouvel état que si au moins une propriété change (sinon l'état
 /// original est renvoyé tel quel : aucun coût pour les blocs isolés).
 fn set_props_if_changed(state: u16, props: &[(&str, &str)]) -> u16 {
-    let changed = props.iter().any(|(k, v)| property(state, k) != Some(*v));
-    if !changed {
-        return state;
+    // `state_with_over` reconstruit l'état encodé ; si toutes les propriétés
+    // demandées étaient déjà celles de `state`, le résultat est identique et
+    // l'état original est renvoyé (un seul décodage/encodage au lieu de
+    // plusieurs `property()` + un second décodage).
+    match state_with_over(state, props) {
+        Some(new_state) if new_state != state => new_state,
+        _ => state,
     }
-    state_with_over(state, props).unwrap_or(state)
 }
 
 /// État **virtuel connecté** d'un bloc : les propriétés de connexion
@@ -893,6 +981,15 @@ where
     let Some(family) = state_connect_family(state) else {
         return state;
     };
+    connected_state_with_family(state, family, neighbor)
+}
+
+/// Variante de [`connected_state`] avec la famille de connexion déjà résolue
+/// (chemin chaud des collisions : évite un second `state_connect_family`).
+pub fn connected_state_with_family<F>(state: u16, family: ConnectFamily, neighbor: F) -> u16
+where
+    F: Fn(i32, i32, i32) -> u16,
+{
     let block = block_of_state(state);
 
     // Connexions horizontales : `updateShape` de chaque famille.

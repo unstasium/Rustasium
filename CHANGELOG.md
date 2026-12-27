@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Moteur collisions : tables denses et fin des allocations dans les connexions
+- **Connexions / `is_face_full`** (`world/block_model.rs`) :
+  `is_face_full` court-circuite le cas à une boîte (cube plein, dalle, escalier
+  simple) sans allouer `axis_coords`/projections, et `boxes_cover_cube` rejette
+  en O(n) avant toute allocation ; table dense `state_face_full[état][face]`
+  précalculée (utilisée par `neighbor_face_sturdy` à chaque voisin de
+  barrière/muret/vitre au lieu de recalculer `is_face_full` par appel) ;
+  `set_props_if_changed` passe par un seul décodage/encodage `state_with_over`
+  au lieu de plusieurs `property()` + un second décodage.
+- **`state_with_over`** (`world/block/registry.rs`) : tableau d'indices sur la
+  pile (`[usize; 16]`, les blocs Vanilla ont ≤ 7 propriétés) au lieu d'un
+  `vec!` par cellule connectée (chemin chaud collisions/mesher).
+- **Collisions** (`physics/collision.rs`, `world/block_model.rs`) : table dense
+  `FastStateCollision` (boîtes, famille de connexion, drapeau poudreuse) lue en
+  un accès dans `boxes_for_state_ctx` au lieu de quatre `OnceLock` /
+  `state_count()` par voxel ; `connected_state_with_family` évite un second
+  `state_connect_family`.
+- **Mesure reproductible** (`physics::collision::tests::bench_collision_marche_et_obstacles`,
+  `--ignored`, 200 000 `resolve_collision` sur terrain plat avec dalles,
+  escaliers, barrière et muret, même machine/profil test) : **457,7 ms → 288,8 ms**
+  (≈ ×1,58, 2,29 µs → 1,44 µs/appel).
+- **Tests** : `physics::collision::tests` **21 passés** (1 ignoré : bench),
+  `world::block_model::tests` **11 passés**.
+
 ### Audio : musique de biome (`Biome.getBackgroundMusic`) et `Musics.END_BOSS`
 - **Données de biome** (`world/gen/biome.rs`) : `Biome::music_event` résout
   l'événement `music` des fichiers `worldgen/biome/*.json` en nom court sans

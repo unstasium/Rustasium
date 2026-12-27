@@ -286,6 +286,44 @@ pub fn block_collision_boxes_for_state_at_ctx(
     })
 }
 
+/// Entrée dense d'un état pour le chemin chaud des collisions : boîtes
+/// pré-résolues, famille de connexion (`barrière`/`muret`/`vitre`) et drapeau
+/// poudreuse, sans quatre `OnceLock::get` + `state_count()` par cellule.
+#[derive(Clone, Copy)]
+struct FastStateCollision {
+    boxes: &'static [[f32; 6]],
+    connect: Option<crate::world::block_model::ConnectFamily>,
+    powder_snow: bool,
+}
+
+static FAST_STATE_COLLISION: std::sync::OnceLock<Vec<FastStateCollision>> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn fast_state_collision(state: u16) -> Option<FastStateCollision> {
+    if let Some(table) = FAST_STATE_COLLISION.get() {
+        return table.get(state as usize).copied();
+    }
+    let count = crate::world::block::state_count();
+    if count == 0 {
+        return None;
+    }
+    let table = FAST_STATE_COLLISION.get_or_init(|| {
+        (0..count)
+            .map(|s| {
+                let state = s as u16;
+                let block = block_of_state(state);
+                FastStateCollision {
+                    boxes: compute_collision_boxes_for_state(state),
+                    connect: crate::world::block_model::connect_family(block),
+                    powder_snow: block == BLOCK_POWDER_SNOW,
+                }
+            })
+            .collect()
+    });
+    table.get(state as usize).copied()
+}
+
 /// Boîtes de collision d'un état déjà lu, avec la forme contextuelle poudreuse
 /// et les connexions virtuelles (barrières/murets/vitres) résolues par
 /// `neighbor` (deltas relatifs à la cellule courante).
@@ -299,6 +337,31 @@ fn boxes_for_state_ctx<F>(
 where
     F: Fn(i32, i32, i32) -> u16,
 {
+    if let Some(info) = fast_state_collision(state) {
+        if let Some(ctx) = ctx {
+            if info.powder_snow {
+                if ctx.fall_distance > 2.5 {
+                    return &POWDER_SNOW_FALLING_BOX;
+                }
+                if ctx.walk_on_powder_snow
+                    && (ctx.entity_bottom as f64) > y as f64 + 1.0 - 1.0e-5
+                    && !ctx.descending
+                {
+                    return &BOX_FULL;
+                }
+                return &BOX_NONE;
+            }
+        }
+        if let Some(family) = info.connect {
+            let virtual_state = crate::world::block_model::connected_state_with_family(
+                state, family, neighbor,
+            );
+            return fast_state_collision(virtual_state)
+                .map(|v| v.boxes)
+                .unwrap_or_else(|| block_collision_boxes_for_state(virtual_state));
+        }
+        return info.boxes;
+    }
     if let Some(ctx) = ctx {
         if block_of_state(state) == BLOCK_POWDER_SNOW {
             if ctx.fall_distance > 2.5 {
