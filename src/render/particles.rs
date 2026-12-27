@@ -38,14 +38,23 @@
 // totale** (`2 × quadSize`), d'où des plages deux fois plus grandes.
 //
 // Écarts assumés par rapport à Vanilla :
-// - pas de collision avec les blocs ni de `move()` complet : intégration
-//   balistique (gravité + friction par type) pour les autres types ; les
-//   trajectoires paramétriques sont portées : `PortalParticle` (origine +
-//   vitesse × `1-(-f+2f²)` + remontée `1-f`), `ReversePortalParticle`
+// - collisions de bloc : `Particle.move` est porté (AABB `bbWidth = bbHeight`
+//   par type, `Entity.collideBoundingBox` = `physics::collision::sweep_movement`,
+//   vitesse limite 100², `xd`/`zd` remis à 0 sur blocage, `onGround` → traînée
+//   horizontale ×0.7, `speedUpWhenYMotionIsBlocked` ×1.1) quand un monde est
+//   lié (`bind_world`, verrou `try_lock` non bloquant) ; `hasPhysics=false`
+//   respecté (`Crit`, `DragonBreath`, `Enchantment`, `Heart`, `Glow`…).
+//   Écarts : `stoppedByCollision` n'est pas mémorisé (vitesse Y remise à 0 à
+//   l'impact, équivalent au repos tant que le sol reste présent) ; la largeur
+//   dynamique de `WakeParticle` reste 0.01 et `CherryParticle` utilise
+//   `size/2` exact ; les types dont `tick` Java ne bouge pas (`HugeExplosion`)
+//   gardent leur intégration sans déplacement ; les trajectoires
+//   paramétriques sont portées : `PortalParticle` (origine + vitesse ×
+//   `1-(-f+2f²)` + remontée `1-f`), `ReversePortalParticle`
 //   (`+= velocity·f`), `EnchantmentTableParticle` (origine + vitesse·`1-f` −
 //   `(1-f)⁴·1.2`), traînée supplémentaire de `SnowflakeParticle`
 //   (`×0.95`/`×0.9`) et assombrissement de `CritParticle` (`gCol ×0.96`,
-//   `bCol ×0.9`) ; `move()` avec collision de bloc n'est pas simulé ;
+//   `bCol ×0.9`) ;
 // - **éclairage** : chaque particule échantillonne la `LightTexture` du monde
 //   (`Particle.getLightColor` + surcharges Vanilla `FlameParticle`,
 //   `LavaParticle`, `GlowParticle`, `PortalParticle`/`EnchantmentTableParticle`,
@@ -179,6 +188,127 @@ const DEFAULT_FRICTION: f32 = 0.98;
 /// (`WaterDropParticle`, `SplashParticle`, `DripParticle`) stockent une
 /// gravité équivalente (`accélération / 0.04`).
 const GRAVITY_PER_TICK: f32 = 0.04;
+
+// ─────────────────────── Collision `Particle.move` ──────────────────────────
+
+/// `Particle.MAXIMUM_COLLISION_VELOCITY_SQUARED` = `100²` : au-delà, Vanilla
+/// ignore la collision pour ce tick (téléportations/particules rapides).
+const MAX_COLLISION_VELOCITY_SQUARED: f32 = 100.0 * 100.0;
+
+/// `Particle.hasPhysics` (1.20.1) : faux uniquement pour les classes qui
+/// mettent `hasPhysics = false` dans leur constructeur.
+fn particle_has_physics(kind: ParticleKind) -> bool {
+    use ParticleKind::*;
+    !matches!(
+        kind,
+        CriticalHit
+            | DamageIndicator // CritParticle (+ DamageIndicatorProvider)
+            | DragonBreath
+            | Enchantment // EnchantmentTableParticle
+            | Heart
+            | AngryVillager // HeartParticle (+ AngryVillagerProvider)
+            | Sneeze // PlayerCloudParticle
+            | SculkCharge { .. }
+            | SculkChargePop
+            | EntityEffect // SpellParticle
+            | CurrentDown // WaterCurrentDownParticle
+            | SporeBlossomAir // SuspendedParticle
+            | Glow
+            | WaxOn
+            | WaxOff
+            | ElectricSpark // GlowParticle (+ providers)
+    )
+}
+
+/// `Particle.speedUpWhenYMotionIsBlocked` (1.20.1) : `BaseAshSmokeParticle`,
+/// `HeartParticle`, `SpellParticle`, `NoteParticle`, `DustParticleBase`,
+/// `GlowParticle`.
+fn particle_speeds_up_when_y_blocked(kind: ParticleKind) -> bool {
+    use ParticleKind::*;
+    matches!(
+        kind,
+        Smoke
+            | LargeSmoke
+            | Ash // BaseAshSmokeParticle (+ WhiteAsh)
+            | Heart
+            | AngryVillager
+            | Note
+            | Dust { .. }
+            | DustColorTransition { .. }
+            | EntityEffect
+            | Glow
+            | WaxOn
+            | WaxOff
+            | ElectricSpark
+    )
+}
+
+/// Largeur/hauteur de l'AABB `Particle.setSize` (défaut `0.2 × 0.2`).
+/// `CherryParticle` appelle `setSize(f, f)` avec `f = quadSize = size/2`.
+fn particle_bb_size(kind: ParticleKind, size: f32) -> f32 {
+    use ParticleKind::*;
+    match kind {
+        Rain | Fishing | DrippingWater | DrippingDripstoneWater | DrippingDripstoneLava
+        | DrippingHoney | DrippingObsidianTear | FallingSporeBlossom => 0.01,
+        Bubble | BubbleColumnUp | HappyVillager | Composter | Mycelium | EggCrack => 0.02,
+        CampfireSmoke | CampfireSignalSmoke => 0.25,
+        CherryLeaves => (size * 0.5).max(0.0),
+        _ => 0.2,
+    }
+}
+
+/// `Particle.move` : gravité déjà appliquée par l'appelant, déplace la
+/// particule de `velocity` avec collision de bloc (quand `world` est fourni et
+/// que `hasPhysics` est vrai), remet `xd`/`zd` à zéro sur blocage, applique
+/// `speedUpWhenYMotionIsBlocked` et renvoie `onGround` (`dy < 0` bloqué).
+fn particle_move(p: &mut Particle, world: Option<&World>) -> bool {
+    let orig = p.velocity;
+    let mut moved = orig;
+    if let Some(world) = world {
+        if particle_has_physics(p.kind)
+            && (orig.x != 0.0 || orig.y != 0.0 || orig.z != 0.0)
+            && orig.x * orig.x + orig.y * orig.y + orig.z * orig.z
+                < MAX_COLLISION_VELOCITY_SQUARED
+        {
+            let bb = particle_bb_size(p.kind, p.size);
+            let half = bb * 0.5;
+            let aabb = crate::physics::collision::Aabb {
+                min: cgmath::Point3::new(
+                    p.position.x - half,
+                    p.position.y,
+                    p.position.z - half,
+                ),
+                max: cgmath::Point3::new(
+                    p.position.x + half,
+                    p.position.y + bb,
+                    p.position.z + half,
+                ),
+            };
+            moved = crate::physics::collision::sweep_movement(world, &aabb, orig);
+        }
+    }
+    let old_y = p.position.y;
+    if moved.x != 0.0 || moved.y != 0.0 || moved.z != 0.0 {
+        p.position += moved;
+    }
+    let on_ground = orig.y != moved.y && orig.y < 0.0;
+    if orig.x != moved.x {
+        p.velocity.x = 0.0;
+    }
+    if orig.z != moved.z {
+        p.velocity.z = 0.0;
+    }
+    if on_ground {
+        // Approximation de `stoppedByCollision` : la vitesse verticale est
+        // annulée à l'impact (la gravité la re-sonde au tick suivant).
+        p.velocity.y = 0.0;
+    }
+    if particle_speeds_up_when_y_blocked(p.kind) && p.position.y == old_y {
+        p.velocity.x *= 1.1;
+        p.velocity.z *= 1.1;
+    }
+    on_ground
+}
 
 /// Types de particules courantes de Vanilla 1.20.1.
 ///
@@ -2441,6 +2571,12 @@ impl ParticleSystem {
     /// `ParticleEngine.tick`).
     pub fn tick(&mut self, dt_ticks: u32) {
         let steps = dt_ticks.min(MAX_TICK_STEP);
+        // Monde lié éventuel pour `Particle.move` (`bind_world`). `try_lock`
+        // non bloquant : si l'appelant tient déjà le verrou du monde (tests,
+        // tick imbriqué), la collision de ce tick est simplement omise.
+        let bound = bound_world();
+        let world_guard = bound.as_ref().and_then(|arc| arc.try_lock().ok());
+        let world: Option<&World> = world_guard.as_deref();
         for _ in 0..steps {
             // `HugeExplosionSeedParticle.tick` : les enfants naissent **avant**
             // l'âge des particules existantes (Vanilla les ajoute à la file du
@@ -2481,8 +2617,12 @@ impl ParticleSystem {
                         if p.gravity != 0.0 && p.gravity.is_finite() {
                             p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
                         }
-                        p.position += p.velocity;
+                        let on_ground = particle_move(p, world);
                         p.velocity *= p.friction;
+                        if on_ground {
+                            p.velocity.x *= 0.7;
+                            p.velocity.z *= 0.7;
+                        }
                         p.color[1] *= 0.96;
                         p.color[2] *= 0.9;
                     }
@@ -2497,8 +2637,12 @@ impl ParticleSystem {
                         if p.gravity != 0.0 && p.gravity.is_finite() {
                             p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
                         }
-                        p.position += p.velocity;
+                        let on_ground = particle_move(p, world);
                         p.velocity *= p.friction;
+                        if on_ground {
+                            p.velocity.x *= 0.7;
+                            p.velocity.z *= 0.7;
+                        }
                     }
                     ParticleKind::Snowflake => {
                         // `SnowflakeParticle.tick` : `super.tick()` puis
@@ -2506,8 +2650,12 @@ impl ParticleSystem {
                         if p.gravity != 0.0 && p.gravity.is_finite() {
                             p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
                         }
-                        p.position += p.velocity;
+                        let on_ground = particle_move(p, world);
                         p.velocity *= p.friction;
+                        if on_ground {
+                            p.velocity.x *= 0.7;
+                            p.velocity.z *= 0.7;
+                        }
                         p.velocity.x *= 0.95;
                         p.velocity.y *= 0.9;
                         p.velocity.z *= 0.95;
@@ -2516,8 +2664,12 @@ impl ParticleSystem {
                         if p.gravity != 0.0 && p.gravity.is_finite() {
                             p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
                         }
-                        p.position += p.velocity;
+                        let on_ground = particle_move(p, world);
                         p.velocity *= p.friction;
+                        if on_ground {
+                            p.velocity.x *= 0.7;
+                            p.velocity.z *= 0.7;
+                        }
                     }
                 }
                 // `SimpleAnimatedParticle.tick` : alpha et `FadeColors` après
@@ -5496,5 +5648,60 @@ mod tests {
         assert_eq!(normal.len(), 2);
         assert_eq!(normal[0].roll, roll);
         assert_eq!(normal[1].roll, 0.0);
+    }
+
+    /// `Particle.move` : collision de bloc (sol pierre à y=200), `onGround`,
+    /// remise à zéro de `xd`/`zd`, `hasPhysics=false` et
+    /// `speedUpWhenYMotionIsBlocked`.
+    #[test]
+    fn particule_collision_sol_has_physics_et_speed_up() {
+        assert!(crate::minecraft_data::init());
+        let stone = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("stone").unwrap(),
+        );
+        let mut world = crate::world::world::World::with_seed(7);
+        {
+            let mut chunk = crate::world::chunk::Chunk::new(0, 0);
+            chunk.set_state(5, 200, 5, stone);
+            world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(std::sync::Mutex::new(chunk)),
+            );
+        }
+        // Chute verticale : arrêt sur le dessus du bloc (y = 201.0).
+        let mut p = manual_particle(ParticleKind::Smoke, v(5.5, 201.05, 5.5));
+        p.velocity = v(0.0, -0.2, 0.0);
+        let on_ground = particle_move(&mut p, Some(&world));
+        assert!(on_ground, "impact vertical négatif → onGround");
+        assert!((p.position.y - 201.0).abs() < 1e-4, "y = {}", p.position.y);
+        assert_eq!(p.velocity.y, 0.0, "vitesse verticale annulée à l'impact");
+        assert!((p.position.x - 5.5).abs() < 1e-6);
+
+        // Blocage horizontal contre la face est du bloc : xd remis à zéro.
+        let mut q = manual_particle(ParticleKind::Smoke, v(6.25, 200.0, 5.5));
+        q.velocity = v(-0.5, 0.0, 0.0);
+        let on_ground = particle_move(&mut q, Some(&world));
+        assert!(!on_ground);
+        assert!((q.position.x - 6.1).abs() < 1e-4, "x = {} bloqué à la face", q.position.x);
+        assert_eq!(q.velocity.x, 0.0, "xd remis à zéro sur blocage");
+
+        // `CritParticle` : hasPhysics=false, traverse le sol.
+        let mut crit = manual_particle(ParticleKind::CriticalHit, v(5.5, 201.05, 5.5));
+        crit.velocity = v(0.0, -0.5, 0.0);
+        let on_ground = particle_move(&mut crit, Some(&world));
+        assert!(!on_ground);
+        assert!((crit.position.y - 200.55).abs() < 1e-4, "traverse : {}", crit.position.y);
+
+        // `NoteParticle` : speedUp quand y ne bouge pas (vitesse Y nulle).
+        let mut note = manual_particle(ParticleKind::Note, v(5.5, 205.0, 5.5));
+        note.velocity = v(0.1, 0.0, 0.0);
+        let _ = particle_move(&mut note, Some(&world));
+        assert!((note.velocity.x - 0.11).abs() < 1e-6, "vx = {}", note.velocity.x);
+
+        // Sans monde lié, le déplacement reste l'intégration balistique.
+        let mut free = manual_particle(ParticleKind::Smoke, v(5.5, 201.05, 5.5));
+        free.velocity = v(0.0, -0.2, 0.0);
+        assert!(!particle_move(&mut free, None));
+        assert!((free.position.y - 200.85).abs() < 1e-4);
     }
 }

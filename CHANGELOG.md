@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Rendu : collisions de blocs et `move()` des particules (`Particle.move`)
+- **Physique des particules** (`render/particles.rs`) : portage de
+  `Particle.move` quand un monde est lié (`bind_world`, verrou `try_lock`
+  non bloquant tenu une fois par tick) — AABB par type (`setSize` : 0.01 pour
+  pluie/éclats/`DripParticle`, 0.02 pour bulles/villegeois, 0.25 pour fumée de
+  feu de camp, `size/2` exact pour `CherryParticle`, 0.2 par défaut), balayage
+  `physics::collision::sweep_movement` (`Entity.collideBoundingBox`), limite
+  Vanilla `100²`, `xd`/`zd` remis à zéro sur blocage, `onGround` qui applique
+  la traînée horizontale ×0.7 après la friction, `hasPhysics=false` respecté
+  (`Crit`/`DamageIndicator`, `DragonBreath`, `Enchantment`, `Heart`/
+  `AngryVillager`, `Sneeze`, `SculkCharge`/`SculkChargePop`, `EntityEffect`,
+  `CurrentDown`, `SporeBlossomAir`, `Glow`/`WaxOn`/`WaxOff`/`ElectricSpark`)
+  et `speedUpWhenYMotionIsBlocked` ×1.1 (`Smoke`/`LargeSmoke`/`Ash`, `Heart`/
+  `AngryVillager`, `Note`, `Dust`/`DustColorTransition`, `EntityEffect`,
+  `Glow`/`WaxOn`/`WaxOff`/`ElectricSpark`).
+- **Écarts documentés** : `stoppedByCollision` n'est pas mémorisé (la vitesse
+  verticale est annulée à l'impact, équivalent au repos tant que le sol reste
+  présent) ; largeur dynamique de `WakeParticle` laissée à 0.01 ; types sans
+  déplacement dans leur `tick` Java (`HugeExplosion`) inchangés.
+- **Tests** : `render::particles::tests` **43 passés** (1 ignoré), dont
+  `particule_collision_sol_has_physics_et_speed_up` (sol pierre, blocage
+  horizontal, traversée `CritParticle`, `speedUp` de `NoteParticle`, intégration
+  sans monde lié).
+
 ### Moteur éditions de blocs : chemin chaud de `set_state_world` accéléré
 - **`set_state_world_no_update` / `mark_block_sections_dirty`**
   (`world/world.rs`) : les IDs spéciaux consultés à chaque édition
