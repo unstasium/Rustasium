@@ -49,15 +49,20 @@
 //   `DrippingObsidianTear`, `ReversePortal`, `BubbleColumnUp`, `CurrentDown`,
 //   `FallingSporeBlossom`, `SporeBlossomAir`, `CherryLeaves`, `Mycelium`.
 //
+//   · `LeavesBlock` (pluie), `PointedDripstoneBlock` (stalactite qui goutte),
+//     `EndGatewayBlock` (`getParticleAmount`, particules `PORTAL` du cube)
+//     depuis la 3e passe.
+//
 // Écarts restants documentés (aucune invention) :
 // - les sons locaux de `RespawnAnchorBlock` (`RESPAWN_ANCHOR_AMBIENT`) et
 //   `BubbleColumnBlock` (`BUBBLE_COLUMN_*_AMBIENT`) ne sont pas émis par ce
 //   module (pas de variante `AmbientSound`/piste audio dédiée) ;
-// - `EndGatewayBlock.animateTick` (nombre de particules lu sur le block
-//   entity `end_gateway`) n'est pas branché ici (le block entity vit hors
-//   `World` verrouillé ; `end_gateway` garde son rendu de faisceau) ;
-// - `LeavesBlock`/`PointedDripstoneBlock` dépendent de la pluie/du fluide
-//   au-dessus (non disponibles dans `World` cloné par ce module) ;
+// - `LeavesBlock` : `canOcclude` est approché par `is_full_cube` ;
+//   `PointedDripstoneBlock` : offset de forme supposé nul, enfants
+//   `FALLING_DRIPSTONE_*`/`LANDING_*` et son local non émis (pas de collision
+//   de particule dans `ParticleSystem`) ; `spawnDripParticle` consomme le RNG
+//   séparé des particules (`ParticleSystem::rng`) au lieu du RNG partagé de
+//   `Level.random` ;
 // - `BlockParticleOption` (`FALLING_DUST` de `BrushableBlock`/`FallingBlock`)
 //   et `DustColorTransitionOptions` (`SculkSensorBlock` actif) ne sont pas
 //   modélisés ; le voisin « face pleine » est approché par la boîte de
@@ -245,6 +250,107 @@ fn animate_tick(
     let name = crate::minecraft_data::block_name(block);
     let (x, y, z) = pos;
     let (fx, fy, fz) = (x as f32, y as f32, z as f32);
+
+    // `LeavesBlock.animateTick` : sous la pluie (`isRainingAt(pos.above())`),
+    // tirage 1/15 ; si le bloc dessous n'occulte pas ou que sa face du dessus
+    // n'est pas pleine → goutte suspendue `DRIPPING_WATER` sous la feuille.
+    if name.ends_with("_leaves") {
+        if crate::world::block::environment::is_raining_at(world, (x, y + 1, z))
+            && next_int(rng, 15) == 1
+        {
+            let below = world.get_state_world(x, y - 1, z);
+            let can_occlude = crate::world::chunk::is_full_cube(block_of_state(below));
+            if !can_occlude
+                || !crate::world::block::amethyst::is_face_sturdy(
+                    below,
+                    crate::world::chunk::Face::Up,
+                )
+            {
+                let d0 = fx + next_f64(rng) as f32;
+                let d1 = fy - 0.05;
+                let d2 = fz + next_f64(rng) as f32;
+                particles.spawn_with_velocity(
+                    ParticleKind::DrippingWater,
+                    Vector3::new(d0, d1, d2),
+                    Vector3::new(0.0, 0.0, 0.0),
+                );
+            }
+        }
+        // `CherryLeavesBlock` a son propre `animateTick` plus bas dans la
+        // table : ne pas sortir ici.
+    }
+    // `PointedDripstoneBlock.animateTick` : stalactite `canDrip`, tirage
+    // `nextFloat <= 0.12` ; `getFluidAboveStalactite` filtré par
+    // `f < 0.02 || canFillCauldron(fluid)` ; position
+    // `(x+0.5, y+1-0.6875-0.0625, z+0.5)`.
+    if name == "pointed_dripstone" {
+        if crate::world::block::dripstone::can_drip(state) {
+            let f = next_f32(rng);
+            if f <= 0.12 {
+                if let Some(fluid) =
+                    crate::world::block::dripstone::drip_fluid_source(world, (x, y, z), state)
+                {
+                    let fillable = matches!(
+                        fluid,
+                        Some(crate::world::fluid::FluidKind::Water)
+                            | Some(crate::world::fluid::FluidKind::Lava)
+                    );
+                    if f < 0.02 || fillable {
+                        let resolved = fluid.unwrap_or(
+                            if world.dimension
+                                == crate::world::gen::dimension::Dimension::Nether
+                            {
+                                crate::world::fluid::FluidKind::Lava
+                            } else {
+                                crate::world::fluid::FluidKind::Water
+                            },
+                        );
+                        let kind = match resolved {
+                            crate::world::fluid::FluidKind::Lava => {
+                                ParticleKind::DrippingDripstoneLava
+                            }
+                            _ => ParticleKind::DrippingDripstoneWater,
+                        };
+                        particles.spawn_with_velocity(
+                            kind,
+                            Vector3::new(fx + 0.5, fy + 1.0 - 0.6875 - 0.0625, fz + 0.5),
+                            Vector3::new(0.0, 0.0, 0.0),
+                        );
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // `EndGatewayBlock.animateTick` : `amount = getParticleAmount()` (faces
+    // rendues de la passerelle), `amount` particules `PORTAL` dans le cube du
+    // bloc avec le tirage exact de Vanilla.
+    if name == "end_gateway" {
+        let amount =
+            crate::world::block_entity::end_gateway::particle_amount_at(world, (x, y, z));
+        for _ in 0..amount {
+            let mut d0 = x as f64 + next_f64(rng);
+            let d1 = y as f64 + next_f64(rng);
+            let mut d2 = z as f64 + next_f64(rng);
+            let mut d3 = (next_f64(rng) - 0.5) * 0.5;
+            let d4 = (next_f64(rng) - 0.5) * 0.5;
+            let mut d5 = (next_f64(rng) - 0.5) * 0.5;
+            let k = (next_int(rng, 2) * 2 - 1) as f64;
+            if next_bool(rng) {
+                d2 = z as f64 + 0.5 + 0.25 * k;
+                d5 = next_f32(rng) as f64 * 2.0 * k;
+            } else {
+                d0 = x as f64 + 0.5 + 0.25 * k;
+                d3 = next_f32(rng) as f64 * 2.0 * k;
+            }
+            particles.spawn_with_velocity(
+                ParticleKind::Portal,
+                Vector3::new(d0 as f32, d1 as f32, d2 as f32),
+                Vector3::new(d3 as f32, d4 as f32, d5 as f32),
+            );
+        }
+        return;
+    }
 
     match name {
         // `TorchBlock.animateTick` : fumée + flamme au centre haut.
@@ -1785,4 +1891,107 @@ mod tests {
         assert_eq!(ps.particles[0].kind, ParticleKind::Smoke);
         assert!((ps.particles[0].position.y - 40.8).abs() < 1e-6);
     }
+
+    /// `LeavesBlock.animateTick` sous la pluie : goutte suspendue sous la
+    /// feuille si le bloc dessous n'est pas plein/occulte.
+    #[test]
+    fn feuilles_sous_pluie_gouttent() {
+        crate::world::block::environment::set_raining(true);
+        let mut world = World::with_seed(42);
+        world.get_or_create_chunk(0, 0);
+        let leaves = etat_de("oak_leaves", &[]);
+        world.set_block_world(2, 200, 2, leaf_block_id());
+        let mut ps = ParticleSystem::new(31);
+        let mut rng = 31u32;
+        let mut emitted = false;
+        for _ in 0..120 {
+            animate_tick(&world, &mut ps, &mut rng, leaves, (2, 200, 2), &mut Vec::new());
+            if ps.particles.iter().any(|p| p.kind == ParticleKind::DrippingWater) {
+                emitted = true;
+                break;
+            }
+        }
+        crate::world::block::environment::set_raining(false);
+        assert!(emitted, "une goutte DrippingWater doit tomber sous les feuilles");
+        let p = ps
+            .particles
+            .iter()
+            .find(|p| p.kind == ParticleKind::DrippingWater)
+            .unwrap();
+        assert!((p.position.y - (200.0 - 0.05)).abs() < 1e-4);
+        assert!((p.position.x - 2.0).abs() <= 1.0 + 1e-4);
+        assert!((p.position.z - 2.0).abs() <= 1.0 + 1e-4);
+    }
+
+    fn leaf_block_id() -> u16 {
+        let id = crate::minecraft_data::id_by_name("oak_leaves").unwrap();
+        crate::world::block::default_state(id)
+    }
+
+    /// `PointedDripstoneBlock.animateTick` : une stalactite alimentée en eau
+    /// émet `DRIPPING_DRIPSTONE_WATER` à `(x+0.5, y+0.25, z+0.5)`.
+    #[test]
+    fn stalactite_emet_une_goutte_dripstone() {
+        let mut world = World::with_seed(43);
+        world.get_or_create_chunk(0, 0);
+        let tip = etat_de(
+            "pointed_dripstone",
+            &[("vertical_direction", "down"), ("thickness", "tip")],
+        );
+        let stone = etat_de("stone", &[]);
+        let water = etat_de("water", &[("level", "0")]);
+        world.set_block_world(2, 80, 2, tip);
+        world.set_block_world(2, 81, 2, stone);
+        world.set_block_world(2, 82, 2, water);
+        let mut ps = ParticleSystem::new(32);
+        let mut rng = 32u32;
+        let mut emitted = false;
+        for _ in 0..120 {
+            animate_tick(&world, &mut ps, &mut rng, tip, (2, 80, 2), &mut Vec::new());
+            if ps.particles.iter().any(|p| p.kind == ParticleKind::DrippingDripstoneWater) {
+                emitted = true;
+                break;
+            }
+        }
+        assert!(emitted, "goutte de dripstone attendue");
+        let p = ps
+            .particles
+            .iter()
+            .find(|p| p.kind == ParticleKind::DrippingDripstoneWater)
+            .unwrap();
+        assert!((p.position.x - 2.5).abs() < 1e-5);
+        assert!((p.position.y - 80.25).abs() < 1e-4);
+        assert!((p.position.z - 2.5).abs() < 1e-5);
+
+        // Une stalagmite (`vertical_direction=up`) ne goutte pas.
+        let stalagmite = etat_de(
+            "pointed_dripstone",
+            &[("vertical_direction", "up"), ("thickness", "tip")],
+        );
+        let mut ps = ParticleSystem::new(33);
+        let mut rng = 33u32;
+        for _ in 0..120 {
+            animate_tick(&world, &mut ps, &mut rng, stalagmite, (2, 80, 2), &mut Vec::new());
+        }
+        assert!(ps.is_empty());
+    }
+
+    /// `EndGatewayBlock.animateTick` : `getParticleAmount()` particules
+    /// `PORTAL` (6 faces exposées dans l'air) dans le cube du bloc.
+    #[test]
+    fn passerelle_de_l_end_emet_ses_particules_portail() {
+        let mut world = World::with_seed(44);
+        world.get_or_create_chunk(0, 0);
+        let gateway = etat_de("end_gateway", &[]);
+        world.set_block_world(3, 100, 3, gateway);
+        let (ps, _) = eval(&world, gateway, (3, 100, 3), 17);
+        assert_eq!(ps.len(), 6, "six faces rendues → six particules PORTAL");
+        for p in &ps.particles {
+            assert_eq!(p.kind, ParticleKind::Portal);
+            assert!((p.position.x - 3.0).abs() <= 1.0 + 1e-4);
+            assert!((p.position.y - 100.0).abs() <= 1.0 + 1e-4);
+            assert!((p.position.z - 3.0).abs() <= 1.0 + 1e-4);
+        }
+    }
+
 }

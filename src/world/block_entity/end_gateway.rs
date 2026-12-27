@@ -67,7 +67,7 @@ use mc_anvil::nbt::Tag;
 
 use crate::saves::SavedBlockEntity;
 use crate::world::block_entity::Pos;
-use crate::world::chunk::{Chunk, CHUNK_SIZE_Y};
+use crate::world::chunk::{Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
 use crate::world::gen::dimension::Dimension;
 use crate::world::gen::feature::end::{
     self, EndGatewayConfig, EndGatewayLevel, ValidTeleportPos,
@@ -355,6 +355,38 @@ pub fn teleport_cooldown_at(world: &World, pos: Pos) -> i32 {
         .get(&pos)
         .map(|s| s.teleport_cooldown)
         .unwrap_or(0)
+}
+
+/// `TheEndGatewayBlockEntity.getParticleAmount()` : nombre de directions
+/// dont la face est rendue (`Block.shouldRenderFace`, 0..6) pour
+/// `EndGatewayBlock.animateTick`.
+pub fn particle_amount_at(world: &World, pos: Pos) -> usize {
+    use crate::world::chunk::Face;
+    let cx = pos.0.div_euclid(CHUNK_SIZE_X as i32);
+    let cz = pos.2.div_euclid(CHUNK_SIZE_Z as i32);
+    let lx = pos.0.rem_euclid(CHUNK_SIZE_X as i32) as usize;
+    let lz = pos.2.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+    if pos.1 < 0 || pos.1 >= CHUNK_SIZE_Y as i32 {
+        return 0;
+    }
+    let ly = pos.1 as usize;
+    let Some(arc) = world.get_chunk(cx, cz) else {
+        return 0;
+    };
+    let Ok(chunk) = arc.lock() else {
+        return 0;
+    };
+    [
+        Face::Down,
+        Face::Up,
+        Face::North,
+        Face::South,
+        Face::West,
+        Face::East,
+    ]
+    .iter()
+    .filter(|face| chunk.should_render_face(lx, ly, lz, **face))
+    .count()
 }
 
 /// État de rendu de la passerelle : `(age, teleport_cooldown)`. `None` si le

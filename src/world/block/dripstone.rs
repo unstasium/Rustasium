@@ -51,9 +51,13 @@
 //     `destroyBlock` d'une stalagmite non supportée (le monde ne porte pas
 //     les drops ; `onBrokenAfterFall`/drop d'atterrissage passent par le
 //     système d'items de l'app) ;
-//   - pas de `animateTick` (particules de goutte) ; `PointedDripstoneBlock.
-//     onProjectileHit` (trident rapide `> 0.6` + `mayInteract` → bloc détruit,
-//     chute d'item gérée par l'app) est porté par `world::projectile_hit` ;
+//   - `animateTick` est porté par `render::particles_ambient` (gouttes
+//     `DRIPPING_DRIPSTONE_WATER`/`_LAVA`, `drip_fluid_source`) ; les enfants
+//     `FALLING_DRIPSTONE_*`/`LANDING_*` et le son local d'impact ne sont pas
+//     encore émis (pas de collision de particule dans `ParticleSystem`) ;
+//     `PointedDripstoneBlock.onProjectileHit` (trident rapide `> 0.6` +
+//     `mayInteract` → bloc détruit, chute d'item gérée par l'app) est porté
+//     par `world::projectile_hit` ;
 //   - le tick planifié est dispatché par `world::block::scheduled_tick` ;
 //     les chaudrons reçoivent leur tick via `cauldron::scheduled_tick` ;
 //   - `world::fluid::sim::on_neighbor_changed` appelle
@@ -452,6 +456,15 @@ fn get_fluid_above_stalactite(
         fluid,
         source_state,
     })
+}
+
+/// `PointedDripstoneBlock.getFluidAboveStalactite` exposé pour
+/// `animateTick` (`DRIPPING_DRIPSTONE_WATER`/`_LAVA`) : `None` si le bloc
+/// n'est pas une stalactite ou n'a pas de racine ; `Some(fluid)` où `fluid`
+/// vaut `None` pour l'absence de fluide (le Nether retombe alors sur la lave
+/// via `getDripFluid`, hors Nether sur l'eau).
+pub fn drip_fluid_source(world: &World, pos: Pos, state: u16) -> Option<Option<FluidKind>> {
+    get_fluid_above_stalactite(world, pos, state).map(|info| info.fluid)
 }
 
 /// `PointedDripstoneBlock.findStalactiteTipAboveCauldron`.

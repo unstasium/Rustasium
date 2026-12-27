@@ -38,12 +38,13 @@
 //
 // Écarts assumés par rapport à Vanilla :
 // - pas de collision avec les blocs ni de `move()` complet : intégration
-//   balistique (gravité + friction par type). Les types à trajectoire
-//   paramétrique (`PortalParticle`, `EnchantmentTableParticle`) utilisent
-//   l'intégration balistique au lieu de leur formule ; la traînée
-//   supplémentaire de `SnowflakeParticle` (`×0.95`/`×0.9`) et le
-//   assombrissement de `CritParticle` (`gCol ×0.96`, `bCol ×0.9`) ne sont pas
-//   simulés ;
+//   balistique (gravité + friction par type) pour les autres types ; les
+//   trajectoires paramétriques sont portées : `PortalParticle` (origine +
+//   vitesse × `1-(-f+2f²)` + remontée `1-f`), `ReversePortalParticle`
+//   (`+= velocity·f`), `EnchantmentTableParticle` (origine + vitesse·`1-f` −
+//   `(1-f)⁴·1.2`), traînée supplémentaire de `SnowflakeParticle`
+//   (`×0.95`/`×0.9`) et assombrissement de `CritParticle` (`gCol ×0.96`,
+//   `bCol ×0.9`) ; `move()` avec collision de bloc n'est pas simulé ;
 // - **éclairage** : chaque particule échantillonne la `LightTexture` du monde
 //   (`Particle.getLightColor` + surcharges Vanilla `FlameParticle`,
 //   `LavaParticle`, `GlowParticle`, `PortalParticle`/`EnchantmentTableParticle`,
@@ -228,6 +229,12 @@ pub enum ParticleKind {
     Enchantment,
     /// Goutte d'eau qui tombe : `DripParticle.DrippingWaterHangParticle`.
     DrippingWater,
+    /// Goutte de dripstone en eau (`ParticleTypes.DRIPPING_DRIPSTONE_WATER`,
+    /// `createDripstoneWaterHangParticle`) : même géométrie que `DrippingWater`.
+    DrippingDripstoneWater,
+    /// Goutte de dripstone en lave (`createDripstoneLavaHangParticle`,
+    /// `CoolingDripHangParticle` : couleur qui refroidit avec l'âge).
+    DrippingDripstoneLava,
     /// Goutte de miel qui tombe (`DripParticle.createHoneyHangParticle`).
     DrippingHoney,
     /// Larme d'obsidienne qui tombe (`DripParticle.createObsidianTearHangParticle`).
@@ -329,6 +336,8 @@ enum SizeCurve {
     Grow32,
     /// `quadSize · (1 - (1 - (1 - t)²))` (`PortalParticle`).
     Portal,
+    /// `quadSize · (1 - t / 1.5)` (`ReversePortalParticle.getQuadSize`).
+    ReversePortal,
 }
 
 impl SizeCurve {
@@ -342,6 +351,7 @@ impl SizeCurve {
                 let f = 1.0 - t;
                 1.0 - f * f
             }
+            SizeCurve::ReversePortal => 1.0 - t / 1.5,
         }
     }
 }
@@ -589,12 +599,23 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
         },
         // `DripParticle.createWaterHangParticle` : `gravity = 0.06·0.02`
         // appliquée directement, `lifetime 40`, couleur (0.2, 0.3, 1.0).
-        DrippingWater => KindSpec {
+        DrippingWater | DrippingDripstoneWater => KindSpec {
             lifetime: (40, 40),
             size: (0.2, 0.4),
             color: [0.2, 0.3, 1.0, 1.0],
             // `DripParticle` (gravity 0.06) puis `DripHangParticle` (×0.02) :
             // 0.0012, appliqué par `yd -= 0.04 · gravity`.
+            gravity: 0.0012,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `DripParticle.CoolingDripHangParticle` : `DripHangParticle` (gravité
+        // 0.06·0.02, durée 40) dont la couleur est recalculée au tick
+        // (`gCol = 16/(40-lifetime+16)`, `bCol = 4/(40-lifetime+8)`).
+        DrippingDripstoneLava => KindSpec {
+            lifetime: (40, 40),
+            size: (0.2, 0.4),
+            color: [1.0, 1.0, 0.5, 1.0],
             gravity: 0.0012,
             friction: DEFAULT_FRICTION,
             curve: SizeCurve::Constant,
@@ -627,7 +648,7 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             color: [0.63, 0.21, 0.70, 1.0],
             gravity: 0.0,
             friction: 0.99,
-            curve: SizeCurve::Portal,
+            curve: SizeCurve::ReversePortal,
         },
         // `BubbleColumnUpParticle` : `gravity -0.125`, `friction 0.85`,
         // `quadSize *= r·0.6+0.2` (largeur 0.04..0.16), durée 40..200.
@@ -954,6 +975,9 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
 pub struct Particle {
     pub kind: ParticleKind,
     pub position: Vector3<f32>,
+    /// Position de naissance (`xStart`/`yStart`/`zStart` de `PortalParticle`/
+    /// `EnchantmentTableParticle`, ou position initiale pour les autres types).
+    pub start: Vector3<f32>,
     pub velocity: Vector3<f32>,
     pub age: i32,
     pub max_age: i32,
@@ -1187,6 +1211,7 @@ impl ParticleSystem {
             self.particles.push(Particle {
                 kind,
                 position: pos + offset,
+                start: pos + offset,
                 velocity,
                 age: 0,
                 max_age: max_age.max(1),
@@ -1238,6 +1263,7 @@ impl ParticleSystem {
         self.particles.push(Particle {
             kind: ParticleKind::Shriek,
             position: pos,
+            start: pos,
             velocity: Vector3::new(0.0, 0.1, 0.0),
             age: 0,
             max_age: 30,
@@ -1280,6 +1306,7 @@ impl ParticleSystem {
         self.particles.push(Particle {
             kind: ParticleKind::Rain,
             position,
+            start: position,
             velocity: Vector3::new(0.0, yd, 0.0),
             age: 0,
             max_age: lifetime.max(1),
@@ -1326,6 +1353,7 @@ impl ParticleSystem {
                 self.particles.push(Particle {
                     kind: ParticleKind::Totem,
                     position,
+                    start: position,
                     velocity,
                     age: 0,
                     max_age: max_age.max(1),
@@ -1403,6 +1431,7 @@ impl ParticleSystem {
                         kind: ParticleKind::BlockBreak { block_id, u, v },
                         // Centre du bloc + (d - 0.5).
                         position: pos + Vector3::new(d4 - 0.5, d5 - 0.5, d6 - 0.5),
+                        start: pos + Vector3::new(d4 - 0.5, d5 - 0.5, d6 - 0.5),
                         velocity: Vector3::new(xd, yd, zd),
                         age: 0,
                         max_age,
@@ -1442,6 +1471,7 @@ impl ParticleSystem {
         self.particles.push(Particle {
             kind,
             position: pos,
+            start: pos,
             velocity,
             age: 0,
             max_age,
@@ -1479,6 +1509,7 @@ impl ParticleSystem {
         self.particles.push(Particle {
             kind,
             position: pos,
+            start: pos,
             velocity,
             age: 0,
             max_age,
@@ -1509,6 +1540,7 @@ impl ParticleSystem {
         self.particles.push(Particle {
             kind: ParticleKind::Note,
             position: pos,
+            start: pos,
             velocity,
             age: 0,
             max_age: 6,
@@ -1531,6 +1563,7 @@ impl ParticleSystem {
         self.particles.push(Particle {
             kind: ParticleKind::SweepAttack,
             position: pos,
+            start: pos,
             velocity: Vector3::new(0.0, 0.0, 0.0),
             age: 0,
             max_age: 4,
@@ -1562,6 +1595,7 @@ impl ParticleSystem {
         self.particles.push(Particle {
             kind: ParticleKind::Dust { rgb },
             position: pos,
+            start: pos,
             velocity: Vector3::new(0.0, 0.0, 0.0),
             age: 0,
             max_age: max_age.max(1),
@@ -1604,6 +1638,7 @@ impl ParticleSystem {
         self.particles.push(Particle {
             kind: ParticleKind::Item { item_id, u, v },
             position: pos,
+            start: pos,
             velocity,
             age: 0,
             max_age,
@@ -1648,6 +1683,7 @@ impl ParticleSystem {
                 self.particles.push(Particle {
                     kind,
                     position: center + Vector3::new(d0 / 4.0, d1 / 4.0, d2 / 4.0),
+                    start: center + Vector3::new(d0 / 4.0, d1 / 4.0, d2 / 4.0),
                     velocity: Vector3::new(d0, d1 + 0.2, d2),
                     age: 0,
                     max_age,
@@ -1674,6 +1710,7 @@ impl ParticleSystem {
         self.particles.push(Particle {
             kind: ParticleKind::HugeExplosion,
             position: pos,
+            start: pos,
             velocity: Vector3::new(0.0, 0.0, 0.0),
             age: 0,
             max_age,
@@ -1696,6 +1733,7 @@ impl ParticleSystem {
             self.particles.push(Particle {
                 kind: ParticleKind::ExplosionEmitter,
                 position: center,
+                start: center,
                 velocity: Vector3::new(1.0, 0.0, 0.0),
                 age: 0,
                 max_age: 8,
@@ -1780,6 +1818,7 @@ impl ParticleSystem {
                 self.particles.push(Particle {
                     kind: ParticleKind::FireworkFlash,
                     position: center,
+                    start: center,
                     velocity: Vector3::new(0.0, 0.0, 0.0),
                     age: 0,
                     max_age: 4,
@@ -1824,6 +1863,7 @@ impl ParticleSystem {
                 fade,
             },
             position,
+            start: position,
             velocity,
             age: 0,
             max_age,
@@ -1982,6 +2022,7 @@ impl ParticleSystem {
                 children.push(Particle {
                     kind: ParticleKind::HugeExplosion,
                     position: pos,
+                    start: pos,
                     velocity: Vector3::new(0.0, 0.0, 0.0),
                     age: 0,
                     max_age,
@@ -2014,11 +2055,77 @@ impl ParticleSystem {
             self.tick_vibrations();
             for p in &mut self.particles {
                 p.age = p.age.saturating_add(1);
-                if p.gravity != 0.0 && p.gravity.is_finite() {
-                    p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
+                match p.kind {
+                    // `PortalParticle.tick` : position paramétrique depuis
+                    // `xStart/yStart/zStart` + `velocity` ; pas de gravité ni
+                    // de friction ; remontée `(1 - f)` en Y.
+                    ParticleKind::Portal => {
+                        let f = p.age as f32 / p.max_age.max(1) as f32;
+                        let f1 = -f + f * f * 2.0;
+                        let f2 = 1.0 - f1;
+                        p.position = p.start
+                            + p.velocity * f2
+                            + Vector3::new(0.0, 1.0 - f, 0.0);
+                    }
+                    // `ReversePortalParticle.tick` : `x += xd * f` par tick.
+                    ParticleKind::ReversePortal => {
+                        let f = p.age as f32 / p.max_age.max(1) as f32;
+                        p.position += p.velocity * f;
+                    }
+                    // `EnchantmentTableParticle.tick` : position depuis
+                    // l'origine, dérive `(1-f)^4 · 1.2` vers le bas.
+                    ParticleKind::Enchantment => {
+                        let t = p.age as f32 / p.max_age.max(1) as f32;
+                        let f = (1.0 - t).max(0.0);
+                        let f1 = t * t * t * t;
+                        p.position = p.start + p.velocity * f
+                            - Vector3::new(0.0, f1 * 1.2, 0.0);
+                    }
+                    ParticleKind::CriticalHit | ParticleKind::DamageIndicator => {
+                        // `CritParticle.tick` : gravité/friction standard puis
+                        // assombrissement `gCol *= 0.96`, `bCol *= 0.9`.
+                        if p.gravity != 0.0 && p.gravity.is_finite() {
+                            p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
+                        }
+                        p.position += p.velocity;
+                        p.velocity *= p.friction;
+                        p.color[1] *= 0.96;
+                        p.color[2] *= 0.9;
+                    }
+                    ParticleKind::DrippingDripstoneLava => {
+                        // `CoolingDripHangParticle.preMoveUpdate` : couleur
+                        // recalculée avant le décompte (`lifetime` courant =
+                        // max_age - (age - 1)).
+                        let life_before = p.max_age - (p.age - 1).max(0);
+                        p.color[0] = 1.0;
+                        p.color[1] = 16.0 / (40 - life_before + 16) as f32;
+                        p.color[2] = 4.0 / (40 - life_before + 8) as f32;
+                        if p.gravity != 0.0 && p.gravity.is_finite() {
+                            p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
+                        }
+                        p.position += p.velocity;
+                        p.velocity *= p.friction;
+                    }
+                    ParticleKind::Snowflake => {
+                        // `SnowflakeParticle.tick` : `super.tick()` puis
+                        // traînée supplémentaire `(0.95, 0.9, 0.95)`.
+                        if p.gravity != 0.0 && p.gravity.is_finite() {
+                            p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
+                        }
+                        p.position += p.velocity;
+                        p.velocity *= p.friction;
+                        p.velocity.x *= 0.95;
+                        p.velocity.y *= 0.9;
+                        p.velocity.z *= 0.95;
+                    }
+                    _ => {
+                        if p.gravity != 0.0 && p.gravity.is_finite() {
+                            p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
+                        }
+                        p.position += p.velocity;
+                        p.velocity *= p.friction;
+                    }
                 }
-                p.position += p.velocity;
-                p.velocity *= p.friction;
                 // `SimpleAnimatedParticle.tick` : alpha et `FadeColors` après
                 // la moitié de la vie.
                 if let ParticleKind::Firework { fade, .. } = p.kind {
@@ -2422,7 +2529,11 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         Enchantment => &["sga_a"],
         // `DrippingWater`/`DrippingHoney`/`DrippingObsidianTear` =
         // `DripHangParticle` (suspendu) → drip_hang.
-        DrippingWater | DrippingHoney | DrippingObsidianTear => &["drip_hang"],
+        DrippingWater
+        | DrippingDripstoneWater
+        | DrippingDripstoneLava
+        | DrippingHoney
+        | DrippingObsidianTear => &["drip_hang"],
         // `FallingSporeBlossom` (et `SPORE_BLOSSOM_AIR`, même sprite drip_fall).
         FallingSporeBlossom | SporeBlossomAir => &["drip_fall"],
         // `reverse_portal.json` / `mycelium.json` : generic_0..7 (pickSprite).
@@ -3251,6 +3362,7 @@ mod tests {
         Particle {
             kind,
             position: pos,
+            start: pos,
             velocity: v(0.0, 0.0, 0.0),
             age: 0,
             max_age: 100,
@@ -4312,6 +4424,7 @@ mod tests {
                 ps.particles.push(Particle {
                     kind,
                     position: v(0.0, 64.0, 0.0),
+                    start: v(0.0, 64.0, 0.0),
                     velocity: Vector3::new(0.01, 0.02, -0.01),
                     age: 0,
                     max_age: 1000,
@@ -4479,4 +4592,87 @@ mod tests {
             );
         }
     }
+
+    /// Trajectoires paramétriques Vanilla : `PortalParticle`,
+    /// `ReversePortalParticle` et `EnchantmentTableParticle`.
+    #[test]
+    fn trajectoires_parametriques_portail_et_enchantement() {
+        // Portal : start = (1, 2, 3), velocity = (4, 5, 6), lifetime 40.
+        let mut ps = ParticleSystem::new(1);
+        let mut p = manual_particle(ParticleKind::Portal, v(1.0, 2.0, 3.0));
+        p.max_age = 40;
+        p.velocity = v(4.0, 5.0, 6.0);
+        let start = p.start;
+        ps.particles.push(p);
+        ps.tick(1);
+        let p = &ps.particles[0];
+        let f = 1.0 / 40.0;
+        let f1 = -f + f * f * 2.0;
+        let f2 = 1.0 - f1;
+        let expected = start + v(4.0, 5.0, 6.0) * f2 + v(0.0, 1.0 - f, 0.0);
+        assert!((p.position.x - expected.x).abs() < 1e-5);
+        assert!((p.position.y - expected.y).abs() < 1e-5);
+        assert!((p.position.z - expected.z).abs() < 1e-5);
+        assert_eq!(p.velocity, v(4.0, 5.0, 6.0), "vitesse non amortie");
+
+        // ReversePortal : `position += velocity * f` par tick.
+        let mut ps = ParticleSystem::new(2);
+        let mut p = manual_particle(ParticleKind::ReversePortal, v(0.0, 1.0, 0.0));
+        p.max_age = 60;
+        p.velocity = v(0.0, 0.4, 0.0);
+        ps.particles.push(p);
+        ps.tick(1);
+        assert!((ps.particles[0].position.y - (1.0 + 0.4 / 60.0)).abs() < 1e-5);
+        ps.tick(1);
+        assert!((ps.particles[0].position.y - (1.0 + 0.4 / 60.0 + 0.4 * 2.0 / 60.0)).abs() < 1e-5);
+        // Taille `ReversePortalParticle.getQuadSize = quadSize * (1 - t/1.5)`.
+        assert_eq!(SizeCurve::ReversePortal.scale(0.0), 1.0);
+        assert!((SizeCurve::ReversePortal.scale(0.75) - 0.5).abs() < 1e-5);
+
+        // EnchantmentTable : start + velocity·f − (1-f)⁴·1.2 en Y.
+        let mut ps = ParticleSystem::new(3);
+        let mut p = manual_particle(ParticleKind::Enchantment, v(2.0, 3.0, 4.0));
+        p.max_age = 30;
+        p.velocity = v(0.3, 0.6, -0.1);
+        let start = p.start;
+        ps.particles.push(p);
+        ps.tick(2);
+        let p = &ps.particles[0];
+        let f: f32 = 1.0 - 2.0 / 30.0;
+        let drop = (1.0 - f).powi(4) * 1.2;
+        assert!((p.position.x - (start.x + 0.3 * f)).abs() < 1e-5);
+        assert!((p.position.y - (start.y + 0.6 * f - drop)).abs() < 1e-5);
+        assert!((p.position.z - (start.z - 0.1 * f)).abs() < 1e-5);
+    }
+
+    /// `CritParticle` assombrit `g`/`b` par tick ; `SnowflakeParticle` ajoute
+    /// la traînée `(0.95, 0.9, 0.95)`.
+    #[test]
+    fn critique_assombrit_et_flocon_traine() {
+        let mut ps = ParticleSystem::new(4);
+        let mut p = manual_particle(ParticleKind::CriticalHit, v(0.0, 1.0, 0.0));
+        p.color = [0.8, 0.8, 0.8, 1.0];
+        p.max_age = 10;
+        ps.particles.push(p);
+        ps.tick(1);
+        let p = &ps.particles[0];
+        assert!((p.color[0] - 0.8).abs() < 1e-6, "r inchangé");
+        assert!((p.color[1] - 0.8 * 0.96).abs() < 1e-6);
+        assert!((p.color[2] - 0.8 * 0.9).abs() < 1e-6);
+
+        let mut ps = ParticleSystem::new(5);
+        let mut p = manual_particle(ParticleKind::Snowflake, v(0.0, 1.0, 0.0));
+        p.velocity = v(1.0, 1.0, 1.0);
+        p.gravity = 0.225;
+        p.friction = 1.0;
+        p.max_age = 20;
+        ps.particles.push(p);
+        ps.tick(1);
+        let p = &ps.particles[0];
+        // y : gravité 0.225·0.04 = 0.009 puis ×0.9 ; x/z ×0.95.
+        assert!((p.velocity.x - 0.95).abs() < 1e-6);
+        assert!((p.velocity.y - (1.0 - 0.009) * 0.9).abs() < 1e-6);
+        assert!((p.velocity.z - 0.95).abs() < 1e-6);
+    }
+
 }

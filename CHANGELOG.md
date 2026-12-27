@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### Rendu : particules paramétriques et `animateTick` manquants (feuilles, dripstone, passerelle de l'End)
+- **Trajectoires fidèles** (`render/particles.rs`) : `Particle` porte sa
+  position de naissance (`start`) ; `PortalParticle` (origine + vitesse ×
+  `1-(-f+2f²)` + remontée `1-f`, sans gravité/friction), `ReversePortalParticle`
+  (`+= velocity·f`, courbe de taille `1-t/1.5`), `EnchantmentTableParticle`
+  (origine + vitesse·`1-f` − `t⁴·1.2`) ; `CritParticle` assombrit `g ×0.96`,
+  `b ×0.9` par tick ; `SnowflakeParticle` applique la traînée supplémentaire
+  `(0.95, 0.9, 0.95)`.
+- **Nouveaux types** : `DrippingDripstoneWater` et `DrippingDripstoneLava`
+  (`ParticleTypes.DRIPPING_DRIPSTONE_*`, `CoolingDripHangParticle` avec couleur
+  qui refroidit à chaque tick, textures `drip_hang`).
+- **`LeavesBlock.animateTick`** (`render/particles_ambient.rs`) : sous la pluie
+  (`environment::is_raining_at(pos.above())`), tirage 1/15, goutte
+  `DRIPPING_WATER` sous la feuille si le bloc dessous n'occulte pas / n'a pas
+  une face du dessus pleine (`is_face_sturdy`).
+- **`PointedDripstoneBlock.animateTick`** : stalactite `can_drip`, tirage
+  `nextFloat <= 0.12`, fluide au-dessus via `dripstone::drip_fluid_source`
+  (`f < 0.02 || canFillCauldron`), particule eau/lave à
+  `(x+0.5, y+0.25, z+0.5)` (repli lave dans le Nether).
+- **`EndGatewayBlock.animateTick`** : `end_gateway::particle_amount_at`
+  (`getParticleAmount` = faces rendues) et particules `PORTAL` dans le cube de
+  la passerelle avec les tirages exacts de Vanilla.
+- **Tests** : `trajectoires_parametriques_portail_et_enchantement`,
+  `critique_assombrit_et_flocon_traine`, `feuilles_sous_pluie_gouttent`,
+  `stalactite_emet_une_goutte_dripstone`,
+  `passerelle_de_l_end_emet_ses_particules_portail` ; `render::particles` 36
+  verts (1 ignoré), `render::particles_ambient` 25 verts.
+
 ### Marchand errant : buts Vanilla complets (`WanderingTrader.registerGoals`) et restriction
 - **Table de buts** (`entity/ai/mod.rs`, `entity/ai/tables.rs`) :
   `WANDERING_TRADER` reprend l'ordre et les priorités de
