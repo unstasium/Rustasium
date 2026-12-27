@@ -2240,6 +2240,26 @@ impl App {
                 // Particules : un tick Vanilla (spawns câblés côté gameplay).
                 if let Some(renderer) = &mut self.renderer {
                     renderer.tick_particles(1);
+                    // Sons locaux émis par le tick des particules (atterrissage
+                    // des gouttes de dripstone / miel : `playLocalSound`).
+                    let particle_sounds = renderer.particles_mut().take_sounds();
+                    if let Some(audio) = &mut self.audio {
+                        for ev in particle_sounds {
+                            use crate::render::particles::ParticleSoundKind;
+                            let sound = match ev.kind {
+                                ParticleSoundKind::PointedDripstoneDripWater => {
+                                    crate::audio::SoundEvent::PointedDripstoneDripWater
+                                }
+                                ParticleSoundKind::PointedDripstoneDripLava => {
+                                    crate::audio::SoundEvent::PointedDripstoneDripLava
+                                }
+                                ParticleSoundKind::BeehiveDrip => {
+                                    crate::audio::SoundEvent::BeehiveDrip
+                                }
+                            };
+                            audio.play_at(sound, ev.position);
+                        }
+                    }
                 }
                 // `GameRenderer.tick` : `darkenWorldAmount` des barres de boss.
                 let darken = self.boss_overlay_darkens_screen();

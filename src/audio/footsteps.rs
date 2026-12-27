@@ -250,6 +250,15 @@ pub enum SoundEvent {
     /// Bougie éteinte (`block.candle.extinguish`,
     /// `block/candle/extinguish*`).
     CandleExtinguish,
+    /// Goutte de dripstone qui tombe dans l'eau
+    /// (`block.pointed_dripstone.drip_water`, `DripstoneFallAndLandParticle`).
+    PointedDripstoneDripWater,
+    /// Goutte de dripstone de lave qui tombe
+    /// (`block.pointed_dripstone.drip_lava`).
+    PointedDripstoneDripLava,
+    /// Goutte de miel qui tombe (`block.beehive.drip`,
+    /// `HoneyFallAndLandParticle`).
+    BeehiveDrip,
     /// Impact de projectile sur l'améthyste (`block.amethyst_block.hit`).
     AmethystBlockHit,
     /// Tintement d'améthyste (`block.amethyst_block.chime`,
@@ -2799,6 +2808,81 @@ impl SoundEvent {
                 false,
                 Synth::block(Material::Plant, Action::Splash),
             ),
+            // `DripstoneFallAndLandParticle.postMoveUpdate` :
+            // `playLocalSound(..., f = randomBetween(0.3F, 1.0F), 1.0F)`.
+            // `sounds.json` n'impose ni volume ni pitch (1.0 chacun).
+            SoundEvent::PointedDripstoneDripWater => SoundSpec {
+                name: SoundName("block.pointed_dripstone", "drip_water"),
+                files: &[
+                    "block/pointed_dripstone/drip_water1",
+                    "block/pointed_dripstone/drip_water2",
+                    "block/pointed_dripstone/drip_water3",
+                    "block/pointed_dripstone/drip_water4",
+                    "block/pointed_dripstone/drip_water5",
+                    "block/pointed_dripstone/drip_water6",
+                    "block/pointed_dripstone/drip_water7",
+                    "block/pointed_dripstone/drip_water8",
+                    "block/pointed_dripstone/drip_water9",
+                    "block/pointed_dripstone/drip_water10",
+                    "block/pointed_dripstone/drip_water11",
+                    "block/pointed_dripstone/drip_water12",
+                    "block/pointed_dripstone/drip_water13",
+                    "block/pointed_dripstone/drip_water14",
+                    "block/pointed_dripstone/drip_water15",
+                ],
+                category: SoundCategory::Blocks,
+                volume: 0.65,
+                pitch: 1.0,
+                volume_range: (0.3, 1.0),
+                pitch_range: (1.0, 1.0),
+                attenuation_distance: 16.0,
+                positional: true,
+                looping: false,
+                synth: Synth::block(Material::Water, Action::Splash),
+            },
+            SoundEvent::PointedDripstoneDripLava => SoundSpec {
+                name: SoundName("block.pointed_dripstone", "drip_lava"),
+                files: &[
+                    "block/pointed_dripstone/drip_lava1",
+                    "block/pointed_dripstone/drip_lava2",
+                    "block/pointed_dripstone/drip_lava3",
+                    "block/pointed_dripstone/drip_lava4",
+                    "block/pointed_dripstone/drip_lava5",
+                    "block/pointed_dripstone/drip_lava6",
+                ],
+                category: SoundCategory::Blocks,
+                volume: 0.65,
+                pitch: 1.0,
+                volume_range: (0.3, 1.0),
+                pitch_range: (1.0, 1.0),
+                attenuation_distance: 16.0,
+                positional: true,
+                looping: false,
+                synth: Synth::block(Material::Lava, Action::Ambient),
+            },
+            // `HoneyFallAndLandParticle.postMoveUpdate` : `BEEHIVE_DRIP`
+            // (`sounds.json` : volume 0.3, pitch 0.7/0.9 selon la variante) ×
+            // volume d'appel `randomBetween(0.3F, 1.0F)`, pitch 1.0.
+            SoundEvent::BeehiveDrip => SoundSpec {
+                name: SoundName("block.beehive", "drip"),
+                files: &[
+                    "block/beehive/drip1",
+                    "block/beehive/drip2",
+                    "block/beehive/drip3",
+                    "block/beehive/drip4",
+                    "block/beehive/drip5",
+                    "block/beehive/drip6",
+                ],
+                category: SoundCategory::Blocks,
+                volume: 0.195,
+                pitch: 0.8,
+                volume_range: (0.09, 0.3),
+                pitch_range: (0.7, 0.9),
+                attenuation_distance: 8.0,
+                positional: true,
+                looping: false,
+                synth: Synth::block(Material::Water, Action::Splash),
+            },
             SoundEvent::AmethystBlockHit => sound(
                 SoundName("block.amethyst_block.hit", ""),
                 &[
@@ -4023,6 +4107,31 @@ mod tests {
         // borné à 2.0 par `SoundEngine.calculatePitch`.
         assert_eq!(fizz.pitch_range, (1.8, 3.4));
         assert!((fizz.pitch - 2.0).abs() < 1e-6);
+    }
+
+    /// Sons locaux des gouttes de dripstone (`drip_water`/`drip_lava`) et du
+    /// miel (`beehive.drip`) émis par l'atterrissage des particules.
+    #[test]
+    fn spec_gouttes_dripstone_et_miel() {
+        let water = SoundEvent::PointedDripstoneDripWater.spec();
+        assert_eq!(format!("{}", water.name), "block.pointed_dripstone.drip_water");
+        assert_eq!(water.files.len(), 15);
+        assert_eq!(water.volume_range, (0.3, 1.0));
+        assert_eq!(water.pitch_range, (1.0, 1.0));
+        assert_eq!(water.category, SoundCategory::Blocks);
+
+        let lava = SoundEvent::PointedDripstoneDripLava.spec();
+        assert_eq!(format!("{}", lava.name), "block.pointed_dripstone.drip_lava");
+        assert_eq!(lava.files.len(), 6);
+        assert_eq!(lava.volume_range, (0.3, 1.0));
+
+        let honey = SoundEvent::BeehiveDrip.spec();
+        assert_eq!(format!("{}", honey.name), "block.beehive.drip");
+        assert_eq!(honey.files.len(), 6);
+        assert_eq!(honey.attenuation_distance, 8.0);
+        // `sounds.json` : volume 0.3 × volume d'appel 0.3..1.0.
+        assert!((honey.volume_range.0 - 0.09).abs() < 1e-6);
+        assert!((honey.volume_range.1 - 0.3).abs() < 1e-6);
     }
 
     /// Sons d'interaction corrigés d'après `sounds.json` : levier

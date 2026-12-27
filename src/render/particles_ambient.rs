@@ -58,20 +58,21 @@
 //   `BubbleColumnBlock` (`BUBBLE_COLUMN_*_AMBIENT`) ne sont pas émis par ce
 //   module (pas de variante `AmbientSound`/piste audio dédiée) ;
 // - `LeavesBlock` : `canOcclude` est approché par `is_full_cube` ;
-//   `PointedDripstoneBlock` : offset de forme supposé nul, enfants
-//   `FALLING_DRIPSTONE_*`/`LANDING_*` et son local non émis (pas de collision
-//   de particule dans `ParticleSystem`) ; `spawnDripParticle` consomme le RNG
-//   séparé des particules (`ParticleSystem::rng`) au lieu du RNG partagé de
+//   `PointedDripstoneBlock` : offset de forme supposé nul ; les enfants
+//   `FALLING_*`/`LANDING_*` et les sons locaux sont portés par le tick de
+//   `ParticleSystem` (`DripParticle`, `DripHangParticle`,
+//   `DripstoneFallAndLandParticle`, `HoneyFallAndLandParticle`, collision de
+//   `Particle.move` comprise) ; `spawnDripParticle` consomme le RNG séparé des
+//   particules (`ParticleSystem::rng`) au lieu du RNG partagé de
 //   `Level.random` ;
 // - `FALLING_DUST` (`FallingBlock.animateTick`, `BrushableBlock.animateTick`)
 //   et `DUST_COLOR_TRANSITION` (`SculkSensorBlock.animateTick` actif) sont
 //   portés (`ParticleKind::FallingDust`/`DustColorTransition`) ; le voisin
 //   « face pleine » est approché par la boîte de collision (`is_face_full`) et
 //   `isCollisionShapeFullBlock` par `is_full_cube` ;
-// - les gouttes suspendues (`Dripping*`) ne relâchent pas leur enfant
-//   `FALLING_*` à expiration ; `BubbleColumnUp`/`CurrentDown`/`ReversePortal`
-//   utilisent l'intégration balistique générique (pas de `move()` ni de
-//   trajectoire paramétrique) ; `CherryLeaves` ne simule pas le balancement
+// - `BubbleColumnUp`/`CurrentDown`/`ReversePortal` utilisent l'intégration
+//   balistique générique (pas de `move()` ni de trajectoire paramétrique) ;
+//   `CherryLeaves` ne simule pas le balancement
 //   latéral ; `Mycelium` garde un gris fixe 0,25 au lieu du tirage 0,2..0,3 ;
 // - couleurs `RedStoneWireBlock` quantifiées en u8 (packed RGB) au lieu du
 //   `Vector3f` flottant de `DustParticleOptions`.

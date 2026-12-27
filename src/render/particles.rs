@@ -92,6 +92,9 @@ use cgmath::Vector3;
 
 use crate::minecraft_data::{FireworkExplosion, FireworkShape, Fireworks};
 use crate::world::chunk::light::{block_light_of, pack_light, sky_light_of, FULL_SKY};
+use crate::world::fluid::{
+    fluid_of_state_or_waterlogged, fluid_own_height_or_waterlogged, FluidKind,
+};
 use crate::world::world::World;
 
 /// Plafond dur du système (particules vivantes). Identique à
@@ -162,8 +165,8 @@ pub fn particle_light_color(kind: ParticleKind, age01: f32, base: u8) -> u8 {
     let full = pack_light(15, 15);
     match kind {
         HugeExplosion | SonicBoom | SweepAttack | EndRod | Firework { .. } | Totem => full,
-        Shriek | Vibration | SculkSoul | DrippingObsidianTear | SculkCharge { .. }
-        | SculkChargePop => pack_light(0, 15),
+        Shriek | Vibration | SculkSoul | DrippingObsidianTear | FallingObsidianTear
+        | LandingObsidianTear | SculkCharge { .. } | SculkChargePop => pack_light(0, 15),
         Lava => pack_light(sky as u8, 15),
         Flame | SmallFlame | SoulFlame | Glow | WaxOn | WaxOff | ElectricSpark => {
             // `j += (int)(f * 15.0F * 16.0F)` sur l'octet 0..240, plafonné 240.
@@ -249,7 +252,9 @@ fn particle_bb_size(kind: ParticleKind, size: f32) -> f32 {
     use ParticleKind::*;
     match kind {
         Rain | Fishing | DrippingWater | DrippingDripstoneWater | DrippingDripstoneLava
-        | DrippingHoney | DrippingObsidianTear | FallingSporeBlossom => 0.01,
+        | DrippingHoney | DrippingObsidianTear | FallingWater | FallingLava
+        | FallingDripstoneWater | FallingDripstoneLava | FallingHoney | FallingObsidianTear
+        | LandingLava | LandingHoney | LandingObsidianTear | FallingSporeBlossom => 0.01,
         Bubble | BubbleColumnUp | HappyVillager | Composter | Mycelium | EggCrack => 0.02,
         CampfireSmoke | CampfireSignalSmoke => 0.25,
         CherryLeaves => (size * 0.5).max(0.0),
@@ -386,6 +391,30 @@ pub enum ParticleKind {
     DrippingHoney,
     /// Larme d'obsidienne qui tombe (`DripParticle.createObsidianTearHangParticle`).
     DrippingObsidianTear,
+    /// Goutte d'eau en chute (`DripParticle.createWaterFallParticle`,
+    /// `FallAndLandParticle` : `SPLASH` à l'atterrissage).
+    FallingWater,
+    /// Goutte de lave en chute (`createLavaFallParticle` : `LANDING_LAVA`).
+    FallingLava,
+    /// Goutte de dripstone en eau en chute (`createDripstoneWaterFallParticle`,
+    /// `DripstoneFallAndLandParticle` : `SPLASH` + son local à l'atterrissage).
+    FallingDripstoneWater,
+    /// Goutte de dripstone en lave en chute (`createDripstoneLavaFallParticle` :
+    /// `LANDING_LAVA` + son local à l'atterrissage).
+    FallingDripstoneLava,
+    /// Goutte de miel en chute (`createHoneyFallParticle` : `LANDING_HONEY` +
+    /// `block.beehive.drip` à l'atterrissage).
+    FallingHoney,
+    /// Larme d'obsidienne en chute (`createObsidianTearFallParticle` :
+    /// `LANDING_OBSIDIAN_TEAR`, lumineux).
+    FallingObsidianTear,
+    /// Éclat de lave au sol (`createLavaLandParticle`, `DripLandParticle`).
+    LandingLava,
+    /// Éclat de miel au sol (`createHoneyLandParticle`, durée 128..640).
+    LandingHoney,
+    /// Éclat de larme d'obsidienne au sol (`createObsidianTearLandParticle`,
+    /// lumineux, durée 28..140).
+    LandingObsidianTear,
     /// Portail inverse (ancre de réapparition chargée, `ReversePortalParticle`).
     ReversePortal,
     /// Colonne de bulles montante (`BubbleColumnUpParticle`).
@@ -764,13 +793,16 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
         },
         // `DripParticle.createWaterHangParticle` : `gravity = 0.06·0.02`
         // appliquée directement, `lifetime 40`, couleur (0.2, 0.3, 1.0).
+        // `DripParticle` (`DripHangParticle` inclus) soustrait `gravity`
+        // directement (`yd -= gravity`), contrairement à `Particle.tick` qui
+        // fait `yd -= 0.04 · gravity` : la valeur stockée ici est donc
+        // `accélération / 0.04` (convention du moteur).
+        // `createWaterHangParticle` : gravité `0.06 × 0.02 = 0.0012` → 0.03.
         DrippingWater | DrippingDripstoneWater => KindSpec {
             lifetime: (40, 40),
             size: (0.2, 0.4),
             color: [0.2, 0.3, 1.0, 1.0],
-            // `DripParticle` (gravity 0.06) puis `DripHangParticle` (×0.02) :
-            // 0.0012, appliqué par `yd -= 0.04 · gravity`.
-            gravity: 0.0012,
+            gravity: 0.03,
             friction: DEFAULT_FRICTION,
             curve: SizeCurve::Constant,
         },
@@ -781,17 +813,18 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             lifetime: (40, 40),
             size: (0.2, 0.4),
             color: [1.0, 1.0, 0.5, 1.0],
-            gravity: 0.0012,
+            gravity: 0.03,
             friction: DEFAULT_FRICTION,
             curve: SizeCurve::Constant,
         },
         // `DripParticle.createHoneyHangParticle` : `DripHangParticle`
-        // (gravity ×0.02) puis ×0.01, durée 100, `(0.622, 0.508, 0.082)`.
+        // (gravity ×0.02) puis ×0.01 = 0.000012 → /0.04 = 0.0003, durée 100,
+        // `(0.622, 0.508, 0.082)`.
         DrippingHoney => KindSpec {
             lifetime: (100, 100),
             size: (0.2, 0.4),
             color: [0.622, 0.508, 0.082, 1.0],
-            gravity: 0.000_012,
+            gravity: 0.0003,
             friction: DEFAULT_FRICTION,
             curve: SizeCurve::Constant,
         },
@@ -801,7 +834,75 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             lifetime: (100, 100),
             size: (0.2, 0.4),
             color: [0.511_718_75, 0.031_25, 0.890_625, 1.0],
-            gravity: 0.000_012,
+            gravity: 0.0003,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `createWaterFallParticle` / `createLavaFallParticle` /
+        // `createDripstone*FallParticle` : `DripParticle` gravity 0.06 → 1.5,
+        // durée `64/(r·0.8+0.2)` (64..=320), `FallAndLandParticle`.
+        FallingWater | FallingDripstoneWater => KindSpec {
+            lifetime: (64, 320),
+            size: (0.2, 0.4),
+            color: [0.2, 0.3, 1.0, 1.0],
+            gravity: 1.5,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        FallingLava | FallingDripstoneLava => KindSpec {
+            lifetime: (64, 320),
+            size: (0.2, 0.4),
+            color: [1.0, 0.285_714_3, 0.083_333_336, 1.0],
+            gravity: 1.5,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `createHoneyFallParticle` : `HoneyFallAndLandParticle`, gravity 0.01
+        // → 0.25, couleur `(0.582, 0.448, 0.082)`.
+        FallingHoney => KindSpec {
+            lifetime: (64, 320),
+            size: (0.2, 0.4),
+            color: [0.582, 0.448, 0.082, 1.0],
+            gravity: 0.25,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `createObsidianTearFallParticle` : `FallAndLandParticle` lumineux,
+        // gravity 0.01 → 0.25.
+        FallingObsidianTear => KindSpec {
+            lifetime: (64, 320),
+            size: (0.2, 0.4),
+            color: [0.511_718_75, 0.031_25, 0.890_625, 1.0],
+            gravity: 0.25,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `DripLandParticle` : `DripParticle` gravity 0.06 → 1.5 ;
+        // `emptyLifetime` = `16/(r·0.8+0.2)` (16..=80).
+        LandingLava => KindSpec {
+            lifetime: (16, 80),
+            size: (0.2, 0.4),
+            color: [1.0, 0.285_714_3, 0.083_333_336, 1.0],
+            gravity: 1.5,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `createHoneyLandParticle` : durée `128/(r·0.8+0.2)` (128..=640).
+        LandingHoney => KindSpec {
+            lifetime: (128, 640),
+            size: (0.2, 0.4),
+            color: [0.522, 0.408, 0.082, 1.0],
+            gravity: 1.5,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `createObsidianTearLandParticle` : durée `28/(r·0.8+0.2)`
+        // (28..=140), lumineux.
+        LandingObsidianTear => KindSpec {
+            lifetime: (28, 140),
+            size: (0.2, 0.4),
+            color: [0.511_718_75, 0.031_25, 0.890_625, 1.0],
+            gravity: 1.5,
             friction: DEFAULT_FRICTION,
             curve: SizeCurve::Constant,
         },
@@ -836,12 +937,13 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             curve: SizeCurve::Constant,
         },
         // `DripParticle.createSporeBlossomFallParticle` : `FallingParticle`
-        // gravité 0.005, durée `64 / randomBetween(0.1, 0.9)` (71..=640).
+        // gravité directe 0.005 → 0.125 (convention 0.04·gravity), durée
+        // `64 / randomBetween(0.1, 0.9)` (71..=640).
         FallingSporeBlossom => KindSpec {
             lifetime: (71, 640),
             size: (0.2, 0.4),
             color: [0.32, 0.5, 0.22, 1.0],
-            gravity: 0.005,
+            gravity: 0.125,
             friction: DEFAULT_FRICTION,
             curve: SizeCurve::Constant,
         },
@@ -1231,6 +1333,25 @@ pub struct VibrationSignal {
     pub frequency: u8,
 }
 
+/// Son local émis par le tick d'une particule (`Level.playLocalSound`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ParticleSoundKind {
+    /// `SoundEvents.POINTED_DRIPSTONE_DRIP_WATER`
+    /// (`DripstoneFallAndLandParticle.postMoveUpdate`, eau).
+    PointedDripstoneDripWater,
+    /// `SoundEvents.POINTED_DRIPSTONE_DRIP_LAVA`.
+    PointedDripstoneDripLava,
+    /// `SoundEvents.BEEHIVE_DRIP` (`HoneyFallAndLandParticle`).
+    BeehiveDrip,
+}
+
+/// Son local en attente d'être joué par l'application (position monde).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ParticleLocalSound {
+    pub kind: ParticleSoundKind,
+    pub position: [f32; 3],
+}
+
 /// Données aplaties destinées à un futur pass GPU (instances de quads)./// `age01` vaut `age / max_age` borné à `[0, 1]` : il servira au fondu
 /// (`TextureSheetParticle` réduit l'alpha en fin de vie) et à l'animation UV.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -1257,6 +1378,9 @@ pub struct ParticleSystem {
     pub ambient_rng: u32,
     /// Signaux de vibration vivants (trajet paramétrique vers leur capteur).
     pub vibrations: Vec<VibrationSignal>,
+    /// Sons locaux émis par `tick` (atterrissage des gouttes de dripstone/miel),
+    /// drainés par l'application via [`Self::take_sounds`].
+    pub pending_sounds: Vec<ParticleLocalSound>,
 }
 
 impl Default for ParticleSystem {
@@ -1277,7 +1401,14 @@ impl ParticleSystem {
                 seed ^ 0xA5A5_5A5A
             },
             vibrations: Vec::new(),
+            pending_sounds: Vec::new(),
         }
+    }
+
+    /// Draine les sons locaux émis depuis le dernier appel (à jouer par
+    /// l'application via `AudioEngine::play_at`).
+    pub fn take_sounds(&mut self) -> Vec<ParticleLocalSound> {
+        std::mem::take(&mut self.pending_sounds)
     }
 
     /// Xorshift32. Les opérations 32 bits sont explicites (pas de panic en
@@ -2570,6 +2701,76 @@ impl ParticleSystem {
     /// expirées sont retirées à chaque tick (comportement de
     /// `ParticleEngine.tick`).
     pub fn tick(&mut self, dt_ticks: u32) {
+        /// Enfant `FALLING_*` relâché par une goutte suspendue à expiration
+        /// (`DripHangParticle.preMoveUpdate`).
+        fn drip_child_of(kind: ParticleKind) -> Option<ParticleKind> {
+            use ParticleKind::*;
+            Some(match kind {
+                DrippingWater => FallingWater,
+                DrippingDripstoneWater => FallingDripstoneWater,
+                DrippingDripstoneLava => FallingDripstoneLava,
+                DrippingHoney => FallingHoney,
+                DrippingObsidianTear => FallingObsidianTear,
+                _ => return None,
+            })
+        }
+        /// Particule `LANDING_*` créée par `postMoveUpdate` au contact du sol.
+        fn drip_landing_of(kind: ParticleKind) -> Option<ParticleKind> {
+            use ParticleKind::*;
+            Some(match kind {
+                FallingWater | FallingDripstoneWater => Splash,
+                FallingLava | FallingDripstoneLava => LandingLava,
+                FallingHoney => LandingHoney,
+                FallingObsidianTear => LandingObsidianTear,
+                _ => return None,
+            })
+        }
+        /// Son local d'atterrissage (`DripstoneFallAndLandParticle` /
+        /// `HoneyFallAndLandParticle`).
+        fn drip_sound_of(kind: ParticleKind) -> Option<ParticleSoundKind> {
+            use ParticleKind::*;
+            Some(match kind {
+                FallingDripstoneWater => ParticleSoundKind::PointedDripstoneDripWater,
+                FallingDripstoneLava => ParticleSoundKind::PointedDripstoneDripLava,
+                FallingHoney => ParticleSoundKind::BeehiveDrip,
+                _ => return None,
+            })
+        }
+        /// Fluide `type` de `DripParticle` (retrait quand la goutte entre dans
+        /// ce fluide) ; `None` pour `Fluids.EMPTY`.
+        fn drip_fluid_of(kind: ParticleKind) -> Option<FluidKind> {
+            use ParticleKind::*;
+            match kind {
+                FallingWater | FallingDripstoneWater => Some(FluidKind::Water),
+                FallingLava | FallingDripstoneLava | LandingLava => Some(FluidKind::Lava),
+                _ => None,
+            }
+        }
+        /// `particle.type != EMPTY && fluidState.getType() == type &&
+        /// y < blockY + fluidState.getHeight(...)` (fin de `DripParticle.tick`).
+        fn drip_removed_in_fluid(
+            kind: ParticleKind,
+            pos: Vector3<f32>,
+            world: Option<&World>,
+        ) -> bool {
+            let Some(wanted) = drip_fluid_of(kind) else {
+                return false;
+            };
+            let Some(world) = world else {
+                return false;
+            };
+            let bx = pos.x.floor() as i32;
+            let by = pos.y.floor() as i32;
+            let bz = pos.z.floor() as i32;
+            if by < 0 || by >= crate::world::chunk::CHUNK_SIZE_Y as i32 {
+                return false;
+            }
+            let state = world.get_state_world(bx, by, bz);
+            if fluid_of_state_or_waterlogged(state) != Some(wanted) {
+                return false;
+            }
+            pos.y < by as f32 + fluid_own_height_or_waterlogged(state)
+        }
         let steps = dt_ticks.min(MAX_TICK_STEP);
         // Monde lié éventuel pour `Particle.move` (`bind_world`). `try_lock`
         // non bloquant : si l'appelant tient déjà le verrou du monde (tests,
@@ -2583,9 +2784,102 @@ impl ParticleSystem {
             // moteur). 6 par tick pendant 8 ticks.
             self.tick_explosion_emitters();
             self.tick_vibrations();
+            // Enfants `FALLING_*`/`LANDING_*` et sons locaux produits pendant
+            // la boucle (borrow `&mut self.particles` : mis en file puis créés
+            // après la boucle, comme les étincelles de feu d'artifice).
+            let mut drip_spawns: Vec<(ParticleKind, Vector3<f32>, Vector3<f32>)> =
+                Vec::new();
+            let mut drip_sounds: Vec<ParticleLocalSound> = Vec::new();
             for p in &mut self.particles {
                 p.age = p.age.saturating_add(1);
                 match p.kind {
+                    // Gouttes suspendues (`DripHangParticle` : eau, dripstone
+                    // eau/lave, miel, larme d'obsidienne). À expiration, elles
+                    // relâchent leur enfant `FALLING_*` ; le mouvement est
+                    // `gravity` direct puis `postMoveUpdate` ×0.02 et friction.
+                    ParticleKind::DrippingWater
+                    | ParticleKind::DrippingDripstoneWater
+                    | ParticleKind::DrippingDripstoneLava
+                    | ParticleKind::DrippingHoney
+                    | ParticleKind::DrippingObsidianTear => {
+                        if p.kind == ParticleKind::DrippingDripstoneLava {
+                            // `CoolingDripHangParticle.preMoveUpdate` : couleur
+                            // recalculée avant le décompte (`lifetime` courant =
+                            // max_age - (age - 1)).
+                            let life_before = p.max_age - (p.age - 1).max(0);
+                            p.color[0] = 1.0;
+                            p.color[1] = 16.0 / (40 - life_before + 16) as f32;
+                            p.color[2] = 4.0 / (40 - life_before + 8) as f32;
+                        }
+                        if p.age >= p.max_age {
+                            if let Some(child_kind) = drip_child_of(p.kind) {
+                                drip_spawns.push((child_kind, p.position, p.velocity));
+                            }
+                            continue;
+                        }
+                        if p.gravity != 0.0 && p.gravity.is_finite() {
+                            p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
+                        }
+                        let _ = particle_move(p, world);
+                        // `DripHangParticle.postMoveUpdate` : `xd/yd/zd *= 0.02`.
+                        p.velocity *= 0.02;
+                        p.velocity *= p.friction;
+                    }
+                    // Particules `Falling*` / `Landing*` (`DripParticle` /
+                    // `FallAndLandParticle` / `FallingParticle`) et fleur de
+                    // spore tombante (`FallingParticle` : retrait au sol).
+                    ParticleKind::FallingWater
+                    | ParticleKind::FallingLava
+                    | ParticleKind::FallingDripstoneWater
+                    | ParticleKind::FallingDripstoneLava
+                    | ParticleKind::FallingHoney
+                    | ParticleKind::FallingObsidianTear
+                    | ParticleKind::LandingLava
+                    | ParticleKind::LandingHoney
+                    | ParticleKind::LandingObsidianTear
+                    | ParticleKind::FallingSporeBlossom => {
+                        if p.gravity != 0.0 && p.gravity.is_finite() {
+                            p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
+                        }
+                        let on_ground = particle_move(p, world);
+                        let is_falling = matches!(
+                            p.kind,
+                            ParticleKind::FallingWater
+                                | ParticleKind::FallingLava
+                                | ParticleKind::FallingDripstoneWater
+                                | ParticleKind::FallingDripstoneLava
+                                | ParticleKind::FallingHoney
+                                | ParticleKind::FallingObsidianTear
+                                | ParticleKind::FallingSporeBlossom
+                        );
+                        let mut removed = false;
+                        if on_ground {
+                            if let Some(land) = drip_landing_of(p.kind) {
+                                drip_spawns.push((
+                                    land,
+                                    p.position,
+                                    Vector3::new(0.0, 0.0, 0.0),
+                                ));
+                            }
+                            if let Some(sound) = drip_sound_of(p.kind) {
+                                drip_sounds.push(ParticleLocalSound {
+                                    kind: sound,
+                                    position: [p.position.x, p.position.y, p.position.z],
+                                });
+                            }
+                            // `FallingParticle.postMoveUpdate` / `FallAndLandParticle`
+                            // retirent la particule au contact du sol.
+                            removed = is_falling;
+                        }
+                        if !removed && drip_removed_in_fluid(p.kind, p.position, world) {
+                            removed = true;
+                        }
+                        if removed {
+                            p.age = p.max_age;
+                        } else {
+                            p.velocity *= p.friction;
+                        }
+                    }
                     // `PortalParticle.tick` : position paramétrique depuis
                     // `xStart/yStart/zStart` + `velocity` ; pas de gravité ni
                     // de friction ; remontée `(1 - f)` en Y.
@@ -2625,24 +2919,6 @@ impl ParticleSystem {
                         }
                         p.color[1] *= 0.96;
                         p.color[2] *= 0.9;
-                    }
-                    ParticleKind::DrippingDripstoneLava => {
-                        // `CoolingDripHangParticle.preMoveUpdate` : couleur
-                        // recalculée avant le décompte (`lifetime` courant =
-                        // max_age - (age - 1)).
-                        let life_before = p.max_age - (p.age - 1).max(0);
-                        p.color[0] = 1.0;
-                        p.color[1] = 16.0 / (40 - life_before + 16) as f32;
-                        p.color[2] = 4.0 / (40 - life_before + 8) as f32;
-                        if p.gravity != 0.0 && p.gravity.is_finite() {
-                            p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
-                        }
-                        let on_ground = particle_move(p, world);
-                        p.velocity *= p.friction;
-                        if on_ground {
-                            p.velocity.x *= 0.7;
-                            p.velocity.z *= 0.7;
-                        }
                     }
                     ParticleKind::Snowflake => {
                         // `SnowflakeParticle.tick` : `super.tick()` puis
@@ -2696,6 +2972,12 @@ impl ParticleSystem {
                     p.size = (7.1 * t.sin()).abs() * 2.0;
                     p.color[3] = (0.6 - (p.age as f32 - 1.0) * 0.125).max(0.0);
                 }
+            }
+            for (kind, pos, velocity) in drip_spawns {
+                self.spawn_with_velocity(kind, pos, velocity);
+            }
+            if !drip_sounds.is_empty() {
+                self.pending_sounds.extend(drip_sounds);
             }
             // `SparkParticle.tick` : une étincelle de traînée tous les 2 ticks
             // tant que `age < lifetime / 2`, à la même couleur, âge forcé à
@@ -3171,8 +3453,17 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         | DrippingDripstoneLava
         | DrippingHoney
         | DrippingObsidianTear => &["drip_hang"],
-        // `FallingSporeBlossom` (et `SPORE_BLOSSOM_AIR`, même sprite drip_fall).
-        FallingSporeBlossom | SporeBlossomAir => &["drip_fall"],
+        // `Falling*` / `FallingSporeBlossom` / `SPORE_BLOSSOM_AIR` : drip_fall.
+        FallingWater
+        | FallingLava
+        | FallingDripstoneWater
+        | FallingDripstoneLava
+        | FallingHoney
+        | FallingObsidianTear
+        | FallingSporeBlossom
+        | SporeBlossomAir => &["drip_fall"],
+        // `LANDING_LAVA` / `LANDING_HONEY` / `LANDING_OBSIDIAN_TEAR` : drip_land.
+        LandingLava | LandingHoney | LandingObsidianTear => &["drip_land"],
         // `reverse_portal.json` / `mycelium.json` : generic_0..7 (pickSprite).
         ReversePortal | Mycelium => &["generic_0"],
         // `bubble_column_up.json` / `current_down.json` : sprite bubble.
@@ -5242,6 +5533,112 @@ mod tests {
             best_reuse.as_secs_f64() * 1000.0 / 60.0,
         );
     }
+    /// Chaîne `DripParticle` : les gouttes suspendues (eau, dripstone eau/lave,
+    /// miel, larme d'obsidienne) relâchent leur enfant `FALLING_*` à
+    /// expiration, et la goutte de lave refroidit sa couleur au fil des ticks.
+    #[test]
+    fn gouttes_suspendues_relachent_leur_enfant_tombant() {
+        use ParticleKind::*;
+        let cases = [
+            (DrippingWater, FallingWater, 40),
+            (DrippingDripstoneWater, FallingDripstoneWater, 40),
+            (DrippingDripstoneLava, FallingDripstoneLava, 40),
+            (DrippingHoney, FallingHoney, 100),
+            (DrippingObsidianTear, FallingObsidianTear, 100),
+        ];
+        for (hang, falling, lifetime) in cases {
+            let mut ps = ParticleSystem::new(7);
+            ps.spawn_with_velocity(hang, v(0.0, 64.0, 0.0), v(0.0, 0.0, 0.0));
+            assert_eq!(ps.particles[0].max_age, lifetime);
+            ps.tick((lifetime - 1) as u32);
+            assert!(
+                ps.particles.iter().any(|p| p.kind == hang),
+                "{hang:?} encore suspendue avant expiration"
+            );
+            assert!(ps.particles.iter().all(|p| p.kind != falling));
+            ps.tick(1);
+            assert!(
+                ps.particles.iter().any(|p| p.kind == falling),
+                "{hang:?} → {falling:?} à expiration"
+            );
+            // Le sprite suit le type (drip_hang / drip_fall) et la larme
+            // d'obsidienne reste lumineuse (240 = bloc 15, ciel 0).
+            assert_eq!(kind_texture_name(hang), "drip_hang");
+            assert_eq!(kind_texture_name(falling), "drip_fall");
+        }
+        // Larme d'obsidienne tombante et au sol : `isGlowing = true`.
+        let base = pack_light(12, 9);
+        for kind in [FallingObsidianTear, LandingObsidianTear] {
+            assert_eq!(particle_light_color(kind, 0.3, base), pack_light(0, 15));
+            assert_eq!(kind_texture_name(kind), if kind == FallingObsidianTear {
+                "drip_fall"
+            } else {
+                "drip_land"
+            });
+        }
+        // Refroidissement de la lave : `gCol = 16/(40 - life + 16)`.
+        let mut ps = ParticleSystem::new(8);
+        ps.spawn_with_velocity(DrippingDripstoneLava, v(0.0, 80.0, 0.0), v(0.0, 0.0, 0.0));
+        ps.tick(1);
+        let p = ps.iter().next().unwrap();
+        assert!((p.color[0] - 1.0).abs() < 1e-6);
+        // `life_before = 40` au premier tick : g = 16/16 = 1, b = 4/8 = 0.5.
+        assert!((p.color[1] - 1.0).abs() < 1e-4);
+        assert!((p.color[2] - 0.5).abs() < 1e-4);
+        ps.tick(9);
+        let p = ps.iter().next().unwrap();
+        // `life_before = 31` au 10e tick : g = 16/25, b = 4/17.
+        assert!((p.color[1] - 16.0 / 25.0).abs() < 1e-4);
+        assert!((p.color[2] - 4.0 / 17.0).abs() < 1e-4);
+    }
+
+    /// `DripParticle` soustrait `gravity` directement : la chute des gouttes
+    /// applique bien `0.06` (→ `gravity = 1.5` en convention `0.04·gravity`),
+    /// et le miel/larme 0.01.
+    #[test]
+    fn gravite_directe_des_gouttes_drip() {
+        use ParticleKind::*;
+        for (kind, accel) in [
+            (FallingWater, 0.06),
+            (FallingDripstoneWater, 0.06),
+            (FallingLava, 0.06),
+            (FallingDripstoneLava, 0.06),
+            (FallingHoney, 0.01),
+            (FallingObsidianTear, 0.01),
+            (LandingLava, 0.06),
+            (FallingSporeBlossom, 0.005),
+            (DrippingWater, 0.0012),
+            (DrippingHoney, 0.000_012),
+        ] {
+            assert!(
+                (0.04 * kind_spec(kind).gravity - accel).abs() < 1e-7,
+                "{kind:?} : accélération {} au lieu de {accel}",
+                0.04 * kind_spec(kind).gravity
+            );
+        }
+        // Un tick de chute : vy = -0.06 × friction 0.98 (sans monde lié).
+        let mut ps = ParticleSystem::new(9);
+        ps.spawn_with_velocity(FallingDripstoneWater, v(0.0, 64.0, 0.0), v(0.0, 0.0, 0.0));
+        ps.tick(1);
+        let p = ps.iter().next().unwrap();
+        assert!((p.velocity.y + 0.06 * 0.98).abs() < 1e-5, "vy = {}", p.velocity.y);
+    }
+
+    /// Une goutte suspendue amortit sa vitesse par 0.02 (`postMoveUpdate`) puis
+    /// la friction, contrairement aux particules génériques.
+    #[test]
+    fn goutte_suspendue_amortit_sa_vitesse_par_0_02() {
+        let mut ps = ParticleSystem::new(10);
+        ps.spawn_with_velocity(
+            ParticleKind::DrippingWater,
+            v(0.0, 64.0, 0.0),
+            v(1.0, 0.0, 0.0),
+        );
+        ps.tick(1);
+        let p = ps.iter().next().unwrap();
+        assert!((p.velocity.x - 1.0 * 0.02 * 0.98).abs() < 1e-6);
+    }
+
     /// `Particle.getLightColor` par défaut : la lumière du bloc est conservée.
     #[test]
     fn eclairage_par_defaut_conserve_la_lumiere_du_monde() {

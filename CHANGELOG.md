@@ -1,5 +1,37 @@
 ## [Unreleased]
 
+### Rendu : chaîne complète des gouttes `DripParticle` et sons locaux
+- **Particules `DripParticle`** (`render/particles.rs`) : les gouttes
+  suspendues (`DrippingWater`, `DrippingDripstoneWater`,
+  `DrippingDripstoneLava`, `DrippingHoney`, `DrippingObsidianTear`)
+  relâchent maintenant leur enfant `FALLING_*` à expiration
+  (`DripHangParticle.preMoveUpdate`) ; nouvelles particules `FallingWater`,
+  `FallingLava`, `FallingDripstoneWater`, `FallingDripstoneLava`,
+  `FallingHoney`, `FallingObsidianTear`, `LandingLava`, `LandingHoney`,
+  `LandingObsidianTear` (`FALLING_*/LANDING_*`, sprites `drip_fall`/
+  `drip_land`, larmes d'obsidienne lumineuses 240 comme en Vanilla).
+- **Physique et atterrissage** : `DripParticle` soustrait sa gravité
+  directement (`0.06` pour l'eau/lave, `0.01` pour miel/larme d'obsidienne,
+  `0.005` pour la fleur de spore) — valeurs converties dans la convention
+  moteur `0.04·gravity` (correction des gouttes existantes qui étaient 25×
+  trop lentes) ; `postMoveUpdate` des gouttes suspendues amortit la vitesse
+  par `×0.02` ; au contact du sol (`Particle.move`), les `Falling*` sont
+  retirées et créent `SPLASH`/`LANDING_LAVA`/`LANDING_HONEY`/
+  `LANDING_OBSIDIAN_TEAR` ; `FallingSporeBlossom` est retirée au sol ; les
+  gouttes d'eau/lave disparaissent en entrant dans leur fluide
+  (`fluidState.getType() == type && y < blockY + height`).
+- **Sons locaux** (`audio/footsteps.rs`, `app/frame.rs`) : à l'atterrissage
+  d'une goutte de dripstone ou de miel, `ParticleSystem` met en file un
+  `ParticleLocalSound` (`take_sounds`) joué par l'audio :
+  `block.pointed_dripstone.drip_water` (volume 0.3..1), `.drip_lava` et
+  `block.beehive.drip` (`sounds.json` volume 0.3 × 0.3..1, atténuation 8).
+- **Tests** : `render::particles::tests` **46 passés** (1 ignoré : bench),
+  dont `gouttes_suspendues_relachent_leur_enfant_tombant`,
+  `gravite_directe_des_gouttes_drip`,
+  `goutte_suspendue_amortit_sa_vitesse_par_0_02` ;
+  `render::particles_ambient::tests` **27 passés** ;
+  `audio::footsteps::tests::spec_gouttes_dripstone_et_miel`.
+
 ### Moteur lumière : BFS incrémental par lots de chunk
 - **`LightGrid::increase` / `LightGrid::decrease`** (`world/light.rs`) : la
   diffusion et le retrait de lumière verrouillaient le mutex du chunk à
