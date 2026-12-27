@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Export/import Java : Y local moteur par dimension (Nether/End sans décalage)
+- **Export Anvil** (`world/java_chunk_export.rs`) :
+  `engine_local_y_start(dimension, section_y)` utilise désormais
+  `Dimension::to_local_y(section_y * 16)` — Overworld `y + 64`, Nether et End
+  `y` (`min_y = 0`) — au lieu d'un `+64` universel qui décalait de 64 blocs les
+  sections, la lumière et les heightmaps des chunks Nether/End générés. Les
+  heightmaps balaient la vraie plage verticale de la dimension
+  (`local_start..local_end` convertie par `to_local_y`/`to_vanilla_y`).
+- **Import Java** (`world/java_runtime.rs`) : `engine_tick_pos` convertit le Y
+  monde des `block_ticks`/`fluid_ticks` via `Dimension::to_local_y` (+64 en
+  Overworld, inchangé en Nether/End). L'export des ticks
+  (`scheduled_tick_to_java`/`ticks_by_chunk`) applique la conversion inverse
+  `Dimension::to_vanilla_y` selon la dimension du monde exporté.
+- **Tests** : `nether_and_end_export_use_engine_y_offset` corrigé (Y monde 0/1
+  ↔ y moteur 0/1), `tick_y_is_converted_to_engine_space` couvre Overworld,
+  Nether et End ; `scheduled_ticks_export_vanilla_shape_and_chunk_routing` et
+  `export_java_ecrit_les_ticks_planifies_du_chunk` passent.
+
 ### Export Java : ticks planifiés (`block_ticks`/`fluid_ticks`) fidèles
 - **Export Anvil** (`world/java_chunk_export.rs`, `app/java_import.rs`) : les
   ticks en attente de la file unifiée (`World::ticks`, snapshot trié

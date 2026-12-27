@@ -254,21 +254,18 @@ pub fn y_pos(dimension: Dimension) -> i32 {
 
 /// Index moteur (`0..383`) du premier bloc d'une section Java `Y`.
 ///
-/// Le moteur stocke **toutes** les dimensions sur `y_monde + 64`, alors que
-/// `DimensionType.min_y` vaut -64 (Overworld) ou 0 (Nether/End). La conversion
-/// ne doit donc pas dépendre de la dimension : section Java `Y=0` → moteur 64.
-pub fn engine_local_y_start(section_y: i32) -> i32 {
-    section_y * 16 + 64
+/// Chaque dimension a son propre `min_y` (`Dimension::min_y` : Overworld -64,
+/// Nether/End 0) et le stockage d'un chunk va de `0` à `height − 1` :
+/// `y_local = y_vanilla − min_y` (`Dimension::to_local_y`). La section Java
+/// `Y=0` correspond donc au y moteur 64 en Overworld, mais à 0 dans le
+/// Nether et l'End — comme la génération (`chunk_gen`) et la physique.
+pub fn engine_local_y_start(dimension: Dimension, section_y: i32) -> i32 {
+    dimension.to_local_y(section_y * 16)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Ticks planifiés (`block_ticks` / `fluid_ticks`)
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Décalage vertical entre l'Y moteur (0..384) et l'Y **monde** Java
-/// (-64..319), identique aux entités et aux ticks importés
-/// (`java_runtime::engine_tick_pos`).
-pub const ENGINE_Y_OFFSET: i32 = 64;
 
 /// Construit un compound `SavedTick` 1.20.1 :
 /// `{ i: "minecraft:…", x, y, z, t: délai, p: priorité }`
@@ -290,8 +287,12 @@ pub fn java_tick_tag(id: &str, x: i32, y: i32, z: i32, delay: i32, priority: i32
 /// (`World::ticks.now()`, équivalent du `gameTime` Vanilla) : le champ `t`
 /// vaut `due_tick − now` borné à `0..=i32::MAX` comme
 /// `SavedTick.saveTick(type, pos, (int)(triggerTick − gameTime), priority)`.
-/// `y` est ramené en coordonnées monde Java (`pos.1 − 64`).
-pub fn scheduled_tick_to_java(tick: &ScheduledTick, now: u64) -> (bool, Tag) {
+/// `y` est ramené en coordonnées monde Java (`dimension.to_vanilla_y`).
+pub fn scheduled_tick_to_java(
+    tick: &ScheduledTick,
+    now: u64,
+    dimension: Dimension,
+) -> (bool, Tag) {
     let delay = tick.due_tick.saturating_sub(now).min(i32::MAX as u64) as i32;
     let (is_fluid, id) = match tick.kind {
         TickKind::Block(block) => (
@@ -304,7 +305,7 @@ pub fn scheduled_tick_to_java(tick: &ScheduledTick, now: u64) -> (bool, Tag) {
     let tag = java_tick_tag(
         &id,
         tick.pos.0,
-        tick.pos.1 - ENGINE_Y_OFFSET,
+        dimension.to_vanilla_y(tick.pos.1),
         tick.pos.2,
         delay,
         tick.priority.java_value(),
@@ -319,6 +320,7 @@ pub fn scheduled_tick_to_java(tick: &ScheduledTick, now: u64) -> (bool, Tag) {
 pub fn ticks_by_chunk(
     ticks: &[ScheduledTick],
     now: u64,
+    dimension: Dimension,
 ) -> HashMap<ChunkKey, (Vec<Tag>, Vec<Tag>)> {
     let mut map: HashMap<ChunkKey, (Vec<Tag>, Vec<Tag>)> = HashMap::new();
     for tick in ticks {
@@ -328,7 +330,7 @@ pub fn ticks_by_chunk(
             tick.pos.0.div_euclid(CHUNK_SIZE_X as i32),
             tick.pos.2.div_euclid(CHUNK_SIZE_Z as i32),
         );
-        let (is_fluid, tag) = scheduled_tick_to_java(tick, now);
+        let (is_fluid, tag) = scheduled_tick_to_java(tick, now, dimension);
         let entry = map.entry(key).or_default();
         if is_fluid {
             entry.1.push(tag);
@@ -346,6 +348,7 @@ pub fn ticks_for_chunk(
     now: u64,
     cx: i32,
     cz: i32,
+    dimension: Dimension,
 ) -> (Vec<Tag>, Vec<Tag>) {
     let mut block = Vec::new();
     let mut fluid = Vec::new();
@@ -355,7 +358,7 @@ pub fn ticks_for_chunk(
         {
             continue;
         }
-        let (is_fluid, tag) = scheduled_tick_to_java(tick, now);
+        let (is_fluid, tag) = scheduled_tick_to_java(tick, now, dimension);
         if is_fluid {
             fluid.push(tag);
         } else {
@@ -385,7 +388,7 @@ fn build_chunk_nbt(
     let mut sections = Vec::with_capacity((last_section - first_section + 1) as usize);
     let mut post_processing = Vec::with_capacity(sections.capacity());
     for section_y in first_section..=last_section {
-        let block_states = build_block_states(chunk, section_y);
+        let block_states = build_block_states(chunk, dimension, section_y);
         let biomes = build_biomes(chunk, dimension, seed, section_y, imported_biomes.as_ref());
         let mut entries = vec![
             ("Y".to_string(), Tag::Int(section_y)),
@@ -393,7 +396,7 @@ fn build_chunk_nbt(
             ("biomes".to_string(), biomes),
         ];
         if has_light {
-            if let Some((sky, block)) = export_light_layers(chunk, section_y) {
+            if let Some((sky, block)) = export_light_layers(chunk, dimension, section_y) {
                 entries.push(("SkyLight".to_string(), sky));
                 entries.push(("BlockLight".to_string(), block));
             }
@@ -611,8 +614,12 @@ fn start_reference_count(
 /// Tableaux `SkyLight`/`BlockLight` (2048 octets, deux nibbles par octet,
 /// index `(y*16+z)*16+x` dans la section) d'un chunk dont la lumière est
 /// calculée. `None` si la section sort du stockage moteur.
-fn export_light_layers(chunk: &Chunk, section_y: i32) -> Option<(Tag, Tag)> {
-    let local_y_start = engine_local_y_start(section_y);
+fn export_light_layers(
+    chunk: &Chunk,
+    dimension: Dimension,
+    section_y: i32,
+) -> Option<(Tag, Tag)> {
+    let local_y_start = engine_local_y_start(dimension, section_y);
     if !(0..CHUNK_SIZE_Y as i32).contains(&local_y_start) {
         return None;
     }
@@ -637,12 +644,11 @@ fn export_light_layers(chunk: &Chunk, section_y: i32) -> Option<(Tag, Tag)> {
     Some((Tag::ByteArray(sky), Tag::ByteArray(block)))
 }
 
-fn build_block_states(chunk: &Chunk, section_y: i32) -> Tag {
-    // Coordonnée moteur : `y_moteur = y_monde + 64` dans **toutes** les
-    // dimensions (le stockage moteur est 0..383). Ne pas utiliser `min_y` de
-    // la dimension : le Nether/End ont `min_y = 0`, mais leurs sections
-    // Java `Y=0` correspondent au y moteur 64, pas 0.
-    let local_y_start = engine_local_y_start(section_y);
+fn build_block_states(chunk: &Chunk, dimension: Dimension, section_y: i32) -> Tag {
+    // Coordonnée moteur : `y_local = y_vanilla − min_y` (`Dimension` :
+    // Overworld `y + 64`, Nether/End `y`). Une section Java `Y` commence à
+    // `section_y * 16` en Y Vanilla.
+    let local_y_start = engine_local_y_start(dimension, section_y);
     debug_assert!(
         (0..CHUNK_SIZE_Y as i32).contains(&local_y_start),
         "section {section_y} hors du stockage moteur"
@@ -944,11 +950,15 @@ fn build_heightmaps(chunk: &Chunk, dimension: Dimension) -> Tag {
     let min_y = dimension.min_y();
     let (first_section, last_section) = section_range(dimension);
     let max_world_y = (last_section + 1) * 16; // fin exclusive (Y monde)
-                                               // Le stockage moteur est `y_monde + 64` : borner la boucle à la portion
-                                               // réelle de la dimension, sinon le Nether/End liraient les 64 blocs sous
-                                               // leur `min_y` et décaleraient tous les heightmaps.
-    let local_start = (first_section * 16 + 64).clamp(0, CHUNK_SIZE_Y as i32) as usize;
-    let local_end = (max_world_y + 64).clamp(0, CHUNK_SIZE_Y as i32) as usize;
+    // Stockage moteur `0..height` : borner la boucle à la portion réelle de la
+    // dimension (`y_local = y_vanilla − min_y`), sinon le Nether/End liraient
+    // les 64 blocs sous leur `min_y` et décaleraient tous les heightmaps.
+    let local_start = dimension
+        .to_local_y(first_section * 16)
+        .clamp(0, CHUNK_SIZE_Y as i32) as usize;
+    let local_end = dimension
+        .to_local_y(max_world_y)
+        .clamp(0, CHUNK_SIZE_Y as i32) as usize;
 
     let mut columns = vec![ColumnHeights::default(); HEIGHTMAP_COLUMNS];
     for column in &mut columns {
@@ -973,7 +983,7 @@ fn build_heightmaps(chunk: &Chunk, dimension: Dimension) -> Tag {
                 if is_air_state(state) {
                     continue;
                 }
-                let world_y = ly as i32 - 64;
+                let world_y = dimension.to_vanilla_y(ly as i32);
                 let block = crate::world::block::block_of_state(state);
                 let solid = crate::minecraft_data::collision_boxes(block)
                     .map(|boxes| !boxes.is_empty())
@@ -1130,7 +1140,7 @@ mod tests {
 
         for section in sections {
             let section_y = section.get("Y").and_then(Tag::as_i32).expect("Y");
-            let local_y_start = engine_local_y_start(section_y);
+            let local_y_start = engine_local_y_start(dimension, section_y);
             let states = decode_block_states(section.get("block_states").expect("block_states"));
             for i in 0..SECTION_BLOCK_VALUES {
                 let ly = i / (16 * 16);
@@ -1340,8 +1350,9 @@ mod tests {
         assert_eq!(((packed[0] as u64) >> 60) & 0xF, 0);
     }
 
-    /// Nether/End : les sections Java `Y=0` correspondent au y **moteur** 64
-    /// (`y_monde + 64`), et les heightmaps sont relatifs à `min_y = 0`.
+    /// Nether/End (`min_y = 0`) : les sections Java `Y=0` correspondent au y
+    /// **moteur** 0 (`y_local == y_vanilla`), et les heightmaps sont relatifs
+    /// à `min_y = 0`.
     #[test]
     fn nether_and_end_export_use_engine_y_offset() {
         if !data() {
@@ -1350,9 +1361,9 @@ mod tests {
         }
         for dimension in [Dimension::Nether, Dimension::End] {
             let mut chunk = Chunk::new(0, 0);
-            // Y monde 0 et 1 → y moteur 64 et 65.
-            chunk.set_block(3, 64, 7, BLOCK_STONE);
-            chunk.set_block(4, 65, 7, BLOCK_GRASS_BLOCK);
+            // Nether/End : Y monde 0 et 1 → y moteur 0 et 1 (pas de +64).
+            chunk.set_block(3, 0, 7, BLOCK_STONE);
+            chunk.set_block(4, 1, 7, BLOCK_GRASS_BLOCK);
 
             let root = export_chunk_nbt(&chunk, dimension, 0);
             let sections = root.get("sections").and_then(Tag::as_list).unwrap();
@@ -1966,7 +1977,7 @@ mod tests {
                 kind: TickKind::Fluid(crate::world::fluid::FluidKind::Lava),
             },
         ];
-        let map = ticks_by_chunk(&ticks, 20);
+        let map = ticks_by_chunk(&ticks, 20, Dimension::Overworld);
         // Chunk (0, 0) : feu + lave ; chunk (-1, -2) : eau.
         let (b0, f0) = map.get(&(0, 0)).expect("chunk (0,0)");
         assert_eq!(b0.len(), 1);
@@ -2029,7 +2040,7 @@ mod tests {
             Some(0)
         );
         // `ticks_for_chunk` renvoie la même répartition.
-        let (tb, tf) = ticks_for_chunk(&ticks, 20, 0, 0);
+        let (tb, tf) = ticks_for_chunk(&ticks, 20, 0, 0, Dimension::Overworld);
         assert_eq!(tb, block_slice);
         assert_eq!(tf, fluid_slice);
     }

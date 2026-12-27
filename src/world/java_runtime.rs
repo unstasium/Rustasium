@@ -113,10 +113,12 @@ fn priority_of(java_priority: i32) -> TickPriority {
     }
 }
 
-/// Position **moteur** d'un tick Java : `y = y_monde + 64` (le NBT
-/// `block_ticks`/`fluid_ticks` stocke le Y monde, comme les entités).
-fn engine_tick_pos(tick: &JavaTick) -> (i32, i32, i32) {
-    (tick.x, tick.y + 64, tick.z)
+/// Position **moteur** d'un tick Java : `y_local = y_vanilla − min_y`
+/// (`Dimension::to_local_y` : +64 en Overworld, identique dans le Nether et
+/// l'End où `min_y = 0`). Le NBT `block_ticks`/`fluid_ticks` stocke le Y
+/// monde, comme les entités.
+fn engine_tick_pos(tick: &JavaTick, dimension: crate::world::gen::dimension::Dimension) -> (i32, i32, i32) {
+    (tick.x, dimension.to_local_y(tick.y), tick.z)
 }
 
 /// Planifie les ticks Java de **tous les chunks Java chargés** du monde.
@@ -160,10 +162,11 @@ pub fn schedule_java_ticks(world: &mut World) -> JavaScheduleStats {
         }
     }
 
+    let dimension = world.dimension;
     for tick in ticks {
         // Les ticks Java sont en coordonnées **monde** ; le moteur stocke
-        // `y_moteur = y_monde + 64` (comme les entités/block entities).
-        let pos = engine_tick_pos(&tick);
+        // `y_local = y_vanilla − min_y` (`Dimension::to_local_y`).
+        let pos = engine_tick_pos(&tick, dimension);
         let delay = delay_of(tick.delay);
 
         // Fluides : `fluid_ticks` (et tout id de fluide rencontré dans
@@ -315,7 +318,8 @@ mod tests {
         assert_eq!(priority_of(3), TickPriority::Normal);
     }
 
-    /// Le tick NBT est en Y monde : la file moteur attend `y + 64`.
+    /// Le tick NBT est en Y monde : la file moteur attend `to_local_y`
+    /// (+64 en Overworld, identique en Nether/End).
     #[test]
     fn tick_y_is_converted_to_engine_space() {
         let tick = JavaTick {
@@ -328,6 +332,10 @@ mod tests {
             priority: 0,
             raw: mc_anvil::nbt::Tag::Compound(Vec::new()),
         };
-        assert_eq!(engine_tick_pos(&tick), (3, 4, 7));
+        use crate::world::gen::dimension::Dimension;
+        assert_eq!(engine_tick_pos(&tick, Dimension::Overworld), (3, 4, 7));
+        let end_tick = JavaTick { y: 50, ..tick };
+        assert_eq!(engine_tick_pos(&end_tick, Dimension::End), (3, 50, 7));
+        assert_eq!(engine_tick_pos(&end_tick, Dimension::Nether), (3, 50, 7));
     }
 }
