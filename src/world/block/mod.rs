@@ -521,6 +521,103 @@ pub fn place_fire_at(world: &mut World, pos: Pos) -> bool {
     true
 }
 
+// ─────────────────── Propriétés physiques des blocs (Vanilla) ───────────────
+//
+// `BlockBehaviour.Properties` 1.20.1 : friction par défaut 0,6, facteurs de
+// vitesse et de saut par défaut 1,0. Seuls les blocs qui les surchargent dans
+// `Blocks.java` diffèrent (valeurs exactes du code Java) :
+//   - friction : glace/glace compactée/glace givrée 0,98, glace bleue 0,989,
+//     bloc de slime 0,8 ;
+//   - speedFactor : sable des âmes 0,4, bloc de miel 0,4 ;
+//   - jumpFactor : bloc de miel 0,5.
+//
+// `Entity.getBlockPosBelowThatAffectsMyMovement()` = `getOnPos(0.500001F)` :
+// bloc sous `y - 0,500001`. `Entity.getBlockSpeedFactor()` lit d'abord le bloc
+// aux pieds (sauf eau/bulle où il s'arrête), puis le bloc du dessous seulement
+// si le facteur des pieds vaut 1,0.
+
+/// `Block.getFriction()` (Vanilla `BlockBehaviour.Properties.friction`).
+#[inline]
+pub fn block_friction(block: u16) -> f32 {
+    match crate::minecraft_data::block_name(block) {
+        "ice" | "packed_ice" | "frosted_ice" => 0.98,
+        "blue_ice" => 0.989,
+        "slime_block" => 0.8,
+        _ => 0.6,
+    }
+}
+
+/// `Block.getSpeedFactor()` (Vanilla `BlockBehaviour.Properties.speedFactor`).
+#[inline]
+pub fn block_speed_factor(block: u16) -> f32 {
+    match crate::minecraft_data::block_name(block) {
+        "soul_sand" | "honey_block" => 0.4,
+        _ => 1.0,
+    }
+}
+
+/// `Block.getJumpFactor()` (`BlockBehaviour.Properties.jumpFactor`).
+#[inline]
+pub fn block_jump_factor(block: u16) -> f32 {
+    match crate::minecraft_data::block_name(block) {
+        "honey_block" => 0.5,
+        _ => 1.0,
+    }
+}
+
+/// Bloc sous `(x, y, z)` au sens de `getBlockPosBelowThatAffectsMyMovement`
+/// (`getOnPos(0.500001F)`), utilisé pour la friction et les facteurs de saut.
+#[inline]
+pub fn block_below_affects_movement(world: &crate::world::world::World, x: f32, y: f32, z: f32) -> u16 {
+    let bx = x.floor() as i32;
+    let by = (y - 0.500001_f32).floor() as i32;
+    let bz = z.floor() as i32;
+    world.get_block_world(bx, by, bz)
+}
+
+/// Friction du bloc sous les pieds (`getBlockPosBelowThatAffectsMyMovement`).
+#[inline]
+pub fn friction_below(world: &crate::world::world::World, x: f32, y: f32, z: f32) -> f32 {
+    block_friction(block_below_affects_movement(world, x, y, z))
+}
+
+/// Facteur de saut du bloc sous les pieds
+/// (`Entity.getBlockJumpFactor` : bloc aux pieds s'il n'est pas 1,0, sinon
+/// celui du dessous).
+pub fn jump_factor_at(world: &crate::world::world::World, x: f32, y: f32, z: f32) -> f32 {
+    let bx = x.floor() as i32;
+    let by = y.floor() as i32;
+    let bz = z.floor() as i32;
+    // `getJumpFactor` regarde le bloc à `blockPosition()` (pieds) puis celui
+    // sous les pieds : `blockPosition()` de l'entité est `y.floor()`.
+    let f = block_jump_factor(world.get_block_world(bx, by, bz));
+    if f == 1.0 {
+        block_jump_factor(block_below_affects_movement(world, x, y, z))
+    } else {
+        f
+    }
+}
+
+/// Facteur de vitesse au sol (`Entity.getBlockSpeedFactor`) : bloc aux pieds
+/// (l'eau et la colonne de bulles court-circuitent le bloc du dessous), sinon
+/// celui sous les pieds si le facteur des pieds vaut 1,0.
+pub fn speed_factor_at(world: &crate::world::world::World, x: f32, y: f32, z: f32) -> f32 {
+    let bx = x.floor() as i32;
+    let by = y.floor() as i32;
+    let bz = z.floor() as i32;
+    let feet = world.get_block_world(bx, by, bz);
+    let f = block_speed_factor(feet);
+    let name = crate::minecraft_data::block_name(feet);
+    if name == "water" || name == "bubble_column" {
+        return f;
+    }
+    if f == 1.0 {
+        block_speed_factor(block_below_affects_movement(world, x, y, z))
+    } else {
+        f
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

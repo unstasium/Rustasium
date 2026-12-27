@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Physique : friction, vitesse et saut des blocs (glace, slime, sable des âmes, miel)
+- **Propriétés Vanilla des blocs** (`world/block/mod.rs`) : `block_friction`
+  (glace/glace compactée/glace givrée 0,98, glace bleue 0,989, bloc de slime
+  0,8, défaut 0,6), `block_speed_factor` (sable des âmes 0,4, bloc de miel
+  0,4), `block_jump_factor` (miel 0,5), et lectures positionnelles fidèles à
+  `Entity.getBlockPosBelowThatAffectsMyMovement` (`getOnPos(0.500001F)`) /
+  `Entity.getBlockSpeedFactor` (eau et colonne de bulles sans repli sur le
+  bloc du dessous). `world::vehicle::block_friction` délègue désormais à ce
+  helper (bateaux, orbes d'XP, véhicules).
+- **Joueur** (`physics/player.rs`) : la physique lit la friction du bloc sous
+  les pieds pour l'accélération et la traînée au sol (glissade sur glace,
+  glace bleue, slime), applique `speedFactor` au déplacement horizontal
+  (ralentissement sable des âmes/miel) en marche et en vol créatif, et
+  applique `jumpFactor` à la base 0,42 du saut (saut réduit sur miel, Jump
+  Boost additif inchangé).
+- **Mobs** (`entity/mob.rs`) : friction dynamique sous les pieds (déplacement
+  libre, `LivingEntity.travel`, `FlyingMob.travel`), `jumpFactor` au saut des
+  buts, et `speedFactor` appliqué au déplacement/vitesse horizontale dans
+  `move_and_collide`.
+- **Montures et items** (`app/mobs.rs`, `entity/mod.rs`) : les chevaux/chameaux
+  montés utilisent la friction réelle du bloc sous eux ; `ItemEntity` lit la
+  friction du bloc sous lui (`getBlockPosBelowThatAffectsMyMovement`) pour sa
+  traînée au sol (0,98 × friction).
+- **Tests** : `friction_glace_facteurs_sable_ames_et_miel` (propriétés,
+  ralentissement sable des âmes, glissade sur glace, saut sur miel) ;
+  `physics::` **91 passés** (1 ignoré) et `entity::mob::tests` **252 passés**.
+
 ### Moteur lumière : bordures par état et recalcul complet propagé aux voisins chargés
 - **Bordures inter-chunks par état** (`world/chunk.rs`, `world/world.rs`,
   `world/light.rs`) : `copy_border_column`/`copy_border_row` copient aussi

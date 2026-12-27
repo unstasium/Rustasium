@@ -7174,7 +7174,12 @@ impl App {
                     let steerable = horse.is_item_steerable();
                     let refuse = horse.camel_refuse_to_move();
                     let before = horse.position;
-                    let friction = 0.6;
+                    let friction = crate::world::block::friction_below(
+                        &world,
+                        horse.position.x,
+                        horse.position.y,
+                        horse.position.z,
+                    );
                     let (input, ridden_speed) = if steerable {
                         // `Strider.tick` : le modificateur de suffocation est
                         // recalculé avant `travelRidden` (l'IA est suspendue).

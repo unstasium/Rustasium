@@ -1145,12 +1145,7 @@ fn water_height_at(world: &World, x: i32, y: i32, z: i32) -> Option<f32> {
 
 /// `Block.getFriction()` (`BlockBehaviour.Properties` par défaut 0.6).
 pub(crate) fn block_friction(block: u16) -> f32 {
-    match crate::minecraft_data::block_name(block) {
-        "ice" | "packed_ice" | "frosted_ice" => 0.98,
-        "blue_ice" => 0.989,
-        "slime_block" => 0.8,
-        _ => 0.6,
-    }
+    crate::world::block::block_friction(block)
 }
 
 /// `Shapes.joinIsNotEmpty(shape.move(x,y,z), Shapes.create(slab), AND)` :

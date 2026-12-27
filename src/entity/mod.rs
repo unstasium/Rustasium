@@ -68,8 +68,6 @@ pub const DEFAULT_PICKUP_DELAY: i32 = 10;
 
 const GRAVITY: f32 = 0.04;
 const DRAG_Y: f32 = 0.98;
-/// Friction par défaut des blocs (`Block.getFriction` = 0.6) × 0.98.
-const GROUND_FRICTION: f32 = 0.6 * 0.98;
 /// Friction de l'air (aucun contact).
 const AIR_FRICTION: f32 = 0.98;
 
@@ -209,9 +207,16 @@ impl ItemEntity {
         let (_dy, _dx, _dz, on_ground) = self.move_and_collide(world);
         self.on_ground = on_ground;
 
-        // Friction après déplacement.
+        // Friction après déplacement : `ItemEntity.tick` lit
+        // `getBlockPosBelowThatAffectsMyMovement().getBlock().getFriction()`
+        // (glace 0,98, glace bleue 0,989, slime 0,8, défaut 0,6).
         let f = if on_ground {
-            GROUND_FRICTION
+            crate::world::block::friction_below(
+                world,
+                self.position.x,
+                self.position.y,
+                self.position.z,
+            ) * 0.98
         } else {
             AIR_FRICTION
         };

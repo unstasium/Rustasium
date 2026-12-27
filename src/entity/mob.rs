@@ -350,12 +350,7 @@ const FLOAT_SWIM_CHANCE: f32 = 0.8;
 const WATER_DRAG: f32 = 0.8;
 const WATER_GRAVITY: f32 = 0.08 / 16.0;
 /// Frictions horizontales (`LivingEntity.travel`) : sol = friction bloc × 0.91.
-const GROUND_FRICTION: f32 = 0.6 * 0.91;
 const AIR_FRICTION: f32 = 0.91;
-/// Friction de bloc par défaut (`Blocks.STONE.getFriction()` = 0.6) ; le
-/// moteur n'a pas de friction par bloc (écart documenté dans
-/// `apply_flying_control_physics`).
-const DEFAULT_BLOCK_FRICTION: f32 = 0.6;
 /// `MoveControl.MIN_SPEED_SQR` = `2.5000003E-7F` (MoveControl.java:15) :
 /// seuil de distance² en dessous duquel `FlyingMoveControl` annule `yya/zza`.
 const MOVE_CONTROL_MIN_SPEED_SQR: f32 = 2.5000003e-7;
@@ -29425,7 +29420,12 @@ impl Mob {
             self.update_walk_animation(moved);
             return;
         }
-        let block_friction = DEFAULT_BLOCK_FRICTION;
+        let block_friction = crate::world::block::friction_below(
+            world,
+            self.position.x,
+            self.position.y,
+            self.position.z,
+        );
         let on_ground = self.on_ground;
         let input = Vector3::new(
             0.0,
@@ -29490,14 +29490,20 @@ impl Mob {
             self.velocity *= 0.5;
             self.update_walk_animation(moved);
         } else {
+            let block_friction = crate::world::block::friction_below(
+                world,
+                self.position.x,
+                self.position.y,
+                self.position.z,
+            );
             let mut f = 0.91f32;
             if self.on_ground {
-                f = DEFAULT_BLOCK_FRICTION * 0.91;
+                f = block_friction * 0.91;
             }
             let f1 = 0.16277137f32 / (f * f * f);
             let mut f_drag = 0.91f32;
             if self.on_ground {
-                f_drag = DEFAULT_BLOCK_FRICTION * 0.91;
+                f_drag = block_friction * 0.91;
             }
             self.move_relative_input(if self.on_ground { 0.1 * f1 } else { 0.02 }, input);
             let moved = self.move_and_collide(world);
@@ -29557,7 +29563,12 @@ impl Mob {
             self.velocity.z = desired.z;
         } else {
             let f = if self.on_ground {
-                GROUND_FRICTION
+                crate::world::block::friction_below(
+                    world,
+                    self.position.x,
+                    self.position.y,
+                    self.position.z,
+                ) * 0.91
             } else {
                 AIR_FRICTION
             };
@@ -29605,11 +29616,18 @@ impl Mob {
         // après la gravité du tick comme `LivingEntity.travel`.
         let jumped = self.ai.jump || rabbit_jump_now;
         if jumped && self.on_ground && !in_water {
-            // `LivingEntity.getJumpPower` : +0,1 × niveau avec Jump Boost.
+            // `LivingEntity.getJumpPower` : `0,42 × blockJumpFactor` (miel
+            // 0,5) `+ 0,1 × niveau` avec Jump Boost.
+            let jump_factor = crate::world::block::jump_factor_at(
+                world,
+                self.position.x,
+                self.position.y,
+                self.position.z,
+            );
             self.velocity.y = crate::physics::player::jump_velocity(
                 &self.effects,
                 physics::JUMP_VELOCITY,
-                1.0,
+                jump_factor,
             );
             self.on_ground = false;
         }
@@ -29644,6 +29662,21 @@ impl Mob {
             &mut self.stuck_speed_multiplier,
         ) {
             self.velocity = Vector3::new(0.0, 0.0, 0.0);
+        }
+        // `Entity.move` → `getBlockSpeedFactor()` (sable des âmes/miel 0,4) :
+        // appliqué au déplacement et à la vitesse horizontale (accélération
+        // directe des mobs comprise), avant le balayage.
+        let speed_factor = crate::world::block::speed_factor_at(
+            world,
+            self.position.x,
+            self.position.y,
+            self.position.z,
+        );
+        if speed_factor != 1.0 {
+            delta.x *= speed_factor;
+            delta.z *= speed_factor;
+            self.velocity.x *= speed_factor;
+            self.velocity.z *= speed_factor;
         }
         let aabb = self.aabb();
         let ctx = self.collision_context();

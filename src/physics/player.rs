@@ -26,8 +26,6 @@ const SNEAK_MULTIPLIER: f32 = 0.3;
 /// Facteur d'accélération Vanilla au sol : `0.16277136 = (0.6 × 0.91)³`,
 /// utilisé dans `speed × 0.16277136 / f³` avec `f = friction × 0.91`.
 const ACCELERATION_FACTOR: f32 = 0.16277136;
-/// Friction par défaut d'un bloc (Vanilla : 0.6 → traînée au sol 0.546).
-const BLOCK_FRICTION: f32 = 0.6;
 /// `Input.tick` : les impulsions clavier sont réduites de 2 %.
 const INPUT_SCALE: f32 = 0.98;
 /// Eau (`LivingEntity.travel`) : traînée horizontale 0.8 (0.9 en sprint),
@@ -160,7 +158,7 @@ fn swing_progress(ticks: i32) -> f32 {
 ///
 /// `base` est l'impulsion Vanilla 0,42 (`JUMP_VELOCITY`) et `block_jump_factor`
 /// le facteur du bloc sous les pieds (`Block.getJumpFactor` : 0,5 sur le miel,
-/// 1,0 partout ailleurs — le moteur ne modélise que 1,0 aujourd'hui).
+/// 1,0 partout ailleurs ; `PlayerPhysics::tick` applique le facteur du bloc).
 pub fn jump_velocity(effects: &ActiveEffects, base: f32, block_jump_factor: f32) -> f32 {
     base * block_jump_factor + jump_boost_power(effects)
 }
@@ -1466,7 +1464,16 @@ impl PlayerPhysics {
             } else if self.on_ground {
                 // `LivingEntity.jumpFromGround` → `getJumpPower()` :
                 // `0.42 × blockJumpFactor + 0.1 × (amplifier + 1)` (Jump Boost).
-                self.velocity.y = self.jump_power;
+                // `jump_power` porte la base × 1,0 + Jump Boost ; le facteur du
+                // bloc sous les pieds (miel 0,5) ne s'applique qu'à la base 0,42.
+                let jump_factor = crate::world::block::jump_factor_at(
+                    world,
+                    self.position.x,
+                    self.position.y,
+                    self.position.z,
+                );
+                self.velocity.y =
+                    self.jump_power + JUMP_VELOCITY * (jump_factor - 1.0);
                 self.on_ground = false;
             }
         }
@@ -1499,8 +1506,17 @@ impl PlayerPhysics {
             //    une friction de 0.6) ; en l'air `Player.getFlyingSpeed` = 0.02
             //    (0.026 en sprint). L'entrée (×0.98, ×0.3 accroupi) est normalisée
             //    seulement si sa longueur > 1.
+            // `LivingEntity.travel` : `f2 = Block.getFriction()` du bloc sous
+            // les pieds (`getBlockPosBelowThatAffectsMyMovement`), `f3 =
+            // onGround ? f2 × 0,91 : 0,91`.
+            let block_friction = crate::world::block::friction_below(
+                world,
+                self.position.x,
+                self.position.y,
+                self.position.z,
+            );
             let drag = if self.on_ground {
-                BLOCK_FRICTION * 0.91
+                block_friction * 0.91
             } else {
                 0.91
             };
@@ -1547,6 +1563,21 @@ impl PlayerPhysics {
                 resolve_collision_ctx(world, self.position, move_delta, Some(&ctx));
             self.position = final_pos;
             self.on_ground = on_ground;
+
+            // `Entity.move` : `getBlockSpeedFactor()` (sable des âmes/miel 0,4,
+            // eau/bulles sans repli sur le bloc du dessous) multiplie le
+            // vecteur vitesse horizontal après le déplacement, avant la
+            // traînée `f3` de `LivingEntity.travel`.
+            let block_speed = crate::world::block::speed_factor_at(
+                world,
+                self.position.x,
+                self.position.y,
+                self.position.z,
+            );
+            if block_speed != 1.0 {
+                self.velocity.x *= block_speed;
+                self.velocity.z *= block_speed;
+            }
 
             // Annuler les composantes bloquées par une surface (`Entity.move`).
             let blocked_x = (disp.x - move_delta.x).abs() > EPSILON;
@@ -1763,6 +1794,16 @@ impl PlayerPhysics {
             resolve_collision_ctx(world, self.position, move_delta, Some(&ctx));
         self.position = final_pos;
         self.on_ground = on_ground;
+        let block_speed = crate::world::block::speed_factor_at(
+            world,
+            self.position.x,
+            self.position.y,
+            self.position.z,
+        );
+        if block_speed != 1.0 {
+            self.velocity.x *= block_speed;
+            self.velocity.z *= block_speed;
+        }
         if (disp.x - self.velocity.x).abs() > EPSILON {
             self.velocity.x = 0.0;
         }
@@ -1801,8 +1842,14 @@ impl PlayerPhysics {
             self.velocity.x *= h_drag;
             self.velocity.z *= h_drag;
         } else if self.on_ground {
-            self.velocity.x *= BLOCK_FRICTION * AIR_FRICTION;
-            self.velocity.z *= BLOCK_FRICTION * AIR_FRICTION;
+            let f = crate::world::block::friction_below(
+                world,
+                self.position.x,
+                self.position.y,
+                self.position.z,
+            );
+            self.velocity.x *= f * AIR_FRICTION;
+            self.velocity.z *= f * AIR_FRICTION;
         } else {
             self.velocity.x *= AIR_FRICTION;
             self.velocity.z *= AIR_FRICTION;
@@ -2871,6 +2918,96 @@ mod tests {
         assert!(
             (boosted - base * 1.2).abs() < 1e-3,
             "×1,2 : {base} → {boosted}"
+        );
+    }
+
+    /// Propriétés physiques des blocs (Vanilla `Block`/`Entity`) : friction
+    /// de la glace/slime, facteur de vitesse du sable des âmes/miel et
+    /// facteur de saut du miel, appliqués par la physique du joueur.
+    #[test]
+    fn friction_glace_facteurs_sable_ames_et_miel() {
+        use crate::world::block::{
+            block_friction, block_jump_factor, block_speed_factor,
+        };
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let id = |n: &str| crate::minecraft_data::id_by_name(n).expect(n);
+        assert_eq!(block_friction(id("stone")), 0.6);
+        assert_eq!(block_friction(id("ice")), 0.98);
+        assert_eq!(block_friction(id("packed_ice")), 0.98);
+        assert_eq!(block_friction(id("blue_ice")), 0.989);
+        assert_eq!(block_friction(id("slime_block")), 0.8);
+        assert_eq!(block_speed_factor(id("soul_sand")), 0.4);
+        assert_eq!(block_speed_factor(id("honey_block")), 0.4);
+        assert_eq!(block_jump_factor(id("honey_block")), 0.5);
+        assert_eq!(block_jump_factor(id("stone")), 1.0);
+
+        let input = PlayerInput { forward: true, ..Default::default() };
+        let run = |floor: &str| -> f32 {
+            let mut world = flat_world();
+            if floor != "stone" {
+                let st = crate::world::block::default_state(id(floor));
+                for x in 0..32 {
+                    for z in 0..16 {
+                        world.set_state_world(x, 299, z, st);
+                    }
+                }
+            }
+            let mut p = grounded(1.5, 8.5);
+            let mut last = 0.0;
+            for _ in 0..120 {
+                let before = p.position.x;
+                p.tick(&world, &input);
+                last = p.position.x - before;
+            }
+            last
+        };
+        let stone = run("stone");
+        let soul = run("soul_sand");
+        assert!(soul < stone * 0.8, "sable des âmes ralentit : {soul} vs {stone}");
+        // Glace : la vitesse acquise décroît bien plus lentement (glissade).
+        let coast = |floor: &str| -> f32 {
+            let mut world = flat_world();
+            let st = crate::world::block::default_state(id(floor));
+            for x in 0..32 {
+                for z in 0..16 {
+                    world.set_state_world(x, 299, z, st);
+                }
+            }
+            let mut p = grounded(1.5, 8.5);
+            p.velocity.x = 0.5;
+            let start = p.position.x;
+            let idle = PlayerInput::default();
+            for _ in 0..15 {
+                p.tick(&world, &idle);
+            }
+            p.position.x - start
+        };
+        let stone_coast = coast("stone");
+        let ice_coast = coast("ice");
+        assert!(
+            ice_coast > stone_coast * 1.5,
+            "glisse sur la glace : {ice_coast} vs {stone_coast}"
+        );
+
+        // Saut sur miel : base 0,42 × 0,5 = 0,21 (Jump Boost nul).
+        let mut world = flat_world();
+        let honey = crate::world::block::default_state(id("honey_block"));
+        for x in 0..32 {
+            for z in 0..16 {
+                world.set_state_world(x, 299, z, honey);
+            }
+        }
+        let jump = PlayerInput { jump: true, ..Default::default() };
+        let mut hp = grounded(8.5, 8.5);
+        hp.tick(&world, &jump);
+        let mut sp = grounded(8.5, 8.5);
+        let stone_world = flat_world();
+        sp.tick(&stone_world, &jump);
+        assert!(
+            (sp.velocity.y - hp.velocity.y - 0.21 * 0.98).abs() < 1e-4,
+            "saut miel {} vs pierre {}",
+            hp.velocity.y,
+            sp.velocity.y
         );
     }
 
