@@ -7148,6 +7148,40 @@ impl App {
             }
         }
 
+        // ── 3b-bis. `RedStoneOreBlock.stepOn` : marcher sur un minerai de
+        //    redstone (sans être accroupi, `!isSteppingCarefully`) l'allume et
+        //    émet la poussière rouge.
+        if can_collide
+            && on_ground
+            && !player.sneaking
+            && crate::world::block::redstone_ore::is_block(landing_block)
+        {
+            let ore_pos = (
+                player.position.x.floor() as i32,
+                (player.position.y - 0.2).floor() as i32,
+                player.position.z.floor() as i32,
+            );
+            let world_arc = self.world.clone();
+            let mut dirty = Vec::new();
+            if let Ok(mut world) = world_arc.lock() {
+                let mut rng = self.rng;
+                dirty = crate::world::block::redstone_ore::interact(
+                    &mut world,
+                    ore_pos,
+                    &mut rng,
+                );
+                self.rng = rng;
+            }
+            for key in dirty {
+                if let Some(mesher) = &self.mesher {
+                    mesher.request_mesh(key);
+                }
+            }
+            if crate::world::block::redstone_ore::is_block(landing_block) {
+                self.request_remesh(ore_pos.0, ore_pos.2);
+            }
+        }
+
         // ── 3c. `BigDripleafBlock.entityInside` : une entité au sol au-dessus
         //    de 0.6875 sur une feuille `tilt=none` (sans signal voisin) la fait
         //    basculer en `unstable` (tick 10, sans son).
@@ -12489,6 +12523,19 @@ impl App {
             self.mining_progress = 0.0;
             return;
         }
+        // `MultiPlayerGameMode.startDestroyBlock` (survie) : au premier clic
+        // sur un bloc, `BlockState.attack` est appelé avant la progression du
+        // minage (bloc de note, minerai de redstone, œuf de dragon). Le
+        // créatif casse directement sans passer par `attack`.
+        if attack_just && !self.game_mode.is_creative_like() {
+            if let Some((bx, by, bz)) = self.targeted_block {
+                if self.attack_block(bx, by, bz) {
+                    self.mining_target = None;
+                    self.mining_progress = 0.0;
+                    return;
+                }
+            }
+        }
         let holding = self.input_state.is_mouse_pressed(MouseButton::Left) && !self.inventory.open;
         // `Minecraft.continueAttack` → `player.swing(MAIN_HAND)` à chaque tick
         // de `continueDestroyBlock` réussi (le rythme réel est écrêté par
@@ -15172,6 +15219,12 @@ impl App {
         if name == "note_block" {
             return self.use_note_block(world, hit);
         }
+        if name == "redstone_ore" || name == "deepslate_redstone_ore" {
+            return self.use_redstone_ore(world, hit);
+        }
+        if name == "dragon_egg" {
+            return self.use_dragon_egg(world, hit);
+        }
         if name == "bell" {
             return self.use_bell(world, hit, state);
         }
@@ -16137,7 +16190,137 @@ impl App {
         else {
             return false;
         };
+        // `NoteBlock.use` : `awardStat(Stats.TUNE_NOTEBLOCK)`.
+        crate::statistics::stats().add_tune_noteblock();
         self.request_remesh(bx, bz);
+        true
+    }
+
+    /// `BlockState.attack` au clic gauche en survie (premier clic sur un bloc
+    /// non cassé instantanément, `MultiPlayerGameMode.startDestroyBlock`) :
+    ///   · `NoteBlock.attack` : rejoue la note sans cycler (`playNote`) et
+    ///     accorde `Stats.PLAY_NOTEBLOCK` ;
+    ///   · `RedStoneOreBlock.attack` : `interact` (poussière rouge + `lit=true`) ;
+    ///   · `DragonEggBlock.attack` : `teleport` (œuf déplacé vers une case
+    ///     d'air aléatoire dans un cube 16×8×16, 128 particules `PORTAL`).
+    ///
+    /// Renvoie `true` si le bloc a été **déplacé** (œuf de dragon) : le minage
+    /// du bloc d'origine doit s'arrêter.
+    fn attack_block(&mut self, bx: i32, by: i32, bz: i32) -> bool {
+        use crate::world::block::block_of_state;
+        let world_arc = self.world.clone();
+        let Ok(mut world) = world_arc.lock() else {
+            return false;
+        };
+        let state = world.get_state_world(bx, by, bz);
+        let id = block_of_state(state);
+        let name = crate::minecraft_data::block_name(id);
+        if name == "note_block" {
+            if let Some((dirty, _note, _instrument)) =
+                world.redstone_note_block_use((bx, by, bz), false)
+            {
+                crate::statistics::stats().add_play_noteblock();
+                for key in dirty {
+                    if let Some(mesher) = &self.mesher {
+                        mesher.request_mesh(key);
+                    }
+                }
+            }
+            return false;
+        }
+        if name == "redstone_ore" || name == "deepslate_redstone_ore" {
+            let mut rng = self.rng;
+            let dirty = crate::world::block::redstone_ore::interact(
+                &mut world,
+                (bx, by, bz),
+                &mut rng,
+            );
+            self.rng = rng;
+            for key in dirty {
+                if let Some(mesher) = &self.mesher {
+                    mesher.request_mesh(key);
+                }
+            }
+            self.request_remesh(bx, bz);
+            return false;
+        }
+        if name == "dragon_egg" {
+            let now = crate::world::world_border::now_ms();
+            let border = &self.world_border;
+            let mut rng = self.rng;
+            let moved = crate::world::block::dragon_egg::teleport(
+                &mut world,
+                (bx, by, bz),
+                &mut rng,
+                |x, z| border.is_within_bounds_block(x, z, now),
+            );
+            self.rng = rng;
+            drop(world);
+            if let Some((from, to)) = moved {
+                self.request_remesh(from.0, from.2);
+                self.request_remesh(to.0, to.2);
+                return true;
+            }
+            return false;
+        }
+        false
+    }
+
+    /// Clic droit sur un **minerai de redstone** (`RedStoneOreBlock.use`) :
+    /// `interact` (poussière + `lit=true`) puis `PASS` si l'objet tenu est un
+    /// bloc plaçable sur la face cliquée, `SUCCESS` sinon.
+    fn use_redstone_ore(
+        &mut self,
+        world: &mut World,
+        hit: &world::raycast::RaycastResult,
+    ) -> bool {
+        use crate::world::block::{block_of_state, redstone_ore};
+        let (bx, by, bz) = hit.block_pos;
+        let mut rng = self.rng;
+        let dirty = redstone_ore::interact(world, (bx, by, bz), &mut rng);
+        self.rng = rng;
+        for key in dirty {
+            if let Some(mesher) = &self.mesher {
+                mesher.request_mesh(key);
+            }
+        }
+        self.request_remesh(bx, bz);
+        let held = self.inventory.selected_stack();
+        let holding_block = !held.is_empty() && !held.item;
+        if holding_block {
+            let (dx, dy, dz) = hit.face.normal();
+            let neighbor = world.get_state_world(bx + dx, by + dy, bz + dz);
+            // `BlockPlaceContext.canPlace()` : la cible relative (face cliquée)
+            // est remplaçable → PASS, la pose de bloc reprend la main.
+            if can_replace_at(block_of_state(neighbor)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Clic droit sur un **œuf de dragon** (`DragonEggBlock.use`) :
+    /// `teleport` puis `SUCCESS` (le clic est toujours consommé).
+    fn use_dragon_egg(
+        &mut self,
+        world: &mut World,
+        hit: &world::raycast::RaycastResult,
+    ) -> bool {
+        let (bx, by, bz) = hit.block_pos;
+        let now = crate::world::world_border::now_ms();
+        let border = &self.world_border;
+        let mut rng = self.rng;
+        let moved = crate::world::block::dragon_egg::teleport(
+            world,
+            (bx, by, bz),
+            &mut rng,
+            |x, z| border.is_within_bounds_block(x, z, now),
+        );
+        self.rng = rng;
+        if let Some((from, to)) = moved {
+            self.request_remesh(from.0, from.2);
+            self.request_remesh(to.0, to.2);
+        }
         true
     }
 
@@ -28295,6 +28478,223 @@ mod tests {
             let s = w.get_state_world(pos.0, pos.1, pos.2);
             assert_eq!(crate::world::block::property(s, "open"), Some("false"));
             assert_eq!(crate::world::block::property(s, "facing"), Some("east"));
+        }
+    }
+
+    /// Clic droit / gauche sur un bloc de note : accord (`TUNE_NOTEBLOCK`)
+    /// et jeu (`PLAY_NOTEBLOCK`), événements `NoteBlock.playNote` en file.
+    #[test]
+    fn bloc_de_note_clic_droit_et_gauche_statistiques() {
+        data();
+        let _ = crate::redstone::install_block_registry(
+            crate::minecraft_data::id_by_name,
+            crate::minecraft_data::block_name,
+        );
+        let _ = crate::redstone::install_state_accessors(
+            crate::world::block::property,
+            crate::world::block::state_with_over,
+            crate::world::block::default_state,
+        );
+        use crate::world::block::default_state;
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 64.0, 0.5)));
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        let pos = (0, 90, 0);
+        let note_block = crate::minecraft_data::id_by_name("note_block").unwrap();
+        let world_arc = app.world.clone();
+        {
+            let mut w = world_arc.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_state_world(pos.0, pos.1 + 1, pos.2, crate::world::chunk::BLOCK_AIR);
+            w.set_state_world(pos.0, pos.1, pos.2, default_state(note_block));
+            w.update_note_block_instrument(pos);
+        }
+        // Clic droit main vide : note 0 → 1, son en file, stat TUNE.
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        let tune_before = crate::statistics::stats().tune_noteblock;
+        let play_before = crate::statistics::stats().play_noteblock;
+        {
+            let mut w = world_arc.lock().unwrap();
+            let hit = flat_hit(pos, Face::Up);
+            assert!(app.use_block(&mut w, &hit));
+            let state = w.get_state_world(pos.0, pos.1, pos.2);
+            assert_eq!(crate::world::block::property(state, "note"), Some("1"));
+            let events = w.take_note_block_events();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].2, 1);
+            assert_eq!(events[0].1, "harp");
+        }
+        assert_eq!(
+            crate::statistics::stats().tune_noteblock,
+            tune_before + 1
+        );
+
+        // Clic gauche (survie, nouveau clic) : rejoue sans cycler la note.
+        app.targeted_block = Some(pos);
+        app.update_mining_input(0.05, true);
+        {
+            let mut w = world_arc.lock().unwrap();
+            let state = w.get_state_world(pos.0, pos.1, pos.2);
+            assert_eq!(crate::world::block::property(state, "note"), Some("1"));
+            let events = w.take_note_block_events();
+            assert_eq!(events.len(), 1, "NoteBlock.attack joue la note");
+            assert_eq!(events[0].2, 1);
+        }
+        assert_eq!(
+            crate::statistics::stats().play_noteblock,
+            play_before + 1
+        );
+
+        // Créatif : `startDestroyBlock` ne passe pas par `attack` → silencieux.
+        app.game_mode = crate::gamerules::GameMode::Creative;
+        app.targeted_block = Some(pos);
+        app.update_mining_input(0.05, true);
+        {
+            let mut w = world_arc.lock().unwrap();
+            assert!(w.take_note_block_events().is_empty());
+        }
+        assert_eq!(
+            crate::statistics::stats().play_noteblock,
+            play_before + 1,
+            "pas de stat en créatif"
+        );
+    }
+
+    /// Minerai de redstone : `use` allume + poussière (SUCCESS main vide,
+    /// PASS avec un bloc plaçable sur la face) ; `attack` allume aussi.
+    #[test]
+    fn minerai_de_redstone_allumage_clic_droit_gauche() {
+        data();
+        use crate::world::block::{default_state, property};
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 64.0, 0.5)));
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        let pos = (0, 90, 0);
+        let ore = crate::minecraft_data::id_by_name("redstone_ore").unwrap();
+        let world_arc = app.world.clone();
+        {
+            let mut w = world_arc.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_state_world(pos.0, pos.1 + 1, pos.2, crate::world::chunk::BLOCK_AIR);
+            w.set_state_world(pos.0, pos.1, pos.2, default_state(ore));
+        }
+        // Main vide : SUCCESS, lit=true, 6 poussières.
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        {
+            let mut w = world_arc.lock().unwrap();
+            let hit = flat_hit(pos, Face::Up);
+            assert!(app.use_block(&mut w, &hit));
+            let state = w.get_state_world(pos.0, pos.1, pos.2);
+            assert_eq!(property(state, "lit"), Some("true"));
+            let dust = w.take_dust_particles();
+            assert_eq!(dust.len(), 6);
+            assert!(dust.iter().all(|(_, rgb)| *rgb == 0xFF_0000));
+        }
+        // Éteint de nouveau ; bloc de pierre tenu, air au-dessus → PASS
+        // (la pose reprend la main), le minerai s'allume quand même.
+        {
+            let mut w = world_arc.lock().unwrap();
+            w.set_state_world(pos.0, pos.1, pos.2, default_state(ore));
+        }
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        app.inventory.select_slot(0);
+        app.inventory.slots[0] = ItemStack::new(stone, 1);
+        app.inventory.set_meta(0, None);
+        {
+            let mut w = world_arc.lock().unwrap();
+            let hit = flat_hit(pos, Face::Up);
+            assert!(!app.use_block(&mut w, &hit), "PASS avec bloc plaçable");
+            let state = w.get_state_world(pos.0, pos.1, pos.2);
+            assert_eq!(property(state, "lit"), Some("true"));
+            assert_eq!(w.take_dust_particles().len(), 6);
+        }
+        // Clic gauche sur minerai éteint : allume + poussière.
+        {
+            let mut w = world_arc.lock().unwrap();
+            w.set_state_world(pos.0, pos.1, pos.2, default_state(ore));
+        }
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        app.targeted_block = Some(pos);
+        app.update_mining_input(0.05, true);
+        {
+            let mut w = world_arc.lock().unwrap();
+            let state = w.get_state_world(pos.0, pos.1, pos.2);
+            assert_eq!(property(state, "lit"), Some("true"));
+            let dust = w.take_dust_particles();
+            assert_eq!(dust.len(), 6);
+        }
+    }
+
+    /// Œuf de dragon : clic droit (et clic gauche) téléportent dans un cube
+    /// 16×8×16 et émettent 128 particules `PORTAL`.
+    #[test]
+    fn oeuf_de_dragon_clic_droit_et_gauche_teleporte() {
+        data();
+        use crate::world::block::default_state;
+        use crate::world::chunk::Chunk;
+        use std::sync::{Arc, Mutex};
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 64.0, 0.5)));
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        let pos = (8, 90, 8);
+        let egg = crate::minecraft_data::id_by_name("dragon_egg").unwrap();
+        let world_arc = app.world.clone();
+        {
+            let mut w = world_arc.lock().unwrap();
+            for cx in -1..=1 {
+                for cz in -1..=1 {
+                    w.chunks
+                        .insert((cx, cz), Arc::new(Mutex::new(Chunk::new(cx, cz))));
+                }
+            }
+            w.set_state_world(pos.0, pos.1, pos.2, default_state(egg));
+        }
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        let find_egg = |w: &crate::world::world::World| -> Option<(i32, i32, i32)> {
+            for x in -7..=23 {
+                for y in 82..=98 {
+                    for z in -7..=23 {
+                        if crate::world::block::block_of_state(w.get_state_world(x, y, z)) == egg {
+                            return Some((x, y, z));
+                        }
+                    }
+                }
+            }
+            None
+        };
+        {
+            let mut w = world_arc.lock().unwrap();
+            let hit = flat_hit(pos, Face::Up);
+            assert!(app.use_block(&mut w, &hit), "DragonEggBlock.use : SUCCESS");
+            assert!(crate::world::block::is_air_state(
+                w.get_state_world(pos.0, pos.1, pos.2)
+            ));
+            let dest = find_egg(&w).expect("œuf déplacé");
+            assert!(
+                (dest.0 - pos.0).abs() <= 15
+                    && (dest.1 - pos.1).abs() <= 7
+                    && (dest.2 - pos.2).abs() <= 15
+            );
+            assert_eq!(w.take_portal_particles().len(), 128);
+        }
+        // Clic gauche (attaque) sur l'œuf déplacé : retéléportation.
+        let current = {
+            let w = world_arc.lock().unwrap();
+            find_egg(&w).expect("œuf")
+        };
+        app.targeted_block = Some(current);
+        app.update_mining_input(0.05, true);
+        assert!(app.mining_target.is_none(), "le minage de l'origine s'arrête");
+        {
+            let mut w = world_arc.lock().unwrap();
+            assert!(crate::world::block::is_air_state(
+                w.get_state_world(current.0, current.1, current.2)
+            ));
+            assert!(find_egg(&w).is_some());
+            assert_eq!(w.take_portal_particles().len(), 128);
         }
     }
 

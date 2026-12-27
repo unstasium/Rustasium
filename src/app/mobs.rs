@@ -777,6 +777,31 @@ impl App {
                     }
                     world.random_tick_rng = rng;
                 }
+                // `RedStoneOreBlock.stepOn` : un mob au sol sur un minerai de
+                // redstone l'allume et émet la poussière rouge (le PRNG est
+                // `Level.random` = `World::random_tick_rng`).
+                if mob.on_ground {
+                    let ox = mob.position.x.floor() as i32;
+                    let oy = (mob.position.y - 0.2).floor() as i32;
+                    let oz = mob.position.z.floor() as i32;
+                    let ore_state = world.get_state_world(ox, oy, oz);
+                    if crate::world::block::redstone_ore::is_block(
+                        crate::world::block::block_of_state(ore_state),
+                    ) {
+                        let mut rng = world.random_tick_rng;
+                        let dirty = crate::world::block::redstone_ore::interact(
+                            &mut world,
+                            (ox, oy, oz),
+                            &mut rng,
+                        );
+                        world.random_tick_rng = rng;
+                        for key in dirty {
+                            if !turtle_egg_dirty.contains(&key) {
+                                turtle_egg_dirty.push(key);
+                            }
+                        }
+                    }
+                }
                 // `Warden.applyDarknessAround` : l'effet Darkness s'ajoute au
                 // joueur via `MobEffectUtil.addEffectToPlayersAround` (rayon 20,
                 // rafraîchi seulement si l'instance restante est ≤ 199 ticks).

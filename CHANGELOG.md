@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### Gameplay : clic gauche/droit sur blocs de note, minerais de redstone et œuf de dragon
+- **Bloc de note** (`app/gameplay.rs`, `statistics.rs`, `saves.rs`) :
+  `NoteBlock.attack` au clic gauche en survie (`MultiPlayerGameMode.startDestroyBlock`,
+  hors créatif) rejoue la note sans la cycler et accorde `Stats.PLAY_NOTEBLOCK` ;
+  le clic droit accorde `Stats.TUNE_NOTEBLOCK`. Nouvelles statistiques
+  `tune_noteblock`/`play_noteblock` (écran General trié, `progress.json`).
+- **Minerai de redstone** (`world/block/redstone_ore.rs`, `render/particles_ambient.rs`,
+  `app/frame.rs`, `app/gameplay.rs`, `app/mobs.rs`) : portage de
+  `RedStoneOreBlock` — `interact` pose `lit=true` et émet la poussière `DUST`
+  `0xFF0000` sur les faces dont le voisin n'est pas `isSolidRender`
+  (`is_solid_render_state` sur la forme d'état) ; `use` renvoie `SUCCESS` ou
+  `PASS` (bloc plaçable sur la face) ; `attack` et `stepOn` (joueur et mobs
+  au sol, sans accroupi) allument le minerai ; `randomTick` éteint `lit=true`
+  (candidats de random tick + `RandomTickKind::World`) ; fichiers de
+  particules `pending_dust_particles` drainés par la frame.
+- **Œuf de dragon** (`world/block/dragon_egg.rs`, `app/gameplay.rs`) : portage
+  de `DragonEggBlock.use`/`attack`/`teleport` — jusqu'à 1000 essais dans un
+  cube 16×8×16 (`nextInt`), contrôle de la bordure du monde et de l'air,
+  `setBlock(...,2)` sur la cible + retrait notifié à l'origine, 128 particules
+  `PORTAL` par téléportation (`pending_portal_particles`) ; le minage s'arrête
+  si l'œuf est déplacé.
+- **Écarts documentés** : PRNG xorshift du moteur pour `nextFloat`/`nextDouble`
+  (mêmes bornes, valeurs différentes) ; l'œuf ne distingue pas client/serveur
+  (état + particules émis ensemble).
+- **Tests** : `bloc_de_note_clic_droit_et_gauche_statistiques`,
+  `minerai_de_redstone_allumage_clic_droit_gauche`,
+  `oeuf_de_dragon_clic_droit_et_gauche_teleporte`,
+  `world::block::redstone_ore` (4 verts), `world::block::dragon_egg` (3 verts),
+  `statistics::tests` (dont persistance), `render::particles_ambient` 27 verts,
+  `world::block::environment` 13 verts, `world::tick` 20 verts.
+
 ### Rendu : particules `FALLING_DUST` et `DUST_COLOR_TRANSITION` (blocs tombants, sable suspect, capteur sculk)
 - **Nouveaux types** (`render/particles.rs`) :
   - `ParticleKind::FallingDust { block_id }` (`ParticleTypes.FALLING_DUST`,

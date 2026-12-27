@@ -49,6 +49,7 @@ pub mod chorus;
 pub mod composter;
 pub mod copper;
 pub mod crops;
+pub mod dragon_egg;
 pub mod dripstone;
 pub mod environment;
 pub mod fire;
@@ -59,6 +60,7 @@ pub mod leaves;
 pub mod lectern;
 pub mod pitcher;
 pub mod portal;
+pub mod redstone_ore;
 pub mod registry;
 pub mod sapling;
 pub mod sniffer_egg;
@@ -116,6 +118,7 @@ pub fn random_tick_dispatch(state: u16) -> RandomTickKind {
         || pitcher::is_pitcher_crop(block)
         || chorus::is_chorus_flower(block)
         || turtle_egg::is_turtle_egg_block(block)
+        || redstone_ore::is_lit_state(state)
     {
         return RandomTickKind::World;
     }
@@ -162,6 +165,8 @@ pub fn random_tick_candidate_blocks() -> &'static [u16] {
         blocks.extend_from_slice(pitcher::candidate_blocks());
         blocks.extend_from_slice(chorus::candidate_blocks());
         blocks.extend(crate::minecraft_data::id_by_name("turtle_egg"));
+        blocks.extend(crate::minecraft_data::id_by_name("redstone_ore"));
+        blocks.extend(crate::minecraft_data::id_by_name("deepslate_redstone_ore"));
         blocks.sort_unstable();
         blocks.dedup();
         blocks
@@ -189,6 +194,8 @@ pub fn random_tick_world(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<Chun
         leaves::random_tick(world, pos)
     } else if copper::is_randomly_ticking(block) {
         copper::random_tick(world, pos, rng)
+    } else if redstone_ore::is_block(block) {
+        redstone_ore::random_tick(world, pos)
     } else if environment::is_environment_block(block) {
         environment::random_tick(world, pos, rng)
     } else if sapling::is_sapling(block) {

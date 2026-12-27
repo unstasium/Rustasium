@@ -5271,6 +5271,8 @@ pub struct SavedStatistics {
     pub interact_with_furnace: u64,
     pub interact_with_blast_furnace: u64,
     pub interact_with_smoker: u64,
+    pub tune_noteblock: u64,
+    pub play_noteblock: u64,
     pub items_crafted: u64,
     pub blocks_mined: u64,
     pub items_picked: u64,

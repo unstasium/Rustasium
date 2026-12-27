@@ -1528,6 +1528,25 @@ fn is_solid_render_approx(block: u16) -> bool {
         && is_face_full(boxes, Face::East)
 }
 
+/// `BlockState.isSolidRender(level, pos)` approché par l'état : bloc non
+/// transparent dont la forme de collision couvre les six faces (cube plein).
+/// Used par `RedStoneOreBlock.spawnParticles` / `animateTick`.
+pub fn is_solid_render_state(state: u16) -> bool {
+    let block = block_of_state(state);
+    if let Some(info) = crate::minecraft_data::block_by_id(block) {
+        if info.transparent {
+            return false;
+        }
+    }
+    let boxes = crate::physics::collision::block_collision_boxes_for_state(state);
+    is_face_full(boxes, Face::Up)
+        && is_face_full(boxes, Face::Down)
+        && is_face_full(boxes, Face::North)
+        && is_face_full(boxes, Face::South)
+        && is_face_full(boxes, Face::West)
+        && is_face_full(boxes, Face::East)
+}
+
 fn is_legacy_solid(state: u16) -> bool {
     if is_air_state(state) {
         return false;

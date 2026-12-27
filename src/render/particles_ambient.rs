@@ -896,9 +896,7 @@ fn animate_tick(
                 ] {
                     let (nx, ny, nz) = (x + dir[0], y + dir[1], z + dir[2]);
                     let neighbor = world.get_state_world(nx, ny, nz);
-                    if !crate::world::chunk::Chunk::is_solid(
-                        crate::world::block::block_of_state(neighbor),
-                    ) {
+                    if !crate::world::gen::shape_update::is_solid_render_state(neighbor) {
                         let d1 = if dir[0] != 0 {
                             0.5 + 0.5625 * dir[0] as f64
                         } else {

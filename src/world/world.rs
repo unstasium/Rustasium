@@ -427,6 +427,12 @@ pub struct World {
     /// Blocs de note à tête personnalisée (`custom_head`) dont le son vient de
     /// `note_block_sound` de la tête au-dessus (`NoteBlock.getCustomSoundId`).
     pub pending_note_block_custom: Vec<((i32, i32, i32), String)>,
+    /// Particules `PORTAL` émises par `DragonEggBlock.teleport` (128 par
+    /// téléportation, position + vélocité) — drainées par l'app.
+    pub pending_portal_particles: Vec<([f32; 3], [f32; 3])>,
+    /// Particules `DUST` rouges de `RedStoneOreBlock.spawnParticles`
+    /// (position + couleur RGB packée) — drainées par l'app.
+    pub pending_dust_particles: Vec<([f32; 3], u32)>,
     /// Demandes de `Block.pushEntitiesUp` (conversion de bloc qui ajoute de
     /// la collision, ex. mud → clay, farmland → dirt, neige qui s'épaissit,
     /// œil dans un cadre de portail) : boîtes monde `new \ old` à soulever
@@ -892,6 +898,8 @@ impl World {
             snow_accumulation_height: 1,
             pending_note_blocks: Vec::new(),
             pending_note_block_custom: Vec::new(),
+            pending_portal_particles: Vec::new(),
+            pending_dust_particles: Vec::new(),
             pending_entity_pushes: Vec::new(),
             pending_fluid_drops: Vec::new(),
             pending_piston_drops: Vec::new(),
@@ -1531,6 +1539,16 @@ impl World {
     /// au-dessus, `NoteBlock.triggerEvent` → `getCustomSoundId`).
     pub fn take_note_block_custom_events(&mut self) -> Vec<((i32, i32, i32), String)> {
         std::mem::take(&mut self.pending_note_block_custom)
+    }
+
+    /// Draine les particules `PORTAL` des téléportations d'œuf de dragon.
+    pub fn take_portal_particles(&mut self) -> Vec<([f32; 3], [f32; 3])> {
+        std::mem::take(&mut self.pending_portal_particles)
+    }
+
+    /// Draine les particules `DUST` rouges des minerais de redstone.
+    pub fn take_dust_particles(&mut self) -> Vec<([f32; 3], u32)> {
+        std::mem::take(&mut self.pending_dust_particles)
     }
 
     /// Blocs détruits par un fluide (`WaterFluid.beforeDestroyingBlock`) à

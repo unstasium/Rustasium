@@ -360,6 +360,10 @@ pub struct Statistics {
     pub interact_with_blast_furnace: u64,
     /// Interactions avec un fumoir — `minecraft:interact_with_smoker`.
     pub interact_with_smoker: u64,
+    /// Blocs de note accordés — `minecraft:tune_noteblock`.
+    pub tune_noteblock: u64,
+    /// Blocs de note joués — `minecraft:play_noteblock`.
+    pub play_noteblock: u64,
     /// Items fabriqués (total, toutes recettes) — équivalent `minecraft:crafted`.
     pub items_crafted: u64,
     /// Blocs minés (total) — équivalent `minecraft:mined` (total).
@@ -410,6 +414,8 @@ impl Statistics {
             interact_with_furnace: 0,
             interact_with_blast_furnace: 0,
             interact_with_smoker: 0,
+            tune_noteblock: 0,
+            play_noteblock: 0,
             items_crafted: 0,
             blocks_mined: 0,
             items_picked: 0,
@@ -495,6 +501,16 @@ impl Statistics {
             Interaction::BlastFurnace => self.interact_with_blast_furnace += 1,
             Interaction::Smoker => self.interact_with_smoker += 1,
         }
+    }
+
+    /// Un bloc de note accordé (`Stats.TUNE_NOTEBLOCK`).
+    pub fn add_tune_noteblock(&mut self) {
+        self.tune_noteblock += 1;
+    }
+
+    /// Un bloc de note joué (`Stats.PLAY_NOTEBLOCK`).
+    pub fn add_play_noteblock(&mut self) {
+        self.play_noteblock += 1;
     }
 
     /// Un bloc miné (total `minecraft:mined`).
@@ -614,6 +630,8 @@ impl Statistics {
             interact_with_furnace: self.interact_with_furnace,
             interact_with_blast_furnace: self.interact_with_blast_furnace,
             interact_with_smoker: self.interact_with_smoker,
+            tune_noteblock: self.tune_noteblock,
+            play_noteblock: self.play_noteblock,
             items_crafted: self.items_crafted,
             blocks_mined: self.blocks_mined,
             items_picked: self.items_picked,
@@ -653,6 +671,8 @@ impl Statistics {
         stats.interact_with_furnace = saved.interact_with_furnace;
         stats.interact_with_blast_furnace = saved.interact_with_blast_furnace;
         stats.interact_with_smoker = saved.interact_with_smoker;
+        stats.tune_noteblock = saved.tune_noteblock;
+        stats.play_noteblock = saved.play_noteblock;
         stats.items_crafted = saved.items_crafted;
         stats.blocks_mined = saved.blocks_mined;
         stats.items_picked = saved.items_picked;
@@ -766,6 +786,8 @@ enum StatCounter {
     FurnaceInteractions,
     BlastFurnaceInteractions,
     SmokerInteractions,
+    TuneNoteblock,
+    PlayNoteblock,
     Crafted,
     ItemsDropped,
 }
@@ -793,6 +815,8 @@ impl StatCounter {
             StatCounter::FurnaceInteractions => s.interact_with_furnace,
             StatCounter::BlastFurnaceInteractions => s.interact_with_blast_furnace,
             StatCounter::SmokerInteractions => s.interact_with_smoker,
+            StatCounter::TuneNoteblock => s.tune_noteblock,
+            StatCounter::PlayNoteblock => s.play_noteblock,
             StatCounter::Crafted => s.items_crafted,
             StatCounter::ItemsDropped => s.items_dropped,
         }
@@ -825,7 +849,7 @@ struct GeneralStat {
 /// Statistiques générales affichées : sous-ensemble suivi par le moteur des
 /// stats `minecraft:custom` 1.20.1 (les non suivies restent à 0). L'ordre de
 /// l'écran est reconstruit par tri alphabétique dans [`general_rows`].
-const GENERAL_STATS: [GeneralStat; 21] = [
+const GENERAL_STATS: [GeneralStat; 23] = [
     GeneralStat {
         id: "minecraft:play_time",
         label_key: None,
@@ -920,6 +944,16 @@ const GENERAL_STATS: [GeneralStat; 21] = [
         id: "minecraft:interact_with_smoker",
         label_key: None,
         counter: StatCounter::SmokerInteractions,
+    },
+    GeneralStat {
+        id: "minecraft:tune_noteblock",
+        label_key: None,
+        counter: StatCounter::TuneNoteblock,
+    },
+    GeneralStat {
+        id: "minecraft:play_noteblock",
+        label_key: None,
+        counter: StatCounter::PlayNoteblock,
     },
     // Pas de stat custom « crafts » en 1.20.1 : le total des items fabriqués
     // est affiché sous le libellé du type d'item `minecraft:crafted`.
@@ -2741,6 +2775,8 @@ mod tests {
         stats.fish_caught = 4;
         stats.damage_dealt_tenths = 123;
         stats.damage_taken_tenths = 45;
+        stats.tune_noteblock = 17;
+        stats.play_noteblock = 31;
         stats.walk_cm = 1000;
         stats.crouch_cm = 20;
         stats.sprint_cm = 300;

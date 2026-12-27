@@ -1513,6 +1513,8 @@ impl App {
                 let mut dispenser_mob_equip: Vec<
                     crate::world::block_entity::dispenser::DispenserMobEquipRequest,
                 > = Vec::new();
+                let mut portal_particles: Vec<([f32; 3], [f32; 3])> = Vec::new();
+                let mut dust_particles: Vec<([f32; 3], u32)> = Vec::new();
                 if let Ok(mut world) = self.world.lock() {
                     // `randomTickSpeed` (règle de jeu) → random ticks par section 16³.
                     let speed = self.game_rules.get("randomTickSpeed").clamp(0, 4096) as u32;
@@ -1639,6 +1641,10 @@ impl App {
                     let shriek_particles = world.take_sculk_shriek_particles();
                     let catalyst_effects = world.take_sculk_catalyst_effects();
                     let catalyst_particles = world.take_sculk_catalyst_particles();
+                    // Particules d'interaction : `PORTAL` (œuf de dragon) et
+                    // `DUST` rouge (minerai de redstone, `RedStoneOreBlock`).
+                    portal_particles = world.take_portal_particles();
+                    dust_particles = world.take_dust_particles();
                     if let Some(renderer) = &mut self.renderer {
                         for p in vibration_particles {
                             renderer.particles_mut().spawn_vibration(
@@ -1664,6 +1670,23 @@ impl App {
                                 crate::render::particles::ParticleKind::SculkSoul,
                                 cgmath::Vector3::new(p.pos[0], p.pos[1], p.pos[2]),
                                 cgmath::Vector3::new(0.0, 0.0, 0.0),
+                            );
+                        }
+                        // `DragonEggBlock.teleport` : 128 particules `PORTAL`
+                        // par téléportation (position + vélocité initiales).
+                        for (pos, vel) in portal_particles {
+                            renderer.particles_mut().spawn_with_velocity(
+                                crate::render::particles::ParticleKind::Portal,
+                                cgmath::Vector3::new(pos[0], pos[1], pos[2]),
+                                cgmath::Vector3::new(vel[0], vel[1], vel[2]),
+                            );
+                        }
+                        // `RedStoneOreBlock.spawnParticles` : poussière `DUST`
+                        // rouge (`DustParticleOptions.REDSTONE`).
+                        for (pos, rgb) in dust_particles {
+                            renderer.particles_mut().spawn_dust(
+                                cgmath::Vector3::new(pos[0], pos[1], pos[2]),
+                                rgb,
                             );
                         }
                         // Particules différées des distributeurs
