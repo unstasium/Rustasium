@@ -54,12 +54,11 @@
 //     <respectTeams> <targets> (SpreadPlayersCommand)
 //   /spectate [<target> [<player>]] (SpectateCommand ; caméra détachée sur
 //     l'entité ciblée, un seul joueur local)
-//   /return <valeur> (ReturnCommand) ; /debug start|stop (DebugCommand)
+//   /return <valeur> (ReturnCommand) ; /debug start|stop|function
+//     (DebugCommand)
 //
-// Commandes Vanilla 1.20.1 encore non portées : `/debug function` (trace
-// synchrone d'une fonction vers `debug/debug-trace-*.txt`, qui exige un
-// exécuteur de fonctions synchrone ; `/debug start`/`stop` sont portés) et les
-// commandes d'administration serveur (/kick, /ban, /op…).
+// Commandes Vanilla 1.20.1 encore non portées : les commandes
+// d'administration serveur (/kick, /ban, /op…).
 //
 // ── `/return` (ReturnCommand) ───────────────────────────────────────────────
 // `return <valeur>` : renvoie la valeur comme compteur d'exécution et, quand
@@ -74,7 +73,27 @@
 // `/debug start` et `/debug stop` : profileur de ticks réel (durée écoulée,
 // compteur de ticks du monde, ticks/seconde), messages et code de retour
 // Vanilla (`commands.debug.started`/`alreadyRunning`/`notRunning`/`stopped`).
-// Écart documenté : `/debug function` n'est pas porté (voir ci-dessus).
+// `/debug function <nom|#tag>` : exécution **synchrone** des fonctions avec
+// trace (DebugCommand.Tracer + ServerFunctionManager.TraceCallbacks) :
+//   - chaque commande tracée imprime `[C] <commande>`, puis ` -> <résultat>`
+//     sur la même ligne (`onCommand` + `onReturn`) ; un message de la commande
+//     passe par `sendSystemMessage` (`[M] …`, qui coupe la ligne en cours) et
+//     le retour s'imprime alors `[R = <résultat>] <commande>` ;
+//   - un `/function` imbriqué est différé comme dans `ServerFunctionManager`
+//     (`delayFunctionCall`) : la ligne rend ` -> 0`, puis `[F] <id> size=<n>`
+//     et ses commandes suivent à la profondeur +1 ; `/return` abandonne les
+//     commandes restantes de la profondeur courante sans toucher l'appelant ;
+//   - une erreur de commande s'imprime `[E] <message>` à la profondeur +1 et
+//     n'interrompt pas les lignes suivantes de la même fonction ;
+//   - fichier `debug/debug-trace-<horodatage>.txt` (même format de nom
+//     `Util.getFilenameFormattedDateTime`), messages de succès
+//     `commands.debug.function.success.single|multiple`, code de retour =
+//     nombre de commandes exécutées (`ExecutionContext.runTopCommand`).
+// Écarts documentés : le dossier `debug/` est créé sous `saves/<monde>/debug/`
+// (ou `saves/debug/` hors monde actif) au lieu de la racine du serveur ; la
+// trace est écrite depuis un tampon mémoire en fin d'exécution (pas de
+// `PrintWriter` en flux) ; `/debug function` imbriqué dans une trace rapporte
+// `commands.debug.function.noRecursion` au traceur sans exécuter la fonction.
 //
 // ── `/attribute` (AttributeCommand) ─────────────────────────────────────────
 // `attribute <target> <attribute> get [<scale>]`, `base set <value>`,
@@ -1028,13 +1047,17 @@ fn build() -> CommandDispatcher {
         d.executes(value, exec_return);
     }
 
-    // /debug start|stop (DebugCommand) : profileur de ticks.
+    // /debug start|stop|function (DebugCommand) : profileur de ticks et
+    // trace synchrone d'une fonction/tag.
     {
         let n = d.literal(root, "debug");
         let start = d.literal(n, "start");
         d.executes(start, exec_debug_start);
         let stop = d.literal(n, "stop");
         d.executes(stop, exec_debug_stop);
+        let function = d.literal(n, "function");
+        let name = d.argument(function, "name", ArgumentType::Function);
+        d.executes(name, exec_debug_function);
     }
 
     // /scoreboard objectives add|remove|list|setdisplay
@@ -9778,6 +9801,16 @@ fn exec_locate_biome(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyn
 
 fn exec_function(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
     let raw = arg_str(ctx, "name").unwrap_or_default();
+    // `/debug function` actif : `FunctionCommand.run` passe par
+    // `ServerFunctionManager.execute` qui, contexte déjà ouvert, diffère
+    // l'appel (`delayFunctionCall`) et renvoie 0 ; la fonction imbriquée est
+    // ensuite tracée à la profondeur +1.
+    if debug_trace_active() {
+        let depth = app.command_function_depth.unwrap_or(0);
+        let targets = resolve_debug_function_targets(app, &raw)?;
+        debug_trace_push_call(targets, depth);
+        return Ok(0);
+    }
     // `/function` imbriqué : même appel (`call`), profondeur +1 ; hors fonction
     // il s'agit d'un nouvel appel de profondeur 0.
     let nested = app
@@ -9845,6 +9878,396 @@ fn exec_return(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExc
         }
     }
     Ok(value)
+}
+
+// ── `/debug function` : trace synchrone (DebugCommand.Tracer) ───────────────
+
+use std::cell::RefCell;
+
+/// État du traceur courant (thread-local : le dispatcher est réentrant sur le
+/// thread appelant, comme le `ServerFunctionManager.ExecutionContext` unique).
+struct DebugTrace {
+    /// Tampon de sortie (écrit dans `debug/debug-trace-*.txt` en fin de trace).
+    output: String,
+    /// `Tracer.lastIndent`.
+    last_indent: usize,
+    /// `Tracer.waitingForResult`.
+    waiting_for_result: bool,
+    /// Appels `/function` différés par la commande en cours
+    /// (`nestedCalls`, `(identifiants cibles, profondeur d'appel)`).
+    pending_calls: Vec<(Vec<String>, u32)>,
+    /// Identifiant synthétique de l'appel de fonction de plus haut niveau
+    /// (`ExecutionContext` / `abortCurrentDepth`).
+    call_id: u64,
+}
+
+thread_local! {
+    static DEBUG_TRACE: RefCell<Option<DebugTrace>> = const { RefCell::new(None) };
+}
+
+fn debug_trace_active() -> bool {
+    DEBUG_TRACE.with(|slot| slot.borrow().is_some())
+}
+
+/// Garde RAII : nettoie l'état thread-local de trace même sur panique.
+struct DebugTraceGuard;
+
+impl Drop for DebugTraceGuard {
+    fn drop(&mut self) {
+        DEBUG_TRACE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn debug_trace_with<R>(f: impl FnOnce(&mut DebugTrace) -> R) -> R {
+    DEBUG_TRACE.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let trace = borrow.as_mut().expect("trace active");
+        f(trace)
+    })
+}
+
+impl DebugTrace {
+    fn new(call_id: u64) -> Self {
+        Self {
+            output: String::new(),
+            last_indent: 0,
+            waiting_for_result: false,
+            pending_calls: Vec::new(),
+            call_id,
+        }
+    }
+
+    fn reset_tracer(&mut self) {
+        self.last_indent = 0;
+        self.waiting_for_result = false;
+        self.pending_calls.clear();
+    }
+
+    /// `Tracer.newLine`.
+    fn new_line(&mut self) {
+        if self.waiting_for_result {
+            self.output.push('\n');
+            self.waiting_for_result = false;
+        }
+    }
+
+    /// `Tracer.printIndent(depth)` : `depth + 1` groupes de 4 espaces.
+    fn write_indent(&mut self, depth: usize) {
+        for _ in 0..=depth {
+            self.output.push_str("    ");
+        }
+    }
+
+    fn indent_and_save(&mut self, depth: usize) {
+        self.write_indent(depth);
+        self.last_indent = depth;
+    }
+
+    /// `Tracer.onCommand` (`TraceCallbacks.onCommand`).
+    fn on_command(&mut self, depth: u32, command: &str) {
+        self.new_line();
+        self.indent_and_save(depth as usize);
+        self.output.push_str("[C] ");
+        self.output.push_str(command);
+        self.waiting_for_result = true;
+    }
+
+    /// `Tracer.onReturn`.
+    fn on_return(&mut self, depth: u32, command: &str, result: i32) {
+        if self.waiting_for_result {
+            self.output.push_str(&format!(" -> {result}\n"));
+            self.waiting_for_result = false;
+        } else {
+            self.new_line();
+            self.indent_and_save(depth as usize);
+            self.output
+                .push_str(&format!("[R = {result}] {command}\n"));
+        }
+    }
+
+    /// `Tracer.onCall` (`FunctionEntry.execute`).
+    fn on_call(&mut self, depth: u32, id: &str, size: i32) {
+        self.new_line();
+        self.indent_and_save(depth as usize);
+        self.output
+            .push_str(&format!("[F] {id} size={size}\n"));
+    }
+
+    /// `Tracer.onError` : indentation `depth + 1` (`Traced.onError`).
+    fn on_error(&mut self, depth: u32, message: &str) {
+        self.new_line();
+        self.indent_and_save(depth as usize + 1);
+        self.output.push_str(&format!("[E] {message}\n"));
+    }
+
+    /// `Tracer.sendSystemMessage` : indentation `lastIndent + 1` → `[M]`.
+    fn on_message(&mut self, message: &str) {
+        self.new_line();
+        self.write_indent(self.last_indent + 1);
+        self.output.push_str(&format!("[M] {message}\n"));
+    }
+}
+
+fn debug_trace_push_call(targets: Vec<String>, depth: u32) {
+    debug_trace_with(|trace| trace.pending_calls.push((targets, depth)));
+}
+
+fn debug_trace_take_pending() -> Vec<(Vec<String>, u32)> {
+    debug_trace_with(|trace| std::mem::take(&mut trace.pending_calls))
+}
+
+/// Résout un argument `FunctionArgument` (`debug function <name>`) en liste
+/// d'identifiants normalisés ; mêmes erreurs que `/function`.
+fn resolve_debug_function_targets(
+    app: &App,
+    raw: &str,
+) -> Result<Vec<String>, CommandSyntaxException> {
+    if let Some(tag) = raw.strip_prefix('#') {
+        let id = crate::world::data_pack::normalize_function_id(tag);
+        let world = app
+            .world
+            .lock()
+            .map_err(|_| simple("World lock poisoned"))?;
+        match world.data_packs.function_tag(&id) {
+            Some(list) => Ok(list),
+            None => Err(simple(fmt_msg(
+                "arguments.function.tag.unknown",
+                "Unknown function tag '%s'",
+                &[id],
+            ))),
+        }
+    } else {
+        let id = crate::world::data_pack::normalize_function_id(raw);
+        let world = app
+            .world
+            .lock()
+            .map_err(|_| simple("World lock poisoned"))?;
+        if world.data_packs.get_function(&id).is_some() {
+            Ok(vec![id])
+        } else {
+            Err(simple(fmt_msg(
+                "commands.function.unknown",
+                "Unknown function %s",
+                &[id],
+            )))
+        }
+    }
+}
+
+/// Exécute une ligne de commande dans le contexte du traceur et renvoie son
+/// résultat ou le message d'erreur Vanilla (`CommandSyntaxException.message`).
+fn debug_trace_dispatch(app: &mut App, command: &str) -> Result<i32, String> {
+    let command = normalize_command(command);
+    let d = dispatcher();
+    let mut parse = d.parse(&command);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        d.execute(app, &mut parse)
+    }));
+    // Les messages émis par la commande passent par `sendSystemMessage` du
+    // traceur (`[M]`), avant `onReturn`.
+    for segments in &parse.context.feedback {
+        let text = components::to_plain_text(segments);
+        debug_trace_with(|trace| trace.on_message(&text));
+    }
+    match outcome {
+        Ok(Ok(count)) => Ok(count),
+        Ok(Err(e)) => Err(e.message),
+        Err(_) => Err(msg(
+            "command.failed",
+            "An unexpected error occurred trying to execute that command",
+        )),
+    }
+}
+
+/// Exécute récursivement les lignes d'une fonction sous trace et renvoie le
+/// nombre de commandes exécutées (`ExecutionContext.runTopCommand`).
+fn debug_trace_execute_entries(app: &mut App, commands: &[String], depth: u32) -> i32 {
+    const MAX_COMMAND_CHAIN: i32 = 65_536;
+    let mut executed = 0;
+    for command in commands {
+        if executed >= MAX_COMMAND_CHAIN {
+            break;
+        }
+        debug_trace_with(|trace| trace.on_command(depth, command));
+        app.command_function_call = None;
+        app.command_function_depth = Some(depth);
+        debug_trace_with(|trace| {
+            app.command_function_call = Some(trace.call_id);
+        });
+        app.function_return_abort = None;
+        let result = debug_trace_dispatch(app, command);
+        match result {
+            Ok(count) => debug_trace_with(|trace| trace.on_return(depth, command, count)),
+            Err(message) => debug_trace_with(|trace| trace.on_error(depth, &message)),
+        }
+        executed += 1;
+        let abort = app.function_return_abort.take();
+        app.command_function_call = None;
+        app.command_function_depth = None;
+
+        // `nestedCalls` vides → sinon ajoutés en tête de file : les appels
+        // `/function` de la ligne sont traités à la profondeur +1.
+        for (targets, call_depth) in debug_trace_take_pending() {
+            for id in targets {
+                if executed >= MAX_COMMAND_CHAIN {
+                    break;
+                }
+                // Entrée `FunctionEntry` comptée par `runTopCommand`.
+                executed += 1;
+                let function = app
+                    .world
+                    .lock()
+                    .ok()
+                    .and_then(|world| world.data_packs.get_function(&id).cloned());
+                match function {
+                    Some(function) => {
+                        debug_trace_with(|trace| {
+                            trace.on_call(call_depth, &id, function.commands.len() as i32);
+                            // Le nouvel appel garde le même `call_id` (même
+                            // `ExecutionContext`), seule la profondeur change.
+                            trace.pending_calls.clear();
+                        });
+                        executed += debug_trace_execute_entries(app, &function.commands, call_depth + 1);
+                    }
+                    None => {
+                        debug_trace_with(|trace| trace.on_call(call_depth, &id, -1));
+                    }
+                }
+            }
+        }
+        // `/return` : abandonne la profondeur courante (et au-delà) sans
+        // toucher aux appelants (`abortCurrentDepth`).
+        if let Some((_, abort_depth)) = abort {
+            if abort_depth <= depth {
+                break;
+            }
+        }
+    }
+    executed
+}
+
+/// Horodatage `yyyy-MM-dd_HH.mm.ss` (`Util.getFilenameFormattedDateTime`).
+fn debug_trace_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // `LocalDate.ofEpochDay` (Howard Hinnant), identique à `saves::timestamp`.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mo:02}-{d:02}_{h:02}.{m:02}.{s:02}")
+}
+
+fn exec_debug_function(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    // `ExecutionContext` déjà ouvert : une trace imbriquée rapporte
+    // `NO_RECURSIVE_TRACES` au traceur (`ServerFunctionManager.execute`).
+    if debug_trace_active() {
+        let depth = app.command_function_depth.unwrap_or(0);
+        let message = msg(
+            "commands.debug.function.noRecursion",
+            "Can't trace from inside of function",
+        );
+        debug_trace_with(|trace| trace.on_error(depth, &message));
+        return Ok(0);
+    }
+    let raw = arg_str(ctx, "name").unwrap_or_default();
+    let targets = resolve_debug_function_targets(app, &raw)?;
+
+    // Fonctions résolues avant d'ouvrir la trace (`FunctionArgument`).
+    let functions: Vec<(String, Vec<String>)> = {
+        let world = app
+            .world
+            .lock()
+            .map_err(|_| simple("World lock poisoned"))?;
+        targets
+            .iter()
+            .filter_map(|id| {
+                world
+                    .data_packs
+                    .get_function(id)
+                    .map(|f| (id.clone(), f.commands.clone()))
+            })
+            .collect()
+    };
+
+    // Identifiant d'appel hors file du monde (aucun chevauchement avec les
+    // appels planifiés par `DataPackRegistry`).
+    let call_id = u64::MAX;
+    DEBUG_TRACE.with(|slot| {
+        *slot.borrow_mut() = Some(DebugTrace::new(call_id));
+    });
+    let _guard = DebugTraceGuard;
+    let mut total = 0i32;
+    for (id, commands) in &functions {
+        debug_trace_with(|trace| {
+            trace.reset_tracer();
+            trace.output.push_str(id);
+            trace.output.push('\n');
+        });
+        total = total.saturating_add(debug_trace_execute_entries(app, commands, 0));
+    }
+    let trace_content = debug_trace_with(|trace| std::mem::take(&mut trace.output));
+
+    // Écriture du fichier (`MinecraftServer.getFile("debug")`).
+    let timestamp = debug_trace_timestamp();
+    let filename = format!("debug-trace-{timestamp}.txt");
+    let base = match app.world_dir.as_deref() {
+        Some(dir) => crate::saves::world_path(dir),
+        None => crate::saves::saves_root(),
+    };
+    let dir = base.join("debug");
+    let written = std::fs::create_dir_all(&dir).and_then(|_| {
+        std::fs::write(dir.join(&filename), trace_content.as_bytes())
+    });
+    if let Err(e) = written {
+        eprintln!("Tracing failed: {e}");
+        let failed = msg(
+            "commands.debug.function.traceFailed",
+            "Failed to trace function",
+        );
+        ctx.feedback
+            .push(vec![TextSegment::new(failed, Some(components::RED))]);
+    }
+
+    if targets.len() == 1 {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.debug.function.success.single",
+                "Traced %s command(s) from function '%s' to output file %s",
+                &[
+                    total.to_string(),
+                    targets[0].clone(),
+                    filename.clone(),
+                ],
+            ),
+        );
+    } else {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.debug.function.success.multiple",
+                "Traced %s command(s) from %s functions to output file %s",
+                &[
+                    total.to_string(),
+                    targets.len().to_string(),
+                    filename.clone(),
+                ],
+            ),
+        );
+    }
+    Ok(total)
 }
 
 fn exec_debug_start(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
@@ -16565,6 +16988,177 @@ mod tests {
         );
         let lines = run_command(&mut app, "/debug stop");
         assert!(text(&lines).contains("hasn't started"));
+    }
+
+    /// Prépare une application avec un dossier de monde jetable sous `saves/`
+    /// et les fonctions fournies (`id`, lignes).
+    fn debug_trace_app(name: &str, functions: &[(&str, &[&str])], tags: &[(&str, &[&str])]) -> (App, String) {
+        let mut app = test_app();
+        let dir = format!("__test_debug_trace_{}_{}", name, std::process::id());
+        let root = crate::saves::world_path(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+        app.world_dir = Some(dir.clone());
+        {
+            let mut world = app.world.lock().expect("monde");
+            for (id, lines) in functions {
+                world
+                    .data_packs
+                    .add_function(id, lines.iter().map(|s| s.to_string()).collect());
+            }
+            for (tag, members) in tags {
+                world
+                    .data_packs
+                    .add_function_tag(tag, members.iter().map(|s| s.to_string()).collect());
+            }
+        }
+        // Réinitialise le traceur thread-local entre deux scénarios.
+        DEBUG_TRACE.with(|slot| *slot.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(root);
+        (app, dir)
+    }
+
+    fn read_trace(app: &App, dir: &str) -> String {
+        let debug_dir = crate::saves::world_path(dir).join("debug");
+        let mut entries: Vec<_> = std::fs::read_dir(&debug_dir)
+            .expect("dossier debug")
+            .map(|e| e.expect("entrée").path())
+            .collect();
+        entries.sort();
+        assert_eq!(entries.len(), 1, "un seul fichier de trace: {entries:?}");
+        let name = entries[0].file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            name.starts_with("debug-trace-") && name.ends_with(".txt"),
+            "nom Vanilla debug-trace-<date>.txt : {name}"
+        );
+        std::fs::read_to_string(&entries[0]).expect("trace lisible")
+    }
+
+    /// `/debug function` : trace synchrone d'une fonction (lignes `[C]`,
+    /// `[M]` pour le message de `say`, `[R = n]` après le message), fichier
+    /// `debug/debug-trace-*.txt` et message de succès Vanilla.
+    #[test]
+    fn debug_function_trace_une_fonction_synchroniquement() {
+        let (mut app, dir) = debug_trace_app(
+            "simple",
+            &[("test:hello", &["say hello", "setblock 1 100 1 stone"])],
+            &[],
+        );
+        let (code, lines) = run_command_outcome(&mut app, "/debug function test:hello");
+        assert_eq!(code, 2, "deux commandes tracées: {}", text(&lines));
+        let msg_line = plain(&lines[0]);
+        assert!(
+            msg_line.starts_with("Traced 2 command(s) from function 'test:hello' to output file debug-trace-")
+                && msg_line.ends_with(".txt"),
+            "{msg_line}"
+        );
+        let trace = read_trace(&app, &dir);
+        assert!(trace.starts_with("test:hello\n"), "{trace}");
+        assert!(trace.contains("    [C] say hello\n"), "{trace}");
+        assert!(trace.contains("        [M] [Player] hello\n"), "{trace}");
+        assert!(trace.contains("    [R = 1] say hello\n"), "{trace}");
+        assert!(
+            trace.contains("    [C] setblock 1 100 1 stone\n        [M] Changed the block at 1, 100, 1\n    [R = 1] setblock 1 100 1 stone\n"),
+            "{trace}"
+        );
+        // La fonction n'est pas planifiée dans la file du monde (trace synchrone).
+        let world = app.world.lock().expect("monde");
+        assert!(world.data_packs.function_queue.is_empty());
+        drop(world);
+        let _ = std::fs::remove_dir_all(crate::saves::world_path(&dir));
+    }
+
+    /// `/debug function` : appel imbriqué différé (`[F] id size=n`), `[E]`
+    /// sur commande en échec, et `/return` qui n'abandonne que la profondeur
+    /// courante (l'appelant poursuit).
+    #[test]
+    fn debug_function_imbrication_erreurs_et_return() {
+        let (mut app, dir) = debug_trace_app(
+            "imbrique",
+            &[
+                (
+                    "test:outer",
+                    &["function test:inner", "say outer"],
+                ),
+                ("test:inner", &["return 7", "say jamais", "commande_inconnue"]),
+            ],
+            &[],
+        );
+        let (code, lines) = run_command_outcome(&mut app, "/debug function test:outer");
+        assert_eq!(code, 4, "outer + FunctionEntry + return + outer say: {}", text(&lines));
+        let trace = read_trace(&app, &dir);
+        assert!(trace.contains("    [C] function test:inner -> 0\n"), "{trace}");
+        assert!(trace.contains("    [F] test:inner size=3\n"), "{trace}");
+        assert!(trace.contains("        [C] return 7 -> 7\n"), "{trace}");
+        assert!(!trace.contains("jamais"), "/return coupe la fonction: {trace}");
+        assert!(trace.contains("    [C] say outer"), "l'appelant continue: {trace}");
+
+        // Commande inconnue : `[E]` à la profondeur +1, la suite continue.
+        let (mut app2, dir2) = debug_trace_app(
+            "erreur",
+            &[("test:err", &["commande_inconnue", "say apres"])],
+            &[],
+        );
+        let (code2, _) = run_command_outcome(&mut app2, "/debug function test:err");
+        assert_eq!(code2, 2);
+        let trace2 = read_trace(&app2, &dir2);
+        assert!(trace2.contains("        [E] "), "{trace2}");
+        assert!(trace2.contains("    [C] say apres"), "{trace2}");
+        let _ = std::fs::remove_dir_all(crate::saves::world_path(&dir));
+        let _ = std::fs::remove_dir_all(crate::saves::world_path(&dir2));
+    }
+
+    /// `/debug function #tag` : plusieurs fonctions tracées dans l'ordre,
+    /// message de succès « multiple » ; fonction inconnue → erreur Vanilla.
+    #[test]
+    fn debug_function_tag_et_fonction_inconnue() {
+        let (mut app, dir) = debug_trace_app(
+            "tag",
+            &[("test:a", &["say a"]), ("test:b", &["say b"])],
+            &[("test:groupe", &["test:a", "test:b"])],
+        );
+        let (code, lines) = run_command_outcome(&mut app, "/debug function #test:groupe");
+        assert_eq!(code, 2);
+        let msg_line = plain(&lines[0]);
+        assert!(
+            msg_line.starts_with("Traced 2 command(s) from 2 functions to output file debug-trace-"),
+            "{msg_line}"
+        );
+        let trace = read_trace(&app, &dir);
+        let a = trace.find("test:a\n").expect("en-tête a");
+        let b = trace.find("test:b\n").expect("en-tête b");
+        assert!(a < b, "ordre des fonctions du tag: {trace}");
+        assert!(trace.contains("[C] say a"));
+        assert!(trace.contains("[C] say b"));
+        let _ = std::fs::remove_dir_all(crate::saves::world_path(&dir));
+
+        let lines = run_command(&mut app, "/debug function test:absente");
+        assert_eq!(plain(&lines[0]), "Unknown function test:absente");
+        let lines = run_command(&mut app, "/debug function #test:absent");
+        assert_eq!(plain(&lines[0]), "Unknown function tag 'test:absent'");
+    }
+
+    /// `/debug function` imbriqué dans une trace : `noRecursion` rapporté au
+    /// traceur, la fonction n'est pas exécutée.
+    #[test]
+    fn debug_function_imbrique_rapporte_no_recursion() {
+        let (mut app, dir) = debug_trace_app(
+            "recursion",
+            &[
+                ("test:outer", &["debug function test:inner", "say apres"]),
+                ("test:inner", &["say interdit"]),
+            ],
+            &[],
+        );
+        let (code, _) = run_command_outcome(&mut app, "/debug function test:outer");
+        assert_eq!(code, 2);
+        let trace = read_trace(&app, &dir);
+        assert!(
+            trace.contains("[E] Can't trace from inside of function"),
+            "{trace}"
+        );
+        assert!(!trace.contains("interdit"), "{trace}");
+        assert!(trace.contains("[C] say apres"), "{trace}");
+        let _ = std::fs::remove_dir_all(crate::saves::world_path(&dir));
     }
 
     /// `/locate structure` : erreur Vanilla pour un identifiant inconnu et

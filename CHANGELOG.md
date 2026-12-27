@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Commandes : `/debug function` (trace synchrone des fonctions avec `DebugCommand.Tracer`)
+- **`/debug function <nom|#tag>`** (`command/commands.rs`) : exécute les
+  fonctions d'un data pack **synchroniquement** en écrivant une trace
+  `debug/debug-trace-<horodatage>.txt` au format Vanilla (`Tracer` /
+  `TraceCallbacks`) : `[C] <commande>`, ` -> <résultat>` sur la même ligne,
+  `[R = <résultat>] <commande>` quand un message `[M] …` a coupé la ligne
+  (retour de commande/succès), `[F] <id> size=<n>` pour un `/function`
+  imbriqué différé (`delayFunctionCall`), `[E] <message>` à la profondeur +1
+  sans interrompre la suite. `/return` abandonne la profondeur courante sans
+  toucher à l'appelant ; un `/debug function` imbriqué rapporte
+  `commands.debug.function.noRecursion` au traceur ; erreurs de fonction/tag
+  inconnus identiques à `/function` ; messages et code de retour Vanilla
+  (`commands.debug.function.success.single|multiple`, nombre de commandes
+  exécutées, `FunctionEntry` imbriqué compté comme dans
+  `ExecutionContext.runTopCommand`).
+- **Écarts documentés** : dossier `saves/<monde>/debug/` (ou `saves/debug/`)
+  au lieu de la racine serveur ; trace tamponnée en mémoire puis écrite en
+  fin d'exécution plutôt qu'en flux `PrintWriter`.
+- **Tests** : `command::commands::tests` **113 passés**, dont
+  `debug_function_trace_une_fonction_synchroniquement`,
+  `debug_function_imbrication_erreurs_et_return`,
+  `debug_function_tag_et_fonction_inconnue`,
+  `debug_function_imbrique_rapporte_no_recursion`.
+
 ### Rendu : chaîne complète des gouttes `DripParticle` et sons locaux
 - **Particules `DripParticle`** (`render/particles.rs`) : les gouttes
   suspendues (`DrippingWater`, `DrippingDripstoneWater`,
