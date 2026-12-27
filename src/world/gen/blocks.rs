@@ -240,8 +240,12 @@ pub fn surface_block_fallback(name: &str) -> Option<u16> {
 
 /// Vrai si le bloc est un fluide (`water`, `lava`, ou tout fluide Prismarine).
 /// Repli sans données : eau/lave connues par leurs IDs.
+///
+/// `minecraft_data::is_fluid` ne reconnaît que les noms `water`/`lava`, qui
+/// correspondent exactement à `BLOCK_WATER`/`BLOCK_LAVA` (IDs Prismarine) : la
+/// comparaison directe évite une lecture de nom par voxel dans les boucles
+/// chaudes (`buildSurface`, `applyCarvers`, prédicats worldgen).
+#[inline]
 pub fn is_fluid_block(block: u16) -> bool {
-    block == BLOCK_WATER
-        || block == BLOCK_LAVA
-        || (crate::minecraft_data::block_count() > 0 && crate::minecraft_data::is_fluid(block))
+    block == BLOCK_WATER || block == BLOCK_LAVA
 }

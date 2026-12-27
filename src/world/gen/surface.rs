@@ -1001,6 +1001,21 @@ fn is_stone_state(state: u16) -> bool {
     !is_air_state(state) && !is_fluid_state(state)
 }
 
+/// Variante sur l'ID de **bloc** (table `palette_blocks`) de `is_air_state` :
+/// air et ses variantes `cave_air`/`void_air` (IDs résolus une fois).
+#[inline]
+fn is_air_block_gen(block: u16) -> bool {
+    if block == BLOCK_AIR || block == 0 {
+        return true;
+    }
+    static AIR_BLOCKS: std::sync::OnceLock<[u16; 3]> = std::sync::OnceLock::new();
+    let ids = AIR_BLOCKS.get_or_init(|| {
+        let look = |name: &str| crate::minecraft_data::id_by_name(name).unwrap_or(u16::MAX);
+        [look("air"), look("cave_air"), look("void_air")]
+    });
+    block == ids[0] || block == ids[1] || block == ids[2]
+}
+
 /// `SurfaceSystem.buildSurface(randomState, biomeManager, registry, legacy,
 /// context, chunk, noiseChunk, rule)` — boucle 16×16 des colonnes, puis
 /// application de l'arbre sur les blocs `defaultBlock`.
@@ -1050,11 +1065,14 @@ pub fn build_surface(
             let mut y = l1;
             while y >= min_y {
                 let ly = (y - min_y) as usize;
-                let state = chunk.get_state(k, ly, l);
-                if is_air_state(state) {
+                // Lecture groupée état + bloc : les tests air/fluide/pierre se
+                // font sur l'ID de bloc (table dense), sans `block_of_state` ni
+                // comparaison de noms de blocs par voxel.
+                let (state, block) = chunk.state_and_block_in_bounds(k, ly, l);
+                if is_air_block_gen(block) {
                     stone_depth_above = 0;
                     water_height = i32::MIN;
-                } else if is_fluid_state(state) {
+                } else if is_fluid_block(block) {
                     if water_height == i32::MIN {
                         water_height = y + 1;
                     }
@@ -1064,11 +1082,11 @@ pub fn build_surface(
                         let mut j3 = y - 1;
                         loop {
                             let below = if j3 >= min_y {
-                                chunk.get_state(k, (j3 - min_y) as usize, l)
+                                chunk.block_in_bounds(k, (j3 - min_y) as usize, l)
                             } else {
                                 BLOCK_AIR
                             };
-                            if !is_stone_state(below) || j3 <= min_y - 1 {
+                            if is_air_block_gen(below) || is_fluid_block(below) || j3 <= min_y - 1 {
                                 k2 = j3 + 1;
                                 break;
                             }

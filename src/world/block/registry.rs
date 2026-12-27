@@ -22,6 +22,10 @@ struct StateRegistry {
     block_of_state: Vec<u16>,
     /// état → propriétés (nom, valeur), dans l'ordre de `blocks.json`.
     props_of_state: Vec<Vec<(String, String)>>,
+    /// bloc → état par défaut (`UNKNOWN_BLOCK` = bloc absent). Table dense
+    /// pour `default_state` (chemin chaud de la génération : un appel par voxel
+    /// non-air).
+    default_state_of_block: Vec<u16>,
     /// bloc → définition complète de ses états.
     blocks_by_id: Vec<Option<BlockStatesDef>>,
     /// Nombre d'états couverts (maxStateId + 1).
@@ -51,6 +55,7 @@ pub fn install(blocks: Vec<BlockStatesDef>) -> bool {
     let mut reg = StateRegistry {
         block_of_state: vec![UNKNOWN_BLOCK; max_state + 1],
         props_of_state: vec![Vec::new(); max_state + 1],
+        default_state_of_block: vec![UNKNOWN_BLOCK; max_block + 1],
         blocks_by_id: (0..=max_block).map(|_| None).collect(),
         state_count: max_state + 1,
     };
@@ -64,6 +69,9 @@ pub fn install(blocks: Vec<BlockStatesDef>) -> bool {
             if let Some(slot) = reg.props_of_state.get_mut(i) {
                 *slot = def.decode(state as u16);
             }
+        }
+        if let Some(slot) = reg.default_state_of_block.get_mut(def.block_id as usize) {
+            *slot = def.default_state;
         }
         if let Some(slot) = reg.blocks_by_id.get_mut(def.block_id as usize) {
             *slot = Some(def);
@@ -116,12 +124,13 @@ pub fn block_of_state(state: u16) -> u16 {
 ///
 /// Bloc inconnu ou registre absent → l'ID de bloc est renvoyé tel quel.
 pub fn default_state(block_id: u16) -> u16 {
-    REGISTRY
+    match REGISTRY
         .get()
-        .and_then(|r| r.blocks_by_id.get(block_id as usize))
-        .and_then(|def| def.as_ref())
-        .map(|def| def.default_state)
-        .unwrap_or(block_id)
+        .and_then(|r| r.default_state_of_block.get(block_id as usize))
+    {
+        Some(&state) if state != UNKNOWN_BLOCK => state,
+        _ => block_id,
+    }
 }
 
 /// État du bloc `block_id` avec les propriétés demandées appliquées **par
@@ -227,6 +236,11 @@ pub fn state_name(state: u16) -> String {
 
 /// Vrai si l'état est de l'air (`air`, `cave_air`, `void_air`).
 pub fn is_air_state(state: u16) -> bool {
+    // État d'air historique (`BLOCK_AIR` = 0, état par défaut 0) : cas le plus
+    // fréquent des balayages de surface, sans passer par le registre.
+    if state == 0 {
+        return true;
+    }
     let block = block_of_state(state);
     block == crate::world::chunk::BLOCK_AIR
         || matches!(

@@ -1256,9 +1256,21 @@ impl OverworldGenerator {
                                 };
                                 // IDs de **blocs** (aquifère/filons), convertis en
                                 // états par défaut à l'écriture.
-                                let block = nc
-                                    .state_from_density(p, density)
-                                    .unwrap_or(self.default_block);
+                                // Densité positive : l'aquifère renvoie `None`
+                                // pour toutes ses implémentations (le drapeau
+                                // `should_schedule_fluid_update` est remis à
+                                // faux, sans autre effet) → seul le filon de
+                                // minerai est consulté, sans dispatch dynamique
+                                // ni sélection d'aquifère.
+                                let block = if density > 0.0 {
+                                    nc.ore_veinifier
+                                        .as_ref()
+                                        .and_then(|veins| veins.compute(p))
+                                        .unwrap_or(self.default_block)
+                                } else {
+                                    nc.state_from_density(p, density)
+                                        .unwrap_or(self.default_block)
+                                };
                                 let block =
                                     self.apply_vertical_gradients(block, block_x, block_y, block_z);
                                 if block != BLOCK_AIR {

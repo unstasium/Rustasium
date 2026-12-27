@@ -885,7 +885,10 @@ pub fn apply_carvers(
             let cz = chunk_pos.1 + k;
             let min_x = cx * 16;
             let min_z = cz * 16;
-            let biome = generator.biome_at_quart(min_x >> 2, 0, min_z >> 2);
+            // `biome_at_quart_cached` : mêmes valeurs que `biome_at_quart`,
+            // cache thread-local mutualisé avec surface/décoration (les 17×17
+            // quarts voisins se recoupent d'un chunk à l'autre).
+            let biome = generator.biome_at_quart_cached(min_x >> 2, 0, min_z >> 2);
             let carvers = generator.carvers_of_biome(biome);
             let mut l = 0i64;
             for carver_name in carvers {

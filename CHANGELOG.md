@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### Moteur worldgen : génération de terrain accélérée (veines hors plage, biomes de carvers en cache, surface sans recherche de noms)
+- **Veines de minerai** (`world/gen/ore_veinifier.rs`) : garde de plage
+  équivalente à Java (`cuivre y ∈ [0, 50]`, `fer y ∈ [-60, -8]`) — hors de
+  `[-60, 50]`, `compute` renvoie `None` sans évaluer `vein_toggle` (71 % du
+  monde vertical).
+- **Boucle `fillFromNoise`** (`world/gen/chunk_gen.rs`) : quand la densité est
+  positive, l'aquifère renvoie toujours `None` (`should_schedule_fluid_update`
+  remis à faux sans autre effet) ; le remplissage consulte directement
+  `ore_veinifier` sans dispatch dynamique ni sélection d'aquifère.
+- **Biomes des carvers** (`world/gen/carver.rs`) : `apply_carvers` lit les
+  biomes des 17×17 chunks voisins via `biome_at_quart_cached` (cache
+  thread-local, mêmes valeurs, recoupement entre chunks) au lieu de recalculer
+  le multi-noise 289 fois par chunk.
+- **Surface `buildSurface`** (`world/gen/surface.rs`) : lecture groupée
+  état + bloc (`state_and_block_in_bounds`) et tests air/fluide/pierre sur
+  l'ID de bloc (table de palette), sans `block_of_state` ni comparaison de noms
+  par voxel ; `is_fluid_block` (`world/gen/blocks.rs`) se réduit aux IDs
+  `water`/`lava` (équivalent exact de `minecraft_data::is_fluid`).
+- **Registre d'états** (`world/block/registry.rs`) : table dense
+  `default_state_of_block` pour `default_state` (un appel par voxel non-air
+  en génération) et raccourci `state == 0` dans `is_air_state`.
+- **Mesure reproductible** (`world::gen::tests_structures::structures_performance`,
+  16 chunks graine 42, même machine, profil test) : terrain + structures
+  **15,20 ms/chunk → 13,86–13,87 ms/chunk** (≈ −9 %), sur la base du wave
+  précédent à 15,20 ms/chunk.
+- **Tests** : `world::gen::tests_structures::` **46 passés** (dont
+  `structures_performance`), `world::gen::tests_surface::` **14 passés**
+  (1 ignoré), `world::gen::tests_chunk::` **18 passés**,
+  `world::gen::tests::` **21 passés**, `world::block::registry::` **7 passés**.
+
+
 ### Rendu : particules `SCULK_CHARGE`/`SCULK_CHARGE_POP`, `SONIC_BOOM` et `EGG_CRACK` (événements 3006/3009 et rotation des quads)
 - **Particules sculk** (`render/particles.rs`) : ajout de
   `ParticleKind::SculkCharge { roll_bits }` (`SculkChargeParticle` : friction

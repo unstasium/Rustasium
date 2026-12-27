@@ -92,6 +92,14 @@ impl OreVeinifier {
     /// `OreVeinifier.create(...)` appliqué à un point du chunk courant.
     /// `None` = pas de filon (le bloc reste le bloc par défaut).
     pub fn compute(&self, p: Point) -> Option<u16> {
+        // Garde de plage équivalente à Java : cuivre y ∈ [0, 50], fer
+        // y ∈ [-60, -8]. Hors de [-60, 50], `k >= 0 && j >= 0` est faux pour
+        // les deux types quel que soit le signe de `vein_toggle`, donc le
+        // résultat est `None` sans consommer d'aléa. Évite l'évaluation du
+        // bruit `vein_toggle` (71 % du monde vertical).
+        if !(-60..=50).contains(&p.y) {
+            return None;
+        }
         let d0 = self.vein_toggle.compute_ctx(p, true);
         let i = p.y;
         let vein_type = if d0 > 0.0 {
