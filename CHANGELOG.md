@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur éditions de blocs : chemin chaud de `set_state_world` accéléré
+- **`set_state_world_no_update` / `mark_block_sections_dirty`**
+  (`world/world.rs`) : les IDs spéciaux consultés à chaque édition
+  (`lightning_rod`, `lodestone`, `end_gateway`, `end_portal`) sont résolus une
+  fois dans `OnceLock` (fin des `id_by_name` / `block_name` par édition) ;
+  `dirty_sections` passe sur `ChunkHasher` (`SectionSet` FxHash au lieu du
+  SipHash par défaut, avec `write_u8` dédié) ; `light_props_differ` n'est
+  évalué qu'une fois ; la liste des voisins sales et les fenêtres de runs
+  utilisent des tableaux fixes sur la pile (fin des `Vec` par édition) ;
+  `touch_chunk_dirty` verrouille le chunk sans cloner l'`Arc`.
+- **Mesure reproductible** (`world::world::tests::bench_set_state_world`,
+  `--ignored`, 200 000 éditions pierre ↔ terre dans un chunk éclairé, profil
+  test) : édition intérieure **168 → 59 ns** (≈ ×2,8), édition en bord de chunk
+  **406 → 140 ns** (≈ ×2,9).
+- **Tests** : `world::world::tests` **45 passés** (5 ignorés),
+  `world::chunk::` **30 passés** (2 ignorés), `physics::collision::tests`
+  **21 passés** (1 ignoré), `world::tick::tests` **20 passés** (1 ignoré).
+
 ### Moteur chargement : `Chunk::from_states` en une seule passe
 - **Import Anvil** (`world/chunk.rs`) : `Chunk::from_states` construisait la
   palette en un premier parcours de 98 304 états puis refaisait un second

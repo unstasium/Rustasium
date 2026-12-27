@@ -63,6 +63,11 @@ impl Hasher for ChunkHasher {
     }
 
     #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
     fn write_usize(&mut self, i: usize) {
         self.add(i as u64);
     }
@@ -71,6 +76,46 @@ impl Hasher for ChunkHasher {
 /// Table `World::chunks` (`ChunkHasher` au lieu du SipHash par défaut).
 pub type ChunkMap =
     HashMap<ChunkKey, Arc<Mutex<Chunk>>, BuildHasherDefault<ChunkHasher>>;
+
+/// Ensemble de sections sales à re-mailler (`ChunkHasher` également : une
+/// édition insère jusqu'à quatre sections, et SipHash coûtait une part
+/// notable du chemin chaud de `set_state_world_no_update`).
+pub type SectionSet =
+    HashSet<SectionKey, BuildHasherDefault<ChunkHasher>>;
+
+/// IDs de blocs particuliers consultés à chaque édition (`set_state_world`).
+#[derive(Clone, Copy)]
+struct SpecialBlockIds {
+    lightning_rod: u16,
+    lodestone: u16,
+    end_gateway: u16,
+    end_portal: u16,
+}
+
+/// Résout (une seule fois, registre installé) les IDs de `lightning_rod`,
+/// `lodestone`, `end_gateway` et `end_portal` pour éviter `id_by_name` et les
+/// comparaisons de noms à chaque édition de bloc. Tant que le registre n'est
+/// pas installé, renvoie les mêmes replis que le chemin historique.
+#[inline]
+fn special_block_ids() -> SpecialBlockIds {
+    if !crate::world::block::is_installed() {
+        return SpecialBlockIds {
+            lightning_rod: u16::MAX,
+            lodestone: u16::MAX,
+            end_gateway: crate::world::block::portal::end_gateway_block_id(),
+            end_portal: crate::world::block::portal::end_portal_block_id(),
+        };
+    }
+    static IDS: std::sync::OnceLock<SpecialBlockIds> = std::sync::OnceLock::new();
+    *IDS.get_or_init(|| SpecialBlockIds {
+        lightning_rod: crate::minecraft_data::id_by_name("lightning_rod").unwrap_or(u16::MAX),
+        lodestone: crate::minecraft_data::id_by_name("lodestone").unwrap_or(u16::MAX),
+        end_gateway: crate::minecraft_data::id_by_name("end_gateway")
+            .unwrap_or(crate::world::gen::blocks::BLOCK_END_GATEWAY),
+        end_portal: crate::minecraft_data::id_by_name("end_portal")
+            .unwrap_or(crate::world::gen::blocks::BLOCK_END_PORTAL),
+    })
+}
 
 /// Taille verticale d'une section de rendu/mesh.
 pub const SECTION_SIZE: usize = 16;
@@ -421,7 +466,7 @@ pub struct World {
     /// de la zone à chaque frame, même au repos.
     pub(crate) meshed_chunks: HashSet<ChunkKey>,
     /// Sections touchées par une édition, à envoyer à l'AsyncMesher.
-    pub dirty_sections: HashSet<SectionKey>,
+    pub dirty_sections: SectionSet,
     pub render_distance: i32,
     /// Chunks **au-delà** de la distance de rendu conservés/générés pour que le
     /// streaming se fasse hors champ. Ils ne sont ni maillés ni dessinés tant
@@ -923,7 +968,7 @@ impl World {
             lod_revisions: HashMap::new(),
             meshed_sections: HashSet::new(),
             meshed_chunks: HashSet::new(),
-            dirty_sections: HashSet::new(),
+            dirty_sections: SectionSet::default(),
             render_distance: RENDER_DISTANCE,
             stream_margin: 0,
             border_collision: None,
@@ -2667,14 +2712,17 @@ impl World {
             let old_block = crate::world::block::block_of_state(old_state);
             let new_block = crate::world::block::block_of_state(state);
             if old_block != new_block {
-                let gateway = crate::world::block::portal::end_gateway_block_id();
+                // IDs spéciaux résolus une seule fois (évite `id_by_name` et
+                // les comparaisons de noms `block_name` sur chaque édition).
+                let special = special_block_ids();
+                let gateway = special.end_gateway;
                 if new_block == gateway {
                     self.end_gateways.entry((x, y, z)).or_default();
                 } else if old_block == gateway {
                     self.end_gateways.remove(&(x, y, z));
                 }
                 // Index des chunks à portail/passerelle de l'End (rendu).
-                let portal = crate::world::block::portal::end_portal_block_id();
+                let portal = special.end_portal;
                 let old_portal = old_block == portal || old_block == gateway;
                 let new_portal = new_block == portal || new_block == gateway;
                 if old_portal || new_portal {
@@ -2698,8 +2746,8 @@ impl World {
                 // `PoiTypes` (`ServerLevel.onBlockStateChange`) pour que
                 // `findLightningRod` (`entity::lightning`) voie les paratonnerres
                 // posés/cassés par le joueur ou les structures.
-                let old_rod = crate::minecraft_data::block_name(old_block) == "lightning_rod";
-                let new_rod = crate::minecraft_data::block_name(new_block) == "lightning_rod";
+                let old_rod = old_block == special.lightning_rod;
+                let new_rod = new_block == special.lightning_rod;
                 if new_rod && !old_rod {
                     let pos = crate::world::gen::feature::Pos::new(x, y, z);
                     if !self.pois.contains(pos) {
@@ -2718,10 +2766,8 @@ impl World {
                 // `LodestoneBlock` : POI `LODESTONE` créé/retiré
                 // (`PoiTypes`, `CompassItem.inventoryTick` consulte
                 // `PoiManager.existsAtPosition`).
-                let old_lodestone =
-                    crate::minecraft_data::block_name(old_block) == "lodestone";
-                let new_lodestone =
-                    crate::minecraft_data::block_name(new_block) == "lodestone";
+                let old_lodestone = old_block == special.lodestone;
+                let new_lodestone = new_block == special.lodestone;
                 if new_lodestone && !old_lodestone {
                     let pos = crate::world::gen::feature::Pos::new(x, y, z);
                     if !self.pois.contains(pos) {
@@ -2741,7 +2787,8 @@ impl World {
         }
 
         // Lumière : mise à jour incrémentale (aucun recalcul complet).
-        if light_ready && crate::world::chunk::light::light_props_differ(old_state, state) {
+        let light_diff = crate::world::chunk::light::light_props_differ(old_state, state);
+        if light_ready && light_diff {
             self.update_light_on_edit(x, y, z, old_state, state);
             // La lumière est de nouveau exacte : `Chunk::set_state` avait posé
             // `light_stale`, l'incrémental l'a résorbé.
@@ -2750,7 +2797,7 @@ impl World {
                     chunk.clear_light_stale();
                 }
             }
-        } else if crate::world::chunk::light::light_props_differ(old_state, state) {
+        } else if light_diff {
             // Chunk pas encore éclairé : le recalcul complet à venir
             // (`flush_light`) prendra l'édition en compte. On connaît la clé
             // éditée, inutile de rescanner tout le monde.
@@ -2761,28 +2808,34 @@ impl World {
         // de l'AsyncMesher comparent cette révision et rejettent un mesh périmé.
         self.edit_revision.fetch_add(1, Ordering::SeqCst);
 
-        // Voisins dont le maillage dépend de cette édition.
-        let mut affected: Vec<ChunkKey> = Vec::with_capacity(5);
+        // Voisins dont le maillage dépend de cette édition (pile fixe : aucune
+        // allocation sur le chemin chaud d'une édition intérieure).
+        let mut affected: [ChunkKey; 5] = [(0, 0); 5];
+        let mut affected_len = 0usize;
+        let mut push_affected = |key: ChunkKey| {
+            affected[affected_len] = key;
+            affected_len += 1;
+        };
         if lx == 0 {
-            affected.push((chunk_x - 1, chunk_z));
+            push_affected((chunk_x - 1, chunk_z));
         }
         if lx == CHUNK_SIZE_X - 1 {
-            affected.push((chunk_x + 1, chunk_z));
+            push_affected((chunk_x + 1, chunk_z));
         }
         if lz == 0 {
-            affected.push((chunk_x, chunk_z - 1));
+            push_affected((chunk_x, chunk_z - 1));
         }
         if lz == CHUNK_SIZE_Z - 1 {
-            affected.push((chunk_x, chunk_z + 1));
+            push_affected((chunk_x, chunk_z + 1));
         }
         let on_x_edge = lx == 0 || lx == CHUNK_SIZE_X - 1;
         let on_z_edge = lz == 0 || lz == CHUNK_SIZE_Z - 1;
         if on_x_edge && on_z_edge {
             let dx = if lx == 0 { -1 } else { 1 };
             let dz = if lz == 0 { -1 } else { 1 };
-            affected.push((chunk_x + dx, chunk_z + dz));
+            push_affected((chunk_x + dx, chunk_z + dz));
         }
-        for key in affected {
+        for &key in &affected[..affected_len] {
             self.touch_chunk_dirty(key);
         }
         self.mark_block_sections_dirty(x, y, z);
@@ -2792,7 +2845,7 @@ impl World {
     /// Marque un chunk chargé comme sale (verrou bref, un seul chunk à la fois :
     /// jamais deux verrous tenus simultanément, cf. [`World::neighbor_borders`]).
     pub(crate) fn touch_chunk_dirty(&mut self, key: ChunkKey) {
-        if let Some(chunk_arc) = self.chunks.get(&key).cloned() {
+        if let Some(chunk_arc) = self.chunks.get(&key) {
             if let Ok(mut chunk) = chunk_arc.lock() {
                 chunk.dirty = true;
             }
@@ -3824,14 +3877,17 @@ impl World {
         // le bloc (face/AO), on la marque également.
         let run = crate::world::mesher::RUN_SECTIONS;
         let window = base.sy as usize / run;
-        let mut windows = vec![window];
+        let mut windows = [window; 3];
+        let mut window_count = 1usize;
         if base.sy as usize % run == 0 && window > 0 {
-            windows.push(window - 1);
+            windows[window_count] = window - 1;
+            window_count += 1;
         }
         if base.sy as usize % run == run - 1 {
-            windows.push(window + 1);
+            windows[window_count] = window + 1;
+            window_count += 1;
         }
-        for win in windows {
+        for &win in &windows[..window_count] {
             let first = win * run;
             for sy in first..(first + run).min(SECTION_COUNT) {
                 for &dx in x_edges {
@@ -6603,6 +6659,46 @@ mod tests {
                 "position ({x},{y},{z})"
             );
         }
+    }
+
+    /// **Bench (ignoré)** : coût d'une édition de bloc intérieure
+    /// (`set_state_world_no_update`, pierre ↔ terre, même propriétés de
+    /// lumière, chunk éclairé) — point de passage de la décoration worldgen,
+    /// des fluides et de `/setblock`.
+    /// `cargo test --bin minecraft_rs --profile test bench_set_state_world -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_set_state_world() {
+        assert!(crate::minecraft_data::init());
+        let stone = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("stone").unwrap(),
+        );
+        let dirt = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("dirt").unwrap(),
+        );
+        let mut world = World::with_seed(42);
+        world.get_or_create_chunk(0, 0);
+        world.flush_light();
+        // Réchauffe les tables paresseuses (lumière, portails, POI…).
+        world.set_state_world_no_update(8, 100, 8, stone);
+        let n = 200_000usize;
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            world.set_state_world_no_update(8, 100, 8, if i % 2 == 0 { dirt } else { stone });
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        // Bords de chunk (marquage des voisins) inclus dans une 2ᵉ mesure.
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            world.set_state_world_no_update(0, 100, 0, if i % 2 == 0 { dirt } else { stone });
+        }
+        let ms_border = t.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[SET-STATE] {n} éditions intérieures : {ms:.2} ms ({:.0} ns/édition), bords : {ms_border:.2} ms ({:.0} ns/édition)",
+            ms * 1e6 / n as f64,
+            ms_border * 1e6 / n as f64,
+        );
+        assert_eq!(world.get_state_world(8, 100, 8), if n % 2 == 0 { stone } else { dirt });
     }
 
     /// **Bench (ignoré)** : accès `get_state_world` / `get_block_world` sur
