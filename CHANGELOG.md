@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Entités : explosion complète du creeper et allumage au briquet/charge de feu
+- **Explosion Vanilla** (`entity/mob.rs`, `app/mobs.rs`) : `Creeper.explodeCreeper`
+  publie une `CreeperExplosionRequest` (position + rayon `explosionRadius ×
+  (isPowered ? 2 : 1)`) au lieu de ne blesser que le joueur. `update_mobs`
+  déclenche le moteur `explosion` commun (TNT/boules de feu) : destruction des
+  blocs et butin sous `mobGriefing` (sinon `KEEP`), règle
+  `mobExplosionDropDecay`, dégâts et recul des entités publiées (joueur et
+  autres mobs, avec occlusion `getSeenPercent`), particules et
+  `getIndirectSourceEntity` = creeper pour les TNT en chaîne.
+- **Nuage persistant** : `Creeper.spawnLingeringCloud` — si le creeper porte
+  des effets actifs à l'explosion, un `AreaEffectCloud` (rayon 2,5, rayon par
+  utilisation −0,5, attente 10 ticks, durée `/ 2`, rayon par tick
+  `−rayon / durée`, effets copiés avec leur couleur/visibilité/instantanéité)
+  est poussé dans le registre `entity::boss` et tické par la boucle de jeu.
+- **Allumage** (`Creeper.mobInteract`, `#minecraft:creeper_igniters`) : clic
+  droit au briquet ou à la charge de feu sur un creeper → son d'utilisation,
+  pitch aléatoire Vanilla, `DATA_IS_IGNITED` (`ignited` NBT persisté) ;
+  briquet usé d'un point (pas en créatif), charge de feu consommée. Un creeper
+  allumé force `swellDir = 1` et explose même sans cible à portée.
+- **Tests** : `creeper_meche_1_5s_et_explosion` (requête, rayon, formule,
+  allumage), `creeper_explosion_blocs_degats_butin_et_nuage` (blocs détruits,
+  dégâts joueur, butin, nuage), `creeper_allumage_briquet_et_charge_de_feu` ;
+  13 tests `creeper` ciblés verts.
+
+
 ### Moteur : tampons réutilisables du pathfinding A* et requêtes ponctuelles sans allocation
 - **Tampons par thread** (`entity/pathfinding.rs`) : `SearchScratch` conserve
   entre deux recherches les tables `NodeMap` (`states`, `floors`, `infos`), le

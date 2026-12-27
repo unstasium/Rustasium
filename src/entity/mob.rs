@@ -133,9 +133,12 @@
 // Comportements signature (valeurs citées) :
 //   - **creeper** : mèche 30 ticks = 1.5 s (`maxSwell`, Creeper.java:50),
 //     explosion de rayon 3 (l. 51, 224-232) dès que la cible est à ≤ 3 blocs
-//     (`SwellGoal.canUse`, SwellGoal.java:21) ; dégâts par la formule
-//     d'`Explosion.java:186-198` (visibilité = 1, pas d'occlusion ni de
-//     destruction de blocs — documenté) ;
+//     (`SwellGoal.canUse`, SwellGoal.java:21) ou mèche allumée au briquet /
+//     charge de feu (`ignite`, `ignited` NBT) ; `explodeCreeper` publie une
+//     `CreeperExplosionRequest` que `app::mobs::update_mobs` résout par
+//     l'explosion Vanilla complète (blocs sous `mobGriefing`, butin, dégâts et
+//     recul des entités, particules) et le nuage persistant des effets actifs
+//     (`spawnLingeringCloud`) ;
 //   - **enderman** : téléportation aléatoire ±32 blocs
 //     (`EnderMan.teleport`, EnderMan.java:249-258 + `LivingEntity.randomTeleport`,
 //     l. 3030-3070), aggro après 5 ticks de regard (l. 485-489), téléportation
@@ -258,8 +261,9 @@
 // lisible à 20 Hz).
 //
 // `Mob::tick` retourne les **dégâts à infliger au joueur** (`Option<f32>`) —
-// mêlée (2-3), explosion du creeper (formule Vanilla), contact du slime
-// (taille) — que `app::mobs::update_mobs` somme.
+// mêlée (2-3), contact du slime (taille) — que `app::mobs::update_mobs` somme ;
+// l'explosion du creeper passe par `take_pending_creeper_explosion` et le
+// moteur `explosion` (comme le TNT et les boules de feu).
 //
 // Signature étendue par rapport à l'esquisse P5a (`tick(&mut self, world)` ) :
 // la cible joueur (`Option<&PlayerPhysics>`) est nécessaire à `LookAtPlayer`,
@@ -558,6 +562,17 @@ const CREEPER_ENGAGE_SQ: f32 = 9.0;
 /// Distance de désamorçage : cible à plus de 7 blocs (`d² > 49`,
 /// SwellGoal.java:40).
 const CREEPER_DISENGAGE_SQ: f32 = 49.0;
+
+/// Demande d'explosion d'un creeper (`Creeper.explodeCreeper`) produite par
+/// `SwellGoal.tick` et consommée par `app::mobs::update_mobs`, qui déclenche
+/// l'explosion Vanilla complète (blocs, butin, dégâts/recul des entités).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CreeperExplosionRequest {
+    /// Position des pieds du creeper (`getX/getY/getZ`).
+    pub position: Vector3<f32>,
+    /// Rayon effectif (`explosionRadius × (isPowered ? 2 : 1)`).
+    pub radius: f32,
+}
 
 // ── Phantom — `Phantom.java` ───────────────────────────────────────────────
 /// `Phantom.FLAP_DEGREES_PER_TICK` = 7.448451 (Phantom.java:44).
@@ -4713,6 +4728,11 @@ pub struct Mob {
     pub last_lightning_bolt: Option<i64>,
     /// `Creeper.explosionRadius` (Creeper.java:51, 103, 114-116).
     pub explosion_radius: f32,
+    /// `Creeper.DATA_IS_IGNITED` (`ignited` NBT, `ignite()`), 1.20.1 : force la
+    /// mèche à monter même sans cible proche.
+    pub creeper_ignited: bool,
+    /// Explosion demandée ce tick par `explodeCreeper` (consommée par l'app).
+    pub pending_creeper_explosion: Option<CreeperExplosionRequest>,
     /// Sons à jouer par l'app ce tick (`entity.creeper.primed`,
     /// `entity.phantom.swoop`, `entity.bee.pollinate`…).
     pub pending_mob_sounds: Vec<(&'static str, f32)>,
@@ -7625,6 +7645,8 @@ impl Mob {
             powered: false,
             last_lightning_bolt: None,
             explosion_radius: CREEPER_EXPLOSION_RADIUS,
+            creeper_ignited: false,
+            pending_creeper_explosion: None,
             world_thundering: false,
             world_do_mob_loot: true,
             panda_sneeze_pending: false,
@@ -11172,6 +11194,12 @@ impl Mob {
         // puis `tickRunningGoals(true)` (tick des buts actifs). La pose assise
         // est verrouillée par `SitWhenOrderedToGoal` (drapeaux MOVE|JUMP),
         // comme en Vanilla : les buts de regard et le ciblage continuent.
+        // `Creeper.tick` (Creeper.java:132-135) : un creeper allumé force
+        // `setSwellDir(1)` avant le tick des buts (la mèche monte même si la
+        // cible s'éloigne).
+        if self.kind == MobKind::Creeper && self.creeper_ignited {
+            self.ai.swell_dir = 1;
+        }
         let mut damage = self.tick_goal_selectors(
             world,
             in_water,
@@ -11181,8 +11209,12 @@ impl Mob {
             view,
         );
         // `Creeper.tick` (Creeper.java:132-140) : hors `SwellGoal`, la mèche
-        // redescend de 1/tick (`swell += swellDir`, dir = -1).
-        if self.kind == MobKind::Creeper && !self.ai.goal_is_active(Goal::Swell) {
+        // redescend de 1/tick (`swell += swellDir`, dir = -1). Un creeper
+        // allumé garde la mèche active via `SwellGoal.canUse`.
+        if self.kind == MobKind::Creeper
+            && !self.creeper_ignited
+            && !self.ai.goal_is_active(Goal::Swell)
+        {
             self.ai.swell = (self.ai.swell - 1).max(0);
             self.ai.swell_dir = -1;
         }
@@ -12095,6 +12127,19 @@ impl Mob {
     /// `Creeper.explodeCreeper`, Creeper.java:224-232).
     pub fn creeper_explosion_radius(&self) -> f32 {
         self.explosion_radius * if self.is_powered() { 2.0 } else { 1.0 }
+    }
+
+    /// `Creeper.ignite` (Creeper.java:263-265) : arme la mèche
+    /// (`DATA_IS_IGNITED`), sans cible à portée.
+    pub fn ignite_creeper(&mut self) {
+        if self.kind == MobKind::Creeper {
+            self.creeper_ignited = true;
+        }
+    }
+
+    /// Consomme la demande d'explosion du creeper produite par ce tick.
+    pub fn take_pending_creeper_explosion(&mut self) -> Option<CreeperExplosionRequest> {
+        self.pending_creeper_explosion.take()
     }
 
     /// `Phantom.getPhantomSize`/`setPhantomSize` (Phantom.java:78-89).
@@ -19660,9 +19705,12 @@ impl Mob {
         if self.kind == MobKind::Creeper {
             if self.ai.swell > 0 {
                 nbt.set("Fuse", Tag::Short(self.ai.swell as i16));
-                nbt.set("ignited", Tag::Byte((self.ai.swell_dir > 0) as i8));
             } else {
                 nbt.remove("Fuse");
+            }
+            if self.creeper_ignited {
+                nbt.set("ignited", Tag::Byte(1));
+            } else {
                 nbt.remove("ignited");
             }
             // `Creeper.addAdditionalSaveData` (Creeper.java:96-105) :
@@ -19861,14 +19909,11 @@ impl Mob {
             self.set_player_created(created);
         }
         if self.kind == MobKind::Creeper {
+            self.creeper_ignited =
+                raw.get("ignited").and_then(|t| t.as_i8()).unwrap_or(0) != 0;
             if let Some(fuse) = raw.get("Fuse").and_then(|t| t.as_i16()) {
                 self.ai.swell = (fuse as i32).clamp(0, CREEPER_MAX_SWELL);
-                self.ai.swell_dir = if raw.get("ignited").and_then(|t| t.as_i8()).unwrap_or(0) != 0
-                {
-                    1
-                } else {
-                    -1
-                };
+                self.ai.swell_dir = if self.creeper_ignited { 1 } else { -1 };
             }
             // `Creeper.readAdditionalSaveData` (Creeper.java:107-122).
             self.powered = raw.get("powered").and_then(|t| t.as_i8()).unwrap_or(0) != 0;
@@ -24903,7 +24948,7 @@ impl Mob {
         if self.kind != MobKind::Creeper {
             return false;
         }
-        if self.ai.swell_dir > 0 {
+        if self.creeper_ignited || self.ai.swell_dir > 0 {
             return true;
         }
         let d2 = match self.current_target_snapshot(view, player) {
@@ -28190,11 +28235,10 @@ impl Mob {
 
     /// `SwellGoal` (SwellGoal.java:19-47) + `Creeper.tick`
     /// (Creeper.java:124-148) : la mèche monte de +1/tick tant que la cible
-    /// est à ≤ 7 blocs (la ligne de vue n'est pas modélisée), redescend sinon ;
-    /// à `maxSwell` (30 ticks = 1.5 s) le creeper explose
-    /// (`explodeCreeper`, l. 224-232) : il meurt et le joueur subit les dégâts
-    /// d'`Explosion.java:186-198` dans le rayon 3 (visibilité = 1, pas de
-    /// destruction de blocs — documenté).
+    /// est à ≤ 7 blocs (la ligne de vue n'est pas modélisée), redescend sinon
+    /// (ou monte toujours si `creeper_ignited`) ; à `maxSwell` (30 ticks =
+    /// 1.5 s) le creeper meurt et publie une [`CreeperExplosionRequest`]
+    /// (`explodeCreeper`, l. 224-232) résolue par `app::mobs::update_mobs`.
     fn run_swell(
         &mut self,
         player: Option<&PlayerPhysics>,
@@ -28203,10 +28247,11 @@ impl Mob {
         if self.is_dead() {
             return None; // explosion déjà déclenchée (le creeper est retiré par l'app)
         }
-        let target_in_range = self
-            .current_target_snapshot(view, player)
-            .map(|t| (t.position - self.position).magnitude2() <= CREEPER_DISENGAGE_SQ)
-            .unwrap_or(false);
+        let target_in_range = self.creeper_ignited
+            || self
+                .current_target_snapshot(view, player)
+                .map(|t| (t.position - self.position).magnitude2() <= CREEPER_DISENGAGE_SQ)
+                .unwrap_or(false);
         self.ai.swell_dir = if target_in_range { 1 } else { -1 };
         // `Creeper.tick` (Creeper.java:132-135) : `swell == 0` et direction
         // positive → `CREEPER_PRIMED` (volume 1.0, pitch 0.5).
@@ -28221,8 +28266,16 @@ impl Mob {
             // prochain `update_mobs` (`death_time` déjà à 20). Le rayon vaut
             // `explosionRadius × (isPowered ? 2 : 1)` (l. 226-228).
             self.death_time = DEATH_TICKS;
-            let radius = self.creeper_explosion_radius();
-            return player.map(|p| behaviors::explosion_damage(self.position, p, radius));
+            // `Creeper.explodeCreeper` (Creeper.java:224-232) : `level.explode`
+            // côté serveur. L'explosion Vanilla complète (blocs, butin,
+            // dégâts/recul des entités publiées, particules) est déclenchée
+            // par `app::mobs::update_mobs` à partir de cette demande.
+            if self.pending_creeper_explosion.is_none() {
+                self.pending_creeper_explosion = Some(CreeperExplosionRequest {
+                    position: self.position,
+                    radius: self.creeper_explosion_radius(),
+                });
+            }
         }
         None
     }
@@ -32596,24 +32649,48 @@ mod tests {
     // ── Comportements signature (P5d) ───────────────────────────────────────
 
     /// **Creeper** : mèche de 30 ticks (1.5 s, Creeper.java:50) déclenchée à
-    /// ≤ 3 blocs (SwellGoal.java:21), explosion de rayon 3 aux dégâts
-    /// d'`Explosion.java:186-198` ; le creeper meurt.
+    /// ≤ 3 blocs (SwellGoal.java:21), demande d'explosion de rayon 3 au tick
+    /// 29 (`explodeCreeper`, Creeper.java:224-232) ; le creeper meurt.
     #[test]
     fn creeper_meche_1_5s_et_explosion() {
+        assert!(crate::minecraft_data::init(), "données requises");
         let mut world = flat_world();
         let mut mob = spawn(MobKind::Creeper, 8.5, 300.0, 8.5);
         let player = player_at(10.0, 300.0, 8.5); // 1.5 bloc : dans le rayon 3
-        let mut hits: Vec<(i32, f32)> = Vec::new();
+        let mut ticks: Vec<i32> = Vec::new();
+        let mut request = None;
         for tick in 0..40 {
-            if let Some(dmg) = mob.tick(&mut world, Some(&player)) {
-                hits.push((tick, dmg));
+            assert_eq!(mob.tick(&mut world, Some(&player)), None);
+            if let Some(req) = mob.take_pending_creeper_explosion() {
+                ticks.push(tick);
+                request = Some(req);
             }
         }
-        assert_eq!(hits.len(), 1, "une seule explosion : {hits:?}");
-        assert_eq!(hits[0].0, CREEPER_MAX_SWELL - 1, "mèche 30 ticks (1.5 s)");
-        // Formule d'explosion : d = 1.5, d12 = 1.5/6 = 0.25, d10 = 0.75
-        // → (0.75² + 0.75)/2 × 42 + 1 = 28.58 → 28.
-        assert_eq!(hits[0].1, 28.0, "dégâts d'explosion Vanilla");
+        assert_eq!(ticks, vec![CREEPER_MAX_SWELL - 1], "mèche 30 ticks (1.5 s)");
+        let request = request.expect("explosion demandée");
+        assert_eq!(request.radius, 3.0);
+        assert_eq!(request.position, Vector3::new(8.5, 300.0, 8.5));
+        // Formule d'explosion : d = 1.5, d12 = 0.25, d10 = 0.75 × visibilité
+        // (`getSeenPercent`) → au plus (0.75² + 0.75)/2 × 42 + 1 = 28.58 → 28.
+        let target = crate::world::block_entity::explosion::ExplosionTarget {
+            target: crate::world::block_entity::explosion::DamageTarget::Player,
+            position: [10.0, 300.0, 8.5],
+            eye_height: 1.62,
+            aabb_min: [9.7, 300.0, 8.2],
+            aabb_max: [10.3, 301.8, 8.8],
+        };
+        let dmg = crate::world::block_entity::explosion::damage_for_target(
+            &world,
+            [8.5, 300.0, 8.5],
+            request.radius,
+            &target,
+        )
+        .expect("cible dans le rayon");
+        assert!(
+            dmg.damage > 0.0 && dmg.damage <= 28.0,
+            "dégâts d'explosion Vanilla : {}",
+            dmg.damage
+        );
         assert!(mob.is_dead(), "le creeper meurt en explosant");
         assert_eq!(mob.ai.swell, CREEPER_MAX_SWELL);
 
@@ -32633,6 +32710,21 @@ mod tests {
         }
         assert_eq!(mob.ai.swell, 0, "mèche désamorcée");
         assert!(!mob.is_dead());
+
+        // `Creeper.ignite` (`ignited` NBT) : la mèche monte même sans cible à
+        // portée et explose au tick 30.
+        let mut world = flat_world();
+        let mut lit = spawn(MobKind::Creeper, 4.5, 300.0, 4.5);
+        lit.ignite_creeper();
+        let far = player_at(30.0, 300.0, 30.0);
+        let mut exploded_at = None;
+        for tick in 0..40 {
+            lit.tick(&mut world, Some(&far));
+            if let Some(req) = lit.take_pending_creeper_explosion() {
+                exploded_at = Some((tick, req.radius));
+            }
+        }
+        assert_eq!(exploded_at, Some((CREEPER_MAX_SWELL - 1, 3.0)));
     }
 
     /// **Enderman** : aggro au regard après 5 ticks (EnderMan.java:485-489) et
@@ -33404,6 +33496,7 @@ mod tests {
         mob.ai.anger_ticks = 123;
         mob.ai.swell = 12;
         mob.ai.swell_dir = 1;
+        mob.creeper_ignited = true;
         let mut nbt = Tag::Compound(Vec::new());
         mob.write_goal_nbt(&mut nbt);
         assert_eq!(nbt.get("AngerTime").and_then(|t| t.as_i32()), Some(123));
@@ -33415,10 +33508,12 @@ mod tests {
         assert_eq!(loaded.ai.anger_ticks, 123);
         assert_eq!(loaded.ai.swell, 12);
         assert_eq!(loaded.ai.swell_dir, 1);
+        assert!(loaded.creeper_ignited);
 
         // Timers à zéro : les clés ne doivent pas rester.
         mob.ai.anger_ticks = 0;
         mob.ai.swell = 0;
+        mob.creeper_ignited = false;
         mob.write_goal_nbt(&mut nbt);
         assert!(nbt.get("AngerTime").is_none());
         assert!(nbt.get("Fuse").is_none());
@@ -34896,9 +34991,11 @@ mod tests {
         assert!(!normal.is_powered());
         assert_eq!(normal.creeper_explosion_radius(), 3.0);
         normal.ai.swell = CREEPER_MAX_SWELL - 1;
-        let dmg_normal = normal
-            .run_swell(Some(&player), &EntityView::default())
+        assert_eq!(normal.run_swell(Some(&player), &EntityView::default()), None);
+        let normal_req = normal
+            .take_pending_creeper_explosion()
             .expect("explosion");
+        assert_eq!(normal_req.radius, 3.0);
         assert!(normal.is_dead());
 
         let mut powered = spawn(MobKind::Creeper, 8.5, 300.0, 8.5);
@@ -34906,14 +35003,37 @@ mod tests {
         assert!(powered.is_powered(), "thunderHit charge le creeper");
         assert_eq!(powered.creeper_explosion_radius(), 6.0);
         powered.ai.swell = CREEPER_MAX_SWELL - 1;
-        let dmg_powered = powered
-            .run_swell(Some(&player), &EntityView::default())
+        assert_eq!(powered.run_swell(Some(&player), &EntityView::default()), None);
+        let powered_req = powered
+            .take_pending_creeper_explosion()
             .expect("explosion");
+        assert_eq!(powered_req.radius, 6.0);
         assert!(
-            dmg_powered > dmg_normal,
-            "rayon chargé 6 > 3 : {dmg_powered} vs {dmg_normal}"
+            powered_req.radius > normal_req.radius,
+            "rayon chargé 6 > 3"
         );
-        assert_eq!(dmg_normal, 0.0, "hors du rayon 3 × 2 à 6,5 blocs");
+        // La cible à 6,5 blocs est hors du rayon 3 × 2 (6) mais dans 6 × 2.
+        let target = crate::world::block_entity::explosion::ExplosionTarget {
+            target: crate::world::block_entity::explosion::DamageTarget::Player,
+            position: [15.0, 300.0, 8.5],
+            eye_height: 1.62,
+            aabb_min: [14.7, 300.0, 8.2],
+            aabb_max: [15.3, 301.8, 8.8],
+        };
+        assert!(crate::world::block_entity::explosion::damage_for_target(
+            &world,
+            [8.5, 300.0, 8.5],
+            normal_req.radius,
+            &target
+        )
+        .is_none());
+        assert!(crate::world::block_entity::explosion::damage_for_target(
+            &world,
+            [8.5, 300.0, 8.5],
+            powered_req.radius,
+            &target
+        )
+        .is_some());
 
         // NBT : `powered` et `ExplosionRadius` (Creeper.java:96-116).
         let mut nbt = Tag::Compound(Vec::new());

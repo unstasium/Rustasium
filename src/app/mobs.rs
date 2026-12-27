@@ -1455,6 +1455,19 @@ impl App {
             }
         }
         self.mobs = mobs;
+        // `Creeper.explodeCreeper` : les demandes d'explosion produites pendant
+        // le tick des mobs sont collectées avant le retrait des cadavres (le
+        // creeper explose passe à `death_time = 20` et sort de `self.mobs`).
+        let mut creeper_explosions: Vec<(
+            crate::entity::mob::CreeperExplosionRequest,
+            Vec<crate::entity::effect::ActiveEffect>,
+        )> = Vec::new();
+        for mob in &mut self.mobs {
+            if let Some(request) = mob.take_pending_creeper_explosion() {
+                let effects: Vec<_> = mob.effects.iter().cloned().collect();
+                creeper_explosions.push((request, effects));
+            }
+        }
         // `Shulker.onPeekAmountChange` (Shulker.java:237-244) : à l'ouverture
         // du couvercle, les entités de la tranche balayée (hors shulkers et
         // passagers du même véhicule) sont poussées de `f2 × step(opposite)`.
@@ -2290,6 +2303,108 @@ impl App {
         // œufs créent des mobs natifs sans UUID Java ; on leur en attribue un et
         // un template NBT pour qu'ils soient exportés (`new_mob_nbt`).
         self.assign_java_uuids_to_new_mobs();
+
+        // `Creeper.explodeCreeper` → `Level.explode(..., ExplosionInteraction.MOB)` :
+        // explosion Vanilla complète (blocs si `mobGriefing`, butin, dégâts et
+        // recul des entités publiées) + nuage persistant si le creeper portait
+        // des effets (`spawnLingeringCloud`). Les files `explosion::take_*`
+        // sont drainées par la boucle de tick (`app::frame`) ; les index des
+        // cibles publiées restent valides jusqu'alors (`self.mobs` n'est plus
+        // compacté avant le retour de `update_mobs`).
+        if !creeper_explosions.is_empty() {
+            use crate::world::block_entity::explosion::{DamageTarget, ExplosionTarget};
+            let mut targets = Vec::with_capacity(self.mobs.len() + 1);
+            for (i, m) in self.mobs.iter().enumerate() {
+                let aabb = m.aabb();
+                targets.push(ExplosionTarget {
+                    target: DamageTarget::Mob(i),
+                    position: [m.position.x, m.position.y, m.position.z],
+                    eye_height: m.eye_position().y - m.position.y,
+                    aabb_min: [aabb.min.x, aabb.min.y, aabb.min.z],
+                    aabb_max: [aabb.max.x, aabb.max.y, aabb.max.z],
+                });
+            }
+            if let Some(p) = &self.player {
+                let aabb = crate::physics::Aabb::new(
+                    p.position,
+                    crate::physics::PLAYER_WIDTH,
+                    crate::physics::PLAYER_HEIGHT,
+                );
+                targets.push(ExplosionTarget {
+                    target: DamageTarget::Player,
+                    position: [p.position.x, p.position.y, p.position.z],
+                    eye_height: p.eye_position().y - p.position.y,
+                    aabb_min: [aabb.min.x, aabb.min.y, aabb.min.z],
+                    aabb_max: [aabb.max.x, aabb.max.y, aabb.max.z],
+                });
+            }
+            crate::world::block_entity::explosion::set_targets(targets);
+            let mob_griefing = self.game_rules.get("mobGriefing") != 0;
+            let mob_decay = self.game_rules.get("mobExplosionDropDecay") != 0;
+            let mut cloud_rng = self.rng;
+            if let Ok(mut world) = self.world.lock() {
+                for (request, effects) in creeper_explosions {
+                    let center = [
+                        request.position.x as f64,
+                        request.position.y as f64,
+                        request.position.z as f64,
+                    ];
+                    let source = Some(crate::world::block_entity::tnt::TntOwner::Mob(
+                        MobKind::Creeper,
+                    ));
+                    if mob_griefing {
+                        crate::world::block_entity::explosion::explode_with_decay_source(
+                            &mut world,
+                            center,
+                            request.radius,
+                            mob_decay,
+                            source,
+                        );
+                    } else {
+                        crate::world::block_entity::explosion::explode_keep_blocks_source(
+                            &mut world,
+                            center,
+                            request.radius,
+                            source,
+                        );
+                    }
+                    if !effects.is_empty() {
+                        // `Creeper.spawnLingeringCloud` (Creeper.java:236-252).
+                        let seed = crate::entity::rand_int(&mut cloud_rng, u32::MAX - 1) + 1;
+                        let mut cloud =
+                            crate::entity::boss::AreaEffectCloud::new(request.position, seed);
+                        cloud.set_radius(2.5);
+                        cloud.set_radius_on_use(-0.5);
+                        cloud.set_wait_time(10);
+                        cloud.set_duration(cloud.duration() / 2);
+                        cloud.set_radius_per_tick(
+                            -cloud.radius() / cloud.duration().max(1) as f32,
+                        );
+                        for effect in effects {
+                            let id = effect.id.as_str();
+                            let short = id.strip_prefix("minecraft:").unwrap_or(id);
+                            let color = crate::minecraft_data::mob_effect_id(short)
+                                .map(crate::minecraft_data::mob_effect_color)
+                                .unwrap_or(0);
+                            let instant = crate::minecraft_data::mob_effect_id(short)
+                                .map(crate::minecraft_data::mob_effect_is_instant)
+                                .unwrap_or(false);
+                            cloud.add_effect(crate::entity::boss::CloudEffect {
+                                id: effect.id.clone(),
+                                amplifier: effect.amplifier,
+                                duration: effect.duration,
+                                ambient: effect.ambient,
+                                visible: effect.show_particles,
+                                instant,
+                                color,
+                            });
+                        }
+                        crate::entity::boss::push_area_effect_cloud(cloud);
+                    }
+                }
+            }
+            self.rng = cloud_rng;
+        }
 
         // Le spectateur traverse les mobs : aucune répulsion mutuelle.
         if self.game_mode.has_collision() {
@@ -4246,6 +4361,56 @@ impl App {
                     self.mobs[i].horse_set_standing(false);
                     if let Some(p) = &mut self.player {
                         p.riding = Some(VehicleRef::Horse(i));
+                    }
+                    return true;
+                }
+            }
+            // `Creeper.mobInteract` (Creeper.java:207-221) : briquet ou
+            // charge de feu (`#minecraft:creeper_igniters`) allume la mèche
+            // (`ignite()` → `DATA_IS_IGNITED`) ; le briquet perd 1 de
+            // durabilité, la charge de feu est consommée (même en créatif).
+            if self.mobs[i].kind == MobKind::Creeper
+                && !original.is_empty()
+                && original.item
+            {
+                let held_name =
+                    crate::minecraft_data::item_name_by_id(original.id as u32).unwrap_or("");
+                if matches!(held_name, "flint_and_steel" | "fire_charge") {
+                    let pos = self.mobs[i].position;
+                    let mut sound_rng = self.mobs[i].rng;
+                    let pitch = if held_name == "fire_charge" {
+                        let a = crate::entity::rand01(&mut sound_rng) as f32;
+                        let b = crate::entity::rand01(&mut sound_rng) as f32;
+                        1.0 + (a - b) * 0.2
+                    } else {
+                        0.8 + crate::entity::rand01(&mut sound_rng) as f32 * 0.4
+                    };
+                    self.mobs[i].rng = sound_rng;
+                    let sound = if held_name == "fire_charge" {
+                        "item.firecharge.use"
+                    } else {
+                        "item.flintandsteel.use"
+                    };
+                    if let Some(a) = &mut self.audio {
+                        a.play_named(
+                            sound,
+                            crate::audio::SoundCategory::Player,
+                            [pos.x, pos.y + self.mobs[i].height() * 0.5, pos.z],
+                            1.0,
+                            pitch,
+                        );
+                    }
+                    self.mobs[i].ignite_creeper();
+                    if held_name == "fire_charge" {
+                        if self.inventory.slots[slot].count > 1 {
+                            self.inventory.slots[slot].count -= 1;
+                        } else {
+                            self.inventory.slots[slot] = ItemStack::EMPTY;
+                        }
+                    } else if !creative {
+                        let mut rng = self.rng;
+                        self.inventory.damage_held_unbreaking(1, &mut rng);
+                        self.rng = rng;
                     }
                     return true;
                 }
@@ -14278,6 +14443,114 @@ mod tests {
             0,
             "explosion : aucune XP"
         );
+    }
+
+    /// `Creeper.explodeCreeper` : l'explosion déclenchée par `update_mobs`
+    /// détruit les blocs (`mobGriefing`), lâche le butin, publie les dégâts
+    /// aux entités (joueur) et crée le nuage persistant si le creeper portait
+    /// des effets (`spawnLingeringCloud`).
+    #[test]
+    fn creeper_explosion_blocs_degats_butin_et_nuage() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::world::block_entity::explosion;
+        explosion::clear_pending_entity_damage();
+        let _ = explosion::take_explosion_drops();
+        let _ = explosion::take_pending_explosion_particles();
+        crate::entity::boss::clear_area_effect_clouds();
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0xC2EE_4001u32;
+        // Blocs de pierre à droite du creeper (hors joueur), dans le rayon 3.
+        {
+            let mut world = app.world.lock().unwrap();
+            for x in 11..=13 {
+                for y in p.y as i32..=p.y as i32 + 2 {
+                    for z in 7..=9 {
+                        world.set_block_world(x, y, z, BLOCK_STONE);
+                    }
+                }
+            }
+        }
+        let mut creeper =
+            Mob::new(MobKind::Creeper, Vector3::new(10.5, p.y, 8.5), &mut rng);
+        creeper.ai.swell = crate::entity::mob::CREEPER_MAX_SWELL - 1;
+        creeper.effects.add(crate::entity::effect::ActiveEffect {
+            id: "minecraft:speed".to_string(),
+            amplifier: 0,
+            duration: 100,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        app.mobs.push(creeper);
+        app.update_mobs();
+        assert!(
+            app.mobs.iter().all(|m| m.kind != MobKind::Creeper),
+            "le creeper qui explose est retiré"
+        );
+        {
+            let world = app.world.lock().unwrap();
+            let remaining = (11..=13)
+                .flat_map(|x| {
+                    (p.y as i32..=p.y as i32 + 2)
+                        .flat_map(move |y| (7..=9).map(move |z| (x, y, z)))
+                })
+                .filter(|&(x, y, z)| world.get_block_world(x, y, z) != 0)
+                .count();
+            assert!(remaining < 27, "des blocs de pierre sont détruits : {remaining}/27");
+        }
+        let damages = explosion::take_pending_entity_damage();
+        let player_dmg = damages
+            .iter()
+            .find(|d| matches!(d.target, explosion::DamageTarget::Player))
+            .expect("dégâts au joueur");
+        assert!(player_dmg.damage > 0.0, "dégâts d'explosion : {}", player_dmg.damage);
+        let drops = explosion::take_explosion_drops();
+        assert!(!drops.is_empty(), "butin des blocs détruits");
+        let _ = explosion::take_pending_explosion_particles();
+        crate::entity::boss::with_area_effect_clouds(|clouds| {
+            assert_eq!(clouds.len(), 1, "nuage persistant du creeper");
+            let cloud = &clouds[0];
+            assert_eq!(cloud.radius(), 2.5);
+            assert_eq!(cloud.wait_time(), 10);
+            assert_eq!(cloud.duration(), 300);
+            assert_eq!(cloud.effects().len(), 1);
+            assert_eq!(cloud.effects()[0].id, "minecraft:speed");
+        });
+        crate::entity::boss::clear_area_effect_clouds();
+    }
+
+    /// `Creeper.mobInteract` avec `#minecraft:creeper_igniters` : briquet
+    /// (durabilité) et charge de feu (consommée) allument la mèche.
+    #[test]
+    fn creeper_allumage_briquet_et_charge_de_feu() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0xC2EE_4002u32;
+        let flint = crate::minecraft_data::item_id_by_name("flint_and_steel").unwrap() as u16;
+        let charge = crate::minecraft_data::item_id_by_name("fire_charge").unwrap() as u16;
+        app.inventory.slots[0] = ItemStack::new_item(flint, 2);
+        app.mobs.push(Mob::new(
+            MobKind::Creeper,
+            Vector3::new(p.x + 1.5, p.y, p.z),
+            &mut rng,
+        ));
+        app.mobs[0].ai.clear_goals();
+        assert!(app.try_interact_nearest_mob());
+        assert!(app.mobs[0].creeper_ignited, "briquet : mèche allumée");
+        assert_eq!(app.inventory.slots[0].count, 2, "briquet conservé");
+
+        app.mobs.clear();
+        app.inventory.slots[0] = ItemStack::new_item(charge, 2);
+        app.mobs.push(Mob::new(
+            MobKind::Creeper,
+            Vector3::new(p.x + 1.5, p.y, p.z),
+            &mut rng,
+        ));
+        assert!(app.try_interact_nearest_mob());
+        assert!(app.mobs[0].creeper_ignited, "charge de feu : mèche allumée");
+        assert_eq!(app.inventory.slots[0].count, 1, "charge de feu consommée");
     }
 
     /// Intégration mouton (couleur/tonte), tortue (éclair), magma cube
