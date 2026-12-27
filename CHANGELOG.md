@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur lumière : colonne de ciel mise à jour sous un seul verrou
+- **`LightGrid::update_sky_column`** (`world/light.rs`) : la colonne de ciel
+  appartient entièrement au chunk de `(x, z)` ; le scan du haut vers le premier
+  bloc occultant, la remise à `15` des cellules au-dessus et la collecte des
+  cellules à éteindre se font désormais sous **un seul verrou** de chunk (au
+  lieu de `filter_at`/`get`/`set` qui verrouillaient chacun par voxel, soit
+  ≈ 700 à 1 100 verrous par pose/casse en plein ciel sur 384 blocs). Le BFS
+  `decrease`/`increase` reste inchangé, hors verrou.
+- **Mesure reproductible** (`world::chunk::light::tests::bench_incremental_sky_edit`,
+  `--ignored`, 500 allers-retours pose/casse d'un bloc de pierre dans une
+  colonne ouverte, même machine/profil test) : **30,6 ms → 22,5 ms**
+  (0,061 ms → 0,045 ms par aller-retour, ≈ ×1,36).
+- **Tests** : `world::chunk::light::tests` **17 passés** (2 ignorés : benches),
+  dont `colonne_de_ciel_pose_et_casse`, `skylight_colonne_sous_bloc_et_verre`,
+  `blocklight_inter_chunks` et `recalcul_bordure_eclaire_le_voisin_charge`.
+
 ### Moteur collisions : tables denses et fin des allocations dans les connexions
 - **Connexions / `is_face_full`** (`world/block_model.rs`) :
   `is_face_full` court-circuite le cas à une boîte (cube plein, dalle, escalier

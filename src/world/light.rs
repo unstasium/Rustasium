@@ -681,33 +681,52 @@ impl<'w> LightGrid<'w> {
     /// retrait des 15 devenus occultés (+ re-diffusion), puis diffusion des
     /// nouveaux 15.
     fn update_sky_column(&mut self, x: i32, edited_y: i32, z: i32) {
-        // Pas de bloc occultant dans la colonne → ciel jusqu'en bas (0).
+        // La colonne entière appartient au même chunk (x/z fixes) : un seul
+        // verrou remplace les ~3 verrous par voxel de `filter_at`/`get`/`set`
+        // (≈ 700 à 1 100 verrous par édition en plein ciel sur 384 blocs).
+        let key = chunk_key_of(x, z);
+        let Some(mutex) = self.chunk_lock(key) else {
+            return;
+        };
+        let (lx, lz) = local_coords(x, z);
         let mut run_bottom = 0i32;
-        for y in (0..CHUNK_SIZE_Y as i32).rev() {
-            match self.filter_at(x, y, z) {
-                Some(f) if f == 0 => {}
-                _ => {
+        let mut decreases: Vec<(i32, i32, i32, u8)> = Vec::new();
+        let mut increases: Vec<(i32, i32, i32, u8)> = Vec::new();
+        let mut wrote = false;
+        {
+            let Ok(mut chunk) = mutex.lock() else {
+                return;
+            };
+            // Pas de bloc occultant dans la colonne → ciel jusqu'en bas (0).
+            for y in (0..CHUNK_SIZE_Y as i32).rev() {
+                let filter = state_light_filter(chunk.get_state(lx, y as usize, lz));
+                if filter != 0 {
                     run_bottom = y + 1;
                     break;
                 }
             }
-        }
-        let mut decreases: Vec<(i32, i32, i32, u8)> = Vec::new();
-        let mut increases: Vec<(i32, i32, i32, u8)> = Vec::new();
-        for y in run_bottom..CHUNK_SIZE_Y as i32 {
-            if self.get(x, y, z, Layer::Sky) != LIGHT_MAX {
-                self.set(x, y, z, Layer::Sky, LIGHT_MAX);
-                increases.push((x, y, z, LIGHT_MAX));
+            for y in run_bottom..CHUNK_SIZE_Y as i32 {
+                let cur = chunk.get_light(lx, y as usize, lz);
+                if sky_light_of(cur) != LIGHT_MAX {
+                    let next = with_sky_light(cur, LIGHT_MAX);
+                    if chunk.set_light(lx, y as usize, lz, next) {
+                        wrote = true;
+                    }
+                    increases.push((x, y, z, LIGHT_MAX));
+                }
+            }
+            for y in 0..run_bottom {
+                let l = sky_light_of(chunk.get_light(lx, y as usize, lz));
+                // Les 15 de l'ancienne colonne sont retirés ; la cellule éditée
+                // l'est aussi si elle porte une lumière dérivée (Vanilla
+                // `checkNode` : `setStoredLevel(0)` + `enqueueDecrease`).
+                if l == LIGHT_MAX || (y == edited_y && l > 0) {
+                    decreases.push((x, y, z, l));
+                }
             }
         }
-        for y in 0..run_bottom {
-            let l = self.get(x, y, z, Layer::Sky);
-            // Les 15 de l'ancienne colonne sont retirés ; la cellule éditée
-            // l'est aussi si elle porte une lumière dérivée (Vanilla
-            // `checkNode` : `setStoredLevel(0)` + `enqueueDecrease`).
-            if l == LIGHT_MAX || (y == edited_y && l > 0) {
-                decreases.push((x, y, z, l));
-            }
+        if wrote {
+            self.touched.insert(key);
         }
         self.decrease(Layer::Sky, decreases);
         self.increase(Layer::Sky, increases);
@@ -2296,6 +2315,49 @@ mod tests {
         assert_eq!(chunk.block_light(8, 100, 8), 0);
         eprintln!(
             "[MEASURE] édition lumière incrémentale : {} allers-retours torche en {:?} ({:.3} ms/aller-retour)",
+            rounds,
+            elapsed,
+            elapsed.as_secs_f64() * 1000.0 / rounds as f64
+        );
+    }
+
+    /// **Mesure reproductible** (`#[ignore]` : dépend de la machine) du coût
+    /// d'une édition de bloc modifiant une **colonne de ciel** (pose puis
+    /// casse d'un bloc de pierre dans une colonne ouverte, cas le plus fréquent
+    /// en construction) sur une région 3×3 déjà éclairée. Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_incremental_sky_edit -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "mesure manuelle"]
+    fn bench_incremental_sky_edit() {
+        use crate::world::block::default_state;
+        use crate::world::chunk::BLOCK_STONE;
+        use std::time::Instant;
+        data();
+        let mut world = World::with_seed(78);
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                empty_chunk(&mut world, cx, cz);
+            }
+        }
+        world.flush_light();
+        let stone = default_state(BLOCK_STONE);
+        let (x, y, z) = (8, 64, 8);
+        // Échauffement.
+        world.set_state_world_no_update(x, y, z, stone);
+        world.set_state_world_no_update(x, y, z, BLOCK_AIR);
+        let rounds = 500;
+        let start = Instant::now();
+        for _ in 0..rounds {
+            assert!(world.set_state_world_no_update(x, y, z, stone));
+            assert!(world.set_state_world_no_update(x, y, z, BLOCK_AIR));
+        }
+        let elapsed = start.elapsed();
+        let chunk = world.get_chunk(0, 0).unwrap();
+        let chunk = chunk.lock().unwrap();
+        assert_eq!(chunk.sky_light(8, 63, 8), 15, "colonne rétablie");
+        assert_eq!(chunk.sky_light(8, 100, 8), 15);
+        eprintln!(
+            "[MEASURE] édition lumière incrémentale : {} allers-retours colonne de ciel en {:?} ({:.3} ms/aller-retour)",
             rounds,
             elapsed,
             elapsed.as_secs_f64() * 1000.0 / rounds as f64
