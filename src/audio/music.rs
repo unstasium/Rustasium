@@ -39,8 +39,9 @@
 //     bits) ; ici `Rng` xorshift32 : mêmes bornes inclusives et même évitement
 //     de répétition, mais séquences tirées différentes ;
 //   - les listes viennent de `sounds.json` (`music.game`, `music.menu`,
-//     `music.creative`, `music.under_water`, `music.end`) et non de la
-//     sélection par biome (`Biome.getBackgroundMusic`) ni de `Musics.END_BOSS` ;
+//     `music.creative`, `music.under_water`, `music.end`, `music.dragon` et
+//     les événements de biome `music.overworld.*`/`music.nether.*`), comme
+//     `Biome.getBackgroundMusic` et `Musics.END_BOSS` ;
 //   - le temps est avancé par `dt` (secondes) alors que Vanilla compte en tics
 //     entiers (`nextSongDelay--`) ; le compte à rebours et les seuils sont les
 //     mêmes mais un très grand `dt` peut franchir plusieurs tics d'un coup.
@@ -110,6 +111,11 @@ pub enum MusicSituation {
     Creative,
     UnderWater,
     End,
+    /// `Musics.END_BOSS` (`music.dragon`, 0..0 ticks, `replaceCurrentMusic`).
+    EndBoss,
+    /// `Biome.getBackgroundMusic` : événement `sounds.json` du biome
+    /// (`music.overworld.badlands`, `music.nether.crimson_forest`…).
+    Biome(&'static str),
 }
 
 /// Emplacement de l'événement sonore de la musique situationnelle
@@ -121,25 +127,33 @@ fn situation_event(situation: MusicSituation) -> &'static str {
         MusicSituation::Creative => "music.creative",
         MusicSituation::UnderWater => "music.under_water",
         MusicSituation::End => "music.end",
+        MusicSituation::EndBoss => "music.dragon",
+        MusicSituation::Biome(event) => event,
     }
 }
 
-/// `Music.replaceCurrentMusic()` (`Musics.java`).
+/// `Music.replaceCurrentMusic()` (`Musics.java` / JSON des biomes).
 fn situation_replace_current(situation: MusicSituation) -> bool {
     match situation {
-        MusicSituation::Menu | MusicSituation::End => true,
-        MusicSituation::Game | MusicSituation::Creative | MusicSituation::UnderWater => false,
+        MusicSituation::Menu | MusicSituation::End | MusicSituation::EndBoss => true,
+        MusicSituation::Game
+        | MusicSituation::Creative
+        | MusicSituation::UnderWater
+        | MusicSituation::Biome(_) => false,
     }
 }
 
-/// `(music.getMinDelay(), music.getMaxDelay())` (`Musics.java`).
+/// `(music.getMinDelay(), music.getMaxDelay())` (`Musics.java` / JSON des
+/// biomes).
 fn situation_silence_bounds(situation: MusicSituation) -> (u32, u32) {
     match situation {
         MusicSituation::Menu => MENU_SILENCE_TICKS,
         MusicSituation::End => END_SILENCE_TICKS,
-        MusicSituation::Game | MusicSituation::Creative | MusicSituation::UnderWater => {
-            GAME_SILENCE_TICKS
-        }
+        MusicSituation::EndBoss => (0, 0),
+        MusicSituation::Game
+        | MusicSituation::Creative
+        | MusicSituation::UnderWater
+        | MusicSituation::Biome(_) => GAME_SILENCE_TICKS,
     }
 }
 
@@ -155,6 +169,10 @@ pub struct MusicManager {
     creative_tracks: Vec<MusicTrack>,
     underwater_tracks: Vec<MusicTrack>,
     end_tracks: Vec<MusicTrack>,
+    /// Événements supplémentaires de `sounds.json` (musiques de biome
+    /// `music.overworld.*`/`music.nether.*`, `music.dragon`), indexés par nom
+    /// d'événement complet sans namespace (`music.overworld.badlands`).
+    event_tracks: std::collections::HashMap<String, Vec<MusicTrack>>,
     /// Volume effectif (`soundCategory_music` × maître), réglé par le moteur.
     volume: f32,
     /// Situation courante, mise à jour par `tick_situation`.
@@ -169,6 +187,9 @@ pub struct MusicManager {
     /// après, comme `MusicManager.getNextMusic` en Vanilla).
     last_game: Option<usize>,
     last_menu: Option<usize>,
+    /// Dernière piste jouée par événement `event_tracks` (évite la répétition
+    /// immédiate, comme `last_game`).
+    last_event: std::collections::HashMap<&'static str, usize>,
     /// Nombre de pistes démarrées (diagnostic/tests).
     started: u32,
 }
@@ -196,6 +217,7 @@ impl MusicManager {
             creative_tracks: Vec::new(),
             underwater_tracks: Vec::new(),
             end_tracks: Vec::new(),
+            event_tracks: std::collections::HashMap::new(),
             volume: 1.0,
             situation: MusicSituation::Game,
             delay: INITIAL_DELAY_TICKS as f32,
@@ -203,6 +225,7 @@ impl MusicManager {
             rng: Rng::new(0x9E37_79B9),
             last_game: None,
             last_menu: None,
+            last_event: std::collections::HashMap::new(),
             started: 0,
         }
     }
@@ -226,6 +249,18 @@ impl MusicManager {
                     manager.creative_tracks = creative;
                     manager.underwater_tracks = underwater;
                     manager.end_tracks = end;
+                    // Tous les événements `music.*` (musiques de biome,
+                    // `music.dragon`, etc.) référencés par `sounds.json`.
+                    if let Some(object) = value.as_object() {
+                        for key in object.keys() {
+                            if key.starts_with("music.") {
+                                manager.event_tracks.insert(
+                                    key.clone(),
+                                    event_tracks(&value, sounds_root, key),
+                                );
+                            }
+                        }
+                    }
                     return manager;
                 }
             }
@@ -254,6 +289,12 @@ impl MusicManager {
     /// Piste en cours, si elle existe (diagnostic).
     pub fn current_track(&self) -> Option<&Path> {
         self.playing.as_ref().map(|t| t.path.as_path())
+    }
+
+    /// `MusicManager.isPlayingMusic(Music)` : une piste de cet événement est
+    /// en cours (`music.dragon`, `music.under_water`, `music.game`…).
+    pub fn is_playing_event(&self, event: &str) -> bool {
+        self.playing.as_ref().is_some_and(|t| t.event == event)
     }
 
     /// Volume de l'entrée `sounds.json` de la piste en cours (`1.0` au repos).
@@ -356,20 +397,35 @@ impl MusicManager {
             return MusicCmd::None;
         }
 
-        // Liste effective : repli sur `music.game` quand la situation n'a pas
-        // de piste dédiée (`MusicSituations`).
-        let (len, last) = match self.situation {
-            MusicSituation::Menu => (self.menu_tracks.len(), self.last_menu),
-            MusicSituation::Creative if !self.creative_tracks.is_empty() => {
-                (self.creative_tracks.len(), self.last_game)
+        // Liste effective : événements dédiés (`music.dragon`, musiques de
+        // biome) puis `MusicSituations`, repli sur `music.game` quand la
+        // situation n'a pas de piste dédiée.
+        let extra_key: Option<&'static str> = match self.situation {
+            MusicSituation::EndBoss => Some("music.dragon"),
+            MusicSituation::Biome(event) => Some(event),
+            _ => None,
+        };
+        let (len, last) = if let Some(event) = extra_key {
+            let pool = self
+                .event_tracks
+                .get(event)
+                .filter(|tracks| !tracks.is_empty())
+                .map_or(self.game_tracks.as_slice(), |tracks| tracks.as_slice());
+            (pool.len(), self.last_event.get(event).copied())
+        } else {
+            match self.situation {
+                MusicSituation::Menu => (self.menu_tracks.len(), self.last_menu),
+                MusicSituation::Creative if !self.creative_tracks.is_empty() => {
+                    (self.creative_tracks.len(), self.last_game)
+                }
+                MusicSituation::UnderWater if !self.underwater_tracks.is_empty() => {
+                    (self.underwater_tracks.len(), self.last_game)
+                }
+                MusicSituation::End if !self.end_tracks.is_empty() => {
+                    (self.end_tracks.len(), self.last_game)
+                }
+                _ => (self.game_tracks.len(), self.last_game),
             }
-            MusicSituation::UnderWater if !self.underwater_tracks.is_empty() => {
-                (self.underwater_tracks.len(), self.last_game)
-            }
-            MusicSituation::End if !self.end_tracks.is_empty() => {
-                (self.end_tracks.len(), self.last_game)
-            }
-            _ => (self.game_tracks.len(), self.last_game),
         };
         if len == 0 {
             self.delay = self.pick_delay();
@@ -378,21 +434,30 @@ impl MusicManager {
         // Vanilla (`MusicManager.getNextMusic`) ne rejoue pas immédiatement la
         // même piste quand la liste en propose plusieurs.
         let index = self.pick_index(len, last);
-        if self.situation == MusicSituation::Menu {
+        if let Some(event) = extra_key {
+            self.last_event.insert(event, index);
+        } else if self.situation == MusicSituation::Menu {
             self.last_menu = Some(index);
         } else {
             self.last_game = Some(index);
         }
-        let pool = match self.situation {
-            MusicSituation::Menu => &self.menu_tracks,
-            MusicSituation::Creative if !self.creative_tracks.is_empty() => {
-                &self.creative_tracks
+        let pool: &[MusicTrack] = if let Some(event) = extra_key {
+            self.event_tracks
+                .get(event)
+                .filter(|tracks| !tracks.is_empty())
+                .map_or(self.game_tracks.as_slice(), |tracks| tracks.as_slice())
+        } else {
+            match self.situation {
+                MusicSituation::Menu => &self.menu_tracks,
+                MusicSituation::Creative if !self.creative_tracks.is_empty() => {
+                    &self.creative_tracks
+                }
+                MusicSituation::UnderWater if !self.underwater_tracks.is_empty() => {
+                    &self.underwater_tracks
+                }
+                MusicSituation::End if !self.end_tracks.is_empty() => &self.end_tracks,
+                _ => &self.game_tracks,
             }
-            MusicSituation::UnderWater if !self.underwater_tracks.is_empty() => {
-                &self.underwater_tracks
-            }
-            MusicSituation::End if !self.end_tracks.is_empty() => &self.end_tracks,
-            _ => &self.game_tracks,
         };
         let track = pool[index].clone();
         let path = track.path.clone();
@@ -428,6 +493,15 @@ impl MusicManager {
             .into_iter()
             .map(|p| MusicTrack::new(p, 1.0))
             .collect();
+    }
+
+    /// Remplace les pistes d'un événement `sounds.json` (`music.dragon`,
+    /// `music.overworld.badlands`…), pour les tests/ressources locales.
+    pub fn set_event_tracks(&mut self, event: &str, tracks: Vec<std::path::PathBuf>) {
+        self.event_tracks.insert(
+            event.to_string(),
+            tracks.into_iter().map(|p| MusicTrack::new(p, 1.0)).collect(),
+        );
     }
 
     /// Prévient que la piste en cours s'est terminée (sink vidé) ou n'a pas pu
@@ -621,6 +695,62 @@ mod tests {
         assert!(
             (END_SILENCE_TICKS.0 as f32..=END_SILENCE_TICKS.1 as f32).contains(&d),
             "silence de l'End hors bornes : {d}"
+        );
+    }
+
+    /// Musique de biome (`Biome.getBackgroundMusic`) et `Musics.END_BOSS` :
+    /// listes d'événements dédiées, silences et remplacement courants.
+    #[test]
+    fn musique_de_biome_et_boss_de_l_end() {
+        let game = PathBuf::from("music/game/calm1.ogg");
+        let biome = PathBuf::from("music/game/crescent_dunes.ogg");
+        let boss = PathBuf::from("music/game/end/boss.ogg");
+        let mut m = MusicManager::new(vec![game.clone()], vec![]);
+        m.set_event_tracks("music.overworld.badlands", vec![biome.clone()]);
+        m.set_event_tracks("music.dragon", vec![boss.clone()]);
+        let big = (INITIAL_DELAY_TICKS + 10) as f32 / TICKS_PER_SECOND;
+        assert_eq!(
+            m.tick_situation(big, MusicSituation::Biome("music.overworld.badlands")),
+            MusicCmd::Play(biome.clone(), 1.0)
+        );
+        assert!(m.is_playing_event("music.overworld.badlands"));
+        // La musique de biome ne remplace pas la piste en cours (JSON
+        // `replace_current_music: false`).
+        assert_eq!(
+            m.tick_situation(0.1, MusicSituation::Biome("music.overworld.desert")),
+            MusicCmd::None
+        );
+        assert!(m.is_playing_event("music.overworld.badlands"));
+        // Silence de jeu après une piste de biome.
+        m.notify_finished();
+        let d = m.silence_ticks();
+        assert!(
+            (GAME_SILENCE_TICKS.0 as f32..=GAME_SILENCE_TICKS.1 as f32).contains(&d),
+            "silence de biome hors bornes : {d}"
+        );
+        // `Musics.END_BOSS` remplace la musique courante (true) et boucle sans
+        // silence (0..0 tics).
+        m.reset();
+        assert_eq!(
+            m.tick_situation(big, MusicSituation::End),
+            MusicCmd::Play(game.clone(), 1.0)
+        );
+        assert_eq!(
+            m.tick_situation(0.05, MusicSituation::EndBoss),
+            MusicCmd::Stop
+        );
+        assert!(!m.is_playing());
+        m.reset();
+        assert_eq!(
+            m.tick_situation(big, MusicSituation::EndBoss),
+            MusicCmd::Play(boss.clone(), 1.0)
+        );
+        m.notify_finished();
+        assert_eq!(m.silence_ticks(), 0.0);
+        assert_eq!(
+            m.tick_situation(0.0, MusicSituation::EndBoss),
+            MusicCmd::Play(boss, 1.0),
+            "silence 0..0 : piste suivante immédiate"
         );
     }
 

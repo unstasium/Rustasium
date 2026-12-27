@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Audio : musique de biome (`Biome.getBackgroundMusic`) et `Musics.END_BOSS`
+- **Données de biome** (`world/gen/biome.rs`) : `Biome::music_event` résout
+  l'événement `music` des fichiers `worldgen/biome/*.json` en nom court sans
+  namespace (`music.overworld.badlands`, `music.nether.crimson_forest`…) ;
+  nouveau helper `biome_tag::plays_underwater_music` portant le tag
+  `#minecraft:plays_underwater_music` (`#is_ocean` ∪ `#is_river`, résolution
+  récursive des tags depuis `worldgen/tags/worldgen/biome/`).
+- **Gestionnaire de musique** (`audio/music.rs`) : `MusicSituation` gagne
+  `EndBoss` (`music.dragon`, 0..0 ticks, `replaceCurrentMusic = true`) et
+  `Biome(&'static str)` (pistes chargées depuis `sounds.json` pour tous les
+  événements `music.*`, silence de jeu 12 000–24 000 ticks,
+  `replaceCurrentMusic = false`, évitement de répétition immédiate par
+  événement) ; `MusicManager::is_playing_event` expose
+  `MusicManager.isPlayingMusic` et `AudioEngine::is_playing_music_event` le
+  relaie.
+- **Sélection** (`app/frame.rs`, `situational_music`) : port de
+  `Minecraft.getSituationalMusic` — End (boss → `END_BOSS`, sinon `END`) ;
+  sous l'eau si le biome est dans `#plays_underwater_music` ou si la piste
+  `music.under_water` est déjà en cours ; créatif hors Nether → `CREATIVE` ;
+  sinon musique du biome (`Biome.getBackgroundMusic`) ou `Musics.GAME`.
+- **Tests** : `audio::music::tests` **13 passés** (dont
+  `musique_de_biome_et_boss_de_l_end`),
+  `app::frame::situational_music_tests`,
+  `world::gen::biome::tests::musique_de_biome_et_tag_sous_marin`.
+
 ### Gameplay : enchantements de déplacement (Depth Strider, Swift Sneak, Soul Speed)
 - **Physique** (`physics/player.rs`) : les trois enchantements de bottes/jambières
   étaient calculés par `entity::enchant_effects` mais jamais consommés par la

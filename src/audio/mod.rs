@@ -1172,6 +1172,12 @@ impl AudioEngine {
 
     // ── Musique ─────────────────────────────────────────────────────────────
 
+    /// `MusicManager.isPlayingMusic` : une piste de cet événement `sounds.json`
+    /// est en cours (`music.under_water`, `music.dragon`…).
+    pub fn is_playing_music_event(&self, event: &str) -> bool {
+        self.music.is_playing_event(event)
+    }
+
     /// Avance la musique de `dt` secondes : `MusicManager::tick` puis
     /// exécution de la commande (`music.rs`). À appeler une fois par frame.
     /// Musique situationnelle (`MusicSituations` : menu, jeu, créatif,

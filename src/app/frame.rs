@@ -2238,25 +2238,53 @@ impl App {
             }
 
             // Audio : auditeur = yeux du joueur (sons spatialisés) + musique de
-            // jeu (silences Vanilla, pistes aléatoires).
+            // jeu (`Minecraft.getSituationalMusic` : End/boss, sous-l'eau par
+            // biome, créatif, musique de biome ou `Musics.GAME`).
             if let (Some(a), Some(p)) = (&mut self.audio, &self.player) {
                 let e = p.eye_position();
                 a.set_listener([e.x, e.y, e.z], p.camera.yaw);
-                // `MusicSituations` : sous l'eau > End > créatif > jeu.
-                let dimension = self
-                    .world
-                    .lock()
-                    .map(|w| w.dimension)
-                    .unwrap_or(crate::world::gen::dimension::Dimension::Overworld);
-                let situation = if p.in_water {
-                    crate::audio::MusicSituation::UnderWater
-                } else if dimension == crate::world::gen::dimension::Dimension::End {
-                    crate::audio::MusicSituation::End
-                } else if self.game_mode.is_creative_like() {
-                    crate::audio::MusicSituation::Creative
-                } else {
-                    crate::audio::MusicSituation::Game
+                use crate::world::gen::dimension::Dimension;
+                let player_pos =
+                    cgmath::Vector3::new(p.position.x, p.position.y, p.position.z);
+                let is_underwater = p.in_water && p.eye_in_water;
+                let (dimension, biome_music, underwater_biome) = {
+                    let world = self.world.lock().ok();
+                    let dimension = world
+                        .as_ref()
+                        .map(|w| w.dimension)
+                        .unwrap_or(Dimension::Overworld);
+                    let biome = world.as_ref().and_then(|w| {
+                        w.biome_id_at(
+                            player_pos.x.floor() as i32,
+                            player_pos.y.floor() as i32,
+                            player_pos.z.floor() as i32,
+                        )
+                    });
+                    (
+                        dimension,
+                        biome.and_then(crate::world::gen::biome::background_music_event),
+                        biome.is_some_and(crate::world::gen::biome::plays_underwater_music),
+                    )
                 };
+                let boss_music = collect_hud_boss_bars(
+                    Some(player_pos),
+                    &self.worlds.bosses,
+                    self.worlds.end_fight.as_ref(),
+                    &self.worlds.raids,
+                    &[],
+                )
+                .iter()
+                .any(|bar| bar.play_boss_music);
+                let playing_underwater = a.is_playing_music_event("music.under_water");
+                let situation = situational_music(
+                    dimension,
+                    self.game_mode,
+                    is_underwater,
+                    underwater_biome,
+                    playing_underwater,
+                    biome_music,
+                    boss_music,
+                );
                 a.tick_music_situation(frame_dt, situation);
             }
 
@@ -5331,6 +5359,40 @@ mod tests {
     }
 }
 
+/// `Minecraft.getSituationalMusic` (1.20.1) hors écran/menu : End (boss ou
+/// non), sous-l'eau (tag `#plays_underwater_music` ou piste déjà en cours),
+/// créatif hors Nether, musique de biome (`Biome.getBackgroundMusic`) ou
+/// `Musics.GAME` par défaut.
+fn situational_music(
+    dimension: crate::world::gen::dimension::Dimension,
+    game_mode: crate::gamerules::GameMode,
+    is_underwater: bool,
+    underwater_biome: bool,
+    playing_underwater: bool,
+    biome_music: Option<&'static str>,
+    boss_music: bool,
+) -> crate::audio::MusicSituation {
+    use crate::audio::MusicSituation;
+    use crate::world::gen::dimension::Dimension;
+    if dimension == Dimension::End {
+        return if boss_music {
+            MusicSituation::EndBoss
+        } else {
+            MusicSituation::End
+        };
+    }
+    if playing_underwater || (is_underwater && underwater_biome) {
+        return MusicSituation::UnderWater;
+    }
+    if dimension != Dimension::Nether && game_mode.is_creative_like() {
+        return MusicSituation::Creative;
+    }
+    match biome_music {
+        Some(event) => MusicSituation::Biome(event),
+        None => MusicSituation::Game,
+    }
+}
+
 #[cfg(test)]
 mod boss_bar_frame_tests {
     use super::*;
@@ -5609,5 +5671,84 @@ mod boss_bar_frame_tests {
              indexé {indexed_ms:.3} ms/frame (acc={acc})"
         );
         assert!(indexed_ms < legacy_ms, "l'index doit être plus rapide");
+    }
+}
+
+
+#[cfg(test)]
+mod situational_music_tests {
+    use super::situational_music;
+    use crate::audio::MusicSituation;
+    use crate::gamerules::GameMode;
+    use crate::world::gen::dimension::Dimension;
+
+    #[test]
+    fn selection_de_la_musique_situationnelle_vanilla() {
+        // End sans boss → Musics.END ; avec boss → Musics.END_BOSS.
+        assert_eq!(
+            situational_music(Dimension::End, GameMode::Survival, false, false, false, None, false),
+            MusicSituation::End
+        );
+        assert_eq!(
+            situational_music(Dimension::End, GameMode::Survival, true, true, true, Some("music.x"), true),
+            MusicSituation::EndBoss
+        );
+        // Sous l'eau uniquement dans un biome du tag `plays_underwater_music`
+        // (ou si la piste d'eau est déjà en cours, comme Vanilla).
+        assert_eq!(
+            situational_music(Dimension::Overworld, GameMode::Survival, true, true, false, None, false),
+            MusicSituation::UnderWater
+        );
+        assert_eq!(
+            situational_music(Dimension::Overworld, GameMode::Survival, true, false, false, None, false),
+            MusicSituation::Game
+        );
+        assert_eq!(
+            situational_music(Dimension::Overworld, GameMode::Survival, false, false, true, None, false),
+            MusicSituation::UnderWater
+        );
+        // Créatif hors Nether → Musics.CREATIVE, même en biome à musique.
+        assert_eq!(
+            situational_music(
+                Dimension::Overworld,
+                GameMode::Creative,
+                false,
+                false,
+                false,
+                Some("music.overworld.badlands"),
+                false
+            ),
+            MusicSituation::Creative
+        );
+        // Nether en créatif : musique de biome (`Basalt Deltas`…).
+        assert_eq!(
+            situational_music(
+                Dimension::Nether,
+                GameMode::Creative,
+                false,
+                false,
+                false,
+                Some("music.nether.crimson_forest"),
+                false
+            ),
+            MusicSituation::Biome("music.nether.crimson_forest")
+        );
+        // Biome avec musique → `Biome(event)` ; sinon `Musics.GAME`.
+        assert_eq!(
+            situational_music(
+                Dimension::Overworld,
+                GameMode::Survival,
+                false,
+                false,
+                false,
+                Some("music.overworld.badlands"),
+                false
+            ),
+            MusicSituation::Biome("music.overworld.badlands")
+        );
+        assert_eq!(
+            situational_music(Dimension::Overworld, GameMode::Survival, false, false, false, None, false),
+            MusicSituation::Game
+        );
     }
 }

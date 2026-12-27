@@ -2072,6 +2072,10 @@ pub struct Biome {
     pub has_precipitation: bool,
     pub temperature_modifier: Option<String>,
     pub effects: BiomeEffects,
+    /// `Biome.getBackgroundMusic()` : emplacement de l'événement `sounds.json`
+    /// (`music.overworld.badlands`, sans namespace), fuité au chargement comme
+    /// [`Biome::key`]. `None` = `Musics.GAME` par défaut.
+    pub music_event: Option<&'static str>,
     /// `carvers` : catégorie (`air` / `liquid`) → carvers configurés.
     pub carvers: Vec<(String, Vec<String>)>,
     /// `features` : une liste par étape de décoration (11 étapes en 1.20.1).
@@ -2274,6 +2278,15 @@ fn parse_biome(key: &'static str, json: &Value) -> Result<Biome, String> {
         additions_sound: effects_json.get("additions_sound").cloned(),
         music: effects_json.get("music").cloned(),
     };
+    let music_event = effects
+        .music
+        .as_ref()
+        .and_then(|m| m.get("sound"))
+        .and_then(|v| v.as_str())
+        .map(|name| {
+            let short = name.strip_prefix("minecraft:").unwrap_or(name);
+            &*Box::leak(short.to_string().into_boxed_str())
+        });
     let carvers = json
         .get("carvers")
         .and_then(|v| v.as_object())
@@ -2324,6 +2337,7 @@ fn parse_biome(key: &'static str, json: &Value) -> Result<Biome, String> {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
         effects,
+        music_event,
         carvers,
         features,
         spawners: json.get("spawners").cloned().unwrap_or(Value::Null),
@@ -2353,6 +2367,65 @@ pub fn biome_key(biome_id: BiomeId) -> &'static str {
 /// Accès à un biome du registre global.
 pub fn biome(biome_id: BiomeId) -> Option<&'static Biome> {
     biome_registry().ok().and_then(|r| r.biome(biome_id))
+}
+
+/// Événement `sounds.json` de la musique de fond d'un biome
+/// (`Biome.getBackgroundMusic`), sans préfixe `minecraft:`.
+pub fn background_music_event(biome_id: BiomeId) -> Option<&'static str> {
+    biome(biome_id).and_then(|b| b.music_event)
+}
+
+/// `BiomeTags.PLAYS_UNDERWATER_MUSIC` (`#minecraft:is_ocean` ∪
+/// `#minecraft:is_river`) : chargé depuis
+/// `worldgen/tags/worldgen/biome/plays_underwater_music.json` (résolution
+/// récursive des `#tags`, cache global).
+pub fn plays_underwater_music(biome_id: BiomeId) -> bool {
+    static NAMES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        fn load(
+            dir: &std::path::Path,
+            tag: &str,
+            out: &mut std::collections::HashSet<String>,
+            visiting: &mut Vec<String>,
+        ) {
+            let short = tag.trim_start_matches('#');
+            let short = short.strip_prefix("minecraft:").unwrap_or(short);
+            if visiting.iter().any(|v| v == short) {
+                return;
+            }
+            let path = dir.join(format!("{short}.json"));
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                return;
+            };
+            let Ok(json) = serde_json::from_str::<Value>(&text) else {
+                return;
+            };
+            let Some(values) = json.get("values").and_then(|v| v.as_array()) else {
+                return;
+            };
+            visiting.push(short.to_string());
+            for value in values {
+                let Some(name) = value.as_str() else { continue };
+                if let Some(tag) = name.strip_prefix('#') {
+                    load(dir, tag, out, visiting);
+                } else {
+                    out.insert(name.strip_prefix("minecraft:").unwrap_or(name).to_string());
+                }
+            }
+            visiting.pop();
+        }
+        let mut out = std::collections::HashSet::new();
+        if let Some(dir) = Path::new(DEFAULT_DATA_ROOT)
+            .parent()
+            .map(|p| p.join("tags").join("worldgen").join("biome"))
+        {
+            load(&dir, "plays_underwater_music", &mut out, &mut Vec::new());
+        }
+        out
+    });
+    let Some(b) = biome(biome_id) else { return false };
+    let key = b.key.strip_prefix("minecraft:").unwrap_or(b.key);
+    names.contains(key)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2968,4 +3041,34 @@ mod tests {
         assert_eq!(bs.cache_tag(), 2 + desert.0);
         assert!(bs.multi_noise().is_none() && bs.the_end().is_none());
     }
+
+    /// Musiques de biome (`Biome.getBackgroundMusic`) et tag
+    /// `#minecraft:plays_underwater_music` (océans + rivières).
+    #[test]
+    fn musique_de_biome_et_tag_sous_marin() {
+        let reg = biome_registry().expect("registre des biomes");
+        let id = |key: &str| reg.id(key).unwrap_or_else(|| panic!("biome {key}"));
+        assert_eq!(
+            background_music_event(id("minecraft:badlands")),
+            Some("music.overworld.badlands")
+        );
+        assert_eq!(
+            background_music_event(id("minecraft:eroded_badlands")),
+            Some("music.overworld.badlands")
+        );
+        assert_eq!(
+            background_music_event(id("minecraft:crimson_forest")),
+            Some("music.nether.crimson_forest")
+        );
+        assert_eq!(background_music_event(id("minecraft:plains")), None);
+        assert!(plays_underwater_music(id("minecraft:ocean")));
+        assert!(plays_underwater_music(id("minecraft:warm_ocean")));
+        assert!(plays_underwater_music(id("minecraft:deep_frozen_ocean")));
+        assert!(plays_underwater_music(id("minecraft:river")));
+        assert!(plays_underwater_music(id("minecraft:frozen_river")));
+        assert!(!plays_underwater_music(id("minecraft:plains")));
+        assert!(!plays_underwater_music(id("minecraft:swamp")));
+        assert!(!plays_underwater_music(id("minecraft:desert")));
+    }
+
 }
