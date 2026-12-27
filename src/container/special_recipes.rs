@@ -55,6 +55,20 @@ pub struct SpecialCraft {
     pub source: &'static str,
 }
 
+/// `Item.Properties.craftRemainder(...)` (1.20.1, `Items.java`) : objet rendu
+/// dans la case après consommation d'un ingrédient de recette ordinaire.
+/// Seuls cinq items Vanilla en portent un : les seaux d'eau/de lave/lait →
+/// seau vide, la bouteille de miel et le souffle du dragon → bouteille vide.
+pub fn crafting_remainder(stack: ItemStack) -> Option<ItemStack> {
+    let name = stack_name(stack)?;
+    let remainder = match name {
+        "water_bucket" | "lava_bucket" | "milk_bucket" => "bucket",
+        "honey_bottle" | "dragon_breath" => "glass_bottle",
+        _ => return None,
+    };
+    item_stack(remainder, 1)
+}
+
 /// Nom court d'une pile (item pur ou bloc), ou `None` si vide/inconnu.
 pub fn stack_name(stack: ItemStack) -> Option<&'static str> {
     if stack.is_empty() {

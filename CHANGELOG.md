@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Artisanat : restes d'ingrédients des recettes ordinaires (`craftRemainder`)
+- **Module `container/special_recipes.rs` / `container/mod.rs`** :
+  `crafting_remainder` porte les cinq `Item.Properties.craftRemainder` de
+  `Items.java` 1.20.1 (seaux d'eau/de lave/lait → seau vide ; bouteille de miel
+  et souffle du dragon → bouteille vide). `Container::refresh` alimente
+  `craft_remaining` pour les recettes façonnées/sans forme ordinaires, et
+  `consume_craft_ingredients` rend le reste dans la case vidée : un gâteau rend
+  ses 3 seaux, un bloc de miel rend ses 4 bouteilles en verre (au lieu de les
+  consommer).
+- **Tests** : `container::tests::reste_d_ingredient_ordinaire_seau_et_bouteille`.
+
 ### Artisanat : recettes spéciales Vanilla (teinture, bannières, livres, feux d'artifice, cartes, réparation, shulker, flèches)
 - **Module `container/special_recipes.rs`** : portage fidèle des 11 recettes
   spéciales `CustomRecipe` encore non simulées (14/14 avec bouclier, ragoût et

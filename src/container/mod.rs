@@ -1490,6 +1490,18 @@ impl Container {
         }
         self.result = crate::minecraft_data::match_any_crafting(&cells, d).map(|r| r.to_stack());
         self.result_meta = None;
+        if self.result.is_some() {
+            // `ShapedRecipe`/`ShapelessRecipe.getRemainingItems` : un reste
+            // (`craftRemainder`, ex. seau vide d'un gâteau au lait) remplace
+            // l'ingrédient consommé dans sa case.
+            for i in 0..self.grid_len() {
+                if let Some(rem) =
+                    crate::container::special_recipes::crafting_remainder(self.grid[i])
+                {
+                    self.craft_remaining.push((i, rem, None));
+                }
+            }
+        }
     }
 
     /// Pile d'un slot (lecture), quel que soit le type de fenêtre. Un tonneau
@@ -5921,6 +5933,69 @@ mod tests {
         assert_eq!(c.cursor_meta.as_ref().unwrap().book_title.as_deref(), Some("Notes"));
         assert!(!c.grid[0].is_empty(), "livre écrit original rendu");
         assert!(c.grid[1].is_empty() && c.grid[2].is_empty());
+    }
+
+    /// `getCraftingRemainingItems` des recettes ordinaires : un ingrédient à
+    /// reste (`craftRemainder`) est remplacé par ce reste (seau vide, bouteille).
+    #[test]
+    fn reste_d_ingredient_ordinaire_seau_et_bouteille() {
+        if !crate::minecraft_data::init() {
+            return;
+        }
+        let mut inv = Inventory::default();
+        let mut c = Container::new(ContainerKind::Crafting);
+        let honey_bottle = ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("honey_bottle").unwrap(),
+            1,
+        );
+        let glass_bottle = ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("glass_bottle").unwrap(),
+            1,
+        );
+        let honey_block = crate::minecraft_data::id_by_name("honey_block").unwrap();
+        for i in [0usize, 1, 3, 4] {
+            c.grid[i] = honey_bottle;
+        }
+        c.refresh();
+        assert_eq!(c.result.map(|s| s.id), Some(honey_block));
+        c.click(SlotRef::Result, false, &mut inv);
+        assert_eq!(c.cursor.id, honey_block);
+        for i in [0usize, 1, 3, 4] {
+            assert_eq!(c.grid[i], glass_bottle, "bouteille vide rendue case {i}");
+        }
+
+        let mut c = Container::new(ContainerKind::Crafting);
+        let milk = ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("milk_bucket").unwrap(),
+            1,
+        );
+        let bucket = ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("bucket").unwrap(),
+            1,
+        );
+        let sugar = ItemStack::new_item(crate::minecraft_data::item_id_u16("sugar").unwrap(), 1);
+        let egg = ItemStack::new_item(crate::minecraft_data::item_id_u16("egg").unwrap(), 1);
+        let wheat = ItemStack::new_item(crate::minecraft_data::item_id_u16("wheat").unwrap(), 1);
+        // Gâteau : lait ×3, sucre, œuf, blé (ligne du milieu : sucre, œuf, blé).
+        for i in [0usize, 1, 2] {
+            c.grid[i] = milk;
+        }
+        c.grid[3] = sugar;
+        c.grid[4] = egg;
+        c.grid[5] = sugar;
+        c.grid[6] = wheat;
+        c.grid[7] = wheat;
+        c.grid[8] = wheat;
+        c.refresh();
+        let cake = crate::minecraft_data::id_by_name("cake").unwrap();
+        assert_eq!(c.result.map(|s| s.id), Some(cake));
+        c.click(SlotRef::Result, false, &mut inv);
+        for i in [0usize, 1, 2] {
+            assert_eq!(c.grid[i], bucket, "seau vide rendu case {i}");
+        }
+        for i in [3usize, 4, 5, 6, 7, 8] {
+            assert!(c.grid[i].is_empty(), "ingrédient consommé case {i}");
+        }
     }
 
 }
