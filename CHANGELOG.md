@@ -1,5 +1,48 @@
 ## [Unreleased]
 
+### Apparition naturelle : règles aquatiques/slime et `finalizeSpawn` complet
+- **`entity::spawn` — règles d'espèce fidèles (1.20.1)** :
+  - `Slime.checkSlimeSpawnRules` : branche marais/mangrove (`y` Vanilla
+    50..70, `nextFloat() < 0.5`, `nextFloat() < moonBrightness`,
+    `getMaxLocalRawBrightness <= nextInt(8)`) et branche chunks slime
+    (`WorldgenRandom.seedSlimeChunk(cx, cz, graine, 987234911)` avec
+    arithmétique `int` Java, `nextInt(10) == 0`, `y < 40`) ; helpers publics
+    [`slime_chunk_seed`], [`is_slime_chunk`], [`slime_surface_rule`],
+    [`slime_chunk_rule`] ;
+  - `WaterAnimal.checkSurfaceWaterAnimalSpawnRules` (calmar, morue, saumon,
+    poisson-globe, dauphin) : `sea_level − 13 ..= sea_level`, eau dessous et
+    au-dessus ; `TropicalFish.checkTropicalFishSpawnRules` avec
+    `#allows_tropical_fish_spawns_at_any_height` (`lush_caves`) ;
+  - `Drowned.checkDrownedSpawnRules` : `nextInt(15)` en rivière
+    (`#more_frequent_drowned_spawns`), sinon `nextInt(40)` et
+    `y < sea_level − 5`, après le test de luminosité ;
+  - `Guardian.checkGuardianSpawnRules` (`nextInt(20) == 0` ou ciel caché via
+    `canSeeSkyFromBelowWater`) ; `Turtle` (`y < sea_level + 4`) ;
+    `Ocelot` (`nextInt(3) != 0`) ;
+  - `SpawnEnv::day_time` (heure du monde) alimente `getMoonBrightness` et la
+    difficulté locale ; câblé depuis `App::world_time`.
+- **`finalizeSpawn` naturel** (`NaturalSpawner.spawnCategoryForPosition`) :
+  `SpawnGroupData` partagé par tentative de marche — `AgeableMobGroupData`
+  (5 % de bébé à partir du 2ᵉ membre), `RabbitGroupData` (100 %, variante
+  partagée, tirage `nextInt(100)` conservé à chaque lapin), `FoxGroupData`
+  (variante partagée, bébé à partir du 3ᵉ renard), `Panda` (gènes
+  principal/caché + 20 % bébé), `Ocelot`/`PolarBear` (100 %) et `Parrot`
+  (variante + jamais bébé) ; `Sheep.getRandomSheepColor`, gènes de panda
+  (`PandaGene::get_random`, santé recalculée) et `Slime.finalizeSpawn`
+  (`nextInt(3)` + bonus `0.5 × specialMultiplier`, tailles 1/2/4, PV
+  taille²).
+- **Écarts restants documentés** : équipements/objets de `finalizeSpawn`
+  hors `apply_spawn_equipment` (coquille de nautile du noyé, jockeys
+  zombie/poulet/araignée, effets d'araignée, renforts de zombie) ;
+  `LocalMobCapCalculator` équivalent au plafond par catégorie à joueur
+  unique ; blocs alternatifs des ours polaires et `Ocelot.checkSpawnObstruction`
+  (feuilles au sol) inchangés.
+- **Tests** : `entity::spawn::tests` **27 passés** (nouveaux
+  `chunks_slime_graine_et_drapeau`, `regles_aquatiques_slime_et_gardien`,
+  `slime_chunk_integration_et_surface_eau`,
+  `finalize_spawn_naturel_groupes_et_variantes`), `app::mobs` **111 passés**
+  (1 ignoré).
+
 ### Spawn naturel : surcharges de structures (`spawn_overrides`) et `mobSpawnCost`
 - **`entity::spawn::spawners_at`** : `structure_spawn_override` (port de
   `StructureManager.getAllStructuresAt` + `ChunkGenerator.getMobsAt`) consulte

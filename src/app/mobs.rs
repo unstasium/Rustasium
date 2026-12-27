@@ -2345,6 +2345,7 @@ impl App {
                 difficulty: self.worlds.difficulty.min(3) as u8,
                 sky_darken,
                 thunder_level,
+                day_time: self.world_time,
             };
             if let Ok(world) = self.world.lock() {
                 spawn::spawn_tick(&mut self.mobs, &world, player_pos, env, &mut rng);

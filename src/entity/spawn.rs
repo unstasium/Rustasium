@@ -71,21 +71,40 @@
 //     charges initiales des mobs existants non persistants, test
 //     `énergie <= budget` avant chaque apparition, ajout de la charge après ;
 //     `LocalMobCapCalculator` (plafond local par chunk) reste non porté ;
-//   - `Slime.checkSlimeSpawnRules` (chunks slime / marais la nuit) garde le
-//     profil générique `BASE_MONSTER` (simplification déjà documentée) ;
-//   - **`finalizeSpawn` simplifié** : pas de bébés ni de `SpawnGroupData`
-//     (variante de lapin par biome portée au spawn naturel via
-//     `rabbit_variant_for_biome`) ;
+//   - **règles d'espèce fidèles** : `Slime.checkSlimeSpawnRules` (marais et
+//     mangrove la nuit entre y 50 et 70 avec `moonBrightness` et lumière ≤
+//     `nextInt(8)` ; chunks slime `seedSlimeChunk(graine, x, z,
+//     987234911)` à `y < 40`), `WaterAnimal.checkSurfaceWaterAnimalSpawnRules`
+//     (profondeur `sea_level − 13 ..= sea_level`, eau dessous et au-dessus),
+//     `TropicalFish.checkTropicalFishSpawnRules` (lush caves à toute hauteur),
+//     `Drowned.checkDrownedSpawnRules` (`nextInt(15)` en rivière
+//     `#more_frequent_drowned_spawns`, sinon `nextInt(40)` et
+//     `y < sea_level − 5`), `Guardian.checkGuardianSpawnRules`
+//     (`nextInt(20) == 0` ou ciel caché sous l'eau), `Turtle`
+//     (`y < sea_level + 4`), `Ocelot` (`nextInt(3) != 0`) ;
+//   - **`finalizeSpawn` naturel** : `SpawnGroupData` par tentative de marche
+//     (`AgeableMob.AgeableMobGroupData` : 5 % de bébé à partir du 2ᵉ membre,
+//     `RabbitGroupData` 100 %, `Panda` 20 %, `Ocelot`/`PolarBear` 100 %,
+//     `Parrot`/`FoxGroupData` sans bébé aléatoire, renard bébé à partir du
+//     3ᵉ membre), variantes (lapin par biome, renard, grenouille, perroquet,
+//     gènes de panda, couleur de mouton `getRandomSheepColor`), taille des
+//     slimes/magma cubes (`Slime.finalizeSpawn` : `nextInt(3)` + bonus de
+//     difficulté locale). Restent hors de ce chemin les équipements/objets
+//     de `finalizeSpawn` (coquille de nautile du noyé, armures/armes
+//     d'`apply_spawn_equipment` déjà posées par `Mob::new`, jockeys
+//     zombie/poulet/araignée, effets d'araignée, renforts de zombie) ;
 //   - **règles de biome minimales** (`BiomeRule::Only`, ensembles exacts de
 //     clés issues des JSON) ; sans données worldgen le filtre est désactivé ;
-//     les tags secondaires (`more_frequent_drowned_spawns`,
-//     `allows_surface_slime_spawns`, blocs alternatifs des ours polaires,
-//     poissons tropicaux à toute hauteur) sont ignorés ; en revanche
-//     `REDUCED_WATER_AMBIENT_SPAWNS` (98 % de refus en rivière,
-//     `NaturalSpawner.java:251-254`) est appliqué ;
-//   - **placement aquatique simplifié** : toute profondeur d'eau
-//     (`checkSurfaceWaterAnimalSpawnRules` exige `sea_level − 13 .. sea_level`)
-//     et pas de « redstone conductor » au-dessus ;
+//     blocs alternatifs des ours polaires ignorés ; `REDUCED_WATER_AMBIENT_SPAWNS`
+//     (98 % de refus en rivière, `NaturalSpawner.java:251-254`) est appliqué ;
+//   - **placement aquatique** : l'eau aux pieds et l'absence de « redstone
+//     conductor » au-dessus restent vérifiées par `placement_ok` ; les
+//     règles de profondeur/eau environnante sont dans `light_check_ok` ;
+//   - **`LocalMobCapCalculator`** : avec un seul joueur local, `canSpawn`
+//     (compteur par joueur < `getMaxInstancesPerChunk`) est équivalent au
+//     plafond `category_cap` déjà appliqué ; la formule `max × chunks
+//     spawnables / 289` de Vanilla vaut `max` pour les 289 chunks de spawn
+//     du joueur unique ;
 //   - les tags de blocs Vanilla sont approchés par les blocs disponibles du
 //     registre moteur (`GroundRule`) : podzol, terre stérile, mycélium, argile,
 //     poudreuse et glace sont absents → replis documentés (`Solid`,
@@ -112,10 +131,12 @@ use crate::world::gen::biome::Biome;
 use crate::world::gen::dimension::Dimension;
 use crate::world::world::World;
 
-use super::mob::Mob;
+use super::mob::{Mob, PandaGene};
 use super::registry::{MobCategory, MobKind};
 use super::{rand01, rand_int};
-use crate::render::entity::variants::{FoxVariant, RabbitVariant};
+use crate::render::entity::variants::{
+    FoxVariant, ParrotVariant, RabbitVariant, SheepColor,
+};
 use super::drops::FrogVariant;
 
 /// `Frog.finalizeSpawn` (Frog.java:230-238) : variante selon les tags de
@@ -426,6 +447,27 @@ pub enum SpawnLight {
     /// `PatrollingMonster.checkPatrollingMonsterSpawnRules` (pillager) :
     /// difficulté non paisible et lumière de bloc ≤ 8, sans test de ciel.
     Patrolling,
+    /// `WaterAnimal.checkSurfaceWaterAnimalSpawnRules` (poissons, calmar,
+    /// dauphin) : profondeur `sea_level − 13 ..= sea_level`, eau dessous et
+    /// au-dessus.
+    WaterSurface,
+    /// `TropicalFish.checkTropicalFishSpawnRules` : eau dessous/au-dessus et
+    /// `#allows_tropical_fish_spawns_at_any_height` (lush caves) ou
+    /// `WaterSurface`.
+    TropicalFish,
+    /// `Drowned.checkDrownedSpawnRules` : eau dessous, sombre, `nextInt(15)`
+    /// en rivière ou `nextInt(40)` + `y < sea_level − 5` ailleurs.
+    Drowned,
+    /// `Guardian.checkGuardianSpawnRules` : eau dessous, difficulté non
+    /// paisible, `nextInt(20) == 0` ou ciel caché sous l'eau.
+    Guardian,
+    /// `Slime.checkSlimeSpawnRules` : marais/mangrove la nuit entre y 50 et
+    /// 70, ou chunks slime à `y < 40` (tirages Vanilla exacts).
+    Slime,
+    /// `Turtle.checkTurtleSpawnRules` : lumineux et `y < sea_level + 4`.
+    TurtleBright,
+    /// `Ocelot.checkOcelotSpawnRules` : `nextInt(3) != 0` (monstres seulement).
+    Ocelot,
 }
 
 /// Blocs porteurs simplifiés : les tags Vanilla sont approchés par les blocs
@@ -712,7 +754,10 @@ pub fn spawn_profile(kind: MobKind) -> Option<SpawnProfile> {
         }),
         MobKind::Skeleton => Some(BASE_MONSTER),
         MobKind::Creeper => Some(BASE_MONSTER),
-        MobKind::Slime => Some(BASE_MONSTER),
+        MobKind::Slime => Some(SpawnProfile {
+            light: SpawnLight::Slime,
+            ..BASE_MONSTER
+        }),
         MobKind::Enderman => Some(SpawnProfile {
             group: (1, 4),
             weight: 10,
@@ -743,17 +788,17 @@ pub fn spawn_profile(kind: MobKind) -> Option<SpawnProfile> {
             group: (1, 1),
             weight: 5,
             placement: SpawnPlacement::InWater,
+            light: SpawnLight::Drowned,
             biome: DROWNED_BIOMES,
             ..BASE_MONSTER
         }),
         // Ocelot : listé en `monster` dans `jungle.json` (quirk Vanilla),
-        // `checkOcelotSpawnRules` = 2/3 de chance, sans test de lumière
-        // (simplifié : pas de tirage).
+        // `checkOcelotSpawnRules` = `nextInt(3) != 0` (pas de test de lumière).
         MobKind::Ocelot => Some(SpawnProfile {
             group: (1, 3),
             weight: 2,
             spawn_category: MobCategory::Monster,
-            light: SpawnLight::Any,
+            light: SpawnLight::Ocelot,
             biome: JUNGLE_BIOMES,
             ..BASE_ANIMAL
         }),
@@ -840,6 +885,7 @@ pub fn spawn_profile(kind: MobKind) -> Option<SpawnProfile> {
         MobKind::Turtle => Some(SpawnProfile {
             group: (2, 5),
             weight: 5,
+            light: SpawnLight::TurtleBright,
             ground: GroundRule::Sand,
             biome: BiomeRule::Only(&["minecraft:beach"]),
             ..BASE_ANIMAL
@@ -877,6 +923,7 @@ pub fn spawn_profile(kind: MobKind) -> Option<SpawnProfile> {
         // ── Aquatiques (`oceanSpawns`, `warmOceanSpawns`, `caveSpawns`) ──
         MobKind::Squid => Some(SpawnProfile {
             weight: 1,
+            light: SpawnLight::WaterSurface,
             biome: SQUID_BIOMES,
             ..BASE_WATER
         }),
@@ -884,6 +931,7 @@ pub fn spawn_profile(kind: MobKind) -> Option<SpawnProfile> {
             group: (3, 6),
             weight: 10,
             cluster: 8,
+            light: SpawnLight::WaterSurface,
             biome: COD_BIOMES,
             ..BASE_WATER
         }),
@@ -891,6 +939,7 @@ pub fn spawn_profile(kind: MobKind) -> Option<SpawnProfile> {
             group: (1, 5),
             weight: 15,
             cluster: 8,
+            light: SpawnLight::WaterSurface,
             biome: SALMON_BIOMES,
             ..BASE_WATER
         }),
@@ -898,6 +947,7 @@ pub fn spawn_profile(kind: MobKind) -> Option<SpawnProfile> {
             group: (1, 3),
             weight: 15,
             cluster: 8,
+            light: SpawnLight::WaterSurface,
             biome: PUFFERFISH_BIOMES,
             ..BASE_WATER
         }),
@@ -905,12 +955,14 @@ pub fn spawn_profile(kind: MobKind) -> Option<SpawnProfile> {
             group: (8, 8),
             weight: 25,
             cluster: 8,
+            light: SpawnLight::TropicalFish,
             biome: TROPICAL_FISH_BIOMES,
             ..BASE_WATER
         }),
         MobKind::Dolphin => Some(SpawnProfile {
             group: (1, 2),
             weight: 1,
+            light: SpawnLight::WaterSurface,
             biome: OCEAN_BIOMES,
             ..BASE_WATER
         }),
@@ -1404,13 +1456,13 @@ pub fn structure_spawn_profile(kind: MobKind) -> Option<SpawnProfile> {
             dimension: Dimension::Nether,
         },
         // `Guardian.checkGuardianSpawnRules` : IN_WATER + difficulté non
-        // paisible (l'eau aux pieds/buste reste contrôlée par `placement_ok`).
+        // paisible, `nextInt(20) == 0` ou ciel caché sous l'eau.
         MobKind::Guardian | MobKind::ElderGuardian => SpawnProfile {
             group: (2, 4),
             weight: 1,
             spawn_category: MobCategory::Monster,
             placement: SpawnPlacement::InWater,
-            light: SpawnLight::Any,
+            light: SpawnLight::Guardian,
             ground: GroundRule::Solid,
             cluster: 4,
             biome: BiomeRule::Any,
@@ -1548,6 +1600,9 @@ pub struct SpawnEnv {
     /// `Level.getThunderLevel(1.0F)` (déjà multiplié par la pluie) : > 0,9
     /// rend `isThundering()` vrai en Overworld (dimension à ciel).
     pub thunder_level: f32,
+    /// `Level.getDayTime()` : phase de lune (`getMoonBrightness`) lue par
+    /// `Slime.checkSlimeSpawnRules` et `DifficultyInstance`.
+    pub day_time: i64,
 }
 
 impl Default for SpawnEnv {
@@ -1556,6 +1611,7 @@ impl Default for SpawnEnv {
             difficulty: 2,
             sky_darken: 0,
             thunder_level: 0.0,
+            day_time: 0,
         }
     }
 }
@@ -1648,6 +1704,159 @@ pub fn animal_is_bright_enough(packed: u8) -> bool {
     raw_brightness(packed, 0) > 8
 }
 
+/// Niveau de la mer et `min_y` du générateur de la dimension du monde, en
+/// coordonnées locales moteur (`sea_level_local = sea_level + min_y`) ; repli
+/// sur les constantes Overworld 1.20.1 si le générateur est indisponible.
+fn world_vertical(world: &World) -> (i32, i32) {
+    let seed = world.generator.seed() as i64;
+    crate::world::gen::with_world_gen_dim(seed, world.dimension, |g| {
+        (
+            g.gen_settings.sea_level - g.settings.min_y,
+            g.settings.min_y,
+        )
+    })
+    .unwrap_or((SEA_LEVEL, SEA_LEVEL - 63))
+}
+
+fn world_sea_level(world: &World) -> i32 {
+    world_vertical(world).0
+}
+
+/// `WorldgenRandom.seedSlimeChunk(cx, cz, seed, 987234911L)` +
+/// `nextInt(10) == 0` (graine du chunk slime, `RandomSource.create` =
+/// `LegacyRandomSource`).
+pub fn slime_chunk_seed(world_seed: i64, cx: i32, cz: i32) -> i64 {
+    // Arithmétique `int` Java (débordement modulo 2³²) avant conversion `long`,
+    // comme dans `WorldgenRandom.seedSlimeChunk`.
+    let x1 = cx.wrapping_mul(cx).wrapping_mul(4_987_142) as i64;
+    let x2 = cx.wrapping_mul(5_947_611) as i64;
+    let z1 = (cz.wrapping_mul(cz) as i64).wrapping_mul(4_392_871);
+    let z2 = cz.wrapping_mul(389_711) as i64;
+    world_seed
+        .wrapping_add(x1)
+        .wrapping_add(x2)
+        .wrapping_add(z1)
+        .wrapping_add(z2)
+        ^ 987_234_911i64
+}
+
+/// Vrai si `(cx, cz)` est un chunk slime pour `world_seed`.
+pub fn is_slime_chunk(world_seed: i64, cx: i32, cz: i32) -> bool {
+    LegacyRandomSource::new(slime_chunk_seed(world_seed, cx, cz))
+        .next_int_bounded(10)
+        == 0
+}
+
+/// `WaterAnimal.checkSurfaceWaterAnimalSpawnRules` (sans les fluides/blocs
+/// déjà résolus) : `y ∈ [sea_level − 13, sea_level]`, eau sous les pieds et
+/// au-dessus de la tête.
+pub fn water_surface_rule(y: i32, sea_level: i32, below: u16, above: u16) -> bool {
+    y >= sea_level - 13 && y <= sea_level && below == BLOCK_WATER && above == BLOCK_WATER
+}
+
+/// `TropicalFish.checkTropicalFishSpawnRules` : eau dessous/au-dessus et biome
+/// `#allows_tropical_fish_spawns_at_any_height` (`minecraft:lush_caves`) ou
+/// règle de surface `WaterAnimal`.
+pub fn tropical_fish_rule(
+    biome_key: Option<&str>,
+    y: i32,
+    sea_level: i32,
+    below: u16,
+    above: u16,
+) -> bool {
+    below == BLOCK_WATER
+        && above == BLOCK_WATER
+        && (biome_key == Some("minecraft:lush_caves")
+            || water_surface_rule(y, sea_level, below, above))
+}
+
+/// `Drowned.checkDrownedSpawnRules` après le test `fluidState(below).is(WATER)`
+/// et le calcul de `flag` (difficulté + sombre) : tirage `nextInt(15)` en
+/// rivière (`#more_frequent_drowned_spawns`), sinon `nextInt(40)` et
+/// `y < sea_level − 5`.
+pub fn drowned_rule(
+    biome_key: Option<&str>,
+    y: i32,
+    sea_level: i32,
+    flag: bool,
+    rng: &mut u32,
+) -> bool {
+    let river = matches!(
+        biome_key,
+        Some("minecraft:river" | "minecraft:frozen_river")
+    );
+    if river {
+        rand_int(rng, 15) == 0 && flag
+    } else {
+        rand_int(rng, 40) == 0 && y < sea_level - 5 && flag
+    }
+}
+
+/// `Slime.checkSlimeSpawnRules` : branche de surface (marais/mangrove,
+/// `y` Vanilla ∈ ]50, 70[, `nextFloat() < 0.5`, `nextFloat() <
+/// moon_brightness`, `getMaxLocalRawBrightness <= nextInt(8)`) avec les
+/// tirages dans l'ordre Java exact.
+pub fn slime_surface_rule(
+    biome_key: Option<&str>,
+    vanilla_y: i32,
+    raw_brightness: u8,
+    moon_brightness: f32,
+    rng: &mut u32,
+) -> bool {
+    let swamp = matches!(
+        biome_key,
+        Some("minecraft:swamp" | "minecraft:mangrove_swamp")
+    );
+    if swamp
+        && vanilla_y > 50
+        && vanilla_y < 70
+        && rand01(rng) < 0.5
+        && rand01(rng) < moon_brightness
+    {
+        let threshold = rand_int(rng, 8) as u8;
+        if raw_brightness <= threshold {
+            return true;
+        }
+    }
+    false
+}
+
+/// Branche chunk slime de `Slime.checkSlimeSpawnRules` : `nextInt(10) == 0`
+/// (toujours tiré après l'échec de la branche de surface), chunk slime et
+/// `y` Vanilla `< 40`.
+pub fn slime_chunk_rule(
+    world_seed: i64,
+    cx: i32,
+    cz: i32,
+    vanilla_y: i32,
+    rng: &mut u32,
+) -> bool {
+    let roll = rand_int(rng, 10) == 0;
+    roll && vanilla_y < 40 && is_slime_chunk(world_seed, cx, cz)
+}
+
+/// `LevelReader.canSeeSkyFromBelowWater` : ciel visible à `y` ou, sous le
+/// niveau de la mer, ciel visible au niveau de la mer puis aucun bloc opaque
+/// entre `y` et la surface (liquides exclus).
+fn can_see_sky_from_below_water(world: &World, x: i32, y: i32, z: i32, sea_level: i32) -> bool {
+    let sky_visible = |yy: i32| {
+        crate::world::chunk::light::sky_light_of(world.get_light_world(x, yy, z)) >= 15
+    };
+    if y >= sea_level {
+        return sky_visible(y);
+    }
+    if !sky_visible(sea_level) {
+        return false;
+    }
+    for yy in ((y + 1)..sea_level).rev() {
+        let block = world.get_block_world(x, yy, z);
+        if !is_open_block(block) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Évalue `checkSpawnRules` pour un type de règle de lumière à une position.
 fn light_check_ok(
     world: &World,
@@ -1720,6 +1929,92 @@ fn light_check_ok(
             }
             let packed = world.get_light_world(x, y, z);
             crate::world::chunk::light::block_light_of(packed) <= 8
+        }
+        SpawnLight::WaterSurface => {
+            let sea = world_sea_level(world);
+            water_surface_rule(
+                y,
+                sea,
+                world.get_block_world(x, y - 1, z),
+                world.get_block_world(x, y + 1, z),
+            )
+        }
+        SpawnLight::TropicalFish => {
+            let sea = world_sea_level(world);
+            let key = biome_key_at(world, x, y, z);
+            tropical_fish_rule(
+                key,
+                y,
+                sea,
+                world.get_block_world(x, y - 1, z),
+                world.get_block_world(x, y + 1, z),
+            )
+        }
+        SpawnLight::Drowned => {
+            if world.get_block_world(x, y - 1, z) != BLOCK_WATER {
+                return false;
+            }
+            if env.difficulty == 0 {
+                return false;
+            }
+            let packed = world.get_light_world(x, y, z);
+            let thundering =
+                world.dimension == Dimension::Overworld && env.thunder_level > 0.9;
+            let dark = monster_is_dark_enough(
+                packed,
+                monster_spawn_rules(world.dimension),
+                env,
+                thundering,
+                rng,
+            );
+            let flag = dark && world.get_block_world(x, y, z) == BLOCK_WATER;
+            let sea = world_sea_level(world);
+            let key = biome_key_at(world, x, y, z);
+            drowned_rule(key, y, sea, flag, rng)
+        }
+        SpawnLight::Guardian => {
+            // Ordre Java : `nextInt(20)` est consommé avant le test de
+            // difficulté (premier opérande du `&&`).
+            let roll = rand_int(rng, 20) == 0;
+            let sea = world_sea_level(world);
+            if !(roll || !can_see_sky_from_below_water(world, x, y, z, sea)) {
+                return false;
+            }
+            if env.difficulty == 0 {
+                return false;
+            }
+            world.get_block_world(x, y, z) == BLOCK_WATER
+                && world.get_block_world(x, y - 1, z) == BLOCK_WATER
+        }
+        SpawnLight::Slime => {
+            if env.difficulty == 0 {
+                return false;
+            }
+            let min_y = world_vertical(world).1;
+            let vanilla_y = y + min_y;
+            let key = biome_key_at(world, x, y, z);
+            let packed = world.get_light_world(x, y, z);
+            let raw = raw_brightness(packed, env.sky_darken);
+            let moon = crate::ui::hud::moon_brightness(env.day_time);
+            if slime_surface_rule(key, vanilla_y, raw, moon, rng) {
+                return true;
+            }
+            let seed = world.generator.seed() as i64;
+            let cx = x.div_euclid(CHUNK_SIZE_X as i32);
+            let cz = z.div_euclid(CHUNK_SIZE_Z as i32);
+            slime_chunk_rule(seed, cx, cz, vanilla_y, rng)
+        }
+        SpawnLight::TurtleBright => {
+            if y >= world_sea_level(world) + 4 {
+                return false;
+            }
+            animal_is_bright_enough(world.get_light_world(x, y, z))
+        }
+        SpawnLight::Ocelot => {
+            if env.difficulty == 0 {
+                return false;
+            }
+            rand_int(rng, 3) != 0
         }
     }
 }
@@ -2089,6 +2384,234 @@ fn random_spawn_pos(world: &World, player: Vector3<f32>, rng: &mut u32) -> (i32,
     (x, y, z)
 }
 
+/// `Sheep.getRandomSheepColor` (`Sheep.java:321-334`) : `nextInt(100)` puis
+/// `nextInt(500)` dans la branche blanche/rose (toujours consommé).
+pub fn random_sheep_color(rng: &mut u32) -> SheepColor {
+    let i = rand_int(rng, 100);
+    if i < 5 {
+        SheepColor::Black
+    } else if i < 10 {
+        SheepColor::Gray
+    } else if i < 15 {
+        SheepColor::LightGray
+    } else if i < 18 {
+        SheepColor::Brown
+    } else if rand_int(rng, 500) == 0 {
+        SheepColor::Pink
+    } else {
+        SheepColor::White
+    }
+}
+
+/// `AgeableMob.AgeableMobGroupData` (et `Rabbit`/`FoxGroupData`) partagé entre
+/// les membres d'un même groupe de `spawnCategoryForPosition`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NaturalGroup {
+    should_spawn_baby: bool,
+    baby_chance: f32,
+    group_size: i32,
+    /// Variante partagée par le groupe (lapin / renard).
+    variant: Option<NaturalGroupVariant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NaturalGroupVariant {
+    Rabbit(RabbitVariant),
+    Fox(FoxVariant),
+}
+
+/// Mobs `AgeableMob` (animaux et villageois) : le groupe suit
+/// `AgeableMob.finalizeSpawn`.
+fn is_ageable_kind(kind: MobKind) -> bool {
+    matches!(
+        kind,
+        MobKind::Axolotl
+            | MobKind::Bee
+            | MobKind::Camel
+            | MobKind::Cat
+            | MobKind::Chicken
+            | MobKind::Cow
+            | MobKind::Donkey
+            | MobKind::Fox
+            | MobKind::Frog
+            | MobKind::Goat
+            | MobKind::Hoglin
+            | MobKind::Horse
+            | MobKind::Llama
+            | MobKind::Mooshroom
+            | MobKind::Ocelot
+            | MobKind::Panda
+            | MobKind::Parrot
+            | MobKind::Pig
+            | MobKind::PolarBear
+            | MobKind::Rabbit
+            | MobKind::Sheep
+            | MobKind::Sniffer
+            | MobKind::Strider
+            | MobKind::TraderLlama
+            | MobKind::Turtle
+            | MobKind::Wolf
+    )
+}
+
+/// `NaturalSpawner` → `mob.finalizeSpawn(...)` pour un mob naturellement
+/// apparu (1.20.1) : groupe/bébés, variantes, couleur de mouton, gènes de
+/// panda, taille des slimes. `group` est `None` au début de chaque tentative
+/// de marche (`spawnCategoryForPosition`, variable locale de la boucle `k`).
+fn finalize_natural_spawn(
+    mob: &mut Mob,
+    world: &World,
+    env: SpawnEnv,
+    group: &mut Option<NaturalGroup>,
+    rng: &mut u32,
+) {
+    let kind = mob.kind;
+    if matches!(kind, MobKind::Slime | MobKind::MagmaCube) {
+        // `Slime.finalizeSpawn` (Slime.java:298-307).
+        let mut i = rand_int(rng, 3) as i32;
+        if i < 2 {
+            let (_, special) = crate::ui::hud::difficulty_instance(
+                env.difficulty as i32,
+                env.day_time,
+                0,
+                crate::ui::hud::moon_brightness(env.day_time),
+            );
+            if rand01(rng) < 0.5 * special {
+                i += 1;
+            }
+        }
+        let size = 1 << i;
+        mob.set_slime_size(size, true);
+        return;
+    }
+    if kind == MobKind::Sheep {
+        // `Sheep.finalizeSpawn` : `setColor(getRandomSheepColor(random))`.
+        mob.variants.sheep_color = Some(random_sheep_color(rng));
+    }
+    if kind == MobKind::Panda {
+        // `Panda.finalizeSpawn` : gènes principal/caché avant `super`.
+        let main = PandaGene::get_random(rng);
+        let hidden = PandaGene::get_random(rng);
+        mob.variants.panda_main_gene = Some(main);
+        mob.variants.panda_hidden_gene = Some(hidden);
+        mob.health = mob.max_health();
+    }
+    if kind == MobKind::Parrot {
+        // `Parrot.finalizeSpawn` : `Util.getRandom(Variant.values(), random)`.
+        let variant = ParrotVariant::ALL[rand_int(rng, ParrotVariant::ALL.len() as u32) as usize];
+        mob.variants.parrot = Some(variant);
+    }
+    if kind == MobKind::Frog {
+        // `Frog.finalizeSpawn` : variante selon les tags de biome.
+        if let Some(st) = mob.frog.as_mut() {
+            st.variant = frog_variant_at_world(world, mob.position);
+        }
+    }
+    if !is_ageable_kind(kind) {
+        return;
+    }
+
+    let p = mob.position;
+    let (x, y, z) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+    let biome_key = biome_key_at(world, x, y, z).unwrap_or("minecraft:plains");
+
+    match kind {
+        MobKind::Rabbit => {
+            // `Rabbit.finalizeSpawn` : `getRandomRabbitVariant` tire
+            // `nextInt(100)` même si le groupe fournit déjà la variante.
+            let rolled = rabbit_variant_for_biome(biome_key, rng);
+            let variant = match group {
+                Some(g) => match g.variant {
+                    Some(NaturalGroupVariant::Rabbit(v)) => v,
+                    _ => rolled,
+                },
+                None => rolled,
+            };
+            let g = group.get_or_insert(NaturalGroup {
+                should_spawn_baby: true,
+                baby_chance: 1.0,
+                group_size: 0,
+                variant: None,
+            });
+            g.should_spawn_baby = true;
+            g.baby_chance = 1.0;
+            g.variant = Some(NaturalGroupVariant::Rabbit(variant));
+            mob.variants.rabbit = Some(variant);
+        }
+        MobKind::Fox => {
+            // `Fox.finalizeSpawn` : variante du groupe ou du biome ; bébé dès
+            // le 3ᵉ renard (`FoxGroupData` `shouldSpawnBaby = false`).
+            let biome_variant = fox_variant_for_biome(biome_key);
+            let g = group.get_or_insert(NaturalGroup {
+                should_spawn_baby: false,
+                baby_chance: 0.05,
+                group_size: 0,
+                variant: None,
+            });
+            let variant = match g.variant {
+                Some(NaturalGroupVariant::Fox(v)) => v,
+                _ => {
+                    g.variant = Some(NaturalGroupVariant::Fox(biome_variant));
+                    biome_variant
+                }
+            };
+            mob.variants.fox = Some(variant);
+            mob.fox_refresh_target_selector();
+            if g.group_size >= 2 {
+                mob.set_age(-24000);
+            }
+            g.should_spawn_baby = false;
+        }
+        MobKind::Panda => {
+            let g = group.get_or_insert(NaturalGroup {
+                should_spawn_baby: true,
+                baby_chance: 0.2,
+                group_size: 0,
+                variant: None,
+            });
+            g.baby_chance = 0.2;
+        }
+        MobKind::Ocelot | MobKind::PolarBear => {
+            let g = group.get_or_insert(NaturalGroup {
+                should_spawn_baby: true,
+                baby_chance: 1.0,
+                group_size: 0,
+                variant: None,
+            });
+            g.baby_chance = 1.0;
+        }
+        MobKind::Parrot => {
+            let g = group.get_or_insert(NaturalGroup {
+                should_spawn_baby: false,
+                baby_chance: 0.05,
+                group_size: 0,
+                variant: None,
+            });
+            g.should_spawn_baby = false;
+        }
+        _ => {
+            group.get_or_insert(NaturalGroup {
+                should_spawn_baby: true,
+                baby_chance: 0.05,
+                group_size: 0,
+                variant: None,
+            });
+        }
+    }
+
+    if let Some(g) = group {
+        // `AgeableMob.finalizeSpawn` : le 1ᵉʳ membre n'est jamais bébé
+        // (`groupSize > 0` avant incrément).
+        if g.should_spawn_baby
+            && g.group_size > 0
+            && rand01(rng) <= g.baby_chance
+        {
+            mob.set_age(-24000);
+        }
+        g.group_size += 1;
+    }
+}
+
 /// `spawnCategoryForPosition` (`NaturalSpawner.java:129-195`) : 3 tentatives de
 /// marche aléatoire (±6), type tiré dans la table du biome, groupe de
 /// `minCount..=maxCount`, plafonds `getMaxSpawnClusterSize` et par catégorie.
@@ -2117,6 +2640,7 @@ fn spawn_category_for_position(
         let mut x = start_x;
         let mut z = start_z;
         let mut data: Option<SpawnerData> = None;
+        let mut group: Option<NaturalGroup> = None;
         let mut attempts = rand_int(rng, 4) + 1; // Mth.ceil(random.nextFloat() * 4.0F)
         let mut i = 0u32;
         while i < attempts {
@@ -2156,23 +2680,7 @@ fn spawn_category_for_position(
                 Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5),
                 rng,
             );
-            if entry.kind == MobKind::Rabbit {
-                // `Rabbit.finalizeSpawn` (l. 360-369) : variante tirée du biome.
-                let key = biome_key_at(world, x, y, z).unwrap_or("minecraft:plains");
-                mob.variants.rabbit = Some(rabbit_variant_for_biome(key, rng));
-            }
-            if entry.kind == MobKind::Frog {
-                // `Frog.finalizeSpawn` : variante selon le biome d'apparition.
-                if let Some(st) = mob.frog.as_mut() {
-                    st.variant = frog_variant_at_world(world, mob.position);
-                }
-            }
-            if entry.kind == MobKind::Fox {
-                // `Fox.finalizeSpawn` (Fox.java:287-291) : `Type.byBiome`.
-                let key = biome_key_at(world, x, y, z).unwrap_or("minecraft:plains");
-                mob.variants.fox = Some(fox_variant_for_biome(key));
-                mob.fox_refresh_target_selector();
-            }
+            finalize_natural_spawn(&mut mob, world, env, &mut group, rng);
             mobs.push(mob);
             counts[idx] += 1; // `afterSpawn` : mobCategoryCounts.addTo
             potential.add_charge(world, entry.kind, x, y, z);
@@ -2469,7 +2977,7 @@ mod tests {
         // Quirk Vanilla : l'ocelot est listé en `monster` dans `jungle.json`.
         let ocelot = spawn_profile(MobKind::Ocelot).unwrap();
         assert_eq!(ocelot.spawn_category, MobCategory::Monster);
-        assert_eq!(ocelot.light, SpawnLight::Any);
+        assert_eq!(ocelot.light, SpawnLight::Ocelot);
 
         // Invariants de la table.
         for kind in MobKind::ALL {
@@ -2596,6 +3104,7 @@ mod tests {
             difficulty: 2,
             sky_darken: 0,
             thunder_level: 0.0,
+            day_time: 0,
         };
         let night = SpawnEnv {
             sky_darken: 11,
@@ -2692,6 +3201,7 @@ mod tests {
             difficulty: 0,
             sky_darken: 11,
             thunder_level: 0.0,
+            day_time: 0,
         };
         for _ in 0..32 {
             assert!(!can_spawn_at(&world, MobKind::Zombie, x, h + 1, z, peace, &mut rng));
@@ -2863,6 +3373,7 @@ mod tests {
                 difficulty: 2,
                 sky_darken: if daytime { 0 } else { 11 },
                 thunder_level: 0.0,
+                day_time: 0,
             };
             let before = mobs.len();
             spawn_tick(&mut mobs, &world, player, env, &mut rng);
@@ -2914,6 +3425,7 @@ mod tests {
             difficulty: 2,
             sky_darken: 11,
             thunder_level: 0.0,
+            day_time: 0,
         };
         for _ in 0..50 {
             spawn_tick(&mut mobs, &world, player, night, &mut rng);
@@ -2940,6 +3452,7 @@ mod tests {
                     difficulty: 2,
                     sky_darken: if cycle % 2 == 0 { 0 } else { 11 },
                     thunder_level: 0.0,
+                    day_time: 0,
                 };
                 spawn_tick(&mut mobs, world, player, env, &mut rng);
             }
@@ -3337,6 +3850,345 @@ mod tests {
             MobCategory::Monster
         )
         .is_none());
+    }
+
+    /// `WorldgenRandom.seedSlimeChunk` : graine et drapeau de chunk slime
+    /// (valeurs de référence calculées avec la sémantique `int`/`long` Java).
+    #[test]
+    fn chunks_slime_graine_et_drapeau() {
+        assert_eq!(slime_chunk_seed(42, -3, 1), 993_893_018);
+        assert_eq!(slime_chunk_seed(31, -2, 0), 983_752_926);
+        assert!(is_slime_chunk(42, -3, 1));
+        assert!(!is_slime_chunk(42, 0, 0));
+        assert!(is_slime_chunk(31, -2, 0));
+        assert!(!is_slime_chunk(31, 0, 0));
+        // Grandes coordonnées : le produit `int` Java déborde avant le cast.
+        let big = slime_chunk_seed(123456789, 10_000, -20_000);
+        assert_eq!(
+            big,
+            {
+                let x = 10_000i32;
+                let z = -20_000i32;
+                let x1 = x.wrapping_mul(x).wrapping_mul(4_987_142) as i64;
+                let x2 = x.wrapping_mul(5_947_611) as i64;
+                let z1 = (z.wrapping_mul(z) as i64).wrapping_mul(4_392_871);
+                let z2 = z.wrapping_mul(389_711) as i64;
+                123456789i64
+                    .wrapping_add(x1)
+                    .wrapping_add(x2)
+                    .wrapping_add(z1)
+                    .wrapping_add(z2)
+                    ^ 987_234_911i64
+            }
+        );
+    }
+
+    /// Règles pures d'apparition : `WaterAnimal`, poisson tropical, noyé,
+    /// slime (surface et chunk) et `nextInt(20)` du gardien.
+    #[test]
+    fn regles_aquatiques_slime_et_gardien() {
+        let sea = SEA_LEVEL;
+        assert!(water_surface_rule(sea - 13, sea, BLOCK_WATER, BLOCK_WATER));
+        assert!(water_surface_rule(sea, sea, BLOCK_WATER, BLOCK_WATER));
+        assert!(!water_surface_rule(sea - 14, sea, BLOCK_WATER, BLOCK_WATER));
+        assert!(!water_surface_rule(sea + 1, sea, BLOCK_WATER, BLOCK_WATER));
+        assert!(!water_surface_rule(sea, sea, BLOCK_STONE, BLOCK_WATER));
+        assert!(!water_surface_rule(sea, sea, BLOCK_WATER, BLOCK_AIR));
+
+        // Poisson tropical : lush caves à toute hauteur, sinon règle de surface.
+        assert!(tropical_fish_rule(
+            Some("minecraft:lush_caves"),
+            20,
+            sea,
+            BLOCK_WATER,
+            BLOCK_WATER
+        ));
+        assert!(!tropical_fish_rule(
+            Some("minecraft:lush_caves"),
+            20,
+            sea,
+            BLOCK_WATER,
+            BLOCK_AIR
+        ));
+        assert!(!tropical_fish_rule(
+            Some("minecraft:ocean"),
+            20,
+            sea,
+            BLOCK_WATER,
+            BLOCK_WATER
+        ));
+        assert!(tropical_fish_rule(
+            Some("minecraft:lush_caves"),
+            sea,
+            sea,
+            BLOCK_WATER,
+            BLOCK_WATER
+        ));
+
+        // Noyé : rivière = nextInt(15), sinon nextInt(40) + profondeur −5.
+        let mut rng = 123u32;
+        let mut check = 123u32;
+        let river = drowned_rule(Some("minecraft:river"), sea, sea, true, &mut rng);
+        assert_eq!(river, rand_int(&mut check, 15) == 0);
+        assert_eq!(rng, check, "un seul tirage bound 15 en rivière");
+        let mut check = 123u32;
+        let ocean = drowned_rule(Some("minecraft:ocean"), sea, sea, true, &mut rng);
+        assert_eq!(ocean, rand_int(&mut check, 40) == 0 && sea < sea - 5);
+        // `y < sea_level − 5` requis hors rivière, mais le tirage est consommé.
+        let mut rng_shallow = 123u32;
+        let mut rng_deep = 123u32;
+        assert!(!drowned_rule(Some("minecraft:ocean"), sea, sea, true, &mut rng_shallow));
+        let _ = drowned_rule(Some("minecraft:ocean"), sea - 6, sea, true, &mut rng_deep);
+        assert_eq!(rng_shallow, rng_deep);
+        // `flag` faux : tirage consommé quand même.
+        let mut rng_false = 123u32;
+        let mut rng_ref = 123u32;
+        let _ = drowned_rule(Some("minecraft:river"), sea, sea, false, &mut rng_false);
+        let _ = rand_int(&mut rng_ref, 15);
+        assert_eq!(rng_false, rng_ref);
+
+        // Slime surface : marais, y Vanilla ∈ ]50, 70[, deux floats puis nextInt(8).
+        let mut ok = 0;
+        for seed in 1..200u32 {
+            let mut r = seed;
+            if slime_surface_rule(Some("minecraft:swamp"), 60, 0, 1.0, &mut r) {
+                ok += 1;
+            }
+        }
+        assert!(ok > 20, "surface slime possible en marais : {ok}");
+        let mut r = 7u32;
+        assert!(!slime_surface_rule(Some("minecraft:plains"), 60, 0, 1.0, &mut r));
+        assert_eq!(r, 7, "hors marais : aucun tirage");
+        let mut r = 7u32;
+        assert!(!slime_surface_rule(Some("minecraft:swamp"), 50, 0, 1.0, &mut r));
+        assert!(!slime_surface_rule(Some("minecraft:swamp"), 70, 0, 1.0, &mut r));
+        assert_eq!(r, 7, "hors bornes y : aucun tirage");
+        let mut r = 7u32;
+        assert!(!slime_surface_rule(Some("minecraft:swamp"), 60, 0, 0.0, &mut r));
+        assert_ne!(r, 7, "lune noire : deux floats consommés");
+
+        // Slime chunk : tirage `nextInt(10)` puis chunk slime et y < 40.
+        let mut found = 0u32;
+        for s in 1..10_000u32 {
+            let mut t = s;
+            if rand_int(&mut t, 10) == 0 {
+                found = s;
+                break;
+            }
+        }
+        assert_ne!(found, 0, "état RNG donnant nextInt(10) == 0");
+        let mut t = found;
+        assert!(slime_chunk_rule(31, -2, 0, 39, &mut t));
+        let mut t = found;
+        assert!(!slime_chunk_rule(31, -2, 0, 40, &mut t), "y < 40 exigé");
+        let mut t = found;
+        assert!(!slime_chunk_rule(31, 0, 0, 39, &mut t), "chunk non slime");
+        let mut t = found;
+        let _ = slime_chunk_rule(31, 0, 0, 39, &mut t);
+        let mut t2 = found;
+        let _ = rand_int(&mut t2, 10);
+        assert_eq!(t, t2, "tirage consommé même hors chunk slime");
+    }
+
+    /// Intégration `can_spawn_at` : slime de chunk à `y < 40` (local 94) dans
+    /// un chunk slime accepté, refusé dans un chunk ordinaire ; pony/cod
+    /// exigent la surface d'eau.
+    #[test]
+    fn slime_chunk_integration_et_surface_eau() {
+        let mut world = big_world();
+        let env = SpawnEnv {
+            difficulty: 2,
+            sky_darken: 11,
+            thunder_level: 0.0,
+            day_time: 0,
+        };
+        // Chunk slime (-2, 0) graine 31 : x local 8 dans le chunk (x = -24).
+        let x = -2 * 16 + 8;
+        let z = 8;
+        let y = 94; // y Vanilla 30 (< 40).
+        for wx in (x - 2)..=(x + 2) {
+            for wz in (z - 2)..=(z + 2) {
+                world.set_block_world(wx, y - 1, wz, BLOCK_STONE);
+                world.set_block_world(wx, y, wz, BLOCK_AIR);
+                world.set_block_world(wx, y + 1, wz, BLOCK_AIR);
+                world.set_block_world(wx, y + 2, wz, BLOCK_AIR);
+            }
+        }
+        let mut hit = false;
+        let mut rng = 1u32;
+        for _ in 0..200 {
+            if can_spawn_at(&world, MobKind::Slime, x, y, z, env, &mut rng) {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "slime autorisé dans un chunk slime");
+        // Chunk (0, 0) non slime : aucun tirage ne passe.
+        let x0 = 8;
+        for wx in (x0 - 2)..=(x0 + 2) {
+            for wz in (z - 2)..=(z + 2) {
+                world.set_block_world(wx, y - 1, wz, BLOCK_STONE);
+                world.set_block_world(wx, y, wz, BLOCK_AIR);
+                world.set_block_world(wx, y + 1, wz, BLOCK_AIR);
+                world.set_block_world(wx, y + 2, wz, BLOCK_AIR);
+            }
+        }
+        let mut rng = 1u32;
+        for _ in 0..80 {
+            assert!(
+                !can_spawn_at(&world, MobKind::Slime, x0, y, z, env, &mut rng),
+                "chunk ordinaire : pas de slime"
+            );
+        }
+        // Règle de surface d'eau (calmar) : mer locale à 127 en Overworld.
+        let sea = world_sea_level(&world);
+        let sx = 8;
+        for yy in 100..=sea + 2 {
+            world.set_block_world(sx, yy, z, BLOCK_WATER);
+        }
+        let light_rule = |yy: i32| {
+            water_surface_rule(
+                yy,
+                sea,
+                world.get_block_world(sx, yy - 1, z),
+                world.get_block_world(sx, yy + 1, z),
+            )
+        };
+        assert!(
+            light_rule(sea),
+            "calmar à la surface: sea={sea} below={} at={} above={}",
+            world.get_block_world(sx, sea - 1, z),
+            world.get_block_world(sx, sea, z),
+            world.get_block_world(sx, sea + 1, z)
+        );
+        assert!(light_rule(sea - 13), "borne basse −13");
+        assert!(!light_rule(sea - 14), "trop profond");
+        assert!(!light_rule(sea + 1), "au-dessus de la mer");
+    }
+
+    /// `finalizeSpawn` naturel : groupes/bébés (`AgeableMobGroupData`,
+    /// `RabbitGroupData`, `FoxGroupData`), variantes, couleur de mouton,
+    /// gènes de panda et taille des slimes.
+    #[test]
+    fn finalize_spawn_naturel_groupes_et_variantes() {
+        let world = big_world();
+        let env = SpawnEnv {
+            difficulty: 3,
+            sky_darken: 11,
+            thunder_level: 0.0,
+            day_time: 0,
+        };
+        let pos = Vector3::new(8.0, 200.0, 8.0);
+        let mut rng = 0x1234_5678u32;
+
+        // Lapin : variante partagée, 1ᵉʳ adulte, membres suivants bébés.
+        let mut group = None;
+        let mut rabbits = Vec::new();
+        for _ in 0..3 {
+            let mut mob = Mob::new(MobKind::Rabbit, pos, &mut rng);
+            finalize_natural_spawn(&mut mob, &world, env, &mut group, &mut rng);
+            rabbits.push(mob);
+        }
+        assert!(!rabbits[0].baby, "premier lapin adulte");
+        assert!(rabbits[1].baby && rabbits[2].baby, "RabbitGroupData 100 %");
+        assert_eq!(rabbits[0].variants.rabbit, rabbits[1].variants.rabbit);
+        assert_eq!(rabbits[1].variants.rabbit, rabbits[2].variants.rabbit);
+
+        // Renard : variante partagée, bébé à partir du 3ᵉ membre.
+        let mut group = None;
+        let mut foxes = Vec::new();
+        for _ in 0..3 {
+            let mut mob = Mob::new(MobKind::Fox, pos, &mut rng);
+            finalize_natural_spawn(&mut mob, &world, env, &mut group, &mut rng);
+            foxes.push(mob);
+        }
+        assert!(!foxes[0].baby && !foxes[1].baby, "renards 1-2 adultes");
+        assert!(foxes[2].baby, "3ᵉ renard bébé");
+        assert_eq!(foxes[0].variants.fox, foxes[2].variants.fox);
+
+        // Poule : 1ᵉʳ adulte, 5 % à partir du 2ᵉ ; on force un RNG bas/haut.
+        let mut low = 1u32;
+        while rand01(&mut low) > 0.05 {
+            low = low.wrapping_add(1).max(1);
+        }
+        let mut high = 1u32;
+        while rand01(&mut high) < 0.5 {
+            high = high.wrapping_add(1).max(1);
+        }
+        let mut group = Some(NaturalGroup {
+            should_spawn_baby: true,
+            baby_chance: 0.05,
+            group_size: 1,
+            variant: None,
+        });
+        let mut chick = Mob::new(MobKind::Chicken, pos, &mut rng);
+        let mut r = low;
+        finalize_natural_spawn(&mut chick, &world, env, &mut group, &mut r);
+        assert!(chick.baby, "tirage <= 5 % → bébé");
+        assert_eq!(group.unwrap().group_size, 2);
+        let mut group = Some(NaturalGroup {
+            should_spawn_baby: true,
+            baby_chance: 0.05,
+            group_size: 1,
+            variant: None,
+        });
+        let mut chick = Mob::new(MobKind::Chicken, pos, &mut rng);
+        let mut r = high;
+        finalize_natural_spawn(&mut chick, &world, env, &mut group, &mut r);
+        assert!(!chick.baby, "tirage > 5 % → adulte");
+
+        // Perroquet : variante tirée, jamais de bébé (`AgeableMobGroupData(false)`).
+        let mut group = None;
+        let mut r = 7u32;
+        let mut parrot = Mob::new(MobKind::Parrot, pos, &mut rng);
+        finalize_natural_spawn(&mut parrot, &world, env, &mut group, &mut r);
+        assert!(parrot.variants.parrot.is_some());
+        assert!(!parrot.baby);
+        let mut group = group;
+        for _ in 0..5 {
+            let mut p = Mob::new(MobKind::Parrot, pos, &mut rng);
+            finalize_natural_spawn(&mut p, &world, env, &mut group, &mut r);
+            assert!(!p.baby, "un perroquet n'est jamais bébé au spawn");
+        }
+
+        // Panda : gènes tirés, santé recalculée (faible = 10 PV).
+        let mut panda = Mob::new(MobKind::Panda, pos, &mut rng);
+        let mut group = None;
+        let mut r = 42u32;
+        finalize_natural_spawn(&mut panda, &world, env, &mut group, &mut r);
+        let main = panda.variants.panda_main_gene.expect("gène principal");
+        let hidden = panda.variants.panda_hidden_gene.expect("gène caché");
+        assert_eq!(panda.health, panda.max_health());
+        if PandaGene::variant_from_genes(main, hidden) == PandaGene::Weak {
+            assert_eq!(panda.health, 10.0);
+        }
+
+        // Mouton : couleur toujours posée, distribution des tirages.
+        let mut counts = std::collections::HashMap::new();
+        let mut r = 12345u32;
+        for _ in 0..2000 {
+            let c = random_sheep_color(&mut r);
+            *counts.entry(c).or_insert(0) += 1;
+        }
+        assert!(counts.get(&SheepColor::White).copied().unwrap_or(0) > 1400);
+        assert!(counts.get(&SheepColor::Black).copied().unwrap_or(0) > 40);
+        let mut sheep = Mob::new(MobKind::Sheep, pos, &mut rng);
+        let mut group = None;
+        finalize_natural_spawn(&mut sheep, &world, env, &mut group, &mut r);
+        assert!(sheep.variants.sheep_color.is_some());
+
+        // Slime : tailles 1/2/4 issues de `nextInt(3)` + bonus de difficulté.
+        let mut sizes = std::collections::HashSet::new();
+        let mut r = 99u32;
+        for _ in 0..200 {
+            let mut slime = Mob::new(MobKind::Slime, pos, &mut r);
+            let mut group = None;
+            finalize_natural_spawn(&mut slime, &world, env, &mut group, &mut r);
+            assert!(matches!(slime.size, 1 | 2 | 4), "taille {}", slime.size);
+            assert_eq!(slime.health, (slime.size * slime.size) as f32);
+            sizes.insert(slime.size);
+        }
+        assert!(sizes.contains(&1) && sizes.contains(&4));
     }
 
 }
