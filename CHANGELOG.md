@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur mesher : cache de variantes multi-entrées par worker
+- **Cache thread-local** (`world/mesher/models.rs`) : au-delà de
+  `LAST_VARIANT` (dernier état), chaque worker de l'`AsyncMesher` garde un
+  cache `RefCell<HashMap<(bloc, état), Arc<Vec<Arc<VariantEntry>>>>>`
+  (borné à 8 192 entrées, vidé au-delà). Les sections alternant plusieurs
+  états non cubiques (végétation, clôtures, murets, escaliers, vitres,
+  portes…) ne prennent plus le `Mutex` global ni ne re-clonent la table à
+  chaque appel ; la table globale reste construite/consultée à froid, les
+  entrées renvoyées sont les mêmes `Arc`.
+- **Mesure reproductible**
+  (`world::mesher::models::tests::bench_variantes_par_thread`, `--ignored`,
+  8 états non cubiques × 2 000 × 4 workers concurrents) : verrou global
+  **7,16 ms** → cache worker **1,63 ms** (≈ ×4,4).
+- **Tests** : `world::mesher::` **79 passés** (4 ignorés : benches), dont
+  `world::mesher::models::tests` **24 passés**.
+
 ### Moteur streaming : sélection des chunks manquants sans tri complet
 - **Sélection** (`world/streaming.rs`) : `limit_to_nearest` utilise
   `select_nth_unstable_by_key` (clé totale identique `(distance², x, z)`) pour

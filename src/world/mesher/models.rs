@@ -567,12 +567,18 @@ fn variant_entries(block_id: u16, state: u16) -> Arc<Vec<Arc<VariantEntry>>> {
         return Arc::new(Vec::new());
     }
     // Le mesher émet les quads d'une même face par blocs/états consécutifs :
-    // un cache thread-local du dernier état évite de verrouiller la table
-    // globale pour les quatre sommets et les quads voisins.
+    // un cache thread-local du dernier état évite les hachages pour les quatre
+    // sommets et les quads voisins. Au-delà du dernier état, un cache
+    // thread-local multi-entrées par worker (`AsyncMesher`) sert les sections
+    // riches en blocs non cubiques (végétation, clôtures, escaliers alternés)
+    // sans verrouiller ni cloner la table globale à chaque appel.
     thread_local! {
         static LAST_VARIANT: std::cell::RefCell<
             Option<((u16, u16), Arc<Vec<Arc<VariantEntry>>>)>,
         > = const { std::cell::RefCell::new(None) };
+        static THREAD_VARIANTS: std::cell::RefCell<
+            HashMap<(u16, u16), Arc<Vec<Arc<VariantEntry>>>>,
+        > = std::cell::RefCell::new(HashMap::new());
     }
     if let Some(entries) = LAST_VARIANT.with(|cell| {
         cell.borrow()
@@ -582,20 +588,39 @@ fn variant_entries(block_id: u16, state: u16) -> Arc<Vec<Arc<VariantEntry>>> {
     }) {
         return entries;
     }
+    let key = (block_id, state);
+    if let Some(entry) = THREAD_VARIANTS.with(|cell| cell.borrow().get(&key).cloned()) {
+        LAST_VARIANT.with(|cell| cell.borrow_mut().replace((key, entry.clone())));
+        return entry;
+    }
     let cache = VARIANTS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(map) = cache.lock() {
-        if let Some(entry) = map.get(&(block_id, state)) {
+        if let Some(entry) = map.get(&key) {
             let entry = entry.clone();
             drop(map);
-            LAST_VARIANT.with(|cell| cell.borrow_mut().replace(((block_id, state), entry.clone())));
+            THREAD_VARIANTS.with(|cell| {
+                let mut local = cell.borrow_mut();
+                if local.len() >= 8192 {
+                    local.clear();
+                }
+                local.insert(key, entry.clone());
+            });
+            LAST_VARIANT.with(|cell| cell.borrow_mut().replace((key, entry.clone())));
             return entry;
         }
     }
     let built = Arc::new(build_variants(block_id, state));
     if let Ok(mut map) = cache.lock() {
-        map.insert((block_id, state), built.clone());
+        map.insert(key, built.clone());
     }
-    LAST_VARIANT.with(|cell| cell.borrow_mut().replace(((block_id, state), built.clone())));
+    THREAD_VARIANTS.with(|cell| {
+        let mut local = cell.borrow_mut();
+        if local.len() >= 8192 {
+            local.clear();
+        }
+        local.insert(key, built.clone());
+    });
+    LAST_VARIANT.with(|cell| cell.borrow_mut().replace((key, built.clone())));
     built
 }
 
@@ -2072,4 +2097,95 @@ mod tests {
             assert_eq!(model_mesh(default_state(bed)).0.len(), 72, "lit {color}");
         }
     }
+    /// **Mesure reproductible** (`#[ignore]`) : résolution répétée de variantes
+    /// d'états non cubiques alternés (le cache mono-entrée `LAST_VARIANT` rate
+    /// à chaque appel). Compare l'ancien chemin (verrou global + hachage +
+    /// clone d'`Arc` à chaque appel) au cache thread-local multi-entrées.
+    /// `cargo test --bin minecraft_rs --profile test bench_variantes_par_thread -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_variantes_par_thread() {
+        data();
+        let names = [
+            "oak_stairs",
+            "torch",
+            "oak_fence",
+            "cobblestone_wall",
+            "glass_pane",
+            "redstone_wire",
+            "oak_door",
+            "tripwire",
+        ];
+        let mut states: Vec<(u16, u16)> = Vec::new();
+        for name in names {
+            let block = id(name);
+            let state = default_state(block);
+            states.push((block, state));
+        }
+        // Préchauffe les deux caches (construction modèles) hors mesure.
+        for &(b, st) in &states {
+            std::hint::black_box(variant_entries(b, st));
+        }
+        let iterations = 2_000usize;
+        // Quatre workers concurrents (comme l'`AsyncMesher` en streaming) :
+        // l'ancien chemin prend le mutex global à chaque appel.
+        let workers = 4usize;
+        let barrier = std::sync::Barrier::new(workers + 1);
+        let barrier = &barrier;
+        let old_ms = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let states = &states;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let mut acc = 0usize;
+                        for _ in 0..iterations {
+                            for &(b, st) in states {
+                                let cache = VARIANTS.get_or_init(|| Mutex::new(HashMap::new()));
+                                let entry =
+                                    cache.lock().unwrap().get(&(b, st)).cloned().unwrap();
+                                acc += entry.len();
+                            }
+                        }
+                        acc
+                    })
+                })
+                .collect();
+            barrier.wait();
+            let t = std::time::Instant::now();
+            let total: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+            std::hint::black_box(total);
+            t.elapsed().as_secs_f64() * 1000.0
+        });
+        let new_ms = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let states = &states;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let mut acc = 0usize;
+                        for _ in 0..iterations {
+                            for &(b, st) in states {
+                                let entry = variant_entries(b, st);
+                                acc += entry.len();
+                            }
+                        }
+                        acc
+                    })
+                })
+                .collect();
+            barrier.wait();
+            let t = std::time::Instant::now();
+            let total: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+            std::hint::black_box(total);
+            t.elapsed().as_secs_f64() * 1000.0
+        });
+        assert_eq!(old_ms > 0.0, new_ms > 0.0);
+        println!(
+            "[VARIANTS-TLS] {} états × {iterations} × {workers} threads : verrou global {old_ms:.2} ms, cache worker {new_ms:.2} ms, gain ×{:.1}",
+            states.len(),
+            old_ms / new_ms.max(1e-6)
+        );
+    }
+
 }
