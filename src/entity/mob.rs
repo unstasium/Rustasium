@@ -2688,6 +2688,9 @@ pub enum MobParticleKind {
     /// `ParticleTypes.ITEM` (`BreakingItemParticle`) : id d'item dans
     /// `MobParticle::color` (`Panda.addEatingParticles`).
     Item,
+    /// `ParticleTypes.SONIC_BOOM` (`SonicBoomParticle`), onde de choc du
+    /// Warden le long du rayon (`SonicBoom.tick`).
+    SonicBoom,
 }
 
 /// Une particule différée du tick (position + éventuelle couleur RGB).
@@ -13322,7 +13325,20 @@ impl Mob {
                                 p.position.y + physics::PLAYER_EYE_HEIGHT,
                                 p.position.z,
                             );
-                            let dir = (to - from).normalize();
+                            let delta = to - from;
+                            let len = delta.magnitude();
+                            let dir = delta.normalize();
+                            // `SonicBoom.tick` : `SONIC_BOOM` tous les blocs
+                            // de `i = 1` à `floor(len) + 6`.
+                            let last = len.floor() as i32 + 6;
+                            for i in 1..=last {
+                                self.pending_particles.push(MobParticle {
+                                    kind: MobParticleKind::SonicBoom,
+                                    position: from + dir * i as f32,
+                                    color: 0,
+                                    velocity: Vector3::new(0.0, 0.0, 0.0),
+                                });
+                            }
                             self.ai.pending_knockback = Some(Vector3::new(
                                 p.velocity.x + dir.x * WARDEN_SONIC_BOOM_KNOCKBACK_XZ,
                                 p.velocity.y + dir.y * WARDEN_SONIC_BOOM_KNOCKBACK_Y,
@@ -34344,6 +34360,13 @@ mod tests {
                 total += dmg;
                 if fired_tick.is_none() {
                     fired_tick = Some(tick);
+                    let sonic_particles = mob
+                        .take_pending_particles()
+                        .into_iter()
+                        .filter(|p| p.kind == MobParticleKind::SonicBoom)
+                        .count();
+                    // `floor(len) + 6` = 16 (10 blocs + 6).
+                    assert_eq!(sonic_particles, 16, "particules SONIC_BOOM le long du tir");
                     let kb = mob.take_pending_knockback().expect("recul sonic");
                     assert!(
                         (kb.x.abs() + kb.z.abs() - WARDEN_SONIC_BOOM_KNOCKBACK_XZ).abs()

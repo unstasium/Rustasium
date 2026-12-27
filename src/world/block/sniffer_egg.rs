@@ -5,8 +5,8 @@
 //   · propriété `hatch` (0..=2), état par défaut `hatch=0` ;
 //   · `onPlace` : `hatchBoost` si le bloc du dessous est dans
 //     `#minecraft:sniffer_egg_hatch_boost` (`moss_block`) ; événement 3009
-//     (particules `EGG_CRACK`, non émises par le moteur — écart documenté) si
-//     boost ; programme un tick planifié à
+//     (`World::pending_egg_crack_events`, particules `EGG_CRACK` sur les six
+//     faces, drainées par `app/frame.rs`) si boost ; programme un tick planifié à
 //     `(boost ? 12000 : 24000) / 3 + rand(300)` (`4000`/`8000` + 0..299) ;
 //   · `tick` : `hatch < 2` → son `block.sniffer_egg.crack` (0,7 / pitch
 //     `0,9 + rand·0,2`) et `hatch + 1` ; sinon son `block.sniffer_egg.hatch`,
@@ -18,7 +18,6 @@
 // `App::spawn_pending_egg_spawns` (`app/gameplay.rs`).
 //
 // Écarts documentés :
-//   · `levelEvent(3009)` (particules de fissure sur les faces) non émis ;
 //   · `GameEvent.BLOCK_PLACE` est émis par `App::place_block` pour toute pose
 //     joueur (pas de double émission ici) ;
 //   · PRNG : `World::random_tick_rng` remplace `RandomSource` Java.
@@ -81,6 +80,9 @@ pub fn on_place(world: &mut World, pos: Pos, block: u16) {
         return;
     }
     let boost = hatch_boost(world, pos);
+    if boost {
+        world.pending_egg_crack_events.push(pos);
+    }
     let base = if boost {
         BOOSTED_HATCH_TIME_TICKS
     } else {
@@ -135,6 +137,13 @@ pub fn scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     dirty
 }
 
+impl World {
+    /// Draine les événements `levelEvent(3009)` (`EGG_CRACK` sur les faces).
+    pub fn take_egg_crack_events(&mut self) -> Vec<Pos> {
+        std::mem::take(&mut self.pending_egg_crack_events)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +185,7 @@ mod tests {
         assert!(w.ticks.is_empty());
         on_place(&mut w, pos, id);
         assert_eq!(w.ticks.len(), 1);
+        assert!(w.take_egg_crack_events().is_empty(), "sans boost : pas de 3009");
         // Boost : mousse dessous (nouveau monde pour un scheduler vide).
         let mut wb = world_with_chunk(10);
         let moss = crate::minecraft_data::id_by_name("moss_block").unwrap();
@@ -184,6 +194,7 @@ mod tests {
         assert!(hatch_boost(&wb, pos));
         on_place(&mut wb, pos, id);
         assert_eq!(wb.ticks.len(), 1);
+        assert_eq!(wb.take_egg_crack_events(), vec![pos], "boost : levelEvent 3009");
     }
 
     #[test]

@@ -1,5 +1,51 @@
 ## [Unreleased]
 
+### Rendu : particules `SCULK_CHARGE`/`SCULK_CHARGE_POP`, `SONIC_BOOM` et `EGG_CRACK` (événements 3006/3009 et rotation des quads)
+- **Particules sculk** (`render/particles.rs`) : ajout de
+  `ParticleKind::SculkCharge { roll_bits }` (`SculkChargeParticle` : friction
+  0,96, `scale(1.5)`, durée 8..19, sprites `sculk_charge_0..6`),
+  `SculkChargePop` (`SculkChargePopParticle` : durée 6..9,
+  `sculk_charge_pop_0..3`) et `SonicBoom` (`SonicBoomParticle` : durée 16,
+  largeur 3, `sonic_boom_0..15`, lumière pleine). Éclairage `240`
+  (`pack_light(0,15)`) pour les charges et pops, plein jour pour `SONIC_BOOM`.
+- **`levelEvent(3006)`** (`render/particles.rs`,
+  `world/block_entity/sculk_catalyst.rs`, `app/frame.rs`) :
+  `SculkSpreader.updateCursors` met en file `SculkChargeEvent { pos, value,
+  full_block }` dans `World::pending_sculk_charge_events` (pop à charge
+  éteinte avec `isCollisionShapeFullBlock` lu sur le monde, charge
+  `(i << 6) | pack(facings)` pour les curseurs survivants, tri déterministe
+  des positions). `ParticleSystem::spawn_sculk_charge_event` rejoue
+  `LevelRenderer.levelEvent(3006)` : 40 pops rayon 0,45 sur bloc plein ou 20
+  rayon 0,25, faces `facings` à offset 0,35 ou six faces à 0,57/0,65 si `b0 ==
+  0`, vitesses `±0,005`, son `block.sculk.charge` avec tirage
+  `0,3 + 0,1·k` et volume/pitch Vanilla. Nouvelle entrée audio
+  `SoundEvent::SculkBlockCharge` (`block/sculk/charge1..5`).
+- **`SONIC_BOOM` du Warden** (`entity/mob.rs`, `app/mobs.rs`) :
+  `MobParticleKind::SonicBoom`, une particule par bloc de `1` à
+  `floor(distance) + 6` le long du rayon (de `position + 1,6` vers les yeux de
+  la cible) ; nouveau tirage gris `r·0,6 + 0,4` dans le constructeur.
+- **`EGG_CRACK`** (`render/particles.rs`, `world/block/sniffer_egg.rs`,
+  `app/frame.rs`) : `ParticleKind::EggCrack`
+  (`SuspendedTownParticle.EggCrackProvider`, durée 20..100, friction 0,99,
+  vitesse ×0,02, sprite `glint`) ; `levelEvent(3009)` émis par
+  `SnifferEggBlock.onPlace` sur mousse (`World::pending_egg_crack_events`) et
+  rendu par `spawn_egg_crack_faces` (3..6 particules par face, six faces,
+  vitesse uniforme ±0,5).
+- **Rotation des quads** (`render/particles.wgsl`, `render/particles.rs`) :
+  `ParticleInstance` porte `roll` (attribut GPU 7) ; le vertex shader applique
+  `rotateZ(roll)` (`SingleQuadParticle.render`) — `SculkCharge` transmet le
+  `roll` Vanilla (π pour DOWN ou pour UP selon la branche), les autres types
+  restent à 0.
+- **Tests** : `render::particles::` **42 passés** (1 ignoré), dont
+  `level_event_3006_charge_pop_et_son`, `level_event_3009_egg_crack_six_faces`,
+  `instance_gpu_porte_le_roll_sculk_charge` et
+  `particules_sculk_charge_pop_sonic_boom_et_egg_crack` ;
+  `world::block_entity::sculk_catalyst::` **14 passés** (dont
+  `level_event_3006_emis_par_le_spreader`), `world::block::sniffer_egg::`
+  **3 passés**, `warden_*` **16 passés**, `audio::footsteps::` **27 passés** ;
+  `shader_validation::tous_les_shaders_wgsl_compilent` vert.
+
+
 ### Sauvegarde native : heure du monde, météo et point de spawn persistés
 - **`level.json` enrichi** (`saves.rs`) : `WorldSave` porte désormais
   `world_time` (heure en ticks, `DayTime`/`Time`), `weather` (0 clair,

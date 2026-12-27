@@ -27,7 +27,8 @@
 //   d'obsidienne, spore de fleur de spore), `ReversePortalParticle`,
 //   `BubbleColumnUpParticle`, `WaterCurrentDownParticle`, `SuspendedParticle`
 //   (spore en suspension), `CherryParticle`, `SuspendedTownParticle`
-//   (mycélium).
+//   (mycélium, `EGG_CRACK`), `SculkChargeParticle`,
+//   `SculkChargePopParticle`, `SonicBoomParticle`.
 //
 // Les intervalles de durée/taille et les constantes `gravity`/`friction`
 // ci-dessous sont dérivés des constructeurs Java (formules `random.nextFloat()`
@@ -68,6 +69,11 @@
 //   génère pas ses particules filles : il n'est simplement pas rendu ;
 // - l'animation des sprites utilise la fraction d'âge (`age/lifetime`), alors
 //   que Vanilla indexe les frames via `SpriteSet.get(age, lifetime)` ;
+// - `roll` n'est porté que par `SculkCharge` (rotation du quad autour de l'axe
+//   caméra, `SingleQuadParticle.render`), stocké en bits dans la variante ;
+// - `EGG_CRACK` (`SuspendedTownParticle.EggCrackProvider`) applique la
+//   réduction `×0.02` des vitesses du constructeur `SuspendedTownParticle`,
+//   sans la normalisation aléatoire du constructeur `Particle` à 6 arguments ;
 // - le nombre de particules est plafonné (`MAX_PARTICLES`, identique à
 //   `ParticleEngine.MAX_PARTICLES_PER_LAYER`).
 
@@ -146,8 +152,9 @@ pub fn particle_light_color(kind: ParticleKind, age01: f32, base: u8) -> u8 {
     let f = age01.clamp(0.0, 1.0);
     let full = pack_light(15, 15);
     match kind {
-        HugeExplosion | SweepAttack | EndRod | Firework { .. } | Totem => full,
-        Shriek | Vibration | SculkSoul | DrippingObsidianTear => pack_light(0, 15),
+        HugeExplosion | SonicBoom | SweepAttack | EndRod | Firework { .. } | Totem => full,
+        Shriek | Vibration | SculkSoul | DrippingObsidianTear | SculkCharge { .. }
+        | SculkChargePop => pack_light(0, 15),
         Lava => pack_light(sky as u8, 15),
         Flame | SmallFlame | SoulFlame | Glow | WaxOn | WaxOff | ElectricSpark => {
             // `j += (int)(f * 15.0F * 16.0F)` sur l'octet 0..240, plafonné 240.
@@ -287,6 +294,19 @@ pub enum ParticleKind {
     /// Hurlement sculk : `ShriekParticle` (`ParticleTypes.SHRIEK`, 10 émissions
     /// différées côté Vanilla ; ici toutes créées au même tick).
     Shriek,
+    /// Charge sculk (`ParticleTypes.SCULK_CHARGE`, `SculkChargeParticle`) :
+    /// `roll` est la rotation du quad autour de l'axe caméra, stockée en bits
+    /// `f32` (le type reste `Eq`/`Hash`).
+    SculkCharge { roll_bits: u32 },
+    /// Pop de charge sculk (`ParticleTypes.SCULK_CHARGE_POP`,
+    /// `SculkChargePopParticle`, événement 3006 à valeur 0).
+    SculkChargePop,
+    /// Onde de choc du Warden (`ParticleTypes.SONIC_BOOM`,
+    /// `SonicBoomParticle` : `HugeExplosionParticle` à durée 16 et taille 3).
+    SonicBoom,
+    /// Fissure d'œuf (`ParticleTypes.EGG_CRACK`,
+    /// `SuspendedTownParticle.EggCrackProvider`, événement 3009).
+    EggCrack,
     /// Électricité (paratonnerre) : `ElectricSparkParticle`.
     ElectricSpark,
     /// Totem d'immortalité : `TotemParticle`.
@@ -834,6 +854,48 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             friction: DEFAULT_FRICTION,
             curve: SizeCurve::Constant,
         },
+        // `SculkChargeParticle` : `friction 0.96`, `scale(1.5F)` →
+        // `quadSize` [0.15, 0.3] (largeur totale 0.3..0.6), durée
+        // `nextInt(12) + 8` (8..19), couleur blanche, `getLightColor = 240`.
+        SculkCharge { .. } => KindSpec {
+            lifetime: (8, 19),
+            size: (0.3, 0.6),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Constant,
+        },
+        // `SculkChargePopParticle` : `friction 0.96`, `scale(1.0F)` →
+        // largeur 0.2..0.4, durée `nextInt(4) + 6` (6..9).
+        SculkChargePop => KindSpec {
+            lifetime: (6, 9),
+            size: (0.2, 0.4),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Constant,
+        },
+        // `SonicBoomParticle` : `HugeExplosionParticle` avec `lifetime = 16`
+        // et `quadSize = 1.5F` (largeur totale 3.0), sprite par âge.
+        SonicBoom => KindSpec {
+            lifetime: (16, 16),
+            size: (3.0, 3.0),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `SuspendedTownParticle.EggCrackProvider` : couleur blanche
+        // (`setColor(1,1,1)`), `quadSize *= r·0.6+0.5` (largeur 0.1..0.44),
+        // durée `20/(r·0.8+0.2)` (20..100), friction 0.99 (tick dédié).
+        EggCrack => KindSpec {
+            lifetime: (20, 100),
+            size: (0.1, 0.44),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.99,
+            curve: SizeCurve::Constant,
+        },
         // `GlowParticle.ElectricSparkProvider` : `lifetime nextInt(2)+2`,
         // couleur (1.0, 0.9, 1.0), `quadSize *= 0.75`.
         ElectricSpark => KindSpec {
@@ -1312,6 +1374,207 @@ impl ParticleSystem {
             gravity: 0.0,
             friction: DEFAULT_FRICTION,
         });
+    }
+
+    /// `ParticleTypes.SCULK_CHARGE` (`SculkChargeParticle.Provider`) : ordre
+    /// des tirages Vanilla (`quadSize` du constructeur `SingleQuadParticle`
+    /// puis `nextInt(12) + 8` pour la durée), `setParticleSpeed` exact (sans
+    /// jitter), `roll` conservé pour la rotation du quad.
+    pub fn spawn_sculk_charge(
+        &mut self,
+        pos: Vector3<f32>,
+        velocity: Vector3<f32>,
+        roll: f32,
+    ) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        // `SingleQuadParticle.quadSize` : `0.1 * (r*0.5+0.5) * 2` puis
+        // `scale(1.5F)` ; largeur totale = 2 × quadSize.
+        let quad_f = self.next_f32() * 0.5 + 0.5;
+        let size = 0.4 * quad_f * 1.5;
+        let max_age = self.next_i32_range(8, 18);
+        self.particles.push(Particle {
+            kind: ParticleKind::SculkCharge {
+                roll_bits: roll.to_bits(),
+            },
+            position: pos,
+            start: pos,
+            velocity,
+            age: 0,
+            max_age,
+            size,
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+        });
+    }
+
+    /// `ParticleTypes.SCULK_CHARGE_POP` (`SculkChargePopParticle.Provider`) :
+    /// durée `nextInt(4) + 6`, `quadSize` par défaut (`scale(1.0F)`), vitesse
+    /// exacte, pas de gravité.
+    pub fn spawn_sculk_charge_pop(&mut self, pos: Vector3<f32>, velocity: Vector3<f32>) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let quad_f = self.next_f32() * 0.5 + 0.5;
+        let size = 0.4 * quad_f;
+        let max_age = self.next_i32_range(6, 9);
+        self.particles.push(Particle {
+            kind: ParticleKind::SculkChargePop,
+            position: pos,
+            start: pos,
+            velocity,
+            age: 0,
+            max_age,
+            size,
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+        });
+    }
+
+    /// `ParticleTypes.SONIC_BOOM` (`SonicBoomParticle`) : `lifetime = 16`,
+    /// `quadSize = 1.5F` (largeur 3.0), couleur grise tirée par
+    /// `HugeExplosionParticle` (`r·0.6 + 0.4`), immobile.
+    pub fn spawn_sonic_boom(&mut self, pos: Vector3<f32>) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let f = self.next_f32() * 0.6 + 0.4;
+        self.particles.push(Particle {
+            kind: ParticleKind::SonicBoom,
+            position: pos,
+            start: pos,
+            velocity: Vector3::new(0.0, 0.0, 0.0),
+            age: 0,
+            max_age: 16,
+            size: 3.0,
+            color: [f, f, f, 1.0],
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+        });
+    }
+
+    /// `ParticleTypes.EGG_CRACK` (`SuspendedTownParticle.EggCrackProvider`).
+    /// Une particule de fissure d'œuf (Sniffer, œufs de tortue non émis par
+    /// `TurtleEggBlock` en 1.20.1).
+    pub fn spawn_egg_crack(&mut self, pos: Vector3<f32>, velocity: Vector3<f32>) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        // Constructeur `SuspendedTownParticle` : f gris consommé (puis couleur
+        // écrasée à blanc), `quadSize *= r·0.6+0.5`, durée `20/(r·0.8+0.2)`,
+        // vitesse ×0.02.
+        let _ = self.next_f32() * 0.1 + 0.2;
+        let quad_f = self.next_f32() * 0.5 + 0.5;
+        let size = 0.4 * quad_f * (self.next_f32() * 0.6 + 0.5);
+        let max_age = (20.0 / (self.next_f32() * 0.8 + 0.2)) as i32;
+        self.particles.push(Particle {
+            kind: ParticleKind::EggCrack,
+            position: pos,
+            start: pos,
+            velocity: velocity * 0.02,
+            age: 0,
+            max_age: max_age.max(1),
+            size,
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.99,
+        });
+    }
+
+    /// `LevelRenderer.levelEvent(3009, pos, 0)` (`ParticleUtils.
+    /// spawnParticlesOnBlockFaces(..., EGG_CRACK, UniformInt.of(3, 6))`).
+    pub fn spawn_egg_crack_faces(&mut self, pos: (i32, i32, i32)) {
+        for dir in EGG_FACE_DIRS {
+            let count = self.next_i32_range(3, 6);
+            for _ in 0..count {
+                let vx = self.next_f32_range(-0.5, 0.5);
+                let vy = self.next_f32_range(-0.5, 0.5);
+                let vz = self.next_f32_range(-0.5, 0.5);
+                let p = particle_on_face_pos(self, pos, dir, 0.55);
+                self.spawn_egg_crack(p, Vector3::new(vx, vy, vz));
+            }
+        }
+    }
+
+    /// `LevelRenderer.levelEvent(3006, pos, value)` — charge sculk
+    /// (`SculkSpreader`). `full_block` est
+    /// `level.getBlockState(pos).isCollisionShapeFullBlock(...)` pour la
+    /// valeur 0. Renvoie le son local `block.sculk.charge` à jouer
+    /// (`volume`, `pitch`) s'il est tiré.
+    pub fn spawn_sculk_charge_event(
+        &mut self,
+        pos: (i32, i32, i32),
+        value: i32,
+        full_block: bool,
+    ) -> Option<(f32, f32)> {
+        let k = value >> 6;
+        if k > 0 {
+            let kf = k as f32;
+            let mut sound = None;
+            if self.next_f32() < 0.3 + kf * 0.1 {
+                let volume = 0.15 + 0.02 * kf * kf * self.next_f32();
+                let pitch = 0.4 + 0.3 * kf * self.next_f32();
+                sound = Some((volume, pitch));
+            }
+            let b0 = (value & 63) as u8;
+            let max_count = k.max(0) as u32 + 1;
+            let mut faces: Vec<((i32, i32, i32), bool)> = Vec::new();
+            if b0 == 0 {
+                for dir in EGG_FACE_DIRS {
+                    let roll_pi = dir == (0, -1, 0);
+                    faces.push((dir, roll_pi));
+                }
+            } else {
+                for dir in crate::world::block_entity::sculk_catalyst::Dir::ALL {
+                    if b0 & (1 << dir.index()) != 0 {
+                        let roll_pi = dir == crate::world::block_entity::sculk_catalyst::Dir::Up;
+                        faces.push((dir.step(), roll_pi));
+                    }
+                }
+            }
+            let multi = b0 == 0;
+            for (dir, roll_pi) in faces {
+                let count = (self.next_u32() % max_count) as usize;
+                let offset = if multi {
+                    if dir.1 != 0 { 0.65 } else { 0.57 }
+                } else {
+                    0.35
+                };
+                let roll = if roll_pi { std::f32::consts::PI } else { 0.0 };
+                for _ in 0..count {
+                    // `supplier.get()` (3 tirages) est évalué avant les
+                    // coordonnées ; seuls les axes sans pas reçoivent la vitesse.
+                    let vx = self.next_f32_range(-0.005, 0.005);
+                    let vy = self.next_f32_range(-0.005, 0.005);
+                    let vz = self.next_f32_range(-0.005, 0.005);
+                    let p = particle_on_face_pos(self, pos, dir, offset);
+                    let v = Vector3::new(
+                        if dir.0 == 0 { vx } else { 0.0 },
+                        if dir.1 == 0 { vy } else { 0.0 },
+                        if dir.2 == 0 { vz } else { 0.0 },
+                    );
+                    self.spawn_sculk_charge(p, v, roll);
+                }
+            }
+            sound
+        } else {
+            let (count, radius) = if full_block { (40usize, 0.45f32) } else { (20, 0.25f32) };
+            let cx = pos.0 as f32 + 0.5;
+            let cy = pos.1 as f32 + 0.5;
+            let cz = pos.2 as f32 + 0.5;
+            for _ in 0..count {
+                let f12 = 2.0 * self.next_f32() - 1.0;
+                let f14 = 2.0 * self.next_f32() - 1.0;
+                let f15 = 2.0 * self.next_f32() - 1.0;
+                let p = Vector3::new(cx + f12 * radius, cy + f14 * radius, cz + f15 * radius);
+                let v = Vector3::new(f12 * 0.07, f14 * 0.07, f15 * 0.07);
+                self.spawn_sculk_charge_pop(p, v);
+            }
+            Some((1.0, 1.0))
+        }
     }
 
     /// Avance les signaux de vibration d'un tick
@@ -2441,6 +2704,34 @@ impl ParticleSystem {
     }
 }
 
+/// `Direction.values()` (ordinal Vanilla : DOWN, UP, NORTH, SOUTH, WEST, EAST).
+const EGG_FACE_DIRS: [(i32, i32, i32); 6] = [
+    (0, -1, 0),
+    (0, 1, 0),
+    (0, 0, -1),
+    (0, 0, 1),
+    (-1, 0, 0),
+    (1, 0, 0),
+];
+
+/// `ParticleUtils.spawnParticleOnFace` : position d'une particule sur la face
+/// `dir` du bloc `pos` (`centre + pas × offset` sur l'axe, jitter ±0.5 sur les
+/// axes orthogonaux), `random.nextDouble(-0.5, 0.5)` pour les axes libres.
+fn particle_on_face_pos(
+    ps: &mut ParticleSystem,
+    pos: (i32, i32, i32),
+    dir: (i32, i32, i32),
+    offset: f32,
+) -> Vector3<f32> {
+    let center = Vector3::new(pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5);
+    let jitter = |ps: &mut ParticleSystem| ps.next_f32_range(-0.5, 0.5);
+    Vector3::new(
+        center.x + if dir.0 == 0 { jitter(ps) } else { dir.0 as f32 * offset },
+        center.y + if dir.1 == 0 { jitter(ps) } else { dir.1 as f32 * offset },
+        center.z + if dir.2 == 0 { jitter(ps) } else { dir.2 as f32 * offset },
+    )
+}
+
 /// Alpha de rendu d'une particule.
 ///
 /// La plupart des types gardent l'alpha de leur couleur ; seul
@@ -2775,6 +3066,44 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         Vibration => &["vibration"],
         // `shriek.json` : un seul sprite `shriek`.
         Shriek => &["shriek"],
+        // `sculk_charge.json` : sculk_charge_0..6.
+        SculkCharge { .. } => &[
+            "sculk_charge_0",
+            "sculk_charge_1",
+            "sculk_charge_2",
+            "sculk_charge_3",
+            "sculk_charge_4",
+            "sculk_charge_5",
+            "sculk_charge_6",
+        ],
+        // `sculk_charge_pop.json` : sculk_charge_pop_0..3.
+        SculkChargePop => &[
+            "sculk_charge_pop_0",
+            "sculk_charge_pop_1",
+            "sculk_charge_pop_2",
+            "sculk_charge_pop_3",
+        ],
+        // `sonic_boom.json` : sonic_boom_0..15.
+        SonicBoom => &[
+            "sonic_boom_0",
+            "sonic_boom_1",
+            "sonic_boom_2",
+            "sonic_boom_3",
+            "sonic_boom_4",
+            "sonic_boom_5",
+            "sonic_boom_6",
+            "sonic_boom_7",
+            "sonic_boom_8",
+            "sonic_boom_9",
+            "sonic_boom_10",
+            "sonic_boom_11",
+            "sonic_boom_12",
+            "sonic_boom_13",
+            "sonic_boom_14",
+            "sonic_boom_15",
+        ],
+        // `egg_crack.json` : glint.
+        EggCrack => &["glint"],
         // `totem_of_undying.json` : glitter_7 → glitter_0.
         Totem => &[
             "glitter_7",
@@ -3026,6 +3355,9 @@ struct ParticleInstance {
     /// `[block_light, sky_light]` 0..15 pour échantillonner la lightmap
     /// (`Particle.getLightColor`).
     light: [f32; 2],
+    /// Rotation du quad autour de l'axe caméra (`SingleQuadParticle.render`
+    /// `quaternionf.rotateZ(lerp(oRoll, roll))`, radians).
+    roll: f32,
 }
 
 impl ParticleInstance {
@@ -3063,6 +3395,11 @@ impl ParticleInstance {
                     offset: 48,
                     shader_location: 6,
                     format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 56,
+                    shader_location: 7,
+                    format: wgpu::VertexFormat::Float32,
                 },
             ],
         }
@@ -3158,6 +3495,10 @@ fn fill_particle_instances<F, L>(
                 block_light_of(packed) as f32,
                 sky_light_of(packed) as f32,
             ],
+            roll: match d.kind {
+                ParticleKind::SculkCharge { roll_bits } => f32::from_bits(roll_bits),
+                _ => 0.0,
+            },
         };
         // `Item` et `BlockBreak` échantillonnent l'atlas des blocs/items
         // (deuxième bind group) ; les autres restent sur l'atlas de
@@ -4951,4 +5292,209 @@ mod tests {
         assert!((p.velocity.z - 0.95).abs() < 1e-6);
     }
 
+
+    /// `SCULK_CHARGE`/`SCULK_CHARGE_POP`/`SONIC_BOOM`/`EGG_CRACK` : textures
+    /// Vanilla, géométrie et lumière fidèles.
+    #[test]
+    fn particules_sculk_charge_pop_sonic_boom_et_egg_crack() {
+        // Frames exactes des JSON `assets/minecraft/particles/*.json`.
+        assert_eq!(kind_texture_frames(ParticleKind::SculkCharge { roll_bits: 0 }).len(), 7);
+        assert_eq!(kind_texture_name(ParticleKind::SculkChargePop), "sculk_charge_pop_0");
+        assert_eq!(kind_texture_name(ParticleKind::SonicBoom), "sonic_boom_0");
+        assert_eq!(kind_texture_name(ParticleKind::EggCrack), "glint");
+        let dir = std::path::Path::new("assets/minecraft/textures/particle");
+        for kind in [
+            ParticleKind::SculkCharge { roll_bits: 0 },
+            ParticleKind::SculkChargePop,
+            ParticleKind::SonicBoom,
+            ParticleKind::EggCrack,
+        ] {
+            for name in kind_texture_frames(kind) {
+                assert!(dir.join(format!("{name}.png")).is_file(), "{kind:?} : {name}");
+            }
+        }
+
+        let mut ps = ParticleSystem::new(3);
+        ps.spawn_sculk_charge(
+            v(1.0, 2.0, 3.0),
+            Vector3::new(0.01, 0.0, 0.0),
+            std::f32::consts::FRAC_PI_2,
+        );
+        let p = &ps.particles[0];
+        assert_eq!(
+            p.kind,
+            ParticleKind::SculkCharge {
+                roll_bits: std::f32::consts::FRAC_PI_2.to_bits()
+            }
+        );
+        assert!((0.3..=0.6 + 1e-6).contains(&p.size));
+        assert!((8..=19).contains(&p.max_age));
+        assert_eq!(p.friction, 0.96);
+        assert_eq!(p.gravity, 0.0);
+        assert_eq!(particle_light_color(p.kind, 0.2, pack_light(1, 1)), pack_light(0, 15));
+
+        let mut ps = ParticleSystem::new(4);
+        ps.spawn_sculk_charge_pop(v(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 0.0));
+        let p = &ps.particles[0];
+        assert_eq!(p.kind, ParticleKind::SculkChargePop);
+        assert!((0.2..=0.4 + 1e-6).contains(&p.size));
+        assert!((6..=9).contains(&p.max_age));
+        assert_eq!(p.friction, 0.96);
+
+        let mut ps = ParticleSystem::new(5);
+        ps.spawn_sonic_boom(v(4.0, 5.0, 6.0));
+        let p = &ps.particles[0];
+        assert_eq!(p.kind, ParticleKind::SonicBoom);
+        assert_eq!(p.max_age, 16);
+        assert_eq!(p.size, 3.0);
+        assert!((0.4..=1.0).contains(&p.color[0]));
+        assert_eq!(p.color[0], p.color[1]);
+        assert_eq!(p.color[1], p.color[2]);
+        assert_eq!(
+            particle_light_color(ParticleKind::SonicBoom, 0.0, pack_light(0, 0)),
+            pack_light(15, 15)
+        );
+
+        let mut ps = ParticleSystem::new(6);
+        ps.spawn_egg_crack(v(0.0, 0.0, 0.0), Vector3::new(0.5, -0.5, 0.5));
+        let p = &ps.particles[0];
+        assert_eq!(p.kind, ParticleKind::EggCrack);
+        assert!((0.1..=0.44 + 1e-6).contains(&p.size));
+        assert!((20..=100).contains(&p.max_age));
+        assert_eq!(p.friction, 0.99);
+        // `SuspendedTownParticle` : vitesses ×0.02.
+        assert!((p.velocity.x - 0.01).abs() < 1e-6);
+        assert!((p.velocity.y + 0.01).abs() < 1e-6);
+        assert!((p.velocity.z - 0.01).abs() < 1e-6);
+        assert_eq!(p.color, [1.0, 1.0, 1.0, 1.0]);
+    }
+
+    /// `LevelRenderer.levelEvent(3006)` : pop (valeur 0, 40/20 selon bloc
+    /// plein, son 1.0/1.0) et charge (`(i << 6) | facings`, son aléatoire,
+    /// faces `facings` ou les six si `b0 == 0`).
+    #[test]
+    fn level_event_3006_charge_pop_et_son() {
+        // Valeur 0, bloc plein : 40 pops rayon 0.45, vitesse f·0.07.
+        let mut ps = ParticleSystem::new(7);
+        let sound = ps.spawn_sculk_charge_event((10, 20, 30), 0, true);
+        assert_eq!(sound, Some((1.0, 1.0)));
+        assert_eq!(ps.particles.len(), 40);
+        for p in ps.iter() {
+            assert_eq!(p.kind, ParticleKind::SculkChargePop);
+            assert!((p.position.x - 10.5).abs() <= 0.45 + 1e-6);
+            assert!((p.position.y - 20.5).abs() <= 0.45 + 1e-6);
+            assert!((p.position.z - 30.5).abs() <= 0.45 + 1e-6);
+            let f = (p.position.x - 10.5) / 0.45;
+            assert!((p.velocity.x - f * 0.07).abs() <= 1e-4);
+            assert!((p.position.x - 10.5).abs() <= 0.45 + 1e-6);
+        }
+        // Valeur 0, bloc non plein : 20 pops rayon 0.25.
+        let mut ps = ParticleSystem::new(7);
+        assert_eq!(ps.spawn_sculk_charge_event((0, 0, 0), 0, false), Some((1.0, 1.0)));
+        assert_eq!(ps.particles.len(), 20);
+        for p in ps.iter() {
+            assert!((p.position.x - 0.5).abs() <= 0.25 + 1e-6);
+            assert!((p.velocity.x.abs()) <= 0.07 + 1e-6);
+        }
+        // k = 1, b0 = 0 : les six faces, 0 ou 1 particule par face.
+        let mut found_roll_pi = false;
+        for seed in 1..=64u32 {
+            let mut ps2 = ParticleSystem::new(seed);
+            let _ = ps2.spawn_sculk_charge_event((1, 2, 3), 1 << 6, false);
+            for p in ps2.iter() {
+                assert!(matches!(p.kind, ParticleKind::SculkCharge { .. }));
+                if let ParticleKind::SculkCharge { roll_bits } = p.kind {
+                    assert!(
+                        roll_bits == 0 || roll_bits == std::f32::consts::PI.to_bits(),
+                        "roll 0 ou π selon la face"
+                    );
+                    if roll_bits == std::f32::consts::PI.to_bits() {
+                        found_roll_pi = true;
+                    }
+                }
+                assert!((p.velocity.x.abs()).min(p.velocity.y.abs()).min(p.velocity.z.abs()) <= 0.005 + 1e-6);
+            }
+        }
+        let _ = ps.spawn_sculk_charge_event((1, 2, 3), (1 << 6) + 1, false);
+        assert!(found_roll_pi, "face DOWN : roll = π");
+
+        // k = 2, facings = DOWN | EAST (bits 0 et 5) : uniquement ces faces.
+        let mut saw_east_or_down = false;
+        for seed in 1..=64u32 {
+            let mut ps3 = ParticleSystem::new(seed);
+            let _ = ps3.spawn_sculk_charge_event((0, 0, 0), (2 << 6) + 33, false);
+            for p in ps3.iter() {
+                if let ParticleKind::SculkCharge { roll_bits } = p.kind {
+                    assert!(
+                        roll_bits == 0 || roll_bits == std::f32::consts::PI.to_bits(),
+                        "roll 0 (EAST) ou π (DOWN)"
+                    );
+                    if roll_bits == 0 {
+                        saw_east_or_down = true;
+                    } else {
+                        // DOWN : y = 0.5 - 0.35, x/z jitterés ±0.5.
+                        assert!((p.position.y - 0.15).abs() <= 1e-5);
+                    }
+                }
+                assert!((p.position.x - 0.5).abs() <= 0.35 + 0.5 + 1e-5);
+                assert!((p.position.y - 0.5).abs() <= 0.35 + 0.5 + 1e-5);
+            }
+        }
+        assert!(saw_east_or_down);
+    }
+
+    /// `LevelRenderer.levelEvent(3009)` : `EGG_CRACK` sur les six faces,
+    /// 3 à 6 particules par face, vitesse uniforme ±0.5 puis ×0.02.
+    #[test]
+    fn level_event_3009_egg_crack_six_faces() {
+        let mut ps = ParticleSystem::new(21);
+        ps.spawn_egg_crack_faces((5, 64, 6));
+        let n = ps.len();
+        assert!((18..=36).contains(&n), "6 faces × 3..6 : {n}");
+        for p in ps.iter() {
+            assert_eq!(p.kind, ParticleKind::EggCrack);
+            assert!((p.position.x - 5.5).abs() <= 1.05 + 1e-6);
+            assert!((p.position.y - 64.5).abs() <= 1.05 + 1e-6);
+            assert!((p.position.z - 6.5).abs() <= 1.05 + 1e-6);
+            assert!(p.velocity.x.abs() <= 0.5 * 0.02 + 1e-6);
+            assert!(p.velocity.y.abs() <= 0.5 * 0.02 + 1e-6);
+            assert!(p.velocity.z.abs() <= 0.5 * 0.02 + 1e-6);
+        }
+    }
+
+    /// `SculkCharge` porte `roll` jusqu'aux instances GPU ; les autres types
+    /// gardent `roll = 0`.
+    #[test]
+    fn instance_gpu_porte_le_roll_sculk_charge() {
+        let roll = std::f32::consts::FRAC_PI_2;
+        let data = vec![
+            ParticleRenderData {
+                kind: ParticleKind::SculkCharge { roll_bits: roll.to_bits() },
+                position: v(0.0, 0.0, 0.0),
+                size: 0.4,
+                color: [1.0, 1.0, 1.0, 1.0],
+                age01: 0.0,
+            },
+            ParticleRenderData {
+                kind: ParticleKind::Smoke,
+                position: v(1.0, 0.0, 0.0),
+                size: 0.2,
+                color: [1.0, 1.0, 1.0, 1.0],
+                age01: 0.0,
+            },
+        ];
+        let mut normal = Vec::new();
+        let mut items = Vec::new();
+        fill_particle_instances(
+            &data,
+            [0.0, 0.0, 0.0],
+            |_| ([0.0, 0.0], [1.0, 1.0]),
+            |_, _, _| FULL_SKY,
+            &mut normal,
+            &mut items,
+        );
+        assert_eq!(normal.len(), 2);
+        assert_eq!(normal[0].roll, roll);
+        assert_eq!(normal[1].roll, 0.0);
+    }
 }

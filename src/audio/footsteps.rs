@@ -276,6 +276,8 @@ pub enum SoundEvent {
     /// Capteur sculk qui sort du refroidissement
     /// (`block.sculk_sensor.clicking_stop`).
     SculkSensorClickingStop,
+    /// Charge sculk (`block.sculk.charge`, `LevelRenderer` événement 3006).
+    SculkBlockCharge,
     /// Livre inséré dans une bibliothèque sculptée
     /// (`block.chiseled_bookshelf.insert`).
     ChiseledBookshelfInsert,
@@ -2548,6 +2550,22 @@ impl SoundEvent {
                 true,
                 false,
                 Synth::block(Material::Stone, Action::Break),
+            ),
+            SoundEvent::SculkBlockCharge => sound(
+                SoundName("block.sculk", "charge"),
+                &[
+                    "block/sculk/charge1",
+                    "block/sculk/charge2",
+                    "block/sculk/charge3",
+                    "block/sculk/charge4",
+                    "block/sculk/charge5",
+                ],
+                SoundCategory::Blocks,
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Stone, Action::Ambient),
             ),
             SoundEvent::SculkSensorClicking => sound(
                 SoundName("block.sculk_sensor", "clicking"),

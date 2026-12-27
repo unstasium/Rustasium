@@ -1515,6 +1515,9 @@ impl App {
                 > = Vec::new();
                 let mut portal_particles: Vec<([f32; 3], [f32; 3])> = Vec::new();
                 let mut dust_particles: Vec<([f32; 3], u32)> = Vec::new();
+                let mut sculk_charge_events = Vec::new();
+                let mut egg_crack_events = Vec::new();
+                let mut sculk_charge_sounds: Vec<([f32; 3], f32, f32)> = Vec::new();
                 if let Ok(mut world) = self.world.lock() {
                     // `randomTickSpeed` (règle de jeu) → random ticks par section 16³.
                     let speed = self.game_rules.get("randomTickSpeed").clamp(0, 4096) as u32;
@@ -1641,6 +1644,8 @@ impl App {
                     let shriek_particles = world.take_sculk_shriek_particles();
                     let catalyst_effects = world.take_sculk_catalyst_effects();
                     let catalyst_particles = world.take_sculk_catalyst_particles();
+                    sculk_charge_events = world.take_sculk_charge_events();
+                    egg_crack_events = world.take_egg_crack_events();
                     // Particules d'interaction : `PORTAL` (œuf de dragon) et
                     // `DUST` rouge (minerai de redstone, `RedStoneOreBlock`).
                     portal_particles = world.take_portal_particles();
@@ -1688,6 +1693,31 @@ impl App {
                                 cgmath::Vector3::new(pos[0], pos[1], pos[2]),
                                 rgb,
                             );
+                        }
+                        // `LevelRenderer.levelEvent(3006)` : charge/pop sculk
+                        // depuis les curseurs du `SculkSpreader` (son local
+                        // `block.sculk.charge` tiré par le même aléa).
+                        for ev in &sculk_charge_events {
+                            let pos = ev.pos;
+                            if let Some((volume, pitch)) = renderer
+                                .particles_mut()
+                                .spawn_sculk_charge_event(pos, ev.value, ev.full_block)
+                            {
+                                sculk_charge_sounds.push((
+                                    [
+                                        pos.0 as f32 + 0.5,
+                                        pos.1 as f32 + 0.5,
+                                        pos.2 as f32 + 0.5,
+                                    ],
+                                    volume,
+                                    pitch,
+                                ));
+                            }
+                        }
+                        // `LevelRenderer.levelEvent(3009)` : fissures d'œuf
+                        // (`EGG_CRACK`) sur les six faces de l'œuf de Sniffer.
+                        for pos in &egg_crack_events {
+                            renderer.particles_mut().spawn_egg_crack_faces(*pos);
                         }
                         // Particules différées des distributeurs
                         // (`DispenserParticle` : poudre d'os, eau au Nether).
@@ -1808,6 +1838,14 @@ impl App {
                         }
                     }
                     if let Some(a) = &mut self.audio {
+                        for (pos, volume, pitch) in sculk_charge_sounds.drain(..) {
+                            a.play_at_varied(
+                                crate::audio::SoundEvent::SculkBlockCharge,
+                                pos,
+                                volume,
+                                pitch,
+                            );
+                        }
                         for click in sculk_clicks {
                             let event = if click.stop {
                                 crate::audio::SoundEvent::SculkSensorClickingStop

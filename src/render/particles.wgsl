@@ -37,6 +37,7 @@ struct VertexInput {
     @location(4) uv_min: vec2<f32>,
     @location(5) uv_max: vec2<f32>,
     @location(6) light: vec2<f32>,
+    @location(7) roll: f32,
 }
 
 struct VertexOutput {
@@ -49,7 +50,15 @@ struct VertexOutput {
 
 @vertex
 fn vs_main(model: VertexInput) -> VertexOutput {
-    let offset = (u.right.xyz * model.corner.x + u.up.xyz * model.corner.y) * model.size;
+    // `SingleQuadParticle.render` : rotation du quad par `roll` autour de
+    // l'axe caméra (`quaternionf.rotateZ`).
+    let c = cos(model.roll);
+    let s = sin(model.roll);
+    let rotated = vec2<f32>(
+        model.corner.x * c - model.corner.y * s,
+        model.corner.x * s + model.corner.y * c,
+    );
+    let offset = (u.right.xyz * rotated.x + u.up.xyz * rotated.y) * model.size;
     var out: VertexOutput;
     out.clip_position = u.mvp * vec4<f32>(model.position + offset, 1.0);
     // `uv_min` = coin haut-gauche, `uv_max` = coin bas-droit ; `corner` va de

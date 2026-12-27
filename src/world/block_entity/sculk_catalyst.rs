@@ -46,11 +46,14 @@
 //     l'advancement depuis `app::mobs` quand la victime a été tuée par le
 //     joueur (`Mob::hurt_by_player`, approximation de
 //     `getLastHurtByMob() instanceof ServerPlayer`) ;
-//   · `levelEvent(3006, …)` (particules `sculk_charge`/`sculk_charge_pop` des
-//     curseurs) n'est pas rendu : les types de particules correspondants
-//     n'existent pas dans `render::particles` ; les sons de bloom/spread et les
-//     particules `SCULK_SOUL` du bloom sont émis via les files de `World` et
-//     drainés par `app/frame.rs` ;
+//   · `levelEvent(3006, …)` (`sculk_charge` pour `facings` présents,
+//     `sculk_charge_pop` à charge éteinte) est mis en file dans
+//     `World::pending_sculk_charge_events` (`SculkChargeEvent` : `pos`,
+//     `value`, `full_block` calculé à l'émission) et drainé par `app/frame.rs`
+//     (`ParticleSystem::spawn_sculk_charge_event`, son local
+//     `block.sculk.charge`) ; les sons de bloom/spread et les particules
+//     `SCULK_SOUL` du bloom sont émis via les files de `World` et drainés par
+//     `app/frame.rs` ;
 //   · `getFluidState` est approché par `world::fluid` (`water`/`lava` +
 //     `waterlogged`) ; `isFaceSturdy`/`canAttachTo` utilisent les boîtes de
 //     collision (même approximation que `world/gen/feature/sculk.rs`) ;
@@ -240,6 +243,18 @@ pub struct CatalystEffect {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CatalystBloomParticle {
     pub pos: [f32; 3],
+}
+
+/// Événement `levelEvent(3006, pos, value)` émis par
+/// `SculkSpreader.updateCursors` (particules `sculk_charge`/`sculk_charge_pop`
+/// et son local `block.sculk.charge`). `full_block` est
+/// `level.getBlockState(pos).isCollisionShapeFullBlock` (seule la valeur 0
+/// l'utilise : 40 pops rayon 0.45 au lieu de 20 rayon 0.25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SculkChargeEvent {
+    pub pos: Pos,
+    pub value: i32,
+    pub full_block: bool,
 }
 
 // ─────────────────────────── Aides blocs ────────────────────────────────────
@@ -445,6 +460,22 @@ fn is_face_sturdy(world: &World, pos: Pos, dir: Dir) -> bool {
 /// face du voisin tournée vers la veine est pleine.
 fn can_attach_to(world: &World, dir: Dir, neighbor_pos: Pos) -> bool {
     is_full_face_at(world, neighbor_pos, dir.opposite())
+}
+
+/// `BlockState.isCollisionShapeFullBlock` (forme de collision = cube unité,
+/// au sens de `Shapes.block()`).
+fn collision_shape_full_block(world: &World, pos: Pos) -> bool {
+    let boxes = crate::physics::collision::block_collision_boxes_for_state_at(
+        world, pos.0, pos.1, pos.2,
+    );
+    const EPS: f32 = 1.0e-4;
+    boxes.len() == 1
+        && boxes[0][0].abs() <= EPS
+        && boxes[0][1].abs() <= EPS
+        && boxes[0][2].abs() <= EPS
+        && (boxes[0][3] - 1.0).abs() <= EPS
+        && (boxes[0][4] - 1.0).abs() <= EPS
+        && (boxes[0][5] - 1.0).abs() <= EPS
 }
 
 // ─────────────────────────── Multiface / veines ─────────────────────────────
@@ -1009,8 +1040,14 @@ impl SculkSpreader {
         for mut cursor in old {
             update_cursor(&mut cursor, world, catalyst_pos, &mut dirty, &cfg, should_convert);
             if cursor.charge <= 0 {
-                // `levelEvent(3006, cursor.pos, 0)` : particule
-                // `sculk_charge_pop` (non rendue, cf. en-tête).
+                // `levelEvent(3006, cursor.pos, 0)` : particules
+                // `sculk_charge_pop`.
+                let full_block = collision_shape_full_block(world, cursor.pos);
+                world.pending_sculk_charge_events.push(SculkChargeEvent {
+                    pos: cursor.pos,
+                    value: 0,
+                    full_block,
+                });
                 continue;
             }
             *totals.entry(cursor.pos).or_insert(0) += cursor.charge;
@@ -1036,9 +1073,28 @@ impl SculkSpreader {
         }
 
         // `levelEvent(3006, pos, (i << 6) + pack(facings))` : particules
-        // `sculk_charge` (non rendues) ; on garde le calcul pour la fidélité
-        // des journaux éventuels.
-        let _ = &totals;
+        // `sculk_charge`. Ordre trié par position (déterministe ; la
+        // `Object2IntOpenHashMap` Java n'a pas d'ordre contractuel).
+        let mut total_entries: Vec<(Pos, i32)> = totals.into_iter().collect();
+        total_entries.sort_unstable_by_key(|(p, _)| *p);
+        for (pos, k) in total_entries {
+            if k <= 0 {
+                continue;
+            }
+            let Some(&idx) = by_pos.get(&pos) else {
+                continue;
+            };
+            let Some(facings) = out[idx].facings.as_deref() else {
+                continue;
+            };
+            let i = ((1.0 + k as f64).ln() / 2.3f64) as i32 + 1;
+            let value = (i << 6) + pack_facings(facings);
+            world.pending_sculk_charge_events.push(SculkChargeEvent {
+                pos,
+                value,
+                full_block: false,
+            });
+        }
         self.cursors = out;
         dirty
     }
@@ -1930,6 +1986,11 @@ impl World {
     pub fn take_sculk_catalyst_particles(&mut self) -> Vec<CatalystBloomParticle> {
         std::mem::take(&mut self.pending_sculk_catalyst_particles)
     }
+
+    /// Draine les événements `levelEvent(3006)` du `SculkSpreader`.
+    pub fn take_sculk_charge_events(&mut self) -> Vec<SculkChargeEvent> {
+        std::mem::take(&mut self.pending_sculk_charge_events)
+    }
 }
 
 /// Installe un catalyseur neuf (`bloom=false`) et son état (utilisé par les
@@ -2680,5 +2741,69 @@ mod tests {
         forget(&mut world, catalyst);
         crate::world::block_entity::sculk_sensor::forget(&mut world, sensor);
         crate::world::block_entity::sculk_shrieker::forget(&mut world, shrieker);
+    }
+
+    /// `SculkSpreader.updateCursors` émet `levelEvent(3006)` :
+    /// pop (valeur 0, `full_block` lu sur le bloc) à charge éteinte, et
+    /// charge `(i << 6) | pack(facings)` pour un curseur survivant.
+    #[test]
+    fn level_event_3006_emis_par_le_spreader() {
+        let mut world = test_world();
+        let catalyst = (40, 100, 5);
+        // Curseur éteint sur pierre pleine : valeur 0, full_block = true.
+        set_named(&mut world, (40, 101, 5), "stone");
+        let mut spreader = SculkSpreader::create_level_spreader();
+        spreader.cursors.push(ChargeCursor {
+            pos: (40, 101, 5),
+            charge: 1,
+            update_delay: 0,
+            decay_delay: 0,
+            facings: None,
+        });
+        spreader.update_cursors(&mut world, catalyst, true);
+        let events = world.take_sculk_charge_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].pos, (40, 101, 5));
+        assert_eq!(events[0].value, 0);
+        assert!(events[0].full_block, "pierre = forme de collision pleine");
+
+        // Curseur survivant sur une veine : événement (i << 6) | facings.
+        let vein = crate::minecraft_data::id_by_name("sculk_vein").unwrap();
+        let vein_state = crate::world::block::state_with(
+            vein,
+            &[
+                ("down", "true"),
+                ("east", "true"),
+                ("north", "false"),
+                ("south", "false"),
+                ("west", "false"),
+                ("up", "false"),
+            ],
+        )
+        .unwrap();
+        let vpos = (41, 101, 5);
+        world.set_state_world_no_update(vpos.0, vpos.1, vpos.2, vein_state);
+        set_named(&mut world, (41, 100, 5), "stone");
+        let mut spreader = SculkSpreader::create_level_spreader();
+        spreader.cursors.push(ChargeCursor {
+            pos: vpos,
+            charge: 120,
+            update_delay: 0,
+            decay_delay: 5,
+            facings: Some(vec![Dir::Down, Dir::East]),
+        });
+        spreader.update_cursors(&mut world, catalyst, true);
+        let events = world.take_sculk_charge_events();
+        let ev = events
+            .iter()
+            .find(|e| e.value > 0)
+            .unwrap_or_else(|| panic!("événement 3006 de charge attendu : {events:?}"));
+        let k = ev.value >> 6;
+        assert!(k >= 1, "k > 0 pour une charge survivante : {}", ev.value);
+        let expected_i = ((1.0 + 120.0f64).ln() / 2.3f64) as i32 + 1;
+        assert!(k <= expected_i, "k = {k} ≤ i = {expected_i}");
+        // `pack(facings)` occupe les 6 bits bas (masque de faces non vide).
+        assert!(ev.value & 63 != 0, "facings packés : {}", ev.value & 63);
+        assert!(!ev.full_block);
     }
 }

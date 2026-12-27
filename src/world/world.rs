@@ -541,6 +541,13 @@ pub struct World {
     pub pending_sculk_catalyst_particles: Vec<
         crate::world::block_entity::sculk_catalyst::CatalystBloomParticle,
     >,
+    /// Événements `levelEvent(3006)` des catalyseurs sculk (charge/pop).
+    pub pending_sculk_charge_events: Vec<
+        crate::world::block_entity::sculk_catalyst::SculkChargeEvent,
+    >,
+    /// Événements `levelEvent(3009)` (`SnifferEggBlock.onPlace` sur mousse) :
+    /// fissures d'œuf (`EGG_CRACK`) sur les faces du bloc.
+    pub pending_egg_crack_events: Vec<(i32, i32, i32)>,
     /// Clics des capteurs sculk à jouer (`block.sculk_sensor.clicking[_stop]`).
     pub pending_sculk_clicks:
         Vec<crate::world::block_entity::sculk_sensor::SculkClick>,
@@ -931,6 +938,8 @@ impl World {
             end_gateways: HashMap::new(),
             pending_sculk_catalyst_effects: Vec::new(),
             pending_sculk_catalyst_particles: Vec::new(),
+            pending_sculk_charge_events: Vec::new(),
+            pending_egg_crack_events: Vec::new(),
             pending_sculk_clicks: Vec::new(),
             pending_vibration_particles: Vec::new(),
             pending_sculk_shrieker_effects: Vec::new(),

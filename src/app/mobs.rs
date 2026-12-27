@@ -1797,6 +1797,9 @@ impl App {
                             p.velocity,
                         );
                     }
+                    MobParticleKind::SonicBoom => {
+                        particles.spawn_sonic_boom(p.position);
+                    }
                     MobParticleKind::BlockBreak => {
                         // `levelEvent(2001)` : état de bloc stocké dans `color`.
                         let state = p.color as u16;
