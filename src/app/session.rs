@@ -1553,8 +1553,59 @@ fn load_java_dimension_key(
 /// l'**End** se charge depuis `saves/<monde>/dimensions/end/`, pose la
 /// plateforme d'obsidienne d'arrivée (`END_SPAWN_POINT` = (100, 50, 0), comme
 /// `ServerLevel.makeObsidianPlatform`) et y place le joueur.
+/// Adaptateur `BonusChestLevel` sur un `World` jouable au chargement d'un
+/// monde neuf : hauteur `MOTION_BLOCKING_NO_LEAVES` pré-calculée sur le chunk
+/// de spawn, lectures/écritures par les accesseurs d'état du monde, et traçage
+/// des écritures pour les ajouter aux états modifiés persistés (`states.json`).
+struct BonusChestWorld<'a> {
+    world: &'a mut World,
+    heights: [i32; 256],
+    writes: Vec<[i64; 4]>,
+}
+
+impl<'a> BonusChestWorld<'a> {
+    fn new(world: &'a mut World, key: (i32, i32)) -> Option<Self> {
+        let heights = {
+            let arc = world.chunks.get(&key)?;
+            let chunk = arc.lock().ok()?;
+            let hm = crate::world::gen::chunk_gen::Heightmaps::prime(&chunk, 0);
+            let mut arr = [0i32; 256];
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    arr[x + z * CHUNK_SIZE_X] = hm.get_first_available(
+                        crate::world::gen::chunk_gen::HeightmapKind::MotionBlockingNoLeaves,
+                        x,
+                        z,
+                    );
+                }
+            }
+            arr
+        };
+        Some(Self {
+            world,
+            heights,
+            writes: Vec::new(),
+        })
+    }
+}
+
+impl crate::world::gen::feature::types::BonusChestLevel for BonusChestWorld<'_> {
+    fn bonus_height(&mut self, x: i32, z: i32) -> i32 {
+        let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
+        let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+        self.heights[lx + lz * CHUNK_SIZE_X]
+    }
+    fn bonus_state(&self, x: i32, y: i32, z: i32) -> u16 {
+        self.world.get_state_world(x, y, z)
+    }
+    fn bonus_set_state(&mut self, x: i32, y: i32, z: i32, state: u16) {
+        self.world.set_state_world(x, y, z, state);
+        self.writes.push([x as i64, y as i64, z as i64, state as i64]);
+    }
+}
+
 fn load_native_dimension_blocking(
-    save: saves::WorldSave,
+    mut save: saves::WorldSave,
     dimension: crate::world::gen::dimension::Dimension,
     render_distance: i32,
 ) -> LoadedWorld {
@@ -1649,7 +1700,7 @@ fn load_native_dimension_blocking(
     // (exploration lointaine) sont générés (directement plats en superflat).
     // Chargés au **niveau état** (format 2) : orientations et niveaux de fluide
     // sont rejoués tels quels.
-    let mods = saves::load_states_dim(&save.dir, dimension);
+    let mut mods = saves::load_states_dim(&save.dir, dimension);
     for &[x, _, z, _] in &mods {
         let key = (
             (x as i32).div_euclid(CHUNK_SIZE_X as i32),
@@ -1756,6 +1807,46 @@ fn load_native_dimension_blocking(
     // chaque arrivée).
     if is_end {
         crate::world::block::portal::make_obsidian_platform(&mut world);
+    }
+    // Spawn initial d'un monde natif neuf (`MinecraftServer.setInitialSpawn` :
+    // `!serverleveldata.isInitialized()`) : en Overworld, pose unique du coffre
+    // bonus quand `generateBonusChest()` est actif, puis `initialized = true`
+    // persisté pour ne jamais le rejouer. Le Nether et l'End ne dépendent pas
+    // du spawn initial et ne touchent pas au drapeau.
+    if dimension == Dimension::Overworld && !save.initialized {
+        if save.bonus_chest {
+            let key = (
+                sx.div_euclid(CHUNK_SIZE_X as i32),
+                sz.div_euclid(CHUNK_SIZE_Z as i32),
+            );
+            if let Some(mut access) = BonusChestWorld::new(&mut world, key) {
+                // `MinecraftServer` utilise `serverlevel.random` ; le worker de
+                // chargement n'a pas ce générateur partagé : graine dérivée
+                // déterministe de la graine du monde (écart documenté).
+                let mut rng = crate::world::gen::rng::Rng::worldgen_seed(
+                    save.seed ^ 0x426f_6e75_7343_6865,
+                );
+                let placed = crate::world::gen::feature::types::place_bonus_chest_in(
+                    &mut access,
+                    &mut rng,
+                    crate::world::gen::feature::Pos::new(sx, spawn_y as i32, sz),
+                );
+                if placed {
+                    for [x, y, z, state] in access.writes {
+                        mods.push([x, y, z, state]);
+                    }
+                    // Les tables `pending_loot` deviennent de vrais block
+                    // entities coffre avec `LootTable` (`spawn_bonus_chest`).
+                    world.register_pending_containers(key);
+                }
+            }
+        }
+        save.initialized = true;
+        if save.path.as_os_str().is_empty() {
+            let _ = saves::write(&save);
+        } else {
+            let _ = saves::write_to_dir(&save, &save.path);
+        }
     }
     world.flush_light();
     // Cache de lumière : écrit après le calcul (ou après restauration) pour
@@ -2319,6 +2410,89 @@ mod tests {
                 5,
                 crate::world::block::default_state(crate::world::chunk::BLOCK_STONE) as i64
             ]]
+        );
+        cleanup(&dir);
+    }
+
+    /// Coffre bonus (`WorldOptions.generateBonusChest` +
+    /// `MinecraftServer.setInitialSpawn`) : posé une seule fois au premier
+    /// chargement d'un monde neuf, avec sa table `chests/spawn_bonus_chest` et
+    /// ses torches, puis `initialized` passe à vrai dans `level.json`.
+    #[test]
+    fn bonus_chest_pose_une_fois_au_chargement_neuf() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut save = saves::WorldSave {
+            name: "BonusChestTest".into(),
+            seed: 42,
+            world_type: saves::WORLD_TYPE_FLAT,
+            bonus_chest: true,
+            initialized: false,
+            ..saves::WorldSave::default()
+        };
+        let dir = temp_world("bonus", &mut save);
+        let loaded = load_world_blocking(save.clone(), 2);
+        assert!(loaded.save.initialized, "initialized persisté après pose");
+        let chest_id = crate::minecraft_data::id_by_name("chest").unwrap();
+        let torch_id = crate::minecraft_data::id_by_name("torch").unwrap();
+        let mut chest_positions = Vec::new();
+        let mut torches = 0usize;
+        for x in 0..=15 {
+            for z in 0..=15 {
+                for y in 0..=8 {
+                    let b = loaded.world.get_block_world(x, y, z);
+                    if b == chest_id {
+                        chest_positions.push((x, y, z));
+                    } else if b == torch_id {
+                        torches += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(chest_positions.len(), 1, "un seul coffre bonus posé");
+        assert!(torches >= 1, "torches autour du coffre");
+        let pos = chest_positions[0];
+        match crate::world::block_entity::get(pos) {
+            Some(crate::world::block_entity::BlockEntity::Chest(c)) => {
+                let expected =
+                    crate::minecraft_data::loot::index_of("chests/spawn_bonus_chest")
+                        .expect("table spawn_bonus_chest");
+                assert_eq!(c.loot_table, Some(expected), "LootTable du coffre bonus");
+            }
+            other => panic!("coffre bonus enregistré attendu, obtenu {other:?}"),
+        }
+        assert!(
+            loaded.modified_blocks.iter().any(|e| (e[0], e[1], e[2])
+                == (pos.0 as i64, pos.1 as i64, pos.2 as i64)
+                && e[3] == crate::world::block::default_state(chest_id) as i64),
+            "le coffre est consigné dans les états modifiés"
+        );
+        // Relecture du `level.json` sur disque : drapeau `initialized` à vrai.
+        let reread = saves::list_in(std::path::Path::new("./saves"))
+            .into_iter()
+            .find(|s| s.dir == dir)
+            .expect("level.json relu");
+        assert!(reread.initialized);
+        // Rechargement : aucun second coffre n'est posé (états effacés exprès
+        // pour distinguer une nouvelle pose d'un rejeu de `states.json`).
+        let _ = std::fs::remove_file(saves::world_path(&dir).join("states.json"));
+        let reloaded = load_world_blocking(reread, 2);
+        let count_chests = |world: &World| {
+            let mut n = 0;
+            for x in 0..=15 {
+                for z in 0..=15 {
+                    for y in 0..=8 {
+                        if world.get_block_world(x, y, z) == chest_id {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            n
+        };
+        assert_eq!(
+            count_chests(&reloaded.world),
+            0,
+            "pas de seconde pose à la relecture"
         );
         cleanup(&dir);
     }

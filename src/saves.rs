@@ -11,10 +11,11 @@
 //   `experiments` (`FeatureFlags`), `flat_settings`
 //   (`FlatLevelGeneratorSettings` : `structure_overrides`/`layers`/`lakes`/
 //   `features`/`biome`, appliqué à la génération superflat native) et
-//   `single_biome` (biome fixe du preset `single_biome_surface`, persisté —
-//   `FixedBiomeSource` n'est pas encore branché dans le worldgen). Tous ont des
-//   `serde(default)` aux défauts Vanilla : les anciens `level.json` restent
-//   lisibles.
+//   `single_biome` (biome fixe du preset `single_biome_surface`, branché sur
+//   `FixedBiomeSource`) et `initialized` (`PrimaryLevelData.isInitialized`,
+//   défaut vrai : c'est lui qui déclenche la pose unique du coffre bonus à la
+//   première ouverture d'un monde neuf). Tous ont des `serde(default)` aux
+//   défauts Vanilla : les anciens `level.json` restent lisibles.
 //
 // Modifications de blocs :
 //   - format 2 (`states.json`) : `{"format": 2, "blocks": [[x, y, z, state_id], …]}`
@@ -170,6 +171,12 @@ pub struct WorldSave {
     /// `WorldOptions.generateBonusChest()` (défaut Vanilla : false).
     #[serde(default)]
     pub bonus_chest: bool,
+    /// `PrimaryLevelData.isInitialized` (défaut vrai pour les anciens
+    /// `level.json` et les mondes Java) : un monde natif neuf le porte à faux
+    /// jusqu'à son premier chargement, où le spawn initial et le coffre bonus
+    /// éventuel sont posés puis le drapeau repasse à vrai.
+    #[serde(default = "default_true")]
+    pub initialized: bool,
     /// Type de monde (index de [`WORLD_TYPES`] ; défaut = `normal`).
     #[serde(default)]
     pub world_type: usize,
@@ -250,6 +257,7 @@ impl Default for WorldSave {
             allow_cheats: false,
             generate_structures: true,
             bonus_chest: false,
+            initialized: true,
             world_type: 0,
             flat_settings: None,
             single_biome: None,
@@ -626,6 +634,7 @@ fn parse_java_save(path: &Path, dir: &str) -> Option<WorldSave> {
         allow_cheats,
         generate_structures,
         bonus_chest,
+        initialized: true,
         world_type,
         flat_settings: None,
         single_biome: None,
@@ -886,6 +895,7 @@ pub fn create_from(c: &WorldCreation) -> Option<WorldSave> {
         allow_cheats: c.allow_cheats,
         generate_structures: c.generate_structures,
         bonus_chest: c.bonus_chest,
+        initialized: false,
         world_type: c.world_type.min(WORLD_TYPES.len() - 1),
         flat_settings: c.flat_settings.clone(),
         single_biome: c.single_biome.clone(),
@@ -1384,11 +1394,17 @@ pub fn write(save: &WorldSave) -> std::io::Result<()> {
 }
 
 fn write_in(root: &Path, save: &WorldSave) -> std::io::Result<()> {
-    // Ne jamais créer de `level.json` dans un monde Java.
+    write_to_dir(save, &root.join(&save.dir))
+}
+
+/// Réécrit `level.json` dans un dossier de monde explicite (utilisé par le
+/// chargement d'un monde neuf, qui résout déjà `save.path`). Les mondes Java
+/// restent protégés : rien n'est jamais écrit chez eux.
+pub fn write_to_dir(save: &WorldSave, world_dir: &Path) -> std::io::Result<()> {
     if save.format == WorldFormat::Java {
         return Ok(());
     }
-    let path = root.join(&save.dir).join("level.json");
+    let path = world_dir.join("level.json");
     let txt = serde_json::to_string_pretty(save).unwrap_or_default();
     write_atomic(&path, &txt)
 }

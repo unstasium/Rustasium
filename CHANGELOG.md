@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Création de monde : coffre bonus posé une seule fois au spawn initial (`generateBonusChest`)
+- **Champ `initialized`** (`saves.rs`) : `WorldSave` porte
+  `PrimaryLevelData.isInitialized` (`serde(default = true)` : les anciens
+  `level.json` et les mondes Java restent « initialisés ») ; `create_from` le
+  met à `false` pour un monde natif neuf, ce qui déclenche le spawn initial au
+  premier chargement puis sa persistance immédiate dans `level.json`.
+- **Pose fidèle** (`world/gen/feature/types.rs`) : `BonusChestFeature.place`
+  est factorisé en `place_bonus_chest_in` sur un trait `BonusChestLevel`
+  (`WorldGenRegion` pour la décoration, adaptateur `World` au chargement) ;
+  même ordre `Util.toShuffledList` (x puis z), heightmap
+  `MOTION_BLOCKING_NO_LEAVES` du chunk de spawn, coffre + table
+  `chests/spawn_bonus_chest` (`nextLong` consommé) et torches sur les côtés à
+  support solide. Le coffre est enregistré comme vrai block entity
+  `ChestState` portant la `LootTable` et ses écritures rejoignent
+  `states.json` ; le RNG est dérivé de la graine du monde (écart documenté :
+  le worker n'a pas le `serverlevel.random` partagé).
+- **Tests** : `app::session::tests::bonus_chest_pose_une_fois_au_chargement_neuf`
+  (coffre unique, torches, `LootTable`, `states.json`, pas de seconde pose au
+  rechargement), `world::gen::tests_features::bonus_chest_places_chest_loot_table_and_torches`,
+  `saves::tests::` **60 passés**, `load_world_blocking*` **7 passés**.
+
 ### Moteur worldgen : génération de terrain accélérée (veines hors plage, biomes de carvers en cache, surface sans recherche de noms)
 - **Veines de minerai** (`world/gen/ore_veinifier.rs`) : garde de plage
   équivalente à Java (`cuivre y ∈ [0, 50]`, `fer y ∈ [-60, -8]`) — hors de

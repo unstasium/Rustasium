@@ -3010,6 +3010,44 @@ fn shuffled_range(min: i32, max: i32, rng: &mut Rng) -> Vec<i32> {
 /// setLootTable` consomme `random.nextLong()`), puis une torche sur chaque
 /// côté horizontal (`TorchBlock.canSurvive` : support plein dessous).
 pub fn place_bonus_chest(region: &mut WorldGenRegion, rng: &mut Rng, origin: Pos) -> bool {
+    place_bonus_chest_in(region, rng, origin)
+}
+
+/// Accès minimal requis par [`place_bonus_chest_in`] : le `WorldGenRegion` de
+/// décoration et, au chargement d'un monde neuf, le `World` jouable.
+pub trait BonusChestLevel {
+    /// `Level.getHeight(MOTION_BLOCKING_NO_LEAVES, x, z)` (premier y
+    /// disponible au-dessus du bloc le plus haut).
+    fn bonus_height(&mut self, x: i32, z: i32) -> i32;
+    fn bonus_state(&self, x: i32, y: i32, z: i32) -> u16;
+    fn bonus_set_state(&mut self, x: i32, y: i32, z: i32, state: u16);
+}
+
+impl BonusChestLevel for WorldGenRegion<'_> {
+    fn bonus_height(&mut self, x: i32, z: i32) -> i32 {
+        self.get_height(
+            super::super::chunk_gen::HeightmapKind::MotionBlockingNoLeaves,
+            x,
+            z,
+        )
+    }
+    fn bonus_state(&self, x: i32, y: i32, z: i32) -> u16 {
+        self.get_state(x, y, z)
+    }
+    fn bonus_set_state(&mut self, x: i32, y: i32, z: i32, state: u16) {
+        self.set_state(x, y, z, state);
+    }
+}
+
+/// Cœur de `BonusChestFeature.place` sur un accès quelconque : ordre des
+/// tirages `Util.toShuffledList` (x puis z), arrêt à la première colonne
+/// disponible, coffre + table `chests/spawn_bonus_chest` (`nextLong`), puis
+/// torche sur chaque côté horizontal ayant un support solide.
+pub fn place_bonus_chest_in<L: BonusChestLevel + ?Sized>(
+    level: &mut L,
+    rng: &mut Rng,
+    origin: Pos,
+) -> bool {
     let min_x = (origin.x >> 4) * CHUNK_SIZE_X as i32;
     let max_x = min_x + CHUNK_SIZE_X as i32 - 1;
     let min_z = (origin.z >> 4) * CHUNK_SIZE_Z as i32;
@@ -3024,16 +3062,12 @@ pub fn place_bonus_chest(region: &mut WorldGenRegion, rng: &mut Rng, origin: Pos
     };
     for x in xs {
         for &z in &zs {
-            let y = region.get_height(
-                super::super::chunk_gen::HeightmapKind::MotionBlockingNoLeaves,
-                x,
-                z,
-            );
-            let state = region.get_state(x, y, z);
+            let y = level.bonus_height(x, z);
+            let state = level.bonus_state(x, y, z);
             if crate::world::block::is_air_state(state)
                 || !Chunk::is_solid(block_of_state(state))
             {
-                region.set_state(x, y, z, chest);
+                level.bonus_set_state(x, y, z, chest);
                 // `RandomizableContainerBlockEntity.setLootTable(level, random,
                 // pos, BuiltInLootTables.SPAWN_BONUS_CHEST)` : graine tirée
                 // sur le RNG de la feature.
@@ -3046,11 +3080,9 @@ pub fn place_bonus_chest(region: &mut WorldGenRegion, rng: &mut Rng, origin: Pos
                 for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
                     let (dx, dy, dz) = dir.step();
                     let (tx, ty, tz) = (x + dx, y + dy, z + dz);
-                    let below = block_of_state(region.get_state(tx, ty - 1, tz));
-                    if Chunk::is_solid(below)
-                        && can_survive(torch, region, tx, ty, tz)
-                    {
-                        region.set_state(tx, ty, tz, torch);
+                    let below = block_of_state(level.bonus_state(tx, ty - 1, tz));
+                    if Chunk::is_solid(below) {
+                        level.bonus_set_state(tx, ty, tz, torch);
                     }
                 }
                 return true;
