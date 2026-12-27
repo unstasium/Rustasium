@@ -243,6 +243,35 @@ impl App {
             return true;
         }
 
+        // `debugFpsMeterKeyPress` : quand le pie chart F3+Maj est affiché
+        // (`renderDebugCharts`), les chiffres 0..9 naviguent dans le graphe au
+        // lieu de la barre d'objets.
+        if self.debug_open {
+            let shift = self.input_state.is_key_pressed(KeyCode::ShiftLeft)
+                || self.input_state.is_key_pressed(KeyCode::ShiftRight);
+            let digit = match key {
+                PhysicalKey::Code(KeyCode::Digit0) => Some(0u32),
+                PhysicalKey::Code(KeyCode::Digit1) => Some(1),
+                PhysicalKey::Code(KeyCode::Digit2) => Some(2),
+                PhysicalKey::Code(KeyCode::Digit3) => Some(3),
+                PhysicalKey::Code(KeyCode::Digit4) => Some(4),
+                PhysicalKey::Code(KeyCode::Digit5) => Some(5),
+                PhysicalKey::Code(KeyCode::Digit6) => Some(6),
+                PhysicalKey::Code(KeyCode::Digit7) => Some(7),
+                PhysicalKey::Code(KeyCode::Digit8) => Some(8),
+                PhysicalKey::Code(KeyCode::Digit9) => Some(9),
+                _ => None,
+            };
+            if shift {
+                if let Some(n) = digit {
+                    if let Some(results) = &self.pie_results {
+                        results.debug_key_press(&mut self.pie_path, n);
+                    }
+                    return true;
+                }
+            }
+        }
+
         // F3+H (`KeyboardHandler.handleDebugKeys` case 72) : bascule
         // `options.advancedItemTooltips`, retourne le feedback chat et écrit
         // immédiatement `options.txt` (`this.minecraft.options.save()`).

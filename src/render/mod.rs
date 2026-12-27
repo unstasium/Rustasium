@@ -21,6 +21,7 @@ pub mod overlay;
 pub mod panorama;
 pub mod particles;
 pub mod piston;
+pub mod profiler;
 pub mod particles_ambient;
 pub mod passes;
 pub mod pipelines;

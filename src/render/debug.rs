@@ -26,15 +26,12 @@
 //     `Mob::eye_position`) ; Vanilla a des valeurs par espèce.
 //   · Le joueur local n'a d'hitbox qu'en vue 3ᵉ personne, comme Vanilla
 //     (`LevelRenderer` ne rend pas l'entité caméra en 1ʳᵉ personne).
-//   · Pie chart / profiler (1.20.1) : `options.renderDebugCharts =
-//     renderDebug && Screen.hasShiftDown()` (touche Maj, `KeyboardHandler`
-//     l. 394) affiche `Minecraft.renderFpsMeter` alimenté par
-//     `ContinuousProfiler`/`ProfileResults` ; les touches 1..9 font
-//     `debugFpsMeterKeyPress` (navigation dans les enfants). Le crate n'a pas
-//     d'infrastructure de profilage (`ContinuousProfiler`/`ProfileResults`
-//     absents) : le pie chart n'est donc pas porté, et F3+1 n'a pas d'effet
-//     (en 1.20.1 F3+1 ne fait que sélectionner l'enfant 1 du pie chart, il ne
-//     l'active pas).
+//   · Pie chart / profiler (1.20.1) : porté dans `render::profiler`
+//     (`ActiveProfiler`/`ProfileResults`/`ResultField`, `draw_fps_pie`),
+//     activé par `options.renderDebugCharts = renderDebug &&
+//     Screen.hasShiftDown()` (Maj tenu) et `App::pie_profiler` ; les touches
+//     0..9 naviguent dans les enfants (`debugFpsMeterKeyPress`) dans
+//     `app/keyboard.rs`.
 
 use bytemuck::{Pod, Zeroable};
 

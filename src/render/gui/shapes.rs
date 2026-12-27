@@ -52,6 +52,40 @@ impl GuiRenderer {
         );
     }
 
+    /// Ajoute un triangle coloré uni (pie chart F3+Maj, `renderFpsMeter`).
+    /// Échantillonne le texel blanc de `widgets.png` comme `draw_rect`.
+    pub fn draw_triangle(
+        &mut self,
+        p0: [f32; 2],
+        p1: [f32; 2],
+        p2: [f32; 2],
+        color: [f32; 4],
+    ) {
+        let Some(region) = self.regions.get("minecraft_textures_gui_widgets").copied() else {
+            return;
+        };
+        let tex_w = region.tex_w.max(1.0);
+        let tex_h = region.tex_h.max(1.0);
+        let s0 = [1.0 / tex_w, 1.0 / tex_h];
+        let s1 = [2.0 / tex_w, 2.0 / tex_h];
+        let lerp = |a: [f32; 2], b: [f32; 2], t: [f32; 2]| {
+            [a[0] + (b[0] - a[0]) * t[0], a[1] + (b[1] - a[1]) * t[1]]
+        };
+        let uv_min = lerp(region.uv_min, region.uv_max, s0);
+        let uv_max = lerp(region.uv_min, region.uv_max, s1);
+        let color = srgb_to_linear(color);
+        let mk = |position: [f32; 2]| GuiVertex {
+            position,
+            uv: [0.5, 0.5],
+            uv_min,
+            uv_max,
+            repeat: [1.0, 1.0],
+            color,
+        };
+        self.vertices
+            .extend_from_slice(&[mk(p0), mk(p1), mk(p2)]);
+    }
+
     /// Ajoute un quad texturé depuis une région de l'atlas.
     /// `src_px` = sous-rectangle [x, y, w, h] en pixels de la texture original.
     pub fn draw_region(&mut self, name: &str, dst: [f32; 4], src_px: [f32; 4], color: [f32; 4]) {

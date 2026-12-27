@@ -469,6 +469,14 @@ struct App {
     /// `/debug start` : instant de départ + tick du monde
     /// (`MinecraftServer.debugCommandProfiler`).
     debug_profiler: Option<(Instant, i64)>,
+    /// Profileur continu du pie chart F3+Maj (`fpsPieProfiler`) : actif tant
+    /// que `renderDebug && renderDebugCharts` est vrai, cumule les frames.
+    pie_profiler: render::profiler::ActiveProfiler,
+    pie_profiler_enabled: bool,
+    /// Derniers résultats affichés (`fpsPieResults` de la frame précédente).
+    pie_results: Option<render::profiler::ProfileResults>,
+    /// Chemin courant dans le pie chart (`debugPath`, ex. `root\u{1e}tick`).
+    pie_path: String,
     /// `/function` en cours d'exécution via une commande différée
     /// (`ServerFunctionManager.ExecutionContext`) : appel et profondeur.
     command_function_call: Option<u64>,

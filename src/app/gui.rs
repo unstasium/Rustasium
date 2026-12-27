@@ -908,6 +908,15 @@ impl App {
                     let max_fr = self.opts.get(options::Opt::MaxFramerate) as i32;
                     renderer.draw_debug_fps_chart(scale, max_fr);
                 }
+
+                // F3+Maj : pie chart du profileur continu (`renderFpsMeter`).
+                if let Some(results) = &self.pie_results {
+                    crate::render::profiler::draw_fps_pie(
+                        &mut renderer.gui,
+                        results,
+                        &self.pie_path,
+                    );
+                }
             }
 
             // Liste des joueurs (Tab) : `Gui.render` n'affiche la liste solo

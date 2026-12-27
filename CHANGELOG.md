@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Moteur : profileur continu et pie chart F3+Maj (`ContinuousProfiler`/`renderFpsMeter`)
+- **`render::profiler`** : portage de `ContinuousProfiler`/`ActiveProfiler`/
+  `FilledProfileResults`/`ResultField` (1.20.1). Collecte hiérarchique par
+  chemin (`root\u{1e}…`), durées cumulées/compteurs/max/min, calcul fidèle de
+  `get_times(path)` (parts directes et globales, dénominateurs
+  `max(enfants, parent)` puis `max(root, …)`, ligne `unspecified`,
+  tri décroissant puis nom, couleur `(hashCode & 0xAAAAAA) + 0x444444`),
+  `demangle_path`, navigation `debug_key_press` (0 remonte, 1..9 entre dans
+  l'enfant direct, `unspecified` non navigable).
+- **Rendu/UI** : `render::profiler::draw_fps_pie` reproduit
+  `Minecraft.renderFpsMeter` (disque aplati 160×80 px, tranches
+  `floor(percentage/4)+1` segments, bande inférieure de 10 px à moitié
+  d'intensité, titre `[0] chemin` + `%` global, lignes `[n] nom` + parts
+  directe/globale), via un nouveau `GuiRenderer::draw_triangle` (texel blanc
+  de `widgets.gui`, conversion sRGB→linéaire).
+- **Câblage app** : `App::pie_profiler`/`pie_results`/`pie_path` activés
+  quand l'écran F3 est ouvert et Maj tenu (`renderDebugCharts`), entrées
+  cumulées entre frames, résultats affichés de la frame précédente
+  (`fpsPieResults`), sections `tick`, `gui`, `render` et `world` mesurées
+  dans `on_redraw` ; touches `0..9` en F3+Maj dévient de la hotbar vers
+  `debug_key_press` dans `app/keyboard.rs`.
+- **Écarts documentés** : pas de `MetricsRecorder`/JFR ni de
+  `SingleTickProfiler` ; pas de compteurs `incrementCounter` (aucun site
+  d'appel moteur) ; fond rouge alpha 0 de Vanilla omis ; la bande inférieure
+  du disque est approchée par triangles (segments à cheval sur l'équateur
+  ignorés) ; instrumentation limitée aux grandes phases de frame, pas à
+  chaque sous-système Vanilla.
+- **Tests** : `render::profiler` **5 passés** (parts directes/globales,
+  `unspecified`, couleur/démanglement, navigation clavier, cumul multi-ticks).
+
 ### Génération de monde : créatures initiales de chunk (`spawnMobsForChunkGeneration`)
 - **`entity::spawn::initial_mob_spawns_for_chunk`** : portage fidèle de
   `NoiseBasedChunkGenerator.spawnOriginalMobs` / `NaturalSpawner.

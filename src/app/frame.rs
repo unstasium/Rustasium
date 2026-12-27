@@ -859,6 +859,24 @@ impl App {
         let now = Instant::now();
         let frame_dt = (now - self.last_frame_time).as_secs_f32().clamp(0.0, 0.25);
         self.last_frame_time = now;
+        // F3+Maj : pie chart (`shouldRenderFpsPie` = renderDebug &&
+        // renderDebugCharts && !hideGui ; `renderDebugCharts` = Maj tenu).
+        // Tant que c'est actif, le profileur n'est pas réinitialisé (entrées
+        // cumulées) ; les résultats affichés sont ceux de la frame précédente
+        // (`fpsPieResults` mis à jour par `finishProfilers` en fin de frame).
+        let shift_held = self.input_state.is_key_pressed(KeyCode::ShiftLeft)
+            || self.input_state.is_key_pressed(KeyCode::ShiftRight);
+        let pie_on = self.debug_open && shift_held;
+        if pie_on {
+            if !self.pie_profiler_enabled {
+                self.pie_profiler = crate::render::profiler::ActiveProfiler::new();
+                self.pie_profiler_enabled = true;
+            }
+            self.pie_profiler.start_tick();
+        } else if self.pie_profiler_enabled {
+            self.pie_profiler_enabled = false;
+            self.pie_results = None;
+        }
         // Échantillon du graphe F3+2 (même horloge que la boucle de rendu).
         if let Some(renderer) = &mut self.renderer {
             renderer.record_debug_frame(frame_dt * 1000.0);
@@ -1283,6 +1301,7 @@ impl App {
             // ===== Physique à TICK FIXE (20 TPS, comme Minecraft) =====
             self.tick_accumulator += frame_dt;
             let mut steps = 0;
+            self.pie_profiler.push("tick");
             while self.tick_accumulator >= physics::TICK_SECONDS && steps < 5 {
                 // `GameRenderer.tick` → `tickFov` : lissage 20 Hz du FOV.
                 self.tick_fov();
@@ -2292,6 +2311,7 @@ impl App {
                 self.tick_accumulator -= physics::TICK_SECONDS;
                 steps += 1;
             }
+            self.pie_profiler.pop();
 
             // Audio : auditeur = yeux du joueur (sons spatialisés) + musique de
             // jeu (`Minecraft.getSituationalMusic` : End/boss, sous-l'eau par
@@ -2681,7 +2701,9 @@ impl App {
         self.publish_item_property_context();
 
         // Construire l'interface 2D (menus / HUD)
+        self.pie_profiler.push("gui");
         self.build_gui();
+        self.pie_profiler.pop();
 
         // Aperçu du joueur de l'inventaire (Vanilla `InventoryScreen.renderBg`) :
         // cadre (left+51, top+75, 30) et équipement réel de l'inventaire. Aucun
@@ -2913,6 +2935,7 @@ impl App {
         if self.renderer.is_some() {
             self.flush_open_block_entity();
         }
+        self.pie_profiler.push("render");
         if let Some(renderer) = &mut self.renderer {
             renderer.set_partial_tick(partial);
             renderer.update_uniforms(&self.mvp_matrix, [camera_pos.x, camera_pos.y, camera_pos.z]);
@@ -3955,10 +3978,13 @@ impl App {
             renderer.tick_panorama(frame_dt, screen_w as f32 / screen_h.max(1) as f32);
 
             // Rendu principal (inclut le contour + l'interface)
+            self.pie_profiler.push("world");
             if let Err(e) = renderer.render(&self.mvp_matrix) {
                 eprintln!("Erreur rendu: {:?}", e);
             }
+            self.pie_profiler.pop();
         }
+        self.pie_profiler.pop();
 
         // FPS counter (écran F3 ouvert, ou mesure MC_PERF=1 pour les benchmarks)
         self.frame_count += 1;
@@ -4136,6 +4162,13 @@ impl App {
             }
             self.frame_count = 0;
             self.last_fps_time = Instant::now();
+        }
+
+        // `finishProfilers` : instantané des entrées cumulées pour la prochaine
+        // frame (Vanilla affiche `fpsPieResults`, celui de la frame précédente).
+        if self.pie_profiler_enabled {
+            self.pie_profiler.end_tick();
+            self.pie_results = Some(self.pie_profiler.results());
         }
 
         // Demander la prochaine frame. Limite de framerate Vanilla :
