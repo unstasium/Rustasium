@@ -736,7 +736,16 @@ const EVOKER_SUMMON_RANGE: f32 = 16.0;
 /// appelée par `app::mobs::update_mobs` avant la boucle, comme
 /// [`assign_evoker_context`].
 pub fn assign_iron_golem_targets(mobs: &mut [Mob]) {
-    let snapshot: Vec<(MobKind, Vector3<f32>, f32, f32, Vector3<f32>, bool, bool)> = mobs
+    let snapshot: Vec<(
+        MobKind,
+        Vector3<f32>,
+        f32,
+        f32,
+        Vector3<f32>,
+        bool,
+        bool,
+        f32,
+    )> = mobs
         .iter()
         .map(|m| {
             (
@@ -747,6 +756,7 @@ pub fn assign_iron_golem_targets(mobs: &mut [Mob]) {
                 m.velocity,
                 m.on_ground,
                 m.is_alive(),
+                m.knockback_resistance(),
             )
         })
         .collect();
@@ -787,7 +797,8 @@ pub fn assign_iron_golem_targets(mobs: &mut [Mob]) {
             best.map(|(j, _)| j)
         });
         mob.ai.iron_golem_target = index.map(|j| {
-            let (_, pos, width, eye_height, velocity, on_ground, _) = snapshot[j];
+            let (_, pos, width, eye_height, velocity, on_ground, _, resistance) =
+                snapshot[j];
             IronGolemTarget {
                 index: j,
                 position: pos,
@@ -795,6 +806,7 @@ pub fn assign_iron_golem_targets(mobs: &mut [Mob]) {
                 eye_height,
                 velocity,
                 on_ground,
+                knockback_resistance: resistance,
             }
         });
     }
@@ -822,6 +834,7 @@ pub fn assign_snow_golem_targets(mobs: &mut [Mob], world: &crate::world::world::
         Vector3<f32>,
         bool,
         bool,
+        f32,
     )> = mobs
         .iter()
         .map(|m| {
@@ -833,6 +846,7 @@ pub fn assign_snow_golem_targets(mobs: &mut [Mob], world: &crate::world::world::
                 m.velocity,
                 m.on_ground,
                 m.is_alive(),
+                m.knockback_resistance(),
             )
         })
         .collect();
@@ -895,7 +909,8 @@ pub fn assign_snow_golem_targets(mobs: &mut [Mob], world: &crate::world::world::
             best.map(|(j, _)| j)
         });
         mob.ai.snow_golem_target = index.map(|j| {
-            let (_, pos, width, eye_height, velocity, on_ground, _) = snapshot[j];
+            let (_, pos, width, eye_height, velocity, on_ground, _, resistance) =
+                snapshot[j];
             IronGolemTarget {
                 index: j,
                 position: pos,
@@ -903,6 +918,7 @@ pub fn assign_snow_golem_targets(mobs: &mut [Mob], world: &crate::world::world::
                 eye_height,
                 velocity,
                 on_ground,
+                knockback_resistance: resistance,
             }
         });
     }
@@ -935,6 +951,7 @@ pub fn assign_piglin_context(mobs: &mut [Mob], world: &crate::world::world::Worl
         alive: bool,
         panicked: bool,
         cannot_be_hunted: bool,
+        knockback_resistance: f32,
     }
     let snapshot: Vec<Snap> = mobs
         .iter()
@@ -949,6 +966,7 @@ pub fn assign_piglin_context(mobs: &mut [Mob], world: &crate::world::world::Worl
             alive: m.is_alive(),
             panicked: m.ai.panic_ticks > 0,
             cannot_be_hunted: m.hoglin.as_ref().is_some_and(|h| h.cannot_be_hunted),
+            knockback_resistance: m.knockback_resistance(),
         })
         .collect();
     let range = follow_range(MobKind::Piglin);
@@ -1030,6 +1048,7 @@ pub fn assign_piglin_context(mobs: &mut [Mob], world: &crate::world::world::Worl
                 width: s.width,
                 velocity: s.velocity,
                 on_ground: s.on_ground,
+                knockback_resistance: s.knockback_resistance,
             }
         };
         let mob = &mut mobs[i];
@@ -1136,8 +1155,9 @@ pub fn assign_piglin_context(mobs: &mut [Mob], world: &crate::world::world::Worl
 /// Les cibles « joueur » restent des booléens + timers dans les états (le
 /// joueur n'est pas dans `mobs`) ; `tick_ctx` lit `Option<&PlayerPhysics>`.
 /// Écart documenté : la visibilité filtre par sphère de rayon 16 autour des
-/// positions (approximation de l'AABB gonflée de `NearestLivingEntitySensor`)
-/// et la résistance au recul des victimes mobs vaut 0.
+/// positions (approximation de l'AABB gonflée de `NearestLivingEntitySensor`).
+/// La résistance au recul des cibles mobs est capturée (`knockback_resistance`)
+/// et appliquée aux coups et poussées des hoglins/zoglins.
 pub fn assign_brain_contexts(mobs: &mut [Mob], world: &crate::world::world::World) {
     use crate::entity::mob::{
         BRAIN_SENSOR_RANGE, HOGLIN_RETREAT_MIN, HOGLIN_RETREAT_SAMPLE,
@@ -1157,6 +1177,7 @@ pub fn assign_brain_contexts(mobs: &mut [Mob], world: &crate::world::world::Worl
         alive: bool,
         size: i32,
         in_water: bool,
+        knockback_resistance: f32,
     }
     let snapshot: Vec<Snap> = mobs
         .iter()
@@ -1183,6 +1204,7 @@ pub fn assign_brain_contexts(mobs: &mut [Mob], world: &crate::world::world::Worl
                 size: m.size,
                 in_water: feet == crate::world::chunk::BLOCK_WATER
                     || mid == crate::world::chunk::BLOCK_WATER,
+                knockback_resistance: m.knockback_resistance(),
             }
         })
         .collect();
@@ -1197,6 +1219,7 @@ pub fn assign_brain_contexts(mobs: &mut [Mob], world: &crate::world::world::Worl
             velocity: s.velocity,
             on_ground: s.on_ground,
             baby: s.baby,
+            knockback_resistance: s.knockback_resistance,
         }
     };
     // `Sensor.isEntityTargetable` (non-combat, portée 16) : vivant, ≤ 16
@@ -1386,6 +1409,7 @@ pub fn assign_brain_contexts(mobs: &mut [Mob], world: &crate::world::world::Worl
                                         width: s.width,
                                         velocity: s.velocity,
                                         on_ground: s.on_ground,
+                                        knockback_resistance: s.knockback_resistance,
                                     });
                                 mobs[j].ai.piglin_angry = false;
                             }

@@ -116,6 +116,9 @@ pub struct EntitySnapshot {
     pub caravan_head: Option<EntityId>,
     /// `Llama.hasCaravanTail()` : au moins un lama suit ce mob.
     pub has_caravan_tail: bool,
+    /// `Attributes.KNOCKBACK_RESISTANCE` effectif (`LivingEntity.knockback` :
+    /// `force *= 1 − résistance`), attribut + armure netherite.
+    pub knockback_resistance: f32,
 }
 
 impl EntitySnapshot {
@@ -204,6 +207,7 @@ pub fn snapshot_mob(mob: &crate::entity::mob::Mob, index: Option<usize>, world: 
         leashed: mob.leash.is_some(),
         caravan_head: mob.ai.caravan_head,
         has_caravan_tail: false,
+        knockback_resistance: mob.knockback_resistance(),
     }
 }
 
@@ -235,6 +239,7 @@ pub fn snapshot_player(player: &PlayerPhysics) -> EntitySnapshot {
         leashed: false,
         caravan_head: None,
         has_caravan_tail: false,
+        knockback_resistance: player.knockback_resistance,
     }
 }
 
@@ -571,6 +576,7 @@ mod tests {
             leashed: false,
             caravan_head: None,
             has_caravan_tail: false,
+            knockback_resistance: 0.0,
         }
     }
 

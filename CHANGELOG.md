@@ -1,5 +1,41 @@
 ## [Unreleased]
 
+### Gameplay : résistance au recul (netherite et attributs des mobs) et amortissement d'explosion
+- **Résistance au recul** (`LivingEntity.knockback`, `LivingEntity.java:1388`) :
+  la force est multipliée par `1 − KNOCKBACK_RESISTANCE` avant la formule
+  (`projectile::knockback_velocity_with_resistance`), laissant la vitesse
+  inchangée à résistance 1.
+  · **Joueur** : `ArmorInfo::knockback_resistance` lit `ArmorMaterials` (0,1 par
+  pièce netherite), `Inventory::armor_knockback_resistance` somme les quatre
+  pièces (borné à 1), transmise à `PlayerPhysics::knockback_resistance` avant
+  chaque tick ; appliquée aux coups de mêlée des mobs (zombie, warden, vex,
+  blaze, gardien, ravager, golem de fer…), aux flèches/projectiles, aux
+  attaques de mouton… de chèvre (`RamTarget`) et aux poussées de hoglin/zoglin
+  (`HoglinBase.throwTarget` : `ATTACK_KNOCKBACK − résistance`, aucune poussée
+  si `d2 <= 0`).
+  · **Mobs** : `Mob::knockback_resistance` combine l'attribut de l'espèce
+  (golem de fer/warden 1,0, ravager 0,75, hoglin 0,60) et les pièces netherite
+  équipées (0,1 chacune) ; appliquée aux coups du joueur (mêlée + Knockback
+  d'enchantement/sprint, balayage), aux projectiles (flèches/tridents/lancers/
+  crachats/boules du shulker), aux coups inter-mobs via `EntitySnapshot`
+  (`knockback_resistance` capturée) et aux `PiglinTarget`/`IronGolemTarget`/
+  `BrainTarget`.
+- **Protection contre les explosions** (`ProtectionEnchantment.
+  getExplosionKnockbackAfterDampener`) : `explosion_knockback_after_dampener`
+  (`entity::enchant_effects`) réduit le recul de `clamp(1 − niveau × 0,15, 0, 1)`
+  avec le niveau **maximal** de l'équipement (`Inventory::armor_max_enchant_level`,
+  `Mob::equipment_max_enchant_level`), appliqué au recul d'explosion du joueur
+  et des mobs dans `app/frame.rs`.
+- **Tests** : `entity::enchant_effects::tests::amortissement_recul_explosion`,
+  `entity::mob::projectile::tests::recul_vanilla_formule`,
+  `inventory::tests::resistance_recul_netherite_et_max_enchantement`,
+  `entity::mob::tests::resistance_au_recul_des_mobs_attribut_et_netherite`,
+  `app::gameplay::tests::resistance_au_recul_netherite_transmise_a_la_physique` ;
+  filtres `recul` **12 passés**, `inventory::tests` **28 passés**,
+  `entity::enchant_effects::tests` **22 passés**,
+  `entity::mob::projectile::tests` **58 passés**, `entity::ai::` **33 passés**
+  (1 ignoré : bench).
+
 ### Moteur lumière : colonne de ciel mise à jour sous un seul verrou
 - **`LightGrid::update_sky_column`** (`world/light.rs`) : la colonne de ciel
   appartient entièrement au chunk de `(x, z)` ; le scan du haut vers le premier

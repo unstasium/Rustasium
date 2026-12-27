@@ -231,6 +231,18 @@ pub fn apply_epf(damage: f32, epf: i32) -> f32 {
     damage * epf_damage_multiplier(epf)
 }
 
+/// `ProtectionEnchantment.getExplosionKnockbackAfterDampener` : réduit le
+/// recul d'explosion de `clamp(1 − niveau × 0,15, 0, 1)` si Protection contre
+/// les explosions > 0. Le niveau est celui de
+/// `EnchantmentHelper.getEnchantmentLevel` (maximum sur l'équipement).
+pub fn explosion_knockback_after_dampener(knockback: f32, blast_protection_level: i32) -> f32 {
+    if blast_protection_level > 0 {
+        knockback * (1.0 - blast_protection_level as f32 * 0.15).clamp(0.0, 1.0)
+    } else {
+        knockback
+    }
+}
+
 /// `CombatRules.getDamageAfterAbsorb(damage, armor, toughness)`.
 ///
 /// `f = 2 + toughness / 4` ; `absorbed = clamp(armor - damage / f,
@@ -1015,6 +1027,15 @@ mod tests {
             (6900..=7100).contains(&lost_armor),
             "usure armure {lost_armor} hors de la plage attendue"
         );
+    }
+
+    #[test]
+    fn amortissement_recul_explosion() {
+        approx(explosion_knockback_after_dampener(1.0, 0), 1.0);
+        approx(explosion_knockback_after_dampener(1.0, 1), 0.85);
+        approx(explosion_knockback_after_dampener(2.0, 4), 2.0 * 0.4);
+        // Niveau extrême : clamp à 0 (jamais négatif).
+        approx(explosion_knockback_after_dampener(1.0, 10), 0.0);
     }
 
     #[test]

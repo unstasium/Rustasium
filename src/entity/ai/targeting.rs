@@ -1050,6 +1050,7 @@ mod tests {
             leashed: false,
             caravan_head: None,
             has_caravan_tail: false,
+            knockback_resistance: 0.0,
         }
     }
 

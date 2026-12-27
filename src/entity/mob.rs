@@ -1605,6 +1605,8 @@ pub struct PiglinTarget {
     pub width: f32,
     pub velocity: Vector3<f32>,
     pub on_ground: bool,
+    /// `Attributes.KNOCKBACK_RESISTANCE` effectif de la cible.
+    pub knockback_resistance: f32,
 }
 
 /// `CrossbowAttack.CrossbowState` / `RangedCrossbowAttackGoal.CrossbowState`
@@ -1661,6 +1663,8 @@ pub struct IronGolemTarget {
     /// Vitesse et contact au sol de la victime (recul `LivingEntity.knockback`).
     pub velocity: Vector3<f32>,
     pub on_ground: bool,
+    /// `Attributes.KNOCKBACK_RESISTANCE` effectif de la victime.
+    pub knockback_resistance: f32,
 }
 
 /// Coup de mêlée d'un mob sur une **autre** créature (`doHurtTarget`) :
@@ -1694,6 +1698,9 @@ pub struct BrainTarget {
     pub velocity: Vector3<f32>,
     pub on_ground: bool,
     pub baby: bool,
+    /// `Attributes.KNOCKBACK_RESISTANCE` effectif de la cible (pour
+    /// `HoglinBase.throwTarget` et `LivingEntity.knockback`).
+    pub knockback_resistance: f32,
 }
 
 /// Diffusion d'un événement Brain d'un mob vers ses congénères (le tick d'un
@@ -11812,10 +11819,11 @@ impl Mob {
                 if !super::ai::entity_view::aabb_intersects(&search, &snap.aabb()) {
                     return true;
                 }
-                let knockback = projectile::knockback_velocity(
+                let knockback = projectile::knockback_velocity_with_resistance(
                     snap.velocity,
                     snap.on_ground,
                     0.4,
+                    snap.knockback_resistance,
                     self.position.x - snap.position.x,
                     self.position.z - snap.position.z,
                 );
@@ -12136,6 +12144,37 @@ impl Mob {
             }
         }
         (points, toughness)
+    }
+
+    /// `Attributes.KNOCKBACK_RESISTANCE` effectif (`LivingEntity.knockback` :
+    /// force multipliée par `1 − résistance`) : valeur d'attribut de l'espèce
+    /// ou modifiée (`/attribute`) + modificateurs `ADDITION` des pièces
+    /// d'armure équipées (netherite : 0,1 par pièce, `ArmorMaterials`),
+    /// bornée à `[0, 1]`.
+    pub fn knockback_resistance(&self) -> f32 {
+        let mut resistance = self
+            .attribute_value(Attribute::KnockbackResistance)
+            .unwrap_or(0.0) as f32;
+        for slot in self.equipment.armor_slots() {
+            if let Some(info) = crate::inventory::armor_info(slot.stack) {
+                resistance += info.knockback_resistance;
+            }
+        }
+        resistance.clamp(0.0, 1.0)
+    }
+
+    /// `EnchantmentHelper.getEnchantmentLevel(ench, LivingEntity)` : niveau
+    /// maximal de l'enchantement sur les pièces d'armure et les mains équipées
+    /// (`getSlotItems`), comme la protection contre les explosions.
+    pub fn equipment_max_enchant_level(&self, id: &str) -> i32 {
+        self.equipment
+            .armor_slots()
+            .into_iter()
+            .chain(self.equipment.hand_slots())
+            .filter_map(|slot| slot.meta.as_ref())
+            .map(|meta| crate::entity::enchant_effects::level_of(meta, id))
+            .max()
+            .unwrap_or(0)
     }
 
     /// `EnchantmentHelper.getDamageProtection(getArmorSlots(), source)` :
@@ -13438,13 +13477,15 @@ impl Mob {
                         self.position,
                         Vector3::new(p.position.x, p.position.y, p.position.z),
                     );
-                    self.ai.pending_knockback = Some(projectile::knockback_velocity(
-                        p.velocity,
-                        p.on_ground,
-                        WARDEN_ATTACK_KNOCKBACK,
-                        self.position.x - p.position.x,
-                        self.position.z - p.position.z,
-                    ));
+                    self.ai.pending_knockback =
+                        Some(projectile::knockback_velocity_with_resistance(
+                            p.velocity,
+                            p.on_ground,
+                            WARDEN_ATTACK_KNOCKBACK,
+                            p.knockback_resistance,
+                            self.position.x - p.position.x,
+                            self.position.z - p.position.z,
+                        ));
                     damage = Some(WARDEN_ATTACK_DAMAGE);
                 } else {
                     let speed = self.kind.speed() * 1.2;
@@ -13803,10 +13844,20 @@ impl Mob {
 
     /// `HoglinBase.throwTarget` (l. 26-39) : poussée aléatoire
     /// `(normalize(dx,dz) × d5).yRot(randInt(21)−10)` + vertical
-    /// `d2 × rand × 0.5`, avec `d2 = ATTACK_KNOCKBACK − résistance` (1.0 ici :
-    /// la résistance au recul des victimes mobs n'est pas modélisée).
-    fn hoglin_throw_push(&mut self, target_pos: Vector3<f32>) -> Option<Vector3<f32>> {
-        let attack_knockback = 1.0f32;
+    /// `d2 × rand × 0.5`, avec `d2 = ATTACK_KNOCKBACK − KNOCKBACK_RESISTANCE`
+    /// de la cible (aucune poussée si `d2 <= 0`).
+    fn hoglin_throw_push(
+        &mut self,
+        target_pos: Vector3<f32>,
+        target_resistance: f32,
+    ) -> Option<Vector3<f32>> {
+        let attack_knockback = self
+            .attribute_value(Attribute::AttackKnockback)
+            .unwrap_or(1.0) as f32;
+        let d2 = attack_knockback - target_resistance;
+        if d2 <= 0.0 {
+            return None;
+        }
         let dx = target_pos.x - self.position.x;
         let dz = target_pos.z - self.position.z;
         let len = (dx * dx + dz * dz).sqrt();
@@ -13814,13 +13865,13 @@ impl Mob {
             return None;
         }
         let f = rand_int(&mut self.rng, 21) as f32 - 10.0;
-        let d5 = attack_knockback * (rand01(&mut self.rng) * 0.5 + 0.2);
+        let d5 = d2 * (rand01(&mut self.rng) * 0.5 + 0.2);
         let nx = dx / len * d5;
         let nz = dz / len * d5;
         let (sin, cos) = f.to_radians().sin_cos();
         let rx = nx * cos + nz * sin;
         let rz = nz * cos - nx * sin;
-        let d6 = attack_knockback * rand01(&mut self.rng) * 0.5;
+        let d6 = d2 * rand01(&mut self.rng) * 0.5;
         Some(Vector3::new(rx, d6, rz))
     }
 
@@ -15055,29 +15106,37 @@ impl Mob {
                 }
                 st.prepare_ticks += 1;
                 // `RamTarget.tick` : AABB du mob ∩ boîte de la cible.
-                let target_info: Option<(Vector3<f32>, f32, f32, Vector3<f32>, bool)> =
-                    if target_is_player {
-                        player.map(|p| {
-                            (
-                                Vector3::new(p.position.x, p.position.y, p.position.z),
-                                physics::PLAYER_WIDTH,
-                                physics::PLAYER_HEIGHT,
-                                p.velocity,
-                                p.on_ground,
-                            )
-                        })
-                    } else {
-                        target_mob.map(|t| {
-                            (
-                                t.position,
-                                t.width,
-                                t.kind.height() * if t.baby { 0.5 } else { 1.0 },
-                                t.velocity,
-                                t.on_ground,
-                            )
-                        })
-                    };
-                if let Some((tpos, tw, th, tvel, tground)) = target_info {
+                let target_info: Option<(
+                    Vector3<f32>,
+                    f32,
+                    f32,
+                    Vector3<f32>,
+                    bool,
+                    f32,
+                )> = if target_is_player {
+                    player.map(|p| {
+                        (
+                            Vector3::new(p.position.x, p.position.y, p.position.z),
+                            physics::PLAYER_WIDTH,
+                            physics::PLAYER_HEIGHT,
+                            p.velocity,
+                            p.on_ground,
+                            p.knockback_resistance,
+                        )
+                    })
+                } else {
+                    target_mob.map(|t| {
+                        (
+                            t.position,
+                            t.width,
+                            t.kind.height() * if t.baby { 0.5 } else { 1.0 },
+                            t.velocity,
+                            t.on_ground,
+                            t.knockback_resistance,
+                        )
+                    })
+                };
+                if let Some((tpos, tw, th, tvel, tground, tresistance)) = target_info {
                     let target_aabb = Aabb::new(Point3::new(tpos.x, tpos.y, tpos.z), tw, th);
                     if self.aabb().intersects(&target_aabb) {
                         let damage = self.melee_attack_damage(if self.baby {
@@ -15112,18 +15171,13 @@ impl Mob {
                             GOAT_RAM_KNOCKBACK_FORCE
                         };
                         let strength = f1 * force;
-                        let mut d = Vector3::new(st.ram_direction.x, 0.0, st.ram_direction.z);
-                        if d.magnitude2() > 1.0e-10 {
-                            d = d.normalize() * strength;
-                        }
-                        let new_vel = Vector3::new(
-                            tvel.x / 2.0 - d.x,
-                            if tground {
-                                (tvel.y / 2.0 + strength).min(0.4)
-                            } else {
-                                tvel.y
-                            },
-                            tvel.z / 2.0 - d.z,
+                        let new_vel = projectile::knockback_velocity_with_resistance(
+                            tvel,
+                            tground,
+                            strength,
+                            tresistance,
+                            st.ram_direction.x,
+                            st.ram_direction.z,
                         );
                         if target_is_player {
                             self.ai.pending_knockback = Some(new_vel);
@@ -17340,10 +17394,17 @@ impl Mob {
                     ZOGLIN_ATTACK_DAMAGE / 2.0
                         + rand_int(&mut self.rng, ZOGLIN_ATTACK_DAMAGE as u32) as f32
                 };
+                let target_resistance = if target_is_player {
+                    player.map_or(0.0, |p| p.knockback_resistance)
+                } else {
+                    st.target_mob
+                        .as_ref()
+                        .map_or(0.0, |t| t.knockback_resistance)
+                };
                 let push = if self.baby {
                     None
                 } else {
-                    self.hoglin_throw_push(target_pos)
+                    self.hoglin_throw_push(target_pos, target_resistance)
                 };
                 st.attack_animation = HOGLIN_ATTACK_ANIMATION_TICKS;
                 self.pending_sounds.push("entity.zoglin.attack");
@@ -17631,10 +17692,17 @@ impl Mob {
                         HOGLIN_ATTACK_DAMAGE,
                         HOGLIN_BABY_ATTACK_DAMAGE,
                     );
+                    let target_resistance = if target_is_player {
+                        player.map_or(0.0, |p| p.knockback_resistance)
+                    } else {
+                        st.target_mob
+                            .as_ref()
+                            .map_or(0.0, |t| t.knockback_resistance)
+                    };
                     let push = if self.baby {
                         None
                     } else {
-                        self.hoglin_throw_push(target_pos)
+                        self.hoglin_throw_push(target_pos, target_resistance)
                     };
                     st.attack_animation = HOGLIN_ATTACK_ANIMATION_TICKS;
                     self.pending_sounds.push("entity.hoglin.attack");
@@ -18992,10 +19060,11 @@ impl Mob {
             self.ai.nav.stop();
             if self.ai.attack_cooldown <= 0 {
                 self.ai.attack_cooldown = PIGLIN_MELEE_ATTACK_COOLDOWN;
-                let knockback = projectile::knockback_velocity(
+                let knockback = projectile::knockback_velocity_with_resistance(
                     target.velocity,
                     target.on_ground,
                     MELEE_KNOCKBACK,
+                    target.knockback_resistance,
                     self.position.x - target.position.x,
                     self.position.z - target.position.z,
                 );
@@ -20572,13 +20641,15 @@ impl Mob {
                 let pa = player.unwrap();
                 if self.aabb().intersects(&pa.aabb()) {
                     st.charging = false;
-                    self.ai.pending_knockback = Some(projectile::knockback_velocity(
-                        pa.velocity,
-                        pa.on_ground,
-                        MELEE_KNOCKBACK,
-                        self.position.x - pa.position.x,
-                        self.position.z - pa.position.z,
-                    ));
+                    self.ai.pending_knockback =
+                        Some(projectile::knockback_velocity_with_resistance(
+                            pa.velocity,
+                            pa.on_ground,
+                            MELEE_KNOCKBACK,
+                            pa.knockback_resistance,
+                            self.position.x - pa.position.x,
+                            self.position.z - pa.position.z,
+                        ));
                     damage = Some(VEX_ATTACK_DAMAGE);
                 } else if d2 < VEX_CHARGE_UPDATE_SQ {
                     st.wanted = Some(eye);
@@ -20724,10 +20795,11 @@ impl Mob {
                 self.yaw = yaw_between(self.position, target);
                 if self.ai.blaze_attack_time <= 0 {
                     self.ai.blaze_attack_time = 20;
-                    let knockback = projectile::knockback_velocity(
+                    let knockback = projectile::knockback_velocity_with_resistance(
                         p.velocity,
                         p.on_ground,
                         0.4,
+                        p.knockback_resistance,
                         self.position.x - p.position.x,
                         self.position.z - p.position.z,
                     );
@@ -22306,13 +22378,15 @@ impl Mob {
             let mob_attack = guardian_mob_attack_damage(elder);
             if target.is_player() {
                 if let Some(p) = player {
-                    self.ai.pending_knockback = Some(projectile::knockback_velocity(
-                        p.velocity,
-                        p.on_ground,
-                        0.4,
-                        self.position.x - p.position.x,
-                        self.position.z - p.position.z,
-                    ));
+                    self.ai.pending_knockback =
+                        Some(projectile::knockback_velocity_with_resistance(
+                            p.velocity,
+                            p.on_ground,
+                            0.4,
+                            p.knockback_resistance,
+                            self.position.x - p.position.x,
+                            self.position.z - p.position.z,
+                        ));
                 }
                 // Les deux appels `hurt(indirectMagic, f)` puis
                 // `hurt(mobAttack, ATTACK_DAMAGE)` ont lieu dans le même
@@ -22325,10 +22399,11 @@ impl Mob {
                 // Cible monstre (Squid/Axolotl) : un seul coup `mobAttack`
                 // (net Vanilla sans armure) via `pending_mob_attack`, appliqué
                 // par l'app après la boucle.
-                let knockback = projectile::knockback_velocity(
+                let knockback = projectile::knockback_velocity_with_resistance(
                     target.velocity,
                     target.on_ground,
                     0.4,
+                    target.knockback_resistance,
                     self.position.x - target.position.x,
                     self.position.z - target.position.z,
                 );
@@ -23754,10 +23829,11 @@ impl Mob {
                     return Some(dmg);
                 }
             } else {
-                let knockback = projectile::knockback_velocity(
+                let knockback = projectile::knockback_velocity_with_resistance(
                     target.velocity,
                     target.on_ground,
                     0.4,
+                    target.knockback_resistance,
                     self.position.x - target.position.x,
                     self.position.z - target.position.z,
                 );
@@ -24747,10 +24823,11 @@ impl Mob {
                 }
             } else {
                 let knockback = if self.kind == MobKind::Ocelot {
-                    projectile::knockback_velocity(
+                    projectile::knockback_velocity_with_resistance(
                         target.velocity,
                         target.on_ground,
                         0.4,
+                        target.knockback_resistance,
                         self.position.x - target.position.x,
                         self.position.z - target.position.z,
                     )
@@ -27854,10 +27931,11 @@ impl Mob {
                 } else {
                     MELEE_KNOCKBACK
                 };
-                let mut knockback = projectile::knockback_velocity(
+                let mut knockback = projectile::knockback_velocity_with_resistance(
                     target.velocity,
                     target.on_ground,
                     strength,
+                    target.knockback_resistance,
                     self.position.x - target.position.x,
                     self.position.z - target.position.z,
                 );
@@ -28178,18 +28256,19 @@ impl Mob {
                     } else {
                         MELEE_KNOCKBACK
                     };
-                    let mut knockback = projectile::knockback_velocity(
+                    let mut knockback = projectile::knockback_velocity_with_resistance(
                         p.velocity,
                         p.on_ground,
                         strength,
+                        p.knockback_resistance,
                         self.position.x - p.position.x,
                         self.position.z - p.position.z,
                     );
                     if golem {
                         // `doHurtTarget` ajoute `0.4 × (1 − knockbackResistance)`
-                        // en vertical après le recul (l. 176-181) ; le joueur a
-                        // `KNOCKBACK_RESISTANCE` 0.
-                        knockback.y += KNOCKBACK_VERTICAL_BOOST;
+                        // en vertical après le recul (l. 176-181).
+                        knockback.y +=
+                            KNOCKBACK_VERTICAL_BOOST * (1.0 - p.knockback_resistance);
                     }
                     self.ai.pending_knockback = Some(knockback);
                     let dmg = if golem {
@@ -28261,14 +28340,15 @@ impl Mob {
                 self.pending_sounds.push("entity.iron_golem.attack");
                 let raw_damage = iron_golem_attack_damage(&mut self.rng);
                 let damage = self.melee_attack_damage(raw_damage);
-                let mut knockback = projectile::knockback_velocity(
+                let mut knockback = projectile::knockback_velocity_with_resistance(
                     target.velocity,
                     target.on_ground,
                     MELEE_KNOCKBACK,
+                    target.knockback_resistance,
                     self.position.x - target.position.x,
                     self.position.z - target.position.z,
                 );
-                knockback.y += KNOCKBACK_VERTICAL_BOOST;
+                knockback.y += KNOCKBACK_VERTICAL_BOOST * (1.0 - target.knockback_resistance);
                 self.ai.pending_mob_attack = Some(MobAttack {
                     target: target.index,
                     damage,
@@ -28760,10 +28840,11 @@ impl Mob {
                     .melee_attack_damage(behaviors::slime_attack_damage(magma, self.size));
                 if let Some(snap) = target_snapshot.as_ref() {
                     if !snap.is_player() {
-                        let knockback = projectile::knockback_velocity(
+                        let knockback = projectile::knockback_velocity_with_resistance(
                             snap.velocity,
                             snap.on_ground,
                             MELEE_KNOCKBACK,
+                            snap.knockback_resistance,
                             self.position.x - snap.position.x,
                             self.position.z - snap.position.z,
                         );
@@ -34891,6 +34972,7 @@ mod tests {
             velocity: p.velocity,
             on_ground: p.on_ground,
             baby: p.baby,
+            knockback_resistance: p.knockback_resistance(),
         };
         hoglin.hoglin.as_mut().unwrap().target_mob = Some(target);
         let mut mobs = vec![hoglin, piglin_a, piglin_b];
@@ -35511,6 +35593,50 @@ mod tests {
 
     /// `PiglinAi.isWearingGold`/`isWearingSafeArmor` : une pièce d'or suffit ;
     /// le ciblage spontané est désactivé, la riposte reste possible.
+    /// Résistance au recul des mobs : attribut de l'espèce (golem de fer et
+    /// warden 1.0, ravager 0.75, hoglin 0.6) + pièces netherite (0,1 chacune),
+    /// bornée à 1 ; niveau d'enchantement plafonné par le maximum des pièces.
+    #[test]
+    fn resistance_au_recul_des_mobs_attribut_et_netherite() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let item = |name: &str| {
+            let id = crate::minecraft_data::item_id_by_name(name).unwrap() as u16;
+            ItemStack::new_item(id, 1)
+        };
+        let golem = spawn(MobKind::IronGolem, 0.5, 300.0, 0.5);
+        assert_eq!(golem.knockback_resistance(), 1.0);
+        let ravager = spawn(MobKind::Ravager, 0.5, 300.0, 0.5);
+        assert!((ravager.knockback_resistance() - 0.75).abs() < 1e-6);
+        let hoglin = spawn(MobKind::Hoglin, 0.5, 300.0, 0.5);
+        assert!((hoglin.knockback_resistance() - 0.6).abs() < 1e-6);
+        let mut zombie = spawn(MobKind::Zombie, 0.5, 300.0, 0.5);
+        assert_eq!(zombie.knockback_resistance(), 0.0);
+        zombie.equipment.chest.stack = item("netherite_chestplate");
+        zombie.equipment.head.stack = item("netherite_helmet");
+        assert!((zombie.knockback_resistance() - 0.2).abs() < 1e-6);
+        // Hoglin 0,6 + 4 pièces netherite : borné à 1.
+        let mut hoglin_full = spawn(MobKind::Hoglin, 0.5, 300.0, 0.5);
+        hoglin_full.equipment.feet.stack = item("netherite_boots");
+        hoglin_full.equipment.legs.stack = item("netherite_leggings");
+        hoglin_full.equipment.chest.stack = item("netherite_chestplate");
+        hoglin_full.equipment.head.stack = item("netherite_helmet");
+        assert_eq!(hoglin_full.knockback_resistance(), 1.0);
+
+        let mut meta = ItemMeta::new();
+        meta.enchantments.push(crate::minecraft_data::EnchantmentInstance::new(
+            "blast_protection",
+            3,
+        ));
+        zombie.equipment.chest.meta = Some(meta);
+        let mut meta2 = ItemMeta::new();
+        meta2.enchantments.push(crate::minecraft_data::EnchantmentInstance::new(
+            "blast_protection",
+            1,
+        ));
+        zombie.equipment.head.meta = Some(meta2);
+        assert_eq!(zombie.equipment_max_enchant_level("blast_protection"), 3);
+    }
+
     #[test]
     fn piglin_armure_or_et_colere() {
         assert!(crate::minecraft_data::init(), "données requises");
@@ -36417,6 +36543,7 @@ mod tests {
             eye_height: 1.65,
             velocity: Vector3::new(0.0, 0.0, 0.0),
             on_ground: true,
+            knockback_resistance: 0.0,
         });
         let mut hit = None;
         for _ in 0..5 {
@@ -36605,6 +36732,7 @@ mod tests {
             width: 1.4,
             velocity: Vector3::new(0.0, 0.0, 0.0),
             on_ground: true,
+            knockback_resistance: 0.0,
         });
         let zombified = Mob::new(
             MobKind::ZombifiedPiglin,

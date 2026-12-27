@@ -555,6 +555,10 @@ pub struct PlayerPhysics {    /// Position des pieds (bas de l'AABB) — positio
     /// Niveau de Soul Speed des bottes (`EnchantmentHelper.getEnchantmentLevel`),
     /// renseigné par `app::gameplay` avant le tick.
     pub soul_speed: i32,
+    /// `Attributes.KNOCKBACK_RESISTANCE` du joueur (`LivingEntity.knockback` :
+    /// `force *= 1 − résistance`) : somme des pièces netherite (0,1 chacune),
+    /// renseignée par `app::gameplay` avant le tick.
+    pub knockback_resistance: f32,
     /// Sortie du tick : `tryAddSoulSpeed` actif (bloc d'âme sous les pieds,
     /// niveau > 0, ni vol ni vol plané, bloc des pieds non aérien). Lu par
     /// `app::gameplay` pour l'usure des bottes (4 %) et les particules/son.
@@ -734,6 +738,7 @@ impl PlayerPhysics {
             depth_strider: 0,
             swift_sneak: 0,
             soul_speed: 0,
+            knockback_resistance: 0.0,
             soul_speed_active: false,
             levitation: false,
             levitation_level: 0,

@@ -2128,8 +2128,17 @@ impl App {
                             };
                             if !blocked {
                                 self.player_health.apply_damage(dmg.damage);
+                                // `ProtectionEnchantment.getExplosionKnockbackAfterDampener`
+                                // (niveau max sur l'équipement, Protection contre
+                                // les explosions : ×(1 − 0,15 × niveau)).
+                                let blast = self
+                                    .inventory
+                                    .armor_max_enchant_level("blast_protection");
+                                let factor = crate::entity::enchant_effects::explosion_knockback_after_dampener(
+                                    1.0, blast,
+                                );
                                 if let Some(p) = self.player.as_mut() {
-                                    p.velocity += kb;
+                                    p.velocity += kb * factor;
                                     p.on_ground = false;
                                 }
                             }
@@ -2137,7 +2146,11 @@ impl App {
                         crate::world::block_entity::explosion::DamageTarget::Mob(i) => {
                             if let Some(m) = self.mobs.get_mut(i) {
                                 m.hurt_from_explosion(dmg.damage, dmg.source);
-                                m.velocity += kb;
+                                let blast = m.equipment_max_enchant_level("blast_protection");
+                                let factor = crate::entity::enchant_effects::explosion_knockback_after_dampener(
+                                    1.0, blast,
+                                );
+                                m.velocity += kb * factor;
                             }
                         }
                     }

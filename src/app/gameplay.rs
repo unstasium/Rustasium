@@ -6254,6 +6254,7 @@ impl App {
         let depth_strider = self.depth_strider_level().clamp(0, 3);
         let swift_sneak = self.swift_sneak_level().max(0);
         let soul_speed = self.soul_speed_level().max(0);
+        let knockback_resistance = self.inventory.armor_knockback_resistance();
 
         let Some(player) = &mut self.player else {
             return;
@@ -6271,6 +6272,7 @@ impl App {
         player.depth_strider = depth_strider;
         player.swift_sneak = swift_sneak;
         player.soul_speed = soul_speed;
+        player.knockback_resistance = knockback_resistance;
         // `LocalPlayer.aiStep` : utilisation d'item → impulsions à 20 %.
         player.using_item = self.player_health.use_item.is_some();
         player.sprinting = actions.contains(&Action::Sprint) && !actions.contains(&Action::Sneak);
@@ -12257,18 +12259,23 @@ impl App {
         // (`EnchantmentHelper.getKnockbackBonus(this)`).
         let dx = eye.x - mob.position.x;
         let dz = eye.z - mob.position.z;
-        mob.velocity = projectile::knockback_velocity(
+        // `LivingEntity.hurt` → `knockback` : force × (1 − résistance au recul
+        // de la cible) (attribut de l'espèce + armure netherite équipée).
+        let mob_knockback_resistance = mob.knockback_resistance();
+        mob.velocity = projectile::knockback_velocity_with_resistance(
             mob.velocity,
             mob.on_ground,
             0.4,
+            mob_knockback_resistance,
             dx,
             dz,
         );
         if knockback_bonus > 0 {
-            mob.velocity = projectile::knockback_velocity(
+            mob.velocity = projectile::knockback_velocity_with_resistance(
                 mob.velocity,
                 mob.on_ground,
                 knockback_bonus as f32 * 0.5,
+                mob_knockback_resistance,
                 dx,
                 dz,
             );
@@ -25943,6 +25950,35 @@ mod tests {
         assert_eq!(p.swift_sneak, 3);
         assert_eq!(p.soul_speed, 1);
         assert!(p.soul_speed_active, "Soul Speed actif sur sable des âmes");
+    }
+
+    /// La résistance au recul des pièces netherite équipées (0,1 chacune) est
+    /// transmise à `PlayerPhysics::knockback_resistance` avant chaque tick.
+    #[test]
+    fn resistance_au_recul_netherite_transmise_a_la_physique() {
+        let mut app = env_app(300.0);
+        for (slot, name) in [
+            (0usize, "netherite_boots"),
+            (1, "netherite_leggings"),
+            (2, "netherite_chestplate"),
+            (3, "netherite_helmet"),
+        ] {
+            let id = crate::minecraft_data::item_id_by_name(name).unwrap() as u16;
+            app.inventory.slots[crate::inventory::Inventory::armor_slot(slot)] =
+                ItemStack::new_item(id, 1);
+        }
+        app.update_physics(&[]);
+        let p = app.player.as_ref().expect("joueur");
+        assert!(
+            (p.knockback_resistance - 0.4).abs() < 1e-5,
+            "netherite complète : {}",
+            p.knockback_resistance
+        );
+        app.inventory.slots[crate::inventory::Inventory::armor_slot(2)] =
+            ItemStack::EMPTY;
+        app.update_physics(&[]);
+        let p = app.player.as_ref().expect("joueur");
+        assert!((p.knockback_resistance - 0.3).abs() < 1e-5);
     }
 
     /// Helpers de déplacement (`depth_strider`, `swift_sneak`, `soul_speed`,

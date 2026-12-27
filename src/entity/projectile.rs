@@ -2529,10 +2529,11 @@ impl Projectile {
                 );
                 let (dx, dz) = self.knockback_dir(victim);
                 if mobs[i].hurt_from_projectile(LLAMA_SPIT_DAMAGE) {
-                    mobs[i].velocity = knockback_velocity(
+                    mobs[i].velocity = knockback_velocity_with_resistance(
                         mobs[i].velocity,
                         mobs[i].on_ground,
                         0.4,
+                        mobs[i].knockback_resistance(),
                         dx,
                         dz,
                     );
@@ -2907,10 +2908,11 @@ impl Projectile {
                 if mobs[i].hurt_from_shulker_bullet(SHULKER_BULLET_DAMAGE) {
                     // `doEnchantDamageEffects(livingentity, entity)` non
                     // modélisé (aucun enchantement d'arme sur le shulker).
-                    mobs[i].velocity = knockback_velocity(
+                    mobs[i].velocity = knockback_velocity_with_resistance(
                         mobs[i].velocity,
                         mobs[i].on_ground,
                         0.4,
+                        mobs[i].knockback_resistance(),
                         dx,
                         dz,
                     );
@@ -3115,8 +3117,14 @@ impl Projectile {
                         });
                     }
                     mobs[i].hurt_from_arrow(damage);
-                    let v =
-                        knockback_velocity(mobs[i].velocity, mobs[i].on_ground, 0.4, dx, dz);
+                    let v = knockback_velocity_with_resistance(
+                        mobs[i].velocity,
+                        mobs[i].on_ground,
+                        0.4,
+                        mobs[i].knockback_resistance(),
+                        dx,
+                        dz,
+                    );
                     mobs[i].velocity = v;
                     self.velocity = Vector3::new(
                         self.velocity.x * -0.01,
@@ -3152,8 +3160,14 @@ impl Projectile {
                         mobs[i].set_seconds_on_fire(5);
                     }
                     if mobs[i].hurt_from_arrow(damage) {
-                        let v =
-                            knockback_velocity(mobs[i].velocity, mobs[i].on_ground, 0.4, dx, dz);
+                        let v = knockback_velocity_with_resistance(
+                            mobs[i].velocity,
+                            mobs[i].on_ground,
+                            0.4,
+                            mobs[i].knockback_resistance(),
+                            dx,
+                            dz,
+                        );
                         mobs[i].velocity = v;
                         self.push_knockback(mobs, i);
                         // `Arrow.doPostHurtEffects` / `SpectralArrow` :
@@ -3198,7 +3212,14 @@ impl Projectile {
                     if dmg > 0.0 {
                         mobs[i].hurt(dmg);
                     }
-                    let v = knockback_velocity(mobs[i].velocity, mobs[i].on_ground, 0.4, dx, dz);
+                    let v = knockback_velocity_with_resistance(
+                        mobs[i].velocity,
+                        mobs[i].on_ground,
+                        0.4,
+                        mobs[i].knockback_resistance(),
+                        dx,
+                        dz,
+                    );
                     mobs[i].velocity = v;
                     self.record_throwable_hit();
                     self.removed = true;
@@ -4031,6 +4052,21 @@ pub fn knockback_velocity(
     )
 }
 
+/// `LivingEntity.knockback` (LivingEntity.java:1388-1390) avec résistance au
+/// recul : `force *= clamp(1 − résistance, 0, 1)` avant la formule ; une force
+/// réduite à 0 laisse la vitesse inchangée (branche `if (!(f <= 0.0D))`).
+pub fn knockback_velocity_with_resistance(
+    velocity: Vector3<f32>,
+    on_ground: bool,
+    strength: f32,
+    resistance: f32,
+    dx: f32,
+    dz: f32,
+) -> Vector3<f32> {
+    let scale = (1.0 - resistance.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    knockback_velocity(velocity, on_ground, strength * scale, dx, dz)
+}
+
 /// `ThrownEgg.onHit` (ThrownEgg.java:43-66) : `nextInt(8) == 0` → 1 poussin,
 /// `nextInt(32) == 0` → 4 poussins, sinon 0.
 pub fn egg_hatch_count(rng: &mut u32) -> u32 {
@@ -4517,6 +4553,36 @@ mod tests {
         // Direction dégénérée : vitesse conservée.
         let same = knockback_velocity(Vector3::new(0.3, 0.0, 0.0), true, 0.4, 0.0, 0.0);
         assert_eq!(same, Vector3::new(0.3, 0.0, 0.0));
+        // Résistance au recul : la force est multipliée par (1 − résistance) ;
+        // à 1.0, la vitesse reste strictement inchangée (branche Vanilla).
+        let resisted = knockback_velocity_with_resistance(
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            0.4,
+            0.5,
+            1.0,
+            0.0,
+        );
+        assert!((resisted.x + 0.2).abs() < 1e-6, "x = {}", resisted.x);
+        assert!((resisted.y - 0.2).abs() < 1e-6, "y = {}", resisted.y);
+        let immune = knockback_velocity_with_resistance(
+            Vector3::new(0.3, 0.0, 0.0),
+            true,
+            0.4,
+            1.0,
+            1.0,
+            0.0,
+        );
+        assert_eq!(immune, Vector3::new(0.3, 0.0, 0.0));
+        let clamped = knockback_velocity_with_resistance(
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            0.4,
+            5.0,
+            1.0,
+            0.0,
+        );
+        assert_eq!(clamped, Vector3::new(0.0, 0.0, 0.0));
     }
 
     /// Registre thread_local : spawn/take/put/clear.

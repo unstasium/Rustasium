@@ -2509,10 +2509,12 @@ impl App {
                                     crate::entity::mob::RavagerBlocked::None => {}
                                 }
                             } else {
-                                mob.velocity = projectile::knockback_velocity(
+                                let resistance = mob.knockback_resistance();
+                                mob.velocity = projectile::knockback_velocity_with_resistance(
                                     mob.velocity,
                                     mob.on_ground,
                                     0.5,
+                                    resistance,
                                     mob.position.x - pl.position.x,
                                     mob.position.z - pl.position.z,
                                 );
@@ -2634,6 +2636,7 @@ impl App {
             let health = &mut self.player_health;
             let player_mut = &mut self.player;
             let inventory = &mut self.inventory;
+            let player_knockback_resistance = inventory.armor_knockback_resistance();
             let rng = &mut self.rng;
             let mut kept = Vec::with_capacity(list.len());
             for mut p in list.drain(..) {
@@ -2720,10 +2723,11 @@ impl App {
                             }
                             // Recul du joueur (`LivingEntity.knockback`).
                             if let Some(pl) = player_mut.as_mut() {
-                                pl.velocity = projectile::knockback_velocity(
+                                pl.velocity = projectile::knockback_velocity_with_resistance(
                                     pl.velocity,
                                     pl.on_ground,
                                     0.4,
+                                    player_knockback_resistance,
                                     kb.x,
                                     kb.z,
                                 );
@@ -3552,11 +3556,13 @@ impl App {
         crate::statistics::stats().add_damage_dealt(dealt);
         // `LivingEntity.hurt` → `knockback(0.4, attaquant − victime)` :
         // demi-vitesse courante + impulsion, verticale seulement au sol
-        // (`min(0.4, v/2 + 0.4)`).
-        mob.velocity = projectile::knockback_velocity(
+        // (`min(0.4, v/2 + 0.4)`), force réduite par la résistance au recul.
+        let resistance = mob.knockback_resistance();
+        mob.velocity = projectile::knockback_velocity_with_resistance(
             mob.velocity,
             mob.on_ground,
             0.4,
+            resistance,
             eye.x - mob.position.x,
             eye.z - mob.position.z,
         );
@@ -3981,6 +3987,7 @@ impl App {
                         width: hoglin.width,
                         velocity: hoglin.velocity,
                         on_ground: hoglin.on_ground,
+                        knockback_resistance: hoglin.knockback_resistance,
                     };
                     self.mobs[j].ai.piglin_hunt_target = Some(target);
                 }
@@ -13762,6 +13769,7 @@ mod tests {
             width: 1.4,
             velocity: Vector3::new(0.0, 0.0, 0.0),
             on_ground: true,
+            knockback_resistance: 0.0,
         };
         a.ai.piglin_nearby_adult_piglins = vec![1];
         a.ai.piglin_visible_adult_piglins = vec![1];

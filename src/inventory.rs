@@ -403,18 +403,22 @@ pub struct ArmorInfo {
     pub toughness: f32,
     /// Durabilité (`getDurabilityForType` = base(type) × multiplicateur).
     pub uses: u16,
+    /// Résistance au recul du matériau (`ArmorMaterials.getKnockbackResistance` :
+    /// 0,1 pour la netherite, 0 sinon) — ajoutée en `ADDITION` par pièce.
+    pub knockback_resistance: f32,
 }
 
 /// Matériaux d'armure `(préfixe, multiplicateur, toughness, défense
-/// pieds/jambes/torse/tête)` — `ArmorMaterials.java`.
-const ARMOR_MATERIALS: &[(&str, u16, f32, [i32; 4])] = &[
-    ("leather", 5, 0.0, [1, 2, 3, 1]),
-    ("chainmail", 15, 0.0, [1, 4, 5, 2]),
-    ("iron", 15, 0.0, [2, 5, 6, 2]),
-    ("golden", 7, 0.0, [1, 3, 5, 2]),
-    ("diamond", 33, 2.0, [3, 6, 8, 3]),
-    ("turtle", 25, 0.0, [2, 5, 6, 2]),
-    ("netherite", 37, 3.0, [3, 6, 8, 3]),
+/// pieds/jambes/torse/tête, résistance au recul)` — `ArmorMaterials.java`
+/// (`NETHERITE` : `3.0F`, `0.1F`).
+const ARMOR_MATERIALS: &[(&str, u16, f32, [i32; 4], f32)] = &[
+    ("leather", 5, 0.0, [1, 2, 3, 1], 0.0),
+    ("chainmail", 15, 0.0, [1, 4, 5, 2], 0.0),
+    ("iron", 15, 0.0, [2, 5, 6, 2], 0.0),
+    ("golden", 7, 0.0, [1, 3, 5, 2], 0.0),
+    ("diamond", 33, 2.0, [3, 6, 8, 3], 0.0),
+    ("turtle", 25, 0.0, [2, 5, 6, 2], 0.0),
+    ("netherite", 37, 3.0, [3, 6, 8, 3], 0.1),
 ];
 
 /// Base de durabilité par type (`ArmorMaterials.HEALTH_FUNCTION_FOR_TYPE` :
@@ -437,12 +441,14 @@ pub fn armor_info(stack: ItemStack) -> Option<ArmorInfo> {
     .into_iter()
     .find(|(_, s)| name.ends_with(s))?;
     let mat = name.strip_suffix(suffix)?;
-    let (_, mult, toughness, defenses) = ARMOR_MATERIALS.iter().find(|(p, ..)| *p == mat)?;
+    let (_, mult, toughness, defenses, knockback_resistance) =
+        ARMOR_MATERIALS.iter().find(|(p, ..)| *p == mat)?;
     Some(ArmorInfo {
         slot,
         defense: defenses[slot],
         toughness: *toughness,
         uses: ARMOR_DURABILITY_BASE[slot] * mult,
+        knockback_resistance: *knockback_resistance,
     })
 }
 
@@ -984,6 +990,26 @@ impl Inventory {
             .sum()
     }
 
+    /// `Attributes.KNOCKBACK_RESISTANCE` du joueur : somme des modificateurs
+    /// `ADDITION` des pièces d'armure (`ArmorItem` : `0.1` par pièce en
+    /// netherite, cf. `ArmorMaterials.NETHERITE`), bornée à `[0, 1]`.
+    pub fn armor_knockback_resistance(&self) -> f32 {
+        self.armor_infos()
+            .iter()
+            .map(|a| a.knockback_resistance)
+            .sum::<f32>()
+            .clamp(0.0, 1.0)
+    }
+
+    /// `EnchantmentHelper.getEnchantmentLevel(ench, LivingEntity)` : niveau
+    /// **maximal** sur les quatre pièces d'armure équipées (et non la somme).
+    pub fn armor_max_enchant_level(&self, id: &str) -> i32 {
+        (0..4)
+            .map(|i| self.armor_enchant_level(i, id))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// EPF des cinq familles, indexé par [`DamageType::index`] — contexte
     /// compact recopié dans `PlayerHealth` pour les dégâts de mobs/projectiles
     /// (appliqués hors de ce module).
@@ -1369,8 +1395,10 @@ impl Inventory {
     /// est joué par l'appelant (`app::gameplay`, `LivingEntity.onEquipItem`),
     /// via [`equip_sound_for_stack`].
     ///
-    /// **Non porté** (documenté) : la résistance au recul du netherite
-    /// (`Attributes.KNOCKBACK_RESISTANCE`, pas de recul joueur simulé).
+    /// La résistance au recul d'armure (`Attributes.KNOCKBACK_RESISTANCE`,
+    /// 0,1 par pièce netherite) est lue par
+    /// [`Inventory::armor_knockback_resistance`] et appliquée au recul du
+    /// joueur (`LivingEntity.knockback`).
     pub fn equip_held_armor(&mut self) -> bool {
         let stack = self.selected_stack();
         let Some(slot) = equip_swap_slot(stack) else {
@@ -2602,6 +2630,36 @@ mod tests {
         inv.slots[Inventory::armor_slot(3)] = ItemStack::new_item(item("carved_pumpkin"), 1);
         assert!(!inv.hurt_helmet(10.0, false, &mut rng));
         assert_eq!(inv.slots[Inventory::armor_slot(3)].damage, 0);
+    }
+
+    /// Armure netherite : 0,1 de résistance au recul par pièce (somme bornée
+    /// à 1) ; `armor_max_enchant_level` prend le maximum des pièces (comme
+    /// `EnchantmentHelper.getEnchantmentLevel` sur `LivingEntity`).
+    #[test]
+    fn resistance_recul_netherite_et_max_enchantement() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut inv = Inventory::new();
+        assert_eq!(inv.armor_knockback_resistance(), 0.0);
+        inv.slots[Inventory::armor_slot(0)] = ItemStack::new_item(item("diamond_boots"), 1);
+        assert_eq!(inv.armor_knockback_resistance(), 0.0);
+        inv.slots[Inventory::armor_slot(2)] =
+            ItemStack::new_item(item("netherite_chestplate"), 1);
+        assert!((inv.armor_knockback_resistance() - 0.1).abs() < 1e-6);
+        inv.slots[Inventory::armor_slot(0)] = ItemStack::new_item(item("netherite_boots"), 1);
+        inv.slots[Inventory::armor_slot(1)] = ItemStack::new_item(item("netherite_leggings"), 1);
+        inv.slots[Inventory::armor_slot(3)] = ItemStack::new_item(item("netherite_helmet"), 1);
+        assert!((inv.armor_knockback_resistance() - 0.4).abs() < 1e-6);
+
+        let mut low = ItemMeta::new();
+        assert!(low.add("blast_protection", 2));
+        inv.set_meta(Inventory::armor_slot(3), Some(low));
+        let mut high = ItemMeta::new();
+        assert!(high.add("blast_protection", 4));
+        inv.set_meta(Inventory::armor_slot(2), Some(high));
+        assert_eq!(inv.armor_max_enchant_level("blast_protection"), 4);
+        assert_eq!(inv.armor_enchant_level(2, "blast_protection"), 4);
+        assert_eq!(inv.armor_enchant_level(3, "blast_protection"), 2);
+        assert_eq!(inv.armor_max_enchant_level("protection"), 0);
     }
 
     #[test]
