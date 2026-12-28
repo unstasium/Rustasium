@@ -18079,7 +18079,125 @@ impl App {
             return true;
         }
 
+        if held_name == "honeycomb" {
+            // `HoneycombItem.useOn` : `WAXABLES.get(block).isPresent()` →
+            // `withPropertiesOf`, `ITEM_USED_ON_BLOCK` avant consommation,
+            // `shrink(1)` **même en créatif** (aucun test `instabuild` dans
+            // `HoneycombItem.useOn`), `setBlock(flags 11)`, `BLOCK_CHANGE`,
+            // `levelEvent(3003)` (`item.honeycomb.wax_on`). PASS sinon.
+            let Some(waxed_name) = crate::world::block::copper::waxed_block_for(name) else {
+                return false;
+            };
+            let Some(target_id) = crate::minecraft_data::id_by_name(waxed_name) else {
+                return false;
+            };
+            let next = state_with_block_props(target_id, state)
+                .unwrap_or_else(|| default_state(target_id));
+            let used_stack = self.inventory.selected_stack();
+            let used_snapshot =
+                Self::advancement_item_snapshot(used_stack, self.inventory.held_meta());
+            if let Some(item) = used_snapshot.clone() {
+                let location = advancement_block_location_snapshot(world, hit.block_pos, false);
+                self.advancement_item_used_on_block(location, item, None);
+            }
+            self.inventory.consume_held();
+            world.set_state_world(bx, by, bz, next);
+            let sneaking = self.player.map(|p| p.sneaking).unwrap_or(false);
+            crate::world::game_event::emit(
+                world,
+                crate::world::game_event::GameEvent::BlockChange,
+                [bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5],
+                crate::world::game_event::GameEventContext::new(sneaking, Some(next)),
+            );
+            if let Some(a) = &mut self.audio {
+                a.play_named(
+                    "item.honeycomb.wax_on",
+                    crate::audio::SoundCategory::Blocks,
+                    [bx as f32 + 0.5, by as f32 + 0.5, bz as f32 + 0.5],
+                    1.0,
+                    1.0,
+                );
+            }
+            self.award_stat_item_used(used_stack);
+            self.request_remesh(bx, bz);
+            return true;
+        }
+
         if held_name == "shears" {
+            if name == "pumpkin" {
+                // `PumpkinBlock.use` : cisailles sur citrouille →
+                // `carved_pumpkin[facing]` (face cliquée, ou direction
+                // horizontale **opposée** du joueur si face verticale), son
+                // `block.pumpkin.carve`, 4 graines lâchées à
+                // `centre + direction*0.65, y+0.1` avec vitesse
+                // `(0.05*dx + rand*0.02, 0.05, 0.05*dz + rand*0.02)`,
+                // durabilité 1, `GameEvent.SHEAR`, `ITEM_USED`.
+                let facing = match hit.face {
+                    Face::Up | Face::Down => {
+                        let yaw = self.player.map(|p| p.camera.yaw).unwrap_or(0.0);
+                        match player_horizontal_facing(yaw) {
+                            "east" => "west",
+                            "west" => "east",
+                            "south" => "north",
+                            _ => "south",
+                        }
+                    }
+                    other => horizontal_face_name(other),
+                };
+                let Some(carved_id) = crate::minecraft_data::id_by_name("carved_pumpkin") else {
+                    return false;
+                };
+                let next = crate::world::block::state_with(carved_id, &[("facing", facing)])
+                    .unwrap_or_else(|| default_state(carved_id));
+                self.apply_held_tool_block_change(
+                    world,
+                    hit.block_pos,
+                    hit.face,
+                    next,
+                    "block.pumpkin.carve",
+                    None,
+                );
+                crate::world::game_event::emit(
+                    world,
+                    crate::world::game_event::GameEvent::Shear,
+                    [bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5],
+                    crate::world::game_event::GameEventContext::new(
+                        self.player.map(|p| p.sneaking).unwrap_or(false),
+                        Some(next),
+                    ),
+                );
+                if let Some(seed_item) = crate::minecraft_data::item_id_u16("pumpkin_seeds") {
+                    let (dx, dz) = horizontal_facing_delta(facing);
+                    let mut rng = self.rng;
+                    let rx = crate::entity::rand01(&mut rng);
+                    let rz = crate::entity::rand01(&mut rng);
+                    let mut ent = ItemEntity::spawn_item(
+                        seed_item,
+                        item_render_block("pumpkin_seeds"),
+                        4,
+                        0,
+                        0,
+                        0,
+                        &mut rng,
+                    );
+                    self.rng = rng;
+                    let pos = Vector3::new(
+                        bx as f32 + 0.5 + dx as f32 * 0.65,
+                        by as f32 + 0.1,
+                        bz as f32 + 0.5 + dz as f32 * 0.65,
+                    );
+                    ent.position = pos;
+                    ent.prev_position = pos;
+                    ent.velocity = Vector3::new(
+                        0.05 * dx as f32 + rx * 0.02,
+                        0.05,
+                        0.05 * dz as f32 + rz * 0.02,
+                    );
+                    ent.pickup_delay = crate::entity::DEFAULT_PICKUP_DELAY;
+                    self.items.push(ent);
+                }
+                return true;
+            }
             // `ShearsItem.useOn` → `GrowingPlantHeadBlock` (KelpBlock,
             // CaveVinesBlock, TwistingVinesBlock, WeepingVinesBlock) :
             // `getMaxAgeState` (AGE=25) si la tête n'est pas déjà à l'âge max.
@@ -33166,5 +33284,159 @@ mod tests {
                 "EQUIP journalisé"
             );
         }
+    }
+
+    /// `HoneycombItem.useOn` : cirage manuel des 16 blocs de cuivre en
+    /// conservant les propriétés, consommation même en créatif, son/événement,
+    /// refus (PASS) sur un bloc non ciréable ou déjà ciré.
+    #[test]
+    fn miel_cire_les_16_blocs_de_cuivre_et_conserve_les_proprietes() {
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 64.0, 0.5)));
+        app.world.lock().unwrap().get_or_create_chunk(0, 0);
+        let world_arc = app.world.clone();
+        let mut w = world_arc.lock().unwrap();
+        let pos = (1, 90, 1);
+        let hit = hit_at(pos, Face::East, Point3::new(1.0, 90.5, 1.5));
+        let block_name_at = |w: &World| {
+            crate::minecraft_data::block_name(crate::world::block::block_of_state(
+                w.get_state_world(pos.0, pos.1, pos.2),
+            ))
+        };
+        hold_item(&mut app, "honeycomb", 40);
+        let unwaxed = [
+            "copper_block",
+            "exposed_copper",
+            "weathered_copper",
+            "oxidized_copper",
+            "cut_copper",
+            "exposed_cut_copper",
+            "weathered_cut_copper",
+            "oxidized_cut_copper",
+            "cut_copper_slab",
+            "exposed_cut_copper_slab",
+            "weathered_cut_copper_slab",
+            "oxidized_cut_copper_slab",
+            "cut_copper_stairs",
+            "exposed_cut_copper_stairs",
+            "weathered_cut_copper_stairs",
+            "oxidized_cut_copper_stairs",
+        ];
+        for (i, src) in unwaxed.iter().enumerate() {
+            let id = crate::minecraft_data::id_by_name(src).unwrap();
+            let props: &[(&str, &str)] = if src.ends_with("_slab") {
+                &[("type", "top"), ("waterlogged", "true")]
+            } else if src.ends_with("_stairs") {
+                &[("facing", "west"), ("half", "top")]
+            } else {
+                &[]
+            };
+            let state = crate::world::block::state_with(id, props).unwrap();
+            w.set_state_world(pos.0, pos.1, pos.2, state);
+            w.vibration_log.clear();
+            let before = app.inventory.selected_stack().count;
+            assert!(app.use_block(&mut w, &hit), "miel sur {src}");
+            assert_eq!(block_name_at(&w), format!("waxed_{src}"));
+            for (key, value) in props {
+                assert_eq!(
+                    crate::world::block::property(w.get_state_world(pos.0, pos.1, pos.2), key),
+                    Some(*value),
+                    "propriété {key} conservée pour {src}"
+                );
+            }
+            assert_eq!(app.inventory.selected_stack().count, before - 1, "miel consommé");
+            assert!(
+                w.vibration_log.iter().any(|(_, e, _)| *e == crate::world::game_event::GameEvent::BlockChange),
+                "BLOCK_CHANGE émis ({i})"
+            );
+            // Déjà ciré (ou bloc non concerné) : PASS sans consommation.
+            let count = app.inventory.selected_stack().count;
+            assert!(!app.use_block(&mut w, &hit), "déjà ciré {src}");
+            assert_eq!(app.inventory.selected_stack().count, count);
+        }
+        // Créatif : `HoneycombItem.useOn` fait `shrink(1)` sans test instabuild.
+        app.game_mode = crate::gamerules::GameMode::Creative;
+        let id = crate::minecraft_data::id_by_name("copper_block").unwrap();
+        w.set_state_world(pos.0, pos.1, pos.2, crate::world::block::default_state(id));
+        let before = app.inventory.selected_stack().count;
+        assert!(app.use_block(&mut w, &hit));
+        assert_eq!(app.inventory.selected_stack().count, before - 1, "consommé en créatif");
+        // Bloc non ciréable : PASS.
+        w.set_state_world(pos.0, pos.1, pos.2, BLOCK_STONE);
+        let before = app.inventory.selected_stack().count;
+        assert!(!app.use_block(&mut w, &hit));
+        assert_eq!(app.inventory.selected_stack().count, before);
+    }
+
+    /// `PumpkinBlock.use` : cisailles sur citrouille → `carved_pumpkin` orientée
+    /// (face cliquée ou direction opposée du joueur sur Up/Down), 4 graines
+    /// lâchées, durabilité +1, `GameEvent.SHEAR`, PASS sans cisailles.
+    #[test]
+    fn cisailles_taillent_la_citrouille_et_lachent_4_graines() {
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 64.0, 0.5)));
+        app.world.lock().unwrap().get_or_create_chunk(0, 0);
+        let world_arc = app.world.clone();
+        let mut w = world_arc.lock().unwrap();
+        let pos = (2, 90, 2);
+        let pumpkin = crate::minecraft_data::id_by_name("pumpkin").unwrap();
+        let carved = crate::minecraft_data::id_by_name("carved_pumpkin").unwrap();
+
+        // Sans cisailles : PASS (la main n'est pas un outil de taille).
+        w.set_state_world(pos.0, pos.1, pos.2, crate::world::block::default_state(pumpkin));
+        hold_clean(&mut app, "iron_axe", 1);
+        let hit_up = hit_at(pos, Face::Up, Point3::new(2.5, 91.0, 2.5));
+        assert!(!app.use_block(&mut w, &hit_up));
+        assert_eq!(
+            crate::world::block::block_of_state(w.get_state_world(pos.0, pos.1, pos.2)),
+            pumpkin
+        );
+
+        // Face horizontale : facing = face cliquée.
+        hold_clean(&mut app, "shears", 1);
+        let hit_west = hit_at(pos, Face::West, Point3::new(2.0, 90.5, 2.5));
+        w.vibration_log.clear();
+        let before = app.inventory.selected_stack().damage;
+        assert!(app.use_block(&mut w, &hit_west));
+        let state = w.get_state_world(pos.0, pos.1, pos.2);
+        assert_eq!(crate::world::block::block_of_state(state), carved);
+        assert_eq!(crate::world::block::property(state, "facing"), Some("west"));
+        assert_eq!(app.inventory.selected_stack().damage, before + 1);
+        assert!(app.items.iter().any(|it| {
+            it.count == 4
+                && crate::minecraft_data::item_name_by_id(it.item_id as u32)
+                    == Some("pumpkin_seeds")
+        }));
+        let drop = app
+            .items
+            .iter()
+            .find(|it| it.count == 4)
+            .expect("4 graines");
+        assert!((drop.position.x - (2.5 - 0.65)).abs() < 1e-4);
+        assert!((drop.position.y - 90.1).abs() < 1e-4);
+        assert!((drop.position.z - 2.5).abs() < 1e-4);
+        assert!(drop.velocity.x < 0.0 && (drop.velocity.y - 0.05).abs() < 1e-5);
+        assert!(w
+            .vibration_log
+            .iter()
+            .any(|(_, e, _)| *e == crate::world::game_event::GameEvent::Shear));
+        // La citrouille taillée n'est plus une citrouille : PASS sans drop.
+        let items_before = app.items.len();
+        assert!(!app.use_block(&mut w, &hit_west));
+        assert_eq!(app.items.len(), items_before);
+
+        // Face verticale : direction horizontale opposée au joueur.
+        // Yaw 0 = regard vers l'est (+X) → `carved_pumpkin[facing=west]`.
+        app.player.as_mut().unwrap().camera.yaw = 0.0;
+        w.set_state_world(pos.0, pos.1, pos.2, crate::world::block::default_state(pumpkin));
+        assert!(app.use_block(&mut w, &hit_up));
+        let state = w.get_state_world(pos.0, pos.1, pos.2);
+        assert_eq!(crate::world::block::property(state, "facing"), Some("west"));
     }
 }

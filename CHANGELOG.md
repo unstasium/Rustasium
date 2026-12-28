@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Gameplay : cirage manuel au miel et taille des citrouilles aux cisailles
+- **`world/block/copper.rs`** : table publique `waxed_block_for` =
+  `HoneycombItem.WAXABLES` (16 blocs de cuivre 1.20.1 → variantes `waxed_*`).
+- **`app/gameplay.rs` (`try_use_tool_on_block`)** :
+  - **miel** (`HoneycombItem.useOn`) : clic droit sur un bloc de cuivre non
+    ciré → état ciré en conservant toutes les propriétés communes
+    (`withPropertiesOf`), `ITEM_USED_ON_BLOCK` avant consommation, `shrink(1)`
+    **même en créatif** (aucun test `instabuild` dans le Java),
+    `GameEvent.BLOCK_CHANGE`, son `item.honeycomb.wax_on` (catégorie Blocks),
+    statistique `ITEM_USED`, re-maillage ; `PASS` sans consommation sur un bloc
+    déjà ciré ou non ciréable ;
+  - **cisailles sur citrouille** (`PumpkinBlock.use`) : `carved_pumpkin[facing]`
+    avec la face cliquée ou la direction horizontale **opposée** du joueur si
+    la face est verticale, son `block.pumpkin.carve`, 4 `pumpkin_seeds` lâchées
+    à `centre + direction × 0,65`, `y + 0,1`, vitesse
+    `(0,05·dx + rand·0,02, 0,05, 0,05·dz + rand·0,02)` (deux tirages `rand`),
+    durabilité 1 (Solidité), `GameEvent.SHEAR`, statistique `ITEM_USED`.
+- **Tests** : `miel_cire_les_16_blocs_de_cuivre_et_conserve_les_proprietes`,
+  `cisailles_taillent_la_citrouille_et_lachent_4_graines`,
+  `world::block::copper::tests::table_waxables_couvre_les_16_blocs_de_cuivre` ;
+  `world::block::copper` (10), `outils_hache_econce_decire_et_desoxyde` verts.
+
 ### Moteur rendu : snapshot des block entities invalidé uniquement par les types rendus
 - **`world/block_entity/mod.rs`** : nouveau compteur `Registry::render_epoch`,
   distinct de l'`epoch` de version, et prédicat `render_visible_kind` (types

@@ -133,6 +133,31 @@ pub fn is_randomly_ticking(block: u16) -> bool {
     )
 }
 
+/// `HoneycombItem.WAXABLES` (HoneycombItem.java:24-25) : bloc de cuivre non
+/// ciré → variante cirée correspondante (`WAXED_*`), pour les 16 blocs de
+/// 1.20.1 (bloc, taillé, escalier, dalle dans les 4 états d'oxydation).
+pub fn waxed_block_for(name: &str) -> Option<&'static str> {
+    Some(match name.strip_prefix("minecraft:").unwrap_or(name) {
+        "copper_block" => "waxed_copper_block",
+        "exposed_copper" => "waxed_exposed_copper",
+        "weathered_copper" => "waxed_weathered_copper",
+        "oxidized_copper" => "waxed_oxidized_copper",
+        "cut_copper" => "waxed_cut_copper",
+        "exposed_cut_copper" => "waxed_exposed_cut_copper",
+        "weathered_cut_copper" => "waxed_weathered_cut_copper",
+        "oxidized_cut_copper" => "waxed_oxidized_cut_copper",
+        "cut_copper_slab" => "waxed_cut_copper_slab",
+        "exposed_cut_copper_slab" => "waxed_exposed_cut_copper_slab",
+        "weathered_cut_copper_slab" => "waxed_weathered_cut_copper_slab",
+        "oxidized_cut_copper_slab" => "waxed_oxidized_cut_copper_slab",
+        "cut_copper_stairs" => "waxed_cut_copper_stairs",
+        "exposed_cut_copper_stairs" => "waxed_exposed_cut_copper_stairs",
+        "weathered_cut_copper_stairs" => "waxed_weathered_cut_copper_stairs",
+        "oxidized_cut_copper_stairs" => "waxed_oxidized_cut_copper_stairs",
+        _ => return None,
+    })
+}
+
 /// Bloc suivant dans `WeatheringCopper.NEXT_BY_BLOCK`, `None` pour l'état
 /// oxydé terminal et tout bloc hors cuivre oxydable.
 pub fn next_block(block: u16) -> Option<u16> {
@@ -941,5 +966,42 @@ mod tests {
             BLOCK_STONE,
             "bloc ordinaire inchangé"
         );
+    }
+
+    /// `HoneycombItem.WAXABLES` : les 16 blocs non cirés ont leur variante
+    /// cirée dans le registre Prismarine, et les blocs non concernés renvoient
+    /// `None` (les variantes déjà cirées ne se re-cirent pas).
+    #[test]
+    fn table_waxables_couvre_les_16_blocs_de_cuivre() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let unwaxed = [
+            "copper_block",
+            "exposed_copper",
+            "weathered_copper",
+            "oxidized_copper",
+            "cut_copper",
+            "exposed_cut_copper",
+            "weathered_cut_copper",
+            "oxidized_cut_copper",
+            "cut_copper_slab",
+            "exposed_cut_copper_slab",
+            "weathered_cut_copper_slab",
+            "oxidized_cut_copper_slab",
+            "cut_copper_stairs",
+            "exposed_cut_copper_stairs",
+            "weathered_cut_copper_stairs",
+            "oxidized_cut_copper_stairs",
+        ];
+        for name in unwaxed {
+            let waxed = waxed_block_for(name).unwrap_or_else(|| panic!("ciré pour {name}"));
+            assert_eq!(waxed, format!("waxed_{name}"));
+            assert!(
+                crate::minecraft_data::id_by_name(waxed).is_some(),
+                "bloc {waxed} présent dans le registre"
+            );
+            assert_eq!(waxed_block_for(waxed), None, "{waxed} déjà ciré");
+        }
+        assert_eq!(waxed_block_for("pumpkin"), None);
+        assert_eq!(waxed_block_for("waxed_copper_block"), None);
     }
 }
