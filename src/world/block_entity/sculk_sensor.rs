@@ -45,6 +45,8 @@ pub type Pos = (i32, i32, i32);
 pub const ACTIVE_TICKS: i32 = 30;
 /// `SculkSensorBlock.COOLDOWN_TICKS`.
 pub const COOLDOWN_TICKS: i32 = 10;
+/// `CalibratedSculkSensorBlock.getActiveTicks` = 10 (au lieu de 30).
+pub const CALIBRATED_ACTIVE_TICKS: i32 = 10;
 /// `SculkSensorBlockEntity.VibrationUser.LISTENER_RANGE`.
 pub const LISTENER_RANGE: i32 = 8;
 
@@ -192,6 +194,16 @@ pub fn can_activate(world: &World, pos: Pos) -> bool {
     is_any_sensor_block(block_of_state(state)) && phase_of(state) == SculkSensorPhase::Inactive
 }
 
+/// `SculkSensorBlock.getActiveTicks` / `CalibratedSculkSensorBlock.getActiveTicks` :
+/// 10 ticks pour le capteur calibré, 30 sinon.
+pub fn active_ticks_for(block: u16) -> i32 {
+    if is_calibrated_sensor_block(block) {
+        CALIBRATED_ACTIVE_TICKS
+    } else {
+        ACTIVE_TICKS
+    }
+}
+
 /// Rayon d'écoute d'un capteur : 16 pour le calibré, 8 sinon.
 pub fn listener_range(state_block: u16) -> i32 {
     if is_calibrated_sensor_block(state_block) {
@@ -307,7 +319,9 @@ pub fn tick_world(world: &mut World) -> Vec<ChunkKey> {
         // phase de bloc (les ticks planifiés Vanilla ne sont pas persistés).
         if state.active_ticks == 0 && state.cooldown_ticks == 0 {
             match phase {
-                SculkSensorPhase::Active => state.active_ticks = ACTIVE_TICKS,
+                SculkSensorPhase::Active => {
+                    state.active_ticks = active_ticks_for(block_of_state(block_state))
+                }
                 SculkSensorPhase::Cooldown => state.cooldown_ticks = COOLDOWN_TICKS,
                 SculkSensorPhase::Inactive => {}
             }
@@ -516,7 +530,7 @@ fn receive_vibration(
         listener_range(block_of_state(block_state)),
     );
     state.last_frequency = vibration.game_event.frequency() as i32;
-    state.active_ticks = ACTIVE_TICKS;
+    state.active_ticks = active_ticks_for(block_of_state(block_state));
     state.cooldown_ticks = 0;
     let Some(next) = set_phase_power(world, pos, block_state, SculkSensorPhase::Active, strength)
     else {
@@ -947,6 +961,44 @@ mod tests {
             .take_sculk_clicks()
             .iter()
             .any(|click| click.stop && click.pos == sensor));
+    }
+
+    /// `CalibratedSculkSensorBlock.getActiveTicks` = 10 (contre 30 pour le
+    /// capteur ordinaire) : la phase active du capteur calibré dure 10 ticks.
+    #[test]
+    fn calibrated_sensor_active_ticks_10() {
+        let mut world = test_world();
+        let sensor = (5, 100, 5);
+        let calibrated = crate::minecraft_data::id_by_name("calibrated_sculk_sensor").unwrap();
+        let state = state_with(
+            calibrated,
+            &[
+                (PHASE_PROPERTY, "inactive"),
+                (POWER_PROPERTY, "0"),
+                ("waterlogged", "false"),
+                ("facing", "north"),
+            ],
+        )
+        .expect("état capteur calibré");
+        world.set_state_world_no_update(5, 100, 5, state);
+        world.sculk_sensors.entry(sensor).or_default();
+        let mut st = SculkSensorState::default();
+        let vib = crate::world::game_event::VibrationInfo {
+            game_event: GameEvent::BlockPlace,
+            distance: 1.0,
+            pos: [4.5, 100.5, 5.5],
+        };
+        assert!(receive_vibration(&mut world, sensor, state, &mut st, &vib));
+        assert_eq!(st.active_ticks, CALIBRATED_ACTIVE_TICKS);
+        assert_eq!(st.active_ticks, 10);
+        assert_eq!(phase_of(world.get_state_world(5, 100, 5)), SculkSensorPhase::Active);
+        assert_eq!(active_ticks_for(calibrated), 10);
+        assert_eq!(
+            active_ticks_for(crate::minecraft_data::id_by_name("sculk_sensor").unwrap()),
+            ACTIVE_TICKS
+        );
+        crate::world::block_entity::forget(sensor);
+        world.sculk_sensors.remove(&sensor);
     }
 
     /// `SculkSensorBlock.getAnalogOutputSignal` : fréquence en phase active,

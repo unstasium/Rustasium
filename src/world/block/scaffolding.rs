@@ -33,8 +33,9 @@
 //     les appels sans contexte de collision utilisent la forme Prismarine
 //     stable (`STABLE_SHAPE`) ;
 //   · le son de casse est mis en file dans `World::pending_block_sounds`
-//     (`block.scaffolding.break`), les particules `levelEvent(2001)` de casse ne
-//     sont pas émises par ce module (pas de bus de level events générique) ;
+//     (`block.scaffolding.break`) et `levelEvent(2001)` (particules de
+//     destruction + son `SoundType`) dans la file d'événements de niveau
+//     (`dispenser::emit_block_break_level_event`) drainée par `app/frame.rs` ;
 //   · `FallingBlock.tick` d'un échafaudage atterri repose son état à `distance
 //     = 7` puis planifie son tick (l'app, branche `Place` des blocs tombants,
 //     doit appeler `on_place` pour les échafaudages pour retrouver le calcul
@@ -232,6 +233,9 @@ pub fn scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
             let legacy = legacy_fluid_state(old_state);
             if edit_world(world, pos, legacy, &mut dirty) {
                 world.pending_scaffolding_drops.push((pos, old_state));
+                crate::world::block_entity::dispenser::emit_block_break_level_event(
+                    world, pos, old_state,
+                );
                 world.pending_block_sounds.push((
                     pos,
                     "block.scaffolding.break",
@@ -460,6 +464,13 @@ mod tests {
             .take_block_sounds()
             .iter()
             .any(|(pos, name, ..)| *pos == (8, 300, 8) && *name == "block.scaffolding.break"));
+        assert!(crate::world::block_entity::dispenser::take_dispenser_level_events()
+            .contains(
+                &crate::world::block_entity::dispenser::DispenserLevelEvent::BlockBreak {
+                    pos: (8, 300, 8),
+                    state,
+                }
+            ));
     }
 
     #[test]

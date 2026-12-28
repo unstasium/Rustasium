@@ -552,6 +552,22 @@ fn queue_level_event(world: &mut World, event: DispenserLevelEvent) {
     DISPENSER_LEVEL_EVENTS.with(|slot| slot.borrow_mut().push(event));
 }
 
+/// Émet `levelEvent(1505/2005, pos, count)` (`BoneMealItem.addGrowthParticles`)
+/// pour un bloc autre que le distributeur (poudre d'os joueur, œuf de tortue
+/// posé sur du sable). Les particules sont drainées par l'app via
+/// [`take_dispenser_particles`] ; `count == 0` vaut 15 particules comme Vanilla.
+pub fn emit_growth_particles(world: &mut World, pos: Pos, count: i32) {
+    add_growth_particles(world, pos, count);
+}
+
+/// Émet `levelEvent(2001, pos, Block.getId(state))` (casse d'un bloc hors
+/// distributeur : œuf de tortue décrémenté/éclos, échafaudage détruit par
+/// instabilité). L'app en déduit particules de destruction et son `SoundType`
+/// via [`take_dispenser_level_events`].
+pub fn emit_block_break_level_event(world: &mut World, pos: Pos, state: u16) {
+    queue_level_event(world, DispenserLevelEvent::BlockBreak { pos, state });
+}
+
 // ────────────────────────── Comportements par item ───────────────────────────
 
 /// Demande différée de tonte d'un mouton par un distributeur

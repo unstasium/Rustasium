@@ -13,10 +13,12 @@
 //     `eggs` bébés tortues (`age = -24000`, `HomePos = pos`, positions
 //     `x + 0,3 + j·0,2`, `y`, `z + 0,3`) ; le son a le pitch
 //     `0,9 + nextFloat()·0,2` ;
-//   · `onPlace` : sur sable, `levelEvent(2005)` (particules de poudre d'os —
-//     non émises par le moteur, écart documenté) ;
+//   · `onPlace` : sur sable, `levelEvent(2005)` (15 particules `HAPPY_VILLAGER`
+//     de `BoneMealItem.addGrowthParticles`, file `dispenser` drainée par
+//     `app/frame.rs`) ;
 //   · `playerDestroy` : `decreaseEggs` (son `entity.turtle.egg_break`, retrait
-//     si `eggs <= 1`, sinon `eggs - 1`) ;
+//     si `eggs <= 1`, sinon `eggs - 1`) puis `levelEvent(2001)` (particules de
+//     destruction + son `SoundType` du bloc) ;
 //   · `stepOn` : écrasement avec tirage `1/100` (sauf `isSteppingCarefully`,
 //     c'est-à-dire accroupi) ; `fallOn` : tirage `1/3` sauf zombie ;
 //     `canDestroyEgg` refuse tortue/chauve-souris et exige joueur ou
@@ -30,9 +32,8 @@
 // `App::spawn_pending_egg_spawns` (`app/gameplay.rs`).
 //
 // Écarts documentés :
-//   · `levelEvent(2005)` (particules `GROWTH`) et `levelEvent(2001)` de la
-//     casse ne sont pas émis : le moteur n'a pas de file de particules de bloc
-//     pour les tickers de blocs ; les sons et les changements d'état le sont ;
+//   · `levelEvent(2001)` de l'éclosion est émis une fois par œuf (boucle
+//     Vanilla), avant chaque création de tortue ;
 //   · `Block.pushEntitiesUp` associé au `destroyBlock` n'a pas d'équivalent
 //     (aucune entité n'est poussée) ;
 //   · PRNG : `World::random_tick_rng` (xorshift) remplace `RandomSource` Java.
@@ -156,11 +157,14 @@ pub fn placement_state(world: &World, pos: Pos) -> u16 {
 
 /// `TurtleEggBlock.onPlace` : sur sable, événement de croissance 2005
 /// (particules non émises, écart documenté — aucun état ne change ici).
-pub fn on_place(world: &World, pos: Pos, block: u16) {
+pub fn on_place(world: &mut World, pos: Pos, block: u16) {
     if !is_turtle_egg_block(block) {
         return;
     }
-    let _ = on_sand(world, pos);
+    if on_sand(world, pos) {
+        // `levelEvent(2005, pos, 0)` → `BoneMealItem.addGrowthParticles`.
+        crate::world::block_entity::dispenser::emit_growth_particles(world, pos, 0);
+    }
 }
 
 /// `TurtleEggBlock.canDestroyEgg` : vrai si l'entité peut écraser/casser un
@@ -194,6 +198,10 @@ pub fn decrease_eggs(world: &mut World, pos: Pos, state: u16, rng: &mut u32) -> 
         .push((pos, "entity.turtle.egg_break", 0.7, pitch));
     let count = eggs_of(state);
     if count <= 1 {
+        // `destroyBlock(pos, false)` : `levelEvent(2001)` avant le retrait.
+        crate::world::block_entity::dispenser::emit_block_break_level_event(
+            world, pos, state,
+        );
         if world.set_state_world_no_update(pos.0, pos.1, pos.2, default_state(BLOCK_AIR)) {
             dirty.push(chunk_key_of(pos));
         }
@@ -202,6 +210,10 @@ pub fn decrease_eggs(world: &mut World, pos: Pos, state: u16, rng: &mut u32) -> 
         &[("eggs", &(count - 1).to_string())],
     ) {
         if world.set_state_world_no_update(pos.0, pos.1, pos.2, next) {
+            // `levelEvent(2001, pos, Block.getId(state))` après `setBlock`.
+            crate::world::block_entity::dispenser::emit_block_break_level_event(
+                world, pos, state,
+            );
             dirty.push(chunk_key_of(pos));
         }
     }
@@ -322,6 +334,10 @@ pub fn random_tick(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<ChunkKey> 
     }
     let count = eggs_of(state);
     for j in 0..count {
+        // `levelEvent(2001)` émis pour chaque œuf dans la boucle Vanilla.
+        crate::world::block_entity::dispenser::emit_block_break_level_event(
+            world, pos, state,
+        );
         world.pending_egg_spawns.push(EggSpawn {
             kind: crate::entity::registry::MobKind::Turtle,
             x: pos.0 as f64 + 0.3 + (j as f64) * 0.2,
@@ -480,6 +496,68 @@ mod tests {
         let mut rng = 0x1234_5678;
         random_tick(&mut w, pos, &mut rng);
         assert_eq!(hatch(w.get_state_world(pos.0, pos.1, pos.2)), 1);
+    }
+
+    /// `levelEvent(2005)` à la pose sur sable et `levelEvent(2001)` à chaque
+    /// décrément/retrait/éclosion (particules et son de casse).
+    #[test]
+    fn evenements_2005_et_2001_de_pose_et_casse() {
+        use crate::world::block_entity::dispenser::{
+            clear_dispenser_level_events, clear_dispenser_particles,
+            take_dispenser_level_events, take_dispenser_particles,
+            DispenserLevelEvent, DispenserParticleKind,
+        };
+        init();
+        clear_dispenser_level_events();
+        clear_dispenser_particles();
+        let mut w = world_with_chunk(7);
+        let pos = (6, 300, 6);
+        w.set_state_world_no_update(pos.0, pos.1 - 1, pos.2, default_state(sand_id()));
+        w.set_state_world_no_update(pos.0, pos.1, pos.2, state(2, 0));
+        let s = w.get_state_world(pos.0, pos.1, pos.2);
+        on_place(&mut w, pos, egg_id());
+        let particles = take_dispenser_particles();
+        assert!(
+            particles
+                .iter()
+                .any(|p| p.kind == DispenserParticleKind::HappyVillager),
+            "levelEvent 2005 : particules de poudre d'os"
+        );
+        assert!(take_dispenser_level_events().is_empty(), "la pose n'émet pas 2001");
+
+        // `decreaseEggs` avec 2 œufs : `setBlock` puis `levelEvent(2001)`.
+        let mut rng = 1u32;
+        let _ = decrease_eggs(&mut w, pos, s, &mut rng);
+        let events = take_dispenser_level_events();
+        assert!(
+            events.contains(&DispenserLevelEvent::BlockBreak { pos, state: s }),
+            "décrément 2 → 1 : levelEvent 2001 avec l'ancien état"
+        );
+        // Retrait du dernier œuf : `destroyBlock(pos, false)` émet aussi 2001.
+        let s1 = w.get_state_world(pos.0, pos.1, pos.2);
+        let _ = decrease_eggs(&mut w, pos, s1, &mut rng);
+        assert_eq!(w.get_block_world(pos.0, pos.1, pos.2), BLOCK_AIR);
+        assert!(take_dispenser_level_events()
+            .contains(&DispenserLevelEvent::BlockBreak { pos, state: s1 }));
+
+        // Éclosion : un `levelEvent(2001)` par œuf (boucle Vanilla).
+        let s3 = state(3, 2);
+        w.set_state_world_no_update(pos.0, pos.1, pos.2, s3);
+        set_daytime(true);
+        set_time_of_day(0.67);
+        let mut rng = 0x1234_5678;
+        let _ = random_tick(&mut w, pos, &mut rng);
+        let events = take_dispenser_level_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| **e == DispenserLevelEvent::BlockBreak { pos, state: s3 })
+                .count(),
+            3,
+            "un levelEvent 2001 par œuf éclos"
+        );
+        clear_dispenser_level_events();
+        clear_dispenser_particles();
     }
 
     #[test]

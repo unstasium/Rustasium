@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Blocs et block entity : événements de niveau 2001/2005 et capteur sculk calibré fidèles
+- **`world/block_entity/dispenser.rs`** : nouveaux points d'émission publics
+  `emit_growth_particles(world, pos, count)` (`levelEvent` 1505/2005 via
+  `BoneMealItem.addGrowthParticles`, file de particules drainée par
+  `app/frame.rs`) et `emit_block_break_level_event(world, pos, state)`
+  (`levelEvent` 2001 `BlockBreak`, particules de destruction + son `SoundType`
+  déjà traités par la frame).
+- **`world/block/turtle_egg.rs`** : `on_place` émet `levelEvent(2005)` (15
+  particules `HAPPY_VILLAGER`, `count = 0`) quand l'œuf est posé sur du sable ;
+  `decrease_eggs` émet `levelEvent(2001)` avec l'ancien état au décrément
+  `eggs > 1` comme au retrait du dernier œuf (`destroyBlock(pos, false)`) ;
+  `random_tick` d'éclosion émet un `levelEvent(2001)` **par œuf** dans la boucle
+  Vanilla, avant chaque tortue. Écarts correspondants retirés de l'en-tête.
+- **`world/block/scaffolding.rs`** : la destruction par instabilité
+  (`destroyBlock(pos, true)` → `levelEvent(2001)`) émet désormais l'événement
+  2001 avec l'état d'échafaudage, en plus du son et du butin existants.
+- **`world/block_entity/sculk_sensor.rs`** : `CalibratedSculkSensorBlock.
+  getActiveTicks()` vaut **10** (et non 30) : nouveau `CALIBRATED_ACTIVE_TICKS`
+  et `active_ticks_for(block)`, utilisés à l'activation
+  (`receive_vibration`) et à la reprise d'état actif après rechargement. La
+  sortie analogique, le filtrage arrière, le `facing` et le rayon 16 restent
+  inchangés.
+- **Tests** : `evenements_2005_et_2001_de_pose_et_casse` (pose, décrément,
+  retrait, éclosion 3 œufs = 3 événements 2001),
+  `calibrated_sensor_active_ticks_10`, `scaffolding::tests` (10) et
+  `sculk_sensor::tests` (14) verts, `turtle_egg::tests` (8) verts.
+
 ### Moteur worldgen : cache de colonnes de biomes quart sans famine ni sérialisation
 - **`world/gen/chunk_gen.rs`** : le cache partagé des colonnes de biomes quart
   (`region_biomes` / `biome_quart_column`, utilisées par la décoration) passe
