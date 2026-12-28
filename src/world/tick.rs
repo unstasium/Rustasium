@@ -198,6 +198,9 @@ pub struct TickScheduler {
     now: u64,
     /// Compteur monotone d'ordre d'insertion (`subTickOrder`).
     seq: u64,
+    /// Tampon réutilisé des ticks échus refusés par `take_due_where_into`
+    /// (aucune allocation par tick lorsque le filtre laisse des ticks en file).
+    kept_back: Vec<ScheduledTick>,
 }
 
 impl TickScheduler {
@@ -269,26 +272,39 @@ impl TickScheduler {
     pub fn take_due_where(
         &mut self,
         limit: usize,
-        mut keep: impl FnMut(&TickKind) -> bool,
+        keep: impl FnMut(&TickKind) -> bool,
     ) -> Vec<ScheduledTick> {
         let mut taken: Vec<ScheduledTick> = Vec::new();
-        let mut kept_back: Vec<ScheduledTick> = Vec::new();
+        self.take_due_where_into(limit, keep, &mut taken);
+        taken
+    }
+
+    /// Variante sans allocation de [`TickScheduler::take_due_where`] : vide
+    /// `taken` puis y place les ticks servis (capacité réutilisée d'un appel à
+    /// l'autre, tampon `kept_back` interne pour les ticks refusés).
+    pub fn take_due_where_into(
+        &mut self,
+        limit: usize,
+        mut keep: impl FnMut(&TickKind) -> bool,
+        taken: &mut Vec<ScheduledTick>,
+    ) {
+        taken.clear();
+        self.kept_back.clear();
         while let Some(Reverse(next)) = self.queue.peek().copied() {
             if next.due_tick > self.now {
                 break;
             }
             self.queue.pop();
             if taken.len() >= limit || !keep(&next.kind) {
-                kept_back.push(next);
+                self.kept_back.push(next);
             } else {
                 self.pending.remove(&(next.pos, next.kind));
                 taken.push(next);
             }
         }
-        for tick in kept_back {
+        while let Some(tick) = self.kept_back.pop() {
             self.queue.push(Reverse(tick));
         }
-        taken
     }
 
     /// Retire le **prochain** tick échu si `keep` l'accepte (les ticks échus
@@ -625,13 +641,16 @@ impl World {
     /// ticks orphelins (chunk déchargé, bloc remplacé depuis) sont ignorés.
     fn serve_due_block_ticks(&mut self) -> Vec<ChunkKey> {
         let mut dirty: Vec<ChunkKey> = Vec::new();
-        let served = self
-            .ticks
-            .take_due_where(MAX_SCHEDULED_TICKS_PER_TICK, |kind| {
+        // Réutilise `last_served_ticks` comme tampon de service (vidé par
+        // `tick_inner`) : plus d'allocation du Vec `served` à chaque tick.
+        let mut served = std::mem::take(&mut self.last_served_ticks);
+        served.clear();
+        self.ticks
+            .take_due_where_into(MAX_SCHEDULED_TICKS_PER_TICK, |kind| {
                 !matches!(kind, TickKind::Fluid(_))
-            });
-        for tick in served {
-            self.last_served_ticks.push(tick);
+            }, &mut served);
+        for i in 0..served.len() {
+            let tick = served[i];
             if !self.chunks.contains_key(&chunk_key_of(tick.pos)) {
                 continue;
             }
@@ -650,6 +669,7 @@ impl World {
             );
             self.queue_neighbor_update(tick.pos);
         }
+        self.last_served_ticks = served;
         dirty
     }
 
@@ -2096,4 +2116,92 @@ mod tests {
         );
         assert!(sum_old > sum_new);
     }
+
+    /// `take_due_where_into` : mêmes ticks servis que `take_due_where`
+    /// (échéance/priorité/insertion), tampon fourni vidé puis rempli, capacité
+    /// conservée entre appels ; les ticks échus refusés restent en file.
+    #[test]
+    fn take_due_where_into_equivaut_et_reutilise_le_tampon() {
+        let mut a = TickScheduler::new();
+        let mut b = TickScheduler::new();
+        for s in [&mut a, &mut b] {
+            assert!(s.schedule((1, 64, 2), TickKind::Block(10), 0, TickPriority::Normal));
+            assert!(s.schedule((3, 64, 4), TickKind::Fluid(FluidKind::Water), 0, TickPriority::Normal));
+            assert!(s.schedule((2, 64, 3), TickKind::Block(11), 0, TickPriority::High));
+            assert!(s.schedule((5, 64, 6), TickKind::Block(12), 5, TickPriority::Normal));
+        }
+        let old = a.take_due_where(8, |k| !matches!(k, TickKind::Fluid(_)));
+        let mut buf: Vec<ScheduledTick> = Vec::with_capacity(16);
+        b.take_due_where_into(8, |k| !matches!(k, TickKind::Fluid(_)), &mut buf);
+        assert_eq!(old, buf, "mêmes ticks servis dans le même ordre");
+        // Les ticks refusés restent en file (le fluide échu).
+        assert_eq!(b.len(), 2, "fluide refusé + tick futur conservés");
+        // Réemploi du tampon : un deuxième appel vide et réutilise le même Vec.
+        let cap_before = buf.capacity();
+        b.advance();
+        b.take_due_where_into(8, |k| matches!(k, TickKind::Fluid(_)), &mut buf);
+        assert_eq!(buf.len(), 1);
+        assert!(matches!(buf[0].kind, TickKind::Fluid(_)));
+        assert!(
+            buf.capacity() >= cap_before,
+            "capacité conservée ({} >= {})",
+            buf.capacity(),
+            cap_before
+        );
+    }
+
+    /// Mesure reproductible (ignorée) : service de 128 ticks planifiés par
+    /// tick, `take_due_where` (Vec neuf par appel) contre `take_due_where_into`
+    /// (tampon réutilisé). `cargo test ... -- --ignored`.
+    #[test]
+    #[ignore]
+    fn bench_take_due_where_into() {
+        fn run(reuse: bool, rounds: usize) -> usize {
+            let mut s = TickScheduler::new();
+            let mut buf: Vec<ScheduledTick> = Vec::new();
+            let mut sum = 0usize;
+            for round in 0..rounds {
+                s.advance();
+                for i in 0..128i32 {
+                    s.schedule(
+                        (i % 16, 64, i / 16),
+                        TickKind::Block(1 + (i as u16 % 3)),
+                        (round % 5) as u32,
+                        TickPriority::Normal,
+                    );
+                }
+                s.advance();
+                if reuse {
+                    s.take_due_where_into(1024, |_| true, &mut buf);
+                    sum = sum.wrapping_add(buf.len());
+                } else {
+                    let v = s.take_due_where(1024, |_| true);
+                    sum = sum.wrapping_add(v.len());
+                }
+            }
+            std::hint::black_box(sum)
+        }
+        let rounds = 20_000;
+        // Chauffe.
+        let _ = (run(false, 200), run(true, 200));
+        let mut old = f64::MAX;
+        let mut new = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let a = run(false, rounds);
+            old = old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = run(true, rounds);
+            new = new.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box((a, b));
+        }
+        println!(
+            "take_due_where : allouant {:.2} ms → tampon réutilisé {:.2} ms (×{:.2})",
+            old,
+            new,
+            old / new.max(1e-9)
+        );
+        assert!(new < old);
+    }
+
 }
