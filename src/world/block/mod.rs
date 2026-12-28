@@ -47,7 +47,9 @@ pub mod big_dripleaf;
 pub mod cauldron;
 pub mod chorus;
 pub mod composter;
+pub mod concrete_powder;
 pub mod copper;
+pub mod coral;
 pub mod crops;
 pub mod dragon_egg;
 pub mod dripstone;
@@ -256,6 +258,8 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
         growth::cave_vines_scheduled_tick(world, pos)
     } else if chorus::is_chorus_flower(block) || chorus::is_chorus_plant(block) {
         chorus::scheduled_tick(world, pos)
+    } else if coral::is_coral_block(block) {
+        coral::scheduled_tick(world, pos)
     } else {
         Vec::new()
     }
@@ -314,6 +318,10 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         pitcher::neighbor_update(world, pos)
     } else if chorus::is_chorus_flower(block) || chorus::is_chorus_plant(block) {
         chorus::neighbor_update(world, pos)
+    } else if coral::is_coral_block(block) {
+        coral::neighbor_update(world, pos)
+    } else if concrete_powder::is_concrete_powder(block) {
+        concrete_powder::neighbor_update(world, pos)
     } else if frogspawn::is_frogspawn_block(block) {
         frogspawn::neighbor_update(world, pos)
     } else if scaffolding::is_scaffolding(block) {

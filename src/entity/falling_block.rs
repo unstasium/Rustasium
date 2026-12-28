@@ -249,6 +249,22 @@ impl FallingBlock {
             };
         }
 
+        // `FallingBlockEntity.tick` : une poudre de béton qui entre dans l'eau
+        // (`flag1`) solidifie immédiatement dans la case d'eau, même sans
+        // contact avec le sol.
+        if crate::world::block::concrete_powder::is_concrete_powder(self.block_id) {
+            let (x, y, z) = self.block_pos();
+            let here = world.get_state_world(x, y, z);
+            if crate::world::block::concrete_powder::is_water_state(here) {
+                return FallingBlockOutcome::Landed {
+                    block_id: self.block_id,
+                    x,
+                    y,
+                    z,
+                };
+            }
+        }
+
         self.velocity *= FALLING_BLOCK_DRAG;
 
         // Chute hors de la hauteur de construction (`time > 100`, chunk

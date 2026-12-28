@@ -2279,6 +2279,25 @@ fn resolve_placement(
         return Some(simple(state));
     }
 
+    // Corail vivant (`BaseCoralPlantTypeBlock`/`BaseCoralWallFanBlock
+    // .getStateForPlacement`) : `waterlogged` selon l'eau source de la case ;
+    // un éventail mural choisit `facing` d'après les directions du joueur.
+    if crate::world::block::coral::is_coral_block(held_id) {
+        let dirs = nearest_looking_directions(
+            player_yaw,
+            player_pitch,
+            face,
+            replace_clicked,
+        );
+        let state = crate::world::block::coral::placement_state(
+            world,
+            (px, py, pz),
+            held_id,
+            &dirs,
+        )?;
+        return Some(simple(state));
+    }
+
     Some(simple(placement_state(
         held_id, face, hit_pos, place_y, player_yaw,
     )))
@@ -2390,6 +2409,11 @@ fn placement_can_survive(
         }
         // `FrogspawnBlock.canSurvive` : eau dessous, fluide vide dans le bloc.
         "frogspawn" => crate::world::block::frogspawn::can_survive(world, (x, y, z)),
+        // `BaseCoralPlantTypeBlock.canSurvive` / `BaseCoralWallFanBlock` :
+        // support plein dessous (corail/éventail) ou derrière (`facing`).
+        _ if crate::world::block::coral::is_coral_block(block_id) => {
+            crate::world::block::coral::can_survive(world, (x, y, z), state)
+        }
         // `ScaffoldingBlock.canSurvive` : `getDistance(level, pos) < 7`.
         "scaffolding" => crate::world::block::scaffolding::can_survive(world, (x, y, z)),
         // `BaseRailBlock.canSurvive` : face supérieure rigide dessous ; une
@@ -3036,8 +3060,31 @@ impl App {
             impacts.push((entity.aabb(), damage, damages_helmet));
         }
                         let landing_state = entity.block_state;
+                        let old_state = world.get_state_world(x, y, z);
+                        let is_concrete_powder =
+                            crate::world::block::concrete_powder::is_concrete_powder(block_id);
+                        // `ConcretePowderBlock.onLand` : béton si l'ancien état de
+                        // la case est de l'eau ou si une eau non pleine touche.
+                        let mut landing_state = if is_concrete_powder {
+                            crate::world::block::concrete_powder::on_land(
+                                &world,
+                                (x, y, z),
+                                block_id,
+                                old_state,
+                            )
+                            .unwrap_or(landing_state)
+                        } else {
+                            landing_state
+                        };
+                        let concrete_in_water = is_concrete_powder
+                            && crate::world::block::concrete_powder::is_water_state(old_state);
                         let (action, place_state, block_to_drop) =
-                            if crate::world::block::dripstone::is_pointed_dripstone(block_id) {
+                            if concrete_in_water {
+                                // `FallingBlockEntity.tick` : `flag1` (chute dans
+                                // l'eau) force l'atterrissage dans la case d'eau
+                                // (remplaçable) même si le dessous est libre.
+                                (FallingBlockLanding::Place, landing_state, block_id)
+                            } else if crate::world::block::dripstone::is_pointed_dripstone(block_id) {
                                 // `FallingBlockEntity.tick` : `canBeReplaced` +
                                 // `canSurvive` (PointedDripstoneBlock) et eau
                                 // de la case → waterlogged=true.
@@ -13446,8 +13493,24 @@ impl App {
         } else {
             crate::minecraft_data::block_name(held.id)
         };
-        // `NameTagItem` : laisse le nom au comportement générique (PASS).
+        // `NameTagItem.interactLivingEntity` : nom personnalisé de l'étiquette
+        // → `setCustomName` puis `shrink(1)` (même en créatif) ; une étiquette
+        // sans nom personnalisé laisse passer (PASS → false).
         if held_name == "name_tag" {
+            let custom_name = self
+                .inventory
+                .held_meta()
+                .and_then(|m| m.custom_name.clone());
+            if let Some(name) = custom_name {
+                self.worlds.armor_stands[index].custom_name = Some(name);
+                let slot = self.inventory.selected_slot();
+                if self.inventory.slots[slot].count > 1 {
+                    self.inventory.slots[slot].count -= 1;
+                } else {
+                    self.inventory.slots[slot] = crate::inventory::ItemStack::EMPTY;
+                }
+                return true;
+            }
             return false;
         }
         let stand = &mut self.worlds.armor_stands[index];
@@ -14480,6 +14543,21 @@ impl App {
             );
         }
 
+        // `ConcretePowderBlock.getStateForPlacement` : une poudre de béton
+        // posée dans l'eau ou au contact d'une eau non pleine se fige en béton.
+        if crate::world::block::concrete_powder::is_concrete_powder(placement.block_id) {
+            let current_state = world.get_state_world(place_x, place_y, place_z);
+            if let Some(next) = crate::world::block::concrete_powder::placement_state(
+                world,
+                (place_x, place_y, place_z),
+                placement.block_id,
+                current_state,
+            ) {
+                placement.state = next;
+                placement.block_id = crate::world::block::block_of_state(next);
+            }
+        }
+
         // `BlockItem.place` : l'état posé doit survivre sur son support
         // (`Block.canSurvive`). Empêche notamment de poser graines/cultures
         // sur l'herbe au lieu de la terre labourée, et les panneaux suspendus
@@ -14562,6 +14640,13 @@ impl App {
         );
         // `ScaffoldingBlock.onPlace` : tick planifié de stabilité à 1 tick.
         crate::world::block::scaffolding::on_place(
+            world,
+            (place_x, place_y, place_z),
+            placement.block_id,
+        );
+        // `CoralPlantBlock`/`CoralFanBlock`/`CoralWallFanBlock.onPlace` :
+        // tick de mort planifié hors de l'eau.
+        crate::world::block::coral::on_place(
             world,
             (place_x, place_y, place_z),
             placement.block_id,
@@ -18710,6 +18795,44 @@ mod tests {
         assert!(app.attack_armor_stand_with_item());
         assert!(app.worlds.armor_stands.is_empty(), "stand détruit");
         assert!(app.items.len() > items_before, "item armor_stand droppé");
+    }
+
+    /// `NameTagItem.interactLivingEntity` sur un porte-armure : applique le
+    /// nom personnalisé de l'étiquette et consomme une unité ; une étiquette
+    /// sans nom est ignorée.
+    #[test]
+    fn etiquette_renomme_un_porte_armure() {
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.worlds.armor_stands.push(
+            crate::entity::armor_stand::ArmorStand::new(
+                Vector3::new(0.5, 91.0, 0.5),
+                0.0,
+                None,
+            ),
+        );
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 91.0, -1.5)));
+        {
+            let p = app.player.as_mut().unwrap();
+            p.camera.yaw = 90.0;
+            p.camera.pitch = 0.0;
+        }
+        hold_clean(&mut app, "name_tag", 2);
+        let slot = app.inventory.selected_slot();
+        let mut meta = crate::minecraft_data::ItemMeta::default();
+        meta.custom_name = Some("Sentinelle".to_string());
+        app.inventory.set_meta(slot, Some(meta));
+        assert!(app.try_interact_armor_stand(0.0, 99.0));
+        assert_eq!(
+            app.worlds.armor_stands[0].custom_name.as_deref(),
+            Some("Sentinelle")
+        );
+        assert_eq!(app.inventory.selected_stack().count, 1, "une étiquette consommée");
+        // Sans nom personnalisé : PASS, aucune consommation.
+        hold_clean(&mut app, "name_tag", 1);
+        assert!(!app.try_interact_armor_stand(0.0, 99.0));
+        assert_eq!(app.inventory.selected_stack().count, 1);
     }
 
     #[test]
