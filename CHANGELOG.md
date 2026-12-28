@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Moteur streaming : plan de synchronisation des chunks sans allocation
+- **`render/draw.rs`** : `plan_chunk_sync_into` remplit trois tampons
+  `(add, update, remove)` fournis par le `Renderer` (réutilisés d'une frame à
+  l'autre) ; `plan_chunk_sync` reste comme enveloppe compatible. Dans
+  `sync_chunk_meshes`, l'ensemble de déduplication des candidats
+  (`upload_queued`) et les trois tampons du plan vivent sur le `Renderer` :
+  plus aucune `HashSet` ni `Vec` allouée par frame de streaming.
+- **Mesure reproductible** (`bench_plan_chunk_sync_4000`, ignoré, 4 000
+  sections, 32 mises à jour + 8 retraits + 8 ajouts, minimum sur 5 essais ×
+  200 appels) : **0,218 ms** → **0,214 ms** (×1,02) pour le seul plan ; le gain
+  principal est la disparition des allocations par frame pendant le streaming.
+- **Tests** : `render::draw::translucent_sort_tests` verts.
+
 ### Moteur rendu : couches d'entités sans clones intermédiaires ni allocations par calque
 - **`render/entity/mod.rs`** : `entity_layers_ext` et `entity_layer_batches`
   partagent désormais un même parcours (`prepare_entity` →

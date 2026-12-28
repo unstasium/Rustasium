@@ -377,6 +377,13 @@ pub struct Renderer {
     pending_uploads: Vec<crate::world::world::SectionKey>,
     // Scratch réutilisé pour construire la liste des candidats d'upload.
     upload_scratch: Vec<crate::world::world::SectionKey>,
+    // Ensemble de déduplication des candidats d'upload (capacité conservée).
+    upload_queued: std::collections::HashSet<crate::world::world::SectionKey>,
+    // Tampons réutilisés par le plan de synchronisation des chunks (add/update/
+    // remove) : aucune allocation par frame de streaming.
+    sync_add: Vec<crate::world::world::SectionKey>,
+    sync_update: Vec<crate::world::world::SectionKey>,
+    sync_remove: Vec<crate::world::world::SectionKey>,
     // Génération de `chunk_data` : invalide le cache d'ordre et de culling.
     chunk_data_revision: u64,
     // Génération de la **disposition** de `chunk_data` (ajout/retrait de clé,
@@ -1116,6 +1123,10 @@ impl Renderer {
             sync_scratch: Vec::new(),
             pending_uploads: Vec::new(),
             upload_scratch: Vec::new(),
+            upload_queued: std::collections::HashSet::new(),
+            sync_add: Vec::new(),
+            sync_update: Vec::new(),
+            sync_remove: Vec::new(),
             chunk_data_revision: 0,
             chunk_layout_revision: 0,
             chunk_order: draw::ChunkOrderCache::default(),

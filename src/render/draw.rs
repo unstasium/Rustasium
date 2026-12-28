@@ -1523,8 +1523,16 @@ impl Renderer {
             .extend(self.chunk_data.iter().map(|d| (d.chunk_pos, d.revision)));
         self.sync_scratch.sort_unstable_by_key(|&(key, _)| key);
 
-        let (add, update, remove) =
-            plan_chunk_sync(&world.section_mesh_revisions, &self.sync_scratch);
+        let mut add = std::mem::take(&mut self.sync_add);
+        let mut update = std::mem::take(&mut self.sync_update);
+        let mut remove = std::mem::take(&mut self.sync_remove);
+        plan_chunk_sync_into(
+            &world.section_mesh_revisions,
+            &self.sync_scratch,
+            &mut add,
+            &mut update,
+            &mut remove,
+        );
         let removed_any = !remove.is_empty();
 
         // Retraits uniquement : les mises à jour gardent leur **ancienne**
@@ -1554,16 +1562,22 @@ impl Renderer {
         // mises en file évite le `contains` linéaire par candidat (O(n²) sur
         // une vague de streaming).
         self.upload_scratch.clear();
-        self.upload_scratch
-            .extend(self.pending_uploads.iter().copied());
-        let mut queued: std::collections::HashSet<SectionKey> =
-            self.upload_scratch.iter().copied().collect();
-        for key in add.into_iter().chain(update) {
-            if queued.insert(key) {
+        self.upload_queued.clear();
+        for key in self.pending_uploads.drain(..) {
+            if self.upload_queued.insert(key) {
                 self.upload_scratch.push(key);
             }
         }
-        self.pending_uploads.clear();
+        for key in add.drain(..).chain(update.drain(..)) {
+            if self.upload_queued.insert(key) {
+                self.upload_scratch.push(key);
+            }
+        }
+        // Rend les tampons au renderer (capacité conservée d'une frame à
+        // l'autre : aucune allocation pendant le streaming).
+        self.sync_add = add;
+        self.sync_update = update;
+        self.sync_remove = remove;
 
         let mut sync = ChunkSync::default();
         let (chosen, bytes) = self.upload_candidates(world, &mut sync);
@@ -3390,6 +3404,25 @@ where
     let mut add = Vec::new();
     let mut update = Vec::new();
     let mut remove = Vec::new();
+    plan_chunk_sync_into(revisions, existing, &mut add, &mut update, &mut remove);
+    (add, update, remove)
+}
+
+/// Variante sans allocation de [`plan_chunk_sync`] : vide puis remplit les
+/// trois tampons fournis (réutilisés par `Renderer::sync_chunk_meshes` à
+/// chaque frame de streaming).
+pub(crate) fn plan_chunk_sync_into<K>(
+    revisions: &HashMap<K, u64>,
+    existing: &[(K, u64)],
+    add: &mut Vec<K>,
+    update: &mut Vec<K>,
+    remove: &mut Vec<K>,
+) where
+    K: Copy + Ord + std::hash::Hash + Eq,
+{
+    add.clear();
+    update.clear();
+    remove.clear();
 
     for &(key, uploaded_revision) in existing {
         match revisions.get(&key) {
@@ -3407,7 +3440,6 @@ where
     add.sort_unstable();
     update.sort_unstable();
     remove.sort_unstable();
-    (add, update, remove)
 }
 
 #[cfg(test)]
@@ -4512,5 +4544,64 @@ mod translucent_sort_tests {
     fn tri_quads_egalite_deterministe() {
         let centroids = [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
         assert_eq!(sort_quad_order(&centroids, [0.0, 0.0, 0.0]), vec![0, 1, 2]);
+    }
+
+    /// Mesure reproductible de `plan_chunk_sync` (allocations) contre
+    /// `plan_chunk_sync_into` (tampons réutilisés) sur 4 000 sections avec
+    /// 32 modifications par frame. Ignoré par défaut.
+    #[test]
+    #[ignore]
+    fn bench_plan_chunk_sync_4000() {
+        use super::{plan_chunk_sync, plan_chunk_sync_into, SectionKey};
+        use std::collections::HashMap;
+        let mut revisions: HashMap<SectionKey, u64> = HashMap::new();
+        let mut existing: Vec<(SectionKey, u64)> = Vec::new();
+        for i in 0..4000i32 {
+            let key = SectionKey::at(i % 40, i / 40, 0);
+            revisions.insert(key, 1);
+            existing.push((key, 1));
+        }
+        existing.sort_unstable_by_key(|&(k, _)| k);
+        let mut add = Vec::new();
+        let mut update = Vec::new();
+        let mut remove = Vec::new();
+        // 32 sections modifiées + 8 retirées + 8 ajoutées.
+        for i in 0..32 {
+            let key = SectionKey::at(i, 0, 0);
+            revisions.insert(key, 2);
+        }
+        for i in 0..8 {
+            let key = SectionKey::at(i, 90, 0);
+            revisions.remove(&key);
+        }
+        for i in 0..8 {
+            let key = SectionKey::at(200 + i, 100, 0);
+            revisions.insert(key, 1);
+        }
+        let rounds = 200;
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            let (a, u, r) = plan_chunk_sync(&revisions, &existing);
+            std::hint::black_box((&a, &u, &r));
+        }
+        let old_ms = start.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        let mut best = f64::INFINITY;
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                plan_chunk_sync_into(&revisions, &existing, &mut add, &mut update, &mut remove);
+                std::hint::black_box((&add, &update, &remove));
+            }
+            best = best.min(start.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
+        }
+        assert_eq!(add.len(), 8);
+        assert_eq!(update.len(), 32);
+        assert_eq!(remove.len(), 8);
+        println!(
+            "bench_plan_chunk_sync_4000 : avec allocation {:.3} ms → tampons réutilisés {:.3} ms (×{:.2})",
+            old_ms,
+            best,
+            old_ms / best
+        );
     }
 }
