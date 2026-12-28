@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Moteur rendu/IA : lumière des entités par lots et sorties rapides des contextes de tick
+- **`world/world.rs`** : nouveau `World::get_light_world_batch(&[(i32,i32,i32)])`
+  — variante groupée de `get_light_world` (regroupement par chunk, un seul
+  verrou par chunk touché, résultat dans l'ordre d'entrée, `FULL_SKY` hors
+  bornes/chunk absent).
+- **`app/frame.rs`** : échantillonnage lightmap des items au sol, des mobs
+  visibles et de toutes les entités non-vivantes (projectiles, laisses
+  attachée/support, TNT amorcé, blocs tombants, orbes d'XP, bateaux, wagonnets)
+  passe par `get_light_world_batch` en une seule passe par frame au lieu d'un
+  hachage + verrou par entité/segment.
+- **`entity/ai/mod.rs`** : sorties rapides sans allocation ni balayage O(n²)
+  dans `assign_evoker_context` (sans Evoker), `assign_iron_golem_targets`
+  (sans golem de fer), `assign_snow_golem_targets` (sans golem de neige) et
+  `assign_parents` (adultes effacés puis retour immédiat sans bébé).
+- **`entity/breeding.rs`** : `assign_mates` efface `mate_pos` puis ne construit
+  l'instantané que des mobs éligibles (`in_love` actif) ; sans partenaire
+  possible (< 2), aucune allocation ni double boucle (ordre des ex æquo
+  conservé).
+- **Tests** : `world::world` **47 passés** (5 ignorés, nouveau
+  `get_light_world_batch_equivaut_get_light_world` : bords de chunk, chunks
+  absents, y hors bornes, doublons), `app::frame` **20 passés** (3 ignorés),
+  `entity::ai` **33 passés** (1 ignoré), `entity::breeding` **35 passés**.
+
 ### Gameplay et blocs : fidélité des cultures, vibrations, crédit joueur et extinction par potion
 - **Cultures** (`world/block/crops.rs`, `neighbor_update`) : `CropBlock.canSurvive`
   complet — le support `farmland` **et** la lumière suffisante

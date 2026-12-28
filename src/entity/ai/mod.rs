@@ -693,6 +693,11 @@ pub fn goals_for(kind: MobKind) -> &'static [GoalSpec] {
 ///
 /// Appelée par `app::mobs::update_mobs` après `assign_parents`.
 pub fn assign_evoker_context(mobs: &mut [Mob]) {
+    // Sortie rapide : sans Evoker, aucun état n'est modifié (évite le snapshot
+    // alloué et la passe O(n) à chaque tick des fermes sans évocateur).
+    if !mobs.iter().any(|m| m.kind == MobKind::Evoker) {
+        return;
+    }
     let snapshot: Vec<(MobKind, Vector3<f32>, Option<SheepColor>)> = mobs
         .iter()
         .map(|m| (m.kind, m.position, m.variants.sheep_color))
@@ -763,6 +768,10 @@ const EVOKER_SUMMON_RANGE: f32 = 16.0;
 /// appelée par `app::mobs::update_mobs` avant la boucle, comme
 /// [`assign_evoker_context`].
 pub fn assign_iron_golem_targets(mobs: &mut [Mob]) {
+    // Sans golem de fer, rien n'est modifié : ni snapshot ni double boucle.
+    if !mobs.iter().any(|m| m.kind == MobKind::IronGolem) {
+        return;
+    }
     let snapshot: Vec<(
         MobKind,
         Vector3<f32>,
@@ -853,6 +862,10 @@ pub fn assign_iron_golem_targets(mobs: &mut [Mob]) {
 /// visible (`hasLineOfSight`), sinon choisit la plus proche au scan suivant
 /// (tous les 10 ticks, approximation déterministe du `randomInterval`).
 pub fn assign_snow_golem_targets(mobs: &mut [Mob], world: &crate::world::world::World) {
+    // Sans golem de neige, rien n'est modifié (aucun `self_index` ni cible).
+    if !mobs.iter().any(|m| m.kind == MobKind::SnowGolem) {
+        return;
+    }
     let snapshot: Vec<(
         MobKind,
         Vector3<f32>,
@@ -2169,11 +2182,23 @@ pub fn assign_allay_context(
 /// mobs. Non branché dans `app/mobs.rs` par cette étape (hors périmètre) ; les
 /// tests l'exercent directement.
 pub fn assign_parents(mobs: &mut [Mob]) {
+    // Efface d'abord le suivi des adultes (comportement historique) ; s'il n'y
+    // a aucun bébé, aucune autre écriture n'a lieu : ni snapshot ni O(n²).
+    let mut any_baby = false;
+    for mob in mobs.iter_mut() {
+        if !mob.baby {
+            mob.ai.parent_pos = None;
+        } else {
+            any_baby = true;
+        }
+    }
+    if !any_baby {
+        return;
+    }
     let snapshot: Vec<(MobKind, Vector3<f32>, bool)> =
         mobs.iter().map(|m| (m.kind, m.position, m.baby)).collect();
     for (i, mob) in mobs.iter_mut().enumerate() {
         if !mob.baby {
-            mob.ai.parent_pos = None;
             continue;
         }
         let mut best: Option<(f32, Vector3<f32>)> = None;

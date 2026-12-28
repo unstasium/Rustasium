@@ -3326,19 +3326,23 @@ impl App {
             }
 
             // Entités d'items au sol (drops) — même fraction de tick que le joueur.
-            // Lightmap : lumière du bloc à la position de chaque pile.
+            // Lightmap : lumière du bloc à la position de chaque pile, lue par
+            // lots (un verrou par chunk touché).
             let item_lights: Vec<u8> = match self.world.lock() {
-                Ok(world) => self
-                    .items
-                    .iter()
-                    .map(|it| {
-                        world.get_light_world(
-                            it.position.x.floor() as i32,
-                            (it.position.y + 0.25).floor() as i32,
-                            it.position.z.floor() as i32,
-                        )
-                    })
-                    .collect(),
+                Ok(world) => {
+                    let positions: Vec<(i32, i32, i32)> = self
+                        .items
+                        .iter()
+                        .map(|it| {
+                            (
+                                it.position.x.floor() as i32,
+                                (it.position.y + 0.25).floor() as i32,
+                                it.position.z.floor() as i32,
+                            )
+                        })
+                        .collect();
+                    world.get_light_world_batch(&positions)
+                }
                 Err(_) => Vec::new(),
             };
             renderer.set_items_lit(&self.items, partial, &item_lights);
@@ -3432,15 +3436,23 @@ impl App {
                 }
             }
             // Lightmap : un échantillon par mob visible (corps, pas les pieds),
-            // à la position interpolée (`getLightProbePosition(partialTick)`).
+            // à la position interpolée (`getLightProbePosition(partialTick)`),
+            // lu par lots (un verrou par chunk touché).
             if let Ok(world) = self.world.lock() {
-                for (visual, data) in entity_visuals.iter_mut().zip(entity_data.iter()) {
-                    let p = data.position;
-                    visual.light = Some(world.get_light_world(
-                        p[0].floor() as i32,
-                        (p[1] + 1.0).floor() as i32,
-                        p[2].floor() as i32,
-                    ));
+                let positions: Vec<(i32, i32, i32)> = entity_data
+                    .iter()
+                    .map(|data| {
+                        let p = data.position;
+                        (
+                            p[0].floor() as i32,
+                            (p[1] + 1.0).floor() as i32,
+                            p[2].floor() as i32,
+                        )
+                    })
+                    .collect();
+                let lights = world.get_light_world_batch(&positions);
+                for (visual, light) in entity_visuals.iter_mut().zip(lights) {
+                    visual.light = Some(light);
                 }
             }
             // `CarriedBlockLayer` : bloc porté au-dessus de la tête des
@@ -3939,61 +3951,86 @@ impl App {
                     light_holder: 0xF0,
                 });
             }
+            // Positions à échantillonner (lightmap) regroupées en une seule
+            // passe `get_light_world_batch` : un verrou par chunk touché au
+            // lieu d'un hachage + verrou par entité/segment.
+            let mut light_positions: Vec<(i32, i32, i32)> = Vec::new();
+            for p in &projectile_data {
+                light_positions.push((
+                    p.position[0].floor() as i32,
+                    p.position[1].floor() as i32,
+                    p.position[2].floor() as i32,
+                ));
+            }
+            let leash_light_start = light_positions.len();
+            for rope in &leash_data {
+                light_positions.push((
+                    rope.attached[0].floor() as i32,
+                    rope.attached[1].floor() as i32,
+                    rope.attached[2].floor() as i32,
+                ));
+                light_positions.push((
+                    rope.holder[0].floor() as i32,
+                    rope.holder[1].floor() as i32,
+                    rope.holder[2].floor() as i32,
+                ));
+            }
+            let tnt_light_start = light_positions.len();
+            for tnt in &primed_tnt {
+                light_positions.push((
+                    tnt.position.x.floor() as i32,
+                    (tnt.position.y + 0.5).floor() as i32,
+                    tnt.position.z.floor() as i32,
+                ));
+            }
+            let falling_light_start = light_positions.len();
+            for falling in &falling_blocks {
+                light_positions.push((
+                    falling.position.x.floor() as i32,
+                    (falling.position.y + 0.5).floor() as i32,
+                    falling.position.z.floor() as i32,
+                ));
+            }
+            let orb_light_start = light_positions.len();
+            for orb in &xp_orbs {
+                light_positions.push((
+                    orb.position.x.floor() as i32,
+                    (orb.position.y + 0.25).floor() as i32,
+                    orb.position.z.floor() as i32,
+                ));
+            }
+            let boat_light_start = light_positions.len();
+            for boat in &self.worlds.boats {
+                light_positions.push((
+                    boat.position.x.floor() as i32,
+                    (boat.position.y + 0.5).floor() as i32,
+                    boat.position.z.floor() as i32,
+                ));
+            }
+            let cart_light_start = light_positions.len();
+            for cart in &self.worlds.minecarts {
+                light_positions.push((
+                    cart.position.x.floor() as i32,
+                    (cart.position.y + 0.5).floor() as i32,
+                    cart.position.z.floor() as i32,
+                ));
+            }
             if let Ok(world) = self.world.lock() {
-                for p in &projectile_data {
-                    projectile_lights.push(world.get_light_world(
-                        p.position[0].floor() as i32,
-                        p.position[1].floor() as i32,
-                        p.position[2].floor() as i32,
-                    ));
+                let lights = world.get_light_world_batch(&light_positions);
+                projectile_lights.extend_from_slice(&lights[..leash_light_start]);
+                for (i, rope) in leash_data.iter_mut().enumerate() {
+                    rope.light_attached = lights[leash_light_start + i * 2];
+                    rope.light_holder = lights[leash_light_start + i * 2 + 1];
                 }
-                for rope in &mut leash_data {
-                    rope.light_attached = world.get_light_world(
-                        rope.attached[0].floor() as i32,
-                        rope.attached[1].floor() as i32,
-                        rope.attached[2].floor() as i32,
-                    );
-                    rope.light_holder = world.get_light_world(
-                        rope.holder[0].floor() as i32,
-                        rope.holder[1].floor() as i32,
-                        rope.holder[2].floor() as i32,
-                    );
-                }
-                for tnt in &primed_tnt {
-                    tnt_lights.push(world.get_light_world(
-                        tnt.position.x.floor() as i32,
-                        (tnt.position.y + 0.5).floor() as i32,
-                        tnt.position.z.floor() as i32,
-                    ));
-                }
-                for falling in &falling_blocks {
-                    falling_lights.push(world.get_light_world(
-                        falling.position.x.floor() as i32,
-                        (falling.position.y + 0.5).floor() as i32,
-                        falling.position.z.floor() as i32,
-                    ));
-                }
-                for orb in &xp_orbs {
-                    xp_orb_lights.push(world.get_light_world(
-                        orb.position.x.floor() as i32,
-                        (orb.position.y + 0.25).floor() as i32,
-                        orb.position.z.floor() as i32,
-                    ));
-                }
-                for boat in &self.worlds.boats {
-                    boat_lights.push(world.get_light_world(
-                        boat.position.x.floor() as i32,
-                        (boat.position.y + 0.5).floor() as i32,
-                        boat.position.z.floor() as i32,
-                    ));
-                }
-                for cart in &self.worlds.minecarts {
-                    minecart_lights.push(world.get_light_world(
-                        cart.position.x.floor() as i32,
-                        (cart.position.y + 0.5).floor() as i32,
-                        cart.position.z.floor() as i32,
-                    ));
-                }
+                tnt_lights
+                    .extend_from_slice(&lights[tnt_light_start..falling_light_start]);
+                falling_lights
+                    .extend_from_slice(&lights[falling_light_start..orb_light_start]);
+                xp_orb_lights
+                    .extend_from_slice(&lights[orb_light_start..boat_light_start]);
+                boat_lights
+                    .extend_from_slice(&lights[boat_light_start..cart_light_start]);
+                minecart_lights.extend_from_slice(&lights[cart_light_start..]);
             }
             let camera = self
                 .player

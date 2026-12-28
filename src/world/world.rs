@@ -3315,6 +3315,44 @@ impl World {
         FULL_SKY
     }
 
+    /// Variante groupée de [`Self::get_light_world`] pour une liste de
+    /// positions (rendu des items/entités/particules) : les positions sont
+    /// regroupées par chunk et chaque chunk n'est verrouillé qu'**une fois**
+    /// au lieu d'un hachage + verrou par position. Résultat dans le même ordre
+    /// que `positions` ; hors bornes verticales ou chunk absent : `FULL_SKY`.
+    pub fn get_light_world_batch(&self, positions: &[(i32, i32, i32)]) -> Vec<u8> {
+        use crate::world::chunk::light::FULL_SKY;
+        let mut out = vec![FULL_SKY; positions.len()];
+        let mut groups: Vec<((i32, i32), Vec<(usize, usize, usize, usize)>)> =
+            Vec::new();
+        for (index, &(x, y, z)) in positions.iter().enumerate() {
+            if y < 0 || y as usize >= CHUNK_SIZE_Y {
+                continue;
+            }
+            let (chunk_x, lx) = chunk_local_16(x);
+            let (chunk_z, lz) = chunk_local_16(z);
+            let key = (chunk_x, chunk_z);
+            let entry = (index, lx as usize, y as usize, lz as usize);
+            if let Some((_, entries)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                entries.push(entry);
+            } else {
+                groups.push((key, vec![entry]));
+            }
+        }
+        for (key, entries) in groups {
+            let Some(chunk_arc) = self.chunks.get(&key) else {
+                continue;
+            };
+            let Ok(chunk) = chunk_arc.lock() else {
+                continue;
+            };
+            for (index, lx, y, lz) in entries {
+                out[index] = chunk.light_in_bounds(lx, y, lz);
+            }
+        }
+        out
+    }
+
     /// Cellule d'ombre : bloc du dessous (`y - 1`) et lumière packée à `y`,
     /// lus sous un seul verrou de chunk (`render/shadow.rs`). `None` si le
     /// chunk n'est pas chargé ou `y` hors bornes.
@@ -7065,6 +7103,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `World::get_light_world_batch` : équivalence exacte avec
+    /// `get_light_world` (bords de chunk, chunks absents, y hors bornes,
+    /// lumière distincte par position).
+    #[test]
+    fn get_light_world_batch_equivaut_get_light_world() {
+        let mut world = World::new();
+        for (cx, cz) in [(0, 0), (1, 0), (0, -1), (1, 1)] {
+            world
+                .chunks
+                .insert((cx, cz), Arc::new(std::sync::Mutex::new(Chunk::new(cx, cz))));
+        }
+        let set = |world: &World, x: i32, y: i32, z: i32, light: u8| {
+            let cx = x.div_euclid(16);
+            let cz = z.div_euclid(16);
+            let lx = x.rem_euclid(16) as usize;
+            let lz = z.rem_euclid(16) as usize;
+            world.chunks[&(cx, cz)]
+                .lock()
+                .unwrap()
+                .set_light(lx, y as usize, lz, light);
+        };
+        let marked = [
+            (0, 10, 0, 0x12u8),
+            (15, 10, 15, 0x34),
+            (16, 10, 0, 0x56),
+            (16, 2, 16, 0x78),
+            (0, 1, -1, 0x9A),
+        ];
+        for (x, y, z, l) in marked {
+            set(&world, x, y, z, l);
+        }
+        // Positions variées dans le désordre, avec doublons, hors bornes et
+        // chunk absent.
+        let positions = [
+            (16, 2, 16),
+            (0, 10, 0),
+            (99, 10, 99),
+            (0, -1, 0),
+            (0, 400, 0),
+            (15, 10, 15),
+            (0, 10, 0),
+            (16, 10, 0),
+            (0, 1, -1),
+        ];
+        let got = world.get_light_world_batch(&positions);
+        assert_eq!(got.len(), positions.len());
+        for (i, &(x, y, z)) in positions.iter().enumerate() {
+            assert_eq!(
+                got[i],
+                world.get_light_world(x, y, z),
+                "écart en ({x}, {y}, {z})"
+            );
+        }
+        assert_eq!(got[0], 0x78);
+        assert_eq!(got[6], 0x12);
+        assert_eq!(got[7], 0x56);
+        assert!(world.get_light_world_batch(&[]).is_empty());
     }
 }
 

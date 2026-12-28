@@ -2093,29 +2093,39 @@ fn inherit_offspring(
 /// assis, santé) à ≤ `MATE_RANGE`. Appelé par `App::update_mobs` avant les
 /// ticks : `BreedGoal` lit `AiState::mate_pos`.
 pub fn assign_mates(mobs: &mut [Mob]) {
-    // Instantané (profil, position, éligible) pour éviter les emprunts croisés.
-    let snapshot: Vec<(MateProfile, Vector3<f32>, bool)> = mobs
-        .iter()
-        .map(|m| (mate_profile(m), m.position, can_feed_love(m)))
-        .collect();
-    for (i, mob) in mobs.iter_mut().enumerate() {
+    // Efface toujours l'ancien partenaire (comportement historique).
+    for mob in mobs.iter_mut() {
         mob.ai.mate_pos = None;
-        if !snapshot[i].2 {
-            continue;
-        }
+    }
+    // Instantané réduit aux seuls mobs éligibles (`in_love` actif) : sans
+    // aucun mob en amour, on évite l'allocation et le double parcours O(n²) ;
+    // l'ordre des candidats reste l'ordre d'index d'origine (ex æquo identiques).
+    let eligible: Vec<(usize, MateProfile, Vector3<f32>)> = mobs
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| can_feed_love(m))
+        .map(|(i, m)| (i, mate_profile(m), m.position))
+        .collect();
+    if eligible.len() < 2 {
+        return;
+    }
+    for idx in 0..eligible.len() {
+        let (i, profile, _) = &eligible[idx];
+        let i = *i;
+        let pos_i = mobs[i].position;
         let mut best: Option<Vector3<f32>> = None;
         let mut best_d2 = MATE_RANGE * MATE_RANGE;
-        for (j, (profile, pos, eligible)) in snapshot.iter().enumerate() {
-            if j == i || !*eligible || !profiles_can_mate(&snapshot[i].0, profile) {
+        for (j, other_profile, pos) in &eligible {
+            if *j == i || !profiles_can_mate(profile, other_profile) {
                 continue;
             }
-            let d2 = (pos - mob.position).magnitude2();
+            let d2 = (*pos - pos_i).magnitude2();
             if d2 < best_d2 {
                 best_d2 = d2;
                 best = Some(*pos);
             }
         }
-        mob.ai.mate_pos = best;
+        mobs[i].ai.mate_pos = best;
     }
 }
 
