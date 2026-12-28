@@ -76,10 +76,13 @@
 //   randomisées `from`/`to` par particule) ;
 // - l'émetteur `ExplosionEmitter` (`HugeExplosionSeedParticle`, NoRender) ne
 //   génère pas ses particules filles : il n'est simplement pas rendu ;
-// - l'animation des sprites utilise la fraction d'âge (`age/lifetime`), alors
-//   que Vanilla indexe les frames via `SpriteSet.get(age, lifetime)` ;
-// - `roll` n'est porté que par `SculkCharge` (rotation du quad autour de l'axe
-//   caméra, `SingleQuadParticle.render`), stocké en bits dans la variante ;
+// - animation des sprites : `setSpriteFromAge` indexe exactement
+//   `SpriteSet.get(age, lifetime) = age × (len − 1) / lifetime` ; les familles
+//   `pickSprite` (portail, table d'enchantement, portail inversé, mycélium,
+//   pétales de cerisier) tirent leur frame à la naissance (RNG xorshift du
+//   système, au lieu du `RandomSource` Java) ;
+// - `roll` est porté par `SculkCharge` (bits dans la variante) et par
+//   `CherryLeaves` (`CherryParticle.roll`/`rotSpeed`/`spinAcceleration`) ;
 // - `EGG_CRACK` (`SuspendedTownParticle.EggCrackProvider`) applique la
 //   réduction `×0.02` des vitesses du constructeur `SuspendedTownParticle`,
 //   sans la normalisation aléatoire du constructeur `Particle` à 6 arguments ;
@@ -1317,6 +1320,18 @@ pub struct Particle {
     pub gravity: f32,
     /// `Particle.friction` appliquée à la vitesse à chaque tick.
     pub friction: f32,
+    /// Frame de sprite tirée à la naissance (`SpriteSet.get(random)` via
+    /// `pickSprite`) pour les particules Vanilla concernées ; 0 pour les
+    /// sprites animés par l'âge (`setSpriteFromAge`).
+    pub sprite: u8,
+    /// Rotation du quad en radians (`CherryParticle.roll`).
+    pub roll: f32,
+    /// Vitesse angulaire (`CherryParticle.rotSpeed`).
+    pub spin: f32,
+    /// Accélération angulaire (`CherryParticle.spinAcceleration`).
+    pub spin_accel: f32,
+    /// Tirage `CherryParticle.particleRandom` (dérive latérale).
+    pub particle_random: f32,
 }
 
 /// Signal de vibration (`VibrationSignalParticle`) : la particule voyage en
@@ -1361,6 +1376,10 @@ pub struct ParticleRenderData {
     pub size: f32,
     pub color: [f32; 4],
     pub age01: f32,
+    /// Frame tirée à la naissance (`pickSprite`) transportée jusqu'à l'atlas.
+    pub sprite: u8,
+    /// Rotation du quad en radians (`CherryParticle.roll`).
+    pub roll: f32,
 }
 
 /// Système de particules pur, sans dépendance GPU.
@@ -1498,6 +1517,11 @@ impl ParticleSystem {
                 let f = self.next_f32() * 0.6 + 0.4;
                 [f, f, f, 1.0]
             }
+            // `SuspendedTownParticle` (mycélium) : gris `r·0.1+0.2`.
+            ParticleKind::Mycelium => {
+                let f = self.next_f32() * 0.1 + 0.2;
+                [f, f, f, 1.0]
+            }
             _ => return None,
         })
     }
@@ -1530,6 +1554,33 @@ impl ParticleSystem {
     /// `count` est plafonné à `MAX_SPAWN_PER_CALL`, puis au budget restant
     /// (`MAX_PARTICLES`). Les valeurs non finies de `spread`/`speed` sont
     /// traitées comme 0 : un appel pathologique ne doit jamais paniquer.
+    /// Tirages de naissance communs aux constructeurs génériques :
+    /// `pickSprite` (`SpriteSet.get(random)`) et les champs propres à
+    /// `CherryParticle` (`rotSpeed`, `particleRandom`, `spinAcceleration`).
+    fn initial_sprite_state(&mut self, kind: ParticleKind) -> (u8, f32, f32, f32) {
+        if kind == ParticleKind::CherryLeaves {
+            let sprite = (self.next_u32() % 12) as u8;
+            let spin = if self.next_u32() & 1 == 0 {
+                -30.0f32.to_radians()
+            } else {
+                30.0f32.to_radians()
+            };
+            let particle_random = self.next_f32();
+            let spin_accel = if self.next_u32() & 1 == 0 {
+                -5.0f32.to_radians()
+            } else {
+                5.0f32.to_radians()
+            };
+            return (sprite, spin, spin_accel, particle_random);
+        }
+        if kind_picks_random_sprite(kind) {
+            let len = kind_texture_frames(kind).len().max(1);
+            let sprite = (self.next_u32() as usize % len) as u8;
+            return (sprite, 0.0, 0.0, 0.0);
+        }
+        (0, 0.0, 0.0, 0.0)
+    }
+
     pub fn spawn(
         &mut self,
         kind: ParticleKind,
@@ -1570,6 +1621,8 @@ impl ParticleSystem {
                 ParticleKind::DustColorTransition { from, .. } => rgb_to_rgba(from),
                 _ => self.next_particle_color(kind).unwrap_or(spec.color),
             };
+            let (sprite, spin, spin_accel, particle_random) =
+                self.initial_sprite_state(kind);
 
             self.particles.push(Particle {
                 kind,
@@ -1582,6 +1635,11 @@ impl ParticleSystem {
                 color,
                 gravity: spec.gravity,
                 friction: spec.friction,
+                sprite,
+                roll: 0.0,
+                spin,
+                spin_accel,
+                particle_random,
             });
         }
     }
@@ -1634,6 +1692,11 @@ impl ParticleSystem {
             color: [1.0, 1.0, 1.0, 1.0],
             gravity: 0.0,
             friction: DEFAULT_FRICTION,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -1668,6 +1731,11 @@ impl ParticleSystem {
             color: [1.0, 1.0, 1.0, 1.0],
             gravity: 0.0,
             friction: 0.96,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -1692,6 +1760,11 @@ impl ParticleSystem {
             color: [1.0, 1.0, 1.0, 1.0],
             gravity: 0.0,
             friction: 0.96,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -1714,6 +1787,11 @@ impl ParticleSystem {
             color: [f, f, f, 1.0],
             gravity: 0.0,
             friction: DEFAULT_FRICTION,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -1742,6 +1820,11 @@ impl ParticleSystem {
             color: [1.0, 1.0, 1.0, 1.0],
             gravity: 0.0,
             friction: 0.99,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -1879,6 +1962,11 @@ impl ParticleSystem {
             color: [1.0, 1.0, 1.0, 1.0],
             gravity: 1.5,
             friction: DEFAULT_FRICTION,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -1925,6 +2013,11 @@ impl ParticleSystem {
                     color,
                     gravity: spec.gravity,
                     friction: spec.friction,
+                    sprite: 0,
+                    roll: 0.0,
+                    spin: 0.0,
+                    spin_accel: 0.0,
+                    particle_random: 0.0,
                 });
             }
         }
@@ -2003,6 +2096,11 @@ impl ParticleSystem {
                         color,
                         gravity: spec.gravity,
                         friction: spec.friction,
+                        sprite: 0,
+                        roll: 0.0,
+                        spin: 0.0,
+                        spin_accel: 0.0,
+                        particle_random: 0.0,
                     });
                 }
             }
@@ -2036,6 +2134,8 @@ impl ParticleSystem {
             ParticleKind::DustColorTransition { from, .. } => rgb_to_rgba(from),
             _ => self.next_particle_color(kind).unwrap_or(spec.color),
         };
+        let (sprite, spin, spin_accel, particle_random) =
+            self.initial_sprite_state(kind);
         self.particles.push(Particle {
             kind,
             position: pos,
@@ -2047,6 +2147,11 @@ impl ParticleSystem {
             color,
             gravity: spec.gravity,
             friction: spec.friction,
+            sprite,
+            roll: 0.0,
+            spin,
+            spin_accel,
+            particle_random,
         });
     }
 
@@ -2085,6 +2190,11 @@ impl ParticleSystem {
             color,
             gravity: spec.gravity,
             friction: spec.friction,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -2116,6 +2226,11 @@ impl ParticleSystem {
             color,
             gravity: 0.0,
             friction: 0.66,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -2139,6 +2254,11 @@ impl ParticleSystem {
             color: [f, f, f, 1.0],
             gravity: 0.0,
             friction: DEFAULT_FRICTION,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -2171,6 +2291,11 @@ impl ParticleSystem {
             color: [r, g, b, 1.0],
             gravity: 0.0,
             friction: 0.96,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -2203,6 +2328,11 @@ impl ParticleSystem {
             color: rgb_to_rgba(falling_dust_color(block_id)),
             gravity: 0.075,
             friction: DEFAULT_FRICTION,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -2246,6 +2376,11 @@ impl ParticleSystem {
             color: rgb_to_rgba(from),
             gravity: 0.0,
             friction: 0.96,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -2301,6 +2436,11 @@ impl ParticleSystem {
             color: spec.color,
             gravity: spec.gravity,
             friction: spec.friction,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -2346,6 +2486,11 @@ impl ParticleSystem {
                     color,
                     gravity: spec.gravity,
                     friction: spec.friction,
+                    sprite: 0,
+                    roll: 0.0,
+                    spin: 0.0,
+                    spin_accel: 0.0,
+                    particle_random: 0.0,
                 });
             }
         }
@@ -2373,6 +2518,11 @@ impl ParticleSystem {
             color: [f, f, f, 1.0],
             gravity: 0.0,
             friction: DEFAULT_FRICTION,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -2396,6 +2546,11 @@ impl ParticleSystem {
                 color: [1.0, 1.0, 1.0, 1.0],
                 gravity: 0.0,
                 friction: DEFAULT_FRICTION,
+                sprite: 0,
+                roll: 0.0,
+                spin: 0.0,
+                spin_accel: 0.0,
+                particle_random: 0.0,
             });
         } else {
             self.spawn_huge_explosion(center, 1.0);
@@ -2486,6 +2641,11 @@ impl ParticleSystem {
                     ],
                     gravity: 0.0,
                     friction: DEFAULT_FRICTION,
+                    sprite: 0,
+                    roll: 0.0,
+                    spin: 0.0,
+                    spin_accel: 0.0,
+                    particle_random: 0.0,
                 });
             }
         }
@@ -2531,6 +2691,11 @@ impl ParticleSystem {
             ],
             gravity: 0.1,
             friction: 0.91,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         });
     }
 
@@ -2685,6 +2850,11 @@ impl ParticleSystem {
                     color: [f, f, f, 1.0],
                     gravity: 0.0,
                     friction: DEFAULT_FRICTION,
+                    sprite: 0,
+                    roll: 0.0,
+                    spin: 0.0,
+                    spin_accel: 0.0,
+                    particle_random: 0.0,
                 });
             }
         }
@@ -2936,6 +3106,87 @@ impl ParticleSystem {
                         p.velocity.y *= 0.9;
                         p.velocity.z *= 0.95;
                     }
+                    // `BubbleColumnUpParticle.tick` : `super.tick()` puis
+                    // retrait si le bloc courant n'est plus de l'eau
+                    // (`FluidTags.WATER`, bloc waterloggé compris).
+                    ParticleKind::BubbleColumnUp => {
+                        if p.gravity != 0.0 && p.gravity.is_finite() {
+                            p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
+                        }
+                        let on_ground = particle_move(p, world);
+                        p.velocity *= p.friction;
+                        if on_ground {
+                            p.velocity.x *= 0.7;
+                            p.velocity.z *= 0.7;
+                        }
+                        let in_water = match world {
+                            Some(w) => {
+                                let bx = p.position.x.floor() as i32;
+                                let by = p.position.y.floor() as i32;
+                                let bz = p.position.z.floor() as i32;
+                                by >= 0
+                                    && by < crate::world::chunk::CHUNK_SIZE_Y as i32
+                                    && fluid_of_state_or_waterlogged(
+                                        w.get_state_world(bx, by, bz),
+                                    ) == Some(FluidKind::Water)
+                            }
+                            None => true,
+                        };
+                        if !in_water {
+                            p.age = p.max_age;
+                        }
+                    }
+                    // `WaterCurrentDownParticle.tick` : spirale paramétrique
+                    // `xd/zd += 0.6·(cos/sin(angle))`, `*= 0.07`, déplacement
+                    // sans collision (`hasPhysics = false`), retrait hors eau
+                    // ou au sol, puis `angle += 0.08`.
+                    ParticleKind::CurrentDown => {
+                        let angle = (p.age - 1).max(0) as f32 * 0.08;
+                        p.velocity.x += 0.6 * angle.cos();
+                        p.velocity.z += 0.6 * angle.sin();
+                        p.velocity.x *= 0.07;
+                        p.velocity.z *= 0.07;
+                        let on_ground = particle_move(p, world);
+                        let in_water = match world {
+                            Some(w) => {
+                                let bx = p.position.x.floor() as i32;
+                                let by = p.position.y.floor() as i32;
+                                let bz = p.position.z.floor() as i32;
+                                by >= 0
+                                    && by < crate::world::chunk::CHUNK_SIZE_Y as i32
+                                    && fluid_of_state_or_waterlogged(
+                                        w.get_state_world(bx, by, bz),
+                                    ) == Some(FluidKind::Water)
+                            }
+                            None => true,
+                        };
+                        if !in_water || on_ground {
+                            p.age = p.max_age;
+                        }
+                    }
+                    // `CherryParticle.tick` : dérive latérale
+                    // `cos/sin(particleRandom·60°)·2·f^1.25·0.0025`, gravité
+                    // directe `gravity` (7.5e-4), rotation `roll`/`spin`, puis
+                    // retrait au sol ou dès que `xd/zd` est bloqué (âge > 1).
+                    ParticleKind::CherryLeaves => {
+                        let f = p.age.max(0) as f32;
+                        let f1 = (f / 300.0).min(1.0);
+                        let angle = (p.particle_random * 60.0f32).to_radians();
+                        let k = 2.0 * f1.powf(1.25);
+                        p.velocity.x += angle.cos() * k * 0.0025;
+                        p.velocity.z += angle.sin() * k * 0.0025;
+                        p.velocity.y -= p.gravity;
+                        p.spin += p.spin_accel / 20.0;
+                        p.roll += p.spin / 20.0;
+                        let on_ground = particle_move(p, world);
+                        let removed =
+                            on_ground || (p.age > 1 && (p.velocity.x == 0.0 || p.velocity.z == 0.0));
+                        if removed {
+                            p.age = p.max_age;
+                        } else {
+                            p.velocity *= p.friction;
+                        }
+                    }
                     _ => {
                         if p.gravity != 0.0 && p.gravity.is_finite() {
                             p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
@@ -3121,6 +3372,8 @@ impl ParticleSystem {
                 size: (p.size * spec.curve.scale(age01)).max(0.0),
                 color,
                 age01,
+                sprite: p.sprite,
+                roll: p.roll,
             });
         }
         // `VibrationSignalParticle` : rendue comme une particule ordinaire, à
@@ -3133,6 +3386,8 @@ impl ParticleSystem {
                 size: 0.6,
                 color: signal.color,
                 age01: (signal.age.max(0) as f32 / denom).clamp(0.0, 1.0),
+                sprite: 0,
+                roll: 0.0,
             });
         }
     }
@@ -3425,7 +3680,10 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         Flame => &["flame"],
         Lava => &["lava"],
         // `portal.json` : generic_0..generic_7, tiré au hasard par particule.
-        Portal => &["generic_0"],
+        Portal => &[
+            "generic_0", "generic_1", "generic_2", "generic_3", "generic_4", "generic_5",
+            "generic_6", "generic_7",
+        ],
         // `sneeze.json` : generic_7 → generic_0 (`setSpriteFromAge`).
         Sneeze => &[
             "generic_7",
@@ -3445,7 +3703,12 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         Composter => &["glint"],
         AngryVillager => &["angry"],
         // `enchant.json` : sga_a..sga_z, tiré au hasard par particule.
-        Enchantment => &["sga_a"],
+        Enchantment => &[
+            "sga_a", "sga_b", "sga_c", "sga_d", "sga_e", "sga_f", "sga_g", "sga_h",
+            "sga_i", "sga_j", "sga_k", "sga_l", "sga_m", "sga_n", "sga_o", "sga_p",
+            "sga_q", "sga_r", "sga_s", "sga_t", "sga_u", "sga_v", "sga_w", "sga_x",
+            "sga_y", "sga_z",
+        ],
         // `DrippingWater`/`DrippingHoney`/`DrippingObsidianTear` =
         // `DripHangParticle` (suspendu) → drip_hang.
         DrippingWater
@@ -3465,7 +3728,10 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         // `LANDING_LAVA` / `LANDING_HONEY` / `LANDING_OBSIDIAN_TEAR` : drip_land.
         LandingLava | LandingHoney | LandingObsidianTear => &["drip_land"],
         // `reverse_portal.json` / `mycelium.json` : generic_0..7 (pickSprite).
-        ReversePortal | Mycelium => &["generic_0"],
+        ReversePortal | Mycelium => &[
+            "generic_0", "generic_1", "generic_2", "generic_3", "generic_4", "generic_5",
+            "generic_6", "generic_7",
+        ],
         // `bubble_column_up.json` / `current_down.json` : sprite bubble.
         BubbleColumnUp | CurrentDown => &["bubble"],
         // `cherry_leaves.json` : 12 frames cherry_0..cherry_11.
@@ -3646,15 +3912,39 @@ fn item_uv_subrect(
     )
 }
 
-/// Frame courante pour `age01 ∈ [0, 1]` (indexation linéaire, comme
-/// `SpriteSet.get(age, lifetime)`).
-fn kind_texture_name_at(kind: ParticleKind, age01: f32) -> &'static str {
+/// `pickSprite` Vanilla : particules dont la frame est tirée au hasard à la
+/// naissance (`SpriteSet.get(RandomSource)`) au lieu d'animer par l'âge.
+fn kind_picks_random_sprite(kind: ParticleKind) -> bool {
+    matches!(
+        kind,
+        ParticleKind::Portal
+            | ParticleKind::Enchantment
+            | ParticleKind::ReversePortal
+            | ParticleKind::Mycelium
+            | ParticleKind::CherryLeaves
+    )
+}
+
+/// Frame courante pour `age01 ∈ [0, 1]` :
+/// - `pickSprite` : frame tirée à la naissance (`sprite`) ;
+/// - animée (`setSpriteFromAge`) : `SpriteSet.get(age, lifetime)` =
+///   `age * (size - 1) / lifetime` (soit `floor(age01 × (len − 1))`).
+fn kind_texture_name_at_sprite(kind: ParticleKind, age01: f32, sprite: u8) -> &'static str {
     let frames = kind_texture_frames(kind);
     if frames.len() <= 1 {
         return frames[0];
     }
-    let idx = ((age01.clamp(0.0, 1.0) * frames.len() as f32) as usize).min(frames.len() - 1);
+    if kind_picks_random_sprite(kind) {
+        return frames[(sprite as usize) % frames.len()];
+    }
+    let idx = ((age01.clamp(0.0, 1.0) * (frames.len() - 1) as f32) as usize)
+        .min(frames.len() - 1);
     frames[idx]
+}
+
+/// Variante de compatibilité (sans frame tirée à la naissance).
+fn kind_texture_name_at(kind: ParticleKind, age01: f32) -> &'static str {
+    kind_texture_name_at_sprite(kind, age01, 0)
 }
 
 /// Atlas CPU des textures `assets/minecraft/textures/particle/*.png`.
@@ -3777,9 +4067,14 @@ impl ParticleAtlas {
 
     /// UV de la frame courante (`age01`) ; repli sur la première texture
     /// chargée si le PNG est absent.
-    fn uv_at(&self, kind: ParticleKind, age01: f32) -> ([f32; 2], [f32; 2]) {
+    fn uv_at(
+        &self,
+        kind: ParticleKind,
+        age01: f32,
+        sprite: u8,
+    ) -> ([f32; 2], [f32; 2]) {
         self.regions
-            .get(kind_texture_name_at(kind, age01))
+            .get(kind_texture_name_at_sprite(kind, age01, sprite))
             .copied()
             .unwrap_or(self.fallback)
     }
@@ -3993,7 +4288,7 @@ fn fill_particle_instances_core<F, L>(
             ],
             roll: match d.kind {
                 ParticleKind::SculkCharge { roll_bits } => f32::from_bits(roll_bits),
-                _ => 0.0,
+                _ => d.roll,
             },
         };
         // `Item` et `BlockBreak` échantillonnent l'atlas des blocs/items
@@ -4264,7 +4559,7 @@ impl ParticleRenderer {
                     .unwrap_or(self.item_fallback);
                 item_uv_subrect(uv_min, uv_max, u, v)
             }
-            _ => self.atlas.uv_at(d.kind, d.age01),
+            _ => self.atlas.uv_at(d.kind, d.age01, d.sprite),
         }
     }
 
@@ -4422,6 +4717,11 @@ mod tests {
             color: [0.5, 0.5, 0.5, 1.0],
             gravity: 0.0,
             friction: DEFAULT_FRICTION,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
         }
     }
 
@@ -4437,6 +4737,8 @@ mod tests {
                 size: 0.2,
                 color: [1.0, 1.0, 1.0, 1.0],
                 age01: 0.0,
+                sprite: 0,
+                roll: 0.0,
             },
             ParticleRenderData {
                 kind: ParticleKind::Smoke,
@@ -4444,6 +4746,8 @@ mod tests {
                 size: 0.2,
                 color: [1.0, 1.0, 1.0, 1.0],
                 age01: 0.0,
+                sprite: 0,
+                roll: 0.0,
             },
         ];
         let uv = ([0.0f32, 0.0], [1.0f32, 1.0]);
@@ -4489,6 +4793,8 @@ mod tests {
                 size: 0.25,
                 color: [0.2, 0.4, 0.6, 1.5],
                 age01: 0.5,
+                sprite: 0,
+                roll: 0.0,
             });
         }
         for i in 0..20 {
@@ -4498,6 +4804,8 @@ mod tests {
                 size: 0.5,
                 color: [1.0, 1.0, 1.0, -0.2],
                 age01: 0.0,
+                sprite: 0,
+                roll: 0.0,
             });
         }
         let mut normal: Vec<ParticleInstance> = Vec::with_capacity(200);
@@ -5062,9 +5370,14 @@ mod tests {
             kind_texture_name_at(ParticleKind::Smoke, 0.0),
             "generic_7"
         );
+        // `SpriteSet.get(age, lifetime)` : `floor(age01 · (len − 1))`.
         assert_eq!(
-            kind_texture_name_at(ParticleKind::Smoke, 0.99),
+            kind_texture_name_at(ParticleKind::Smoke, 1.0),
             "generic_0"
+        );
+        assert_eq!(
+            kind_texture_name_at(ParticleKind::Smoke, 0.5),
+            "generic_4"
         );
         assert_eq!(
             kind_texture_name_at(ParticleKind::Explosion, 1.0),
@@ -5617,6 +5930,11 @@ mod tests {
                     color: [1.0, 1.0, 1.0, 1.0],
                     gravity: if i % 80 == 0 { 0.0 } else { 0.1 },
                     friction: 0.98,
+                    sprite: 0,
+                    roll: 0.0,
+                    spin: 0.0,
+                    spin_accel: 0.0,
+                    particle_random: 0.0,
                 });
             }
             ps
@@ -6148,6 +6466,8 @@ mod tests {
                 size: 0.4,
                 color: [1.0, 1.0, 1.0, 1.0],
                 age01: 0.0,
+                sprite: 0,
+                roll: 0.0,
             },
             ParticleRenderData {
                 kind: ParticleKind::Smoke,
@@ -6155,6 +6475,8 @@ mod tests {
                 size: 0.2,
                 color: [1.0, 1.0, 1.0, 1.0],
                 age01: 0.0,
+                sprite: 0,
+                roll: 0.0,
             },
         ];
         let mut normal = Vec::new();
@@ -6226,4 +6548,111 @@ mod tests {
         assert!(!particle_move(&mut free, None));
         assert!((free.position.y - 200.85).abs() < 1e-4);
     }
+    /// `pickSprite` : portail, table d'enchantement et mycélium tirent une
+    /// frame au hasard à la naissance ; le mycélium tire son gris 0.2..0.3.
+    #[test]
+    fn pick_sprite_et_couleur_mycelium() {
+        let mut ps = ParticleSystem::new(7);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            ps.spawn(ParticleKind::Portal, v(0.0, 0.0, 0.0), 1, 0.0, 0.0);
+        }
+        for p in &ps.particles {
+            seen.insert(p.sprite);
+        }
+        assert!(seen.len() > 1, "frames de portail variées : {seen:?}");
+        assert!(seen.iter().all(|&s| s < 8));
+        let rd = ps.render_data();
+        assert!(rd.iter().any(|d| {
+            kind_texture_name_at_sprite(d.kind, d.age01, d.sprite) != "generic_0"
+        }));
+        let mut ps2 = ParticleSystem::new(9);
+        for _ in 0..32 {
+            ps2.spawn(ParticleKind::Mycelium, v(0.0, 0.0, 0.0), 1, 0.0, 0.0);
+        }
+        for p in &ps2.particles {
+            assert!((0.2..=0.3).contains(&p.color[0]));
+            assert_eq!(p.color[0], p.color[1]);
+            assert_eq!(p.color[1], p.color[2]);
+        }
+        // `CherryParticle` : frame 0..12, spin ±30°, accélération ±5°.
+        let mut ps3 = ParticleSystem::new(11);
+        ps3.spawn(ParticleKind::CherryLeaves, v(0.0, 0.0, 0.0), 1, 0.0, 0.0);
+        let p = &ps3.particles[0];
+        assert!(p.sprite < 12);
+        assert!((p.spin.abs() - 30.0f32.to_radians()).abs() < 1e-4);
+        assert!((p.spin_accel.abs() - 5.0f32.to_radians()).abs() < 1e-4);
+    }
+
+    /// `BubbleColumnUp` et `CurrentDown` sont retirés hors de l'eau lorsqu'un
+    /// monde est lié ; `CherryLeaves` dérive latéralement et tourne.
+    #[test]
+    fn ticks_dedies_bulle_courant_et_cerisier() {
+        use crate::world::chunk::Chunk;
+        use crate::world::block::default_state;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let world = Arc::new(Mutex::new(World::with_seed(3)));
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(
+            8,
+            300,
+            8,
+            default_state(crate::minecraft_data::id_by_name("water").unwrap()),
+        );
+        world
+            .lock()
+            .unwrap()
+            .chunks
+            .insert((0, 0), Arc::new(Mutex::new(chunk)));
+        bind_world(&world);
+
+        let mut ps = ParticleSystem::new(13);
+        ps.spawn_with_velocity(
+            ParticleKind::BubbleColumnUp,
+            Vector3::new(8.5, 300.5, 8.5),
+            Vector3::new(0.0, 0.008, 0.0),
+        );
+        ps.tick(1);
+        assert_eq!(ps.particles.len(), 1, "toujours dans l'eau");
+        // Sortie de l'eau (position hors du bloc d'eau) → retirée au tick.
+        ps.particles[0].position = Vector3::new(2.5, 300.5, 2.5);
+        ps.tick(1);
+        assert!(ps.particles.is_empty(), "bulle retirée hors de l'eau");
+
+        let mut ps = ParticleSystem::new(14);
+        ps.spawn_with_velocity(
+            ParticleKind::CurrentDown,
+            Vector3::new(8.5, 300.8, 8.5),
+            Vector3::new(0.0, -0.05, 0.0),
+        );
+        ps.tick(1);
+        assert_eq!(ps.particles.len(), 1);
+        let p = &ps.particles[0];
+        // angle initial 0 : `xd = (0 + 0.6·cos 0)·0.07 = 0.042`, `zd = 0`.
+        assert!((p.velocity.x - 0.042).abs() < 1e-5);
+        assert!(p.velocity.z.abs() < 1e-5);
+        assert!((p.velocity.y + 0.05).abs() < 1e-5, "yd constant sans gravité");
+        let mut ps_bad = ParticleSystem::new(15);
+        ps_bad.spawn_with_velocity(
+            ParticleKind::CurrentDown,
+            Vector3::new(2.5, 300.8, 2.5),
+            Vector3::new(0.0, -0.05, 0.0),
+        );
+        ps_bad.tick(1);
+        assert!(ps_bad.particles.is_empty(), "courant retiré hors de l'eau");
+
+        // Cerisier : sans monde, la dérive latérale tourne et le roll évolue.
+        let mut ps = ParticleSystem::new(16);
+        ps.spawn(ParticleKind::CherryLeaves, v(0.0, 64.0, 0.0), 1, 0.0, 0.0);
+        let before_x = ps.particles[0].velocity.x;
+        ps.tick(1);
+        let p = &ps.particles[0];
+        assert!(p.velocity.x != before_x, "dérive latérale appliquée");
+        assert!(p.roll != 0.0, "rotation appliquée");
+        assert!(p.velocity.y < 0.0);
+        let rd = ps.render_data();
+        assert!(rd[0].roll != 0.0);
+        *world_slot().lock().unwrap() = None;
+    }
+
 }

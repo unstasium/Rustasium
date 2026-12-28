@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Rendu particules : ticks dédiés, `pickSprite` et animation exacte des frames
+- **`render/particles.rs`** : `BubbleColumnUp` est retirée hors de l'eau
+  (`FluidTags.WATER`, bloc waterloggé compris) ; `CurrentDown` suit la spirale
+  `xd/zd += 0,6·cos/sin(angle)`, `*= 0,07`, sans collision ni gravité, et
+  disparaît hors eau ou au sol ; `CherryLeaves` applique la dérive latérale
+  `cos/sin(particleRandom·60°)·2·f^1,25·0,0025`, la gravité directe `7,5e-4`,
+  la rotation `rotSpeed`/`spinAcceleration`/`roll` et le retrait au sol ou
+  lorsque `xd`/`zd` est bloqué. Champs `sprite`/`roll`/`spin`/`spin_accel`/
+  `particle_random` sur `Particle`, transmis dans `ParticleRenderData`.
+- **Frames de sprite** : `SpriteSet.get(get(age, lifetime))` exact
+  (`floor(age01 × (len − 1))`) ; `pickSprite` tire une frame à la naissance
+  pour portail (generic 0..7), table d'enchantement (sga_a..sga_z), portail
+  inversé/mycélium (generic 0..7) et pétales de cerisier (cherry 0..11) ;
+  mycélium teinté gris `0,2..0,3` au lieu de `0,25` fixe. `roll` du cerisier
+  appliqué au quad GPU.
+- **Tests** : `pick_sprite_et_couleur_mycelium`,
+  `ticks_dedies_bulle_courant_et_cerisier`, `textures_vanilla_et_animation`
+  et `render::particles::tests` (77 passés, 1 ignoré).
+
 ### Blocs et block entity : événements de niveau 2001/2005 et capteur sculk calibré fidèles
 - **`world/block_entity/dispenser.rs`** : nouveaux points d'émission publics
   `emit_growth_particles(world, pos, count)` (`levelEvent` 1505/2005 via

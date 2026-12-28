@@ -70,10 +70,10 @@
 //   portés (`ParticleKind::FallingDust`/`DustColorTransition`) ; le voisin
 //   « face pleine » est approché par la boîte de collision (`is_face_full`) et
 //   `isCollisionShapeFullBlock` par `is_full_cube` ;
-// - `BubbleColumnUp`/`CurrentDown`/`ReversePortal` utilisent l'intégration
-//   balistique générique (pas de `move()` ni de trajectoire paramétrique) ;
-//   `CherryLeaves` ne simule pas le balancement
-//   latéral ; `Mycelium` garde un gris fixe 0,25 au lieu du tirage 0,2..0,3 ;
+// - `BubbleColumnUp`/`CurrentDown`/`CherryLeaves` ont désormais leurs ticks
+//   dédiés (`ParticleSystem::tick`, cf. `render/particles.rs`) et `Mycelium`
+//   tire son gris 0,2..0,3 ; `ReversePortal` garde sa trajectoire paramétrique
+//   (`x += xd·f`) ;
 // - couleurs `RedStoneWireBlock` quantifiées en u8 (packed RGB) au lieu du
 //   `Vector3f` flottant de `DustParticleOptions`.
 //
