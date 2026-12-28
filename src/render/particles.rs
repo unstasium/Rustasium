@@ -3889,6 +3889,11 @@ pub struct ParticleRenderer {
     /// la première frame pleine) : normales puis éclats d'item.
     normal_scratch: Vec<ParticleInstance>,
     item_scratch: Vec<ParticleInstance>,
+    /// Tampons réutilisés pour la passe d'éclairage groupé
+    /// (`World::get_light_world_batch_into`) : positions des particules puis
+    /// lumière packée dans le même ordre.
+    light_positions_scratch: Vec<(i32, i32, i32)>,
+    light_scratch: Vec<u8>,
 }
 
 /// Remplit les deux listes d'instances (normales puis éclats d'item) à partir
@@ -3899,12 +3904,64 @@ fn fill_particle_instances<F, L>(
     data: &[ParticleRenderData],
     camera: [f32; 3],
     uv_for: F,
-    light_at: L,
+    mut light_at: L,
     normal: &mut Vec<ParticleInstance>,
     items: &mut Vec<ParticleInstance>,
 ) where
     F: Fn(&ParticleRenderData) -> ([f32; 2], [f32; 2]),
-    L: Fn(i32, i32, i32) -> u8,
+    L: FnMut(i32, i32, i32) -> u8,
+{
+    fill_particle_instances_core(
+        data,
+        camera,
+        uv_for,
+        |_, d| {
+            light_at(
+                d.position.x.floor() as i32,
+                d.position.y.floor() as i32,
+                d.position.z.floor() as i32,
+            )
+        },
+        normal,
+        items,
+    );
+}
+
+/// Variante de [`fill_particle_instances`] avec lumières **pré-échantillonnées
+/// en lot** (`World::get_light_world_batch_into`) : `lights[i]` correspond à
+/// `data[i]` (les indices au-delà de `lights` retombent sur `FULL_SKY`).
+#[allow(clippy::too_many_arguments)]
+fn fill_particle_instances_lit<F>(
+    data: &[ParticleRenderData],
+    camera: [f32; 3],
+    uv_for: F,
+    lights: &[u8],
+    normal: &mut Vec<ParticleInstance>,
+    items: &mut Vec<ParticleInstance>,
+) where
+    F: Fn(&ParticleRenderData) -> ([f32; 2], [f32; 2]),
+{
+    fill_particle_instances_core(
+        data,
+        camera,
+        uv_for,
+        |i, _| lights.get(i).copied().unwrap_or(FULL_SKY),
+        normal,
+        items,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_particle_instances_core<F, L>(
+    data: &[ParticleRenderData],
+    camera: [f32; 3],
+    uv_for: F,
+    mut light_for: L,
+    normal: &mut Vec<ParticleInstance>,
+    items: &mut Vec<ParticleInstance>,
+) where
+    F: Fn(&ParticleRenderData) -> ([f32; 2], [f32; 2]),
+    L: FnMut(usize, &ParticleRenderData) -> u8,
 {
     let limit = data.len().min(MAX_PARTICLES);
     if normal.capacity() < limit {
@@ -3913,16 +3970,12 @@ fn fill_particle_instances<F, L>(
     if items.capacity() < limit {
         items.reserve(limit - items.len());
     }
-    for d in data.iter().take(limit) {
+    for (i, d) in data.iter().take(limit).enumerate() {
         let (uv_min, uv_max) = uv_for(d);
         // L'alpha est déjà calculé par `ParticleSystem::render_data`
         // (fondu du feu de camp) : plus de fondu générique inventé.
         let alpha = d.color[3].clamp(0.0, 1.0);
-        let base_light = light_at(
-            d.position.x.floor() as i32,
-            d.position.y.floor() as i32,
-            d.position.z.floor() as i32,
-        );
+        let base_light = light_for(i, d);
         let packed = particle_light_color(d.kind, d.age01, base_light);
         let instance = ParticleInstance {
             position: [
@@ -4165,6 +4218,8 @@ impl ParticleRenderer {
             count: 0,
             atlas,
             normal_scratch: Vec::new(),
+            light_positions_scratch: Vec::new(),
+            light_scratch: Vec::new(),
             item_scratch: Vec::new(),
         }
     }
@@ -4230,21 +4285,40 @@ impl ParticleRenderer {
         let mut items = std::mem::take(&mut self.item_scratch);
         normal.clear();
         items.clear();
-        // Un seul verrou du monde pour échantillonner `get_light_world` de
-        // toutes les particules (`Particle.getLightColor`).
+        // Échantillonnage groupé de la lumière des particules
+        // (`Particle.getLightColor`) : les positions sont rassemblées puis lues
+        // en un seul lot par chunk (`World::get_light_world_batch_into`) au lieu
+        // d'un verrou de chunk par particule (jusqu'à 16 384 par frame).
+        let limit = data.len().min(MAX_PARTICLES);
+        let mut positions = std::mem::take(&mut self.light_positions_scratch);
+        let mut lights = std::mem::take(&mut self.light_scratch);
+        positions.clear();
+        positions.extend(data.iter().take(limit).map(|d| {
+            (
+                d.position.x.floor() as i32,
+                d.position.y.floor() as i32,
+                d.position.z.floor() as i32,
+            )
+        }));
         let bound = bound_world();
         let world_guard = bound.as_ref().and_then(|w| w.lock().ok());
-        fill_particle_instances(
+        match world_guard.as_deref() {
+            Some(world) => world.get_light_world_batch_into(&positions, &mut lights),
+            None => {
+                lights.clear();
+                lights.resize(positions.len(), FULL_SKY);
+            }
+        }
+        fill_particle_instances_lit(
             data,
             camera,
             |d| self.instance_uv(d),
-            |x, y, z| match world_guard.as_ref() {
-                Some(world) => world.get_light_world(x, y, z),
-                None => FULL_SKY,
-            },
+            &lights,
             &mut normal,
             &mut items,
         );
+        self.light_positions_scratch = positions;
+        self.light_scratch = lights;
         self.normal_count = normal.len() as u32;
         self.item_count = items.len() as u32;
         self.count = self.normal_count + self.item_count;
@@ -4349,6 +4423,57 @@ mod tests {
             gravity: 0.0,
             friction: DEFAULT_FRICTION,
         }
+    }
+
+    /// Variante à lumières pré-échantillonnées (`fill_particle_instances_lit`) :
+    /// chaque instance reçoit la lumière de son indice, repli `FULL_SKY` si la
+    /// liste est plus courte que les données.
+    #[test]
+    fn fill_particle_instances_lit_indexe_les_lumieres() {
+        let data = vec![
+            ParticleRenderData {
+                kind: ParticleKind::Flame,
+                position: v(0.0, 0.0, 0.0),
+                size: 0.2,
+                color: [1.0, 1.0, 1.0, 1.0],
+                age01: 0.0,
+            },
+            ParticleRenderData {
+                kind: ParticleKind::Smoke,
+                position: v(1.0, 0.0, 0.0),
+                size: 0.2,
+                color: [1.0, 1.0, 1.0, 1.0],
+                age01: 0.0,
+            },
+        ];
+        let uv = ([0.0f32, 0.0], [1.0f32, 1.0]);
+        let lights = [0x23u8]; // block 3, sky 2 ; la 2e retombe sur FULL_SKY
+        let mut normal = Vec::new();
+        let mut items = Vec::new();
+        fill_particle_instances_lit(
+            &data,
+            [0.0, 0.0, 0.0],
+            |_| uv,
+            &lights,
+            &mut normal,
+            &mut items,
+        );
+        assert_eq!(normal.len(), 2);
+        assert_eq!(normal[0].light, [3.0, 2.0]);
+        assert_eq!(normal[1].light, [0.0, 15.0]);
+        // Même résultat que la variante à closure par position.
+        let mut normal2 = Vec::new();
+        let mut items2 = Vec::new();
+        fill_particle_instances(
+            &data,
+            [0.0, 0.0, 0.0],
+            |_| uv,
+            |x, _, _| if x == 0 { 0x23 } else { FULL_SKY },
+            &mut normal2,
+            &mut items2,
+        );
+        assert_eq!(normal[0].light, normal2[0].light);
+        assert_eq!(normal[1].light, normal2[1].light);
     }
 
     /// `fill_particle_instances` remplit les tampons réutilisés sans

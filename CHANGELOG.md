@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Moteur rendu et physique : éclairage groupé des particules/météo et grille de collision partagée
+- **`world/world.rs`** : `get_light_world_batch` regroupe désormais les
+  positions par chunk dans une `HashMap` (O(n) au lieu d'une recherche linéaire
+  par position) ; nouvelle variante `get_light_world_batch_into(positions, out)`
+  qui réutilise le tampon d'appel (plus d'allocation `Vec<u8>` par frame).
+- **`render/particles.rs`** : `ParticleRenderer::prepare` rassemble les
+  positions des particules (jusqu'à 16 384) et échantillonne leur lumière en
+  **un seul lot** par chunk via `get_light_world_batch_into`, au lieu d'un
+  verrou de chunk par particule. Tampons `light_positions_scratch`/
+  `light_scratch` réutilisés chaque frame. Nouvelle fonction pure
+  `fill_particle_instances_lit` (les tests existants gardent la variante à
+  closure). Tests : nouveau `fill_particle_instances_lit_indexe_les_lumieres`,
+  `render::particles` **73 passés** (1 ignoré).
+- **`render/weather.rs`** : `WeatherRenderer::prepare` pré-échantillonne la
+  lumière de toutes les colonnes de pluie/neige (rayon `rain_radius`) en un lot
+  par chunk avant `build_columns_with_light` ; un seul verrou par chunk touché
+  au lieu d'un par colonne. Tests : `render::weather` **18 passés**.
+- **`physics/collision.rs`** : `sweep_movement_ctx` pré-lit **une seule**
+  grille d'états (union des boîtes des trois axes, `SweepGrid`) au lieu d'un
+  `fill_states_box` par axe (Y, puis horizontal dominant, puis second
+  horizontal) ; repli inchangé au-delà de `SWEEP_GRID_MAX_CELLS`. Bénéficie aux
+  mobs, particules, items au sol, TNT, blocs tombants et wagons. Nouveau test
+  `grille_partagee_equivaut_balayage_par_axe` et benchmark reproductible
+  `bench_balayage_partage_vs_par_axe` (mesuré : **553 ns vs 728 ns** par
+  déplacement, **×1,32**). Tests : `physics::collision` **22 passés** (1 ignoré),
+  `get_light_world_batch_equivaut_get_light_world` vert.
+
 ### Moteur rendu : cache d'ordre des sections sans re-tri ni hachage par frame
 - **`render/mod.rs`** : nouveau compteur `ChunkRenderer::chunk_layout_revision`
   distinct de `chunk_data_revision` ; seule une **disposition** modifiée

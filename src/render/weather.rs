@@ -1379,10 +1379,46 @@ impl WeatherRenderer {
                 }
                 h
             };
-            let mut light_lookup = |x: i32, y: i32, z: i32| -> u8 {
-                world_guard
-                    .as_ref()
-                    .map(|w| w.get_light_world(x, y, z))
+            // Éclairage groupé des colonnes (`LevelRenderer.renderSnowAndRain`
+            // échantillonne `getLightColor` une fois par colonne) : toutes les
+            // positions sont connues avant la construction puis lues en un seul
+            // lot par chunk (`World::get_light_world_batch_into`) au lieu d'un
+            // verrou de chunk par colonne.
+            let mut light_positions: Vec<(i32, i32, i32)> =
+                Vec::with_capacity((2 * radius + 1).max(0) as usize * (2 * radius + 1).max(0) as usize);
+            let cx = camera[0].floor() as i32;
+            let cz = camera[2].floor() as i32;
+            let cam_y = camera[1].floor() as i32;
+            for dz in -radius..=radius {
+                for dx in -radius..=radius {
+                    let x = cx + dx;
+                    let z = cz + dz;
+                    if lookup(x, z) == Precipitation::None {
+                        continue;
+                    }
+                    let ground = height_lookup(x, z);
+                    let light_y = ground.map_or(cam_y, |g| g.max(cam_y));
+                    light_positions.push((x, light_y, z));
+                }
+            }
+            let mut light_values = Vec::new();
+            if let Some(world) = world_guard.as_ref() {
+                world.get_light_world_batch_into(&light_positions, &mut light_values);
+            } else {
+                light_values.resize(
+                    light_positions.len(),
+                    crate::world::chunk::light::FULL_SKY,
+                );
+            }
+            let mut light_map: std::collections::HashMap<(i32, i32), u8> =
+                std::collections::HashMap::with_capacity(light_positions.len());
+            for (&(x, _, z), &light) in light_positions.iter().zip(light_values.iter()) {
+                light_map.insert((x, z), light);
+            }
+            let mut light_lookup = |x: i32, _y: i32, z: i32| -> u8 {
+                light_map
+                    .get(&(x, z))
+                    .copied()
                     .unwrap_or(crate::world::chunk::light::FULL_SKY)
             };
             let (verts, indices, rain_columns, snow_columns) = build_columns_with_light(

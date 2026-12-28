@@ -597,6 +597,58 @@ pub fn sweep_axis(world: &World, aabb: &Aabb, delta: f32, axis: usize) -> f32 {
     sweep_axis_ctx(world, aabb, delta, axis, None)
 }
 
+/// Grille d'états pré-lus (un verrou par chunk touché) partagée par les
+/// balayages d'un même déplacement. Toute case hors grille retombe sur
+/// `World::get_state_world` : le résultat est identique à une lecture voxel.
+struct SweepGrid<'a> {
+    min: [i32; 3],
+    max: [i32; 3],
+    ny: usize,
+    nz: usize,
+    world: &'a World,
+    cells: &'a [u16],
+}
+
+impl SweepGrid<'_> {
+    #[inline]
+    fn get(&self, x: i32, y: i32, z: i32) -> u16 {
+        if x >= self.min[0]
+            && x <= self.max[0]
+            && y >= self.min[1]
+            && y <= self.max[1]
+            && z >= self.min[2]
+            && z <= self.max[2]
+        {
+            let idx = ((x - self.min[0]) as usize * self.ny + (y - self.min[1]) as usize)
+                * self.nz
+                + (z - self.min[2]) as usize;
+            self.cells[idx]
+        } else {
+            self.world.get_state_world(x, y, z)
+        }
+    }
+}
+
+/// Bornes de la grille englobant toutes les boîtes de balayage de `aabb`
+/// déplacée de `delta` (même marge d'un bloc autour que `sweep_axis_ctx`).
+fn sweep_union_bounds(aabb: &Aabb, delta: Vector3<f32>) -> ([i32; 3], [i32; 3], usize) {
+    let amin = [aabb.min.x, aabb.min.y, aabb.min.z];
+    let amax = [aabb.max.x, aabb.max.y, aabb.max.z];
+    let d = [delta.x, delta.y, delta.z];
+    let mut min_b = [0i32; 3];
+    let mut max_b = [0i32; 3];
+    for i in 0..3 {
+        let lo = amin[i] + d[i].min(0.0);
+        let hi = amax[i] + d[i].max(0.0);
+        min_b[i] = (lo - EPSILON).floor() as i32 - 1;
+        max_b[i] = (hi + EPSILON).floor() as i32 + 1;
+    }
+    let nx = (max_b[0] - min_b[0] + 1) as usize;
+    let ny = (max_b[1] - min_b[1] + 1) as usize;
+    let nz = (max_b[2] - min_b[2] + 1) as usize;
+    (min_b, max_b, nx.saturating_mul(ny).saturating_mul(nz))
+}
+
 /// Variante contextuelle de [`sweep_axis`] (formes dépendantes de l'entité,
 /// poudreuse).
 pub fn sweep_axis_ctx(
@@ -636,50 +688,74 @@ pub fn sweep_axis_ctx(
         (hi[1] + EPSILON).floor() as i32 + 1,
         (hi[2] + EPSILON).floor() as i32 + 1,
     ];
-
-    let other: [usize; 2] = match axis {
-        0 => [1, 2],
-        1 => [0, 2],
-        _ => [0, 1],
-    };
-    // Lecture groupée des états de la boîte (un verrou par chunk touché au lieu
-    // d'un hachage + verrou par voxel). Le tampon vit sur la pile : un joueur
-    // tient dans ~80 cellules, très loin du plafond.
     let nx = (max_b[0] - min_b[0] + 1) as usize;
     let ny = (max_b[1] - min_b[1] + 1) as usize;
     let nz = (max_b[2] - min_b[2] + 1) as usize;
     let cells = nx.saturating_mul(ny).saturating_mul(nz);
     let mut grid = [0u16; SWEEP_GRID_MAX_CELLS];
-    let use_grid = cells <= SWEEP_GRID_MAX_CELLS;
-    if use_grid {
+    if cells <= SWEEP_GRID_MAX_CELLS {
         world.fill_states_box(min_b, max_b, &mut grid[..cells]);
+        let sg = SweepGrid {
+            min: min_b,
+            max: max_b,
+            ny,
+            nz,
+            world,
+            cells: &grid[..cells],
+        };
+        sweep_axis_with_states(world, aabb, delta, axis, ctx, Some(&sg))
+    } else {
+        sweep_axis_with_states(world, aabb, delta, axis, ctx, None)
     }
-    let grid_index = |x: i32, y: i32, z: i32| -> usize {
-        ((x - min_b[0]) as usize * ny + (y - min_b[1]) as usize) * nz
-            + (z - min_b[2]) as usize
+}
+
+/// Balayage d'un axe avec une grille d'états déjà pré-lue (ou lecture voxel
+/// par voxel si `None`). Sert à [`sweep_axis_ctx`] et à
+/// [`sweep_movement_ctx`], qui partage une unique grille entre ses axes.
+fn sweep_axis_with_states(
+    world: &World,
+    aabb: &Aabb,
+    delta: f32,
+    axis: usize,
+    ctx: Option<&EntityCollisionContext>,
+    grid: Option<&SweepGrid<'_>>,
+) -> f32 {
+    if delta == 0.0 {
+        return 0.0;
+    }
+    let amin = [aabb.min.x, aabb.min.y, aabb.min.z];
+    let amax = [aabb.max.x, aabb.max.y, aabb.max.z];
+    let mut lo = amin;
+    let mut hi = amax;
+    if delta > 0.0 {
+        hi[axis] += delta;
+    } else {
+        lo[axis] += delta;
+    }
+    let min_b = [
+        (lo[0] - EPSILON).floor() as i32 - 1,
+        (lo[1] - EPSILON).floor() as i32 - 1,
+        (lo[2] - EPSILON).floor() as i32 - 1,
+    ];
+    let max_b = [
+        (hi[0] + EPSILON).floor() as i32 + 1,
+        (hi[1] + EPSILON).floor() as i32 + 1,
+        (hi[2] + EPSILON).floor() as i32 + 1,
+    ];
+    let other: [usize; 2] = match axis {
+        0 => [1, 2],
+        1 => [0, 2],
+        _ => [0, 1],
     };
     let mut d = delta;
     for x in min_b[0]..=max_b[0] {
         for y in min_b[1]..=max_b[1] {
             for z in min_b[2]..=max_b[2] {
                 let origin = [x as f32, y as f32, z as f32];
-                let boxes = if use_grid {
-                    let state = grid[grid_index(x, y, z)];
+                let boxes = if let Some(g) = grid {
+                    let state = g.get(x, y, z);
                     boxes_for_state_ctx(state, y, ctx, |dx, dy, dz| {
-                        let qx = x + dx;
-                        let qy = y + dy;
-                        let qz = z + dz;
-                        if qx >= min_b[0]
-                            && qx <= max_b[0]
-                            && qy >= min_b[1]
-                            && qy <= max_b[1]
-                            && qz >= min_b[2]
-                            && qz <= max_b[2]
-                        {
-                            grid[grid_index(qx, qy, qz)]
-                        } else {
-                            world.get_state_world(qx, qy, qz)
-                        }
+                        g.get(x + dx, y + dy, z + dz)
                     })
                 } else {
                     block_collision_boxes_for_state_at_ctx(world, x, y, z, ctx)
@@ -738,11 +814,42 @@ pub(crate) fn sweep_movement_ctx(
     delta: Vector3<f32>,
     ctx: Option<&EntityCollisionContext>,
 ) -> Vector3<f32> {
+    // Une **seule** grille d'états pré-lue pour les trois axes (au lieu d'un
+    // verrou de chunk par axe) : les boîtes successives restent dans l'AABB
+    // élargie par `delta`. Au-delà du plafond de pile, repli par axe.
+    let (min_b, max_b, cells) = sweep_union_bounds(aabb, delta);
+    let mut grid = [0u16; SWEEP_GRID_MAX_CELLS];
+    let use_shared = cells <= SWEEP_GRID_MAX_CELLS;
+    if use_shared {
+        world.fill_states_box(min_b, max_b, &mut grid[..cells]);
+    }
+    let shared = if use_shared {
+        let ny = (max_b[1] - min_b[1] + 1) as usize;
+        let nz = (max_b[2] - min_b[2] + 1) as usize;
+        Some(SweepGrid {
+            min: min_b,
+            max: max_b,
+            ny,
+            nz,
+            world,
+            cells: &grid[..cells],
+        })
+    } else {
+        None
+    };
+    let sweep = |box_now: &Aabb, d: f32, axis: usize| {
+        if let Some(g) = shared.as_ref() {
+            sweep_axis_with_states(world, box_now, d, axis, ctx, Some(g))
+        } else {
+            sweep_axis_ctx(world, box_now, d, axis, ctx)
+        }
+    };
+
     let mut box_now = *aabb;
 
     // Y
     let dy = if delta.y != 0.0 {
-        sweep_axis_ctx(world, &box_now, delta.y, 1, ctx)
+        sweep(&box_now, delta.y, 1)
     } else {
         0.0
     };
@@ -753,17 +860,17 @@ pub(crate) fn sweep_movement_ctx(
     let mut dx = 0.0;
     let mut dz = 0.0;
     if !x_first && delta.z != 0.0 {
-        dz = sweep_axis_ctx(world, &box_now, delta.z, 2, ctx);
+        dz = sweep(&box_now, delta.z, 2);
         box_now = box_now.offset(Vector3::new(0.0, 0.0, dz));
     }
     if delta.x != 0.0 {
-        dx = sweep_axis_ctx(world, &box_now, delta.x, 0, ctx);
+        dx = sweep(&box_now, delta.x, 0);
         if x_first {
             box_now = box_now.offset(Vector3::new(dx, 0.0, 0.0));
         }
     }
     if x_first && delta.z != 0.0 {
-        dz = sweep_axis_ctx(world, &box_now, delta.z, 2, ctx);
+        dz = sweep(&box_now, delta.z, 2);
     }
 
     Vector3::new(dx, dy, dz)
@@ -1097,6 +1204,107 @@ mod tests {
 
     fn data() {
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
+    }
+
+    /// Grille d'états partagée (`sweep_movement_ctx`) : le déplacement multi-axes
+    /// sur une grille (chunks voisins, obstacle en hauteur, grand delta avec
+    /// repli) donne exactement la même collision que les balayages par axe.
+    #[test]
+    fn grille_partagee_equivaut_balayage_par_axe() {
+        let mut world = flat_world();
+        world.set_block_world(15, 300, 5, BLOCK_STONE);
+        world.set_block_world(16, 301, 5, BLOCK_STONE);
+        world.set_block_world(16, 302, 5, BLOCK_STONE);
+        let cases = [
+            (Aabb::new(Point3::new(14.5, 300.0, 5.5), 0.6, 1.8), Vector3::new(0.8, -0.4, 0.3)),
+            (Aabb::new(Point3::new(14.5, 300.0, 5.5), 0.6, 1.8), Vector3::new(-6.0, 0.0, 5.0)),
+            (Aabb::new(Point3::new(5.5, 300.0, 5.5), 0.2, 0.2), Vector3::new(0.0, -0.15, 0.0)),
+        ];
+        for (aabb, delta) in cases {
+            let got = sweep_movement(&world, &aabb, delta);
+            // Référence : balayage séquentiel Y puis axe horizontal dominant.
+            let mut box_now = aabb;
+            let dy = if delta.y != 0.0 {
+                sweep_axis(&world, &box_now, delta.y, 1)
+            } else {
+                0.0
+            };
+            box_now = box_now.offset(Vector3::new(0.0, dy, 0.0));
+            let x_first = delta.x.abs() >= delta.z.abs();
+            let mut dx = 0.0;
+            let mut dz = 0.0;
+            if !x_first && delta.z != 0.0 {
+                dz = sweep_axis(&world, &box_now, delta.z, 2);
+                box_now = box_now.offset(Vector3::new(0.0, 0.0, dz));
+            }
+            if delta.x != 0.0 {
+                dx = sweep_axis(&world, &box_now, delta.x, 0);
+                if x_first {
+                    box_now = box_now.offset(Vector3::new(dx, 0.0, 0.0));
+                }
+            }
+            if x_first && delta.z != 0.0 {
+                dz = sweep_axis(&world, &box_now, delta.z, 2);
+            }
+            let want = Vector3::new(dx, dy, dz);
+            for i in 0..3 {
+                assert!(
+                    (got[i] - want[i]).abs() < 1e-5,
+                    "delta={delta:?} got={got:?} want={want:?}"
+                );
+            }
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : coût du balayage multi-axes
+    /// (`sweep_movement`, grille d'états unique) contre l'ancien balayage par
+    /// axe (`sweep_axis` × 3 = un verrou de chunk par axe), sur 4 000 petites
+    /// particules et 20 itérations (80 000 déplacements).
+    /// `cargo test --bin minecraft_rs --profile test bench_balayage_partage_vs_par_axe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_balayage_partage_vs_par_axe() {
+        let world = flat_world();
+        let aabb = Aabb::new(Point3::new(5.5, 301.0, 5.5), 0.2, 0.2);
+        let delta = Vector3::new(0.05, -0.08, 0.04);
+        let n = 4_000usize;
+        let mut best_shared = std::time::Duration::MAX;
+        let mut best_axes = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                for i in 0..n {
+                    let mut a = aabb;
+                    a.min.x += (i % 16) as f32;
+                    a.max.x += (i % 16) as f32;
+                    let _ = std::hint::black_box(sweep_movement(&world, &a, delta));
+                }
+            }
+            best_shared = best_shared.min(t.elapsed());
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                for i in 0..n {
+                    let mut a = aabb;
+                    a.min.x += (i % 16) as f32;
+                    a.max.x += (i % 16) as f32;
+                    let dy = sweep_axis(&world, &a, delta.y, 1);
+                    let a2 = a.offset(Vector3::new(0.0, dy, 0.0));
+                    let dx = sweep_axis(&world, &a2, delta.x, 0);
+                    let a3 = a2.offset(Vector3::new(dx, 0.0, 0.0));
+                    let dz = sweep_axis(&world, &a3, delta.z, 2);
+                    let _ = std::hint::black_box(Vector3::new(dx, dy, dz));
+                }
+            }
+            best_axes = best_axes.min(t.elapsed());
+        }
+        eprintln!(
+            "4000×20 balayages : grille partagée {:?} ({:.1} ns/déplacement), par axe {:?} ({:.1} ns/déplacement), gain ×{:.2}",
+            best_shared,
+            best_shared.as_secs_f64() * 1e9 / (n * 20) as f64,
+            best_axes,
+            best_axes.as_secs_f64() * 1e9 / (n * 20) as f64,
+            best_axes.as_secs_f64() / best_shared.as_secs_f64().max(1e-12),
+        );
     }
 
     /// **Ordre Vanilla** : Y puis l'axe horizontal de plus grand |delta|.

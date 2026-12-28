@@ -3317,27 +3317,43 @@ impl World {
 
     /// Variante groupée de [`Self::get_light_world`] pour une liste de
     /// positions (rendu des items/entités/particules) : les positions sont
-    /// regroupées par chunk et chaque chunk n'est verrouillé qu'**une fois**
-    /// au lieu d'un hachage + verrou par position. Résultat dans le même ordre
-    /// que `positions` ; hors bornes verticales ou chunk absent : `FULL_SKY`.
+    /// regroupées par chunk et chaque chunk n'est verrouillé qu'**une seule
+    /// fois** au lieu d'un hachage + verrou par position. Résultat dans le
+    /// même ordre que `positions` ; hors bornes verticales ou chunk absent :
+    /// `FULL_SKY`.
     pub fn get_light_world_batch(&self, positions: &[(i32, i32, i32)]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(positions.len());
+        self.get_light_world_batch_into(positions, &mut out);
+        out
+    }
+
+    /// Variante de [`Self::get_light_world_batch`] qui réutilise `out` (vidé
+    /// puis rempli) : le rendu par frame n'alloue plus de `Vec<u8>` à chaque
+    /// passe (particules, entités, météo).
+    ///
+    /// Regroupement par chunk dans une `HashMap` (O(n) au lieu d'une recherche
+    /// linéaire par position), puis un seul verrou par chunk touché.
+    pub fn get_light_world_batch_into(
+        &self,
+        positions: &[(i32, i32, i32)],
+        out: &mut Vec<u8>,
+    ) {
         use crate::world::chunk::light::FULL_SKY;
-        let mut out = vec![FULL_SKY; positions.len()];
-        let mut groups: Vec<((i32, i32), Vec<(usize, usize, usize, usize)>)> =
-            Vec::new();
+        use std::collections::HashMap;
+        out.clear();
+        out.resize(positions.len(), FULL_SKY);
+        let mut groups: HashMap<(i32, i32), Vec<(usize, usize, usize, usize)>> =
+            HashMap::with_capacity(positions.len().min(256));
         for (index, &(x, y, z)) in positions.iter().enumerate() {
             if y < 0 || y as usize >= CHUNK_SIZE_Y {
                 continue;
             }
             let (chunk_x, lx) = chunk_local_16(x);
             let (chunk_z, lz) = chunk_local_16(z);
-            let key = (chunk_x, chunk_z);
-            let entry = (index, lx as usize, y as usize, lz as usize);
-            if let Some((_, entries)) = groups.iter_mut().find(|(k, _)| *k == key) {
-                entries.push(entry);
-            } else {
-                groups.push((key, vec![entry]));
-            }
+            groups
+                .entry((chunk_x, chunk_z))
+                .or_default()
+                .push((index, lx as usize, y as usize, lz as usize));
         }
         for (key, entries) in groups {
             let Some(chunk_arc) = self.chunks.get(&key) else {
@@ -3350,7 +3366,6 @@ impl World {
                 out[index] = chunk.light_in_bounds(lx, y, lz);
             }
         }
-        out
     }
 
     /// Cellule d'ombre : bloc du dessous (`y - 1`) et lumière packée à `y`,
