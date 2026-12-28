@@ -1,5 +1,44 @@
 ## [Unreleased]
 
+### Moteur pathfinding : `FlyNodeEvaluator` 3D et `FlyingPathNavigation` complète
+- **`entity/pathfinding.rs`** : portage de `FlyNodeEvaluator`, `BlockPathTypes`
+  et du `PathFinder` volant (Minecraft 1.20.1) :
+  - `BlockPathType` (25 variantes) avec la table de malus Vanilla exacte
+    (`BLOCKED -1`, `WATER 8`, `DANGER_FIRE 8`, `DAMAGE_FIRE 16`, …) ;
+  - classification des cellules (`getBlockPathTypeRaw` : air, trappes/
+    nénuphar/grande fougère, poudreuse, cactus/baies, miel, cacao,
+    rosier/flèche, lave, blocs en feu, portes bois/fer ouvertes/fermées,
+    rails, feuilles, clôtures/murets/portails fermés ; tags approchés par
+    noms Prismarine documentés), ajustement au-dessus d'un sol
+    (`OPEN → WALKABLE`), `checkNeighbourBlocks` (danger feu/autre, bord d'eau,
+    dégâts prudents), agrégation de la boîte d'entité
+    `floor(bb+1)` × 3 dimensions (FENCE prioritaire, pire malus, boîte de
+    largeur 1), `evaluateBlockPathType` (`canPassDoors = true`) ;
+  - A* 3D à **26 voisins** dans l'ordre exact du Java (6 cardinaux, 12 arêtes
+    conditionnées aux cardinaux, 8 coins conditionnés aux voisins
+    précédents), `costMalus = max(0, malus) + 1` si `WALKABLE`, distance
+    euclidienne, `h × 1.5` (départ sans le facteur), `walkedDistance < 48`,
+    budgets `MAX_FLY_EXPLORED_NODES` (512) / `_RETRY` (2048), tampons
+    `NodeMap` et liste de voisins réutilisés par thread ;
+  - `FlyingPathNavigation` : ligne de vol libre conservée comme raccourci
+    exact (`can_reach_direction`), sinon recherche 3D puis suivi des nœuds
+    (`getEntityPosAtNode`, `maxDistanceToWaypoint = bbWidth > 0.75 ?
+    bbWidth/2 : 0.75 − bbWidth/2`, `|dy| < 1`), arrêt si introuvable/épuisé ;
+  - surcharges de malus par espèce : perroquet `DANGER_FIRE`/`DAMAGE_FIRE`/
+    `COCOA = -1` (`Parrot` constructeur) ;
+  - **Écarts documentés** : tags approchés par noms, pas de candidats de
+    départ aléatoires, hauteur minimale `0`, raccourci de ligne directe.
+- **Mesure reproductible** (`fly_pathfinding_bench`, ignoré, 4 requêtes × 30
+  tours autour d'un mur x=10..11, y=300..308) : **~1,07 ms/recherche**
+  (2190 nœuds cumulés, varies 0,89–1,07 ms selon charge).
+- **Tests** : `fly_block_path_types_malus_vanilla`,
+  `fly_classification_des_cellules_et_boite_d_entite`,
+  `fly_path_3d_diagonales_et_obstacle`,
+  `flying_path_navigation_suit_le_chemin_3d` ; test existant
+  `ligne_de_vol_libre_et_flying_path_navigation` mis à jour (contournement
+  du mur + cible scellée). Suite `entity::pathfinding` (23 + 2 ignorés),
+  `entity::mob::tests` (274) et `cargo check` verts.
+
 ### Gameplay / moteur : règles de jeu restantes câblées
 - **Conversion des fluides en source** (`world/fluid/sim.rs`, `world/world.rs`,
   `app/frame.rs`) : `FluidKind::can_convert_to_source_with` lit

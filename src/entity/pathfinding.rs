@@ -57,9 +57,18 @@
 //     automatique (0.6) les franchit au suivi direct ; le sommet d'un escalier
 //     reste un nœud (hauteur pleine au-dessus de la marche) ;
 //   - pas de diagonales (4 directions) : chemin Manhattan, lissé ensuite ;
-//   - `FlyingPathNavigation` : pas de `FlyNodeEvaluator` 3D ; cible +
-//     `speedModifier` + vérification de ligne de vol libre
-//     (`can_reach_direction`, port de `GhastMoveControl.canReach`).
+//   - `FlyingPathNavigation` : `FlyNodeEvaluator` 3D porté (`pathfinding::
+//     FlyAccess` / `find_fly_path`) — grille 26 voisins, `BlockPathTypes` et
+//     malus Vanilla, boîte d'entité `floor(width+1)` × `floor(height+1)`,
+//     `checkNeighbourBlocks`, heuristique euclidienne ×1.5, budget borné. La
+//     ligne de vol libre reste un raccourci exact quand elle est dégagée
+//     (`can_reach_direction`, port de `GhastMoveControl.canReach`), sinon le
+//     chemin A* est suivi (`FlyingPathNavigation.java`). Écarts documentés :
+//     les tags `#fences`/`#walls`/`#trapdoors`/`#fire` sont approchés par les
+//     noms Prismarine (`*_fence`, `*_wall`, `*_trapdoor`, `fire`/`soul_fire`)
+//     et le PRNG des candidats de départ du petit mob n'est pas utilisé
+//     (départ = case du mob, écart sans effet pour les mobs volants dont la
+//     taille ≤ 1 passe partout ailleurs).
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -68,11 +77,26 @@ use cgmath::{InnerSpace, Point3, Vector3};
 
 use crate::physics::collision::block_collision_boxes_for_state;
 use crate::physics::{Aabb, EPSILON};
-use crate::world::chunk::{BLOCK_LAVA, BLOCK_WATER};
+use crate::world::block::{
+    block_of_state, is_air_state, is_door, is_wooden_door, property,
+};
+use crate::minecraft_data::block_name;
+use crate::world::chunk::{BLOCK_LAVA, BLOCK_WATER, CHUNK_SIZE_Y};
+use crate::world::fluid::{fluid_of_state_or_waterlogged, FluidKind};
 use crate::world::world::World;
 
 /// Nœuds développés au maximum par recherche (budget A*, « max ~200 »).
 pub const MAX_EXPLORED_NODES: usize = 200;
+/// Budget A* volant (`FlyNodeEvaluator` 3D, 26 voisins) : base et second essai.
+/// Vanilla `PathFinder.maxVisitedNodes = floor(followRange × 16)` (256 pour 16) ;
+/// ces bornes couvrent les murs/détours en 3D sans boucle non bornée.
+pub const MAX_FLY_EXPLORED_NODES: usize = 512;
+pub const MAX_FLY_EXPLORED_NODES_RETRY: usize = 2048;
+/// Distance euclidienne maximale parcourue par un chemin volant (blocs ;
+/// `PathFinder.findPath` `maxDistance`, `FOLLOW_RANGE` 16 par défaut).
+pub const FLY_MAX_PATH_DISTANCE: f32 = 48.0;
+/// Portée d'atteinte par défaut (`FlyingPathNavigation.moveTo` → `createPath(…, 1)`).
+pub const FLY_REACH_RANGE: i32 = 1;
 /// Second essai élargi quand le premier épuise son budget : couvre les détours
 /// réels (mur de 20 blocs ≈ 207 nœuds, couloir en U ≈ 214 — mesuré) tout en
 /// restant borné.
@@ -366,22 +390,818 @@ pub fn can_reach_direction(world: &World, aabb: &Aabb, dir: Vector3<f32>, distan
     true
 }
 
+// ───────────────────── FlyNodeEvaluator 3D (mobs volants) ───────────────────
+//
+// Portage de `net.minecraft.world.level.pathfinder.FlyNodeEvaluator`,
+// `BlockPathTypes` et `PathFinder` (1.20.1) :
+//   · `BlockPathType` reproduit l'énumération Java et sa table de malus
+//     (`BLOCKED -1`, `WATER 8`, `DANGER_FIRE 8`, `DAMAGE_FIRE 16`, …) ;
+//   · `FlyAccess` classe une position via `getBlockPathTypeRaw` +
+//     l'ajustement `OPEN → WALKABLE` au-dessus d'un sol + `checkNeighbourBlocks`
+//     (cactus/baies → `DANGER_OTHER`, feu/lave → `DANGER_FIRE`, eau → `WATER_BORDER`,
+//     rosier/flèche → `DAMAGE_CAUTIOUS`), puis agrège la boîte d'entité
+//     `entityWidth × entityHeight × entityDepth` (`floor(bb + 1)`) comme
+//     `WalkNodeEvaluator.getBlockPathTypes` + `FlyNodeEvaluator.getBlockPathType`
+//     (FENCE prioritaire, pire malus, type négatif immédiat, `OPEN` si boîte
+//     de largeur 1) ;
+//   · `getNeighbors` génère les 26 voisins dans l'ordre exact du Java (6
+//     cardinaux, 12 arêtes conditionnées aux cardinaux ouverts et sans malus
+//     négatif, 8 coins conditionnés aux 6 voisins précédents), avec les mêmes
+//     `hasMalus`/`isOpen` ;
+//   · `findAcceptedNode` : `costMalus = max(0, malus)` + `1` si `WALKABLE` ;
+//   · `PathFinder` : distance euclidienne, `g = g + distance + costMalus`,
+//     `h = distance_euclidienne × 1.5` (départ sans le facteur, comme Java),
+//     `walkedDistance < maxDistance`, coût total borné, atteinte quand
+//     `distanceManhattan(nœud, cible) <= reachRange` ;
+//   · `FlyingPathNavigation` : `setCanPassDoors(true)` (portes ouvertes
+//     franchissables, fermées bloquantes), `canOpenDoors = false`,
+//     `getEntityPosAtNode` = centre `(x + offset, y, z + offset)` avec
+//     `offset = floor(bbWidth + 1) / 2`, avance à `maxDistanceToWaypoint`
+//     (`bbWidth > 0.75 ? bbWidth/2 : 0.75 - bbWidth/2`) et `|dy| < 1`.
+//
+// Écarts documentés : les tags de blocs sont approchés par les noms Prismarine
+// (`*_trapdoor`, `*_fence`, `*_wall`, `*_fence_gate`, `*_leaves`, `*_rail`,
+// `fire`/`soul_fire` ; `minecraft:` retiré), `isCollisionShapeFullBlock` est
+// testé sur la boîte de collision unique `[0,0,0,1,1,1]`, la hauteur minimale
+// du monde est `0` (le moteur n'a pas de sections négatives), les candidats de
+// départ aléatoires de `FlyNodeEvaluator.getStart` ne sont pas nécessaires
+// (le départ est la case du mob). Le raccourci de ligne de vol directe de
+// `FlyingPathNavigation` (`canMoveDirectly`) évite l'A* quand la ligne est
+// dégagée, sans changer la cible (même comportement observable).
+
+/// `net.minecraft.world.level.pathfinder.BlockPathTypes` (1.20.1) : type d'une
+/// cellule de pathfinding et son malus par défaut (`getMalus`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlockPathType {
+    Blocked,
+    Open,
+    Walkable,
+    WalkableDoor,
+    Trapdoor,
+    PowderSnow,
+    DangerPowderSnow,
+    Fence,
+    Lava,
+    Water,
+    WaterBorder,
+    Rail,
+    UnpassableRail,
+    DangerFire,
+    DamageFire,
+    DangerOther,
+    DamageOther,
+    DoorOpen,
+    DoorWoodClosed,
+    DoorIronClosed,
+    Breach,
+    Leaves,
+    StickyHoney,
+    Cocoa,
+    DamageCautious,
+}
+
+impl BlockPathType {
+    /// Ordre de déclaration Java (`EnumSet` itère dans cet ordre).
+    pub const ALL: [BlockPathType; 25] = [
+        BlockPathType::Blocked,
+        BlockPathType::Open,
+        BlockPathType::Walkable,
+        BlockPathType::WalkableDoor,
+        BlockPathType::Trapdoor,
+        BlockPathType::PowderSnow,
+        BlockPathType::DangerPowderSnow,
+        BlockPathType::Fence,
+        BlockPathType::Lava,
+        BlockPathType::Water,
+        BlockPathType::WaterBorder,
+        BlockPathType::Rail,
+        BlockPathType::UnpassableRail,
+        BlockPathType::DangerFire,
+        BlockPathType::DamageFire,
+        BlockPathType::DangerOther,
+        BlockPathType::DamageOther,
+        BlockPathType::DoorOpen,
+        BlockPathType::DoorWoodClosed,
+        BlockPathType::DoorIronClosed,
+        BlockPathType::Breach,
+        BlockPathType::Leaves,
+        BlockPathType::StickyHoney,
+        BlockPathType::Cocoa,
+        BlockPathType::DamageCautious,
+    ];
+
+    /// `BlockPathTypes.getMalus()`.
+    pub const fn malus(self) -> f32 {
+        match self {
+            BlockPathType::Blocked => -1.0,
+            BlockPathType::Open => 0.0,
+            BlockPathType::Walkable => 0.0,
+            BlockPathType::WalkableDoor => 0.0,
+            BlockPathType::Trapdoor => 0.0,
+            BlockPathType::PowderSnow => -1.0,
+            BlockPathType::DangerPowderSnow => 0.0,
+            BlockPathType::Fence => -1.0,
+            BlockPathType::Lava => -1.0,
+            BlockPathType::Water => 8.0,
+            BlockPathType::WaterBorder => 8.0,
+            BlockPathType::Rail => 0.0,
+            BlockPathType::UnpassableRail => -1.0,
+            BlockPathType::DangerFire => 8.0,
+            BlockPathType::DamageFire => 16.0,
+            BlockPathType::DangerOther => 8.0,
+            BlockPathType::DamageOther => -1.0,
+            BlockPathType::DoorOpen => 0.0,
+            BlockPathType::DoorWoodClosed => -1.0,
+            BlockPathType::DoorIronClosed => -1.0,
+            BlockPathType::Breach => 4.0,
+            BlockPathType::Leaves => -1.0,
+            BlockPathType::StickyHoney => 8.0,
+            BlockPathType::Cocoa => 0.0,
+            BlockPathType::DamageCautious => 0.0,
+        }
+    }
+
+    #[inline]
+    const fn bit(self) -> u32 {
+        let mut i = 0;
+        while i < Self::ALL.len() {
+            // Comparaison par discriminant (const) : `ALL` est dans l'ordre.
+            if Self::ALL[i] as u8 == self as u8 {
+                return 1 << i;
+            }
+            i += 1;
+        }
+        0
+    }
+}
+
+/// Surcharges de malus par mob (`Mob.setPathfindingMalus`, ex. Perroquet
+/// `DANGER_FIRE=-1`, `DAMAGE_FIRE=-1`, `COCOA=-1`).
+pub type MalusOverride = (BlockPathType, f32);
+
+fn is_rail_name(name: &str) -> bool {
+    matches!(name, "rail" | "powered_rail" | "detector_rail" | "activator_rail")
+}
+
+fn is_burning_state(state: u16, block: u16, name: &str) -> bool {
+    if block == BLOCK_LAVA {
+        return true;
+    }
+    match name {
+        "fire" | "soul_fire" | "magma_block" | "lava_cauldron" => true,
+        "campfire" | "soul_campfire" => property(state, "lit") != Some("false"),
+        _ => false,
+    }
+}
+
+fn is_full_collision_state(state: u16) -> bool {
+    let boxes = block_collision_boxes_for_state(state);
+    boxes.len() == 1 && boxes[0] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+}
+
+/// Évaluateur paresseux des types de cellules (caches par recherche).
+struct FlyAccess<'a> {
+    world: &'a World,
+    entity_width: i32,
+    entity_height: i32,
+    entity_depth: i32,
+    mob_pos: (i32, i32, i32),
+    states: NodeMap<u16>,
+    raw: NodeMap<BlockPathType>,
+    cells: NodeMap<BlockPathType>,
+    boxed: NodeMap<BlockPathType>,
+    malus_overrides: Vec<MalusOverride>,
+}
+
+impl<'a> FlyAccess<'a> {
+    fn new(
+        world: &'a World,
+        width: f32,
+        height: f32,
+        mob_pos: (i32, i32, i32),
+        malus_overrides: Vec<MalusOverride>,
+    ) -> Self {
+        Self {
+            world,
+            entity_width: (width + 1.0).floor().max(1.0) as i32,
+            entity_height: (height + 1.0).floor().max(1.0) as i32,
+            entity_depth: (width + 1.0).floor().max(1.0) as i32,
+            mob_pos,
+            states: NodeMap::with_capacity(128),
+            raw: NodeMap::with_capacity(128),
+            cells: NodeMap::with_capacity(128),
+            boxed: NodeMap::with_capacity(128),
+            malus_overrides,
+        }
+    }
+
+    fn malus(&self, ty: BlockPathType) -> f32 {
+        for (t, m) in &self.malus_overrides {
+            if *t == ty {
+                return *m;
+            }
+        }
+        ty.malus()
+    }
+
+    #[inline]
+    fn state(&mut self, x: i32, y: i32, z: i32) -> u16 {
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return 0;
+        }
+        let key = Node::new(x, y, z);
+        if let Some(s) = self.states.get(key) {
+            return s;
+        }
+        let s = self.world.get_state_world(x, y, z);
+        self.states.insert(key, s);
+        s
+    }
+
+    /// `WalkNodeEvaluator.getBlockPathTypeRaw` (tags approchés par noms).
+    fn raw_type(&mut self, x: i32, y: i32, z: i32) -> BlockPathType {
+        let key = Node::new(x, y, z);
+        if let Some(t) = self.raw.get(key) {
+            return t;
+        }
+        let t = self.compute_raw_type(x, y, z);
+        self.raw.insert(key, t);
+        t
+    }
+
+    fn compute_raw_type(&mut self, x: i32, y: i32, z: i32) -> BlockPathType {
+        let state = self.state(x, y, z);
+        if is_air_state(state) {
+            return BlockPathType::Open;
+        }
+        let block = block_of_state(state);
+        let name = block_name(block);
+        let name = name.strip_prefix("minecraft:").unwrap_or(name);
+        if name.ends_with("_trapdoor") || name == "lily_pad" || name == "big_dripleaf" {
+            return BlockPathType::Trapdoor;
+        }
+        if name == "powder_snow" {
+            return BlockPathType::PowderSnow;
+        }
+        if name == "cactus" || name == "sweet_berry_bush" {
+            return BlockPathType::DamageOther;
+        }
+        if name == "honey_block" {
+            return BlockPathType::StickyHoney;
+        }
+        if name == "cocoa" {
+            return BlockPathType::Cocoa;
+        }
+        if name == "wither_rose" || name == "pointed_dripstone" {
+            return BlockPathType::DamageCautious;
+        }
+        let fluid = fluid_of_state_or_waterlogged(state);
+        if fluid == Some(FluidKind::Lava) {
+            return BlockPathType::Lava;
+        }
+        if is_burning_state(state, block, name) {
+            return BlockPathType::DamageFire;
+        }
+        if is_door(block) {
+            if property(state, "open") == Some("true") {
+                return BlockPathType::DoorOpen;
+            }
+            return if is_wooden_door(block) {
+                BlockPathType::DoorWoodClosed
+            } else {
+                BlockPathType::DoorIronClosed
+            };
+        }
+        if is_rail_name(name) {
+            return BlockPathType::Rail;
+        }
+        if name.ends_with("_leaves") {
+            return BlockPathType::Leaves;
+        }
+        if name.ends_with("_fence")
+            || name.ends_with("_wall")
+            || (name.ends_with("_fence_gate") && property(state, "open") != Some("true"))
+        {
+            return BlockPathType::Fence;
+        }
+        // `!isPathfindable(LAND)` = `isCollisionShapeFullBlock`.
+        if is_full_collision_state(state) {
+            return BlockPathType::Blocked;
+        }
+        if fluid == Some(FluidKind::Water) {
+            return BlockPathType::Water;
+        }
+        BlockPathType::Open
+    }
+
+    /// `WalkNodeEvaluator.checkNeighbourBlocks` (voisins à dx ou dz non nul,
+    /// dy ∈ -1..=1, la colonne verticale du centre étant exclue comme Java).
+    fn check_neighbour_blocks(&mut self, x: i32, y: i32, z: i32, cur: BlockPathType) -> BlockPathType {
+        for l in -1..=1 {
+            for i1 in -1..=1 {
+                for j1 in -1..=1 {
+                    if l == 0 && j1 == 0 {
+                        continue;
+                    }
+                    let (nx, ny, nz) = (x + l, y + i1, z + j1);
+                    let state = self.state(nx, ny, nz);
+                    let block = block_of_state(state);
+                    let name = block_name(block);
+                    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+                    if name == "cactus" || name == "sweet_berry_bush" {
+                        return BlockPathType::DangerOther;
+                    }
+                    if is_burning_state(state, block, name) {
+                        return BlockPathType::DangerFire;
+                    }
+                    if fluid_of_state_or_waterlogged(state) == Some(FluidKind::Water) {
+                        return BlockPathType::WaterBorder;
+                    }
+                    if name == "wither_rose" || name == "pointed_dripstone" {
+                        return BlockPathType::DamageCautious;
+                    }
+                }
+            }
+        }
+        cur
+    }
+
+    /// `FlyNodeEvaluator.getBlockPathType(BlockGetter, x, y, z)` (4 arguments) :
+    /// ajustement selon la cellule du dessous puis voisinage.
+    fn cell_type(&mut self, x: i32, y: i32, z: i32) -> BlockPathType {
+        let key = Node::new(x, y, z);
+        if let Some(t) = self.cells.get(key) {
+            return t;
+        }
+        let mut t = self.raw_type(x, y, z);
+        if t == BlockPathType::Open && y >= 1 {
+            let below = self.raw_type(x, y - 1, z);
+            if below != BlockPathType::DamageFire && below != BlockPathType::Lava {
+                if below == BlockPathType::DamageOther {
+                    t = BlockPathType::DamageOther;
+                } else if below == BlockPathType::Cocoa {
+                    t = BlockPathType::Cocoa;
+                } else if below == BlockPathType::Fence {
+                    if (x, y, z) != self.mob_pos {
+                        t = BlockPathType::Fence;
+                    }
+                } else if !matches!(
+                    below,
+                    BlockPathType::Walkable | BlockPathType::Open | BlockPathType::Water
+                ) {
+                    t = BlockPathType::Walkable;
+                } else {
+                    t = BlockPathType::Open;
+                }
+            } else {
+                t = BlockPathType::DamageFire;
+            }
+        }
+        if matches!(t, BlockPathType::Walkable | BlockPathType::Open) {
+            t = self.check_neighbour_blocks(x, y, z, t);
+        }
+        self.cells.insert(key, t);
+        t
+    }
+
+    /// `WalkNodeEvaluator.evaluateBlockPathType` avec
+    /// `canPassDoors = true`, `canOpenDoors = false` (`FlyingPathNavigation`).
+    fn evaluate(&mut self, x: i32, y: i32, z: i32, mut t: BlockPathType) -> BlockPathType {
+        // canPassDoors = true (`FlyingPathNavigation.createPathFinder`) : une
+        // porte ouverte (`DoorOpen`) reste franchissable, une fermée garde son
+        // malus négatif. canOpenDoors = false : pas de bascule vers
+        // `WALKABLE_DOOR` (`DOOR_WOOD_CLOSED` reste bloquant).
+        if t == BlockPathType::Rail {
+            let here = self.state(x, y, z);
+            let below = self.state(x, y - 1, z);
+            let name_of = |s: u16| {
+                let n: &'static str = block_name(block_of_state(s));
+                n.strip_prefix("minecraft:").unwrap_or(n)
+            };
+            if !is_rail_name(name_of(here)) && !is_rail_name(name_of(below)) {
+                t = BlockPathType::UnpassableRail;
+            }
+        }
+        t
+    }
+
+    /// `FlyNodeEvaluator.getBlockPathType(BlockGetter, x, y, z, Mob)` (5 args).
+    fn boxed_type(&mut self, x: i32, y: i32, z: i32) -> BlockPathType {
+        let key = Node::new(x, y, z);
+        if let Some(t) = self.boxed.get(key) {
+            return t;
+        }
+        let mut set = 0u32;
+        let mut default = BlockPathType::Blocked;
+        let (ew, eh, ed) = (self.entity_width, self.entity_height, self.entity_depth);
+        for i in 0..ew {
+            for j in 0..eh {
+                for k in 0..ed {
+                    let (cx, cy, cz) = (x + i, y + j, z + k);
+                    let mut t = self.cell_type(cx, cy, cz);
+                    t = self.evaluate(cx, cy, cz, t);
+                    if i == 0 && j == 0 && k == 0 {
+                        default = t;
+                    }
+                    set |= t.bit();
+                }
+            }
+        }
+        let out = if set & BlockPathType::Fence.bit() != 0 {
+            BlockPathType::Fence
+        } else {
+            let mut best = BlockPathType::Blocked;
+            let mut result = None;
+            for t in BlockPathType::ALL {
+                if set & t.bit() == 0 {
+                    continue;
+                }
+                let m = self.malus(t);
+                if m < 0.0 {
+                    result = Some(t);
+                    break;
+                }
+                if m >= self.malus(best) {
+                    best = t;
+                }
+            }
+            match result {
+                Some(t) => t,
+                None => {
+                    if default == BlockPathType::Open
+                        && self.malus(best) == 0.0
+                        && self.entity_width <= 1
+                    {
+                        BlockPathType::Open
+                    } else {
+                        best
+                    }
+                }
+            }
+        };
+        self.boxed.insert(key, out);
+        out
+    }
+
+    /// `FlyNodeEvaluator.findAcceptedNode` : coût du nœud ou `None` si malus < 0.
+    fn accepted(&mut self, x: i32, y: i32, z: i32) -> Option<f32> {
+        let t = self.boxed_type(x, y, z);
+        let f = self.malus(t);
+        if f < 0.0 {
+            return None;
+        }
+        let mut cost = f.max(0.0);
+        if t == BlockPathType::Walkable {
+            cost += 1.0;
+        }
+        Some(cost)
+    }
+}
+
+fn euclid(a: Node, b: Node) -> f32 {
+    let dx = (b.x - a.x) as f32;
+    let dy = (b.y - a.y) as f32;
+    let dz = (b.z - a.z) as f32;
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn fly_is_open(pos: Node, closed: &NodeMap<bool>) -> bool {
+    !closed.get(pos).unwrap_or(false)
+}
+
+/// Les 26 voisins de `FlyNodeEvaluator.getNeighbors` (ordre Java exact) :
+/// remplit `out` de `(nœud, costMalus)` pour chaque voisin ouvert accepté.
+fn fly_neighbors_into(
+    access: &mut FlyAccess<'_>,
+    node: Node,
+    closed: &NodeMap<bool>,
+    out: &mut Vec<(Node, f32)>,
+) {
+    let (x, y, z) = (node.x, node.y, node.z);
+    // 6 cardinaux dans l'ordre : +z, -x, +x, -z, +y, -y.
+    let card_pos = [
+        Node::new(x, y, z + 1),
+        Node::new(x - 1, y, z),
+        Node::new(x + 1, y, z),
+        Node::new(x, y, z - 1),
+        Node::new(x, y + 1, z),
+        Node::new(x, y - 1, z),
+    ];
+    let mut card = [None; 6];
+    for i in 0..6 {
+        card[i] = access.accepted(card_pos[i].x, card_pos[i].y, card_pos[i].z);
+    }
+    let has_malus = |c: Option<f32>| c.map_or(false, |v| v >= 0.0);
+    out.clear();
+    for i in 0..6 {
+        if card[i].is_some() && fly_is_open(card_pos[i], closed) {
+            out.push((card_pos[i], card[i].unwrap()));
+        }
+    }
+    // 12 arêtes : conditions (voisin, cardinal associé).
+    let edges: [(Node, usize, usize); 12] = [
+        (Node::new(x, y + 1, z + 1), 0, 4),
+        (Node::new(x - 1, y + 1, z), 1, 4),
+        (Node::new(x + 1, y + 1, z), 2, 4),
+        (Node::new(x, y + 1, z - 1), 3, 4),
+        (Node::new(x, y - 1, z + 1), 0, 5),
+        (Node::new(x - 1, y - 1, z), 1, 5),
+        (Node::new(x + 1, y - 1, z), 2, 5),
+        (Node::new(x, y - 1, z - 1), 3, 5),
+        (Node::new(x + 1, y, z - 1), 3, 2),
+        (Node::new(x + 1, y, z + 1), 0, 2),
+        (Node::new(x - 1, y, z - 1), 3, 1),
+        (Node::new(x - 1, y, z + 1), 0, 1),
+    ];
+    let mut edge_accepted = [None; 12];
+    for i in 0..12 {
+        let (p, a, b) = edges[i];
+        edge_accepted[i] = access.accepted(p.x, p.y, p.z);
+        if edge_accepted[i].is_some()
+            && fly_is_open(p, closed)
+            && has_malus(card[a])
+            && has_malus(card[b])
+        {
+            out.push((p, edge_accepted[i].unwrap()));
+        }
+    }
+    // 8 coins : node18..node25 du Java (masques de cardinaux et d'arêtes
+    // requis, `hasMalus` sur chaque voisin listé).
+    // cardinaux : 0=+z, 1=-x, 2=+x, 3=-z, 4=+y, 5=-y.
+    // arêtes : 0=+y+z, 1=-x+y, 2=+x+y, 3=+y-z, 4=-y+z, 5=-x-y,
+    //          6=+x-y, 7=-y-z, 8=+x-z, 9=+x+z, 10=-x-z, 11=-x+z.
+    let corner_specs: [(i32, i32, i32, u32, u32); 8] = [
+        // node18 (+x,+y,-z) : node14(8), node3, node2, node4, node9(3), node8(2).
+        (x + 1, y + 1, z - 1, 1 << 2 | 1 << 3 | 1 << 4, 1 << 8 | 1 << 3 | 1 << 2),
+        // node19 (+x,+y,+z) : node15(9), node, node2, node4, node6(0), node8(2).
+        (x + 1, y + 1, z + 1, 1 << 0 | 1 << 2 | 1 << 4, 1 << 9 | 1 << 0 | 1 << 2),
+        // node20 (-x,+y,-z) : node16(10), node3, node1, node4, node9(3), node7(1).
+        (x - 1, y + 1, z - 1, 1 << 1 | 1 << 3 | 1 << 4, 1 << 10 | 1 << 3 | 1 << 1),
+        // node21 (-x,+y,+z) : node17(11), node, node1, node4, node6(0), node7(1).
+        (x - 1, y + 1, z + 1, 1 << 0 | 1 << 1 | 1 << 4, 1 << 11 | 1 << 0 | 1 << 1),
+        // node22 (+x,-y,-z) : node14(8), node3, node2, node5, node13(7), node12(6).
+        (x + 1, y - 1, z - 1, 1 << 2 | 1 << 3 | 1 << 5, 1 << 8 | 1 << 3 | 1 << 7 | 1 << 6),
+        // node23 (+x,-y,+z) : node15(9), node, node2, node5, node10(4), node12(6).
+        (x + 1, y - 1, z + 1, 1 << 0 | 1 << 2 | 1 << 5, 1 << 9 | 1 << 0 | 1 << 4 | 1 << 6),
+        // node24 (-x,-y,-z) : node16(10), node3, node1, node5, node13(7), node11(5).
+        (x - 1, y - 1, z - 1, 1 << 1 | 1 << 3 | 1 << 5, 1 << 10 | 1 << 3 | 1 << 7 | 1 << 5),
+        // node25 (-x,-y,+z) : node17(11), node, node1, node5, node10(4), node11(5).
+        (x - 1, y - 1, z + 1, 1 << 0 | 1 << 1 | 1 << 5, 1 << 11 | 1 << 0 | 1 << 4 | 1 << 5),
+    ];
+    for (cx, cy, cz, cards_mask, edges_mask) in corner_specs {
+        let p = Node::new(cx, cy, cz);
+        let acc = access.accepted(cx, cy, cz);
+        let cards_ok = (0..6).all(|c| cards_mask & (1 << c) == 0 || has_malus(card[c]));
+        let edges_ok =
+            (0..12).all(|e| edges_mask & (1 << e) == 0 || has_malus(edge_accepted[e]));
+        if acc.is_some() && fly_is_open(p, closed) && cards_ok && edges_ok {
+            out.push((p, acc.unwrap()));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FlyNodeInfo {
+    g: f32,
+    walked: f32,
+    parent: Option<Node>,
+}
+
+/// Recherche A* 3D (`FlyNodeEvaluator` + `PathFinder`) : départ et cible sont
+/// des cases de la grille (pieds du mob volant).
+pub fn find_fly_path(
+    world: &World,
+    width: f32,
+    height: f32,
+    mob_pos: [i32; 3],
+    start: Node,
+    goal: Node,
+    reach_range: i32,
+) -> Option<Path> {
+    find_fly_path_with(
+        world,
+        width,
+        height,
+        mob_pos,
+        start,
+        goal,
+        reach_range,
+        &[],
+        FLY_MAX_PATH_DISTANCE,
+    )
+}
+
+/// Variante complète (surcharges de malus par mob, distance maximale).
+pub fn find_fly_path_with(
+    world: &World,
+    width: f32,
+    height: f32,
+    mob_pos: [i32; 3],
+    start: Node,
+    goal: Node,
+    reach_range: i32,
+    malus_overrides: &[MalusOverride],
+    max_distance: f32,
+) -> Option<Path> {
+    let mut access = FlyAccess::new(
+        world,
+        width,
+        height,
+        (mob_pos[0], mob_pos[1], mob_pos[2]),
+        malus_overrides.to_vec(),
+    );
+    if access.accepted(start.x, start.y, start.z).is_none() {
+        return None;
+    }
+    if start.manhattan(goal) <= reach_range {
+        return Some(Path::new(vec![goal]));
+    }
+    let res = SEARCH_SCRATCH.with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            let mut n = Vec::new();
+            return fly_search(
+                &mut access,
+                start,
+                goal,
+                reach_range,
+                max_distance,
+                MAX_FLY_EXPLORED_NODES,
+                &mut a,
+                &mut b,
+                &mut n,
+            )
+            .or_else(|| {
+                fly_search(
+                    &mut access,
+                    start,
+                    goal,
+                    reach_range,
+                    max_distance,
+                    MAX_FLY_EXPLORED_NODES_RETRY,
+                    &mut a,
+                    &mut b,
+                    &mut n,
+                )
+            });
+        };
+        let mut fly_infos = std::mem::take(&mut scratch.fly_infos);
+        let mut fly_closed = std::mem::take(&mut scratch.fly_closed);
+        let mut fly_neighbors = std::mem::take(&mut scratch.fly_neighbors);
+        let mut result = fly_search(
+            &mut access,
+            start,
+            goal,
+            reach_range,
+            max_distance,
+            MAX_FLY_EXPLORED_NODES,
+            &mut fly_infos,
+            &mut fly_closed,
+            &mut fly_neighbors,
+        );
+        if result.is_none() {
+            result = fly_search(
+                &mut access,
+                start,
+                goal,
+                reach_range,
+                max_distance,
+                MAX_FLY_EXPLORED_NODES_RETRY,
+                &mut fly_infos,
+                &mut fly_closed,
+                &mut fly_neighbors,
+            );
+        }
+        scratch.fly_infos = fly_infos;
+        scratch.fly_closed = fly_closed;
+        scratch.fly_neighbors = fly_neighbors;
+        result
+    });
+    res
+}
+
+fn fly_search(
+    access: &mut FlyAccess<'_>,
+    start: Node,
+    goal: Node,
+    reach_range: i32,
+    max_distance: f32,
+    budget: usize,
+    infos_scratch: &mut Vec<Option<(Node, FlyNodeInfo)>>,
+    closed_scratch: &mut Vec<Option<(Node, bool)>>,
+    neighbors_scratch: &mut Vec<(Node, f32)>,
+) -> Option<Path> {
+    let mut infos: NodeMap<FlyNodeInfo> =
+        NodeMap::from_scratch(std::mem::take(infos_scratch), 128);
+    let mut closed: NodeMap<bool> = NodeMap::from_scratch(std::mem::take(closed_scratch), 128);
+    infos.insert(
+        start,
+        FlyNodeInfo {
+            g: 0.0,
+            walked: 0.0,
+            parent: None,
+        },
+    );
+    let mut open: BinaryHeap<OpenEntry> = BinaryHeap::new();
+    open.push(OpenEntry {
+        f: euclid(start, goal),
+        node: start,
+    });
+    let mut explored = 0usize;
+    let result = loop {
+        let Some(OpenEntry { node, .. }) = open.pop() else {
+            break None;
+        };
+        if closed.get(node).unwrap_or(false) {
+            continue;
+        }
+        let Some(info) = infos.get(node) else {
+            continue;
+        };
+        closed.insert(node, true);
+        if node.manhattan(goal) <= reach_range {
+            let mut nodes = Vec::new();
+            let mut cur = node;
+            while let Some(i) = infos.get(cur) {
+                nodes.push(cur);
+                match i.parent {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+            nodes.reverse();
+            if nodes.first().copied() == Some(start) {
+                nodes.remove(0);
+            }
+            if nodes.is_empty() {
+                nodes.push(start);
+            }
+            if nodes.len() > MAX_PATH_NODES {
+                nodes.truncate(MAX_PATH_NODES);
+            }
+            break Some(Path::new(nodes));
+        }
+        explored += 1;
+        if explored > budget {
+            break None;
+        }
+        fly_neighbors_into(access, node, &closed, neighbors_scratch);
+        for &(next, cost_malus) in neighbors_scratch.iter() {
+            let dist = euclid(node, next);
+            let walked = info.walked + dist;
+            if walked >= max_distance {
+                continue;
+            }
+            let ng = info.g + dist + cost_malus;
+            let old_g = infos.get(next).map_or(f32::INFINITY, |i| i.g);
+            if ng + 1.0e-4 < old_g {
+                infos.insert(
+                    next,
+                    FlyNodeInfo {
+                        g: ng,
+                        walked,
+                        parent: Some(node),
+                    },
+                );
+                open.push(OpenEntry {
+                    f: ng + euclid(next, goal) * HEURISTIC_WEIGHT,
+                    node: next,
+                });
+            }
+        }
+    };
+    *infos_scratch = infos.into_scratch();
+    *closed_scratch = closed.into_scratch();
+    result
+}
+
 /// `FlyingPathNavigation` (`FlyingPathNavigation.java`) : navigation des mobs
-/// volants (perroquet, abeille, wither).
+/// volants (perroquet, abeille, allay, wither, phantom…).
 ///
-/// Écart documenté : le `FlyNodeEvaluator` 3D (A* 26 directions sur la grille
-/// de blocs) n'est pas porté ; la navigation simplifiée conserve la cible et
-/// le `speedModifier` de `PathNavigation.moveTo(x, y, z, speed)` et vérifie
-/// que la ligne de vol directe est libre (`can_reach_direction`). Le
-/// déplacement réel est assuré par `FlyingMoveControl` (lacet/`yya`/`zza`,
-/// collisions du balayage moteur) ; en cas de blocage la cible est abandonnée
-/// (le but en choisit une nouvelle, comme `PathNavigation` en échec).
+/// Quand la ligne de vol directe vers la cible est dégagée
+/// (`can_reach_direction`, port de `GhastMoveControl.canReach`), la cible
+/// exacte et le `speedModifier` sont renvoyés (raccourci sans A*). Sinon un
+/// chemin 3D `FlyNodeEvaluator` est calculé (`find_fly_path`, budget
+/// `MAX_FLY_EXPLORED_NODES`/`_RETRY`, distance `FLY_MAX_PATH_DISTANCE`) puis
+/// suivi nœud par nœud (`followThePath` : centre `x+offset, y, z+offset`,
+/// avance à `maxDistanceToWaypoint` et `|dy| < 1`). En cas d'échec (chemin
+/// introuvable ou épuisé), la navigation s'arrête (le but en choisit une
+/// nouvelle, comme Vanilla `moveTo` renvoyant `false`).
 #[derive(Clone, Debug, Default)]
 pub struct FlyingPathNavigation {
     pub target: Option<Vector3<f32>>,
     pub speed_modifier: f32,
-    /// Le chemin courant a été jugé bloqué au tick précédent.
+    /// Le chemin courant a été jugé bloqué/introuvable au tick précédent.
     pub blocked: bool,
+    /// Chemin 3D courant (`None` = ligne directe ou pas de chemin).
+    pub path: Option<Path>,
+    /// Cible de grille du chemin courant.
+    pub path_goal: Option<Node>,
+    /// Compteur de ticks passés sur le nœud courant (garde-fou anti-blocage).
+    pub node_ticks: i32,
+    /// Écarts de malus par espèce (ex. perroquet : feu/cacao = -1).
+    pub malus_overrides: Vec<MalusOverride>,
 }
 
 impl FlyingPathNavigation {
@@ -390,6 +1210,10 @@ impl FlyingPathNavigation {
             target: None,
             speed_modifier: 1.0,
             blocked: false,
+            path: None,
+            path_goal: None,
+            node_ticks: 0,
+            malus_overrides: Vec::new(),
         }
     }
 
@@ -398,12 +1222,18 @@ impl FlyingPathNavigation {
         self.target = Some(target);
         self.speed_modifier = speed_modifier;
         self.blocked = false;
+        self.path = None;
+        self.path_goal = None;
+        self.node_ticks = 0;
     }
 
     /// `PathNavigation.stop()`.
     pub fn stop(&mut self) {
         self.target = None;
         self.blocked = false;
+        self.path = None;
+        self.path_goal = None;
+        self.node_ticks = 0;
     }
 
     /// `PathNavigation.isDone()` (aucune cible active).
@@ -411,9 +1241,8 @@ impl FlyingPathNavigation {
         self.target.is_none()
     }
 
-    /// `FlyingPathNavigation.tick` simplifié : vérifie la ligne de vol directe
-    /// vers la cible depuis `aabb`; retourne `(cible, speedModifier)` si elle
-    /// reste franchissable, sinon arrête la navigation (`None`).
+    /// `FlyingPathNavigation.tick` : renvoie `(position voulue, speedModifier)`
+    /// du `FlyingMoveControl.setWantedPosition`, ou `None` si terminé/arrêté.
     pub fn tick(
         &mut self,
         world: &World,
@@ -429,11 +1258,81 @@ impl FlyingPathNavigation {
         }
         let dir = delta / dist;
         if can_reach_direction(world, aabb, dir, dist.ceil() as i32 + 1) {
-            Some((target, self.speed_modifier))
-        } else {
-            self.stop();
-            None
+            self.path = None;
+            self.path_goal = None;
+            return Some((target, self.speed_modifier));
         }
+        let width = (aabb.max.x - aabb.min.x).max(0.05);
+        let height = (aabb.max.y - aabb.min.y).max(0.05);
+        let start = Node::new(
+            pos.x.floor() as i32,
+            (pos.y + 0.5).floor() as i32,
+            pos.z.floor() as i32,
+        );
+        let goal = Node::new(
+            target.x.floor() as i32,
+            target.y.floor() as i32,
+            target.z.floor() as i32,
+        );
+        if self.path.is_none() || self.path_goal != Some(goal) {
+            let mob_pos = [pos.x.floor() as i32, pos.y.floor() as i32, pos.z.floor() as i32];
+            let path = find_fly_path_with(
+                world,
+                width,
+                height,
+                mob_pos,
+                start,
+                goal,
+                FLY_REACH_RANGE,
+                &self.malus_overrides,
+                FLY_MAX_PATH_DISTANCE,
+            );
+            match path {
+                Some(p) if !p.is_done() => {
+                    self.path = Some(p);
+                    self.path_goal = Some(goal);
+                    self.node_ticks = 0;
+                }
+                _ => {
+                    self.blocked = true;
+                    self.stop();
+                    return None;
+                }
+            }
+        }
+        let offset = ((width + 1.0).floor()) * 0.5;
+        let max_dist = if width > 0.75 {
+            width * 0.5
+        } else {
+            0.75 - width * 0.5
+        };
+        self.node_ticks = self.node_ticks.saturating_add(1);
+        let mut next_pos;
+        loop {
+            let Some(path) = self.path.as_mut() else {
+                self.stop();
+                return None;
+            };
+            let Some(node) = path.current() else {
+                self.stop();
+                return None;
+            };
+            let nx = node.x as f32 + offset;
+            let ny = node.y as f32;
+            let nz = node.z as f32 + offset;
+            let reached = (pos.x - nx).abs() < max_dist
+                && (pos.z - nz).abs() < max_dist
+                && (pos.y - ny).abs() < 1.0;
+            if reached {
+                path.advance();
+                self.node_ticks = 0;
+                continue;
+            }
+            next_pos = Vector3::new(nx, ny, nz);
+            break;
+        }
+        let speed = self.speed_modifier;
+        Some((next_pos, speed))
     }
 }
 
@@ -913,6 +1812,9 @@ struct SearchScratch {
     infos: Vec<Option<(Node, NodeInfo)>>,
     open: Vec<OpenEntry>,
     smooth: Vec<Node>,
+    fly_infos: Vec<Option<(Node, FlyNodeInfo)>>,
+    fly_closed: Vec<Option<(Node, bool)>>,
+    fly_neighbors: Vec<(Node, f32)>,
 }
 
 thread_local! {
@@ -1556,14 +2458,39 @@ mod tests {
             "mur bloquant"
         );
 
+        // Ligne directe bloquée : le `FlyNodeEvaluator` 3D contourne le mur
+        // (au-dessus, y=304) au lieu d'abandonner.
         let mut nav = FlyingPathNavigation::new();
         nav.move_to(to, 1.5);
         assert!(!nav.is_done());
+        let first = nav
+            .tick(&world, &aabb(from), from)
+            .expect("un chemin 3D doit contourner le mur");
+        assert!(!nav.blocked);
+        assert_ne!(first.0, to, "la cible passe par un nœud de contournement");
         assert!(
-            nav.tick(&world, &aabb(from), from).is_none(),
-            "ligne bloquée → navigation arrêtée"
+            nav.path.as_ref().is_some_and(|p| !p.is_empty()),
+            "chemin 3D actif"
         );
-        assert!(nav.is_done());
+        // Cible enfermée dans une coque de pierre : aucun chemin → arrêt.
+        for x in 18..=22 {
+            for y in 303..=307 {
+                for z in 14..=18 {
+                    let shell = x == 18 || x == 22 || y == 303 || y == 307 || z == 14 || z == 18;
+                    if shell {
+                        world.set_block_world(x, y, z, BLOCK_STONE);
+                    }
+                }
+            }
+        }
+        let inside = Vector3::new(20.5, 305.0, 16.5);
+        let mut closed_nav = FlyingPathNavigation::new();
+        closed_nav.move_to(inside, 1.0);
+        assert!(
+            closed_nav.tick(&world, &aabb(Vector3::new(4.5, 305.0, 8.5)), Vector3::new(4.5, 305.0, 8.5)).is_none(),
+            "cible enfermée → pas de chemin"
+        );
+        assert!(closed_nav.is_done());
 
         // Au-dessus du mur : ligne libre, cible et speedModifier conservés.
         let high_from = Vector3::new(4.5, 305.0, 8.5);
@@ -1627,6 +2554,313 @@ mod tests {
             kept.iter().all(|n| n.x < 7) && !kept.iter().any(|n| n.x >= 9),
             "le chemin s'arrête avant le premier nœud à ciel ouvert : {:?}",
             kept
+        );
+    }
+
+    /// `BlockPathTypes` : table de malus Vanilla exacte.
+    #[test]
+    fn fly_block_path_types_malus_vanilla() {
+        let expected: &[(BlockPathType, f32)] = &[
+            (BlockPathType::Blocked, -1.0),
+            (BlockPathType::Open, 0.0),
+            (BlockPathType::Walkable, 0.0),
+            (BlockPathType::WalkableDoor, 0.0),
+            (BlockPathType::Trapdoor, 0.0),
+            (BlockPathType::PowderSnow, -1.0),
+            (BlockPathType::DangerPowderSnow, 0.0),
+            (BlockPathType::Fence, -1.0),
+            (BlockPathType::Lava, -1.0),
+            (BlockPathType::Water, 8.0),
+            (BlockPathType::WaterBorder, 8.0),
+            (BlockPathType::Rail, 0.0),
+            (BlockPathType::UnpassableRail, -1.0),
+            (BlockPathType::DangerFire, 8.0),
+            (BlockPathType::DamageFire, 16.0),
+            (BlockPathType::DangerOther, 8.0),
+            (BlockPathType::DamageOther, -1.0),
+            (BlockPathType::DoorOpen, 0.0),
+            (BlockPathType::DoorWoodClosed, -1.0),
+            (BlockPathType::DoorIronClosed, -1.0),
+            (BlockPathType::Breach, 4.0),
+            (BlockPathType::Leaves, -1.0),
+            (BlockPathType::StickyHoney, 8.0),
+            (BlockPathType::Cocoa, 0.0),
+            (BlockPathType::DamageCautious, 0.0),
+        ];
+        assert_eq!(BlockPathType::ALL.len(), expected.len());
+        for (i, (ty, m)) in expected.iter().enumerate() {
+            assert_eq!(BlockPathType::ALL[i], *ty);
+            assert_eq!(ty.malus(), *m, "{ty:?}");
+        }
+    }
+
+    /// `FlyNodeEvaluator` : classement des cellules (air au-dessus d'un sol,
+    /// eau, lave, feu voisin, clôture, porte, cactus, feuilles), boîte
+    /// d'entité et surcharges de malus (perroquet).
+    #[test]
+    fn fly_classification_des_cellules_et_boite_d_entite() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let id = |name: &str| {
+            crate::world::block::default_state(
+                crate::minecraft_data::id_by_name(name).unwrap_or_else(|| panic!("{name}")),
+            )
+        };
+        let mut world = flat_world();
+        // Sol de pierre déjà à y=299 : la case au-dessus est WALKABLE.
+        let stone_top = {
+            let mut acc = FlyAccess::new(&world, 0.6, 0.9, (0, 0, 0), vec![]);
+            acc.boxed_type(4, 300, 4)
+        };
+        assert_eq!(stone_top, BlockPathType::Walkable);
+        // Air loin du sol : OPEN.
+        let air = {
+            let mut acc = FlyAccess::new(&world, 0.6, 0.9, (0, 0, 0), vec![]);
+            acc.boxed_type(4, 310, 4)
+        };
+        assert_eq!(air, BlockPathType::Open);
+
+        // Blocs spéciaux : eau, lave, clôture, cactus, feuilles, porte.
+        world.set_state_world(12, 300, 4, id("water"));
+        world.set_state_world(24, 300, 4, id("lava"));
+        world.set_state_world(14, 300, 4, id("oak_fence"));
+        world.set_state_world(16, 300, 4, id("cactus"));
+        world.set_state_world(17, 300, 4, id("oak_leaves"));
+        let oak_door = crate::minecraft_data::id_by_name("oak_door").unwrap();
+        let door_state = |open: &str, half: &str| {
+            crate::world::block::state_with(
+                oak_door,
+                &[("half", half), ("facing", "east"), ("open", open)],
+            )
+            .unwrap()
+        };
+        world.set_state_world(18, 300, 4, door_state("false", "lower"));
+        world.set_state_world(18, 301, 4, door_state("false", "upper"));
+        world.set_state_world(21, 300, 4, id("fire"));
+        let mut acc = FlyAccess::new(&world, 0.6, 0.9, (0, 0, 0), vec![]);
+        assert_eq!(acc.boxed_type(12, 300, 4), BlockPathType::Water);
+        assert_eq!(acc.boxed_type(24, 300, 4), BlockPathType::Lava);
+        assert_eq!(acc.boxed_type(14, 300, 4), BlockPathType::Fence);
+        assert_eq!(acc.boxed_type(16, 300, 4), BlockPathType::DamageOther);
+        assert_eq!(acc.boxed_type(17, 300, 4), BlockPathType::Leaves);
+        assert_eq!(acc.boxed_type(18, 300, 4), BlockPathType::DoorWoodClosed);
+        // Feu : la case du feu est DAMAGE_FIRE (16 de malus), la case voisine
+        // au-dessus du sol est DANGER_FIRE (8) via checkNeighbourBlocks.
+        assert_eq!(acc.boxed_type(21, 300, 4), BlockPathType::DamageFire);
+        assert_eq!(acc.boxed_type(20, 300, 4), BlockPathType::DangerFire);
+        // Porte ouverte : franchissable (canPassDoors = true).
+        world.set_state_world(18, 300, 4, door_state("true", "lower"));
+        world.set_state_world(18, 301, 4, door_state("true", "upper"));
+        let mut acc = FlyAccess::new(&world, 0.6, 0.9, (0, 0, 0), vec![]);
+        assert_eq!(acc.boxed_type(18, 300, 4), BlockPathType::DoorOpen);
+        // Boîte large (width 2 → 3×1×3 cases) : les obstacles voisins bloquent.
+        world.set_state_world(13, 300, 5, id("stone"));
+        let mut narrow = FlyAccess::new(&world, 0.6, 0.9, (0, 0, 0), vec![]);
+        assert!(narrow.accepted(11, 300, 4).is_some(), "air libre");
+        let mut wide = FlyAccess::new(&world, 2.0, 0.9, (0, 0, 0), vec![]);
+        assert!(
+            wide.accepted(11, 300, 4).is_none(),
+            "la boîte large (3×3) touche la pierre voisine"
+        );
+        // Surcharge perroquet : DAMAGE_FIRE = -1.
+        let mut parrot = FlyAccess::new(
+            &world,
+            0.6,
+            0.9,
+            (0, 0, 0),
+            vec![
+                (BlockPathType::DangerFire, -1.0),
+                (BlockPathType::DamageFire, -1.0),
+                (BlockPathType::Cocoa, -1.0),
+            ],
+        );
+        assert!(parrot.accepted(21, 300, 4).is_none(), "feu interdit au perroquet");
+    }
+
+    /// A* volant 26 voisins : pas diagonaux en 3D, contournement d'un obstacle,
+    /// distance bornée et cible enfermée sans chemin.
+    #[test]
+    fn fly_path_3d_diagonales_et_obstacle() {
+        let world = flat_world();
+        let start = Node::new(2, 308, 2);
+        let goal = Node::new(6, 311, 6);
+        let path = find_fly_path(&world, 0.6, 0.9, [2, 308, 2], start, goal, 0)
+            .expect("chemin diagonal en air libre");
+        assert_eq!(path.last(), Some(goal));
+        assert!(
+            path.len() <= 6,
+            "les diagonales 3D réduisent le nombre de nœuds : {:?}",
+            path.nodes
+        );
+        let mut prev = start;
+        let mut all_three = false;
+        for n in &path.nodes {
+            assert!(
+                (n.x - prev.x).abs() <= 1
+                    && (n.y - prev.y).abs() <= 1
+                    && (n.z - prev.z).abs() <= 1,
+                "pas de 26 voisins : {prev:?} → {n:?}"
+            );
+            if n.x != prev.x && n.y != prev.y && n.z != prev.z {
+                all_three = true;
+            }
+            prev = *n;
+        }
+        assert!(all_three, "au moins un pas diagonal 3D : {:?}", path.nodes);
+
+        // Mur vertical épais x=10..11, y=300..=308, z=0..=31 : contournement
+        // au-dessus ou par le côté, jamais à travers.
+        let mut world = flat_world();
+        for x in 10..=11 {
+            for y in 300..=308 {
+                for z in 0..32 {
+                    world.set_block_world(x, y, z, BLOCK_STONE);
+                }
+            }
+        }
+        let s = Node::new(4, 304, 8);
+        let g = Node::new(16, 304, 8);
+        let path = find_fly_path(&world, 0.6, 0.9, [4, 304, 8], s, g, 0)
+            .expect("contournement du mur en 3D");
+        assert_eq!(path.last(), Some(g));
+        for n in &path.nodes {
+            assert!(
+                !(10..=11).contains(&n.x) || n.y >= 309,
+                "aucun nœud dans le mur : {n:?} ({:?})",
+                path.nodes
+            );
+        }
+        assert!(
+            path.nodes.iter().any(|n| n.y >= 309),
+            "le chemin passe au-dessus du mur : {:?}",
+            path.nodes
+        );
+
+        // Distance maximale : une traversée de 60 blocs est refusée.
+        let far = Node::new(2 + 60, 308, 2);
+        assert!(
+            find_fly_path_with(
+                &world,
+                0.6,
+                0.9,
+                [2, 308, 2],
+                start,
+                far,
+                0,
+                &[],
+                FLY_MAX_PATH_DISTANCE,
+            )
+            .is_none(),
+            "au-delà de FLY_MAX_PATH_DISTANCE"
+        );
+
+        // Coque scellée de pierre autour du but : aucun chemin.
+        let mut world = flat_world();
+        for x in 18..=22 {
+            for y in 303..=307 {
+                for z in 14..=18 {
+                    if x == 18 || x == 22 || y == 303 || y == 307 || z == 14 || z == 18 {
+                        world.set_block_world(x, y, z, BLOCK_STONE);
+                    }
+                }
+            }
+        }
+        assert!(
+            find_fly_path(
+                &world,
+                0.6,
+                0.9,
+                [4, 305, 8],
+                Node::new(4, 305, 8),
+                Node::new(20, 305, 16),
+                0,
+            )
+            .is_none(),
+            "but scellé : pas de chemin"
+        );
+    }
+
+    /// `FlyingPathNavigation` : calcule un chemin 3D autour d'un mur, le suit
+    /// nœud par nœud et atteint la cible ; la coque scellée arrête la nav.
+    #[test]
+    fn flying_path_navigation_suit_le_chemin_3d() {
+        let mut world = flat_world();
+        for y in 300..=303 {
+            for z in 0..32 {
+                world.set_block_world(10, y, z, BLOCK_STONE);
+            }
+        }
+        let start = Vector3::new(4.5, 302.0, 8.5);
+        let goal = Vector3::new(16.5, 302.0, 8.5);
+        let mut nav = FlyingPathNavigation::new();
+        nav.move_to(goal, 1.0);
+        let mut pos = start;
+        let mut steps = 0;
+        while steps < 400 {
+            let aabb = Aabb::new(Point3::new(pos.x, pos.y, pos.z), 0.9, 0.9);
+            let Some((target, speed)) = nav.tick(&world, &aabb, pos) else {
+                break;
+            };
+            assert_eq!(speed, 1.0);
+            let delta = target - pos;
+            let dist = delta.magnitude();
+            if dist < 0.05 {
+                break;
+            }
+            let step = 0.4_f32.min(dist);
+            pos += delta / dist * step;
+            steps += 1;
+        }
+        assert!(steps < 400, "la navigation doit aboutir");
+        assert!(
+            (pos - goal).magnitude() < 2.0,
+            "arrivé près de la cible : {pos:?} vs {goal:?}"
+        );
+        assert!(!nav.blocked, "chemin trouvé");
+    }
+
+    /// Mesure reproductible du coût A* volant (`#[ignore]`, comme
+    /// `pathfinding_bench`). Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test fly_pathfinding_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn fly_pathfinding_bench() {
+        use std::time::Instant;
+        let mut world = flat_world();
+        for x in 10..=11 {
+            for y in 300..=308 {
+                for z in 0..32 {
+                    world.set_block_world(x, y, z, BLOCK_STONE);
+                }
+            }
+        }
+        let queries = [
+            (Node::new(4, 304, 8), Node::new(16, 304, 8)),
+            (Node::new(4, 304, 4), Node::new(16, 304, 26)),
+            (Node::new(4, 310, 8), Node::new(16, 302, 8)),
+            (Node::new(4, 302, 2), Node::new(16, 306, 28)),
+        ];
+        for &(a, b) in &queries {
+            let p = find_fly_path(&world, 0.6, 0.9, [a.x, a.y, a.z], a, b, 1)
+                .expect("chemin volant du banc");
+            assert!(p.last().is_some_and(|n| n.manhattan(b) <= 1));
+        }
+        let rounds = 30usize;
+        let start_t = Instant::now();
+        let mut nodes = 0usize;
+        for _ in 0..rounds {
+            for &(a, b) in &queries {
+                if let Some(p) = find_fly_path(&world, 0.6, 0.9, [a.x, a.y, a.z], a, b, 1) {
+                    nodes += p.nodes.len();
+                }
+            }
+        }
+        let elapsed = start_t.elapsed();
+        let total = rounds * queries.len();
+        println!(
+            "[fly_pathfinding_bench] {total} recherches 3D : {:.3} ms/recherche ({:.2} ms total), {} nœuds",
+            elapsed.as_secs_f64() * 1000.0 / total as f64,
+            elapsed.as_secs_f64() * 1000.0,
+            nodes
         );
     }
 

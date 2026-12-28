@@ -132,11 +132,11 @@
 //     false`, abeille `20, true`, wither `10, false`), `FlyingMob.travel` sans
 //     gravité (Ghast, Phantom), `GhastMoveControl`, `PhantomMoveControl`,
 //     `VexMoveControl` (`noPhysics`, `noGravity`) et `Bat.customServerAiStep`
-//     (`Mob::tick_bat`) ; `FlyingPathNavigation` simplifiée (ligne de vol
-//     libre) et `HoverRandomPos`/`AirAndWaterRandomPos`/`LandRandomPos` dans
-//     `ai/behaviors.rs`. `EnderDragon` reste dans `entity/boss.rs` ; le
-//     `FlyNodeEvaluator` 3D n'est pas porté (les buts volants vérifient la
-//     ligne directe, cf. `pathfinding.rs`) ;
+//     (`Mob::tick_bat`) ; `FlyingPathNavigation` (ligne de vol libre ou
+//     chemin 3D `FlyNodeEvaluator` : 26 voisins, `BlockPathTypes`/malus,
+//     `pathfinding.rs`) et `HoverRandomPos`/`AirAndWaterRandomPos`/
+//     `LandRandomPos` dans `ai/behaviors.rs`. `EnderDragon` reste dans
+//     `entity/boss.rs` ;
 //   - **inter-entités** (V1) : le ciblage (`targetSelector`, `EntityView`)
 //     et `AvoidEntityGoal` généralisé (`behaviors::avoid_specs`) sont portés ;
 //     portés : projectiles vers cible mob (`arrow_from_mob_at`/

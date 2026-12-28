@@ -28,9 +28,10 @@
 //     sans gravité, friction 0.91 sur les 3 axes ; `GhastMoveControl`
 //     (impulsion 0.1 + `canReach`), `PhantomMoveControl` (approche 0.2),
 //     `VexMoveControl` (`noPhysics`, `noGravity`), `Bat.customServerAiStep`
-//     + `Bat.tick` (repos/vol) ; `FlyingPathNavigation` simplifiée (ligne de
-//     vol libre) et `HoverRandomPos`/`AirAndWaterRandomPos`/`LandRandomPos`
-//     dans `ai::behaviors`.
+//     + `Bat.tick` (repos/vol) ; `FlyingPathNavigation` (ligne de vol libre
+//     ou chemin 3D `FlyNodeEvaluator`, `pathfinding.rs`) et
+//     `HoverRandomPos`/`AirAndWaterRandomPos`/`LandRandomPos` dans
+//     `ai::behaviors`.
 //
 // IA (V0) : les buts de chaque espèce sont la table `entity::ai::goals_for`
 // (liste de `registerGoals()` 1.20.1, priorités Vanilla, buts non portables
@@ -118,8 +119,9 @@
 // `app::mobs::tick_bosses` reconstruit sa vitesse Vanilla depuis l'âge
 // (`BossProjectileRuntime` n'a pas de champ vélocité), l'inertie aquatique
 // 0.8 n'est pas modélisée et le recentrage du nuage ne teste que le joueur ;
-// **vol** : `FlyingPathNavigation` ne porte pas le `FlyNodeEvaluator` 3D (cible
-// + `speedModifier` + ligne de vol libre, `pathfinding.rs`) ; friction de bloc
+// **vol** : `FlyingPathNavigation` porte le `FlyNodeEvaluator` 3D
+// (`pathfinding.rs` : A* 26 voisins, `BlockPathTypes`/malus, suivi de nœuds)
+// avec raccourci de ligne de vol libre ; friction de bloc
 // constante 0.6 (pas de friction par bloc) ; branche eau/lave de
 // `apply_flying_control_physics` simplifiée ; `Ghast`/`Phantom`
 // `checkFallDamage` vide (les autres
@@ -4843,8 +4845,9 @@ pub struct Mob {
     /// et wither (`10, false`) ; configuration par défaut inutilisée pour les
     /// autres espèces (`FlyingMoveControl.java`, constructeurs des mobs).
     pub flying_control: FlyingMoveControl,
-    /// `FlyingPathNavigation` simplifiée (cible + `speedModifier`, cf.
-    /// `pathfinding.rs`) pour les buts volants (perroquet, wither).
+    /// `FlyingPathNavigation` (`pathfinding.rs`) : cible + `speedModifier`,
+    /// ligne de vol libre ou chemin 3D `FlyNodeEvaluator` (26 voisins) pour
+    /// les buts volants (perroquet, abeille, allay, wither…).
     pub fly_nav: super::pathfinding::FlyingPathNavigation,
     /// `Mob.canPickUpLoot()` (1.20.1) : capacité de ramasser/porter (espèces
     /// déterministes ; les tirages aléatoires zombie/squelette restent un
@@ -7865,7 +7868,18 @@ impl Mob {
             bee,
             bat,
             flying_control,
-            fly_nav: super::pathfinding::FlyingPathNavigation::new(),
+            fly_nav: {
+                let mut nav = super::pathfinding::FlyingPathNavigation::new();
+                // `Parrot` constructeur : DANGER_FIRE/DAMAGE_FIRE/COCOA = -1.
+                if kind == MobKind::Parrot {
+                    nav.malus_overrides = vec![
+                        (super::pathfinding::BlockPathType::DangerFire, -1.0),
+                        (super::pathfinding::BlockPathType::DamageFire, -1.0),
+                        (super::pathfinding::BlockPathType::Cocoa, -1.0),
+                    ];
+                }
+                nav
+            },
             can_pick_up_loot: matches!(
                 kind,
                 MobKind::Pillager
@@ -31412,9 +31426,9 @@ impl Mob {
         }
     }
 
-    /// `FlyingPathNavigation.tick` simplifiée : pousse la cible de `fly_nav`
-    /// dans `FlyingMoveControl.setWantedPosition` (`FlyPathNavigation` →
-    /// `MoveControl`, FlyingPathNavigation.java:53-77).
+    /// `FlyingPathNavigation.tick` : pousse la cible de `fly_nav` (ligne
+    /// directe dégagée ou nœud du chemin 3D) dans
+    /// `FlyingMoveControl.setWantedPosition` (`FlyingPathNavigation.java:53-77`).
     fn tick_flying_navigation(&mut self, world: &World) {
         let aabb = self.aabb();
         if let Some((target, speed_modifier)) = self.fly_nav.tick(world, &aabb, self.position) {
