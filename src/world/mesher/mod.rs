@@ -193,6 +193,27 @@ impl GreedyMesher {
         sy: u8,
         seed: Option<u64>,
     ) -> GreedyMesh {
+        let tints = ChunkBiomeTints::new(chunk, seed.map(|s| s as i64));
+        Self::mesh_section_with_tints(chunk, nb, sy, &tints)
+    }
+
+    /// Maille une section avec des teintes de biome déjà résolues (partagées
+    /// entre plusieurs sections d'une même colonne par l'`AsyncMesher`).
+    pub fn mesh_section_with_borders_and_tints(
+        chunk: &Chunk,
+        nb: &NeighborBorders,
+        sy: u8,
+        tints: &ChunkBiomeTints,
+    ) -> GreedyMesh {
+        Self::mesh_section_with_tints(chunk, nb, sy, tints)
+    }
+
+    fn mesh_section_with_tints(
+        chunk: &Chunk,
+        nb: &NeighborBorders,
+        sy: u8,
+        tints: &ChunkBiomeTints,
+    ) -> GreedyMesh {
         let start = sy as usize * SECTION_SIZE;
         let end = (start + SECTION_SIZE).min(CHUNK_SIZE_Y);
         let origin = [
@@ -210,7 +231,9 @@ impl GreedyMesher {
             return MeshBuffers::new(origin).finish();
         }
         let (scan_start, scan_end) = section_scan_range(sy as usize);
-        Self::mesh_range_with_seed(chunk, nb, seed, scan_start, scan_end, start, end)
+        Self::mesh_range_with_tints(
+            chunk, nb, scan_start, scan_end, start, end, tints,
+        )
     }
 
     /// Référence de bench (tests uniquement) : maillage d'une section **sans**
@@ -277,6 +300,21 @@ impl GreedyMesher {
         nb: &NeighborBorders,
         sy_first: usize,
     ) -> Vec<(u8, GreedyMesh)> {
+        let tints = ChunkBiomeTints::new(chunk, world_seed().map(|s| s as i64));
+        Self::mesh_window_with_borders_and_tints(chunk, nb, sy_first, &tints)
+    }
+
+    /// Comme [`Self::mesh_window_with_borders`], avec des teintes de biome
+    /// déjà créées pour la colonne : l'`AsyncMesher` en construit **une** par
+    /// chunk et la partage entre toutes ses fenêtres de runs (au lieu de
+    /// recréer un `ChunkBiomeTints` par fenêtre, qui refaisait les palettes
+    /// Java et les résolutions de colonnes à chaque fois).
+    pub fn mesh_window_with_borders_and_tints(
+        chunk: &Chunk,
+        nb: &NeighborBorders,
+        sy_first: usize,
+        tints: &ChunkBiomeTints,
+    ) -> Vec<(u8, GreedyMesh)> {
         let total_sections = CHUNK_SIZE_Y / SECTION_SIZE;
         if sy_first >= total_sections {
             return Vec::new();
@@ -294,8 +332,7 @@ impl GreedyMesher {
                 .map(|sy| (sy as u8, MeshBuffers::new(origin_of(sy)).finish()))
                 .collect();
         }
-        let tints = ChunkBiomeTints::new(chunk, world_seed().map(|s| s as i64));
-        Self::mesh_window_sections(chunk, nb, sy_first, count, &tints)
+        Self::mesh_window_sections(chunk, nb, sy_first, count, tints)
             .into_iter()
             .map(|(sy, mesh)| {
                 let mesh = mesh.unwrap_or_else(|| {
@@ -946,6 +983,108 @@ mod tests {
         assert_eq!(checked, CHUNK_SIZE_Y / SECTION_SIZE);
         // Fenêtre au-delà de la hauteur : vide.
         assert!(GreedyMesher::mesh_window_with_borders(&chunk, &nb, 999).is_empty());
+    }
+
+    /// Les teintes partagées (`mesh_window_with_borders_and_tints`) donnent
+    /// exactement les mêmes meshes que des teintes recréées par fenêtre, y
+    /// compris avec des surcharges `/fillbiome` (cache global court-circuité).
+    #[test]
+    fn fenetres_avec_teintes_partagees_identiques_par_fenetre() {
+        data();
+        let mut world = World::with_seed(123);
+        let arc = world.get_or_create_chunk(0, 0);
+        let mut chunk = arc.lock().unwrap();
+        for y in 20..100 {
+            chunk.set_block(3, y, 4, crate::world::chunk::BLOCK_STONE);
+        }
+        chunk.set_block(4, 64, 4, crate::world::chunk::BLOCK_OAK_LOG);
+        chunk.set_block(5, 70, 4, crate::world::chunk::BLOCK_WATER);
+        chunk.set_biome_override_local(0, 0, 0, Some(crate::world::gen::biome::BiomeId(1)));
+        let nb = NeighborBorders::default();
+        let tints = ChunkBiomeTints::new(&chunk, Some(123));
+        for first in (0..CHUNK_SIZE_Y / SECTION_SIZE).step_by(RUN_SECTIONS) {
+            let shared =
+                GreedyMesher::mesh_window_with_borders_and_tints(&chunk, &nb, first, &tints);
+            let fresh = GreedyMesher::mesh_window_with_borders(&chunk, &nb, first);
+            assert_eq!(shared.len(), fresh.len());
+            for ((sy_a, a), (sy_b, b)) in shared.into_iter().zip(fresh) {
+                assert_eq!(sy_a, sy_b);
+                assert_eq!(a.opaque_vertices, b.opaque_vertices, "sommets {sy_a}");
+                assert_eq!(a.opaque_indices, b.opaque_indices, "indices {sy_a}");
+                assert_eq!(a.transparent_vertices, b.transparent_vertices, "eau {sy_a}");
+                assert_eq!(a.transparent_indices, b.transparent_indices, "indices eau {sy_a}");
+            }
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : teintes recréées par fenêtre
+    /// contre une seule instance de teintes partagée par colonne (chemin
+    /// `AsyncMesher`), sur 16 chunks avec surcharge de biome (cache global
+    /// désactivé).
+    /// `cargo test --bin minecraft_rs --profile test bench_fenetres_teintes_partagees -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_fenetres_teintes_partagees() {
+        use std::time::Instant;
+        data();
+        let mut world = World::with_seed(42);
+        let nb = NeighborBorders::default();
+        let mut chunks = Vec::new();
+        for cx in -2..2 {
+            for cz in -2..2 {
+                let arc = world.get_or_create_chunk(cx, cz);
+                {
+                    let mut c = arc.lock().unwrap();
+                    c.set_biome_override_local(
+                        0,
+                        0,
+                        0,
+                        Some(crate::world::gen::biome::BiomeId(1)),
+                    );
+                }
+                chunks.push(arc);
+            }
+        }
+        let guards: Vec<_> = chunks.iter().map(|arc| arc.lock().unwrap()).collect();
+        let mut best_old = std::time::Duration::MAX;
+        let mut best_new = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let mut q_old = 0usize;
+            for chunk in &guards {
+                for first in (0..CHUNK_SIZE_Y / SECTION_SIZE).step_by(RUN_SECTIONS) {
+                    for (_, mesh) in GreedyMesher::mesh_window_with_borders(chunk, &nb, first) {
+                        q_old += mesh.quad_count;
+                    }
+                }
+            }
+            let e = t.elapsed();
+            if e < best_old {
+                best_old = e;
+            }
+            let t = Instant::now();
+            let mut q_new = 0usize;
+            let seed = crate::world::mesher::world_seed().map(|s| s as i64);
+            for chunk in &guards {
+                let tints = ChunkBiomeTints::new(chunk, seed);
+                for first in (0..CHUNK_SIZE_Y / SECTION_SIZE).step_by(RUN_SECTIONS) {
+                    for (_, mesh) in GreedyMesher::mesh_window_with_borders_and_tints(
+                        chunk, &nb, first, &tints,
+                    ) {
+                        q_new += mesh.quad_count;
+                    }
+                }
+            }
+            let e = t.elapsed();
+            if e < best_new {
+                best_new = e;
+            }
+            assert_eq!(q_old, q_new);
+        }
+        println!(
+            "bench fenetres teintes : 16 colonnes — par fenêtre {best_old:?}, partagées {best_new:?}, gain ×{:.2}",
+            best_old.as_secs_f64() / best_new.as_secs_f64().max(1e-9)
+        );
     }
 
     /// **Mesure reproductible** (`#[ignore]`) : maillage des 24 sections de 16

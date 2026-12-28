@@ -4594,18 +4594,29 @@ impl AsyncMesher {
                         }
                         let mut meshes: Vec<Option<GreedyMesh>> =
                             (0..keys.len()).map(|_| None).collect();
+                        // Une seule instance de teintes de biome par colonne,
+                        // partagée entre toutes ses fenêtres de runs (et les
+                        // sections isolées d'une même édition groupée).
+                        let tints = crate::world::mesher::ChunkBiomeTints::new(
+                            &chunk,
+                            crate::world::mesher::world_seed().map(|s| s as i64),
+                        );
                         for (first, indices) in windows {
                             if indices.len() == 1 {
                                 let key = &keys[indices[0]];
                                 meshes[indices[0]] = Some(
-                                    GreedyMesher::mesh_section_with_borders(&chunk, nb, key.sy),
+                                    GreedyMesher::mesh_section_with_borders_and_tints(
+                                        &chunk, nb, key.sy, &tints,
+                                    ),
                                 );
                             } else {
                                 let requested: Vec<u8> =
                                     indices.iter().map(|&i| keys[i].sy).collect();
-                                for (sy, mesh) in GreedyMesher::mesh_window_with_borders(
-                                    &chunk, nb, first,
-                                ) {
+                                for (sy, mesh) in
+                                    GreedyMesher::mesh_window_with_borders_and_tints(
+                                        &chunk, nb, first, &tints,
+                                    )
+                                {
                                     if let Some(pos) =
                                         requested.iter().position(|&r| r == sy)
                                     {

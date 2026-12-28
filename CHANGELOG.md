@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur mesher asynchrone : teintes de biome partagées par colonne
+- **`world/mesher/mod.rs`** : nouveaux `mesh_section_with_borders_and_tints`
+  et `mesh_window_with_borders_and_tints` qui acceptent un `ChunkBiomeTints`
+  déjà construit ; les variantes historiques (`mesh_window_with_borders`,
+  `mesh_section_with_borders`) délèguent avec une instance par appel et
+  produisent exactement les mêmes meshes.
+- **`world/world.rs` (`AsyncMesher`)** : le worker construit **une** instance
+  de `ChunkBiomeTints` par colonne et la partage entre toutes ses fenêtres de
+  runs et sections isolées, au lieu d'en recréer une par fenêtre (qui
+  reconstruisait les palettes Java et les résolutions de colonnes à chaque
+  fenêtre, surtout avec des surcharges `/fillbiome` où le cache global est
+  court-circuité).
+- **Mesure reproductible** (`#[ignore]`) :
+  `bench_fenetres_teintes_partagees` (16 colonnes avec surcharge de biome,
+  meilleur sur 3) : **45,82 ms → 45,00 ms** (×1,02) ; gain structurel : une
+  seule instance de teintes et mémo de biomes par colonne au lieu de 6.
+- **Tests** : `fenetres_avec_teintes_partagees_identiques_par_fenetre` (égalité
+  stricte sommets/indices opaques et eau pour toutes les fenêtres, avec
+  surcharge de biome).
+
 ### Moteur mesher : états de bordure exacts pour le maillage et les fluides
 - **`world/mesher/greedy.rs`** : `MeshCtx::state` et `state_and_block` lisent
   désormais les snapshots **par état** des bordures de chunks
