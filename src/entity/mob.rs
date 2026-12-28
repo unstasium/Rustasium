@@ -4679,7 +4679,13 @@ pub struct Mob {
     pub patrol_target: Option<[i32; 3]>,
     /// Le dernier coup porté à ce mob vient du joueur (`Raider.die` exige
     /// `DamageSource.getEntity() instanceof Player` pour appliquer Bad Omen).
+    /// Miroir de `LivingEntity.lastHurtByPlayer != null`, borné par
+    /// `hurt_by_player_time` (`lastHurtByPlayerTime` = 100 ticks).
     pub hurt_by_player: bool,
+    /// `LivingEntity.lastHurtByPlayerTime` (décompté par `baseTick`, 100
+    /// ticks après le dernier coup du joueur ; `hurt_by_player` retombe à
+    /// `false` à expiration). Transitoire (non persisté, comme Vanilla).
+    pub hurt_by_player_time: i32,
     /// Dernière provenance de dégâts effectivement appliquée
     /// (`DamageSource` simplifié) — lue par le contexte de butin (éclair →
     /// bol de la tortue).
@@ -7674,6 +7680,7 @@ impl Mob {
             patrolling: false,
             patrol_target: None,
             hurt_by_player: false,
+            hurt_by_player_time: 0,
             last_damage_kind: DamageKind::Generic,
             last_attacker_kind: None,
             last_frog_variant: None,
@@ -10384,6 +10391,13 @@ impl Mob {
         true
     }
 
+    /// `LivingEntity.hurt` (l.1109-1110) : un coup direct du joueur arme
+    /// `lastHurtByPlayerTime = 100` et `lastHurtByPlayer = joueur`.
+    pub fn mark_hurt_by_player(&mut self) {
+        self.hurt_by_player = true;
+        self.hurt_by_player_time = 100;
+    }
+
     /// Dégâts infligés par le joueur : mémorise le crédit de mise à mort
     /// (`LivingEntity.getLastHurtByPlayer` / `DamageSource.getEntity()`),
     /// utilisé par `Raider.die` pour appliquer Bad Omen au capitaine.
@@ -10396,7 +10410,7 @@ impl Mob {
         {
             return false;
         }
-        self.hurt_by_player = true;
+        self.mark_hurt_by_player();
         let applied =
             self.hurt_kind_sourced(amount, DamageKind::Player, None, None, false);
         if applied {
@@ -10841,6 +10855,16 @@ impl Mob {
         // à 24 000 ticks, conversion en grenouille (variante du biome courant).
         if self.kind == MobKind::Tadpole && !self.is_dead() && self.tick_tadpole_growth(world) {
             return None;
+        }
+        // `LivingEntity.baseTick` (l.406-410) : `if (lastHurtByPlayerTime > 0)
+        // --lastHurtByPlayerTime; else lastHurtByPlayer = null`. Le crédit
+        // joueur (`hurt_by_player`, utilisé par `killed_by_player`/Looting,
+        // Bad Omen, catalyseur sculk) expire donc 100 ticks après le coup.
+        if self.hurt_by_player_time > 0 {
+            self.hurt_by_player_time -= 1;
+            if self.hurt_by_player_time == 0 {
+                self.hurt_by_player = false;
+            }
         }
         // `LivingEntity.baseTick` : oubli de `lastHurtByMob` après 100 ticks
         // (`tickCount - lastHurtByMobTimestamp > 100`).
@@ -44112,6 +44136,52 @@ mod brain_v3_tests {
             a.liked_player = true;
         }
         assert!(!allay.hurt_from_explosion(5.0, Some(TntOwner::Player)));
+    }
+
+    /// `LivingEntity.lastHurtByPlayerTime` : le crédit joueur expire après
+    /// 100 ticks (`baseTick`) ; un coup de mob ne le prolonge pas et un
+    /// nouveau coup du joueur le réarme.
+    #[test]
+    fn credit_joueur_expire_apres_100_ticks() {
+        let mut world = flat_world();
+        let mut zombie = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
+        zombie.ai.clear_goals();
+        zombie.health = 100.0;
+        assert!(zombie.hurt_from_player(1.0));
+        assert!(zombie.hurt_by_player);
+        assert_eq!(zombie.hurt_by_player_time, 100);
+        for _ in 0..99 {
+            zombie.tick(&mut world, None);
+        }
+        assert!(zombie.hurt_by_player, "encore crédité après 99 ticks");
+        assert_eq!(zombie.hurt_by_player_time, 1);
+        zombie.tick(&mut world, None);
+        assert!(!zombie.hurt_by_player, "expiré après 100 ticks");
+        assert_eq!(zombie.hurt_by_player_time, 0);
+
+        // Coup de mob : aucun crédit joueur.
+        zombie.health = 100.0;
+        assert!(zombie.hurt_from_mob(1.0, MobKind::Skeleton));
+        assert!(!zombie.hurt_by_player);
+
+        // Nouveau coup du joueur : timer réarmé à 100, puis un coup de mob
+        // au tick 50 ne le prolonge pas et n'efface pas le crédit en cours.
+        zombie.invulnerable_time = 0;
+        zombie.hurt_time = 0;
+        assert!(zombie.hurt_from_player(1.0));
+        for _ in 0..50 {
+            zombie.tick(&mut world, None);
+        }
+        assert!(zombie.hurt_by_player);
+        let remaining = zombie.hurt_by_player_time;
+        zombie.health = 100.0;
+        assert!(zombie.hurt_from_mob(1.0, MobKind::Skeleton));
+        assert_eq!(zombie.hurt_by_player_time, remaining);
+        assert!(zombie.hurt_by_player);
+        for _ in 0..remaining {
+            zombie.tick(&mut world, None);
+        }
+        assert!(!zombie.hurt_by_player);
     }
 
     #[test]

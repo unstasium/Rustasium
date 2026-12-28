@@ -3495,8 +3495,54 @@ impl App {
         for impact in &potion_impacts {
             if impact.water {
                 if let Some((block_pos, normal)) = impact.block {
+                    let mut douse_fx: Vec<DouseEffect> = Vec::new();
                     if let Ok(mut world) = world_arc.lock() {
-                        douse_fire_area(&mut world, block_pos, normal);
+                        douse_fire_area(
+                            &mut world,
+                            block_pos,
+                            normal,
+                            &mut potion_rng,
+                            &mut douse_fx,
+                        );
+                    }
+                    for fx in douse_fx {
+                        match fx {
+                            DouseEffect::Sound {
+                                name,
+                                pos,
+                                volume,
+                                pitch,
+                            } => {
+                                if let Some(a) = &mut self.audio {
+                                    a.play_named(
+                                        name,
+                                        crate::audio::SoundCategory::Blocks,
+                                        pos,
+                                        volume,
+                                        pitch,
+                                    );
+                                }
+                            }
+                            DouseEffect::CampfireDowse { pos, signal } => {
+                                if let Some(renderer) = &mut self.renderer {
+                                    crate::render::particles_ambient::spawn_campfire_dowse(
+                                        renderer.particles_mut(),
+                                        &mut potion_rng,
+                                        pos,
+                                        signal,
+                                    );
+                                }
+                            }
+                            DouseEffect::CandleSmoke { pos, velocity } => {
+                                if let Some(renderer) = &mut self.renderer {
+                                    renderer.particles_mut().spawn_with_velocity(
+                                        crate::render::particles::ParticleKind::Smoke,
+                                        Vector3::new(pos[0], pos[1], pos[2]),
+                                        Vector3::new(velocity[0], velocity[1], velocity[2]),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 if impact.player_extinguish {
@@ -9783,26 +9829,62 @@ fn point_segment_distance_sq(
     (p - (a + ab * t)).magnitude2()
 }
 
+/// Effets différés de `ThrownPotion.dowseFire` (son, fumée, particules de
+/// `CampfireBlock.dowse`/`AbstractCandleBlock.extinguish`) collectés pendant
+/// la mutation du monde puis émis hors verrou par `update_projectiles`.
+pub(crate) enum DouseEffect {
+    Sound {
+        name: &'static str,
+        pos: [f32; 3],
+        volume: f32,
+        pitch: f32,
+    },
+    CampfireDowse {
+        pos: (i32, i32, i32),
+        signal: bool,
+    },
+    CandleSmoke {
+        pos: [f32; 3],
+        velocity: [f32; 3],
+    },
+}
+
 /// `ThrownPotion.onHitBlock` → `dowseFire` (l.194-206) : le bloc devant la
 /// face, son opposé et les quatre voisins horizontaux. Le moteur éteint `fire`
-/// / `soul_fire` (suppression du bloc) et les feux de camp/bougies allumés
-/// (`lit = false`). Le son Vanilla `block.fire.extinguish` (événement 1009)
-/// n'est pas émis : écart documenté.
-fn douse_fire_area(world: &mut World, block_pos: (i32, i32, i32), normal: (i32, i32, i32)) {
+/// / `soul_fire` (suppression du bloc), les bougies (`lit = false` +
+/// `AbstractCandleBlock.extinguish` : fumée aux offsets, son
+/// `block.candle.extinguish` 1,0/1,0, `GameEvent.BLOCK_CHANGE`) et les feux de
+/// camp (`lit = false`, `CampfireBlock.dowse` : `levelEvent(1009)` →
+/// `block.fire.extinguish` 0,5 / `2,6 ± 0,8`, 20 gerbes de fumée, `dowse()` du
+/// block entity et `GameEvent.BLOCK_CHANGE`).
+pub(crate) fn douse_fire_area(
+    world: &mut World,
+    block_pos: (i32, i32, i32),
+    normal: (i32, i32, i32),
+    rng: &mut u32,
+    fx: &mut Vec<DouseEffect>,
+) {
     let front = (block_pos.0 + normal.0, block_pos.1 + normal.1, block_pos.2 + normal.2);
-    douse_fire_at(world, front);
+    douse_fire_at(world, front, rng, fx);
     douse_fire_at(
         world,
         (front.0 - normal.0, front.1 - normal.1, front.2 - normal.2),
+        rng,
+        fx,
     );
     for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-        douse_fire_at(world, (front.0 + dx, front.1, front.2 + dz));
+        douse_fire_at(world, (front.0 + dx, front.1, front.2 + dz), rng, fx);
     }
 }
 
 /// `ThrownPotion.dowseFire` : `BlockTags.FIRE` → retrait ; bougie/feu de camp
-/// allumés → `lit = false`.
-fn douse_fire_at(world: &mut World, pos: (i32, i32, i32)) {
+/// allumés → extinction fidèle (voir [`DouseEffect`]).
+fn douse_fire_at(
+    world: &mut World,
+    pos: (i32, i32, i32),
+    rng: &mut u32,
+    fx: &mut Vec<DouseEffect>,
+) {
     let state = world.get_state_world(pos.0, pos.1, pos.2);
     let block = crate::world::block::block_of_state(state);
     let name = crate::minecraft_data::block_name(block);
@@ -9815,11 +9897,66 @@ fn douse_fire_at(world: &mut World, pos: (i32, i32, i32)) {
         || name == "candle_cake"
         || name.ends_with("_candle_cake");
     let is_campfire = name == "campfire" || name == "soul_campfire";
-    if (is_candle || is_campfire)
-        && crate::world::block::property(state, "lit") == Some("true")
+    if !(is_candle || is_campfire)
+        || crate::world::block::property(state, "lit") != Some("true")
     {
+        return;
+    }
+    if is_campfire {
+        let signal = crate::world::block::property(state, "signal_fire") == Some("true");
+        let pitch = 2.6 + (crate::entity::rand01(rng) - crate::entity::rand01(rng)) * 0.8;
+        fx.push(DouseEffect::Sound {
+            name: "block.fire.extinguish",
+            pos: [pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5],
+            volume: 0.5,
+            pitch,
+        });
+        fx.push(DouseEffect::CampfireDowse { pos, signal });
+        // `CampfireBlock.dowse` → `CampfireBlockEntity.dowse()`.
+        let mut taken = crate::world::block_entity::take(pos);
+        if let Some(crate::world::block_entity::BlockEntity::Campfire(mut c)) = taken.take() {
+            c.dowse();
+            crate::world::block_entity::store(
+                pos,
+                crate::world::block_entity::BlockEntity::Campfire(c),
+            );
+        }
         if let Some(unlit) = crate::world::block::state_with_over(state, &[("lit", "false")]) {
             world.set_state_world(pos.0, pos.1, pos.2, unlit);
+            crate::world::game_event::emit(
+                world,
+                crate::world::game_event::GameEvent::BlockChange,
+                [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5],
+                crate::world::game_event::GameEventContext::new(false, Some(unlit)),
+            );
+        }
+    } else {
+        // `AbstractCandleBlock.extinguish` : `setLit(false)`, fumée aux
+        // offsets `PARTICLE_OFFSETS`, son `block.candle.extinguish` (1,0/1,0),
+        // puis `GameEvent.BLOCK_CHANGE`.
+        let offsets: Vec<[f32; 3]> =
+            crate::render::particles_ambient::candle_offsets_for_block(name, state)
+                .to_vec();
+        if let Some(unlit) = crate::world::block::state_with_over(state, &[("lit", "false")]) {
+            world.set_state_world(pos.0, pos.1, pos.2, unlit);
+            for off in offsets {
+                fx.push(DouseEffect::CandleSmoke {
+                    pos: [pos.0 as f32 + off[0], pos.1 as f32 + off[1], pos.2 as f32 + off[2]],
+                    velocity: [0.0, 0.1, 0.0],
+                });
+            }
+            fx.push(DouseEffect::Sound {
+                name: "block.candle.extinguish",
+                pos: [pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5],
+                volume: 1.0,
+                pitch: 1.0,
+            });
+            crate::world::game_event::emit(
+                world,
+                crate::world::game_event::GameEvent::BlockChange,
+                [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5],
+                crate::world::game_event::GameEventContext::new(false, Some(unlit)),
+            );
         }
     }
 }
@@ -13824,10 +13961,69 @@ mod tests {
 
         // Impact sur la face supérieure du bloc (5,299,5) : le feu devant est
         // en (5,300,5) et le feu de camp en (6,300,5) est horizontal.
-        douse_fire_area(&mut world, (5, 299, 5), (0, 1, 0));
+        let mut rng = 0x5EEDu32;
+        let mut fx = Vec::new();
+        douse_fire_area(&mut world, (5, 299, 5), (0, 1, 0), &mut rng, &mut fx);
         assert_eq!(world.get_block_world(5, 300, 5), crate::world::chunk::BLOCK_AIR);
         let after = world.get_state_world(6, 300, 5);
         assert_eq!(crate::world::block::property(after, "lit"), Some("false"));
+        // `CampfireBlock.dowse` : son `block.fire.extinguish` 0,5 / 2,6±0,8,
+        // 20 gerbes de fumée et `GameEvent.BLOCK_CHANGE`.
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            DouseEffect::Sound {
+                name: "block.fire.extinguish",
+                volume,
+                pitch,
+                ..
+            } if (*volume - 0.5).abs() < 1e-6 && (1.8..=3.4).contains(pitch)
+        )));
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            DouseEffect::CampfireDowse { pos, signal } if *pos == (6, 300, 5) && !*signal
+        )));
+        assert!(world.vibration_log.iter().any(|(_, ev, _)| {
+            *ev == crate::world::game_event::GameEvent::BlockChange
+        }));
+    }
+
+    /// `AbstractCandleBlock.extinguish` : fumée aux offsets de la bougie, son
+    /// `block.candle.extinguish` (1,0/1,0) et `BLOCK_CHANGE` ; le feu et la
+    /// bougie non allumée ne produisent rien.
+    #[test]
+    fn eau_eteint_bougie_avec_son_et_fumee() {
+        let app = flat_app();
+        let candle = crate::minecraft_data::id_by_name("candle").unwrap();
+        let mut world = app.world.lock().unwrap();
+        let lit = crate::world::block::state_with(
+            candle,
+            &[("candles", "2"), ("lit", "true"), ("waterlogged", "false")],
+        )
+        .expect("bougie allumée");
+        world.set_state_world(5, 300, 5, lit);
+        let mut rng = 0x1234u32;
+        let mut fx = Vec::new();
+        douse_fire_area(&mut world, (5, 299, 5), (0, 1, 0), &mut rng, &mut fx);
+        let after = world.get_state_world(5, 300, 5);
+        assert_eq!(crate::world::block::property(after, "lit"), Some("false"));
+        assert_eq!(
+            fx.iter()
+                .filter(|e| matches!(e, DouseEffect::CandleSmoke { .. }))
+                .count(),
+            2,
+            "deux fumées pour deux bougies (`CandleBlock.PARTICLE_OFFSETS`)"
+        );
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            DouseEffect::Sound {
+                name: "block.candle.extinguish",
+                volume,
+                ..
+            } if (*volume - 1.0).abs() < 1e-6
+        )));
+        assert!(world.vibration_log.iter().any(|(_, ev, _)| {
+            *ev == crate::world::game_event::GameEvent::BlockChange
+        }));
     }
 
     /// `IronGolem.mobInteract` (IronGolem.java:220-238) : lingot de fer →

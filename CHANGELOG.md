@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Gameplay et blocs : fidélité des cultures, vibrations, crédit joueur et extinction par potion
+- **Cultures** (`world/block/crops.rs`, `neighbor_update`) : `CropBlock.canSurvive`
+  complet — le support `farmland` **et** la lumière suffisante
+  (`getRawBrightness >= 8 || canSeeSky`, même convention que `pitcher_crop` :
+  max ciel/bloc du chunk ou ciel 15) sont vérifiés au `updateShape` ; poser un
+  toit au-dessus d'un blé l'arrache désormais immédiatement.
+- **Grande dripleaf** (`world/block/big_dripleaf.rs`, `set_tilt`) :
+  `GameEvent.BLOCK_CHANGE` émis sur les bascules `causesVibration()`
+  (`none`/`partial`/`full`, jamais `unstable`) au centre du bloc, comme
+  `BigDripleafBlock.java:217-219` ; capteurs et hurleurs sculk réagissent.
+- **Crédit joueur borné à 100 ticks** (`entity/mob.rs`) :
+  `Mob::hurt_by_player_time` (`LivingEntity.lastHurtByPlayerTime`) décompté
+  dans `Mob::tick` (`baseTick`), `hurt_by_player` retombe à `false` à
+  expiration ; `hurt_from_player` et les projectiles du joueur réarment le
+  timer via `Mob::mark_hurt_by_player` (butin `killed_by_player`/Looting,
+  Bad Omen, catalyseur sculk ne restent plus crédités indéfiniment).
+- **Potion d'eau** (`app/mobs.rs`, `ThrownPotion.dowseFire`) : extinction
+  fidèle — feu de camp : son `block.fire.extinguish` (0,5 / `2,6 ± 0,8`),
+  20 gerbes de fumée (`CampfireBlock.dowse`), `dowse()` du block entity et
+  `GameEvent.BLOCK_CHANGE` ; bougie : fumée aux `PARTICLE_OFFSETS`, son
+  `block.candle.extinguish` (1,0/1,0) et `BLOCK_CHANGE` (les feux de camp
+  testés recevaient auparavant `lit=false` sans son ni particules).
+- **Tests** : `world::block::crops` **12 passés** (nouveau
+  `culture_supprimee_dans_l_obscurite_et_conservee_avec_lumiere`),
+  `world::block::big_dripleaf` **5 passés** (nouveau
+  `bascules_emettent_la_vibration_block_change`), `entity::mob::tests` (nouveau
+  `credit_joueur_expire_apres_100_ticks`), `app::mobs` **114 passés** (dont
+  `eau_eteint_les_feux`/`eau_eteint_bougie_avec_son_et_fumee`),
+  `world::game_event` **5 passés**.
+
 ### Moteur : poussée des fluides — lectures groupées par chunk
 - **`physics/fluid.rs`** (`update_fluid_height_and_do_fluid_pushing`) : les
   états lus par `fluid_height`/`get_flow` (cellule, dessus, 4 voisins

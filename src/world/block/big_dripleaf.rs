@@ -27,12 +27,14 @@
 //     `big_dripleaf_stem` (déjà porté par `world/gen/shape_update.rs`).
 //
 // Écarts documentés :
-//   - les événements `GameEvent.BLOCK_CHANGE` des bascules `causesVibration`
-//     (`none`/`partial`/`full`) ne sont pas émis ici : le module ne fait que
-//     l'édition d'état, comme `ChangeOverTimeBlock` ; les sons sont publiés via
-//     `World::pending_block_sounds` (drainés à 20 Hz par `app/frame.rs`) ;
 //   - `Mth.randomBetween` utilise le PRNG xorshift du moteur
 //     (`entity::rand01`) au lieu de `RandomSource` Java.
+//
+// Les bascules `setTilt` émettent `GameEvent.BLOCK_CHANGE` quand le nouvel
+// état `causesVibration()` (`none`, `partial`, `full` ; pas `unstable`) et
+// diffère de l'ancien (`BigDripleafBlock.java:217-219`) : les capteurs et
+// hurleurs sculk sont notifiés. Les sons sont publiés via
+// `World::pending_block_sounds` (drainés à 20 Hz par `app/frame.rs`).
 
 use crate::entity::rand01;
 use crate::world::block::{
@@ -79,6 +81,9 @@ pub fn tilt_sound_pitch(rng: &mut u32) -> f32 {
 }
 
 /// Écrit `tilt` (flags 2) et renvoie `true` si l'état a réellement changé.
+/// `BigDripleafBlock.setTilt` (l.216-220) : si le nouvel état `causesVibration`
+/// (`none`, `partial`, `full` — pas `unstable`) et diffère de l'ancien, émet
+/// `GameEvent.BLOCK_CHANGE` au centre du bloc.
 fn set_tilt(world: &mut World, pos: Pos, state: u16, tilt: &str) -> (bool, u16) {
     if tilt_of(state) == tilt {
         return (false, state);
@@ -87,6 +92,18 @@ fn set_tilt(world: &mut World, pos: Pos, state: u16, tilt: &str) -> (bool, u16) 
         return (false, state);
     };
     let changed = world.set_state_world_no_update(pos.0, pos.1, pos.2, next);
+    if changed && matches!(tilt, "none" | "partial" | "full") {
+        crate::world::game_event::emit(
+            world,
+            crate::world::game_event::GameEvent::BlockChange,
+            [
+                pos.0 as f64 + 0.5,
+                pos.1 as f64 + 0.5,
+                pos.2 as f64 + 0.5,
+            ],
+            crate::world::game_event::GameEventContext::new(false, Some(next)),
+        );
+    }
     (changed, next)
 }
 
@@ -450,5 +467,30 @@ mod tests {
         assert!(!dirty.is_empty());
         assert_eq!(property(w.get_state_world(8, 300, 8), "tilt"), Some("none"));
         assert!(w.pending_block_sounds.iter().any(|(_, n, _, _)| *n == "block.big_dripleaf.tilt_up"));
+    }
+
+    /// `BigDripleafBlock.setTilt` : `GameEvent.BLOCK_CHANGE` émis pour
+    /// `none`/`partial`/`full` (causesVibration) mais pas pour `unstable`.
+    #[test]
+    fn bascules_emettent_la_vibration_block_change() {
+        use crate::world::game_event::GameEvent;
+        data();
+        let leaf = id("big_dripleaf");
+        let mut w = world_with(leaf, "none");
+        assert!(w.vibration_log.is_empty());
+        // none → unstable : pas de vibration.
+        assert!(entity_inside_tick(&mut w, (8, 300, 8), true, 300.9375));
+        assert_eq!(property(w.get_state_world(8, 300, 8), "tilt"), Some("unstable"));
+        assert!(w.vibration_log.is_empty(), "unstable ne vibre pas");
+        // unstable → partial → full → none : trois BLOCK_CHANGE.
+        let _ = scheduled_tick(&mut w, (8, 300, 8));
+        let _ = scheduled_tick(&mut w, (8, 300, 8));
+        let _ = scheduled_tick(&mut w, (8, 300, 8));
+        assert_eq!(w.vibration_log.len(), 3, "3 bascules causesVibration");
+        assert!(w
+            .vibration_log
+            .iter()
+            .all(|(_, ev, src)| *ev == GameEvent::BlockChange
+                && *src == [8.5, 300.5, 8.5]));
     }
 }

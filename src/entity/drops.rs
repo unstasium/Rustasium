@@ -58,8 +58,9 @@
 //     `Mob::hurt_from_frog` avec la variante de la grenouille (froglights) ;
 //     les flèches mob→mob (les projectiles de mobs ne ciblent que le joueur
 //     dans `entity::projectile`) ne sont pas branchées ici ; les disques
-//     « squelette » ont le même chemin que les froglights ; `Mob::hurt_by_player` reste un drapeau persistant
-//     (au lieu de `lastHurtByPlayerTime` 100 ticks) pour `killed_by_player`.
+//     « squelette » ont le même chemin que les froglights ; `Mob::hurt_by_player`
+//     est borné par `Mob::hurt_by_player_time` (`lastHurtByPlayerTime`, 100
+//     ticks décomptés dans `Mob::tick`) comme Vanilla pour `killed_by_player`.
 //
 // Les wrappers historiques [`roll_mob_drops`] et
 // [`roll_mob_drops_with_looting`] utilisent [`MobDeathContext::default()`]

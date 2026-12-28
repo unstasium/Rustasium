@@ -2897,7 +2897,7 @@ impl Projectile {
                 );
                 let (dx, dz) = self.knockback_dir(victim);
                 if self.owner == ProjectileOwner::Player {
-                    mobs[i].hurt_by_player = true;
+                    mobs[i].mark_hurt_by_player();
                 }
                 if mobs[i].hurt_from_shulker_bullet(SHULKER_BULLET_DAMAGE) {
                     // `doEnchantDamageEffects(livingentity, entity)` non
@@ -3081,7 +3081,7 @@ impl Projectile {
                 // `Raider.die` lit `DamageSource.getEntity() instanceof Player` :
                 // une flèche/trident du joueur crédite la mise à mort.
                 if self.owner == ProjectileOwner::Player {
-                    mobs[i].hurt_by_player = true;
+                    mobs[i].mark_hurt_by_player();
                 }
                 if self.kind == ProjectileKind::Potion {
                     self.potion_hit(None, Some(EntityHit::Mob(i)), mobs, player);

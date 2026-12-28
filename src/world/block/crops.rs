@@ -15,8 +15,8 @@
 //   - [`random_tick_crop`] : variante locale sans monde du dispatch de
 //     compatibilité `random_tick_state` (âge +1 sans lumière) ;
 //   - [`neighbor_update`] : `BushBlock.updateShape`/`canSurvive` (support
-//     `farmland` ; la condition de lumière de `canSurvive` relève du random
-//     tick) ;
+//     `farmland` et lumière brute ≥ 8 ou `canSeeSky`, comme
+//     `CropBlock.canSurvive`) ;
 //   - [`random_tick_stem`] : `StemBlock.randomTick` complet (lumière,
 //     `CropBlock.getGrowthSpeed`, âge < 7 → +1 ; âge 7 → fruit `pumpkin`/
 //     `melon` sur une case d'air horizontale au-dessus de `farmland`/`#dirt`,
@@ -328,12 +328,23 @@ fn is_tended_crop(block: u16) -> bool {
         )
 }
 
+/// `CropBlock.canSurvive` (l.134-135) : `getRawBrightness(pos, 0) >= 8 ||
+/// canSeeSky(pos)`. Convention du moteur (comme `PitcherCropBlock`) : le
+/// maximum lumière ciel/bloc du chunk (`get_light_world`) et `ciel == 15`
+/// pour `canSeeSky`.
+fn sufficient_light(world: &World, pos: Pos) -> bool {
+    let packed = world.get_light_world(pos.0, pos.1, pos.2);
+    let sky = packed >> 4;
+    let block = packed & 0x0F;
+    sky.max(block) >= 8 || sky == 15
+}
+
 /// `BushBlock.canSurvive`/`updateShape` des cultures : support `farmland`
-/// exact (`CropBlock.mayPlaceOn` / `StemBlock` / `AttachedStemBlock`). Retire
-/// la culture si le support est perdu. La seconde condition de
-/// `CropBlock.canSurvive` (lumière brute ≥ 8 ou `canSeeSky`) est évaluée par
-/// le random tick (`CropBlock.randomTick`, lumière ≥ 9) et non par ce hook :
-/// le moteur n'a pas de hook d'événement de lumière (écart documenté).
+/// exact (`CropBlock.mayPlaceOn` / `StemBlock` / `AttachedStemBlock`) **et**
+/// lumière suffisante (`CropBlock.canSurvive` : lumière brute ≥ 8 ou
+/// `canSeeSky`). Retire la culture si l'une des conditions manque : poser un
+/// toit au-dessus d'un blé le fait désormais arracher au `updateShape` du
+/// voisin, comme Vanilla.
 pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     let mut dirty: Vec<ChunkKey> = Vec::new();
     let state = world.get_state_world(pos.0, pos.1, pos.2);
@@ -344,7 +355,7 @@ pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     let below = world.get_state_world(pos.0, pos.1 - 1, pos.2);
     let below_ok =
         crate::minecraft_data::block_name(block_of_state(below)) == "farmland";
-    if !below_ok {
+    if !below_ok || !sufficient_light(world, pos) {
         edit_world(world, pos, crate::world::chunk::BLOCK_AIR, &mut dirty);
     }
     dirty
@@ -715,6 +726,47 @@ mod tests {
         assert_eq!(world.get_block_world(5, 300, 4), crate::world::chunk::BLOCK_AIR);
     }
 
+    /// `CropBlock.canSurvive` : lumière brute < 8 sans `canSeeSky` (toit posé
+    /// au-dessus) → la culture est arrachée par le hook de voisinage ; une
+    /// lumière de bloc ≥ 8 la maintient.
+    #[test]
+    fn culture_supprimee_dans_l_obscurite_et_conservee_avec_lumiere() {
+        data();
+        let wheat = crate::world::block::state_with(BLOCK_WHEAT, &[("age", "0")]).unwrap();
+        let mut world = World::with_seed(12);
+        world.get_or_create_chunk(0, 0);
+        let farmland = crate::minecraft_data::id_by_name("farmland").unwrap();
+        world.set_block_world(4, 299, 4, farmland);
+        world.set_state_world(4, 300, 4, wheat);
+        // Obscurité totale (ciel 0, bloc 0) : plus de « canSeeSky » (ciel 15).
+        {
+            let arc = world.chunks[&(0, 0)].clone();
+            let mut chunk = arc.lock().unwrap();
+            chunk.set_light(4, 300, 4, 0);
+        }
+        let dirty = neighbor_update(&mut world, (4, 300, 4));
+        assert!(!dirty.is_empty(), "retrait sale le chunk");
+        assert_eq!(world.get_block_world(4, 300, 4), crate::world::chunk::BLOCK_AIR);
+
+        // Lumière de bloc 8 : `getRawBrightness >= 8` suffit sans ciel.
+        {
+            let arc = world.chunks[&(0, 0)].clone();
+            let mut chunk = arc.lock().unwrap();
+            chunk.set_light(
+                4,
+                300,
+                4,
+                crate::world::chunk::light::pack_light(0, 8),
+            );
+        }
+        world.set_state_world(4, 300, 4, wheat);
+        assert!(neighbor_update(&mut world, (4, 300, 4)).is_empty());
+        assert_eq!(
+            property(world.get_state_world(4, 300, 4), "age"),
+            Some("0"),
+            "culture conservée"
+        );
+    }
 
     /// `TorchflowerCropBlock` : âge max 2, `random_tick_crop` transforme
     /// l'âge 1 en bloc `torchflower`, pré-filtre et `crop_of` cohérents.
