@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Moteur LOD : construction des colonnes sans allocations intermédiaires
+- **`world/lod.rs`** : nouveau scratch thread-local `LodScratch` (grille de
+  cellules, masque de fusion, points et hauteurs worldgen, paquets par cellule)
+  emprunté et restitué par `build_column_lod_*` et
+  `build_worldgen_column_lod_cancelled` ; la grille et les tampons de travail
+  sont réutilisés d'une colonne à l'autre. Le `LodMesh` final conserve son
+  `Vec` déplacé (aucune copie supplémentaire, `shrink_to_fit` unique).
+- **`world/gen/chunk_gen.rs`** : nouveaux
+  `column_base_heights_batched_cancelled_into` et
+  `column_base_heights_batched_cancelled_into_cells` (alias public
+  `HeightBatchedPending`) qui écrivent dans un vecteur de résultats et des
+  paquets par cellule fournis par l'appelant ; les variantes existantes
+  délèguent et gardent exactement le même résultat bit à bit.
+- **Mesures reproductibles** (`#[ignore]`) :
+  `bench_lod_hauteurs_reutilisees` (hauteurs worldgen, allocation contre
+  réutilisation : **9,050 ms → 9,049 ms** au stride 1, parité — le temps est
+  dominé par le bruit de `NoiseChunk`, les allocations par colonne sont
+  supprimées) et `bench_lod_colonne_accidentee` (colonnes chargées
+  accidentées : **0,042–0,044 ms** au stride 1, 790 quads, dans le bruit).
+- **Tests** : suite `world::lod` (20 tests + 2 nouveaux benchmarks ignorés).
+
 ### Moteur rendu : géométrie des items au sol et reflet reconstruits en tampons réutilisés
 - **`render/models.rs`** : nouveaux `build_item_vertices_lit_into` et
   `build_item_glint_vertices_lit_into` (sommets/indices écrits dans des `Vec`

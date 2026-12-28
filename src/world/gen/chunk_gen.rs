@@ -822,6 +822,9 @@ pub(crate) fn world_gen_config_for(
     (preset, fixed)
 }
 
+/// Paquet d'échantillons LOD d'une cellule de bruit (index, x, fx, z, fz).
+pub type HeightBatchedPending = (usize, i32, f64, i32, f64);
+
 impl OverworldGenerator {
     /// Charge l'Overworld (`noise_settings/overworld.json`).
     pub fn load(seed: i64) -> Result<Self, String> {
@@ -1447,6 +1450,61 @@ impl OverworldGenerator {
         top_exclusive_y: Option<i32>,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<Vec<i32>> {
+        let mut result = Vec::new();
+        if self.column_base_heights_batched_cancelled_into(
+            min_block_x,
+            min_block_z,
+            points,
+            top_exclusive_y,
+            &mut result,
+            cancelled,
+        ) {
+            Some(result)
+        } else {
+            None
+        }
+    }
+
+    /// Variante sans allocation du vecteur de résultat : écrit dans `result`
+    /// (vidé puis redimensionné, capacité conservée par l'appelant). Renvoie
+    /// `false` si `cancelled` a interrompu le calcul (contenu partiel ignoré
+    /// par l'appelant).
+    #[allow(clippy::too_many_arguments)]
+    pub fn column_base_heights_batched_cancelled_into(
+        &self,
+        min_block_x: i32,
+        min_block_z: i32,
+        points: &[(i32, i32)],
+        top_exclusive_y: Option<i32>,
+        result: &mut Vec<i32>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
+        let mut cells = Vec::new();
+        self.column_base_heights_batched_cancelled_into_cells(
+            min_block_x,
+            min_block_z,
+            points,
+            top_exclusive_y,
+            result,
+            &mut cells,
+            cancelled,
+        )
+    }
+
+    /// Comme [`Self::column_base_heights_batched_cancelled_into`], avec en
+    /// plus les paquets par cellule (`cells_xz²`) réutilisés entre colonnes
+    /// par l'appelant (workers LOD) : aucune allocation par colonne.
+    #[allow(clippy::too_many_arguments)]
+    pub fn column_base_heights_batched_cancelled_into_cells(
+        &self,
+        min_block_x: i32,
+        min_block_z: i32,
+        points: &[(i32, i32)],
+        top_exclusive_y: Option<i32>,
+        result: &mut Vec<i32>,
+        cells: &mut Vec<Vec<HeightBatchedPending>>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
         let settings = self.settings;
         let cell_height = settings.cell_height();
         let cell_width = settings.cell_width();
@@ -1456,12 +1514,18 @@ impl OverworldGenerator {
         let top = top_exclusive_y
             .unwrap_or(settings.min_y + settings.height)
             .min(settings.min_y + settings.height);
-        let mut result = vec![settings.min_y; points.len()];
+        result.clear();
+        result.resize(points.len(), settings.min_y);
         if l <= 0 || points.is_empty() || cell_width <= 0 || cells_xz <= 0 {
-            return Some(result);
+            return true;
         }
-        type Pending = (usize, i32, f64, i32, f64);
-        let mut cells: Vec<Vec<Pending>> = vec![Vec::new(); (cells_xz * cells_xz) as usize];
+        let slots = (cells_xz * cells_xz) as usize;
+        if cells.len() < slots {
+            cells.resize_with(slots, Vec::new);
+        }
+        for cell in cells.iter_mut().take(slots) {
+            cell.clear();
+        }
         for (index, &(x, z)) in points.iter().enumerate() {
             let lx = x - min_block_x;
             let lz = z - min_block_z;
@@ -1484,12 +1548,12 @@ impl OverworldGenerator {
         nc.initialize_for_first_cell_x();
         for cx in 0..cells_xz {
             if cancelled() {
-                return None;
+                return false;
             }
             nc.advance_cell_x(cx);
             for cz in 0..cells_xz {
                 if cancelled() {
-                    return None;
+                    return false;
                 }
                 let slot = (cx * cells_xz + cz) as usize;
                 if cells[slot].is_empty() {
@@ -1497,7 +1561,7 @@ impl OverworldGenerator {
                 }
                 'y: for l2 in (0..l).rev() {
                     if cancelled() {
-                        return None;
+                        return false;
                     }
                     nc.select_cell_yz(l2, cz);
                     for i3 in (0..cell_height).rev() {
@@ -1529,7 +1593,7 @@ impl OverworldGenerator {
             nc.swap_slices();
         }
         nc.stop_interpolation();
-        Some(result)
+        true
     }
 
     /// `NoiseBasedChunkGenerator.iterateNoiseColumn` : premier y (de haut en

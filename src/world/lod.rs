@@ -244,6 +244,32 @@ struct LodCell {
     light: u8,
 }
 
+/// Tampons réutilisés par thread pour la construction des colonnes LOD
+/// (grille de cellules, masque de fusion, points et hauteurs worldgen).
+/// Le mesh final garde son propre `Vec` déplacé (pas de copie) et compacté
+/// une seule fois par `shrink_to_fit`, comme avant.
+#[derive(Default)]
+struct LodScratch {
+    grid: Vec<Option<LodCell>>,
+    used: Vec<bool>,
+    points: Vec<(i32, i32)>,
+    heights: Vec<i32>,
+    height_cells: Vec<Vec<crate::world::gen::chunk_gen::HeightBatchedPending>>,
+}
+
+thread_local! {
+    static LOD_SCRATCH: std::cell::RefCell<LodScratch> =
+        std::cell::RefCell::new(LodScratch::default());
+}
+
+/// Emprunte le scratch du thread (et le restitue après `f`).
+fn with_lod_scratch<R>(f: impl FnOnce(&mut LodScratch) -> R) -> R {
+    let mut scratch = LOD_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let result = f(&mut scratch);
+    LOD_SCRATCH.with(|cell| *cell.borrow_mut() = scratch);
+    result
+}
+
 /// Découpe un moteur de maillage en quads orientés.
 struct MeshBuilder {
     vertices: Vec<LodVertex>,
@@ -482,6 +508,7 @@ fn build_mesh_from_grid(
     s: usize,
     stride: u8,
     revision: u64,
+    used: &mut Vec<bool>,
 ) -> LodMesh {
     let at = |gx: usize, gz: usize| -> Option<LodCell> { grid[gx + gz * n] };
 
@@ -489,7 +516,8 @@ fn build_mesh_from_grid(
 
     // 2) Faces supérieures : fusion gloutonne en rectangles (même hauteur et
     //    même couleur RVB).
-    let mut used = vec![false; n * n];
+    used.clear();
+    used.resize(n * n, false);
     for gz in 0..n {
         for gx in 0..n {
             if used[gx + gz * n] {
@@ -741,17 +769,23 @@ pub fn build_column_lod_for_dimension_seed(
     // graine du monde (celle du mesher si non fournie explicitement).
     let tints = ChunkBiomeTints::new(chunk, seed);
 
-    // 1) Grille grossière : top surface par cellule.
-    let mut grid: Vec<Option<LodCell>> = vec![None; n * n];
-    let center_off = if s == 1 { 0 } else { s / 2 };
-    for gz in 0..n {
-        for gx in 0..n {
-            let lx = (gx * s + center_off).min(CHUNK_SIZE_X - 1);
-            let lz = (gz * s + center_off).min(CHUNK_SIZE_Z - 1);
-            grid[gx + gz * n] = sample_cell(chunk, lx, lz, max_y_exclusive, Some(&tints));
+    // 1) Grille grossière : top surface par cellule (grille/masque/tampons
+    //    de maillage réutilisés par thread).
+    with_lod_scratch(|scratch| {
+        let center_off = if s == 1 { 0 } else { s / 2 };
+        scratch.grid.clear();
+        scratch.grid.resize(n * n, None);
+        for gz in 0..n {
+            for gx in 0..n {
+                let lx = (gx * s + center_off).min(CHUNK_SIZE_X - 1);
+                let lz = (gz * s + center_off).min(CHUNK_SIZE_Z - 1);
+                scratch.grid[gx + gz * n] =
+                    sample_cell(chunk, lx, lz, max_y_exclusive, Some(&tints));
+            }
         }
-    }
-    build_mesh_from_grid(&grid, n, s, stride, revision)
+        let LodScratch { grid, used, .. } = scratch;
+        build_mesh_from_grid(grid, n, s, stride, revision, used)
+    })
 }
 
 /// Cellule LOD lointaine à partir de la hauteur de worldgen et du biome.
@@ -891,73 +925,93 @@ pub fn build_worldgen_column_lod_cancelled(
     let center_off = if s == 1 { 0 } else { s / 2 };
     let min_block_x = key.0 * CHUNK_SIZE_X as i32;
     let min_block_z = key.1 * CHUNK_SIZE_Z as i32;
-    let grid = crate::world::gen::with_world_gen_dim(seed, dimension, |g| -> Option<Vec<Option<LodCell>>> {
-        if cancelled() {
+    with_lod_scratch(|scratch| {
+        let built = crate::world::gen::with_world_gen_dim(
+            seed,
+            dimension,
+            |g| -> Option<()> {
+                if cancelled() {
+                    return None;
+                }
+                let LodScratch {
+                    grid,
+                    points,
+                    heights,
+                    height_cells,
+                    ..
+                } = scratch;
+                let sea_local = g.dimension.to_local_y(g.gen_settings.sea_level);
+                let top_exclusive = g.lod_top_y_exclusive();
+                // Coordonnées des points d'échantillonnage (centre de cellule).
+                points.clear();
+                points.reserve(n * n);
+                for gz in 0..n {
+                    for gx in 0..n {
+                        let lx = (gx * s + center_off).min(CHUNK_SIZE_X - 1);
+                        let lz = (gz * s + center_off).min(CHUNK_SIZE_Z - 1);
+                        points.push((min_block_x + lx as i32, min_block_z + lz as i32));
+                    }
+                }
+                // Un seul `NoiseChunk` pour toute la colonne jusqu'à stride 4
+                // (×2,5 à ×10 mesuré) ; au-delà (4 ou 16 points), les colonnes
+                // ponctuelles restent moins coûteuses.
+                if stride <= 4 {
+                    if !g.column_base_heights_batched_cancelled_into_cells(
+                        min_block_x,
+                        min_block_z,
+                        points,
+                        Some(top_exclusive),
+                        heights,
+                        height_cells,
+                        cancelled,
+                    ) {
+                        return None;
+                    }
+                } else if top_exclusive < g.settings.min_y + g.settings.height {
+                    heights.clear();
+                    heights.reserve(points.len());
+                    for &(wx, wz) in points.iter() {
+                        if cancelled() {
+                            return None;
+                        }
+                        heights.push(g.base_height_below(wx, wz, top_exclusive));
+                    }
+                } else {
+                    heights.clear();
+                    heights.reserve(points.len());
+                    for &(wx, wz) in points.iter() {
+                        if cancelled() {
+                            return None;
+                        }
+                        heights.push(g.base_height(wx, wz));
+                    }
+                }
+                grid.clear();
+                grid.resize(n * n, None);
+                for (index, &(wx, wz)) in points.iter().enumerate() {
+                    if cancelled() {
+                        return None;
+                    }
+                    let base_y = heights[index];
+                    let top_local = base_y - 1 - g.settings.min_y;
+                    let vanilla_y = base_y - 1;
+                    let biome_id = g.biome_at(wx, vanilla_y, wz);
+                    let biome_key = crate::world::gen::biome::biome_key(biome_id);
+                    let biome = crate::world::gen::biome::biome(biome_id);
+                    grid[index] = Some(distant_surface_cell(
+                        dimension, biome_key, biome, wx, wz, top_local, sea_local,
+                    ));
+                }
+                Some(())
+            },
+        )
+        .flatten();
+        if built.is_none() || cancelled() {
             return None;
         }
-        let sea_local = g.dimension.to_local_y(g.gen_settings.sea_level);
-        let top_exclusive = g.lod_top_y_exclusive();
-        // Coordonnées des points d'échantillonnage (centre de cellule).
-        let mut points = Vec::with_capacity(n * n);
-        for gz in 0..n {
-            for gx in 0..n {
-                let lx = (gx * s + center_off).min(CHUNK_SIZE_X - 1);
-                let lz = (gz * s + center_off).min(CHUNK_SIZE_Z - 1);
-                points.push((min_block_x + lx as i32, min_block_z + lz as i32));
-            }
-        }
-        // Un seul `NoiseChunk` pour toute la colonne jusqu'à stride 4 (×2,5 à
-        // ×10 mesuré) ; au-delà (4 ou 16 points), les colonnes ponctuelles
-        // restent moins coûteuses.
-        let heights: Vec<i32> = if stride <= 4 {
-            g.column_base_heights_batched_cancelled(
-                min_block_x,
-                min_block_z,
-                &points,
-                Some(top_exclusive),
-                cancelled,
-            )?
-        } else if top_exclusive < g.settings.min_y + g.settings.height {
-            let mut heights = Vec::with_capacity(points.len());
-            for &(wx, wz) in &points {
-                if cancelled() {
-                    return None;
-                }
-                heights.push(g.base_height_below(wx, wz, top_exclusive));
-            }
-            heights
-        } else {
-            let mut heights = Vec::with_capacity(points.len());
-            for &(wx, wz) in &points {
-                if cancelled() {
-                    return None;
-                }
-                heights.push(g.base_height(wx, wz));
-            }
-            heights
-        };
-        let mut grid: Vec<Option<LodCell>> = vec![None; n * n];
-        for (index, &(wx, wz)) in points.iter().enumerate() {
-            if cancelled() {
-                return None;
-            }
-            let base_y = heights[index];
-            let top_local = base_y - 1 - g.settings.min_y;
-            let vanilla_y = base_y - 1;
-            let biome_id = g.biome_at(wx, vanilla_y, wz);
-            let biome_key = crate::world::gen::biome::biome_key(biome_id);
-            let biome = crate::world::gen::biome::biome(biome_id);
-            grid[index] = Some(distant_surface_cell(
-                dimension, biome_key, biome, wx, wz, top_local, sea_local,
-            ));
-        }
-        Some(grid)
+        let LodScratch { grid, used, .. } = scratch;
+        Some(build_mesh_from_grid(grid, n, s, stride, revision, used))
     })
-    .flatten()?;
-    if cancelled() {
-        return None;
-    }
-    Some(build_mesh_from_grid(&grid, n, s, stride, revision))
 }
 
 /// Entrée du cache LOD : mesh partagé + révision + horodatage LRU.
@@ -1169,7 +1223,9 @@ pub fn default_state_of(id: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::chunk::{BLOCK_GRASS_BLOCK, BLOCK_STONE};
+    use crate::world::chunk::{
+        BLOCK_DIRT, BLOCK_GRASS_BLOCK, BLOCK_SAND, BLOCK_SNOW, BLOCK_STONE,
+    };
 
     fn data() {
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
@@ -1969,6 +2025,73 @@ mod tests {
         .expect("générateur");
     }
 
+    /// **Bench (ignoré)** : hauteurs worldgen LOD réutilisant les paquets par
+    /// cellule (`_into_cells`) contre la variante qui réalloue `cells` et le
+    /// résultat à chaque colonne. Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_lod_hauteurs_reutilisees -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_lod_hauteurs_reutilisees() {
+        data();
+        use crate::world::gen::dimension::Dimension;
+        crate::world::gen::with_world_gen_dim(42, Dimension::Overworld, |g| {
+            for stride in [1u8, 2, 4, 8] {
+                let s = stride as usize;
+                let n = 16 / s;
+                let center_off = if s == 1 { 0 } else { s / 2 };
+                let points: Vec<(i32, i32)> = (0..n)
+                    .flat_map(|gz| {
+                        (0..n).map(move |gx| {
+                            (
+                                (gx * s + center_off) as i32,
+                                (gz * s + center_off) as i32,
+                            )
+                        })
+                    })
+                    .collect();
+                let top = g.lod_top_y_exclusive();
+                let iterations = if stride <= 2 { 6 } else { 20 };
+                let start = std::time::Instant::now();
+                for _ in 0..iterations {
+                    let out = g
+                        .column_base_heights_batched_cancelled(
+                            0, 0, &points, Some(top), &|| false,
+                        )
+                        .expect("hauteurs");
+                    std::hint::black_box(out);
+                }
+                let alloc_ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+                let mut result = Vec::new();
+                let mut cells = Vec::new();
+                let mut reused_ms = f64::INFINITY;
+                for _ in 0..3 {
+                    let start = std::time::Instant::now();
+                    for _ in 0..iterations {
+                        assert!(g.column_base_heights_batched_cancelled_into_cells(
+                            0, 0, &points, Some(top), &mut result, &mut cells, &|| false,
+                        ));
+                        std::hint::black_box(&result);
+                    }
+                    reused_ms = reused_ms.min(
+                        start.elapsed().as_secs_f64() * 1000.0 / iterations as f64,
+                    );
+                }
+                let reference = g
+                    .column_base_heights_batched_cancelled(
+                        0, 0, &points, Some(top), &|| false,
+                    )
+                    .expect("hauteurs");
+                assert_eq!(result, reference);
+                println!(
+                    "[LOD-HEIGHTS-REUSE] stride {stride} ({} points) : alloc {alloc_ms:.3} ms, réutilisé {reused_ms:.3} ms, ×{:.2}",
+                    points.len(),
+                    alloc_ms / reused_ms.max(1e-6)
+                );
+            }
+        })
+        .expect("générateur");
+    }
+
     #[test]
     #[ignore]
     fn lod_benchmark() {
@@ -2049,5 +2172,61 @@ mod tests {
             );
         }
         assert!(results.iter().all(|(_, _, q)| *q > 0));
+    }
+
+    /// **Bench (ignoré)** : coût de `build_column_lod` sur une colonne
+    /// accidentée et colorée (reliefs, falaises, blocs variés) : beaucoup de
+    /// quads et de murs, scénario où les allocations du maillage LOD pèsent.
+    /// Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_lod_colonne_accidentee -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_lod_colonne_accidentee() {
+        data();
+        let ids = [
+            BLOCK_GRASS_BLOCK,
+            BLOCK_STONE,
+            BLOCK_DIRT,
+            BLOCK_SAND,
+            BLOCK_SNOW,
+            crate::minecraft_data::id_by_name("terracotta").unwrap_or(BLOCK_STONE),
+            crate::minecraft_data::id_by_name("oak_leaves").unwrap_or(BLOCK_STONE),
+        ];
+        let mut chunk = Chunk::new(0, 0);
+        for x in 0..16usize {
+            for z in 0..16usize {
+                let h = 40
+                    + ((x * 17 + z * 29 + x * z) % 23)
+                    + if (x + z) % 5 == 0 { 12 } else { 0 };
+                for y in 0..h.min(120) {
+                    let id = if y == h - 1 {
+                        ids[(x * 3 + z * 5) % ids.len()]
+                    } else {
+                        BLOCK_STONE
+                    };
+                    chunk.set_block(x, y, z, id);
+                }
+            }
+        }
+        for stride in [1u8, 2, 4, 8, 16] {
+            let iterations = if stride <= 2 { 120 } else { 400 };
+            let mut best = std::time::Duration::MAX;
+            let mut quads = 0usize;
+            for _ in 0..iterations {
+                let t = std::time::Instant::now();
+                let mesh = build_column_lod(&chunk, stride, 1);
+                let elapsed = t.elapsed();
+                quads = mesh.quad_count();
+                std::hint::black_box(mesh.byte_size());
+                if elapsed < best {
+                    best = elapsed;
+                }
+            }
+            println!(
+                "[LOD-ACCIDENTE] stride {stride:2} : {quads:4} quads, meilleur {:.4} ms",
+                best.as_secs_f64() * 1000.0
+            );
+            assert!(quads > 0);
+        }
     }
 }
