@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur LOD : synchronisation de frame sans allocation par annulation/élagage
+- **`world/lod_worker.rs` (`QueueState::cancel_where_into`,
+  `DistantLodWorkers::cancel_queued_into` / `drain_ready_into`)** : la file des
+  tâches LOD lointaines est compactée **en place** au lieu de reconstruire un
+  `Vec` de conservation à chaque frame (même quand aucune tâche n'est annulée) ;
+  les résultats prêts sont drainés dans un tampon réutilisé. Les wrappers
+  allouants historiques (`cancel_queued`, `drain_ready`) délèguent.
+- **`world/lod.rs` (`LodStore::prune_outside`)** : élagage en place via
+  `HashMap::retain` avec recomptage des octets, sans `Vec` temporaire lors
+  d'un déplacement.
+- **`render/lod_render.rs` (`LodLayer`)** : tampons `cancelled_scratch` et
+  `drained_scratch` conservés d'une frame à l'autre pour les annulations et
+  les résultats du pool de workers lointains (capacité réutilisée).
+- **Mesure reproductible** (`bench_cancel_where_en_place`, `#[ignore]`) :
+  200 000 compactions d'une file de 24 tâches sans annulation :
+  **29,82 ms → 2,06 ms** (×14,47).
+- **Tests** : `world::lod_worker::tests::annulation_en_place_compacte_et_reutilise_le_tampon`
+  (ordre des tâches conservées, tampon vidé/réutilisé, compteurs du pool) ;
+  tests `lod_worker`, `render::lod_render` et `world::lod` verts.
+
 ### Moteur bordures : tampons `NeighborBorders` réutilisés (mesher asynchrone et lumière)
 - **`world/world.rs` (`neighbor_borders_*_into`, `ensure_border_u16/u8`)** :
   nouveaux chemins de copie des 4 bordures dans une structure `NeighborBorders`

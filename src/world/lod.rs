@@ -1142,21 +1142,25 @@ impl LodStore {
 
     /// Oublie les meshes des colonnes hors du carré `radius` autour de
     /// `center` (même découpage que le streaming).
+    ///
+    /// `HashMap::retain` en place : aucune allocation de `Vec` par frame quand
+    /// rien n'est hors rayon (appelé à chaque `LodLayer::sync`, même au repos)
+    /// ni même lors d'un déplacement (les octets sont recomptés au fil de
+    /// l'élagage).
     pub fn prune_outside(&mut self, center: ChunkKey, radius: i32) {
         let r = radius.max(0) as i64;
-        let doomed: Vec<ChunkKey> = self
-            .entries
-            .keys()
-            .copied()
-            .filter(|&(x, z)| {
-                let dx = (x as i64 - center.0 as i64).abs();
-                let dz = (z as i64 - center.1 as i64).abs();
-                dx.max(dz) > r
-            })
-            .collect();
-        for key in doomed {
-            self.remove(key);
-        }
+        let mut removed_bytes = 0usize;
+        let entries = &mut self.entries;
+        entries.retain(|&(x, z), entry| {
+            let dx = (x as i64 - center.0 as i64).abs();
+            let dz = (z as i64 - center.1 as i64).abs();
+            let keep = dx.max(dz) <= r;
+            if !keep {
+                removed_bytes += entry.bytes;
+            }
+            keep
+        });
+        self.bytes = self.bytes.saturating_sub(removed_bytes);
     }
 
     /// Vide le cache.

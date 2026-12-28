@@ -172,18 +172,37 @@ impl QueueState {
             .map(|(i, _)| i)
     }
 
-    /// Retire les tâches pour lesquelles `keep` renvoie faux et les retourne.
-    fn cancel_where(&mut self, keep: impl Fn(&LodJob) -> bool) -> Vec<LodJob> {
-        let mut kept = Vec::with_capacity(self.jobs.len());
-        let mut cancelled = Vec::new();
-        for q in self.jobs.drain(..) {
-            if keep(&q.job) {
-                kept.push(q);
+    /// Retire les tâches pour lesquelles `keep` renvoie faux et les ajoute à
+    /// `out` (vidé au préalable). Compactage **en place** de `self.jobs` :
+    /// aucune allocation quand tout est conservé (cas courant d'un frame sans
+    /// élagage), et `out` réutilise la capacité de l'appelant sinon.
+    fn cancel_where_into(
+        &mut self,
+        keep: impl Fn(&LodJob) -> bool,
+        out: &mut Vec<LodJob>,
+    ) {
+        out.clear();
+        let len = self.jobs.len();
+        let mut write = 0usize;
+        for read in 0..len {
+            let keep_job = keep(&self.jobs[read].job);
+            if keep_job {
+                if write != read {
+                    self.jobs.swap(write, read);
+                }
+                write += 1;
             } else {
-                cancelled.push(q.job);
+                out.push(self.jobs[read].job);
             }
         }
-        self.jobs = kept;
+        self.jobs.truncate(write);
+    }
+
+    /// Retire les tâches pour lesquelles `keep` renvoie faux et les retourne.
+    #[cfg(test)]
+    fn cancel_where(&mut self, keep: impl Fn(&LodJob) -> bool) -> Vec<LodJob> {
+        let mut cancelled = Vec::new();
+        self.cancel_where_into(keep, &mut cancelled);
         cancelled
     }
 }
@@ -442,12 +461,24 @@ impl DistantLodWorkers {
     /// Annule les tâches **encore en file** pour lesquelles `keep` renvoie
     /// faux, et retourne leurs jobs (l'appelant nettoie ses clés en vol).
     pub fn cancel_queued(&mut self, keep: impl Fn(&LodJob) -> bool) -> Vec<LodJob> {
+        let mut cancelled = Vec::new();
+        self.cancel_queued_into(keep, &mut cancelled);
+        cancelled
+    }
+
+    /// Variante de [`Self::cancel_queued`] qui écrit dans `out` (vidé) : le
+    /// tampon est réutilisé par le thread principal frame après frame sans
+    /// allouer quand aucune tâche n'est annulée.
+    pub fn cancel_queued_into(
+        &mut self,
+        keep: impl Fn(&LodJob) -> bool,
+        out: &mut Vec<LodJob>,
+    ) {
         let (lock, _) = &*self.queue;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let cancelled = guard.cancel_where(keep);
-        self.in_flight = self.in_flight.saturating_sub(cancelled.len());
-        self.cancelled += cancelled.len() as u64;
-        cancelled
+        guard.cancel_where_into(keep, out);
+        self.in_flight = self.in_flight.saturating_sub(out.len());
+        self.cancelled += out.len() as u64;
     }
 
     /// Signale aux workers les tâches **en cours de calcul** pour lesquelles
@@ -484,6 +515,14 @@ impl DistantLodWorkers {
     /// le thread principal.
     pub fn drain_ready(&mut self, max: usize) -> Vec<LodJobResult> {
         let mut out = Vec::new();
+        self.drain_ready_into(max, &mut out);
+        out
+    }
+
+    /// Variante de [`Self::drain_ready`] qui écrit dans `out` (vidé) pour
+    /// réutiliser son tampon entre frames (téléversement GPU des LOD).
+    pub fn drain_ready_into(&mut self, max: usize, out: &mut Vec<LodJobResult>) {
+        out.clear();
         while out.len() < max {
             match self.rx.try_recv() {
                 Ok(result) => {
@@ -494,7 +533,6 @@ impl DistantLodWorkers {
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
         }
-        out
     }
 }
 
@@ -702,6 +740,90 @@ mod tests {
         // Capacité nulle : aucune tâche acceptée.
         assert!(!pool.submit_if_capacity(job, 0));
         assert_eq!(pool.in_flight(), 0);
+    }
+
+    /// `cancel_queued_into` compacte la file en place sans la réordonner ni
+    /// perdre de tâche conservée, et réutilise le tampon de sortie.
+    #[test]
+    fn annulation_en_place_compacte_et_reutilise_le_tampon() {
+        let mut state = QueueState::default();
+        for i in 0..8 {
+            state.push(test_job((i, 0), (8 - i) as i64), i as u64);
+        }
+        let mut out = vec![test_job((99, 99), 0)];
+        state.cancel_where_into(|j| j.key != (2, 0) && j.key != (5, 0), &mut out);
+        assert_eq!(out.iter().map(|j| j.key).collect::<Vec<_>>(), vec![(2, 0), (5, 0)]);
+        assert_eq!(state.jobs.len(), 6);
+        let kept: Vec<i32> = state.jobs.iter().map(|q| q.job.key.0).collect();
+        assert_eq!(kept, vec![0, 1, 3, 4, 6, 7], "ordre des tâches conservées");
+        let cap = out.capacity();
+        state.cancel_where_into(|_| true, &mut out);
+        assert!(out.is_empty(), "tampon vidé");
+        assert_eq!(state.jobs.len(), 6);
+        assert_eq!(out.capacity(), cap, "capacité conservée");
+
+        // Variante pool : mêmes résultats et compteurs.
+        let mut pool = DistantLodWorkers::new_sans_workers();
+        for i in 0..4 {
+            assert!(pool.submit(test_job((i, 0), i as i64)));
+        }
+        let mut buf = Vec::new();
+        pool.cancel_queued_into(|j| j.key.0 % 2 == 0, &mut buf);
+        assert_eq!(buf.len(), 2, "deux tâches impaires annulées");
+        assert_eq!(pool.in_flight(), 2);
+        pool.cancel_queued_into(|_| true, &mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(pool.in_flight(), 2);
+    }
+
+    /// **Bench (ignoré)** : compaction d'une file de 24 tâches sans annulation
+    /// (cas d'un frame stable) — ancienne implémentation (allocation d'un
+    /// `Vec` de conservation) contre `cancel_where_into` (en place).
+    /// `cargo test --bin minecraft_rs --profile test bench_cancel_where -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_cancel_where_en_place() {
+        use std::time::Instant;
+        fn old_cancel(state: &mut QueueState, keep: impl Fn(&LodJob) -> bool) -> Vec<LodJob> {
+            let mut kept = Vec::with_capacity(state.jobs.len());
+            let mut cancelled = Vec::new();
+            for q in state.jobs.drain(..) {
+                if keep(&q.job) {
+                    kept.push(q);
+                } else {
+                    cancelled.push(q.job);
+                }
+            }
+            state.jobs = kept;
+            cancelled
+        }
+        let mut state = QueueState::default();
+        for i in 0..24 {
+            state.push(test_job((i, 0), i as i64), i as u64);
+        }
+        let n = 200_000usize;
+        let mut acc = 0usize;
+        let t = Instant::now();
+        for _ in 0..n {
+            let cancelled = old_cancel(&mut state, |_| true);
+            acc = acc.wrapping_add(cancelled.len());
+        }
+        let old_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let mut out = Vec::new();
+        let t = Instant::now();
+        for _ in 0..n {
+            state.cancel_where_into(|_| true, &mut out);
+            acc = acc.wrapping_add(out.len() + state.jobs.len());
+        }
+        let new_ms = t.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[LOD-CANCEL] {n} compactions (24 tâches, 0 annulée) : ancienne {old_ms:.2} ms ({:.3} µs), en place {new_ms:.2} ms ({:.3} µs), gain ×{:.2}, acc={acc}",
+            old_ms * 1000.0 / n as f64,
+            new_ms * 1000.0 / n as f64,
+            old_ms / new_ms.max(1e-9)
+        );
+        assert_eq!(state.jobs.len(), 24);
+        assert!(out.is_empty());
     }
 
     #[test]

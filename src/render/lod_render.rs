@@ -53,7 +53,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::render::draw::{ArenaAlloc, ArenaAllocator, Frustum};
 use crate::world::lod::{LodMesh, LodSettings, LodStore, LodVertex};
 use crate::world::lod_worker::{
-    DistantLodWorkers, LodJob, SubmitOutcome, DEFAULT_LOD_WORKERS,
+    DistantLodWorkers, LodJob, LodJobResult, SubmitOutcome, DEFAULT_LOD_WORKERS,
     DEFAULT_MAX_LOD_IN_FLIGHT,
 };
 use crate::world::world::{ChunkKey, World};
@@ -604,6 +604,10 @@ pub struct LodLayer {
     /// Tampons réutilisés entre frames (évite les allocations de `sync`).
     doomed_scratch: Vec<ChunkKey>,
     candidates_scratch: Vec<(i64, ChunkKey, u8, u64)>,
+    /// Tâches lointaines annulées / résultats drainés du frame courant
+    /// (capacité conservée d'un frame à l'autre).
+    cancelled_scratch: Vec<LodJob>,
+    drained_scratch: Vec<LodJobResult>,
     /// Arène GPU unique (créée au premier `sync` avec le device).
     arena: Option<LodArena>,
 }
@@ -641,6 +645,8 @@ impl LodLayer {
             loaded_scan_pending: false,
             doomed_scratch: Vec::new(),
             candidates_scratch: Vec::new(),
+            cancelled_scratch: Vec::new(),
+            drained_scratch: Vec::new(),
             arena: None,
         }
     }
@@ -892,7 +898,8 @@ impl LodLayer {
         // devenue obsolète (hors rayon, stride/graine/dimension/révision
         // changés, chunk chargé) est retirée avant d'être calculée ; les
         // priorités restantes suivent le nouveau centre.
-        let mut cancelled_jobs = Vec::new();
+        let mut cancelled_jobs = std::mem::take(&mut self.cancelled_scratch);
+        cancelled_jobs.clear();
         if let Some(workers) = self.distant_workers.as_mut() {
             let job_still_needed = |job: &LodJob| {
                 settings.enabled
@@ -902,7 +909,7 @@ impl LodLayer {
                     && settings.stride_for_key(center, job.key) == Some(job.stride)
                     && !world.chunks.contains_key(&job.key)
             };
-            cancelled_jobs = workers.cancel_queued(job_still_needed);
+            workers.cancel_queued_into(job_still_needed, &mut cancelled_jobs);
             // Les tâches déjà calculées par un worker reçoivent le même
             // signal coopératif : elles s'arrêtent au prochain point de
             // contrôle au lieu de finir un calcul devenu inutile.
@@ -911,16 +918,18 @@ impl LodLayer {
                 workers.reprioritize_queued(|job| distant_job_priority(center, job.key));
             }
         }
-        for job in cancelled_jobs {
+        for job in cancelled_jobs.drain(..) {
             self.pending_distant.remove(&job.key);
         }
+        self.cancelled_scratch = cancelled_jobs;
 
         // 1. Résultats des workers → cache CPU borné (aucun blocage).
-        let drained = match self.distant_workers.as_mut() {
-            Some(workers) => workers.drain_ready(DEFAULT_MAX_LOD_IN_FLIGHT),
-            None => Vec::new(),
-        };
-        for result in drained {
+        let mut drained = std::mem::take(&mut self.drained_scratch);
+        drained.clear();
+        if let Some(workers) = self.distant_workers.as_mut() {
+            workers.drain_ready_into(DEFAULT_MAX_LOD_IN_FLIGHT, &mut drained);
+        }
+        for result in drained.drain(..) {
             if self.pending_distant.get(&result.key) == Some(&(result.stride, result.revision)) {
                 self.pending_distant.remove(&result.key);
             }
@@ -948,6 +957,7 @@ impl LodLayer {
                 self.ready_distant.push_back(key);
             }
         }
+        self.drained_scratch = drained;
 
         // 2. Téléversement GPU des colonnes prêtes, dans le budget par frame.
         let mut remaining = budget.saturating_sub(built);
