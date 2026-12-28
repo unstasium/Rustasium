@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Moteur lumière : tampons réutilisés pour les éditions incrémentales
+- **`world/light.rs` (`LightScratch`, `LIGHT_SCRATCH`, `LightGrid`)** : les
+  éditions incrémentales de lumière (pose/casse de bloc, tick aléatoire,
+  sources, colonne de ciel) réutilisent un pool thread-local de tampons
+  (chunks touchés, file BFS, file locale du lot par chunk, bordures, graines
+  d'augmentation/retrait/pull) au lieu d'allouer `HashSet`/`VecDeque`/`Vec` à
+  chaque édition. Les tampons sont rendus vides au pool (test
+  `edition_incrementale_recycle_les_tampons`).
+- **`world/light.rs` (`LightGrid::chunk_lock`)** : cache local des verrous de
+  chunks en **tableau fixe de 16 entrées** (3×3 voisins + marge) sans
+  `RefCell`/`Vec` : plus d'allocation ni d'emprunt dynamique par accès ; au-delà
+  du cache, repli direct sur `World::chunks` (même comportement).
+- **Mesures reproductibles** (`#[ignore]`, meilleur de 5 passes, 500
+  allers-retours) : édition torche **75,72 ms → 75,0 ms (×1,01)** ; édition
+  colonne de ciel **22,36 ms → 20,65 ms (×1,08)**. Les benchmarks
+  `bench_incremental_torch_toggle`/`bench_incremental_sky_edit` prennent
+  désormais le meilleur de 5 passes (la variance d'un passage unique sur
+  machine partagée masquait les écarts).
+- **Tests** : `world::chunk::light::tests` (18 passés, 3 ignorés) et
+  `edition_incrementale_recycle_les_tampons` verts.
+
 ### Gameplay : raids (pathfind, mouvement dans le village, recrutement) et buts du golem de fer
 - **`entity/ai/mod.rs` / `entity/ai/tables.rs`** : nouveaux buts fidèles
   `Goal::PathfindToRaid` (`PathfindToRaidGoal`, priorité 3 des six `Raider`
