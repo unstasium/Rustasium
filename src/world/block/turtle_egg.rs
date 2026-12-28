@@ -31,9 +31,11 @@
 // (le `World` ne possède pas les entités) et créés par
 // `App::spawn_pending_egg_spawns` (`app/gameplay.rs`).
 //
+// L'éclosion émet `levelEvent(2001)` une fois par œuf (boucle Vanilla), avant
+// chaque création de tortue ; le décrément et le retrait de `decreaseEggs`
+// l'émettent aussi avec l'ancien état.
+//
 // Écarts documentés :
-//   · `levelEvent(2001)` de l'éclosion est émis une fois par œuf (boucle
-//     Vanilla), avant chaque création de tortue ;
 //   · `Block.pushEntitiesUp` associé au `destroyBlock` n'a pas d'équivalent
 //     (aucune entité n'est poussée) ;
 //   · PRNG : `World::random_tick_rng` (xorshift) remplace `RandomSource` Java.
@@ -155,8 +157,9 @@ pub fn placement_state(world: &World, pos: Pos) -> u16 {
     }
 }
 
-/// `TurtleEggBlock.onPlace` : sur sable, événement de croissance 2005
-/// (particules non émises, écart documenté — aucun état ne change ici).
+/// `TurtleEggBlock.onPlace` : sur sable, émet `levelEvent(2005)` (15 particules
+/// `HAPPY_VILLAGER` via `BoneMealItem.addGrowthParticles`), sans changer
+/// l'état du bloc.
 pub fn on_place(world: &mut World, pos: Pos, block: u16) {
     if !is_turtle_egg_block(block) {
         return;
