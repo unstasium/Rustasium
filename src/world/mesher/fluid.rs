@@ -81,35 +81,6 @@ fn fallback_uv() -> UvRect {
 }
 
 impl GreedyMesher {
-    /// Émet la géométrie des fluides du chunk dans le buffer transparent
-    /// (eau et lave, comme le registre de rendu les classe). L'eau reçoit la
-    /// couleur du biome de sa colonne (`BiomeColors.WATER_COLOR_RESOLVER`).
-    pub(super) fn emit_fluid_blocks(
-        ctx: &MeshCtx,
-        grid: &super::greedy::MeshGrid,
-        tints: &ChunkBiomeTints,
-        y_start: usize,
-        y_end: usize,
-        vertices: &mut Vec<GreedyVertex>,
-        indices: &mut Vec<u32>,
-    ) {
-        for y in y_start..y_end {
-            for z in 0..CHUNK_SIZE_Z {
-                for x in 0..CHUNK_SIZE_X {
-                    // État déjà extrait dans la grille dense de fenêtre.
-                    let state = grid.state(x, y, z);
-                    if state == 0 {
-                        continue;
-                    }
-                    let Some(kind) = fluid_of_state_or_waterlogged(state) else {
-                        continue;
-                    };
-                    Self::emit_fluid_block(ctx, x, y, z, state, kind, tints, vertices, indices);
-                }
-            }
-        }
-    }
-
     /// `FlowingFluid.getFlow` (1.20.1), partagé avec la physique :
     /// [`crate::world::fluid::get_flow`] sur l'accès d'état du mesher (bordures
     /// de chunks comprises). Renvoie `[x, z]` normalisé, `[0, 0]` = immobile.
@@ -124,7 +95,7 @@ impl GreedyMesher {
     }
 
     /// Émet les faces visibles d'un bloc fluide à `(x, y, z)` (local chunk).
-    fn emit_fluid_block(
+    pub(super) fn emit_fluid_block(
         ctx: &MeshCtx,
         x: usize,
         y: usize,

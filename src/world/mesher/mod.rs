@@ -418,6 +418,13 @@ impl GreedyMesher {
     }
 
     /// Fluides et blocs non cubiques d'une section (après les quads greedy).
+    ///
+    /// Un seul balayage de la grille sert aux deux émissions (au lieu de deux
+    /// passes complètes de 16³ cellules) : chaque cellule lit son état une fois,
+    /// émet son fluide éventuel dans la liste transparente puis son modèle
+    /// non cubique dans sa couche. L'ordre exact de l'ancien code est conservé :
+    /// les modèles translucides sont différés après les fluides (même liste
+    /// `transparent_vertices`/`transparent_indices`).
     fn emit_section_extras(
         ctx: &MeshCtx,
         grid: &greedy::MeshGrid,
@@ -426,15 +433,8 @@ impl GreedyMesher {
         y_end: usize,
         b: &mut MeshBuffers,
     ) {
-        Self::emit_fluid_blocks(
-            ctx,
-            grid,
-            tints,
-            y_start,
-            y_end,
-            &mut b.transparent_vertices,
-            &mut b.transparent_indices,
-        );
+        use crate::world::fluid::fluid_of_state_or_waterlogged;
+        let mut translucent: Vec<(usize, usize, usize, u16)> = Vec::new();
         for y in y_start..y_end {
             for z in 0..CHUNK_SIZE_Z {
                 for x in 0..CHUNK_SIZE_X {
@@ -442,6 +442,19 @@ impl GreedyMesher {
                     let (state, id) = grid.state_block(x, y, z);
                     if state == 0 {
                         continue;
+                    }
+                    if let Some(kind) = fluid_of_state_or_waterlogged(state) {
+                        Self::emit_fluid_block(
+                            ctx,
+                            x,
+                            y,
+                            z,
+                            state,
+                            kind,
+                            tints,
+                            &mut b.transparent_vertices,
+                            &mut b.transparent_indices,
+                        );
                     }
                     if is_non_cube(id) {
                         let mut layer = render_layer(id);
@@ -453,22 +466,61 @@ impl GreedyMesher {
                             crate::registry::RenderLayer::Solid
                                 | crate::registry::RenderLayer::Translucent
                         );
-                        let (verts, inds) = match layer {
+                        match layer {
                             crate::registry::RenderLayer::Translucent => {
-                                (&mut b.transparent_vertices, &mut b.transparent_indices)
+                                translucent.push((x, y, z, state));
                             }
                             crate::registry::RenderLayer::Cutout => {
-                                (&mut b.cutout_vertices, &mut b.cutout_indices)
+                                let first = b.cutout_vertices.len();
+                                Self::emit_model_block(
+                                    ctx,
+                                    x,
+                                    y,
+                                    z,
+                                    state,
+                                    tints,
+                                    &mut b.cutout_vertices,
+                                    &mut b.cutout_indices,
+                                );
+                                for v in &mut b.cutout_vertices[first..] {
+                                    v.set_alpha_test(alpha_test);
+                                }
                             }
-                            _ => (&mut b.opaque_vertices, &mut b.opaque_indices),
-                        };
-                        let first = verts.len();
-                        Self::emit_model_block(ctx, x, y, z, state, tints, verts, inds);
-                        for v in &mut verts[first..] {
-                            v.set_alpha_test(alpha_test);
+                            _ => {
+                                let first = b.opaque_vertices.len();
+                                Self::emit_model_block(
+                                    ctx,
+                                    x,
+                                    y,
+                                    z,
+                                    state,
+                                    tints,
+                                    &mut b.opaque_vertices,
+                                    &mut b.opaque_indices,
+                                );
+                                for v in &mut b.opaque_vertices[first..] {
+                                    v.set_alpha_test(alpha_test);
+                                }
+                            }
                         }
                     }
                 }
+            }
+        }
+        for (x, y, z, state) in translucent {
+            let first = b.transparent_vertices.len();
+            Self::emit_model_block(
+                ctx,
+                x,
+                y,
+                z,
+                state,
+                tints,
+                &mut b.transparent_vertices,
+                &mut b.transparent_indices,
+            );
+            for v in &mut b.transparent_vertices[first..] {
+                v.set_alpha_test(false);
             }
         }
     }
@@ -1346,6 +1398,40 @@ mod tests {
         assert_eq!(render_layer_for_name("glass", false), Cutout);
         assert_eq!(render_layer_for_name("stone", false), Solid);
         assert_eq!(render_layer_for_name("water", false), Translucent);
+    }
+
+    /// Les extras d'une section (fluides + modèles non cubiques) sont émis en
+    /// un seul balayage sans changer le contenu ni l'ordre des couches : une
+    /// dalle waterloggée produit son eau en transparent et son modèle dans la
+    /// couche opaque/cutout, une fleur croisée part en cutout avec alpha test.
+    #[test]
+    fn extras_fluides_et_modeles_en_un_seul_balayage() {
+        data();
+        let mut chunk = Chunk::new(0, 0);
+        let wet_slab = crate::world::block::state_with(
+            crate::world::chunk::BLOCK_OAK_SLAB,
+            &[("waterlogged", "true")],
+        )
+        .unwrap();
+        chunk.set_state(4, 64, 4, wet_slab);
+        chunk.set_state(
+            5,
+            64,
+            4,
+            crate::world::block::default_state(crate::world::chunk::BLOCK_DANDELION),
+        );
+        let mesh = GreedyMesher::mesh_chunk_with_seed(&chunk, &NeighborBorders::default(), Some(1));
+        assert!(!mesh.transparent_vertices.is_empty(), "eau waterloggée émise");
+        assert!(
+            mesh.transparent_vertices
+                .iter()
+                .all(|v| v.block_id() == crate::world::chunk::BLOCK_WATER),
+            "la couche transparente ne reçoit que l'eau"
+        );
+        assert!(mesh.cutout_vertices.iter().any(|v| {
+            v.block_id() == crate::world::chunk::BLOCK_DANDELION && v.alpha_test()
+        }), "fleur croisée en cutout avec alpha test");
+        assert!(!mesh.transparent_indices.is_empty());
     }
 
     /// Le shader ne jette l'alpha que lorsque la couche l'exige (bit 6 du

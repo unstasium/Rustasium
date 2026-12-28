@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Moteur mesher : extras de section en un seul balayage
+- **`world/mesher/mod.rs` (`emit_section_extras`) / `world/mesher/fluid.rs`** :
+  la passe des fluides (`emit_fluid_blocks`, qui relisait les 4 096 cellules
+  de la section) et la passe des modèles non cubiques (seconde lecture des
+  4 096 cellules) sont fusionnées en **un seul balayage de la grille** : chaque
+  cellule lit son état une fois et émet son fluide éventuel puis son modèle.
+  L'ordre exact des couches est conservé (les modèles translucides sont
+  différés après les fluides dans la même liste transparente ; opaque/cutout
+  restent dans l'ordre de balayage). `emit_fluid_blocks` est retiré,
+  `emit_fluid_block` exposé `pub(super)`.
+- **Tests** : `world::mesher::tests::extras_fluides_et_modeles_en_un_seul_balayage`
+  (dalle waterloggée → eau transparente + modèle, fleur croisée en cutout avec
+  alpha test) ; 84 tests `world::mesher::` inchangés et verts.
+
 ### Moteur mesher asynchrone : bordures copiées par bande de runs demandée
 - **`world/world.rs` (`AsyncMesher`, `World::neighbor_borders_window`,
   `World::mesh_border_window`)** : le coordinateur ne copie plus la colonne
