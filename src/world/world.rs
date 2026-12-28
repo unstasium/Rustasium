@@ -3455,12 +3455,29 @@ impl World {
         &self,
         positions: &[(i32, i32, i32)],
     ) -> Vec<(u16, u16, u8)> {
+        let mut out = Vec::with_capacity(positions.len());
+        self.block_state_light_world_batch_into(positions, &mut out);
+        out
+    }
+
+    /// Variante de [`Self::block_state_light_world_batch`] qui réutilise
+    /// `out` (vidé puis rempli) : aucune allocation du vecteur de résultat
+    /// lors des préparations de rendu répétées.
+    pub fn block_state_light_world_batch_into(
+        &self,
+        positions: &[(i32, i32, i32)],
+        out: &mut Vec<(u16, u16, u8)>,
+    ) {
         use crate::world::chunk::light::FULL_SKY;
         thread_local! {
             static SCRATCH: std::cell::RefCell<Vec<LightQueryEntry>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
-        let mut out = vec![(crate::world::chunk::BLOCK_AIR, 0, FULL_SKY); positions.len()];
+        out.clear();
+        out.resize(
+            positions.len(),
+            (crate::world::chunk::BLOCK_AIR, 0, FULL_SKY),
+        );
         SCRATCH.with(|cell| {
             let mut entries = cell.borrow_mut();
             entries.clear();
@@ -3506,7 +3523,6 @@ impl World {
                 start = end;
             }
         });
-        out
     }
 
     /// Obtient la hauteur du terrain à une position monde (X, Z) : hauteur
@@ -7330,6 +7346,113 @@ mod tests {
         assert_eq!(got[6], 0x12);
         assert_eq!(got[7], 0x56);
         assert!(world.get_light_world_batch(&[]).is_empty());
+    }
+
+    /// `World::block_state_light_world_batch_into` : équivalence exacte avec
+    /// l'accesseur unitaire et réutilisation de la capacité de sortie.
+    #[test]
+    fn block_state_light_world_batch_into_equivaut_et_reutilise() {
+        let mut world = World::new();
+        for cx in 0..2 {
+            for cz in 0..2 {
+                let arc = Arc::new(std::sync::Mutex::new(Chunk::new(cx, cz)));
+                {
+                    let mut c = arc.lock().unwrap();
+                    c.set_block(3, 64, 4, crate::world::chunk::BLOCK_STONE);
+                    c.set_state(5, 65, 6, 19);
+                    c.set_light(3, 64, 4, 0x2A);
+                    c.set_light(5, 65, 6, 0x7F);
+                    c.set_light(15, 70, 15, 0xC3);
+                }
+                world.chunks.insert((cx, cz), arc);
+            }
+        }
+        let positions = [
+            (3, 64, 4),
+            (16 + 5, 65, 16 + 6),
+            (15, 70, 15),
+            (99, 10, 99),
+            (0, -1, 0),
+            (0, 400, 0),
+            (3, 64, 4),
+        ];
+        let mut out = Vec::new();
+        world.block_state_light_world_batch_into(&positions, &mut out);
+        assert_eq!(out.len(), positions.len());
+        for (i, &(x, y, z)) in positions.iter().enumerate() {
+            assert_eq!(
+                out[i],
+                world.block_state_light_world(x, y, z),
+                "écart en ({x}, {y}, {z})"
+            );
+        }
+        assert_eq!(world.block_state_light_world_batch(&positions), out);
+        let cap = out.capacity();
+        world.block_state_light_world_batch_into(&positions, &mut out);
+        assert_eq!(out.capacity(), cap, "capacité conservée");
+        assert!(world.block_state_light_world_batch(&[]).is_empty());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 2 048 lectures bloc+état+
+    /// lumière réparties dans 4 chunks — variante qui alloue un `Vec` par
+    /// appel (`block_state_light_world_batch`) vs variante `_into` avec tampon
+    /// réutilisé (chemin de `App::on_redraw`).
+    /// `cargo test --bin minecraft_rs --profile test bench_block_state_light_batch_into -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_block_state_light_batch_into() {
+        let mut world = World::new();
+        for cx in 0..2 {
+            for cz in 0..2 {
+                let arc = Arc::new(std::sync::Mutex::new(Chunk::new(cx, cz)));
+                {
+                    let mut c = arc.lock().unwrap();
+                    for i in 0..1024usize {
+                        let x = i % 16;
+                        let y = 20 + (i / 16) % 80;
+                        let z = (i * 7) % 16;
+                        c.set_block(x, y, z, crate::world::chunk::BLOCK_STONE);
+                        c.set_light(x, y, z, (i % 251) as u8);
+                    }
+                }
+                world.chunks.insert((cx, cz), arc);
+            }
+        }
+        // 64 positions (16 par chunk) : le coût d'allocation des deux `Vec`
+        // par appel devient visible face au travail de lecture très court.
+        let positions: Vec<(i32, i32, i32)> = (0..64usize)
+            .map(|i| {
+                (
+                    (i * 37 % 32) as i32,
+                    (i * 53 % 120) as i32,
+                    (i * 29 % 32) as i32,
+                )
+            })
+            .collect();
+        let iters = 5000usize;
+        let mut acc = 0u64;
+        let mut best_alloc = f64::MAX;
+        let mut best_reuse = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for _ in 0..iters {
+                let rows = world.block_state_light_world_batch(&positions);
+                acc += rows.iter().map(|&(b, s, l)| b as u64 + s as u64 + l as u64).sum::<u64>();
+            }
+            best_alloc = best_alloc.min(t.elapsed().as_secs_f64() * 1000.0);
+            let mut out = Vec::new();
+            let t = std::time::Instant::now();
+            for _ in 0..iters {
+                world.block_state_light_world_batch_into(&positions, &mut out);
+                acc += out.iter().map(|&(b, s, l)| b as u64 + s as u64 + l as u64).sum::<u64>();
+            }
+            best_reuse = best_reuse.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "[bench block_state_light_batch] {iters} × 64 lectures : alloué {best_alloc:.3} ms, réutilisé {best_reuse:.3} ms (×{:.2}, acc={acc})",
+            best_alloc / best_reuse.max(1e-9)
+        );
+        assert!(best_reuse <= best_alloc);
     }
 
     /// **Mesure reproductible** (`#[ignore]`) : lectures de lumière groupées

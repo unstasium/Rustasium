@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Moteur boucle de rendu : lectures lumière/blocs sans allocation par frame
+- **`world/world.rs`** : nouveau
+  `block_state_light_world_batch_into(positions, out)` (même regroupement par
+  chunk et un verrou par chunk que `block_state_light_world_batch`, qui devient
+  une enveloppe) ; `get_light_world_batch_into` était déjà disponible.
+- **`app/frame.rs` / `main.rs` / `app/mod.rs`** :
+  `build_block_entity_render_data_partial_into` remplit des tampons réutilisés
+  (positions, lignes bloc+état+lumière, sortie) ; `App` conserve trois tampons
+  de frame (`frame_scratch_positions`, `frame_scratch_lights`,
+  `frame_scratch_block_rows`) consommés par les items au sol, les mobs, les
+  projectiles/véhicules/laisses et les block entities. Fini les `Vec` de
+  positions et de résultats alloués à chaque frame pour ces lectures groupées.
+- **Mesure reproductible** (`bench_block_state_light_batch_into`, ignoré,
+  5 000 × 64 lectures sur 4 chunks, minimum sur 3 essais) : **4,998 ms** →
+  **4,445 ms** (**×1,12**) et suppression des deux allocations par appel ; le
+  gain principal est la disparition des allocations par frame dans
+  `App::on_redraw`.
+- **Tests** : nouveau
+  `block_state_light_world_batch_into_equivaut_et_reutilise` (parité avec
+  l'accesseur unitaire, ordre, bords/hors bornes et capacité conservée) ;
+  `world::world::tests` **49 passés** (7 ignorés), `app::frame::tests`
+  **14 passés**.
 ### Moteur rendu : préparation des block entities sans allocation par instance
 - **`render/block_entity.rs`** : nouveaux
   `block_entity_instances_with_camera_into` (vide et remplit un `Vec`

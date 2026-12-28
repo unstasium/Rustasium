@@ -489,20 +489,61 @@ fn build_block_entity_render_data_partial(
     world: Option<&World>,
     partial: f32,
 ) -> Vec<crate::render::block_entity::BlockEntityRenderData> {
+    let mut out = Vec::new();
+    let mut positions = Vec::with_capacity(snapshot.len());
+    let mut lookups = Vec::with_capacity(snapshot.len());
+    build_block_entity_render_data_partial_into(
+        snapshot,
+        world,
+        partial,
+        &mut out,
+        &mut positions,
+        &mut lookups,
+    );
+    out
+}
+
+/// Variante réutilisable : `out`, `positions` et `lookups` sont vidés puis
+/// remplis (capacités conservées) pour éviter trois allocations par frame.
+fn build_block_entity_render_data_partial_into(
+    snapshot: &[(
+        crate::world::block_entity::Pos,
+        crate::world::block_entity::BlockEntity,
+    )],
+    world: Option<&World>,
+    partial: f32,
+    out: &mut Vec<crate::render::block_entity::BlockEntityRenderData>,
+    positions: &mut Vec<(i32, i32, i32)>,
+    lookups: &mut Vec<(u16, u16, u8)>,
+) {
     use crate::render::block_entity as rb;
     use crate::world::block_entity as wb;
 
     // Bloc + état + lumière groupés par chunk : un seul verrou de chunk pour
     // toutes les block entities d'un même chunk (au lieu d'un verrou et d'un
     // hachage par entrée et par frame).
-    let positions: Vec<(i32, i32, i32)> = snapshot.iter().map(|(p, _)| *p).collect();
-    let lookups = world.map(|w| w.block_state_light_world_batch(&positions));
-    let mut out = Vec::new();
+    positions.clear();
+    positions.extend(snapshot.iter().map(|(p, _)| *p));
+    match world {
+        Some(w) => w.block_state_light_world_batch_into(positions, lookups),
+        None => {
+            lookups.clear();
+            lookups.resize(
+                positions.len(),
+                (
+                    crate::world::chunk::BLOCK_AIR,
+                    0,
+                    crate::world::chunk::light::FULL_SKY,
+                ),
+            );
+        }
+    }
+    out.clear();
     for (index, (pos, be)) in snapshot.iter().enumerate() {
         let (x, y, z) = *pos;
-        let (block, state, light) = match &lookups {
-            Some(rows) => {
-                let (id, st, li) = rows[index];
+        let (block, state, light) = match world {
+            Some(_) => {
+                let (id, st, li) = lookups[index];
                 (Some(id), st, li)
             }
             None => (None, 0, crate::world::chunk::light::FULL_SKY),
@@ -879,7 +920,6 @@ fn build_block_entity_render_data_partial(
     if let Some(world) = world {
         out.extend(build_end_portal_render_data(world));
     }
-    out
 }
 
 /// Données de rendu des blocs **déplacés par piston** pendant les 2 ticks de
@@ -3045,6 +3085,10 @@ impl App {
             self.flush_open_block_entity();
         }
         self.pie_profiler.push("render");
+        // Tampons de lecture de lumière réutilisés pendant toute la frame.
+        let mut frame_positions = std::mem::take(&mut self.frame_scratch_positions);
+        let mut frame_lights = std::mem::take(&mut self.frame_scratch_lights);
+        let mut frame_block_rows = std::mem::take(&mut self.frame_scratch_block_rows);
         if let Some(renderer) = &mut self.renderer {
             renderer.set_partial_tick(partial);
             renderer.update_uniforms(&self.mvp_matrix, [camera_pos.x, camera_pos.y, camera_pos.z]);
@@ -3329,24 +3373,20 @@ impl App {
             // Entités d'items au sol (drops) — même fraction de tick que le joueur.
             // Lightmap : lumière du bloc à la position de chaque pile, lue par
             // lots (un verrou par chunk touché).
-            let item_lights: Vec<u8> = match self.world.lock() {
-                Ok(world) => {
-                    let positions: Vec<(i32, i32, i32)> = self
-                        .items
-                        .iter()
-                        .map(|it| {
-                            (
-                                it.position.x.floor() as i32,
-                                (it.position.y + 0.25).floor() as i32,
-                                it.position.z.floor() as i32,
-                            )
-                        })
-                        .collect();
-                    world.get_light_world_batch(&positions)
-                }
-                Err(_) => Vec::new(),
-            };
-            renderer.set_items_lit(&self.items, partial, &item_lights);
+            if let Ok(world) = self.world.lock() {
+                frame_positions.clear();
+                frame_positions.extend(self.items.iter().map(|it| {
+                    (
+                        it.position.x.floor() as i32,
+                        (it.position.y + 0.25).floor() as i32,
+                        it.position.z.floor() as i32,
+                    )
+                }));
+                world.get_light_world_batch_into(&frame_positions, &mut frame_lights);
+            } else {
+                frame_lights.clear();
+            }
+            renderer.set_items_lit(&self.items, partial, &frame_lights);
             // `ItemEntityRenderer` : rayon 0.15, force 0.75.
             for it in &self.items {
                 let p = crate::render::models::lerp_render_position(
@@ -3440,19 +3480,17 @@ impl App {
             // à la position interpolée (`getLightProbePosition(partialTick)`),
             // lu par lots (un verrou par chunk touché).
             if let Ok(world) = self.world.lock() {
-                let positions: Vec<(i32, i32, i32)> = entity_data
-                    .iter()
-                    .map(|data| {
-                        let p = data.position;
-                        (
-                            p[0].floor() as i32,
-                            (p[1] + 1.0).floor() as i32,
-                            p[2].floor() as i32,
-                        )
-                    })
-                    .collect();
-                let lights = world.get_light_world_batch(&positions);
-                for (visual, light) in entity_visuals.iter_mut().zip(lights) {
+                frame_positions.clear();
+                frame_positions.extend(entity_data.iter().map(|data| {
+                    let p = data.position;
+                    (
+                        p[0].floor() as i32,
+                        (p[1] + 1.0).floor() as i32,
+                        p[2].floor() as i32,
+                    )
+                }));
+                world.get_light_world_batch_into(&frame_positions, &mut frame_lights);
+                for (visual, light) in entity_visuals.iter_mut().zip(frame_lights.iter().copied()) {
                     visual.light = Some(light);
                 }
             }
@@ -3608,10 +3646,14 @@ impl App {
             let block_entities = crate::world::block_entity::snapshot_all_shared();
             let mut block_entity_data = {
                 let world = self.world.lock().ok();
-                let mut data = build_block_entity_render_data_partial(
+                let mut data = Vec::new();
+                build_block_entity_render_data_partial_into(
                     block_entities.as_slice(),
                     world.as_deref(),
                     partial,
+                    &mut data,
+                    &mut frame_positions,
+                    &mut frame_block_rows,
                 );
                 // Blocs déplacés par piston : même passe (atlas dynamique),
                 // position interpolée par `partialTick`.
@@ -3955,69 +3997,70 @@ impl App {
             // Positions à échantillonner (lightmap) regroupées en une seule
             // passe `get_light_world_batch` : un verrou par chunk touché au
             // lieu d'un hachage + verrou par entité/segment.
-            let mut light_positions: Vec<(i32, i32, i32)> = Vec::new();
+            frame_positions.clear();
             for p in &projectile_data {
-                light_positions.push((
+                frame_positions.push((
                     p.position[0].floor() as i32,
                     p.position[1].floor() as i32,
                     p.position[2].floor() as i32,
                 ));
             }
-            let leash_light_start = light_positions.len();
+            let leash_light_start = frame_positions.len();
             for rope in &leash_data {
-                light_positions.push((
+                frame_positions.push((
                     rope.attached[0].floor() as i32,
                     rope.attached[1].floor() as i32,
                     rope.attached[2].floor() as i32,
                 ));
-                light_positions.push((
+                frame_positions.push((
                     rope.holder[0].floor() as i32,
                     rope.holder[1].floor() as i32,
                     rope.holder[2].floor() as i32,
                 ));
             }
-            let tnt_light_start = light_positions.len();
+            let tnt_light_start = frame_positions.len();
             for tnt in &primed_tnt {
-                light_positions.push((
+                frame_positions.push((
                     tnt.position.x.floor() as i32,
                     (tnt.position.y + 0.5).floor() as i32,
                     tnt.position.z.floor() as i32,
                 ));
             }
-            let falling_light_start = light_positions.len();
+            let falling_light_start = frame_positions.len();
             for falling in &falling_blocks {
-                light_positions.push((
+                frame_positions.push((
                     falling.position.x.floor() as i32,
                     (falling.position.y + 0.5).floor() as i32,
                     falling.position.z.floor() as i32,
                 ));
             }
-            let orb_light_start = light_positions.len();
+            let orb_light_start = frame_positions.len();
             for orb in &xp_orbs {
-                light_positions.push((
+                frame_positions.push((
                     orb.position.x.floor() as i32,
                     (orb.position.y + 0.25).floor() as i32,
                     orb.position.z.floor() as i32,
                 ));
             }
-            let boat_light_start = light_positions.len();
+            let boat_light_start = frame_positions.len();
             for boat in &self.worlds.boats {
-                light_positions.push((
+                frame_positions.push((
                     boat.position.x.floor() as i32,
                     (boat.position.y + 0.5).floor() as i32,
                     boat.position.z.floor() as i32,
                 ));
             }
-            let cart_light_start = light_positions.len();
+            let cart_light_start = frame_positions.len();
             for cart in &self.worlds.minecarts {
-                light_positions.push((
+                frame_positions.push((
                     cart.position.x.floor() as i32,
                     (cart.position.y + 0.5).floor() as i32,
                     cart.position.z.floor() as i32,
                 ));
             }
             if let Ok(world) = self.world.lock() {
-                let lights = world.get_light_world_batch(&light_positions);
+                world.get_light_world_batch_into(&frame_positions, &mut frame_lights);
+                let lights = &frame_lights;
                 projectile_lights.extend_from_slice(&lights[..leash_light_start]);
                 for (i, rope) in leash_data.iter_mut().enumerate() {
                     rope.light_attached = lights[leash_light_start + i * 2];
@@ -4349,6 +4392,9 @@ impl App {
                 }
             }
         }
+        self.frame_scratch_positions = frame_positions;
+        self.frame_scratch_lights = frame_lights;
+        self.frame_scratch_block_rows = frame_block_rows;
     }
 
     /// Retire tous les effets de statut (`ActiveEffects` n'expose pas de

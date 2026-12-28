@@ -504,6 +504,13 @@ struct App {
     /// `AbstractClientPlayer.elytraRotX/Y/Z` : rotations lissées des ailes
     /// d'élytre du joueur (mise à jour à chaque frame × 0,1).
     player_elytra_rot: [f32; 3],
+    /// Tampons de la boucle de rendu réutilisés d'une frame à l'autre :
+    /// positions de requête, lumières groupées (`get_light_world_batch_into`)
+    /// et lignes bloc+état+lumière des block entities. Aucune allocation par
+    /// frame pour ces lectures.
+    frame_scratch_positions: Vec<(i32, i32, i32)>,
+    frame_scratch_lights: Vec<u8>,
+    frame_scratch_block_rows: Vec<(u16, u16, u8)>,
     /// `LocalPlayer.waterVisionTime` (0..=600) : avance dans `aiStep` les yeux
     /// dans l'eau (+1/tick, +10 en spectateur, −10 hors de l'eau) et alimente
     /// `getWaterVision` (Conduit Power + brouillard sous l'eau).
