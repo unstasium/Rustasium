@@ -8256,10 +8256,13 @@ mod tests {
             "feuillage d'azalée posé"
         );
 
-        // --- Champignon brun : terrain `#dirt`, probabilité 40 % ---
+        // --- Champignon brun : terrain `#mushroom_grow_block` (mycélium,
+        // aussi `#dirt`) : en plein ciel, la lumière 15 l'empêcherait de
+        // survivre sur terre nue (`MushroomBlock.canSurvive`), mais le
+        // mycélium l'autorise toujours. Probabilité 40 % ---
         let mut world = empty_world_3x3(102);
         let brown = state_of("brown_mushroom");
-        world.set_block_world(8, 299, 8, state_of("dirt"));
+        world.set_block_world(8, 299, 8, state_of("mycelium"));
         world.set_state_world(8, 300, 8, brown);
         assert!(bonemealable_is_valid(&world, (8, 300, 8), brown));
         let mut rng = 0x2222_3333u32;
@@ -8278,10 +8281,10 @@ mod tests {
             count_blocks(&world, &["brown_mushroom_block", "mushroom_stem"], 4, 12, 300, 315, 4, 12) > 0
         );
 
-        // --- Champignon rouge ---
+        // --- Champignon rouge (même support mycélium) ---
         let mut world = empty_world_3x3(103);
         let red = state_of("red_mushroom");
-        world.set_block_world(8, 299, 8, state_of("dirt"));
+        world.set_block_world(8, 299, 8, state_of("mycelium"));
         world.set_state_world(8, 300, 8, red);
         let mut rng = 0x4444_5555u32;
         let mut grown = false;

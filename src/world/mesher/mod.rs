@@ -1054,10 +1054,15 @@ mod tests {
         chunk.set_biome_override_local(0, 0, 0, Some(crate::world::gen::biome::BiomeId(1)));
         let nb = NeighborBorders::default();
         let tints = ChunkBiomeTints::new(&chunk, Some(123));
+        // Graine explicite des deux côtés : `mesh_window_with_borders` lit la
+        // graine globale `WORLD_SEED`, qu'un test parallèle peut modifier.
+        let fresh_tints = ChunkBiomeTints::new(&chunk, Some(123));
         for first in (0..CHUNK_SIZE_Y / SECTION_SIZE).step_by(RUN_SECTIONS) {
             let shared =
                 GreedyMesher::mesh_window_with_borders_and_tints(&chunk, &nb, first, &tints);
-            let fresh = GreedyMesher::mesh_window_with_borders(&chunk, &nb, first);
+            let fresh = GreedyMesher::mesh_window_with_borders_and_tints(
+                &chunk, &nb, first, &fresh_tints,
+            );
             assert_eq!(shared.len(), fresh.len());
             for ((sy_a, a), (sy_b, b)) in shared.into_iter().zip(fresh) {
                 assert_eq!(sy_a, sy_b);

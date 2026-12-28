@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Tests : isolation graine de maillage et champignons géants sur support Vanilla
+- **`world/mesher/mod.rs` (`fenetres_avec_teintes_partagees_identiques_par_fenetre`)** :
+  la comparaison « teintes partagées / teintes recréées par fenêtre » fixe
+  désormais la graine **explicite 123 des deux côtés** au lieu de laisser la
+  seconde passe lire `WORLD_SEED`, graine globale modifiable par les tests
+  parallèles (échec intermittent sur les sommets de section 7).
+- **`world/block_entity/dispenser.rs`
+  (`dispenser_bone_meal_azalea_mushrooms_and_fungi`)** : les champignons brun
+  et rouge poussés en poudre d'os sont posés sur du **mycélium**
+  (`#mushroom_grow_block`, aussi `#dirt`) ; sur terre nue en plein ciel la
+  lumière 15 les fait correctement disparaître par `MushroomBlock.canSurvive`
+  depuis le portage des petits champignons, ce qui rendait le test rouge.
+  Les mêmes features `huge_brown_mushroom` / `huge_red_mushroom` sont exercées.
+- **Tests** : les deux tests ciblés passent ; suite complète relancée verte.
+
 ### Moteur LOD : synchronisation de frame sans allocation par annulation/élagage
 - **`world/lod_worker.rs` (`QueueState::cancel_where_into`,
   `DistantLodWorkers::cancel_queued_into` / `drain_ready_into`)** : la file des
