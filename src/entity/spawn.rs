@@ -109,10 +109,20 @@
 //     ou nouvelle poule avec `IsChickenJockey`) et `Spider.finalizeSpawn`
 //     (squelette cavalier 1 %, `SpiderEffectsGroupData` vitesse/force/
 //     régénération/invisibilité en Hard 10 % × special, partagé).
-//     Restent non portés : `Zombie.handleAttributes` (bonus aléatoires de
-//     résistance/recul/portée/leader, renforts), décorations Halloween
-//     (citrouille le 31/10) et le tirage d'armes propre à `Zombie`/
-//     `AbstractSkeleton` (au-delà des équipements de base ci-dessus).
+//     Équipement et attributs de spawn complétés : `Mob.populateDefaultEquipmentSlots`
+//     (armure aléatoire en cuir/or/mailles/fer/diamant, ordre des emplacements
+//     `feet`→`head`), arme de `Zombie` (épée/pelle en fer), épée en or de
+//     `ZombifiedPiglin`, `Mob.populateDefaultEquipmentEnchantments` (arme puis
+//     armure, niveau `5 + special × nextInt(18)`), `Zombie.handleAttributes`
+//     (base de renforts, recul `nextDouble × 0,05`, portée ×suivie, chef
+//     renforts/santé/portes) et tête d'Halloween (`Zombie`/`AbstractSkeleton`,
+//     31/10, 25 %, lanterne 10 %, drop 0). `AbstractSkeleton.finalizeSpawn` est
+//     désormais exécuté (armure commune, enchantements, `canPickUpLoot`,
+//     Halloween ; `WitherSkeleton` sans armure ni enchantement). Écarts
+//     documentés : date d'Halloween en UTC (contre date locale Java) ; UUID
+//     des modificateurs d'attributs fixes au lieu d'aléatoires ; `apply_spawn_equipment`
+//     de `Mob::new` reste appelé avant `finalizeSpawn` (tirage de l'arme du
+//     noyé/arc du squelette à la construction plutôt qu'à la finition).
 //   - **règles de biome minimales** (`BiomeRule::Only`, ensembles exacts de
 //     clés issues des JSON) ; sans données worldgen le filtre est désactivé ;
 //     blocs alternatifs des ours polaires ignorés ; `REDUCED_WATER_AMBIENT_SPAWNS`
@@ -2467,6 +2477,30 @@ enum NaturalGroupVariant {
     Fox(FoxVariant),
 }
 
+/// Date courante UTC `(mois, jour)` pour les décorations d'Halloween
+/// (`LocalDate.now()` Vanilla lit la date locale ; le moteur headless utilise
+/// UTC pour rester déterministe sur un même instant, écart documenté).
+fn current_utc_month_day() -> (u32, u32) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    // `civil_from_days` (Hinnant) : jours depuis 1970-01-01 → (année, mois, jour).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let _ = if m <= 2 { y + 1 } else { y };
+    (m as u32, d as u32)
+}
+
 /// Mobs `AgeableMob` (animaux et villageois) : le groupe suit
 /// `AgeableMob.finalizeSpawn`.
 fn is_ageable_kind(kind: MobKind) -> bool {
@@ -2578,6 +2612,59 @@ fn finalize_natural_spawn(
         if kind != MobKind::Drowned {
             mob.ai.can_break_doors = rand01(rng) < special * 0.1;
         }
+        // `populateDefaultEquipmentSlots` / `populateDefaultEquipmentEnchantments` :
+        //   - Zombie/Husk/ZombieVillager (héritent de Zombie) : armure commune
+        //     (`Mob.populateDefaultEquipmentSlots`) puis arme de Zombie ;
+        //   - Drowned : surcharge sans `super` (arme déjà tirée dans
+        //     `Mob::new` via `apply_spawn_equipment`, pas d'armure) ;
+        //   - ZombifiedPiglin : surcharge → épée en or systématique, pas d'armure ;
+        // tous reçoivent ensuite les enchantements de `Mob`.
+        let hard = env.difficulty == 3;
+        match kind {
+            MobKind::Zombie | MobKind::Husk | MobKind::ZombieVillager => {
+                mob.spawn_generic_armor_slots(rng, special, hard);
+                mob.spawn_zombie_weapon(rng, hard);
+            }
+            MobKind::ZombifiedPiglin => {
+                if mob.equipment.main_hand.is_empty() {
+                    if let Some(id) = crate::minecraft_data::item_id_by_name("golden_sword") {
+                        mob.equipment.main_hand.stack =
+                            crate::inventory::ItemStack::new_item(id as u16, 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+        mob.spawn_enchant_equipment(rng, special);
+        let (month, day) = current_utc_month_day();
+        mob.apply_halloween_head(rng, month, day);
+        mob.handle_zombie_spawn_attributes(rng, special);
+        return extras;
+    }
+    if matches!(kind, MobKind::Skeleton | MobKind::Stray | MobKind::WitherSkeleton) {
+        // `AbstractSkeleton.finalizeSpawn` (l. 134-154) : armure commune + arc
+        // (déjà posés dans `Mob::new`), enchantements (sauf WitherSkeleton qui
+        // surcharge en vide), ramassage de butin (`nextFloat < 0,55 × special`)
+        // et tête d'Halloween. `WitherSkeleton.populateDefaultEquipmentSlots`
+        // remplace l'arc par une épée en pierre sans appeler `super` : pas
+        // d'armure commune pour lui.
+        let (_, special) = crate::ui::hud::difficulty_instance(
+            env.difficulty as i32,
+            env.day_time,
+            0,
+            crate::ui::hud::moon_brightness(env.day_time),
+        );
+        if kind != MobKind::WitherSkeleton {
+            mob.spawn_generic_armor_slots(rng, special, env.difficulty == 3);
+        }
+        if kind != MobKind::WitherSkeleton {
+            mob.spawn_enchant_equipment(rng, special);
+        }
+        if rand01(rng) < 0.55 * special {
+            mob.can_pick_up_loot = true;
+        }
+        let (month, day) = current_utc_month_day();
+        mob.apply_halloween_head(rng, month, day);
         return extras;
     }
     if matches!(kind, MobKind::Spider | MobKind::CaveSpider) {
@@ -2590,6 +2677,18 @@ fn finalize_natural_spawn(
             skeleton.prev_head_yaw = mob.yaw;
             skeleton.prev_position = mob.position;
             skeleton.ai.riding = Some(current_index);
+            // `skeleton.finalizeSpawn(...)` (Spider.java:148) avant le tirage
+            // des effets d'araignée et `startRiding`.
+            let mut no_group = None;
+            finalize_natural_spawn(
+                &mut skeleton,
+                world,
+                env,
+                &mut no_group,
+                rng,
+                None,
+                0,
+            );
             extras.companions.push(skeleton);
         }
         let rolled = group.as_ref().is_some_and(|g| g.spider_effect_rolled);
@@ -4538,6 +4637,194 @@ mod tests {
             sizes.insert(slime.size);
         }
         assert!(sizes.contains(&1) && sizes.contains(&4));
+    }
+
+    /// `Zombie.handleAttributes`, `Mob.populateDefaultEquipmentSlots` et
+    /// `populateDefaultEquipmentEnchantments` : armure/arme aléatoires,
+    /// enchantements d'objets, bonus d'attributs (recul, portée, chef) et
+    /// particularités Drowned/ZombifiedPiglin, plus `AbstractSkeleton`.
+    #[test]
+    fn finalize_spawn_zombie_et_squelette_equipement_enchantements_attributs() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let world = crate::world::world::World::new();
+        let env = SpawnEnv {
+            difficulty: 3,
+            day_time: 1_000_000,
+            ..Default::default()
+        };
+        let armor_names = |name: &str| {
+            name.ends_with("_helmet")
+                || name.ends_with("_chestplate")
+                || name.ends_with("_leggings")
+                || name.ends_with("_boots")
+        };
+        let mut seen_armor = false;
+        let mut seen_sword = false;
+        let mut seen_shovel = false;
+        let mut seen_leader = false;
+        let mut seen_enchant = false;
+        for seed in 1..600u32 {
+            let mut new_rng = seed;
+            let mut z = Mob::new(MobKind::Zombie, Vector3::new(0.5, 64.0, 0.5), &mut new_rng);
+            let mut r = seed.wrapping_mul(2_654_435_761).max(1);
+            let mut group = None;
+            finalize_natural_spawn(&mut z, &world, env, &mut group, &mut r, None, 0);
+            let base = z
+                .attribute_base(crate::entity::attributes::Attribute::SpawnReinforcements)
+                .expect("zombie a SPAWN_REINFORCEMENTS_CHANCE");
+            assert!((0.0..0.11).contains(&base), "base renforts {base}");
+            let kb = z
+                .attribute_value(crate::entity::attributes::Attribute::KnockbackResistance)
+                .unwrap();
+            assert!((0.0..0.051).contains(&kb), "recul aléatoire {kb}");
+            let follow = z
+                .attribute_value(crate::entity::attributes::Attribute::FollowRange)
+                .unwrap();
+            assert!(follow >= 35.0, "portée de suivi {follow}");
+            for slot in z.equipment.armor_slots() {
+                if let Some(name) = crate::entity::mob::stack_identity_name(&slot.stack) {
+                    assert!(armor_names(name), "pièce d'armure inattendue : {name}");
+                    seen_armor = true;
+                }
+                if slot
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| !m.enchantments.is_empty())
+                {
+                    seen_enchant = true;
+                }
+            }
+            if let Some(name) = crate::entity::mob::stack_identity_name(&z.equipment.main_hand.stack) {
+                match name {
+                    "iron_sword" => seen_sword = true,
+                    "iron_shovel" => seen_shovel = true,
+                    _ => {}
+                }
+                if z.equipment
+                    .main_hand
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| !m.enchantments.is_empty())
+                {
+                    seen_enchant = true;
+                }
+            }
+            if z.max_health() > 20.0 {
+                seen_leader = true;
+                // Chef zombie : `setCanBreakDoors(supportsBreakDoorGoal())`.
+                assert!(z.ai.can_break_doors, "chef zombie ouvre les portes");
+            }
+        }
+        assert!(seen_armor, "aucune armure tirée sur 600 zombies");
+        assert!(seen_sword && seen_shovel, "épée et pelle en fer attendues");
+        assert!(seen_leader, "aucun chef zombie (MAX_HEALTH × >1)");
+        assert!(seen_enchant, "aucun objet enchanté au spawn");
+
+        // Drowned : surcharge sans armure commune, mais reçoit les enchantements
+        // de `Mob` ; ZombifiedPiglin : épée en or et renforts à base 0 sans tirage.
+        for seed in 1..80u32 {
+            let mut new_rng = seed;
+            let mut d = Mob::new(MobKind::Drowned, Vector3::new(0.5, 64.0, 0.5), &mut new_rng);
+            let mut r = seed.wrapping_mul(2_654_435_761).max(1);
+            let mut group = None;
+            finalize_natural_spawn(&mut d, &world, env, &mut group, &mut r, None, 0);
+            assert!(
+                d.equipment.armor_slots().iter().all(|s| s.is_empty()),
+                "Drowned ne porte pas l'armure commune"
+            );
+            let mut new_rng = seed;
+            let mut zp = Mob::new(
+                MobKind::ZombifiedPiglin,
+                Vector3::new(0.5, 64.0, 0.5),
+                &mut new_rng,
+            );
+            let mut r = seed.wrapping_mul(2_654_435_761).max(1);
+            let mut group = None;
+            finalize_natural_spawn(&mut zp, &world, env, &mut group, &mut r, None, 0);
+            assert_eq!(
+                crate::entity::mob::stack_identity_name(&zp.equipment.main_hand.stack),
+                Some("golden_sword")
+            );
+            assert!(zp.equipment.armor_slots().iter().all(|s| s.is_empty()));
+            let base = zp
+                .attribute_base(crate::entity::attributes::Attribute::SpawnReinforcements)
+                .unwrap();
+            assert_eq!(base, 0.0, "ZombifiedPiglin : renforts à 0");
+        }
+
+        // Squelettes : arc conservé, armure possible ; WitherSkeleton : épée en
+        // pierre, jamais d'armure ni d'enchantement.
+        let mut skel_armor = false;
+        for seed in 1..300u32 {
+            let mut new_rng = seed;
+            let mut sk = Mob::new(MobKind::Skeleton, Vector3::new(0.5, 64.0, 0.5), &mut new_rng);
+            let mut r = seed.wrapping_mul(2_654_435_761).max(1);
+            let mut group = None;
+            finalize_natural_spawn(&mut sk, &world, env, &mut group, &mut r, None, 0);
+            assert_eq!(
+                crate::entity::mob::stack_identity_name(&sk.equipment.main_hand.stack),
+                Some("bow")
+            );
+            for slot in sk.equipment.armor_slots() {
+                if let Some(name) = crate::entity::mob::stack_identity_name(&slot.stack) {
+                    assert!(armor_names(name));
+                    skel_armor = true;
+                }
+            }
+            let mut new_rng = seed;
+            let mut ws = Mob::new(
+                MobKind::WitherSkeleton,
+                Vector3::new(0.5, 64.0, 0.5),
+                &mut new_rng,
+            );
+            let mut r = seed.wrapping_mul(2_654_435_761).max(1);
+            let mut group = None;
+            finalize_natural_spawn(&mut ws, &world, env, &mut group, &mut r, None, 0);
+            assert_eq!(
+                crate::entity::mob::stack_identity_name(&ws.equipment.main_hand.stack),
+                Some("stone_sword")
+            );
+            assert!(ws.equipment.armor_slots().iter().all(|s| s.is_empty()));
+            assert!(ws
+                .equipment
+                .main_hand
+                .meta
+                .as_ref()
+                .is_none_or(|m| m.enchantments.is_empty()));
+        }
+        assert!(skel_armor, "armure de squelette jamais tirée");
+    }
+
+    /// Hallowe'en : tête vide, 31 octobre, 25 % de citrouille (10 % lanterne)
+    /// avec chance de drop d'armure tête 0 ; hors date, aucun tirage.
+    #[test]
+    fn tete_halloween_conditionnelle_et_sans_tirage_hors_date() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut seen_pumpkin = false;
+        let mut seen_lantern = false;
+        for seed in 1..200u32 {
+            let mut rng = seed;
+            let mut z = Mob::new(MobKind::Zombie, Vector3::new(0.5, 64.0, 0.5), &mut 7);
+            let mut r = seed.wrapping_mul(2_654_435_761).max(1);
+            z.apply_halloween_head(&mut r, 10, 31);
+            if let Some(name) = crate::entity::mob::stack_identity_name(&z.equipment.head.stack) {
+                match name {
+                    "carved_pumpkin" => seen_pumpkin = true,
+                    "jack_o_lantern" => seen_lantern = true,
+                    other => panic!("tête inattendue : {other}"),
+                }
+                assert_eq!(z.equipment.head.drop_chance, 0.0);
+                assert_eq!(z.equipment.armor_drop_chances[3], 0.0);
+            }
+            // Hors date : aucun tirage ni équipement.
+            let mut z2 = Mob::new(MobKind::Zombie, Vector3::new(0.5, 64.0, 0.5), &mut 7);
+            let mut r2 = 12345u32;
+            let before = r2;
+            z2.apply_halloween_head(&mut r2, 11, 1);
+            assert!(z2.equipment.head.is_empty());
+            assert_eq!(r2, before);
+        }
+        assert!(seen_pumpkin && seen_lantern);
     }
 
 }

@@ -1,5 +1,59 @@
 ## [Unreleased]
 
+### Moteur rendu : cache d'ordre des sections sans re-tri ni hachage par frame
+- **`render/mod.rs`** : nouveau compteur `ChunkRenderer::chunk_layout_revision`
+  distinct de `chunk_data_revision` ; seule une **disposition** modifiée
+  (ajout/retrait de section, remplacement en échec, `clear`) l'incrémente.
+- **`render/draw.rs`** : `sync_chunk_meshes`/`upload_chunk_mesh` et
+  `update_chunk_mesh` remplacent désormais une section **en place** via
+  `push_restoring_index` (`swap_remove` puis échange avec la fin) au lieu de
+  retirer/empiler : l'index et l'ordre de `chunk_data` sont conservés pour un
+  simple re-maillage, donc `ChunkOrderCache::ensure` n'est plus invalidé par un
+  upload de géométrie. `cull_chunks` lit directement `chunk_layout_revision` :
+  plus de parcours O(sections) + hachage FNV de toutes les clés à chaque frame.
+- **Tests** : `render::` **830 passés** (2 ignorés), dont nouveau
+  `render::draw::tests::remplacement_en_place_conserve_l_ordre_de_chunk_data`.
+
+### Apparition naturelle : équipement, enchantements et attributs de spawn fidèles
+- **`entity/mob.rs`** : nouveaux helpers de `finalizeSpawn` (1.20.1) :
+  - `spawn_generic_armor_slots` (`Mob.populateDefaultEquipmentSlots`) : tirage
+    `nextFloat < 0,15 × special`, palier `nextInt(2)` + 3 × `nextFloat < 0,095`,
+    boucle `feet`→`legs`→`chest`→`head` avec arrêt `nextFloat < (hard ? 0,1 :
+    0,25)` et `Mob.getEquipmentForSlot` (cuir/or/mailles/fer/diamant) ;
+  - `spawn_zombie_weapon` (`Zombie.populateDefaultEquipmentSlots`) :
+    `nextFloat < (hard ? 0,05 : 0,01)` puis `nextInt(3)` épée en fer (`0`) sinon
+    pelle en fer ;
+  - `spawn_enchant_equipment` (`Mob.populateDefaultEquipmentEnchantments`) :
+    arme (`nextFloat < 0,25 × special`, niveau `5 + special × nextInt(18)`),
+    puis armure `feet`→`head` (`nextFloat < 0,5 × special`), via
+    `EnchantmentHelper.enchantItem(..., false)` (`enchant_item_with_levels`) ;
+  - `handle_zombie_spawn_attributes` (`Zombie.handleAttributes`) : base
+    `SPAWN_REINFORCEMENTS_CHANCE` (`nextDouble × 0,1`, forfait 0 sans tirage
+    pour `ZombifiedPiglin`), recul `nextDouble × 0,05` (addition), portée de
+    suivi `nextDouble × 1,5 × special > 1` (multiplication totale), chef
+    (`nextFloat < special × 0,05`) : renforts, `MAX_HEALTH` ×
+    `(1 + nextDouble × 3 + 1)`, `canBreakDoors` forcé (sauf `Drowned`) ;
+  - `apply_halloween_head` (`Zombie`/`AbstractSkeleton`) : tête vide, 31/10,
+    `nextFloat < 0,25` → lanterne de citrouille (`nextFloat < 0,1`) ou citrouille
+    sculptée, chance de drop d'armure tête 0.
+- **`entity/spawn.rs`** : `finalize_natural_spawn` exécute ces étapes dans
+  l'ordre Vanilla pour la famille zombie (armure commune pour
+  Zombie/Husk/ZombieVillager, arme déjà tirée pour `Drowned`, épée en or pour
+  `ZombifiedPiglin`, enchantements pour tous) et ajoute la branche
+  `AbstractSkeleton` (armure commune + enchantements + `canPickUpLoot`
+  `nextFloat < 0,55 × special` + Halloween ; `WitherSkeleton` sans armure ni
+  enchantement). Le squelette compagnon d'araignée passe aussi par
+  `finalizeSpawn` (ordre Java avant les effets d'araignée). Date d'Halloween
+  calculée en UTC (`current_utc_month_day`).
+- **Écarts documentés** : date UTC au lieu de la date locale Java ; UUID fixes
+  des modificateurs permanents (pas d'UUID aléatoires) ; l'équipement de base de
+  `apply_spawn_equipment` reste tiré dans `Mob::new` (avant `finalizeSpawn`).
+- **Tests** : `entity::spawn::tests` **32 passés** (nouveaux
+  `finalize_spawn_zombie_et_squelette_equipement_enchantements_attributs`,
+  `tete_halloween_conditionnelle_et_sans_tirage_hors_date`),
+  `app::mobs::tests` **114 passés** (1 ignoré).
+
+
 ### Moteur rendu/IA : lumière des entités par lots et sorties rapides des contextes de tick
 - **`world/world.rs`** : nouveau `World::get_light_world_batch(&[(i32,i32,i32)])`
   — variante groupée de `get_light_world` (regroupement par chunk, un seul

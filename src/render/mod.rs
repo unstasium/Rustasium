@@ -379,6 +379,9 @@ pub struct Renderer {
     upload_scratch: Vec<crate::world::world::SectionKey>,
     // Génération de `chunk_data` : invalide le cache d'ordre et de culling.
     chunk_data_revision: u64,
+    // Génération de la **disposition** de `chunk_data` (ajout/retrait de clé,
+    // pas un remplacement en place) : seule elle invalide `chunk_order`.
+    chunk_layout_revision: u64,
     // Ordre de dessin (distance décroissante) mis en cache entre les frames.
     chunk_order: draw::ChunkOrderCache,
     /// Section caméra du dernier tri des quads translucides proches
@@ -1114,6 +1117,7 @@ impl Renderer {
             pending_uploads: Vec::new(),
             upload_scratch: Vec::new(),
             chunk_data_revision: 0,
+            chunk_layout_revision: 0,
             chunk_order: draw::ChunkOrderCache::default(),
             translucent_sort_center: None,
             uploads_last_frame: 0,

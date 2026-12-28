@@ -226,6 +226,23 @@ impl ChunkOrderCache {
     }
 }
 
+/// Réinsère `data` à l'index `index` laissé libre par un `swap_remove` juste
+/// avant (échange avec la fin), ou l'ajoute en fin si `index == None`.
+/// Renvoie `true` si une nouvelle clé a été ajoutée (la disposition change).
+/// Permet de remplacer un mesh de section **sans déplacer** les autres entrées
+/// de `chunk_data` ni invalider le cache d'ordre de dessin.
+pub(crate) fn push_restoring_index<T>(list: &mut Vec<T>, index: Option<usize>, data: T) -> bool {
+    list.push(data);
+    match index {
+        Some(i) => {
+            let last = list.len() - 1;
+            list.swap(i, last);
+            false
+        }
+        None => true,
+    }
+}
+
 /// Bornes verticales exactes d'un mesh (coordonnées `y` des sommets, 0-based
 /// comme le mesher). Repli sur la plage monde complète si le mesh est vide.
 pub(crate) fn mesh_y_bounds(mesh: &GreedyMesh) -> (f32, f32) {
@@ -1591,18 +1608,27 @@ impl Renderer {
         };
         let revision = world.section_mesh_revisions.get(&key).copied().unwrap_or(0);
         // L'ancienne version est retirée mais ses buffers/allocations sont
-        // réutilisés par `build_chunk_render_data` (mise à jour en place).
-        let old = self.take_chunk_data(key);
+        // réutilisés par `build_chunk_render_data` (**remplacement en place** :
+        // l'index de la section dans `chunk_data` est restauré après
+        // `swap_remove`, la disposition ne change donc pas et le cache d'ordre
+        // n'est pas invalidé à chaque re-maillage).
+        let index = self.chunk_data.iter().position(|d| d.chunk_pos == key);
+        let old = index.map(|i| self.chunk_data.swap_remove(i));
         let had_old = old.is_some();
         let Some(data) = self.build_chunk_render_data(key, mesh, revision, old) else {
             if had_old {
                 self.chunk_data_revision = self.chunk_data_revision.wrapping_add(1);
+                self.chunk_layout_revision =
+                    self.chunk_layout_revision.wrapping_add(1);
                 self.visible_chunks.clear();
             }
             return UploadOutcome::Empty;
         };
         drop(mesh_guard);
-        self.chunk_data.push(data);
+        let added = push_restoring_index(&mut self.chunk_data, index, data);
+        if added {
+            self.chunk_layout_revision = self.chunk_layout_revision.wrapping_add(1);
+        }
         self.chunk_data_revision = self.chunk_data_revision.wrapping_add(1);
         self.mesh_upload_count += 1;
         UploadOutcome::Uploaded
@@ -1982,6 +2008,7 @@ impl Renderer {
         match self.take_chunk_data(key) {
             Some(data) => {
                 self.release_chunk_buffers(data);
+                self.chunk_layout_revision = self.chunk_layout_revision.wrapping_add(1);
                 true
             }
             None => false,
@@ -2013,8 +2040,14 @@ impl Renderer {
 
     /// Met à jour un chunk spécifique (après modification de bloc)
     pub fn update_chunk_mesh(&mut self, world: &World, chunk_key: SectionKey) {
-        // Retirer l'ancien (ses buffers/allocations seront réutilisés).
-        let mut old = self.take_chunk_data(chunk_key);
+        // Retirer l'ancien (ses buffers/allocations seront réutilisés) en
+        // mémorisant son index pour restaurer la disposition en cas de
+        // remplacement (pas de tri d'ordre superflu).
+        let index = self
+            .chunk_data
+            .iter()
+            .position(|data| data.chunk_pos == chunk_key);
+        let mut old = index.map(|i| self.chunk_data.swap_remove(i));
         let had_old = old.is_some();
         let mut replaced = false;
 
@@ -2033,7 +2066,12 @@ impl Renderer {
                     if let Some(data) =
                         self.build_chunk_render_data(chunk_key, &mesh, revision, previous)
                     {
-                        self.chunk_data.push(data);
+                        let added =
+                            push_restoring_index(&mut self.chunk_data, index, data);
+                        if added || !had_old {
+                            self.chunk_layout_revision =
+                                self.chunk_layout_revision.wrapping_add(1);
+                        }
                         self.mesh_upload_count += 1;
                         replaced = true;
                     }
@@ -2043,6 +2081,8 @@ impl Renderer {
         // Version précédente non réutilisée (chunk absent/propre) : libérer.
         if let Some(previous) = old {
             self.release_chunk_buffers(previous);
+            // L'entrée a été retirée sans remplacement : disposition changée.
+            self.chunk_layout_revision = self.chunk_layout_revision.wrapping_add(1);
         }
         // L'édition de bloc est visible immédiatement : staging soumis dans la
         // foulée (une page + copies groupées, pas une écriture par sous-mesh).
@@ -2111,18 +2151,12 @@ impl Renderer {
         let cam = self.camera_pos;
         let count = self.chunk_data.len();
 
-        // Cache d'ordre : reconstruit seulement sur changement de révision ou
-        // de chunk caméra (pas à chaque frame).
-        let revision = self.chunk_data_revision;
-        // Empreinte de **disposition** : un upload de géométrie ne change pas
-        // l'ordre des sections, seul un ajout/retrait le doit. Évite de trier
-        // 200 sections à chaque remesh de random tick.
-        let mut layout: u64 = 0xcbf2_9ce4_8422_2325;
-        for c in &self.chunk_data {
-            let k = c.chunk_pos;
-            layout ^= (k.cx as u64) << 32 ^ (k.cz as u64) << 16 ^ k.sy as u64;
-            layout = layout.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        // Cache d'ordre : reconstruit seulement quand la **disposition** change
+        // (ajout/retrait de section, comptée par `chunk_layout_revision`) ou
+        // que le chunk caméra change. Un remplacement de mesh en place ne
+        // touche ni l'ordre ni la révision de disposition : plus aucun parcours
+        // O(sections) + hachage par frame.
+        let layout = self.chunk_layout_revision;
         self.chunk_order
             .ensure(layout, cam, count, |i| self.chunk_data[i].chunk_pos);
 
@@ -3963,6 +3997,29 @@ mod tests {
         // Traversée de frontière de chunk (x 16 → chunk 1) : retri.
         assert!(cache.ensure(2, [16.0, 0.0, 0.0], positions.len(), pos));
         assert_eq!(cache.rebuilds(), 3);
+    }
+
+    /// Remplacement en place : `push_restoring_index` après un `swap_remove`
+    /// restaure exactement la disposition (aucun re-tri d'ordre), et signale
+    /// seulement un ajout de nouvelle clé.
+    #[test]
+    fn remplacement_en_place_conserve_l_ordre_de_chunk_data() {
+        let mut list = vec![10u32, 20, 30, 40];
+        let index = list.iter().position(|v| *v == 20);
+        let old = index.map(|i| list.swap_remove(i));
+        assert_eq!(old, Some(20));
+        assert_eq!(list, vec![10, 40, 30]);
+        let added = push_restoring_index(&mut list, index, 25);
+        assert!(!added, "remplacement d'une clé existante");
+        assert_eq!(list, vec![10, 25, 30, 40], "ordre d'origine restauré");
+        // Même pour la dernière entrée.
+        let index = Some(list.len() - 1);
+        let _ = list.swap_remove(index.unwrap());
+        assert!(!push_restoring_index(&mut list, index, 99));
+        assert_eq!(list, vec![10, 25, 30, 99]);
+        // Nouvelle clé : ajout en fin, disposition changée (true).
+        assert!(push_restoring_index(&mut list, None, 50));
+        assert_eq!(list, vec![10, 25, 30, 99, 50]);
     }
 
     /// Un chunk sans géométrie (pur air) est ignoré par le culling.

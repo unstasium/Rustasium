@@ -3698,6 +3698,14 @@ impl PandaGene {
 /// (`Mob.DEFAULT_EQUIPMENT_DROP_CHANCE` = 0.085F, `Mob.java:117`).
 pub const DEFAULT_EQUIPMENT_DROP_CHANCE: f32 = 0.085;
 
+/// UUID déterministes des modificateurs permanents de `Zombie.handleAttributes`
+/// (le moteur n'utilise pas `UUID.randomUUID()` ; un UUID fixe par rôle suffit
+/// car les cartes d'attributs sont propres à chaque entité).
+const ZOMBIE_RANDOM_KNOCKBACK_UUID: [i32; 4] = [0x5A4D_4201, 0x9A11, 0x4001, 0x8001];
+const ZOMBIE_RANDOM_FOLLOW_RANGE_UUID: [i32; 4] = [0x5A4D_4202, 0x9A11, 0x4002, 0x8002];
+const ZOMBIE_LEADER_REINFORCE_UUID: [i32; 4] = [0x5A4D_4203, 0x9A11, 0x4003, 0x8003];
+const ZOMBIE_LEADER_HEALTH_UUID: [i32; 4] = [0x5A4D_4204, 0x9A11, 0x4004, 0x8004];
+
 /// Un emplacement d'équipement d'un mob : pile moteur, métadonnées typées et
 /// compound `ItemStack` Java d'origine.
 ///
@@ -8081,6 +8089,245 @@ impl Mob {
                 };
             }
             _ => {}
+        }
+    }
+
+    /// `Mob.getEquipmentForSlot(EquipmentSlot, int)` (Mob.java:945-999) :
+    /// armure de palier `i` (0 cuir, 1 or, 2 mailles, 3 fer, 4 diamant) pour
+    /// un emplacement d'armure, `None` sinon ou hors bornes.
+    fn equipment_for_slot(slot: EquipmentSlot, tier: i32) -> Option<&'static str> {
+        let names = match slot {
+            EquipmentSlot::Head => [
+                "leather_helmet",
+                "golden_helmet",
+                "chainmail_helmet",
+                "iron_helmet",
+                "diamond_helmet",
+            ],
+            EquipmentSlot::Chest => [
+                "leather_chestplate",
+                "golden_chestplate",
+                "chainmail_chestplate",
+                "iron_chestplate",
+                "diamond_chestplate",
+            ],
+            EquipmentSlot::Legs => [
+                "leather_leggings",
+                "golden_leggings",
+                "chainmail_leggings",
+                "iron_leggings",
+                "diamond_leggings",
+            ],
+            EquipmentSlot::Feet => [
+                "leather_boots",
+                "golden_boots",
+                "chainmail_boots",
+                "iron_boots",
+                "diamond_boots",
+            ],
+            EquipmentSlot::MainHand | EquipmentSlot::OffHand => return None,
+        };
+        if (0..5).contains(&tier) {
+            Some(names[tier as usize])
+        } else {
+            None
+        }
+    }
+
+    /// `Mob.populateDefaultEquipmentSlots` (Mob.java:907-943) — boucle
+    /// commune d'armure aléatoire des monstres (avant l'arme propre à la
+    /// sous-classe, comme `super.populateDefaultEquipmentSlots`).
+    ///
+    /// Ordre Vanilla exact : `nextFloat() < 0,15 × special`, puis `nextInt(2)`
+    /// et jusqu'à trois tirages `nextFloat() < 0,095` (incréments de palier),
+    /// puis parcours des emplacements d'armure dans l'ordre de l'enum
+    /// `EquipmentSlot` (`feet`, `legs`, `chest`, `head`) avec le test
+    /// `!first && nextFloat() < (hard ? 0,1 : 0,25)` (arrêt de la boucle) et
+    /// pose du palier dans les emplacements vides.
+    pub fn spawn_generic_armor_slots(&mut self, rng: &mut u32, special: f32, hard: bool) {
+        if rand01(rng) < 0.15 * special {
+            let mut tier = rand_int(rng, 2) as i32;
+            let chance = if hard { 0.1 } else { 0.25 };
+            for _ in 0..3 {
+                if rand01(rng) < 0.095 {
+                    tier += 1;
+                }
+            }
+            let mut first = true;
+            for slot in [
+                EquipmentSlot::Feet,
+                EquipmentSlot::Legs,
+                EquipmentSlot::Chest,
+                EquipmentSlot::Head,
+            ] {
+                if !first && rand01(rng) < chance {
+                    break;
+                }
+                first = false;
+                if self.equipped_item(slot).is_empty() {
+                    if let Some(name) = Self::equipment_for_slot(slot, tier) {
+                        if let Some(stack) = item_stack_by_name(name, 1) {
+                            let item = self.equipped_item_mut(slot);
+                            item.stack = stack;
+                            item.meta = None;
+                            item.raw = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `Zombie.populateDefaultEquipmentSlots` (Zombie.java:344-356) :
+    /// après l'armure commune, `nextFloat() < (hard ? 0,05 : 0,01)` puis
+    /// `nextInt(3)` → épée en fer (`0`) sinon pelle en fer.
+    pub fn spawn_zombie_weapon(&mut self, rng: &mut u32, hard: bool) {
+        if rand01(rng) < if hard { 0.05 } else { 0.01 } {
+            let name = if rand_int(rng, 3) == 0 {
+                "iron_sword"
+            } else {
+                "iron_shovel"
+            };
+            if let Some(stack) = item_stack_by_name(name, 1) {
+                let item = self.equipped_item_mut(EquipmentSlot::MainHand);
+                item.stack = stack;
+                item.meta = None;
+                item.raw = None;
+            }
+        }
+    }
+
+    /// `Mob.populateDefaultEquipmentEnchantments` (Mob.java:1001-1030) :
+    /// arme en main principale (`nextFloat < 0,25 × special`, niveau
+    /// `5 + special × nextInt(18)`), puis les 4 pièces d'armure dans l'ordre
+    /// `feet`, `legs`, `chest`, `head` (`nextFloat < 0,5 × special`, niveau
+    /// identique), via `EnchantmentHelper.enchantItem(..., false)`.
+    pub fn spawn_enchant_equipment(&mut self, rng: &mut u32, special: f32) {
+        if !self.equipped_item(EquipmentSlot::MainHand).is_empty()
+            && rand01(rng) < 0.25 * special
+        {
+            let level = (5.0 + special * rand_int(rng, 18) as f32) as i32;
+            self.enchant_spawned_slot(EquipmentSlot::MainHand, rng, level);
+        }
+        for slot in [
+            EquipmentSlot::Feet,
+            EquipmentSlot::Legs,
+            EquipmentSlot::Chest,
+            EquipmentSlot::Head,
+        ] {
+            if self.equipped_item(slot).is_empty() {
+                continue;
+            }
+            if rand01(rng) < 0.5 * special {
+                let level = (5.0 + special * rand_int(rng, 18) as f32) as i32;
+                self.enchant_spawned_slot(slot, rng, level);
+            }
+        }
+    }
+
+    fn enchant_spawned_slot(&mut self, slot: EquipmentSlot, rng: &mut u32, level: i32) {
+        let item = self.equipped_item_mut(slot);
+        let mut stack = item.stack;
+        let mut meta = item.meta.clone();
+        crate::minecraft_data::loot::enchant_item_with_levels(
+            &mut stack,
+            &mut meta,
+            level,
+            false,
+            rng,
+        );
+        item.stack = stack;
+        item.meta = meta;
+    }
+
+    /// `Zombie.handleAttributes` (Zombie.java:470-488) + `ZombifiedPiglin` :
+    /// remise à zéro/tiroge de `SPAWN_REINFORCEMENTS_CHANCE` (base),
+    /// modificateur permanent de `KNOCKBACK_RESISTANCE` (`nextDouble × 0,05`,
+    /// addition), bonus `FOLLOW_RANGE` (`nextDouble × 1,5 × special > 1`,
+    /// multiplication totale), puis chance de chef (`nextFloat < special ×
+    /// 0,05` : `SPAWN_REINFORCEMENTS_CHANCE` + `nextDouble × 0,25 + 0,5`,
+    /// `MAX_HEALTH` × `(1 + nextDouble × 3 + 1)`, `canBreakDoors` forcé pour
+    /// les zombies qui le supportent).
+    pub fn handle_zombie_spawn_attributes(&mut self, rng: &mut u32, special: f32) {
+        // `ZombifiedPiglin.randomizeReinforcementsChance` : base 0.0 sans tirage.
+        if self.kind == MobKind::ZombifiedPiglin {
+            let _ = self.set_attribute_base(Attribute::SpawnReinforcements, 0.0);
+        } else {
+            let value = rand01(rng) as f64 * 0.1_f32 as f64;
+            let _ = self.set_attribute_base(Attribute::SpawnReinforcements, value);
+        }
+        let kb = rand01(rng) as f64 * 0.05_f32 as f64;
+        let _ = self.add_attribute_modifier(
+            Attribute::KnockbackResistance,
+            AttributeModifier::new(
+                ZOMBIE_RANDOM_KNOCKBACK_UUID,
+                "Random spawn bonus",
+                kb,
+                attributes::Operation::Addition,
+            ),
+        );
+        let d0 = rand01(rng) as f64 * 1.5 * special as f64;
+        if d0 > 1.0 {
+            let _ = self.add_attribute_modifier(
+                Attribute::FollowRange,
+                AttributeModifier::new(
+                    ZOMBIE_RANDOM_FOLLOW_RANGE_UUID,
+                    "Random zombie-spawn bonus",
+                    d0,
+                    attributes::Operation::MultiplyTotal,
+                ),
+            );
+        }
+        if rand01(rng) < special * 0.05 {
+            let reinforce = rand01(rng) as f64 * 0.25 + 0.5;
+            let _ = self.add_attribute_modifier(
+                Attribute::SpawnReinforcements,
+                AttributeModifier::new(
+                    ZOMBIE_LEADER_REINFORCE_UUID,
+                    "Leader zombie bonus",
+                    reinforce,
+                    attributes::Operation::Addition,
+                ),
+            );
+            let health = rand01(rng) as f64 * 3.0 + 1.0;
+            let _ = self.add_attribute_modifier(
+                Attribute::MaxHealth,
+                AttributeModifier::new(
+                    ZOMBIE_LEADER_HEALTH_UUID,
+                    "Leader zombie bonus",
+                    health,
+                    attributes::Operation::MultiplyTotal,
+                ),
+            );
+            if self.kind != MobKind::Drowned {
+                self.ai.can_break_doors = true;
+            }
+        }
+    }
+
+    /// `Zombie.finalizeSpawn`/`AbstractSkeleton.finalizeSpawn` (Halloween) :
+    /// tête vide, `month == 10 && day == 31`, `nextFloat() < 0,25` → citrouille
+    /// (`nextFloat() < 0,1` : lanterne de citrouille, sinon citrouille
+    /// sculptée) avec chance de drop d'armure tête 0. Écart documenté : la date
+    /// est fournie par l'appelant (UTC) au lieu de `LocalDate.now()`.
+    pub fn apply_halloween_head(&mut self, rng: &mut u32, month: u32, day: u32) {
+        if !self.equipped_item(EquipmentSlot::Head).is_empty() {
+            return;
+        }
+        if month == 10 && day == 31 && rand01(rng) < 0.25 {
+            let name = if rand01(rng) < 0.1 {
+                "jack_o_lantern"
+            } else {
+                "carved_pumpkin"
+            };
+            if let Some(stack) = item_stack_by_name(name, 1) {
+                let item = self.equipped_item_mut(EquipmentSlot::Head);
+                item.stack = stack;
+                item.meta = None;
+                item.raw = None;
+                item.drop_chance = 0.0;
+            }
+            self.equipment.armor_drop_chances[3] = 0.0;
         }
     }
 
@@ -20067,6 +20314,28 @@ impl Mob {
         };
         self.set_equipment_slot(target, taken);
         true
+    }
+
+    fn equipped_item(&self, slot: EquipmentSlot) -> &EquippedItem {
+        match slot {
+            EquipmentSlot::MainHand => &self.equipment.main_hand,
+            EquipmentSlot::OffHand => &self.equipment.off_hand,
+            EquipmentSlot::Feet => &self.equipment.feet,
+            EquipmentSlot::Legs => &self.equipment.legs,
+            EquipmentSlot::Chest => &self.equipment.chest,
+            EquipmentSlot::Head => &self.equipment.head,
+        }
+    }
+
+    fn equipped_item_mut(&mut self, slot: EquipmentSlot) -> &mut EquippedItem {
+        match slot {
+            EquipmentSlot::MainHand => &mut self.equipment.main_hand,
+            EquipmentSlot::OffHand => &mut self.equipment.off_hand,
+            EquipmentSlot::Feet => &mut self.equipment.feet,
+            EquipmentSlot::Legs => &mut self.equipment.legs,
+            EquipmentSlot::Chest => &mut self.equipment.chest,
+            EquipmentSlot::Head => &mut self.equipment.head,
+        }
     }
 
     fn equipment_slot(&self, slot: EquipmentSlot) -> ItemStack {
