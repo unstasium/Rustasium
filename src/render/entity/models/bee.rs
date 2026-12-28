@@ -34,7 +34,7 @@ use std::f32::consts::{PI, TAU};
 /// `CubeDeformation`) : `ModelPart` n'a pas de méthode combinée.
 fn add_box_inflated_mirrored(
     part: ModelPart,
-    tex_offs: [u32; 2],
+    tex_offs: [i32; 2],
     min: [f32; 3],
     size: [f32; 3],
     inflate: f32,
@@ -49,7 +49,7 @@ fn add_box_inflated_mirrored(
 pub fn build() -> ModelPart {
     // `CubeDeformation(0.001F)` des ailes.
     const WING_INFLATE: f32 = 0.001;
-    let leg = |origin: [f32; 3], tex: [u32; 2]| {
+    let leg = |origin: [f32; 3], tex: [i32; 2]| {
         ModelPart::new(origin).add_box(tex, [-5.0, 0.0, 0.0], [7.0, 2.0, 0.0])
     };
     let bone = ModelPart::new([0.0, 19.0, 0.0])

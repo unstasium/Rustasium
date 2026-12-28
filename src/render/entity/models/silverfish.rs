@@ -39,7 +39,7 @@ const BODY_SIZES: [[f32; 3]; 7] = [
 ];
 
 /// `SilverfishModel.BODY_TEXS` (`texOffs` par segment).
-const BODY_TEXS: [[u32; 2]; 7] = [[0, 0], [0, 4], [0, 9], [0, 16], [0, 22], [11, 0], [13, 4]];
+const BODY_TEXS: [[i32; 2]; 7] = [[0, 0], [0, 4], [0, 9], [0, 16], [0, 22], [11, 0], [13, 4]];
 
 /// `SilverfishModel.createBodyLayer()`.
 pub fn build() -> ModelPart {

@@ -32,10 +32,10 @@ use std::f32::consts::{PI, TAU};
 
 /// `GoatModel.createBodyLayer()`.
 pub fn build() -> ModelPart {
-    let hind_leg = |tex_offs: [u32; 2], origin: [f32; 3]| {
+    let hind_leg = |tex_offs: [i32; 2], origin: [f32; 3]| {
         ModelPart::new(origin).add_box(tex_offs, [0.0, 4.0, 0.0], [3.0, 6.0, 3.0])
     };
-    let front_leg = |tex_offs: [u32; 2], origin: [f32; 3]| {
+    let front_leg = |tex_offs: [i32; 2], origin: [f32; 3]| {
         ModelPart::new(origin).add_box(tex_offs, [0.0, 0.0, 0.0], [3.0, 10.0, 3.0])
     };
     ModelPart::new([0.0, 0.0, 0.0])

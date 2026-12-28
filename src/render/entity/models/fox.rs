@@ -26,7 +26,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// `FoxModel.createBodyLayer()`.
 pub fn build() -> ModelPart {
-    let hind_leg = |tex_offs: [u32; 2], origin: [f32; 3]| {
+    let hind_leg = |tex_offs: [i32; 2], origin: [f32; 3]| {
         ModelPart::new(origin).add_box_inflated(tex_offs, [2.0, 0.5, -1.0], [2.0, 6.0, 2.0], 0.001)
     };
     ModelPart::new([0.0, 0.0, 0.0])

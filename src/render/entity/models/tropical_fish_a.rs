@@ -28,7 +28,7 @@ pub fn build() -> ModelPart {
         )
         .child(
             "tail",
-            ModelPart::new([0.0, 22.0, 3.0]).add_box([22, 0], [0.0, -1.5, 0.0], [0.0, 3.0, 6.0]),
+            ModelPart::new([0.0, 22.0, 3.0]).add_box([22, -6], [0.0, -1.5, 0.0], [0.0, 3.0, 6.0]),
         )
         .child(
             "right_fin",
@@ -44,7 +44,7 @@ pub fn build() -> ModelPart {
         )
         .child(
             "top_fin",
-            ModelPart::new([0.0, 20.5, -3.0]).add_box([10, 0], [0.0, -3.0, 0.0], [0.0, 3.0, 6.0]),
+            ModelPart::new([0.0, 20.5, -3.0]).add_box([10, -5], [0.0, -3.0, 0.0], [0.0, 3.0, 6.0]),
         )
 }
 
@@ -60,10 +60,9 @@ pub fn tex_size() -> [u32; 2] {
 /// ageInTicks)` (`f = isInWater() ? 1.0 : 1.5`, bornes ±0.675 rad) : `AnimParams`
 /// n'a ni âge ni état d'eau → aucune composante portable, `base` est conservé.
 ///
-/// Note UV : `tail` (`texOffs(22, -6)`) et `top_fin` (`texOffs(10, -5)`) ont
-/// une composante négative non représentable par `Cube.tex_offs: [u32; 2]`
-/// (cf. `model.rs`) ; les valeurs stockées sont `[22, 0]`/`[10, 0]` (à corriger
-/// si `tex_offs` devient signé).
+/// Note UV : `tail` (`texOffs(22, -6)`) et `top_fin` (`texOffs(10, -5)`)
+/// conservent leur composante négative (`Cube.tex_offs` signé) ; `v + d`
+/// retombe dans la texture.
 pub fn part_rotation(name: &str, base: [f32; 3], p: &AnimParams) -> [f32; 3] {
     let _ = (name, p);
     base
@@ -112,8 +111,7 @@ mod tests {
         let tail = m.get("tail").unwrap();
         assert_eq!(tail.origin, [0.0, 22.0, 3.0]);
         assert_eq!(tail.cubes[0].size(), [0.0, 3.0, 6.0]);
-        // Vanilla `texOffs(22, -6)` : composante négative stockée à 0 (u32).
-        assert_eq!(tail.cubes[0].tex_offs, [22, 0]);
+        assert_eq!(tail.cubes[0].tex_offs, [22, -6]);
 
         let right = m.get("right_fin").unwrap();
         assert_eq!(right.origin, [-1.0, 22.5, 0.0]);
@@ -128,8 +126,7 @@ mod tests {
         let top = m.get("top_fin").unwrap();
         assert_eq!(top.origin, [0.0, 20.5, -3.0]);
         assert_eq!(top.cubes[0].size(), [0.0, 3.0, 6.0]);
-        // Vanilla `texOffs(10, -5)` : composante négative stockée à 0 (u32).
-        assert_eq!(top.cubes[0].tex_offs, [10, 0]);
+        assert_eq!(top.cubes[0].tex_offs, [10, -5]);
     }
 
     /// `LayerDefinition.create(mesh, 32, 32)`.

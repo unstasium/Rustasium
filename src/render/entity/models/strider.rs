@@ -38,7 +38,7 @@ const LIMB_SWING: f32 = TAU / 0.6662;
 
 /// `StriderModel.createBodyLayer()`.
 pub fn build() -> ModelPart {
-    let bristle = |origin: [f32; 3], rotation_z: f32, tex_offs: [u32; 2], mirror: bool| {
+    let bristle = |origin: [f32; 3], rotation_z: f32, tex_offs: [i32; 2], mirror: bool| {
         let part = ModelPart::new(origin).rotated([0.0, 0.0, rotation_z.to_degrees()]);
         let min = if mirror {
             [-12.0, 0.0, 0.0]

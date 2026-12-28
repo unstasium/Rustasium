@@ -53,7 +53,7 @@ pub fn build() -> ModelPart {
         )
         .child(
             "top_fin",
-            ModelPart::new([0.0, 20.0, 0.0]).add_box([20, 0], [0.0, -1.0, -1.0], [0.0, 1.0, 6.0]),
+            ModelPart::new([0.0, 20.0, 0.0]).add_box([20, -6], [0.0, -1.0, -1.0], [0.0, 1.0, 6.0]),
         )
 }
 
@@ -69,9 +69,8 @@ pub fn tex_size() -> [u32; 2] {
 /// ageInTicks)` (`f = isInWater() ? 1.0 : 1.5`, bornes ±0.675 rad) : `AnimParams`
 /// n'a ni âge ni état d'eau → aucune composante portable, `base` est conservé.
 ///
-/// Note UV : `top_fin` a `texOffs(20, -6)` (composante négative non
-/// représentable par `Cube.tex_offs: [u32; 2]`, cf. `model.rs`) ; la valeur
-/// stockée est `[20, 0]` (à corriger si `tex_offs` devient signé).
+/// Note UV : `top_fin` porte `texOffs(20, -6)` (`Cube.tex_offs` signé) ; le
+/// dépliage `v + d = 0` reste dans la texture, comme Vanilla.
 pub fn part_rotation(name: &str, base: [f32; 3], p: &AnimParams) -> [f32; 3] {
     let _ = (name, p);
     base
@@ -145,7 +144,7 @@ mod tests {
         assert_eq!(top.origin, [0.0, 20.0, 0.0]);
         assert_eq!(top.cubes[0].size(), [0.0, 1.0, 6.0]);
         // Vanilla `texOffs(20, -6)` : composante négative stockée à 0 (u32).
-        assert_eq!(top.cubes[0].tex_offs, [20, 0]);
+        assert_eq!(top.cubes[0].tex_offs, [20, -6]);
     }
 
     /// `LayerDefinition.create(mesh, 32, 32)`.

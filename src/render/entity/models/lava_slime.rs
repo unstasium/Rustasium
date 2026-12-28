@@ -27,7 +27,7 @@ pub fn build() -> ModelPart {
         let (j, k) = match i {
             2 => (24, 10),
             3 => (24, 19),
-            _ => (0, i as u32),
+            _ => (0, i as i32),
         };
         root = root.child(
             &format!("cube{}", i),
@@ -95,7 +95,7 @@ mod tests {
             let (j, k) = match i {
                 2 => (24, 10),
                 3 => (24, 19),
-                _ => (0, i as u32),
+                _ => (0, i as i32),
             };
             assert_eq!(cube.tex_offs, [j, k], "cube{}", i);
             assert_eq!(cube.min, [-4.0, 16.0 + i as f32, -4.0], "cube{}", i);

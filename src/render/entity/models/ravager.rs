@@ -57,7 +57,7 @@ pub fn build() -> ModelPart {
                 [16.0, 3.0, 16.0],
             ),
         );
-    let leg = |origin: [f32; 3], tex_offs: [u32; 2], mirror: bool| {
+    let leg = |origin: [f32; 3], tex_offs: [i32; 2], mirror: bool| {
         let part = ModelPart::new(origin);
         if mirror {
             part.add_box_mirrored(tex_offs, [-4.0, 0.0, -4.0], [8.0, 37.0, 8.0])

@@ -312,7 +312,7 @@ fn walk_elapsed(p: &AnimParams, speed: f32, length: f32) -> f32 {
 
 /// `CamelModel.createBodyLayer`.
 pub fn build() -> ModelPart {
-    let leg = |origin: [f32; 3], tex: [u32; 2]| {
+    let leg = |origin: [f32; 3], tex: [i32; 2]| {
         ModelPart::new(origin).add_box(tex, [-2.5, 2.0, -2.5], [5.0, 21.0, 5.0])
     };
 

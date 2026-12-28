@@ -87,7 +87,7 @@ fn raft_children(root: &mut ModelPart) {
 }
 
 /// Rames communes aux deux modèles (`left_paddle` / `right_paddle`).
-fn boat_paddles(root: &mut ModelPart, left_tex: [u32; 2], right_tex: [u32; 2], y: f32) {
+fn boat_paddles(root: &mut ModelPart, left_tex: [i32; 2], right_tex: [i32; 2], y: f32) {
     root.set_child(
         "left_paddle",
         ModelPart::new([3.0, y, 9.0])

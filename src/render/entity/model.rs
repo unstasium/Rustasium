@@ -72,7 +72,11 @@ pub struct Cube {
     /// Coin maximum (`min + taille`), **non gonflé**.
     pub max: [f32; 3],
     /// Origine UV dans la texture (`texOffs`).
-    pub tex_offs: [u32; 2],
+    /// Origine UV dans la texture (`texOffs`), **signée** : certains modèles
+    /// Vanilla utilisent un `texOffs` négatif (ailes du dragon `-56`, nageoires
+    /// de saumon `-4`, poisson-globe `-3`, morue/tropical `-6`/`-5`) dont le
+    /// dépliage retombe sur des texels valides après `u + d` ou par bouclage.
+    pub tex_offs: [i32; 2],
     /// `CubeListBuilder.mirror()` : bornes x échangées + ordre des sommets inversé.
     pub mirror: bool,
     /// Gonflement uniforme historique (`CubeDeformation`, ex. chapeau +0.5) :
@@ -89,7 +93,7 @@ pub struct Cube {
 
 impl Cube {
     /// Cube non gonflé (`addBox(texOffs, x, y, z, w, h, d)`).
-    pub fn new(tex_offs: [u32; 2], min: [f32; 3], size: [f32; 3]) -> Self {
+    pub fn new(tex_offs: [i32; 2], min: [f32; 3], size: [f32; 3]) -> Self {
         Self {
             min,
             max: [min[0] + size[0], min[1] + size[1], min[2] + size[2]],
@@ -101,7 +105,7 @@ impl Cube {
     }
 
     /// Cube gonflé uniformément (`CubeDeformation.extend(amount)`).
-    pub fn inflated(tex_offs: [u32; 2], min: [f32; 3], size: [f32; 3], inflate: f32) -> Self {
+    pub fn inflated(tex_offs: [i32; 2], min: [f32; 3], size: [f32; 3], inflate: f32) -> Self {
         Self {
             inflate,
             grow: [inflate; 3],
@@ -111,7 +115,7 @@ impl Cube {
 
     /// Cube gonflé par axe (`CubeDeformation(growX, growY, growZ)`).
     pub fn inflated_xyz(
-        tex_offs: [u32; 2],
+        tex_offs: [i32; 2],
         min: [f32; 3],
         size: [f32; 3],
         grow: [f32; 3],
@@ -136,6 +140,23 @@ impl Cube {
             self.max[1] - self.min[1],
             self.max[2] - self.min[2],
         ]
+    }
+
+    /// Bouclage des coordonnées UV en texels lorsqu'un `texOffs` négatif
+    /// (ou un dépliage `u + d`) produit des valeurs négatives : Vanilla
+    /// échantillonne les textures d'entités avec `GL_REPEAT`. Le cas courant
+    /// (intervalle entièrement `≤ 0`, ex. nageoire `[-2, 0]` ou aile
+    /// `[-56, 0]`) est translaté de `+taille` (`[taille-2, taille]`), ce qui
+    /// équivaut exactement au bouclage. Un intervalle à cheval sur 0 n'est pas
+    /// présent dans les modèles 1.20.1 (repli `rem_euclid` documenté).
+    fn wrap_texel_pair(a: f32, b: f32, size: f32) -> (f32, f32) {
+        if a <= 0.0 && b <= 0.0 && (a < 0.0 || b < 0.0) {
+            (a + size, b + size)
+        } else if a < 0.0 || b < 0.0 {
+            (a.rem_euclid(size), b.rem_euclid(size))
+        } else {
+            (a, b)
+        }
     }
 
     /// Bornes UV de la face en texels, exactement comme `ModelPart.Cube` :
@@ -163,6 +184,8 @@ impl Cube {
     pub fn face_uv_rect(&self, face: Face, tex_size: [u32; 2]) -> ([f32; 2], [f32; 2]) {
         let (u0, u1, v0, v1) = self.uv_bounds(face);
         let (tw, th) = (tex_size[0] as f32, tex_size[1] as f32);
+        let (u0, u1) = Self::wrap_texel_pair(u0, u1, tw);
+        let (v0, v1) = Self::wrap_texel_pair(v0, v1, th);
         (
             [u0.min(u1) / tw, v0.min(v1) / th],
             [u0.max(u1) / tw, v0.max(v1) / th],
@@ -206,6 +229,8 @@ impl Cube {
             Face::South => ([4, 5, 6, 7], self.uv_bounds(Face::South)),
         };
         let (tw, th) = (tex_size[0] as f32, tex_size[1] as f32);
+        let (u0, u1) = Self::wrap_texel_pair(u0, u1, tw);
+        let (v0, v1) = Self::wrap_texel_pair(v0, v1, th);
         let uv = |i: usize| match i {
             0 => [u1 / tw, v0 / th],
             1 => [u0 / tw, v0 / th],
@@ -337,13 +362,13 @@ impl ModelPart {
     }
 
     /// Ajoute un cube non gonflé (`addBox`).
-    pub fn add_box(mut self, tex_offs: [u32; 2], min: [f32; 3], size: [f32; 3]) -> Self {
+    pub fn add_box(mut self, tex_offs: [i32; 2], min: [f32; 3], size: [f32; 3]) -> Self {
         self.cubes.push(Cube::new(tex_offs, min, size));
         self
     }
 
     /// Ajoute un cube mirroité (`CubeListBuilder.mirror().addBox(...)`).
-    pub fn add_box_mirrored(mut self, tex_offs: [u32; 2], min: [f32; 3], size: [f32; 3]) -> Self {
+    pub fn add_box_mirrored(mut self, tex_offs: [i32; 2], min: [f32; 3], size: [f32; 3]) -> Self {
         self.cubes.push(Cube::new(tex_offs, min, size).mirrored());
         self
     }
@@ -351,7 +376,7 @@ impl ModelPart {
     /// Ajoute un cube gonflé (`CubeDeformation`, ex. chapeau).
     pub fn add_box_inflated(
         mut self,
-        tex_offs: [u32; 2],
+        tex_offs: [i32; 2],
         min: [f32; 3],
         size: [f32; 3],
         inflate: f32,
@@ -364,7 +389,7 @@ impl ModelPart {
     /// Ajoute un cube gonflé par axe (`CubeDeformation(growX, growY, growZ)`).
     pub fn add_box_inflated_xyz(
         mut self,
-        tex_offs: [u32; 2],
+        tex_offs: [i32; 2],
         min: [f32; 3],
         size: [f32; 3],
         grow: [f32; 3],
@@ -907,5 +932,32 @@ mod tests {
         assert_eq!(i.len(), 36);
         assert!(i.iter().all(|&k| (k as usize) < v.len()));
         assert_eq!(&i[..6], &[0, 1, 2, 0, 2, 3]);
+    }
+
+    /// `texOffs` signé : la membrane d'aile du dragon (`texOffs(-56, 88)`)
+    /// échantillonne `[0, 56]` et non `[56, 112]` (face visible), et une
+    /// nageoire à UV négatifs (`texOffs(-4, 0)`, face Down `[-2, 0]`) est
+    /// bouclée en `[30, 32]` texels comme `GL_REPEAT`.
+    #[test]
+    fn tex_offs_signe_et_bouclage_uv() {
+        let wing_skin = Cube::new([-56, 88], [-56.0, 0.0, 2.0], [56.0, 0.0, 56.0]);
+        assert_eq!(wing_skin.tex_offs, [-56, 88]);
+        let (min, max) = wing_skin.face_uv_rect(Face::Down, [256, 256]);
+        assert!((min[0] - 0.0).abs() < 1e-6, "u0 = {}", min[0]);
+        assert!((max[0] - 56.0 / 256.0).abs() < 1e-6, "u1 = {}", max[0]);
+        assert!((min[1] - 88.0 / 256.0).abs() < 1e-6);
+        assert!((max[1] - 144.0 / 256.0).abs() < 1e-6);
+
+        let fin = Cube::new([-4, 0], [-2.0, 0.0, 0.0], [2.0, 0.0, 2.0]);
+        let (min, max) = fin.face_uv_rect(Face::Down, [32, 32]);
+        assert!((min[0] - 30.0 / 32.0).abs() < 1e-6, "u0 = {}", min[0]);
+        assert!((max[0] - 1.0).abs() < 1e-6, "u1 = {}", max[0]);
+        assert!((min[1] - 0.0).abs() < 1e-6);
+        assert!((max[1] - 2.0 / 32.0).abs() < 1e-6);
+        let verts = fin.face_vertices(Face::Down, [32, 32]);
+        let us: Vec<f32> = verts.iter().map(|(_, uv)| uv[0]).collect();
+        assert!(us.iter().all(|u| (0.0..=1.0).contains(u)));
+        assert!(us.iter().any(|u| (*u - 30.0 / 32.0).abs() < 1e-6));
+        assert!(us.iter().any(|u| (*u - 1.0).abs() < 1e-6));
     }
 }

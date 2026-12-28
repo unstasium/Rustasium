@@ -70,7 +70,7 @@ pub fn build_armor() -> ModelPart {
 /// exposée par `ModelPart`).
 fn mirrored_deformed(
     part: ModelPart,
-    tex_offs: [u32; 2],
+    tex_offs: [i32; 2],
     min: [f32; 3],
     size: [f32; 3],
     grow: [f32; 3],

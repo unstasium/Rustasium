@@ -50,7 +50,7 @@ pub fn build() -> ModelPart {
             "right_fin",
             ModelPart::new([-1.5, 21.5, 0.0])
                 .rotated([0.0, 0.0, -45.0]) // -π/4
-                .add_box([0, 0], [-2.0, 0.0, 0.0], [2.0, 0.0, 2.0]),
+                .add_box([-4, 0], [-2.0, 0.0, 0.0], [2.0, 0.0, 2.0]),
         )
         .child(
             "left_fin",
@@ -73,9 +73,8 @@ pub fn tex_size() -> [u32; 2] {
 /// bornes ±0.325 en eau / ±0.5525 hors eau) : `AnimParams` n'a ni âge ni état
 /// d'eau → aucune composante portable, `base` est conservé.
 ///
-/// Note UV : `right_fin` a `texOffs(-4, 0)` (composante négative non
-/// représentable par `Cube.tex_offs: [u32; 2]`, cf. `model.rs`) ; la valeur
-/// stockée est `[0, 0]` (à corriger si `tex_offs` devient signé).
+/// Note UV : `right_fin` garde `texOffs(-4, 0)` (signé) ; le dépliage
+/// `[-2, 0]` est bouclé en `[30, 32]` texels comme `GL_REPEAT` Vanilla.
 pub fn part_rotation(name: &str, base: [f32; 3], p: &AnimParams) -> [f32; 3] {
     let _ = (name, p);
     base
@@ -149,8 +148,7 @@ mod tests {
         assert_eq!(right.origin, [-1.5, 21.5, 0.0]);
         assert_eq!(right.rotation, [0.0, 0.0, -45.0]);
         assert_eq!(right.cubes[0].size(), [2.0, 0.0, 2.0]);
-        // Vanilla `texOffs(-4, 0)` : composante négative stockée à 0 (u32).
-        assert_eq!(right.cubes[0].tex_offs, [0, 0]);
+        assert_eq!(right.cubes[0].tex_offs, [-4, 0]);
         let left = m.get("left_fin").unwrap();
         assert_eq!(left.origin, [1.5, 21.5, 0.0]);
         assert_eq!(left.rotation, [0.0, 0.0, 45.0]);

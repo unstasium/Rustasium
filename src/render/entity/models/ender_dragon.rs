@@ -27,10 +27,9 @@
 //   right_* : mêmes boîtes non mirroitées, pivots en x opposés
 //             (aile −12, pointe −56, pattes −12/−16).
 //
-// Écart documenté : les peaux d'ailes Java utilisent `texOffs(-56, 88)` /
-// `texOffs(-56, 144)` (u négatif) ; `Cube::tex_offs` est `[u32; 2]`, donc la
-// valeur ramenée dans la texture (0) est utilisée — la face DOWN (visible)
-// échantillonne alors [56, 112] au lieu de [0, 56] (membrane).
+// Les peaux d'ailes Java utilisent `texOffs(-56, 88)` / `texOffs(-56, 144)`
+// (`Cube.tex_offs` signé) : `u + d = 0` place la membrane visible sur
+// `[0, 56]` texels, exactement comme `EnderDragonRenderer.java:178-179,186-187`.
 //
 // `DragonModel.setupAnim` est **vide** : toute l'animation du dragon
 // (ailes/battement/cou/queue/mâchoire) est faite dans `renderToBuffer` à partir
@@ -45,21 +44,21 @@ pub fn build() -> ModelPart {
     // aux deux boîtes (os + peau) ; aile droite sans mirroir.
     let left_wing = ModelPart::new([12.0, 5.0, 2.0])
         .add_box_mirrored([112, 88], [0.0, -4.0, -4.0], [56.0, 8.0, 8.0])
-        .add_box_mirrored([0, 88], [0.0, 0.0, 2.0], [56.0, 0.0, 56.0])
+        .add_box_mirrored([-56, 88], [0.0, 0.0, 2.0], [56.0, 0.0, 56.0])
         .child(
             "left_wing_tip",
             ModelPart::new([56.0, 0.0, 0.0])
                 .add_box_mirrored([112, 136], [0.0, -2.0, -2.0], [56.0, 4.0, 4.0])
-                .add_box_mirrored([0, 144], [0.0, 0.0, 2.0], [56.0, 0.0, 56.0]),
+                .add_box_mirrored([-56, 144], [0.0, 0.0, 2.0], [56.0, 0.0, 56.0]),
         );
     let right_wing = ModelPart::new([-12.0, 5.0, 2.0])
         .add_box([112, 88], [-56.0, -4.0, -4.0], [56.0, 8.0, 8.0])
-        .add_box([0, 88], [-56.0, 0.0, 2.0], [56.0, 0.0, 56.0])
+        .add_box([-56, 88], [-56.0, 0.0, 2.0], [56.0, 0.0, 56.0])
         .child(
             "right_wing_tip",
             ModelPart::new([-56.0, 0.0, 0.0])
                 .add_box([112, 136], [-56.0, -2.0, -2.0], [56.0, 4.0, 4.0])
-                .add_box([0, 144], [-56.0, 0.0, 2.0], [56.0, 0.0, 56.0]),
+                .add_box([-56, 144], [-56.0, 0.0, 2.0], [56.0, 0.0, 56.0]),
         );
     let front_leg = |side: &str, x: f32| {
         ModelPart::new([x, 20.0, 2.0])

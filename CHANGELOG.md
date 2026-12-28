@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Moteur rendu : `texOffs` signé et UV bouclées des modèles d'entités
+- **`render/entity/model.rs`** : `Cube.tex_offs` passe de `[u32; 2]` à
+  `[i32; 2]` (et les helpers de modèles d'entités qui relayent des `texOffs`),
+  ce qui permet de porter fidèlement les `texOffs` négatifs de Vanilla 1.20.1.
+  Les UV en texels négatifs sont bouclées comme le `GL_REPEAT` des textures
+  d'entités (`wrap_texel_pair` : intervalle `≤ 0` translaté de la taille de
+  texture, ex. nageoire `[-2, 0]` → `[30, 32]` pour une texture 32×32).
+- **Modèles restaurés** : `EnderDragon` (`left_wing`/`right_wing` et leurs
+  pointes `texOffs(-56, 88)` / `texOffs(-56, 144)` : la membrane visible
+  échantillonne `[0, 56]` au lieu de `[56, 112]`), `SalmonModel.right_fin`
+  (`texOffs(-4, 0)`), `PufferfishSmallModel.back_fin` (`texOffs(-3, 0)`),
+  `TropicalFishModelA.tail` (`texOffs(22, -6)`) et `top_fin` (`texOffs(10, -5)`),
+  `CodModel.top_fin` (`texOffs(20, -6)`). Les écarts documentés correspondants
+  sont retirés des en-têtes et les tests de modèles mis à jour.
+- **Tests** : `model::tests::tex_offs_signe_et_bouclage_uv` + tests des cinq
+  familles de modèles ; `cargo check --bin minecraft_rs --profile test` vert.
+
 ### Gameplay / IA : buts de raiders restants (`HoldGroundAttack`) et regards ciblés
 - **`entity/ai/mod.rs` / `entity/ai/tables.rs` / `entity/ai/targeting.rs`** :
   `Goal::HoldGroundAttack` (port de `Raider.HoldGroundAttackGoal`,

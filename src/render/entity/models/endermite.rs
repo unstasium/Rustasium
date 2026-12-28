@@ -34,7 +34,7 @@ const BODY_SIZES: [[f32; 3]; 4] = [
 ];
 
 /// `EndermiteModel.BODY_TEXS` (`texOffs` par segment).
-const BODY_TEXS: [[u32; 2]; 4] = [[0, 0], [0, 5], [0, 14], [0, 18]];
+const BODY_TEXS: [[i32; 2]; 4] = [[0, 0], [0, 5], [0, 14], [0, 18]];
 
 /// `EndermiteModel.createBodyLayer()`.
 pub fn build() -> ModelPart {

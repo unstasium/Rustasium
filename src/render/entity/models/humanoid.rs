@@ -125,7 +125,7 @@ pub fn create_mesh(deformation: f32, y_offset: f32) -> ModelPart {
 /// gonflé (`ModelPart` n'expose que `add_box_mirrored` sans gonflement).
 fn mirrored_inflated(
     mut part: ModelPart,
-    tex_offs: [u32; 2],
+    tex_offs: [i32; 2],
     min: [f32; 3],
     size: [f32; 3],
     inflate: f32,

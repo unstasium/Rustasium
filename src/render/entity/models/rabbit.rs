@@ -42,14 +42,14 @@ use std::f32::consts::PI;
 
 /// `RabbitModel.createBodyLayer`.
 pub fn build() -> ModelPart {
-    let haunch = |origin: [f32; 3], tex: [u32; 2]| {
+    let haunch = |origin: [f32; 3], tex: [i32; 2]| {
         ModelPart::new(origin).rotated([-20.0, 0.0, 0.0]).add_box(
             tex,
             [-1.0, 0.0, 0.0],
             [2.0, 4.0, 5.0],
         )
     };
-    let front_leg = |origin: [f32; 3], tex: [u32; 2]| {
+    let front_leg = |origin: [f32; 3], tex: [i32; 2]| {
         ModelPart::new(origin).rotated([-10.0, 0.0, 0.0]).add_box(
             tex,
             [-1.0, 0.0, -1.0],
