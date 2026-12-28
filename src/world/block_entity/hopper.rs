@@ -36,9 +36,14 @@
 //     par les rails activateurs (`activateMinecart`).
 //
 // Écarts restants documentés :
-//   · l'aspiration d'items par `entityInside` quand un conteneur au-dessus
-//     existe (un item traversant la forme SUCK) est couverte par le passage
-//     `suckInItems` seulement s'il n'y a pas de conteneur au-dessus ;
+//   · `entityInside` d'un item dans la forme SUCK (`tryMoveItems` avec
+//     `addItem(hopper, itemEntity)` sans test de conteneur au-dessus) est
+//     simulé au tick du hopper, après l'échec de `pushItemsTick` : il aspire
+//     donc aussi un item posé dans la forme SUCK même quand un conteneur vide
+//     (ou plein/incompatible) se trouve au-dessus, et pose le cooldown 8.
+//     Écart d'ordre : Vanilla déclenche `entityInside` au tick de l'entité,
+//     après le tick du block entity (même tick de jeu, délai < 1 tick côté
+//     moteur) ;
 //   · un alambic au-dessus ou devant est reconnu via l'état de bloc et la
 //     table `container::brewing` (hors registre générique) : faces Vanilla
 //     (`getSlotsForFace`), transfert d'un exemplaire par cycle, tag `Potion`
@@ -270,6 +275,17 @@ impl HopperState {
                 carts.as_deref_mut(),
                 world.as_deref_mut(),
             );
+        }
+        // `HopperBlockEntity.entityInside` : un item qui intersecte la forme
+        // SUCK déclenche `tryMoveItems(..., () -> addItem(hopper, item))` sans
+        // consulter de conteneur au-dessus. Le tick du block entity vient
+        // d'échouer (`changed == false`, cooldown 0, hopper non alimenté) :
+        // on tente `addItem` sur un item éligible ; le premier succès pose le
+        // cooldown de 8 ticks comme Vanilla.
+        if !changed && !self.is_full() {
+            if let Some(items) = items.as_deref_mut() {
+                changed = self.entity_inside_items(pos, items);
+            }
         }
         if changed {
             self.cooldown = HOPPER_MOVE_SPEED;
@@ -734,7 +750,115 @@ impl HopperState {
     }
 }
 
+/// Vrai si l'AABB d'une entité intersecte la forme `Hopper.SUCK` du bloc à
+/// `pos` : `INSIDE = (2,11,2)-(14,16,14)/16` ∪ `ABOVE = (0,16,0)-(16,32,16)/16`
+/// (coordonnées locales 0..1, `Hopper.java:9-11`). Une intersection de volume
+/// strictement positif est requise (`Shapes.joinIsNotEmpty(..., AND)`).
+pub fn hopper_suck_shape_intersects(pos: Pos, aabb: &crate::physics::Aabb) -> bool {
+    let px = pos.0 as f32;
+    let py = pos.1 as f32;
+    let pz = pos.2 as f32;
+    let inside = aabb.max.x > px + 2.0 / 16.0
+        && aabb.min.x < px + 14.0 / 16.0
+        && aabb.max.y > py + 11.0 / 16.0
+        && aabb.min.y < py + 1.0
+        && aabb.max.z > pz + 2.0 / 16.0
+        && aabb.min.z < pz + 14.0 / 16.0;
+    let above = aabb.max.x > px
+        && aabb.min.x < px + 1.0
+        && aabb.max.y > py + 1.0
+        && aabb.min.y < py + 2.0
+        && aabb.max.z > pz
+        && aabb.min.z < pz + 1.0;
+    inside || above
+}
+
 impl HopperState {
+    /// `addItem(hopper, itemEntity)` : verse la pile de `item` dans les slots
+    /// du hopper (premier slot vide borné à `MAX_STACK`, puis fusion par item
+    /// + métadonnées `isSameItemSameTags`), conserve les métadonnées du slot
+    /// et retourne vrai si au moins un exemplaire a été transféré.
+    fn add_item_entity(
+        &mut self,
+        pos: Pos,
+        metas: &mut Vec<Option<ItemMeta>>,
+        item: &mut crate::entity::ItemEntity,
+    ) -> bool {
+        let stack = crate::inventory::pickup_stack(
+            item.item_id,
+            item.block_id,
+            item.count.min(u8::MAX as u32),
+        );
+        if stack.is_empty() {
+            return false;
+        }
+        let mut remaining = item.count;
+        let mut changed = false;
+        let meta = item.meta.as_ref();
+        for slot in 0..HOPPER_SLOTS {
+            if remaining == 0 {
+                break;
+            }
+            if self.slots[slot].is_empty() {
+                // `addItem` remplit le premier slot vide avec toute la pile
+                // (bornée à `getMaxStackSize`).
+                let moved = remaining.min(MAX_STACK as u32);
+                if moved > 0 {
+                    self.slots[slot] = ItemStack { count: moved as u8, ..stack };
+                    crate::world::block_entity::clear_item_meta_slot(pos, slot);
+                    if metas.len() <= slot {
+                        metas.resize(slot + 1, None);
+                    }
+                    metas[slot] = meta.cloned();
+                    crate::container::store_block_entity_meta(pos, metas.clone());
+                    remaining -= moved;
+                    changed = true;
+                }
+            } else if self.slots[slot].same_kind(stack)
+                && self.slots[slot].count < MAX_STACK
+                && tags_match(meta, None, metas, pos, slot)
+            {
+                let space = (MAX_STACK - self.slots[slot].count) as u32;
+                let moved = remaining.min(space);
+                if moved > 0 {
+                    self.slots[slot].count += moved as u8;
+                    remaining -= moved;
+                    changed = true;
+                }
+            }
+        }
+        if remaining < item.count {
+            item.count = remaining;
+        }
+        changed
+    }
+
+    /// `HopperBlockEntity.entityInside` : un `ItemEntity` dont l'AABB
+    /// intersecte la forme SUCK déclenche `addItem(hopper, item)` (sans test du
+    /// conteneur au-dessus) ; le premier item absorbé pose le cooldown.
+    fn entity_inside_items(
+        &mut self,
+        pos: Pos,
+        items: &mut Vec<crate::entity::ItemEntity>,
+    ) -> bool {
+        let target_metas = crate::container::block_entity_meta_at(pos).unwrap_or_default();
+        let mut metas = target_metas;
+        for item in items.iter_mut() {
+            if item.count == 0 {
+                continue;
+            }
+            let aabb = item.aabb();
+            if !hopper_suck_shape_intersects(pos, &aabb) {
+                continue;
+            }
+            if self.add_item_entity(pos, &mut metas, item) {
+                items.retain(|it| it.count > 0);
+                return true;
+            }
+        }
+        false
+    }
+
     /// `HopperBlockEntity.suckInItems` + `addItem(hopper, itemEntity)` : tente
     /// d'absorber les piles au sol dont l'AABB intersecte `Hopper.SUCK`
     /// (`(2,11,2)-(14,16,14)/16` ∪ `(0,16,0)-(16,32,16)/16`), en fusionnant
@@ -748,74 +872,18 @@ impl HopperState {
         if items.is_empty() {
             return false;
         }
-        let min_x = pos.0 as f32;
-        let max_x = min_x + 1.0;
-        let min_z = pos.2 as f32;
-        let max_z = min_z + 1.0;
-        let min_y = pos.1 as f32 + 11.0 / 16.0;
-        let max_y = pos.1 as f32 + 2.0;
         let target_metas = crate::container::block_entity_meta_at(pos).unwrap_or_default();
-        let mut metas = target_metas.clone();
+        let mut metas = target_metas;
         let mut changed = false;
         for item in items.iter_mut() {
             if item.count == 0 {
                 continue;
             }
             let aabb = item.aabb();
-            if aabb.max.x <= min_x
-                || aabb.min.x >= max_x
-                || aabb.max.y <= min_y
-                || aabb.min.y >= max_y
-                || aabb.max.z <= min_z
-                || aabb.min.z >= max_z
-            {
+            if !hopper_suck_shape_intersects(pos, &aabb) {
                 continue;
             }
-            let stack = crate::inventory::pickup_stack(
-                item.item_id,
-                item.block_id,
-                item.count.min(u8::MAX as u32),
-            );
-            if stack.is_empty() {
-                continue;
-            }
-            let mut remaining = item.count;
-            let meta = item.meta.as_ref();
-            for slot in 0..HOPPER_SLOTS {
-                if remaining == 0 {
-                    break;
-                }
-                if self.slots[slot].is_empty() {
-                    // `addItem` remplit le premier slot vide avec toute la pile
-                    // (bornée à `getMaxStackSize`).
-                    let moved = remaining.min(MAX_STACK as u32);
-                    if moved > 0 {
-                        self.slots[slot] = ItemStack { count: moved as u8, ..stack };
-                        crate::world::block_entity::clear_item_meta_slot(pos, slot);
-                        if metas.len() <= slot {
-                            metas.resize(slot + 1, None);
-                        }
-                        metas[slot] = meta.cloned();
-                        crate::container::store_block_entity_meta(pos, metas.clone());
-                        remaining -= moved;
-                        changed = true;
-                    }
-                } else if self.slots[slot].same_kind(stack)
-                    && self.slots[slot].count < MAX_STACK
-                    && tags_match(meta, None, &metas, pos, slot)
-                {
-                    let space = (MAX_STACK - self.slots[slot].count) as u32;
-                    let moved = remaining.min(space);
-                    if moved > 0 {
-                        self.slots[slot].count += moved as u8;
-                        remaining -= moved;
-                        changed = true;
-                    }
-                }
-            }
-            if remaining < item.count {
-                item.count = remaining;
-            }
+            changed |= self.add_item_entity(pos, &mut metas, item);
         }
         if changed {
             // Les piles vidées par l'aspiration sont retirées comme `discard`.
@@ -1824,10 +1892,12 @@ mod tests {
         assert_eq!(h.slots[0].count, 1);
     }
 
-    /// Un conteneur au-dessus prend la priorité et bloque l'aspiration des
-    /// items au sol (`suckInItems` : branche conteneur exclusive).
+    /// Un item posé dans la forme SUCK est aspiré par `entityInside` même si
+    /// un conteneur (vide) se trouve au-dessus : `suckInItems` échoue sur la
+    /// branche conteneur, puis `entityInside` verse l'item dans le hopper et
+    /// pose le cooldown de 8 ticks (`tryMoveItems`).
     #[test]
-    fn container_above_suppresses_item_entity_suck() {
+    fn entity_inside_sucks_item_with_container_above() {
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
         use crate::entity::ItemEntity;
 
@@ -1841,9 +1911,43 @@ mod tests {
         let mut items = vec![item];
         let mut h = HopperState::default();
         h.tick_with_world_items(pos, &mut map, None, Some(&mut items));
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].count, 1);
+        assert!(items.is_empty(), "item aspiré par entityInside");
+        assert_eq!(h.slots[0].id, item_id);
+        assert_eq!(h.slots[0].count, 1);
+        assert_eq!(h.cooldown, HOPPER_MOVE_SPEED);
+    }
+
+    /// La forme SUCK est l'union exacte des deux boîtes (`INSIDE` et `ABOVE`) :
+    /// un item dans le coin de la boîte englobante (`y` dans 11/16..1, `x`
+    /// hors 2/16..14/16) n'intersecte pas la forme et n'est pas aspiré.
+    #[test]
+    fn suck_shape_exacte_et_coin_hors_forme() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::entity::ItemEntity;
+
+        let pos = (0, 64, 0);
+        let mut map = HashMap::new();
+        let mut rng = 5u32;
+        let item_id = crate::minecraft_data::item_id_u16("coal").expect("coal");
+        // Item large de 0.25 centré en x=0.0 (x ∈ -0.125..0.125) : il touche le
+        // bord de la boîte INSIDE (x ≥ 0.125) seulement à la limite, donc pas
+        // d'intersection de volume ; idem z.
+        let mut item = ItemEntity::spawn_item(item_id, item_id, 1, 0, 64, 0, &mut rng);
+        item.position = cgmath::Vector3::new(-0.02, 64.7, 0.5);
+        let mut items = vec![item];
+        let mut h = HopperState::default();
+        h.tick_with_world_items(pos, &mut map, None, Some(&mut items));
+        assert_eq!(items.len(), 1, "coin hors forme SUCK non aspiré");
         assert!(h.is_empty());
+        assert_eq!(h.cooldown, 0);
+
+        // Dans la boîte INSIDE (x=0.5, y=0.75) : aspiré.
+        let mut item = ItemEntity::spawn_item(item_id, item_id, 1, 0, 64, 0, &mut rng);
+        item.position = cgmath::Vector3::new(0.5, 64.7, 0.5);
+        let mut items = vec![item];
+        h.tick_with_world_items(pos, &mut map, None, Some(&mut items));
+        assert!(items.is_empty());
+        assert_eq!(h.slots[0].count, 1);
     }
 
     /// `MinecartHopper.suckInItems` avec monde : un double coffre au-dessus

@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Gameplay : entonnoir — `entityInside` des items dans la forme SUCK exacte
+- **`world/block_entity/hopper.rs` (`hopper_suck_shape_intersects`,
+  `HopperState::entity_inside_items`, `HopperState::add_item_entity`,
+  `HopperState::tick_with_world_items_carts`)** : port fidèle de
+  `HopperBlockEntity.entityInside` + `tryMoveItems` : au tick du hopper, si le
+  transfert planifié (`pushItemsTick` : éjection puis `suckInItems`) n'a rien
+  changé et que le hopper n'est pas plein, un `ItemEntity` dont l'AABB
+  intersecte la forme `Hopper.SUCK` est versé par `addItem(hopper, item)` sans
+  consulter de conteneur au-dessus, et le premier succès pose le cooldown de 8
+  ticks. Un item posé sur un hopper surmonté d'un conteneur (vide ou
+  incompatible) est donc désormais aspiré comme Vanilla.
+- **Forme SUCK exacte** : `INSIDE = (2,11,2)-(14,16,14)/16` ∪
+  `ABOVE = (0,16,0)-(16,32,16)/16` (au lieu de la boîte englobante qui
+  acceptait à tort les coins hors `INSIDE`), utilisée par `suckInItems`
+  (items au sol) et `entityInside`. `add_item_entity` factorise l'insertion
+  commune (`pickup_stack`, premier slot vide borné à `MAX_STACK`, fusion
+  `isSameItemSameTags`, métadonnées `ItemMeta` conservées).
+- **Tests** : `entity_inside_sucks_item_with_container_above` (remplace le
+  test de l'écart documenté, qui vérifiait que le conteneur au-dessus bloquait
+  l'aspiration au sol), `suck_shape_exacte_et_coin_hors_forme` ; filtre
+  `hopper` (47 tests) vert.
+- **Écart restant** : `entityInside` est déclenché au tick du hopper plutôt
+  qu'au tick de l'entité (même tick de jeu, délai < 1 tick) ; le wagonnet-
+  entonnoir conserve sa propre AABB gonflée de `0.25` (hors périmètre).
+
 ### Moteur lumière : tampons réutilisés pour les éditions incrémentales
 - **`world/light.rs` (`LightScratch`, `LIGHT_SCRATCH`, `LightGrid`)** : les
   éditions incrémentales de lumière (pose/casse de bloc, tick aléatoire,
