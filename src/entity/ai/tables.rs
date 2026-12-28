@@ -343,18 +343,20 @@ const PARROT: &[GoalSpec] = &[
     g(3, Goal::FollowMob),
 ];
 
-/// IronGolem.java:67-83. `GolemRandomStrollInVillageGoal` 4 est porté par
-/// `Wander` (le golem ne connaît pas les POI du village dans `Mob::tick`) ;
+/// IronGolem.java:67-83. `MoveTowardsTargetGoal` 2 et `MoveBackToVillageGoal` 2
+/// sont portés par `Goal::MoveTowardsTarget` et `Goal::MoveBackToVillage` ;
+/// `GolemRandomStrollInVillageGoal` 4 reste approché par `Wander` (le golem ne
+/// connaît pas les POI/villageois « wantsToSpawnGolem » dans `Mob::tick`) ;
 /// `OfferFlower` 5 est porté par `Mob::tick_offer_flower` (appelée par l'app
-/// avant les ticks, avec les positions des villageois). Non portables :
-/// `MoveTowardsTargetGoal` 2 / `MoveBackToVillageGoal` 2 (le premier double la
-/// poursuite de `MeleeAttack`, le second exige le village), les sélecteurs de
-/// cible (`DefendVillageTargetGoal`, `HurtByTargetGoal`,
+/// avant les ticks, avec les positions des villageois). Sélecteurs de cible
+/// (`DefendVillageTargetGoal`, `HurtByTargetGoal`,
 /// `NearestAttackableTargetGoal`) — le ciblage monstre du golem est rempli par
 /// `ai::assign_iron_golem_targets` et `MeleeAttack` n'agit sur le joueur qu'en
 /// colère (`IronGolem.canAttackType`).
 const IRON_GOLEM: &[GoalSpec] = &[
     g(1, Goal::MeleeAttack),
+    g(2, Goal::MoveTowardsTarget),
+    g(2, Goal::MoveBackToVillage),
     g(4, Goal::Wander),
     g(7, Goal::LookAtPlayer),
     g(8, Goal::RandomLookAround),
@@ -387,8 +389,10 @@ const SNOW_GOLEM: &[GoalSpec] = &[
 const WITCH: &[GoalSpec] = &[
     g(1, Goal::Float),
     g(2, Goal::Wander),
+    g(3, Goal::PathfindToRaid),
     g(3, Goal::LookAtPlayer),
     g(3, Goal::RandomLookAround),
+    g(4, Goal::RaiderMoveThroughVillage),
 ];
 
 /// Ravager.java:65-... `MeleeAttack` 4 porte l'attaque 12 / recul 1.5 ;
@@ -400,6 +404,8 @@ const WITCH: &[GoalSpec] = &[
 /// `LookAtPlayerGoal<Mob>` 10 est porté par `Goal::LookAtMob`.
 const RAVAGER: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(3, Goal::PathfindToRaid),
+    g(4, Goal::RaiderMoveThroughVillage),
     g(4, Goal::MeleeAttack),
     g(5, Goal::Wander),
     g(6, Goal::LookAtPlayer),
@@ -408,11 +414,14 @@ const RAVAGER: &[GoalSpec] = &[
 
 /// Vindicator.java:61-... `VindicatorBreakDoorGoal` 1 et `RaiderOpenDoorGoal`
 /// 2 portés par la casse/ouverture de porte de `MeleeAttack` (hard) ;
-/// `VindicatorJohnnyAttackGoal` 4 est dans le `targetSelector` ; non portables :
-/// HoldGroundAttackGoal 3. `LookAtPlayerGoal<Mob>` 10 est porté par
+/// `PathfindToRaid` 3 et `RaiderMoveThroughVillage` 4 (base `Raider`, avant
+/// `MeleeAttack` 4) ; `VindicatorJohnnyAttackGoal` 4 est dans le
+/// `targetSelector` ; non porté : HoldGroundAttackGoal 3. `LookAtPlayerGoal<Mob>` 10 est porté par
 /// `Goal::LookAtMob`.
 const VINDICATOR: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(3, Goal::PathfindToRaid),
+    g(4, Goal::RaiderMoveThroughVillage),
     g(4, Goal::MeleeAttack),
     g(8, Goal::Wander),
     g(9, Goal::LookAtPlayer),
@@ -420,11 +429,14 @@ const VINDICATOR: &[GoalSpec] = &[
 ];
 
 /// Pillager.java:65-... `RangedCrossbowAttackGoal` 3 est porté par
-/// `Mob::crossbow_attack_tick` (armement 25, pause 20..39, tir 1.6).
-/// Non portables : HoldGroundAttackGoal 2, raids. `LookAtPlayerGoal<Mob>`
+/// `Mob::crossbow_attack_tick` (armement 25, pause 20..39, tir 1.6) ;
+/// `PathfindToRaid` 3 et `RaiderMoveThroughVillage` 4 (base `Raider`).
+/// Non porté : HoldGroundAttackGoal 2. `LookAtPlayerGoal<Mob>`
 /// 10 (portée 15, probabilité 0.02) est porté par `Goal::LookAtMob`.
 const PILLAGER: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(3, Goal::PathfindToRaid),
+    g(4, Goal::RaiderMoveThroughVillage),
     g(8, Goal::Wander),
     g(9, Goal::LookAtPlayer),
     g(10, Goal::LookAtMob),
@@ -439,6 +451,8 @@ const PILLAGER: &[GoalSpec] = &[
 const EVOKER: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(2, Goal::Avoid),
+    g(3, Goal::PathfindToRaid),
+    g(4, Goal::RaiderMoveThroughVillage),
     g(8, Goal::Wander),
     g(9, Goal::LookAtPlayer),
     g(10, Goal::LookAtMob),
@@ -449,9 +463,12 @@ const EVOKER: &[GoalSpec] = &[
 /// `RangedBowAttackGoal` 6 (arc) sont portés par l'automate dédié
 /// `Mob::tick_illusioner`/`Mob::ranged_attack_tick` ; `Float` 0, `Wander` 8 et
 /// `LookAtPlayer` 9 et `LookAtMob` 10 (`LookAtPlayerGoal<Mob>`) restent dans
-/// le sélecteur générique.
+/// le sélecteur générique ; `PathfindToRaid` 3 et `RaiderMoveThroughVillage` 4
+/// (base `Raider`).
 const ILLUSIONER: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(3, Goal::PathfindToRaid),
+    g(4, Goal::RaiderMoveThroughVillage),
     g(8, Goal::Wander),
     g(9, Goal::LookAtPlayer),
     g(10, Goal::LookAtMob),

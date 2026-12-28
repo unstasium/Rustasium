@@ -944,6 +944,23 @@ impl Raid {
         None
     }
 
+    /// `Raid.joinRaid(group, raider, null, true)` déclenché par
+    /// `PathfindToRaidGoal.recruitNearby` : ajoute un raider déjà présent dans
+    /// le monde au raid actif, dans le groupe `groupsSpawned` (vague
+    /// courante). Retourne `false` si le raid n'est pas actif.
+    pub fn join_raider(&mut self, kind: &str, pos: Pos) -> bool {
+        if self.status != RaidStatus::Ongoing || self.stopped {
+            return false;
+        }
+        self.spawned.push(RaidSpawn {
+            kind: kind.to_string(),
+            pos,
+            wave: self.wave,
+            captain: false,
+        });
+        true
+    }
+
     /// Notifie la mort d'un illager du raid (n'importe lequel).
     ///
     /// Retire un élément de [`Raid::spawned`]. La victoire est déclarée par
@@ -1587,6 +1604,14 @@ impl RaidManager {
         }
         waves.sort_by_key(|(center, _)| (center.x, center.y, center.z));
         waves
+    }
+
+    /// `RaidManager::join_raider` sur le raid actif couvrant `center`
+    /// (`PathfindToRaidGoal.recruitNearby`).
+    pub fn join_raider_at(&mut self, center: Pos, kind: &str, pos: Pos) -> bool {
+        self.raids
+            .get_mut(&chunk_key(center))
+            .is_some_and(|raid| raid.join_raider(kind, pos))
     }
 
     /// Relaie la mort d'un illager au raid du chunk. `true` si victoire.
@@ -2446,6 +2471,35 @@ mod tests {
         fresh.tick_in(&empty);
         assert!(fresh.is_stopped());
         assert_eq!(fresh.status, RaidStatus::Ongoing);
+    }
+
+    /// `PathfindToRaidGoal.recruitNearby` → `Raid.joinRaid(group, raider,
+    /// null, true)` : un raider vivant rejoint le raid actif (compté dans
+    /// `spawned`), mais jamais un raid absent.
+    #[test]
+    fn join_raider_ajoute_un_raider_au_raid_actif() {
+        let mut manager = RaidManager::new();
+        let center = Pos::new(0, 64, 0);
+        assert!(
+            manager
+                .begin_raid_with_difficulty(center, 1, Difficulty::Normal, 5)
+                .is_some()
+        );
+        assert!(manager.join_raider_at(
+            center,
+            "minecraft:pillager",
+            Pos::new(3, 64, 4)
+        ));
+        let raid = manager.raid_at(center).expect("raid présent");
+        assert_eq!(raid.alive(), 1);
+        assert_eq!(raid.spawned[0].kind, "minecraft:pillager");
+        assert_eq!(raid.spawned[0].pos, Pos::new(3, 64, 4));
+        assert!(!raid.spawned[0].captain);
+        assert!(!manager.join_raider_at(
+            Pos::new(999, 64, 999),
+            "minecraft:pillager",
+            Pos::new(0, 64, 0)
+        ));
     }
 }
 

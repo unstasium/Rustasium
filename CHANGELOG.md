@@ -1,5 +1,68 @@
 ## [Unreleased]
 
+### Gameplay : raids (pathfind, mouvement dans le village, recrutement) et buts du golem de fer
+- **`entity/ai/mod.rs` / `entity/ai/tables.rs`** : nouveaux buts fidèles
+  `Goal::PathfindToRaid` (`PathfindToRaidGoal`, priorité 3 des six `Raider`
+  — pillager, vindicator, évocateur, illusionniste, sorcière, ravager),
+  `Goal::RaiderMoveThroughVillage` (`Raider.RaiderMoveThroughVillageGoal`,
+  priorité 4, vitesse 1.05, `distanceToPoi = 1`, POI `HOME` non visité à
+  ≤ 48 blocs choisi par le mélange `PoiManager.getRandom`, 3 derniers POI
+  visités), `Goal::MoveTowardsTarget` (`MoveTowardsTargetGoal`, golem de fer
+  priorité 2, portée 32, `DefaultRandomPos.getPosTowards(16, 7, π/2)`) et
+  `Goal::MoveBackToVillage` (`MoveBackToVillageGoal`, golem priorité 2,
+  section de village la plus proche dans ±2 sections recherchée par
+  `World::find_section_closest_to_village`, `getPosTowards(10, 7, π/2)`).
+  Les tables Vanilla conservent l'ordre d'insertion aux priorités ex æquo
+  (Raider avant `MeleeAttack` 4 du vindicator/ravager, `PathfindToRaid` avant
+  le regard 3 de la sorcière).
+- **`entity/mob.rs`** : implémentation `canUse`/`canContinueToUse`/`start`/
+  `stop`/`tick` de ces quatre buts (`DefaultRandomPos.getPosTowards` via le
+  helper existant, `Path`/`PathNavigation` du moteur, `closerToCenterThan`
+  exact, `setNoActionTime(0)` du départ de `RaiderMoveThroughVillageGoal`,
+  mémorisation des POI visités) ; `PathfindToRaid` émet
+  `pending_raid_recruit` toutes les 20 ticks (`tickCount > recruitmentTick`)
+  et lit `Mob::raid_center` (centre du raid actif le plus proche, poussé par
+  l'app).
+- **`world/raid.rs` / `app/mobs.rs`** : `Raid::join_raider` /
+  `RaidManager::join_raider_at` (`Raid.joinRaid(group, raider, null, true)`)
+  et application de `recruitNearby` après la boucle des ticks : les raiders
+  vivants non affiliés à ≤ 16 blocs (AABB gonflée) et `noActionTime <= 2400`
+  rejoignent le raid actif sans être déplacés. `World::raid_center` est
+  renseigné par mob raider à partir des raids actifs.
+- **Tests** : `pillard_en_raid_marche_vers_le_centre_et_recrute`,
+  `raider_traverse_le_village_et_visite_les_maisons`,
+  `golem_de_fer_avance_vers_sa_cible`, `golem_de_fer_rentre_au_village`,
+  `app::mobs::tests::recrutement_de_raid_integre_les_pillards_proches`,
+  `world::raid::tests::join_raider_ajoute_un_raider_au_raid_actif` ; modules
+  `entity::ai`, `entity::mob::tests`, `app::mobs::tests`, `world::raid`
+  verts.
+- **Écarts restants** : `GolemRandomStrollInVillageGoal` exact (POI/villageois
+  `wantsToSpawnGolem` non modélisés dans `Mob::tick`) reste approché par
+  `Wander` ; `raider_home_poi_unvisited` trie les POI par position avant le
+  mélange (l'ordre de HashMap Java n'est pas garanti) ; le recrutement ajoute
+  un `RaidSpawn` sans `totalHealth`/barre de vie détaillée (le raid du moteur
+  ne suit que les vivants) ; `PathfindToRaid` ignore `isVehicle` hors
+  `ravager_rider` (seul porteur de passager modélisé).
+
+### Moteur ticks : service des ticks planifiés sans allocation
+- **`world/tick.rs` (`TickScheduler::take_due_where_into`)** : variante sans
+  allocation de `take_due_where` : vide le tampon `taken` fourni et y place
+  les ticks échus dans l'ordre échéance/priorité/insertion ; les ticks échus
+  refusés sont remis en tas via un tampon `kept_back` interne réutilisé (plus
+  de `Vec` local par tick). `take_due_where` délègue (comportement identique).
+- **`world/tick.rs` (`World::serve_due_block_ticks`)** : le service des ticks
+  de blocs réutilise `World::last_served_ticks` comme tampon de sortie
+  (`std::mem::take` puis restauration) au lieu d'allouer un `Vec` `served`
+  à chaque tick ; les ticks de fluides continuent de s'ajouter au même
+  vecteur.
+- **Mesure reproductible** (`bench_take_due_where_into`, `#[ignore]`) :
+  20 000 ticks × 128 ticks planifiés (planification comprise) :
+  **131,07 ms → 128,65 ms (×1,02)** ; le gain porte sur l'allocation du
+  tampon de service à chaque tick de monde.
+- **Tests** : `world::tick::tests::take_due_where_into_equivaut_et_reutilise_le_tampon`
+  (égalité stricte avec `take_due_where`, ticks refusés conservés, capacité du
+  tampon réutilisée) ; 22 tests `world::tick::` verts.
+
 ### Tests : isolation graine de maillage et champignons géants sur support Vanilla
 - **`world/mesher/mod.rs` (`fenetres_avec_teintes_partagees_identiques_par_fenetre`)** :
   la comparaison « teintes partagées / teintes recréées par fenêtre » fixe

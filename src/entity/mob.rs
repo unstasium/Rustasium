@@ -3031,6 +3031,15 @@ pub struct AiState {
     pub village_visited: Vec<[i32; 3]>,
     /// `StrollThroughVillageGoal.wantedPos` (fox, `Goal::StrollThroughVillage`).
     pub village_stroll_pos: Option<[i32; 3]>,
+    /// `Raider.RaiderMoveThroughVillageGoal.poiPos` (POI `HOME` visé).
+    pub raider_poi: Option<[i32; 3]>,
+    /// `Raider.RaiderMoveThroughVillageGoal.visited` (3 derniers POI).
+    pub raider_visited: Vec<[i32; 3]>,
+    /// `Raider.RaiderMoveThroughVillageGoal.stuck` : aucune position
+    /// aléatoire trouvée vers le POI.
+    pub raider_stuck: bool,
+    /// Cible de marche de `MoveTowardsTargetGoal` (`wantedX/Y/Z`).
+    pub move_towards_wanted: Option<Vector3<f32>>,
     /// `BegGoal.lookTime` (`adjustedTickDelay(40 + nextInt(40))`).
     pub beg_look_time: i32,
     /// `Wolf.setIsInterested` (`BegGoal.start`/`stop`).
@@ -3326,6 +3335,10 @@ impl AiState {
             village_poi: None,
             village_visited: Vec::new(),
             village_stroll_pos: None,
+            raider_poi: None,
+            raider_visited: Vec::new(),
+            raider_stuck: false,
+            move_towards_wanted: None,
             beg_look_time: 0,
             wolf_interested: false,
             player_holding_bone: false,
@@ -4676,6 +4689,17 @@ pub struct Mob {
     /// miroir runtime posé par l'app depuis `RaidManager` avant le tick
     /// (alimente `NearestHealableRaiderTargetGoal` de la sorcière).
     pub raid_active: bool,
+    /// Centre du raid actif le plus proche (`Raid.getCenter()`), miroir
+    /// runtime posé par l'app depuis `RaidManager` avant le tick ; lu par
+    /// `Goal::PathfindToRaid` (`Raid.getCenter()`).
+    pub raid_center: Option<[i32; 3]>,
+    /// `PathfindToRaidGoal.recruitmentTick` : `tickCount` du prochain
+    /// recrutement de raiders proches (`tickCount + 20`).
+    pub raid_recruit_tick: i32,
+    /// Le but `PathfindToRaid` demande à l'app de recruter les raiders non
+    /// affiliés à ≤ 16 blocs (`Raid.joinRaid(..., true)`) ; consommé par
+    /// [`Mob::take_pending_raid_recruit`].
+    pub pending_raid_recruit: bool,
     /// `Chicken.isChickenJockey` (NBT `IsChickenJockey`) : poule montée par un
     /// bébé zombie (elle ne pond plus et `removeWhenFarAway` vaut vrai).
     pub chicken_jockey: bool,
@@ -7686,6 +7710,9 @@ impl Mob {
             boss_id: None,
             raid: false,
             raid_active: false,
+            raid_center: None,
+            raid_recruit_tick: 0,
+            pending_raid_recruit: false,
             chicken_jockey: false,
             patrol_leader: false,
             patrolling: false,
@@ -10875,6 +10902,13 @@ impl Mob {
     }
 
     /// `PatrollingMonster.setPatrolLeader` : marque le chef (bannière funeste).
+    /// `PathfindToRaidGoal.recruitNearby` : demande de recrutement émise ce
+    /// tick (consommée par `app::mobs` qui marque les raiders proches et
+    /// appelle `RaidManager::join_raider_at`).
+    pub fn take_pending_raid_recruit(&mut self) -> bool {
+        std::mem::take(&mut self.pending_raid_recruit)
+    }
+
     pub fn set_patrol_leader(&mut self, leader: bool) {
         self.patrol_leader = leader;
     }
@@ -25930,6 +25964,69 @@ impl Mob {
 
     /// `Goal.canUse` : condition d'activation du but (appelée par
     /// `GoalSelector.tick` au goalUpdate, en ordre d'insertion).
+    /// `Raider.RaiderMoveThroughVillageGoal.hasSuitablePoi` :
+    /// `PoiManager.getRandom(home, hasNotVisited, ANY, from, 48, random)`.
+    /// Les POI `HOME` dans le rayon euclidien 48 sont triés par position
+    /// (déterminisme, l'ordre HashMap Java n'est pas garanti), mélangés par
+    /// Fisher-Yates (même nombre de tirages `nextInt` que `Util.toShuffledList`
+    /// pour la taille), puis le premier non visité est retenu.
+    fn raider_home_poi_unvisited(&mut self, world: &World, from: [i32; 3]) -> Option<[i32; 3]> {
+        let mut list: Vec<[i32; 3]> = Vec::new();
+        for rec in world.pois.iter() {
+            if rec.kind != crate::world::poi::PoiType::Home {
+                continue;
+            }
+            let p = [rec.pos.x, rec.pos.y, rec.pos.z];
+            if (p[0] - from[0]).abs() > 48 || (p[2] - from[2]).abs() > 48 {
+                continue;
+            }
+            let dx = (p[0] - from[0]) as i64;
+            let dy = (p[1] - from[1]) as i64;
+            let dz = (p[2] - from[2]) as i64;
+            if dx * dx + dy * dy + dz * dz > 48 * 48 {
+                continue;
+            }
+            list.push(p);
+        }
+        list.sort_unstable();
+        let len = list.len();
+        if len > 1 {
+            for i in (2..=len).rev() {
+                let j = rand_int(&mut self.rng, i as u32) as usize;
+                list.swap(i - 1, j);
+            }
+        }
+        list.into_iter()
+            .find(|p| !self.ai.raider_visited.contains(p))
+    }
+
+    /// Vrai si la position est à moins de `dist` du centre du bloc (x+0.5,
+    /// y+0.5, z+0.5) — `BlockPos.closerToCenterThan(Vec3, double)`.
+    fn closer_to_block_center_than(pos: [i32; 3], at: Vector3<f32>, dist: f32) -> bool {
+        let dx = at.x - (pos[0] as f32 + 0.5);
+        let dy = at.y - (pos[1] as f32 + 0.5);
+        let dz = at.z - (pos[2] as f32 + 0.5);
+        dx * dx + dy * dy + dz * dz < dist * dist
+    }
+
+    fn nav_is_done(&self) -> bool {
+        self.ai
+            .nav
+            .path
+            .as_ref()
+            .map_or(true, |p| p.is_done())
+    }
+
+    /// `RandomStrollGoal.canUse` partagé par `MoveBackToVillageGoal` :
+    /// `!isVehicle()`, tirage `nextInt(reducedTickDelay(interval)) == 0` ; le
+    /// test `checkNoActionTime` est appliqué par l'appelant.
+    fn stroll_roll(&mut self, interval: i32) -> bool {
+        if self.ai.ravager_rider.is_some() {
+            return false;
+        }
+        rand_int(&mut self.rng, ai::reduced_tick_delay(interval).max(1) as u32) == 0
+    }
+
     fn goal_can_use(
         &mut self,
         world: &World,
@@ -26629,6 +26726,129 @@ impl Mob {
                     return false;
                 }
                 true
+            }
+            Goal::PathfindToRaid => {
+                // `PathfindToRaidGoal.canUse` : cible nulle, pas véhicule,
+                // raid actif non terminé et hors village.
+                let Some(center) = self.raid_center else {
+                    return false;
+                };
+                if self.ai.target.is_some()
+                    || self.ai.ravager_rider.is_some()
+                    || !self.raid_active
+                {
+                    return false;
+                }
+                let bx = self.position.x.floor() as i32;
+                let by = self.position.y.floor() as i32;
+                let bz = self.position.z.floor() as i32;
+                let _ = center;
+                !world.is_village_at(crate::world::gen::feature::Pos::new(bx, by, bz))
+            }
+            Goal::RaiderMoveThroughVillage => {
+                // `Raider.RaiderMoveThroughVillageGoal.canUse` :
+                // updateVisited (garde les 3 derniers POI), raid actif non
+                // terminé, POI `HOME` non visité à ≤ 48 trouvé (avec le
+                // mélange aléatoire de `PoiManager.getRandom`), cible nulle.
+                if self.ai.raider_visited.len() > 2 {
+                    self.ai.raider_visited.remove(0);
+                }
+                if !self.raid_active || self.raid_center.is_none() {
+                    return false;
+                }
+                let bx = self.position.x.floor() as i32;
+                let by = self.position.y.floor() as i32;
+                let bz = self.position.z.floor() as i32;
+                let Some(poi) = self.raider_home_poi_unvisited(world, [bx, by, bz]) else {
+                    return false;
+                };
+                self.ai.raider_poi = Some(poi);
+                self.ai.raider_stuck = false;
+                self.ai.target.is_none()
+            }
+            Goal::MoveTowardsTarget => {
+                // `MoveTowardsTargetGoal.canUse` : cible vivante à ≤ 32 blocs
+                // (d² ≤ 1024) puis `DefaultRandomPos.getPosTowards(16, 7,
+                // cible, π/2)`.
+                let Some(target_id) = self.ai.target else {
+                    return false;
+                };
+                let Some(target) = view.find(target_id) else {
+                    return false;
+                };
+                if (target.position - self.position).magnitude2() > 32.0 * 32.0 {
+                    return false;
+                }
+                let target_pos = target.position;
+                match behaviors::default_random_pos_towards_scored(
+                    world,
+                    self.position,
+                    &mut self.rng,
+                    16,
+                    7,
+                    target_pos,
+                    std::f32::consts::FRAC_PI_2,
+                    false,
+                    |_, _| 0.0,
+                ) {
+                    Some(pos) => {
+                        self.ai.move_towards_wanted = Some(pos);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            Goal::MoveBackToVillage => {
+                // `MoveBackToVillageGoal.canUse` : hors village puis
+                // `RandomStrollGoal.canUse` (intervalle 10, forceTrigger faux,
+                // `checkNoActionTime = false`) et `getPosition` vers la
+                // section de village la plus proche (±2 sections).
+                let bx = self.position.x.floor() as i32;
+                let by = self.position.y.floor() as i32;
+                let bz = self.position.z.floor() as i32;
+                if world.is_village_at(crate::world::gen::feature::Pos::new(bx, by, bz)) {
+                    return false;
+                }
+                if !self.stroll_roll(10) {
+                    return false;
+                }
+                let section_center =
+                    world.find_section_closest_to_village(
+                        crate::world::gen::feature::Pos::new(bx, by, bz),
+                        2,
+                    );
+                let cur_section = (bx >> 4, by >> 4, bz >> 4);
+                let target_section = (
+                    section_center.x >> 4,
+                    section_center.y >> 4,
+                    section_center.z >> 4,
+                );
+                if target_section == cur_section {
+                    return false;
+                }
+                let target = Vector3::new(
+                    section_center.x as f32 + 0.5,
+                    section_center.y as f32,
+                    section_center.z as f32 + 0.5,
+                );
+                match behaviors::default_random_pos_towards_scored(
+                    world,
+                    self.position,
+                    &mut self.rng,
+                    10,
+                    7,
+                    target,
+                    std::f32::consts::FRAC_PI_2,
+                    false,
+                    |_, _| 0.0,
+                ) {
+                    Some(pos) => {
+                        self.ai.walk_target = Some(pos);
+                        self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                        true
+                    }
+                    None => false,
+                }
             }
             Goal::UseInvisibility => {
                 // `WanderingTrader.registerGoals` l. 63-65 :
@@ -27340,6 +27560,57 @@ impl Mob {
                 path.last()
                     .is_some_and(|n| n.x == wanted[0] && n.y == wanted[1] && n.z == wanted[2])
             }
+            Goal::PathfindToRaid => {
+                // `PathfindToRaidGoal.canContinueToUse` : raid actif non
+                // terminé et hors village.
+                if !self.raid_active || self.raid_center.is_none() {
+                    return false;
+                }
+                let bx = self.position.x.floor() as i32;
+                let by = self.position.y.floor() as i32;
+                let bz = self.position.z.floor() as i32;
+                !world.is_village_at(crate::world::gen::feature::Pos::new(bx, by, bz))
+            }
+            Goal::RaiderMoveThroughVillage => {
+                // `Raider.RaiderMoveThroughVillageGoal.canContinueToUse` :
+                // navigation en cours, cible nulle, POI hors de portée
+                // `bbWidth + 1`, pas bloqué.
+                let Some(poi) = self.ai.raider_poi else {
+                    return false;
+                };
+                if self.nav_is_done() {
+                    return false;
+                }
+                if self.ai.target.is_some() {
+                    return false;
+                }
+                if Self::closer_to_block_center_than(
+                    poi,
+                    self.position,
+                    self.width() + 1.0,
+                ) {
+                    return false;
+                }
+                !self.ai.raider_stuck
+            }
+            Goal::MoveTowardsTarget => {
+                // `MoveTowardsTargetGoal.canContinueToUse` : navigation non
+                // terminée, cible vivante et toujours à ≤ 32 blocs.
+                let Some(target_id) = self.ai.target else {
+                    return false;
+                };
+                let Some(target) = view.find(target_id) else {
+                    return false;
+                };
+                !self.nav_is_done()
+                    && target.alive
+                    && (target.position - self.position).magnitude2() <= 32.0 * 32.0
+            }
+            Goal::MoveBackToVillage => {
+                // `RandomStrollGoal.canContinueToUse` : navigation non
+                // terminée et pas véhicule.
+                !self.nav_is_done() && self.ai.ravager_rider.is_none()
+            }
             Goal::UseInvisibility | Goal::UseMilk => {
                 // `UseItemGoal.canContinueToUse` : `mob.isUsingItem()`.
                 self.ai.using_item
@@ -27728,6 +27999,40 @@ impl Mob {
                     if !self.follow_target(world, target, speed) {
                         self.ai.walk_target = None;
                     }
+                }
+            }
+            Goal::PathfindToRaid => {}
+            Goal::RaiderMoveThroughVillage => {
+                // `RaiderMoveThroughVillageGoal.start` : noActionTime = 0,
+                // navigation.moveTo(poi, 1.05), stuck = false.
+                self.no_action_time = 0;
+                self.ai.raider_stuck = false;
+                if let Some(poi) = self.ai.raider_poi {
+                    let target = Vector3::new(
+                        poi[0] as f32 + 0.5,
+                        poi[1] as f32 + 0.5,
+                        poi[2] as f32 + 0.5,
+                    );
+                    self.ai.nav.stop();
+                    let speed = self.movement_speed() * 1.05;
+                    let _ = self.follow_target(world, target, speed);
+                }
+            }
+            Goal::MoveTowardsTarget => {
+                // `MoveTowardsTargetGoal.start` :
+                // navigation.moveTo(wantedX/Y/Z, 0.9).
+                if let Some(target) = self.ai.move_towards_wanted {
+                    self.ai.nav.stop();
+                    let speed = self.movement_speed() * 0.9;
+                    let _ = self.follow_target(world, target, speed);
+                }
+            }
+            Goal::MoveBackToVillage => {
+                // `RandomStrollGoal.start` : navigation.moveTo(wanted, 0.6).
+                if let Some(target) = self.ai.walk_target {
+                    self.ai.nav.stop();
+                    let speed = self.movement_speed() * 0.6;
+                    let _ = self.follow_target(world, target, speed);
                 }
             }
             Goal::RandomLookAround => {
@@ -28137,6 +28442,29 @@ impl Mob {
                 self.ai.walk_target = None;
                 self.ai.walk_timeout = 0;
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
+            Goal::PathfindToRaid => {}
+            Goal::RaiderMoveThroughVillage => {
+                // `RaiderMoveThroughVillageGoal.stop` : mémorise le POI s'il
+                // est à moins de `distanceToPoi` = 1 bloc du centre.
+                if let Some(poi) = self.ai.raider_poi {
+                    if Self::closer_to_block_center_than(poi, self.position, 1.0) {
+                        self.ai.raider_visited.push(poi);
+                    }
+                }
+                self.ai.nav.stop();
+            }
+            Goal::MoveTowardsTarget => {
+                // `MoveTowardsTargetGoal.stop` : cible mémorisée effacée.
+                self.ai.move_towards_wanted = None;
+                self.ai.nav.stop();
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
+            Goal::MoveBackToVillage => {
+                // `RandomStrollGoal.stop` : navigation.stop().
+                self.ai.nav.stop();
+                self.ai.walk_target = None;
+                self.ai.walk_timeout = 0;
             }
             Goal::LookAtPlayer | Goal::LookAtTradingPlayer | Goal::Interact => {
                 // `LookAtPlayerGoal.stop` (l. 92-94) : lookAt = null.
@@ -28601,6 +28929,108 @@ impl Mob {
                     let speed = self.kind.speed() * 0.35;
                     let _ = self.follow_target(world, target, speed);
                 }
+                None
+            }
+            Goal::PathfindToRaid => {
+                // `PathfindToRaidGoal.tick` : recrutement toutes les 20 ticks
+                // puis, si la navigation est terminée, nouvelle cible
+                // `DefaultRandomPos.getPosTowards(15, 4, centre, π/2)`.
+                let Some(center) = self.raid_center else {
+                    return None;
+                };
+                if self.age_ticks > self.raid_recruit_tick {
+                    self.raid_recruit_tick = self.age_ticks.saturating_add(20);
+                    self.pending_raid_recruit = true;
+                }
+                if self.nav_is_done() {
+                    let target = Vector3::new(
+                        center[0] as f32 + 0.5,
+                        center[1] as f32,
+                        center[2] as f32 + 0.5,
+                    );
+                    if let Some(pos) = behaviors::default_random_pos_towards_scored(
+                        world,
+                        self.position,
+                        &mut self.rng,
+                        15,
+                        4,
+                        target,
+                        std::f32::consts::FRAC_PI_2,
+                        false,
+                        |_, _| 0.0,
+                    ) {
+                        self.ai.nav.stop();
+                        let speed = self.movement_speed();
+                        let _ = self.follow_target(world, pos, speed);
+                    }
+                } else {
+                    let speed = self.movement_speed();
+                    self.step_existing_nav(speed);
+                }
+                None
+            }
+            Goal::RaiderMoveThroughVillage => {
+                // `Raider.RaiderMoveThroughVillageGoal.tick` : si la navigation
+                // est terminée, `DefaultRandomPos.getPosTowards(16, 7, poi,
+                // π/10)` puis repli `(8, 7, π/2)` ; sinon `stuck = true`.
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                let Some(poi) = self.ai.raider_poi else {
+                    return None;
+                };
+                let speed = self.movement_speed() * 1.05;
+                if self.nav_is_done() {
+                    let target = Vector3::new(
+                        poi[0] as f32 + 0.5,
+                        poi[1] as f32 + 0.5,
+                        poi[2] as f32 + 0.5,
+                    );
+                    let pos = behaviors::default_random_pos_towards_scored(
+                        world,
+                        self.position,
+                        &mut self.rng,
+                        16,
+                        7,
+                        target,
+                        std::f32::consts::PI / 10.0,
+                        false,
+                        |_, _| 0.0,
+                    )
+                    .or_else(|| {
+                        behaviors::default_random_pos_towards_scored(
+                            world,
+                            self.position,
+                            &mut self.rng,
+                            8,
+                            7,
+                            target,
+                            std::f32::consts::FRAC_PI_2,
+                            false,
+                            |_, _| 0.0,
+                        )
+                    });
+                    let Some(pos) = pos else {
+                        self.ai.raider_stuck = true;
+                        return None;
+                    };
+                    self.ai.nav.stop();
+                    let _ = self.follow_target(world, pos, speed);
+                } else {
+                    self.step_existing_nav(speed);
+                }
+                None
+            }
+            Goal::MoveTowardsTarget => {
+                // `MoveTowardsTargetGoal` : aucun `tick` Java, la navigation
+                // avance seule (`PathNavigation.tick`).
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                let speed = self.movement_speed() * 0.9;
+                self.step_existing_nav(speed);
+                None
+            }
+            Goal::MoveBackToVillage => {
+                // `RandomStrollGoal` : navigation vers la cible (vitesse 0.6).
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                self.run_wander_at(world, 0.6);
                 None
             }
             Goal::RandomLookAround => {
@@ -45072,4 +45502,189 @@ mod brain_v3_tests {
             "le shulker est crédité comme attaquant (setLastHurtByMob)"
         );
     }
+
+    /// **Raids** (`PathfindToRaidGoal`, priorité 3 des raiders) : un pillager
+    /// d'un raid actif hors village marche vers le centre du raid, émet la
+    /// demande de recrutement (`recruitNearby`) toutes les 20 ticks, et
+    /// s'arrête dès qu'il est dans un village (`isVillage`).
+    #[test]
+    fn pillard_en_raid_marche_vers_le_centre_et_recrute() {
+        let mut world = flat_world();
+        let mut pillager = spawn(MobKind::Pillager, 10.5, 300.0, 16.5);
+        pillager.ai.clear_goals();
+        pillager
+            .ai
+            .goal_selector
+            .add_goal(3, Goal::PathfindToRaid);
+        pillager.raid = true;
+        pillager.raid_active = true;
+        pillager.raid_center = Some([28, 300, 16]);
+        let start_x = pillager.position.x;
+        let mut recruited = false;
+        let mut moved = false;
+        for _ in 0..80 {
+            let view = EntityView::capture(&[pillager.clone()], None, Some(&world), 2);
+            pillager.tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            if pillager.take_pending_raid_recruit() {
+                recruited = true;
+            }
+            if pillager.position.x > start_x + 1.0 {
+                moved = true;
+            }
+        }
+        assert!(recruited, "recruitNearby doit être demandé");
+        assert!(moved, "le raider doit avancer vers le centre : x={}", pillager.position.x);
+        // Dans un village (`sectionsToVillage <= 1`), PathfindToRaid s'arrête.
+        let mut world_v = flat_world();
+        let poi = crate::world::gen::feature::Pos::new(16, 300, 16);
+        world_v
+            .pois_mut()
+            .add_default(poi, crate::world::poi::PoiType::Home)
+            .unwrap();
+        world_v.pois_mut().reserve(poi).unwrap();
+        let mut in_village = spawn(MobKind::Pillager, 16.5, 300.0, 16.5);
+        in_village.ai.clear_goals();
+        in_village.ai.goal_selector.add_goal(3, Goal::PathfindToRaid);
+        in_village.raid = true;
+        in_village.raid_active = true;
+        in_village.raid_center = Some([28, 300, 16]);
+        let view = EntityView::capture(&[in_village.clone()], None, Some(&world_v), 2);
+        assert!(
+            !in_village.goal_can_use(&world_v, Goal::PathfindToRaid, false, None, false, &view, 2),
+            "dans un village, PathfindToRaid est inactif"
+        );
+    }
+
+    /// **Raids** (`Raider.RaiderMoveThroughVillageGoal`) : un raider dans un
+    /// village sans cible vise un POI `HOME` non visité à ≤ 48 blocs, marche
+    /// jusqu'à lui puis le mémorise dans `visited`.
+    #[test]
+    fn raider_traverse_le_village_et_visite_les_maisons() {
+        let mut world = flat_world();
+        world
+            .pois_mut()
+            .add_default(crate::world::gen::feature::Pos::new(16, 300, 16), crate::world::poi::PoiType::Home)
+            .unwrap();
+        let mut pillager = spawn(MobKind::Pillager, 20.5, 300.0, 16.5);
+        pillager.ai.clear_goals();
+        pillager
+            .ai
+            .goal_selector
+            .add_goal(4, Goal::RaiderMoveThroughVillage);
+        pillager.raid = true;
+        pillager.raid_active = true;
+        pillager.raid_center = Some([16, 300, 16]);
+        let mut used = false;
+        let mut visited = false;
+        for _ in 0..300 {
+            let view = EntityView::capture(&[pillager.clone()], None, Some(&world), 2);
+            pillager.tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            if pillager
+                .ai
+                .goal_selector
+                .is_running_goal(&Goal::RaiderMoveThroughVillage)
+            {
+                used = true;
+            }
+            if pillager.ai.raider_visited.contains(&[16, 300, 16]) {
+                visited = true;
+                break;
+            }
+        }
+        assert!(used, "le but RaiderMoveThroughVillage doit s'activer");
+        assert!(visited, "le POI HOME doit être mémorisé une fois atteint");
+    }
+
+    /// **Golem de fer** : `MoveTowardsTargetGoal` marche vers une cible
+    /// vivante à ≤ 32 blocs (`DefaultRandomPos.getPosTowards(16, 7, π/2)`).
+    #[test]
+    fn golem_de_fer_avance_vers_sa_cible() {
+        let mut world = flat_world();
+        // Épaisseur de sol : `DefaultRandomPos` tire y dans ±7 autour du mob.
+        for x in 0..32 {
+            for z in 0..32 {
+                for y in 290..=299 {
+                    world.set_block_world(x, y, z, BLOCK_STONE);
+                }
+            }
+        }
+        let mut golem = spawn(MobKind::IronGolem, 5.5, 300.0, 8.5);
+        golem.ai.clear_goals();
+        golem
+            .ai
+            .goal_selector
+            .add_goal(2, Goal::MoveTowardsTarget);
+        let mut rng = 7u32;
+        let mut target = Mob::new(MobKind::Zombie, Vector3::new(25.5, 300.0, 8.5), &mut rng);
+        target.no_ai = true;
+        golem.ai.target = Some(EntityId::mob(target.uid));
+        let view = EntityView::capture(&[golem.clone(), target.clone()], None, Some(&world), 2);
+        assert!(
+            golem.goal_can_use(&world, Goal::MoveTowardsTarget, false, None, false, &view, 2),
+            "cible à 20 blocs : MoveTowardsTarget s'active"
+        );
+        assert!(golem.ai.move_towards_wanted.is_some());
+        let start_x = golem.position.x;
+        for _ in 0..80 {
+            let view = EntityView::capture(&[golem.clone(), target.clone()], None, Some(&world), 2);
+            golem.tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+        }
+        assert!(
+            golem.position.x > start_x + 1.0,
+            "le golem doit avancer vers la cible : x={}",
+            golem.position.x
+        );
+    }
+
+    /// **Golem de fer** : `MoveBackToVillageGoal` (hors village, section de
+    /// village la plus proche à ±2 sections) ramène le golem vers le village.
+    #[test]
+    fn golem_de_fer_rentre_au_village() {
+        let mut world = World::with_seed(21);
+        for cx in 0..=4 {
+            for cz in 0..=4 {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        for x in 0..80 {
+            for z in 0..80 {
+                world.set_block_world(x, 299, z, BLOCK_STONE);
+                world.set_block_world(x, 300, z, BLOCK_AIR);
+                world.set_block_world(x, 301, z, BLOCK_AIR);
+            }
+        }
+        let home = crate::world::gen::feature::Pos::new(16, 300, 8);
+        world
+            .pois_mut()
+            .add_default(home, crate::world::poi::PoiType::Home)
+            .unwrap();
+        world.pois_mut().reserve(home).unwrap();
+        let mut golem = spawn(MobKind::IronGolem, 56.5, 300.0, 8.5);
+        golem.ai.clear_goals();
+        golem
+            .ai
+            .goal_selector
+            .add_goal(2, Goal::MoveBackToVillage);
+        assert!(!world.is_village_at(crate::world::gen::feature::Pos::new(56, 300, 8)));
+        let start_x = golem.position.x;
+        let mut activated = false;
+        for _ in 0..400 {
+            let view = EntityView::capture(&[golem.clone()], None, Some(&world), 2);
+            golem.tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            if golem
+                .ai
+                .goal_selector
+                .is_running_goal(&Goal::MoveBackToVillage)
+            {
+                activated = true;
+            }
+        }
+        assert!(activated, "MoveBackToVillage doit s'activer hors village");
+        assert!(
+            golem.position.x < start_x - 1.0,
+            "le golem doit se rapprocher du village : x={} (départ {start_x})",
+            golem.position.x
+        );
+    }
+
 }

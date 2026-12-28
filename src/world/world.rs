@@ -1717,6 +1717,32 @@ impl World {
         best.map(|(_, pos)| pos)
     }
 
+    /// `BehaviorUtils.findSectionClosestToVillage(level, section, radius)`
+    /// (BehaviorUtils.java:99-104) : centre de la section (`SectionPos.center`)
+    /// dont `sectionsToVillage` est strictement inférieur à celui de la section
+    /// de `center`, dans le cube `±radius` de sections ; à défaut, la section
+    /// d'origine. Ordre de parcours `(x, y, z)` croissant (départage stable).
+    pub fn find_section_closest_to_village(&self, center: Pos, radius: i32) -> Pos {
+        let csx = center.x >> 4;
+        let csy = center.y >> 4;
+        let csz = center.z >> 4;
+        let initial = self.sections_to_village((csx, csy, csz));
+        let mut best_dist = initial;
+        let mut best = (csx, csy, csz);
+        for sx in (csx - radius)..=(csx + radius) {
+            for sy in (csy - radius)..=(csy + radius) {
+                for sz in (csz - radius)..=(csz + radius) {
+                    let d = self.sections_to_village((sx, sy, sz));
+                    if d < best_dist {
+                        best_dist = d;
+                        best = (sx, sy, sz);
+                    }
+                }
+            }
+        }
+        Pos::new(best.0 * 16 + 8, best.1 * 16 + 8, best.2 * 16 + 8)
+    }
+
     /// Starts de village visibles depuis `(cx, cz)` (lecture seule).
     ///
     /// Utilise le `StructureManager` réel (set `villages` uniquement) : même

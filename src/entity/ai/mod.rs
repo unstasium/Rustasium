@@ -152,8 +152,10 @@
 //     (boisson et cooldown de soin) ;
 //   - **villages** : `MoveThroughVillageGoal` (zombie, `Goal::MoveThroughVillage`)
 //     et `StrollThroughVillageGoal` / `FoxStrollThroughVillageGoal`
-//     (`Goal::StrollThroughVillage`) sont portés ; restent absents
-//     `PathfindToRaidGoal`/`RaiderMoveThroughVillageGoal` (raids),
+//     (`Goal::StrollThroughVillage`) sont portés ; les raids sont portés par
+//     `Goal::PathfindToRaid` (`PathfindToRaidGoal`, recrutement relayé par
+//     l'app) et `Goal::RaiderMoveThroughVillage`
+//     (`Raider.RaiderMoveThroughVillageGoal`) ; restent absents
 //     `GolemRandomStrollInVillageGoal` exact, perroquet
 //     (`LandOnOwnersShoulderGoal`), lit,
 //     commerce générique, jardinage,
@@ -442,6 +444,32 @@ pub enum Goal {
     /// `canFoxMove` (ni endormi, ni assis, ni en défense, sans cible) et
     /// `Fox.clearStates()` au démarrage. Écart : `isVehicle` non modélisé.
     StrollThroughVillage,
+    /// Vanilla `PathfindToRaidGoal` (`PathfindToRaidGoal.java`, priorité 3
+    /// des `Raider` : pillager, vindicator, évocateur, illusionniste) :
+    /// sans cible ni monture, dans un raid actif et hors village, recrute
+    /// les raiders proches toutes les 20 ticks et se déplace vers le centre
+    /// du raid par `DefaultRandomPos.getPosTowards(15, 4, centre, π/2)` à
+    /// vitesse 1.0. Drapeau MOVE.
+    PathfindToRaid,
+    /// Vanilla `Raider.RaiderMoveThroughVillageGoal`
+    /// (`Raider.java:411-497`, priorité 4 des `Raider`, vitesse 1.05,
+    /// `distanceToPoi = 1`) : dans un raid actif sans cible, choisit un POI
+    /// `HOME` non visité à ≤ 48 blocs, marche vers lui, puis vers une
+    /// position aléatoire (`getPosTowards 16,7` puis `8,7` sur π/10/π/2)
+    /// lorsqu'il l'atteint ; mémorise les POI visités (3 derniers).
+    /// Drapeau MOVE.
+    RaiderMoveThroughVillage,
+    /// Vanilla `MoveTowardsTargetGoal` (`MoveTowardsTargetGoal.java`,
+    /// golem de fer priorité 2, vitesse 0.9, portée 32) : cible vivante à
+    /// ≤ 32 blocs, choisit `DefaultRandomPos.getPosTowards(16, 7,
+    /// cible.position(), π/2)` et marche vers elle. Drapeau MOVE.
+    MoveTowardsTarget,
+    /// Vanilla `MoveBackToVillageGoal` (`MoveBackToVillageGoal.java`,
+    /// golem de fer priorité 2, vitesse 0.6, intervalle 10) : hors village,
+    /// retourne vers la section de village la plus proche (±2 sections) par
+    /// `DefaultRandomPos.getPosTowards(10, 7, centre_section, π/2)`.
+    /// Drapeau MOVE.
+    MoveBackToVillage,
     /// Vanilla `BegGoal` (`BegGoal.java`) : le loup regarde le joueur qui tient
     /// de la nourriture (ou un os s'il est apprivoisé) dans 8 blocs.
     Beg,
@@ -592,7 +620,12 @@ impl GoalMeta for Goal {
             Goal::FollowOwner => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::FollowMob => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::LlamaFollowCaravan => GoalFlags::MOVE,
-            Goal::MoveThroughVillage | Goal::StrollThroughVillage => GoalFlags::MOVE,
+            Goal::MoveThroughVillage
+            | Goal::StrollThroughVillage
+            | Goal::PathfindToRaid
+            | Goal::RaiderMoveThroughVillage
+            | Goal::MoveTowardsTarget
+            | Goal::MoveBackToVillage => GoalFlags::MOVE,
             Goal::Beg => GoalFlags::LOOK,
             Goal::PandaSit => GoalFlags::MOVE,
             Goal::PandaLieOnBack | Goal::PandaSneeze => GoalFlags::NONE,
@@ -2304,6 +2337,10 @@ mod tests {
             (Goal::LlamaFollowCaravan, GoalFlags::MOVE, false),
             (Goal::MoveThroughVillage, GoalFlags::MOVE, false),
             (Goal::StrollThroughVillage, GoalFlags::MOVE, false),
+            (Goal::PathfindToRaid, GoalFlags::MOVE, false),
+            (Goal::RaiderMoveThroughVillage, GoalFlags::MOVE, false),
+            (Goal::MoveTowardsTarget, GoalFlags::MOVE, false),
+            (Goal::MoveBackToVillage, GoalFlags::MOVE, false),
             (Goal::Beg, GoalFlags::LOOK, false),
         ];
         for (goal, flags, every_tick) in cases {

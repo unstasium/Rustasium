@@ -809,6 +809,17 @@ impl App {
             );
             let mut player_hurt_by_uid: Option<u64> = None;
             let world_tick = world.ticks.now() as i32;
+            // Centres des raids actifs : `PathfindToRaidGoal` lit
+            // `Raid.getCenter()` (`mob.raid_center`), et les demandes de
+            // recrutement (`recruitNearby`) sont appliquées après la boucle
+            // (le tick d'un mob ne voit pas les autres).
+            let active_raid_centers: Vec<[i32; 3]> = self
+                .worlds
+                .raids
+                .active()
+                .map(|r| [r.center.x, r.center.y, r.center.z])
+                .collect();
+            let mut raid_recruit_requests: Vec<(Vector3<f32>, [i32; 3])> = Vec::new();
             // `Parrot.aiStep` : `partyParrot` si un juke-box en lecture est à
             // moins de 3,46 blocs du centre (`JukeboxBlockEntity.isRecordPlaying`).
             let playing_jukeboxes = playing_jukeboxes(&world);
@@ -842,6 +853,20 @@ impl App {
                 mob.world_daytime = daytime;
                 mob.world_sky_darken = sky_darken;
                 mob.raid_active = mob.raid && any_active_raid;
+                mob.raid_center = if mob.raid_active {
+                    active_raid_centers
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| {
+                            let da = (a[0] as f32 - mob.position.x).powi(2)
+                                + (a[2] as f32 - mob.position.z).powi(2);
+                            let db = (b[0] as f32 - mob.position.x).powi(2)
+                                + (b[2] as f32 - mob.position.z).powi(2);
+                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                } else {
+                    None
+                };
                 mob.world_raining = self.weather >= 1;
                 mob.world_thundering = self.weather >= 2;
                 mob.world_do_mob_loot = do_mob_loot;
@@ -1236,6 +1261,14 @@ impl App {
                     }
                     summoned_mobs.push(vex);
                 }
+                // `PathfindToRaidGoal.recruitNearby` : demande de recrutement
+                // des raiders non affiliés à ≤ 16 blocs (appliquée après la
+                // boucle).
+                if mob.take_pending_raid_recruit() {
+                    if let Some(center) = mob.raid_center {
+                        raid_recruit_requests.push((mob.position, center));
+                    }
+                }
                 // Sons du tick avec volume/pitch Vanilla (`entity.evoker.*`,
                 // `entity.vex.charge`, `entity.witch.throw`, `entity.ravager.*`,
                 // `entity.llama.spit`, `entity.shulker.*`, `entity.guardian.attack`).
@@ -1476,6 +1509,48 @@ impl App {
                             }
                         }
                     }
+                }
+            }
+            // `PathfindToRaidGoal.recruitNearby` (`Raids.canJoinRaid` +
+            // `Raid.joinRaid(group, raider, null, true)`) : les raiders non
+            // affiliés vivants à ≤ 16 blocs (AABB gonflée) et `noActionTime
+            // <= 2400` rejoignent le raid sans être déplacés ni rééquipés.
+            if !raid_recruit_requests.is_empty() {
+                let mut joined: Vec<(crate::world::gen::feature::Pos, &'static str, crate::world::gen::feature::Pos)> =
+                    Vec::new();
+                for (origin, center) in raid_recruit_requests {
+                    for m in mobs.iter_mut() {
+                        if m.is_dead()
+                            || m.discarded
+                            || !crate::entity::mob::is_raider_kind(m.kind)
+                            || m.raid
+                            || m.no_action_time > 2400
+                        {
+                            continue;
+                        }
+                        let dx = (m.position.x - origin.x).abs();
+                        let dz = (m.position.z - origin.z).abs();
+                        let hw = 16.0 + m.width() * 0.5;
+                        let y_ok = m.position.y + m.height() >= origin.y - 16.0
+                            && m.position.y <= origin.y + 16.0;
+                        if dx > hw || dz > hw || !y_ok {
+                            continue;
+                        }
+                        m.raid = true;
+                        m.raid_active = true;
+                        m.raid_center = Some(center);
+                        let bx = m.position.x.floor() as i32;
+                        let by = m.position.y.floor() as i32;
+                        let bz = m.position.z.floor() as i32;
+                        joined.push((
+                            crate::world::gen::feature::Pos::new(center[0], center[1], center[2]),
+                            m.kind.name(),
+                            crate::world::gen::feature::Pos::new(bx, by, bz),
+                        ));
+                    }
+                }
+                for (center, kind, pos) in joined {
+                    self.worlds.raids.join_raider_at(center, kind, pos);
                 }
             }
             // `LivingEntity.aiStep` → `pushEntities` pour chaque mob :
@@ -13160,6 +13235,69 @@ mod tests {
             .expect("Bad Omen I");
         assert_eq!(applied.amplifier, 0);
         assert_eq!(applied.duration, BAD_OMEN_DURATION_TICKS as i32);
+    }
+
+    /// `PathfindToRaidGoal.recruitNearby` côté app : un pillager d'un raid
+    /// actif qui demande un recrutement fait rejoindre les raiders non
+    /// affiliés à ≤ 16 blocs (`Raid.joinRaid(..., true)`), sans les déplacer.
+    #[test]
+    fn recrutement_de_raid_integre_les_pillards_proches() {
+        let mut app = combat_app();
+        seed_village_at_player(&mut app);
+        app.worlds.difficulty = 2;
+        app.worlds.bad_omen = 1;
+        app.update_mobs();
+        for _ in 0..crate::world::raid::PRE_RAID_TICKS {
+            app.update_mobs();
+            if app.mobs.iter().any(|mob| mob.raid) {
+                break;
+            }
+        }
+        let raider_idx = app
+            .mobs
+            .iter()
+            .position(|mob| mob.raid && !mob.is_dead())
+            .expect("une vague de raid est apparue");
+        let center = app.mobs[raider_idx]
+            .raid_center
+            .or_else(|| {
+                app.worlds
+                    .raids
+                    .active()
+                    .next()
+                    .map(|r| [r.center.x, r.center.y, r.center.z])
+            })
+            .expect("centre du raid actif");
+        let base = app.mobs[raider_idx].position;
+        let mut rng = 0x51u32;
+        let mut bystander = Mob::new(
+            MobKind::Pillager,
+            Vector3::new(base.x + 2.0, base.y, base.z + 0.0),
+            &mut rng,
+        );
+        bystander.no_ai = true;
+        bystander.raid = false;
+        assert!(!bystander.raid);
+        app.mobs.push(bystander);
+        let bidx = app.mobs.len() - 1;
+        // Le centre est relu depuis le gestionnaire actif au tick ; on force
+        // directement la demande de recrutement du raider.
+        app.mobs[raider_idx].pending_raid_recruit = true;
+        let alive_before = app
+            .worlds
+            .raids
+            .raid_at(crate::world::gen::feature::Pos::new(center[0], center[1], center[2]))
+            .map(|r| r.alive())
+            .unwrap_or(0);
+        app.update_mobs();
+        assert!(app.mobs[bidx].raid, "le pillager proche rejoint le raid");
+        let alive_after = app
+            .worlds
+            .raids
+            .raid_at(crate::world::gen::feature::Pos::new(center[0], center[1], center[2]))
+            .map(|r| r.alive())
+            .unwrap_or(0);
+        assert_eq!(alive_after, alive_before + 1, "un raider de plus compté");
     }
 
     #[test]
