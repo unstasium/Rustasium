@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur fluides : notifications et courants sans allocation par édition
+- **`world/fluid/sim.rs`** : `on_neighbor_changed` et `notify_fluid_neighbors`
+  passent leurs graines dans des tables sur pile (plus de `Vec` temporaire ni
+  de `seeds.clone()` par édition) ; la cascade `process_fluid_updates` réutilise
+  des tampons de travail (`World::fluid_update_queue`/`fluid_update_visited`,
+  capacité conservée entre appels, vidés avant chaque passe) au lieu d'allouer
+  un `Vec` et un `HashSet` par notification.
+- **`get_spread`/`SlopeCache`** : la liste des directions d'étalement (4 max)
+  est renvoyée sur pile (`SpreadList`, plus de `Vec` par étalement) et le cache
+  de trous d'eau est une table ouverte sur pile 256 cases (hachage
+  multiplicatif, sondage linéaire) au lieu d'un `HashMap` alloué à chaque
+  `spreadToSides` ; en cas de table pleine le calcul est refait sans mise en
+  cache (mêmes valeurs). Sémantique et déterminisme inchangés.
+- **Mesure reproductible** (`bench_simulation_fluides`, ignoré, mieux sur 3,
+  60 ticks eau + lave avec `flush_neighbor_updates` + `tick_fluids` par tick,
+  même checksum) : **18,495 ms → 16,666 ms** (×1,11).
+- **Tests** : nouveau `notifications_reutilisent_les_tampons_de_travail`
+  (capacités stables après la première cascade) ; `world::fluid` 29 passés
+  (1 ignoré).
+
 ### Gameplay : éponges — absorption de l'eau (`SpongeBlock`) et séchage au Nether (`WetSpongeBlock`)
 - **`world/block/sponge.rs`** (nouveau) : portage fidèle de `SpongeBlock`
   (`tryAbsorbWater`/`removeWaterBreadthFirstSearch`) : parcours en largeur

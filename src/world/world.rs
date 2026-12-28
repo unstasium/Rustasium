@@ -771,6 +771,13 @@ pub struct World {
     pub(crate) in_redstone_notify: bool,
     /// Chunks touchés par le dernier [`World::tick_fluids`] (re-maillage).
     pub fluid_dirty: Vec<ChunkKey>,
+    /// File de travail réutilisée par la cascade de notifications de fluides
+    /// (`world::fluid::sim::process_fluid_updates`) : évite une allocation de
+    /// `Vec`/`HashSet` à chaque édition de bloc.
+    pub(crate) fluid_update_queue: Vec<(i32, i32, i32)>,
+    /// Ensemble des positions déjà visitées par la cascade de fluides
+    /// courante (capacité conservée entre les appels).
+    pub(crate) fluid_update_visited: HashSet<(i32, i32, i32)>,
     /// Lumière en attente de recalcul complet (chunks non initialisés ou
     /// périmés). Évite que `neighbor_borders` — appelé pour **chaque** chunk
     /// maillé — ne scanne et verrouille tout le monde à chaque fois (O(n²)).
@@ -1009,6 +1016,8 @@ impl World {
             decorated: HashSet::new(),
             carving_masks: HashMap::new(),
             fluid_dirty: Vec::new(),
+            fluid_update_queue: Vec::new(),
+            fluid_update_visited: HashSet::new(),
             light_dirty: false,
             light_pending: HashSet::new(),
             light_scan_needed: false,

@@ -51,7 +51,7 @@
 //     statique ; seules les éditions (`set_state_world`) et la propagation
 //     planifient des ticks.
 
-use std::collections::{HashMap, HashSet};
+
 
 use crate::world::block::{default_state, is_installed};
 use crate::world::chunk::{
@@ -186,11 +186,14 @@ impl World {
             return Vec::new();
         }
         // Vanilla `setBlock(..., 3)` : `onPlace` du bloc posé + `neighborChanged`
-        // des 6 voisins (les deux planifient/convertissent).
-        let mut seeds = Vec::with_capacity(7);
-        seeds.push(pos);
-        seeds.extend(NEIGHBORS_6.iter().map(|d| add(pos, *d)));
-        let mut dirty = self.process_fluid_updates(seeds.clone());
+        // des 6 voisins (les deux planifient/convertissent). Table sur la pile
+        // (aucune allocation par édition) : la cascade de fluides réutilise ses
+        // tampons de travail sur `World`.
+        let mut seeds = [pos; 7];
+        for (i, d) in NEIGHBORS_6.iter().enumerate() {
+            seeds[i + 1] = add(pos, *d);
+        }
+        let mut dirty = self.process_fluid_updates(&seeds);
         // Hooks spécifiques des blocs de ce lot (dripstone, améthyste,
         // propagule de mangrove, cultures, cloches…) : les écritures
         // éventuelles repassent par la file de neighbor updates (bornée,
@@ -300,8 +303,11 @@ impl World {
     /// le drain des fluides) ; la liste renvoyée par la cascade est donc
     /// ignorée ici.
     fn notify_fluid_neighbors(&mut self, pos: Pos) {
-        let seeds: Vec<Pos> = NEIGHBORS_6.iter().map(|d| add(pos, *d)).collect();
-        let _ = self.process_fluid_updates(seeds);
+        let mut seeds = [pos; 6];
+        for (i, d) in NEIGHBORS_6.iter().enumerate() {
+            seeds[i] = add(pos, *d);
+        }
+        let _ = self.process_fluid_updates(&seeds);
     }
 
     /// Cœur itératif des notifications : pour chaque position atteinte,
@@ -316,10 +322,15 @@ impl World {
     /// (`visited`) : la cascade est bornée par le nombre de blocs touchés.
     ///
     /// Renvoie les chunks dont une **conversion** a changé l'état.
-    fn process_fluid_updates(&mut self, seeds: Vec<Pos>) -> Vec<ChunkKey> {
+    fn process_fluid_updates(&mut self, seeds: &[Pos]) -> Vec<ChunkKey> {
         let mut dirty: Vec<ChunkKey> = Vec::new();
-        let mut queue = seeds;
-        let mut visited: HashSet<Pos> = HashSet::new();
+        // Tampons de travail réutilisés entre les appels (capacité conservée,
+        // aucun vec/hashset neuf par édition de bloc).
+        let mut queue = std::mem::take(&mut self.fluid_update_queue);
+        let mut visited = std::mem::take(&mut self.fluid_update_visited);
+        queue.clear();
+        visited.clear();
+        queue.extend_from_slice(seeds);
         while let Some(p) = queue.pop() {
             if !visited.insert(p) {
                 continue;
@@ -352,6 +363,8 @@ impl World {
             // `LiquidBlock.onPlace`/`neighborChanged` : planifie le tick.
             self.schedule_fluid_tick(p, kind, kind.tick_delay_in(self.ultra_warm()));
         }
+        self.fluid_update_queue = queue;
+        self.fluid_update_visited = visited;
         dirty
     }
 
@@ -457,7 +470,7 @@ impl World {
             return;
         }
         let spreads = self.get_spread(pos, kind);
-        for (d, fluid_state) in spreads {
+        for &(d, fluid_state) in spreads.as_slice() {
             let dir = (d.0, 0, d.1);
             let target = add(pos, dir);
             let target_state = self.state_at(target);
@@ -621,10 +634,14 @@ impl World {
 
     /// `FlowingFluid.getSpread` : directions d'étalement et état cible, en ne
     /// gardant que la (les) distance(s) de pente minimale(s).
-    fn get_spread(&self, pos: Pos, kind: FluidKind) -> Vec<((i32, i32), u16)> {
+    ///
+    /// Retourne une liste sur la pile (4 directions au plus) : aucune `Vec`
+    /// allouée par appel, les courants d'eau/lave étant recalculés à chaque
+    /// tick et à chaque étalement.
+    fn get_spread(&self, pos: Pos, kind: FluidKind) -> SpreadList {
         let mut best = 1000i32;
-        let mut out: Vec<((i32, i32), u16)> = Vec::new();
-        let mut cache = SlopeCache::default();
+        let mut out = SpreadList::new();
+        let mut cache = SlopeCache::new();
         for (dx, dz) in HORIZONTAL {
             let dir = (dx, 0, dz);
             let n = add(pos, dir);
@@ -695,22 +712,83 @@ impl World {
     }
 }
 
-/// Cache de `getSpread` : états et « trous d'eau » par colonne (x, z).
-#[derive(Default)]
+/// Liste sur pile des directions d'étalement retenues par `getSpread`
+/// (4 directions horizontales au plus).
+struct SpreadList {
+    entries: [((i32, i32), u16); 4],
+    len: usize,
+}
+
+impl SpreadList {
+    fn new() -> Self {
+        Self {
+            entries: [((0, 0), 0); 4],
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn push(&mut self, entry: ((i32, i32), u16)) {
+        if self.len < self.entries.len() {
+            self.entries[self.len] = entry;
+            self.len += 1;
+        }
+    }
+
+    fn as_slice(&self) -> &[((i32, i32), u16)] {
+        &self.entries[..self.len]
+    }
+}
+
+/// Cache de `getSpread` : « trous d'eau » par colonne (x, z). Table ouverte
+/// sur pile (256 cases, hachage multiplicatif + sondage linéaire) : l'ancien
+/// `HashMap` était alloué à chaque appel de `spreadToSides`, alors que
+/// l'exploration de pente ne consulte que quelques dizaines de colonnes. En
+/// cas de table pleine, le résultat est recalculé sans être mémorisé (mêmes
+/// valeurs).
+const SLOPE_CACHE_CAP: usize = 256;
+
 struct SlopeCache {
-    holes: HashMap<(i32, i32), bool>,
+    entries: [Option<((i32, i32), bool)>; SLOPE_CACHE_CAP],
+    len: usize,
 }
 
 impl SlopeCache {
+    fn new() -> Self {
+        Self {
+            entries: [None; SLOPE_CACHE_CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn hash_key(x: i32, z: i32) -> usize {
+        let key = ((x as u32 as u64) << 32) | (z as u32 as u64);
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 8)) as usize % SLOPE_CACHE_CAP
+    }
+
     fn water_hole(&mut self, world: &World, pos: Pos, kind: FluidKind) -> bool {
         let key = (pos.0, pos.2);
-        if let Some(&hole) = self.holes.get(&key) {
-            return hole;
+        let mut slot = Self::hash_key(key.0, key.1);
+        loop {
+            match self.entries[slot] {
+                Some((k, hole)) if k == key => return hole,
+                Some(_) => {
+                    slot = (slot + 1) % SLOPE_CACHE_CAP;
+                }
+                None => break,
+            }
         }
         // `getSpread`/`getSlopeDistance` passent `this.getFlowing()` (jamais une
         // source) à `isWaterHole`.
         let hole = world.is_water_hole(pos, kind, Some(kind), false);
-        self.holes.insert(key, hole);
+        if self.len < SLOPE_CACHE_CAP {
+            self.entries[slot] = Some((key, hole));
+            self.len += 1;
+        }
         hole
     }
 }
@@ -1394,5 +1472,86 @@ mod tests {
                 "aucun feu sans doFireTick"
             );
         }
+    }
+
+    /// Les notifications de voisinage et la cascade de conversions
+    /// réutilisent les tampons de travail du monde : après le premier passage,
+    /// leurs capacités restent stables (aucune réallocation par édition).
+    #[test]
+    fn notifications_reutilisent_les_tampons_de_travail() {
+        data();
+        let mut world = flat_world(61);
+        world.set_state_world(7, 300, 8, fluid_source_state(FluidKind::Water));
+        world.set_state_world(9, 300, 8, fluid_source_state(FluidKind::Lava));
+        let _ = world.flush_neighbor_updates();
+        assert!(world.fluid_update_queue.capacity() >= 7, "file amorcée");
+        assert!(world.fluid_update_visited.capacity() >= 1, "visité amorcé");
+        // Une première passe d'éditions dimensionne les tampons pour la
+        // cascade ; les passes suivantes identiques ne doivent plus allouer.
+        for i in 0..5 {
+            world.set_state_world(6 + i % 5, 300, 8, fluid_source_state(FluidKind::Water));
+            let _ = world.flush_neighbor_updates();
+        }
+        let q_cap = world.fluid_update_queue.capacity();
+        let v_cap = world.fluid_update_visited.capacity();
+        for i in 0..10 {
+            // Conversions et planifications répétées sur la même petite zone.
+            world.set_state_world(6 + i % 5, 300, 8, fluid_source_state(FluidKind::Water));
+            let _ = world.flush_neighbor_updates();
+        }
+        assert_eq!(
+            world.fluid_update_queue.capacity(),
+            q_cap,
+            "capacité de la file conservée"
+        );
+        assert_eq!(
+            world.fluid_update_visited.capacity(),
+            v_cap,
+            "capacité de l'ensemble visité conservée"
+        );
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : coût d'une simulation de
+    /// fluides (une source d'eau + une source de lave, 60 ticks avec
+    /// `flush_neighbor_updates` puis `tick_fluids` à chaque tick, comme
+    /// `World::tick`). Chaque scénario repart d'un monde plat identique ; le
+    /// mieux sur 3 passes est affiché.
+    ///
+    /// `cargo test --bin minecraft_rs --profile test bench_simulation_fluides -- --ignored --nocapture`
+    #[test]
+    #[ignore = "mesure manuelle"]
+    fn bench_simulation_fluides() {
+        use std::time::Instant;
+        data();
+        let scenario = || -> u64 {
+            let mut world = flat_world(99);
+            world.set_state_world(8, 300, 8, fluid_source_state(FluidKind::Water));
+            world.set_state_world(3, 300, 12, fluid_source_state(FluidKind::Lava));
+            for _ in 0..60 {
+                let _ = world.flush_neighbor_updates();
+                let _ = world.tick_fluids();
+            }
+            let mut checksum = 0u64;
+            for x in 0..CHUNK_SIZE_X as i32 {
+                for z in 0..CHUNK_SIZE_Z as i32 {
+                    checksum = checksum.wrapping_mul(31)
+                        + world.get_state_world(x, 300, z) as u64;
+                }
+            }
+            checksum
+        };
+        let expected = scenario();
+        let mut best = f64::INFINITY;
+        let mut checksum = 0u64;
+        for _ in 0..3 {
+            let start = Instant::now();
+            checksum = scenario();
+            best = best.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(checksum, expected, "déterminisme du scénario");
+        println!(
+            "[bench_simulation_fluides] {:.3} ms pour 60 ticks (checksum {checksum})",
+            best
+        );
     }
 }
