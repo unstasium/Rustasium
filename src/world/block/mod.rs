@@ -12,6 +12,9 @@
 //   - `environment` : glace/neige/farmland/herbe (`IceBlock`, `SnowLayerBlock`,
 //                     `FarmBlock`, `SpreadingSnowyDirtBlock`) + lumière/pluie
 //                     approchées (pas de light engine) ;
+//   - `frosted_ice` : glace givrée (`FrostedIceBlock` : fusion lente, fonte en
+//                     eau/air, `neighborChanged` sur retrait d'une voisine) et
+//                     enchantement Frost Walker (`onEntityMoved`) ;
 //   - `sapling`     : pousses (`SaplingBlock` → features d'arbre existantes) ;
 //   - `portal`      : bloc `nether_portal` et activation/voyage des portails ;
 //   - `composter`   : composteur (`ComposterBlock` : niveaux, maturation 20
@@ -56,6 +59,7 @@ pub mod dripstone;
 pub mod environment;
 pub mod fire;
 pub mod frogspawn;
+pub mod frosted_ice;
 pub mod growth;
 pub mod infested;
 pub mod leaves;
@@ -115,6 +119,7 @@ pub fn random_tick_dispatch(state: u16) -> RandomTickKind {
         || leaves::is_leaves(block)
         || copper::is_randomly_ticking(block)
         || environment::is_environment_block(block)
+        || frosted_ice::is_frosted_ice(block)
         || sapling::is_sapling(block)
         || amethyst::is_budding_amethyst(block)
         || dripstone::is_pointed_dripstone(block)
@@ -162,6 +167,7 @@ pub fn random_tick_candidate_blocks() -> &'static [u16] {
         blocks.extend_from_slice(leaves::leaves_blocks());
         blocks.extend_from_slice(copper::candidate_blocks());
         blocks.extend_from_slice(environment::candidate_blocks());
+        blocks.extend(crate::minecraft_data::id_by_name("frosted_ice"));
         blocks.extend_from_slice(sapling::sapling_blocks());
         blocks.extend_from_slice(amethyst::candidate_blocks());
         blocks.extend_from_slice(dripstone::candidate_blocks());
@@ -202,6 +208,8 @@ pub fn random_tick_world(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<Chun
         redstone_ore::random_tick(world, pos)
     } else if environment::is_environment_block(block) {
         environment::random_tick(world, pos, rng)
+    } else if frosted_ice::is_frosted_ice(block) {
+        frosted_ice::random_tick(world, pos, rng)
     } else if sapling::is_sapling(block) {
         sapling::random_tick(world, pos, rng)
     } else if amethyst::is_budding_amethyst(block) {
@@ -250,6 +258,8 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
         sniffer_egg::scheduled_tick(world, pos)
     } else if scaffolding::is_scaffolding(block) {
         scaffolding::scheduled_tick(world, pos)
+    } else if frosted_ice::is_frosted_ice(block) {
+        frosted_ice::scheduled_tick(world, pos)
     } else if matches!(
         crate::minecraft_data::block_name(block),
         "farmland" | "dirt_path"
@@ -677,6 +687,7 @@ mod tests {
             "grass_block",
             "mycelium",
             "oak_sapling",
+            "frosted_ice",
         ] {
             let id = crate::minecraft_data::id_by_name(name).unwrap();
             assert!(candidates.contains(&id), "{name} candidat");

@@ -102,6 +102,7 @@ struct SpecialBlockIds {
     lodestone: u16,
     end_gateway: u16,
     end_portal: u16,
+    frosted_ice: u16,
 }
 
 /// Résout (une seule fois, registre installé) les IDs de `lightning_rod`,
@@ -116,6 +117,7 @@ fn special_block_ids() -> SpecialBlockIds {
             lodestone: u16::MAX,
             end_gateway: crate::world::block::portal::end_gateway_block_id(),
             end_portal: crate::world::block::portal::end_portal_block_id(),
+            frosted_ice: u16::MAX,
         };
     }
     static IDS: std::sync::OnceLock<SpecialBlockIds> = std::sync::OnceLock::new();
@@ -126,6 +128,7 @@ fn special_block_ids() -> SpecialBlockIds {
             .unwrap_or(crate::world::gen::blocks::BLOCK_END_GATEWAY),
         end_portal: crate::minecraft_data::id_by_name("end_portal")
             .unwrap_or(crate::world::gen::blocks::BLOCK_END_PORTAL),
+        frosted_ice: crate::minecraft_data::id_by_name("frosted_ice").unwrap_or(u16::MAX),
     })
 }
 
@@ -778,6 +781,11 @@ pub struct World {
     /// Ensemble des positions déjà visitées par la cascade de fluides
     /// courante (capacité conservée entre les appels).
     pub(crate) fluid_update_visited: HashSet<(i32, i32, i32)>,
+    /// Positions dont la dernière édition a retiré un bloc `frosted_ice`
+    /// (`neighborChanged` Vanilla reçoit l'ancien bloc) : au prochain
+    /// `on_neighbor_changed`, les voisines `frosted_ice` encore présentes
+    /// réévaluent `fewerNeigboursThan(2)`.
+    pub(crate) neighbor_removed_frosted: HashSet<(i32, i32, i32)>,
     /// Lumière en attente de recalcul complet (chunks non initialisés ou
     /// périmés). Évite que `neighbor_borders` — appelé pour **chaque** chunk
     /// maillé — ne scanne et verrouille tout le monde à chaque fois (O(n²)).
@@ -1018,6 +1026,7 @@ impl World {
             fluid_dirty: Vec::new(),
             fluid_update_queue: Vec::new(),
             fluid_update_visited: HashSet::new(),
+            neighbor_removed_frosted: HashSet::new(),
             light_dirty: false,
             light_pending: HashSet::new(),
             light_scan_needed: false,
@@ -2851,6 +2860,12 @@ impl World {
                 // IDs spéciaux résolus une seule fois (évite `id_by_name` et
                 // les comparaisons de noms `block_name` sur chaque édition).
                 let special = special_block_ids();
+                // `FrostedIceBlock.neighborChanged` reçoit l'ancien bloc
+                // (`Level.blockUpdated(pos, oldState.getBlock())`) : un départ
+                // de `frosted_ice` notifie les voisines givrées.
+                if old_block == special.frosted_ice {
+                    self.neighbor_removed_frosted.insert((x, y, z));
+                }
                 let gateway = special.end_gateway;
                 if new_block == gateway {
                     self.end_gateways.entry((x, y, z)).or_default();

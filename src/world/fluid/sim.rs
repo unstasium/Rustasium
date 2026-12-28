@@ -194,6 +194,21 @@ impl World {
             seeds[i + 1] = add(pos, *d);
         }
         let mut dirty = self.process_fluid_updates(&seeds);
+        // `FrostedIceBlock.neighborChanged` : quand la position éditée perd un
+        // `frosted_ice` (l'ancien bloc est `frosted_ice`, comme
+        // `Level.blockUpdated(pos, oldState.getBlock())`), les 6 voisines
+        // `frosted_ice` qui ont désormais moins de 2 voisines givrées fondent.
+        if self.neighbor_removed_frosted.remove(&pos) {
+            for d in NEIGHBORS_6 {
+                let neighbor = add(pos, d);
+                for key in crate::world::block::frosted_ice::neighbor_changed(self, neighbor) {
+                    if !dirty.contains(&key) {
+                        dirty.push(key);
+                    }
+                }
+            }
+        }
+        let center_state = self.state_at(pos);
         // Hooks spécifiques des blocs de ce lot (dripstone, améthyste,
         // propagule de mangrove, cultures, cloches…) : les écritures
         // éventuelles repassent par la file de neighbor updates (bornée,
@@ -217,7 +232,7 @@ impl World {
         // rappelle pas `updateShape` sur le bloc posé ; `BlockInput.place` et
         // la pose joueur appliquent `updateFromNeighbourShapes` avant
         // l'écriture, cf. `shape_update::shape_for_placement`).
-        let center_state = self.state_at(pos);
+        
         for d in NEIGHBORS_6 {
             let seed = add(pos, d);
             let old = self.state_at(seed);

@@ -7273,6 +7273,38 @@ impl App {
             }
         }
 
+        // `LivingEntity.onChangedBlock` : quand la `blockPosition()` des pieds
+        // change (`Entity.lastPos`), applique `FrostWalkerEnchantment` aux
+        // bottes. `apply_frost_walker` vérifie `onGround` comme Vanilla.
+        let player_block_pos = (
+            player.position.x.floor() as i32,
+            player.position.y.floor() as i32,
+            player.position.z.floor() as i32,
+        );
+        if player.last_block_pos != Some(player_block_pos) {
+            if let Some(p) = self.player.as_mut() {
+                p.last_block_pos = Some(player_block_pos);
+            }
+            let frost_level = self.frost_walker_level();
+            if frost_level > 0 && on_ground {
+                let mut rng = self.rng;
+                let frozen = match self.world.lock() {
+                    Ok(mut world) => crate::world::block::frosted_ice::apply_frost_walker(
+                        &mut world,
+                        player.position,
+                        frost_level,
+                        on_ground,
+                        &mut rng,
+                    ),
+                    Err(_) => Vec::new(),
+                };
+                self.rng = rng;
+                for key in frozen {
+                    self.request_remesh(key.0 * 16, key.1 * 16);
+                }
+            }
+        }
+
         // `WitherRoseBlock.entityInside` : appliqué après le scan du monde
         // (`addEffect` n'a pas accès au verrou du monde). En Peaceful ou pour
         // un joueur invulnérable (créatif/spectateur), rien.

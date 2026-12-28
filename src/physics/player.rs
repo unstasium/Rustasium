@@ -823,6 +823,10 @@ pub struct PlayerPhysics {    /// Position des pieds (bas de l'AABB) — positio
     pub crystal_sound_intensity: f32,
     /// `Entity.lastCrystalSoundPlayTick` (`tickCount` du dernier tintement).
     pub last_crystal_sound_tick: i64,
+    /// `LivingEntity.lastPos` (`BlockPos` des pieds au tick précédent, non
+    /// persisté) : un changement déclenche `onChangedBlock` (Frost Walker côté
+    /// app, `LivingEntity.java:384-387`).
+    pub last_block_pos: Option<(i32, i32, i32)>,
     /// Pas en attente de lecture par l'app (consommé par
     /// [`PlayerPhysics::take_pending_step`]).
     pub pending_step: Option<StepTrigger>,
@@ -933,6 +937,7 @@ impl PlayerPhysics {
             next_step: 1.0,
             crystal_sound_intensity: 0.0,
             last_crystal_sound_tick: 0,
+            last_block_pos: None,
             pending_step: None,
         }
     }

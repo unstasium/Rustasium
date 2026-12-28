@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### Gameplay : Frost Walker et glace givrée (`FrostedIceBlock`)
+- **`world/block/frosted_ice.rs`** (nouveau) : portage fidèle de
+  `FrostedIceBlock` (`age` 0..=3) : `randomTick`/`tick` avec
+  `(nextInt(3) == 0 || fewerNeigboursThan(4))` et seuil de lumière
+  `getMaxLocalRawBrightness > 11 - age - getLightBlock`, `slightlyMelt`
+  (incrément d'âge flags 2, puis `melt` en eau source hors ultra-chaud et air
+  au Nether), boucle des voisines qui vieillit/planifie les voisines encore
+  gelées (`nextInt(20, 40)`), replanification sinon ;
+  `neighborChanged` : sur retrait d'un `frosted_ice` (ancien bloc comme
+  `Level.blockUpdated`), les 6 voisines givrées ayant moins de 2 voisines
+  givrées fondent — l'ancien bloc est mémorisé par `set_state_world_no_update`
+  (`World::neighbor_removed_frosted`) et traité dans `on_neighbor_changed`.
+- **Frost Walker** (`FrostWalkerEnchantment.onEntityMoved`,
+  `apply_frost_walker`) : entité au sol, rayon `min(16, 2 + niveau)`, eau
+  source sous les pieds (`blockpos.y - 1`) convertie en `frosted_ice` si la
+  cellule au-dessus est vide et dans le rayon (`closerToCenterThan`), tick de
+  fonte planifié `nextInt(60, 120)`. Branché pour le joueur via
+  `PlayerPhysics::last_block_pos` dans `App::update_environment`
+  (`LivingEntity.onChangedBlock`) avec remaillage des chunks touchés.
+- **`world/block/mod.rs`** : dispatch `random_tick`/`scheduled_tick` et
+  pré-filtre de palette pour `frosted_ice`.
+- **Écarts documentés** : `isUnobstructed` (aucune entité dans la case cible)
+  non testé faute d'accès aux entités depuis `World` ; Frost Walker côté mobs
+  non branché ; RNG xorshift du moteur au lieu de `RandomSource`.
+- **Tests** : 9 tests `world::block::frosted_ice::tests` (comptage des
+  voisines, fusion douce jusqu'à l'eau, fonte Nether, lumière/replanification,
+  propagation aux voisines, `neighborChanged` isolement/préservation, Frost
+  Walker eau source/eau courante et rayon par niveau) ; `world::block` étendu
+  au pré-filtre `frosted_ice`.
+
+### Moteur fluides : notifications et courants sans allocation par édition
 ### Moteur fluides : notifications et courants sans allocation par édition
 - **`world/fluid/sim.rs`** : `on_neighbor_changed` et `notify_fluid_neighbors`
   passent leurs graines dans des tables sur pile (plus de `Vec` temporaire ni
