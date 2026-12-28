@@ -31,6 +31,89 @@ struct LightQueryEntry {
     lz: u8,
 }
 
+/// Groupe de positions appartenant à un même chunk, pour les lectures en lot
+/// (`get_light_world_batch_into`, `block_state_light_world_batch_into`).
+struct LightQueryGroup {
+    key: (i32, i32),
+    entries: Vec<LightQueryEntry>,
+}
+
+/// Table de regroupement réutilisée par thread : table ouverte `(cx, cz) →
+/// index de groupe` + groupes à tampons recyclés. Remplace le tri complet
+/// (`O(n log n)`) des lectures en lot par une insertion `O(1)` attendue et un
+/// seul verrou par chunk, sans allocation entre appels.
+#[derive(Default)]
+struct LightQueryScratch {
+    groups: Vec<LightQueryGroup>,
+    slots: Vec<u32>,
+    used_slots: Vec<usize>,
+}
+
+impl LightQueryScratch {
+    fn reset(&mut self, expected: usize) {
+        for &slot in &self.used_slots {
+            self.slots[slot] = u32::MAX;
+        }
+        self.used_slots.clear();
+        for group in &mut self.groups {
+            group.entries.clear();
+        }
+        self.groups.clear();
+        let needed = (expected.saturating_mul(2)).max(16).next_power_of_two();
+        if self.slots.len() < needed {
+            self.slots = vec![u32::MAX; needed];
+        }
+    }
+
+    fn push(&mut self, chunk_x: i32, chunk_z: i32, entry: LightQueryEntry) {
+        let mask = self.slots.len() - 1;
+        let mut h = (chunk_x as u32).wrapping_mul(0x9E37_79B1)
+            ^ (chunk_z as u32).wrapping_mul(0x85EB_CA77);
+        h ^= h >> 16;
+        let mut slot = (h as usize) & mask;
+        loop {
+            if self.slots[slot] == u32::MAX {
+                self.slots[slot] = self.groups.len() as u32;
+                self.used_slots.push(slot);
+                self.groups.push(LightQueryGroup {
+                    key: (chunk_x, chunk_z),
+                    entries: vec![entry],
+                });
+                return;
+            }
+            let group = &mut self.groups[self.slots[slot] as usize];
+            if group.key == (chunk_x, chunk_z) {
+                group.entries.push(entry);
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn group_positions(&mut self, positions: &[(i32, i32, i32)]) {
+        self.reset(positions.len());
+        for (index, &(x, y, z)) in positions.iter().enumerate() {
+            if y < 0 || y as usize >= CHUNK_SIZE_Y {
+                continue;
+            }
+            let (chunk_x, lx) = chunk_local_16(x);
+            let (chunk_z, lz) = chunk_local_16(z);
+            self.push(
+                chunk_x,
+                chunk_z,
+                LightQueryEntry {
+                    cx: chunk_x,
+                    cz: chunk_z,
+                    index: index as u32,
+                    lx: lx as u8,
+                    y: y as u16,
+                    lz: lz as u8,
+                },
+            );
+        }
+    }
+}
+
 /// Hasher rapide (style FxHash) pour la table `World::chunks`, clé entière
 /// `(i32, i32)` : remplace SipHash sur le chemin d'accès bloc le plus chaud
 /// (`get_state_world`/`get_block_world`/`get_light_world`, physique, rendu,
@@ -3553,9 +3636,9 @@ impl World {
     /// puis rempli) : le rendu par frame n'alloue plus de `Vec<u8>` à chaque
     /// passe (particules, entités, météo).
     ///
-    /// Regroupement par chunk dans un tampon thread-local réutilisé (aucune
-    /// `HashMap` ni `Vec` par chunk allouée par frame) trié par clé, puis un
-    /// seul verrou par chunk touché.
+    /// Regroupement par chunk dans une table ouverte réutilisée par thread
+    /// (aucune `HashMap` ni `Vec` par chunk allouée par frame, pas de tri), puis
+    /// un seul verrou par chunk touché.
     pub fn get_light_world_batch_into(
         &self,
         positions: &[(i32, i32, i32)],
@@ -3563,50 +3646,23 @@ impl World {
     ) {
         use crate::world::chunk::light::FULL_SKY;
         thread_local! {
-            static SCRATCH: std::cell::RefCell<Vec<LightQueryEntry>> =
-                const { std::cell::RefCell::new(Vec::new()) };
+            static SCRATCH: std::cell::RefCell<LightQueryScratch> =
+                std::cell::RefCell::new(LightQueryScratch::default());
         }
         out.clear();
         out.resize(positions.len(), FULL_SKY);
         SCRATCH.with(|cell| {
-            let mut entries = cell.borrow_mut();
-            entries.clear();
-            entries.reserve(positions.len());
-            for (index, &(x, y, z)) in positions.iter().enumerate() {
-                if y < 0 || y as usize >= CHUNK_SIZE_Y {
-                    continue;
-                }
-                let (chunk_x, lx) = chunk_local_16(x);
-                let (chunk_z, lz) = chunk_local_16(z);
-                entries.push(LightQueryEntry {
-                    cx: chunk_x,
-                    cz: chunk_z,
-                    index: index as u32,
-                    lx: lx as u8,
-                    y: y as u16,
-                    lz: lz as u8,
-                });
-            }
-            entries.sort_unstable_by_key(|e| (e.cx, e.cz));
-            let mut start = 0usize;
-            while start < entries.len() {
-                let key = (entries[start].cx, entries[start].cz);
-                let mut end = start + 1;
-                while end < entries.len()
-                    && entries[end].cx == key.0
-                    && entries[end].cz == key.1
-                {
-                    end += 1;
-                }
-                if let Some(chunk_arc) = self.chunks.get(&key) {
+            let mut scratch = cell.borrow_mut();
+            scratch.group_positions(positions);
+            for group in &scratch.groups {
+                if let Some(chunk_arc) = self.chunks.get(&group.key) {
                     if let Ok(chunk) = chunk_arc.lock() {
-                        for e in &entries[start..end] {
+                        for e in &group.entries {
                             out[e.index as usize] =
                                 chunk.light_in_bounds(e.lx as usize, e.y as usize, e.lz as usize);
                         }
                     }
                 }
-                start = end;
             }
         });
     }
@@ -3657,7 +3713,8 @@ impl World {
 
     /// Variante groupée de [`Self::block_state_light_world`] pour une liste de
     /// positions (rendu des block entities) : les positions sont regroupées
-    /// par chunk et chaque chunk n'est verrouillé qu'**une fois** (au lieu
+    /// par chunk via une table ouverte thread-local réutilisée (sans tri ni
+    /// allocation) et chaque chunk n'est verrouillé qu'**une fois** (au lieu
     /// d'un verrou + hachage de chunk par position). Résultat dans le même
     /// ordre que `positions` ; une position hors hauteur ou dans un chunk
     /// absent donne `(BLOCK_AIR, 0, FULL_SKY)` comme l'accesseur unitaire.
@@ -3680,8 +3737,8 @@ impl World {
     ) {
         use crate::world::chunk::light::FULL_SKY;
         thread_local! {
-            static SCRATCH: std::cell::RefCell<Vec<LightQueryEntry>> =
-                const { std::cell::RefCell::new(Vec::new()) };
+            static SCRATCH: std::cell::RefCell<LightQueryScratch> =
+                std::cell::RefCell::new(LightQueryScratch::default());
         }
         out.clear();
         out.resize(
@@ -3689,38 +3746,12 @@ impl World {
             (crate::world::chunk::BLOCK_AIR, 0, FULL_SKY),
         );
         SCRATCH.with(|cell| {
-            let mut entries = cell.borrow_mut();
-            entries.clear();
-            entries.reserve(positions.len());
-            for (index, &(x, y, z)) in positions.iter().enumerate() {
-                if y < 0 || y as usize >= CHUNK_SIZE_Y {
-                    continue;
-                }
-                let (chunk_x, lx) = chunk_local_16(x);
-                let (chunk_z, lz) = chunk_local_16(z);
-                entries.push(LightQueryEntry {
-                    cx: chunk_x,
-                    cz: chunk_z,
-                    index: index as u32,
-                    lx: lx as u8,
-                    y: y as u16,
-                    lz: lz as u8,
-                });
-            }
-            entries.sort_unstable_by_key(|e| (e.cx, e.cz));
-            let mut start = 0usize;
-            while start < entries.len() {
-                let key = (entries[start].cx, entries[start].cz);
-                let mut end = start + 1;
-                while end < entries.len()
-                    && entries[end].cx == key.0
-                    && entries[end].cz == key.1
-                {
-                    end += 1;
-                }
-                if let Some(chunk_arc) = self.chunks.get(&key) {
+            let mut scratch = cell.borrow_mut();
+            scratch.group_positions(positions);
+            for group in &scratch.groups {
+                if let Some(chunk_arc) = self.chunks.get(&group.key) {
                     if let Ok(chunk) = chunk_arc.lock() {
-                        for e in &entries[start..end] {
+                        for e in &group.entries {
                             let lx = e.lx as usize;
                             let y = e.y as usize;
                             let lz = e.lz as usize;
@@ -3730,7 +3761,6 @@ impl World {
                         }
                     }
                 }
-                start = end;
             }
         });
     }
@@ -7955,8 +7985,8 @@ mod tests {
 
     /// **Mesure reproductible** (`#[ignore]`) : lectures de lumière groupées
     /// sur 2 048 positions réparties dans 4 chunks — ancien regroupement
-    /// `HashMap<(i32,i32), Vec<…>>` vs tampon thread-local trié (sans
-    /// allocation par appel).
+    /// `HashMap<(i32,i32), Vec<…>>` vs table ouverte thread-local (sans
+    /// allocation ni tri par appel).
     /// `cargo test --bin minecraft_rs --profile test bench_light_world_batch -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -8038,7 +8068,7 @@ mod tests {
         }
         let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "[LIGHT-BATCH] {} positions × {iters} : HashMap+Vec {old_ms:.2} ms, tampon trié thread-local {new_ms:.2} ms, gain ×{:.2}, acc={acc}",
+            "[LIGHT-BATCH] {} positions × {iters} : HashMap+Vec {old_ms:.2} ms, table ouverte thread-local {new_ms:.2} ms, gain ×{:.2}, acc={acc}",
             positions.len(),
             old_ms / new_ms.max(1e-6)
         );

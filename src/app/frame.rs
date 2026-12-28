@@ -6279,6 +6279,7 @@ mod block_entity_batch_lookup_tests {
         let mut acc = 0usize;
         let mut best_sep = f64::MAX;
         let mut best_batch = f64::MAX;
+        let mut out = Vec::new();
         for _ in 0..3 {
             let t = std::time::Instant::now();
             for _ in 0..rounds {
@@ -6290,7 +6291,8 @@ mod block_entity_batch_lookup_tests {
             best_sep = best_sep.min(t.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
             let t = std::time::Instant::now();
             for _ in 0..rounds {
-                for (b, st, li) in world.block_state_light_world_batch(&positions) {
+                world.block_state_light_world_batch_into(&positions, &mut out);
+                for &(b, st, li) in &out {
                     acc += b as usize + st as usize + li as usize;
                 }
             }
