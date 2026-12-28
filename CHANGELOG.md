@@ -1,5 +1,58 @@
 ## [Unreleased]
 
+### Moteur rendu : géométrie des items au sol et reflet reconstruits en tampons réutilisés
+- **`render/models.rs`** : nouveaux `build_item_vertices_lit_into` et
+  `build_item_glint_vertices_lit_into` (sommets/indices écrits dans des `Vec`
+  fournis, vidés et capacité conservée) ; les builders historiques restent des
+  enveloppes compatibles. Plus aucune allocation de `Vec` par reconstruction
+  des piles d'items au sol ni de leur passe de reflet.
+- **`render/draw.rs` / `render/mod.rs`** : `Renderer::set_items_lit` emprunte
+  quatre tampons persistants (`item_vertex_scratch`, `item_index_scratch`,
+  `item_glint_vertex_scratch`, `item_glint_index_scratch`), puis les remet en
+  place après téléversement (y compris sur sortie vide).
+- **`render/entity/glint.rs`** : `GlintBuffers::upload_slices` et
+  `GlintRenderer::set_items_slices` téléversent des tranches empruntées sans
+  construire de `GlintMesh` propriétaire.
+- **Mesure reproductible** (`bench_items_into_tampons_reutilises`, ignoré,
+  800 piles × 120 frames, meilleur sur 3) : **6,438 ms → 5,772 ms**
+  (**×1,12**) et suppression des quatre allocations par mise à jour.
+- **Tests** : nouveau `items_into_equivaut_aux_builders_et_reutilise_les_tampons`
+  (égalité stricte sommets/indices/reflet, capacités conservées après liste
+  plus courte puis vide).
+
+### Projectiles de mobs vers les mobs (arc, arbalète, trident, shulker)
+- **`entity/projectile.rs`** : nouveaux constructeurs à cible arbitraire
+  `arrow_from_mob_at`, `crossbow_arrow_from_mob_at`, `trident_from_mob_at` et
+  `shulker_bullet_from_mob_at` (position + hauteur de cible, formule Vanilla
+  `target.getY(1/3)` = `y + hauteur/3`) ; les constructeurs historiques
+  délèguent avec `PlayerPhysics` (aucune régression). `ShulkerBullet` porte
+  `shulker_target_uid` (uid stable d'un mob ciblé) : le guidage par segments
+  (`tick_shulker_bullet`), la gravité de repli quand la cible meurt/disparaît
+  et `select_next_move_direction_at` suivent le mob tick après tick, comme
+  `finalTarget` Vanilla.
+- **Crédit d'attaque** : `Mob::hurt_from_mob_projectile_entity` /
+  `credit_mob_attacker` enregistrent `lastHurtByMob` (expiration 100 ticks) et
+  les ripostes zoglin/hoglin/piglin brute sur les impacts de projectiles d'un
+  mob (flèche, trident, boule de neige, projectile de shulker), conformément à
+  `LivingEntity.hurt` (`setLastHurtByMob` quand `getEntity()` est vivant) ;
+  `hurt_from_mob_index_inner` partage ce helper.
+- **`entity/mob.rs`** : `RangedBowAttackGoal` (`ranged_attack_tick`) et
+  `RangedCrossbowAttackGoal`/`CrossbowAttack` (`crossbow_attack_tick`)
+  acceptent désormais une cible mob du `targetSelector` résolue dans
+  l'`EntityView` (portée de poursuite, ligne de vue, strafe et armement
+  inchangés) ; `DrownedTridentAttackGoal` (`canUse`/`canContinueToUse` et
+  `ranged_goal_tick`) vise un mob vivant à portée ou le joueur ;
+  `ShulkerAttackGoal` tire sur une cible mob (`shulker_target_uid`) ;
+  `tick_rider_with_view` transmet la vue aux passagers tireurs (pillager sur
+  Ravager, squelette de piège) et `app::mobs::update_mobs` la fournit.
+- **Docs** : écarts retirés/mis à jour dans `entity/projectile.rs`,
+  `entity/mob.rs`, `entity/ai/mod.rs` et `entity/drops.rs`.
+- **Tests** : `squelette_tire_sur_une_cible_mob_via_le_selecteur`,
+  `noye_tire_son_trident_sur_une_cible_mob`,
+  `pillard_tire_a_l_arbalete_sur_une_cible_mob`,
+  `shulker_tire_sur_une_cible_mob_et_projectile_guide` et assertion
+  `lastHurtByMob` dans `fleche_de_mob_touche_un_autre_mob_et_ignore_le_tireur`.
+
 ### Gameplay : Frost Walker et glace givrée (`FrostedIceBlock`)
 - **`world/block/frosted_ice.rs`** (nouveau) : portage fidèle de
   `FrostedIceBlock` (`age` 0..=3) : `randomTick`/`tick` avec

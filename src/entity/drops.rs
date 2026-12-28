@@ -56,8 +56,8 @@
 //     `hurt_from_charged_creeper` ; le coup de langue de la grenouille
 //     (`ShootTongue` → `pending_mob_attack`) est appliqué via
 //     `Mob::hurt_from_frog` avec la variante de la grenouille (froglights) ;
-//     les flèches mob→mob (les projectiles de mobs ne ciblent que le joueur
-//     dans `entity::projectile`) ne sont pas branchées ici ; les disques
+//     les flèches mob→mob vers une cible mob du `targetSelector` passent par
+//     `hurt_from_mob_projectile_entity` (killer + `lastHurtByMob`) ; les disques
 //     « squelette » ont le même chemin que les froglights ; `Mob::hurt_by_player`
 //     est borné par `Mob::hurt_by_player_time` (`lastHurtByPlayerTime`, 100
 //     ticks décomptés dans `Mob::tick`) comme Vanilla pour `killed_by_player`.

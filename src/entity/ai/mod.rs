@@ -139,11 +139,11 @@
 //     ligne directe, cf. `pathfinding.rs`) ;
 //   - **inter-entités** (V1) : le ciblage (`targetSelector`, `EntityView`)
 //     et `AvoidEntityGoal` généralisé (`behaviors::avoid_specs`) sont portés ;
-//     restent hors périmètre : projectiles vers cible mob (`arrow_from_mob`/
-//     `trident_from_mob`/arbalète n'acceptent que `PlayerPhysics`, seul le
-//     crachat de lama accepte un monstre via `llama_spit_from_mob_at`),
-//     projectiles de shulker vers un mob (`HurtByTargetGoal` non joueur),
-//     cibles conditionnelles de Fox/Rabbit tueur,
+//     portés : projectiles vers cible mob (`arrow_from_mob_at`/
+//     `trident_from_mob_at`/`crossbow_arrow_from_mob_at`, crachat de lama
+//     `llama_spit_from_mob_at`, projectile de shulker guidé par
+//     `shulker_target_uid`, boules de neige `snowball_from_mob_at`) ;
+//     restent hors périmètre : cibles conditionnelles de Fox/Rabbit tueur,
 //     `ShulkerDefenseAttackGoal` (équipes, jamais ciblé) ;
 //     `VindicatorJohnnyAttackGoal` est porté via `NearestSpec::johnny_only`
 //     (`Mob::is_johnny`, nom « Johnny ») et la sorcière via

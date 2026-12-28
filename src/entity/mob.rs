@@ -75,7 +75,8 @@
 // ≤ 7 blocs ;
 // `RangedBowAttackGoal`/`RangedCrossbowAttackGoal` restent hors sélecteur
 // (ils écrasent les intentions de mouvement des buts génériques quand ils
-// tirent) et ne tirent que sur le joueur (une cible mob suspend le tir) ; les
+// tirent) et visent aussi une cible mob du `targetSelector` (résolue dans
+// l'`EntityView` via `arrow_from_mob_at`/`crossbow_arrow_from_mob_at`) ; les
 // `Brain` gardent leur tick dédié ; `OwnerHurtTargetGoal` lit la mémoire
 // miroir `AiState::owner_last_hurt_mob` (alimentée par `app/gameplay.rs` au
 // coup de mêlée du joueur) et `OwnerHurtByTargetGoal` lit `owner_last_hurt_by`
@@ -94,8 +95,8 @@
 // fermé), les `GameEvent.CONTAINER_OPEN/CLOSE/TELEPORT` et la copie de
 // couleur au clonage sont portés ; `ShulkerLookControl` reste approché par le
 // `look_target`, `ShulkerDefenseAttackGoal` exige une équipe (jamais), une
-// cible mob (riposte non joueur) ne produit pas de projectile
-// (`shulker_bullet_from_mob` prend un `PlayerPhysics`), et `setTarget(null)`
+// cible mob reçoit un projectile guidé par `shulker_target_uid`
+// (`shulker_bullet_from_mob_at`), et `setTarget(null)`
 // sur `d² ≥ 400` est stocké par `AiState::target` (l'immunité aux flèches
 // fermé est portée par `Mob::hurt_from_arrow`) ; **gardien** : les deux `hurt` du rayon
 // (`indirectMagic` puis `mobAttack`) tombent dans le même tick et la règle
@@ -191,7 +192,8 @@
 //   - **noyé** : équipement de spawn (`Drowned.populateDefaultEquipmentSlots`
 //     l. 141-151 : nextFloat > 0.9 → trident 10/16 ou canne à pêche ;
 //     `finalizeSpawn` l. 87-90 : 3 % nautile en main secondaire, drop garanti)
-//     et trident `Projectile::trident_from_mob` (vitesse 1.6, inaccuracy
+//     et trident `Projectile::trident_from_mob`/`trident_from_mob_at` vers
+//     le joueur ou la cible mob du `targetSelector` (vitesse 1.6, inaccuracy
 //     `14 − 4 × difficulté`, 8 dégâts fixes) tiré par `ranged_goal_tick`
 //     (`RangedAttackGoal(1.0, 40, 10.0F)` conditionné à un trident en main,
 //     cohabitation priorité 2 avec la mêlée `ZombieAttackGoal`), son
@@ -10774,6 +10776,62 @@ impl Mob {
         self.hurt_kind_sourced(amount, DamageKind::Projectile, Some(shooter), None, false)
     }
 
+    /// [`Mob::hurt_from_mob_projectile`] avec l'identité du tireur (index dans
+    /// `App::mobs` + `EntityId` stable) : `LivingEntity.hurt` (l.1101-1105)
+    /// pose `setLastHurtByMob(tireur)` quand la source est une `LivingEntity`
+    /// (`DamageSource.getEntity()` = propriétaire du projectile).
+    pub fn hurt_from_mob_projectile_entity(
+        &mut self,
+        amount: f32,
+        shooter: MobKind,
+        attacker_index: usize,
+        attacker_id: EntityId,
+    ) -> bool {
+        let applied = self.hurt_from_mob_projectile(amount, shooter);
+        if applied {
+            self.record_mob_attacker(attacker_index, Some(attacker_id));
+        }
+        applied
+    }
+
+    /// Enregistre la riposte d'un mob blessé par un projectile d'un autre mob
+    /// (mêmes effets que le coup direct `hurt_from_mob_index`).
+    pub fn credit_mob_attacker(&mut self, attacker_index: usize, attacker_id: EntityId) {
+        self.record_mob_attacker(attacker_index, Some(attacker_id));
+    }
+
+    /// Effets communs d'un coup porté par un mob identifié : `lastHurtByMob`
+    /// (`HurtByTargetGoal`), ripostes Brain des zoglins/hoglins/piglin brutes.
+    fn record_mob_attacker(&mut self, attacker: usize, attacker_id: Option<EntityId>) {
+        if let Some(id) = attacker_id {
+            self.ai.last_hurt_by_mob = Some(id);
+            self.ai.last_hurt_by_mob_timestamp = self.age_ticks;
+        }
+        match self.kind {
+            MobKind::Zoglin => {
+                if let Some(st) = self.zoglin.as_mut() {
+                    st.pending_retaliate_mob = Some(attacker);
+                }
+            }
+            MobKind::Hoglin => {
+                if let Some(st) = self.hoglin.as_mut() {
+                    st.pacified_ticks = 0;
+                    if self.baby {
+                        st.pending_retreat_mob = Some(attacker);
+                    } else {
+                        st.pending_retaliate_mob = Some(attacker);
+                    }
+                }
+            }
+            MobKind::PiglinBrute => {
+                if let Some(st) = self.piglin_brute.as_mut() {
+                    st.pending_anger_mob = Some(attacker);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Dégâts infligés par un **autre mob** (`index` dans `App::mobs`) :
     /// transmet l'attaquant (espèce pour le butin, index pour les réactions
     /// Brain `HurtBy`, riposte des Zoglins/Hoglins/PiglinBrutes,
@@ -10809,33 +10867,7 @@ impl Mob {
         let applied =
             self.hurt_kind_sourced(amount, DamageKind::Mob, Some(attacker_kind), None, false);
         if applied {
-            if let Some(id) = attacker_id {
-                self.ai.last_hurt_by_mob = Some(id);
-                self.ai.last_hurt_by_mob_timestamp = self.age_ticks;
-            }
-            match self.kind {
-                MobKind::Zoglin => {
-                    if let Some(st) = self.zoglin.as_mut() {
-                        st.pending_retaliate_mob = Some(attacker);
-                    }
-                }
-                MobKind::Hoglin => {
-                    if let Some(st) = self.hoglin.as_mut() {
-                        st.pacified_ticks = 0;
-                        if self.baby {
-                            st.pending_retreat_mob = Some(attacker);
-                        } else {
-                            st.pending_retaliate_mob = Some(attacker);
-                        }
-                    }
-                }
-                MobKind::PiglinBrute => {
-                    if let Some(st) = self.piglin_brute.as_mut() {
-                        st.pending_anger_mob = Some(attacker);
-                    }
-                }
-                _ => {}
-            }
+            self.record_mob_attacker(attacker, attacker_id);
         }
         applied
     }
@@ -11641,10 +11673,10 @@ impl Mob {
             // (`GoalSelector`) et son état `villager` (offres/`trading`).
             super::villager::run_brain(self, world, player);
             damage = None;
-        } else if self.ranged_attack_tick(world, player, difficulty) {
+        } else if self.ranged_attack_tick(world, player, difficulty, view) {
             damage = None;
         } else if matches!(self.kind, MobKind::Piglin | MobKind::Pillager)
-            && self.crossbow_attack_tick(world, player, difficulty, false)
+            && self.crossbow_attack_tick(world, player, difficulty, false, view)
         {
             damage = None;
         }
@@ -19710,6 +19742,20 @@ impl Mob {
         player: Option<&PlayerPhysics>,
         difficulty: i32,
     ) -> Option<f32> {
+        self.tick_rider_with_view(world, player, difficulty, None)
+    }
+
+    /// Variante de [`Mob::tick_rider`] avec l'`EntityView` du tick : un
+    /// passager tireur (pillager sur Ravager, squelette de piège) peut viser
+    /// une cible mob désignée par le `targetSelector` (`CrossbowAttackMob`/
+    /// `RangedBowAttackGoal` ciblent un `LivingEntity` quelconque).
+    pub fn tick_rider_with_view(
+        &mut self,
+        world: &mut World,
+        player: Option<&PlayerPhysics>,
+        difficulty: i32,
+        view: Option<&EntityView>,
+    ) -> Option<f32> {
         self.age_ticks += 1;
         if self.hurt_time > 0 {
             self.hurt_time -= 1;
@@ -19751,9 +19797,9 @@ impl Mob {
         // (`RangedBowAttackGoal` des squelettes du piège à squelettes), le
         // Ravager garde son IA (`updateControlFlags` vrai pour un raider).
         if self.kind == MobKind::Pillager || self.holds_crossbow() {
-            self.crossbow_attack_tick(world, player, difficulty, true);
+            self.crossbow_attack_tick(world, player, difficulty, true, view);
         } else if self.is_ranged_attacker() {
-            self.ranged_attack_tick(world, player, difficulty);
+            self.ranged_attack_tick(world, player, difficulty, view);
         }
         self.update_head(player);
         None
@@ -19883,6 +19929,7 @@ impl Mob {
         player: Option<&PlayerPhysics>,
         difficulty: i32,
         mounted: bool,
+        view: Option<&EntityView>,
     ) -> bool {
         let valid_kind = matches!(self.kind, MobKind::Piglin | MobKind::Pillager);
         if !valid_kind || !self.holds_crossbow() {
@@ -19897,21 +19944,35 @@ impl Mob {
             self.ai.crossbow_acquired = false;
             return false;
         }
-        // Écart documenté : les projectiles d'arbalète du moteur ne visent
-        // qu'une cible `PlayerPhysics` (cf. `entity::projectile`) ; une cible
-        // mob désignée par le `targetSelector` suspend l'arbalète.
-        if self.ai.target.is_some_and(|id| !id.is_player()) {
-            self.stop_crossbow();
-            self.ai.crossbow_acquired = false;
-            return false;
-        }
-        let Some(p) = player else {
-            self.stop_crossbow();
-            self.ai.crossbow_acquired = false;
-            return false;
+        // `CrossbowAttackMob` vise un `LivingEntity` quelconque : cible mob
+        // du `targetSelector` résolue dans l'`EntityView` (comme le joueur).
+        let mob_target = self.ai.target.filter(|id| !id.is_player());
+        let (target, to_eye, target_height, player_target) = if let Some(tid) = mob_target {
+            let Some(t) = view.and_then(|v| v.find(tid)).filter(|t| t.alive) else {
+                self.stop_crossbow();
+                self.ai.crossbow_acquired = false;
+                return false;
+            };
+            (t.position, t.eye_position(), t.height, None)
+        } else {
+            let Some(p) = player else {
+                self.stop_crossbow();
+                self.ai.crossbow_acquired = false;
+                return false;
+            };
+            let target = Vector3::new(p.position.x, p.position.y, p.position.z);
+            (
+                target,
+                Vector3::new(
+                    target.x,
+                    target.y + physics::PLAYER_EYE_HEIGHT,
+                    target.z,
+                ),
+                physics::PLAYER_HEIGHT,
+                Some(p),
+            )
         };
-        let target = Vector3::new(p.position.x, p.position.y, p.position.z);
-        let d2 = self.distance_sq_to_player(p);
+        let d2 = (target - self.position).magnitude2();
         let follow = self.follow_range();
         if d2 > follow * follow {
             self.stop_crossbow();
@@ -19919,11 +19980,6 @@ impl Mob {
             return false;
         }
         let from_eye = self.eye_position();
-        let to_eye = Vector3::new(
-            p.position.x,
-            p.position.y + physics::PLAYER_EYE_HEIGHT,
-            p.position.z,
-        );
         let visible = behaviors::has_line_of_sight(world, from_eye, to_eye);
         let radius_sq = PIGLIN_CROSSBOW_RANGE * PIGLIN_CROSSBOW_RANGE;
         // `NearestAttackableTargetGoal.mustSee` / `PiglinSpecificSensor` :
@@ -20060,7 +20116,18 @@ impl Mob {
             CrossbowState::ReadyToAttack => {
                 if visible {
                     let mut rng = self.rng;
-                    let arrow = Projectile::crossbow_arrow_from_mob(self, p, difficulty, &mut rng);
+                    let arrow = match player_target {
+                        Some(p) => {
+                            Projectile::crossbow_arrow_from_mob(self, p, difficulty, &mut rng)
+                        }
+                        None => Projectile::crossbow_arrow_from_mob_at(
+                            self,
+                            target,
+                            target_height,
+                            difficulty,
+                            &mut rng,
+                        ),
+                    };
                     self.rng = rng;
                     self.ai.pending_projectile = Some(arrow);
                     self.pending_sounds.push("item.crossbow.shoot");
@@ -22083,23 +22150,39 @@ impl Mob {
         world: &World,
         player: Option<&PlayerPhysics>,
         difficulty: i32,
+        view: Option<&EntityView>,
     ) -> bool {
         if !self.is_ranged_attacker() {
             return false;
         }
-        // Écart documenté : `Projectile::arrow_from_mob` n'accepte qu'une cible
-        // `PlayerPhysics` (fichier hors périmètre) ; une cible mob désignée
-        // par le `targetSelector` suspend l'arc.
-        if self.ai.target.is_some_and(|id| !id.is_player()) {
-            self.stop_ranged_attack();
-            return false;
-        }
-        let Some(p) = player else {
-            self.stop_ranged_attack();
-            return false;
+        // `RangedBowAttackGoal` cible un `LivingEntity` quelconque : la cible
+        // mob du `targetSelector` est résolue dans `EntityView` comme le
+        // joueur (`arrow_from_mob_at` reproduit `performRangedAttack`).
+        let mob_target = self.ai.target.filter(|id| !id.is_player());
+        let (target, to_eye, target_height, player_target) = if let Some(tid) = mob_target {
+            let Some(t) = view.and_then(|v| v.find(tid)).filter(|t| t.alive) else {
+                self.stop_ranged_attack();
+                return false;
+            };
+            (t.position, t.eye_position(), t.height, None)
+        } else {
+            let Some(p) = player else {
+                self.stop_ranged_attack();
+                return false;
+            };
+            let target = Vector3::new(p.position.x, p.position.y, p.position.z);
+            (
+                target,
+                Vector3::new(
+                    target.x,
+                    target.y + physics::PLAYER_EYE_HEIGHT,
+                    target.z,
+                ),
+                physics::PLAYER_HEIGHT,
+                Some(p),
+            )
         };
-        let target = Vector3::new(p.position.x, p.position.y, p.position.z);
-        let d2 = self.distance_sq_to_player(p);
+        let d2 = (target - self.position).magnitude2();
         let follow = self.follow_range();
         if d2 > follow * follow {
             self.stop_ranged_attack();
@@ -22110,11 +22193,6 @@ impl Mob {
         // coupe l'engagement sans ligne de vue (au lieu de tirer à travers les
         // blocs) — vérifié par `squelette_ne_tire_pas_a_travers_un_mur`.
         let from_eye = self.eye_position();
-        let to_eye = Vector3::new(
-            p.position.x,
-            p.position.y + physics::PLAYER_EYE_HEIGHT,
-            p.position.z,
-        );
         if !behaviors::has_line_of_sight(world, from_eye, to_eye) {
             self.stop_ranged_attack();
             return false;
@@ -22213,7 +22291,16 @@ impl Mob {
                 // `performRangedAttack` : l'état du PRNG est copié (le tireur
                 // est emprunté en lecture par `arrow_from_mob`).
                 let mut rng = self.rng;
-                let arrow = Projectile::arrow_from_mob(self, p, difficulty, &mut rng);
+                let arrow = match player_target {
+                    Some(p) => Projectile::arrow_from_mob(self, p, difficulty, &mut rng),
+                    None => Projectile::arrow_from_mob_at(
+                        self,
+                        target,
+                        target_height,
+                        difficulty,
+                        &mut rng,
+                    ),
+                };
                 self.rng = rng;
                 self.ai.pending_projectile = Some(arrow);
                 // `Illusioner.performRangedAttack` : `SKELETON_SHOOT` (pitch
@@ -22346,31 +22433,49 @@ impl Mob {
                     self.stop_ranged_attack();
                     return false;
                 }
-                // Écart documenté : `Projectile::trident_from_mob` n'accepte
-                // qu'une cible `PlayerPhysics` ; une cible mob est laissée à
-                // la mêlée.
-                if self.ai.target.is_some_and(|id| !id.is_player()) {
-                    self.stop_ranged_attack();
-                    return false;
+                // Cible `RangedAttackGoal` : le mob du `targetSelector` s'il
+                // y en a un (résolu dans `EntityView`), sinon le joueur.
+                let mob_target = self.ai.target.filter(|id| !id.is_player());
+                if let Some(tid) = mob_target {
+                    let Some(t) = view.find(tid).filter(|t| t.alive) else {
+                        self.stop_ranged_attack();
+                        return false;
+                    };
+                    if (t.position - self.position).magnitude2()
+                        > self.follow_range() * self.follow_range()
+                    {
+                        self.stop_ranged_attack();
+                        return false;
+                    }
+                    (
+                        DROWNED_RANGED_SPEED,
+                        DROWNED_ATTACK_INTERVAL,
+                        DROWNED_ATTACK_INTERVAL,
+                        DROWNED_ATTACK_RADIUS,
+                        t.position,
+                        t.eye_position().y,
+                        t.height,
+                    )
+                } else {
+                    let Some(p) = player else {
+                        self.stop_ranged_attack();
+                        return false;
+                    };
+                    if self.distance_to_player(p) > self.follow_range() {
+                        self.stop_ranged_attack();
+                        return false;
+                    }
+                    let pos = Vector3::new(p.position.x, p.position.y, p.position.z);
+                    (
+                        DROWNED_RANGED_SPEED,
+                        DROWNED_ATTACK_INTERVAL,
+                        DROWNED_ATTACK_INTERVAL,
+                        DROWNED_ATTACK_RADIUS,
+                        pos,
+                        pos.y + p.eye_height(),
+                        p.player_height(),
+                    )
                 }
-                let Some(p) = player else {
-                    self.stop_ranged_attack();
-                    return false;
-                };
-                if self.distance_to_player(p) > self.follow_range() {
-                    self.stop_ranged_attack();
-                    return false;
-                }
-                let pos = Vector3::new(p.position.x, p.position.y, p.position.z);
-                (
-                    DROWNED_RANGED_SPEED,
-                    DROWNED_ATTACK_INTERVAL,
-                    DROWNED_ATTACK_INTERVAL,
-                    DROWNED_ATTACK_RADIUS,
-                    pos,
-                    pos.y + p.eye_height(),
-                    p.player_height(),
-                )
             }
             MobKind::Llama | MobKind::TraderLlama => {
                 // `RangedAttackGoal.canUse` : cible vivante (`ai.target`).
@@ -22444,11 +22549,21 @@ impl Mob {
                         p
                     }
                     MobKind::Drowned => {
-                        let p_target = player.expect("cible joueur requise pour le noyé");
                         let mut rng = self.rng;
                         let r1 = rand01(&mut rng);
                         let pitch = 1.0 / (r1 * 0.4 + 0.8);
-                        let p = Projectile::trident_from_mob(self, p_target, difficulty, &mut rng);
+                        let p = if self.ai.target.is_some_and(|id| !id.is_player()) {
+                            Projectile::trident_from_mob_at(
+                                self,
+                                target_pos,
+                                target_height,
+                                difficulty,
+                                &mut rng,
+                            )
+                        } else {
+                            let p_target = player.expect("cible joueur requise pour le noyé");
+                            Projectile::trident_from_mob(self, p_target, difficulty, &mut rng)
+                        };
                         self.rng = rng;
                         self.push_sound_event("entity.drowned.shoot", 1.0, pitch);
                         p
@@ -22714,6 +22829,36 @@ impl Mob {
                         );
                         self.ai.pending_projectile = Some(proj);
                     }
+                } else {
+                    // Cible mob (`ShulkerDefenseAttackGoal`/riposte) : le
+                    // projectile mémorise l'uid stable pour être guidé vers
+                    // le mob tick après tick (`tick_shulker_bullet`).
+                    let face = self
+                        .shulker
+                        .as_ref()
+                        .map(|st| st.attach_face)
+                        .unwrap_or(Face::Down);
+                    let axis = shulker_face_axis(face);
+                    let mut rng = self.rng;
+                    let mut proj = projectile::Projectile::shulker_bullet_from_mob_at(
+                        world,
+                        self,
+                        target.position,
+                        target.height,
+                        axis,
+                        &mut rng,
+                    );
+                    proj.shulker_target_uid = Some(target.id.0);
+                    let r1 = rand01(&mut rng);
+                    let r2 = rand01(&mut rng);
+                    let pitch = (r1 - r2) * 0.2 + 1.0;
+                    self.rng = rng;
+                    self.push_sound_event(
+                        "entity.shulker.shoot",
+                        SHULKER_SHOOT_VOLUME,
+                        pitch,
+                    );
+                    self.ai.pending_projectile = Some(proj);
                 }
             }
         } else {
@@ -26109,13 +26254,27 @@ impl Mob {
                             .is_some_and(|t| t.alive && !t.is_player())
                 }
                 // `DrownedTridentAttackGoal.canUse` : cible vivante et trident
-                // en main ; ciblage joueur dans `FOLLOW_RANGE` (35).
+                // en main ; joueur ou mob du `targetSelector` dans
+                // `FOLLOW_RANGE` (35).
                 MobKind::Drowned => {
-                    let armed = self.holds_trident();
-                    let in_range = player
-                        .map(|p| self.distance_to_player(p) <= self.follow_range())
-                        .unwrap_or(false);
-                    armed && in_range
+                    if !self.holds_trident() {
+                        false
+                    } else {
+                        let follow = self.follow_range();
+                        let mob_in_range = self
+                            .ai
+                            .target
+                            .filter(|id| !id.is_player())
+                            .and_then(|id| view.find(id))
+                            .filter(|t| t.alive)
+                            .is_some_and(|t| {
+                                (t.position - self.position).magnitude2() <= follow * follow
+                            });
+                        mob_in_range
+                            || player
+                                .map(|p| self.distance_to_player(p) <= follow)
+                                .unwrap_or(false)
+                    }
                 }
                 // `Llama` : `RangedAttackGoal.canUse` = cible vivante
                 // (`ai.target` : joueur en riposte ou loup non apprivoisé via
@@ -27041,12 +27200,24 @@ impl Mob {
                             .is_some_and(|t| t.alive && !t.is_player())
                 }
                 MobKind::Drowned => {
-                    self.holds_trident()
-                        && player
-                            .map(|p| {
-                                self.distance_to_player(p) <= self.follow_range()
-                            })
-                            .unwrap_or(false)
+                    if !self.holds_trident() {
+                        false
+                    } else {
+                        let follow = self.follow_range();
+                        let mob_in_range = self
+                            .ai
+                            .target
+                            .filter(|id| !id.is_player())
+                            .and_then(|id| view.find(id))
+                            .filter(|t| t.alive)
+                            .is_some_and(|t| {
+                                (t.position - self.position).magnitude2() <= follow * follow
+                            });
+                        mob_in_range
+                            || player
+                                .map(|p| self.distance_to_player(p) <= follow)
+                                .unwrap_or(false)
+                    }
                 }
                 // `RangedAttackGoal.canContinueToUse` : `canUse() || target
                 // vivant && navigation non terminée` ; dans le second terme
@@ -44742,5 +44913,141 @@ mod brain_v3_tests {
         p.raid = false;
         p.patrolling = false;
         assert!(p.remove_when_far_away(100.0 * 100.0));
+    }
+
+    /// **Projectiles de mobs vers une cible mob** (`RangedBowAttackGoal` /
+    /// `AbstractSkeleton.performRangedAttack`) : un squelette dont le
+    /// `targetSelector` désigne un golem de fer (cible mob légitime de la
+    /// table Vanilla) tire une flèche vers lui sans joueur présent, via
+    /// `Projectile::arrow_from_mob_at`.
+    #[test]
+    fn squelette_tire_sur_une_cible_mob_via_le_selecteur() {
+        let mut world = flat_world();
+        let mut rng = 77u32;
+        let skeleton = spawn(MobKind::Skeleton, 8.5, 300.0, 8.5);
+        let mut golem = Mob::new(MobKind::IronGolem, Vector3::new(18.5, 300.0, 8.5), &mut rng);
+        golem.no_ai = true;
+        let mut mobs = vec![skeleton, golem];
+        let mut arrow = None;
+        let mut fire_tick = None;
+        for tick in 1..=120 {
+            let view = EntityView::capture(&mobs, None, Some(&world), 2);
+            mobs[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            if arrow.is_none() {
+                if let Some(p) = mobs[0].take_pending_projectile() {
+                    fire_tick = Some(tick);
+                    arrow = Some(p);
+                }
+            }
+        }
+        let arrow = arrow.expect("le squelette vise le golem (cible mob)");
+        assert_eq!(arrow.kind, projectile::ProjectileKind::Arrow);
+        assert_eq!(arrow.owner, projectile::ProjectileOwner::Mob);
+        assert_eq!(arrow.owner_kind, Some(MobKind::Skeleton));
+        assert!(arrow.velocity.x > 0.5, "flèche vers le golem (+X) : {:?}", arrow.velocity);
+        assert!(
+            (arrow.velocity.magnitude() - 1.6).abs() < 0.3,
+            "vitesse 1.6 (inaccuracy difficulté 2) : {:?}",
+            arrow.velocity
+        );
+        assert!(
+            fire_tick.unwrap() >= 20,
+            "armement de 20 ticks avant le tir : {fire_tick:?}"
+        );
+        assert_eq!(mobs[0].ai.target, Some(EntityId::mob(mobs[1].uid)));
+    }
+
+    /// **Noyé** : `DrownedTridentAttackGoal`/`RangedAttackGoal` vise un
+    /// villageois (cible mob de `T_DROWNED`) et tire son trident avec la
+    /// formule `target.getY(1/3)` (`Projectile::trident_from_mob_at`).
+    #[test]
+    fn noye_tire_son_trident_sur_une_cible_mob() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        let mut rng = 13u32;
+        let mut drowned = spawn(MobKind::Drowned, 8.5, 300.0, 8.5);
+        drowned.equipment.main_hand.stack = item_stack_by_name("trident", 1).unwrap();
+        let mut golem = Mob::new(MobKind::IronGolem, Vector3::new(18.5, 300.0, 8.5), &mut rng);
+        golem.no_ai = true;
+        let mut mobs = vec![drowned, golem];
+        let mut trident = None;
+        for _ in 1..=120 {
+            let view = EntityView::capture(&mobs, None, Some(&world), 2);
+            mobs[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            if trident.is_none() {
+                trident = mobs[0].take_pending_projectile();
+            }
+        }
+        let p = trident.expect("le noyé vise le golem au trident");
+        assert_eq!(p.kind, projectile::ProjectileKind::Trident);
+        assert_eq!(p.owner_kind, Some(MobKind::Drowned));
+        assert!(p.velocity.x > 0.5, "trident vers le golem (+X) : {:?}", p.velocity);
+        assert!((p.velocity.magnitude() - 1.6).abs() < 0.5, "vitesse 1.6 : {:?}", p.velocity);
+    }
+
+    /// **Pillard** : `RangedCrossbowAttackGoal`/`CrossbowAttackMob` vise un
+    /// villageois et tire une flèche d'arbalète vers lui
+    /// (`Projectile::crossbow_arrow_from_mob_at`), sans joueur présent.
+    #[test]
+    fn pillard_tire_a_l_arbalete_sur_une_cible_mob() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        let mut rng = 21u32;
+        let pillager = spawn(MobKind::Pillager, 8.5, 300.0, 8.5);
+        let mut villager = Mob::new(MobKind::Villager, Vector3::new(14.5, 300.0, 8.5), &mut rng);
+        villager.no_ai = true;
+        let mut mobs = vec![pillager, villager];
+        let mut arrow = None;
+        for _ in 1..=150 {
+            let view = EntityView::capture(&mobs, None, Some(&world), 2);
+            mobs[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            if arrow.is_none() {
+                arrow = mobs[0].take_pending_projectile();
+            }
+        }
+        let arrow = arrow.expect("le pillard vise le villageois à l'arbalète");
+        assert_eq!(arrow.kind, projectile::ProjectileKind::Arrow);
+        assert_eq!(arrow.owner, projectile::ProjectileOwner::Mob);
+        assert_eq!(arrow.owner_kind, Some(MobKind::Pillager));
+        assert!(arrow.velocity.x > 0.5, "flèche d'arbalète vers +X : {:?}", arrow.velocity);
+        assert_eq!(mobs[0].ai.target, Some(EntityId::mob(mobs[1].uid)));
+    }
+
+    /// **Shulker** : une cible mob (`ShulkerDefenseAttackGoal`) reçoit un
+    /// projectile de shulker guidé par `shulker_target_uid` ; le mob blessé
+    /// crédite le shulker dans `lastHurtByMob`.
+    #[test]
+    fn shulker_tire_sur_une_cible_mob_et_projectile_guide() {
+        let mut world = flat_world();
+        let mut rng = 0x44DDu32;
+        let shulker = Mob::new(MobKind::Shulker, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        let zombie = Mob::new(MobKind::Zombie, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        let mut mobs = vec![shulker, zombie];
+        let view = EntityView::capture(&mobs, None, Some(&world), 2);
+        mobs[0].ai.target = Some(EntityId::mob(mobs[1].uid));
+        if let Some(st) = mobs[0].shulker.as_mut() {
+            st.attack_time = 1;
+        }
+        mobs[0].tick_shulker_attack(&world, None, 2, &view);
+        let mut bullet = mobs[0]
+            .take_pending_projectile()
+            .expect("tir de shulker sur le mob");
+        assert_eq!(bullet.kind, projectile::ProjectileKind::ShulkerBullet);
+        assert_eq!(bullet.shulker_target_uid, Some(mobs[1].uid));
+        bullet.owner_index = Some(0);
+        let hp = mobs[1].health;
+        let mut no_hit = |_dmg: f32, _kb: Vector3<f32>, _on_fire: bool| true;
+        let mut ticks = 0;
+        while !bullet.is_removed() && ticks < 300 {
+            bullet.tick(&world, None, &mut mobs, &mut no_hit);
+            ticks += 1;
+        }
+        assert!(bullet.is_removed(), "le projectile atteint le mob ciblé");
+        assert!(mobs[1].health < hp, "le mob ciblé est blessé : {}", mobs[1].health);
+        assert_eq!(
+            mobs[1].ai.last_hurt_by_mob,
+            Some(EntityId::mob(mobs[0].uid)),
+            "le shulker est crédité comme attaquant (setLastHurtByMob)"
+        );
     }
 }

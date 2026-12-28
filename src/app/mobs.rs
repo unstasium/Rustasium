@@ -888,7 +888,12 @@ impl App {
                 // déplacement : `tick_rider` ne fait que l'arbalète/mémoires.
                 let ridden_here = player.riding == Some(VehicleRef::Horse(mob_index));
                 if mob.boss_id.is_none() && !ridden_here && mob.ai.riding.is_some() {
-                    if let Some(dmg) = mob.tick_rider(&mut world, target, difficulty) {
+                    if let Some(dmg) = mob.tick_rider_with_view(
+                        &mut world,
+                        target,
+                        difficulty,
+                        Some(&entity_view),
+                    ) {
                         damage += dmg;
                         melee_damage += dmg;
                         melee_source = Some([mob.position.x, mob.position.y, mob.position.z]);

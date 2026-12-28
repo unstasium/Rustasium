@@ -92,8 +92,10 @@
 //     200 ticks (si `hurt` réussit), impact bloc → son
 //     `entity.shulker_bullet.hit` + destroy, destructible (`hurt` → son
 //     `entity.shulker_bullet.hurt` + destroy), discard en Peaceful
-//     (`check_despawn`) ; constructeur `shulker_bullet_from_mob(world,
-//     shooter, target, axis, rng)` ; déclencheur côté mob :
+//     (`check_despawn`) ; constructeurs `shulker_bullet_from_mob(world,
+//     shooter, target, axis, rng)` et `shulker_bullet_from_mob_at(world,
+//     shooter, target_position, target_height, axis, rng)` (cible mob suivie
+//     par `shulker_target_uid`) ; déclencheur côté mob :
 //     `ShulkerAttackGoal` (`Goal::ShulkerAttack` → `Mob::tick_shulker_attack`,
 //     cadence 20 + rand(10) × 10, son `entity.shulker.shoot` volume 2.0 pitch
 //     `(rand − rand) × 0.2 + 1`, `d² < 400`, abandon au-delà) ; un impact sur
@@ -118,9 +120,9 @@
 //     (`block_hit`) et dispatché par `world::projectile_hit` ; `isNoGravity`
 //     n'a pas de champ dédié (toujours gravité) ;
 //   - **shulker — écarts** : `finalTarget` est modélisé par le `player`
-//     passé à `tick` (le moteur ne suit pas d'UUID de cible et les
-//     projectiles de mob ne visent que le joueur — un `None` correspond à
-//     `finalTarget == null`/cible non ciblable, d'où la gravité de repli) ;
+//     passé à `tick`, ou par `shulker_target_uid` (uid stable d'un mob ciblé,
+//     résolu dans `mobs` à chaque tick ; cible morte/absente = `finalTarget ==
+//     null`, d'où la gravité de repli) ;
 //     particules `END_ROD` (chaque tick), `EXPLOSION` (impact bloc, 2) et
 //     `CRIT` (`hurt`, 15) émises via `ProjectileParticle` (paquets client,
 //     dispersions gaussiennes sur un flux visuel séparé `fx_rng`) ;
@@ -202,6 +204,7 @@
 
 use cgmath::{InnerSpace, Point3, Vector3};
 
+use crate::entity::ai::entity_view::EntityId;
 use crate::entity::effect::ActiveEffect;
 use crate::entity::enchant_effects::{flame_arrow_fire_ticks, power_damage};
 use crate::entity::mob::Mob;
@@ -924,6 +927,10 @@ pub struct Projectile {
     /// `ShulkerBullet.targetDeltaX/Y/Z` : vitesse cible du guidage par
     /// segments (module 0.15 après sélection, ×1.025 par tick, bornée ±1).
     pub target_delta: Vector3<f32>,
+    /// `ShulkerBullet.finalTarget` quand la cible est un **mob** du moteur
+    /// (uid stable de `Mob::uid`) ; `None` = cible joueur (le joueur unique
+    /// n'a pas d'uid). Permet au projectile de suivre un mob comme Vanilla.
+    pub shulker_target_uid: Option<u64>,
     /// Particules à injecter dans le `ParticleSystem` par l'app.
     pending_particles: Vec<ProjectileParticle>,
     /// Flux visuel séparé pour les dispersions gaussiennes des paquets
@@ -1000,6 +1007,7 @@ impl Projectile {
             shulker_move_direction: None,
             flight_steps: 0,
             target_delta: Vector3::new(0.0, 0.0, 0.0),
+            shulker_target_uid: None,
             pending_particles: Vec::new(),
             fx_rng: if seed == 0 { 0x9E37_79B9 } else { seed ^ 0x85EB_CA6B },
             removed: false,
@@ -1308,6 +1316,26 @@ impl Projectile {
         difficulty: i32,
         rng: &mut u32,
     ) -> Self {
+        Self::trident_from_mob_at(
+            shooter,
+            Vector3::new(target.position.x, target.position.y, target.position.z),
+            crate::physics::PLAYER_HEIGHT,
+            difficulty,
+            rng,
+        )
+    }
+
+    /// Variante de [`Projectile::trident_from_mob`] pour une cible
+    /// arbitraire (joueur ou mob ciblé par le `targetSelector`) :
+    /// `Drowned.performRangedAttack` (Drowned.java:239-248) utilise
+    /// `target.getY(1/3)` = `target_position.y + target_height / 3`.
+    pub fn trident_from_mob_at(
+        shooter: &Mob,
+        target_position: Vector3<f32>,
+        target_height: f32,
+        difficulty: i32,
+        rng: &mut u32,
+    ) -> Self {
         let eye = shooter.eye_position();
         let mut p = Self::new(ProjectileKind::Trident, ProjectileOwner::Mob, rng);
         p.owner_kind = Some(shooter.kind);
@@ -1319,10 +1347,10 @@ impl Projectile {
         p.impaling = 0;
         p.channeling = false;
         p.trident_item_id = crate::minecraft_data::item_id_u16("trident").unwrap_or(0);
-        let target_y = target.position.y + crate::physics::PLAYER_HEIGHT / 3.0;
-        let dx = target.position.x - shooter.position.x;
+        let target_y = target_position.y + target_height / 3.0;
+        let dx = target_position.x - shooter.position.x;
         let dy = target_y - p.position.y;
-        let dz = target.position.z - shooter.position.z;
+        let dz = target_position.z - shooter.position.z;
         let horiz = (dx * dx + dz * dz).sqrt();
         p.shoot(
             dx,
@@ -1444,16 +1472,36 @@ impl Projectile {
         difficulty: i32,
         rng: &mut u32,
     ) -> Self {
+        Self::arrow_from_mob_at(
+            shooter,
+            Vector3::new(target.position.x, target.position.y, target.position.z),
+            crate::physics::PLAYER_HEIGHT,
+            difficulty,
+            rng,
+        )
+    }
+
+    /// Variante de [`Projectile::arrow_from_mob`] pour une cible arbitraire
+    /// (joueur ou mob désigné par le `targetSelector`) : `AbstractSkeleton.
+    /// performRangedAttack` (AbstractSkeleton.java:174-184) vise
+    /// `target.getY(1/3)` = `target_position.y + target_height / 3`.
+    pub fn arrow_from_mob_at(
+        shooter: &Mob,
+        target_position: Vector3<f32>,
+        target_height: f32,
+        difficulty: i32,
+        rng: &mut u32,
+    ) -> Self {
         let eye = shooter.eye_position();
         let mut p = Self::new(ProjectileKind::Arrow, ProjectileOwner::Mob, rng);
         p.owner_kind = Some(shooter.kind);
         p.position = Vector3::new(shooter.position.x, eye.y - 0.1, shooter.position.z);
         p.owner_pos = shooter.position;
         p.pickup = Pickup::Disallowed;
-        let target_y = target.position.y + crate::physics::PLAYER_HEIGHT / 3.0;
-        let dx = target.position.x - shooter.position.x;
+        let target_y = target_position.y + target_height / 3.0;
+        let dx = target_position.x - shooter.position.x;
         let dy = target_y - p.position.y;
-        let dz = target.position.z - shooter.position.z;
+        let dz = target_position.z - shooter.position.z;
         let horiz = (dx * dx + dz * dz).sqrt();
         p.shoot(
             dx,
@@ -1480,16 +1528,36 @@ impl Projectile {
         difficulty: i32,
         rng: &mut u32,
     ) -> Self {
+        Self::crossbow_arrow_from_mob_at(
+            shooter,
+            Vector3::new(target.position.x, target.position.y, target.position.z),
+            crate::physics::PLAYER_HEIGHT,
+            difficulty,
+            rng,
+        )
+    }
+
+    /// Variante de [`Projectile::crossbow_arrow_from_mob`] pour une cible
+    /// arbitraire (mob désigné par le `targetSelector`) :
+    /// `CrossbowAttackMob.shootCrossbowProjectile` (l.36-44) vise
+    /// `target.getY(1/3)` = `target_position.y + target_height / 3`.
+    pub fn crossbow_arrow_from_mob_at(
+        shooter: &Mob,
+        target_position: Vector3<f32>,
+        target_height: f32,
+        difficulty: i32,
+        rng: &mut u32,
+    ) -> Self {
         let eye = shooter.eye_position();
         let mut p = Self::new(ProjectileKind::Arrow, ProjectileOwner::Mob, rng);
         p.owner_kind = Some(shooter.kind);
         p.position = Vector3::new(shooter.position.x, eye.y - 0.1, shooter.position.z);
         p.owner_pos = shooter.position;
         p.pickup = Pickup::Disallowed;
-        let target_y = target.position.y + crate::physics::PLAYER_HEIGHT / 3.0;
-        let dx = target.position.x - shooter.position.x;
+        let target_y = target_position.y + target_height / 3.0;
+        let dx = target_position.x - shooter.position.x;
         let dy = target_y - p.position.y;
-        let dz = target.position.z - shooter.position.z;
+        let dz = target_position.z - shooter.position.z;
         let horiz = (dx * dx + dz * dz).sqrt();
         p.shoot(
             dx,
@@ -1621,6 +1689,29 @@ impl Projectile {
         axis: DirectionAxis,
         rng: &mut u32,
     ) -> Self {
+        Self::shulker_bullet_from_mob_at(
+            world,
+            shooter,
+            Vector3::new(target.position.x, target.position.y, target.position.z),
+            target.player_height(),
+            axis,
+            rng,
+        )
+    }
+
+    /// Variante de [`Projectile::shulker_bullet_from_mob`] pour une cible
+    /// arbitraire (joueur ou mob du `targetSelector`) :
+    /// `new ShulkerBullet(level, owner, target, axis)`. Pour une cible mob,
+    /// l'appelant renseigne ensuite `shulker_target_uid` (uid stable) pour
+    /// que le guidage suive le mob tick après tick.
+    pub fn shulker_bullet_from_mob_at(
+        world: &World,
+        shooter: &Mob,
+        target_position: Vector3<f32>,
+        target_height: f32,
+        axis: DirectionAxis,
+        rng: &mut u32,
+    ) -> Self {
         let mut p = Self::new(ProjectileKind::ShulkerBullet, ProjectileOwner::Mob, rng);
         p.owner_kind = Some(shooter.kind);
         p.no_physics = true;
@@ -1631,7 +1722,11 @@ impl Projectile {
         p.position = Vector3::new(bx + 0.5, by + 0.5, bz + 0.5);
         p.owner_pos = shooter.position;
         p.shulker_move_direction = Some(Face::Up);
-        p.select_next_move_direction(world, Some(target), Some(axis));
+        p.select_next_move_direction_at(
+            world,
+            Some((target_position, target_height)),
+            Some(axis),
+        );
         p
     }
 
@@ -2637,15 +2732,34 @@ impl Projectile {
         target: Option<&PlayerPhysics>,
         axis: Option<DirectionAxis>,
     ) {
+        let target = target.map(|p| {
+            (
+                Vector3::new(p.position.x, p.position.y, p.position.z),
+                p.player_height(),
+            )
+        });
+        self.select_next_move_direction_at(world, target, axis);
+    }
+
+    /// Variante de [`Projectile::select_next_move_direction`] prenant la
+    /// position et la hauteur d'une cible quelconque (joueur ou mob) :
+    /// `d0 = height × 0.5` (Vanilla : `target.getY(0.5)`), `target_bp` centré
+    /// sur la position puis `d1/d2/d3 = bp + 0.5` (avec `d2 += d0`).
+    pub fn select_next_move_direction_at(
+        &mut self,
+        world: &World,
+        target: Option<(Vector3<f32>, f32)>,
+        axis: Option<DirectionAxis>,
+    ) {
         let pos = self.position;
         let mut d0 = 0.5f64;
         let target_bp: (i32, i32, i32);
         let (mut d1, mut d2, mut d3): (f64, f64, f64);
-        if let Some(p) = target {
-            d0 = p.player_height() as f64 * 0.5;
-            let tx = p.position.x as f64;
-            let ty = p.position.y as f64 + d0;
-            let tz = p.position.z as f64;
+        if let Some((tpos, theight)) = target {
+            d0 = theight as f64 * 0.5;
+            let tx = tpos.x as f64;
+            let ty = tpos.y as f64 + d0;
+            let tz = tpos.z as f64;
             target_bp = (tx.floor() as i32, ty.floor() as i32, tz.floor() as i32);
             d1 = target_bp.0 as f64 + 0.5;
             d2 = target_bp.1 as f64 + d0;
@@ -2758,7 +2872,22 @@ impl Projectile {
         if self.removed {
             return TickOutcome::None;
         }
-        if player.is_none() {
+        // `ShulkerBullet.finalTarget` : un mob ciblé est suivi par son uid
+        // stable ; sans uid, la cible est le joueur (unique). Cible morte ou
+        // absente → gravité de repli (`!isNoGravity()`), comme Vanilla.
+        let target: Option<(Vector3<f32>, f32)> = if let Some(uid) = self.shulker_target_uid {
+            mobs.iter()
+                .find(|m| m.uid == uid && !m.is_dead())
+                .map(|m| (m.position, m.height()))
+        } else {
+            player.map(|p| {
+                (
+                    Vector3::new(p.position.x, p.position.y, p.position.z),
+                    p.player_height(),
+                )
+            })
+        };
+        if target.is_none() {
             // `finalTarget == null || !isAlive || spectator` : gravité de
             // repli (`!isNoGravity()`).
             self.velocity.y -= SHULKER_BULLET_FALL_GRAVITY;
@@ -2825,12 +2954,12 @@ impl Projectile {
             Vector3::new(old.x, old.y + 0.15, old.z),
             Vector3::new(0.0, 0.0, 0.0),
         );
-        if let Some(p) = player {
+        if let Some(target) = target {
             if self.flight_steps > 0 {
                 self.flight_steps -= 1;
                 if self.flight_steps == 0 {
                     let axis = self.shulker_move_direction.map(face_axis);
-                    self.select_next_move_direction(world, Some(p), axis);
+                    self.select_next_move_direction_at(world, Some(target), axis);
                 }
             }
             if let Some(dir) = self.shulker_move_direction {
@@ -2843,12 +2972,12 @@ impl Projectile {
                     bp.1 + n.1,
                     bp.2 + n.2,
                 ) {
-                    self.select_next_move_direction(world, Some(p), Some(axis));
+                    self.select_next_move_direction_at(world, Some(target), Some(axis));
                 } else {
                     let tbp = block_pos(Vector3::new(
-                        p.position.x,
-                        p.position.y,
-                        p.position.z,
+                        target.0.x,
+                        target.0.y,
+                        target.0.z,
                     ));
                     let aligned = match axis {
                         DirectionAxis::X => bp.0 == tbp.0,
@@ -2856,7 +2985,7 @@ impl Projectile {
                         DirectionAxis::Z => bp.2 == tbp.2,
                     };
                     if aligned {
-                        self.select_next_move_direction(world, Some(p), Some(axis));
+                        self.select_next_move_direction_at(world, Some(target), Some(axis));
                     }
                 }
             }
@@ -2900,6 +3029,13 @@ impl Projectile {
                     mobs[i].mark_hurt_by_player();
                 }
                 if mobs[i].hurt_from_shulker_bullet(SHULKER_BULLET_DAMAGE) {
+                    if self.owner == ProjectileOwner::Mob {
+                        if let Some(oi) = self.owner_index {
+                            if let Some(owner_uid) = mobs.get(oi).map(|m| m.uid) {
+                                mobs[i].credit_mob_attacker(oi, EntityId::mob(owner_uid));
+                            }
+                        }
+                    }
                     // `doEnchantDamageEffects(livingentity, entity)` non
                     // modélisé (aucun enchantement d'arme sur le shulker).
                     mobs[i].velocity = knockback_velocity_with_resistance(
@@ -3110,7 +3246,17 @@ impl Projectile {
                             ])
                         });
                     }
-                    mobs[i].hurt_from_arrow(damage);
+                    let blocked = mobs[i].kind == MobKind::Shulker && mobs[i].is_shulker_closed();
+                    if !blocked {
+                        hurt_mob_by_projectile(
+                            mobs,
+                            i,
+                            damage,
+                            self.owner,
+                            self.owner_kind,
+                            self.owner_index,
+                        );
+                    }
                     let v = knockback_velocity_with_resistance(
                         mobs[i].velocity,
                         mobs[i].on_ground,
@@ -3153,7 +3299,17 @@ impl Projectile {
                     if ignite {
                         mobs[i].set_seconds_on_fire(5);
                     }
-                    if mobs[i].hurt_from_arrow(damage) {
+                    let blocked = mobs[i].kind == MobKind::Shulker && mobs[i].is_shulker_closed();
+                    let hurt_ok = !blocked
+                        && hurt_mob_by_projectile(
+                            mobs,
+                            i,
+                            damage,
+                            self.owner,
+                            self.owner_kind,
+                            self.owner_index,
+                        );
+                    if hurt_ok {
                         let v = knockback_velocity_with_resistance(
                             mobs[i].velocity,
                             mobs[i].on_ground,
@@ -3204,7 +3360,14 @@ impl Projectile {
                         0.0
                     };
                     if dmg > 0.0 {
-                        mobs[i].hurt(dmg);
+                        hurt_mob_by_projectile(
+                            mobs,
+                            i,
+                            dmg,
+                            self.owner,
+                            self.owner_kind,
+                            self.owner_index,
+                        );
                     }
                     let v = knockback_velocity_with_resistance(
                         mobs[i].velocity,
@@ -4245,6 +4408,38 @@ pub fn projectile_count() -> usize {
     PROJECTILES.with(|slot| slot.borrow().len())
 }
 
+/// Applique des dégâts de projectile à un mob en conservant la source
+/// (`DamageSource.getEntity()` = tireur mob identifié) : crédite
+/// `lastHurtByMob` et les ripostes (zoglin/hoglin/piglin brute) comme
+/// `LivingEntity.hurt` (l.1101-1105 `setLastHurtByMob`).
+fn hurt_mob_by_projectile(
+    mobs: &mut [Mob],
+    index: usize,
+    amount: f32,
+    owner: ProjectileOwner,
+    owner_kind: Option<MobKind>,
+    owner_index: Option<usize>,
+) -> bool {
+    let shooter = if owner == ProjectileOwner::Mob {
+        owner_kind.or_else(|| owner_index.and_then(|oi| mobs.get(oi).map(|m| m.kind)))
+    } else {
+        None
+    };
+    match shooter {
+        Some(kind) => {
+            let attacker_id =
+                owner_index.and_then(|oi| mobs.get(oi).map(|m| EntityId::mob(m.uid)));
+            match (owner_index, attacker_id) {
+                (Some(oi), Some(id)) => {
+                    mobs[index].hurt_from_mob_projectile_entity(amount, kind, oi, id)
+                }
+                _ => mobs[index].hurt_from_mob_projectile(amount, kind),
+            }
+        }
+        None => mobs[index].hurt_from_projectile(amount),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4499,6 +4694,15 @@ mod tests {
         assert_eq!(mobs[0].health, 20.0, "le tireur (index 0) n'est pas touché");
         assert!(mobs[1].health < 20.0, "la cible mob est blessée : {}", mobs[1].health);
         assert!(mobs[1].velocity.x > 0.0, "recul loin du tireur : {:?}", mobs[1].velocity);
+        assert_eq!(
+            mobs[1].ai.last_hurt_by_mob,
+            Some(EntityId::mob(mobs[0].uid)),
+            "LivingEntity.hurt : setLastHurtByMob(tireur) pour une source mob"
+        );
+        assert!(
+            mobs[1].ai.last_hurt_by_mob_timestamp == mobs[1].age_ticks,
+            "horodatage lastHurtByMob au tick courant"
+        );
     }
 
     /// Boule de feu magique de mob (`LargeFireball`) : touche un autre mob
