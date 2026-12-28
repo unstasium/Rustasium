@@ -775,10 +775,13 @@ impl MeshCtx<'_> {
     /// **État** aux coordonnées locales de chunk, bordures voisines incluses.
     ///
     /// Dans le chunk, c'est l'état exact (le greedy ne fusionne que des faces
-    /// de même état). Hors bornes, les snapshots de bordures de `world.rs` sont
-    /// au niveau **bloc** : on retombe sur l'état par défaut du bloc voisin
-    /// (documenté — une variante orientée en bordure de chunk ne fusionne donc
-    /// pas avec sa voisine, ce qui est sûr mais légèrement sous-optimal).
+    /// de même état). Hors bornes, la colonne/ligne du voisin lit son snapshot
+    /// **par état** (`NeighborBorders::*_state`, remplies par le moteur de
+    /// lumière) : une variante orientée en bordure de chunk (escalier, dalle,
+    /// fluide de niveau N…) est vue exactement comme Vanilla. Repli sur l'état
+    /// par défaut du bloc uniquement si le snapshot d'état est absent (tests
+    /// qui ne remplissent que les blocs) ou pour une diagonale de coin (pas de
+    /// snapshot diagonal, comme pour les blocs).
     #[inline]
     pub fn state(&self, x: i32, y: i32, z: i32) -> u16 {
         if y < 0 || y >= CHUNK_SIZE_Y as i32 {
@@ -791,11 +794,36 @@ impl MeshCtx<'_> {
                 .chunk
                 .state_in_bounds(x as usize, y as usize, z as usize);
         }
+        if in_x {
+            let row = if z < 0 {
+                &self.nb.neg_z_state
+            } else {
+                &self.nb.pos_z_state
+            };
+            if let (Some(row), Some(idx)) =
+                (row.as_ref(), self.nb.cell_index(x as usize, y as usize))
+            {
+                return row[idx];
+            }
+        } else if in_z {
+            let col = if x < 0 {
+                &self.nb.neg_x_state
+            } else {
+                &self.nb.pos_x_state
+            };
+            if let (Some(col), Some(idx)) =
+                (col.as_ref(), self.nb.cell_index(z as usize, y as usize))
+            {
+                return col[idx];
+            }
+        }
         crate::world::block::default_state(self.block(x, y, z))
     }
 
     /// **État et bloc** d'une cellule locale en une seule lecture de palette
     /// (chemin chaud de `greedy_2d_slice` : évite un `block_of_state` séparé).
+    /// Hors bornes, l'état vient du snapshot par état des bordures (voir
+    /// [`MeshCtx::state`]) et le bloc du snapshot par bloc.
     #[inline]
     pub fn state_and_block(&self, x: i32, y: i32, z: i32) -> (u16, u16) {
         if y < 0 || y >= CHUNK_SIZE_Y as i32 {
@@ -809,7 +837,7 @@ impl MeshCtx<'_> {
                 .state_and_block_in_bounds(x as usize, y as usize, z as usize);
         }
         let block = self.block(x, y, z);
-        (crate::world::block::default_state(block), block)
+        (self.state(x, y, z), block)
     }
 
     /// Bloc opaque pour l'AO (l'eau, le verre et les feuilles ne le sont pas ;
@@ -1998,6 +2026,63 @@ mod tests {
             Face::Down | Face::Up => {}
         }
         nb
+    }
+
+    /// `MeshCtx::state` / `state_and_block` lisent les snapshots **par état**
+    /// des bordures (et retombent sur l'état par défaut du bloc seulement si
+    /// le snapshot d'état est absent ou pour une diagonale de coin).
+    #[test]
+    fn etat_de_bordure_exact_par_snapshot() {
+        use crate::world::block::{default_state, state_with};
+        init_test_registry();
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let chunk = Chunk::new(0, 0);
+        let pos_state = state_with(
+            crate::world::chunk::BLOCK_WATER,
+            &[("level", "5")],
+        )
+        .expect("état water level=5");
+        let neg_state = state_with(
+            crate::world::chunk::BLOCK_WATER,
+            &[("level", "2")],
+        )
+        .expect("état water level=2");
+        let mut nb = NeighborBorders::default();
+        // Voisin +x : bloc `BLOCK_WATER` et état level=5 sur (z=8, y=10).
+        nb.pos_x = Some(colonne(crate::world::chunk::BLOCK_WATER, 10));
+        let mut states = vec![BLOCK_AIR; CHUNK_SIZE_Y * CHUNK_SIZE_Z];
+        states[8 * CHUNK_SIZE_Y + 10] = pos_state;
+        nb.pos_x_state = Some(states.into_boxed_slice());
+        // Voisin -z : ligne avec état level=2 au même y.
+        nb.neg_z = Some(ligne(crate::world::chunk::BLOCK_WATER, 10));
+        let mut states = vec![BLOCK_AIR; CHUNK_SIZE_Y * CHUNK_SIZE_X];
+        states[3 * CHUNK_SIZE_Y + 10] = neg_state;
+        nb.neg_z_state = Some(states.into_boxed_slice());
+        let ctx = MeshCtx {
+            chunk: &chunk,
+            nb: &nb,
+            origin: [0.0; 3],
+        };
+        // Bord +x : état exact level=5 (pas la source par défaut).
+        assert_eq!(ctx.state(16, 10, 8), pos_state);
+        assert_ne!(pos_state, default_state(crate::world::chunk::BLOCK_WATER));
+        assert_eq!(ctx.state_and_block(16, 10, 8), (pos_state, crate::world::chunk::BLOCK_WATER));
+        // Bord -z : état exact level=2.
+        assert_eq!(ctx.state(3, 10, -1), neg_state);
+        assert_eq!(ctx.state_and_block(3, 10, -1), (neg_state, crate::world::chunk::BLOCK_WATER));
+        // Cellule sans snapshot d'état : repli sur l'état par défaut du bloc.
+        assert_eq!(ctx.state(16, 10, 0), default_state(crate::world::chunk::BLOCK_AIR));
+        // Diagonale de coin : aucun snapshot -> air, comme pour les blocs.
+        assert_eq!(ctx.state(16, 10, -1), default_state(BLOCK_AIR));
+        // Voisin sans snapshot d'état (ancien appelant) : repli documenté.
+        let mut nb_bloc_seul = NeighborBorders::default();
+        nb_bloc_seul.pos_x = Some(colonne(crate::world::chunk::BLOCK_WATER, 10));
+        let ctx = MeshCtx {
+            chunk: &chunk,
+            nb: &nb_bloc_seul,
+            origin: [0.0; 3],
+        };
+        assert_eq!(ctx.state(16, 10, 8), default_state(crate::world::chunk::BLOCK_WATER));
     }
 
     /// **Preuve du gain** : une face de bordure n'est pas générée quand le bloc

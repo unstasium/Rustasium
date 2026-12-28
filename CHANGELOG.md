@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur mesher : états de bordure exacts pour le maillage et les fluides
+- **`world/mesher/greedy.rs`** : `MeshCtx::state` et `state_and_block` lisent
+  désormais les snapshots **par état** des bordures de chunks
+  (`NeighborBorders::*_state`, déjà alimentés pour le moteur de lumière) au
+  lieu de retomber sur l'état par défaut du bloc voisin. Les variantes
+  orientées en bordure (escaliers, dalles, barrières, fluides de niveau N,
+  blocs waterloggés) sont donc vues exactes pour la fusion greedy, l'AO,
+  l'occlusion et les modèles connectés, comme Vanilla. Repli documenté
+  inchangé (état par défaut du bloc) si le snapshot d'état est absent ou pour
+  une diagonale de coin.
+- **`world/mesher/fluid.rs`** : la hauteur aux coins, le flux (`getFlow`) et
+  l'occultation des faces lisent les niveaux d'eau/lave exacts du voisin en
+  bordure de chunk (un voisin `water[level=1]` crée une pente et non une
+  source par défaut) ; écart retiré de l'en-tête.
+- **`world/mesher/models.rs` / `world/fluid/mod.rs`** : limitations de
+  bordure mises à jour dans les en-têtes.
+- **Tests** : `greedy::tests::etat_de_bordure_exact_par_snapshot` (états exacts
+  +, -z, repli sans snapshot d'état, diagonale, ancien appelant bloc seul) et
+  `fluid::tests::flux_utilise_etat_de_bordure_exact`.
+
 ### Moteur LOD : construction des colonnes sans allocations intermédiaires
 - **`world/lod.rs`** : nouveau scratch thread-local `LodScratch` (grille de
   cellules, masque de fusion, points et hauteurs worldgen, paquets par cellule)

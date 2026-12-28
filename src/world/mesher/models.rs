@@ -291,10 +291,10 @@ impl GreedyMesher {
 /// via `block_model::connected_state`. Les autres blocs sont renvoyés
 /// inchangés.
 ///
-/// Limitation documentée (héritée de [`MeshCtx::state`]) : un voisin hors du
-/// chunk maillé est lu au niveau **bloc** (état par défaut) — une barrière de
-/// bordure de chunk se connecte donc correctement par tag, mais la variante
-/// exacte d'un voisin orienté (barrière de clôture) n'est pas connue.
+/// Les voisins hors du chunk maillé sont lus via le snapshot **par état** de
+/// `NeighborBorders` (`MeshCtx::state`) : la variante exacte d'une barrière ou
+/// d'un mur de bordure est connue. Repli documenté : une diagonale de coin
+/// (pas de snapshot diagonal) retombe sur l'état par défaut du bloc.
 fn virtual_state(ctx: &MeshCtx, x: usize, y: usize, z: usize, state: u16) -> u16 {
     if block_model::state_connect_family(state).is_none() {
         return state;

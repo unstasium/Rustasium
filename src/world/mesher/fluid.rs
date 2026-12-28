@@ -51,8 +51,10 @@
 //     sans atlas), la texture « flow » est réutilisée ;
 //   - la lumière reste `MeshCtx::light_color` (max cellule/cellule au-dessus
 //     ou en dessous, comme `LiquidBlockRenderer.getLightColor`) ;
-//   - les états de bordure de chunk restent les snapshots par défaut de
-//     `MeshCtx` (limite documentée dans `world::fluid`).
+//   - les états de bordure de chunk proviennent des snapshots **par état** de
+//     `NeighborBorders` (`MeshCtx::state`) : niveaux d'eau, waterlogged et
+//     orientations en bordure sont exacts ; une diagonale de coin ou un état
+//     sans snapshot retombe sur l'état par défaut du bloc voisin.
 
 use super::atlas::{block_atlas_uv, texture_uv};
 use super::biome_color::ChunkBiomeTints;
@@ -1483,6 +1485,44 @@ mod tests {
                 .abs()
                     > 1e-4),
             "cube plein sur la colonne de surface ({wx}, {wz})"
+        );
+    }
+
+    /// Le fluide en bordure de chunk lit le snapshot **par état** du voisin :
+    /// un voisin `water[level=1]` en +x crée une pente [1, 0] depuis la source
+    /// x=15 (et non un état par défaut source qui donnerait un flux nul).
+    #[test]
+    fn flux_utilise_etat_de_bordure_exact() {
+        data();
+        let source = fluid_source_state(FluidKind::Water);
+        let level1 = crate::world::block::state_with(BLOCK_WATER, &[("level", "1")]).unwrap();
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(15, 10, 8, source);
+        chunk.dirty = false;
+        // Snapshot bloc seul (+x `BLOCK_WATER` partout, y=10, z=8) : l'état
+        // retombe sur la source par défaut -> aucun flux.
+        let mut nb_bloc = crate::world::world::NeighborBorders::default();
+        let mut col: Vec<u16> = vec![crate::world::chunk::BLOCK_AIR; crate::world::chunk::CHUNK_SIZE_Y * crate::world::chunk::CHUNK_SIZE_Z];
+        for z in 0..crate::world::chunk::CHUNK_SIZE_Z {
+            col[z * crate::world::chunk::CHUNK_SIZE_Y + 10] = BLOCK_WATER;
+        }
+        nb_bloc.pos_x = Some(col.clone().into_boxed_slice());
+        let ctx = MeshCtx { chunk: &chunk, nb: &nb_bloc, origin: [0.0; 3] };
+        assert_eq!(
+            GreedyMesher::fluid_flow(&ctx, FluidKind::Water, 15, 10, 8, source),
+            [0.0, 0.0],
+            "snapshot bloc seul : état par défaut source"
+        );
+        // Même bloc avec snapshot d'état exact level=1 : pente vers +x.
+        let mut nb = nb_bloc.clone();
+        let mut states: Vec<u16> = vec![crate::world::chunk::BLOCK_AIR; crate::world::chunk::CHUNK_SIZE_Y * crate::world::chunk::CHUNK_SIZE_Z];
+        states[8 * crate::world::chunk::CHUNK_SIZE_Y + 10] = level1;
+        nb.pos_x_state = Some(states.into_boxed_slice());
+        let ctx = MeshCtx { chunk: &chunk, nb: &nb, origin: [0.0; 3] };
+        assert_eq!(
+            GreedyMesher::fluid_flow(&ctx, FluidKind::Water, 15, 10, 8, source),
+            [1.0, 0.0],
+            "snapshot par état : pente +X"
         );
     }
 

@@ -40,9 +40,9 @@
 //     remplacement/casse du bloc hôte retire l'eau (l'état n'en porte plus).
 //
 // Limites documentées :
-//   - les snapshots de bordures de chunks sont au niveau **bloc** (cf.
-//     `world::world::NeighborBorders`) : un fluide qui coule en bordure de
-//     chunk est vu avec l'état par défaut (source) par le mesher ;
+//   - le mesher lit les snapshots de bordures **par état**
+//     (`NeighborBorders::*_state`, par niveau de fluide/waterlogged) ;
+//     la simulation interne reste dans le chunk courant ;
 //   - `getFlow` est porté ([`flow::get_flow`]) et partagé par la poussée des
 //     entités (`physics::fluid`) et les UV animées du mesher ; les particules
 //     `animateTick` (lave/eau) et `shouldRenderBackwardUpFace` restent hors
