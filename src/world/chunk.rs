@@ -1297,6 +1297,39 @@ impl Chunk {
         }
     }
 
+    /// Remplit le filtre de lumière par voxel et la liste des sources
+    /// émettrices à partir de la table `palette -> (filtre, émission)`
+    /// (chemin de `prepare_focus`). Le choix `indices`/`indices16` est fait
+    /// une seule fois pour tout le chunk au lieu d'un test par voxel.
+    pub fn fill_light_filter_and_emitted(
+        &self,
+        palette_filter_emission: &[(u8, u8)],
+        filter: &mut [u8],
+        emitted: &mut Vec<(u32, u8)>,
+    ) {
+        debug_assert_eq!(filter.len(), VOXEL_COUNT);
+        match &self.indices16 {
+            Some(indices16) => {
+                for (i, (&pi, slot)) in indices16.iter().zip(filter.iter_mut()).enumerate() {
+                    let (f, e) = palette_filter_emission[pi as usize];
+                    *slot = f;
+                    if e != 0 {
+                        emitted.push((i as u32, e));
+                    }
+                }
+            }
+            None => {
+                for (i, (&pi, slot)) in self.indices.iter().zip(filter.iter_mut()).enumerate() {
+                    let (f, e) = palette_filter_emission[pi as usize];
+                    *slot = f;
+                    if e != 0 {
+                        emitted.push((i as u32, e));
+                    }
+                }
+            }
+        }
+    }
+
     /// Remplit le chunk avec un terrain basique Vanilla-like
     pub fn generate_basic_terrain(&mut self) {
         // Y=0 à Y=60 : Stone

@@ -321,6 +321,17 @@ struct FocusGrid {
     nb: NeighborBorders,
     /// `(chunk voisin, index local dans ce chunk, couche, niveau)`.
     writes: Vec<(ChunkKey, usize, Layer, u8)>,
+    /// Graines skylight du recalcul (tampon du pool : aucune allocation par
+    /// chunk après le premier flush).
+    sky_seeds: Vec<(i32, i32, i32, u8)>,
+    /// Graines blocklight du recalcul (tampon du pool).
+    block_seeds: Vec<(i32, i32, i32, u8)>,
+    /// Graines « pull » skylight des bordures voisines (tampon du pool).
+    pull_sky: Vec<(i32, i32, i32, u8)>,
+    /// Graines « pull » blocklight des bordures voisines (tampon du pool).
+    pull_block: Vec<(i32, i32, i32, u8)>,
+    /// File BFS de `increase` (tampon du pool).
+    queue: VecDeque<(i32, i32, i32, u8)>,
 }
 
 /// Tampons réutilisables d'une préparation `FocusGrid` à l'autre (pool
@@ -337,6 +348,12 @@ struct FocusBuffers {
     /// `Box<[_]>` d'un focus au suivant (même fenêtre complète 0..384 → aucune
     /// allocation après le premier chunk du pool).
     nb: NeighborBorders,
+    /// Tampons des graines et de la file BFS, conservés d'un chunk au suivant.
+    sky_seeds: Vec<(i32, i32, i32, u8)>,
+    block_seeds: Vec<(i32, i32, i32, u8)>,
+    pull_sky: Vec<(i32, i32, i32, u8)>,
+    pull_block: Vec<(i32, i32, i32, u8)>,
+    queue: VecDeque<(i32, i32, i32, u8)>,
 }
 
 /// Plafond du pool thread-local (`16 × ~196 Kio` ≈ 3,1 Mio).
@@ -362,6 +379,11 @@ fn take_focus_buffers(count: usize) -> FocusBuffers {
             buffers.palette.clear();
             buffers.emitted.clear();
             buffers.writes.clear();
+            buffers.sky_seeds.clear();
+            buffers.block_seeds.clear();
+            buffers.pull_sky.clear();
+            buffers.pull_block.clear();
+            buffers.queue.clear();
             buffers
         }
         None => FocusBuffers {
@@ -371,11 +393,24 @@ fn take_focus_buffers(count: usize) -> FocusBuffers {
             emitted: Vec::new(),
             writes: Vec::new(),
             nb: NeighborBorders::full_window(0, CHUNK_SIZE_Y),
+            sky_seeds: Vec::new(),
+            block_seeds: Vec::new(),
+            pull_sky: Vec::new(),
+            pull_block: Vec::new(),
+            queue: VecDeque::new(),
         },
     }
 }
 
-fn recycle_focus_buffers(buffers: FocusBuffers) {
+fn recycle_focus_buffers(mut buffers: FocusBuffers) {
+    buffers.palette.clear();
+    buffers.emitted.clear();
+    buffers.writes.clear();
+    buffers.sky_seeds.clear();
+    buffers.block_seeds.clear();
+    buffers.pull_sky.clear();
+    buffers.pull_block.clear();
+    buffers.queue.clear();
     FOCUS_BUFFER_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         if pool.len() < FOCUS_BUFFER_POOL_CAP {
@@ -1109,14 +1144,63 @@ impl FocusGrid {
 
     /// Diffusion d'augmentation (Vanilla `LightEngine.propagateIncrease`) :
     /// `nouveau = niveau - max(1, filtre)` dans les 6 directions.
-    fn increase(&mut self, layer: Layer, seeds: Vec<(i32, i32, i32, u8)>) {
-        let mut queue: VecDeque<(i32, i32, i32, u8)> = seeds.into();
+    fn increase(&mut self, layer: Layer, seeds: &[(i32, i32, i32, u8)]) {
+        let mut queue = std::mem::take(&mut self.queue);
+        queue.clear();
+        queue.extend(seeds.iter().copied());
+        let base_x = self.key.0 * CHUNK_SIZE_X as i32;
+        let base_z = self.key.1 * CHUNK_SIZE_Z as i32;
+        let height = CHUNK_SIZE_Y as i32;
+        let size = CHUNK_SIZE_X as i32;
         while let Some((x, y, z, level)) = queue.pop_front() {
             if level <= 1 {
                 continue;
             }
+            let lx0 = x - base_x;
+            let lz0 = z - base_z;
             for (dx, dy, dz) in DIRS {
-                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                let nx = x + dx;
+                let ny = y + dy;
+                let nz = z + dz;
+                if ny < 0 || ny >= height {
+                    continue;
+                }
+                let lx = lx0 + dx;
+                let lz = lz0 + dz;
+                if lx >= 0 && lx < size && lz >= 0 && lz < size {
+                    // Chemin chaud : voisin dans le chunk focus, accès direct
+                    // au tampon sans passer par `filter_at`/`get`/`set`.
+                    let idx = (ny as usize * CHUNK_SIZE_X + lz as usize) * CHUNK_SIZE_X
+                        + lx as usize;
+                    let filter = self.filter[idx];
+                    let new = level.saturating_sub(filter.max(1));
+                    if new == 0 {
+                        continue;
+                    }
+                    let cur = self.light[idx];
+                    let cur_n = match layer {
+                        Layer::Sky => sky_light_of(cur),
+                        Layer::Block => block_light_of(cur),
+                    };
+                    if new <= cur_n {
+                        continue;
+                    }
+                    self.light[idx] = match layer {
+                        Layer::Sky => with_sky_light(cur, new),
+                        Layer::Block => with_block_light(cur, new),
+                    };
+                    if new > 1 {
+                        queue.push_back((nx, ny, nz, new));
+                    }
+                    continue;
+                }
+                // Cellule de bordure (hors focus) : terminale. On enregistre
+                // l'écriture vers le voisin sans poursuivre le BFS dans son
+                // plan — `get` y lit un instantané figé, donc les cycles de la
+                // bordure feraient exploser la file.
+                if ny < 0 || ny >= height {
+                    continue;
+                }
                 let Some(filter) = self.filter_at(nx, ny, nz) else {
                     continue;
                 };
@@ -1124,18 +1208,10 @@ impl FocusGrid {
                 if new == 0 || new <= self.get(nx, ny, nz, layer) {
                     continue;
                 }
-                if !self.set(nx, ny, nz, layer, new) {
-                    continue;
-                }
-                // Cellules de **bordure** (hors focus) : terminales. On
-                // enregistre l'écriture vers le voisin sans poursuivre le BFS
-                // dans son plan — `get` y lit un instantané figé, donc les
-                // cycles de la bordure feraient exploser la file.
-                if new > 1 && self.local_index(nx, ny, nz).is_some() {
-                    queue.push_back((nx, ny, nz, new));
-                }
+                let _ = self.set(nx, ny, nz, layer, new);
             }
         }
+        self.queue = queue;
     }
 
     /// **Recalcul complet du chunk focus** (Vanilla
@@ -1143,7 +1219,8 @@ impl FocusGrid {
     /// propagateLightSources`) : colonnes de ciel, sources de blocklight,
     /// apport des bordures voisines, puis diffusion BFS.
     fn compute_focus(&mut self) {
-        let mut sky_seeds: Vec<(i32, i32, i32, u8)> = Vec::new();
+        let mut sky_seeds = std::mem::take(&mut self.sky_seeds);
+        sky_seeds.clear();
         let (cx, cz) = self.key;
 
         // 1) Skylight : colonnes. `run_bottom[x][z]` = plus bas y de la colonne
@@ -1153,6 +1230,8 @@ impl FocusGrid {
             for x in 0..CHUNK_SIZE_X {
                 for z in 0..CHUNK_SIZE_Z {
                     // Pas de bloc occultant → ciel 15 jusqu'en bas (0), pas 384.
+                    // La descente remplit la colonne au passage : une seule
+                    // boucle au lieu de deux (recherche de `rb` puis lumière).
                     let mut rb = 0i32;
                     for y in (0..CHUNK_SIZE_Y as i32).rev() {
                         let i = (y as usize * CHUNK_SIZE_X + z) * CHUNK_SIZE_X + x;
@@ -1160,12 +1239,9 @@ impl FocusGrid {
                             rb = y + 1;
                             break;
                         }
-                    }
-                    run_bottom[x][z] = rb;
-                    for y in rb..CHUNK_SIZE_Y as i32 {
-                        let i = (y as usize * CHUNK_SIZE_X + z) * CHUNK_SIZE_X + x;
                         self.light[i] = with_sky_light(self.light[i], LIGHT_MAX);
                     }
+                    run_bottom[x][z] = rb;
                 }
             }
             // Graines : bas de colonne, cellules dont une colonne voisine est
@@ -1218,8 +1294,8 @@ impl FocusGrid {
         }
 
         // 2) Blocklight : sources (émission > 0) collectées à la préparation.
-        let mut block_seeds: Vec<(i32, i32, i32, u8)> =
-            Vec::with_capacity(self.emitted.len());
+        let mut block_seeds = std::mem::take(&mut self.block_seeds);
+        block_seeds.clear();
         for &(i, e) in &self.emitted {
             let i = i as usize;
             self.light[i] = with_block_light(self.light[i], e);
@@ -1238,8 +1314,10 @@ impl FocusGrid {
         //    que la nôtre peut diffuser chez nous (re-check des sections de
         //    bordure, Vanilla `queueSectionData`/`retainData` côté client).
         {
-            let mut pull_sky: Vec<(i32, i32, i32, u8)> = Vec::new();
-            let mut pull_block: Vec<(i32, i32, i32, u8)> = Vec::new();
+            let mut pull_sky = std::mem::take(&mut self.pull_sky);
+            pull_sky.clear();
+            let mut pull_block = std::mem::take(&mut self.pull_block);
+            pull_block.clear();
             let mut push_side =
                 |lights: &Option<Box<[u8]>>,
                  our_index: &dyn Fn(usize, usize) -> usize,
@@ -1310,14 +1388,18 @@ impl FocusGrid {
                     )
                 },
             );
-            sky_seeds.extend(pull_sky);
-            block_seeds.extend(pull_block);
+            sky_seeds.extend_from_slice(&pull_sky);
+            block_seeds.extend_from_slice(&pull_block);
+            self.pull_sky = pull_sky;
+            self.pull_block = pull_block;
         }
 
         // 4) Diffusion (les deux couches, comme `LevelLightEngine` :
         //    blocklight puis skylight).
-        self.increase(Layer::Block, block_seeds);
-        self.increase(Layer::Sky, sky_seeds);
+        self.increase(Layer::Block, &block_seeds);
+        self.increase(Layer::Sky, &sky_seeds);
+        self.sky_seeds = sky_seeds;
+        self.block_seeds = block_seeds;
     }
 }
 
@@ -1648,6 +1730,11 @@ impl World {
                     emitted: grid.emitted,
                     writes: grid.writes,
                     nb: grid.nb,
+                    sky_seeds: grid.sky_seeds,
+                    block_seeds: grid.block_seeds,
+                    pull_sky: grid.pull_sky,
+                    pull_block: grid.pull_block,
+                    queue: grid.queue,
                 });
             }
         }
@@ -1678,14 +1765,11 @@ impl World {
                     .iter()
                     .map(|&s| (state_light_filter(s), state_light_emission(s))),
             );
-            for i in 0..count {
-                let pi = chunk.palette_index_at(i);
-                let (filter, emission) = buffers.palette[pi];
-                buffers.filter[i] = filter;
-                if emission != 0 {
-                    buffers.emitted.push((i as u32, emission));
-                }
-            }
+            chunk.fill_light_filter_and_emitted(
+                &buffers.palette,
+                &mut buffers.filter,
+                &mut buffers.emitted,
+            );
         }
         self.neighbor_borders_raw_into(key, &mut buffers.nb);
         Some(FocusGrid {
@@ -1697,6 +1781,11 @@ impl World {
             emitted: buffers.emitted,
             nb: buffers.nb,
             writes: buffers.writes,
+            sky_seeds: buffers.sky_seeds,
+            block_seeds: buffers.block_seeds,
+            pull_sky: buffers.pull_sky,
+            pull_block: buffers.pull_block,
+            queue: buffers.queue,
         })
     }
 
@@ -2217,6 +2306,50 @@ mod tests {
             assert!(s.local.capacity() > 0, "capacité locale conservée");
             assert!(s.boundary.capacity() > 0, "capacité de bordure conservée");
         });
+    }
+
+    /// Le flush complet rend ses tampons (palette, graines, file BFS) au pool
+    /// thread-local, vides, et les réutilise au flush suivant sans croissance
+    /// du pool.
+    #[test]
+    fn flush_complet_recycle_les_tampons() {
+        data();
+        FOCUS_BUFFER_POOL.with(|pool| pool.borrow_mut().clear());
+        let mut world = World::with_seed(42);
+        empty_chunk(&mut world, 0, 0);
+        empty_chunk(&mut world, 1, 0);
+        world.flush_light();
+        let first_len = FOCUS_BUFFER_POOL.with(|pool| {
+            let pool = pool.borrow();
+            assert!(pool.len() >= 2, "tampons des 2 chunks rendus au pool");
+            for b in pool.iter() {
+                assert!(b.palette.is_empty());
+                assert!(b.emitted.is_empty());
+                assert!(b.writes.is_empty());
+                assert!(b.sky_seeds.is_empty());
+                assert!(b.block_seeds.is_empty());
+                assert!(b.pull_sky.is_empty());
+                assert!(b.pull_block.is_empty());
+                assert!(b.queue.is_empty());
+            }
+            assert!(
+                pool.iter().any(|b| b.sky_seeds.capacity() > 0),
+                "capacité des graines ciel conservée"
+            );
+            pool.len()
+        });
+        // Second flush : mêmes tampons réutilisés, pool borné.
+        {
+            let arc = world.get_chunk(0, 0).unwrap();
+            let mut chunk = arc.lock().unwrap();
+            chunk.reset_light();
+            chunk.mark_light_stale();
+        }
+        world.flush_light();
+        let second_len = FOCUS_BUFFER_POOL.with(|pool| pool.borrow().len());
+        assert!(second_len <= first_len.max(FOCUS_BUFFER_POOL_CAP));
+        assert!(second_len <= FOCUS_BUFFER_POOL_CAP);
+        FOCUS_BUFFER_POOL.with(|pool| pool.borrow_mut().clear());
     }
 
     /// Édition de la **colonne de ciel** : poser un bloc occultant éteint la

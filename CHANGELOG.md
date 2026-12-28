@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Moteur lumière : flush complet sans allocation par chunk (tampons recyclés + colonne de ciel en une passe)
+- **`world/light.rs` (`FocusGrid`, `FocusBuffers`)** : le recalcul complet de
+  lumière (préparation + BFS par chunk) réutilise désormais ses tampons
+  (graines sky/block, graines « pull » de bordure, file BFS `VecDeque`) via le
+  pool thread-local `FOCUS_BUFFER_POOL`, en plus des tampons déjà recyclés
+  (palette, émission, écritures, grille, bordures). Les tampons sont vidés au
+  recyclage comme au prélèvement (aucun état résiduel) et le pool reste borné
+  à `FOCUS_BUFFER_POOL_CAP`.
+- **`world/light.rs` (`FocusGrid::compute_focus`)** : la descente des colonnes
+  de ciel remplit la lumière au passage et s'arrête au premier bloc occultant
+  (une seule boucle au lieu de deux : recherche de `run_bottom` puis
+  remplissage `rb..384`).
+- **`world/light.rs` (`FocusGrid::increase`)** : chemin chaud local — les
+  voisins dans le chunk focus écrivent directement `light`/`filter` sans
+  repasser par `filter_at`/`get`/`set` (même point fixe, frontière traitée par
+  le chemin existant).
+- **`world/chunk.rs` (`Chunk::fill_light_filter_and_emitted`)** : le choix
+  `indices`/`indices16` est fait une fois par chunk pour remplir le filtre de
+  lumière et la liste des sources émettrices, au lieu d'un test par voxel.
+- **Mesure reproductible** (`bench_light_flush_chunks`, 64 chunks, meilleur de
+  5 passes, binaires comparés en alternance sous charge machine) :
+  **110,4 ms → 104,6 ms (×1,06)**, soit 1,72 → 1,63 ms/chunk.
+- **Tests** : `flush_complet_recycle_les_tampons` (tampons rendus vides au
+  pool, capacité conservée, pool borné au flush suivant) ; module
+  `world::chunk::light::tests` vert (19 passés, 3 ignorés).
+
 ### Moteur rendu : `texOffs` signé et UV bouclées des modèles d'entités
 - **`render/entity/model.rs`** : `Cube.tex_offs` passe de `[u32; 2]` à
   `[i32; 2]` (et les helpers de modèles d'entités qui relayent des `texOffs`),
