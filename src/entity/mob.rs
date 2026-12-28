@@ -4672,6 +4672,11 @@ pub struct Mob {
     /// Chef de patrouille / capitaine de raid (`PatrollingMonster.patrolLeader`,
     /// `Raider.isPatrolLeader`) : porte la bannière funeste en tête.
     pub patrol_leader: bool,
+    /// `PatrollingMonster.patrolling` : membre d'une patrouille (ne se
+    /// désépawns pas à moins de 128 blocs, `removeWhenFarAway`).
+    pub patrolling: bool,
+    /// `PatrollingMonster.patrolTarget` (`BlockPos` moteur) du chef/patrouille.
+    pub patrol_target: Option<[i32; 3]>,
     /// Le dernier coup porté à ce mob vient du joueur (`Raider.die` exige
     /// `DamageSource.getEntity() instanceof Player` pour appliquer Bad Omen).
     pub hurt_by_player: bool,
@@ -7666,6 +7671,8 @@ impl Mob {
             raid_active: false,
             chicken_jockey: false,
             patrol_leader: false,
+            patrolling: false,
+            patrol_target: None,
             hurt_by_player: false,
             last_damage_kind: DamageKind::Generic,
             last_attacker_kind: None,
@@ -18612,14 +18619,20 @@ impl Mob {
                         == 0
             }
             // `PatrollingMonster.java:90-92` + `Raider.java:246-248` : un
-            // raider d'un raid ne disparaît pas ; sans raid, `!patrolling`
-            // (les patrouilles ne sont pas engendrées par le moteur) → vrai.
+            // raider d'un raid ne disparaît pas ; sinon `!patrolling ||
+            // d2 > 16384.0`.
             MobKind::Pillager
             | MobKind::Vindicator
             | MobKind::Evoker
             | MobKind::Illusioner
             | MobKind::Witch
-            | MobKind::Ravager => self.raid && !(d2 > 16384.0),
+            | MobKind::Ravager => {
+                if self.raid {
+                    false
+                } else {
+                    !self.patrolling || d2 > 16384.0
+                }
+            }
             // `Mob.java` défaut ; `Villager`/`WanderingTrader`/
             // `AbstractGolem`/`Allay`/`Warden` surchargent à faux.
             MobKind::Allay
@@ -44371,5 +44384,24 @@ mod brain_v3_tests {
         let mut loaded = Mob::new(MobKind::Chicken, Vector3::new(0.5, 300.0, 0.5), &mut rng);
         loaded.apply_goal_nbt(&nbt);
         assert!(loaded.chicken_jockey);
+    }
+
+    /// `PatrollingMonster.removeWhenFarAway` + `Raider.removeWhenFarAway` :
+    /// un pillard hors patrouille et hors raid peut se désépawner ; un membre
+    /// de patrouille reste jusqu'à `distance > 128` blocs (`d2 > 16384`) ; un
+    /// raider en raid ne se retire jamais par distance.
+    #[test]
+    fn pillard_patrouille_et_raid_deseepawn() {
+        let mut rng = 11u32;
+        let mut p = Mob::new(MobKind::Pillager, Vector3::new(0.5, 300.0, 0.5), &mut rng);
+        assert!(p.remove_when_far_away(128.0 * 128.0));
+        p.patrolling = true;
+        assert!(!p.remove_when_far_away(128.0 * 128.0));
+        assert!(p.remove_when_far_away(128.01 * 128.01));
+        p.raid = true;
+        assert!(!p.remove_when_far_away(500.0 * 500.0));
+        p.raid = false;
+        p.patrolling = false;
+        assert!(p.remove_when_far_away(100.0 * 100.0));
     }
 }

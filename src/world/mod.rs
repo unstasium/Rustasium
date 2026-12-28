@@ -5,6 +5,7 @@ pub mod bossbar;
 pub mod block_model;
 pub mod chunk;
 pub mod command_block;
+pub mod custom_spawners;
 pub mod data_pack;
 pub mod dimension_key;
 pub mod fishing;

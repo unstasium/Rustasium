@@ -6491,6 +6491,9 @@ impl App {
 
         let mut stats = statistics::stats();
         stats.add_play_tick();
+        if !self.sleep.sleeping {
+            stats.add_time_since_rest_tick();
+        }
         if sneaking {
             stats.add_sneak_tick();
         }
@@ -14963,8 +14966,13 @@ impl App {
             }
             // `ServerPlayer.startSleepInBed` : `SLEPT_IN_BED.trigger(this)`.
             self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::SleptInBed);
-            // `ServerPlayer.startSleepInBed` : `Stats.SLEEP_IN_BED`.
-            crate::statistics::stats().add_sleep_in_bed();
+            // `ServerPlayer.startSleepInBed` : `Stats.SLEEP_IN_BED` ;
+            // `startSleeping` remet `TIME_SINCE_REST` à zéro.
+            {
+                let mut stats = crate::statistics::stats();
+                stats.add_sleep_in_bed();
+                stats.reset_time_since_rest();
+            }
         }
         result
     }

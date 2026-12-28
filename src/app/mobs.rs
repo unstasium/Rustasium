@@ -254,6 +254,195 @@ impl App {
         self.rng = rng;
     }
 
+    /// `ServerLevel.tickCustomSpawners` (Overworld uniquement) pour
+    /// `PhantomSpawner`, `PatrolSpawner` et `CatSpawner` : tickés seulement
+    /// quand `doMobSpawning` est actif (comme `ServerChunkCache.tickChunks`).
+    /// Les entités créées sont poussées dans `App::mobs` ; les `finalizeSpawn`
+    /// spécifiques (bannière/cible de patrouille, robe et persistance du chat)
+    /// sont appliqués ici, les autres tirages étant déjà faits par `Mob::new`.
+    fn tick_custom_spawners(&mut self, player: &PlayerPhysics) {
+        use crate::render::entity::variants::CatVariant;
+        use crate::world::custom_spawners as cs;
+
+        if !self.game_rules.do_mob_spawning() {
+            return;
+        }
+        {
+            let Ok(world) = self.world.lock() else {
+                return;
+            };
+            if world.dimension != crate::world::gen::dimension::Dimension::Overworld {
+                return;
+            }
+        }
+        let ppos = (
+            player.position.x.floor() as i32,
+            player.position.y.floor() as i32,
+            player.position.z.floor() as i32,
+        );
+        let spectator = self.game_mode == gamerules::GameMode::Spectator;
+        let difficulty = self.worlds.difficulty.min(3) as u8;
+        let day_time = self.world_time;
+        let sky_darken = spawn::sky_darken_for_time(
+            self.world_time,
+            self.weather_levels.rain_level(),
+            self.weather_levels.thunder_level(),
+        );
+        let is_day = sky_darken < 4;
+        let do_insomnia = self.game_rules.get("doInsomnia") != 0;
+        let do_patrol = self.game_rules.get("doPatrolSpawning") != 0;
+        let time_since_rest = {
+            let stats = crate::statistics::stats();
+            stats.time_since_rest
+        };
+
+        // ── PhantomSpawner ─────────────────────────────────────────────────
+        let phantom_positions = {
+            let Ok(world) = self.world.lock() else {
+                return;
+            };
+            self.worlds.phantom_spawner.tick(
+                &world,
+                cs::PhantomInput {
+                    spawn_enemies: true,
+                    do_insomnia,
+                    sky_darken,
+                    has_sky_light: true,
+                    player_pos: ppos,
+                    player_spectator: spectator,
+                    difficulty,
+                    day_time,
+                    time_since_rest,
+                },
+                &mut self.rng,
+            )
+        };
+        for pos in phantom_positions {
+            let feet = Vector3::new(pos.0 as f32 + 0.5, pos.1 as f32, pos.2 as f32 + 0.5);
+            let phantom = Mob::new(MobKind::Phantom, feet, &mut self.rng);
+            self.mobs.push(phantom);
+        }
+
+        // ── PatrolSpawner ──────────────────────────────────────────────────
+        let patrols = {
+            let Ok(world) = self.world.lock() else {
+                return;
+            };
+            self.worlds.patrol_spawner.tick(
+                &world,
+                cs::PatrolInput {
+                    spawn_enemies: true,
+                    do_patrol_spawning: do_patrol,
+                    day_time,
+                    is_day,
+                    player_pos: Some(ppos),
+                    player_spectator: spectator,
+                    difficulty,
+                },
+                &mut self.rng,
+            )
+        };
+        for spawn in patrols {
+            let feet = Vector3::new(
+                spawn.pos.0 as f32 + 0.5,
+                spawn.pos.1 as f32,
+                spawn.pos.2 as f32 + 0.5,
+            );
+            let mut pillager = Mob::new(MobKind::Pillager, feet, &mut self.rng);
+            // `PatrollingMonster.finalizeSpawn(..., MobSpawnType.PATROL, ...)`.
+            pillager.patrolling = true;
+            if spawn.leader {
+                equip_ominous_banner(&mut pillager);
+                pillager.patrol_target = spawn.patrol_target;
+            }
+            self.mobs.push(pillager);
+        }
+
+        // ── CatSpawner ─────────────────────────────────────────────────────
+        if self.worlds.cat_spawner.tick_gate(true, true) {
+            let candidate = {
+                let Ok(world) = self.world.lock() else {
+                    return;
+                };
+                cs::CatSpawner::find_spawn(&world, Some(ppos), &mut self.rng)
+            };
+            if let Some(c) = candidate {
+                let (range, y_range) = match c.site {
+                    cs::CatSpawnSite::Village => (cs::CAT_VILLAGE_RANGE as f32, 8.0f32),
+                    cs::CatSpawnSite::Hut => (cs::CAT_HUT_RANGE as f32, 8.0f32),
+                };
+                // `new AABB(pos).inflate(range, 8, range)` : AABB d'un bloc
+                // `[pos, pos+1]` gonflée.
+                let (x0, x1) = (c.pos.0 as f32 - range, c.pos.0 as f32 + 1.0 + range);
+                let (y0, y1) = (
+                    c.pos.1 as f32 - y_range,
+                    c.pos.1 as f32 + 1.0 + y_range,
+                );
+                let (z0, z1) = (c.pos.2 as f32 - range, c.pos.2 as f32 + 1.0 + range);
+                let cats = self
+                    .mobs
+                    .iter()
+                    .filter(|m| {
+                        m.kind == MobKind::Cat
+                            && !m.is_dead()
+                            && m.position.x >= x0
+                            && m.position.x <= x1
+                            && m.position.y >= y0
+                            && m.position.y <= y1
+                            && m.position.z >= z0
+                            && m.position.z <= z1
+                    })
+                    .count();
+                let max_cats = match c.site {
+                    cs::CatSpawnSite::Village => cs::CAT_VILLAGE_MAX,
+                    cs::CatSpawnSite::Hut => cs::CAT_HUT_MAX,
+                };
+                if cats < max_cats {
+                    let feet = Vector3::new(
+                        c.pos.0 as f32 + 0.5,
+                        c.pos.1 as f32,
+                        c.pos.2 as f32 + 0.5,
+                    );
+                    let mut cat = Mob::new(MobKind::Cat, feet, &mut self.rng);
+                    // `Cat.finalizeSpawn` : `FULL_MOON_SPAWNS` (all_black) si
+                    // `getMoonBrightness() > 0.9`, sinon `DEFAULT_SPAWNS` (9
+                    // robes hors noire) ; la hutte des marais force `all_black`
+                    // et `setPersistenceRequired()`.
+                    let moon = crate::ui::hud::moon_brightness(self.world_time);
+                    let variant = if moon > 0.9 {
+                        CatVariant::Black
+                    } else {
+                        const DEFAULT_CATS: [CatVariant; 9] = [
+                            CatVariant::Tabby,
+                            CatVariant::Red,
+                            CatVariant::Siamese,
+                            CatVariant::BritishShorthair,
+                            CatVariant::Calico,
+                            CatVariant::Persian,
+                            CatVariant::Ragdoll,
+                            CatVariant::White,
+                            CatVariant::Jellie,
+                        ];
+                        let idx = crate::entity::rand_int(
+                            &mut self.rng,
+                            DEFAULT_CATS.len() as u32,
+                        ) as usize;
+                        DEFAULT_CATS[idx]
+                    };
+                    cat.variants.cat = Some(if c.in_swamp_hut {
+                        CatVariant::Black
+                    } else {
+                        variant
+                    });
+                    if c.in_swamp_hut {
+                        cat.persistence_required = true;
+                    }
+                    self.mobs.push(cat);
+                }
+            }
+        }
+    }
+
     /// `WanderingTraderSpawner.tick` + `spawn` (Overworld uniquement) :
     /// compteurs/délais persistants, tirage 1/100, tirage 1/10, POI `meeting`
     /// dans 48 blocs, position `ON_GROUND` (±48) avec volume 2×3×2 libre, biome
@@ -429,9 +618,11 @@ impl App {
             return None;
         };
 
-        // `ServerChunkCache.tick` → `tickCustomSpawners` : le spawner du
-        // marchand errant est un `CustomSpawner` de l'Overworld, tické chaque
-        // tick (il s'auto-filtre par `doTraderSpawning`/`doMobSpawning`).
+        // `ServerChunkCache.tick` → `tickCustomSpawners` (Overworld) : ordre
+        // Vanilla `PhantomSpawner` → `PatrolSpawner` → `CatSpawner` →
+        // `WanderingTraderSpawner` (ce dernier s'auto-filtre par
+        // `doTraderSpawning`/`doMobSpawning`).
+        self.tick_custom_spawners(&player);
         self.tick_wandering_trader(&player);
 
         // Ciblage : le spectateur n'est jamais une cible de l'IA (le créatif
@@ -9306,6 +9497,13 @@ impl App {
                 data.wandering_trader.spawn_delay,
                 data.wandering_trader.spawn_chance,
             );
+        // Minuteurs transitoires (non persistés en Vanilla) des spawners
+        // personnalisés de l'Overworld.
+        self.worlds.phantom_spawner =
+            crate::world::custom_spawners::PhantomSpawner::new();
+        self.worlds.patrol_spawner =
+            crate::world::custom_spawners::PatrolSpawner::new();
+        self.worlds.cat_spawner = crate::world::custom_spawners::CatSpawner::new();
         self.worlds.fishing = data
             .fishing
             .as_ref()
@@ -10308,6 +10506,68 @@ mod tests {
             "DespawnDelay persisté"
         );
         assert_eq!(restored.kind, crate::entity::registry::MobKind::WanderingTrader);
+    }
+
+    /// `PatrolSpawner` câblé dans `tick_custom_spawners` : en jour ≥ 5 et
+    /// difficulté normale, une patrouille de pillards naît ; le chef porte la
+    /// bannière funeste et une cible de patrouille, tous `patrolling = true`.
+    #[test]
+    fn patrouille_pillards_spawner_custom_avec_chef() {
+        let mut app = flat_app();
+        app.game_rules.set("doMobSpawning", 1);
+        app.game_rules.set("doPatrolSpawning", 1);
+        app.world_time = 5 * 24000 + 6000;
+        app.worlds.difficulty = 2;
+        let player = app.player.expect("joueur");
+        let mut found = false;
+        for seed in 1..200u32 {
+            app.mobs.clear();
+            app.rng = seed;
+            app.worlds.patrol_spawner.next_tick = 1;
+            app.tick_custom_spawners(&player);
+            let patrols: Vec<&Mob> = app
+                .mobs
+                .iter()
+                .filter(|m| m.kind == MobKind::Pillager)
+                .collect();
+            if !patrols.is_empty() {
+                assert!(patrols.iter().all(|m| m.patrolling));
+                let leaders: Vec<&&Mob> =
+                    patrols.iter().filter(|m| m.patrol_leader).collect();
+                assert_eq!(leaders.len(), 1, "un seul chef par patrouille");
+                assert!(
+                    leaders[0].equipment.head.stack.count > 0
+                        && leaders[0].equipment.head.meta.is_some(),
+                    "bannière funeste en tête"
+                );
+                assert!(leaders[0].patrol_target.is_some());
+                assert!(patrols
+                    .iter()
+                    .filter(|m| !m.patrol_leader)
+                    .all(|m| m.patrol_target.is_none()));
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "une patrouille doit apparaître pour une graine");
+    }
+
+    /// Les spawners personnalisés sont coupés par `doMobSpawning = false`
+    /// (`ServerChunkCache.tickChunks` ne ticke pas `customSpawners`) : la
+    /// minuterie n'est pas décrémentée et aucune entité n'apparaît.
+    #[test]
+    fn spawners_custom_coupes_par_domobspawning() {
+        let mut app = flat_app();
+        app.game_rules.set("doMobSpawning", 0);
+        let player = app.player.expect("joueur");
+        app.worlds.phantom_spawner.next_tick = 1;
+        app.worlds.patrol_spawner.next_tick = 1;
+        app.worlds.cat_spawner.next_tick = 1;
+        app.tick_custom_spawners(&player);
+        assert_eq!(app.worlds.phantom_spawner.next_tick, 1);
+        assert_eq!(app.worlds.patrol_spawner.next_tick, 1);
+        assert_eq!(app.worlds.cat_spawner.next_tick, 1);
+        assert!(app.mobs.is_empty());
     }
 
     /// `WanderingTrader.aiStep` → `maybeDespawn` : le délai décroît hors

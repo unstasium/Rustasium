@@ -354,6 +354,10 @@ pub struct Statistics {
     // ── Stats.CUSTOM ──
     /// Temps de jeu en ticks (20 Hz) — `minecraft:play_time`.
     pub play_ticks: u64,
+    /// Ticks écoulés depuis le dernier repos (lit) — `minecraft:time_since_rest`
+    /// (`Player.tick` l'incrémente hors sommeil ; remis à zéro au coucher et à
+    /// la mort, `ServerPlayer`).
+    pub time_since_rest: u64,
     /// Morts du joueur — `minecraft:deaths`.
     pub deaths: u64,
     /// Mobs tués — `minecraft:mob_kills`.
@@ -491,6 +495,7 @@ impl Statistics {
     pub const fn new() -> Self {
         Self {
             play_ticks: 0,
+            time_since_rest: 0,
             deaths: 0,
             mob_kills: 0,
             player_kills: 0,
@@ -564,12 +569,24 @@ impl Statistics {
         self.play_ticks += 1;
     }
 
+    /// Un tick hors sommeil (`Player.tick` : `awardStat(TIME_SINCE_REST)`).
+    pub fn add_time_since_rest_tick(&mut self) {
+        self.time_since_rest = self.time_since_rest.saturating_add(1);
+    }
+
+    /// `ServerPlayer.startSleeping` / mort : remise à zéro de
+    /// `minecraft:time_since_rest`.
+    pub fn reset_time_since_rest(&mut self) {
+        self.time_since_rest = 0;
+    }
+
     /// Note l'état « mort » du joueur et compte la transition faux → vrai
     /// (`minecraft:deaths`). Retourne vrai si une mort vient d'être comptée.
     pub fn note_death(&mut self, dead: bool) -> bool {
         let died = dead && !self.was_dead;
         if died {
             self.deaths += 1;
+            self.time_since_rest = 0;
         }
         self.was_dead = dead;
         died
@@ -578,6 +595,7 @@ impl Statistics {
     /// Une mort du joueur (`minecraft:deaths`).
     pub fn add_death(&mut self) {
         self.deaths += 1;
+        self.time_since_rest = 0;
     }
 
     /// Un mob tué (`minecraft:mob_kills` + `minecraft:killed` par type).
@@ -839,6 +857,7 @@ impl Statistics {
     pub fn to_saved(&self) -> crate::saves::SavedStatistics {
         crate::saves::SavedStatistics {
             play_ticks: self.play_ticks,
+            time_since_rest: self.time_since_rest,
             deaths: self.deaths,
             mob_kills: self.mob_kills,
             player_kills: self.player_kills,
@@ -914,6 +933,7 @@ impl Statistics {
     pub fn from_saved(saved: &crate::saves::SavedStatistics) -> Self {
         let mut stats = Self::new();
         stats.play_ticks = saved.play_ticks;
+        stats.time_since_rest = saved.time_since_rest;
         stats.deaths = saved.deaths;
         stats.mob_kills = saved.mob_kills;
         stats.player_kills = saved.player_kills;
@@ -1063,6 +1083,7 @@ pub fn load_world_saved(saved: Option<&crate::saves::SavedStatistics>) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StatCounter {
     PlayTicks,
+    TimeSinceRest,
     Deaths,
     MobKills,
     PlayerKills,
@@ -1126,6 +1147,7 @@ impl StatCounter {
     fn value(self, s: &Statistics) -> u64 {
         match self {
             StatCounter::PlayTicks => s.play_ticks,
+            StatCounter::TimeSinceRest => s.time_since_rest,
             StatCounter::Deaths => s.deaths,
             StatCounter::MobKills => s.mob_kills,
             StatCounter::PlayerKills => s.player_kills,
@@ -1188,7 +1210,9 @@ impl StatCounter {
     /// Formateur Vanilla associé (`StatFormatter`).
     fn format(self, value: u64) -> String {
         match self {
-            StatCounter::PlayTicks | StatCounter::SneakTicks => format_time(value),
+            StatCounter::PlayTicks | StatCounter::TimeSinceRest | StatCounter::SneakTicks => {
+                format_time(value)
+            }
             StatCounter::DamageDealt | StatCounter::DamageTaken => format_damage(value),
             StatCounter::WalkCm
             | StatCounter::CrouchCm
@@ -1212,11 +1236,16 @@ struct GeneralStat {
 /// Statistiques générales affichées : sous-ensemble suivi par le moteur des
 /// stats `minecraft:custom` 1.20.1 (les non suivies restent à 0). L'ordre de
 /// l'écran est reconstruit par tri alphabétique dans [`general_rows`].
-const GENERAL_STATS: [GeneralStat; 57] = [
+const GENERAL_STATS: [GeneralStat; 58] = [
     GeneralStat {
         id: "minecraft:play_time",
         label_key: None,
         counter: StatCounter::PlayTicks,
+    },
+    GeneralStat {
+        id: "minecraft:time_since_rest",
+        label_key: None,
+        counter: StatCounter::TimeSinceRest,
     },
     GeneralStat {
         id: "minecraft:deaths",

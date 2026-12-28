@@ -1,5 +1,54 @@
 ## [Unreleased]
 
+### Spawners personnalisés : phantoms (insomnie), patrouilles de pillards, chats de village/hutte
+- **`world/custom_spawners.rs`** (nouveau) : portage fidèle de `PhantomSpawner`,
+  `PatrolSpawner` et `CatSpawner` (1.20.1) — minuteries (`nextTick`) et ordre
+  exact des tirages :
+  - `PhantomSpawner` : `60 + randInt(60)` × 20 ticks, `doInsomnia`,
+    `skyDarken >= 5`, joueur non spectateur à `y >= sea_level` avec ciel
+    visible, `DifficultyInstance.isHarderThan(rand × 3)`, `time_since_rest`
+    (`nextInt(j) >= 72000`), position `+20..34` en Y et `±10` en X/Z,
+    `isValidEmptySpawnBlock`, lot `1 + randInt(difficulty + 1)` au même point ;
+  - `PatrolSpawner` : `12000 + randInt(1200)` ticks, `doPatrolSpawning`, jour
+    ≥ 5 et `Level.isDay()` (`skyDarken < 4`), 1 chance sur 5, joueur hors
+    village (≤ 2 sections), décalage `±(24..47)`, `hasChunksAt(±10)`, biome
+    hors `#without_patrol_spawns`, hauteur
+    `MOTION_BLOCKING_NO_LEAVES`, chef (`findPatrolTarget`, deux tirages
+    `nextInt(1000)`) puis membres dispersés `nextInt(5) − nextInt(5)`, lumière
+    de bloc ≤ 8 et difficulté non paisible ;
+  - `CatSpawner` : délai 1200 ticks sous `doMobSpawning`, décalage `±(8..31)`,
+    `hasChunksAt(±10)`, position `ON_GROUND` valide, village (POI `HOME`
+    occupés à ≤ 48 blocs > 4, plafond 5 chats) ou structure `swamp_hut`
+    (plafond 1 chat, pièce contenant le point via le gestionnaire de
+    structures).
+- **`app/mobs.rs`** : `tick_custom_spawners` dans l'ordre Vanilla
+  `Phantom` → `Patrol` → `Cat` → `WanderingTrader`, uniquement en Overworld et
+  sous la règle `doMobSpawning` comme `ServerChunkCache.tickChunks` ; création
+  des entités (`MobKind::Phantom`, `Pillager`, `Cat`), bannière funeste +
+  cible pour le chef de patrouille (`patrol_leader`, `patrolling`), robe de
+  chat `DEFAULT_SPAWNS` (9 robes) ou `all_black` en pleine lune
+  (`moonBrightness > 0.9`) / hutte des marais avec `persistence_required`.
+- **`entity::mob`** : champs `patrolling` / `patrol_target` et
+  `removeWhenFarAway` fidèle des raiders (`raid` → jamais ; sinon
+  `!patrolling || d2 > 16384`).
+- **Statistiques** : `time_since_rest` (`minecraft:time_since_rest`) suivi et
+  persisté (`progress.json` / `SavedStatistics`), incrémenté hors sommeil,
+  remis à zéro au coucher et à la mort ; ligne General formatée en temps.
+- **Écarts documentés** : PRNG xorshift du moteur (ordre des tirages respecté,
+  pas les valeurs Java) ; `inhabited_time = 0` pour `getCurrentDifficultyAt` ;
+  pas de tirage `nextInt(1)` pour le joueur unique ; `isValidEmptySpawnBlock`
+  simplifié (pas de distinction `isBlockDangerous`/tag
+  `prevent_mob_spawning_inside`, sources de signal approchées) ;
+  `LongDistancePatrolGoal` non porté (les patrouilles gardent leurs buts
+  ordinaires) ; comptage des POI limité aux POI chargés.
+- **Tests** : `world::custom_spawners` **5 passés** (minuteries/tirages,
+  phantom, patrouille avec chef, chat, aides monde), `app::mobs` nouveaux
+  `patrouille_pillards_spawner_custom_avec_chef` et
+  `spawners_custom_coupes_par_domobspawning` (suites `app::mobs::tests` +
+  `entity::spawn::tests` **143 passés**, 1 ignoré), `statistics::tests`
+  **25 passés** (nouveau `time_since_rest_incremente_et_se_remet_a_zero`),
+  `entity::mob::tests::pillard_patrouille_et_raid_deseepawn` **1 passé**.
+
 ### Moteur : déchargement ciblé, collisions groupées, cache d'env et ticks de sections
 - **Déchargement des chunks** (`world/world.rs`, `update_around_player`) : au
   lieu de 5 `retain` balayant toutes les sections du monde à chaque

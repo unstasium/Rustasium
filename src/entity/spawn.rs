@@ -49,8 +49,10 @@
 //     (monstres, ghast, phantom, wither, slimes non nuls ; exceptions Piglin,
 //     Hoglin, Shulker, EnderDragon) et surcharges `WitherBoss`/`EnderDragon`.
 //     Écarts documentés : les mobs à UUID Java restent protégés (politique
-//     d'import), les jockeys poulet et patrouilles ne sont pas engendrés
-//     (`removeWhenFarAway` de `Chicken`/`PatrollingMonster` simplifié).
+//     d'import), le jockey poulet n'est pas engendré par `Chicken` (déjà
+//     géré par `Zombie.finalizeSpawn`) ; les patrouilles sont engendrées par
+//     `world::custom_spawners::PatrolSpawner` et `removeWhenFarAway` utilise
+//     `Mob::patrolling` comme Vanilla.
 //
 // Simplifications documentées :
 //   - **moteur de lumière réel** : les règles `checkSpawnRules` lisent la

@@ -5533,6 +5533,7 @@ pub fn to_java_advancements(
 #[serde(default)]
 pub struct SavedStatistics {
     pub play_ticks: u64,
+    pub time_since_rest: u64,
     pub deaths: u64,
     pub mob_kills: u64,
     pub player_kills: u64,

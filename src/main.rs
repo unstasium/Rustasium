@@ -377,6 +377,12 @@ struct WorldsUi {
     pub vehicle_events: Vec<world::vehicle::VehicleEvent>,
     /// Spawner du marchand errant (`WanderingTraderSpawner` : délais/chance).
     pub wandering_trader_spawner: crate::world::wandering_trader::WanderingTraderSpawner,
+    /// Spawner de phantoms (`PhantomSpawner` : minuterie `nextTick`).
+    pub phantom_spawner: crate::world::custom_spawners::PhantomSpawner,
+    /// Spawner de patrouilles de pillards (`PatrolSpawner` : minuterie).
+    pub patrol_spawner: crate::world::custom_spawners::PatrolSpawner,
+    /// Spawner de chats de village/hutte (`CatSpawner` : minuterie).
+    pub cat_spawner: crate::world::custom_spawners::CatSpawner,
     /// Partie de pêche courante (canne lancée ou non).
     pub fishing: world::fishing::FishingState,
     /// Événements de pêche consommés (borné).
