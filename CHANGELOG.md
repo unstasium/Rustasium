@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Moteur : poussée des fluides — lectures groupées par chunk
+- **`physics/fluid.rs`** (`update_fluid_height_and_do_fluid_pushing`) : les
+  états lus par `fluid_height`/`get_flow` (cellule, dessus, 4 voisins
+  horizontaux, dessous/faces de chute) sont chargés une fois dans une grille
+  étendue d'un bloc via `World::fill_states_box` (un verrou par chunk touché,
+  tampon pile de 2048 cellules, repli voxel pour les AABB géantes), au lieu
+  d'environ 8-10 hachages + verrous par cellule de fluide à chaque tick.
+  Sémantique Vanilla inchangée (ordre des sommes, dégonflage 0,001, seuils
+  `0.4`/`0.0045`, normalisation joueur/mob).
+- **Tests** : `physics::fluid` **9 passés** (nouveaux
+  `lecture_groupee_equivaut_reference_sur_bord_de_chunk` — équivalence exacte
+  avec la référence voxel par voxel sur 4 chunks, eau/lave, joueur/mob — et
+  `repli_voxel_grande_aabb`).
+
 ### Spawners personnalisés : phantoms (insomnie), patrouilles de pillards, chats de village/hutte
 - **`world/custom_spawners.rs`** (nouveau) : portage fidèle de `PhantomSpawner`,
   `PatrolSpawner` et `CatSpawner` (1.20.1) — minuteries (`nextTick`) et ordre

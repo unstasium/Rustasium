@@ -67,7 +67,41 @@ pub fn update_fluid_height_and_do_fluid_pushing(
     let min_z = (aabb.min.z as f64).floor() as i32;
     let max_z = (aabb.max.z as f64).ceil() as i32;
 
-    let state_at = |x: i32, y: i32, z: i32| world.get_state_world(x, y, z);
+    // Lecture groupée : `fluid_height` et `get_flow` lisent la cellule, la
+    // cellule au-dessus, les 4 voisins horizontaux, leur cellule du dessous
+    // et leur cellule au-dessus (faces de chute) — soit une boîte étendue de
+    // 1 bloc autour des cellules parcourues. `World::fill_states_box` prend un
+    // verrou par chunk touché au lieu d'un hachage + verrou par voxel ; le
+    // repli voxel par voxel reste pour les AABB géantes (> 2048 cellules).
+    let nx = (max_x - min_x).max(0) as usize;
+    let ny = (max_y - min_y).max(0) as usize;
+    let nz = (max_z - min_z).max(0) as usize;
+    let (gx0, gy0, gz0) = (min_x - 1, min_y - 1, min_z - 1);
+    let (gx1, gy1, gz1) = (max_x, max_y, max_z);
+    let gnx = nx + 2;
+    let gny = ny + 2;
+    let gnz = nz + 2;
+    let cells = gnx.saturating_mul(gny).saturating_mul(gnz);
+    const FLUID_GRID_MAX_CELLS: usize = 2048;
+    let mut grid = [0u16; FLUID_GRID_MAX_CELLS];
+    let use_grid = cells <= FLUID_GRID_MAX_CELLS && nx > 0 && ny > 0 && nz > 0;
+    if use_grid {
+        world.fill_states_box(
+            [gx0, gy0, gz0],
+            [gx1, gy1, gz1],
+            &mut grid[..cells],
+        );
+    }
+    let state_at = |x: i32, y: i32, z: i32| -> u16 {
+        if use_grid && x >= gx0 && x <= gx1 && y >= gy0 && y <= gy1 && z >= gz0 && z <= gz1
+        {
+            let idx = ((x - gx0) as usize * gny + (y - gy0) as usize) * gnz
+                + (z - gz0) as usize;
+            grid[idx]
+        } else {
+            world.get_state_world(x, y, z)
+        }
+    };
 
     let mut d0 = 0.0f64;
     let mut touching = false;
@@ -379,5 +413,162 @@ mod tests {
             v
         };
         assert_eq!(run(&world), run(&world));
+    }
+
+    /// Référence voxel par voxel (ancienne implémentation) pour vérifier que
+    /// la lecture groupée `fill_states_box` donne exactement le même résultat.
+    fn reference_push(
+        world: &World,
+        aabb: &Aabb,
+        kind: FluidKind,
+        scale: f64,
+        is_player: bool,
+    ) -> (FluidPush, Vector3<f32>) {
+        let aabb = Aabb {
+            min: aabb.min + Vector3::new(0.001, 0.001, 0.001),
+            max: aabb.max - Vector3::new(0.001, 0.001, 0.001),
+        };
+        let min_x = (aabb.min.x as f64).floor() as i32;
+        let max_x = (aabb.max.x as f64).ceil() as i32;
+        let min_y = (aabb.min.y as f64).floor() as i32;
+        let max_y = (aabb.max.y as f64).ceil() as i32;
+        let min_z = (aabb.min.z as f64).floor() as i32;
+        let max_z = (aabb.max.z as f64).ceil() as i32;
+        let state_at = |x: i32, y: i32, z: i32| world.get_state_world(x, y, z);
+        let mut d0 = 0.0f64;
+        let mut touching = false;
+        let mut flow = [0.0f64; 3];
+        let mut count = 0i32;
+        let min_y_aabb = aabb.min.y as f64;
+        for x in min_x..max_x {
+            for y in min_y..max_y {
+                for z in min_z..max_z {
+                    let state = state_at(x, y, z);
+                    if fluid_of_state_or_waterlogged(state) != Some(kind) {
+                        continue;
+                    }
+                    let d1 = y as f64 + fluid_height(&state_at, (x, y, z), kind) as f64;
+                    if d1 < min_y_aabb {
+                        continue;
+                    }
+                    touching = true;
+                    d0 = (d1 - min_y_aabb).max(d0);
+                    let mut current = get_flow(&state_at, (x, y, z), kind, state);
+                    if d0 < 0.4 {
+                        current = [current[0] * d0, current[1] * d0, current[2] * d0];
+                    }
+                    flow[0] += current[0];
+                    flow[1] += current[1];
+                    flow[2] += current[2];
+                    count += 1;
+                }
+            }
+        }
+        let len = (flow[0] * flow[0] + flow[1] * flow[1] + flow[2] * flow[2]).sqrt();
+        let mut v = still_velocity();
+        if len > 0.0 {
+            if count > 0 {
+                let inv = 1.0 / count as f64;
+                flow = [flow[0] * inv, flow[1] * inv, flow[2] * inv];
+            }
+            if !is_player {
+                flow = normalize(flow);
+            }
+            let mut push = [flow[0] * scale, flow[1] * scale, flow[2] * scale];
+            let push_len = (push[0] * push[0] + push[1] * push[1] + push[2] * push[2]).sqrt();
+            if v.x.abs() < 0.003 && v.z.abs() < 0.003 && push_len < MIN_FLOW_PUSH {
+                push = normalize(push);
+                push = [
+                    push[0] * MIN_FLOW_PUSH,
+                    push[1] * MIN_FLOW_PUSH,
+                    push[2] * MIN_FLOW_PUSH,
+                ];
+            }
+            v.x += push[0] as f32;
+            v.y += push[1] as f32;
+            v.z += push[2] as f32;
+        }
+        (
+            FluidPush {
+                height: d0,
+                touching,
+            },
+            v,
+        )
+    }
+
+    /// Équivalence lecture groupée ↔ voxel par voxel : courant à cheval sur
+    /// quatre chunks (bord x=15/16, z=15/16), eau et lave, eau sur deux
+    /// niveaux, joueur et mob.
+    #[test]
+    fn lecture_groupee_equivaut_reference_sur_bord_de_chunk() {
+        data();
+        let mut world = World::with_seed(11);
+        for cx in 0..2 {
+            for cz in 0..2 {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        for x in 0..32 {
+            for z in 0..32 {
+                world.set_block_world(x, 299, z, BLOCK_STONE);
+            }
+        }
+        world.set_state_world(8, 300, 8, fluid_source_state(FluidKind::Water));
+        world.set_state_world(9, 300, 8, fluid_state(FluidKind::Water, 1));
+        world.set_state_world(15, 300, 8, fluid_source_state(FluidKind::Water));
+        world.set_state_world(16, 300, 8, fluid_state(FluidKind::Water, 1));
+        world.set_state_world(15, 300, 15, fluid_source_state(FluidKind::Water));
+        world.set_state_world(16, 300, 15, fluid_source_state(FluidKind::Water));
+        world.set_state_world(16, 300, 16, fluid_state(FluidKind::Water, 2));
+        world.set_state_world(15, 301, 15, fluid_source_state(FluidKind::Water));
+        world.set_state_world(7, 300, 7, fluid_source_state(FluidKind::Lava));
+        world.set_state_world(8, 300, 7, fluid_state(FluidKind::Lava, 1));
+
+        let centers = [
+            (8.5, 8.5),
+            (9.5, 8.5),
+            (15.6, 8.5),
+            (15.6, 15.6),
+            (8.5, 7.5),
+        ];
+        for (kind, scale) in [
+            (FluidKind::Water, WATER_FLOW_SCALE),
+            (FluidKind::Lava, LAVA_SLOW_FLOW_SCALE),
+        ] {
+            for (cx, cz) in centers {
+                for is_player in [true, false] {
+                    let aabb = Aabb::new(cgmath::Point3::new(cx, 300.0, cz), 0.6, 1.8);
+                    let (expected, expected_v) =
+                        reference_push(&world, &aabb, kind, scale, is_player);
+                    let mut v = still_velocity();
+                    let got = update_fluid_height_and_do_fluid_pushing(
+                        &world, &aabb, &mut v, kind, scale, is_player,
+                    );
+                    assert_eq!(got, expected, "push ({cx},{cz}) {kind:?} joueur={is_player}");
+                    assert_eq!(v, expected_v, "vitesse ({cx},{cz}) {kind:?} joueur={is_player}");
+                }
+            }
+        }
+    }
+
+    /// Hors de la boîte groupée (AABB géante) : le repli voxel reste correct
+    /// et touche l'eau sous les pieds.
+    #[test]
+    fn repli_voxel_grande_aabb() {
+        data();
+        let mut world = flat_world(12);
+        world.set_state_world(8, 300, 8, fluid_source_state(FluidKind::Water));
+        let aabb = Aabb::new(cgmath::Point3::new(8.5, 300.0, 8.5), 2000.0, 2.0);
+        let mut v = still_velocity();
+        let push = update_fluid_height_and_do_fluid_pushing(
+            &world,
+            &aabb,
+            &mut v,
+            FluidKind::Water,
+            WATER_FLOW_SCALE,
+            true,
+        );
+        assert!(push.touching);
     }
 }
