@@ -348,6 +348,12 @@ pub struct Chunk {
     /// calcule chaque section à la demande (4 096 indices, palette pré-filtrée).
     rt_section_known: [u32; 2],
     rt_section_candidates: [u32; 2],
+    /// Cache du pré-filtre de palette des random ticks (`maybeHas` au niveau
+    /// du chunk) : la palette étant en ajout seul, la longueur `known_len`
+    /// suffit à valider le résultat `found` (bit 0 = candidats random ticks,
+    /// bit 1 = cultures) sans rescanner la palette à chaque tick.
+    rt_palette_len: usize,
+    rt_palette_found: u8,
     /// La lumière du chunk a-t-elle déjà été **calculée** (`flush_light`) ?
     /// `false` = la valeur par défaut (`FULL_SKY`) n'est qu'un provisoire.
     light_init: bool,
@@ -427,6 +433,8 @@ impl Chunk {
             section_non_air_counts: [0; 32],
             rt_section_known: [0; 2],
             rt_section_candidates: [0; 2],
+            rt_palette_len: usize::MAX,
+            rt_palette_found: 0,
             light_init: false,
             light_stale: false,
             chunk_x,
@@ -566,6 +574,8 @@ impl Chunk {
                 section_non_air_counts,
                 rt_section_known: [0; 2],
                 rt_section_candidates: [0; 2],
+                rt_palette_len: usize::MAX,
+                rt_palette_found: 0,
                 light: vec![0u8; VOXEL_COUNT].into_boxed_slice(),
                 light_init: false,
                 light_stale: false,
@@ -796,15 +806,30 @@ impl Chunk {
         }
         let mut found = false;
         if self.section_non_air & bit != 0 {
-            let pal_ok: Vec<bool> = self
-                .palette
-                .iter()
-                .map(|&state| {
-                    sorted_block_ids
-                        .binary_search(&block_of_state(state))
-                        .is_ok()
-                })
-                .collect();
+            // Table `palette -> bool` sur pile quand la palette tient dans
+            // 256 entrées (cas courant), sinon sur tas ; aucune allocation
+            // dans le chemin chaud.
+            let mut stack = [false; 256];
+            let heap: Vec<bool>;
+            let n = self.palette.len();
+            let pal_ok: &[bool] = if n <= stack.len() {
+                for (i, &state) in self.palette.iter().enumerate() {
+                    stack[i] =
+                        sorted_block_ids.binary_search(&block_of_state(state)).is_ok();
+                }
+                &stack[..n]
+            } else {
+                heap = self
+                    .palette
+                    .iter()
+                    .map(|&state| {
+                        sorted_block_ids
+                            .binary_search(&block_of_state(state))
+                            .is_ok()
+                    })
+                    .collect();
+                &heap
+            };
             let start = sy * 4096;
             let end = start + 4096;
             found = match &self.indices16 {
@@ -1434,6 +1459,41 @@ impl Chunk {
                 .binary_search(&block_of_state(state))
                 .is_ok()
         })
+    }
+
+    /// Variante **mémorisée par chunk** de [`Self::contains_any_block_sorted`]
+    /// pour les random ticks (`slot` : 0 = candidats random ticks, 1 =
+    /// cultures). La palette du chunk étant en ajout seul, le résultat n'est
+    /// recalculé que quand sa longueur change : un chunk sans bloc candidat
+    /// reste un O(1) par tick au lieu de reparcourir sa palette.
+    pub fn has_random_tick_candidates(
+        &mut self,
+        slot: usize,
+        sorted_block_ids: &[u16],
+    ) -> bool {
+        if slot >= 2 || sorted_block_ids.is_empty() {
+            return false;
+        }
+        let n = self.palette.len();
+        if self.rt_palette_len != n {
+            self.rt_palette_len = n;
+            self.rt_palette_found = 0;
+        }
+        let bit = 1u8 << slot;
+        if self.rt_palette_found & (bit << 4) == 0 {
+            let found = self.palette.iter().any(|&state| {
+                sorted_block_ids
+                    .binary_search(&block_of_state(state))
+                    .is_ok()
+            });
+            let known = self.rt_palette_found & !(bit << 4);
+            self.rt_palette_found = if found {
+                known | bit | (bit << 4)
+            } else {
+                known | (bit << 4)
+            };
+        }
+        self.rt_palette_found & bit != 0
     }
 
     /// Vérifie si un bloc est solide (possède une boîte de collision)

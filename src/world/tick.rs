@@ -819,10 +819,10 @@ impl World {
         } else {
             collect_tick_chunk_keys(self, &mut keys);
         }
-        // Scratch réutilisés d'un chunk à l'autre (aucune allocation par chunk
-        // et par tick pour ces deux files).
-        let mut world_ticks: Vec<(usize, usize, usize)> = Vec::new();
-        let mut in_place_changes: Vec<(usize, usize, usize)> = Vec::new();
+        // Scratch réutilisés d'un chunk à l'autre et d'un tick à l'autre
+        // (aucune allocation par chunk ni par tick pour ces deux files).
+        let mut world_ticks = std::mem::take(&mut self.random_tick_world_scratch);
+        let mut in_place_changes = std::mem::take(&mut self.random_tick_in_place_scratch);
         for &key in &keys {
             if !crop_only && !self.chunk_in_simulation_range(key) {
                 continue;
@@ -846,14 +846,14 @@ impl World {
             let Ok(mut chunk) = arc.lock() else {
                 continue;
             };
+                let candidate_slot = usize::from(crop_only);
                 // Vanilla `LevelChunkSection.maybeHas` : un chunk sans bloc
-                // réagissant aux random ticks est ignoré en O(palette · log
-                // candidats) ; la palette est parcourue une seule fois au lieu
-                // de l'être pour chaque bloc candidat.
-                if !chunk.contains_any_block_sorted(candidates) {
+                // réagissant aux random ticks est ignoré en O(1) grâce au
+                // cache de palette (`has_random_tick_candidates`), au lieu de
+                // reparcourir la palette à chaque tick.
+                if !chunk.has_random_tick_candidates(candidate_slot, candidates) {
                     continue;
                 }
-                let candidate_slot = usize::from(crop_only);
                 for section in 0..SECTIONS_PER_CHUNK {
                     // `LevelChunkSection.isRandomlyTicking()` : une section
                     // sans bloc candidat ne tire aucune position (ni RNG).
@@ -946,6 +946,8 @@ impl World {
             }
         }
         self.tick_keys_scratch = keys;
+        self.random_tick_world_scratch = world_ticks;
+        self.random_tick_in_place_scratch = in_place_changes;
         dirty
     }
 
@@ -1265,6 +1267,32 @@ mod tests {
         chunk.set_state(7, 40, 7, wheat_state);
         assert!(chunk.contains_any_block_sorted(random_tick_candidate_blocks()));
         assert!(crop_blocks().iter().any(|&id| chunk.contains_block(id)));
+    }
+
+    /// Cache de palette par chunk (`has_random_tick_candidates`) : un chunk
+    /// sans candidat reste faux tant que la palette ne change pas, et redevient
+    /// vrai dès qu'une édition ajoute un état candidat à la palette (la
+    /// longueur de palette invalide le cache).
+    #[test]
+    fn cache_palette_random_ticks_invalide_a_l_ajout_d_etat() {
+        data();
+        use crate::world::block::random_tick_candidate_blocks;
+        use crate::world::chunk::Chunk;
+        let candidates = random_tick_candidate_blocks();
+        let mut chunk = Chunk::new(0, 0);
+        assert!(!chunk.has_random_tick_candidates(0, candidates));
+        let wheat_state = state_with(BLOCK_WHEAT, &[("age", "0")]).unwrap();
+        chunk.set_state(3, 40, 3, wheat_state);
+        assert!(chunk.has_random_tick_candidates(0, candidates));
+        // Retrait du bloc : la palette garde l'état (ajout seul), le pré-filtre
+        // reste vrai comme `contains_any_block_sorted` (le filtre par section
+        // élimine la section sans candidat).
+        chunk.set_state(3, 40, 3, 0);
+        assert!(chunk.has_random_tick_candidates(0, candidates));
+        assert_eq!(
+            chunk.has_random_tick_candidates(0, candidates),
+            chunk.contains_any_block_sorted(candidates)
+        );
     }
 
     /// Taux de random ticks : `speed` positions par section de 16³ et par tick.
@@ -1931,6 +1959,95 @@ mod tests {
                 .map(|d| d.command.as_str()),
             Some("say garde")
         );
+    }
+
+    /// Mesure reproductible (ignorée) du pré-filtre de palette des random
+    /// ticks sur 289 chunks (distance de simulation 8) dont la palette compte
+    /// ~120 états sans bloc candidat : ancien scan de palette à chaque tick
+    /// (`contains_any_block_sorted`) contre cache par chunk
+    /// (`has_random_tick_candidates`, invalidé seulement si la palette grandit).
+    /// `cargo test --bin minecraft_rs --profile test bench_prefiltre_palette_random_ticks -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_prefiltre_palette_random_ticks() {
+        data();
+        use crate::world::block::random_tick_candidate_blocks;
+        use crate::world::chunk::Chunk;
+        use std::sync::{Arc, Mutex};
+        let candidates = random_tick_candidate_blocks();
+        // ~120 états distincts hors candidats (palette réaliste de chunk).
+        let mut states = Vec::new();
+        let count = crate::world::block::state_count();
+        let mut st = 1u16;
+        while states.len() < 120 && (st as usize) < count {
+            let block = crate::world::block::block_of_state(st);
+            if !candidates.binary_search(&block).is_ok() {
+                states.push(st);
+            }
+            st = st.saturating_add(97);
+        }
+        let mut world = World::with_seed(1);
+        world.simulation_center = Some((0, 0));
+        world.simulation_distance = 8;
+        for cx in -8..=8 {
+            for cz in -8..=8 {
+                let mut chunk = Chunk::new(cx, cz);
+                for (i, &s) in states.iter().enumerate() {
+                    chunk.set_state(i % 16, i / 16, 3, s);
+                }
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(Mutex::new(chunk)));
+            }
+        }
+        let keys: Vec<ChunkKey> = world.chunks.keys().copied().collect();
+        let rounds = 200usize;
+        let mut best_old = f64::INFINITY;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let mut hits = 0usize;
+            for _ in 0..rounds {
+                for key in &keys {
+                    let arc = &world.chunks[key];
+                    let c = arc.lock().unwrap();
+                    if c.contains_any_block_sorted(candidates) {
+                        hits += 1;
+                    }
+                }
+            }
+            std::hint::black_box(hits);
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
+        }
+        let mut best_new = f64::INFINITY;
+        for _ in 0..3 {
+            // Échauffe le cache une fois (comme après le premier tick).
+            for key in &keys {
+                let arc = &world.chunks[key];
+                let mut c = arc.lock().unwrap();
+                c.has_random_tick_candidates(0, candidates);
+            }
+            let t = std::time::Instant::now();
+            let mut hits = 0usize;
+            for _ in 0..rounds {
+                for key in &keys {
+                    let arc = &world.chunks[key];
+                    let mut c = arc.lock().unwrap();
+                    if c.has_random_tick_candidates(0, candidates) {
+                        hits += 1;
+                    }
+                }
+            }
+            std::hint::black_box(hits);
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
+        }
+        println!(
+            "pré-filtre random ticks 289 chunks (palette {} états) : scan {:.4} ms/tick → cache {:.4} ms/tick (×{:.2})",
+            states.len(),
+            best_old,
+            best_new,
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
     }
 
     /// Mesure reproductible (ignorée) du coût de collecte des clés de random

@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur random ticks : pré-filtre de palette mémorisé et tampons réutilisés
+- **`world/chunk.rs`** : nouveau cache par chunk du pré-filtre `maybeHas`
+  (`has_random_tick_candidates`, bits connus/trouvés par slot, invalidé dès que
+  la longueur de palette change — la palette étant en ajout seul). Un chunk
+  sans bloc candidat n'est plus re-scanné à chaque tick ; `section_has_candidates`
+  utilise une table `palette -> bool` sur pile (≤ 256 entrées) au lieu d'un
+  `Vec<bool>` alloué à la première interrogation de chaque section.
+- **`world/tick.rs` / `world/world.rs`** : `random_tick_pass` réutilise les
+  tampons `random_tick_world_scratch` / `random_tick_in_place_scratch` du monde
+  d'un tick à l'autre (fin des `Vec` alloués/libérés à chaque tick dès qu'une
+  culture pousse ou qu'un comportement monde se déclenche).
+- **Mesure reproductible** (`bench_prefiltre_palette_random_ticks`, ignoré,
+  289 chunks, palette 120 états sans candidat, verrouillage réel par chunk) :
+  **0,1975 ms/tick → 0,0042 ms/tick** (×46,8) pour l'étape de pré-filtre.
+- **Tests** : nouveau `cache_palette_random_ticks_invalide_a_l_ajout_d_etat`
+  (faux → vrai après ajout d'un état candidat, cohérent avec
+  `contains_any_block_sorted`) ; `world::tick::tests` 22 passés (2 ignorés),
+  `world::chunk::` 30 passés (4 ignorés).
+
 ### Effets : `FactorCalculationData` des `hiddenEffect` conservé et promu (Darkness)
 - **`entity/effect.rs`** : chaque maillon `EffectChain` porte désormais son
   propre `FactorData` (`MobEffectInstance.factorData`). La sérialisation NBT

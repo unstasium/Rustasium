@@ -720,6 +720,11 @@ pub struct World {
     /// du carré de simulation (ou de tous les chunks chargés sans joueur).
     /// Évite une allocation + un tri de tous les chunks à chaque tick.
     pub(crate) tick_keys_scratch: Vec<ChunkKey>,
+    /// Tampons réutilisés par `random_tick_pass` (comportements monde et
+    /// éditions locales différés) : aucune allocation par tick dans la boucle
+    /// des sections.
+    pub(crate) random_tick_world_scratch: Vec<(usize, usize, usize)>,
+    pub(crate) random_tick_in_place_scratch: Vec<(usize, usize, usize)>,
     /// Rayon (en chunks, carré) des random ticks autour du joueur
     /// (Vanilla `simulationDistance`).
     pub simulation_distance: i32,
@@ -1076,6 +1081,8 @@ impl World {
             tnt_explosion_drop_decay: false,
             simulation_center: None,
             tick_keys_scratch: Vec::new(),
+            random_tick_world_scratch: Vec::new(),
+            random_tick_in_place_scratch: Vec::new(),
             simulation_distance: RENDER_DISTANCE,
             // PRNG xorshift des random ticks, dérivé de la graine (jamais 0).
             random_tick_rng: (seed as u64).wrapping_mul(0x9E37_79B9) as u32 | 1,
