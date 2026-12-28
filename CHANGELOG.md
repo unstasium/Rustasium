@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+### Effets : `FactorCalculationData` des `hiddenEffect` conservé et promu (Darkness)
+- **`entity/effect.rs`** : chaque maillon `EffectChain` porte désormais son
+  propre `FactorData` (`MobEffectInstance.factorData`). La sérialisation NBT
+  récursive écrit `FactorCalculationData` dans chaque compound `HiddenEffect`
+  (et non plus sur la seule tête visible), `from_nbt` relit chaque rampe,
+  et le relais à l'expiration de la tête visible (`setDetailsFrom`) transfère
+  la rampe du maillon caché promu. Seule la tête visible voit sa rampe
+  avancer par tick, comme Vanilla.
+- **Tests** : nouveau `hidden_darkness_factor_data_conserve_et_promu`
+  (création d'un caché, écriture/lecture NBT d'égalité stricte, promotion et
+  premier pas de rampe) ; `entity::effect::tests` **24 passés**.
+
 ### Moteur lumière : tampons de préparation des grilles focus recyclés
 - **`world/light.rs`** : `prepare_focus` réutilise un pool thread-local borné
   (16 entrées, ~3 Mio max) de `FocusBuffers` (`light`, `filter`, table de

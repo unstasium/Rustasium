@@ -31,9 +31,6 @@
 // `FactorCalculationData` pour Darkness.
 //
 // Écarts documentés :
-//   - le `FactorData` propre à un `hiddenEffect` n'est pas conservé (il n'est
-//     jamais utilisé au relais : `setDetailsFrom` garde le `factorData` de
-//     l'instance visible ; seule sa réécriture NBT serait perdue) ;
 //   - `MobEffectInstance.tick` déclenche `MobEffect.applyEffectTick` et le
 //     callback `onEffectUpdated` ; ces hooks vivent hors de ce modèle pur.
 
@@ -182,13 +179,27 @@ impl ActiveEffect {
 #[derive(Clone, Debug, PartialEq)]
 struct EffectChain {
     head: ActiveEffect,
+    /// `MobEffectInstance.factorData` de CE maillon (`Some` pour Darkness) :
+    /// chaque maillon `hiddenEffect` porte sa propre rampe, sérialisée et
+    /// promue avec lui au relais.
+    factor: Option<FactorData>,
     hidden: Option<Box<EffectChain>>,
 }
 
+/// `MobEffect.createFactorData()` : seul Darkness en crée un en 1.20.1.
+fn default_factor(effect_id: &str) -> Option<FactorData> {
+    if effect_id == DARKNESS_EFFECT_ID {
+        Some(FactorData::new(DARKNESS_EFFECT_FACTOR_PADDING_DURATION_TICKS))
+    } else {
+        None
+    }
+}
+
 impl EffectChain {
-    fn single(head: ActiveEffect) -> Self {
+    fn single(head: ActiveEffect, factor: Option<FactorData>) -> Self {
         Self {
             head,
+            factor,
             hidden: None,
         }
     }
@@ -209,6 +220,8 @@ impl EffectChain {
                 let old_hidden = self.hidden.take();
                 self.hidden = Some(Box::new(EffectChain {
                     head: self.head.clone(),
+                    // `new MobEffectInstance(this)` recrée un `FactorData` neuf.
+                    factor: default_factor(&self.head.id),
                     hidden: old_hidden,
                 }));
             }
@@ -220,7 +233,10 @@ impl EffectChain {
                 self.head.duration = other.duration;
                 flag = true;
             } else if self.hidden.is_none() {
-                self.hidden = Some(Box::new(EffectChain::single(other.clone())));
+                self.hidden = Some(Box::new(EffectChain::single(
+                    other.clone(),
+                    default_factor(&self.head.id),
+                )));
             } else if let Some(hidden) = self.hidden.as_mut() {
                 // La valeur de retour de `hiddenEffect.update(other)` est
                 // ignorée par Vanilla (l.104).
@@ -253,10 +269,18 @@ impl EffectChain {
             self.tick_down_duration();
             if self.head.duration == 0 {
                 if let Some(hidden) = self.hidden.take() {
+                    let hidden = *hidden;
                     self.head.set_details_from(&hidden.head);
+                    // Le `FactorData` du maillon promu prend le relais avec lui.
+                    self.factor = hidden.factor;
                     self.hidden = hidden.hidden;
                 }
             }
+        }
+        // `MobEffectInstance.tick` : `factorData.ifPresent(tick)` après la
+        // décrémentation et un éventuel relais (même au dernier tick).
+        if let Some(factor) = self.factor.as_mut() {
+            factor.tick(self.head.duration, self.head.is_infinite());
         }
     }
 
@@ -282,7 +306,7 @@ impl EffectChain {
     /// Retourne `None` si l'identifiant d'effet n'est pas dans le registre
     /// Vanilla 1..33 (`MobEffect.getId` n'a pas d'équivalent pour une chaîne
     /// inconnue dans notre modèle ; elle serait écrite `Id: 0` et relue nulle).
-    fn to_nbt(&self, factor: Option<&FactorData>) -> Option<Tag> {
+    fn to_nbt(&self) -> Option<Tag> {
         let id = crate::minecraft_data::mob_effect_id(&self.head.id)?;
         let mut c = Tag::Compound(Vec::new());
         c.set("Id", Tag::Int(id));
@@ -295,11 +319,11 @@ impl EffectChain {
         c.set("ShowParticles", Tag::Byte(self.head.show_particles as i8));
         c.set("ShowIcon", Tag::Byte(self.head.show_icon as i8));
         if let Some(hidden) = &self.hidden {
-            if let Some(hidden_tag) = hidden.to_nbt(None) {
+            if let Some(hidden_tag) = hidden.to_nbt() {
                 c.set("HiddenEffect", hidden_tag);
             }
         }
-        if let Some(factor) = factor {
+        if let Some(factor) = &self.factor {
             c.set("FactorCalculationData", factor.to_nbt());
         }
         Some(c)
@@ -409,7 +433,7 @@ impl FactorData {
 
 /// Charge récursivement un `MobEffectInstance` (`loadSpecifiedEffect`,
 /// l.285-312) pour un identifiant d'effet déjà résolu.
-fn load_effect_chain(id: &str, tag: &Tag) -> Option<(EffectChain, Option<FactorData>)> {
+fn load_effect_chain(id: &str, tag: &Tag) -> Option<EffectChain> {
     let amplifier = tag
         .get("Amplifier")
         .and_then(nbt_i32)
@@ -427,32 +451,28 @@ fn load_effect_chain(id: &str, tag: &Tag) -> Option<(EffectChain, Option<FactorD
     let show_icon = tag.get("ShowIcon").and_then(nbt_bool).unwrap_or(show_particles);
     let hidden = match tag.get("HiddenEffect") {
         Some(Tag::Compound(_)) => {
-            tag.get("HiddenEffect").and_then(|h| load_effect_chain(id, h))
+            tag.get("HiddenEffect")
+                .and_then(|h| load_effect_chain(id, h))
+                .map(Box::new)
         }
         _ => None,
-    };
-    let (hidden_chain, _hidden_factor) = match hidden {
-        Some((chain, factor)) => (Some(Box::new(chain)), factor),
-        None => (None, None),
     };
     let factor = match tag.get("FactorCalculationData") {
         Some(Tag::Compound(_)) => tag.get("FactorCalculationData").and_then(FactorData::from_nbt),
         _ => None,
     };
-    Some((
-        EffectChain {
-            head: ActiveEffect {
-                id: id.to_string(),
-                amplifier,
-                duration,
-                ambient,
-                show_particles,
-                show_icon,
-            },
-            hidden: hidden_chain,
+    Some(EffectChain {
+        head: ActiveEffect {
+            id: id.to_string(),
+            amplifier,
+            duration,
+            ambient,
+            show_particles,
+            show_icon,
         },
         factor,
-    ))
+        hidden,
+    })
 }
 
 /// Collection d'effets actifs, sans doublon d'`id`, chacun portant sa chaîne
@@ -460,9 +480,6 @@ fn load_effect_chain(id: &str, tag: &Tag) -> Option<(EffectChain, Option<FactorD
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ActiveEffects {
     effects: Vec<EffectChain>,
-    /// `MobEffectInstance.FactorData` de Darkness (seul effet à en porter un
-    /// en 1.20.1). `None` quand l'effet est absent.
-    darkness_factor: Option<FactorData>,
 }
 
 impl ActiveEffects {
@@ -472,14 +489,10 @@ impl ActiveEffects {
         if let Some(existing) = self.effects.iter_mut().find(|e| e.head.id == effect.id) {
             existing.update(&effect);
         } else {
-            if effect.id == DARKNESS_EFFECT_ID && self.darkness_factor.is_none() {
-                // `MobEffectInstance` crée ses `FactorData` à la construction ;
-                // `update` ne touche pas au `FactorData` de l'instance existante.
-                self.darkness_factor = Some(FactorData::new(
-                    DARKNESS_EFFECT_FACTOR_PADDING_DURATION_TICKS,
-                ));
-            }
-            self.effects.push(EffectChain::single(effect));
+            // `MobEffectInstance` crée ses `FactorData` à la construction ;
+            // `update` ne touche pas au `FactorData` de l'instance existante.
+            let factor = default_factor(&effect.id);
+            self.effects.push(EffectChain::single(effect, factor));
         }
     }
 
@@ -487,16 +500,12 @@ impl ActiveEffects {
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.effects.len();
         self.effects.retain(|e| e.head.id != id);
-        if id == DARKNESS_EFFECT_ID {
-            self.darkness_factor = None;
-        }
         self.effects.len() != before
     }
 
     /// Dissipe **tous** les effets (lait Vanilla, `LivingEntity.removeAllEffects`).
     pub fn clear(&mut self) {
         self.effects.clear();
-        self.darkness_factor = None;
     }
 
     /// Un tick : décrémente les durées de toute la chaîne `hiddenEffect`
@@ -512,16 +521,8 @@ impl ActiveEffects {
         for chain in &mut self.effects {
             chain.tick();
         }
-        if let Some(chain) = self.effects.iter().find(|c| c.head.id == DARKNESS_EFFECT_ID) {
-            if let Some(factor) = self.darkness_factor.as_mut() {
-                factor.tick(chain.head.duration, chain.head.is_infinite());
-            }
-        }
         // `duration == -1` survit ; 0 (ou négatif invalide ≠ -1) est retiré.
         self.effects.retain(|c| c.head.has_remaining_duration());
-        if self.effects.iter().all(|c| c.head.id != DARKNESS_EFFECT_ID) {
-            self.darkness_factor = None;
-        }
     }
 
     /// Effet actif d'`id`, s'il existe (instance visible, sans `hiddenEffect`).
@@ -581,14 +582,7 @@ impl ActiveEffects {
         let items = self
             .effects
             .iter()
-            .filter_map(|chain| {
-                let factor = if chain.head.id == DARKNESS_EFFECT_ID {
-                    self.darkness_factor.as_ref()
-                } else {
-                    None
-                };
-                chain.to_nbt(factor)
-            })
+            .filter_map(|chain| chain.to_nbt())
             .collect();
         Tag::List {
             elem_type: 10,
@@ -613,15 +607,12 @@ impl ActiveEffects {
                 continue;
             };
             let id = format!("minecraft:{name}");
-            let Some((chain, factor)) = load_effect_chain(&id, item) else {
+            let Some(chain) = load_effect_chain(&id, item) else {
                 continue;
             };
             // `activeEffects.put(effect, instance)` remplace l'entrée de même
             // effet (pas de fusion).
             effects.effects.retain(|e| e.head.id != id);
-            if id == DARKNESS_EFFECT_ID {
-                effects.darkness_factor = factor;
-            }
             effects.effects.push(chain);
         }
         effects
@@ -630,19 +621,34 @@ impl ActiveEffects {
     /// Facteur Darkness interpolé au tick de rendu (`FactorData.getFactor`).
     /// 0.0 sans effet (ou sans `FactorData`, ce qui n'arrive pas en 1.20.1).
     pub fn darkness_factor(&self, partial: f32) -> f32 {
-        if self.effects.iter().any(|e| e.head.id == DARKNESS_EFFECT_ID) {
-            self.darkness_factor
-                .as_ref()
-                .map(|f| f.get_factor(partial))
-                .unwrap_or(0.0)
-        } else {
-            0.0
-        }
+        self.effects
+            .iter()
+            .find(|e| e.head.id == DARKNESS_EFFECT_ID)
+            .and_then(|e| e.factor.as_ref())
+            .map(|f| f.get_factor(partial))
+            .unwrap_or(0.0)
     }
 
-    /// Accès de test au `FactorData` de Darkness.
+    /// Accès de test au `FactorData` de Darkness visible.
     pub fn darkness_factor_data(&self) -> Option<&FactorData> {
-        self.darkness_factor.as_ref()
+        self.effects
+            .iter()
+            .find(|e| e.head.id == DARKNESS_EFFECT_ID)
+            .and_then(|e| e.factor.as_ref())
+    }
+
+    /// Accès de test au `FactorData` d'un maillon `hiddenEffect` de Darkness
+    /// (index 0 = premier caché).
+    pub fn hidden_darkness_factor_data(&self, index: usize) -> Option<&FactorData> {
+        let mut current = self
+            .effects
+            .iter()
+            .find(|e| e.head.id == DARKNESS_EFFECT_ID)
+            .and_then(|e| e.hidden.as_deref());
+        for _ in 0..index {
+            current = current.and_then(|c| c.hidden.as_deref());
+        }
+        current.and_then(|c| c.factor.as_ref())
     }
 
     /// `MobEffectUtil.addEffectToPlayersAround` : ajoute l'instance seulement si
@@ -1475,6 +1481,45 @@ mod tests {
         assert_eq!(effects.hidden_count("minecraft:speed"), 1);
         effects.tick();
         assert!(effects.get("minecraft:speed").is_none());
+    }
+
+    /// Le `FactorData` propre à un `hiddenEffect` de Darkness est sérialisé
+    /// dans le compound imbriqué et promu avec le maillon au relais.
+    #[test]
+    fn hidden_darkness_factor_data_conserve_et_promu() {
+        let mut effects = ActiveEffects::default();
+        effects.add(darkness_instance());
+        for _ in 0..30 {
+            effects.tick();
+        }
+        effects.add(effect(DARKNESS_EFFECT_ID, 1, 30));
+        assert_eq!(effects.hidden_count(DARKNESS_EFFECT_ID), 1);
+        assert!(effects.darkness_factor_data().is_some());
+        assert!(effects.hidden_darkness_factor_data(0).is_some());
+        let tag = effects.to_nbt();
+        let item = &tag.as_list().unwrap()[0];
+        let hidden = item.get("HiddenEffect").expect("HiddenEffect");
+        assert!(
+            hidden.get("FactorCalculationData").is_some(),
+            "rampe du maillon caché sérialisée"
+        );
+        let parsed = ActiveEffects::from_nbt(&tag);
+        assert_eq!(parsed, effects);
+        assert!(parsed.hidden_darkness_factor_data(0).is_some());
+
+        // Relais : la rampe du maillon caché (jamais avancée tant que cachée)
+        // devient la rampe visible et avance à partir de cet état.
+        let mut after = parsed;
+        for _ in 0..31 {
+            after.tick();
+        }
+        assert_eq!(after.get(DARKNESS_EFFECT_ID).map(|e| e.amplifier), Some(0));
+        let promoted = after.darkness_factor_data().expect("facteur promu");
+        assert!(
+            (promoted.factor_current() - 1.0 / 22.0).abs() < 1e-4,
+            "premier tick de la rampe promue : {}",
+            promoted.factor_current()
+        );
     }
 
     /// `FactorCalculationData` de Darkness : écrit dans `to_nbt` et relu par
