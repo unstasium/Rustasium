@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### Moteur worldgen : remplissage en lot, interpolateurs à la demande et aquifère sans divisions
+- **`world/chunk.rs`** : nouveau `Chunk::replace_states_from_slice` (même
+  table dense réutilisée par thread que `Chunk::from_states`) qui reconstruit
+  palette, indices 8/16 bits, compteurs de section et `light_stale` en une
+  passe ; `Chunk::set_state` ne relit plus filtre/émission de chaque état une
+  fois que `light_stale` est déjà vrai (worldgen, chargement, démolitions en
+  masse).
+- **`world/gen/chunk_gen.rs` (`fill_from_noise`)** : les états remplis sont
+  accumulés dans un tampon `thread_local` réutilisé puis écrits par
+  `replace_states_from_slice` (plus de `set_state` par voxel) ; les
+  interpolateurs `vein_toggle`/`vein_ridged` ne sont rafraîchis qu'aux blocs où
+  `OreVeinifier` les lit réellement (plage y `-60..=50`), le contexte de
+  position (`in_cell_*` + compteur d'interpolation) restant posé à chaque voxel
+  par `NoiseChunk::set_block_pos` ; repli `density` sans cache dense :
+  rafraîchissement explicite avant évaluation.
+- **`world/gen/noise_chunk.rs`** : `set_block_pos` / `refresh_interpolators`
+  (un seul passage y→x→z, mêmes `t` et mêmes opérations flottantes que
+  `update_for_y/x/z` conservés pour les colonnes de hauteur).
+- **`world/gen/aquifer.rs`** : divisions euclidiennes par 16 remplacées par
+  des décalages arithmétiques (`>> 4`) pour les grilles X/Z (exact pour négatifs
+  comme positifs), indexation `#[inline]` des fonctions chaudes.
+- **Mesure reproductible** (`bench_generation_chunk`, 8 chunks graine 42 hors
+  chargement du générateur, `--ignored --test-threads=1`) :
+  **14,03 ms/chunk → 13,27 ms/chunk** (×1,06), digest identique (`165`).
+- **Tests** : `world::gen::` (267 passés, 6 ignorés) dont
+  `tests_surface::parallel_generation_matches_serial` ; nouveau
+  `world::chunk::tests::replace_states_from_slice_equivaut_a_from_states`.
+
 ### Moteur : hachage rapide (`ChunkHasher`) des cartes chaudes du monde et du rendu
 - **`world/world.rs`** : nouveaux alias `ChunkValueMap<V>`, `ChunkSet` et
   `SectionValueMap<V>` (table `HashMap`/`HashSet` avec

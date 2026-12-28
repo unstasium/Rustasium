@@ -397,7 +397,9 @@ impl NoiseBasedAquifer {
 
     #[inline]
     fn grid_x(v: i32) -> i32 {
-        v.div_euclid(X_SPACING)
+        // X_SPACING = 16 : division euclidienne par une puissance de 2 = décalage
+        // arithmétique (comme `v >> 4` pour les négatifs).
+        v >> 4
     }
     #[inline]
     fn grid_y(v: i32) -> i32 {
@@ -405,10 +407,12 @@ impl NoiseBasedAquifer {
     }
     #[inline]
     fn grid_z(v: i32) -> i32 {
-        v.div_euclid(Z_SPACING)
+        // Z_SPACING = 16 (idem X).
+        v >> 4
     }
 
     /// `NoiseBasedAquifer.computeSubstance`.
+    #[inline]
     fn compute_substance_impl(&self, p: Point, density: f64) -> Option<u16> {
         let i = p.x;
         let j = p.y;
@@ -422,9 +426,9 @@ impl NoiseBasedAquifer {
             self.should_schedule_fluid_update.set(false);
             return Some(BLOCK_LAVA);
         }
-        let l = (i - 5).div_euclid(X_SPACING);
+        let l = (i - 5) >> 4;
         let i1 = (j + 1).div_euclid(Y_SPACING);
-        let j1 = (k - 5).div_euclid(Z_SPACING);
+        let j1 = (k - 5) >> 4;
         // Centres précalculés pour ce nœud de grille (aucun tirage/emprunt
         // par voxel), puis sélection des trois plus proches.
         let base = get_grid_index(
@@ -539,6 +543,7 @@ impl NoiseBasedAquifer {
     }
 
     /// `NoiseBasedAquifer.getAquiferStatus`.
+    #[inline]
     fn get_aquifer_status(&self, i: i32, j: i32, k: i32) -> FluidStatus {
         let l = Self::grid_x(i);
         let i1 = Self::grid_y(j);

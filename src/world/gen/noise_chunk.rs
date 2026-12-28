@@ -193,6 +193,7 @@ impl InterpolatorState {
     }
 
     /// `NoiseInterpolator.updateForY`.
+    #[inline]
     fn update_for_y(&self, t: f64) {
         self.value_xz00
             .set(lerp(t, self.noise000.get(), self.noise010.get()));
@@ -205,6 +206,7 @@ impl InterpolatorState {
     }
 
     /// `NoiseInterpolator.updateForX`.
+    #[inline]
     fn update_for_x(&self, t: f64) {
         self.value_z0
             .set(lerp(t, self.value_xz00.get(), self.value_xz10.get()));
@@ -213,6 +215,7 @@ impl InterpolatorState {
     }
 
     /// `NoiseInterpolator.updateForZ`.
+    #[inline]
     fn update_for_z(&self, t: f64) {
         self.value
             .set(lerp(t, self.value_z0.get(), self.value_z1.get()));
@@ -860,6 +863,40 @@ impl NoiseChunk {
     pub fn swap_slices(&mut self) {
         for interp in &self.interpolators {
             interp.swap_slices();
+        }
+    }
+
+    /// Fixe la position du voxel courant dans le contexte sans recalculer les
+    /// interpolateurs (`in_cell_*` + compteur d'interpolation, comme la partie
+    /// contexte de `updateForY/X/Z`). Utilisé par le remplissage de chunk :
+    /// l'aquifère et les caches lisent le contexte, mais les interpolateurs ne
+    /// servent qu'au filon de minerai (rafraîchis à la demande par
+    /// [`Self::refresh_interpolators`]).
+    #[inline]
+    pub fn set_block_pos(&mut self, x: i32, y: i32, z: i32) {
+        let ctx = &self.ctx;
+        ctx.in_cell_x.set(x - ctx.cell_start_block_x.get());
+        ctx.in_cell_y.set(y - ctx.cell_start_block_y.get());
+        ctx.in_cell_z.set(z - ctx.cell_start_block_z.get());
+        ctx.interpolation_counter
+            .set(ctx.interpolation_counter.get() + 1);
+    }
+
+    /// Recalcule les valeurs des interpolateurs pour la position courante du
+    /// contexte (`in_cell_x/y/z`) : équivalent de
+    /// `update_for_y` + `update_for_x` + `update_for_z`, en un seul passage.
+    #[inline]
+    pub fn refresh_interpolators(&mut self) {
+        if self.interpolators.is_empty() {
+            return;
+        }
+        let tx = self.ctx.in_cell_x.get() as f64 / self.cell_width as f64;
+        let ty = self.ctx.in_cell_y.get() as f64 / self.cell_height as f64;
+        let tz = self.ctx.in_cell_z.get() as f64 / self.cell_width as f64;
+        for interp in &self.interpolators {
+            interp.update_for_y(ty);
+            interp.update_for_x(tx);
+            interp.update_for_z(tz);
         }
     }
 

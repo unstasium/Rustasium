@@ -593,6 +593,138 @@ impl Chunk {
         })
     }
 
+    /// Remplace **tous** les états du chunk depuis un tableau d'index linéaire
+    /// (`Chunk::index`, longueur `VOXEL_COUNT`), en reconstruisant palette,
+    /// indices et compteurs de section en une seule passe.
+    ///
+    /// Utilisé par le remplissage worldgen initial (`fill_from_noise`) pour
+    /// éviter un `set_state` par voxel. L'ancien contenu est supposé être de
+    /// l'air (chunk neuf) : `light_stale` est recalculé comme si chaque case
+    /// non-air était écrite sur de l'air (`light_props_differ(0, state)`).
+    pub fn replace_states_from_slice(&mut self, states: &[u16]) {
+        assert_eq!(
+            states.len(),
+            VOXEL_COUNT,
+            "Chunk::replace_states_from_slice : {} états au lieu de {VOXEL_COUNT}",
+            states.len()
+        );
+        // Même table dense réutilisée par thread que `from_states`.
+        struct StateLookup {
+            slots: Vec<u32>,
+            generation: u16,
+        }
+        thread_local! {
+            static LOOKUP: std::cell::RefCell<StateLookup> = std::cell::RefCell::new(
+                StateLookup { slots: vec![0u32; 1 << 16], generation: 0 }
+            );
+        }
+        LOOKUP.with(|cell| {
+            let mut lookup = cell.borrow_mut();
+            let generation = if lookup.generation == u16::MAX {
+                lookup.slots.fill(0);
+                1u16
+            } else {
+                lookup.generation + 1
+            };
+            lookup.generation = generation;
+            let gen_tag = (generation as u32) << 16;
+            let slots = &mut lookup.slots;
+
+            let mut palette: Vec<u16> = Vec::with_capacity(32);
+            let mut palette_blocks: Vec<u16> = Vec::with_capacity(32);
+            palette.push(BLOCK_AIR);
+            palette_blocks.push(crate::world::block::block_of_state(BLOCK_AIR));
+            slots[BLOCK_AIR as usize] = gen_tag;
+            let mut indices = vec![0u8; VOXEL_COUNT];
+            let mut indices16: Option<Vec<u16>> = None;
+            let mut section_non_air = 0u32;
+            let mut section_non_air_counts = [0u16; 32];
+            let light_stale = self.light_stale
+                || states
+                    .iter()
+                    .any(|&s| s != 0 && light_props_differ(0, s));
+            for (sy, count) in section_non_air_counts
+                .iter_mut()
+                .enumerate()
+                .take(VOXEL_COUNT / 4096)
+            {
+                let base = sy * 4096;
+                let mut non_air = 0u16;
+                let mut any = false;
+                for i in base..base + 4096 {
+                    let state = states[i];
+                    if state == 0 {
+                        continue;
+                    }
+                    let mut entry = slots[state as usize];
+                    let idx = if entry >> 16 == generation as u32 {
+                        (entry & 0xFFFF) as u16
+                    } else {
+                        let idx = palette.len() as u16;
+                        palette.push(state);
+                        let block = crate::world::block::block_of_state(state);
+                        palette_blocks.push(block);
+                        entry = gen_tag | idx as u32;
+                        slots[state as usize] = entry;
+                        if indices16.is_none() && palette.len() > u8::MAX as usize + 1 {
+                            let mut v = vec![0u16; VOXEL_COUNT];
+                            for (slot, &old) in v.iter_mut().zip(indices[..i].iter()) {
+                                *slot = old as u16;
+                            }
+                            indices16 = Some(v);
+                            indices = Vec::new();
+                        }
+                        idx
+                    };
+                    if let Some(v) = indices16.as_mut() {
+                        v[i] = idx;
+                    } else {
+                        indices[i] = idx as u8;
+                    }
+                    if palette_blocks[idx as usize] != 0 {
+                        non_air = non_air.saturating_add(1);
+                        any = true;
+                    }
+                }
+                *count = non_air;
+                if any {
+                    section_non_air |= 1u32 << sy;
+                }
+            }
+            let use16 = indices16.is_some();
+            let (palette_index, palette_index16) = if use16 {
+                let table: PaletteIndex16 = palette
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &state)| (state, i as u16))
+                    .collect();
+                (PaletteIndex8::default(), table)
+            } else {
+                let table: PaletteIndex8 = palette
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &state)| (state, i as u8))
+                    .collect();
+                (table, PaletteIndex16::default())
+            };
+            self.palette = palette;
+            self.palette_blocks = palette_blocks;
+            self.palette_index = palette_index;
+            self.palette_index16 = palette_index16;
+            self.indices = indices;
+            self.indices16 = indices16;
+            self.section_non_air = section_non_air;
+            self.section_non_air_counts = section_non_air_counts;
+            self.rt_section_known = [0; 2];
+            self.rt_section_candidates = [0; 2];
+            self.rt_palette_len = usize::MAX;
+            self.rt_palette_found = 0;
+            self.light_stale = light_stale;
+            self.dirty = true;
+            self.cauldron_cache = None;
+        });
+    }
+
     /// Surcharge de biome d'une cellule quart **locale** (`qx`/`qz` dans
     /// `0..4`, `qy` dans `0..96`).
     #[inline]
@@ -958,7 +1090,11 @@ impl Chunk {
                 let section_bit = !(1u32 << sy);
                 self.rt_section_known[0] &= section_bit;
                 self.rt_section_known[1] &= section_bit;
-                if light_props_differ(old, state) {
+                // Dès que le chunk est marqué « lumière périmée », le recalcul
+                // complet à venir prendra tout en charge : inutile de relire
+                // filtre/émission de chaque état écrit (worldgen, chargement,
+                // démolition en masse) tant que `light_stale` reste vrai.
+                if !self.light_stale && light_props_differ(old, state) {
                     self.light_stale = true;
                 }
             }
@@ -2206,4 +2342,48 @@ mod tests {
             edits.as_secs_f64() * 1e9 / (iterations * 4096) as f64,
         );
     }
+
+    /// `replace_states_from_slice` reconstruit exactement les mêmes états,
+    /// compteurs de section et palette que `from_states` (y compris le
+    /// basculement 16 bits au-delà de 256 états distincts).
+    #[test]
+    fn replace_states_from_slice_equivaut_a_from_states() {
+        let mut states = vec![0u16; VOXEL_COUNT];
+        for (i, slot) in states.iter_mut().enumerate() {
+            if i % 7 == 0 {
+                continue;
+            }
+            let sy = i / 4096;
+            let local = i % 4096;
+            *slot = if i % 997 == 0 {
+                // Plus de 256 états distincts pour exercer le mode 16 bits.
+                (300 + (i % 400)) as u16
+            } else {
+                (1 + sy * 3 + (local % 5)) as u16
+            };
+        }
+        let reference = Chunk::from_states(0, 0, &states);
+        let mut chunk = Chunk::new(0, 0);
+        chunk.replace_states_from_slice(&states);
+        assert_eq!(chunk.non_air_count(), reference.non_air_count());
+        for sy in 0..(VOXEL_COUNT / 4096) {
+            assert_eq!(chunk.section_is_empty(sy), reference.section_is_empty(sy), "section {sy}");
+        }
+        for i in 0..VOXEL_COUNT {
+            let x = i % 16;
+            let z = (i / 16) % 16;
+            let y = i / 256;
+            assert_eq!(chunk.get_state(x, y, z), states[i], "voxel {i}");
+            assert_eq!(chunk.get_block(x, y, z), reference.get_block(x, y, z), "bloc {i}");
+        }
+        // Même indicateur de lumière périmée que la construction de référence.
+        assert_eq!(chunk.light_stale, reference.light_stale);
+        let air = vec![0u16; VOXEL_COUNT];
+        chunk.replace_states_from_slice(&air);
+        assert_eq!(chunk.non_air_count(), 0);
+        for sy in 0..(VOXEL_COUNT / 4096) {
+            assert!(chunk.section_is_empty(sy));
+        }
+    }
+
 }

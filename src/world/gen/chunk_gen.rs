@@ -1236,6 +1236,21 @@ impl OverworldGenerator {
         let cell_width = nc.cell_width;
         let cell_height = nc.cell_height;
         let cells_xz = 16 / cell_width;
+        // Tampon réutilisé par thread : le remplissage accumule les états
+        // (0 = air) puis `Chunk::replace_states_from_slice` reconstruit palette,
+        // indices et compteurs de section en une passe (évite un `set_state`
+        // par voxel). `y` est l'index local moteur.
+        thread_local! {
+            static FILL_SCRATCH: std::cell::RefCell<Vec<u16>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let voxel_count = CHUNK_SIZE_X * CHUNK_SIZE_Y * CHUNK_SIZE_Z;
+        let mut states = FILL_SCRATCH.with(|cell| {
+            let mut v = cell.take();
+            v.clear();
+            v.resize(voxel_count, 0);
+            v
+        });
 
         nc.initialize_for_first_cell_x();
         for k1 in 0..cells_xz {
@@ -1250,16 +1265,14 @@ impl OverworldGenerator {
                     let density_values = density_cache.as_ref().map(|c| c.borrow_values());
                     for k2 in (0..cell_height).rev() {
                         let block_y = (nc.cell_noise_min_y + j2) * cell_height + k2;
-                        nc.update_for_y(block_y, k2 as f64 / cell_height as f64);
                         let ly = (block_y - self.settings.min_y) as usize;
                         for k3 in 0..cell_width {
                             let block_x = min_block_x + k1 * cell_width + k3;
                             let lx = (block_x - min_block_x) as usize;
-                            nc.update_for_x(block_x, k3 as f64 / cell_width as f64);
                             for j4 in 0..cell_width {
                                 let block_z = min_block_z + l1 * cell_width + j4;
                                 let lz = (block_z - min_block_z) as usize;
-                                nc.update_for_z(block_z, j4 as f64 / cell_width as f64);
+                                nc.set_block_pos(block_x, block_y, block_z);
                                 let p = crate::world::gen::density::Point {
                                     x: block_x,
                                     y: block_y,
@@ -1272,7 +1285,10 @@ impl OverworldGenerator {
                                             + j4) as usize;
                                         values[idx]
                                     }
-                                    None => nc.density.compute_ctx(p, true),
+                                    None => {
+                                        nc.refresh_interpolators();
+                                        nc.density.compute_ctx(p, true)
+                                    }
                                 };
                                 // IDs de **blocs** (aquifère/filons), convertis en
                                 // états par défaut à l'écriture.
@@ -1282,13 +1298,31 @@ impl OverworldGenerator {
                                 // faux, sans autre effet) → seul le filon de
                                 // minerai est consulté, sans dispatch dynamique
                                 // ni sélection d'aquifère.
+                                // Seule la plage de `OreVeinifier` lit les
+                                // interpolateurs (vein_toggle/vein_ridged) ;
+                                // hors plage `compute` renvoie `None` sans les
+                                // lire.
+                                let vein_y = (-60..=50).contains(&block_y)
+                                    && nc.ore_veinifier.is_some();
                                 let block = if density > 0.0 {
+                                    if vein_y {
+                                        nc.refresh_interpolators();
+                                    }
                                     nc.ore_veinifier
                                         .as_ref()
                                         .and_then(|veins| veins.compute(p))
                                         .unwrap_or(self.default_block)
+                                } else if let Some(substance) =
+                                    nc.aquifer.compute_substance(p, density)
+                                {
+                                    substance
                                 } else {
-                                    nc.state_from_density(p, density)
+                                    if vein_y {
+                                        nc.refresh_interpolators();
+                                    }
+                                    nc.ore_veinifier
+                                        .as_ref()
+                                        .and_then(|veins| veins.compute(p))
                                         .unwrap_or(self.default_block)
                                 };
                                 let block =
@@ -1298,7 +1332,8 @@ impl OverworldGenerator {
                                     // chunk couvre min_y..min_y+height : -64..320
                                     // pour l'Overworld, 0..128 pour le Nether).
                                     let state = default_state(block);
-                                    chunk.set_state(lx, ly, lz, state);
+                                    states[(ly * CHUNK_SIZE_X + lz) * CHUNK_SIZE_X + lx] =
+                                        state;
                                 }
                             }
                         }
@@ -1308,6 +1343,9 @@ impl OverworldGenerator {
             nc.swap_slices();
         }
         nc.stop_interpolation();
+        chunk.replace_states_from_slice(&states);
+        states.clear();
+        FILL_SCRATCH.with(|cell| *cell.borrow_mut() = states);
     }
 
     /// Fabrique positionnelle d'un gradient vertical

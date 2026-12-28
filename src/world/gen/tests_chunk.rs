@@ -940,3 +940,33 @@ fn aquifer_nearest_centers_match_java_reference() {
         }
     }
 }
+
+/// **Mesure reproductible** (`#[ignore]`) : coût de la génération complète
+/// d'un chunk (NOISE + SURFACE + CARVERS + structures) hors chargement du
+/// générateur. 8 chunks distincts, graine 42.
+/// `cargo test --bin minecraft_rs --profile test bench_generation_chunk -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn bench_generation_chunk() {
+    let gen = generator(SEED);
+    // Échauffement (caches paresseux, structures).
+    let mut warm = Chunk::new(0, 0);
+    gen.generate_chunk(&mut warm);
+    let coords = [(1, 0), (0, 1), (1, 1), (2, 0), (0, 2), (2, 2), (-1, 1), (1, -1)];
+    let mut total = std::time::Duration::ZERO;
+    let mut digest = 0u64;
+    for (cx, cz) in coords {
+        let mut chunk = Chunk::new(cx, cz);
+        let t = Instant::now();
+        gen.generate_chunk(&mut chunk);
+        total += t.elapsed();
+        digest = digest.wrapping_add(u64::from(chunk.get_state(8, 100, 8)));
+    }
+    let ms = total.as_secs_f64() * 1000.0;
+    println!(
+        "[GEN-BENCH] {} chunks en {:.2} ms ({:.2} ms/chunk), digest={digest}",
+        coords.len(),
+        ms,
+        ms / coords.len() as f64
+    );
+}
