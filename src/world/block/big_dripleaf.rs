@@ -24,7 +24,11 @@
 //   - `performBonemeal` : pousse une tige + une feuille au-dessus si
 //     remplaçable (le câblage os en poudre passe par `dispenser`/`app`) ;
 //   - `updateShape` : support perdu (DOWN) → air, voisin au-dessus identique →
-//     `big_dripleaf_stem` (déjà porté par `world/gen/shape_update.rs`).
+//     `big_dripleaf_stem` (déjà porté par `world/gen/shape_update.rs`) ;
+//   - `BigDripleafStemBlock` : `canSurvive` (support `stem`/`#big_dripleaf_placeable`
+//     dessous, `stem`/`big_dripleaf` au-dessus), `updateShape` → tick planifié
+//     à 1 tick si faux, `tick` → destruction (`edit_world` sans butin, écart
+//     documenté identique à `coral`/`sapling`).
 //
 // Écarts documentés :
 //   - `Mth.randomBetween` utilise le PRNG xorshift du moteur
@@ -60,6 +64,30 @@ pub fn can_entity_tilt(pos: Pos, on_ground: bool, entity_y: f32) -> bool {
 pub fn is_big_dripleaf(block: u16) -> bool {
     crate::world::block::is_installed()
         && crate::minecraft_data::block_name(block) == "big_dripleaf"
+}
+
+/// Vrai si `block` est la tige `big_dripleaf_stem`.
+pub fn is_big_dripleaf_stem(block: u16) -> bool {
+    crate::world::block::is_installed()
+        && crate::minecraft_data::block_name(block) == "big_dripleaf_stem"
+}
+
+/// `BlockTags.BIG_DRIPLEAF_PLACEABLE` : `#dirt`, `farmland`, `clay`,
+/// `moss_block` (`VanillaBlockTagsProvider`).
+fn big_dripleaf_placeable(block: u16) -> bool {
+    let name = crate::minecraft_data::block_name(block);
+    crate::world::gen::tags::is_in_tag("minecraft:dirt", block)
+        || matches!(name, "farmland" | "clay" | "moss_block")
+}
+
+/// `BigDripleafStemBlock.canSurvive` : support `stem` ou placeable dessous,
+/// et `stem`/`big_dripleaf` au-dessus.
+pub fn stem_can_survive(world: &World, pos: Pos) -> bool {
+    let below = block_of_state(world.get_state_world(pos.0, pos.1 - 1, pos.2));
+    let above = block_of_state(world.get_state_world(pos.0, pos.1 + 1, pos.2));
+    let below_ok = is_big_dripleaf_stem(below) || big_dripleaf_placeable(below);
+    let above_ok = is_big_dripleaf_stem(above) || is_big_dripleaf(above);
+    below_ok && above_ok
 }
 
 fn tilt_of(state: u16) -> &'static str {
@@ -190,7 +218,19 @@ pub fn scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         return dirty;
     }
     let state = world.get_state_world(pos.0, pos.1, pos.2);
-    if !is_big_dripleaf(block_of_state(state)) {
+    let block = block_of_state(state);
+    if is_big_dripleaf_stem(block) {
+        if !stem_can_survive(world, pos) {
+            crate::world::block::edit_world(
+                world,
+                pos,
+                crate::world::chunk::BLOCK_AIR,
+                &mut dirty,
+            );
+        }
+        return dirty;
+    }
+    if !is_big_dripleaf(block) {
         return dirty;
     }
     let mut rng = world.random_tick_rng;
@@ -232,7 +272,14 @@ pub fn scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
 pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     let mut dirty = Vec::new();
     let state = world.get_state_world(pos.0, pos.1, pos.2);
-    if !is_big_dripleaf(block_of_state(state)) {
+    let block = block_of_state(state);
+    if is_big_dripleaf_stem(block) {
+        if !stem_can_survive(world, pos) {
+            world.schedule_block_tick(pos, block, 1, TickPriority::Normal);
+        }
+        return dirty;
+    }
+    if !is_big_dripleaf(block) {
         return dirty;
     }
     if !crate::world::block_entity::skull::has_neighbor_signal(world, pos) {
@@ -493,4 +540,32 @@ mod tests {
             .all(|(_, ev, src)| *ev == GameEvent::BlockChange
                 && *src == [8.5, 300.5, 8.5]));
     }
+    #[test]
+    fn tige_support_perdu_tick_planifie_et_destruction() {
+        data();
+        let stem = id("big_dripleaf_stem");
+        let leaf = id("big_dripleaf");
+        let dirt = id("dirt");
+        let mut w = crate::world::world::World::with_seed(13);
+        w.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(std::sync::Mutex::new(
+                crate::world::chunk::Chunk::new(0, 0),
+            )),
+        );
+        w.set_state_world_no_update(8, 299, 8, crate::world::block::default_state(dirt));
+        w.set_state_world_no_update(8, 300, 8, crate::world::block::default_state(stem));
+        w.set_state_world_no_update(8, 301, 8, crate::world::block::default_state(leaf));
+        assert!(stem_can_survive(&w, (8, 300, 8)));
+        // Support supérieur retiré (le voisin notifie la tige) : tick à 1.
+        w.set_state_world_no_update(8, 301, 8, crate::world::chunk::BLOCK_AIR);
+        assert!(!stem_can_survive(&w, (8, 300, 8)));
+        assert!(w.ticks.is_empty());
+        neighbor_update(&mut w, (8, 300, 8));
+        assert_eq!(w.ticks.len(), 1, "tick de support planifié");
+        let dirty = scheduled_tick(&mut w, (8, 300, 8));
+        assert!(!dirty.is_empty());
+        assert!(crate::world::block::is_air_state(w.get_state_world(8, 300, 8)));
+    }
+
 }

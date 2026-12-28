@@ -584,7 +584,24 @@ pub struct Boat {
     /// `Boat.paddlePositions[0/1]` (radians, avance de π/8 par tick quand la
     /// rame correspondante est active, sinon remis à 0).
     pub paddle_positions: [f32; 2],
+    /// `Boat.bubbleTime` (0..=60) : compte à rebours déclenché par une colonne
+    /// de bulles au-dessus (`Boat.tickBubbleColumn`).
+    pub bubble_time: i32,
+    /// `Boat.isAboveBubbleColumn` : la coque est dans une colonne de bulles
+    /// au tick courant (remis à faux par `tickBubbleColumn`).
+    pub is_above_bubble_column: bool,
+    /// `Boat.bubbleColumnDirectionIsDown` : sens de la colonne courante
+    /// (`drag=true` du magma → descente, sinon montée).
+    pub bubble_column_direction_is_down: bool,
+    /// `Boat.bubbleMultiplier` / `bubbleAngle` / `bubbleAngleO` : état visuel
+    /// d'oscillation de la coque dans une colonne de bulles.
+    pub bubble_multiplier: f32,
+    pub bubble_angle: f32,
+    pub bubble_angle_o: f32,
 }
+
+/// Identifiant de passager du joueur local (`Boat` : `hasPassenger(Player)`).
+pub const PLAYER_PASSENGER_ID: PassengerId = 0;
 
 impl Boat {
     pub fn new(kind: BoatKind, position: Vector3<f32>) -> Self {
@@ -613,6 +630,12 @@ impl Boat {
             hurt_dir: 1,
             damage: 0.0,
             paddle_positions: [0.0, 0.0],
+            bubble_time: 0,
+            is_above_bubble_column: false,
+            bubble_column_direction_is_down: false,
+            bubble_multiplier: 0.0,
+            bubble_angle: 0.0,
+            bubble_angle_o: 0.0,
         }
     }
 
@@ -1070,6 +1093,9 @@ impl Boat {
         self.velocity.y = self.velocity.y.clamp(-4.0, 4.0);
         self.position += self.velocity;
         self.snap_to_ground(world, &mut events);
+        // `Boat.tickBubbleColumn` (serveur + état visuel) puis rames, puis
+        // `checkInsideBlocks` (détection pour le tick suivant).
+        self.tick_bubble_column(world, &mut events);
         // `Boat.tick` (l.301-318) : avance de π/8 les rames actives.
         for seat in 0..2 {
             if self.paddle_state[seat] {
@@ -1078,6 +1104,7 @@ impl Boat {
                 self.paddle_positions[seat] = 0.0;
             }
         }
+        self.scan_bubble_columns(world);
         // `Entity.checkFallDamage` : `lastYd = deltaMovement.y` (après `move`).
         self.last_yd = self.velocity.y as f64;
 
@@ -1088,6 +1115,91 @@ impl Boat {
             });
         }
         events
+    }
+
+    /// `Boat.onAboveBubbleCol(dragDown)` : mémorise le sens de la colonne et
+    /// arme `bubbleTime` à 60 s'il était nul (pas de particules/sons locaux
+    /// ici, côté rendu/audio).
+    pub fn on_above_bubble_column(&mut self, drag_down: bool) {
+        self.is_above_bubble_column = true;
+        self.bubble_column_direction_is_down = drag_down;
+        if self.bubble_time == 0 {
+            self.bubble_time = 60;
+        }
+    }
+
+    /// Éjecte tous les passagers et pousse un événement par siège libéré.
+    fn eject_all_passengers(&mut self, events: &mut Vec<VehicleEvent>) {
+        for seat in &mut self.passengers {
+            if let Some(passenger) = seat.take() {
+                events.push(VehicleEvent::Eject { passenger });
+            }
+        }
+    }
+
+    /// `Boat.tickBubbleColumn` : partie visuelle (formule exacte sur l'horloge
+    /// du monde) puis partie serveur (décompte 60 ticks, poussée de −0,7 avec
+    /// éjection des passagers ou +2,7/+0,6 selon la présence d'un joueur).
+    fn tick_bubble_column(&mut self, world: &World, events: &mut Vec<VehicleEvent>) {
+        // Branche cliente (horloge `level.getGameTime()`).
+        if self.bubble_time > 0 {
+            self.bubble_multiplier += 0.05;
+        } else {
+            self.bubble_multiplier -= 0.1;
+        }
+        self.bubble_multiplier = self.bubble_multiplier.clamp(0.0, 1.0);
+        self.bubble_angle_o = self.bubble_angle;
+        let game_time = world.ticks.now() as f32;
+        self.bubble_angle = 10.0 * (0.5 * game_time).sin() * self.bubble_multiplier;
+
+        // Branche serveur.
+        if !self.is_above_bubble_column {
+            self.bubble_time = 0;
+        }
+        let k = self.bubble_time;
+        if k > 0 {
+            let k = k - 1;
+            self.bubble_time = k;
+            let j = 60 - k - 1;
+            if j > 0 && k == 0 {
+                self.bubble_time = 0;
+                if self.bubble_column_direction_is_down {
+                    self.velocity.y -= 0.7;
+                    self.eject_all_passengers(events);
+                } else {
+                    let has_player = self.passengers.contains(&Some(PLAYER_PASSENGER_ID));
+                    self.velocity.y = if has_player { 2.7 } else { 0.6 };
+                }
+            }
+            self.is_above_bubble_column = false;
+        }
+    }
+
+    /// `Entity.checkInsideBlocks` pour la coque : chaque `bubble_column`
+    /// intersectée appelle `onAboveBubbleCol(drag)`.
+    fn scan_bubble_columns(&mut self, world: &World) {
+        let aabb = self.aabb();
+        let min = (
+            (aabb[0] as f64 + 1.0e-7).floor() as i32,
+            (aabb[1] as f64 + 1.0e-7).floor() as i32,
+            (aabb[2] as f64 + 1.0e-7).floor() as i32,
+        );
+        let max = (
+            (aabb[3] as f64 - 1.0e-7).floor() as i32,
+            (aabb[4] as f64 - 1.0e-7).floor() as i32,
+            (aabb[5] as f64 - 1.0e-7).floor() as i32,
+        );
+        for x in min.0..=max.0 {
+            for y in min.1..=max.1 {
+                for z in min.2..=max.2 {
+                    if let Some((drag_down, _)) =
+                        crate::world::block::bubble_column::effect_at(world, x, y, z)
+                    {
+                        self.on_above_bubble_column(drag_down);
+                    }
+                }
+            }
+        }
     }
 
     /// Empêche la coque de traverser le bloc de support sur terre. Dans l'eau,
@@ -2495,4 +2607,50 @@ mod tests {
             wet.velocity.x
         );
     }
+    /// `Boat.tickBubbleColumn` : décompte 60 ticks, poussée +0,6 (sans joueur),
+    /// +2,7 (avec joueur) et −0,7 avec éjection des passagers pour `drag=true`.
+    #[test]
+    fn boat_colonne_de_bulles_decompte_et_poussee() {
+        let world = empty_world();
+        let mut boat = Boat::new(BoatKind::Oak, Vector3::new(0.5, 70.0, 0.5));
+        for _ in 0..60 {
+            boat.on_above_bubble_column(false);
+            let mut events = Vec::new();
+            boat.tick_bubble_column(&world, &mut events);
+            assert!(events.is_empty(), "pas d'éjection en montée");
+        }
+        assert_eq!(boat.bubble_time, 0);
+        assert!((boat.velocity.y - 0.6).abs() < 1e-5, "poussée 0,6 ({})", boat.velocity.y);
+        let mut boat = Boat::new(BoatKind::Oak, Vector3::new(0.5, 70.0, 0.5));
+        boat.add_passenger(PLAYER_PASSENGER_ID);
+        for _ in 0..60 {
+            boat.on_above_bubble_column(false);
+            let mut events = Vec::new();
+            boat.tick_bubble_column(&world, &mut events);
+        }
+        assert!((boat.velocity.y - 2.7).abs() < 1e-5, "poussée joueur 2,7 ({})", boat.velocity.y);
+        let mut boat = Boat::new(BoatKind::Oak, Vector3::new(0.5, 70.0, 0.5));
+        boat.add_passenger(PLAYER_PASSENGER_ID);
+        let mut ejected = false;
+        for _ in 0..60 {
+            boat.on_above_bubble_column(true);
+            let mut events = Vec::new();
+            boat.tick_bubble_column(&world, &mut events);
+            if events.iter().any(|e| matches!(e, VehicleEvent::Eject { passenger: 0 })) {
+                ejected = true;
+            }
+        }
+        assert!((boat.velocity.y + 0.7).abs() < 1e-5, "poussée −0,7 ({})", boat.velocity.y);
+        assert!(ejected, "les passagers sont éjectés");
+        assert_eq!(boat.passenger_count(), 0);
+        let mut boat = Boat::new(BoatKind::Oak, Vector3::new(0.5, 70.0, 0.5));
+        boat.on_above_bubble_column(false);
+        let mut events = Vec::new();
+        boat.tick_bubble_column(&world, &mut events);
+        assert!(boat.bubble_time > 0);
+        let mut events = Vec::new();
+        boat.tick_bubble_column(&world, &mut events);
+        assert_eq!(boat.bubble_time, 0);
+    }
+
 }

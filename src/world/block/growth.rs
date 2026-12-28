@@ -57,7 +57,7 @@ use crate::entity::{rand01, rand_int};
 use crate::world::chunk::{Chunk, CHUNK_SIZE_Y};
 use crate::world::fluid::{fluid_of_state, FluidKind};
 use crate::world::gen::tags;
-use crate::world::tick::Pos;
+use crate::world::tick::{Pos, TickPriority};
 use crate::world::chunk::Face;
 use crate::world::world::{ChunkKey, World};
 
@@ -246,6 +246,87 @@ pub fn random_tick(world: &mut World, pos: Pos, state: u16, rng: &mut u32) -> Ve
     let mut dirty: Vec<ChunkKey> = Vec::new();
     for update in updates {
         edit_world(world, update.pos, update.state, &mut dirty);
+    }
+    dirty
+}
+
+/// `canSurvive` des plantes hautes à tick de support différé (canne à sucre,
+/// cactus, bambou) : les règles pures de croissance réutilisées telles
+/// quelles (`SugarCaneBlock.canSurvive`, `CactusBlock.canSurvive`,
+/// `BambooStalkBlock.canSurvive`).
+pub fn can_survive(world: &World, pos: Pos, state: u16) -> bool {
+    match crate::minecraft_data::block_name(block_of_state(state)) {
+        "sugar_cane" => sugar_cane_can_survive(world, pos),
+        "cactus" => cactus_can_survive(world, pos),
+        "bamboo" => tags::is_in_tag(
+            "minecraft:bamboo_plantable_on",
+            block_of_state(world.get_state_world(pos.0, pos.1 - 1, pos.2)),
+        ),
+        _ => true,
+    }
+}
+
+/// Vrai pour les blocs dont le `tick` planifié détruit la plante si
+/// `canSurvive` est faux (`SugarCaneBlock`, `CactusBlock`, `BambooStalkBlock`).
+pub fn has_support_tick(block: u16) -> bool {
+    super::is_installed()
+        && matches!(
+            crate::minecraft_data::block_name(block),
+            "sugar_cane" | "cactus" | "bamboo"
+        )
+}
+
+/// `Block.tick` des plantes hautes : `destroyBlock(pos, true)` si
+/// `canSurvive` est faux. Écart documenté (comme `coral`/`sapling`) : la casse
+/// retire le bloc sans émettre son butin (`edit_world`).
+pub fn scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let mut dirty = Vec::new();
+    if !super::is_installed() {
+        return dirty;
+    }
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    if !has_support_tick(block_of_state(state)) {
+        return dirty;
+    }
+    if !can_survive(world, pos, state) {
+        edit_world(world, pos, crate::world::chunk::BLOCK_AIR, &mut dirty);
+    }
+    dirty
+}
+
+/// `updateShape` des plantes hautes : planifie un tick à 1 tick si le support
+/// est perdu ; pour le bambou, `neighborState(UP).AGE > AGE` fait cycler
+/// `AGE` (`BambooStalkBlock.updateShape`).
+pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let mut dirty = Vec::new();
+    if !super::is_installed() {
+        return dirty;
+    }
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    let block = block_of_state(state);
+    if !has_support_tick(block) {
+        return dirty;
+    }
+    if !can_survive(world, pos, state) {
+        world.schedule_block_tick(pos, block, 1, TickPriority::Normal);
+        return dirty;
+    }
+    if crate::minecraft_data::block_name(block) == "bamboo" {
+        let above = world.get_state_world(pos.0, pos.1 + 1, pos.2);
+        if crate::minecraft_data::block_name(block_of_state(above)) == "bamboo" {
+            let age = property(state, "age").and_then(|v| v.parse::<u8>().ok());
+            let age_above = property(above, "age").and_then(|v| v.parse::<u8>().ok());
+            if let (Some(age), Some(age_above)) = (age, age_above) {
+                if age_above > age {
+                    let next_age = if age == 0 { "1" } else { "0" };
+                    if let Some(next) = state_with_over(state, &[("age", next_age)]) {
+                        if world.set_state_world_no_update(pos.0, pos.1, pos.2, next) {
+                            dirty.push(crate::world::tick::chunk_key_of(pos));
+                        }
+                    }
+                }
+            }
+        }
     }
     dirty
 }
@@ -1835,4 +1916,55 @@ mod tests {
         let _ = cave_vines_scheduled_tick(&mut w, (2, 9, 2));
         assert_eq!(w.get_state_world(2, 9, 2), 0, "liane détruite");
     }
+    #[test]
+    fn support_differe_des_plantes_hautes() {
+        data();
+        // Canne à sucre sans eau/sable : tick planifié puis destruction.
+        let mut w = World::with_seed(8);
+        w.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(std::sync::Mutex::new(Chunk::new(0, 0))),
+        );
+        let cane = state("sugar_cane");
+        w.set_state_world_no_update(8, 300, 8, cane);
+        assert!(!can_survive(&w, (8, 300, 8), cane));
+        neighbor_update(&mut w, (8, 300, 8));
+        assert_eq!(w.ticks.len(), 1, "tick de support à 1 tick");
+        let dirty = scheduled_tick(&mut w, (8, 300, 8));
+        assert!(!dirty.is_empty());
+        assert!(is_air_state(w.get_state_world(8, 300, 8)));
+        // Cactus sur sable : survit ; sans support : détruit.
+        let cactus = state("cactus");
+        let sand = id("sand");
+        w.set_state_world_no_update(8, 299, 8, default_state(sand));
+        w.set_state_world_no_update(8, 300, 8, cactus);
+        assert!(can_survive(&w, (8, 300, 8), cactus));
+        w.set_state_world_no_update(8, 299, 8, BLOCK_STONE);
+        neighbor_update(&mut w, (8, 300, 8));
+        let _ = scheduled_tick(&mut w, (8, 300, 8));
+        assert!(is_air_state(w.get_state_world(8, 300, 8)));
+        // Bambou : support perdu → tick ; voisin au-dessus d'âge supérieur →
+        // cycle de `AGE` (0 → 1).
+        let bamboo = state("bamboo");
+        w.set_state_world_no_update(8, 298, 8, default_state(id("dirt")));
+        w.set_state_world_no_update(8, 299, 8, bamboo);
+        w.set_state_world_no_update(8, 300, 8, bamboo);
+        w.set_state_world_no_update(
+            8,
+            300,
+            8,
+            state_with(id("bamboo"), &[("age", "1")]).unwrap(),
+        );
+        let _ = neighbor_update(&mut w, (8, 299, 8));
+        assert_eq!(
+            property(w.get_state_world(8, 299, 8), "age"),
+            Some("1"),
+            "bambou : age cyclé"
+        );
+        w.set_state_world_no_update(8, 298, 8, BLOCK_STONE);
+        neighbor_update(&mut w, (8, 299, 8));
+        let _ = scheduled_tick(&mut w, (8, 299, 8));
+        assert!(is_air_state(w.get_state_world(8, 299, 8)));
+    }
+
 }

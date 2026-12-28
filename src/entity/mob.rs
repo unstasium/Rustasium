@@ -5660,7 +5660,8 @@ fn world_pos_in_water(world: &World, pos: Vector3<f32>, height: f32) -> bool {
     let z = pos.z.floor() as i32;
     let feet = world.get_state_world(x, pos.y.floor() as i32, z);
     let mid = world.get_state_world(x, (pos.y + height * 0.5).floor() as i32, z);
-    state_is_water(feet) || state_is_water(mid)
+    crate::world::block::bubble_column::is_water_or_bubble_state(feet)
+        || crate::world::block::bubble_column::is_water_or_bubble_state(mid)
 }
 
 /// Nom court (`sans minecraft:`) d'un bloc.
@@ -9240,7 +9241,8 @@ impl Mob {
         let feet = world.get_state_world(x, self.position.y.floor() as i32, z);
         let mid =
             world.get_state_world(x, (self.position.y + self.height() * 0.5).floor() as i32, z);
-        state_is_water(feet) || state_is_water(mid)
+        crate::world::block::bubble_column::is_water_or_bubble_state(feet)
+            || crate::world::block::bubble_column::is_water_or_bubble_state(mid)
     }
 
     /// Vrai si le mob est dans la lave (pieds ou mi-hauteur) — utilisé par
@@ -31115,8 +31117,10 @@ impl Mob {
     /// ≥ 0,003 → 1,0 dégât `sweet_berry_bush`, sans condition d'accroupissement
     /// en 1.20.1), et `PowderSnowBlock.entityInside` (facteur 0,9/1,5/0,9 si
     /// le bloc aux pieds est de la poudreuse ; `isInPowderSnow = true` ;
-    /// destruction si en feu + `mobGriefing` ; extinction du feu). Le dernier
-    /// `makeStuckInBlock` rencontré (ordre x, y, z) écrase le précédent.
+    /// destruction si en feu + `mobGriefing` ; extinction du feu), et
+    /// `BubbleColumnBlock.entityInside` (`onAboveBubbleCol`/`onInsideBubbleColumn`,
+    /// remise à zéro de `fall_distance`). Le dernier `makeStuckInBlock`
+    /// rencontré (ordre x, y, z) écrase le précédent.
     fn refresh_inside_blocks(&mut self, world: &World) {
         let aabb = self.aabb();
         let feet = (
@@ -31138,6 +31142,7 @@ impl Mob {
         let mut in_powder = false;
         let mut cactus = false;
         let mut sweet_berry_aged = false;
+        let mut bubble_reset_fall = false;
         let mut breaks = Vec::new();
         for x in x0..=x1 {
             for y in y0..=y1 {
@@ -31146,6 +31151,20 @@ impl Mob {
                     let name = crate::minecraft_data::block_name(
                         crate::world::block::block_of_state(state),
                     );
+                    // `BubbleColumnBlock.entityInside` : poussée verticale
+                    // (`onAboveBubbleCol` / `onInsideBubbleColumn`) dans l'ordre
+                    // de balayage x, y, z.
+                    if let Some((drag_down, above_is_air)) =
+                        crate::world::block::bubble_column::effect_at(world, x, y, z)
+                    {
+                        if crate::world::block::bubble_column::apply_entity_inside(
+                            drag_down,
+                            above_is_air,
+                            &mut self.velocity,
+                        ) {
+                            bubble_reset_fall = true;
+                        }
+                    }
                     if let Some(factor) =
                         crate::world::block::environment::stuck_multiplier_for_state(
                             state,
@@ -31180,6 +31199,9 @@ impl Mob {
                     }
                 }
             }
+        }
+        if bubble_reset_fall {
+            self.fall_distance = 0.0;
         }
         self.stuck_speed_multiplier =
             stuck.unwrap_or_else(|| Vector3::new(0.0, 0.0, 0.0));

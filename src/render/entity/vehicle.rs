@@ -30,10 +30,12 @@
 //     `(id·493286711)²…` : aucun décalage n'est appliqué (au lieu d'une gigue
 //     inventée pour l'id 0) ;
 //   - `Minecart` n'a pas d'état de bulle ni de rame ; `Boat` alimente
-//     désormais `hurt_time`/`hurt_dir`/`damage`/`paddle_state` et
-//     `paddle_positions` depuis sa simulation ;
+//     désormais `hurt_time`/`hurt_dir`/`damage`/`paddle_state`,
+//     `paddle_positions` et l'angle de bulle depuis sa simulation ;
 //   - l'angle de bulle est appliqué autour d'un axe `(1,0,1)` **normalisé**
-//     (JOML reçoit l'axe non normalisé ; écart invisible, bulle rare) ;
+//     (JOML reçoit l'axe non normalisé ; écart invisible) ; il est alimenté
+//     par `Boat::tick` (`bubbleTime`/`bubbleMultiplier`, formule cliente
+//     Vanilla) et interpolé par `partial` ;
 //   - le bloc de display est rendu par le modèle de bloc résolu
 //     (`code_model` pour le coffre, `block_model` pour l'entonnoir) ou par un
 //     cube plein (fourneau, TNT, spawner, bloc de commande) exactement comme
@@ -95,7 +97,9 @@ pub struct BoatRenderData {
     pub hurt_dir: i32,
     /// `Boat.getDamage()`.
     pub damage: f32,
-    /// `Boat.getBubbleAngle(partial)` (degrés).
+    /// `Boat.getBubbleAngle(partial)` (degrés) : bornes d'interpolation
+    /// `bubbleAngleO` → `bubbleAngle`.
+    pub bubble_angle_o: f32,
     pub bubble_angle: f32,
 }
 
@@ -113,7 +117,8 @@ impl BoatRenderData {
             hurt_time: boat.hurt_time as f32,
             hurt_dir: boat.hurt_dir,
             damage: boat.damage,
-            bubble_angle: 0.0,
+            bubble_angle_o: boat.bubble_angle_o,
+            bubble_angle: boat.bubble_angle,
         }
     }
 
@@ -309,9 +314,11 @@ pub fn boat_transform(data: &BoatRenderData, partial: f32) -> Mat4 {
         let angle = (f * DEG).sin() * f * f1 / 10.0 * data.hurt_dir as f32;
         m = m * Matrix4::from_angle_x(Rad(angle * DEG));
     }
-    if data.bubble_angle.abs() > 1.0e-6 {
+    let bubble_angle =
+        data.bubble_angle_o + (data.bubble_angle - data.bubble_angle_o) * partial;
+    if bubble_angle.abs() > 1.0e-6 {
         let axis = Vector3::new(1.0, 0.0, 1.0).normalize();
-        m = m * Matrix4::from_axis_angle(axis, Rad(data.bubble_angle * DEG));
+        m = m * Matrix4::from_axis_angle(axis, Rad(bubble_angle * DEG));
     }
     m * Matrix4::from_nonuniform_scale(-1.0, -1.0, 1.0)
         * Matrix4::from_angle_y(Rad(90.0 * DEG))
@@ -999,6 +1006,7 @@ mod tests {
             hurt_time: 0.0,
             hurt_dir: 0,
             damage: 0.0,
+            bubble_angle_o: 0.0,
             bubble_angle: 0.0,
         }
     }

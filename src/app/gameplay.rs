@@ -7057,7 +7057,7 @@ impl App {
         let eye = player.eye_position();
         let aabb = player.aabb();
         let on_ground = player.on_ground;
-        let fall_distance = player.fall_distance;
+        let mut fall_distance = player.fall_distance;
         let invulnerable = self.game_mode.is_invulnerable();
         // Effets de statut (1.20.1) : Fire Resistance annule les dégâts
         // `IS_FIRE` ; Water Breathing/Conduit Power empêche la baisse d'air.
@@ -7088,6 +7088,7 @@ impl App {
         let mut wither_rose = false; // `WitherRoseBlock.entityInside`
         let mut campfire_burn: Option<f32> = None; // `CampfireBlock.entityInside`
         let mut big_dripleaf_cells: Vec<(i32, i32, i32)> = Vec::new();
+        let mut bubble_columns: Vec<(bool, bool)> = Vec::new(); // `BubbleColumnBlock.entityInside`
         let mut in_wall = false; // `Entity.isInWall` (boîte des yeux)
         let mut in_rain = false; // `Entity.isInRain`
         let mut cramming_total = 0usize; // `pushEntities` : entités poussables dans l'AABB
@@ -7118,7 +7119,20 @@ impl App {
                             in_water = true;
                         }
                         match name {
-                            "water" | "bubble_column" => in_water = true,
+                            "water" => in_water = true,
+                            "bubble_column" => {
+                                // `BubbleColumnBlock.entityInside` : le fluide
+                                // compte comme de l'eau (`isInWater`) et la
+                                // poussée verticale est appliquée après le scan.
+                                in_water = true;
+                                let drag = crate::world::block::property(state, "drag")
+                                    == Some("true");
+                                let above = world.get_state_world(x, y + 1, z);
+                                bubble_columns.push((
+                                    drag,
+                                    crate::world::block::is_air_state(above),
+                                ));
+                            }
                             "lava" => {
                                 in_lava = true;
                                 in_fire_or_lava = true;
@@ -7268,6 +7282,26 @@ impl App {
                         if mob.ai.riding.is_none() {
                             cramming_non_passengers += 1;
                         }
+                    }
+                }
+            }
+        }
+
+        // `BubbleColumnBlock.entityInside` → `Entity.onAboveBubbleCol` /
+        // `onInsideBubbleColumn` : poussée verticale (sens `drag`) dans l'ordre
+        // de balayage x/y/z, et remise à zéro de la distance de chute pour une
+        // case intérieure. Écart documenté : appliqué en fin de tick (comme
+        // les autres `entityInside` du moteur) au lieu de `Entity.move`.
+        if !bubble_columns.is_empty() {
+            if let Some(p) = self.player.as_mut() {
+                for (drag_down, above_is_air) in bubble_columns {
+                    if crate::world::block::bubble_column::apply_entity_inside(
+                        drag_down,
+                        above_is_air,
+                        &mut p.velocity,
+                    ) {
+                        p.fall_distance = 0.0;
+                        fall_distance = 0.0;
                     }
                 }
             }
@@ -9238,10 +9272,20 @@ impl App {
                     } else {
                         FluidKind::Lava
                     };
-                    if fluid_of_state(state) != Some(expected) || !state_is_source(state) {
-                        return false;
+                    // `BubbleColumnBlock.pickupBlock` : le bloc n'est pas un
+                    // fluide `level=0` mais expose l'eau source et se retire
+                    // entièrement (`setBlock(pos, AIR, 11)`).
+                    if crate::world::block::bubble_column::is_bubble_column_state(state) {
+                        if expected != FluidKind::Water {
+                            return false;
+                        }
+                        world.set_state_world(pos.0, pos.1, pos.2, BLOCK_AIR);
+                    } else {
+                        if fluid_of_state(state) != Some(expected) || !state_is_source(state) {
+                            return false;
+                        }
+                        world.set_state_world(pos.0, pos.1, pos.2, BLOCK_AIR);
                     }
-                    world.set_state_world(pos.0, pos.1, pos.2, BLOCK_AIR);
                 }
                 FluidSourceHit::Waterlogged => {
                     crate::world::block::waterlog::set_waterlogged(&mut world, pos, false);
@@ -14739,6 +14783,12 @@ impl App {
         // `CoralPlantBlock`/`CoralFanBlock`/`CoralWallFanBlock.onPlace` :
         // tick de mort planifié hors de l'eau.
         crate::world::block::coral::on_place(
+            world,
+            (place_x, place_y, place_z),
+            placement.block_id,
+        );
+        // `SoulSandBlock`/`MagmaBlock.onPlace` : tick de colonne à 20 ticks.
+        crate::world::block::bubble_column::on_place(
             world,
             (place_x, place_y, place_z),
             placement.block_id,
@@ -25291,6 +25341,95 @@ mod tests {
             res.player_health.health, 20.0,
             "Fire Resistance : magma annulé"
         );
+    }
+
+    /// **Colonnes de bulles** (`BubbleColumnBlock.entityInside`) : poussée
+    /// verticale dans l'AABB du joueur, remise à zéro de la chute pour une
+    /// case intérieure, `drag=true` (magma) descend.
+    #[test]
+    fn colonne_de_bulles_pousse_le_joueur_et_remet_la_chute_a_zero() {
+        use crate::world::block::bubble_column::{bubble_column_state, is_bubble_column_state};
+        // Montée à l'intérieur (colonnes 300/301, eau au-dessus en 302).
+        let mut app = env_app(300.0);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_state_world_no_update(8, 300, 8, bubble_column_state(false));
+            w.set_state_world_no_update(8, 301, 8, bubble_column_state(false));
+            w.set_state_world_no_update(8, 302, 8, crate::world::fluid::fluid_source_state(
+                crate::world::fluid::FluidKind::Water,
+            ));
+        }
+        {
+            let p = app.player.as_mut().unwrap();
+            p.velocity = cgmath::Vector3::new(0.0, 0.0, 0.0);
+            p.fall_distance = 5.0;
+        }
+        app.update_environment();
+        {
+            let p = app.player.as_ref().unwrap();
+            assert!((p.velocity.y - 0.12).abs() < 1e-5, "2 cases intérieures : +0,06 ×2 ({})", p.velocity.y);
+            assert_eq!(p.fall_distance, 0.0, "resetFallDistance sur case intérieure");
+        }
+        assert_eq!(app.player_health.health, 20.0, "aucun dégât de chute");
+
+        // Au-dessus de la colonne (air au-dessus en 301) : `onAboveBubbleCol`
+        // monte de 0,1 sans remise à zéro de la chute.
+        let mut app = env_app(300.0);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_state_world_no_update(8, 300, 8, bubble_column_state(false));
+        }
+        {
+            let p = app.player.as_mut().unwrap();
+            p.velocity = cgmath::Vector3::new(0.0, 0.0, 0.0);
+            p.fall_distance = 5.0;
+        }
+        app.update_environment();
+        {
+            let p = app.player.as_ref().unwrap();
+            assert!((p.velocity.y - 0.1).abs() < 1e-5, "au-dessus : +0,1 ({})", p.velocity.y);
+            assert_eq!(p.fall_distance, 5.0, "pas de reset sur case au-dessus");
+        }
+
+        // Colonne descendante (`drag=true`) : −0,03 par tick au-dessus.
+        let mut app = env_app(300.0);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_state_world_no_update(8, 300, 8, bubble_column_state(true));
+        }
+        app.player.as_mut().unwrap().velocity = cgmath::Vector3::new(0.0, 0.0, 0.0);
+        app.update_environment();
+        assert!((app.player.as_ref().unwrap().velocity.y + 0.03).abs() < 1e-5);
+
+        // Seau et bouteille sur une colonne de bulles : la bouteille en fait
+        // une potion d'eau sans retirer la colonne ; le seau la retire.
+        let col = bubble_column_state(false);
+        assert!(is_bubble_column_state(col));
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 200.0, 0.5)));
+        let eye_y = app.player.as_ref().unwrap().eye_position().y;
+        let by = eye_y.floor() as i32;
+        let world_arc = app.world.clone();
+        {
+            let mut w = world_arc.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_state_world(1, by, 0, col);
+        }
+        hold_clean(&mut app, "glass_bottle", 1);
+        assert!(app.try_use_item(), "bouteille sur colonne de bulles");
+        assert_eq!(held_item_name(&app), Some("potion"));
+        {
+            let w = world_arc.lock().unwrap();
+            assert_eq!(w.get_state_world(1, by, 0), col, "colonne conservée");
+        }
+        hold_clean(&mut app, "bucket", 1);
+        assert!(app.try_use_item(), "seau sur colonne de bulles");
+        assert_eq!(held_item_name(&app), Some("water_bucket"));
+        {
+            let w = world_arc.lock().unwrap();
+            assert!(crate::world::block::is_air_state(w.get_state_world(1, by, 0)));
+        }
     }
 
     /// **Bloc de feu** (`BaseFireBlock.entityInside`) : 1 dégât `in_fire` par

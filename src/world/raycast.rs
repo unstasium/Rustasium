@@ -495,6 +495,12 @@ pub fn raycast_fluid_source(
         {
             return Some(((x, y, z), FluidSourceHit::PowderSnow));
         }
+        // Colonne de bulles (`BucketPickup`, `getFluidState` = eau source) :
+        // le seau la prélève (le bloc devient de l'air), la bouteille la voit
+        // comme une source d'eau sans la retirer.
+        if crate::world::block::bubble_column::is_bubble_column_state(state) {
+            return Some(((x, y, z), FluidSourceHit::Water));
+        }
         if is_waterlogged(state) {
             return Some(((x, y, z), FluidSourceHit::Waterlogged));
         }
@@ -956,6 +962,15 @@ mod tests {
         assert_eq!(
             raycast_fluid_source(&world, origin, dir, 5.0),
             Some(((1, 0, 0), FluidSourceHit::Waterlogged))
+        );
+
+        // Colonne de bulles → Water (BucketPickup, eau source côté fluide).
+        let mut world = empty_world();
+        let col = crate::world::block::bubble_column::bubble_column_state(false);
+        world.set_state_world(1, 0, 0, col);
+        assert_eq!(
+            raycast_fluid_source(&world, origin, dir, 5.0),
+            Some(((1, 0, 0), FluidSourceHit::Water))
         );
 
         // Hors portée : rien.

@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Gameplay : colonnes de bulles et support différé des plantes hautes
+- **`world/block/bubble_column.rs`** (nouveau) : portage de
+  `BubbleColumnBlock`, `SoulSandBlock` et `MagmaBlock` — `canExistIn`
+  (colonne ou eau source), `getColumnState` (`soul_sand` → montée
+  `drag=false`, `magma_block` → descente `drag=true`), `updateColumn`
+  (remplissage de la colonne vers le haut), ticks planifiés 20 ticks des
+  sources et 5 ticks des colonnes (`canSurvive` : dessous colonne/magma/sable
+  des âmes), `onPlace` et hooks de voisinage. Les effets d'entité
+  `onAboveBubbleCol` / `onInsideBubbleColumn` (bornes et pas Vanilla,
+  `resetFallDistance`) sont exposés purs et appliqués au joueur
+  (`app::gameplay::update_environment`), aux mobs
+  (`Mob::refresh_inside_blocks`, eau/bulle comprise), aux piles d'objets
+  (`ItemEntity::tick`) et aux bateaux (`Boat::onAboveBubbleColumn`,
+  `tickBubbleColumn` : décompte 60 ticks, poussée ±, éjection, angle de bulle
+  interpolé dans `render/entity/vehicle.rs`).
+- **`world/raycast.rs` / `app/gameplay.rs`** : `BucketPickup` d'une colonne
+  de bulles — le seau vide la retire en `water_bucket`, la bouteille en verre
+  la traite comme une source d'eau sans la retirer ; `GameEvent.FLUID_PICKUP`
+  et statistiques inchangés.
+- **`world/block/growth.rs` / `world/block/big_dripleaf.rs` /
+  `world/block/mod.rs`** : support différé Vanilla — `updateShape` de
+  `sugar_cane`, `cactus`, `bamboo` et `big_dripleaf_stem` planifie un tick à
+  1 tick si `canSurvive` devient faux ; le `tick` détruit la plante ; le
+  bambou cycle `AGE` quand le voisin du dessus a un âge supérieur. Écart
+  documenté : la destruction par retrait de support retire le bloc sans
+  émettre son butin (même convention que `coral`/`sapling`).
+- **Tests** : 8 tests `world::block::bubble_column::tests`, 1 test joueur
+  (poussée montante/descendante, reset de chute, seau/bouteille), 1 test
+  `ItemEntity`, 1 test `Boat` (poussées 0,6/2,7/−0,7 et éjection), 1 test
+  raycast, 1 test support différé (`growth`), 1 test tige (`big_dripleaf`).
+  Écarts documentés : `entityInside` du joueur appliqué en fin de tick ;
+  `updateShape` de colonne approché sans direction explicite.
+
 ### Moteur mesher asynchrone : teintes de biome partagées par colonne
 - **`world/mesher/mod.rs`** : nouveaux `mesh_section_with_borders_and_tints`
   et `mesh_window_with_borders_and_tints` qui acceptent un `ChunkBiomeTints`

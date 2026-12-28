@@ -207,6 +207,29 @@ impl ItemEntity {
         let (_dy, _dx, _dz, on_ground) = self.move_and_collide(world);
         self.on_ground = on_ground;
 
+        // `Entity.checkInsideBlocks` → `BubbleColumnBlock.entityInside` : les
+        // piles d'objets montent (soul sand) ou descendent (magma) dans une
+        // colonne de bulles, comme Vanilla.
+        {
+            let aabb = self.aabb();
+            let min = (
+                (aabb.min.x as f64 + 1.0e-7).floor() as i32,
+                (aabb.min.y as f64 + 1.0e-7).floor() as i32,
+                (aabb.min.z as f64 + 1.0e-7).floor() as i32,
+            );
+            let max = (
+                (aabb.max.x as f64 - 1.0e-7).floor() as i32,
+                (aabb.max.y as f64 - 1.0e-7).floor() as i32,
+                (aabb.max.z as f64 - 1.0e-7).floor() as i32,
+            );
+            let _ = crate::world::block::bubble_column::apply_columns_in_box(
+                world,
+                min,
+                max,
+                &mut self.velocity,
+            );
+        }
+
         // Friction après déplacement : `ItemEntity.tick` lit
         // `getBlockPosBelowThatAffectsMyMovement().getBlock().getFriction()`
         // (glace 0,98, glace bleue 0,989, slime 0,8, défaut 0,6).
@@ -281,6 +304,7 @@ impl ItemEntity {
             self.position.z.floor() as i32,
         );
         crate::world::fluid::is_water_state(b)
+            || crate::world::block::bubble_column::is_bubble_column_state(b)
     }
 
     /// Rotation visuelle (équivalent `getSpin`).
@@ -380,4 +404,58 @@ mod tests {
         assert_eq!(it.age, 30);
         assert_eq!(it.pickup_delay, 0); // décrémenté jusqu'à 0 puis figé
     }
+    /// `BubbleColumnBlock.entityInside` sur une pile d'objets : une colonne
+    /// de sable des âmes la fait monter, une colonne de magma la fait
+    /// descendre (comme `ItemEntity` → `Entity.move` → `checkInsideBlocks`).
+    #[test]
+    fn item_entity_suit_les_colonnes_de_bulles() {
+        use crate::world::block::bubble_column::bubble_column_state;
+        use crate::world::chunk::Chunk;
+        use std::sync::{Arc, Mutex};
+        assert!(crate::minecraft_data::init());
+        let water = crate::world::fluid::fluid_source_state(
+            crate::world::fluid::FluidKind::Water,
+        );
+        let mut setup = |drag: bool| {
+            let mut world = World::with_seed(3);
+            world
+                .chunks
+                .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+            world.set_state_world_no_update(0, 100, 0, bubble_column_state(drag));
+            world.set_state_world_no_update(0, 101, 0, water);
+            world
+        };
+        let mut rng = 11u32;
+        let mut item = ItemEntity::spawn(1, 1, 0, 100, 0, &mut rng);
+        item.position = Vector3::new(0.5, 100.1, 0.5);
+        item.velocity = Vector3::new(0.0, 0.0, 0.0);
+        item.pickup_delay = 32767;
+        let world = setup(false);
+        let y0 = item.position.y;
+        for _ in 0..40 {
+            item.tick(&world);
+        }
+        assert!(
+            item.position.y > y0 + 0.2,
+            "la pile monte dans la colonne ({y0} → {})",
+            item.position.y
+        );
+
+        let mut rng = 11u32;
+        let mut item = ItemEntity::spawn(1, 1, 0, 100, 0, &mut rng);
+        item.position = Vector3::new(0.5, 100.1, 0.5);
+        item.velocity = Vector3::new(0.0, 0.0, 0.0);
+        item.pickup_delay = 32767;
+        let world = setup(true);
+        let y0 = item.position.y;
+        for _ in 0..40 {
+            item.tick(&world);
+        }
+        assert!(
+            item.position.y < y0 - 0.5,
+            "la pile descend au-dessus du magma ({y0} → {})",
+            item.position.y
+        );
+    }
+
 }

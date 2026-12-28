@@ -40,7 +40,12 @@
 //                     random tick sur sable, écrasement/chute) ;
 //   - `sniffer_egg` : œuf de sniffer (`SnifferEggBlock` : tick planifié
 //                     4000/8000 + rand(300), boost mousse, éclosion) ;
-//   - `sapling`     : inclut `mangrove_propagule` (âge suspendu, arbre).
+//   - `sapling`     : inclut `mangrove_propagule` (âge suspendu, arbre) ;
+//   - `bubble_column`: colonnes de bulles (`soul_sand`/`magma_block` +
+//                     `bubble_column`, ticks planifiés, `drag`, effets
+//                     d'entité, seau) ;
+//   - `growth`      : `tick` de support différé de canne/cactus/bambou ;
+//   - `big_dripleaf`: tige (`big_dripleaf_stem`) : support différé et tick.
 //
 // Le passage de random ticks (`world::tick::World::random_tick_pass`) consomme
 // [`random_tick_dispatch`] : les changements **locaux** (`InPlace`) sont écrits
@@ -49,6 +54,7 @@
 // libération du verrou et exécutés par [`random_tick_world`].
 pub mod amethyst;
 pub mod big_dripleaf;
+pub mod bubble_column;
 pub mod cauldron;
 pub mod chorus;
 pub mod composter;
@@ -262,8 +268,12 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
         cauldron::scheduled_tick(world, pos)
     } else if crate::world::block_entity::brushable::is_brushable_block(block) {
         crate::world::block_entity::brushable::scheduled_tick(world, pos)
-    } else if big_dripleaf::is_big_dripleaf(block) {
+    } else if big_dripleaf::is_big_dripleaf(block)
+        || big_dripleaf::is_big_dripleaf_stem(block)
+    {
         big_dripleaf::scheduled_tick(world, pos)
+    } else if growth::has_support_tick(block) {
+        growth::scheduled_tick(world, pos)
     } else if frogspawn::is_frogspawn_block(block) {
         frogspawn::scheduled_tick(world, pos)
     } else if sniffer_egg::is_sniffer_egg_block(block) {
@@ -283,6 +293,11 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
         chorus::scheduled_tick(world, pos)
     } else if coral::is_coral_block(block) {
         coral::scheduled_tick(world, pos)
+    } else if bubble_column::is_bubble_column_block(block)
+        || bubble_column::is_soul_sand_block(block)
+        || bubble_column::is_magma_block(block)
+    {
+        bubble_column::scheduled_tick(world, pos, block)
     } else {
         Vec::new()
     }
@@ -338,10 +353,14 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         // (`FallingBlockEntity.fall` + `disableDrop`).
         crate::entity::falling_block::schedule_fall_check(pos.0, pos.1, pos.2, 2);
         Vec::new()
-    } else if big_dripleaf::is_big_dripleaf(block) {
+    } else if big_dripleaf::is_big_dripleaf(block)
+        || big_dripleaf::is_big_dripleaf_stem(block)
+    {
         big_dripleaf::neighbor_update(world, pos)
     } else if growth::is_cave_vines(block) {
         growth::cave_vines_neighbor_update(world, pos)
+    } else if growth::has_support_tick(block) {
+        growth::neighbor_update(world, pos)
     } else if mushroom::is_mushroom_block(block) {
         mushroom::neighbor_update(world, pos)
     } else if pitcher::is_pitcher_crop(block) {
@@ -365,6 +384,11 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         "farmland" | "dirt_path"
     ) {
         environment::neighbor_update(world, pos)
+    } else if bubble_column::is_bubble_column_block(block)
+        || bubble_column::is_soul_sand_block(block)
+        || bubble_column::is_magma_block(block)
+    {
+        bubble_column::neighbor_update(world, pos)
     } else {
         Vec::new()
     }
