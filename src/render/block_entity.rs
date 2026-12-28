@@ -1170,8 +1170,23 @@ pub fn block_entity_instances_with_camera(
     time: f32,
     camera: [f32; 2],
 ) -> Vec<BlockEntityInstance> {
-    data.iter()
-        .map(|d| BlockEntityInstance {
+    let mut out = Vec::with_capacity(data.len());
+    block_entity_instances_with_camera_into(data, time, camera, &mut out);
+    out
+}
+
+/// Variante sans allocation de sortie : vide `out` (capacité conservée) puis
+/// y pousse les instances des données.
+pub fn block_entity_instances_with_camera_into(
+    data: &[BlockEntityRenderData],
+    time: f32,
+    camera: [f32; 2],
+    out: &mut Vec<BlockEntityInstance>,
+) {
+    out.clear();
+    out.reserve(data.len().saturating_sub(out.capacity()));
+    for d in data {
+        out.push(BlockEntityInstance {
             position: d.position,
             yaw: d.yaw,
             light: [
@@ -1382,8 +1397,8 @@ pub fn block_entity_instances_with_camera(
                 },
                 BlockEntityKind::LecternBook => BlockEntityInstanceKind::LecternBook,
             },
-        })
-        .collect()
+        });
+    }
 }
 
 /// Résout l'UV d'atlas d'une texture, avec repli documenté (jamais de panic).
@@ -1426,29 +1441,54 @@ pub fn build_block_entity_mesh(
     time: f32,
     game_time: f32,
 ) -> BlockEntityMesh {
-    let mut out = Vec::new();
+    let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    let mut aux = Vec::new();
-    for instance in instances {
-        let (v, i, mut a) = block_entity_vertices_with_aux(instance, uvs, time);
-        // `GameTime` n'est connu qu'ici (uniform Vanilla) : on l'écrit sur les
-        // seuls sommets du shader `end_portal`.
-        for vertex_aux in &mut a {
-            if vertex_aux.layers > 0.0 {
-                vertex_aux.game_time = game_time;
-            }
-        }
-        let base = out.len() as u32;
-        out.extend_from_slice(&v);
-        aux.extend_from_slice(&a);
-        indices.extend(i.iter().map(|index| index + base));
-    }
-    debug_assert_eq!(aux.len(), out.len());
+    let mut portal_aux = Vec::new();
+    build_block_entity_mesh_into(
+        instances,
+        uvs,
+        time,
+        game_time,
+        &mut vertices,
+        &mut indices,
+        &mut portal_aux,
+    );
     BlockEntityMesh {
-        vertices: out,
+        vertices,
         indices,
-        portal_aux: aux,
+        portal_aux,
     }
+}
+
+/// Variante réutilisable de [`build_block_entity_mesh`] : vide et remplit les
+/// trois tampons fournis (capacités conservées). Chaque instance écrit
+/// directement à la suite des précédentes, sans `Vec` temporaire par entité
+/// ni recopie des indices.
+#[allow(clippy::too_many_arguments)]
+pub fn build_block_entity_mesh_into(
+    instances: &[BlockEntityInstance],
+    uvs: &HashMap<String, UvRect>,
+    time: f32,
+    game_time: f32,
+    vertices: &mut Vec<BlockEntityVertex>,
+    indices: &mut Vec<u32>,
+    portal_aux: &mut Vec<EndPortalAuxVertex>,
+) {
+    vertices.clear();
+    indices.clear();
+    portal_aux.clear();
+    for instance in instances {
+        block_entity_vertices_into(
+            instance,
+            uvs,
+            time,
+            game_time,
+            vertices,
+            indices,
+            portal_aux,
+        );
+    }
+    debug_assert_eq!(portal_aux.len(), vertices.len());
 }
 
 /// Géométrie d'une instance.
@@ -1469,6 +1509,23 @@ fn block_entity_vertices_with_aux(
     let mut out = Vec::new();
     let mut idx = Vec::new();
     let mut aux = Vec::new();
+    block_entity_vertices_into(instance, uvs, time, 0.0, &mut out, &mut idx, &mut aux);
+    (out, idx, aux)
+}
+
+/// Ajoute la géométrie d'une instance à la suite des tampons fournis.
+#[allow(clippy::too_many_arguments)]
+fn block_entity_vertices_into(
+    instance: &BlockEntityInstance,
+    uvs: &HashMap<String, UvRect>,
+    time: f32,
+    game_time: f32,
+    mut out: &mut Vec<BlockEntityVertex>,
+    mut idx: &mut Vec<u32>,
+    mut aux: &mut Vec<EndPortalAuxVertex>,
+) {
+    let vertex_start = out.len();
+    let aux_start = aux.len();
     let world = world_transform(instance.position, instance.yaw);
     match &instance.kind {
         BlockEntityInstanceKind::Chest { variant, lid_angle } => {
@@ -1723,7 +1780,7 @@ fn block_entity_vertices_with_aux(
     // Lightmap : lumière du bloc de la block entity sur tous ses sommets.
     // Le texte lumineux (`glowing_text`) est marqué par `GLOW_LIGHT` et reste
     // en plein jour (`15728880` dans `SignRenderer.renderSignText`).
-    for v in &mut out {
+    for v in &mut out[vertex_start..] {
         if v.light == GLOW_LIGHT {
             v.light = [15.0, 15.0];
         } else {
@@ -1732,11 +1789,17 @@ fn block_entity_vertices_with_aux(
     }
     // Les autres block entities n'ont pas d'attributs `end_portal` : on
     // complète avec des zéros pour garder l'alignement 1:1 avec `out`.
-    if aux.is_empty() {
+    if aux.len() == aux_start {
         aux.resize(out.len(), EndPortalAuxVertex::default());
     }
+    // `GameTime` n'est connu qu'ici (uniform Vanilla) : on l'écrit sur les
+    // seuls sommets du shader `end_portal`.
+    for vertex_aux in &mut aux[aux_start..] {
+        if vertex_aux.layers > 0.0 {
+            vertex_aux.game_time = game_time;
+        }
+    }
     debug_assert_eq!(aux.len(), out.len());
-    (out, idx, aux)
 }
 
 // ── Transformations / primitives ────────────────────────────────────────────
@@ -4511,6 +4574,11 @@ pub struct BlockEntityRenderer {
     /// décorations), reconstruit à chaque `prepare`.
     decoration_glint: crate::render::entity::glint::GlintMesh,
     instances: Vec<BlockEntityInstance>,
+    /// Tampons du maillage reconstruit (réutilisés d'une reconstruction à
+    /// l'autre : aucune allocation de `Vec` par instance ni par frame).
+    mesh_vertices: Vec<BlockEntityVertex>,
+    mesh_indices: Vec<u32>,
+    mesh_aux: Vec<EndPortalAuxVertex>,
     /// `Camera.getYRot()` / `getXRot()` (degrés, convention Vanilla) pour le
     /// billboard de l'œil de conduit.
     camera_yaw: f32,
@@ -4582,6 +4650,9 @@ impl BlockEntityRenderer {
             decorations: Vec::new(),
             decoration_glint: crate::render::entity::glint::GlintMesh::default(),
             instances: Vec::new(),
+            mesh_vertices: Vec::new(),
+            mesh_indices: Vec::new(),
+            mesh_aux: Vec::new(),
             camera_yaw: 0.0,
             camera_pitch: 0.0,
             mesh_hash: 0,
@@ -4654,8 +4725,12 @@ impl BlockEntityRenderer {
         self.data_dirty = false;
         self.decorations_dirty = false;
         self.geometry_rebuilds = self.geometry_rebuilds.saturating_add(1);
-        self.instances =
-            block_entity_instances_with_camera(&self.data, time, [self.camera_yaw, self.camera_pitch]);
+        block_entity_instances_with_camera_into(
+            &self.data,
+            time,
+            [self.camera_yaw, self.camera_pitch],
+            &mut self.instances,
+        );
         // Reflet des items de cadres : indépendant de l'empreinte des quads
         // (le foil peut changer sans modifier la géométrie de l'item).
         self.decoration_glint = crate::render::entity::decoration::build_decoration_glint(
@@ -4668,9 +4743,17 @@ impl BlockEntityRenderer {
             self.mesh_hash = 0;
             return;
         }
-        let mesh = build_block_entity_mesh(&self.instances, &self.uvs, time, game_time);
-        let (mut vertices, mut indices) = (mesh.vertices, mesh.indices);
-        let mut aux = mesh.portal_aux;
+        // Maillage des block entities écrit directement dans les tampons
+        // réutilisés du renderer (aucun `Vec` temporaire par instance).
+        build_block_entity_mesh_into(
+            &self.instances,
+            &self.uvs,
+            time,
+            game_time,
+            &mut self.mesh_vertices,
+            &mut self.mesh_indices,
+            &mut self.mesh_aux,
+        );
         let (decoration_vertices, decoration_indices) =
             crate::render::entity::decoration::build_decoration_vertices(
                 &self.decorations,
@@ -4678,14 +4761,18 @@ impl BlockEntityRenderer {
                 time,
             );
         if !decoration_vertices.is_empty() {
-            let base = vertices.len() as u32;
-            aux.extend(
+            let base = self.mesh_vertices.len() as u32;
+            self.mesh_aux.extend(
                 std::iter::repeat(EndPortalAuxVertex::default())
                     .take(decoration_vertices.len()),
             );
-            vertices.extend_from_slice(&decoration_vertices);
-            indices.extend(decoration_indices.into_iter().map(|index| index + base));
+            self.mesh_vertices.extend_from_slice(&decoration_vertices);
+            self.mesh_indices
+                .extend(decoration_indices.into_iter().map(|index| index + base));
         }
+        let vertices = &self.mesh_vertices;
+        let indices = &self.mesh_indices;
+        let aux = &self.mesh_aux;
         if vertices.is_empty() || indices.is_empty() {
             self.vertex_count = 0;
             self.index_count = 0;
@@ -4693,7 +4780,7 @@ impl BlockEntityRenderer {
             return;
         }
         debug_assert_eq!(aux.len(), vertices.len());
-        let hash = mesh_hash(&vertices, &aux);
+        let hash = mesh_hash(vertices, aux);
         if hash == self.mesh_hash {
             return;
         }
@@ -4726,9 +4813,9 @@ impl BlockEntityRenderer {
                 mapped_at_creation: false,
             });
         }
-        queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-        queue.write_buffer(&self.aux_buffer, 0, bytemuck::cast_slice(&aux));
-        queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&indices));
+        queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(vertices));
+        queue.write_buffer(&self.aux_buffer, 0, bytemuck::cast_slice(aux));
+        queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(indices));
         self.vertex_count = vertices.len() as u32;
         self.index_count = indices.len() as u32;
     }
@@ -6913,6 +7000,152 @@ mod tests {
             &data,
             &[crystal]
         ));
+    }
+
+    /// Parité exacte et réutilisation des tampons : `build_block_entity_mesh`
+    /// (allocations par instance) et `build_block_entity_mesh_into` (tampons
+    /// réutilisés) produisent les mêmes sommets, indices et attributs
+    /// `end_portal`, y compris mélangés avec un portail et une passerelle.
+    #[test]
+    fn mesh_into_identique_et_sans_reallocation() {
+        let mut sign = SignText::default();
+        sign.lines[0] = "Test".to_string();
+        let data = vec![
+            data(BlockEntityKind::Chest {
+                variant: ChestVariant::Normal,
+                lid_open: 0.4,
+            }),
+            data(BlockEntityKind::Sign {
+                wood: SignWood::Oak,
+                front: sign.clone(),
+                back: SignText::default(),
+            }),
+            data(BlockEntityKind::EndPortal { layers: 15 }),
+            data(BlockEntityKind::EndGateway {
+                age: 3.0,
+                teleport_cooldown: 20,
+            }),
+            data(BlockEntityKind::EnchantingTableBook {
+                time: 5,
+                rot: 0.1,
+                o_rot: 0.0,
+                flip: 0.2,
+                o_flip: 0.1,
+                open: 0.3,
+                o_open: 0.2,
+            }),
+            data(BlockEntityKind::Banner {
+                base_color: [0.8, 0.2, 0.2, 1.0],
+                patterns: Vec::new(),
+                standing: true,
+            }),
+        ];
+        let map = uvs();
+        let instances = block_entity_instances(&data, 0.5);
+        let expected = build_block_entity_mesh(&instances, &map, 0.5, 0.125);
+        assert!(!expected.vertices.is_empty());
+        assert_eq!(expected.vertices.len(), expected.portal_aux.len());
+
+        let mut instances2 = Vec::with_capacity(instances.len());
+        block_entity_instances_with_camera_into(&data, 0.5, [0.0, 0.0], &mut instances2);
+        assert_eq!(instances2.len(), instances.len());
+        let (mut v, mut i, mut a) = (Vec::new(), Vec::new(), Vec::new());
+        build_block_entity_mesh_into(&instances2, &map, 0.5, 0.125, &mut v, &mut i, &mut a);
+        assert_eq!(v, expected.vertices);
+        assert_eq!(i, expected.indices);
+        assert_eq!(a.len(), expected.portal_aux.len());
+        for (x, y) in a.iter().zip(&expected.portal_aux) {
+            assert_eq!(x.sky_rect, y.sky_rect);
+            assert_eq!(x.portal_rect, y.portal_rect);
+            assert_eq!(x.layers, y.layers);
+            assert_eq!(x.game_time, y.game_time);
+        }
+        // Deuxième passage : les capacités sont conservées (aucune
+        // réallocation des trois tampons).
+        let caps = (v.capacity(), i.capacity(), a.capacity());
+        build_block_entity_mesh_into(&instances2, &map, 0.5, 0.125, &mut v, &mut i, &mut a);
+        assert_eq!((v.capacity(), i.capacity(), a.capacity()), caps);
+        assert_eq!(v, expected.vertices);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : préparation de 300 block
+    /// entities animées (table d'enchantement, portail, bannière, coffre)
+    /// reconstruites à chaque frame pendant 60 frames. Avant : instances
+    /// neuves + `build_block_entity_mesh` (3 `Vec` temporaires par instance et
+    /// recopie). Après : `*_into` avec tampons réutilisés.
+    /// `cargo test --bin minecraft_rs --profile test bench_prepare_block_entities_rebuild -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_prepare_block_entities_rebuild() {
+        use std::time::Instant;
+        let mut data = Vec::new();
+        for i in 0..100 {
+            let frame_i = i;
+            data.push(data_at(
+                BlockEntityKind::EnchantingTableBook {
+                    time: frame_i as i32,
+                    rot: 0.2,
+                    o_rot: 0.1,
+                    flip: 0.3,
+                    o_flip: 0.2,
+                    open: 0.5,
+                    o_open: 0.4,
+                },
+                [i as f32, 64.0, 0.0],
+            ));
+        }
+        for i in 0..100 {
+            data.push(data_at(
+                BlockEntityKind::EndPortal { layers: 15 },
+                [i as f32, 65.0, 0.0],
+            ));
+        }
+        for i in 0..100 {
+            data.push(data_at(
+                BlockEntityKind::Banner {
+                    base_color: [0.8, 0.2, 0.2, 1.0],
+                    patterns: Vec::new(),
+                    standing: true,
+                },
+                [i as f32, 66.0, 0.0],
+            ));
+        }
+        let map = uvs();
+        let frames = 60usize;
+        let mut best_before = f64::MAX;
+        let mut best_after = f64::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            for frame in 0..frames {
+                let time = frame as f32 / 20.0;
+                let instances = block_entity_instances(&data, time);
+                let _ = build_block_entity_mesh(&instances, &map, time, 0.0);
+            }
+            best_before = best_before.min(start.elapsed().as_secs_f64() * 1000.0);
+
+            let start = Instant::now();
+            let mut instances = Vec::new();
+            let (mut v, mut i, mut a) = (Vec::new(), Vec::new(), Vec::new());
+            for frame in 0..frames {
+                let time = frame as f32 / 20.0;
+                block_entity_instances_with_camera_into(&data, time, [0.0, 0.0], &mut instances);
+                build_block_entity_mesh_into(&instances, &map, time, 0.0, &mut v, &mut i, &mut a);
+            }
+            best_after = best_after.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "[bench block entities rebuild] 300 entités × {frames} frames : avant {best_before:.3} ms, après {best_after:.3} ms (×{:.2})",
+            best_before / best_after.max(1e-9)
+        );
+    }
+
+    fn data_at(kind: BlockEntityKind, position: [f32; 3]) -> BlockEntityRenderData {
+        BlockEntityRenderData {
+            kind,
+            position,
+            yaw: 0.0,
+            light: crate::world::chunk::light::FULL_SKY,
+        }
     }
 
     /// Avant/après du cache de géométrie statique : un ensemble de 200

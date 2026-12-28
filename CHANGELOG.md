@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Moteur rendu : préparation des block entities sans allocation par instance
+- **`render/block_entity.rs`** : nouveaux
+  `block_entity_instances_with_camera_into` (vide et remplit un `Vec`
+  réutilisé) et `build_block_entity_mesh_into` (écrit sommets, indices et
+  attributs `end_portal` directement à la suite dans trois tampons fournis) ;
+  `BlockEntityRenderer` conserve ces tampons d'une reconstruction à l'autre
+  (animations, portails, conduit, livre…) au lieu d'allouer trois `Vec` par
+  instance puis de recopier/remapper dans un maillage agrégé. Les enveloppes
+  publiques existantes (`block_entity_instances_with_camera`,
+  `build_block_entity_mesh`) restent inchangées pour les tests et appelants.
+  Mêmes sommets/indices/auxiliaires, `glow` et `GameTime` compris.
+- **Mesure reproductible** (`bench_prepare_block_entities_rebuild`, ignoré,
+  300 entités animées × 60 frames, minimum sur 3 essais) : **42,026 ms** →
+  **12,055 ms** (**×3,49**).
+- **Tests** : nouveau `mesh_into_identique_et_sans_reallocation` (parité exacte
+  avec portail/passerelle mélangés + capacité conservée) ;
+  `render::block_entity::tests` **40 passés** (2 ignorés).
 ### Rendu/audio : sons locaux `animateTick` fidèles (ancre, colonne à bulles, feu, bougie, portail, feu de camp)
 - **`render/particles_ambient.rs`** : nouveaux sons locaux
   `RESPAWN_ANCHOR_AMBIENT` (ancre chargée, `nextInt(100) == 0`, centre du bloc ;
