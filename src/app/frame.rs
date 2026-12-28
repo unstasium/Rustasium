@@ -1986,6 +1986,32 @@ impl App {
                                         );
                                     }
                                 }
+                                // `levelEvent(1504)` : `spawnDripParticle` sur la
+                                // pointe de la stalactite — position Vanilla
+                                // `(x+0.5, (y+1)-0.6875-0.0625, z+0.5)` = y+0.25.
+                                crate::world::block_entity::dispenser::DispenserLevelEvent::DripstoneDrip {
+                                    pos,
+                                    lava,
+                                } => {
+                                    let kind = if *lava {
+                                        crate::render::particles::ParticleKind::DrippingDripstoneLava
+                                    } else {
+                                        crate::render::particles::ParticleKind::DrippingDripstoneWater
+                                    };
+                                    renderer.particles_mut().spawn_with_velocity(
+                                        kind,
+                                        cgmath::Vector3::new(
+                                            pos.0 as f32 + 0.5,
+                                            pos.1 as f32 + 0.25,
+                                            pos.2 as f32 + 0.5,
+                                        ),
+                                        cgmath::Vector3::new(0.0, 0.0, 0.0),
+                                    );
+                                }
+                                // 1045/1046/1047 : sons locaux traités dans le
+                                // bloc audio ci-dessous.
+                                crate::world::block_entity::dispenser::DispenserLevelEvent::PointedDripstoneLand { .. }
+                                | crate::world::block_entity::dispenser::DispenserLevelEvent::CauldronDrip { .. } => {}
                             }
                         }
                     }
@@ -2142,24 +2168,66 @@ impl App {
                         }
                         // `levelEvent` 2001 : son de casse du `SoundType`
                         // (`playLocalSound(..., (volume + 1) / 2, pitch * 0.8)`).
+                        // `levelEvent` 1045/1046/1047 : sons locaux de dripstone
+                        // (volume 2.0, pitch `random × 0.1 + 0.9`).
                         for ev in &dispenser_level_events {
-                            if let crate::world::block_entity::dispenser::DispenserLevelEvent::BlockBreak {
-                                pos,
-                                state,
-                            } = ev
-                            {
-                                let block = crate::world::block::block_of_state(*state);
-                                if crate::minecraft_data::block_name(block) != "air" {
-                                    a.play_block(
-                                        block,
-                                        crate::audio::BlockAction::Break,
+                            match ev {
+                                crate::world::block_entity::dispenser::DispenserLevelEvent::BlockBreak {
+                                    pos,
+                                    state,
+                                } => {
+                                    let block = crate::world::block::block_of_state(*state);
+                                    if crate::minecraft_data::block_name(block) != "air" {
+                                        a.play_block(
+                                            block,
+                                            crate::audio::BlockAction::Break,
+                                            [
+                                                pos.0 as f32 + 0.5,
+                                                pos.1 as f32 + 0.5,
+                                                pos.2 as f32 + 0.5,
+                                            ],
+                                        );
+                                    }
+                                }
+                                crate::world::block_entity::dispenser::DispenserLevelEvent::PointedDripstoneLand {
+                                    pos,
+                                } => {
+                                    let pitch = 0.9
+                                        + crate::entity::rand01(&mut self.rng) * 0.1;
+                                    a.play_at_varied(
+                                        crate::audio::SoundEvent::PointedDripstoneLand,
                                         [
                                             pos.0 as f32 + 0.5,
                                             pos.1 as f32 + 0.5,
                                             pos.2 as f32 + 0.5,
                                         ],
+                                        2.0,
+                                        pitch,
                                     );
                                 }
+                                crate::world::block_entity::dispenser::DispenserLevelEvent::CauldronDrip {
+                                    pos,
+                                    lava,
+                                } => {
+                                    let pitch = 0.9
+                                        + crate::entity::rand01(&mut self.rng) * 0.1;
+                                    let event = if *lava {
+                                        crate::audio::SoundEvent::PointedDripstoneDripLavaIntoCauldron
+                                    } else {
+                                        crate::audio::SoundEvent::PointedDripstoneDripWaterIntoCauldron
+                                    };
+                                    a.play_at_varied(
+                                        event,
+                                        [
+                                            pos.0 as f32 + 0.5,
+                                            pos.1 as f32 + 0.5,
+                                            pos.2 as f32 + 0.5,
+                                        ],
+                                        2.0,
+                                        pitch,
+                                    );
+                                }
+                                _ => {}
                             }
                         }
                     }

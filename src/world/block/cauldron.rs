@@ -39,9 +39,12 @@
 // l'entité est dans le contenu) est porté par `app::gameplay::update_environment`
 // via [`is_entity_inside_content`] et [`handle_entity_on_fire_inside`].
 //
-// Écarts documentés : `Block.pushEntitiesUp` aux conversions de fluides. Les
-// stalactites branchées sur le chaudron sont dans `block::dripstone` et le
-// tick planifié `AbstractCauldronBlock.tick` ci-dessous (`scheduled_tick`).
+// Écarts documentés : aucun `Block.pushEntitiesUp` ici (vérifié dans
+// `CauldronBlock`/`LayeredCauldronBlock` : le chaudron n'ajoute pas de forme
+// de collision lors de ses conversions ; seuls `mud → clay` dans
+// `PointedDripstoneBlock` et d'autres blocs l'appellent). Le tick planifié
+// `AbstractCauldronBlock.tick` est dans [`scheduled_tick`], avec
+// `GameEvent.BLOCK_CHANGE` et `levelEvent(1046/1047)` sourds.
 use crate::entity::rand01;
 use crate::world::block::{
     block_of_state, default_state, edit_world, environment, is_installed, property, state_with,
@@ -193,6 +196,21 @@ fn write(world: &mut World, pos: Pos, state: Option<u16>) -> bool {
     edit_world(world, pos, state, &mut dirty)
 }
 
+/// `Level.gameEvent(GameEvent.BLOCK_CHANGE, pos, Context.of(state))` pour une
+/// conversion de chaudron (sans entité source).
+fn emit_block_change(world: &mut World, pos: Pos, state: u16) {
+    crate::world::game_event::emit(
+        world,
+        crate::world::game_event::GameEvent::BlockChange,
+        [
+            pos.0 as f64 + 0.5,
+            pos.1 as f64 + 0.5,
+            pos.2 as f64 + 0.5,
+        ],
+        crate::world::game_event::GameEventContext::new(false, Some(state)),
+    );
+}
+
 /// `CauldronBlock.POWDER_SNOW_FILL_CHANCE` (10 % pour `Precipitation.SNOW`).
 pub const POWDER_SNOW_FILL_CHANCE: f32 = 0.1;
 
@@ -312,17 +330,32 @@ pub fn scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     };
     if let Some(next) = next {
         edit_world(world, pos, next, &mut dirty);
+        // `AbstractCauldronBlock.receiveStalactiteDrip` : `BLOCK_CHANGE` puis
+        // `levelEvent(1047)` pour l'eau, 1046 pour la lave.
+        emit_block_change(world, pos, next);
+        crate::world::block_entity::dispenser::emit_cauldron_drip_event(
+            world,
+            pos,
+            fluid == FluidKind::Lava,
+        );
     }
     dirty
 }
 
-/// `LayeredCauldronBlock.lowerFillLevel` : -1 niveau, vide à 0.
+/// `LayeredCauldronBlock.lowerFillLevel` : -1 niveau, vide à 0. Émet
+/// `GameEvent.BLOCK_CHANGE` sur l'état résultant, comme Vanilla.
 fn lower_water(world: &mut World, pos: Pos, state: u16) -> bool {
     let next = match level(state) {
         0 | 1 => empty_state(),
         n => layered_state("water_cauldron", n - 1),
     };
-    write(world, pos, next)
+    let changed = write(world, pos, next);
+    if changed {
+        if let Some(next) = next {
+            emit_block_change(world, pos, next);
+        }
+    }
+    changed
 }
 
 /// `LayeredCauldronBlock.lowerFillLevel` : baisse d'un niveau un chaudron
@@ -374,7 +407,15 @@ pub fn handle_entity_on_fire_inside(world: &mut World, pos: Pos) -> bool {
         Some(CauldronKind::Water) if level(state) > 0 => lower_water(world, pos, state),
         Some(CauldronKind::PowderSnow) if level(state) > 0 => {
             let next = layered_state("water_cauldron", level(state));
-            next.is_some_and(|next| next != state) && write(world, pos, next)
+            match next {
+                Some(next) if next != state && write(world, pos, Some(next)) => {
+                    // `PowderSnowCauldronBlock.handleEntityOnFireInside` passe
+                    // par `LayeredCauldronBlock.lowerFillLevel` (BLOCK_CHANGE).
+                    emit_block_change(world, pos, next);
+                    true
+                }
+                _ => false,
+            }
         }
         _ => false,
     }
@@ -666,6 +707,92 @@ mod tests {
             "le chaudron sous un toit reste vide"
         );
         environment::set_raining(false);
+    }
+
+    /// `receiveStalactiteDrip` (eau/lave) : le tick planifié émet
+    /// `GameEvent.BLOCK_CHANGE` et `levelEvent(1047/1046)` ; `lowerFillLevel`
+    /// (et la fonte de la neige poudreuse) émet aussi `BLOCK_CHANGE`.
+    #[test]
+    fn goutte_dans_chaudron_emet_block_change_et_son() {
+        data();
+        use crate::world::block_entity::dispenser::{
+            clear_dispenser_level_events, take_dispenser_level_events,
+            DispenserLevelEvent,
+        };
+        use crate::world::fluid::fluid_source_state;
+        let mut world = empty_world(21);
+        world.set_state_world(8, 302, 8, fluid_source_state(FluidKind::Water));
+        world.set_block_world(8, 301, 8, crate::minecraft_data::id_by_name("dripstone_block").unwrap());
+        world.set_state_world(
+            8,
+            300,
+            8,
+            state_with(
+                id("pointed_dripstone").unwrap(),
+                &[
+                    ("vertical_direction", "down"),
+                    ("thickness", "tip"),
+                    ("waterlogged", "false"),
+                ],
+            )
+            .unwrap(),
+        );
+        let pos = (8, 297, 8);
+        world.set_state_world(8, 297, 8, default_state(id("cauldron").unwrap()));
+        clear_dispenser_level_events();
+        world.vibration_log.clear();
+        let dirty = scheduled_tick(&mut world, pos);
+        assert!(!dirty.is_empty(), "eau vers eau_cauldron");
+        assert_eq!(kind(world.get_state_world(8, 297, 8)), Some(CauldronKind::Water));
+        assert_eq!(level(world.get_state_world(8, 297, 8)), 1);
+        assert!(world.vibration_log.iter().any(|(_, ev, src)| {
+            *ev == crate::world::game_event::GameEvent::BlockChange
+                && src[0].floor() as i32 == 8
+                && src[1].floor() as i32 == 297
+                && src[2].floor() as i32 == 8
+        }));
+        assert!(take_dispenser_level_events().contains(
+            &DispenserLevelEvent::CauldronDrip { pos, lava: false }
+        ));
+
+        // Lave dans chaudron vide : 1046 (`lava = true`).
+        let mut world = empty_world(22);
+        world.set_state_world(8, 302, 8, fluid_source_state(FluidKind::Lava));
+        world.set_block_world(8, 301, 8, crate::minecraft_data::id_by_name("dripstone_block").unwrap());
+        world.set_state_world(
+            8,
+            300,
+            8,
+            state_with(
+                id("pointed_dripstone").unwrap(),
+                &[
+                    ("vertical_direction", "down"),
+                    ("thickness", "tip"),
+                    ("waterlogged", "false"),
+                ],
+            )
+            .unwrap(),
+        );
+        let pos = (8, 297, 8);
+        world.set_state_world(8, 297, 8, default_state(id("cauldron").unwrap()));
+        clear_dispenser_level_events();
+        let _ = scheduled_tick(&mut world, pos);
+        assert_eq!(kind(world.get_state_world(8, 297, 8)), Some(CauldronKind::Lava));
+        assert!(take_dispenser_level_events().contains(
+            &DispenserLevelEvent::CauldronDrip { pos, lava: true }
+        ));
+
+        // `lowerFillLevel` public émet BLOCK_CHANGE à chaque baisse.
+        let mut world = empty_world(23);
+        let pos = (8, 297, 8);
+        world.set_state_world(8, 297, 8, default_state(id("cauldron").unwrap()));
+        world.set_state_world(8, 297, 8, water(2));
+        world.vibration_log.clear();
+        assert!(lower_level(&mut world, pos));
+        assert!(world
+            .vibration_log
+            .iter()
+            .any(|(_, ev, _)| *ev == crate::world::game_event::GameEvent::BlockChange));
     }
 
     /// `lowerFillLevel` public : eau 2→1→vide ; refusé sur vide ou lave.

@@ -46,18 +46,18 @@
 //     planificateur déduplique déjà `(pos, bloc)` ; la garde Vanilla évite
 //     seulement de recalculer l'épaisseur pendant l'attente, sans effet
 //     observable ici car on ne modifie l'état que si l'épaisseur change) ;
-//   - pas de `levelEvent` (particules/sons 1504/1045/1046/1047) lors de la
-//     conversion mud → clay, ni d'item lâché par
-//     `destroyBlock` d'une stalagmite non supportée (le monde ne porte pas
-//     les drops ; `onBrokenAfterFall`/drop d'atterrissage passent par le
-//     système d'items de l'app) ;
+//   - pas d'item lâché par `destroyBlock` d'une stalagmite non supportée (le
+//     monde ne porte pas les drops ; `onBrokenAfterFall`/drop d'atterrissage
+//     passent par le système d'items de l'app) ; les `levelEvent` 1504
+//     (goutte), 1045 (chute brisée), 1046/1047 (chaudron) sont émis via la
+//     file `DispenserLevelEvent` drainée par l'app ;
 //   - `animateTick` est porté par `render::particles_ambient` (gouttes
 //     `DRIPPING_DRIPSTONE_WATER`/`_LAVA`, `drip_fluid_source`) ; les enfants
-//     `FALLING_DRIPSTONE_*`/`LANDING_*` et le son local d'impact ne sont pas
-//     encore émis (pas de collision de particule dans `ParticleSystem`) ;
-//     `PointedDripstoneBlock.onProjectileHit` (trident rapide `> 0.6` +
-//     `mayInteract` → bloc détruit, chute d'item gérée par l'app) est porté
-//     par `world::projectile_hit` ;
+//     `FALLING_DRIPSTONE_*`/`LANDING_*` et le son local d'impact sont portés
+//     par le tick de `ParticleSystem` (`DripParticle`, collision de
+//     `Particle.move` comprise) ; `PointedDripstoneBlock.onProjectileHit`
+//     (trident rapide `> 0.6` + `mayInteract` → bloc détruit, chute d'item
+//     gérée par l'app) est porté par `world::projectile_hit` ;
 //   - le tick planifié est dispatché par `world::block::scheduled_tick` ;
 //     les chaudrons reçoivent leur tick via `cauldron::scheduled_tick` ;
 //   - `world::fluid::sim::on_neighbor_changed` appelle
@@ -655,10 +655,32 @@ pub fn maybe_transfer_fluid(
                 clay_state,
             );
             edit_world(world, info.pos, clay_state, &mut dirty);
+            // `PointedDripstoneBlock.maybeTransferFluid` : `gameEvent(BLOCK_CHANGE)`
+            // au bloc source (mud → clay), puis `levelEvent(1504)` à la pointe
+            // de la stalactite (goutte suspendue).
+            crate::world::game_event::emit(
+                world,
+                crate::world::game_event::GameEvent::BlockChange,
+                [
+                    info.pos.0 as f64 + 0.5,
+                    info.pos.1 as f64 + 0.5,
+                    info.pos.2 as f64 + 0.5,
+                ],
+                crate::world::game_event::GameEventContext::new(false, Some(clay_state)),
+            );
+            crate::world::block_entity::dispenser::emit_dripstone_drip_event(
+                world, tip_pos, false,
+            );
         }
     } else if let Some(cauldron_pos) =
         find_fillable_cauldron_below_stalactite_tip(world, tip_pos, fluid)
     {
+        // `levelEvent(1504, blockpos, 0)` avant la planification du chaudron.
+        crate::world::block_entity::dispenser::emit_dripstone_drip_event(
+            world,
+            tip_pos,
+            fluid == FluidKind::Lava,
+        );
         let i = tip_pos.1 - cauldron_pos.1;
         let delay = (50 + i).max(0) as u32;
         let cauldron_state = world.get_state_world(cauldron_pos.0, cauldron_pos.1, cauldron_pos.2);
@@ -1158,6 +1180,77 @@ mod tests {
         let dirty = maybe_transfer_fluid(&mut world, (8, 300, 8), state, 0.1);
         assert_eq!(dirty, vec![(0, 0)]);
         assert_eq!(world.get_block_world(8, 302, 8), id("clay"));
+    }
+
+    /// Événements : mud → clay émet `GameEvent.BLOCK_CHANGE` au bloc source
+    /// et `levelEvent(1504)` (goutte) à la pointe ; le transfert vers un
+    /// chaudron émet aussi `1504` avec le fluide exact (eau/lave).
+    #[test]
+    fn transfert_fluide_emet_block_change_et_goutte_1504() {
+        data();
+        use crate::world::block_entity::dispenser::{
+            clear_dispenser_level_events, take_dispenser_level_events,
+            DispenserLevelEvent,
+        };
+        clear_dispenser_level_events();
+        let mut world = empty_world(31);
+        world.set_block_world(8, 301, 8, BLOCK_STONE);
+        world.set_block_world(8, 302, 8, id("mud"));
+        world.set_state_world(8, 300, 8, pointed("down", "tip", false));
+        let state = world.get_state_world(8, 300, 8);
+        world.vibration_log.clear();
+        let dirty = maybe_transfer_fluid(&mut world, (8, 300, 8), state, 0.1);
+        assert_eq!(dirty, vec![(0, 0)]);
+        assert_eq!(world.get_block_world(8, 302, 8), id("clay"));
+        assert!(
+            world.vibration_log.iter().any(|(_, ev, src)| {
+                *ev == crate::world::game_event::GameEvent::BlockChange
+                    && src[0].floor() as i32 == 8
+                    && src[1].floor() as i32 == 302
+                    && src[2].floor() as i32 == 8
+            }),
+            "mud → clay : BLOCK_CHANGE au bloc source"
+        );
+        let events = take_dispenser_level_events();
+        assert!(
+            events.contains(&DispenserLevelEvent::DripstoneDrip {
+                pos: (8, 300, 8),
+                lava: false,
+            }),
+            "1504 à la pointe : {events:?}"
+        );
+
+        // Eau vers chaudron : 1504 eau à la pointe et tick du chaudron planifié.
+        clear_dispenser_level_events();
+        let mut world = empty_world(32);
+        world.set_state_world(8, 302, 8, fluid_source_state(FluidKind::Water));
+        world.set_block_world(8, 301, 8, id("dripstone_block"));
+        world.set_state_world(8, 300, 8, pointed("down", "tip", false));
+        world.set_block_world(8, 297, 8, id("cauldron"));
+        let state = world.get_state_world(8, 300, 8);
+        let _ = maybe_transfer_fluid(&mut world, (8, 300, 8), state, 0.1);
+        assert!(take_dispenser_level_events().contains(
+            &DispenserLevelEvent::DripstoneDrip {
+                pos: (8, 300, 8),
+                lava: false,
+            }
+        ));
+
+        // Lave vers chaudron : 1504 avec `lava = true`.
+        clear_dispenser_level_events();
+        let mut world = empty_world(33);
+        world.set_state_world(8, 302, 8, fluid_source_state(FluidKind::Lava));
+        world.set_block_world(8, 301, 8, id("dripstone_block"));
+        world.set_state_world(8, 300, 8, pointed("down", "tip", false));
+        world.set_block_world(8, 297, 8, id("cauldron"));
+        let state = world.get_state_world(8, 300, 8);
+        let _ = maybe_transfer_fluid(&mut world, (8, 300, 8), state, 0.05);
+        assert!(take_dispenser_level_events().contains(
+            &DispenserLevelEvent::DripstoneDrip {
+                pos: (8, 300, 8),
+                lava: true,
+            }
+        ));
     }
 
     #[test]

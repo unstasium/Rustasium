@@ -256,6 +256,15 @@ pub enum SoundEvent {
     /// Goutte de dripstone de lave qui tombe
     /// (`block.pointed_dripstone.drip_lava`).
     PointedDripstoneDripLava,
+    /// Atterrissage d'une stalactite qui se brise
+    /// (`block.pointed_dripstone.land`, `levelEvent 1045`).
+    PointedDripstoneLand,
+    /// Goutte de lave dans un chaudron
+    /// (`block.pointed_dripstone.drip_lava_into_cauldron`, `levelEvent 1046`).
+    PointedDripstoneDripLavaIntoCauldron,
+    /// Goutte d'eau dans un chaudron
+    /// (`block.pointed_dripstone.drip_water_into_cauldron`, `levelEvent 1047`).
+    PointedDripstoneDripWaterIntoCauldron,
     /// Goutte de miel qui tombe (`block.beehive.drip`,
     /// `HoneyFallAndLandParticle`).
     BeehiveDrip,
@@ -2867,6 +2876,58 @@ impl SoundEvent {
                 looping: false,
                 synth: Synth::block(Material::Lava, Action::Ambient),
             },
+            SoundEvent::PointedDripstoneLand => sound(
+                SoundName("block.pointed_dripstone", "land"),
+                &[
+                    "block/pointed_dripstone/land1",
+                    "block/pointed_dripstone/land2",
+                    "block/pointed_dripstone/land3",
+                    "block/pointed_dripstone/land4",
+                    "block/pointed_dripstone/land5",
+                ],
+                SoundCategory::Blocks,
+                // `LevelRenderer.levelEvent(1045)` : volume 2.0, pitch
+                // `random × 0.1 + 0.9` (tiré par l'appelant).
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Stone, Action::Break),
+            ),
+            SoundEvent::PointedDripstoneDripLavaIntoCauldron => sound(
+                SoundName("block.pointed_dripstone", "drip_lava_into_cauldron"),
+                &[
+                    "block/pointed_dripstone/drip_lava_cauldron1",
+                    "block/pointed_dripstone/drip_lava_cauldron2",
+                    "block/pointed_dripstone/drip_lava_cauldron3",
+                    "block/pointed_dripstone/drip_lava_cauldron4",
+                ],
+                SoundCategory::Blocks,
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Lava, Action::Ambient),
+            ),
+            SoundEvent::PointedDripstoneDripWaterIntoCauldron => sound(
+                SoundName("block.pointed_dripstone", "drip_water_into_cauldron"),
+                &[
+                    "block/pointed_dripstone/drip_water_cauldron1",
+                    "block/pointed_dripstone/drip_water_cauldron2",
+                    "block/pointed_dripstone/drip_water_cauldron3",
+                    "block/pointed_dripstone/drip_water_cauldron4",
+                    "block/pointed_dripstone/drip_water_cauldron5",
+                    "block/pointed_dripstone/drip_water_cauldron6",
+                    "block/pointed_dripstone/drip_water_cauldron7",
+                    "block/pointed_dripstone/drip_water_cauldron8",
+                ],
+                SoundCategory::Blocks,
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Water, Action::Splash),
+            ),
             // `HoneyFallAndLandParticle.postMoveUpdate` : `BEEHIVE_DRIP`
             // (`sounds.json` : volume 0.3, pitch 0.7/0.9 selon la variante) ×
             // volume d'appel `randomBetween(0.3F, 1.0F)`, pitch 1.0.
@@ -4165,6 +4226,35 @@ mod tests {
     /// miel (`beehive.drip`) émis par l'atterrissage des particules.
     #[test]
     fn spec_gouttes_dripstone_et_miel() {
+        let land = SoundEvent::PointedDripstoneLand.spec();
+        assert_eq!(format!("{}", land.name), "block.pointed_dripstone.land");
+        assert_eq!(land.files.len(), 5);
+        assert_eq!(land.files[0], "block/pointed_dripstone/land1");
+        assert_eq!(land.category, SoundCategory::Blocks);
+        assert!(land.positional && !land.looping);
+        let lava_cauldron =
+            SoundEvent::PointedDripstoneDripLavaIntoCauldron.spec();
+        assert_eq!(
+            format!("{}", lava_cauldron.name),
+            "block.pointed_dripstone.drip_lava_into_cauldron"
+        );
+        assert_eq!(lava_cauldron.files.len(), 4);
+        assert_eq!(
+            lava_cauldron.files[0],
+            "block/pointed_dripstone/drip_lava_cauldron1"
+        );
+        let water_cauldron =
+            SoundEvent::PointedDripstoneDripWaterIntoCauldron.spec();
+        assert_eq!(
+            format!("{}", water_cauldron.name),
+            "block.pointed_dripstone.drip_water_into_cauldron"
+        );
+        assert_eq!(water_cauldron.files.len(), 8);
+        assert_eq!(
+            water_cauldron.files[7],
+            "block/pointed_dripstone/drip_water_cauldron8"
+        );
+        assert_eq!(water_cauldron.category, SoundCategory::Blocks);
         let water = SoundEvent::PointedDripstoneDripWater.spec();
         assert_eq!(format!("{}", water.name), "block.pointed_dripstone.drip_water");
         assert_eq!(water.files.len(), 15);

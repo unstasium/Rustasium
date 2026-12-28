@@ -2974,6 +2974,9 @@ impl App {
         // Rupture sans drop des blocs suspects (`BrushableBlock.onBrokenAfterFall` :
         // `levelEvent 2001` = son + particules de casse, émis hors verrou).
         let mut fall_breaks: Vec<(u16, [f32; 3])> = Vec::new();
+        // `PointedDripstoneBlock.onBrokenAfterFall` : `levelEvent(1045)` aux
+        // positions des stalactites brisées à l'atterrissage.
+        let mut dripstone_land: Vec<(i32, i32, i32)> = Vec::new();
         // Impact des entités qui blessent (stalactite) : (AABB, dégâts,
         // `DAMAGES_HELMET`) à appliquer après libération du verrou du monde
         // (joueur + mobs).
@@ -3141,6 +3144,13 @@ impl App {
                                 self.request_remesh(x, z);
                             }
                             FallingBlockLanding::Break => {
+                                if entity_drops
+                                    && crate::world::block::dripstone::is_pointed_dripstone(
+                                        block_to_drop,
+                                    )
+                                {
+                                    dripstone_land.push((x, y, z));
+                                }
                                 broken.push((block_to_drop, x, y, z))
                             }
                         }
@@ -3152,6 +3162,22 @@ impl App {
         falling_block::put_falling_blocks(list);
         for key in frogspawn_dirty {
             self.request_remesh(key.0 * 16, key.1 * 16);
+        }
+
+        // `PointedDripstoneBlock.onBrokenAfterFall` : `levelEvent(1045)` si
+        // l'entité n'est pas silencieuse (volume 2.0, pitch `random × 0.1 + 0.9`).
+        for (x, y, z) in dripstone_land {
+            let mut rng = self.rng;
+            let pitch = 0.9 + crate::entity::rand01(&mut rng) * 0.1;
+            self.rng = rng;
+            if let Some(a) = &mut self.audio {
+                a.play_at_varied(
+                    crate::audio::SoundEvent::PointedDripstoneLand,
+                    [x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5],
+                    2.0,
+                    pitch,
+                );
+            }
         }
 
         // `BrushableBlock.onBrokenAfterFall` : son de casse du bloc + particules

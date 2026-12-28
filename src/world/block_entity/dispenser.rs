@@ -499,6 +499,17 @@ pub enum DispenserLevelEvent {
     /// clearPatternBlocks`) — particules de destruction + son de casse du
     /// `SoundType` (`(volume + 1) / 2`, `pitch × 0.8`).
     BlockBreak { pos: Pos, state: u16 },
+    /// `levelEvent(1504, tip, 0)` : `PointedDripstoneBlock.spawnDripParticle`
+    /// — goutte suspendue `DRIPPING_DRIPSTONE_WATER`/`_LAVA` à la pointe de la
+    /// stalactite (position `(x+0.5, y+0.25, z+0.5)`).
+    DripstoneDrip { pos: Pos, lava: bool },
+    /// `levelEvent(1045, pos, 0)` : atterrissage d'une stalactite qui se
+    /// brise (`PointedDripstoneBlock.onBrokenAfterFall`, son local volume 2.0).
+    PointedDripstoneLand { pos: Pos },
+    /// `levelEvent(1046/1047, pos, 0)` : goutte de lave/eau tombée dans un
+    /// chaudron (`CauldronBlock`/`LayeredCauldronBlock.receiveStalactiteDrip`,
+    /// son local volume 2.0).
+    CauldronDrip { pos: Pos, lava: bool },
 }
 
 thread_local! {
@@ -566,6 +577,25 @@ pub fn emit_growth_particles(world: &mut World, pos: Pos, count: i32) {
 /// via [`take_dispenser_level_events`].
 pub fn emit_block_break_level_event(world: &mut World, pos: Pos, state: u16) {
     queue_level_event(world, DispenserLevelEvent::BlockBreak { pos, state });
+}
+
+/// Émet `levelEvent(1504, tip, 0)` : goutte suspendue de stalactite
+/// (`PointedDripstoneBlock.spawnDripParticle`) à la pointe `tip` (liquide
+/// `lava` = vrai pour la lave, faux pour l'eau).
+pub fn emit_dripstone_drip_event(world: &mut World, tip: Pos, lava: bool) {
+    queue_level_event(world, DispenserLevelEvent::DripstoneDrip { pos: tip, lava });
+}
+
+/// Émet `levelEvent(1045, pos, 0)` : son local d'atterrissage d'une stalactite
+/// brisée (`PointedDripstoneBlock.onBrokenAfterFall`).
+pub fn emit_pointed_dripstone_land_event(world: &mut World, pos: Pos) {
+    queue_level_event(world, DispenserLevelEvent::PointedDripstoneLand { pos });
+}
+
+/// Émet `levelEvent(1046/1047, pos, 0)` : son local de goutte de lave/eau dans
+/// un chaudron (`CauldronBlock`/`LayeredCauldronBlock.receiveStalactiteDrip`).
+pub fn emit_cauldron_drip_event(world: &mut World, pos: Pos, lava: bool) {
+    queue_level_event(world, DispenserLevelEvent::CauldronDrip { pos, lava });
 }
 
 // ────────────────────────── Comportements par item ───────────────────────────

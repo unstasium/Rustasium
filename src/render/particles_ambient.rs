@@ -62,9 +62,10 @@
 //   `FALLING_*`/`LANDING_*` et les sons locaux sont portés par le tick de
 //   `ParticleSystem` (`DripParticle`, `DripHangParticle`,
 //   `DripstoneFallAndLandParticle`, `HoneyFallAndLandParticle`, collision de
-//   `Particle.move` comprise) ; `spawnDripParticle` consomme le RNG séparé des
-//   particules (`ParticleSystem::rng`) au lieu du RNG partagé de
-//   `Level.random` ;
+//   `Particle.move` comprise), y compris la goutte `levelEvent 1504` émise
+//   par `dripstone::maybe_transfer_fluid` ; `spawnDripParticle` consomme le
+//   RNG séparé des particules (`ParticleSystem::rng`) au lieu du RNG partagé
+//   de `Level.random` ;
 // - `FALLING_DUST` (`FallingBlock.animateTick`, `BrushableBlock.animateTick`)
 //   et `DUST_COLOR_TRANSITION` (`SculkSensorBlock.animateTick` actif) sont
 //   portés (`ParticleKind::FallingDust`/`DustColorTransition`) ; le voisin

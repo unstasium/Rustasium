@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Dripstone et chaudrons : événements de niveau 1504/1045/1046/1047 et `BLOCK_CHANGE`
+- **`world/block/dripstone.rs`** : `maybe_transfer_fluid` émet désormais
+  `GameEvent.BLOCK_CHANGE` au bloc source lors de `mud → clay` (contexte sans
+  entité, état argile), puis `levelEvent(1504)` à la pointe de la stalactite
+  (goutte suspendue eau/lave), dans les deux branches (argile et chaudron),
+  comme `PointedDripstoneBlock.maybeTransferFluid` (l. 150-196).
+- **`world/block/cauldron.rs`** : `scheduled_tick` (goutte reçue) émet
+  `GameEvent.BLOCK_CHANGE` sur l'état résultant puis `levelEvent(1047)` (eau)
+  / `1046` (lave) (`CauldronBlock`/`LayeredCauldronBlock.receiveStalactiteDrip`) ;
+  `lower_water` (`lowerFillLevel`) et la fonte au feu de la neige poudreuse
+  émettent aussi `BLOCK_CHANGE`. En-tête corrigé : le chaudron n'appelle pas
+  `Block.pushEntitiesUp` en 1.20.1.
+- **`world/block_entity/dispenser.rs`** : `DispenserLevelEvent` accueille
+  `DripstoneDrip { pos, lava }`, `PointedDripstoneLand { pos }` et
+  `CauldronDrip { pos, lava }`, avec les émetteurs
+  `emit_dripstone_drip_event`, `emit_pointed_dripstone_land_event`,
+  `emit_cauldron_drip_event`.
+- **`app/frame.rs`** : la goutte `1504` est créée en `DrippingDripstoneWater`/
+  `DrippingDripstoneLava` à `(x+0.5, y+0.25, z+0.5)` (formule Vanilla) ; les
+  sons locaux 1045/1046/1047 sont joués en volume 2,0 avec pitch
+  `0.9 + rand×0.1`.
+- **`app/gameplay.rs`** : `update_falling_blocks` émet le son
+  `PointedDripstoneLand` (1045) quand une stalactite `pointed_dripstone` se
+  brise à l'atterrissage avec `doEntityDrops` (`onBrokenAfterFall`).
+- **`audio/footsteps.rs`** : nouveaux `SoundEvent::PointedDripstoneLand`,
+  `PointedDripstoneDripLavaIntoCauldron`,
+  `PointedDripstoneDripWaterIntoCauldron` (fichiers et noms `sounds.json`
+  exacts, catégorie `Blocks`, repli synthèse).
+- **Tests** : nouveaux `transfert_fluide_emet_block_change_et_goutte_1504`,
+  `goutte_dans_chaudron_emet_block_change_et_son` et assertions dans
+  `spec_gouttes_dripstone_et_miel` ; `dripstone` 11, `cauldron` 15, `audio::footsteps`,
+  `dispenser` et modules rendu/particules touchés verts (199 tests ciblés).
+
 ### Moteur particules : ticks sans allocation (enfants d'explosion et gouttes)
 - **`render/particles.rs`** : `ParticleSystem` conserve trois tampons scratch
   (`explosion_children_scratch`, `drip_spawns_scratch`, `drip_sounds_scratch`) ;
