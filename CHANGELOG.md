@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Moteur rendu : couches d'entités sans clones intermédiaires ni allocations par calque
+- **`render/entity/mod.rs`** : `entity_layers_ext` et `entity_layer_batches`
+  partagent désormais un même parcours (`prepare_entity` →
+  `visit_entity_layers_scratch`) qui construit la géométrie de base une seule
+  fois dans des tampons réutilisés d'une entité à l'autre. Les overlays qui
+  reprennent la géométrie de base (selle, yeux d'Enderman, creeper chargé,
+  fissures de golem, variantes) émettent directement des emprunts à cette
+  couche déjà transformée au lieu de cloner sommets et indices par calque ;
+  les transformations finales (panda, lumière, bascule de mort, teinte de
+  dégâts, `render_transform`) sont factorisées dans
+  `apply_visual_transforms`.
+- **`render/entity/model.rs`** : nouveau
+  `render_posed_extended_indices` qui ajoute sommets et indices d'un modèle
+  dans des `Vec` réutilisables (aucune allocation de `Vec` par modèle/couche).
+- **`render/entity/mod.rs`** : `entity_layer_batches` regroupe les calques via
+  un slab contigu et des clés de texture internées (recherche par `&str`, sans
+  allocation par calque) au lieu d'une `HashMap` de `Vec<EntityLayer>`
+  temporaires ; `entity_vertices_ext`/`entities_vertices_ext` ne calculent que
+  la couche de base (ni overlays ni équipement).
+- **Mesure reproductible** (`bench_entity_layer_batches_200`, ignoré, 200
+  entités variées, minimum sur 5 essais × 20 appels) : **1,331 ms** →
+  **1,148 ms** par appel (**−13,8 %**, ×1,16), géométrie identique.
+- **Tests** : nouveau `chemin_rapide_batches_identique_a_la_reference`
+  (parité exacte sommets/indices/plages avec la référence
+  `entity_layers_ext` + `batch_entity_layers` sur toutes les familles),
+  `render::*` **832 passés** (3 ignorés, benchmarks).
+
 ### Tests : difficulté normale dans deux tests d'import Java
 - **`app/java_import.rs`** : `mort_mob_importe_droppe_equipement_avec_tag` et
   `nouveau_mob_java_recu_uuid_et_exporte` fixent `worlds.difficulty = 2` :

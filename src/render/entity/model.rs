@@ -560,6 +560,29 @@ pub fn model_vertices(
     (vertices, indices)
 }
 
+/// Rend un modèle dans des tampons réutilisables en **ajoutant** ses sommets
+/// et ses indices à partir de la longueur courante (`out_vertices.len()`).
+/// Évite l'allocation d'un `Vec` par couche/entité dans les chemins chauds.
+pub fn render_posed_extended_indices(
+    model: &ModelPart,
+    tex_size: [u32; 2],
+    transform: Mat4,
+    pose: &dyn Fn(&str, [f32; 3]) -> PartPose,
+    out_vertices: &mut Vec<EntityVertex>,
+    out_indices: &mut Vec<u32>,
+) {
+    let start = out_vertices.len();
+    model.render_posed_extended(out_vertices, tex_size, transform, pose);
+    let added = out_vertices.len() - start;
+    debug_assert_eq!(added % 4, 0, "un modèle émet des quads de 4 sommets");
+    let quads = added / 4;
+    out_indices.reserve(quads * 6);
+    for q in 0..quads {
+        let base = start as u32 + (q * 4) as u32;
+        out_indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
 /// Variante de [`model_vertices`] avec poses étendues (décalage/échelle).
 pub fn model_vertices_ext(
     model: &ModelPart,

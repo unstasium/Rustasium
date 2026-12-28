@@ -643,120 +643,274 @@ pub fn iron_golem_crack_texture(crackiness: u8) -> Option<&'static str> {
 /// Les variantes/états sont optionnels : `EntityVisualData::default()` produit
 /// exactement la couche de base historique de `entity_vertices`.
 pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) -> Vec<EntityLayer> {
-    // `PufferfishRenderer.render` (l. 39-49) : le modèle dépend de
-    // `getPuffState()` (0 small, 1 mid, 2 big), tous de texture 32×32.
-    let model = if data.model == ModelKind::Pufferfish {
-        match visuals.animation.puffer_puff_state {
-            0 => models::pufferfish_small_template(),
-            1 => models::pufferfish_mid_template(),
-            _ => models::template(ModelKind::Pufferfish),
-        }
-    } else {
-        models::template(data.model)
-    };
+    let mut layers = Vec::new();
+    visit_entity_layers(data, visuals, |texture_path, tint, item_atlas, vertices, indices| {
+        layers.push(EntityLayer {
+            texture_path: texture_path.to_string(),
+            tint,
+            vertices: vertices.to_vec(),
+            indices: indices.to_vec(),
+            item_atlas,
+        });
+    });
+    layers
+}
+
+/// État préparé d'une entité (après `setupRotations`/tremblement) : données
+/// transformées, matrice monde, taille de texture, transformation panda et
+/// identité de la couche de base.
+struct PreparedEntity {
+    data: EntityRenderData,
+    transform: cgmath::Matrix4<f32>,
+    tex_size: [u32; 2],
+    panda_transform: Option<cgmath::Matrix4<f32>>,
+    base_path: &'static str,
+    base_tint: [f32; 4],
+}
+
+fn prepare_entity(data: &EntityRenderData, visuals: &EntityVisualData) -> PreparedEntity {
     // `LivingEntityRenderer.setupRotations` : `isShaking`
     // (`Entity.isFullyFrozen`, ou `ZombieVillager.isConverting`, ou
     // `Strider.isSuffocating`) ajoute `cos(tickCount × 3,25) × π × 0,4`
     // degrés au lacet du corps ; la tête garde son orientation absolue.
-    let mut data = *data;
+    let mut shaken = *data;
     let shaking = visuals.animation.shaking
         || (data.model == ModelKind::Strider && visuals.animation.strider_suffocating);
     if shaking {
         let shake = ((visuals.animation.age_in_ticks * 3.25).cos()
             * std::f32::consts::PI
             * 0.4) as f32;
-        data.yaw += shake;
-        data.head_yaw -= shake;
+        shaken.yaw += shake;
+        shaken.head_yaw -= shake;
     }
-    let data = &data;
-    let transform = model::world_transform(data);
-    let pose = animation::pose_ext(data, &visuals.animation);
-    let tex_size = models::tex_size(data.model);
-    let (vertices, indices) = model::model_vertices_ext(model, tex_size, transform, &pose);
-
-    let mut layers = Vec::new();
-    let base_path = if data.model == ModelKind::Strider
+    let transform = model::world_transform(&shaken);
+    let tex_size = models::tex_size(shaken.model);
+    let panda_transform = if shaken.model == ModelKind::Panda {
+        panda_render_transform(&shaken, &visuals.animation)
+    } else {
+        None
+    };
+    let base_path = if shaken.model == ModelKind::Strider
         && visuals.animation.strider_suffocating
     {
         // `StriderRenderer.getTextureLocation` : `strider_cold.png` quand
         // `Strider.isSuffocating()`.
         "minecraft/textures/entity/strider/strider_cold.png"
-    } else if visuals.variant.matches_kind(data.model) {
+    } else if visuals.variant.matches_kind(shaken.model) {
         // Renard endormi : texture `*_sleep.png` dédiée.
         if visuals.animation.sleeping {
             if let EntityVariant::Fox(fox) = visuals.variant {
                 fox.sleep_texture_path()
             } else {
-                visuals.texture_path(data.model)
+                visuals.texture_path(shaken.model)
             }
         } else {
-            visuals.texture_path(data.model)
+            visuals.texture_path(shaken.model)
         }
     } else {
-        data.model.texture_path()
+        shaken.model.texture_path()
     };
-    layers.push(EntityLayer {
-        texture_path: base_path.to_string(),
-        tint: if visuals.variant.matches_kind(data.model) {
-            visuals.variant.tint()
-        } else {
-            variants::NO_TINT
-        },
-        vertices: vertices.clone(),
-        indices: indices.clone(),
-        item_atlas: false,
-    });
+    let base_tint = if visuals.variant.matches_kind(shaken.model) {
+        visuals.variant.tint()
+    } else {
+        variants::NO_TINT
+    };
+    PreparedEntity {
+        data: shaken,
+        transform,
+        tex_size,
+        panda_transform,
+        base_path,
+        base_tint,
+    }
+}
+
+/// Rend la géométrie de base préparée dans des tampons réutilisables (sommets
+/// + indices ajoutés à partir de leur longueur courante), puis lui applique les
+/// transformations visuelles finales.
+fn render_base_geometry(
+    prepared: &PreparedEntity,
+    visuals: &EntityVisualData,
+    out_vertices: &mut Vec<EntityVertex>,
+    out_indices: &mut Vec<u32>,
+) {
+    let model = base_model_template(prepared.data.model, visuals);
+    let pose = animation::pose_ext(&prepared.data, &visuals.animation);
+    let start = out_vertices.len();
+    model::render_posed_extended_indices(
+        model,
+        prepared.tex_size,
+        prepared.transform,
+        &pose,
+        out_vertices,
+        out_indices,
+    );
+    apply_visual_transforms(
+        &mut out_vertices[start..],
+        &prepared.data,
+        visuals,
+        prepared.panda_transform.as_ref(),
+    );
+}
+
+/// Couche de base d'une entité : `(sommets, indices)` neufs.
+fn base_entity_geometry(
+    data: &EntityRenderData,
+    visuals: &EntityVisualData,
+) -> (Vec<EntityVertex>, Vec<u32>) {
+    let prepared = prepare_entity(data, visuals);
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    render_base_geometry(&prepared, visuals, &mut vertices, &mut indices);
+    (vertices, indices)
+}
+
+/// Applique les transformations finales communes à toutes les couches, dans
+/// l'ordre Vanilla : transformation panda, lumière d'entité, bascule de mort,
+/// overlay rouge de dégâts puis `render_transform` (entité affichée d'un block
+/// entity).
+fn apply_visual_transforms(
+    vertices: &mut [EntityVertex],
+    data: &EntityRenderData,
+    visuals: &EntityVisualData,
+    panda_transform: Option<&cgmath::Matrix4<f32>>,
+) {
+    if let Some(m) = panda_transform {
+        use cgmath::Transform as _;
+        for v in vertices.iter_mut() {
+            let p = m.transform_point(cgmath::Point3::new(
+                v.position[0],
+                v.position[1],
+                v.position[2],
+            ));
+            v.position = [p.x, p.y, p.z];
+        }
+    }
+    if let Some(packed) = visuals.light {
+        let block = crate::world::chunk::light::block_light_of(packed) as f32;
+        let sky = crate::world::chunk::light::sky_light_of(packed) as f32;
+        for v in vertices.iter_mut() {
+            v.light = [block, sky];
+        }
+    }
+    if let Some(tilt) = death_tilt_transform(data, visuals.animation.death_time * 20.0) {
+        use cgmath::Transform as _;
+        for v in vertices.iter_mut() {
+            let p = tilt.transform_point(cgmath::Point3::new(
+                v.position[0],
+                v.position[1],
+                v.position[2],
+            ));
+            v.position = [p.x, p.y, p.z];
+        }
+    }
+    if visuals.animation.hurt_time > 0.0 || visuals.animation.death_time > 0.0 {
+        const RED_OVERLAY_FACTOR: f32 = 1.0 - 178.0 / 255.0;
+        for v in vertices.iter_mut() {
+            v.tint[1] *= RED_OVERLAY_FACTOR;
+            v.tint[2] *= RED_OVERLAY_FACTOR;
+        }
+    }
+    if let Some(m) = visuals.render_transform {
+        for v in vertices.iter_mut() {
+            let p = m
+                * cgmath::Vector4::new(
+                    v.position[0],
+                    v.position[1],
+                    v.position[2],
+                    1.0,
+                );
+            v.position = [p.x, p.y, p.z];
+        }
+    }
+}
+
+/// Modèle de base selon le type (le poisson-globe dépend de `puffState`).
+fn base_model_template(
+    model: ModelKind,
+    visuals: &EntityVisualData,
+) -> &'static model::ModelPart {
+    if model == ModelKind::Pufferfish {
+        match visuals.animation.puffer_puff_state {
+            0 => models::pufferfish_small_template(),
+            1 => models::pufferfish_mid_template(),
+            _ => models::template(ModelKind::Pufferfish),
+        }
+    } else {
+        models::template(model)
+    }
+}
+
+/// Énumère les couches finalisées d'une entité dans l'ordre de rendu, en
+/// passant des emprunts aux géométries (la couche de base transformée est
+/// réutilisée telle quelle par les overlays qui partagent sa géométrie : aucun
+/// clone intermédiaire). Les tampons `base_*` et `temp_*` sont réutilisés
+/// d'une entité à l'autre par les appelants en lot.
+#[allow(clippy::too_many_arguments)]
+fn visit_entity_layers_scratch<F>(
+    data: &EntityRenderData,
+    visuals: &EntityVisualData,
+    base_v: &mut Vec<EntityVertex>,
+    base_i: &mut Vec<u32>,
+    temp_v: &mut Vec<EntityVertex>,
+    temp_i: &mut Vec<u32>,
+    mut emit: F,
+) where
+    F: FnMut(&str, [f32; 4], bool, &[EntityVertex], &[u32]),
+{
+    let prepared = prepare_entity(data, visuals);
+    let d = &prepared.data;
+    let pose = animation::pose_ext(d, &visuals.animation);
+    base_v.clear();
+    base_i.clear();
+    render_base_geometry(&prepared, visuals, base_v, base_i);
+
+    emit(prepared.base_path, prepared.base_tint, false, base_v, base_i);
 
     // `SaddleLayer` (`PigRenderer.java:18-20`, `StriderRenderer.java:24`) :
     // même modèle que l'entité, texture `pig_saddle.png`/`strider_saddle.png`
     // dès que `Saddleable.isSaddled()`.
     if visuals.animation.saddled {
-        let saddle_path = match data.model {
+        let saddle_path = match d.model {
             ModelKind::Pig => Some("minecraft/textures/entity/pig/pig_saddle.png"),
             ModelKind::Strider => Some("minecraft/textures/entity/strider/strider_saddle.png"),
             _ => None,
         };
         if let Some(path) = saddle_path {
-            layers.push(EntityLayer {
-                texture_path: path.to_string(),
-                tint: variants::NO_TINT,
-                vertices: vertices.clone(),
-                indices: indices.clone(),
-                item_atlas: false,
-            });
+            emit(path, variants::NO_TINT, false, base_v, base_i);
         }
     }
 
-    // `EnderEyesLayer` (EndermanRenderer.java:27-29) : seconde passe avec la
+    // `EnderEyesLayer` (`EndermanRenderer.java:27-29`) : seconde passe avec la
     // texture `enderman_eyes.png` (RenderType.eyes émissif en Vanilla ; pas de
     // shader émissif dédié ici, la couche est dessinée avec la géométrie de
     // base et sa texture).
-    if data.model == ModelKind::Enderman {
-        layers.push(EntityLayer {
-            texture_path: "minecraft/textures/entity/enderman/enderman_eyes.png".to_string(),
-            tint: variants::NO_TINT,
-            vertices: vertices.clone(),
-            indices: indices.clone(),
-            item_atlas: false,
-        });
+    if d.model == ModelKind::Enderman {
+        emit(
+            "minecraft/textures/entity/enderman/enderman_eyes.png",
+            variants::NO_TINT,
+            false,
+            base_v,
+            base_i,
+        );
     }
 
-    // `CreeperPowerLayer` (CreeperRenderer.java:29-33) : un creeper chargé
+    // `CreeperPowerLayer` (`CreeperRenderer.java:29-33`) : un creeper chargé
     // superpose `creeper_armor.png` (`EnergySwirlLayer`, décalage UV
     // `age × 0.01`). Le moteur n'a pas de shader EnergySwirl : la couche est
     // dessinée avec la géométrie de base et sa texture, sans le swirl animé
     // (écart documenté).
-    if data.model == ModelKind::Creeper && visuals.animation.creeper_powered {
-        layers.push(EntityLayer {
-            texture_path: "minecraft/textures/entity/creeper/creeper_armor.png".to_string(),
-            tint: variants::NO_TINT,
-            vertices: vertices.clone(),
-            indices: indices.clone(),
-            item_atlas: false,
-        });
+    if d.model == ModelKind::Creeper && visuals.animation.creeper_powered {
+        emit(
+            "minecraft/textures/entity/creeper/creeper_armor.png",
+            variants::NO_TINT,
+            false,
+            base_v,
+            base_i,
+        );
     }
 
-    for (path, tint) in visuals.overlays(data.model) {
+    for (path, tint) in visuals.overlays(d.model) {
         // Trois couches ont leur **propre géométrie** (comme les
         // `RenderLayer`/`ModelLayers` Vanilla) :
         //   - laine du mouton (`SheepFurModel`, 0.6/1.75/0.5) ;
@@ -764,153 +918,130 @@ pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) ->
         //   - décor de lama (`LLAMA_DECOR` = `createBodyLayer(0.5)`).
         // Les autres overlays (collier, marques, profession…) réutilisent la
         // géométrie de base, comme les `RenderLayer` Vanilla concernés.
-        let (layer_vertices, layer_indices) = if path == variants::SheepColor::fur_texture() {
-            model::model_vertices_ext(
+        let own_geometry = if path == variants::SheepColor::fur_texture() {
+            Some((
                 models::sheep_fur_template(),
                 models::sheep_fur_tex_size(),
-                transform,
-                &pose,
-            )
+            ))
         } else if path.starts_with("minecraft/textures/entity/horse/armor/") {
-            model::model_vertices_ext(
+            Some((
                 models::horse_armor_template(),
                 models::horse_armor_tex_size(),
-                transform,
-                &pose,
-            )
+            ))
         } else if path.starts_with("minecraft/textures/entity/llama/decor/") {
-            model::model_vertices_ext(
+            Some((
                 models::llama_decor_template(),
                 models::llama_decor_tex_size(),
-                transform,
-                &pose,
-            )
+            ))
         } else {
-            (vertices.clone(), indices.clone())
+            None
         };
-        layers.push(EntityLayer {
-            texture_path: path.to_string(),
-            tint,
-            vertices: layer_vertices,
-            indices: layer_indices,
-            item_atlas: false,
-        });
+        if let Some((model, tex_size)) = own_geometry {
+            temp_v.clear();
+            temp_i.clear();
+            model::render_posed_extended_indices(
+                model,
+                tex_size,
+                prepared.transform,
+                &pose,
+                temp_v,
+                temp_i,
+            );
+            apply_visual_transforms(
+                temp_v,
+                d,
+                visuals,
+                prepared.panda_transform.as_ref(),
+            );
+            emit(path, tint, false, temp_v, temp_i);
+        } else {
+            emit(path, tint, false, base_v, base_i);
+        }
     }
 
     // `IronGolemCrackinessLayer` : couche de fissures selon
     // `IronGolem.getCrackiness()` (même géométrie que le golem de base,
     // texture `iron_golem_crackiness_{high,medium,low}.png`).
-    if data.model == ModelKind::IronGolem {
+    if d.model == ModelKind::IronGolem {
         if let Some(path) = iron_golem_crack_texture(visuals.animation.iron_golem_crackiness) {
-            layers.push(EntityLayer {
-                texture_path: path.to_string(),
-                tint: variants::NO_TINT,
-                vertices: vertices.clone(),
-                indices: indices.clone(),
-                item_atlas: false,
-            });
+            emit(path, variants::NO_TINT, false, base_v, base_i);
         }
     }
 
-    layers.extend(equipment::equipment_layers_with_animation(
-        data,
+    for mut layer in equipment::equipment_layers_with_animation(
+        d,
         &visuals.equipment,
         &visuals.animation,
-    ));
+    ) {
+        apply_visual_transforms(
+            &mut layer.vertices,
+            d,
+            visuals,
+            prepared.panda_transform.as_ref(),
+        );
+        emit(
+            &layer.texture_path,
+            layer.tint,
+            layer.item_atlas,
+            &layer.vertices,
+            &layer.indices,
+        );
+    }
+
     // `DrownedOuterLayer` (`DrownedRenderer.java:22-24`) : seconde passe avec
     // le modèle gonflé `CubeDeformation(0.25F)` et
     // `drowned_outer_layer.png`, après l'équipement comme dans
     // `AbstractZombieRenderer` (`HumanoidArmorLayer` puis outer layer).
-    if data.model == ModelKind::Drowned {
-        let (outer_v, outer_i) = model::model_vertices_ext(
+    if d.model == ModelKind::Drowned {
+        temp_v.clear();
+        temp_i.clear();
+        model::render_posed_extended_indices(
             models::drowned_outer_template(),
-            tex_size,
-            transform,
+            prepared.tex_size,
+            prepared.transform,
             &pose,
+            temp_v,
+            temp_i,
         );
-        layers.push(EntityLayer {
-            texture_path: "minecraft/textures/entity/zombie/drowned_outer_layer.png".to_string(),
-            tint: variants::NO_TINT,
-            vertices: outer_v,
-            indices: outer_i,
-            item_atlas: false,
-        });
+        apply_visual_transforms(
+            temp_v,
+            d,
+            visuals,
+            prepared.panda_transform.as_ref(),
+        );
+        emit(
+            "minecraft/textures/entity/zombie/drowned_outer_layer.png",
+            variants::NO_TINT,
+            false,
+            temp_v,
+            temp_i,
+        );
     }
-    // `PandaRenderer.setupRotations` : roulade / assise / dos / tremblement.
-    if data.model == ModelKind::Panda {
-        if let Some(m) = panda_render_transform(data, &visuals.animation) {
-            use cgmath::Transform as _;
-            for layer in &mut layers {
-                for v in &mut layer.vertices {
-                    let p = m.transform_point(cgmath::Point3::new(
-                        v.position[0],
-                        v.position[1],
-                        v.position[2],
-                    ));
-                    v.position = [p.x, p.y, p.z];
-                }
-            }
-        }
-    }
-    // Lightmap (`LightTexture`) : une lumière par entité, appliquée à toutes ses
-    // couches (modèle, overlays, équipement). `None` = plein ciel (défauts des
-    // vertices), pour ne pas modifier les tests de parité par défaut.
-    if let Some(packed) = visuals.light {
-        let block = crate::world::chunk::light::block_light_of(packed) as f32;
-        let sky = crate::world::chunk::light::sky_light_of(packed) as f32;
-        for layer in &mut layers {
-            for v in &mut layer.vertices {
-                v.light = [block, sky];
-            }
-        }
-    }
-    // Bascule de mort (`setupRotations`) : `EntityAnimationState::death_time`
-    // est normalisé `deathTime / 20`, la formule Vanilla travaille en ticks.
-    if let Some(tilt) = death_tilt_transform(data, visuals.animation.death_time * 20.0) {
-        use cgmath::Transform as _;
-        for layer in &mut layers {
-            for v in &mut layer.vertices {
-                let p = tilt.transform_point(cgmath::Point3::new(
-                    v.position[0],
-                    v.position[1],
-                    v.position[2],
-                ));
-                v.position = [p.x, p.y, p.z];
-            }
-        }
-    }
-    // Overlay rouge de dégâts (`LivingEntityRenderer.getOverlayCoords`,
-    // l. 148-150 : `hurtTime > 0 || deathTime > 0`) : texel 0xB20000FF, G/B
-    // multipliés par `1 − 178/255` (même facteur que le joueur,
-    // `render::models::apply_hurt_tint`). Le rouge domine donc la texture.
-    if visuals.animation.hurt_time > 0.0 || visuals.animation.death_time > 0.0 {
-        const RED_OVERLAY_FACTOR: f32 = 1.0 - 178.0 / 255.0;
-        for layer in &mut layers {
-            for v in &mut layer.vertices {
-                v.tint[1] *= RED_OVERLAY_FACTOR;
-                v.tint[2] *= RED_OVERLAY_FACTOR;
-            }
-        }
-    }
-    // Transformation monde supplémentaire (entité affichée d'un block
-    // entity, ex. `SpawnerRenderer`) : appliquée en dernier à toutes les
-    // couches (base, variantes, équipement) pour rester alignées.
-    if let Some(m) = visuals.render_transform {
-        use cgmath::Matrix4;
-        for layer in &mut layers {
-            for v in &mut layer.vertices {
-                let p = m
-                    * cgmath::Vector4::new(
-                        v.position[0],
-                        v.position[1],
-                        v.position[2],
-                        1.0,
-                    );
-                v.position = [p.x, p.y, p.z];
-            }
-        }
-    }
-    layers
+}
+
+/// Variante sans tampons externes de [`visit_entity_layers_scratch`].
+fn visit_entity_layers<F>(
+    data: &EntityRenderData,
+    visuals: &EntityVisualData,
+    mut emit: F,
+) where
+    F: FnMut(&str, [f32; 4], bool, &[EntityVertex], &[u32]),
+{
+    let mut base_v = Vec::new();
+    let mut base_i = Vec::new();
+    let mut temp_v = Vec::new();
+    let mut temp_i = Vec::new();
+    visit_entity_layers_scratch(
+        data,
+        visuals,
+        &mut base_v,
+        &mut base_i,
+        &mut temp_v,
+        &mut temp_i,
+        |path, tint, item_atlas, vertices, indices| {
+            emit(path, tint, item_atlas, vertices, indices);
+        },
+    );
 }
 
 /// Une plage de dessin GPU dont toutes les couches partagent la même texture.
@@ -993,12 +1124,104 @@ pub fn entity_layer_batches(
     entities: &[EntityRenderData],
     visuals: &[EntityVisualData],
 ) -> (Vec<EntityVertex>, Vec<u32>, Vec<EntityTextureBatch>) {
-    let mut layers = Vec::new();
+    // Les géométries de toutes les couches sont d'abord copiées dans un
+    // **slab** unique (deux grandes allocations au lieu d'une par couche),
+    // puis regroupées par texture dans la sortie. Les clés de texture sont
+    // internées une fois (recherche par `&str`, aucune allocation par couche).
+    #[derive(Clone, Copy)]
+    struct LayerMeta {
+        first_vertex: usize,
+        vertex_count: u32,
+        first_index: usize,
+        index_count: u32,
+    }
+    let estimate_v = entities.len().saturating_mul(256);
+    let mut slab_v: Vec<EntityVertex> = Vec::with_capacity(estimate_v);
+    let mut slab_i: Vec<u32> = Vec::with_capacity(estimate_v * 3 / 2);
+    let mut keys: Vec<(String, bool)> = Vec::new();
+    let mut lookup_opaque: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut lookup_atlas: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut by_key: Vec<Vec<LayerMeta>> = Vec::new();
+
+    let mut base_v = Vec::new();
+    let mut base_i = Vec::new();
+    let mut temp_v = Vec::new();
+    let mut temp_i = Vec::new();
     for (index, data) in entities.iter().enumerate() {
         let visual = visuals.get(index).copied().unwrap_or_default();
-        layers.extend(entity_layers_ext(data, &visual));
+        visit_entity_layers_scratch(
+            data,
+            &visual,
+            &mut base_v,
+            &mut base_i,
+            &mut temp_v,
+            &mut temp_i,
+            |path, _tint, item_atlas, vertices, indices| {
+                if vertices.is_empty() || indices.is_empty() {
+                    return;
+                }
+                let map = if item_atlas {
+                    &mut lookup_atlas
+                } else {
+                    &mut lookup_opaque
+                };
+                let key_index = match map.get(path) {
+                    Some(&found) => found,
+                    None => {
+                        let id = keys.len();
+                        keys.push((path.to_string(), item_atlas));
+                        by_key.push(Vec::new());
+                        map.insert(path.to_string(), id);
+                        id
+                    }
+                };
+                let first_vertex = slab_v.len();
+                let first_index = slab_i.len();
+                slab_v.extend_from_slice(vertices);
+                slab_i.extend_from_slice(indices);
+                by_key[key_index].push(LayerMeta {
+                    first_vertex,
+                    vertex_count: vertices.len() as u32,
+                    first_index,
+                    index_count: indices.len() as u32,
+                });
+            },
+        );
     }
-    batch_entity_layers(layers)
+
+    let mut out_vertices: Vec<EntityVertex> = Vec::with_capacity(slab_v.len());
+    let mut out_indices: Vec<u32> = Vec::with_capacity(slab_i.len());
+    let mut batches: Vec<EntityTextureBatch> = Vec::with_capacity(keys.len());
+    for (key_index, (texture_path, item_atlas)) in keys.into_iter().enumerate() {
+        let first_vertex = out_vertices.len() as u32;
+        let first_index = out_indices.len() as u32;
+        for meta in &by_key[key_index] {
+            let out_base = out_vertices.len() as u32;
+            out_vertices.extend_from_slice(
+                &slab_v[meta.first_vertex..meta.first_vertex + meta.vertex_count as usize],
+            );
+            out_indices.extend(
+                slab_i[meta.first_index..meta.first_index + meta.index_count as usize]
+                    .iter()
+                    .map(|&i| i + out_base),
+            );
+        }
+        let vertex_count = out_vertices.len() as u32 - first_vertex;
+        let index_count = out_indices.len() as u32 - first_index;
+        if vertex_count > 0 && index_count > 0 {
+            batches.push(EntityTextureBatch {
+                texture_path,
+                item_atlas,
+                first_vertex,
+                vertex_count,
+                first_index,
+                index_count,
+            });
+        }
+    }
+    (out_vertices, out_indices, batches)
 }
 
 /// Géométrie étendue concaténée (toutes couches confondues). Pratique pour
@@ -1008,14 +1231,7 @@ pub fn entity_vertices_ext(
     data: &EntityRenderData,
     visuals: &EntityVisualData,
 ) -> (Vec<EntityVertex>, Vec<u32>) {
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    for layer in entity_layers_ext(data, visuals) {
-        let base = vertices.len() as u32;
-        vertices.extend(layer.vertices);
-        indices.extend(layer.indices.into_iter().map(|i| i + base));
-    }
-    (vertices, indices)
+    base_entity_geometry(data, visuals)
 }
 
 /// Géométrie de toutes les entités, **groupée par `ModelKind`** : les entités
@@ -1063,20 +1279,20 @@ pub fn entities_vertices_ext(
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     let mut ranges = [(0u32, 0u32); ModelKind::COUNT];
+    let mut base_v = Vec::new();
+    let mut base_i = Vec::new();
 
     for kind in ModelKind::ALL {
         let first = indices.len() as u32;
         for (index, data) in entities.iter().enumerate().filter(|(_, e)| e.model == kind) {
             let visual = visuals.get(index).copied().unwrap_or_default();
-            let layers = entity_layers_ext(data, &visual);
-            // Couche de base : même texture que la famille pour un visual par
-            // défaut, donc géométrie strictement identique au chemin historique.
-            let Some(layer) = layers.first() else {
-                continue;
-            };
+            let prepared = prepare_entity(data, &visual);
+            base_v.clear();
+            base_i.clear();
+            render_base_geometry(&prepared, &visual, &mut base_v, &mut base_i);
             let base = vertices.len() as u32;
-            vertices.extend_from_slice(&layer.vertices);
-            indices.extend(layer.indices.iter().map(|i| i + base));
+            vertices.extend_from_slice(&base_v);
+            indices.extend(base_i.iter().map(|i| i + base));
         }
         ranges[kind.index()] = if indices.len() as u32 == first {
             (0, 0)
@@ -2105,6 +2321,187 @@ mod tests {
         assert_eq!(crate::entity::mob::iron_golem_crackiness(30.0, 100.0), 1);
         assert_eq!(crate::entity::mob::iron_golem_crackiness(60.0, 100.0), 2);
         assert_eq!(crate::entity::mob::iron_golem_crackiness(80.0, 100.0), 3);
+    }
+
+    /// Le chemin rapide `entity_layer_batches` (couche de base partagée sans
+    /// clone, groupement direct) produit exactement les mêmes sommets, indices
+    /// et plages que la référence `entity_layers_ext` + `batch_entity_layers`,
+    /// pour toutes les familles et des variantes/équipements/animations variés.
+    #[test]
+    fn chemin_rapide_batches_identique_a_la_reference() {
+        use crate::render::entity::equipment::{
+            ArmorMaterial, ArmorPiece, ArmorSlot, EntityEquipment,
+        };
+        use crate::render::entity::variants::{
+            EntityVariant, LlamaColor, LlamaDecor, SheepColor, VillagerLevel, VillagerProfession,
+            VillagerType, VillagerVariant,
+        };
+        let mut entities = Vec::new();
+        let mut visuals = Vec::new();
+        for (i, &kind) in ModelKind::ALL.iter().enumerate() {
+            let mut d = data(kind);
+            d.position = [i as f32 * 2.0, 64.0, i as f32];
+            d.yaw = (i as f32 * 23.0) % 360.0;
+            d.head_yaw = 15.0;
+            d.head_pitch = -10.0;
+            d.limb_swing = 0.4;
+            d.limb_swing_amount = 0.7;
+            let mut v = EntityVisualData::default();
+            v.light = Some(0xA5);
+            v.animation.age_in_ticks = (i % 7) as f32;
+            v.animation.hurt_time = if i % 2 == 0 { 0.5 } else { 0.0 };
+            v.animation.death_time = if i % 5 == 0 { 0.3 } else { 0.0 };
+            v.animation.panda_sit_amount = 0.4;
+            v.animation.panda_roll_amount = 0.2;
+            v.animation.saddled = matches!(kind, ModelKind::Pig | ModelKind::Strider);
+            v.animation.creeper_powered = kind == ModelKind::Creeper && i % 2 == 0;
+            match kind {
+                ModelKind::Sheep => {
+                    v.variant = EntityVariant::Sheep {
+                        color: SheepColor::Blue,
+                        sheared: i % 2 == 0,
+                    };
+                }
+                ModelKind::Horse => {
+                    v.variant = EntityVariant::Horse {
+                        color: Default::default(),
+                        marking: Default::default(),
+                        armor: Some(crate::render::entity::variants::HorseArmor::Diamond),
+                    };
+                }
+                ModelKind::Llama => {
+                    v.variant = EntityVariant::Llama {
+                        color: LlamaColor::White,
+                        decor: LlamaDecor::Carpet(SheepColor::Blue),
+                    };
+                }
+                ModelKind::Villager => {
+                    v.variant = EntityVariant::Villager(VillagerVariant {
+                        kind: VillagerType::Plains,
+                        profession: VillagerProfession::Librarian,
+                        level: VillagerLevel::Expert,
+                    });
+                }
+                ModelKind::Pufferfish => {
+                    v.animation.puffer_puff_state = (i % 3) as i32;
+                }
+                _ => {}
+            }
+            if crate::render::entity::equipment::supports_armor(kind) || kind == ModelKind::Zombie {
+                v.equipment = EntityEquipment {
+                    helmet: Some(ArmorPiece::new(ArmorMaterial::Iron, ArmorSlot::Helmet)),
+                    chestplate: Some(ArmorPiece::new(
+                        ArmorMaterial::Diamond,
+                        ArmorSlot::Chestplate,
+                    )),
+                    ..Default::default()
+                };
+            }
+            entities.push(d);
+            visuals.push(v);
+        }
+        let (fast_v, fast_i, fast_b) = entity_layer_batches(&entities, &visuals);
+        let mut layers = Vec::new();
+        for (d, v) in entities.iter().zip(visuals.iter()) {
+            layers.extend(entity_layers_ext(d, v));
+        }
+        let (ref_v, ref_i, ref_b) = batch_entity_layers(layers);
+        assert_eq!(fast_b, ref_b, "plages par texture");
+        assert_eq!(fast_v, ref_v, "sommets");
+        assert_eq!(fast_i, ref_i, "indices");
+    }
+
+    /// Mesure reproductible de `entity_layer_batches` sur 200 entités variées
+    /// (familles, variantes, équipement, animation). Ignoré par défaut :
+    /// `cargo test --bin minecraft_rs --profile test -- --ignored --nocapture bench_entity_layer_batches`.
+    #[test]
+    #[ignore]
+    fn bench_entity_layer_batches_200() {
+        use crate::render::entity::equipment::{
+            ArmorMaterial, ArmorPiece, ArmorSlot, EntityEquipment,
+        };
+        use crate::render::entity::variants::{EntityVariant, SheepColor};
+        let models = [
+            ModelKind::Zombie,
+            ModelKind::Cow,
+            ModelKind::Sheep,
+            ModelKind::Enderman,
+            ModelKind::Drowned,
+            ModelKind::Horse,
+            ModelKind::IronGolem,
+            ModelKind::Villager,
+            ModelKind::Creeper,
+            ModelKind::Spider,
+            ModelKind::Pig,
+            ModelKind::Wolf,
+            ModelKind::Rabbit,
+            ModelKind::Chicken,
+            ModelKind::Skeleton,
+        ];
+        let mut entities = Vec::with_capacity(200);
+        let mut visuals = Vec::with_capacity(200);
+        for i in 0..200usize {
+            let model = models[i % models.len()];
+            let mut d = data(model);
+            d.position = [(i % 20) as f32, 64.0, (i / 20) as f32];
+            d.yaw = (i as f32 * 17.0) % 360.0;
+            d.head_yaw = ((i * 31) % 90) as f32 - 45.0;
+            d.head_pitch = ((i * 13) % 60) as f32 - 30.0;
+            d.limb_swing = (i as f32 * 0.3).sin();
+            d.limb_swing_amount = 0.8;
+            let mut v = EntityVisualData::default();
+            v.light = Some(((i % 16) as u8) << 4 | 15);
+            v.animation.age_in_ticks = i as f32;
+            v.animation.attack_ticks = (i % 5) as f32 * 0.2;
+            v.animation.hurt_time = if i % 7 == 0 { 0.5 } else { 0.0 };
+            v.animation.death_time = if i % 11 == 0 { 0.4 } else { 0.0 };
+            if model == ModelKind::Sheep {
+                v.variant = EntityVariant::Sheep {
+                    color: SheepColor::ALL[i % SheepColor::ALL.len()],
+                    sheared: i % 3 == 0,
+                };
+            }
+            if model == ModelKind::Horse {
+                v.variant = EntityVariant::Horse {
+                    color: Default::default(),
+                    marking: Default::default(),
+                    armor: Some(crate::render::entity::variants::HorseArmor::Iron),
+                };
+            }
+            if i % 4 == 0 {
+                v.equipment = EntityEquipment {
+                    helmet: Some(ArmorPiece::new(ArmorMaterial::Iron, ArmorSlot::Helmet)),
+                    chestplate: Some(ArmorPiece::new(ArmorMaterial::Diamond, ArmorSlot::Chestplate)),
+                    leggings: Some(ArmorPiece::new(ArmorMaterial::Gold, ArmorSlot::Leggings)),
+                    boots: Some(ArmorPiece::new(ArmorMaterial::Leather, ArmorSlot::Boots)),
+                    ..Default::default()
+                };
+            }
+            if model == ModelKind::Enderman || model == ModelKind::Creeper {
+                v.animation.age_in_ticks = 3.0;
+            }
+            entities.push(d);
+            visuals.push(v);
+        }
+        // Échauffement.
+        let (wv, wi, wb) = entity_layer_batches(&entities, &visuals);
+        assert!(!wv.is_empty() && !wi.is_empty() && !wb.is_empty());
+        let mut best = f64::INFINITY;
+        let iterations = 20;
+        for _trial in 0..5 {
+            let start = std::time::Instant::now();
+            for _ in 0..iterations {
+                let (v, i, b) = entity_layer_batches(&entities, &visuals);
+                std::hint::black_box((&v, &i, &b));
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+            best = best.min(ms);
+        }
+        println!(
+            "bench_entity_layer_batches_200 : {:.3} ms/appel ({} sommets/appel)",
+            best,
+            wv.len()
+        );
     }
 
     /// `EntityVisualData::render_transform` applique la matrice monde finale à
