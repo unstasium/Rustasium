@@ -5800,6 +5800,7 @@ mod tests {
         let mut app = test_app();
         app.game_rules.set("doMobSpawning", 1);
         app.mob_spawn_cooldown = i32::MAX;
+        app.worlds.difficulty = 2; // Normal : le cadavre n'est pas purgé en Paix
         app.player = Some(crate::physics::PlayerPhysics::new(cgmath::Point3::new(
             0.0, 100.0, 0.0,
         )));
@@ -6313,6 +6314,7 @@ mod tests {
         let mut app = test_app();
         app.game_rules.set("doMobSpawning", 1);
         app.mob_spawn_cooldown = i32::MAX;
+        app.worlds.difficulty = 2; // Normal : le zombie n'est pas purgé en Paix
         app.player = Some(crate::physics::PlayerPhysics::new(cgmath::Point3::new(
             0.0, 100.0, 0.0,
         )));
