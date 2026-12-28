@@ -1,5 +1,39 @@
 ## [Unreleased]
 
+### Moteur mesher asynchrone : sections groupées par fenêtre de runs (×2,2)
+- **`world/mesher/mod.rs`** : nouveau `GreedyMesher::mesh_window_with_borders`
+  qui maille une fenêtre alignée de `RUN_SECTIONS` (4 sections / 64 blocs) en
+  un seul balayage avec les teintes de biome calculées une seule fois et
+  renvoie un mesh par section (vide à son origine exacte comprise).
+- **`world/world.rs`** : le coordinateur de l'`AsyncMesher` regroupe les jobs
+  par colonne (une prise de verrou de chunk par colonne au lieu d'une par
+  section) puis par fenêtre de runs ; une section isolée garde
+  `mesh_section_with_borders`, plusieurs sections d'une même fenêtre passent
+  par `mesh_window_with_borders`. Fin de la redondance ×4 du scan de 64 blocs
+  pendant le chargement/streaming.
+- **Mesure reproductible** (`bench_mesh_window_vs_sections`, ignoré) : sur 16
+  colonnes de terrain réel, sections isolées **92,56 ms** → fenêtres groupées
+  **41,75 ms** (**×2,22**), nombre de quads identique.
+- **Tests** : `mesh_window_with_borders_identique_aux_sections_isolees` et
+  `async_mesher_fenetre_groupee_identique` verts, `async_mesher` **3 passés**.
+
+### Moteur lumière et boucle de jeu : sources sparse et lectures groupées sans allocation
+- **`world/light.rs`** : `FocusGrid` ne porte plus de tableau `emission` de
+  98 Kio par chunk ; `prepare_focus` collecte les seules sources émettrices
+  `(index, émission)` pendant la copie du filtre, et `compute_focus` démarre le
+  BFS blocklight depuis cette liste sans re-scanner les 98 304 voxels. Mémoire
+  en vol réduite (lot de 256 chunks : −24 Mio) et un balayage complet supprimé
+  par chunk éclairé.
+- **`world/world.rs`** : `get_light_world_batch_into` et
+  `block_state_light_world_batch` abandonnent la `HashMap<(i32,i32), Vec<…>>`
+  (une allocation par chunk touché et par frame) au profit d'un tampon
+  `Vec<LightQueryEntry>` thread-local réutilisé, trié par clé de chunk, avec
+  un seul verrou par chunk. Nouveau benchmark ignoré
+  `bench_light_world_batch` : sur 2 048 positions dans 4 chunks, **7,88 ms →
+  3,46 ms** (×2,27) sur 200 passages.
+- **Tests** : `light::tests` **17 passés** (2 ignorés), `batch` **4 passés**
+  (2 ignorés), `bench_light_world_batch` vert.
+
 ### Gameplay : poudre de béton, coraux morts hors de l'eau et étiquette sur porte-armure
 - **`world/block/concrete_powder.rs`** (nouveau) : port de `ConcretePowderBlock`
   1.20.1 — `shouldSolidify`/`touchesLiquid` (eau dans la case ou voisin d'eau

@@ -265,6 +265,47 @@ impl GreedyMesher {
         out
     }
 
+    /// Maille une **fenêtre de runs** (`RUN_SECTIONS` sections alignées à
+    /// partir de `sy_first`) en un seul balayage, teintes de biome calculées
+    /// une seule fois, et renvoie un mesh pour chaque section de la fenêtre
+    /// (les sections vides reçoivent un mesh vide à leur origine exacte).
+    ///
+    /// Utilisé par l'`AsyncMesher` : un lot contenant plusieurs sections d'une
+    /// même fenêtre ne scanne plus `RUN_SECTIONS` fois les 64 blocs.
+    pub fn mesh_window_with_borders(
+        chunk: &Chunk,
+        nb: &NeighborBorders,
+        sy_first: usize,
+    ) -> Vec<(u8, GreedyMesh)> {
+        let total_sections = CHUNK_SIZE_Y / SECTION_SIZE;
+        if sy_first >= total_sections {
+            return Vec::new();
+        }
+        let count = RUN_SECTIONS.min(total_sections - sy_first);
+        let origin_of = |sy: usize| -> [f32; 3] {
+            [
+                chunk.chunk_x as f32 * CHUNK_SIZE_X as f32,
+                (sy * SECTION_SIZE) as f32,
+                chunk.chunk_z as f32 * CHUNK_SIZE_Z as f32,
+            ]
+        };
+        if (sy_first..sy_first + count).all(|sy| chunk.section_is_empty(sy)) {
+            return (sy_first..sy_first + count)
+                .map(|sy| (sy as u8, MeshBuffers::new(origin_of(sy)).finish()))
+                .collect();
+        }
+        let tints = ChunkBiomeTints::new(chunk, world_seed().map(|s| s as i64));
+        Self::mesh_window_sections(chunk, nb, sy_first, count, &tints)
+            .into_iter()
+            .map(|(sy, mesh)| {
+                let mesh = mesh.unwrap_or_else(|| {
+                    MeshBuffers::new(origin_of(sy as usize)).finish()
+                });
+                (sy, mesh)
+            })
+            .collect()
+    }
+
     /// Maille `count` sections consécutives à partir de `sy_first` en un
     /// unique balayage de la fenêtre (voir [`Self::mesh_column_sections`]).
     fn mesh_window_sections(
@@ -864,6 +905,106 @@ mod tests {
             best.as_secs_f64() * 1000.0 / 16.0
         );
         assert!(best_quads > 0, "colonnes non vides");
+    }
+
+    /// `mesh_window_with_borders` (groupement par fenêtre de 4 sections utilisé
+    /// par l'`AsyncMesher`) produit les mêmes meshes que
+    /// `mesh_section_with_borders`, section par section, y compris pour une
+    /// fenêtre partielle et des sections vides.
+    #[test]
+    fn mesh_window_with_borders_identique_aux_sections_isolees() {
+        data();
+        let mut world = World::with_seed(123);
+        let arc = world.get_or_create_chunk(0, 0);
+        let mut chunk = arc.lock().unwrap();
+        for y in 20..100 {
+            chunk.set_block(3, y, 4, crate::world::chunk::BLOCK_STONE);
+        }
+        chunk.set_block(4, 64, 4, crate::world::chunk::BLOCK_OAK_LOG);
+        chunk.set_block(5, 70, 4, crate::world::chunk::BLOCK_DANDELION);
+        chunk.set_block(6, 70, 4, crate::world::chunk::BLOCK_WATER);
+        let nb = NeighborBorders::default();
+        let mut checked = 0usize;
+        for first in (0..CHUNK_SIZE_Y / SECTION_SIZE).step_by(RUN_SECTIONS) {
+            let window = GreedyMesher::mesh_window_with_borders(&chunk, &nb, first);
+            assert_eq!(window.len(), RUN_SECTIONS.min(CHUNK_SIZE_Y / SECTION_SIZE - first));
+            for (sy, a) in window {
+                let b = GreedyMesher::mesh_section_with_borders(&chunk, &nb, sy);
+                assert_eq!(a.origin, b.origin, "origine section {sy}");
+                assert_eq!(a.opaque_vertices, b.opaque_vertices, "sommets opaques {sy}");
+                assert_eq!(a.opaque_indices, b.opaque_indices, "indices opaques {sy}");
+                assert_eq!(a.cutout_vertices, b.cutout_vertices, "sommets cutout {sy}");
+                assert_eq!(a.cutout_indices, b.cutout_indices, "indices cutout {sy}");
+                assert_eq!(
+                    a.transparent_vertices, b.transparent_vertices,
+                    "sommets transparents {sy}"
+                );
+                assert_eq!(a.transparent_indices, b.transparent_indices, "indices transparents {sy}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, CHUNK_SIZE_Y / SECTION_SIZE);
+        // Fenêtre au-delà de la hauteur : vide.
+        assert!(GreedyMesher::mesh_window_with_borders(&chunk, &nb, 999).is_empty());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : maillage des 24 sections de 16
+    /// colonnes par appels isolés (`mesh_section_with_borders`) contre le
+    /// groupement par fenêtres de 4 sections (`mesh_window_with_borders`,
+    /// chemin de l'`AsyncMesher`).
+    /// `cargo test --bin minecraft_rs --profile test bench_mesh_window_vs_sections -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_mesh_window_vs_sections() {
+        use std::time::Instant;
+        data();
+        let mut world = World::with_seed(42);
+        let nb = NeighborBorders::default();
+        let mut chunks = Vec::new();
+        for cx in -2..2 {
+            for cz in -2..2 {
+                chunks.push(world.get_or_create_chunk(cx, cz));
+            }
+        }
+        let guards: Vec<_> = chunks.iter().map(|arc| arc.lock().unwrap()).collect();
+        let sections = (CHUNK_SIZE_Y / SECTION_SIZE) as u8;
+        let mut best_single = std::time::Duration::MAX;
+        let mut best_window = std::time::Duration::MAX;
+        let mut quads_single = 0usize;
+        let mut quads_window = 0usize;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let mut q = 0usize;
+            for chunk in &guards {
+                for sy in 0..sections {
+                    q += GreedyMesher::mesh_section_with_borders(chunk, &nb, sy).quad_count;
+                }
+            }
+            let elapsed = t.elapsed();
+            if elapsed < best_single {
+                best_single = elapsed;
+                quads_single = q;
+            }
+            let t = Instant::now();
+            let mut q = 0usize;
+            for chunk in &guards {
+                for first in (0..CHUNK_SIZE_Y / SECTION_SIZE).step_by(RUN_SECTIONS) {
+                    for (_, mesh) in GreedyMesher::mesh_window_with_borders(chunk, &nb, first) {
+                        q += mesh.quad_count;
+                    }
+                }
+            }
+            let elapsed = t.elapsed();
+            if elapsed < best_window {
+                best_window = elapsed;
+                quads_window = q;
+            }
+        }
+        assert_eq!(quads_single, quads_window);
+        println!(
+            "bench mesh_window_vs_sections : 16 colonnes — sections isolées {best_single:?}, fenêtres groupées {best_window:?}, gain ×{:.2}",
+            best_single.as_secs_f64() / best_window.as_secs_f64().max(1e-9)
+        );
     }
 
     /// Une section vide ne construit pas la grille de sa fenêtre : mesh vide

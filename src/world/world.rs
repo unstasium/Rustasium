@@ -4459,11 +4459,17 @@ impl AsyncMesher {
                 active_worker.fetch_add(batch_len, Ordering::Relaxed);
 
                 // Verrou bref sur le World : récupérer les Arc<Mutex<Chunk>>
-                // et copier les bordures. Un job = une section ; les bordures
-                // horizontales de la colonne sont copiées sous verrou bref, une
-                // colonne à la fois.
-                let mut jobs: Vec<(SectionKey, Arc<Mutex<Chunk>>, Arc<NeighborBorders>)> =
-                    Vec::new();
+                // et copier les bordures. Les jobs sont groupés par colonne :
+                // une seule prise de verrou de chunk par colonne et les
+                // sections d'une même fenêtre de runs sont maillées en un seul
+                // balayage de 64 blocs.
+                let mut jobs: Vec<(
+                    ChunkKey,
+                    Arc<Mutex<Chunk>>,
+                    Arc<NeighborBorders>,
+                    Vec<SectionKey>,
+                )> = Vec::new();
+                let mut job_count = 0usize;
                 {
                     let mut world_lock = match world.lock() {
                         Ok(w) => w,
@@ -4478,33 +4484,40 @@ impl AsyncMesher {
                     // thread de rendu (frames de 100–200 ms pendant le
                     // streaming).
                     let mut borders: HashMap<ChunkKey, Arc<NeighborBorders>> = HashMap::new();
+                    let mut group_of: HashMap<ChunkKey, usize> = HashMap::new();
                     for key in &batch {
                         let chunk_key = key.chunk_key();
                         if let Some(arc) = world_lock.chunks.get(&chunk_key).cloned() {
                             if included.insert(*key) {
+                                job_count += 1;
                                 let nb = borders
                                     .entry(chunk_key)
                                     .or_insert_with(|| {
                                         Arc::new(world_lock.neighbor_borders(chunk_key))
                                     })
                                     .clone();
-                                jobs.push((*key, arc, nb));
+                                if let Some(&idx) = group_of.get(&chunk_key) {
+                                    jobs[idx].3.push(*key);
+                                } else {
+                                    group_of.insert(chunk_key, jobs.len());
+                                    jobs.push((chunk_key, arc, nb, vec![*key]));
+                                }
                             }
                         }
                     }
                 }
                 // Le lot effectif peut différer du lot demandé : chunks déchargés
                 // et/ou voisins sales ajoutés. `active` doit refléter le travail réel.
-                if jobs.len() >= batch_len {
-                    active_worker.fetch_add(jobs.len() - batch_len, Ordering::Relaxed);
+                if job_count >= batch_len {
+                    active_worker.fetch_add(job_count - batch_len, Ordering::Relaxed);
                 } else {
-                    active_worker.fetch_sub(batch_len - jobs.len(), Ordering::Relaxed);
+                    active_worker.fetch_sub(batch_len - job_count, Ordering::Relaxed);
                 }
 
                 // Maillage parallèle HORS verrou du World. Les bordures de chaque
-                // job ont été copiées AVANT de verrouiller le chunk principal
+                // colonne ont été copiées AVANT de verrouiller le chunk principal
                 // (jamais deux verrous de chunk tenus à la fois).
-                jobs.par_iter().for_each(|(key, chunk_arc, nb)| {
+                jobs.par_iter().for_each(|(_, chunk_arc, nb, keys)| {
                     // Pas d'invalidation globale sur `edit_revision` : une
                     // édition salit déjà précisément les sections concernées
                     // (chunk édité + voisins de bord, fenêtre de run comprise)
@@ -4514,13 +4527,46 @@ impl AsyncMesher {
                     // reconstruits à chaque tick. Un mesh légèrement périmé est
                     // remplacé par le re-maillage déjà programmé.
                     if let Ok(mut chunk) = chunk_arc.lock() {
-                        let mesh = GreedyMesher::mesh_section_with_borders(&chunk, nb, key.sy);
+                        // Regroupe les sections demandées par fenêtre de runs.
+                        let mut windows: HashMap<usize, Vec<usize>> = HashMap::new();
+                        for (i, key) in keys.iter().enumerate() {
+                            let first = (key.sy as usize
+                                / crate::world::mesher::RUN_SECTIONS)
+                                * crate::world::mesher::RUN_SECTIONS;
+                            windows.entry(first).or_default().push(i);
+                        }
+                        let mut meshes: Vec<Option<GreedyMesh>> =
+                            (0..keys.len()).map(|_| None).collect();
+                        for (first, indices) in windows {
+                            if indices.len() == 1 {
+                                let key = &keys[indices[0]];
+                                meshes[indices[0]] = Some(
+                                    GreedyMesher::mesh_section_with_borders(&chunk, nb, key.sy),
+                                );
+                            } else {
+                                let requested: Vec<u8> =
+                                    indices.iter().map(|&i| keys[i].sy).collect();
+                                for (sy, mesh) in GreedyMesher::mesh_window_with_borders(
+                                    &chunk, nb, first,
+                                ) {
+                                    if let Some(pos) =
+                                        requested.iter().position(|&r| r == sy)
+                                    {
+                                        meshes[indices[pos]] = Some(mesh);
+                                    }
+                                }
+                            }
+                        }
                         chunk.dirty = false;
-                        if result_tx.send((*key, mesh)).is_ok() {
-                            meshed_worker.fetch_add(1, Ordering::Relaxed);
+                        for (key, mesh) in keys.iter().zip(meshes.into_iter()) {
+                            if let Some(mesh) = mesh {
+                                if result_tx.send((*key, mesh)).is_ok() {
+                                    meshed_worker.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                         }
                     }
-                    active_worker.fetch_sub(1, Ordering::Relaxed);
+                    active_worker.fetch_sub(keys.len(), Ordering::Relaxed);
                 });
             }
         });
@@ -5273,6 +5319,62 @@ mod tests {
             apparue,
             "la face Ouest de B doit apparaître après l'édition de A"
         );
+    }
+
+    /// L'`AsyncMesher` groupe les sections d'une même fenêtre de runs : les
+    /// meshes reçus pour plusieurs sections d'une colonne sont identiques à
+    /// `mesh_section_with_borders` section par section.
+    #[test]
+    fn async_mesher_fenetre_groupee_identique() {
+        crate::world::mesher::greedy::init_test_registry();
+        let mut world = World::with_seed(9);
+        let arc = world.get_or_create_chunk(0, 0);
+        {
+            let mut c = arc.lock().unwrap();
+            for y in 60..100 {
+                c.set_block(4, y, 4, BLOCK_STONE);
+            }
+            c.set_block(5, 64, 4, crate::world::chunk::BLOCK_DANDELION);
+            c.set_block(6, 64, 4, crate::world::chunk::BLOCK_WATER);
+        }
+        let sections = [3u8, 4, 5];
+        let expected: Vec<_> = {
+            let nb = world.neighbor_borders((0, 0));
+            let c = arc.lock().unwrap();
+            sections
+                .iter()
+                .map(|&sy| GreedyMesher::mesh_section_with_borders(&c, &nb, sy))
+                .collect()
+        };
+        let world = Arc::new(Mutex::new(world));
+        let mesher = AsyncMesher::new(world.clone());
+        for &sy in &sections {
+            mesher.request_mesh(SectionKey::at(0, 0, sy as usize));
+        }
+        let mut received = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while received < sections.len() && Instant::now() < deadline {
+            {
+                let mut w = world.lock().unwrap();
+                received += mesher.collect_finished(&mut w);
+            }
+            if received < sections.len() {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(received, sections.len(), "sections maillées");
+        let w = world.lock().unwrap();
+        for (i, &sy) in sections.iter().enumerate() {
+            let mesh_arc = w.section_meshes[&SectionKey::at(0, 0, sy as usize)].clone();
+            let mesh = mesh_arc.lock().unwrap();
+            let mesh = mesh.as_ref().unwrap();
+            let b = &expected[i];
+            assert_eq!(mesh.origin, b.origin, "origine section {sy}");
+            assert_eq!(mesh.opaque_vertices, b.opaque_vertices, "sommets opaques {sy}");
+            assert_eq!(mesh.opaque_indices, b.opaque_indices, "indices opaques {sy}");
+            assert_eq!(mesh.cutout_vertices, b.cutout_vertices, "sommets cutout {sy}");
+            assert_eq!(mesh.transparent_vertices, b.transparent_vertices, "transparents {sy}");
+        }
     }
 
     /// **Le chiffre** : sur 3×3 chunks de terrain réel (seed 1234), le maillage
