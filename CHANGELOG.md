@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Moteur worldgen : cache de colonnes de biomes quart sans famine ni sérialisation
+- **`world/gen/chunk_gen.rs`** : le cache partagé des colonnes de biomes quart
+  (`region_biomes` / `biome_quart_column`, utilisées par la décoration) passe
+  de `Mutex` à `RwLock` (lectures concurrentes entre workers rayon, verrou
+  exclusif réservé aux insertions) et de 16 384 à 131 072 colonnes. Un
+  préchargement rayon 32 couvre 71×71 chunks × 4×4 colonnes (80 656 colonnes,
+  rayon maximal 40 : 104 976) : l'ancien cache était vidé plusieurs fois et
+  les neuf passes de décoration par module 3 recalculent le bruit de biomes
+  au lieu de relire les colonnes ; chaque lecture sérialisait en plus tous les
+  workers. Les colonnes restent bit-à-bit identiques (`biome_at_quart`), seule
+  la réutilisation mémoire du cache change.
+- **Mesure reproductible** (`chargement_froid_chaud_32`, ignoré, 5 041 chunks,
+  rayon de rendu 32, même machine) : froid **53,4 s → 38,2 s** (×1,40), chaud
+  **40,9 s → 24,4 s** (×1,67) ; décoration 4 761 chunks **21,0 s → 7,2 s**
+  (froid) et **21,0 s → 5,6 s** (chaud), soit **4,41 → 1,17 ms/chunk** à chaud.
+  `[DECO-PROFILE]` : biomes 12,83 → 0,07 ms/chunk à chaud (features inchangées
+  à 4,5 ms/chunk).
+- **Tests** : `biome_quart_column_matches_point_sampling_seed91`,
+  `region_biomes_matches_direct_sampling`,
+  `biome_column_cache_is_isolated_per_seed_and_dimension`,
+  `parallel_generation_matches_serial` et `world::gen::tests_presets` verts.
+
 ### Moteur boucle de rendu : lectures lumière/blocs sans allocation par frame
 - **`world/world.rs`** : nouveau
   `block_state_light_world_batch_into(positions, out)` (même regroupement par
