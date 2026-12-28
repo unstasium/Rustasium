@@ -214,6 +214,7 @@ fn particle_has_physics(kind: ParticleKind) -> bool {
             | Heart
             | AngryVillager // HeartParticle (+ AngryVillagerProvider)
             | Sneeze // PlayerCloudParticle
+            | Cloud // PlayerCloudParticle.NormalProvider
             | SculkCharge { .. }
             | SculkChargePop
             | EntityEffect // SpellParticle
@@ -369,6 +370,9 @@ pub enum ParticleKind {
     /// (`ParticleTypes.SNEEZE`, `sneeze.json` generic_7 → generic_0, teinte
     /// (200, 50, 120), alpha 0.4).
     Sneeze,
+    /// Nuage (`ParticleTypes.CLOUD`) : `PlayerCloudParticle.NormalProvider`
+    /// (`cloud.json` generic_7 → generic_0, gris `1 − rand·0,3`, alpha 1).
+    Cloud,
     /// Note de jukebox : `NoteParticle` (couleur aléatoire par note).
     Note,
     /// Cœur : `HeartParticle`.
@@ -721,6 +725,18 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             lifetime: (17, 65),
             size: (0.375, 0.75),
             color: [200.0 / 255.0, 50.0 / 255.0, 120.0 / 255.0, 0.4],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Grow32,
+        },
+        // `PlayerCloudParticle` (`NormalProvider`) : mêmes constantes que
+        // `SneezeProvider` (friction 0.96, gravité nulle, taille ×1.875,
+        // durée `max((int)(8/(r·0.8+0.3)) × 2.5, 1)`), couleur grise
+        // `1 − rand·0.3` tirée par particule, alpha 1.
+        Cloud => KindSpec {
+            lifetime: (17, 65),
+            size: (0.375, 0.75),
+            color: [1.0, 1.0, 1.0, 1.0],
             gravity: 0.0,
             friction: 0.96,
             curve: SizeCurve::Grow32,
@@ -1531,6 +1547,11 @@ impl ParticleSystem {
             // `SuspendedTownParticle` (mycélium) : gris `r·0.1+0.2`.
             ParticleKind::Mycelium => {
                 let f = self.next_f32() * 0.1 + 0.2;
+                [f, f, f, 1.0]
+            }
+            // `PlayerCloudParticle` (`NormalProvider`) : `1 - rand·0.3`.
+            ParticleKind::Cloud => {
+                let f = 1.0 - self.next_f32() * 0.3;
                 [f, f, f, 1.0]
             }
             _ => return None,
@@ -3711,6 +3732,17 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
             "generic_1",
             "generic_0",
         ],
+        // `cloud.json` : generic_7 → generic_0 (`setSpriteFromAge`).
+        Cloud => &[
+            "generic_7",
+            "generic_6",
+            "generic_5",
+            "generic_4",
+            "generic_3",
+            "generic_2",
+            "generic_1",
+            "generic_0",
+        ],
         Note => &["note"],
         Heart => &["heart"],
         // `happy_villager.json` : glint.png.
@@ -5199,6 +5231,50 @@ mod tests {
             let path = dir.join(format!("{name}.png"));
             assert!(path.is_file(), "texture manquante pour {kind:?} : {name}");
         }
+    }
+
+    /// `ParticleTypes.CLOUD` (`cloud.json` : generic_7 → generic_0,
+    /// `PlayerCloudParticle.NormalProvider`) : mêmes constantes que Sneeze,
+    /// alpha 1 et gris `1 − rand·0.3` par particule.
+    #[test]
+    fn particule_nuage_cloud_fidele() {
+        assert_eq!(
+            kind_texture_frames(ParticleKind::Cloud),
+            &[
+                "generic_7", "generic_6", "generic_5", "generic_4",
+                "generic_3", "generic_2", "generic_1", "generic_0",
+            ]
+        );
+        let json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string("assets/minecraft/particles/cloud.json").unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&str> = json["textures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().trim_start_matches("minecraft:"))
+            .collect();
+        assert_eq!(names, kind_texture_frames(ParticleKind::Cloud));
+        let spec = kind_spec(ParticleKind::Cloud);
+        assert_eq!(spec.lifetime, (17, 65));
+        assert_eq!(spec.size, (0.375, 0.75));
+        assert_eq!(spec.friction, 0.96);
+        assert_eq!(spec.gravity, 0.0);
+        assert_eq!(spec.color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(spec.curve.scale(0.5), 1.0);
+        assert!(!particle_has_physics(ParticleKind::Cloud));
+        let mut ps = ParticleSystem::new(42);
+        ps.spawn_with_velocity(
+            ParticleKind::Cloud,
+            cgmath::Vector3::new(1.0, 2.0, 3.0),
+            cgmath::Vector3::new(0.0, 0.0, 0.0),
+        );
+        let c = ps.particles[0].color;
+        assert_eq!(c[0], c[1]);
+        assert_eq!(c[1], c[2]);
+        assert_eq!(c[3], 1.0);
+        assert!(c[0] >= 0.7 && c[0] <= 1.0, "gris 1-r·0.3 = {}", c[0]);
     }
 
     /// `ParticleTypes.SNEEZE` (`sneeze.json` : generic_7 → generic_0,

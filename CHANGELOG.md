@@ -1,5 +1,55 @@
 ## [Unreleased]
 
+### Gameplay : éponges — absorption de l'eau (`SpongeBlock`) et séchage au Nether (`WetSpongeBlock`)
+- **`world/block/sponge.rs`** (nouveau) : portage fidèle de `SpongeBlock`
+  (`tryAbsorbWater`/`removeWaterBreadthFirstSearch`) : parcours en largeur
+  ordre `Direction.values()`, profondeur 6 et plafond de 65 positions
+  (l'éponge + 64 blocs d'eau), eau source/fluide → air, eau courante → air,
+  blocs `waterlogged=true` vidés sans casser l'hôte, plantes aquatiques
+  (`kelp`/`kelp_plant`/`seagrass`/`tall_seagrass`) cassées avec butin déposé,
+  autres blocs porteurs d'eau (`bubble_column`) non absorbés. Passage de
+  l'éponge en `wet_sponge` sans notification (`setBlock(..., 2)`) et
+  `levelEvent(2001, pos, Block.getId(water))`. Les notifications de voisinage
+  des blocs retirés sont différées après le parcours (comme
+  `CollectingNeighborUpdater`), ce qui préserve la limite Vanilla de 64 blocs.
+  Hook `onPlace`/`neighborChanged` branché dans `world/block/mod.rs`.
+- **`WetSpongeBlock.onPlace`** : en dimension ultra-chaude (Nether),
+  l'éponge mouillée redevient `sponge` (`setBlock(..., 3)`), émet
+  `levelEvent(2009)` (8 particules `CLOUD`) et joue `block.fire.extinguish`
+  (volume 1,0, pitch `(1 + rand·0,2) × 0,7`).
+- **`world/block_entity/dispenser.rs`** : nouvel événement de niveau
+  `DispenserLevelEvent::WetSpongeDry` + émetteur `emit_wet_sponge_dry_event`.
+- **`render/particles.rs`** : nouveau type `ParticleKind::Cloud` manquant
+  (`ParticleTypes.CLOUD`, `PlayerCloudParticle.NormalProvider`) : textures
+  `cloud.json` (`generic_7 → generic_0`), friction 0,96, gravité nulle, durée
+  17..65, taille 0,375..0,75, gris `1 − rand·0,3` par particule, alpha 1.
+- **`app/frame.rs`** : traite l'événement `2009` (8 nuages à
+  `(x+rand, y+1,2, z+rand)`) ; le son `block.fire.extinguish` passe par
+  `World::pending_block_sounds`.
+- **Tests** : 9 nouveaux tests `world::block::sponge::tests` (absorption,
+  profondeur 6, plafond 64, mur non-eau, plantes, waterlogging, séchage
+  Nether/Overworld, pose via `block_neighbor_update`) et
+  `render::particles::tests::particule_nuage_cloud_fidele` ; `sponge` 10,
+  `render::weather` 19, `render::particules` 19 verts.
+
+### Moteur météo : reconstruction des colonnes sans allocation par déplacement
+- **`render/weather.rs`** : nouveau `WeatherScratch` et
+  `build_columns_with_light_into` (pluie et neige écrites dans quatre `Vec`
+  réutilisés), builder historique conservé comme enveloppe allouante
+  équivalente ; table `rain_size_arrays` mise en cache dans `OnceLock`
+  (plus de 1024 `sqrt` ni de deux `Vec` par reconstruction) ;
+  `WeatherRenderer` réutilise ses tampons de géométrie, de positions/lumières
+  de colonnes et une grille plate `(2r+1)²` au lieu d'un `HashMap<(x,z),u8>`
+  à chaque déplacement de 2 blocs ; téléversement GPU en deux tranches
+  (pluie, neige) sans assemblage combiné.
+- **Mesure reproductible** (`bench_meteo_colonnes_tampons_reutilises`, ignoré,
+  500 reconstructions rayon 10 pluie+neige, meilleur sur 3) : **8,189 ms →
+  7,301 ms** (×1,12) et suppression des allocations par reconstruction.
+- **Tests** : nouveau
+  `scratch_into_equivaut_au_builder_et_reutilise_les_tampons` (égalité stricte
+  sommets/indices/colonnes, capacités conservées) ; `render::weather::tests`
+  19 passés (1 ignoré).
+
 ### Dripstone et chaudrons : événements de niveau 1504/1045/1046/1047 et `BLOCK_CHANGE`
 - **`world/block/dripstone.rs`** : `maybe_transfer_fluid` émet désormais
   `GameEvent.BLOCK_CHANGE` au bloc source lors de `mud → clay` (contexte sans

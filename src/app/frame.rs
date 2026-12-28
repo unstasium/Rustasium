@@ -1986,6 +1986,26 @@ impl App {
                                         );
                                     }
                                 }
+                                // `levelEvent(2009)` : 8 particules `CLOUD` à
+                                // `(x + rand, y + 1.2, z + rand)` vitesse nulle
+                                // (`WetSpongeBlock.onPlace` au Nether).
+                                crate::world::block_entity::dispenser::DispenserLevelEvent::WetSpongeDry {
+                                    pos,
+                                } => {
+                                    for _ in 0..8 {
+                                        let dx = crate::entity::rand01(&mut self.rng) as f32;
+                                        let dz = crate::entity::rand01(&mut self.rng) as f32;
+                                        renderer.particles_mut().spawn_with_velocity(
+                                            crate::render::particles::ParticleKind::Cloud,
+                                            cgmath::Vector3::new(
+                                                pos.0 as f32 + dx,
+                                                pos.1 as f32 + 1.2,
+                                                pos.2 as f32 + dz,
+                                            ),
+                                            cgmath::Vector3::new(0.0, 0.0, 0.0),
+                                        );
+                                    }
+                                }
                                 // `levelEvent(1504)` : `spawnDripParticle` sur la
                                 // pointe de la stalactite — position Vanilla
                                 // `(x+0.5, (y+1)-0.6875-0.0625, z+0.5)` = y+0.25.

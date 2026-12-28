@@ -510,6 +510,10 @@ pub enum DispenserLevelEvent {
     /// chaudron (`CauldronBlock`/`LayeredCauldronBlock.receiveStalactiteDrip`,
     /// son local volume 2.0).
     CauldronDrip { pos: Pos, lava: bool },
+    /// `levelEvent(2009, pos, 0)` : éponge mouillée séchée en dimension
+    /// ultra-chaude (`WetSpongeBlock.onPlace`) — 8 particules `CLOUD` à
+    /// `(x + rand, y + 1,2, z + rand)`.
+    WetSpongeDry { pos: Pos },
 }
 
 thread_local! {
@@ -596,6 +600,12 @@ pub fn emit_pointed_dripstone_land_event(world: &mut World, pos: Pos) {
 /// un chaudron (`CauldronBlock`/`LayeredCauldronBlock.receiveStalactiteDrip`).
 pub fn emit_cauldron_drip_event(world: &mut World, pos: Pos, lava: bool) {
     queue_level_event(world, DispenserLevelEvent::CauldronDrip { pos, lava });
+}
+
+/// Émet `levelEvent(2009, pos, 0)` : éponge mouillée séchée en dimension
+/// ultra-chaude (`WetSpongeBlock.onPlace`). L'app crée 8 particules `CLOUD`.
+pub fn emit_wet_sponge_dry_event(world: &mut World, pos: Pos) {
+    queue_level_event(world, DispenserLevelEvent::WetSpongeDry { pos });
 }
 
 // ────────────────────────── Comportements par item ───────────────────────────

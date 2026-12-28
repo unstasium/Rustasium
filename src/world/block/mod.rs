@@ -67,6 +67,7 @@ pub mod registry;
 pub mod sapling;
 pub mod scaffolding;
 pub mod sniffer_egg;
+pub mod sponge;
 pub mod state;
 pub mod turtle_egg;
 pub mod waterlog;
@@ -279,7 +280,12 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
 ///   - `farmland`/`dirt_path` : bloc solide au-dessus → tick planifié à 1 tick
 ///     (retour en terre, `FarmBlock`/`DirtPathBlock.updateShape`) ;
 ///   - blocs suspects (`BrushableBlock.updateShape`) : planification du
-///     contrôle de chute à 2 ticks (`schedule_fall_check`).
+///     contrôle de chute à 2 ticks (`schedule_fall_check`) ;
+///   - `sponge` : `SpongeBlock.onPlace`/`neighborChanged` → absorption de
+///     l'eau (`maxDepth` 6, max 64 blocs) et passage en `wet_sponge` ;
+///   - `wet_sponge` : `WetSpongeBlock.onPlace` → séchage en `sponge` en
+///     dimension ultra-chaude (Nether), `levelEvent(2009)` et son
+///     `block.fire.extinguish`.
 pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     if !is_installed() {
         return Vec::new();
@@ -326,6 +332,10 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         frogspawn::neighbor_update(world, pos)
     } else if scaffolding::is_scaffolding(block) {
         scaffolding::neighbor_update(world, pos)
+    } else if sponge::is_sponge_block(block) {
+        sponge::neighbor_update(world, pos)
+    } else if sponge::is_wet_sponge_block(block) {
+        sponge::wet_neighbor_update(world, pos)
     } else if matches!(
         crate::minecraft_data::block_name(block),
         "farmland" | "dirt_path"
