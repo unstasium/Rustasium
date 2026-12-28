@@ -5,11 +5,19 @@
 //   - **caps Vanilla par catégorie** (`MobCategory.getMaxInstancesPerChunk`,
 //     `MobCategory.java:7-14`) : 70 monstres, 10 créatures, 15 ambiants,
 //     5 axolotls, 5 créatures aquatiques souterraines, 5 créatures aquatiques,
-//     20 ambiants aquatiques, `MISC` = −1 → cap 0 ; simplification documentée
-//     de la formule Vanilla `max × chunks spawnables / 289` (`289` =
-//     `NaturalSpawner.MAGIC_NUMBER`) en plafond absolu par joueur ;
+//     20 ambiants aquatiques, `MISC` = −1 → cap 0 ; formule Vanilla exacte
+//     `max × chunks spawnables / 289` (`NaturalSpawner.MAGIC_NUMBER`,
+//     `SpawnState.canSpawnForCategory`) avec `chunks spawnables` = 289 pour un
+//     joueur unique (`FixedPlayerDistanceChunkTracker(8)` : 17×17 chunks) ;
 //     `category_counts` = `SpawnState.mobCategoryCounts` (`afterSpawn`,
-//     `NaturalSpawner.java:463-482`) ;
+//     `NaturalSpawner.java:463-482`), qui **exclut** les mobs persistants /
+//     `requiresCustomPersistence` (`NaturalSpawner.createState`) ;
+//   - **`LocalMobCapCalculator`** (`LocalMobCapCalculator.java`) : plafond local
+//     par joueur (`canSpawn` : compteur < `getMaxInstancesPerChunk`) limité
+//     aux chunks dont le centre `(cx·16+8, cz·16+8)` est à moins de 128 blocs
+//     du joueur (`ChunkMap.euclideanDistanceSquared < 16384`) ; les compteurs
+//     initiaux intègrent les mobs existants non persistants et chaque
+//     apparition incrémente `addMob(chunk, catégorie)` ;
 //   - **algorithme** (`NaturalSpawner.spawnForChunk` → `spawnCategoryForChunk`
 //     → `spawnCategoryForPosition`, `NaturalSpawner.java:102-195`) : par cycle
 //     (1 s), chaque catégorie de spawn (`SPAWNING_CATEGORIES`, `MISC` exclue)
@@ -130,11 +138,6 @@
 //   - **placement aquatique** : l'eau aux pieds et l'absence de « redstone
 //     conductor » au-dessus restent vérifiées par `placement_ok` ; les
 //     règles de profondeur/eau environnante sont dans `light_check_ok` ;
-//   - **`LocalMobCapCalculator`** : avec un seul joueur local, `canSpawn`
-//     (compteur par joueur < `getMaxInstancesPerChunk`) est équivalent au
-//     plafond `category_cap` déjà appliqué ; la formule `max × chunks
-//     spawnables / 289` de Vanilla vaut `max` pour les 289 chunks de spawn
-//     du joueur unique ;
 //   - les tags de blocs Vanilla sont approchés par les blocs disponibles du
 //     registre moteur (`GroundRule`) : podzol, terre stérile, mycélium, argile,
 //     poudreuse et glace sont absents → replis documentés (`Solid`,
@@ -348,6 +351,18 @@ pub const SPAWN_MAX_DISTANCE: f32 = 48.0;
 /// Distance de désépawn de référence (`MobCategory.getDespawnDistance` des
 /// catégories courantes, 128 blocs) — réutilisée par les projectiles.
 pub const DESPAWN_DISTANCE: f32 = 128.0;
+/// `NaturalSpawner.MAGIC_NUMBER` (`17²`) : diviseur de la formule
+/// `maxInstancesPerChunk × spawnableChunkCount / 289`.
+pub const MAGIC_NUMBER: usize = 289;
+/// `NaturalSpawner.SPAWN_DISTANCE_BLOCK` : rayon de proximité joueur/chunk
+/// pour le spawn et `LocalMobCapCalculator` (`128² = 16384`).
+pub const SPAWN_DISTANCE_BLOCK: f64 = 128.0;
+/// Rayon de blocs autour du point de spawn du monde où aucune apparition
+/// naturelle n'est permise (`isRightDistanceToPlayerAndSpawnPoint`, 24 blocs).
+pub const WORLD_SPAWN_EXCLUSION_RADIUS: f64 = 24.0;
+/// Nombre de chunks spawnables pour un joueur unique
+/// (`DistanceManager.FixedPlayerDistanceChunkTracker(8)` : 17×17).
+pub const NATURAL_SPAWN_CHUNK_COUNT: usize = 289;
 /// Niveau de la mer en y **local** du moteur : Vanilla 63 + 64 (le moteur
 /// indexe les chunks de 0 à 383, `min_y` = −64).
 pub const SEA_LEVEL: i32 = 127;
@@ -419,22 +434,224 @@ pub fn category_cap(category: MobCategory) -> usize {
     }
 }
 
-/// Nombre de mobs vivants d'une catégorie.
+/// Nombre de mobs vivants d'une catégorie (tous, persistants compris).
 pub fn count_category(mobs: &[Mob], category: MobCategory) -> usize {
     mobs.iter()
         .filter(|m| m.kind.category() == category)
         .count()
 }
 
+/// Vrai si un mob entre dans les compteurs de spawn Vanilla
+/// (`NaturalSpawner.createState` : ni persistant, ni
+/// `requiresCustomPersistence`, ni `MISC`).
+fn counts_towards_spawn_cap(mob: &Mob) -> bool {
+    !(mob.persistence_required || mob.requires_custom_persistence())
+        && mob.kind.category() != MobCategory::Misc
+}
+
 /// Comptage des 8 catégories (`SpawnState.mobCategoryCounts`) : indexé par
-/// [`category_index`]. Le moteur ne conserve pas d'état entre les cycles, les
-/// compteurs sont reconstruits à chaque cycle (même résultat).
+/// [`category_index`], en excluant les mobs persistants et
+/// `requiresCustomPersistence` comme `NaturalSpawner.createState`. Le moteur
+/// ne conserve pas d'état entre les cycles, les compteurs sont reconstruits à
+/// chaque cycle (même résultat).
 pub fn category_counts(mobs: &[Mob]) -> [usize; 8] {
     let mut counts = [0usize; 8];
-    for category in ALL_CATEGORIES {
-        counts[category_index(category)] = count_category(mobs, category);
+    for mob in mobs {
+        if !counts_towards_spawn_cap(mob) {
+            continue;
+        }
+        counts[category_index(mob.kind.category())] += 1;
     }
     counts
+}
+
+/// `ChunkMap.euclideanDistanceSquared(ChunkPos, player)` : distance au carré
+/// entre le centre du chunk (`cx·16+8, cz·16+8`) et la position du joueur.
+pub fn chunk_player_distance_sqr(chunk_x: i32, chunk_z: i32, player: Vector3<f32>) -> f64 {
+    let cx = (chunk_x * 16 + 8) as f64;
+    let cz = (chunk_z * 16 + 8) as f64;
+    let dx = cx - player.x as f64;
+    let dz = cz - player.z as f64;
+    dx * dx + dz * dz
+}
+
+/// `ChunkMap.playerIsCloseEnoughForSpawning` : le joueur est à moins de 128
+/// blocs du centre du chunk.
+pub fn player_close_enough_for_spawn(chunk_x: i32, chunk_z: i32, player: Vector3<f32>) -> bool {
+    chunk_player_distance_sqr(chunk_x, chunk_z, player)
+        < SPAWN_DISTANCE_BLOCK * SPAWN_DISTANCE_BLOCK
+}
+
+/// `LocalMobCapCalculator` (joueur unique local) : compteurs par catégorie
+/// des mobs apparus / existants dans les chunks à moins de 128 blocs du
+/// joueur. `canSpawn` refuse une catégorie au plafond
+/// `getMaxInstancesPerChunk`, ou un chunk sans joueur proche.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalMobCapCalculator {
+    counts: [usize; 8],
+}
+
+impl LocalMobCapCalculator {
+    /// `NaturalSpawner.createState` : compte les mobs existants non
+    /// persistants dont le chunk est proche du joueur.
+    pub fn new(mobs: &[Mob], player: Vector3<f32>) -> Self {
+        let mut calc = Self::default();
+        for mob in mobs {
+            if !counts_towards_spawn_cap(mob) {
+                continue;
+            }
+            let cx = mob.position.x.floor() as i32 >> 4;
+            let cz = mob.position.z.floor() as i32 >> 4;
+            calc.add_mob(cx, cz, mob.kind.category(), player);
+        }
+        calc
+    }
+
+    /// `LocalMobCapCalculator.addMob` : n'incrémente que si un joueur est à
+    /// proximité du chunk (un seul joueur local ici).
+    pub fn add_mob(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+        category: MobCategory,
+        player: Vector3<f32>,
+    ) {
+        if player_close_enough_for_spawn(chunk_x, chunk_z, player) {
+            self.counts[category_index(category)] += 1;
+        }
+    }
+
+    /// `LocalMobCapCalculator.canSpawn` : vrai si un joueur proche existe et
+    /// que son compteur de la catégorie reste sous
+    /// `getMaxInstancesPerChunk`.
+    pub fn can_spawn(
+        &self,
+        category: MobCategory,
+        chunk_x: i32,
+        chunk_z: i32,
+        player: Vector3<f32>,
+    ) -> bool {
+        if !player_close_enough_for_spawn(chunk_x, chunk_z, player) {
+            return false;
+        }
+        let max = category.max_instances_per_chunk();
+        if max <= 0 {
+            return false;
+        }
+        self.counts[category_index(category)] < max as usize
+    }
+
+    /// Compteur local d'une catégorie (diagnostic/tests).
+    pub fn count(&self, category: MobCategory) -> usize {
+        self.counts[category_index(category)]
+    }
+}
+
+/// `NaturalSpawner.SpawnState` : compteurs par catégorie, potentiel de coût
+/// de spawn, plafond local et nombre de chunks spawnables.
+#[derive(Clone, Debug)]
+pub struct SpawnState {
+    spawnable_chunk_count: usize,
+    counts: [usize; 8],
+    local: LocalMobCapCalculator,
+}
+
+impl SpawnState {
+    /// `NaturalSpawner.createState` : compteurs et charges des mobs existants
+    /// non persistants + `LocalMobCapCalculator`.
+    pub fn new(mobs: &[Mob], player: Vector3<f32>, spawnable_chunk_count: usize) -> Self {
+        Self {
+            spawnable_chunk_count,
+            counts: category_counts(mobs),
+            local: LocalMobCapCalculator::new(mobs, player),
+        }
+    }
+
+    /// `SpawnState.canSpawnForCategory` : plafond global
+    /// `max × spawnableChunkCount / 289` puis plafond local par joueur.
+    pub fn can_spawn_for_category(
+        &self,
+        category: MobCategory,
+        chunk_x: i32,
+        chunk_z: i32,
+        player: Vector3<f32>,
+    ) -> bool {
+        let max = category.max_instances_per_chunk().max(0) as usize;
+        let limit = max * self.spawnable_chunk_count / MAGIC_NUMBER;
+        if self.count(category) >= limit {
+            return false;
+        }
+        self.local.can_spawn(category, chunk_x, chunk_z, player)
+    }
+
+    /// Plafond global effectif d'une catégorie pour ce cycle.
+    pub fn category_limit(&self, category: MobCategory) -> usize {
+        let max = category.max_instances_per_chunk().max(0) as usize;
+        max * self.spawnable_chunk_count / MAGIC_NUMBER
+    }
+
+    /// Compteur global courant d'une catégorie.
+    pub fn count(&self, category: MobCategory) -> usize {
+        self.counts[category_index(category)]
+    }
+
+    /// `SpawnState.afterSpawn` : incrémente le compteur global et local du
+    /// chunk d'apparition.
+    pub fn after_spawn(
+        &mut self,
+        category: MobCategory,
+        x: i32,
+        z: i32,
+        player: Vector3<f32>,
+    ) {
+        if category == MobCategory::Misc {
+            return;
+        }
+        self.counts[category_index(category)] += 1;
+        self.local.add_mob(x >> 4, z >> 4, category, player);
+    }
+}
+
+/// Options d'un cycle de spawn naturel (extensions Vanilla câblées par l'app).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnOptions {
+    /// Nombre de chunks spawnables pour le plafond global (289 pour un joueur
+    /// unique avec `FixedPlayerDistanceChunkTracker(8)`).
+    pub spawnable_chunk_count: usize,
+    /// Point de spawn du monde (`ServerLevel.getSharedSpawnPos`) : aucune
+    /// apparition naturelle à moins de 24 blocs (`closerToCenterThan`).
+    pub spawn_origin: Option<[f64; 3]>,
+}
+
+impl Default for SpawnOptions {
+    fn default() -> Self {
+        Self {
+            spawnable_chunk_count: NATURAL_SPAWN_CHUNK_COUNT,
+            spawn_origin: None,
+        }
+    }
+}
+
+/// `NaturalSpawner.isRightDistanceToPlayerAndSpawnPoint` : distance joueur
+/// strictement supérieure à 24 blocs et point hors du rayon de 24 blocs du
+/// point de spawn du monde.
+pub fn is_right_distance_to_player_and_spawn_point(
+    player_dist_sqr: f64,
+    pos: (i32, i32, i32),
+    spawn_origin: Option<[f64; 3]>,
+) -> bool {
+    if player_dist_sqr <= (SPAWN_MIN_DISTANCE as f64) * (SPAWN_MIN_DISTANCE as f64) {
+        return false;
+    }
+    if let Some([sx, sy, sz]) = spawn_origin {
+        let dx = sx - (pos.0 as f64 + 0.5);
+        let dy = sy - pos.1 as f64;
+        let dz = sz - (pos.2 as f64 + 0.5);
+        if dx * dx + dy * dy + dz * dz < WORLD_SPAWN_EXCLUSION_RADIUS * WORLD_SPAWN_EXCLUSION_RADIUS {
+            return false;
+        }
+    }
+    true
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2261,11 +2478,10 @@ impl SpawnPotential {
         let mut out = Self::default();
         for mob in mobs {
             if mob.persistence_required
+                || mob.requires_custom_persistence()
                 || mob.kind.category() == MobCategory::Misc
-                || mob.java_uuid.is_some()
             {
-                // `isPersistenceRequired() || requiresCustomPersistence()` ;
-                // les mobs importés/chefs de raid sont persistants.
+                // `isPersistenceRequired() || requiresCustomPersistence()`.
                 continue;
             }
             let x = mob.position.x.floor() as i32;
@@ -2846,7 +3062,9 @@ fn finalize_natural_spawn(
 
 /// `spawnCategoryForPosition` (`NaturalSpawner.java:129-195`) : 3 tentatives de
 /// marche aléatoire (±6), type tiré dans la table du biome, groupe de
-/// `minCount..=maxCount`, plafonds `getMaxSpawnClusterSize` et par catégorie.
+/// `minCount..=maxCount`, plafonds `getMaxSpawnClusterSize` et par catégorie
+/// (`SpawnState` : plafond global `max × chunks / 289`, plafond local par
+/// joueur, potentiel de coût, point de spawn du monde).
 #[allow(clippy::too_many_arguments)]
 fn spawn_category_for_position(
     category: MobCategory,
@@ -2856,8 +3074,9 @@ fn spawn_category_for_position(
     env: SpawnEnv,
     pos: (i32, i32, i32),
     rng: &mut u32,
-    counts: &mut [usize; 8],
+    state: &mut SpawnState,
     potential: &mut SpawnPotential,
+    options: &SpawnOptions,
 ) -> usize {
     let (start_x, y, start_z) = pos;
     // `!blockstate.isRedstoneConductor` : le bloc de départ ne doit pas être
@@ -2865,8 +3084,10 @@ fn spawn_category_for_position(
     if !is_open_block(world.get_block_world(start_x, y, start_z)) {
         return 0;
     }
-    let idx = category_index(category);
-    let cap = category_cap(category);
+    // `SpawnState.canSpawnForCategory` au chunk de départ.
+    if !state.can_spawn_for_category(category, start_x >> 4, start_z >> 4, player) {
+        return 0;
+    }
     let mut spawned = 0usize;
     for _ in 0..3 {
         let mut x = start_x;
@@ -2882,8 +3103,15 @@ fn spawn_category_for_position(
             let dx = x as f32 + 0.5 - player.x;
             let dy = y as f32 - player.y;
             let dz = z as f32 + 0.5 - player.z;
-            if dx * dx + dy * dy + dz * dz <= SPAWN_MIN_DISTANCE * SPAWN_MIN_DISTANCE {
-                continue; // trop près du joueur (`isRightDistanceToPlayer`)
+            let player_dist_sqr = (dx as f64) * (dx as f64)
+                + (dy as f64) * (dy as f64)
+                + (dz as f64) * (dz as f64);
+            if !is_right_distance_to_player_and_spawn_point(
+                player_dist_sqr,
+                (x, y, z),
+                options.spawn_origin,
+            ) {
+                continue; // trop près du joueur ou du point de spawn du monde
             }
             if data.is_none() {
                 let list = spawners_at(world, x, y, z, category, rng);
@@ -2896,8 +3124,8 @@ fn spawn_category_for_position(
                 }
             }
             let entry = data.expect("données de spawn choisies");
-            if counts[idx] >= cap {
-                return spawned; // plafond par catégorie (`canSpawnForCategory`)
+            if !state.can_spawn_for_category(category, x >> 4, z >> 4, player) {
+                return spawned; // plafond global ou local (`canSpawnForCategory`)
             }
             // `SpawnState.canSpawn` : budget d'énergie `spawn_costs` du biome.
             if !potential.can_spawn(world, entry.kind, x, y, z) {
@@ -2962,7 +3190,8 @@ fn spawn_category_for_position(
                 }
             }
             mobs.extend(extras.companions);
-            counts[idx] += 1; // `afterSpawn` : mobCategoryCounts.addTo
+            // `afterSpawn` : mobCategoryCounts + LocalMobCapCalculator.addMob.
+            state.after_spawn(category, x, z, player);
             potential.add_charge(world, entry.kind, x, y, z);
             spawned += 1;
             if spawned >= cluster {
@@ -2984,14 +3213,26 @@ pub fn spawn_tick(
     env: SpawnEnv,
     rng: &mut u32,
 ) -> usize {
-    let mut counts = category_counts(mobs);
+    spawn_tick_with_options(mobs, world, player, env, rng, SpawnOptions::default())
+}
+
+/// Variante de [`spawn_tick`] avec options Vanilla (point de spawn du monde,
+/// nombre de chunks spawnables). L'app transmet `self.spawn_pos` et 289.
+pub fn spawn_tick_with_options(
+    mobs: &mut Vec<Mob>,
+    world: &World,
+    player: Vector3<f32>,
+    env: SpawnEnv,
+    rng: &mut u32,
+    options: SpawnOptions,
+) -> usize {
+    let mut state = SpawnState::new(mobs, player, options.spawnable_chunk_count);
     let mut potential = SpawnPotential::new(mobs, world);
     let mut spawned = 0;
     for category in SPAWNING_CATEGORIES {
-        let idx = category_index(category);
         for _ in 0..SPAWN_ATTEMPTS_PER_CYCLE {
-            if counts[idx] >= category_cap(category) {
-                break; // `canSpawnForCategory`
+            if state.count(category) >= state.category_limit(category) {
+                break; // `canSpawnForCategory` global
             }
             let pos = random_spawn_pos(world, player, rng);
             spawned += spawn_category_for_position(
@@ -3002,8 +3243,9 @@ pub fn spawn_tick(
                 env,
                 pos,
                 rng,
-                &mut counts,
+                &mut state,
                 &mut potential,
+                &options,
             );
         }
     }
@@ -3684,6 +3926,180 @@ mod tests {
         assert_eq!(
             count_category(&mobs, MobCategory::Monster),
             MONSTER_CAP_PER_PLAYER
+        );
+    }
+
+    /// `SpawnState.mobCategoryCounts` exclut persistants et
+    /// `requiresCustomPersistence` (`NaturalSpawner.createState`).
+    #[test]
+    fn compteurs_excluent_persistants_et_custom_persistants() {
+        use crate::world::chunk::BLOCK_STONE;
+        let mut rng = 1234u32;
+        let p = Vector3::new(0.0, 64.0, 0.0);
+        let mut persistant = Mob::new(MobKind::Cow, p, &mut rng);
+        persistant.persistence_required = true;
+        let normal = Mob::new(MobKind::Cow, p, &mut rng);
+        let mut enderman = Mob::new(MobKind::Enderman, p, &mut rng);
+        enderman.set_carried_block(Some(BLOCK_STONE));
+        assert!(enderman.requires_custom_persistence());
+        let mut cod = Mob::new(MobKind::Cod, p, &mut rng);
+        cod.from_bucket = true;
+        assert!(cod.requires_custom_persistence());
+        let mobs = vec![persistant, normal, enderman, cod];
+        let counts = category_counts(&mobs);
+        assert_eq!(counts[category_index(MobCategory::Creature)], 1);
+        assert_eq!(counts[category_index(MobCategory::Monster)], 0);
+        assert_eq!(counts[category_index(MobCategory::WaterCreature)], 0);
+        // `count_category` reste le comptage brut (persistants compris).
+        assert_eq!(count_category(&mobs, MobCategory::Creature), 2);
+    }
+
+    /// `LocalMobCapCalculator` : compteur par joueur des mobs à moins de 128
+    /// blocs du centre de chunk ; plafond `getMaxInstancesPerChunk` ; les
+    /// mobs lointains ne comptent pas.
+    #[test]
+    fn local_mob_cap_par_joueur_et_proximite() {
+        let player = Vector3::new(8.0, 80.0, 8.0);
+        let mut rng = 55u32;
+        let proches: Vec<Mob> = (0..10)
+            .map(|i| {
+                Mob::new(
+                    MobKind::Cow,
+                    Vector3::new(8.0 + i as f32, 80.0, 8.0),
+                    &mut rng,
+                )
+            })
+            .collect();
+        let calc = LocalMobCapCalculator::new(&proches, player);
+        assert_eq!(calc.count(MobCategory::Creature), 10);
+        let chunk = (0, 0);
+        assert!(player_close_enough_for_spawn(chunk.0, chunk.1, player));
+        // Plafond de la catégorie créature atteint (10) sur tous les chunks
+        // proches du joueur.
+        assert!(!calc.can_spawn(MobCategory::Creature, 0, 0, player));
+        assert!(!calc.can_spawn(MobCategory::Creature, 1, -1, player));
+        // Les autres catégories restent disponibles.
+        assert!(calc.can_spawn(MobCategory::Monster, 0, 0, player));
+        // Un chunk dont le centre est à plus de 128 blocs (chunk 20 : centre
+        // x=328, distance 320) n'a pas de joueur proche → refus.
+        assert!(!player_close_enough_for_spawn(20, 0, player));
+        assert!(!calc.can_spawn(MobCategory::Monster, 20, 0, player));
+        // Les mobs lointains ne sont pas comptés à l'initialisation.
+        let loin = vec![Mob::new(MobKind::Cow, Vector3::new(300.0, 80.0, 0.0), &mut rng)];
+        let calc_loin = LocalMobCapCalculator::new(&loin, player);
+        assert_eq!(calc_loin.count(MobCategory::Creature), 0);
+        // Add après apparition : le onzième mob incrémente bien le compteur.
+        let neufs: Vec<Mob> = (0..9)
+            .map(|i| {
+                Mob::new(
+                    MobKind::Cow,
+                    Vector3::new(8.0 + i as f32, 80.0, 8.0),
+                    &mut rng,
+                )
+            })
+            .collect();
+        let mut calc = LocalMobCapCalculator::new(&neufs, player);
+        assert!(calc.can_spawn(MobCategory::Creature, 0, 0, player));
+        calc.add_mob(0, 0, MobCategory::Creature, player);
+        assert_eq!(calc.count(MobCategory::Creature), 10);
+        assert!(!calc.can_spawn(MobCategory::Creature, 0, 0, player));
+    }
+
+    /// `SpawnState.canSpawnForCategory` : formule exacte
+    /// `max × spawnableChunkCount / 289`.
+    #[test]
+    fn spawn_state_formule_chunks_spawnables() {
+        let player = Vector3::new(8.0, 80.0, 8.0);
+        let petit = SpawnState::new(&[], player, 1);
+        assert_eq!(petit.category_limit(MobCategory::Monster), 0);
+        assert_eq!(petit.category_limit(MobCategory::Creature), 0);
+        assert!(!petit.can_spawn_for_category(MobCategory::Creature, 0, 0, player));
+        let moyen = SpawnState::new(&[], player, 145);
+        assert_eq!(moyen.category_limit(MobCategory::Monster), 35); // 70×145/289
+        assert_eq!(moyen.category_limit(MobCategory::Creature), 5); // 1450/289
+        assert!(moyen.can_spawn_for_category(MobCategory::Creature, 0, 0, player));
+        let complet = SpawnState::new(&[], player, NATURAL_SPAWN_CHUNK_COUNT);
+        assert_eq!(complet.category_limit(MobCategory::Monster), MONSTER_CAP_PER_PLAYER);
+        assert_eq!(complet.category_limit(MobCategory::Creature), CREATURE_CAP_PER_PLAYER);
+    }
+
+    /// Exclusion du rayon de 24 blocs autour du point de spawn du monde
+    /// (`isRightDistanceToPlayerAndSpawnPoint`).
+    #[test]
+    fn distance_joueur_et_point_de_spawn_exclu() {
+        let spawn = Some([10.5, 64.0, 10.5]);
+        // Trop près du joueur (distance 24 exactement : `<= 576` refusé).
+        assert!(!is_right_distance_to_player_and_spawn_point(576.0, (40, 64, 40), None));
+        assert!(is_right_distance_to_player_and_spawn_point(576.01, (40, 64, 40), None));
+        // Dans le rayon de 24 blocs du point de spawn.
+        assert!(!is_right_distance_to_player_and_spawn_point(
+            625.0,
+            (10, 64, 10),
+            spawn
+        ));
+        assert!(!is_right_distance_to_player_and_spawn_point(
+            625.0,
+            (30, 64, 10),
+            spawn
+        )); // 19.5 blocs
+        // Hors du rayon de 24 blocs du point de spawn.
+        assert!(is_right_distance_to_player_and_spawn_point(
+            625.0,
+            (40, 64, 10),
+            spawn
+        )); // 29.5 blocs
+    }
+
+    /// Intégration : 10 créatures existantes non persistantes saturent le
+    /// plafond local et bloquent les nouvelles créatures ; 10 créatures
+    /// persistantes ne comptent pas et laissent le spawn continuer.
+    #[test]
+    fn plafond_local_integre_et_persistants_ignores() {
+        let mut world = big_world();
+        flat_surface(&mut world, BLOCK_GRASS_BLOCK);
+        let player = Vector3::new(8.0, 80.0, 8.0);
+        let env = SpawnEnv {
+            difficulty: 2,
+            sky_darken: 0,
+            thunder_level: 0.0,
+            day_time: 0,
+        };
+        let mut rng = 0xABCDu32;
+        let mut mobs: Vec<Mob> = (0..10)
+            .map(|i| {
+                Mob::new(
+                    MobKind::Cow,
+                    Vector3::new(8.0 + i as f32, 80.0, 8.0),
+                    &mut rng,
+                )
+            })
+            .collect();
+        for _ in 0..40 {
+            spawn_tick(&mut mobs, &world, player, env, &mut rng);
+        }
+        assert_eq!(
+            count_category(&mobs, MobCategory::Creature),
+            10,
+            "plafond local de 10 créatures respecté"
+        );
+
+        let mut persistants: Vec<Mob> = (0..10)
+            .map(|i| {
+                let mut m = Mob::new(
+                    MobKind::Cow,
+                    Vector3::new(8.0 + i as f32, 80.0, 8.0),
+                    &mut rng,
+                );
+                m.persistence_required = true;
+                m
+            })
+            .collect();
+        for _ in 0..60 {
+            spawn_tick(&mut persistants, &world, player, env, &mut rng);
+        }
+        assert!(
+            count_category(&persistants, MobCategory::Creature) > 10,
+            "les créatures persistantes ne saturent pas le plafond"
         );
     }
 

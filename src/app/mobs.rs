@@ -2636,7 +2636,25 @@ impl App {
                 day_time: self.world_time,
             };
             if let Ok(world) = self.world.lock() {
-                spawn::spawn_tick(&mut self.mobs, &world, player_pos, env, &mut rng);
+                // `isRightDistanceToPlayerAndSpawnPoint` : le point de spawn du
+                // monde (`self.spawn_pos`) exclut 24 blocs ; un joueur unique
+                // donne 289 chunks spawnables (`FixedPlayerDistanceChunkTracker(8)`).
+                let options = spawn::SpawnOptions {
+                    spawnable_chunk_count: spawn::NATURAL_SPAWN_CHUNK_COUNT,
+                    spawn_origin: Some([
+                        self.spawn_pos.x as f64,
+                        self.spawn_pos.y as f64,
+                        self.spawn_pos.z as f64,
+                    ]),
+                };
+                spawn::spawn_tick_with_options(
+                    &mut self.mobs,
+                    &world,
+                    player_pos,
+                    env,
+                    &mut rng,
+                    options,
+                );
             }
             // `PatrollingMonster.finalizeSpawn` : hors PATROL/EVENT/STRUCTURE,
             // 6 % des pillagers/vindicators naturellement apparus sont chefs.

@@ -25,31 +25,6 @@
   `block_state_light_world_batch_into_equivaut_et_reutilise`,
   `bloc_etat_lumiere_groupe_equivaut_aux_accesseurs` verts.
 
-### Moteur lecture par lots : regroupement par table ouverte sans tri ni allocation
-- **`world/world.rs` (`LightQueryScratch`)** : les lectures groupées
-  `get_light_world_batch_into` (particules, entités, météo, rendu par frame) et
-  `block_state_light_world_batch_into` (block entities) remplacent le tri
-  `O(n log n)` du tampon thread-local par une **table ouverte** réutilisée
-  `(cx, cz) → groupe` avec groupes à tampons recyclés. Un seul verrou par chunk
-  touché, ordre de sortie identique (index d'origine), aucune allocation entre
-  appels ; les positions hors bornes/chunks absents gardent leurs valeurs par
-  défaut (`FULL_SKY` / `(BLOCK_AIR, 0, FULL_SKY)`).
-- **Correction du banc ignoré `bench_be_lookup_batch`** (`app/frame.rs`) : il
-  mesurait la variante allouante `block_state_light_world_batch` (et échouait
-  sur son assertion quand l'allocation annulait le gain) ; il mesure désormais
-  le chemin réel `block_state_light_world_batch_into` avec tampon réutilisé.
-- **Mesures reproductibles** (même machine, `--ignored --test-threads=1`) :
-  - `bench_be_lookup_batch` (2048 lectures) : unitaire 0,026 ms, groupé
-    **0,015 ms (×1,7)** — avant : 0,028 vs 0,029 ms (assertion en échec) ;
-  - `bench_block_state_light_batch_into` (5000 × 64 lectures) : réutilisé
-    **4,735 ms** contre 10,260 ms avant (×2,17) ; alloué 4,843 ms contre
-    14,395 ms (×2,97) ;
-  - `bench_light_world_batch` (2048 positions × 200) : **2,20 ms** contre
-    3,46 ms avant (×1,57 ; ×3,29 face à l'ancien `HashMap+Vec`).
-- **Tests** : `get_light_world_batch_equivaut_get_light_world`,
-  `block_state_light_world_batch_into_equivaut_et_reutilise`,
-  `bloc_etat_lumiere_groupe_equivaut_aux_accesseurs` verts.
-
 ### Gameplay / moteur d'apparition : `LocalMobCapCalculator` et formule exacte des plafonds
 - **`entity/spawn.rs`** : portage de `NaturalSpawner.SpawnState` et
   `LocalMobCapCalculator` (1.20.1) :
