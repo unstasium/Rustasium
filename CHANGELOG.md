@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Moteur rendu : décorations et reflets reconstruits dans des tampons réutilisés
+- **`render/entity/decoration.rs`** : nouveaux `decoration_vertices_into`,
+  `build_decoration_vertices_into` et `build_decoration_glint_into` ; les
+  builders historiques restent des enveloppes compatibles. Plus aucun `Vec`
+  temporaire par décoration (cadre, tableau, cristal/faisceau) ni par frame
+  dans `build_decoration_vertices_into` (indices décalés en place sur les
+  tampons de sortie).
+- **`render/block_entity.rs`** : le `BlockEntityRenderer` conserve
+  `decoration_vertices_scratch` / `decoration_indices_scratch` et reconstruit
+  le `GlintMesh` des cadres en place (`build_decoration_glint_into`) au lieu
+  d'allouer un `Vec` et un mesh par préparation.
+- **`render/passes.rs`** : `set_armor_stands` compare la liste entrante à la
+  précédente (même court-circuit par valeur que `set_data`/`set_decorations`)
+  et réutilise son tampon sans `to_vec()` par frame.
+- **Mesure reproductible** (`bench_decoration_into`, ignoré, 300 décorations
+  cadres+tableaux × 60 frames, meilleur sur 3) : **22,808 ms → 21,348 ms**
+  (×1,07) et suppression des allocations par décoration/frame.
+- **Tests** : nouveau `decoration_into_equivaut_aux_builders_et_reutilise_les_tampons`
+  (égalité stricte sommets/indices/reflet, capacités conservées, tampon vidé
+  identique au builder unitaire) ; `render::entity::decoration` + modules
+  touchés verts.
+
 ### Gameplay : événements `BLOCK_CHANGE` du feu de camp et statistique de cloche par projectile
 - **`world/block_entity/campfire.rs` / `world/block_entity/mod.rs`** :
   `CampfireState::tick` renvoie le nombre d'aliments terminés ce tick ;

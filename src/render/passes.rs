@@ -231,7 +231,13 @@ impl Renderer {
         &mut self,
         stands: &[crate::render::entity::armor_stand::ArmorStandRenderData],
     ) {
-        self.armor_stands = stands.to_vec();
+        // Même court-circuit par valeur que `set_entities_layers` : l'app
+        // reconstruit la liste chaque frame ; identique → aucune copie.
+        if self.armor_stands.as_slice() == stands {
+            return;
+        }
+        self.armor_stands.clear();
+        self.armor_stands.extend_from_slice(stands);
     }
 
     /// Définit les entités articulées avec **une texture par couche** (variante

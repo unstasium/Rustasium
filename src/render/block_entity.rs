@@ -4579,6 +4579,10 @@ pub struct BlockEntityRenderer {
     mesh_vertices: Vec<BlockEntityVertex>,
     mesh_indices: Vec<u32>,
     mesh_aux: Vec<EndPortalAuxVertex>,
+    /// Tampons réutilisés pour la géométrie des entités décoratives (cadres,
+    /// tableaux, cristaux) avant concaténation au maillage du frame.
+    decoration_vertices_scratch: Vec<BlockEntityVertex>,
+    decoration_indices_scratch: Vec<u32>,
     /// `Camera.getYRot()` / `getXRot()` (degrés, convention Vanilla) pour le
     /// billboard de l'œil de conduit.
     camera_yaw: f32,
@@ -4653,6 +4657,8 @@ impl BlockEntityRenderer {
             mesh_vertices: Vec::new(),
             mesh_indices: Vec::new(),
             mesh_aux: Vec::new(),
+            decoration_vertices_scratch: Vec::new(),
+            decoration_indices_scratch: Vec::new(),
             camera_yaw: 0.0,
             camera_pitch: 0.0,
             mesh_hash: 0,
@@ -4732,10 +4738,12 @@ impl BlockEntityRenderer {
             &mut self.instances,
         );
         // Reflet des items de cadres : indépendant de l'empreinte des quads
-        // (le foil peut changer sans modifier la géométrie de l'item).
-        self.decoration_glint = crate::render::entity::decoration::build_decoration_glint(
+        // (le foil peut changer sans modifier la géométrie de l'item). Le
+        // `GlintMesh` est vidé puis reconstruit sur place (capacité conservée).
+        crate::render::entity::decoration::build_decoration_glint_into(
             &self.decorations,
             &self.uvs,
+            &mut self.decoration_glint,
         );
         if self.instances.is_empty() && self.decorations.is_empty() {
             self.vertex_count = 0;
@@ -4754,12 +4762,15 @@ impl BlockEntityRenderer {
             &mut self.mesh_indices,
             &mut self.mesh_aux,
         );
-        let (decoration_vertices, decoration_indices) =
-            crate::render::entity::decoration::build_decoration_vertices(
-                &self.decorations,
-                &self.uvs,
-                time,
-            );
+        let mut decoration_vertices = std::mem::take(&mut self.decoration_vertices_scratch);
+        let mut decoration_indices = std::mem::take(&mut self.decoration_indices_scratch);
+        crate::render::entity::decoration::build_decoration_vertices_into(
+            &self.decorations,
+            &self.uvs,
+            time,
+            &mut decoration_vertices,
+            &mut decoration_indices,
+        );
         if !decoration_vertices.is_empty() {
             let base = self.mesh_vertices.len() as u32;
             self.mesh_aux.extend(
@@ -4768,8 +4779,10 @@ impl BlockEntityRenderer {
             );
             self.mesh_vertices.extend_from_slice(&decoration_vertices);
             self.mesh_indices
-                .extend(decoration_indices.into_iter().map(|index| index + base));
+                .extend(decoration_indices.iter().map(|index| index + base));
         }
+        self.decoration_vertices_scratch = decoration_vertices;
+        self.decoration_indices_scratch = decoration_indices;
         let vertices = &self.mesh_vertices;
         let indices = &self.mesh_indices;
         let aux = &self.mesh_aux;

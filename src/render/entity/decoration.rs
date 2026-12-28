@@ -1185,13 +1185,25 @@ pub fn build_decoration_vertices(
 ) -> (Vec<BlockEntityVertex>, Vec<u32>) {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    for decoration in decorations {
-        let (v, i) = decoration_vertices_at(decoration, uvs, time);
-        let base = vertices.len() as u32;
-        vertices.extend_from_slice(&v);
-        indices.extend(i.into_iter().map(|index| index + base));
-    }
+    build_decoration_vertices_into(decorations, uvs, time, &mut vertices, &mut indices);
     (vertices, indices)
+}
+
+/// Variante de [`build_decoration_vertices`] qui vide puis remplit des tampons
+/// réutilisés : aucune allocation par entité décorative ni par frame quand la
+/// capacité est déjà suffisante (même patron que `build_block_entity_mesh_into`).
+pub fn build_decoration_vertices_into(
+    decorations: &[DecorationRenderData],
+    uvs: &HashMap<String, UvRect>,
+    time: f32,
+    vertices: &mut Vec<BlockEntityVertex>,
+    indices: &mut Vec<u32>,
+) {
+    vertices.clear();
+    indices.clear();
+    for decoration in decorations {
+        decoration_vertices_into(decoration, uvs, time, vertices, indices);
+    }
 }
 
 /// Reflet d'enchantement des items de cadres (`ItemFrameRenderData.foil`),
@@ -1202,12 +1214,24 @@ pub fn build_decoration_glint(
     uvs: &HashMap<String, UvRect>,
 ) -> crate::render::entity::glint::GlintMesh {
     let mut mesh = crate::render::entity::glint::GlintMesh::default();
+    build_decoration_glint_into(decorations, uvs, &mut mesh);
+    mesh
+}
+
+/// Variante de [`build_decoration_glint`] qui réutilise un `GlintMesh` existant
+/// (tampons vidés sans libérer leur capacité).
+pub fn build_decoration_glint_into(
+    decorations: &[DecorationRenderData],
+    uvs: &HashMap<String, UvRect>,
+    mesh: &mut crate::render::entity::glint::GlintMesh,
+) {
+    mesh.vertices.clear();
+    mesh.indices.clear();
     for decoration in decorations {
         if let DecorationRenderData::Frame(frame) = decoration {
-            push_frame_item_glint(&mut mesh, frame, uvs);
+            push_frame_item_glint(mesh, frame, uvs);
         }
     }
-    mesh
 }
 
 /// Géométrie d'une entité décorative (horloge fixe pour les tests).
@@ -1226,13 +1250,28 @@ pub fn decoration_vertices_at(
 ) -> (Vec<BlockEntityVertex>, Vec<u32>) {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
+    decoration_vertices_into(decoration, uvs, time, &mut vertices, &mut indices);
+    (vertices, indices)
+}
+
+/// Ajoute la géométrie d'une décoration à des tampons existants (les indices
+/// locaux sont décalés de la base courante, aucune allocation temporaire).
+pub fn decoration_vertices_into(
+    decoration: &DecorationRenderData,
+    uvs: &HashMap<String, UvRect>,
+    time: f32,
+    vertices: &mut Vec<BlockEntityVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let vertex_base = vertices.len() as u32;
+    let index_start = indices.len();
     match decoration {
-        DecorationRenderData::Frame(frame) => push_frame(&mut vertices, &mut indices, frame, uvs),
+        DecorationRenderData::Frame(frame) => push_frame(vertices, indices, frame, uvs),
         DecorationRenderData::Painting(painting) => {
-            push_painting(&mut vertices, &mut indices, painting, uvs)
+            push_painting(vertices, indices, painting, uvs)
         }
         DecorationRenderData::EndCrystal(crystal) => {
-            push_end_crystal(&mut vertices, &mut indices, crystal, uvs, time)
+            push_end_crystal(vertices, indices, crystal, uvs, time)
         }
         DecorationRenderData::EndCrystalBeam(beam) => {
             if let Some(atlas) = uvs.get(END_CRYSTAL_BEAM_TEXTURE).copied() {
@@ -1241,8 +1280,8 @@ pub fn decoration_vertices_at(
                     (beam.light & 0x0F) as f32,
                 ];
                 push_crystal_beam(
-                    &mut vertices,
-                    &mut indices,
+                    vertices,
+                    indices,
                     beam.start,
                     beam.end,
                     beam.time + time,
@@ -1252,7 +1291,9 @@ pub fn decoration_vertices_at(
             }
         }
     }
-    (vertices, indices)
+    for index in &mut indices[index_start..] {
+        *index += vertex_base;
+    }
 }
 
 #[cfg(test)]
@@ -1690,6 +1731,128 @@ mod tests {
         assert_eq!(indices.len(), 48);
         let (min_x, max_x) = bounds(&vertices, 0);
         assert!(min_x <= 0.0 && max_x >= 40.0, "rayon de 0 → 40");
+    }
+
+    /// Les variantes `_into` produisent exactement les mêmes sommets/indices
+    /// que les builders historiques et conservent leurs capacités.
+    #[test]
+    fn decoration_into_equivaut_aux_builders_et_reutilise_les_tampons() {
+        let uvs = uv_map();
+        let mut foil = frame(Face::North, false, false);
+        foil.foil = true;
+        let decorations = vec![
+            DecorationRenderData::Frame(frame(Face::South, false, false)),
+            DecorationRenderData::Frame(foil),
+            DecorationRenderData::Painting(PaintingRenderData {
+                position: [0.5, 64.5, 0.5],
+                direction: Face::North,
+                variant: "kebab".to_string(),
+                width: 16,
+                height: 16,
+                light: 0xFF,
+            }),
+            crystal(true),
+        ];
+        let expected = build_decoration_vertices(&decorations, &uvs, 1.5);
+        let expected_glint = build_decoration_glint(&decorations, &uvs);
+
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut glint = crate::render::entity::glint::GlintMesh::default();
+        build_decoration_vertices_into(
+            &decorations,
+            &uvs,
+            1.5,
+            &mut vertices,
+            &mut indices,
+        );
+        build_decoration_glint_into(&decorations, &uvs, &mut glint);
+        assert_eq!(vertices, expected.0);
+        assert_eq!(indices, expected.1);
+        assert_eq!(glint.vertices, expected_glint.vertices);
+        assert_eq!(glint.indices, expected_glint.indices);
+        assert!(!glint.vertices.is_empty(), "cadre avec foil : reflet produit");
+
+        let caps = (vertices.capacity(), indices.capacity(), glint.vertices.capacity(), glint.indices.capacity());
+        build_decoration_vertices_into(
+            &decorations[..1],
+            &uvs,
+            2.0,
+            &mut vertices,
+            &mut indices,
+        );
+        build_decoration_glint_into(&decorations[..1], &uvs, &mut glint);
+        assert_eq!(
+            (vertices.capacity(), indices.capacity(), glint.vertices.capacity(), glint.indices.capacity()),
+            caps,
+            "second passage sans réallocation"
+        );
+        // Un tampon vidé redevient exactement la sortie du builder unitaire.
+        let single = build_decoration_vertices(&decorations[..1], &uvs, 2.0);
+        assert_eq!((vertices, indices), single);
+        assert!(glint.vertices.is_empty() && glint.indices.is_empty());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 300 décorations (cadres avec
+    /// foil, tableaux) reconstruites pendant 60 frames. Avant :
+    /// `build_decoration_vertices`/`build_decoration_glint` (un `Vec` par
+    /// décoration + tampons neufs) ; après : variantes `_into` sur tampons
+    /// réutilisés.
+    /// `cargo test --bin minecraft_rs --profile test bench_decoration_into -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_decoration_into() {
+        let uvs = uv_map();
+        let mut decorations = Vec::new();
+        for i in 0..150 {
+            let mut f = frame(Face::North, false, false);
+            f.position[0] += i as f32;
+            f.foil = true;
+            decorations.push(DecorationRenderData::Frame(f));
+            decorations.push(DecorationRenderData::Painting(PaintingRenderData {
+                position: [i as f32, 64.5, 1.5],
+                direction: Face::North,
+                variant: "kebab".to_string(),
+                width: 32,
+                height: 32,
+                light: 0xFF,
+            }));
+        }
+        let frames = 60usize;
+        let mut best_before = f64::MAX;
+        let mut best_after = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for frame in 0..frames {
+                let time = frame as f32 / 20.0;
+                let (v, i) = build_decoration_vertices(&decorations, &uvs, time);
+                let g = build_decoration_glint(&decorations, &uvs);
+                std::hint::black_box((v.len(), i.len(), g.vertices.len()));
+            }
+            best_before = best_before.min(t.elapsed().as_secs_f64() * 1000.0);
+
+            let mut vertices = Vec::new();
+            let mut indices = Vec::new();
+            let mut glint = crate::render::entity::glint::GlintMesh::default();
+            let t = std::time::Instant::now();
+            for frame in 0..frames {
+                let time = frame as f32 / 20.0;
+                build_decoration_vertices_into(
+                    &decorations,
+                    &uvs,
+                    time,
+                    &mut vertices,
+                    &mut indices,
+                );
+                build_decoration_glint_into(&decorations, &uvs, &mut glint);
+                std::hint::black_box((vertices.len(), indices.len(), glint.vertices.len()));
+            }
+            best_after = best_after.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "[bench decoration into] 300 décorations × {frames} frames : avant {best_before:.3} ms, après {best_after:.3} ms (×{:.2})",
+            best_before / best_after.max(1e-9)
+        );
     }
 
     #[test]
