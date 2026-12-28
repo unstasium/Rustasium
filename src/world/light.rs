@@ -312,6 +312,8 @@ struct FocusGrid {
     sky_enabled: bool,
     light: Box<[u8]>,
     filter: Box<[u8]>,
+    /// `(filtre, émission)` par index de palette (tampon du pool).
+    palette: Vec<(u8, u8)>,
     /// Sources de blocklight du chunk : `(index linéaire, émission)` — seules
     /// les cellules émettrices sont conservées (~quelques dizaines) au lieu
     /// d'un tableau d'émission par voxel (98 Kio et un scan complet évités).
@@ -319,6 +321,62 @@ struct FocusGrid {
     nb: NeighborBorders,
     /// `(chunk voisin, index local dans ce chunk, couche, niveau)`.
     writes: Vec<(ChunkKey, usize, Layer, u8)>,
+}
+
+/// Tampons réutilisables d'une préparation `FocusGrid` à l'autre (pool
+/// thread-local borné) : évite d'allouer 2 × 98 Kio + les listes par chunk à
+/// chaque flush de lumière (streaming : 4 chunks par lot, 8 par frame).
+struct FocusBuffers {
+    light: Box<[u8]>,
+    filter: Box<[u8]>,
+    /// `(filtre, émission)` par index de palette du chunk préparé.
+    palette: Vec<(u8, u8)>,
+    emitted: Vec<(u32, u8)>,
+    writes: Vec<(ChunkKey, usize, Layer, u8)>,
+}
+
+/// Plafond du pool thread-local (`16 × ~196 Kio` ≈ 3,1 Mio).
+const FOCUS_BUFFER_POOL_CAP: usize = 16;
+
+thread_local! {
+    static FOCUS_BUFFER_POOL: std::cell::RefCell<Vec<FocusBuffers>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_focus_buffers(count: usize) -> FocusBuffers {
+    let reused = FOCUS_BUFFER_POOL.with(|pool| pool.borrow_mut().pop());
+    match reused {
+        Some(mut buffers) => {
+            if buffers.light.len() != count {
+                buffers.light = vec![0u8; count].into_boxed_slice();
+            } else {
+                buffers.light.fill(0);
+            }
+            if buffers.filter.len() != count {
+                buffers.filter = vec![0u8; count].into_boxed_slice();
+            }
+            buffers.palette.clear();
+            buffers.emitted.clear();
+            buffers.writes.clear();
+            buffers
+        }
+        None => FocusBuffers {
+            light: vec![0u8; count].into_boxed_slice(),
+            filter: vec![0u8; count].into_boxed_slice(),
+            palette: Vec::new(),
+            emitted: Vec::new(),
+            writes: Vec::new(),
+        },
+    }
+}
+
+fn recycle_focus_buffers(buffers: FocusBuffers) {
+    FOCUS_BUFFER_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < FOCUS_BUFFER_POOL_CAP {
+            pool.push(buffers);
+        }
+    });
 }
 
 /// Issue de la propagation d'un niveau vers une cellule voisine (`increase`).
@@ -1508,6 +1566,17 @@ impl World {
                     }
                 }
             }
+            // Restitue les tampons du lot au pool (aucune allocation au lot
+            // suivant ni au flush suivant).
+            for grid in grids {
+                recycle_focus_buffers(FocusBuffers {
+                    light: grid.light,
+                    filter: grid.filter,
+                    palette: grid.palette,
+                    emitted: grid.emitted,
+                    writes: grid.writes,
+                });
+            }
         }
         for key in pass.touched.iter() {
             self.touch_chunk_dirty(*key);
@@ -1526,32 +1595,35 @@ impl World {
     fn prepare_focus(&self, key: ChunkKey, sky_enabled: bool) -> Option<FocusGrid> {
         let arc = self.chunks.get(&key)?.clone();
         let count = crate::world::chunk::Chunk::block_count();
-        let (filter, emitted) = {
+        let mut buffers = take_focus_buffers(count);
+        {
             let chunk = arc.lock().ok()?;
             let states = chunk.palette_states();
-            let pfilter: Vec<u8> = states.iter().map(|&s| state_light_filter(s)).collect();
-            let pemission: Vec<u8> = states.iter().map(|&s| state_light_emission(s)).collect();
-            let mut filter = vec![0u8; count].into_boxed_slice();
-            let mut emitted = Vec::new();
+            buffers.palette.clear();
+            buffers.palette.extend(
+                states
+                    .iter()
+                    .map(|&s| (state_light_filter(s), state_light_emission(s))),
+            );
             for i in 0..count {
                 let pi = chunk.palette_index_at(i);
-                filter[i] = pfilter[pi];
-                let e = pemission[pi];
-                if e != 0 {
-                    emitted.push((i as u32, e));
+                let (filter, emission) = buffers.palette[pi];
+                buffers.filter[i] = filter;
+                if emission != 0 {
+                    buffers.emitted.push((i as u32, emission));
                 }
             }
-            (filter, emitted)
-        };
+        }
         let nb = self.neighbor_borders_raw(key);
         Some(FocusGrid {
             key,
             sky_enabled,
-            light: vec![0u8; count].into_boxed_slice(),
-            filter,
-            emitted,
+            light: buffers.light,
+            filter: buffers.filter,
+            palette: buffers.palette,
+            emitted: buffers.emitted,
             nb,
-            writes: Vec::new(),
+            writes: buffers.writes,
         })
     }
 
@@ -2500,4 +2572,64 @@ mod tests {
             elapsed.as_secs_f64() * 1000.0 / rounds as f64
         );
     }
+    /// **Mesure reproductible** (`#[ignore]` : dépend de la machine) du coût
+    /// d'un flush complet de lumière sur une région 8×8 (64 chunks) : prépare
+    /// les grilles autonomes (palette, bordures), calcule les BFS en parallèle
+    /// puis applique. Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_light_flush_chunks -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "mesure manuelle"]
+    fn bench_light_flush_chunks() {
+        use crate::world::chunk::{BLOCK_DIRT, BLOCK_GRASS_BLOCK, BLOCK_STONE};
+        use std::time::Instant;
+        data();
+        let mut world = World::with_seed(79);
+        let mut arcs = Vec::new();
+        for cx in 0..8 {
+            for cz in 0..8 {
+                let arc = empty_chunk(&mut world, cx, cz);
+                {
+                    let mut chunk = arc.lock().unwrap();
+                    for x in 0..CHUNK_SIZE_X {
+                        for z in 0..CHUNK_SIZE_Z {
+                            chunk.set_block(x, 60, z, BLOCK_STONE);
+                            chunk.set_block(x, 61, z, BLOCK_STONE);
+                            chunk.set_block(x, 62, z, BLOCK_DIRT);
+                            chunk.set_block(x, 63, z, BLOCK_GRASS_BLOCK);
+                            if (x + z) % 7 == 0 {
+                                chunk.set_block(x, 63, z, BLOCK_AIR);
+                            }
+                        }
+                    }
+                }
+                arcs.push(arc);
+            }
+        }
+        world.flush_light();
+        // Échauffement des tables d'états.
+        for arc in &arcs {
+            let mut c = arc.lock().unwrap();
+            c.reset_light();
+            c.mark_light_stale();
+        }
+        world.flush_light();
+        let rounds = 5usize;
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..rounds {
+            for arc in &arcs {
+                let mut c = arc.lock().unwrap();
+                c.reset_light();
+                c.mark_light_stale();
+            }
+            let t = Instant::now();
+            world.flush_light();
+            best = best.min(t.elapsed());
+        }
+        eprintln!(
+            "[MEASURE] flush lumière 64 chunks : meilleur {:?} ({:.3} ms/chunk)",
+            best,
+            best.as_secs_f64() * 1000.0 / arcs.len() as f64
+        );
+    }
+
 }
