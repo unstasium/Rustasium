@@ -795,6 +795,10 @@ impl App {
             // Allay : `NearestItemSensor` (`WANTED_ITEM`) + vibrations
             // jukebox/note block (le tick d'un mob ne voit pas les items).
             crate::entity::ai::assign_allay_context(&mut mobs, &self.items, &world);
+            // Raider : contexte raid/bannière funeste (chef vivant, cible
+            // d'item `ObtainRaidLeaderBanner`, raid en défaite pour
+            // `RaiderCelebration`) — les items vivent hors du `World`.
+            assign_raid_banner_contexts(&mut mobs, &self.items, &self.worlds.raids);
             // Passagers : la position suit le véhicule du tick précédent avant
             // le tick (le pilier du Ravager et le bébé piglin sur le hoglin).
             Mob::sync_mob_riders(&mut mobs);
@@ -1878,6 +1882,7 @@ impl App {
         self.allay_pickup_items();
         self.panda_pickup_items();
         self.fox_pickup_items();
+        self.raider_pickup_banners();
         // Coups de mêlée inter-mobs (golem, chasse au hoglin du piglin,
         // Zoglin/Hoglin/PiglinBrute) : dégâts, recul et **attaquant** sont
         // posés par le tick, puis appliqués ici (le mob ne peut pas emprunter
@@ -4581,6 +4586,126 @@ impl App {
         }
     }
 
+    /// `Raider.pickUpItem` (Raider.java:223-244) : un raider du raid actif
+    /// ramasse la bannière funeste à portée (`ALLOWED_ITEMS`, AABB gonflée
+    /// `(4, 4, 4)`), dépose son ancienne tête selon la chance de drop
+    /// (`max(rand - 0.1, 0) < dropChance`), équipe la bannière en tête,
+    /// devient chef (`dropChance` tête 2,0 comme `Raid.setLeader`,
+    /// `setPatrolLeader(true)`).
+    fn raider_pickup_banners(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        let mut items = std::mem::take(&mut self.items);
+        let mut new_drops: Vec<(
+            u16,
+            u16,
+            u32,
+            Vector3<f32>,
+            Option<crate::minecraft_data::ItemMeta>,
+            i32,
+        )> = Vec::new();
+        for mob in self.mobs.iter_mut() {
+            if !mob.take_pending_pickup_leader_banner() {
+                continue;
+            }
+            if mob.is_dead()
+                || !mob.raid
+                || !mob.raid_active
+                || !crate::entity::mob::is_raider_kind(mob.kind)
+                || mob.head_is_ominous_banner()
+                || mob.raid_has_leader
+            {
+                continue;
+            }
+            let aabb = mob.aabb();
+            let mut found: Option<usize> = None;
+            for (i, item) in items.iter().enumerate() {
+                if item.count == 0 || item.pickup_delay > 0 || !is_ominous_banner_item(item) {
+                    continue;
+                }
+                let Some(ia) = inflate_aabb_by(&item.aabb(), 4.0, 4.0, 4.0) else {
+                    continue;
+                };
+                if ia.min.x > aabb.max.x
+                    || ia.max.x < aabb.min.x
+                    || ia.min.y > aabb.max.y
+                    || ia.max.y < aabb.min.y
+                    || ia.min.z > aabb.max.z
+                    || ia.max.z < aabb.min.z
+                {
+                    continue;
+                }
+                found = Some(i);
+                break;
+            }
+            let Some(idx) = found else { continue };
+            // Ancienne tête : `spawnAtLocation` si le tirage passe la chance.
+            let old = mob.equipment.head.stack;
+            if old.count > 0 {
+                let drop_chance = mob.equipment.head.drop_chance;
+                let roll = (crate::entity::rand01(&mut self.rng) - 0.1).max(0.0);
+                if roll < drop_chance {
+                    let old_name = if old.item {
+                        crate::minecraft_data::item_name_by_id(old.id as u32).unwrap_or("air")
+                    } else {
+                        crate::minecraft_data::block_name(old.id)
+                    };
+                    let old_item = if old.item {
+                        old.id
+                    } else {
+                        crate::minecraft_data::item_id_u16(old_name).unwrap_or(old.id)
+                    };
+                    let old_block = if old.item {
+                        crate::app::gameplay::item_render_block(old_name)
+                    } else {
+                        old.id
+                    };
+                    new_drops.push((
+                        old_item,
+                        old_block,
+                        old.count as u32,
+                        Vector3::new(
+                            mob.position.x,
+                            mob.position.y + mob.height() * 0.5,
+                            mob.position.z,
+                        ),
+                        mob.equipment.head.meta.clone(),
+                        0,
+                    ));
+                }
+            }
+            let item = &mut items[idx];
+            let stack =
+                crate::inventory::pickup_stack(item.item_id, item.block_id, item.count);
+            mob.equipment.head.stack = stack;
+            mob.equipment.head.meta = item.meta.clone();
+            mob.equipment.head.raw = None;
+            // `Raid.setLeader` : `setDropChance(HEAD, 2.0F)`.
+            mob.equipment.head.drop_chance = 2.0;
+            mob.equipment.armor_drop_chances[3] = 2.0;
+            mob.equipment.from_java = true;
+            mob.set_patrol_leader(true);
+            item.count = 0;
+        }
+        items.retain(|item| item.count > 0);
+        self.items = items;
+        for (item_id, block_id, count, pos, meta, delay) in new_drops {
+            let mut drop_rng = self.rng;
+            let bx = pos.x.floor() as i32;
+            let by = pos.y.floor() as i32;
+            let bz = pos.z.floor() as i32;
+            let mut entity =
+                crate::entity::ItemEntity::spawn_item(item_id, block_id, count, bx, by, bz, &mut drop_rng);
+            entity.meta = meta;
+            entity.pickup_delay = delay;
+            entity.position = pos;
+            entity.prev_position = pos;
+            self.items.push(entity);
+            self.rng = drop_rng;
+        }
+    }
+
     /// `PiglinAi.pickUpItem` (PiglinAi.java:221-245) : les piglins ramassent
     /// les items au contact (`Mob.aiStep` : AABB gonflée de 1.0). L'or va en
     /// main secondaire, la nourriture est mangée, le reste est équipé ou rangé
@@ -5800,7 +5925,11 @@ impl App {
         }
         // `Raid.raidEvent` (`ServerBossEvent`, rouge / NOTCHED_10) : la barre
         // de raid est exposée comme une barre de boss à 100 points.
-        for raid in self.worlds.raids.active() {
+        // La barre reste visible pendant les 600 ticks de célébration d'un
+        // raid terminé (`Raid.stop()` la masque, `remove_finished` le retire).
+        let mut raids: Vec<_> = self.worlds.raids.raids().values().collect();
+        raids.sort_by_key(|r| (r.center.x, r.center.y, r.center.z));
+        for raid in raids {
             let bar = raid.boss_bar();
             if bar.visible {
                 bars.push((bar.name, bar.progress * 100.0, 100.0));
@@ -7080,7 +7209,11 @@ impl App {
             .raids
             .raids()
             .values()
-            .filter(|raid| raid.status.is_finished())
+            .filter(|raid| {
+                raid.status.is_finished()
+                    && !raid.is_stopped()
+                    && !raid.is_finished_announced()
+            })
             .map(|raid| {
                 (
                     raid.center,
@@ -7090,7 +7223,12 @@ impl App {
                 )
             })
             .collect();
+        let mut finished = finished;
+        finished.sort_by_key(|(c, _, _, _)| (c.x, c.y, c.z));
         for (center, status, level, is_hero) in finished {
+            if let Some(raid) = self.worlds.raids.raid_at_mut(center) {
+                raid.mark_finished_announced();
+            }
             match status {
                 RaidStatus::Victory => {
                     self.worlds.raid_events.push(RaidEvent::Victory { level });
@@ -7124,10 +7262,10 @@ impl App {
                 }
                 RaidStatus::Ongoing => {}
             }
-            let _ = center;
         }
-        // Retire aussi les raids arrêtés (`stop` : timeout, `disableRaids`,
-        // difficulté paisible) qui ne produisent aucun événement.
+        // Retire les raids arrêtés (`stop` : fin des 600 ticks de célébration,
+        // timeout, `disableRaids`, difficulté paisible) qui ne produisent
+        // aucun événement.
         self.worlds.raids.remove_finished();
         if self.worlds.raid_events.len() > 128 {
             let drain = self.worlds.raid_events.len() - 128;
@@ -9882,6 +10020,136 @@ fn is_raid_illager(kind: MobKind) -> bool {
             | MobKind::Witch
             | MobKind::Illusioner
     )
+}
+
+/// `Raider.ALLOWED_ITEMS` : bannière blanche portant exactement les motifs
+/// et `HideFlags` de `Raid.getLeaderBannerInstance`.
+fn is_ominous_banner_item(item: &crate::entity::ItemEntity) -> bool {
+    if !item
+        .meta
+        .as_ref()
+        .is_some_and(crate::world::raid::is_ominous_banner_meta)
+    {
+        return false;
+    }
+    crate::minecraft_data::item_id_u16("white_banner").is_some_and(|id| item.item_id == id)
+        || crate::minecraft_data::id_by_name("white_banner").is_some_and(|id| item.block_id == id)
+}
+
+/// AABB gonflée de `(dx, dy, dz)` (retourne `None` si dimensions invalides ;
+/// utilisé uniquement pour les tests d'intersection des items).
+fn inflate_aabb_by(
+    aabb: &crate::physics::Aabb,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+) -> Option<crate::physics::Aabb> {
+    Some(crate::physics::Aabb {
+        min: cgmath::Point3::new(aabb.min.x - dx, aabb.min.y - dy, aabb.min.z - dz),
+        max: cgmath::Point3::new(aabb.max.x + dx, aabb.max.y + dy, aabb.max.z + dz),
+    })
+}
+
+/// Contexte raid des raiders avant le tick des mobs :
+///   · `raid_loss` : raid le plus proche (parmi les raids non arrêtés) en
+///     défaite (`RaiderCelebration`) ;
+///   · `raid_has_leader` : un chef vivant du raid porte la bannière funeste
+///     (approximation de `Raid.getLeader(wave) != null`, le moteur ne suit pas
+///     la vague de chaque raider) ;
+///   · `raid_banner_item` : première bannière funeste au sol dans l'AABB
+///     gonflée `(16, 8, 16)` pour un raider éligible à devenir chef
+///     (`ObtainRaidLeaderBannerGoal.canUse`), sinon `None`.
+fn assign_raid_banner_contexts(
+    mobs: &mut [Mob],
+    items: &[crate::entity::ItemEntity],
+    raids: &crate::world::raid::RaidManager,
+) {
+    use crate::world::raid::RaidStatus;
+    let mut raid_infos: Vec<([i32; 3], RaidStatus)> = raids
+        .raids()
+        .values()
+        .filter(|r| !r.is_stopped())
+        .map(|r| ([r.center.x, r.center.y, r.center.z], r.status))
+        .collect();
+    raid_infos.sort_by_key(|(c, _)| (c[0], c[1], c[2]));
+    let ongoing: Vec<[i32; 3]> = raid_infos
+        .iter()
+        .filter(|(_, st)| *st == RaidStatus::Ongoing)
+        .map(|(c, _)| *c)
+        .collect();
+    let nearest = |pos: Vector3<f32>, centers: &[[i32; 3]]| -> Option<[i32; 3]> {
+        centers
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                let da = (a[0] as f32 - pos.x).powi(2) + (a[2] as f32 - pos.z).powi(2);
+                let db = (b[0] as f32 - pos.x).powi(2) + (b[2] as f32 - pos.z).powi(2);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+    };
+    let mut leader_centers: Vec<[i32; 3]> = Vec::new();
+    for mob in mobs.iter() {
+        if mob.raid && mob.is_alive() && mob.patrol_leader && mob.head_is_ominous_banner() {
+            if let Some(c) = nearest(mob.position, &ongoing) {
+                if !leader_centers.contains(&c) {
+                    leader_centers.push(c);
+                }
+            }
+        }
+    }
+    let banners: Vec<crate::physics::Aabb> = items
+        .iter()
+        .filter(|it| it.count > 0 && it.pickup_delay == 0 && is_ominous_banner_item(it))
+        .map(|it| it.aabb())
+        .collect();
+    for mob in mobs.iter_mut() {
+        mob.raid_loss = false;
+        mob.raid_has_leader = false;
+        mob.raid_banner_item = None;
+        mob.pending_pickup_leader_banner = false;
+        if !mob.raid {
+            continue;
+        }
+        let current = raid_infos
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                let da = (a.0[0] as f32 - mob.position.x).powi(2)
+                    + (a.0[2] as f32 - mob.position.z).powi(2);
+                let db = (b.0[0] as f32 - mob.position.x).powi(2)
+                    + (b.0[2] as f32 - mob.position.z).powi(2);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(_, st)| st);
+        mob.raid_loss =
+            crate::entity::mob::is_raider_kind(mob.kind) && current == Some(RaidStatus::Loss);
+        let Some(center) = nearest(mob.position, &ongoing) else {
+            continue;
+        };
+        mob.raid_has_leader = leader_centers.contains(&center);
+        if !mob.is_dead()
+            && crate::entity::mob::is_raider_kind(mob.kind)
+            && !mob.head_is_ominous_banner()
+            && !mob.raid_has_leader
+        {
+            let aabb = mob.aabb();
+            let Some(expanded) = inflate_aabb_by(&aabb, 16.0, 8.0, 16.0) else {
+                continue;
+            };
+            if let Some(ia) = banners.iter().find(|ia| {
+                !(ia.min.x > expanded.max.x
+                    || ia.max.x < expanded.min.x
+                    || ia.min.y > expanded.max.y
+                    || ia.max.y < expanded.min.y
+                    || ia.min.z > expanded.max.z
+                    || ia.max.z < expanded.min.z)
+            }) {
+                let cx = (ia.min.x + ia.max.x) * 0.5;
+                let cz = (ia.min.z + ia.max.z) * 0.5;
+                mob.raid_banner_item = Some(Vector3::new(cx, ia.min.y, cz));
+            }
+        }
+    }
 }
 
 /// `Raid.setLeader` / `PatrollingMonster.finalizeSpawn` : équipe la tête avec
@@ -12997,6 +13265,109 @@ mod tests {
             "minecraft:wither_immune",
             obsidian
         ));
+    }
+
+    /// Raid : contexte `ObtainRaidLeaderBanner` (bannière au sol dans
+    /// `(16, 8, 16)`), ramassage réel par `raider_pickup_banners` (tête
+    /// équipée, `patrol_leader`, chance de drop 2,0, item consommé) et
+    /// célébration pendant la défaite (raid conservé 600 ticks).
+    #[test]
+    fn raid_banniere_ramassee_et_celebration_de_defaite() {
+        use crate::world::gen::feature::Pos;
+        use crate::world::raid::{ominous_banner_meta, RaidStatus};
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let bx = p.x.floor() as i32;
+        let by = p.y.floor() as i32;
+        let bz = p.z.floor() as i32;
+        let center = Pos::new(bx, by, bz);
+        app.start_raid_at(center, 1).expect("raid lancé");
+        app.mobs.clear();
+        // Joueur spectateur : aucun raider ne prend de cible pendant la
+        // célébration (`RaiderCelebration.canUse` exige `getTarget() == null`).
+        app.game_mode = crate::gamerules::GameMode::Spectator;
+
+        let mut rng = app.rng;
+        let mut mob = Mob::new(MobKind::Vindicator, Vector3::new(p.x, p.y, p.z), &mut rng);
+        mob.raid = true;
+        mob.raid_active = true;
+        app.mobs.push(mob);
+        let white_item = crate::minecraft_data::item_id_u16("white_banner").unwrap();
+        let white_block = crate::minecraft_data::id_by_name("white_banner").unwrap();
+        let mut item = crate::entity::ItemEntity::spawn_item(
+            white_item,
+            white_block,
+            1,
+            bx + 3,
+            by,
+            bz,
+            &mut rng,
+        );
+        item.meta = Some(ominous_banner_meta());
+        item.pickup_delay = 0;
+        item.position = Vector3::new(p.x + 3.0, p.y, p.z);
+        item.prev_position = item.position;
+        app.items.push(item);
+        app.rng = rng;
+
+        assign_raid_banner_contexts(&mut app.mobs, &app.items, &app.worlds.raids);
+        assert!(
+            app.mobs[0].raid_banner_item.is_some(),
+            "bannière funeste détectée dans l'AABB (16, 8, 16)"
+        );
+        assert!(!app.mobs[0].raid_loss);
+
+        // Demande de ramassage (émise par le but) → tête équipée.
+        app.mobs[0].pending_pickup_leader_banner = true;
+        app.raider_pickup_banners();
+        assert!(app.mobs[0].head_is_ominous_banner());
+        assert!(app.mobs[0].patrol_leader && app.mobs[0].patrolling);
+        assert_eq!(app.mobs[0].equipment.head.drop_chance, 2.0);
+        assert!(app.items.is_empty(), "bannière consommée");
+
+        // Le chef vivant bloque désormais les autres raiders.
+        let mut rng = app.rng;
+        let mut other = Mob::new(MobKind::Pillager, Vector3::new(p.x, p.y, p.z), &mut rng);
+        other.raid = true;
+        app.mobs.push(other);
+        let mut rng2 = rng;
+        let mut item2 = crate::entity::ItemEntity::spawn_item(
+            white_item,
+            white_block,
+            1,
+            bx + 1,
+            by,
+            bz,
+            &mut rng2,
+        );
+        item2.meta = Some(ominous_banner_meta());
+        item2.pickup_delay = 0;
+        app.items.push(item2);
+        app.rng = rng2;
+        assign_raid_banner_contexts(&mut app.mobs, &app.items, &app.worlds.raids);
+        assert!(app.mobs[1].raid_has_leader);
+        assert!(app.mobs[1].raid_banner_item.is_none());
+
+        // Défaite : le raid reste dans le gestionnaire (600 ticks) et les
+        // raiders passent en célébration via le sélecteur.
+        assert!(app
+            .worlds
+            .raids
+            .raid_at_mut(center)
+            .unwrap()
+            .finish(RaidStatus::Loss));
+        assign_raid_banner_contexts(&mut app.mobs, &app.items, &app.worlds.raids);
+        assert!(app.mobs[0].raid_loss);
+        for _ in 0..6 {
+            app.update_mobs();
+        }
+        assert!(
+            app.mobs.iter().any(|m| m.celebrating),
+            "RaiderCelebration actif pendant la défaite"
+        );
+        // La barre de raid reste visible (nom Défaite) pendant la célébration.
+        let bars = app.boss_health_bars();
+        assert!(bars.iter().any(|(name, _, _)| name.contains("Defeat") || name.contains("Raid")));
     }
 
     /// `checkWalls` : `mobGriefing` casse les blocs non `dragon_immune`, les

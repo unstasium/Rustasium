@@ -5227,6 +5227,9 @@ impl SavedRaid {
             .collect();
         if raid.status != RaidStatus::Ongoing {
             raid.spawned.clear();
+            // Une fin déjà produite avant la sauvegarde ne doit pas rejouer
+            // victoire/défaite (ni l'effet Héros du village) au rechargement.
+            raid.mark_finished_announced();
         }
         raid.set_pre_raid_ticks(self.pre_raid_ticks.unwrap_or(0));
         true

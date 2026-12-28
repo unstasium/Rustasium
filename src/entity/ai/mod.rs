@@ -480,6 +480,20 @@ pub enum Goal {
     /// à l'arrêt crie aussi `setAggressive(true)`). Drapeaux MOVE|LOOK,
     /// `requiresUpdateEveryTick`.
     HoldGroundAttack,
+    /// Vanilla `Raider.ObtainRaidLeaderBannerGoal` (`Raider.java:343-373`,
+    /// priorité 1 de tous les `Raider`) : dans un raid actif non terminé, si
+    /// aucun chef vivant n'existe et que la tête ne porte pas déjà la bannière
+    /// funeste, marche vers l'`ItemEntity` bannière (AABB `(16, 8, 16)`, vitesse
+    /// ×1,15) et la ramasse à ≤ 1,414 bloc (`pickUpItem` : équipe la tête,
+    /// drop l'ancienne tête selon sa chance, devient chef). Drapeau MOVE.
+    ObtainRaidLeaderBanner,
+    /// Vanilla `Raider.RaiderCelebration` (`Raider.java:375-412`, priorité 5
+    /// de tous les `Raider`) : raid en défaite (`isLoss`), vivant, sans cible
+    /// → `isCelebrating = true` ; joue le son de célébration de l'espèce
+    /// (`nextInt(adjustedTickDelay(100))` = 1/50 par tick non silencieux) et
+    /// saute (`nextInt(adjustedTickDelay(50))` = 1/25) s'il n'est pas
+    /// passager. Drapeau MOVE.
+    RaiderCelebration,
     /// Vanilla `MoveTowardsTargetGoal` (`MoveTowardsTargetGoal.java`,
     /// golem de fer priorité 2, vitesse 0.9, portée 32) : cible vivante à
     /// ≤ 32 blocs, choisit `DefaultRandomPos.getPosTowards(16, 7,
@@ -645,6 +659,8 @@ impl GoalMeta for Goal {
             | Goal::StrollThroughVillage
             | Goal::PathfindToRaid
             | Goal::RaiderMoveThroughVillage
+            | Goal::ObtainRaidLeaderBanner
+            | Goal::RaiderCelebration
             | Goal::MoveTowardsTarget
             | Goal::MoveBackToVillage => GoalFlags::MOVE,
             Goal::HoldGroundAttack => GoalFlags::MOVE | GoalFlags::LOOK,
@@ -2365,6 +2381,8 @@ mod tests {
             (Goal::MoveTowardsTarget, GoalFlags::MOVE, false),
             (Goal::MoveBackToVillage, GoalFlags::MOVE, false),
             (Goal::HoldGroundAttack, GoalFlags::MOVE | GoalFlags::LOOK, true),
+            (Goal::ObtainRaidLeaderBanner, GoalFlags::MOVE, false),
+            (Goal::RaiderCelebration, GoalFlags::MOVE, false),
             (Goal::Beg, GoalFlags::LOOK, false),
         ];
         for (goal, flags, every_tick) in cases {

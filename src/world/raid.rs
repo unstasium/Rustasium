@@ -54,7 +54,9 @@
 //   placés sur une colonne valide (`WORLD_SURFACE`, chunks chargés,
 //   `isSpawnPositionOk`) via [`RaidWorld`]. `on_villager_killed` reste une
 //   commodité de test/administration.
-// - `stop()` : raid inactif, retiré par `RaidManager::remove_finished`.
+// - Terminé (victoire/défaite) : le raid reste `CELEBRATION_TICKS` (600 ticks)
+//   dans le gestionnaire pendant la célébration (`Raid.tick`, barre visible),
+//   puis `stop()` le marque arrêté et `RaidManager::remove_finished` le retire.
 //
 // ## Aléa
 //
@@ -488,6 +490,10 @@ pub struct Raid {
     celebration_ticks: u32,
     /// Taille de la vague courante (cavaliers compris), pour la barre.
     wave_size: u32,
+    /// Victoire/défaite déjà annoncée à l'application (transitoire : un raid
+    /// terminé reste 600 ticks dans le gestionnaire, comme `Raid.tick` côté
+    /// Vanilla, mais son événement n'est émis qu'une fois).
+    finished_announced: bool,
     composition_rng: RaidRng,
     position_rng: RaidRng,
 }
@@ -527,6 +533,7 @@ impl Raid {
             post_raid_ticks: 0,
             celebration_ticks: 0,
             wave_size: 0,
+            finished_announced: false,
             composition_rng: RaidRng::new(seed),
             position_rng: RaidRng::new(seed ^ 0x5DEECE66D),
         }
@@ -718,6 +725,7 @@ impl Raid {
         self.post_raid_ticks = 0;
         self.celebration_ticks = 0;
         self.wave_size = 0;
+        self.finished_announced = false;
         self.composition_rng = RaidRng::new(self.seed);
         self.position_rng = RaidRng::new(self.seed ^ 0x5DEECE66D);
         true
@@ -995,6 +1003,17 @@ impl Raid {
     /// la barre de boss.
     pub fn stop(&mut self) {
         self.stopped = true;
+    }
+
+    /// Vrai si la fin du raid (victoire/défaite) a déjà été annoncée.
+    pub fn is_finished_announced(&self) -> bool {
+        self.finished_announced
+    }
+
+    /// Marque la fin du raid comme annoncée (évite de rejouer l'événement à
+    /// chaque tick de célébration ou après rechargement d'une sauvegarde).
+    pub fn mark_finished_announced(&mut self) {
+        self.finished_announced = true;
     }
 
     /// Termine le raid avec `status` (Victory ou Loss).
@@ -1643,11 +1662,14 @@ impl RaidManager {
         }
     }
 
-    /// Retire les raids terminés/arrêtés et renvoie leur nombre.
+    /// Retire les raids **arrêtés** et renvoie leur nombre.
+    ///
+    /// Un raid terminé (victoire/défaite) n'est pas retiré immédiatement :
+    /// `Raids.tick`/`Raid.tick` le conservent 600 ticks (`CELEBRATION_TICKS`)
+    /// pendant la célébration, puis `stop()` le marque arrêté.
     pub fn remove_finished(&mut self) -> usize {
         let before = self.raids.len();
-        self.raids
-            .retain(|_, raid| raid.status == RaidStatus::Ongoing && !raid.is_stopped());
+        self.raids.retain(|_, raid| !raid.is_stopped());
         before - self.raids.len()
     }
 
@@ -2110,6 +2132,16 @@ mod tests {
             RaidStatus::Loss
         );
         assert_eq!(manager.active_count(), 0);
+        // Le raid en défaite reste 600 ticks (célébration Vanilla) avant stop.
+        assert_eq!(manager.remove_finished(), 0);
+        assert!(!manager.is_empty());
+        for _ in 0..(CELEBRATION_TICKS - 1) {
+            manager.tick_all();
+        }
+        assert!(!manager.raid_at(origin).unwrap().is_stopped());
+        assert_eq!(manager.remove_finished(), 0);
+        manager.tick_all();
+        assert!(manager.raid_at(origin).unwrap().is_stopped());
         assert_eq!(manager.remove_finished(), 1);
         assert!(manager.is_empty());
         assert!(!manager.on_villager_killed_at(origin));

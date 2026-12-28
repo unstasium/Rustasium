@@ -4714,6 +4714,26 @@ pub struct Mob {
     /// runtime posé par l'app depuis `RaidManager` avant le tick ; lu par
     /// `Goal::PathfindToRaid` (`Raid.getCenter()`).
     pub raid_center: Option<[i32; 3]>,
+    /// `Raider.getCurrentRaid().isLoss()` : miroir runtime (raid le plus
+    /// proche terminé en défaite pendant la célébration), lu par
+    /// `Goal::RaiderCelebration`.
+    pub raid_loss: bool,
+    /// `Raid.getLeader(wave) != null` (approché par : un chef vivant de ce
+    /// raid porte la bannière funeste) : miroir runtime lu par
+    /// `Goal::ObtainRaidLeaderBanner`.
+    pub raid_has_leader: bool,
+    /// `ItemEntity` bannière funeste éligible la plus proche dans l'AABB
+    /// gonflée `(16, 8, 16)` (`Raider.ALLOWED_ITEMS`), position fournie par
+    /// l'app avant le tick (les items vivent hors du `World`/`EntityView`).
+    pub raid_banner_item: Option<Vector3<f32>>,
+    /// Le but `ObtainRaidLeaderBanner` demande à l'app de ramasser la
+    /// bannière à portée (`Raider.pickUpItem`), consommé par
+    /// [`Mob::take_pending_pickup_leader_banner`].
+    pub pending_pickup_leader_banner: bool,
+    /// `Raider.IS_CELEBRATING` (état synchronisé Vanilla) : posé par
+    /// `Goal::RaiderCelebration.start/stop`, lu par la pose de bras du
+    /// Vindicator (`IllagerArmPose::Celebrating`).
+    pub celebrating: bool,
     /// `PathfindToRaidGoal.recruitmentTick` : `tickCount` du prochain
     /// recrutement de raiders proches (`tickCount + 20`).
     pub raid_recruit_tick: i32,
@@ -5571,6 +5591,20 @@ pub fn is_zombified_kind(kind: MobKind) -> bool {
 
 /// `EntityTypeTags.RAIDERS` (1.20.1) : illagers, sorcière et ravager. Sert à
 /// `Ravager.updateControlFlags` (Ravager.java:75-82).
+/// `Raider.getCelebrateSound()` par espèce (`RaiderCelebration.tick`).
+pub fn celebrate_sound(kind: MobKind) -> Option<&'static str> {
+    Some(match kind {
+        MobKind::Pillager => "entity.pillager.celebrate",
+        MobKind::Vindicator => "entity.vindicator.celebrate",
+        MobKind::Evoker => "entity.evoker.celebrate",
+        // `Illusioner.getCelebrateSound` renvoie `ILLUSIONER_AMBIENT`.
+        MobKind::Illusioner => "entity.illusioner.ambient",
+        MobKind::Ravager => "entity.ravager.celebrate",
+        MobKind::Witch => "entity.witch.celebrate",
+        _ => return None,
+    })
+}
+
 pub fn is_raider_kind(kind: MobKind) -> bool {
     matches!(
         kind,
@@ -7768,6 +7802,11 @@ impl Mob {
             raid: false,
             raid_active: false,
             raid_center: None,
+            raid_loss: false,
+            raid_has_leader: false,
+            raid_banner_item: None,
+            pending_pickup_leader_banner: false,
+            celebrating: false,
             raid_recruit_tick: 0,
             pending_raid_recruit: false,
             chicken_jockey: false,
@@ -10968,6 +11007,35 @@ impl Mob {
 
     pub fn set_patrol_leader(&mut self, leader: bool) {
         self.patrol_leader = leader;
+        // `PatrollingMonster.setPatrolLeader` : `patrolling = true` toujours.
+        self.patrolling = true;
+    }
+
+    /// `Raider.pickUpItem` : demande de ramassage de la bannière funeste
+    /// émise par `Goal::ObtainRaidLeaderBanner.tick`.
+    pub fn take_pending_pickup_leader_banner(&mut self) -> bool {
+        std::mem::take(&mut self.pending_pickup_leader_banner)
+    }
+
+    /// `ItemStack.matches(tete, Raid.getLeaderBannerInstance())` : la tête
+    /// porte-t-elle la bannière funeste (bannière blanche + motifs exacts) ?
+    pub fn head_is_ominous_banner(&self) -> bool {
+        let s = self.equipment.head.stack;
+        if s.count == 0 {
+            return false;
+        }
+        let is_white_banner = if s.item {
+            crate::minecraft_data::item_name_by_id(s.id as u32) == Some("white_banner")
+        } else {
+            crate::minecraft_data::block_name(s.id) == "white_banner"
+        };
+        is_white_banner
+            && self
+                .equipment
+                .head
+                .meta
+                .as_ref()
+                .is_some_and(crate::world::raid::is_ominous_banner_meta)
     }
 
     /// `PatrollingMonster.isPatrolLeader` / `Raider.isPatrolLeader`.
@@ -26107,6 +26175,26 @@ impl Mob {
         rand_int(&mut self.rng, ai::reduced_tick_delay(interval).max(1) as u32) == 0
     }
 
+    /// `Raider.ObtainRaidLeaderBannerGoal.canUse` (Raider.java:347-356) :
+    /// le raid est actif et non terminé, le raider peut être chef, sa tête ne
+    /// porte pas déjà la bannière, aucun chef vivant n'existe dans ce raid et
+    /// une bannière funeste est à portée (`raid_banner_item`, AABB gonflée
+    /// `(16, 8, 16)`) → `navigation.moveTo(item, 1.15)`.
+    fn obtain_banner_can_use(&mut self, world: &World) -> bool {
+        if !self.raid_active
+            || !is_raider_kind(self.kind)
+            || self.head_is_ominous_banner()
+            || self.raid_has_leader
+        {
+            return false;
+        }
+        let Some(item_pos) = self.raid_banner_item else {
+            return false;
+        };
+        let speed = self.movement_speed() * 1.15;
+        self.follow_target(world, item_pos, speed)
+    }
+
     fn goal_can_use(
         &mut self,
         world: &World,
@@ -26859,6 +26947,12 @@ impl Mob {
                     && self.ai.target.is_some()
                     && !self.ai.aggressive
                     && self.ai.last_hurt_by_mob != Some(EntityId::PLAYER)
+            }
+            Goal::ObtainRaidLeaderBanner => self.obtain_banner_can_use(world),
+            Goal::RaiderCelebration => {
+                // `Raider.RaiderCelebration.canUse` (Raider.java:377-380) :
+                // vivant, sans cible, raid en défaite (`isLoss`).
+                self.is_alive() && self.ai.target.is_none() && self.raid_loss
             }
             Goal::MoveTowardsTarget => {
                 // `MoveTowardsTargetGoal.canUse` : cible vivante à ≤ 32 blocs
@@ -27712,6 +27806,10 @@ impl Mob {
                     && !self.ai.aggressive
                     && self.ai.last_hurt_by_mob != Some(EntityId::PLAYER)
             }
+            Goal::ObtainRaidLeaderBanner => self.obtain_banner_can_use(world),
+            Goal::RaiderCelebration => {
+                self.is_alive() && self.ai.target.is_none() && self.raid_loss
+            }
             Goal::MoveTowardsTarget => {
                 // `MoveTowardsTargetGoal.canContinueToUse` : navigation non
                 // terminée, cible vivante et toujours à ≤ 32 blocs.
@@ -28153,6 +28251,11 @@ impl Mob {
                 if let Some(target_id) = self.ai.target {
                     self.ai.pending_hold_ground_shout = Some((target_id, false));
                 }
+            }
+            Goal::ObtainRaidLeaderBanner => {}
+            Goal::RaiderCelebration => {
+                // `Raider.RaiderCelebration.start` : `setCelebrating(true)`.
+                self.celebrating = true;
             }
             Goal::MoveTowardsTarget => {
                 // `MoveTowardsTargetGoal.start` :
@@ -28601,6 +28704,11 @@ impl Mob {
                     self.ai.aggressive = true;
                 }
                 self.ai.hold_ground_look = None;
+            }
+            Goal::ObtainRaidLeaderBanner => {}
+            Goal::RaiderCelebration => {
+                // `Raider.RaiderCelebration.stop` : `setCelebrating(false)`.
+                self.celebrating = false;
             }
             Goal::MoveTowardsTarget => {
                 // `MoveTowardsTargetGoal.stop` : cible mémorisée effacée.
@@ -29198,6 +29306,42 @@ impl Mob {
                     }
                 } else {
                     self.ai.hold_ground_look = None;
+                }
+                None
+            }
+            Goal::ObtainRaidLeaderBanner => {
+                // `Raider.ObtainRaidLeaderBannerGoal.tick` (Raider.java:359-370) :
+                // si `navigation.getTargetPos()` est à moins de 1.414 bloc du
+                // mob, ramasse la bannière (`pickUpItem`) si elle est à ≤ 4
+                // blocs. L'entité item vit côté app : on émet une demande.
+                if let Some(goal) = self.ai.nav.last_goal {
+                    let c = goal.center();
+                    let d2 = (self.position.x - c.x).powi(2)
+                        + (self.position.y - c.y).powi(2)
+                        + (self.position.z - c.z).powi(2);
+                    if d2 < 1.414f32 * 1.414f32 {
+                        self.pending_pickup_leader_banner = true;
+                    }
+                }
+                None
+            }
+            Goal::RaiderCelebration => {
+                // `Raider.RaiderCelebration.tick` (Raider.java:393-408) :
+                // son 1/`adjustedTickDelay(100)` (50, tick non silencieux) et
+                // saut 1/`adjustedTickDelay(50)` (25) hors passager.
+                if !self.silent {
+                    let n = ai::adjusted_tick_delay(false, 100).max(1) as u32;
+                    if rand_int(&mut self.rng, n) == 0 {
+                        if let Some(sound) = celebrate_sound(self.kind) {
+                            self.push_sound_event(sound, 1.0, 1.0);
+                        }
+                    }
+                }
+                if self.ai.riding.is_none() {
+                    let n = ai::adjusted_tick_delay(false, 50).max(1) as u32;
+                    if rand_int(&mut self.rng, n) == 0 {
+                        self.ai.jump = true;
+                    }
                 }
                 None
             }
@@ -32924,6 +33068,8 @@ impl Mob {
                 MobKind::Vindicator => {
                     if animation.aggressive {
                         IllagerArmPose::Attacking
+                    } else if self.celebrating {
+                        IllagerArmPose::Celebrating
                     } else {
                         IllagerArmPose::Crossed
                     }
@@ -45713,6 +45859,181 @@ mod brain_v3_tests {
     /// un pillard hors patrouille et hors raid peut se désépawner ; un membre
     /// de patrouille reste jusqu'à `distance > 128` blocs (`d2 > 16384`) ; un
     /// raider en raid ne se retire jamais par distance.
+    /// `Raider.RaiderCelebration` : conditions `canUse` (vivant, sans cible,
+    /// raid en défaite), `IS_CELEBRATING` + pose de bras `CELEBRATING` du
+    /// Vindicator, son `entity.vindicator.celebrate` et saut hors passager.
+    #[test]
+    fn raider_celebration_defaite_son_saut_et_pose_vindicator() {
+        use crate::render::entity::animation::IllagerArmPose;
+        let world = flat_world();
+        let mut v = spawn(MobKind::Vindicator, 8.5, 300.0, 8.5);
+        let view = EntityView::single_mob(&v, None, Some(&world), 2);
+
+        // Sans défaite : refusé.
+        assert!(!v.goal_can_use(&world, Goal::RaiderCelebration, false, None, false, &view, 2));
+        v.raid_loss = true;
+        // Avec cible : refusé.
+        v.ai.target = Some(EntityId::PLAYER);
+        assert!(!v.goal_can_use(&world, Goal::RaiderCelebration, false, None, false, &view, 2));
+        v.ai.target = None;
+        // Mort : refusé.
+        v.health = 0.0;
+        assert!(!v.goal_can_use(&world, Goal::RaiderCelebration, false, None, false, &view, 2));
+        v.health = 24.0;
+        assert!(v.goal_can_use(&world, Goal::RaiderCelebration, false, None, false, &view, 2));
+
+        let mut world = world;
+        v.goal_start(&mut world, Goal::RaiderCelebration, None, false, &view);
+        assert!(v.celebrating, "IS_CELEBRATING posé au start");
+        assert_eq!(
+            v.render_visuals().animation.illager_arm_pose,
+            IllagerArmPose::Celebrating,
+            "Vindicator célébrant : bras levés (Vindicator.getArmPose)"
+        );
+        // Tick : sur assez d'itérations, le son de célébration et un saut
+        // apparaissent ; jamais de saut en passager.
+        let mut sound = false;
+        let mut jumped = false;
+        v.ai.riding = Some(0);
+        for _ in 0..2000 {
+            v.ai.jump = false;
+            v.pending_sound_events.clear();
+            v.goal_tick(&mut world, Goal::RaiderCelebration, None, false, false, 2, &view);
+            assert!(!v.ai.jump, "pas de saut pour un passager");
+            sound |= v
+                .pending_sound_events
+                .iter()
+                .any(|s| s.name == "entity.vindicator.celebrate");
+        }
+        // Hors passager : sauts possibles.
+        v.ai.riding = None;
+        for _ in 0..500 {
+            v.ai.jump = false;
+            v.pending_sound_events.clear();
+            v.goal_tick(&mut world, Goal::RaiderCelebration, None, false, false, 2, &view);
+            sound |= v
+                .pending_sound_events
+                .iter()
+                .any(|s| s.name == "entity.vindicator.celebrate");
+            jumped |= v.ai.jump;
+        }
+        assert!(sound, "son de célébration joué (1/50)");
+        assert!(jumped, "saut de célébration hors passager (1/25)");
+
+        // `stop` remet celebrating à faux.
+        v.goal_stop(Goal::RaiderCelebration);
+        assert!(!v.celebrating);
+    }
+
+    /// `Raider.ObtainRaidLeaderBannerGoal` : marche vers la bannière funeste
+    /// à portée, la ramasse à ≤ 1,414 bloc (`pending_pickup_leader_banner`),
+    /// et les gardes (chef présent, tête déjà bannière, raid inactif, aucune
+    /// bannière) bloquent le but.
+    #[test]
+    fn obtain_raid_leader_banner_can_use_et_tick() {
+        let world = flat_world();
+        let mut v = spawn(MobKind::Vindicator, 8.5, 300.0, 8.5);
+        let view = EntityView::single_mob(&v, None, Some(&world), 2);
+        v.raid = true;
+        v.raid_active = true;
+        v.raid_banner_item = Some(Vector3::new(12.5, 300.0, 8.5));
+        assert!(
+            v.goal_can_use(&world, Goal::ObtainRaidLeaderBanner, false, None, false, &view, 2),
+            "raid actif + bannière à portée : poursuite"
+        );
+        assert!(v.ai.nav.last_goal.is_some(), "navigation.moveTo(banniere, 1.15)");
+        let speed = v.movement_speed() * 1.15;
+        assert!((v.movement_speed() - speed / 1.15).abs() < 1e-6);
+
+        let mut world_mut = world;
+        v.goal_tick(
+            &mut world_mut,
+            Goal::ObtainRaidLeaderBanner,
+            None,
+            false,
+            false,
+            2,
+            &view,
+        );
+        // Tant que la cible de navigation est loin (> 1.414), pas de ramassage.
+        assert!(!v.take_pending_pickup_leader_banner());
+        v.ai.nav.last_goal = Some(crate::entity::pathfinding::Node::from_pos(v.position));
+        v.goal_tick(
+            &mut world_mut,
+            Goal::ObtainRaidLeaderBanner,
+            None,
+            false,
+            false,
+            2,
+            &view,
+        );
+        assert!(v.take_pending_pickup_leader_banner(), "bannière à portée ramassée");
+
+        // Chef déjà vivant : refusé.
+        v.raid_has_leader = true;
+        assert!(!v.goal_can_use(
+            &world_mut,
+            Goal::ObtainRaidLeaderBanner,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+        v.raid_has_leader = false;
+
+        // Tête déjà bannière funeste : refusé.
+        let banner = crate::minecraft_data::id_by_name("white_banner").unwrap();
+        v.equipment.head.stack = ItemStack::new(banner, 1);
+        v.equipment.head.meta = Some(crate::world::raid::ominous_banner_meta());
+        assert!(v.head_is_ominous_banner());
+        assert!(!v.goal_can_use(
+            &world_mut,
+            Goal::ObtainRaidLeaderBanner,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+        // Une bannière blanche ordinaire ne suffit pas.
+        v.equipment.head.meta = None;
+        assert!(!v.head_is_ominous_banner());
+        v.equipment.head.stack = ItemStack::EMPTY;
+
+        // Sans bannière / raid inactif : refusé.
+        v.raid_banner_item = None;
+        assert!(!v.goal_can_use(
+            &world_mut,
+            Goal::ObtainRaidLeaderBanner,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+        v.raid_banner_item = Some(Vector3::new(12.5, 300.0, 8.5));
+        v.raid_active = false;
+        assert!(!v.goal_can_use(
+            &world_mut,
+            Goal::ObtainRaidLeaderBanner,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+    }
+
+    /// `PatrollingMonster.setPatrolLeader` pose aussi `patrolling = true`.
+    #[test]
+    fn set_patrol_leader_active_patrolling() {
+        let mut p = spawn(MobKind::Pillager, 8.5, 300.0, 8.5);
+        assert!(!p.patrolling);
+        p.set_patrol_leader(true);
+        assert!(p.patrol_leader && p.patrolling);
+    }
+
     #[test]
     fn pillard_patrouille_et_raid_deseepawn() {
         let mut rng = 11u32;

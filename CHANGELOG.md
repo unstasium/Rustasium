@@ -1,5 +1,49 @@
 ## [Unreleased]
 
+### Gameplay : célébration de défaite de raid et obtention de la bannière de chef (`Raider`)
+- **`entity/ai/mod.rs` / `entity/ai/tables.rs`** : buts Vanilla de la base
+  `Raider` ajoutés à tous les raiders (`Pillager`, `Vindicator`, `Evoker`,
+  `Illusioner`, `Ravager`, `Witch`) avec les priorités/ordre d'insertion
+  exacts (`Raider.registerGoals` avant les buts de la sous-classe) :
+  - `Goal::ObtainRaidLeaderBanner` (priorité 1, drapeau MOVE) : dans un raid
+    actif, si `canBeLeader`, tête sans bannière funeste et aucun chef vivant
+    (`Raid.getLeader(wave) == null`, approché par raid sans chef vivant), marche
+    vers la première bannière funeste au sol dans l'AABB gonflée `(16, 8, 16)`
+    (vitesse ×1,15) et la ramasse à ≤ 1,414 bloc ;
+  - `Goal::RaiderCelebration` (priorité 5, drapeau MOVE) : raid en défaite
+    (`isLoss`), vivant, sans cible → `IS_CELEBRATING` ; joue le son de
+    célébration de l'espèce (`entity.pillager/vindicator/evoker/ravager/witch/
+    illusioner.celebrate` ou `illusioner.ambient`, `1/50` par tick non
+    silencieux) et saute `1/25` hors passager.
+- **`entity/mob.rs`** : `Mob::head_is_ominous_banner` (`ItemStack.matches`
+  bannière blanche + motifs funestes), `celebrate_sound`, champs runtime
+  `raid_loss` / `raid_has_leader` / `raid_banner_item` /
+  `pending_pickup_leader_banner` / `celebrating`, `set_patrol_leader` pose
+  aussi `patrolling = true` (`PatrollingMonster.setPatrolLeader`), pose de bras
+  `IllagerArmPose::Celebrating` du Vindicator.
+- **`app/mobs.rs`** : `assign_raid_banner_contexts` (contexte raid/item avant
+  le tick), `raider_pickup_banners` (port de `Raider.pickUpItem` : tête
+  équipée avec `ItemMeta`, ancienne tête déposée selon la chance
+  `max(rand − 0,1, 0) < dropChance`, `dropChance` tête 2,0 comme
+  `Raid.setLeader`, `patrol_leader`/`patrolling`, item consommé).
+- **`world/raid.rs` / `app/mobs.rs` / `saves.rs`** : un raid terminé n'est
+  plus retiré immédiatement : `remove_finished` ne retire que les raids
+  `stop()`-pés, le raid reste `CELEBRATION_TICKS` (600 ticks) avec sa barre de
+  boss (« Raid - Victory »/« Raid - Defeat »), l'événement
+  victoire/défaite (`finished_announced`) n'est émis qu'une fois (et marqué
+  annoncé au rechargement d'une sauvegarde terminée).
+- **Écarts documentés** : le moteur ne suit pas la vague de chaque raider ;
+  `Raid.getLeader(wave)` est approché par « un chef vivant du raid porte la
+  bannière » ; les entités item vivant côté app, la cible de bannière est
+  fournie au mob avant le tick (`raid_banner_item`) et le ramassage est
+  appliqué après la boucle des ticks.
+- **Tests** : `raider_celebration_defaite_son_saut_et_pose_vindicator`,
+  `obtain_raid_leader_banner_can_use_et_tick`,
+  `set_patrol_leader_active_patrolling`,
+  `raid_banniere_ramassee_et_celebration_de_defaite` ; modules
+  `entity::mob::tests` (273), `entity::ai` (33), `app::mobs::tests` (116),
+  `world::raid` (48) et `saves::tests` (61) verts.
+
 ### Moteur lumière : flush complet sans allocation par chunk (tampons recyclés + colonne de ciel en une passe)
 - **`world/light.rs` (`FocusGrid`, `FocusBuffers`)** : le recalcul complet de
   lumière (préparation + BFS par chunk) réutilise désormais ses tampons

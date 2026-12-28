@@ -389,12 +389,14 @@ const SNOW_GOLEM: &[GoalSpec] = &[
 /// raider blessé de son raid puis efface sa cible (`Witch.performRangedAttack`
 /// branche `target instanceof Raider`).
 const WITCH: &[GoalSpec] = &[
+    g(1, Goal::ObtainRaidLeaderBanner),
     g(1, Goal::Float),
     g(2, Goal::Wander),
     g(3, Goal::PathfindToRaid),
     g(3, Goal::LookAtPlayer),
     g(3, Goal::RandomLookAround),
     g(4, Goal::RaiderMoveThroughVillage),
+    g(5, Goal::RaiderCelebration),
 ];
 
 /// Ravager.java:65-... `MeleeAttack` 4 porte l'attaque 12 / recul 1.5 ;
@@ -403,14 +405,17 @@ const WITCH: &[GoalSpec] = &[
 /// `AiState::ravager_rider`/`Mob::ravager_ai_enabled` (`updateControlFlags`) ;
 /// le pilier tire à l'arbalète via `Mob::tick_rider`. `HoldGroundAttackGoal`
 /// n'est pas enregistré par le Ravager en 1.20.1 (seuls Pillager et
-/// Vindicator l'ajoutent). Restent non portés : sélecteurs de cible de raid
-/// et buts de base `Raider` (`ObtainRaidLeaderBannerGoal`, `RaiderCelebration`).
+/// Vindicator l'ajoutent). Les buts de base `Raider` `ObtainRaidLeaderBanner`
+/// 1 et `RaiderCelebration` 5 sont portés (ordre d'insertion : Raider avant
+/// Ravager pour la priorité 5).
 /// `LookAtPlayerGoal<Mob>` 10 est porté par `Goal::LookAtMob`.
 const RAVAGER: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(1, Goal::ObtainRaidLeaderBanner),
     g(3, Goal::PathfindToRaid),
     g(4, Goal::RaiderMoveThroughVillage),
     g(4, Goal::MeleeAttack),
+    g(5, Goal::RaiderCelebration),
     g(5, Goal::Wander),
     g(6, Goal::LookAtPlayer),
     g(10, Goal::LookAtMob),
@@ -421,15 +426,17 @@ const RAVAGER: &[GoalSpec] = &[
 /// `HoldGroundAttackGoal` 3 (base `Raider`, avant `MeleeAttack` 4) ;
 /// `PathfindToRaid` 3 et `RaiderMoveThroughVillage` 4 (base `Raider`) ;
 /// `VindicatorJohnnyAttackGoal` 4 est dans le `targetSelector`.
-/// `LookAtPlayerGoal<Mob>` 10 est porté par `Goal::LookAtMob`. Restent hors
-/// table les buts non portés de la base `Raider` (`ObtainRaidLeaderBannerGoal`
-/// 1, `RaiderCelebration` 5).
+/// `LookAtPlayerGoal<Mob>` 10 est porté par `Goal::LookAtMob`. Les buts de
+/// base `Raider` `ObtainRaidLeaderBanner` 1 et `RaiderCelebration` 5 sont
+/// portés (ajoutés par `Raider.registerGoals` avant les buts du Vindicator).
 const VINDICATOR: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(1, Goal::ObtainRaidLeaderBanner),
     g(3, Goal::PathfindToRaid),
     g(3, Goal::HoldGroundAttack),
     g(4, Goal::RaiderMoveThroughVillage),
     g(4, Goal::MeleeAttack),
+    g(5, Goal::RaiderCelebration),
     g(8, Goal::Wander),
     g(9, Goal::LookAtPlayer),
     g(10, Goal::LookAtMob),
@@ -440,13 +447,15 @@ const VINDICATOR: &[GoalSpec] = &[
 /// `Mob::crossbow_attack_tick` (armement 25, pause 20..39, tir 1.6) ;
 /// `PathfindToRaid` 3 et `RaiderMoveThroughVillage` 4 (base `Raider`).
 /// `LookAtPlayerGoal<Mob>` 10 (portée 15, probabilité 0.02) est porté par
-/// `Goal::LookAtMob`. Restent hors table les buts non portés de la base
-/// `Raider` (`ObtainRaidLeaderBannerGoal` 1, `RaiderCelebration` 5).
+/// `Goal::LookAtMob`. Les buts de base `Raider` `ObtainRaidLeaderBanner` 1 et
+/// `RaiderCelebration` 5 sont portés.
 const PILLAGER: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(1, Goal::ObtainRaidLeaderBanner),
     g(2, Goal::HoldGroundAttack),
     g(3, Goal::PathfindToRaid),
     g(4, Goal::RaiderMoveThroughVillage),
+    g(5, Goal::RaiderCelebration),
     g(8, Goal::Wander),
     g(9, Goal::LookAtPlayer),
     g(10, Goal::LookAtMob),
@@ -457,13 +466,15 @@ const PILLAGER: &[GoalSpec] = &[
 /// `EvokerCastingSpellGoal` 1) sont portés par l'automate dédié
 /// `Mob::tick_evoker` (durées et cooldowns Vanilla) ; `Avoid` 2, `Wander` 8 et
 /// `LookAtPlayer` 9 restent dans le sélecteur générique ; `LookAtMob` 10
-/// porte `LookAtPlayerGoal<Mob>`. Non portés : sélecteurs de cible et buts
-/// de base `Raider` (`ObtainRaidLeaderBannerGoal`, `RaiderCelebration`).
+/// porte `LookAtPlayerGoal<Mob>`. Buts de base `Raider`
+/// (`ObtainRaidLeaderBanner` 1, `RaiderCelebration` 5) portés.
 const EVOKER: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(1, Goal::ObtainRaidLeaderBanner),
     g(2, Goal::Avoid),
     g(3, Goal::PathfindToRaid),
     g(4, Goal::RaiderMoveThroughVillage),
+    g(5, Goal::RaiderCelebration),
     g(8, Goal::Wander),
     g(9, Goal::LookAtPlayer),
     g(10, Goal::LookAtMob),
@@ -474,12 +485,15 @@ const EVOKER: &[GoalSpec] = &[
 /// `RangedBowAttackGoal` 6 (arc) sont portés par l'automate dédié
 /// `Mob::tick_illusioner`/`Mob::ranged_attack_tick` ; `Float` 0, `Wander` 8 et
 /// `LookAtPlayer` 9 et `LookAtMob` 10 (`LookAtPlayerGoal<Mob>`) restent dans
-/// le sélecteur générique ; `PathfindToRaid` 3 et `RaiderMoveThroughVillage` 4
-/// (base `Raider`).
+/// le sélecteur générique ; `PathfindToRaid` 3,
+/// `RaiderMoveThroughVillage` 4, `ObtainRaidLeaderBanner` 1 et
+/// `RaiderCelebration` 5 (base `Raider`).
 const ILLUSIONER: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(1, Goal::ObtainRaidLeaderBanner),
     g(3, Goal::PathfindToRaid),
     g(4, Goal::RaiderMoveThroughVillage),
+    g(5, Goal::RaiderCelebration),
     g(8, Goal::Wander),
     g(9, Goal::LookAtPlayer),
     g(10, Goal::LookAtMob),
