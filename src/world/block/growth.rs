@@ -14,7 +14,8 @@
 // Références Vanilla (sources décompilées du dépôt `mcp_reborn`) :
 //   - `SugarCaneBlock.randomTick` / `canSurvive` ;
 //   - `CactusBlock.randomTick` / `canSurvive` ;
-//   - `BambooStalkBlock.randomTick` / `growBamboo` / `canSurvive` et le tag
+//   - `BambooStalkBlock.randomTick` / `growBamboo` / `canSurvive`,
+//     `BambooSaplingBlock.randomTick` / `growBamboo` et le tag
 //     `#bamboo_plantable_on` ;
 //   - `KelpBlock` + `GrowingPlantHeadBlock.randomTick`/`canGrowInto` ;
 //   - `NetherWartBlock.randomTick` / `mayPlaceOn` ;
@@ -90,6 +91,7 @@ const GROWTH_NAMES: &[&str] = &[
     "sugar_cane",
     "cactus",
     "bamboo",
+    "bamboo_sapling",
     "kelp",
     "nether_wart",
     "cocoa",
@@ -208,6 +210,7 @@ pub fn random_tick_plan<V: GrowthView + ?Sized>(
         "sugar_cane" => sugar_cane_plan(view, pos, state),
         "cactus" => cactus_plan(view, pos, state),
         "bamboo" => bamboo_plan(view, pos, state, rng),
+        "bamboo_sapling" => bamboo_sapling_plan(view, pos, rng),
         "kelp" => kelp_plan(view, pos, state, rng),
         "nether_wart" => nether_wart_plan(view, pos, state, rng),
         "cocoa" => cocoa_plan(view, pos, state, rng),
@@ -258,7 +261,7 @@ pub fn can_survive(world: &World, pos: Pos, state: u16) -> bool {
     match crate::minecraft_data::block_name(block_of_state(state)) {
         "sugar_cane" => sugar_cane_can_survive(world, pos),
         "cactus" => cactus_can_survive(world, pos),
-        "bamboo" => tags::is_in_tag(
+        "bamboo" | "bamboo_sapling" => tags::is_in_tag(
             "minecraft:bamboo_plantable_on",
             block_of_state(world.get_state_world(pos.0, pos.1 - 1, pos.2)),
         ),
@@ -502,6 +505,38 @@ fn cactus_plan<V: GrowthView + ?Sized>(view: &V, pos: Pos, state: u16) -> Vec<Bl
             .map(|next| vec![BlockUpdate { pos, state: next }])
             .unwrap_or_default()
     }
+}
+
+// ────────────────────────────── Pousse de bambou ────────────────────────────
+
+/// `BambooSaplingBlock.randomTick` + `growBamboo` : 1 tirage sur 3
+/// (`nextInt(3) == 0`, consommé en premier), case au-dessus vide et lumière
+/// brute ≥ 9 → pose de `bamboo[leaves=small]` au-dessus (l'état par défaut
+/// `age=0, stage=0, leaves=none` modifié par `LEAVES=SMALL`). La pousse
+/// elle-même reste en place ; `updateShape` (UP = bambou) la convertit en
+/// `bamboo` par défaut au passage de voisinage suivant.
+fn bamboo_sapling_plan<V: GrowthView + ?Sized>(
+    view: &V,
+    pos: Pos,
+    rng: &mut u32,
+) -> Vec<BlockUpdate> {
+    if rand_int(rng, 3) != 0 {
+        return Vec::new();
+    }
+    let target = above(pos);
+    if !view.is_air_at(target) || view.brightness_at(target) < 9 {
+        return Vec::new();
+    }
+    let Some(bamboo) = default_of("bamboo") else {
+        return Vec::new();
+    };
+    let Some(next) = state_with_over(bamboo, &[("leaves", "small")]) else {
+        return Vec::new();
+    };
+    vec![BlockUpdate {
+        pos: target,
+        state: next,
+    }]
 }
 
 // ─────────────────────────────── Bambou ─────────────────────────────────────
@@ -1281,6 +1316,16 @@ mod tests {
         }
     }
 
+    fn can_survive_for_test(view: &TestView, pos: Pos, state: u16) -> bool {
+        match crate::minecraft_data::block_name(block_of_state(state)) {
+            "bamboo" | "bamboo_sapling" => tags::is_in_tag(
+                "minecraft:bamboo_plantable_on",
+                view.block_at(below(pos)),
+            ),
+            _ => true,
+        }
+    }
+
     fn apply(view: &mut TestView, updates: &[BlockUpdate]) {
         for update in updates {
             view.set_state(update.pos, update.state);
@@ -1467,6 +1512,46 @@ mod tests {
         stone.set_block((0, 63, 0), "stone");
         let bamboo = stone.set_block((0, 64, 0), "bamboo");
         assert!(plan_eventually(&stone, (0, 64, 0), bamboo, 200).is_empty());
+    }
+
+    /// `BambooSaplingBlock.randomTick` : 1/3, air au-dessus et lumière ≥ 9 →
+    /// `bamboo[leaves=small]` au-dessus, la pousse restant en place (la
+    /// conversion en `bamboo` est faite par `updateShape`, testée dans
+    /// `shape_update`).
+    #[test]
+    fn pousse_de_bambou_conditions_et_pousse_au_dessus() {
+        data();
+        let mut view = TestView::new();
+        view.set_block((0, 63, 0), "dirt");
+        let sapling = view.set_block((0, 64, 0), "bamboo_sapling");
+        let plan = plan_eventually(&view, (0, 64, 0), sapling, 200);
+        assert_eq!(plan.len(), 1, "une pousse de bambou");
+        assert_eq!(plan[0].pos, (0, 65, 0));
+        let grown = plan[0].state;
+        assert_eq!(
+            crate::minecraft_data::block_name(block_of_state(grown)),
+            "bamboo"
+        );
+        assert_eq!(property(grown, "leaves"), Some("small"));
+        assert_eq!(property(grown, "age"), Some("0"));
+        assert_eq!(property(grown, "stage"), Some("0"));
+
+        // Lumière < 9 : rien, même après de nombreux essais.
+        view.brightness = 8;
+        for _ in 0..100 {
+            assert!(random_tick_plan(&view, (0, 64, 0), sapling, &mut 7).is_empty());
+        }
+        // Case au-dessus occupée : rien.
+        view.brightness = 15;
+        view.set_block((0, 65, 0), "stone");
+        for _ in 0..100 {
+            assert!(random_tick_plan(&view, (0, 64, 0), sapling, &mut 8).is_empty());
+        }
+        // Mauvais support : `can_survive` faux (l'updateShape de voisinage
+        // retire la pousse ; `randomTick` Java ne revérifie pas le support).
+        view.air((0, 65, 0));
+        view.set_block((0, 63, 0), "stone");
+        assert!(!can_survive_for_test(&view, (0, 64, 0), sapling));
     }
 
     #[test]

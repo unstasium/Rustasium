@@ -1685,6 +1685,16 @@ fn bush_update_shape<W: ShapeWorld + ?Sized>(
     if !bush_can_survive(state, world, pos) {
         return BLOCK_AIR;
     }
+    if name == "bamboo_sapling"
+        && dir == Dir::Up
+        && block_name(block_of_state(neighbor)) == "bamboo"
+    {
+        // `BambooSaplingBlock.updateShape` : `dir == UP && neighbor.is(BAMBOO)`
+        // → `setBlock(pos, BAMBOO.defaultBlockState(), 2)`.
+        if let Some(bamboo) = crate::minecraft_data::id_by_name("bamboo") {
+            return crate::world::block::default_state(bamboo);
+        }
+    }
     state
 }
 
@@ -1917,4 +1927,36 @@ mod tests {
         );
     }
 
+
+    /// `BambooSaplingBlock.updateShape` : un bambou au-dessus convertit la
+    /// pousse en `bamboo` par défaut ; un support perdu la retire (air) ; un
+    /// voisin non-bambou au-dessus la laisse intacte.
+    #[test]
+    fn pousse_de_bambou_convertie_par_un_bambou_au_dessus() {
+        let sapling = st("bamboo_sapling");
+        let bamboo = st("bamboo");
+        let dirt = st("dirt");
+        let with_dirt = MapWorld::new(&[((0, -1, 0), dirt)]);
+        assert_eq!(
+            update_shape(sapling, Dir::Up, bamboo, &with_dirt, (0, 0, 0), (0, 1, 0)),
+            bamboo,
+            "up = bambou → bambou par défaut"
+        );
+        assert_eq!(
+            update_shape(sapling, Dir::Up, sapling, &with_dirt, (0, 0, 0), (0, 1, 0)),
+            sapling,
+            "voisin du dessus non-bambou : pousse conservée"
+        );
+        let beside = MapWorld::new(&[((1, 0, 0), bamboo), ((0, -1, 0), dirt)]);
+        assert_eq!(
+            update_shape(sapling, Dir::East, bamboo, &beside, (0, 0, 0), (1, 0, 0)),
+            sapling,
+            "bambou latéral : pas de conversion"
+        );
+        assert_eq!(
+            update_shape(sapling, Dir::Down, BLOCK_AIR, &MapWorld::new(&[]), (0, 0, 0), (0, -1, 0)),
+            BLOCK_AIR,
+            "support perdu → air"
+        );
+    }
 }

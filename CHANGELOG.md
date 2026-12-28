@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Gameplay worldgen/croissance : pousse de bambou (`BambooSaplingBlock`)
+- **`world/block/growth.rs`** : `bamboo_sapling` ajouté aux blocs à random tick
+  (`candidate_blocks`) et à `BambooSaplingBlock.canSurvive` (`#bamboo_plantable_on`) ;
+  nouveau plan pur `bamboo_sapling_plan` : `nextInt(3) == 0` (tirage consommé
+  en premier), case au-dessus vide et lumière brute ≥ 9 → pose de
+  `bamboo[leaves=small]` au-dessus (`BambooSaplingBlock.growBamboo`), la
+  pousse restant en place.
+- **`world/gen/shape_update.rs` (`bush_update_shape`)** : `updateShape` de la
+  pousse → air si le support n'est plus `#bamboo_plantable_on`, et conversion
+  en `bamboo` par défaut quand le voisin du dessus (`dir == UP`) est un
+  `bamboo` (conversion appliquée au passage de voisinage après la pousse et
+  aux bords de volume worldgen).
+- **Tests** : `world::block::growth::tests::pousse_de_bambou_conditions_et_pousse_au_dessus`,
+  `world::gen::shape_update::tests::pousse_de_bambou_convertie_par_un_bambou_au_dessus`.
+
 ### Gameplay : cirage manuel au miel et taille des citrouilles aux cisailles
 - **`world/block/copper.rs`** : table publique `waxed_block_for` =
   `HoneycombItem.WAXABLES` (16 blocs de cuivre 1.20.1 → variantes `waxed_*`).
