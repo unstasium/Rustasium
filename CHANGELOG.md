@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Moteur lumière : tampons de préparation des grilles focus recyclés
+- **`world/light.rs`** : `prepare_focus` réutilise un pool thread-local borné
+  (16 entrées, ~3 Mio max) de `FocusBuffers` (`light`, `filter`, table de
+  palette `(filtre, émission)`, `emitted`, `writes`) et recycle les tampons de
+  chaque lot après application dans `compute_light_pass`. Fini les deux
+  `Box<[u8]>` de 98 Kio + listes allouées/libérées par chunk à chaque flush de
+  lumière (streaming : 4 chunks/lot, 8/frame). Les tables de filtre/émission
+  par palette sont calculées une fois par chunk dans un tampon réutilisé au
+  lieu de deux `Vec` temporaires.
+- **Mesure reproductible** (`bench_light_flush_chunks`, ignoré, 64 chunks 8×8,
+  meilleur sur 5) : **1,785 ms/chunk → 1,745 ms/chunk** (×1,02) et surtout
+  suppression des allocations de 196 Kio × 64 par flush complet.
+- **Tests** : `world::chunk::light::tests` 17 passés (3 ignorés).
+
+### Moteur rendu : lots d'entités reconstruits dans un scratch réutilisé
+- **`render/entity/mod.rs`** : nouveau `EntityBatchScratch` (`build`) et
+  `entity_layer_batches_into` ; le slab de sommets/indices, les clés de
+  texture, les tables de recherche, les listes par texture et les tampons de
+  sortie (`vertices`, `indices`, `batches`) sont conservés d'une
+  reconstruction à l'autre au lieu d'être alloués à chaque frame.
+  `entity_layer_batches` reste l'enveloppe compatible.
+- **`render/mod.rs` / `render/passes.rs`** : le `Renderer` conserve un
+  `entity_batch_scratch` ; les armor stands et la conversion UV de l'atlas GUI
+  sont écrits directement dans ses tampons, puis seules les plages de lots
+  sont échangées avec le champ persistant `entity_layer_batches`.
+- **Mesure reproductible** (`bench_entity_layer_batches_200`, ignoré, 200
+  entités variées, meilleur sur 5×20) : **1,142 ms/appel → 1,094 ms/appel**
+  (×1,04) avec scratch réutilisé, et suppression des allocations par frame
+  (slab, maps, listes).
+- **Tests** : nouveau `scratch_reutilise_equivaut_aux_lots_sans_allocation`
+  (listes différentes puis vide, aucun résidu) ; `render::entity::tests`
+  **25 passés** (1 ignoré).
+
 ### Rendu particules : ticks dédiés, `pickSprite` et animation exacte des frames
 - **`render/particles.rs`** : `BubbleColumnUp` est retirée hors de l'eau
   (`FluidTags.WATER`, bloc waterloggé compris) ; `CurrentDown` suit la spirale

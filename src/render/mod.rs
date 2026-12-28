@@ -593,6 +593,9 @@ pub struct Renderer {
     /// Plages GPU **par texture** (variantes + overlays + équipement) : remplace
     /// le bind group unique par famille pour le chemin multi-couches.
     entity_layer_batches: Vec<crate::render::entity::EntityTextureBatch>,
+    /// Tampons réutilisés de la construction des lots d'entités (aucune
+    /// allocation de slab/clés/sorties par reconstruction).
+    entity_batch_scratch: crate::render::entity::EntityBatchScratch,
     /// Empreinte du chemin multi-couches (indépendante de `entity_fingerprint`
     /// pour ne pas perturber l'ancien `set_entities_with_visuals`).
     entity_layer_fingerprint: u64,
@@ -1254,6 +1257,7 @@ impl Renderer {
             entity_draw_ranges: [(0, 0); ModelKind::COUNT],
             entity_fingerprint: 0,
             entity_layer_batches: Vec::new(),
+            entity_batch_scratch: crate::render::entity::EntityBatchScratch::default(),
             entity_layer_fingerprint: 0,
             armor_stands: Vec::new(),
             armor_stands_rendered: false,

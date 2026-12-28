@@ -331,11 +331,8 @@ impl Renderer {
         self.glint
             .set_armor(&self.device, &self.queue, &armor_glint);
 
-        let (mut vertices, mut indices, mut batches) =
-            crate::render::entity::entity_layer_batches(
-                &self.entity_cull_scratch,
-                &self.entity_visual_cull_scratch,
-            );
+        self.entity_batch_scratch
+            .build(&self.entity_cull_scratch, &self.entity_visual_cull_scratch);
 
         // Armor stands : couches construites à part (poses 6 parties), puis
         // concaténées aux lots d'entités avec le même atlas/pipeline.
@@ -343,19 +340,21 @@ impl Renderer {
         if !extra.is_empty() {
             let (extra_vertices, extra_indices, extra_batches) =
                 crate::render::entity::batch_entity_layers(extra);
-            let vertex_base = vertices.len() as u32;
-            let index_base = indices.len() as u32;
-            vertices.extend(extra_vertices);
-            indices.extend(extra_indices.into_iter().map(|i| i + vertex_base));
+            let vertex_base = self.entity_batch_scratch.vertices.len() as u32;
+            let index_base = self.entity_batch_scratch.indices.len() as u32;
+            self.entity_batch_scratch.vertices.extend(extra_vertices);
+            self.entity_batch_scratch
+                .indices
+                .extend(extra_indices.into_iter().map(|i| i + vertex_base));
             for mut batch in extra_batches {
                 batch.first_vertex += vertex_base;
                 batch.first_index += index_base;
-                batches.push(batch);
+                self.entity_batch_scratch.batches.push(batch);
             }
         }
 
         // Objets tenus : UV locales 0..1 → région de l'atlas GUI.
-        for batch in &batches {
+        for batch in &self.entity_batch_scratch.batches {
             if !batch.item_atlas {
                 continue;
             }
@@ -364,7 +363,7 @@ impl Renderer {
             };
             let start = batch.first_vertex as usize;
             let end = start + batch.vertex_count as usize;
-            for vertex in &mut vertices[start..end] {
+            for vertex in &mut self.entity_batch_scratch.vertices[start..end] {
                 vertex.uv = [
                     uv.u_min + vertex.uv[0] * (uv.u_max - uv.u_min),
                     uv.v_min + vertex.uv[1] * (uv.v_max - uv.v_min),
@@ -372,7 +371,14 @@ impl Renderer {
             }
         }
 
-        self.entity_layer_batches = batches;
+        // Le scratch garde ses tampons de vertices/indices (réutilisés à la
+        // frame suivante) ; seules les plages de lots basculent vers le champ
+        // persistant du renderer, tandis que l'ancienne liste revient au
+        // scratch pour être vidée/réutilisée.
+        std::mem::swap(
+            &mut self.entity_layer_batches,
+            &mut self.entity_batch_scratch.batches,
+        );
         // Bind groups garantis **à la reconstruction des lots** (et non à chaque
         // frame) : le cache par chemin est réutilisé, aucun `create_bind_group`
         // tant que les textures ne changent pas.
@@ -384,6 +390,8 @@ impl Renderer {
         for (path, item_atlas) in &layers {
             self.ensure_entity_layer_bind_group(path, *item_atlas);
         }
+        let vertices = &self.entity_batch_scratch.vertices;
+        let indices = &self.entity_batch_scratch.indices;
         if vertices.is_empty() || indices.is_empty() {
             return;
         }

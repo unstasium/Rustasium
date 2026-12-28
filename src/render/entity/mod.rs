@@ -1115,6 +1115,161 @@ pub fn batch_entity_layers(
     (vertices, indices, batches)
 }
 
+/// Métadonnées d'une couche dans le slab avant regroupement par texture.
+#[derive(Clone, Copy)]
+struct LayerMeta {
+    first_vertex: usize,
+    vertex_count: u32,
+    first_index: usize,
+    index_count: u32,
+}
+
+/// Tampons réutilisables de [`entity_layer_batches_into`]/[`EntityBatchScratch::build`] :
+/// conservent leurs capacités d'une frame à l'autre (slab, clés, sorties,
+/// tampons de génération par modèle) au lieu de réallouer à chaque
+/// reconstruction des lots d'entités.
+#[derive(Default)]
+pub struct EntityBatchScratch {
+    slab_v: Vec<EntityVertex>,
+    slab_i: Vec<u32>,
+    keys: Vec<(String, bool)>,
+    lookup_opaque: std::collections::HashMap<String, usize>,
+    lookup_atlas: std::collections::HashMap<String, usize>,
+    by_key: Vec<Vec<LayerMeta>>,
+    base_v: Vec<EntityVertex>,
+    base_i: Vec<u32>,
+    temp_v: Vec<EntityVertex>,
+    temp_i: Vec<u32>,
+    pub vertices: Vec<EntityVertex>,
+    pub indices: Vec<u32>,
+    pub batches: Vec<EntityTextureBatch>,
+}
+
+impl EntityBatchScratch {
+    /// Reconstruit les lots groupés par texture dans ce scratch (les tampons
+    /// de sortie sont vidés puis réutilisés).
+    pub fn build(&mut self, entities: &[EntityRenderData], visuals: &[EntityVisualData]) {
+        self.slab_v.clear();
+        self.slab_i.clear();
+        self.keys.clear();
+        self.lookup_opaque.clear();
+        self.lookup_atlas.clear();
+        for list in &mut self.by_key {
+            list.clear();
+        }
+        self.vertices.clear();
+        self.indices.clear();
+        self.batches.clear();
+        self.base_v.clear();
+        self.base_i.clear();
+        self.temp_v.clear();
+        self.temp_i.clear();
+
+        let estimate_v = entities.len().saturating_mul(256);
+        self.slab_v.reserve(estimate_v);
+        self.slab_i.reserve(estimate_v * 3 / 2);
+
+        let Self {
+            slab_v,
+            slab_i,
+            keys,
+            lookup_opaque,
+            lookup_atlas,
+            by_key,
+            base_v,
+            base_i,
+            temp_v,
+            temp_i,
+            ..
+        } = self;
+        for (index, data) in entities.iter().enumerate() {
+            let visual = visuals.get(index).copied().unwrap_or_default();
+            visit_entity_layers_scratch(
+                data,
+                &visual,
+                base_v,
+                base_i,
+                temp_v,
+                temp_i,
+                |path, _tint, item_atlas, vertices, indices| {
+                    if vertices.is_empty() || indices.is_empty() {
+                        return;
+                    }
+                    let map = if item_atlas {
+                        &mut *lookup_atlas
+                    } else {
+                        &mut *lookup_opaque
+                    };
+                    let key_index = match map.get(path) {
+                        Some(&found) => found,
+                        None => {
+                            let id = keys.len();
+                            keys.push((path.to_string(), item_atlas));
+                            if id >= by_key.len() {
+                                by_key.push(Vec::new());
+                            }
+                            map.insert(path.to_string(), id);
+                            id
+                        }
+                    };
+                    let first_vertex = slab_v.len();
+                    let first_index = slab_i.len();
+                    slab_v.extend_from_slice(vertices);
+                    slab_i.extend_from_slice(indices);
+                    by_key[key_index].push(LayerMeta {
+                        first_vertex,
+                        vertex_count: vertices.len() as u32,
+                        first_index,
+                        index_count: indices.len() as u32,
+                    });
+                },
+            );
+        }
+
+        self.by_key.truncate(self.keys.len());
+        let Self {
+            slab_v,
+            slab_i,
+            keys,
+            by_key,
+            vertices,
+            indices,
+            batches,
+            ..
+        } = self;
+        vertices.reserve(slab_v.len());
+        indices.reserve(slab_i.len());
+        batches.reserve(keys.len());
+        for (key_index, (texture_path, item_atlas)) in keys.drain(..).enumerate() {
+            let first_vertex = vertices.len() as u32;
+            let first_index = indices.len() as u32;
+            for meta in &by_key[key_index] {
+                let out_base = vertices.len() as u32;
+                vertices.extend_from_slice(
+                    &slab_v[meta.first_vertex..meta.first_vertex + meta.vertex_count as usize],
+                );
+                indices.extend(
+                    slab_i[meta.first_index..meta.first_index + meta.index_count as usize]
+                        .iter()
+                        .map(|&i| i + out_base),
+                );
+            }
+            let vertex_count = vertices.len() as u32 - first_vertex;
+            let index_count = indices.len() as u32 - first_index;
+            if vertex_count > 0 && index_count > 0 {
+                batches.push(EntityTextureBatch {
+                    texture_path,
+                    item_atlas,
+                    first_vertex,
+                    vertex_count,
+                    first_index,
+                    index_count,
+                });
+            }
+        }
+    }
+}
+
 /// Toutes les couches de toutes les entités, **groupées par texture**.
 ///
 /// Remplace le groupement historique par `ModelKind` : les variantes (chat,
@@ -1124,104 +1279,23 @@ pub fn entity_layer_batches(
     entities: &[EntityRenderData],
     visuals: &[EntityVisualData],
 ) -> (Vec<EntityVertex>, Vec<u32>, Vec<EntityTextureBatch>) {
-    // Les géométries de toutes les couches sont d'abord copiées dans un
-    // **slab** unique (deux grandes allocations au lieu d'une par couche),
-    // puis regroupées par texture dans la sortie. Les clés de texture sont
-    // internées une fois (recherche par `&str`, aucune allocation par couche).
-    #[derive(Clone, Copy)]
-    struct LayerMeta {
-        first_vertex: usize,
-        vertex_count: u32,
-        first_index: usize,
-        index_count: u32,
-    }
-    let estimate_v = entities.len().saturating_mul(256);
-    let mut slab_v: Vec<EntityVertex> = Vec::with_capacity(estimate_v);
-    let mut slab_i: Vec<u32> = Vec::with_capacity(estimate_v * 3 / 2);
-    let mut keys: Vec<(String, bool)> = Vec::new();
-    let mut lookup_opaque: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut lookup_atlas: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut by_key: Vec<Vec<LayerMeta>> = Vec::new();
+    let mut scratch = EntityBatchScratch::default();
+    scratch.build(entities, visuals);
+    (scratch.vertices, scratch.indices, scratch.batches)
+}
 
-    let mut base_v = Vec::new();
-    let mut base_i = Vec::new();
-    let mut temp_v = Vec::new();
-    let mut temp_i = Vec::new();
-    for (index, data) in entities.iter().enumerate() {
-        let visual = visuals.get(index).copied().unwrap_or_default();
-        visit_entity_layers_scratch(
-            data,
-            &visual,
-            &mut base_v,
-            &mut base_i,
-            &mut temp_v,
-            &mut temp_i,
-            |path, _tint, item_atlas, vertices, indices| {
-                if vertices.is_empty() || indices.is_empty() {
-                    return;
-                }
-                let map = if item_atlas {
-                    &mut lookup_atlas
-                } else {
-                    &mut lookup_opaque
-                };
-                let key_index = match map.get(path) {
-                    Some(&found) => found,
-                    None => {
-                        let id = keys.len();
-                        keys.push((path.to_string(), item_atlas));
-                        by_key.push(Vec::new());
-                        map.insert(path.to_string(), id);
-                        id
-                    }
-                };
-                let first_vertex = slab_v.len();
-                let first_index = slab_i.len();
-                slab_v.extend_from_slice(vertices);
-                slab_i.extend_from_slice(indices);
-                by_key[key_index].push(LayerMeta {
-                    first_vertex,
-                    vertex_count: vertices.len() as u32,
-                    first_index,
-                    index_count: indices.len() as u32,
-                });
-            },
-        );
-    }
-
-    let mut out_vertices: Vec<EntityVertex> = Vec::with_capacity(slab_v.len());
-    let mut out_indices: Vec<u32> = Vec::with_capacity(slab_i.len());
-    let mut batches: Vec<EntityTextureBatch> = Vec::with_capacity(keys.len());
-    for (key_index, (texture_path, item_atlas)) in keys.into_iter().enumerate() {
-        let first_vertex = out_vertices.len() as u32;
-        let first_index = out_indices.len() as u32;
-        for meta in &by_key[key_index] {
-            let out_base = out_vertices.len() as u32;
-            out_vertices.extend_from_slice(
-                &slab_v[meta.first_vertex..meta.first_vertex + meta.vertex_count as usize],
-            );
-            out_indices.extend(
-                slab_i[meta.first_index..meta.first_index + meta.index_count as usize]
-                    .iter()
-                    .map(|&i| i + out_base),
-            );
-        }
-        let vertex_count = out_vertices.len() as u32 - first_vertex;
-        let index_count = out_indices.len() as u32 - first_index;
-        if vertex_count > 0 && index_count > 0 {
-            batches.push(EntityTextureBatch {
-                texture_path,
-                item_atlas,
-                first_vertex,
-                vertex_count,
-                first_index,
-                index_count,
-            });
-        }
-    }
-    (out_vertices, out_indices, batches)
+/// Variante réutilisant un [`EntityBatchScratch`] (chemin chaud du renderer).
+pub fn entity_layer_batches_into<'a>(
+    scratch: &'a mut EntityBatchScratch,
+    entities: &[EntityRenderData],
+    visuals: &[EntityVisualData],
+) -> (
+    &'a [EntityVertex],
+    &'a [u32],
+    &'a [EntityTextureBatch],
+) {
+    scratch.build(entities, visuals);
+    (&scratch.vertices, &scratch.indices, &scratch.batches)
 }
 
 /// Géométrie étendue concaténée (toutes couches confondues). Pratique pour
@@ -2411,6 +2485,47 @@ mod tests {
         assert_eq!(fast_i, ref_i, "indices");
     }
 
+    /// `EntityBatchScratch` réutilisé sur des listes différentes (plus
+    /// petite, avec variantes, puis vide) redonne exactement le résultat de
+    /// l'appel sans allocation et ne laisse aucun lot résiduel.
+    #[test]
+    fn scratch_reutilise_equivaut_aux_lots_sans_allocation() {
+        use crate::render::entity::variants::SheepColor;
+        let a = data(ModelKind::Zombie);
+        let b = data(ModelKind::Sheep);
+        let sheep = EntityVisualData {
+            variant: EntityVariant::Sheep {
+                color: SheepColor::White,
+                sheared: false,
+            },
+            ..Default::default()
+        };
+        let mut scratch = EntityBatchScratch::default();
+        for (entities, visuals) in [
+            (vec![a.clone(), b.clone()], vec![EntityVisualData::default(), sheep]),
+            (vec![b.clone()], vec![sheep]),
+            (vec![a.clone(), a.clone()], vec![EntityVisualData::default(); 2]),
+        ] {
+            let (rv, ri, rb) = entity_layer_batches(&entities, &visuals);
+            let (v, i, b) = entity_layer_batches_into(&mut scratch, &entities, &visuals);
+            assert_eq!(v, &rv[..]);
+            assert_eq!(i, &ri[..]);
+            assert_eq!(b.len(), rb.len());
+            for (x, y) in b.iter().zip(rb.iter()) {
+                assert_eq!(x.texture_path, y.texture_path);
+                assert_eq!(x.item_atlas, y.item_atlas);
+                assert_eq!(x.first_vertex, y.first_vertex);
+                assert_eq!(x.vertex_count, y.vertex_count);
+                assert_eq!(x.first_index, y.first_index);
+                assert_eq!(x.index_count, y.index_count);
+            }
+        }
+        let empty_e: Vec<EntityRenderData> = Vec::new();
+        let empty_v: Vec<EntityVisualData> = Vec::new();
+        let (v, i, b) = entity_layer_batches_into(&mut scratch, &empty_e, &empty_v);
+        assert!(v.is_empty() && i.is_empty() && b.is_empty());
+    }
+
     /// Mesure reproductible de `entity_layer_batches` sur 200 entités variées
     /// (familles, variantes, équipement, animation). Ignoré par défaut :
     /// `cargo test --bin minecraft_rs --profile test -- --ignored --nocapture bench_entity_layer_batches`.
@@ -2487,6 +2602,7 @@ mod tests {
         let (wv, wi, wb) = entity_layer_batches(&entities, &visuals);
         assert!(!wv.is_empty() && !wi.is_empty() && !wb.is_empty());
         let mut best = f64::INFINITY;
+        let mut best_reuse = f64::INFINITY;
         let iterations = 20;
         for _trial in 0..5 {
             let start = std::time::Instant::now();
@@ -2496,10 +2612,21 @@ mod tests {
             }
             let ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
             best = best.min(ms);
+
+            let mut scratch = EntityBatchScratch::default();
+            scratch.build(&entities, &visuals);
+            let start = std::time::Instant::now();
+            for _ in 0..iterations {
+                let (v, i, b) = entity_layer_batches_into(&mut scratch, &entities, &visuals);
+                std::hint::black_box((v, i, b));
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+            best_reuse = best_reuse.min(ms);
         }
         println!(
-            "bench_entity_layer_batches_200 : {:.3} ms/appel ({} sommets/appel)",
+            "bench_entity_layer_batches_200 : allocation {:.3} ms/appel, scratch réutilisé {:.3} ms/appel ({} sommets/appel)",
             best,
+            best_reuse,
             wv.len()
         );
     }
