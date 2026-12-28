@@ -391,6 +391,12 @@ pub enum SoundEvent {
     RespawnAnchorCharge,
     /// Point de réapparition fixé sur une ancre (`block.respawn_anchor.set_spawn`).
     RespawnAnchorSetSpawn,
+    /// Ambiance d'ancre de réapparition chargée (`block.respawn_anchor.ambient`).
+    RespawnAnchorAmbient,
+    /// Ambiance montante d'une colonne à bulles (`block.bubble_column.upwards_ambient`).
+    BubbleColumnUpwardsAmbient,
+    /// Ambiance tourbillonnante d'une colonne à bulles (`block.bubble_column.whirlpool_ambient`).
+    BubbleColumnWhirlpoolAmbient,
     /// Cisailles sur une ruche pleine (`block.beehive.shear`).
     BeehiveShear,
     /// Tir à l'arc (`entity.arrow.shoot`).
@@ -1873,7 +1879,8 @@ impl SoundEvent {
                 SoundName("block.portal.ambient", ""),
                 &["portal/portal"],
                 SoundCategory::Blocks,
-                0.5,
+                // Volume 0.5 et pitch `rand × 0.4 + 0.8` portés par l'événement.
+                1.0,
                 1.0,
                 true,
                 true, // ambiance de portail
@@ -2427,6 +2434,8 @@ impl SoundEvent {
                     "block/campfire/crackle6",
                 ],
                 SoundCategory::Blocks,
+                // `CampfireBlock.animateTick` : volume `0.5 + rand`,
+                // pitch `rand × 0.7 + 0.6` portés par `AmbientSoundEvent`.
                 1.0,
                 1.0,
                 true,
@@ -2485,11 +2494,10 @@ impl SoundEvent {
                 SoundName("block.fire.ambient", ""),
                 &["fire/fire"],
                 SoundCategory::Blocks,
-                // `BaseFireBlock.animateTick` : `1.0 + rand` (1.0..2.0),
-                // médiane 1.5.
-                1.5,
-                // `rand * 0.7 + 0.3` (0.3..1.0), médiane 0.65.
-                0.65,
+                // `BaseFireBlock.animateTick` : `1.0 + rand` et
+                // `rand × 0.7 + 0.3` portés par `AmbientSoundEvent`.
+                1.0,
+                1.0,
                 true,
                 false, // ponctuel (`animateTick`)
                 Synth::block(Material::Lava, Action::Ambient),
@@ -2785,10 +2793,9 @@ impl SoundEvent {
                 ],
                 SoundCategory::Blocks,
                 // `AbstractCandleBlock.addParticlesAndSound` : `1.0 + rand`
-                // (1.0..2.0), médiane 1.5.
-                1.5,
-                // `rand * 0.7 + 0.3` (0.3..1.0), médiane 0.65.
-                0.65,
+                // et `rand × 0.7 + 0.3` portés par `AmbientSoundEvent`.
+                1.0,
+                1.0,
                 true,
                 false, // ponctuel (`animateTick`)
                 Synth::block(Material::Plant, Action::Ambient),
@@ -3471,6 +3478,51 @@ impl SoundEvent {
                 true,
                 false,
                 Synth::block(Material::Stone, Action::Place),
+            ),
+            SoundEvent::RespawnAnchorAmbient => sound(
+                SoundName("block.respawn_anchor.ambient", ""),
+                &[
+                    "block/respawn_anchor/ambient1",
+                    "block/respawn_anchor/ambient2",
+                ],
+                SoundCategory::Blocks,
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Stone, Action::Ambient),
+            ),
+            SoundEvent::BubbleColumnUpwardsAmbient => sound(
+                SoundName("block.bubble_column.upwards_ambient", ""),
+                &[
+                    "block/bubble_column/upwards_ambient1",
+                    "block/bubble_column/upwards_ambient2",
+                    "block/bubble_column/upwards_ambient3",
+                    "block/bubble_column/upwards_ambient4",
+                    "block/bubble_column/upwards_ambient5",
+                ],
+                SoundCategory::Blocks,
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Water, Action::Ambient),
+            ),
+            SoundEvent::BubbleColumnWhirlpoolAmbient => sound(
+                SoundName("block.bubble_column.whirlpool_ambient", ""),
+                &[
+                    "block/bubble_column/whirlpool_ambient1",
+                    "block/bubble_column/whirlpool_ambient2",
+                    "block/bubble_column/whirlpool_ambient3",
+                    "block/bubble_column/whirlpool_ambient4",
+                    "block/bubble_column/whirlpool_ambient5",
+                ],
+                SoundCategory::Blocks,
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Water, Action::Ambient),
             ),
             SoundEvent::BeehiveShear => sound(
                 SoundName("block.beehive.shear", ""),
@@ -4224,9 +4276,11 @@ mod tests {
             assert!(!spec.looping, "{name} est ponctuel");
             assert!(std::path::Path::new(file).is_file(), "fichier absent {file}");
         }
-        assert_eq!(SoundEvent::FireAmbient.spec().volume, 1.5);
-        assert_eq!(SoundEvent::CandleAmbient.spec().volume, 1.5);
+        assert_eq!(SoundEvent::FireAmbient.spec().volume, 1.0);
+        assert_eq!(SoundEvent::CandleAmbient.spec().volume, 1.0);
         assert_eq!(SoundEvent::CandleExtinguish.spec().volume, 1.0);
+        assert_eq!(SoundEvent::PortalAmbient.spec().volume, 1.0);
+        assert_eq!(SoundEvent::CampfireCrackle.spec().volume, 1.0);
     }
 
     /// Transitions d'eau : entrée (normale/rapide), sortie, aucun changement.
@@ -4350,6 +4404,9 @@ mod tests {
             SoundEvent::ComparatorClick,
             SoundEvent::RespawnAnchorCharge,
             SoundEvent::RespawnAnchorSetSpawn,
+            SoundEvent::RespawnAnchorAmbient,
+            SoundEvent::BubbleColumnUpwardsAmbient,
+            SoundEvent::BubbleColumnWhirlpoolAmbient,
             SoundEvent::BeehiveShear,
             SoundEvent::BowShoot,
             SoundEvent::ArrowHit,

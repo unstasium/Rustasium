@@ -121,6 +121,9 @@ pub enum AmbientSound {
     SmokerSmoke,
     FireAmbient,
     CandleAmbient,
+    RespawnAnchorAmbient,
+    BubbleColumnUpwardsAmbient,
+    BubbleColumnWhirlpoolAmbient,
 }
 
 /// Son + position monde (`Level.playLocalSound`).
@@ -128,6 +131,24 @@ pub enum AmbientSound {
 pub struct AmbientSoundEvent {
     pub sound: AmbientSound,
     pub position: [f32; 3],
+    /// Multiplicateur de volume d'instance (`SoundInstance.getVolume`, 1.0 par
+    /// défaut).
+    pub volume: f32,
+    /// Multiplicateur de hauteur d'instance (`SoundInstance.getPitch`, 1.0 par
+    /// défaut).
+    pub pitch: f32,
+}
+
+impl AmbientSoundEvent {
+    /// Événement au volume et à la hauteur nominaux (1,0).
+    pub fn nominal(sound: AmbientSound, position: [f32; 3]) -> Self {
+        Self {
+            sound,
+            position,
+            volume: 1.0,
+            pitch: 1.0,
+        }
+    }
 }
 
 /// `NoteBlockInstrument.isTunable()` : seuls les instruments `BASE_BLOCK`
@@ -472,9 +493,13 @@ fn animate_tick(
             if property(state, "lit") == Some("true") {
                 let center = [fx + 0.5, fy + 0.5, fz + 0.5];
                 if next_int(rng, 10) == 0 {
+                    let volume = 0.5 + next_f32(rng);
+                    let pitch = next_f32(rng) * 0.7 + 0.6;
                     sounds.push(AmbientSoundEvent {
                         sound: AmbientSound::CampfireCrackle,
                         position: center,
+                        volume,
+                        pitch,
                     });
                 }
                 if next_int(rng, 5) == 0 {
@@ -505,10 +530,7 @@ fn animate_tick(
                 match name {
                     "furnace" => {
                         if next_int(rng, 10) == 0 {
-                            sounds.push(AmbientSoundEvent {
-                                sound: AmbientSound::FurnaceFireCrackle,
-                                position: center,
-                            });
+                            sounds.push(AmbientSoundEvent::nominal(AmbientSound::FurnaceFireCrackle, center));
                         }
                         let d4 = next_f64(rng) as f32 * 0.6 - 0.3;
                         let (step_x, step_z, axis_x, axis_z) = facing_step(state);
@@ -529,10 +551,7 @@ fn animate_tick(
                     }
                     "smoker" => {
                         if next_int(rng, 10) == 0 {
-                            sounds.push(AmbientSoundEvent {
-                                sound: AmbientSound::SmokerSmoke,
-                                position: center,
-                            });
+                            sounds.push(AmbientSoundEvent::nominal(AmbientSound::SmokerSmoke, center));
                         }
                         particles.spawn_with_velocity(
                             ParticleKind::Smoke,
@@ -542,10 +561,7 @@ fn animate_tick(
                     }
                     _ => {
                         if next_int(rng, 10) == 0 {
-                            sounds.push(AmbientSoundEvent {
-                                sound: AmbientSound::BlastFurnaceFireCrackle,
-                                position: center,
-                            });
+                            sounds.push(AmbientSoundEvent::nominal(AmbientSound::BlastFurnaceFireCrackle, center));
                         }
                         let d4 = next_f64(rng) as f32 * 0.6 - 0.3;
                         let (step_x, step_z, axis_x, axis_z) = facing_step(state);
@@ -611,9 +627,13 @@ fn animate_tick(
                         // `CANDLE_AMBIENT` : `f < 0.17`, joué au centre du
                         // point d'émission (`p + 0.5` sur chaque axe).
                         if f < 0.17 {
+                            let volume = 1.0 + next_f32(rng);
+                            let pitch = next_f32(rng) * 0.7 + 0.3;
                             sounds.push(AmbientSoundEvent {
                                 sound: AmbientSound::CandleAmbient,
                                 position: [p.x + 0.5, p.y + 0.5, p.z + 0.5],
+                                volume,
+                                pitch,
                             });
                         }
                     }
@@ -652,9 +672,12 @@ fn animate_tick(
         // `NetherPortalBlock.animateTick` : son 1/100 puis 4 essais.
         "nether_portal" => {
             if next_int(rng, 100) == 0 {
+                let pitch = next_f32(rng) * 0.4 + 0.8;
                 sounds.push(AmbientSoundEvent {
                     sound: AmbientSound::PortalAmbient,
                     position: [fx + 0.5, fy + 0.5, fz + 0.5],
+                    volume: 0.5,
+                    pitch,
                 });
             }
             for _ in 0..4 {
@@ -697,16 +720,13 @@ fn animate_tick(
                         Vector3::new(p[0], p[1], p[2]),
                         Vector3::new(0.0, 0.0, 0.0),
                     );
-                    sounds.push(AmbientSoundEvent {
-                        sound: AmbientSound::LavaPop,
-                        position: p,
-                    });
+                    sounds.push(AmbientSoundEvent::nominal(AmbientSound::LavaPop, p));
                 }
                 if next_int(rng, 200) == 0 {
-                    sounds.push(AmbientSoundEvent {
-                        sound: AmbientSound::LavaAmbient,
-                        position: [fx, fy, fz],
-                    });
+                    sounds.push(AmbientSoundEvent::nominal(
+                        AmbientSound::LavaAmbient,
+                        [fx, fy, fz],
+                    ));
                 }
             }
         }
@@ -716,9 +736,13 @@ fn animate_tick(
             // `FIRE_AMBIENT` au centre du bloc (volume 1+rand, pitch
             // `rand·0.7+0.3`).
             if next_int(rng, 24) == 0 {
+                let volume = 1.0 + next_f32(rng);
+                let pitch = next_f32(rng) * 0.7 + 0.3;
                 sounds.push(AmbientSoundEvent {
                     sound: AmbientSound::FireAmbient,
                     position: [fx + 0.5, fy + 0.5, fz + 0.5],
+                    volume,
+                    pitch,
                 });
             }
             let below = world.get_state_world(x, y - 1, z);
@@ -871,6 +895,14 @@ fn animate_tick(
         "respawn_anchor" => {
             let charge = property(state, "charges").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
             if charge != 0 {
+                // `RespawnAnchorBlock.animateTick` : tirage du son **avant** les
+                // coordonnées de la particule (même ordre de RNG).
+                if next_int(rng, 100) == 0 {
+                    sounds.push(AmbientSoundEvent::nominal(
+                        AmbientSound::RespawnAnchorAmbient,
+                        [fx + 0.5, fy + 0.5, fz + 0.5],
+                    ));
+                }
                 let d0 = fx + 0.5 + (0.5 - next_f64(rng)) as f32;
                 let d1 = fy + 1.0;
                 let d2 = fz + 0.5 + (0.5 - next_f64(rng)) as f32;
@@ -1167,6 +1199,16 @@ fn animate_tick(
                     Vector3::new(fx + 0.5, fy + 0.8, fz),
                     Vector3::new(0.0, -0.05, 0.0),
                 );
+                if next_int(rng, 200) == 0 {
+                    let volume = 0.2 + next_f32(rng) * 0.2;
+                    let pitch = 0.9 + next_f32(rng) * 0.15;
+                    sounds.push(AmbientSoundEvent {
+                        sound: AmbientSound::BubbleColumnWhirlpoolAmbient,
+                        position: [fx, fy, fz],
+                        volume,
+                        pitch,
+                    });
+                }
             } else {
                 particles.spawn_with_velocity(
                     ParticleKind::BubbleColumnUp,
@@ -1182,6 +1224,16 @@ fn animate_tick(
                     ),
                     Vector3::new(0.0, 0.008, 0.0),
                 );
+                if next_int(rng, 200) == 0 {
+                    let volume = 0.2 + next_f32(rng) * 0.2;
+                    let pitch = 0.9 + next_f32(rng) * 0.15;
+                    sounds.push(AmbientSoundEvent {
+                        sound: AmbientSound::BubbleColumnUpwardsAmbient,
+                        position: [fx, fy, fz],
+                        volume,
+                        pitch,
+                    });
+                }
             }
         }
         // `RedstoneTorchBlock` : `DustParticleOptions.REDSTONE` non modélisé.
@@ -2169,6 +2221,67 @@ mod tests {
             assert!((p.position.y - 100.0).abs() <= 1.0 + 1e-4);
             assert!((p.position.z - 3.0).abs() <= 1.0 + 1e-4);
         }
+    }
+
+    /// Sons locaux `animateTick` : ancre de réapparition (1/100) et colonne à
+    /// bulles (1/200, volume/pitch tirés exactement) émis avec leur position et
+    /// leurs multiplicateurs.
+    #[test]
+    fn sons_ambiance_ancre_et_colonne_a_bulles() {
+        use crate::render::particles_ambient::{animate_tick, AmbientSound, AmbientSoundEvent};
+        // Ancre chargée : tirage 1/100 puis particule. On force le premier
+        // tirage à 0 par essais successifs déterministes.
+        let anchor = etat_de("respawn_anchor", &[("charges", "3")]);
+        let bubble_down = etat_de("bubble_column", &[("drag", "true")]);
+        let bubble_up = etat_de("bubble_column", &[("drag", "false")]);
+        let (mut found_anchor, mut found_whirl, mut found_up) = (false, false, false);
+        let mut world = World::with_seed(7);
+        world.set_block_world(1, 64, 1, anchor);
+        world.set_block_world(3, 64, 1, bubble_down);
+        world.set_block_world(5, 64, 1, bubble_up);
+        for seed in 1u32..2000 {
+            let mut ps = ParticleSystem::new(seed);
+            let mut rng = seed.wrapping_mul(2654435761) | 1;
+            let mut sounds: Vec<AmbientSoundEvent> = Vec::new();
+            let mut ps2 = ParticleSystem::new(seed);
+            let mut rng2 = rng;
+            animate_tick(&world, &mut ps2, &mut rng2, anchor, (1, 64, 1), &mut sounds);
+            for ev in &sounds {
+                if ev.sound == AmbientSound::RespawnAnchorAmbient {
+                    assert_eq!(ev.position, [1.5, 64.5, 1.5]);
+                    assert_eq!(ev.volume, 1.0);
+                    assert_eq!(ev.pitch, 1.0);
+                    found_anchor = true;
+                }
+            }
+            let mut sounds = Vec::new();
+            let mut rng = seed.wrapping_mul(2246822519) | 1;
+            animate_tick(&world, &mut ps, &mut rng, bubble_down, (3, 64, 1), &mut sounds);
+            for ev in &sounds {
+                if ev.sound == AmbientSound::BubbleColumnWhirlpoolAmbient {
+                    assert_eq!(ev.position, [3.0, 64.0, 1.0]);
+                    assert!((0.2..0.4).contains(&ev.volume));
+                    assert!((0.9..1.05).contains(&ev.pitch));
+                    found_whirl = true;
+                }
+            }
+            let mut sounds = Vec::new();
+            animate_tick(&world, &mut ps, &mut rng, bubble_up, (5, 64, 1), &mut sounds);
+            for ev in &sounds {
+                if ev.sound == AmbientSound::BubbleColumnUpwardsAmbient {
+                    assert_eq!(ev.position, [5.0, 64.0, 1.0]);
+                    assert!((0.2..0.4).contains(&ev.volume));
+                    assert!((0.9..1.05).contains(&ev.pitch));
+                    found_up = true;
+                }
+            }
+            if found_anchor && found_whirl && found_up {
+                break;
+            }
+        }
+        assert!(found_anchor, "ambiance d'ancre chargée attendue");
+        assert!(found_whirl, "ambiance tourbillonnante attendue");
+        assert!(found_up, "ambiance montante attendue");
     }
 
 }

@@ -4626,8 +4626,17 @@ impl App {
                     AmbientSound::SmokerSmoke => crate::audio::SoundEvent::SmokerSmoke,
                     AmbientSound::FireAmbient => crate::audio::SoundEvent::FireAmbient,
                     AmbientSound::CandleAmbient => crate::audio::SoundEvent::CandleAmbient,
+                    AmbientSound::RespawnAnchorAmbient => {
+                        crate::audio::SoundEvent::RespawnAnchorAmbient
+                    }
+                    AmbientSound::BubbleColumnUpwardsAmbient => {
+                        crate::audio::SoundEvent::BubbleColumnUpwardsAmbient
+                    }
+                    AmbientSound::BubbleColumnWhirlpoolAmbient => {
+                        crate::audio::SoundEvent::BubbleColumnWhirlpoolAmbient
+                    }
                 };
-                audio.play_at(event, ev.position);
+                audio.play_at_varied(event, ev.position, ev.volume, ev.pitch);
             }
         }
     }

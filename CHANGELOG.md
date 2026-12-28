@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Rendu/audio : sons locaux `animateTick` fidèles (ancre, colonne à bulles, feu, bougie, portail, feu de camp)
+- **`render/particles_ambient.rs`** : nouveaux sons locaux
+  `RESPAWN_ANCHOR_AMBIENT` (ancre chargée, `nextInt(100) == 0`, centre du bloc ;
+  tirage du son placé **avant** les coordonnées de la particule comme dans
+  `RespawnAnchorBlock.animateTick`) et `BUBBLE_COLUMN_UPWARDS_AMBIENT` /
+  `BUBBLE_COLUMN_WHIRLPOOL_AMBIENT` (`nextInt(200) == 0`, volume
+  `0,2 + rand×0,2`, pitch `0,9 + rand×0,15`, position du coin du bloc).
+  `AmbientSoundEvent` porte désormais `volume`/`pitch` (multiplicateurs
+  d'instance) et les ambiances existantes transmettent leur tirage Vanilla :
+  feu de camp (`0,5+rand`, pitch `rand×0,7+0,6`), bougie/feu (`1+rand`,
+  pitch `rand×0,7+0,3`), portail (`0,5`, pitch `rand×0,4+0,8`).
+- **`audio/footsteps.rs`** : nouveaux `SoundEvent::RespawnAnchorAmbient`,
+  `BubbleColumnUpwardsAmbient`, `BubbleColumnWhirlpoolAmbient` (noms et
+  fichiers `sounds.json`/`assets` 1.20.1 exacts) ; les volumes/pitch médians
+  codés en dur dans les specs de `FireAmbient`, `CandleAmbient`,
+  `PortalAmbient`, `CampfireCrackle` repassent à 1,0 pour ne pas multiplier
+  deux fois le tirage d'instance.
+- **`app/frame.rs`** : mappe les nouveaux sons et joue tous les
+  `AmbientSoundEvent` via `AudioEngine::play_at_varied`.
+- **Écarts documentés** : aucun comportement inventé ; les sons de
+  `RespawnAnchorBlock`/`BubbleColumnBlock` sont ceux de `animateTick` 1.20.1.
+- **Tests** : `render::particles_ambient::tests` **28 passés** dont
+  `sons_ambiance_ancre_et_colonne_a_bulles`, `audio::footsteps::tests`
+  **28 passés** (dont `nouveaux_evenements_ont_un_son`).
+
 ### Moteur streaming : plan de synchronisation des chunks sans allocation
 - **`render/draw.rs`** : `plan_chunk_sync_into` remplit trois tampons
   `(add, update, remove)` fournis par le `Renderer` (réutilisés d'une frame à
