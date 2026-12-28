@@ -56,7 +56,7 @@ use crate::world::lod_worker::{
     DistantLodWorkers, LodJob, LodJobResult, SubmitOutcome, DEFAULT_LOD_WORKERS,
     DEFAULT_MAX_LOD_IN_FLIGHT,
 };
-use crate::world::world::{ChunkKey, World};
+use crate::world::world::{ChunkKey, ChunkValueMap, World};
 
 /// Source WGSL de la couche LOD (validée par `shader_validation.rs`).
 pub const LOD_WGSL: &str = include_str!("lod.wgsl");
@@ -567,7 +567,7 @@ fn needs_loaded_scan(
 /// Couche LOD du renderer : colonnes GPU, origines compactées et visibilité.
 pub struct LodLayer {
     settings: LodSettings,
-    columns: HashMap<ChunkKey, LodColumn>,
+    columns: ChunkValueMap<LodColumn>,
     /// Ordre stable des colonnes (clés triées), utilisé pour indexer le
     /// buffer d'origines et la liste de visibilité.
     order: Vec<ChunkKey>,
@@ -586,7 +586,7 @@ pub struct LodLayer {
     /// Pool de workers de génération lointaine, créé au premier besoin.
     distant_workers: Option<DistantLodWorkers>,
     /// Tâches lointaines en vol : clé → `(stride, révision)`.
-    pending_distant: HashMap<ChunkKey, (u8, u64)>,
+    pending_distant: ChunkValueMap<(u8, u64)>,
     /// Clés dont le mesh est prêt dans `store` et attend son téléversement.
     ready_distant: VecDeque<ChunkKey>,
     pub uploaded_columns: u64,
@@ -622,7 +622,7 @@ impl LodLayer {
     pub fn new() -> Self {
         Self {
             settings: LodSettings::default(),
-            columns: HashMap::new(),
+            columns: ChunkValueMap::default(),
             order: Vec::new(),
             order_dirty: false,
             origins: Vec::new(),
@@ -632,7 +632,7 @@ impl LodLayer {
             distant_center: None,
             store: LodStore::default(),
             distant_workers: None,
-            pending_distant: HashMap::new(),
+            pending_distant: ChunkValueMap::default(),
             ready_distant: VecDeque::new(),
             uploaded_columns: 0,
             uploaded_bytes: 0,

@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### Moteur : hachage rapide (`ChunkHasher`) des cartes chaudes du monde et du rendu
+- **`world/world.rs`** : nouveaux alias `ChunkValueMap<V>`, `ChunkSet` et
+  `SectionValueMap<V>` (table `HashMap`/`HashSet` avec
+  `BuildHasherDefault<ChunkHasher>` au lieu du SipHash par défaut, comme
+  `ChunkMap`/`SectionSet`). Toutes les cartes chaudes de `World` passent sur ce
+  hachage : `portal_chunks`, `meshes`/`mesh_revisions`,
+  `section_meshes`/`section_mesh_revisions`, `lod_revisions`,
+  `meshed_sections`, `meshed_chunks`, `decorated`, `carving_masks`,
+  `light_pending`, `decorate_candidates`, `decorate_in_flight`,
+  `mesh_complete_chunks`, `mesh_requested_sections`,
+  `village_chunks_scanned`, ainsi que `AsyncMesher::pending`, les lots de
+  chargement/décoration et les ensembles `touched`/`received` de la lumière.
+  `ChunkHasher` est déterministe et sans usage cryptographique.
+- **Hors `World`** : `Streaming` (`in_flight`), cache LOD (`LodStore`),
+  couche de rendu LOD (`LodLayer::columns`/`pending_distant`) et snapshots de
+  la passerelle de l'End utilisent les mêmes alias rapides.
+- **`render/draw.rs`** : `plan_chunk_sync`, `plan_chunk_sync_into` et
+  `pending_upload_is_current` deviennent génériques sur le `BuildHasher` (`S:
+  BuildHasher`) pour accepter `SectionValueMap` sans copie ; les tests et
+  appelants existants avec `HashMap` par défaut restent compatibles.
+- **Mesure reproductible** (`bench_plan_chunk_sync_4000`, 4 000 sections ×
+  200 tours, `--ignored --test-threads=1`) : synchronisation à tampons
+  réutilisés **0,214 ms** (SipHash) → **0,178 ms** (`ChunkHasher`), soit
+  **×1,20** ; le banc compare désormais les deux hachages dans le même run.
+- **Tests** : `world::world` (59), `world::light` (5), `world::streaming` (8),
+  `render::draw` (41), `render::lod_render` (8), `world::lod` (21),
+  `world::block_entity::end_gateway` (6) verts.
+
 ### Moteur lecture par lots : regroupement par table ouverte sans tri ni allocation
 - **`world/world.rs` (`LightQueryScratch`)** : les lectures groupées
   `get_light_world_batch_into` (particules, entités, météo, rendu par frame) et

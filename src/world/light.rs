@@ -49,7 +49,7 @@ use crate::world::chunk::{
     BLOCK_BLAST_FURNACE, BLOCK_FURNACE, BLOCK_REDSTONE_LAMP, BLOCK_SMOKER, CHUNK_SIZE_X,
     CHUNK_SIZE_Y, CHUNK_SIZE_Z,
 };
-use crate::world::world::{ChunkKey, NeighborBorders, World};
+use crate::world::world::{ChunkKey, ChunkSet, NeighborBorders, World};
 
 /// Niveau de lumière maximal (Vanilla `LightEngine.MAX_LEVEL`).
 pub const LIGHT_MAX: u8 = 15;
@@ -240,10 +240,10 @@ enum Layer {
 #[derive(Default)]
 struct LightPass {
     /// Chunks dont la lumière a changé (à re-mailler).
-    touched: HashSet<ChunkKey>,
+    touched: ChunkSet,
     /// Chunks ayant reçu une écriture de bordure pendant la passe (candidats
     /// à la seconde passe).
-    received: HashSet<ChunkKey>,
+    received: ChunkSet,
 }
 
 thread_local! {
@@ -437,7 +437,7 @@ enum SpreadStep {
 #[derive(Default)]
 struct LightScratch {
     /// Chunks touchés : à re-mailler (vidé au recyclage).
-    touched: HashSet<ChunkKey>,
+    touched: ChunkSet,
     /// File BFS principale (`increase`/`decrease`).
     queue: VecDeque<(i32, i32, i32, u8)>,
     /// File locale du lot par chunk.
@@ -1556,7 +1556,7 @@ impl World {
         // initial, budget progressif) n'étale pas la file à ses voisins.
         let mut expanded = pending;
         {
-            let mut in_list: HashSet<ChunkKey> = expanded.iter().copied().collect();
+            let mut in_list: ChunkSet = expanded.iter().copied().collect();
             let stale_initialized: Vec<ChunkKey> = expanded
                 .iter()
                 .copied()
@@ -1656,7 +1656,7 @@ impl World {
 
     /// Clés des chunks chargés ayant reçu une écriture de bordure, triées
     /// (ordre déterministe, comme le premier passage).
-    fn received_loaded_keys(&self, received: &HashSet<ChunkKey>) -> Vec<ChunkKey> {
+    fn received_loaded_keys(&self, received: &ChunkSet) -> Vec<ChunkKey> {
         let mut keys: Vec<ChunkKey> = received
             .iter()
             .copied()

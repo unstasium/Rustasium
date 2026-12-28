@@ -172,6 +172,19 @@ impl Hasher for ChunkHasher {
 pub type ChunkMap =
     HashMap<ChunkKey, Arc<Mutex<Chunk>>, BuildHasherDefault<ChunkHasher>>;
 
+/// Table `ChunkKey → V` à hachage rapide (`ChunkHasher`) pour les cartes
+/// chaudes du monde (révisions de mesh, LOD, palettes, décoration, lumière).
+/// SipHash par défaut coûtait une part notable des lectures par frame et par
+/// édition ; `ChunkHasher` est déterministe (aucun usage cryptographique).
+pub type ChunkValueMap<V> = HashMap<ChunkKey, V, BuildHasherDefault<ChunkHasher>>;
+
+/// Ensemble de `ChunkKey` à hachage rapide (`ChunkHasher`).
+pub type ChunkSet = HashSet<ChunkKey, BuildHasherDefault<ChunkHasher>>;
+
+/// Table `SectionKey → V` à hachage rapide (`ChunkHasher`).
+pub type SectionValueMap<V> =
+    HashMap<SectionKey, V, BuildHasherDefault<ChunkHasher>>;
+
 /// Ensemble de sections sales à re-mailler (`ChunkHasher` également : une
 /// édition insère jusqu'à quatre sections, et SipHash coûtait une part
 /// notable du chemin chaud de `set_state_world_no_update`).
@@ -533,8 +546,8 @@ pub struct World {
     /// verrouiller et scanner tous les chunks à chaque frame). Maintenu à
     /// l'insertion/déchargement des chunks et sur les éditions de ces blocs
     /// (cf. [`World::note_chunk_portals`]).
-    pub portal_chunks: HashSet<ChunkKey>,
-    pub meshes: HashMap<ChunkKey, Arc<Mutex<Option<GreedyMesh>>>>,
+    pub portal_chunks: ChunkSet,
+    pub meshes: ChunkValueMap<Arc<Mutex<Option<GreedyMesh>>>>,
     /// Dimension du monde (P7) : pilote les paramètres de génération
     /// (`noise_settings`), le stockage (`saves::dimension_path`) et les effets
     /// de rendu (brouillard du Nether, cf. `gen::dimension`).
@@ -560,11 +573,11 @@ pub struct World {
     /// Révision du mesh de chaque chunk : bumpée à chaque mesh stocké.
     /// Le renderer compare ces révisions aux siennes pour ne (re)uploader
     /// que les buffers des chunks qui ont réellement changé.
-    pub mesh_revisions: HashMap<ChunkKey, u64>,
+    pub mesh_revisions: ChunkValueMap<u64>,
     /// Meshes **par section** : seules les sections non vides sont stockées.
-    pub section_meshes: HashMap<SectionKey, Arc<Mutex<Option<GreedyMesh>>>>,
+    pub section_meshes: SectionValueMap<Arc<Mutex<Option<GreedyMesh>>>>,
     /// Révision de mesh par section non vide (le renderer compare cette map).
-    pub section_mesh_revisions: HashMap<SectionKey, u64>,
+    pub section_mesh_revisions: SectionValueMap<u64>,
     /// Incrémenté à chaque changement de mesh de section (ajout/retrait) ;
     /// permet au renderer d'éviter le plan O(sections) quand rien n'a bougé.
     pub section_mesh_generation: u64,
@@ -572,17 +585,17 @@ pub struct World {
     /// en O(1) à chaque stockage/suppression de mesh de section ou de colonne,
     /// au lieu de relire les 24 entrées de `section_mesh_revisions` par
     /// colonne à chaque frame.
-    pub lod_revisions: HashMap<ChunkKey, u64>,
+    pub lod_revisions: ChunkValueMap<u64>,
     /// Sections déjà maillées, y compris les sections vides (aucun mesh stocké
     /// mais aucune requête de maillage en boucle).
-    pub meshed_sections: HashSet<SectionKey>,
+    pub meshed_sections: SectionSet,
     /// Colonnes dont au moins une section a été traitée par l'`AsyncMesher`
     /// (mesh stocké ou section vide marquée). Sert au **fast path** de
     /// [`World::update_around_player`] : le maillage du jeu est par section, la
     /// map historique `meshes` (par colonne) reste vide, et tester `meshes`
     /// faisait donc toujours croire à du travail en attente — un scan complet
     /// de la zone à chaque frame, même au repos.
-    pub(crate) meshed_chunks: HashSet<ChunkKey>,
+    pub(crate) meshed_chunks: ChunkSet,
     /// Sections touchées par une édition, à envoyer à l'AsyncMesher.
     pub dirty_sections: SectionSet,
     pub render_distance: i32,
@@ -615,10 +628,10 @@ pub struct World {
     /// snapshot de bordures a pu devenir périmé et le mesh est rejeté.
     edit_revision: Arc<AtomicU64>,
     /// Chunks déjà décorés (`ChunkStatus.FEATURES` appliqué).
-    decorated: HashSet<ChunkKey>,
+    decorated: ChunkSet,
     /// `CarvingMask` de l'étape CARVERS par chunk (utilisé par le placement
     /// `carving_mask` puis libéré après décoration).
-    carving_masks: HashMap<ChunkKey, crate::world::gen::carver::CarvingMask>,
+    carving_masks: ChunkValueMap<crate::world::gen::carver::CarvingMask>,
     /// **File unifiée** des ticks planifiés (fluides + blocs) : horloge du
     /// monde, échéances, priorités Vanilla (`HIGH`/`NORMAL`), déduplication
     /// par `(position, kind)` — cf. `world::tick::TickScheduler`. Avancée
@@ -905,7 +918,7 @@ pub struct World {
     /// initialisation). `flush_light_tracked` traite cette file sans scanner
     /// ni verrouiller tous les chunks ; [`World::light_pending_chunks`] reste,
     /// lui, un scan complet (API publique et filet de sécurité).
-    pub(crate) light_pending: HashSet<ChunkKey>,
+    pub(crate) light_pending: ChunkSet,
     /// Un écrivain **hors** `World` a pu salir la lumière sans clé connue :
     /// le prochain flush rapide refait un scan complet avant de faire
     /// confiance à `light_pending` (cf. [`World::mark_light_dirty`]).
@@ -917,14 +930,14 @@ pub struct World {
     /// Chunks (non encore décorés) candidats à la décoration : eux-mêmes ou
     /// un de leurs 8 voisins vient d'être chargé. Évite de rescanner tous les
     /// chunks à chaque `decorate_pending`.
-    decorate_candidates: HashSet<ChunkKey>,
+    decorate_candidates: ChunkSet,
     /// `chunks.len()` à la dernière synchronisation de `decorate_candidates`
     /// (même rôle de réconciliation que `light_known_len`).
     decorate_known_len: usize,
     /// Décoration asynchrone : clés envoyées à l'`AsyncDecorator`, en attente
     /// de résultat. Évite d'envoyer deux fois le même chunk (et de courir deux
     /// décorations concurrentes sur la même région 3×3).
-    decorate_in_flight: HashSet<ChunkKey>,
+    decorate_in_flight: ChunkSet,
     /// Quand vrai, `update_around_player` ne décore plus sur le thread
     /// principal : les candidats sont pris par `take_decorate_ready` et
     /// exécutés hors frame par l'`AsyncDecorator`.
@@ -938,12 +951,12 @@ pub struct World {
     /// `sections_without_mesh_limited` les saute **sans verrou** : le balayage
     /// ne coûte plus O(colonnes chargées × verrou) à chaque frame, seulement
     /// les colonnes encore en cours de streaming.
-    pub(crate) mesh_complete_chunks: HashSet<ChunkKey>,
+    pub(crate) mesh_complete_chunks: ChunkSet,
     /// Sections déjà renvoyées par le balayage mais dont le mesh n'est pas
     /// encore stocké : évite de les redemander à chaque frame (elles
     /// consommeraient le budget de [`crate::world::streaming::MESH_REQUESTS_PER_FRAME`]).
     /// Retirées par [`World::store_section_mesh`] et au déchargement.
-    pub(crate) mesh_requested_sections: HashSet<SectionKey>,
+    pub(crate) mesh_requested_sections: SectionSet,
     /// Diagnostics (tests/mesures) : nombre de parcours complets de chunks.
     pub(crate) light_full_scans: u64,
     decorate_full_scans: u64,
@@ -1048,7 +1061,7 @@ pub struct World {
     /// Starts de village déjà mis en attente/instanciés (dédup reload/régén).
     village_starts_seen: HashSet<(i32, i32)>,
     /// Chunks dont les POI de village ont déjà été scannés (dédup).
-    village_chunks_scanned: HashSet<ChunkKey>,
+    village_chunks_scanned: ChunkSet,
 }
 
 /// Vrai si le chunk contient encore un `end_portal` ou `end_gateway` réel.
@@ -1114,15 +1127,15 @@ impl World {
             custom_dimension: false,
             java_world: None,
             chunks: ChunkMap::default(),
-            portal_chunks: HashSet::new(),
-            meshes: HashMap::new(),
-            mesh_revisions: HashMap::new(),
-            section_meshes: HashMap::new(),
-            section_mesh_revisions: HashMap::new(),
+            portal_chunks: ChunkSet::default(),
+            meshes: ChunkValueMap::default(),
+            mesh_revisions: ChunkValueMap::default(),
+            section_meshes: SectionValueMap::default(),
+            section_mesh_revisions: SectionValueMap::default(),
             section_mesh_generation: 0,
-            lod_revisions: HashMap::new(),
-            meshed_sections: HashSet::new(),
-            meshed_chunks: HashSet::new(),
+            lod_revisions: ChunkValueMap::default(),
+            meshed_sections: SectionSet::default(),
+            meshed_chunks: ChunkSet::default(),
             dirty_sections: SectionSet::default(),
             render_distance: RENDER_DISTANCE,
             stream_margin: 0,
@@ -1132,23 +1145,23 @@ impl World {
             world_preset: WorldPreset::Normal,
             next_mesh_revision: 0,
             edit_revision: Arc::new(AtomicU64::new(0)),
-            decorated: HashSet::new(),
-            carving_masks: HashMap::new(),
+            decorated: ChunkSet::default(),
+            carving_masks: ChunkValueMap::default(),
             fluid_dirty: Vec::new(),
             fluid_update_queue: Vec::new(),
             fluid_update_visited: HashSet::new(),
             neighbor_removed_frosted: HashSet::new(),
             light_dirty: false,
-            light_pending: HashSet::new(),
+            light_pending: ChunkSet::default(),
             light_scan_needed: false,
             light_known_len: 0,
-            decorate_candidates: HashSet::new(),
+            decorate_candidates: ChunkSet::default(),
             decorate_known_len: 0,
-            decorate_in_flight: HashSet::new(),
+            decorate_in_flight: ChunkSet::default(),
             async_decoration: false,
             orphan_meshes: 0,
-            mesh_complete_chunks: HashSet::new(),
-            mesh_requested_sections: HashSet::new(),
+            mesh_complete_chunks: ChunkSet::default(),
+            mesh_requested_sections: SectionSet::default(),
             light_full_scans: 0,
             decorate_full_scans: 0,
             chunk_sweeps: 0,
@@ -1251,7 +1264,7 @@ impl World {
             pending_structure_template_spawns: Vec::new(),
             pending_initial_mob_spawns: Vec::new(),
             village_starts_seen: HashSet::new(),
-            village_chunks_scanned: HashSet::new(),
+            village_chunks_scanned: ChunkSet::default(),
         }
     }
 
@@ -2398,7 +2411,7 @@ impl World {
                 })
                 .collect();
             if !loaded.is_empty() {
-                let loaded_keys: HashSet<ChunkKey> = loaded.iter().map(|(key, _)| *key).collect();
+                let loaded_keys: ChunkSet = loaded.iter().map(|(key, _)| *key).collect();
                 for (key, chunk) in loaded {
                     self.decorated.insert(key);
                     // Lumière Anvil présente = vérité ; absente = à calculer.
@@ -2702,7 +2715,7 @@ impl World {
         // Écritures de la passe, dédupliquées : lumière et drapeau « sale » sont
         // posés **une seule fois par chunk** après tous les groupes, au lieu
         // d'un verrouillage par job (les régions 3×3 se recouvrent largement).
-        let mut written_all: HashSet<ChunkKey> = HashSet::new();
+        let mut written_all: ChunkSet = ChunkSet::default();
         // Groupes modulo 3 : deux chunks d'un même groupe sont à ≥ 3 chunks de
         // distance, donc leurs régions 3×3 sont **disjointes** → décoration
         // parallèle sûre (aucun chunk écrit par deux décorateurs à la fois) et
@@ -4662,7 +4675,7 @@ pub struct AsyncMesher {
     receiver: std::sync::mpsc::Receiver<(SectionKey, GreedyMesh)>,
     // Clés demandées mais pas encore prises en charge par le coordinateur
     // (déduplication : une clé déjà en attente n'est pas renvoyée une 2e fois)
-    pending: Arc<Mutex<HashSet<SectionKey>>>,
+    pending: Arc<Mutex<SectionSet>>,
     // Nombre de chunks du lot en cours de maillage
     active: Arc<AtomicUsize>,
     // Nombre de chunks effectivement maillés depuis la création
@@ -4674,7 +4687,7 @@ impl AsyncMesher {
         let (tx, rx) = std::sync::mpsc::channel::<SectionKey>();
         let (result_tx, result_rx) = std::sync::mpsc::channel::<(SectionKey, GreedyMesh)>();
 
-        let pending: Arc<Mutex<HashSet<SectionKey>>> = Arc::new(Mutex::new(HashSet::new()));
+        let pending: Arc<Mutex<SectionSet>> = Arc::new(Mutex::new(SectionSet::default()));
         let active = Arc::new(AtomicUsize::new(0));
         let meshed = Arc::new(AtomicU64::new(0));
 
@@ -4705,7 +4718,7 @@ impl AsyncMesher {
                         Ok(g) => g,
                         Err(_) => break,
                     };
-                    let mut seen: HashSet<SectionKey> = HashSet::new();
+                    let mut seen: SectionSet = SectionSet::default();
                     for key in std::iter::once(first).chain(rx.try_iter()) {
                         if pending.remove(&key) && seen.insert(key) {
                             batch.push(key);
@@ -4743,8 +4756,8 @@ impl AsyncMesher {
                         Ok(w) => w,
                         Err(_) => break,
                     };
-                    let mut included: HashSet<SectionKey> = HashSet::new();
-                    let mut group_of: HashMap<ChunkKey, usize> = HashMap::new();
+                    let mut included: SectionSet = SectionSet::default();
+                    let mut group_of: ChunkValueMap<usize> = ChunkValueMap::default();
                     for key in &batch {
                         let chunk_key = key.chunk_key();
                         if let Some(arc) = world_lock.chunks.get(&chunk_key).cloned() {
@@ -6490,7 +6503,10 @@ mod tests {
             world.mesh_revisions.keys().copied().collect::<HashSet<_>>(),
             kept
         );
-        assert_eq!(world.decorated, kept);
+        assert_eq!(
+            world.decorated.iter().copied().collect::<HashSet<_>>(),
+            kept
+        );
         assert_eq!(
             world.carving_masks.keys().copied().collect::<HashSet<_>>(),
             kept

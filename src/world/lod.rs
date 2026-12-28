@@ -82,7 +82,7 @@ use crate::world::map::{calculate_rgb_color, map_color_of_state, Brightness};
 use crate::world::mesher::biome_color::{
     grass_color_of, water_color_of, ChunkBiomeTints,
 };
-use crate::world::world::{ChunkKey, World};
+use crate::world::world::{ChunkKey, ChunkValueMap, World};
 
 /// Profondeur de la jupe de bord d'une colonne LOD, en blocs.
 pub const LOD_SKIRT_DEPTH: f32 = 16.0;
@@ -1028,7 +1028,7 @@ struct LodStoreEntry {
 /// un worker) et peut l'invalider en changeant la révision. Quand le budget
 /// est dépassé, l'entrée la moins récemment utilisée est évincée.
 pub struct LodStore {
-    entries: HashMap<ChunkKey, LodStoreEntry>,
+    entries: ChunkValueMap<LodStoreEntry>,
     bytes: usize,
     budget_bytes: usize,
     clock: u64,
@@ -1046,7 +1046,7 @@ impl Default for LodStore {
 impl LodStore {
     pub fn new(budget_bytes: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: ChunkValueMap::default(),
             bytes: 0,
             budget_bytes,
             clock: 0,

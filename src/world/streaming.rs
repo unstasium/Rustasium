@@ -26,7 +26,7 @@
 // colonnes entièrement traitées sont mémorisées (`mesh_complete_chunks`) et
 // sautées sans verrou : le coût du balayage ne dépend plus du nombre de chunks
 // chargés mais des seules colonnes en cours de streaming.
-use super::world::{ChunkKey, World};
+use super::world::{ChunkKey, ChunkSet, World};
 use crate::world::chunk::Chunk;
 use crate::world::gen::carver::CarvingMask;
 use crate::world::gen::dimension::Dimension;
@@ -228,7 +228,7 @@ pub(crate) struct AsyncGenerator {
     /// blocs depuis `min_y` ; `None` = preset par défaut de `fill_flat_chunk`.
     flat_layers: Option<Arc<Vec<u16>>>,
     /// Clés demandées et pas encore revenues (déduplication + backpressure).
-    in_flight: HashSet<ChunkKey>,
+    in_flight: ChunkSet,
 }
 
 impl AsyncGenerator {
@@ -286,7 +286,7 @@ impl AsyncGenerator {
             dimension,
             superflat,
             flat_layers,
-            in_flight: HashSet::new(),
+            in_flight: ChunkSet::default(),
         }
     }
 

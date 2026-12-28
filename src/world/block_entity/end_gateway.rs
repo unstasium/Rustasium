@@ -74,7 +74,7 @@ use crate::world::gen::feature::end::{
 };
 use crate::world::gen::feature::Pos as GenPos;
 use crate::world::gen::rng::Rng;
-use crate::world::world::{ChunkKey, SectionKey, World, SECTION_COUNT};
+use crate::world::world::{ChunkKey, ChunkValueMap, SectionKey, World, SECTION_COUNT};
 
 /// `TheEndGatewayBlockEntity.SPAWN_TIME` : durée de l'animation de spawn (200
 /// ticks).
@@ -688,7 +688,7 @@ struct WorldEndGatewayLevel<'a> {
     world: RefCell<&'a mut World>,
     dim: Dimension,
     /// Snapshot des états d'un chunk : `[(y * 16 + z) * 16 + x]`, y local.
-    snapshots: RefCell<HashMap<ChunkKey, Vec<u16>>>,
+    snapshots: RefCell<ChunkValueMap<Vec<u16>>>,
 }
 
 impl<'a> WorldEndGatewayLevel<'a> {
@@ -697,7 +697,7 @@ impl<'a> WorldEndGatewayLevel<'a> {
         Self {
             world: RefCell::new(world),
             dim,
-            snapshots: RefCell::new(HashMap::new()),
+            snapshots: RefCell::new(ChunkValueMap::default()),
         }
     }
 

@@ -8,6 +8,7 @@ use crate::world::mesher::{GreedyMesh, GreedyMesher, GreedyVertex};
 use crate::world::world::{NeighborBorders, SectionKey, World};
 use cgmath::Matrix4;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use wgpu::util::DeviceExt;
 
 /// Plage verticale de l'AABB d'un chunk. Le monde vanilla s'étend de -64 à 319
@@ -3387,13 +3388,14 @@ fn mix(h: &mut u64, x: u64) {
 /// **O(log n)** au lieu d'un parcours complet par clé en attente. Une clé sans
 /// mesh (`revisions` absent) n'est jamais « à jour » (elle doit sortir de la
 /// file).
-pub(crate) fn pending_upload_is_current<K>(
+pub(crate) fn pending_upload_is_current<K, S>(
     existing_sorted: &[(K, u64)],
-    revisions: &HashMap<K, u64>,
+    revisions: &HashMap<K, u64, S>,
     key: &K,
 ) -> bool
 where
     K: Copy + Ord + std::hash::Hash + Eq,
+    S: BuildHasher,
 {
     let Some(&revision) = revisions.get(key) else {
         return false;
@@ -3415,12 +3417,13 @@ where
 /// - `add`    : chunks présents dans `revisions` mais absents des buffers ;
 /// - `update` : chunks présents des deux côtés avec une révision différente ;
 /// - `remove` : chunks uploadés qui n'ont plus de mesh (déchargés ou supprimés).
-pub(crate) fn plan_chunk_sync<K>(
-    revisions: &HashMap<K, u64>,
+pub(crate) fn plan_chunk_sync<K, S>(
+    revisions: &HashMap<K, u64, S>,
     existing: &[(K, u64)],
 ) -> (Vec<K>, Vec<K>, Vec<K>)
 where
     K: Copy + Ord + std::hash::Hash + Eq,
+    S: BuildHasher,
 {
     let mut add = Vec::new();
     let mut update = Vec::new();
@@ -3432,14 +3435,15 @@ where
 /// Variante sans allocation de [`plan_chunk_sync`] : vide puis remplit les
 /// trois tampons fournis (réutilisés par `Renderer::sync_chunk_meshes` à
 /// chaque frame de streaming).
-pub(crate) fn plan_chunk_sync_into<K>(
-    revisions: &HashMap<K, u64>,
+pub(crate) fn plan_chunk_sync_into<K, S>(
+    revisions: &HashMap<K, u64, S>,
     existing: &[(K, u64)],
     add: &mut Vec<K>,
     update: &mut Vec<K>,
     remove: &mut Vec<K>,
 ) where
     K: Copy + Ord + std::hash::Hash + Eq,
+    S: BuildHasher,
 {
     add.clear();
     update.clear();
@@ -4569,17 +4573,22 @@ mod translucent_sort_tests {
 
     /// Mesure reproductible de `plan_chunk_sync` (allocations) contre
     /// `plan_chunk_sync_into` (tampons réutilisés) sur 4 000 sections avec
-    /// 32 modifications par frame. Ignoré par défaut.
+    /// 32 modifications par frame, et comparaison du hachage par défaut
+    /// (SipHash) contre `ChunkHasher` (type `SectionValueMap` du `World`).
+    /// Ignoré par défaut.
     #[test]
     #[ignore]
     fn bench_plan_chunk_sync_4000() {
         use super::{plan_chunk_sync, plan_chunk_sync_into, SectionKey};
+        use crate::world::world::SectionValueMap;
         use std::collections::HashMap;
         let mut revisions: HashMap<SectionKey, u64> = HashMap::new();
+        let mut fast_revisions: SectionValueMap<u64> = SectionValueMap::default();
         let mut existing: Vec<(SectionKey, u64)> = Vec::new();
         for i in 0..4000i32 {
             let key = SectionKey::at(i % 40, i / 40, 0);
             revisions.insert(key, 1);
+            fast_revisions.insert(key, 1);
             existing.push((key, 1));
         }
         existing.sort_unstable_by_key(|&(k, _)| k);
@@ -4590,14 +4599,17 @@ mod translucent_sort_tests {
         for i in 0..32 {
             let key = SectionKey::at(i, 0, 0);
             revisions.insert(key, 2);
+            fast_revisions.insert(key, 2);
         }
         for i in 0..8 {
             let key = SectionKey::at(i, 90, 0);
             revisions.remove(&key);
+            fast_revisions.remove(&key);
         }
         for i in 0..8 {
             let key = SectionKey::at(200 + i, 100, 0);
             revisions.insert(key, 1);
+            fast_revisions.insert(key, 1);
         }
         let rounds = 200;
         let start = std::time::Instant::now();
@@ -4615,14 +4627,32 @@ mod translucent_sort_tests {
             }
             best = best.min(start.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
         }
+        let mut best_fast = f64::INFINITY;
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                plan_chunk_sync_into(
+                    &fast_revisions,
+                    &existing,
+                    &mut add,
+                    &mut update,
+                    &mut remove,
+                );
+                std::hint::black_box((&add, &update, &remove));
+            }
+            best_fast =
+                best_fast.min(start.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
+        }
         assert_eq!(add.len(), 8);
         assert_eq!(update.len(), 32);
         assert_eq!(remove.len(), 8);
         println!(
-            "bench_plan_chunk_sync_4000 : avec allocation {:.3} ms → tampons réutilisés {:.3} ms (×{:.2})",
+            "bench_plan_chunk_sync_4000 : avec allocation {:.3} ms → tampons réutilisés SipHash {:.3} ms (×{:.2}) ; ChunkHasher {:.3} ms (×{:.2} vs SipHash)",
             old_ms,
             best,
-            old_ms / best
+            old_ms / best,
+            best_fast,
+            best / best_fast
         );
     }
 }
