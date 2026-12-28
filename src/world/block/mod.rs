@@ -22,8 +22,8 @@
 //                     bouteilles, seaux, pluie 5 %, sortie analogique) ;
 //   - `copper`      : oxydation du cuivre (`WeatheringCopper` /
 //                     `ChangeOverTimeBlock`) ;
-//   - `waterlog`    : rétention de `waterlogged` (le moteur de fluides ne
-//                     simule pas encore les blocs waterloggés) ;
+//   - `waterlog`    : rétention de `waterlogged` (état `waterlogged=true`
+//                     exposé comme source d'eau par le moteur de fluides) ;
 //   - `amethyst`    : `budding_amethyst` (croissance des cristaux, support) ;
 //   - `dripstone`   : `pointed_dripstone` (croissance, fusion, chute, fluide
 //                     vers chaudron/argile, dégâts de stalagmite) ;

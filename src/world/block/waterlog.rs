@@ -22,10 +22,11 @@
 //     [`on_water_removed`] ; casser/remplacer le bloc hôte retire l'eau avec
 //     l'état.
 //
-// Écarts documentés : les collisions, la nage et la luminosité d'un bloc
-// waterloggé restent celles du bloc hôte (pas d'AABB de fluide) ; la sauvegarde
-// n'est pas modifiée — `waterlogged` est une propriété d'état déjà sérialisée
-// par le registre existant.
+// Écarts documentés : collisions et luminosité d'un bloc waterloggé restent
+// celles du bloc hôte (Vanilla n'ajoute pas d'AABB de collision pour le
+// fluide) ; la nage/le souffle consultent `fluid_of_state_or_waterlogged`
+// (`physics::player`, `Breath`). La sauvegarde n'est pas modifiée —
+// `waterlogged` est une propriété d'état déjà sérialisée par le registre.
 use crate::world::block::{block_of_state, edit_world, is_installed, property, state_with_over};
 use crate::world::tick::Pos;
 use crate::world::world::{ChunkKey, World};

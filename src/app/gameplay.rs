@@ -17638,6 +17638,17 @@ impl App {
             // `placeFood` réussi.
             crate::statistics::stats()
                 .add_interaction(crate::statistics::Interaction::Campfire);
+            // `CampfireBlockEntity.placeFood` : `gameEvent(BLOCK_CHANGE, pos,
+            // Context.of(entity, state))` après avoir posé l'aliment.
+            crate::world::game_event::emit(
+                world,
+                crate::world::game_event::GameEvent::BlockChange,
+                [bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5],
+                crate::world::game_event::GameEventContext::new(
+                    self.player.map(|p| p.sneaking).unwrap_or(false),
+                    Some(state),
+                ),
+            );
             if !self.game_mode.is_creative_like() {
                 self.inventory.consume_held();
             }
@@ -21277,6 +21288,18 @@ mod tests {
             assert!(app.use_block(&mut w, &hit), "aliment cookable : consommé");
         }
         assert_eq!(app.inventory.slots[0].count, 1, "1 bœuf consommé");
+        {
+            let w = world_arc.lock().unwrap();
+            assert!(
+                w.vibration_log.iter().any(|(_, ev, src)| {
+                    *ev == crate::world::game_event::GameEvent::BlockChange
+                        && src[0].floor() as i32 == 6
+                        && src[1].floor() as i32 == 90
+                        && src[2].floor() as i32 == 2
+                }),
+                "CampfireBlockEntity.placeFood émet GameEvent.BLOCK_CHANGE"
+            );
+        }
         match crate::world::block_entity::get((6, 90, 2)) {
             Some(crate::world::block_entity::BlockEntity::Campfire(c)) => {
                 assert_eq!(c.slots[0].id, beef);

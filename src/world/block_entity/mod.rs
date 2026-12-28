@@ -535,7 +535,7 @@ impl BlockEntity {
         &mut self,
         pos: Pos,
         neighbors: &mut HashMap<Pos, BlockEntity>,
-        world: Option<&mut crate::world::world::World>,
+        mut world: Option<&mut crate::world::world::World>,
         items: Option<&mut Vec<crate::entity::ItemEntity>>,
         carts: Option<&mut Vec<crate::world::vehicle::Minecart>>,
     ) {
@@ -553,7 +553,33 @@ impl BlockEntity {
                 let player = spawner::player_position();
                 spawner::with_rng(|rng| s.tick(pos, player, rng));
             }
-            BlockEntity::Campfire(c) => c.tick(pos),
+            BlockEntity::Campfire(c) => {
+                let cooked = c.tick(pos);
+                if cooked > 0 {
+                    if let Some(w) = world.as_deref_mut() {
+                        let state = w.get_state_world(pos.0, pos.1, pos.2);
+                        // `GameEvent.Context.of(state)` : aucun sourceEntity,
+                        // état du feu de camp affecté (sendBlockUpdated +
+                        // gameEvent BLOCK_CHANGE dans `cookTick` Vanilla).
+                        let center = [
+                            pos.0 as f64 + 0.5,
+                            pos.1 as f64 + 0.5,
+                            pos.2 as f64 + 0.5,
+                        ];
+                        for _ in 0..cooked {
+                            crate::world::game_event::emit(
+                                w,
+                                crate::world::game_event::GameEvent::BlockChange,
+                                center,
+                                crate::world::game_event::GameEventContext::new(
+                                    false,
+                                    Some(state),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
             BlockEntity::Dispenser(d) => d.tick(),
             // `BeaconBlockEntity.tick` a besoin du monde (pyramide, faisceau,
             // joueurs) : la partie monde est dans `App::tick_beacons` ; ici on

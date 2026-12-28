@@ -65,8 +65,13 @@
 // feu rallume un feu de camp éteint non waterloggé ([`on_projectile_hit`],
 // appelé par `app::mobs::update_projectiles` sur l'impact bloc).
 //
-// Non portés (documentés) : statistique `Stats.INTERACT_WITH_CAMPFIRE`
-// (l.73) ; le game event de `placeFood` ; `ThrownPotion.dowseFire` est porté
+// Événements de jeu : `placeFood` et chaque aliment cuit émettent
+// `GameEvent.BLOCK_CHANGE` (Vanilla `CampfireBlockEntity.placeFood` l.159 et
+// `cookTick` l.57) — le premier par `App::use_campfire`, le second par
+// `BlockEntity::tick_with_world_items_carts` (contexte sans entité, état du
+// feu de camp comme `Context.of(state)`). La statistique
+// `Stats.INTERACT_WITH_CAMPFIRE` est incrémentée par `App::use_campfire` après
+// un `placeFood` réussi (l.73). `ThrownPotion.dowseFire` est porté
 // par `app::mobs::douse_fire_at` (feu, bougies, feux de camp). Les sons
 // `block.campfire.dowse` et `block.campfire.light` **n'existent pas** en
 // 1.20.1 (seul `block.campfire.crackle` est enregistré,
@@ -205,18 +210,23 @@ impl CampfireState {
     }
 
     /// Un tick serveur (`getTicker` : `cookTick` si `LIT`, sinon
-    /// `cooldownTick`).
-    pub fn tick(&mut self, _pos: Pos) {
+    /// `cooldownTick`). Retourne le nombre d'aliments arrivés à cuisson ce
+    /// tick : l'appelant émet un `GameEvent.BLOCK_CHANGE` par aliment cuit
+    /// (`CampfireBlockEntity.cookTick` l.57).
+    pub fn tick(&mut self, _pos: Pos) -> usize {
         if self.lit {
-            self.cook_tick();
+            self.cook_tick()
         } else {
             self.cooldown_tick();
+            0
         }
     }
 
     /// `CampfireBlockEntity.cookTick` : incrémente puis, à échéance, met le
     /// résultat en file de drop (`Containers.dropItemStack`) et vide le slot.
-    fn cook_tick(&mut self) {
+    /// Renvoie le nombre de slots terminés ce tick.
+    fn cook_tick(&mut self) -> usize {
+        let mut cooked = 0usize;
         for i in 0..CAMPFIRE_SLOTS {
             if self.slots[i].is_empty() {
                 continue;
@@ -231,8 +241,10 @@ impl CampfireState {
                     self.pending_drops.push(result);
                 }
                 self.slots[i] = ItemStack::EMPTY;
+                cooked += 1;
             }
         }
+        cooked
     }
 
     /// `CampfireBlockEntity.cooldownTick` : `clamp(progress − 2, 0, time)`,
@@ -1168,6 +1180,52 @@ mod tests {
         let wet = state_with_over(dry_unlit, &[("waterlogged", "true")]).unwrap();
         world.set_state_world(pos.0, pos.1, pos.2, wet);
         assert!(!on_projectile_hit(&mut world, pos, true, true));
+        crate::world::block_entity::forget(pos);
+    }
+    /// `CampfireBlockEntity.cookTick` : `tick` retourne le nombre d'aliments
+    /// terminés (0 avant échéance, 1 par slot cuit) ; avec le monde,
+    /// `tick_all_with_world` émet un `GameEvent.BLOCK_CHANGE` par aliment cuit.
+    #[test]
+    fn cuisson_retourne_le_nombre_cuit_et_emet_block_change() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        let pos = (11, 300, 11);
+        let mut state = CampfireState::new(true);
+        assert_eq!(state.tick(pos), 0, "rien sans aliment");
+        assert!(state.place_food(item("beef", 1), 2));
+        assert_eq!(state.tick(pos), 0, "progression 1/2");
+        assert_eq!(state.tick(pos), 1, "aliment cuit au 2e tick");
+        assert_eq!(state.tick(pos), 0, "slot vide ensuite");
+
+        // Même chose via le tick avec monde : événement BLOCK_CHANGE (fréquence
+        // 11, vibration journalisée) au centre du feu de camp.
+        let mut world = empty_world(29);
+        let campfire = campfire_block_id().unwrap();
+        world.set_block_world(pos.0, pos.1, pos.2, campfire);
+        let mut state = CampfireState::new(true);
+        assert!(state.place_food(item("porkchop", 1), 1));
+        crate::world::block_entity::store(
+            pos,
+            crate::world::block_entity::BlockEntity::Campfire(state),
+        );
+        world.vibration_log.clear();
+        crate::world::block_entity::tick_all_with_world(&mut world);
+        let events: Vec<_> = world
+            .vibration_log
+            .iter()
+            .filter(|(_, ev, src)| {
+                *ev == crate::world::game_event::GameEvent::BlockChange
+                    && src[0].floor() as i32 == pos.0
+                    && src[1].floor() as i32 == pos.1
+                    && src[2].floor() as i32 == pos.2
+            })
+            .collect();
+        assert_eq!(events.len(), 1, "un BLOCK_CHANGE par aliment cuit");
+        let dropped: Vec<_> = crate::world::block_entity::drain_campfire_drops()
+            .into_iter()
+            .filter(|(p, _)| *p == pos)
+            .collect();
+        assert_eq!(dropped.len(), 1, "porc cuit déposé");
         crate::world::block_entity::forget(pos);
     }
 }

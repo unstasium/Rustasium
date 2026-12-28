@@ -3123,6 +3123,7 @@ impl App {
             let mut target_hits: Vec<
                 crate::world::projectile_hit::ProjectileTargetHit,
             > = Vec::new();
+            let mut bell_ring_stats = 0usize;
             let mut hit_rng = self.rng;
             if let Ok(mut world) = world_arc.lock() {
                 for (hit, owner_player, owner) in block_impacts {
@@ -3180,9 +3181,18 @@ impl App {
                     if let Some(target) = outcome.target_hit {
                         target_hits.push(target);
                     }
+                    // `BellBlock.onProjectileHit` → `onHit(..., player, true)` :
+                    // `Stats.BELL_RING` seulement si le propriétaire est un
+                    // joueur (`entity instanceof Player`).
+                    if owner_player {
+                        bell_ring_stats += outcome.bell_rings.len();
+                    }
                 }
             }
             self.rng = hit_rng;
+            for _ in 0..bell_ring_stats {
+                crate::statistics::stats().add_bell_ring();
+            }
             for (x, _, z) in changed_positions {
                 self.request_remesh(x, z);
             }
@@ -16357,6 +16367,7 @@ mod tests {
                 .unwrap(),
             );
         }
+        let bell_ring_before = crate::statistics::stats().bell_ring;
         let mut rng = 97u32;
         let mut make_arrow = |pos: Vector3<f32>, vel: Vector3<f32>, dir: Vector3<f32>| {
             let mut a = projectile::Projectile::arrow_from_player(
@@ -16409,6 +16420,11 @@ mod tests {
             );
             assert_eq!(w.take_bell_events(), vec![(14, y, 8)], "cloche sonnée");
         }
+        assert_eq!(
+            crate::statistics::stats().bell_ring,
+            bell_ring_before + 1,
+            "BellBlock.onProjectileHit : Stats.BELL_RING pour un projectile joueur"
+        );
         projectile::clear_projectiles();
     }
 

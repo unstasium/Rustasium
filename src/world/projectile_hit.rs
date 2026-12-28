@@ -30,9 +30,9 @@
 //     `TargetBlockHit` pour l'advancement `target_hit`/`bullseye`.
 //
 // Écarts documentés :
-//   - les statistiques `Stats.TARGET_HIT` / `Stats.BELL_RING` ne sont pas
-//     incrémentées (le compteur `StatsCounter` complet n'est pas modélisé
-//     côté moteur, cf. `statistics.rs`) ;
+//   - `Stats.TARGET_HIT` et `Stats.BELL_RING` sont incrémentées par
+//     `app::mobs::update_projectiles` (propriétaire joueur seulement pour la
+//     cloche, comme `BellBlock.onHit`) ;
 //   - `Block.pushEntitiesUp`/particules de `destroyBlock` sont laissés à
 //     l'application (elle joue le son de casse et les particules pour les
 //     blocs de `destroyed`) ;

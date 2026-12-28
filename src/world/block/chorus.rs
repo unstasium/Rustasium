@@ -26,12 +26,13 @@
 //     quand le support est perdu (`scheduled_tick` → air, sans drops, comme
 //     les autres hooks `updateShape`/`tick` du moteur).
 //
-// Écarts documentés : `ChorusFlowerBlock.onProjectileHit` (destruction par
-// projectile `IMPACT_PROJECTILES`) et les drops à la destruction ne sont pas
-// câblés ici ; `levelEvent` 1033/1034 n'a pas de canal générique dans le
-// moteur, les sons sont donc directement mis en file dans
-// `World::pending_block_sounds` (volume/pitch 1,0,0 comme
-// `ClientLevel.levelEvent`).
+// `ChorusFlowerBlock.onProjectileHit` (projectile du tag
+// `#impact_projectiles` + `mayInteract`) est porté par
+// `world::projectile_hit` ; les drops à la destruction sont émis par
+// l'application (`spawn_drops_state` sur les blocs détruits). `levelEvent`
+// 1033/1034 n'a pas de canal générique dans le moteur, les sons sont donc
+// directement mis en file dans `World::pending_block_sounds` (volume/pitch
+// 1,0,0 comme `ClientLevel.levelEvent`).
 
 use crate::entity::rand_int;
 use crate::world::block::{

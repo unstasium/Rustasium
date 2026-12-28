@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Gameplay : événements `BLOCK_CHANGE` du feu de camp et statistique de cloche par projectile
+- **`world/block_entity/campfire.rs` / `world/block_entity/mod.rs`** :
+  `CampfireState::tick` renvoie le nombre d'aliments terminés ce tick ;
+  `tick_with_world_items_carts` émet un `GameEvent.BLOCK_CHANGE` par aliment
+  cuit (`CampfireBlockEntity.cookTick`, l.57, contexte `Context.of(state)`
+  sans entité) — les capteurs/hurleurs sculk et le journal de vibrations le
+  reçoivent désormais.
+- **`app/gameplay.rs`** : `use_campfire` émet `GameEvent.BLOCK_CHANGE` après un
+  `placeFood` réussi (`CampfireBlockEntity.placeFood`, l.159). L'en-tête du
+  module et celui de `waterlog`/`chorus` sont alignés sur le code réel.
+- **`app/mobs.rs`** : un impact de projectile sur une cloche incrémente
+  `Stats.BELL_RING` seulement si le projectile appartient au joueur
+  (`BellBlock.onProjectileHit` → `onHit(..., player, true)`) ; les effets
+  différés de `world::projectile_hit` (`bell_rings`, `target_hit`) sont
+  consommés de bout en bout.
+- **Tests** : nouveau
+  `cuisson_retourne_le_nombre_cuit_et_emet_block_change` (retour de `tick`,
+  événement BLOCK_CHANGE journalisé, drop cuit) ; assertions ajoutées à
+  `feu_de_camp_pose_eteint_et_rallume` (vibration `BLOCK_CHANGE`) et
+  `projectile_impact_cible_bougie_et_cloche_dans_update_projectiles`
+  (`bell_ring` +1). Modules : campfire 26, projectile_hit 8, gameplay/mobs
+  ciblés verts.
+
 ### Moteur random ticks : pré-filtre de palette mémorisé et tampons réutilisés
 - **`world/chunk.rs`** : nouveau cache par chunk du pré-filtre `maybeHas`
   (`has_random_tick_candidates`, bits connus/trouvés par slot, invalidé dès que
