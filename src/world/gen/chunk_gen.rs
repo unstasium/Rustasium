@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde_json::Value;
 
@@ -567,9 +567,11 @@ impl Heightmaps {
 }
 
 /// Nombre maximal de colonnes de biomes quart gardées en cache. Une colonne
-/// Overworld = 96 `BiomeId` (≈ 200 octets) ; 16 384 colonnes ≈ 3 Mio. Le cache
-/// est un simple accélérateur : le vider ne change aucun résultat.
-const BIOME_COLUMN_CACHE_MAX: usize = 16_384;
+/// Overworld = 96 `BiomeId` (≈ 200 octets) ; 131 072 colonnes ≈ 31 Mio, soit la
+/// totalité des colonnes d'un préchargement au rayon maximal (40 chunks :
+/// 81×81 chunks × 4×4 colonnes quart = 104 976 colonnes). Le cache est un
+/// simple accélérateur : le vider ne change aucun résultat.
+const BIOME_COLUMN_CACHE_MAX: usize = 131_072;
 
 /// Cache partagé des colonnes de biomes quart (`region_biomes`). La clé porte
 /// le **type de source** (`BiomeSource::cache_tag` : multi-noise, End ou biome
@@ -578,19 +580,26 @@ const BIOME_COLUMN_CACHE_MAX: usize = 16_384;
 /// distinct, donc des colonnes de biomes différentes) pour qu'un changement de
 /// source/preset sur une même graine ne relise pas une colonne d'un autre
 /// générateur.
+///
+/// `RwLock` et non `Mutex` : les lectures (très majoritaires : les neuf passes
+/// de décoration par module 3 relisent les mêmes colonnes) sont concurrentes
+/// entre workers rayon ; seules les insertions prennent le verrou exclusif.
+/// Avec l'ancien `Mutex` et une capacité de 16 384 colonnes, le cache était
+/// vidé plusieurs fois par préchargement et chaque lecture sérialisait les 32
+/// workers (≈ 3× moins de parallélisme mesuré sur le préchargement rayon 32).
 fn biome_column_cache(
-) -> &'static Mutex<HashMap<(Dimension, i64, WorldPreset, u16, i32, i32), Arc<Vec<BiomeId>>>> {
+) -> &'static RwLock<HashMap<(Dimension, i64, WorldPreset, u16, i32, i32), Arc<Vec<BiomeId>>>> {
     static CACHE: OnceLock<
-        Mutex<HashMap<(Dimension, i64, WorldPreset, u16, i32, i32), Arc<Vec<BiomeId>>>>,
+        RwLock<HashMap<(Dimension, i64, WorldPreset, u16, i32, i32), Arc<Vec<BiomeId>>>>,
     > = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 /// Vide le cache de colonnes de biomes (tests : vérifie qu'un vidage — la
 /// seule éviction possible — ne change aucun résultat).
 #[cfg(test)]
 pub(crate) fn clear_biome_column_cache() {
-    if let Ok(mut cache) = biome_column_cache().lock() {
+    if let Ok(mut cache) = biome_column_cache().write() {
         cache.clear();
     }
 }
@@ -1702,7 +1711,7 @@ impl OverworldGenerator {
             quart_x,
             quart_z,
         );
-        if let Ok(cache) = biome_column_cache().lock() {
+        if let Ok(cache) = biome_column_cache().read() {
             if let Some(column) = cache.get(&key) {
                 return column.clone();
             }
@@ -1753,7 +1762,13 @@ impl OverworldGenerator {
             }
         }
         let column = Arc::new(column);
-        if let Ok(mut cache) = biome_column_cache().lock() {
+        if let Ok(mut cache) = biome_column_cache().write() {
+            if let Some(existing) = cache.get(&key) {
+                // Un autre worker a calculé la même colonne entre-temps :
+                // on garde la sienne (résultat identique) pour éviter
+                // d'écraser une entrée partagée.
+                return existing.clone();
+            }
             if cache.len() >= BIOME_COLUMN_CACHE_MAX {
                 cache.clear();
             }
