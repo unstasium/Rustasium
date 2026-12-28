@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+### Tests : difficulté normale dans deux tests d'import Java
+- **`app/java_import.rs`** : `mort_mob_importe_droppe_equipement_avec_tag` et
+  `nouveau_mob_java_recu_uuid_et_exporte` fixent `worlds.difficulty = 2` :
+  depuis le port de `Mob.checkDespawn`, la difficulté Paix par défaut de
+  `App::new` purgéait le zombie mort ou vivant avant l'assertion (comportement
+  Vanilla). Aucun changement du comportement moteur.
+
 ### Moteur mesher asynchrone : sections groupées par fenêtre de runs (×2,2)
 - **`world/mesher/mod.rs`** : nouveau `GreedyMesher::mesh_window_with_borders`
   qui maille une fenêtre alignée de `RUN_SECTIONS` (4 sections / 64 blocs) en
