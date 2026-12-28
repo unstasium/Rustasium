@@ -562,6 +562,12 @@ pub struct Renderer {
     // Empreinte (FNV-1a) de la dernière liste d'items uploadée : évite les
     // reconstructions/uploads inutiles quand rien n'a bougé.
     item_fingerprint: u64,
+    /// Tampons réutilisés de la géométrie des items au sol (sommets/indices
+    /// et reflet), capacité conservée d'une mise à jour à l'autre.
+    item_vertex_scratch: Vec<crate::world::mesher::GreedyVertex>,
+    item_index_scratch: Vec<u32>,
+    item_glint_vertex_scratch: Vec<crate::render::entity::glint::GlintVertex>,
+    item_glint_index_scratch: Vec<u32>,
     /// Reflet d'enchantement (`RenderType.glint*`) : seconde passe additive
     /// des items au sol et de l'armure enchantée.
     glint: crate::render::entity::glint::GlintRenderer,
@@ -1241,6 +1247,10 @@ impl Renderer {
             item_index_capacity: 384,
             item_index_count: 0,
             item_fingerprint: 0,
+            item_vertex_scratch: Vec::new(),
+            item_index_scratch: Vec::new(),
+            item_glint_vertex_scratch: Vec::new(),
+            item_glint_index_scratch: Vec::new(),
             glint,
             glint_strength: crate::render::entity::glint::GLINT_STRENGTH_DEFAULT,
             glint_speed: crate::render::entity::glint::GLINT_SPEED_DEFAULT,

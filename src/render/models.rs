@@ -2068,6 +2068,25 @@ pub fn build_item_vertices_lit(
 ) -> (Vec<GreedyVertex>, Vec<u32>) {
     let mut verts: Vec<GreedyVertex> = Vec::with_capacity(items.len() * 24);
     let mut idx: Vec<u32> = Vec::with_capacity(items.len() * 36);
+    build_item_vertices_lit_into(items, partial, lookup, origin, lights, &mut verts, &mut idx);
+    (verts, idx)
+}
+
+/// Variante de [`build_item_vertices_lit`] écrivant dans deux tampons fournis
+/// (vidés d'abord, capacité conservée) : aucun `Vec` alloué par frame pour les
+/// piles d'items au sol quand l'appelant (`Renderer::set_items_lit`) réutilise
+/// ses tampons.
+pub fn build_item_vertices_lit_into(
+    items: &[crate::entity::ItemEntity],
+    partial: f32,
+    lookup: &dyn Fn(&str) -> Option<crate::render::atlas_dynamic::UvRect>,
+    origin: [f32; 3],
+    lights: &[u8],
+    verts: &mut Vec<GreedyVertex>,
+    idx: &mut Vec<u32>,
+) {
+    verts.clear();
+    idx.clear();
 
     for (index, it) in items.iter().enumerate() {
         // Les positions sont packées sur 9 bits (1/16 bloc) autour d'une
@@ -2108,7 +2127,6 @@ pub fn build_item_vertices_lit(
             idx.push(base + i);
         }
     }
-    (verts, idx)
 }
 
 /// Géométrie de **reflet d'enchantement** des piles d'items au sol.
@@ -2129,13 +2147,31 @@ pub fn build_item_glint_vertices_lit(
     glint_uv: Option<crate::render::atlas_dynamic::UvRect>,
     origin: [f32; 3],
 ) -> (Vec<crate::render::entity::glint::GlintVertex>, Vec<u32>) {
+    let mut verts = Vec::new();
+    let mut idx = Vec::new();
+    build_item_glint_vertices_lit_into(items, partial, lookup, glint_uv, origin, &mut verts, &mut idx);
+    (verts, idx)
+}
+
+/// Variante de [`build_item_glint_vertices_lit`] écrivant dans deux tampons
+/// fournis (vidés d'abord, capacité conservée) : aucun `Vec` alloué par frame
+/// pour la passe de reflet des items au sol.
+pub fn build_item_glint_vertices_lit_into(
+    items: &[crate::entity::ItemEntity],
+    partial: f32,
+    lookup: &dyn Fn(&str) -> Option<crate::render::atlas_dynamic::UvRect>,
+    glint_uv: Option<crate::render::atlas_dynamic::UvRect>,
+    origin: [f32; 3],
+    verts: &mut Vec<crate::render::entity::glint::GlintVertex>,
+    idx: &mut Vec<u32>,
+) {
     use crate::render::entity::glint::{is_foil, GlintKind, GlintVertex};
     use crate::world::mesher::greedy::register_atlas_layer;
 
-    let mut verts: Vec<GlintVertex> = Vec::new();
-    let mut idx: Vec<u32> = Vec::new();
+    verts.clear();
+    idx.clear();
     let Some(uv) = glint_uv else {
-        return (verts, idx);
+        return;
     };
     let layer = register_atlas_layer(
         crate::render::entity::glint::GLINT_ATLAS_ID,
@@ -2175,7 +2211,6 @@ pub fn build_item_glint_vertices_lit(
             idx.push(base + i);
         }
     }
-    (verts, idx)
 }
 
 #[cfg(test)]
@@ -4107,6 +4142,7 @@ mod cape_elytra_tests {
         // le perroquet reste sous la ligne d'épaule du joueur accroupi.
         assert!(crouch_delta.is_finite());
         assert!(crouched.sneaking && !left_c.sneaking);
+
         // Pas de couche en vue 1ʳᵉ personne.
         let fp = PlayerRenderData {
             first_person: true,
@@ -4114,5 +4150,191 @@ mod cape_elytra_tests {
             ..PlayerRenderData::default()
         };
         assert!(player_shoulder_parrot_layers(&fp).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod items_into_tests {
+    use super::*;
+    use crate::render::atlas_dynamic::UvRect;
+
+    /// Les variantes `_into` des builders d'items au sol écrivent exactement
+    /// la même géométrie (sommets, indices, reflet) que les builders
+    /// allouants et conservent la capacité de leurs tampons d'un appel à
+    /// l'autre (aucune réallocation après le premier passage).
+    #[test]
+    fn items_into_equivaut_aux_builders_et_reutilise_les_tampons() {
+        assert!(crate::minecraft_data::init());
+        let coal = crate::minecraft_data::item_id_by_name("coal").unwrap() as u16;
+        let coal_block = crate::minecraft_data::id_by_name("coal_block").unwrap();
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let stone_item = crate::minecraft_data::item_id_by_name("stone").unwrap() as u16;
+        let uv = UvRect::new(0, 0, 16, 16, 4096, 4096);
+        let lookup = |name: &str| {
+            if name.starts_with("minecraft_textures_item_")
+                || name.starts_with("minecraft_textures_block_")
+                || name == crate::render::entity::glint::GLINT_ITEM_TEXTURE
+            {
+                Some(uv)
+            } else {
+                None
+            }
+        };
+        let mut rng = 7u32;
+        let mut items: Vec<_> = (0..12)
+            .map(|i| {
+                crate::entity::ItemEntity::spawn_item(
+                    if i % 2 == 0 { coal } else { stone_item },
+                    if i % 2 == 0 { coal_block } else { stone },
+                    1,
+                    i % 5 - 2,
+                    0,
+                    i / 5,
+                    &mut rng,
+                )
+            })
+            .collect();
+        let mut meta = crate::minecraft_data::ItemMeta::default();
+        assert!(meta.add("sharpness", 2));
+        for (i, it) in items.iter_mut().enumerate() {
+            if i % 3 == 0 {
+                it.meta = Some(meta.clone());
+            }
+        }
+        let lights: Vec<u8> = (0..items.len() as u8).collect();
+        let (v_ref, i_ref) = build_item_vertices_lit(&items, 0.5, &lookup, [0.0; 3], &lights);
+        let (gv_ref, gi_ref) =
+            build_item_glint_vertices_lit(&items, 0.5, &lookup, Some(uv), [0.0; 3]);
+
+        let mut v = Vec::new();
+        let mut i = Vec::new();
+        let mut gv = Vec::new();
+        let mut gi = Vec::new();
+        build_item_vertices_lit_into(&items, 0.5, &lookup, [0.0; 3], &lights, &mut v, &mut i);
+        build_item_glint_vertices_lit_into(
+            &items,
+            0.5,
+            &lookup,
+            Some(uv),
+            [0.0; 3],
+            &mut gv,
+            &mut gi,
+        );
+        assert_eq!(v, v_ref, "sommets identiques");
+        assert_eq!(i, i_ref, "indices identiques");
+        assert_eq!(gv.len(), gv_ref.len());
+        assert_eq!(gi, gi_ref);
+        for (a, b) in gv.iter().zip(gv_ref.iter()) {
+            assert_eq!(a.position, b.position);
+            assert_eq!(a.uv, b.uv);
+            assert_eq!(a.layer, b.layer);
+            assert_eq!(a.scale, b.scale);
+        }
+        let caps = (v.capacity(), i.capacity(), gv.capacity(), gi.capacity());
+        assert!(caps.0 > 0 && caps.1 > 0 && caps.2 > 0 && caps.3 > 0);
+        // Second passage avec une liste plus courte : contenus vidés/remplacés,
+        // capacités conservées (aucune réallocation).
+        items.truncate(4);
+        build_item_vertices_lit_into(&items, 0.0, &lookup, [0.0; 3], &[], &mut v, &mut i);
+        build_item_glint_vertices_lit_into(
+            &items,
+            0.0,
+            &lookup,
+            None,
+            [0.0; 3],
+            &mut gv,
+            &mut gi,
+        );
+        assert!(gv.is_empty() && gi.is_empty(), "sans UV de reflet : vide");
+        assert_eq!(v.capacity(), caps.0);
+        assert_eq!(i.capacity(), caps.1);
+        assert_eq!(gv.capacity(), caps.2);
+        assert_eq!(gi.capacity(), caps.3);
+        // Liste vide : tampons vidés.
+        build_item_vertices_lit_into(&[], 0.0, &lookup, [0.0; 3], &[], &mut v, &mut i);
+        assert!(v.is_empty() && i.is_empty());
+    }
+
+    /// Mesure reproductible (ignorée) : 800 piles d'items au sol (dont un tiers
+    /// enchantées) × 120 reconstructions, builder allouant contre variantes
+    /// `_into` avec tampons réutilisés. Affiche les deux temps.
+    #[test]
+    #[ignore]
+    fn bench_items_into_tampons_reutilises() {
+        assert!(crate::minecraft_data::init());
+        let coal = crate::minecraft_data::item_id_by_name("coal").unwrap() as u16;
+        let coal_block = crate::minecraft_data::id_by_name("coal_block").unwrap();
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let stone_item = crate::minecraft_data::item_id_by_name("stone").unwrap() as u16;
+        let uv = UvRect::new(0, 0, 16, 16, 4096, 4096);
+        let lookup = |name: &str| {
+            if name.starts_with("minecraft_textures_item_")
+                || name.starts_with("minecraft_textures_block_")
+                || name == crate::render::entity::glint::GLINT_ITEM_TEXTURE
+            {
+                Some(uv)
+            } else {
+                None
+            }
+        };
+        let mut rng = 7u32;
+        let mut meta = crate::minecraft_data::ItemMeta::default();
+        assert!(meta.add("sharpness", 2));
+        let mut items: Vec<_> = (0..800)
+            .map(|i| {
+                let mut it = crate::entity::ItemEntity::spawn_item(
+                    if i % 2 == 0 { coal } else { stone_item },
+                    if i % 2 == 0 { coal_block } else { stone },
+                    1,
+                    (i % 30) as i32 - 15,
+                    0,
+                    (i / 30) as i32 - 13,
+                    &mut rng,
+                );
+                if i % 3 == 0 {
+                    it.meta = Some(meta.clone());
+                }
+                it
+            })
+            .collect();
+        let lights: Vec<u8> = (0..items.len()).map(|i| (i % 240) as u8).collect();
+        let frames = 120usize;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for f in 0..frames {
+                let partial = f as f32 / frames as f32;
+                let (v, i) = build_item_vertices_lit(&items, partial, &lookup, [0.0; 3], &lights);
+                let (gv, gi) =
+                    build_item_glint_vertices_lit(&items, partial, &lookup, Some(uv), [0.0; 3]);
+                std::hint::black_box((v.len(), i.len(), gv.len(), gi.len()));
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut v = Vec::new();
+        let mut i = Vec::new();
+        let mut gv = Vec::new();
+        let mut gi = Vec::new();
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for f in 0..frames {
+                let partial = f as f32 / frames as f32;
+                build_item_vertices_lit_into(
+                    &items, partial, &lookup, [0.0; 3], &lights, &mut v, &mut i,
+                );
+                build_item_glint_vertices_lit_into(
+                    &items, partial, &lookup, Some(uv), [0.0; 3], &mut gv, &mut gi,
+                );
+                std::hint::black_box((v.len(), i.len(), gv.len(), gi.len()));
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "[BENCH items_into] allouant {best_old:.3} ms / {frames} frames ; tampons réutilisés {best_new:.3} ms (x{:.2})",
+            best_old / best_new
+        );
+        assert!(best_new < best_old);
+        items.clear();
     }
 }

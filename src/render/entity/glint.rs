@@ -446,12 +446,24 @@ impl GlintBuffers {
     }
 
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &GlintMesh) {
-        if mesh.is_empty() {
+        self.upload_slices(device, queue, &mesh.vertices, &mesh.indices);
+    }
+
+    /// Téléverse des tranches déjà construites (tampons de travail réutilisés
+    /// par le `Renderer`, sans `GlintMesh` propriétaire).
+    fn upload_slices(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: &[GlintVertex],
+        indices: &[u32],
+    ) {
+        if vertices.is_empty() || indices.is_empty() {
             self.index_count = 0;
             return;
         }
-        if mesh.vertices.len() > self.vertex_capacity {
-            self.vertex_capacity = (mesh.vertices.len() * 2).next_power_of_two();
+        if vertices.len() > self.vertex_capacity {
+            self.vertex_capacity = (vertices.len() * 2).next_power_of_two();
             self.vertex = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Glint Vertex Buffer (grown)"),
                 size: (self.vertex_capacity * GlintVertex::SIZE) as u64,
@@ -459,8 +471,8 @@ impl GlintBuffers {
                 mapped_at_creation: false,
             });
         }
-        if mesh.indices.len() > self.index_capacity {
-            self.index_capacity = (mesh.indices.len() * 2).next_power_of_two();
+        if indices.len() > self.index_capacity {
+            self.index_capacity = (indices.len() * 2).next_power_of_two();
             self.index = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Glint Index Buffer (grown)"),
                 size: (self.index_capacity * std::mem::size_of::<u32>()) as u64,
@@ -468,9 +480,9 @@ impl GlintBuffers {
                 mapped_at_creation: false,
             });
         }
-        queue.write_buffer(&self.vertex, 0, bytemuck::cast_slice(&mesh.vertices));
-        queue.write_buffer(&self.index, 0, bytemuck::cast_slice(&mesh.indices));
-        self.index_count = mesh.indices.len() as u32;
+        queue.write_buffer(&self.vertex, 0, bytemuck::cast_slice(vertices));
+        queue.write_buffer(&self.index, 0, bytemuck::cast_slice(indices));
+        self.index_count = indices.len() as u32;
     }
 }
 
@@ -617,6 +629,18 @@ impl GlintRenderer {
         mesh: &GlintMesh,
     ) {
         self.item.upload(device, queue, mesh);
+    }
+
+    /// Variante de [`GlintRenderer::set_items`] prenant les tampons empruntés
+    /// (scratch réutilisés du `Renderer`, aucune allocation par mise à jour).
+    pub fn set_items_slices(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: &[GlintVertex],
+        indices: &[u32],
+    ) {
+        self.item.upload_slices(device, queue, vertices, indices);
     }
 
     pub fn set_armor(

@@ -2869,29 +2869,46 @@ impl Renderer {
         self.write_aux_origin(1, self.item_origin);
 
         // UV d'atlas des icônes d'items purs (quad plat, cf. `build_item_vertices`).
-        let (v, i, glint_mesh) = {
+        // Les quatre tampons de travail sont empruntés puis remis en place :
+        // aucune allocation de `Vec` par reconstruction d'items/reflet.
+        let mut v = std::mem::take(&mut self.item_vertex_scratch);
+        let mut i = std::mem::take(&mut self.item_index_scratch);
+        let mut gv = std::mem::take(&mut self.item_glint_vertex_scratch);
+        let mut gi = std::mem::take(&mut self.item_glint_index_scratch);
+        {
             let lookup = |name: &str| self.atlas.entries.get(name).map(|e| e.uv);
-            let (v, i) =
-                build_item_vertices_lit(items, partial, &lookup, self.item_origin, lights);
+            crate::render::models::build_item_vertices_lit_into(
+                items,
+                partial,
+                &lookup,
+                self.item_origin,
+                lights,
+                &mut v,
+                &mut i,
+            );
             let glint_uv = self
                 .atlas
                 .entries
                 .get(crate::render::entity::glint::GLINT_ITEM_TEXTURE)
                 .map(|e| e.uv);
-            let (gv, gi) =
-                crate::render::models::build_item_glint_vertices_lit(items, partial, &lookup, glint_uv, self.item_origin);
-            (
-                v,
-                i,
-                crate::render::entity::glint::GlintMesh {
-                    vertices: gv,
-                    indices: gi,
-                },
-            )
-        };
+            crate::render::models::build_item_glint_vertices_lit_into(
+                items,
+                partial,
+                &lookup,
+                glint_uv,
+                self.item_origin,
+                &mut gv,
+                &mut gi,
+            );
+        }
         self.item_index_count = i.len() as u32;
-        self.glint.set_items(&self.device, &self.queue, &glint_mesh);
+        self.glint
+            .set_items_slices(&self.device, &self.queue, &gv, &gi);
         if v.is_empty() {
+            self.item_vertex_scratch = v;
+            self.item_index_scratch = i;
+            self.item_glint_vertex_scratch = gv;
+            self.item_glint_index_scratch = gi;
             return;
         }
         if v.len() > self.item_vertex_capacity {
@@ -2916,6 +2933,10 @@ impl Renderer {
             .write_buffer(&self.item_vertex_buffer, 0, bytemuck::cast_slice(&v));
         self.queue
             .write_buffer(&self.item_index_buffer, 0, bytemuck::cast_slice(&i));
+        self.item_vertex_scratch = v;
+        self.item_index_scratch = i;
+        self.item_glint_vertex_scratch = gv;
+        self.item_glint_index_scratch = gi;
     }
 
     /// Remplace les quads d'ombre portée de toutes les entités de la frame
