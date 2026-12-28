@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+### Gameplay : poudre de béton, coraux morts hors de l'eau et étiquette sur porte-armure
+- **`world/block/concrete_powder.rs`** (nouveau) : port de `ConcretePowderBlock`
+  1.20.1 — `shouldSolidify`/`touchesLiquid` (eau dans la case ou voisin d'eau
+  non pleine sur la face regardant la poudre), `getStateForPlacement` (pose
+  directe en `<couleur>_concrete`), `onLand` (béton à l'atterrissage si
+  l'ancien état est de l'eau ou contact d'eau), `updateShape` par
+  `block_neighbor_update` (conversion dès qu'une eau arrive au contact).
+  `FallingBlock::tick` détecte la chute dans l'eau (`flag1` de
+  `FallingBlockEntity.tick`) et `App::update_falling_blocks` pose et fige la
+  poudre même si le dessous est libre.
+- **`world/block/coral.rs`** (nouveau) : port de `CoralBlock`, `CoralPlantBlock`,
+  `CoralFanBlock` et `CoralWallFanBlock` — `scanForWater` (waterlogged ou eau
+  dans un voisin, blocs waterlogged compris), `onPlace`/`updateShape`
+  planifient `60 + rand(40)` ticks hors de l'eau, `tick` remplace par
+  `dead_<nom>` (`waterlogged=false`, `facing` conservé pour l'éventail mural),
+  `canSurvive` (support plein dessous ou face arrière pour le mur),
+  `getStateForPlacement` (`waterlogged` = eau source amount 8, choix du
+  `facing` mural via les directions du joueur). Branché dans `App::place_block`
+  et `placement_can_survive`.
+- **`app/gameplay.rs`** : `NameTagItem.interactLivingEntity` sur un porte-armure
+  (`custom_name` posé, une étiquette consommée même en créatif ; une étiquette
+  sans nom reste un PASS) — remplace le refus documenté.
+- **Écarts documentés** : PRNG xorshift du moteur pour les délais de corail ;
+  destruction du corail sans support sans dépôt de butin (convention des autres
+  blocs) ; `getDustColor` reste la table de couleurs de carte existante.
+- **Tests** : `world::block` **205 passés** (2 ignorés), dont
+  `concrete_powder::tests` (2) et `coral::tests` (3), `falling_block` 13
+  passés, `app::gameplay::tests::etiquette_renomme_un_porte_armure` vert.
+
 ### Gameplay : bruits de pas et événements `STEP`/`SWIM` fidèles à `Entity.move`
 - **`physics/player.rs`** : nouveaux champs `PlayerPhysics::move_dist`
   (`Entity.moveDist`), `next_step` (`Entity.nextStep`, initial 1,0),

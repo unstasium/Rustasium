@@ -312,7 +312,10 @@ struct FocusGrid {
     sky_enabled: bool,
     light: Box<[u8]>,
     filter: Box<[u8]>,
-    emission: Box<[u8]>,
+    /// Sources de blocklight du chunk : `(index linéaire, émission)` — seules
+    /// les cellules émettrices sont conservées (~quelques dizaines) au lieu
+    /// d'un tableau d'émission par voxel (98 Kio et un scan complet évités).
+    emitted: Vec<(u32, u8)>,
     nb: NeighborBorders,
     /// `(chunk voisin, index local dans ce chunk, couche, niveau)`.
     writes: Vec<(ChunkKey, usize, Layer, u8)>,
@@ -1011,7 +1014,6 @@ impl FocusGrid {
     /// apport des bordures voisines, puis diffusion BFS.
     fn compute_focus(&mut self) {
         let mut sky_seeds: Vec<(i32, i32, i32, u8)> = Vec::new();
-        let mut block_seeds: Vec<(i32, i32, i32, u8)> = Vec::new();
         let (cx, cz) = self.key;
 
         // 1) Skylight : colonnes. `run_bottom[x][z]` = plus bas y de la colonne
@@ -1085,13 +1087,11 @@ impl FocusGrid {
             }
         }
 
-        // 2) Blocklight : sources (émission > 0).
-        let count = crate::world::chunk::Chunk::block_count();
-        for i in 0..count {
-            let e = self.emission[i];
-            if e == 0 {
-                continue;
-            }
+        // 2) Blocklight : sources (émission > 0) collectées à la préparation.
+        let mut block_seeds: Vec<(i32, i32, i32, u8)> =
+            Vec::with_capacity(self.emitted.len());
+        for &(i, e) in &self.emitted {
+            let i = i as usize;
             self.light[i] = with_block_light(self.light[i], e);
             let x = i % CHUNK_SIZE_X;
             let z = (i / CHUNK_SIZE_X) % CHUNK_SIZE_Z;
@@ -1455,9 +1455,10 @@ impl World {
     }
 
     fn compute_light_pass(&mut self, keys: &[ChunkKey], sky_enabled: bool) -> LightPass {
-        // Lots bornés : un `FocusGrid` pèse ~3×98 Kio (lumière + filtre +
-        // émission) ; calculer 6 000 chunks d'un coup coûterait ~2 Gio. Les
-        // lots sont traités séquentiellement, le BFS interne restant parallèle.
+        // Lots bornés : un `FocusGrid` pèse ~2×98 Kio (lumière + filtre) plus
+        // la liste des sources ; calculer 6 000 chunks d'un coup coûterait
+        // ~1,5 Gio. Les lots sont traités séquentiellement, le BFS interne
+        // restant parallèle.
         const BATCH: usize = 256;
         let mut pass = LightPass::default();
         for batch in keys.chunks(BATCH) {
@@ -1525,19 +1526,22 @@ impl World {
     fn prepare_focus(&self, key: ChunkKey, sky_enabled: bool) -> Option<FocusGrid> {
         let arc = self.chunks.get(&key)?.clone();
         let count = crate::world::chunk::Chunk::block_count();
-        let (filter, emission) = {
+        let (filter, emitted) = {
             let chunk = arc.lock().ok()?;
             let states = chunk.palette_states();
             let pfilter: Vec<u8> = states.iter().map(|&s| state_light_filter(s)).collect();
             let pemission: Vec<u8> = states.iter().map(|&s| state_light_emission(s)).collect();
             let mut filter = vec![0u8; count].into_boxed_slice();
-            let mut emission = vec![0u8; count].into_boxed_slice();
+            let mut emitted = Vec::new();
             for i in 0..count {
                 let pi = chunk.palette_index_at(i);
                 filter[i] = pfilter[pi];
-                emission[i] = pemission[pi];
+                let e = pemission[pi];
+                if e != 0 {
+                    emitted.push((i as u32, e));
+                }
             }
-            (filter, emission)
+            (filter, emitted)
         };
         let nb = self.neighbor_borders_raw(key);
         Some(FocusGrid {
@@ -1545,7 +1549,7 @@ impl World {
             sky_enabled,
             light: vec![0u8; count].into_boxed_slice(),
             filter,
-            emission,
+            emitted,
             nb,
             writes: Vec::new(),
         })
