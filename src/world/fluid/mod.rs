@@ -163,10 +163,21 @@ impl FluidKind {
         }
     }
 
-    /// Conversion en source (`canConvertToSource`) : règle de jeu Vanilla par
-    /// défaut — eau oui, lave non.
+    /// Conversion en source (`canConvertToSource`) : valeurs **par défaut**
+    /// des règles de jeu Vanilla — eau oui (`waterSourceConversion=true`),
+    /// lave non (`lavaSourceConversion=false`). La simulation lit les règles
+    /// effectives du monde via [`FluidKind::can_convert_to_source_with`].
     pub fn can_convert_to_source(self) -> bool {
-        matches!(self, FluidKind::Water)
+        self.can_convert_to_source_with(true, false)
+    }
+
+    /// `WaterFluid.canConvertToSource` / `LavaFluid.canConvertToSource` selon
+    /// les règles de jeu `waterSourceConversion` et `lavaSourceConversion`.
+    pub fn can_convert_to_source_with(self, water: bool, lava: bool) -> bool {
+        match self {
+            FluidKind::Water => water,
+            FluidKind::Lava => lava,
+        }
     }
 
     /// L'état est-il un état de ce fluide ?

@@ -200,6 +200,9 @@ impl App {
     /// malédiction du lien).
     fn install_container(&mut self, mut c: Container) {
         c.set_station_creative(self.game_mode.is_creative_like());
+        crate::container::set_limited_crafting(
+            self.game_rules.get("doLimitedCrafting") != 0,
+        );
         self.container = Some(c);
     }
 

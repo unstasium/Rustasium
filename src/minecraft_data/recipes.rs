@@ -864,7 +864,35 @@ pub fn match_shapeless_in(
 /// documenté : le registre Vanilla mélange les deux types, nous privilégions le
 /// façonnée à forme égale).
 pub fn match_any_crafting(grid: &[Option<ItemStack>; 9], size: usize) -> Option<CraftResult> {
-    match_crafting(grid, size).or_else(|| match_shapeless(grid, size))
+    match_any_crafting_ref(grid, size).map(|(_, result)| result)
+}
+
+/// Comme [`match_any_crafting`], en retournant aussi la **référence** de la
+/// recette trouvée (nécessaire à `doLimitedCrafting` :
+/// `RecipeHolder.setRecipeUsed` vérifie `RecipeBook.contains(recipe)`).
+pub fn match_any_crafting_ref(
+    grid: &[Option<ItemStack>; 9],
+    size: usize,
+) -> Option<(RecipeRef, CraftResult)> {
+    let cells = grid_cells(grid, size);
+    let reg = registry();
+    if let Some((i, r)) = reg
+        .shaped
+        .iter()
+        .enumerate()
+        .find(|(_, r)| shaped_matches(r, &cells))
+    {
+        return Some((RecipeRef::Shaped(i as u32), r.result));
+    }
+    let pool = occupied(&cells);
+    if pool.is_empty() {
+        return None;
+    }
+    reg.shapeless
+        .iter()
+        .enumerate()
+        .find(|(_, r)| shapeless_matches(r, &pool))
+        .map(|(i, r)| (RecipeRef::Shapeless(i as u32), r.result))
 }
 
 /// Cases non vides de la grille (une case = un ingrédient, comme Vanilla : la

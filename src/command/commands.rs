@@ -9140,6 +9140,12 @@ fn exec_gamerule_set(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyn
     if rule == "doMobSpawning" {
         app.sync_mob_spawning_rule();
     }
+    if rule == "doLimitedCrafting" {
+        crate::container::set_limited_crafting(value != 0);
+        if let Some(c) = app.container.as_mut() {
+            c.refresh();
+        }
+    }
     success(
         ctx,
         fmt_msg(
@@ -10065,7 +10071,12 @@ fn debug_trace_dispatch(app: &mut App, command: &str) -> Result<i32, String> {
     }));
     // Les messages émis par la commande passent par `sendSystemMessage` du
     // traceur (`[M]`), avant `onReturn`.
-    for segments in &parse.context.feedback {
+    for segments in parse
+        .context
+        .feedback
+        .iter()
+        .chain(parse.context.system_feedback.iter())
+    {
         let text = components::to_plain_text(segments);
         debug_trace_with(|trace| trace.on_message(&text));
     }
@@ -13015,14 +13026,14 @@ fn exec_say(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExcept
     }
     let message = resolve_message_selectors(app, ctx, &raw);
     let source = command_source_display_name(app, ctx);
-    success(
-        ctx,
+    ctx.system(vec![TextSegment::new(
         fmt_msg(
             "chat.type.announcement",
             "[%s] %s",
             &[source, message],
         ),
-    );
+        None,
+    )]);
     Ok(1)
 }
 
@@ -13034,10 +13045,10 @@ fn exec_me(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExcepti
     }
     let action = resolve_message_selectors(app, ctx, &raw);
     let source = command_source_display_name(app, ctx);
-    success(
-        ctx,
+    ctx.system(vec![TextSegment::new(
         fmt_msg("chat.type.emote", "* %s %s", &[source, action]),
-    );
+        None,
+    )]);
     Ok(1)
 }
 
@@ -13064,7 +13075,7 @@ fn exec_msg(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExcept
         Some(components::GRAY),
     );
     outgoing.style.italic = true;
-    ctx.success(vec![outgoing]);
+    ctx.system(vec![outgoing]);
     let mut incoming = TextSegment::new(
         fmt_msg(
             "commands.message.display.incoming",
@@ -13074,7 +13085,7 @@ fn exec_msg(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExcept
         Some(components::GRAY),
     );
     incoming.style.italic = true;
-    ctx.success(vec![incoming]);
+    ctx.system(vec![incoming]);
     Ok(1)
 }
 
@@ -13328,7 +13339,7 @@ fn exec_tellraw(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxEx
     let player_name = app.player_name.clone();
     let resolved = resolve_component_json(app, ctx, &value, &player_name)?;
     let segments = components::from_json(&resolved);
-    ctx.success(segments);
+    ctx.system(segments);
     Ok(1)
 }
 
@@ -15676,12 +15687,31 @@ pub fn run_command_outcome(app: &mut App, input: &str) -> (i32, Vec<ChatLine>) {
         match d.execute(app, &mut parse) {
             Ok(count) => (
                 count,
-                parse
-                    .context
-                    .feedback
-                    .iter()
-                    .map(|segments| ChatLine::from_segments(segments, ChatLine::DEFAULT_TIME))
-                    .collect(),
+                {
+                    let show_feedback = app.game_rules.get("sendCommandFeedback") != 0;
+                    let mut lines = Vec::new();
+                    if show_feedback {
+                        lines.extend(
+                            parse
+                                .context
+                                .feedback
+                                .iter()
+                                .map(|segments| {
+                                    ChatLine::from_segments(segments, ChatLine::DEFAULT_TIME)
+                                }),
+                        );
+                    }
+                    lines.extend(
+                        parse
+                            .context
+                            .system_feedback
+                            .iter()
+                            .map(|segments| {
+                                ChatLine::from_segments(segments, ChatLine::DEFAULT_TIME)
+                            }),
+                    );
+                    lines
+                },
             ),
             Err(e) => (0, error_lines(&e)),
         }
@@ -22294,5 +22324,99 @@ mod attribute_command_tests {
         cow.load_attributes_nbt(&stray);
         assert!(!cow.has_attribute(Attribute::Luck));
         assert!(!cow.attributes.has_instance(Attribute::Luck));
+    }
+
+    /// `sendCommandFeedback=false` supprime le retour de succès
+    /// (`sendSuccess`) mais pas les erreurs ni les `sendSystemMessage` directs
+    /// (`/say`) ; `commandBlockOutput` et `trackOutput` pilotent la sortie
+    /// chat et `last_output` des blocs de commande.
+    #[test]
+    fn send_command_feedback_et_command_block_output() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = App::new();
+        app.audio = None;
+        app.game_rules.set("sendCommandFeedback", 0);
+        let (count, lines) = run_command_outcome(&mut app, "/time set day");
+        assert!(count > 0, "la commande réussit toujours");
+        assert!(lines.is_empty(), "sendSuccess filtré par sendCommandFeedback=false");
+        let (_, say) = run_command_outcome(&mut app, "/say bonjour");
+        assert!(
+            say.iter().any(|l| l.text.contains("bonjour")),
+            "/say passe par sendSystemMessage, non filtré"
+        );
+        // Erreur de syntaxe : toujours affichée (acceptsFailure = true).
+        let (_, syntax) = run_command_outcome(&mut app, "/time set");
+        assert!(!syntax.is_empty(), "erreur affichée malgré le filtre");
+        app.game_rules.set("sendCommandFeedback", 1);
+        let (_, lines) = run_command_outcome(&mut app, "/time set day");
+        assert!(!lines.is_empty(), "retour restauré");
+
+        // Bloc de commande : `last_output` et sortie admin dans le chat.
+        let pos = (4, 100, 4);
+        {
+            let mut world = app.world.lock().unwrap();
+            world.command_blocks.register(
+                pos,
+                crate::world::command_block::CommandBlockData::default(),
+            );
+        }
+        let pending = || {
+            vec![crate::world::command_block::PendingCommand {
+                source: crate::world::command_block::CommandSource::CommandBlock(pos),
+                command: "/say bonjour".to_string(),
+                function_call: 0,
+                function_depth: 0,
+            }]
+        };
+        app.chat_messages.clear();
+        app.execute_pending_batch(pending());
+        assert!(app
+            .chat_messages
+            .lines()
+            .iter()
+            .any(|l| l.text.contains("[@: ") && l.text.contains("bonjour")));
+        assert!(
+            app.world
+                .lock()
+                .unwrap()
+                .command_blocks
+                .get(&pos)
+                .and_then(|d| d.last_output.clone())
+                .is_some_and(|o| o.contains("bonjour")),
+            "last_output enregistré"
+        );
+        // `commandBlockOutput=false` : pas de ligne admin, last_output conservé.
+        app.game_rules.set("commandBlockOutput", 0);
+        app.chat_messages.clear();
+        app.execute_pending_batch(pending());
+        assert!(app.chat_messages.lines().is_empty(), "commandBlockOutput=false");
+        assert!(app
+            .world
+            .lock()
+            .unwrap()
+            .command_blocks
+            .get(&pos)
+            .and_then(|d| d.last_output.clone())
+            .is_some());
+        // `sendCommandFeedback=false` : ni chat admin ni last_output.
+        app.game_rules.set("sendCommandFeedback", 0);
+        app.chat_messages.clear();
+        {
+            let mut world = app.world.lock().unwrap();
+            world.command_blocks.set_last_output(pos, Some("ancien".into()));
+            world.command_blocks.begin_command(pos);
+        }
+        app.execute_pending_batch(pending());
+        assert!(app.chat_messages.lines().is_empty());
+        assert_eq!(
+            app.world
+                .lock()
+                .unwrap()
+                .command_blocks
+                .get(&pos)
+                .and_then(|d| d.last_output.clone()),
+            None,
+            "last_output effacé par begin_command et non réécrit"
+        );
     }
 }

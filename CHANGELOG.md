@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+### Gameplay / moteur : règles de jeu restantes câblées
+- **Conversion des fluides en source** (`world/fluid/sim.rs`, `world/world.rs`,
+  `app/frame.rs`) : `FluidKind::can_convert_to_source_with` lit
+  `World::water_source_conversion` / `World::lava_source_conversion`,
+  synchronisés depuis `waterSourceConversion` / `lavaSourceConversion`
+  (`WaterFluid`/`LavaFluid.canConvertToSource`) : désactiver l'eau empêche les
+  sources infinies d'eau, activer la lave autorise les sources infinies de lave.
+- **`doLimitedCrafting`** (`container/mod.rs`, `minecraft_data/recipes.rs`,
+  `app/*`) : `match_any_crafting_ref` retourne la `RecipeRef` trouvée ; en
+  `doLimitedCrafting=true`, `Container::refresh` (`ResultContainer.
+  setRecipeUsed`) masque le résultat des recettes façonnées/sans forme non
+  débloquées dans le livre ; les recettes spéciales (`CustomRecipe`) restent
+  autorisées. Règle publiée au thread local par `install_container`,
+  `App::frame` et `/gamerule` (rafraîchit la fenêtre ouverte).
+- **`sendCommandFeedback` / `commandBlockOutput`** (`command/dispatcher.rs`,
+  `command/commands.rs`, `app/frame.rs`) : `Context::system_feedback` sépare
+  les `sendSystemMessage` directs (`/say`, `/me`, `/msg`, `/tellraw`) des
+  retours `sendSuccess` ; `sendCommandFeedback=false` filtre ces derniers (et
+  pas les erreurs). Les blocs de commande exécutent via `run_command_outcome`,
+  écrivent `last_output` seulement si `sendCommandFeedback` et `trackOutput`,
+  et publient la ligne admin dans le chat local si `commandBlockOutput` et
+  `sendCommandFeedback` (catégorie grise, préfixe `[<nom>: …]`).
+- **`doImmediateRespawn`** (`app/mod.rs`) : `check_player_death` enchaîne
+  directement `respawn_player` sans écran de mort quand la règle est active.
+- **Tests** : `world::fluid::sim::tests::regles_conversion_source_eau_et_lave`,
+  `container::tests::limited_crafting_bloque_les_recettes_non_debloquees`,
+  `app::tests::do_immediate_respawn_saute_ecran_de_mort`,
+  `command::commands::attribute_command_tests::send_command_feedback_et_command_block_output`.
+
 ### Gameplay worldgen/croissance : pousse de bambou (`BambooSaplingBlock`)
 - **`world/block/growth.rs`** : `bamboo_sapling` ajouté aux blocs à random tick
   (`candidate_blocks`) et à `BambooSaplingBlock.canSurvive` (`#bamboo_plantable_on`) ;

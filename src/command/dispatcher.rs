@@ -381,8 +381,11 @@ impl CommandSource {
 #[derive(Clone)]
 pub struct Context {
     pub args: HashMap<String, ArgValue>,
-    /// Messages de retour, un `Vec` par ligne (segments colorés).
+    /// Messages de retour `sendSuccess` (soumis à `sendCommandFeedback`).
     pub feedback: Vec<Vec<TextSegment>>,
+    /// Messages `sendSystemMessage` directs (`/say`, `/me`, `/msg`,
+    /// `/tellraw`), non filtrés par `sendCommandFeedback` (Vanilla).
+    pub system_feedback: Vec<Vec<TextSegment>>,
     /// Dernier nœud matché (indice dans l'arène).
     pub last_node: usize,
     /// Nom du dernier nœud matché (littéral ou argument).
@@ -416,6 +419,7 @@ impl Context {
         Self {
             args: HashMap::new(),
             feedback: Vec::new(),
+            system_feedback: Vec::new(),
             last_node: 0,
             last_node_name: String::new(),
             path: Vec::new(),
@@ -546,9 +550,16 @@ impl Context {
         }
     }
 
-    /// Ajoute une ligne de retour (succès).
+    /// Ajoute une ligne de retour `sendSuccess` (soumis à
+    /// `sendCommandFeedback` à l'affichage).
     pub fn success(&mut self, segments: Vec<TextSegment>) {
         self.feedback.push(segments);
+    }
+
+    /// `CommandSourceStack.sendSystemMessage` direct (non filtré par
+    /// `sendCommandFeedback`, seulement par `silent`).
+    pub fn system(&mut self, segments: Vec<TextSegment>) {
+        self.system_feedback.push(segments);
     }
 }
 

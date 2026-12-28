@@ -834,6 +834,11 @@ pub struct World {
     /// Règle de jeu `doFireTick` (lue par `FireBlock.tick` et
     /// `LavaFluid.randomTick`). Synchronisée par l'app depuis `gamerules`.
     pub do_fire_tick: bool,
+    /// Règles de jeu `waterSourceConversion` (défaut true) et
+    /// `lavaSourceConversion` (défaut false) : conversion des fluides en
+    /// source (`FlowingFluid.getNewLiquid`). Synchronisées par l'app.
+    pub water_source_conversion: bool,
+    pub lava_source_conversion: bool,
     /// Règle `tntExplosionDropDecay` (défaut Vanilla false) : quand elle est
     /// vraie, les explosions de TNT (`PrimedTnt`, `MinecartTNT`) utilisent
     /// `DESTROY_WITH_DECAY`. Synchronisée par l'app depuis `gamerules`.
@@ -1221,6 +1226,8 @@ impl World {
             warden_boxes: Vec::new(),
             // Règle `doFireTick` (défaut Vanilla true), synchronisée par l'app.
             do_fire_tick: true,
+            water_source_conversion: true,
+            lava_source_conversion: false,
             // Règle `tntExplosionDropDecay` (défaut Vanilla false).
             tnt_explosion_drop_decay: false,
             simulation_center: None,

@@ -581,8 +581,14 @@ impl World {
             }
         }
 
-        // Source infinie : 2 sources horizontales + support solide/source dessous.
-        if kind.can_convert_to_source() && sources >= 2 {
+        // Source infinie : 2 sources horizontales + support solide/source
+        // dessous. `WaterFluid`/`LavaFluid.canConvertToSource` lisent les
+        // règles de jeu `waterSourceConversion` / `lavaSourceConversion`.
+        if kind.can_convert_to_source_with(
+            self.water_source_conversion,
+            self.lava_source_conversion,
+        ) && sources >= 2
+        {
             let below = add(pos, (0, -1, 0));
             let below_state = self.state_at(below);
             if has_collision(below_state)
@@ -1140,6 +1146,43 @@ mod tests {
             level_at(&lava_world, (8, 300, 8)),
             Some(0),
             "pas de source de lave"
+        );
+    }
+
+    /// Règles de jeu `waterSourceConversion` / `lavaSourceConversion` :
+    /// désactiver l'eau empêche les sources infinies d'eau ; activer la lave
+    /// autorise les sources infinies de lave (2 sources + support solide).
+    #[test]
+    fn regles_conversion_source_eau_et_lave() {
+        data();
+        let mut water = flat_world(41);
+        water.water_source_conversion = false;
+        water.set_state_world(7, 300, 8, fluid_source_state(FluidKind::Water));
+        water.set_state_world(9, 300, 8, fluid_source_state(FluidKind::Water));
+        run(&mut water, 60);
+        assert_eq!(
+            level_at(&water, (8, 300, 8)),
+            Some(1),
+            "waterSourceConversion=false : le milieu reste un écoulement niveau 1"
+        );
+
+        let mut lava = flat_world(42);
+        lava.lava_source_conversion = true;
+        lava.set_state_world(7, 300, 8, fluid_source_state(FluidKind::Lava));
+        lava.set_state_world(9, 300, 8, fluid_source_state(FluidKind::Lava));
+        run(&mut lava, 200);
+        assert_eq!(
+            level_at(&lava, (8, 300, 8)),
+            Some(0),
+            "lavaSourceConversion=true : le milieu devient source de lave"
+        );
+        assert_eq!(
+            FluidKind::Water.can_convert_to_source_with(false, true),
+            false
+        );
+        assert_eq!(
+            FluidKind::Lava.can_convert_to_source_with(false, true),
+            true
         );
     }
 

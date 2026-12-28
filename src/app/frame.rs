@@ -1694,6 +1694,10 @@ impl App {
                 let mut sculk_charge_events = Vec::new();
                 let mut egg_crack_events = Vec::new();
                 let mut sculk_charge_sounds: Vec<([f32; 3], f32, f32)> = Vec::new();
+                // `GameRules.RULE_LIMITED_CRAFTING` : lu par `Container::refresh`.
+                crate::container::set_limited_crafting(
+                    self.game_rules.get("doLimitedCrafting") != 0,
+                );
                 if let Ok(mut world) = self.world.lock() {
                     // `randomTickSpeed` (règle de jeu) → random ticks par section 16³.
                     let speed = self.game_rules.get("randomTickSpeed").clamp(0, 4096) as u32;
@@ -1702,6 +1706,11 @@ impl App {
                         self.game_rules.get("snowAccumulationHeight").clamp(0, 8) as i32;
                     // `GameRules.RULE_DOFIRETICK` (feu + `LavaFluid.randomTick`).
                     world.do_fire_tick = self.game_rules.get("doFireTick") != 0;
+                    // `WaterFluid`/`LavaFluid.canConvertToSource`.
+                    world.water_source_conversion =
+                        self.game_rules.get("waterSourceConversion") != 0;
+                    world.lava_source_conversion =
+                        self.game_rules.get("lavaSourceConversion") != 0;
                     // `GameRules.RULE_DOVINESSPREAD` (`VineBlock.randomTick`).
                     crate::world::block::growth::set_do_vines_spread(
                         self.game_rules.get("doVinesSpread") != 0,
@@ -4649,14 +4658,55 @@ impl App {
                 self.command_function_call = None;
                 self.command_function_depth = None;
             }
-            // Sortie silencieuse : le retour d'un bloc n'inonde pas le chat.
-            let success = crate::command::run_command_silent(self, &pending.command);
+            // Exécution : seules les commandes de bloc de commande peuvent
+            // publier leur retour (`commandBlockOutput`/`sendCommandFeedback`
+            // et `trackOutput` → `last_output`) ; les fonctions restent muettes.
+            let (count, lines) = crate::command::run_command_outcome(self, &pending.command);
+            let success = count > 0;
             self.command_function_call = None;
             self.command_function_depth = None;
             executed += 1;
             if let CommandSource::CommandBlock(pos) = pending.source {
-                if let Ok(mut world) = self.world.lock() {
-                    world.report_command_result(pos, success);
+                let show_feedback = self.game_rules.get("sendCommandFeedback") != 0;
+                let block_output = self.game_rules.get("commandBlockOutput") != 0;
+                let (track_output, custom_name) = match self.world.lock() {
+                    Ok(mut world) => {
+                        world.report_command_result(pos, success);
+                        let data = world.command_blocks.get(&pos).cloned();
+                        match data {
+                            Some(d) => {
+                                if show_feedback && d.track_output {
+                                    let last = lines
+                                        .iter()
+                                        .map(|l| l.text.clone())
+                                        .collect::<Vec<_>>()
+                                        .pop();
+                                    let _ = world
+                                        .command_blocks
+                                        .set_last_output(pos, last);
+                                }
+                                (d.track_output, d.custom_name)
+                            }
+                            None => (false, None),
+                        }
+                    }
+                    Err(_) => (false, None),
+                };
+                let _ = track_output;
+                // `CommandSourceStack.sendSuccess` → `broadcastToAdmins`
+                // (`BaseCommandBlock.shouldInformAdmins` = `commandBlockOutput`,
+                // `sendCommandFeedback` requis par `broadcastToAdmins`) :
+                // dans ce moteur mono-joueur, le joueur local reçoit la ligne
+                // `chat.type.admin` en gris italique.
+                if block_output && show_feedback {
+                    let name = custom_name.unwrap_or_else(|| "@".to_string());
+                    for line in &lines {
+                        let text = format!("[{}: {}]", name, line.text);
+                        self.chat_messages.push(crate::chatscreen::ChatLine::colored(
+                            text,
+                            Some([170.0 / 255.0, 170.0 / 255.0, 170.0 / 255.0]),
+                        ));
+                    }
                 }
             }
         }

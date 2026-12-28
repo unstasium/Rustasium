@@ -52,6 +52,27 @@ pub use recipe_book::{
 };
 
 use crate::container::brewing::BrewedPotion;
+use std::cell::Cell;
+
+thread_local! {
+    /// Règle de jeu `doLimitedCrafting` (Vanilla `RULE_LIMITED_CRAFTING`) :
+    /// quand vraie, le résultat d'une recette façonnée/sans forme n'apparaît
+    /// que si la recette est débloquée dans le livre (`RecipeHolder.
+    /// setRecipeUsed`). Les recettes spéciales (`CustomRecipe`) ne sont pas
+    /// concernées. Synchronisée par l'app depuis `gamerules`.
+    static LIMITED_CRAFTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Publie la règle `doLimitedCrafting` (thread local, un seul joueur local).
+pub fn set_limited_crafting(enabled: bool) {
+    LIMITED_CRAFTING.with(|cell| cell.set(enabled));
+}
+
+/// Règle `doLimitedCrafting` courante.
+pub fn limited_crafting() -> bool {
+    LIMITED_CRAFTING.with(|cell| cell.get())
+}
+
 use crate::inventory::{Inventory, ItemStack};
 use crate::minecraft_data::ItemMeta;
 use crate::world::block_entity::{
@@ -1488,7 +1509,12 @@ impl Container {
             self.craft_remaining = special.remaining;
             return;
         }
-        self.result = crate::minecraft_data::match_any_crafting(&cells, d).map(|r| r.to_stack());
+        // `CraftingMenu.slotChangedCraftingGrid` → `ResultContainer.
+        // setRecipeUsed(level, player, recipe)` : en `doLimitedCrafting`, une
+        // recette façonnée/sans forme non débloquée laisse le résultat vide.
+        let matched = crate::minecraft_data::match_any_crafting_ref(&cells, d)
+            .filter(|(recipe, _)| !limited_crafting() || crate::container::recipe_book::is_known(*recipe));
+        self.result = matched.map(|(_, r)| r.to_stack());
         self.result_meta = None;
         if self.result.is_some() {
             // `ShapedRecipe`/`ShapelessRecipe.getRemainingItems` : un reste
@@ -5998,4 +6024,72 @@ mod tests {
         }
     }
 
+
+    /// Règle `doLimitedCrafting` (`RecipeHolder.setRecipeUsed`) : une recette
+    /// non débloquée ne produit aucun résultat ; dès qu'elle est apprise, le
+    /// résultat apparaît ; les recettes spéciales restent autorisées.
+    #[test]
+    fn limited_crafting_bloque_les_recettes_non_debloquees() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        recipe_book::reset_session();
+        crate::container::set_limited_crafting(true);
+        let mut inv = Inventory::new();
+        for s in inv.slots.iter_mut() {
+            *s = ItemStack::EMPTY;
+        }
+        let mut c = Container::new(ContainerKind::Crafting);
+        c.grid[0] = ItemStack::new(BLOCK_OAK_LOG, 1);
+        c.refresh();
+        assert!(
+            c.result.is_none(),
+            "doLimitedCrafting : recette inconnue → aucun résultat"
+        );
+        // Apprendre la recette des planches la rend craftable.
+        let planks = crate::minecraft_data::recipe_by_id("oak_planks")
+            .expect("recette oak_planks");
+        assert!(recipe_book::learn(planks));
+        c.refresh();
+        assert_eq!(
+            c.result.map(|s| s.id),
+            Some(BLOCK_OAK_PLANKS),
+            "recette débloquée → résultat présent"
+        );
+        // Règle désactivée : toutes les recettes sont de nouveau visibles.
+        crate::container::set_limited_crafting(false);
+        recipe_book::reset_session();
+        c.refresh();
+        assert_eq!(c.result.map(|s| s.id), Some(BLOCK_OAK_PLANKS));
+        // Recette spéciale (ragoût suspect) : `isSpecial()` → autorisée même
+        // sans recette connue et avec la règle active.
+        crate::container::set_limited_crafting(true);
+        recipe_book::reset_session();
+        for s in c.grid.iter_mut() {
+            *s = ItemStack::EMPTY;
+        }
+        c.craft_remaining.clear();
+        let bowl = crate::minecraft_data::item_id_u16("bowl").unwrap();
+        let red = crate::minecraft_data::item_id_u16("red_mushroom").unwrap();
+        let brown = crate::minecraft_data::item_id_u16("brown_mushroom").unwrap();
+        let flower = crate::minecraft_data::item_id_u16("dandelion").unwrap();
+        // Les champignons/fleurs peuvent être des blocs ou des items purs.
+        let stack_for = |name: &str, id_item: u16| {
+            if let Some(b) = crate::minecraft_data::id_by_name(name) {
+                if b != 0 {
+                    return ItemStack::new(b, 1);
+                }
+            }
+            ItemStack::new_item(id_item, 1)
+        };
+        c.grid[0] = ItemStack::new_item(bowl, 1);
+        c.grid[1] = stack_for("red_mushroom", red);
+        c.grid[2] = stack_for("brown_mushroom", brown);
+        c.grid[3] = stack_for("dandelion", flower);
+        c.refresh();
+        assert!(
+            c.result.is_some(),
+            "recette spéciale (ragoût suspect) autorisée en limited crafting"
+        );
+        crate::container::set_limited_crafting(false);
+        recipe_book::reset_session();
+    }
 }

@@ -90,7 +90,7 @@ pub use load::{active_locale, init, set_locale};
 pub use loot::{LootContext, LootCounts, LootDrop, TableType};
 pub use recipes::{
     blasting_result, book_recipes, campfire_result, cooking_result, indexed_item_count, loaded,
-    match_any_crafting, match_crafting, match_crafting_in, match_crafting_recipe, match_shapeless,
+    match_any_crafting, match_any_crafting_ref, match_crafting, match_crafting_in, match_crafting_recipe, match_shapeless,
     match_shapeless_in, match_shapeless_recipe, recipe_by_id, recipe_counts,
     recipes_with_ingredient, registry,
     smelting_result, smithing_transform_result, smithing_trim_matches, smoking_result,

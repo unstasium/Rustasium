@@ -473,6 +473,11 @@ impl App {
         if let Some(player) = self.player.as_mut() {
             player.velocity = cgmath::Vector3::new(0.0, 0.0, 0.0);
         }
+        // `GameRules.RULE_DO_IMMEDIATE_RESPAWN` : `ServerPlayer.die` saute
+        // l'écran de mort et réapparaît immédiatement (`respawn()`).
+        if self.game_rules.get("doImmediateRespawn") != 0 {
+            self.respawn_player();
+        }
     }
 }
 
@@ -757,6 +762,28 @@ mod tests {
         }
     }
 
+
+    /// `doImmediateRespawn=true` : la mort enchaîne directement le respawn
+    /// (pas d'écran de mort, PV restaurés, position du spawn).
+    #[test]
+    fn do_immediate_respawn_saute_ecran_de_mort() {
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(crate::physics::PlayerPhysics::new(Point3::new(0.5, 64.0, 0.5)));
+        app.player_health = crate::entity::health::PlayerHealth::new();
+        app.game_rules.set("doImmediateRespawn", 1);
+        app.player_health.apply_damage(1000.0);
+        assert!(app.player_health.is_dead());
+        app.check_player_death();
+        assert!(!app.dead, "pas d'écran de mort");
+        assert_eq!(app.death_ticks, 0);
+        assert!(!app.player_health.is_dead(), "PV restaurés");
+        assert!(app.player_health.health > 0.0);
+        let spawn = app.spawn_pos;
+        let p = app.player.as_ref().unwrap();
+        assert!((p.position.x - (spawn.x.floor() + 0.5)).abs() < 1e-4);
+        assert!((p.position.z - (spawn.z.floor() + 0.5)).abs() < 1e-4);
+    }
 }
 
 impl App {
@@ -967,4 +994,5 @@ impl App {
         });
         self.sync_player_max_health();
     }
+
 }
