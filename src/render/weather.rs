@@ -274,26 +274,35 @@ fn bound_world() -> Option<Arc<Mutex<World>>> {
 }
 
 
+static RAIN_SIZE_TABLE: OnceLock<([f32; 1024], [f32; 1024])> = OnceLock::new();
+
+fn rain_size_arrays() -> &'static ([f32; 1024], [f32; 1024]) {
+    RAIN_SIZE_TABLE.get_or_init(|| {
+        let mut sizes_x = [0.0f32; 32 * 32];
+        let mut sizes_z = [0.0f32; 32 * 32];
+        for i in 0..32i32 {
+            for j in 0..32i32 {
+                let f = (j - 16) as f32;
+                let f1 = (i - 16) as f32;
+                let f2 = (f * f + f1 * f1).sqrt();
+                // Vanilla divise par zéro au centre exact (f2 = 0) : on
+                // renvoie un quad dégénéré (taille nulle) plutôt qu'un NaN.
+                if f2 < 1e-4 {
+                    continue;
+                }
+                sizes_x[(i << 5 | j) as usize] = -f1 / f2;
+                sizes_z[(i << 5 | j) as usize] = f / f2;
+            }
+        }
+        (sizes_x, sizes_z)
+    })
+}
+
 /// Table `rainSizeX`/`rainSizeZ` Vanilla (32×32) : les colonnes de pluie sont
 /// des quads de 1 bloc tournés vers la caméra (offsets relatifs -16..15).
 pub fn rain_size_table() -> (Vec<f32>, Vec<f32>) {
-    let mut sizes_x = vec![0.0f32; 32 * 32];
-    let mut sizes_z = vec![0.0f32; 32 * 32];
-    for i in 0..32i32 {
-        for j in 0..32i32 {
-            let f = (j - 16) as f32;
-            let f1 = (i - 16) as f32;
-            let f2 = (f * f + f1 * f1).sqrt();
-            // Vanilla divise par zéro au centre exact (f2 = 0) : on renvoie un
-            // quad dégénéré (taille nulle) plutôt qu'un NaN.
-            if f2 < 1e-4 {
-                continue;
-            }
-            sizes_x[(i << 5 | j) as usize] = -f1 / f2;
-            sizes_z[(i << 5 | j) as usize] = f / f2;
-        }
-    }
-    (sizes_x, sizes_z)
+    let (sizes_x, sizes_z) = rain_size_arrays();
+    (sizes_x.to_vec(), sizes_z.to_vec())
 }
 
 /// Graine du `RandomSource` par colonne (`renderSnowAndRain`) : opérations
@@ -482,24 +491,47 @@ pub fn build_columns_with_height_radius(
 /// Variante avec éclairage Vanilla : `light_at(x, y, z)` renvoie la lumière
 /// packée (`skylight << 4 | blocklight`) à `y = max(sol, camY)`
 /// (`LevelRenderer.renderSnowAndRain`, `l2`).
-pub fn build_columns_with_light(
+/// Tampons réutilisables de la construction des colonnes de météo (quatre
+/// `Vec` dans lesquels pluie et neige sont écrites séparément puis
+/// téléversées en deux tranches GPU).
+#[derive(Default)]
+pub struct WeatherScratch {
+    pub rain_verts: Vec<WeatherVertex>,
+    pub snow_verts: Vec<WeatherVertex>,
+    pub rain_indices: Vec<u32>,
+    pub snow_indices: Vec<u32>,
+}
+
+/// Variante sans allocation de [`build_columns_with_light`] : vide `scratch`
+/// puis y écrit les sommets/indices de pluie et de neige. Renvoie
+/// `(colonnes_pluie, colonnes_neige)` ; l'index de base des quads de neige
+/// reste relatif à ses propres sommets (l'appelant décale lors du
+/// téléversement ou de l'assemblage).
+pub fn build_columns_with_light_into(
     camera: [f32; 3],
     rain_level: f32,
     radius: i32,
     precip_at: &mut dyn FnMut(i32, i32) -> Precipitation,
     height_at: &mut dyn FnMut(i32, i32) -> Option<i32>,
     light_at: &mut dyn FnMut(i32, i32, i32) -> u8,
-) -> (Vec<WeatherVertex>, Vec<u32>, u32, u32) {
-    let (sizes_x, sizes_z) = rain_size_table();
+    scratch: &mut WeatherScratch,
+) -> (u32, u32) {
+    let (sizes_x, sizes_z) = rain_size_arrays();
     let cx = camera[0].floor() as i32;
     let cz = camera[2].floor() as i32;
     // Vanilla `j = Mth.floor(cameraY)` (coordonnée bloc entière).
     let cam_y = camera[1].floor() as i32;
 
-    let mut rain_verts: Vec<WeatherVertex> = Vec::new();
-    let mut snow_verts: Vec<WeatherVertex> = Vec::new();
-    let mut rain_indices: Vec<u32> = Vec::new();
-    let mut snow_indices: Vec<u32> = Vec::new();
+    let WeatherScratch {
+        rain_verts,
+        snow_verts,
+        rain_indices,
+        snow_indices,
+    } = scratch;
+    rain_verts.clear();
+    snow_verts.clear();
+    rain_indices.clear();
+    snow_indices.clear();
 
     for dz in -radius..=radius {
         for dx in -radius..=radius {
@@ -592,9 +624,9 @@ pub fn build_columns_with_light(
                 [wx - d0, y0, wz - d1],
             ];
             let (verts, indices) = if precip == Precipitation::Rain {
-                (&mut rain_verts, &mut rain_indices)
+                (&mut *rain_verts, &mut *rain_indices)
             } else {
-                (&mut snow_verts, &mut snow_indices)
+                (&mut *snow_verts, &mut *snow_indices)
             };
             let base = verts.len() as u32;
             for (i, corner) in corners.iter().enumerate() {
@@ -618,12 +650,39 @@ pub fn build_columns_with_light(
 
     let rain_columns = (rain_indices.len() / 6) as u32;
     let snow_columns = (snow_indices.len() / 6) as u32;
-    let mut verts = rain_verts;
-    let offset = verts.len() as u32;
-    verts.extend(snow_verts);
-    let mut indices = rain_indices;
-    indices.extend(snow_indices.iter().map(|i| i + offset));
-    (verts, indices, rain_columns, snow_columns)
+    (rain_columns, snow_columns)
+}
+
+/// Variante historique allouante : assemble pluie puis neige dans deux `Vec`
+/// combinés (indices de neige décalés du nombre de sommets de pluie).
+pub fn build_columns_with_light(
+    camera: [f32; 3],
+    rain_level: f32,
+    radius: i32,
+    precip_at: &mut dyn FnMut(i32, i32) -> Precipitation,
+    height_at: &mut dyn FnMut(i32, i32) -> Option<i32>,
+    light_at: &mut dyn FnMut(i32, i32, i32) -> u8,
+) -> (Vec<WeatherVertex>, Vec<u32>, u32, u32) {
+    let mut scratch = WeatherScratch::default();
+    let (rain_columns, snow_columns) = build_columns_with_light_into(
+        camera,
+        rain_level,
+        radius,
+        precip_at,
+        height_at,
+        light_at,
+        &mut scratch,
+    );
+    let WeatherScratch {
+        mut rain_verts,
+        snow_verts,
+        mut rain_indices,
+        snow_indices,
+    } = scratch;
+    let offset = rain_verts.len() as u32;
+    rain_verts.extend(snow_verts);
+    rain_indices.extend(snow_indices.iter().map(|i| i + offset));
+    (rain_verts, rain_indices, rain_columns, snow_columns)
 }
 
 /// Type de particule créée au point d'impact (`LevelRenderer.tickRain`).
@@ -992,6 +1051,12 @@ pub struct WeatherRenderer {
     /// Sommets de colonne (`MOTION_BLOCKING`, y local) par (x, z), dérivés du
     /// worldgen de la graine (même cache que les précipitations).
     height_cache: HashMap<(i32, i32), i32>,
+    /// Tampons réutilisés d'une reconstruction à l'autre (aucune allocation
+    /// de géométrie/lumière par déplacement de 2 blocs).
+    scratch: WeatherScratch,
+    light_positions_scratch: Vec<(i32, i32, i32)>,
+    light_values_scratch: Vec<u8>,
+    light_grid_scratch: Vec<u8>,
     texture_rain: wgpu::TextureView,
     texture_snow: wgpu::TextureView,
     sampler: wgpu::Sampler,
@@ -1236,6 +1301,10 @@ impl WeatherRenderer {
             built_edit_revision: 0,
             precip_cache: HashMap::new(),
             height_cache: HashMap::new(),
+            scratch: WeatherScratch::default(),
+            light_positions_scratch: Vec::new(),
+            light_values_scratch: Vec::new(),
+            light_grid_scratch: Vec::new(),
             texture_rain,
             texture_snow,
             sampler,
@@ -1384,8 +1453,10 @@ impl WeatherRenderer {
             // positions sont connues avant la construction puis lues en un seul
             // lot par chunk (`World::get_light_world_batch_into`) au lieu d'un
             // verrou de chunk par colonne.
-            let mut light_positions: Vec<(i32, i32, i32)> =
-                Vec::with_capacity((2 * radius + 1).max(0) as usize * (2 * radius + 1).max(0) as usize);
+            let side = (2 * radius + 1).max(0) as usize;
+            let mut light_positions = std::mem::take(&mut self.light_positions_scratch);
+            light_positions.clear();
+            light_positions.reserve(side * side);
             let cx = camera[0].floor() as i32;
             let cz = camera[2].floor() as i32;
             let cam_y = camera[1].floor() as i32;
@@ -1401,33 +1472,54 @@ impl WeatherRenderer {
                     light_positions.push((x, light_y, z));
                 }
             }
-            let mut light_values = Vec::new();
+            let mut light_values = std::mem::take(&mut self.light_values_scratch);
+            light_values.clear();
             if let Some(world) = world_guard.as_ref() {
                 world.get_light_world_batch_into(&light_positions, &mut light_values);
-            } else {
+            }
+            if light_values.len() < light_positions.len() {
                 light_values.resize(
                     light_positions.len(),
                     crate::world::chunk::light::FULL_SKY,
                 );
             }
-            let mut light_map: std::collections::HashMap<(i32, i32), u8> =
-                std::collections::HashMap::with_capacity(light_positions.len());
-            for (&(x, _, z), &light) in light_positions.iter().zip(light_values.iter()) {
-                light_map.insert((x, z), light);
+            // Grille plate `(2r+1)²` des lumières par colonne (remplace le
+            // `HashMap<(x, z), u8>` alloué à chaque reconstruction).
+            let mut light_grid = std::mem::take(&mut self.light_grid_scratch);
+            light_grid.clear();
+            light_grid.resize(side * side, crate::world::chunk::light::FULL_SKY);
+            for (&(x, _, z), &light) in
+                light_positions.iter().zip(light_values.iter())
+            {
+                let gx = x - cx + radius;
+                let gz = z - cz + radius;
+                if gx >= 0 && gz >= 0 {
+                    let (ux, uz) = (gx as usize, gz as usize);
+                    if ux < side && uz < side {
+                        light_grid[uz * side + ux] = light;
+                    }
+                }
             }
             let mut light_lookup = |x: i32, _y: i32, z: i32| -> u8 {
-                light_map
-                    .get(&(x, z))
-                    .copied()
-                    .unwrap_or(crate::world::chunk::light::FULL_SKY)
+                let gx = x - cx + radius;
+                let gz = z - cz + radius;
+                if gx >= 0 && gz >= 0 {
+                    let (ux, uz) = (gx as usize, gz as usize);
+                    if ux < side && uz < side {
+                        return light_grid[uz * side + ux];
+                    }
+                }
+                crate::world::chunk::light::FULL_SKY
             };
-            let (verts, indices, rain_columns, snow_columns) = build_columns_with_light(
+            let mut scratch = std::mem::take(&mut self.scratch);
+            let (rain_columns, snow_columns) = build_columns_with_light_into(
                 camera,
                 rain_level,
                 radius,
                 &mut lookup,
                 &mut height_lookup,
                 &mut light_lookup,
+                &mut scratch,
             );
             self.precip_cache = cache;
             self.height_cache = heights;
@@ -1437,8 +1529,10 @@ impl WeatherRenderer {
             self.built_radius = radius;
             self.built_edit_revision = edit_revision;
 
-            if verts.len() > self.vertex_capacity {
-                self.vertex_capacity = verts.len().next_power_of_two();
+            let total_verts = scratch.rain_verts.len() + scratch.snow_verts.len();
+            let total_indices = scratch.rain_indices.len() + scratch.snow_indices.len();
+            if total_verts > self.vertex_capacity {
+                self.vertex_capacity = total_verts.next_power_of_two();
                 self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("Weather Vertex Buffer (grown)"),
                     size: (self.vertex_capacity * std::mem::size_of::<WeatherVertex>()) as u64,
@@ -1446,8 +1540,8 @@ impl WeatherRenderer {
                     mapped_at_creation: false,
                 });
             }
-            if indices.len() > self.index_capacity {
-                self.index_capacity = indices.len().next_power_of_two();
+            if total_indices > self.index_capacity {
+                self.index_capacity = total_indices.next_power_of_two();
                 self.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("Weather Index Buffer (grown)"),
                     size: (self.index_capacity * std::mem::size_of::<u32>()) as u64,
@@ -1455,12 +1549,49 @@ impl WeatherRenderer {
                     mapped_at_creation: false,
                 });
             }
-            if !verts.is_empty() {
-                queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&verts));
-                queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&indices));
+            let vertex_stride = std::mem::size_of::<WeatherVertex>() as u64;
+            let index_stride = std::mem::size_of::<u32>() as u64;
+            let rain_vertex_len = scratch.rain_verts.len() as u64;
+            if !scratch.rain_verts.is_empty() {
+                queue.write_buffer(
+                    &self.vertex_buffer,
+                    0,
+                    bytemuck::cast_slice(&scratch.rain_verts),
+                );
+            }
+            if !scratch.snow_verts.is_empty() {
+                queue.write_buffer(
+                    &self.vertex_buffer,
+                    rain_vertex_len * vertex_stride,
+                    bytemuck::cast_slice(&scratch.snow_verts),
+                );
+            }
+            if !scratch.snow_indices.is_empty() {
+                let offset = scratch.rain_verts.len() as u32;
+                for index in scratch.snow_indices.iter_mut() {
+                    *index += offset;
+                }
+            }
+            if !scratch.rain_indices.is_empty() {
+                queue.write_buffer(
+                    &self.index_buffer,
+                    0,
+                    bytemuck::cast_slice(&scratch.rain_indices),
+                );
+            }
+            if !scratch.snow_indices.is_empty() {
+                queue.write_buffer(
+                    &self.index_buffer,
+                    scratch.rain_indices.len() as u64 * index_stride,
+                    bytemuck::cast_slice(&scratch.snow_indices),
+                );
             }
             self.rain_range = (0, rain_columns * 6);
             self.snow_range = (rain_columns * 6, snow_columns * 6);
+            self.scratch = scratch;
+            self.light_positions_scratch = light_positions;
+            self.light_values_scratch = light_values;
+            self.light_grid_scratch = light_grid;
         }
 
         // `weather_time` : ticks Vanilla (20 par seconde) + partie fractionnaire.
@@ -2155,5 +2286,168 @@ mod tests {
             assert!(outcome.sound.is_none());
         }
         assert_eq!(idle.rain_sound_time(), 0);
+    }
+
+    /// `build_columns_with_light_into` produit exactement la même géométrie
+    /// que le builder historique (sommets/indices/colonnes) et ses quatre
+    /// tampons conservent leur capacité d'un appel à l'autre.
+    #[test]
+    fn scratch_into_equivaut_au_builder_et_reutilise_les_tampons() {
+        let camera = [12.5, 80.0, -7.5];
+        let mut precip = |x: i32, z: i32| {
+            let n = (x * 3 + z * 5).rem_euclid(15);
+            if n % 5 == 0 {
+                Precipitation::None
+            } else if n % 3 == 0 {
+                Precipitation::Snow
+            } else {
+                Precipitation::Rain
+            }
+        };
+        let mut height = |x: i32, z: i32| Some(60 + (x + z).rem_euclid(7));
+        let mut light = |x: i32, y: i32, z: i32| {
+            (((x + z).rem_euclid(15) as u8) << 4) | (y.rem_euclid(15) as u8)
+        };
+        let (rc_ref, sc_ref) = {
+            let mut scratch = WeatherScratch::default();
+            build_columns_with_light_into(
+                camera,
+                0.8,
+                3,
+                &mut precip,
+                &mut height,
+                &mut light,
+                &mut scratch,
+            )
+        };
+        let (verts_ref, indices_ref, rc_ref2, sc_ref2) = build_columns_with_light(
+            camera,
+            0.8,
+            3,
+            &mut precip,
+            &mut height,
+            &mut light,
+        );
+        assert_eq!((rc_ref, sc_ref), (rc_ref2, sc_ref2));
+
+        let mut scratch = WeatherScratch::default();
+        let (rc, sc) = build_columns_with_light_into(
+            camera,
+            0.8,
+            3,
+            &mut precip,
+            &mut height,
+            &mut light,
+            &mut scratch,
+        );
+        assert_eq!((rc, sc), (rc_ref, sc_ref));
+        let mut combined_verts = scratch.rain_verts.clone();
+        combined_verts.extend_from_slice(&scratch.snow_verts);
+        let offset = scratch.rain_verts.len() as u32;
+        let mut combined_indices = scratch.rain_indices.clone();
+        combined_indices.extend(scratch.snow_indices.iter().map(|i| i + offset));
+        assert_eq!(combined_verts.len(), verts_ref.len());
+        for (a, b) in combined_verts.iter().zip(verts_ref.iter()) {
+            assert_eq!(a.position.map(f32::to_bits), b.position.map(f32::to_bits));
+            assert_eq!(a.uv.map(f32::to_bits), b.uv.map(f32::to_bits));
+            assert_eq!(a.uv_v.to_bits(), b.uv_v.to_bits());
+            assert_eq!(a.extra.map(f32::to_bits), b.extra.map(f32::to_bits));
+            assert_eq!(a.color.map(f32::to_bits), b.color.map(f32::to_bits));
+            assert_eq!(a.light.map(f32::to_bits), b.light.map(f32::to_bits));
+        }
+        assert_eq!(combined_indices, indices_ref);
+
+        // Capacités conservées après un second passage (pas de réallocation).
+        let caps = (
+            scratch.rain_verts.capacity(),
+            scratch.snow_verts.capacity(),
+            scratch.rain_indices.capacity(),
+            scratch.snow_indices.capacity(),
+        );
+        assert!(caps.0 > 0 && caps.1 > 0 && caps.2 > 0 && caps.3 > 0);
+        build_columns_with_light_into(
+            camera,
+            0.8,
+            3,
+            &mut precip,
+            &mut height,
+            &mut light,
+            &mut scratch,
+        );
+        assert_eq!(
+            (
+                scratch.rain_verts.capacity(),
+                scratch.snow_verts.capacity(),
+                scratch.rain_indices.capacity(),
+                scratch.snow_indices.capacity(),
+            ),
+            caps,
+            "tampons réutilisés sans réallocation"
+        );
+        assert_eq!(scratch.rain_verts.len(), rc as usize * 4);
+        assert_eq!(scratch.snow_verts.len(), sc as usize * 4);
+    }
+
+    /// Mesure reproductible (ignoré) : reconstruction des colonnes de météo au
+    /// rayon `RAIN_RADIUS` (pluie + neige), builder allouant contre tampons
+    /// réutilisés. Meilleur sur 3 passages de 500 appels.
+    #[test]
+    #[ignore = "benchmark long"]
+    fn bench_meteo_colonnes_tampons_reutilises() {
+        use std::time::Instant;
+        let camera = [0.5, 80.0, 0.5];
+        let mut precip = |x: i32, z: i32| {
+            if (x + z).rem_euclid(8) == 0 {
+                Precipitation::Snow
+            } else {
+                Precipitation::Rain
+            }
+        };
+        let mut height = |x: i32, z: i32| Some(64 + (x ^ z).rem_euclid(9));
+        let mut light = |x: i32, _y: i32, z: i32| (((x + z).rem_euclid(15) as u8) << 4) | 7;
+        let iterations = 500usize;
+        let mut best_alloc = f64::MAX;
+        let mut best_into = f64::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            let mut sink = 0usize;
+            for _ in 0..iterations {
+                let (verts, indices, _, _) = build_columns_with_light(
+                    camera,
+                    1.0,
+                    RAIN_RADIUS,
+                    &mut precip,
+                    &mut height,
+                    &mut light,
+                );
+                sink = verts.len() + indices.len();
+            }
+            std::hint::black_box(sink);
+            best_alloc = best_alloc.min(start.elapsed().as_secs_f64());
+
+            let start = Instant::now();
+            let mut scratch = WeatherScratch::default();
+            let mut sink = 0usize;
+            for _ in 0..iterations {
+                let (rc, sc) = build_columns_with_light_into(
+                    camera,
+                    1.0,
+                    RAIN_RADIUS,
+                    &mut precip,
+                    &mut height,
+                    &mut light,
+                    &mut scratch,
+                );
+                sink = (rc + sc) as usize;
+            }
+            std::hint::black_box(sink);
+            best_into = best_into.min(start.elapsed().as_secs_f64());
+        }
+        println!(
+            "[BENCH météo] {iterations} reconstructions (rayon {RAIN_RADIUS}) : allouant {:.3} ms, tampons réutilisés {:.3} ms (×{:.2})",
+            best_alloc * 1000.0,
+            best_into * 1000.0,
+            best_alloc / best_into.max(1e-9)
+        );
     }
 }
