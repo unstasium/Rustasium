@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Moteur particules : ticks sans allocation (enfants d'explosion et gouttes)
+- **`render/particles.rs`** : `ParticleSystem` conserve trois tampons scratch
+  (`explosion_children_scratch`, `drip_spawns_scratch`, `drip_sounds_scratch`) ;
+  `tick_explosion_emitters` et la boucle `tick` des gouttes les vident puis
+  les réutilisent (`std::mem::take`/`drain`/remise en place) au lieu
+  d'allouer trois `Vec` à chaque tick, même sans goutte ni émetteur.
+- **Mesure reproductible** (`bench_particules_tick_et_render`, ignoré, 8 000
+  particules × 60 frames, meilleur sur 3) : tick **5,449 ms → 4,373 ms**
+  (0,091 → 0,073 ms/frame, ×1,25) ; `render_data`/`render_data_into` inchangés.
+- **Tests** : nouveau `tick_reutilise_les_tampons_scratch` (goutte suspendue,
+  goutte tombante avec son local sur sol pierre, émetteur d'explosion : les
+  trois tampons ont une capacité non nulle puis stable, et sont vidés après
+  chaque pas) ; `render::particles::tests` 50 passés (1 ignoré).
+
 ### Moteur rendu : décorations et reflets reconstruits dans des tampons réutilisés
 - **`render/entity/decoration.rs`** : nouveaux `decoration_vertices_into`,
   `build_decoration_vertices_into` et `build_decoration_glint_into` ; les

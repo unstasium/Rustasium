@@ -1400,6 +1400,14 @@ pub struct ParticleSystem {
     /// Sons locaux émis par `tick` (atterrissage des gouttes de dripstone/miel),
     /// drainés par l'application via [`Self::take_sounds`].
     pub pending_sounds: Vec<ParticleLocalSound>,
+    /// Scratch réutilisé par `tick_explosion_emitters` : enfants créés avant
+    /// intégration dans `particles` (capacité conservée entre ticks).
+    explosion_children_scratch: Vec<Particle>,
+    /// Scratch réutilisé par `tick` : gouttes enfants `FALLING_*` produites
+    /// pendant la boucle `&mut self.particles`.
+    drip_spawns_scratch: Vec<(ParticleKind, Vector3<f32>, Vector3<f32>)>,
+    /// Scratch réutilisé par `tick` : sons locaux d'atterrissage des gouttes.
+    drip_sounds_scratch: Vec<ParticleLocalSound>,
 }
 
 impl Default for ParticleSystem {
@@ -1421,6 +1429,9 @@ impl ParticleSystem {
             },
             vibrations: Vec::new(),
             pending_sounds: Vec::new(),
+            explosion_children_scratch: Vec::new(),
+            drip_spawns_scratch: Vec::new(),
+            drip_sounds_scratch: Vec::new(),
         }
     }
 
@@ -2818,7 +2829,8 @@ impl ParticleSystem {
     /// Enfants de `HugeExplosionSeedParticle` : à chaque tick, 6 explosions
     /// dans un cube `±4` avec la vitesse `(life / 8, 0, 0)`.
     fn tick_explosion_emitters(&mut self) {
-        let mut children: Vec<Particle> = Vec::new();
+        let mut children = std::mem::take(&mut self.explosion_children_scratch);
+        children.clear();
         let mut rng = self.rng;
         for p in &self.particles {
             if p.kind != ParticleKind::ExplosionEmitter || p.age >= 8 {
@@ -2861,7 +2873,8 @@ impl ParticleSystem {
         self.rng = rng;
         let room = MAX_PARTICLES.saturating_sub(self.particles.len());
         children.truncate(room);
-        self.particles.extend(children);
+        self.particles.append(&mut children);
+        self.explosion_children_scratch = children;
     }
 
     /// Avance la simulation de `dt_ticks` ticks (au plus `MAX_TICK_STEP`).
@@ -2957,9 +2970,10 @@ impl ParticleSystem {
             // Enfants `FALLING_*`/`LANDING_*` et sons locaux produits pendant
             // la boucle (borrow `&mut self.particles` : mis en file puis créés
             // après la boucle, comme les étincelles de feu d'artifice).
-            let mut drip_spawns: Vec<(ParticleKind, Vector3<f32>, Vector3<f32>)> =
-                Vec::new();
-            let mut drip_sounds: Vec<ParticleLocalSound> = Vec::new();
+            let mut drip_spawns = std::mem::take(&mut self.drip_spawns_scratch);
+            drip_spawns.clear();
+            let mut drip_sounds = std::mem::take(&mut self.drip_sounds_scratch);
+            drip_sounds.clear();
             for p in &mut self.particles {
                 p.age = p.age.saturating_add(1);
                 match p.kind {
@@ -3224,12 +3238,14 @@ impl ParticleSystem {
                     p.color[3] = (0.6 - (p.age as f32 - 1.0) * 0.125).max(0.0);
                 }
             }
-            for (kind, pos, velocity) in drip_spawns {
+            for (kind, pos, velocity) in drip_spawns.drain(..) {
                 self.spawn_with_velocity(kind, pos, velocity);
             }
             if !drip_sounds.is_empty() {
-                self.pending_sounds.extend(drip_sounds);
+                self.pending_sounds.extend(drip_sounds.drain(..));
             }
+            self.drip_spawns_scratch = drip_spawns;
+            self.drip_sounds_scratch = drip_sounds;
             // `SparkParticle.tick` : une étincelle de traînée tous les 2 ticks
             // tant que `age < lifetime / 2`, à la même couleur, âge forcé à
             // `lifetime / 2`. Seuls les parents déjà présents au début du tick
@@ -5901,6 +5917,74 @@ mod tests {
         assert!(spark.color[2] > 0.2, "fondu vers FadeColors (bleu)");
         assert_eq!(kind_texture_name(ParticleKind::Firework { trail: false, flicker: false, fade: None }), "spark_7");
         assert_eq!(kind_texture_name(ParticleKind::FireworkFlash), "flash");
+    }
+
+    /// Les tampons scratch de `tick` (gouttes filles et enfants d'explosion)
+    /// sont réutilisés d'un tick à l'autre au lieu d'être alloués à chaque tick.
+    #[test]
+    fn tick_reutilise_les_tampons_scratch() {
+        assert!(crate::minecraft_data::init());
+        let stone = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("stone").unwrap(),
+        );
+        let world = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::world::world::World::with_seed(7),
+        ));
+        {
+            let mut chunk = crate::world::chunk::Chunk::new(0, 0);
+            chunk.set_state(5, 200, 5, stone);
+            world.lock().unwrap().chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(std::sync::Mutex::new(chunk)),
+            );
+        }
+        bind_world(&world);
+        let mut ps = ParticleSystem::new(7);
+        ps.spawn_with_velocity(
+            ParticleKind::DrippingDripstoneWater,
+            v(0.0, 80.0, 0.0),
+            v(0.0, 0.0, 0.0),
+        );
+        ps.spawn_with_velocity(
+            ParticleKind::FallingDripstoneWater,
+            v(5.5, 201.05, 5.5),
+            v(0.0, -0.2, 0.0),
+        );
+        ps.spawn_with_velocity(
+            ParticleKind::ExplosionEmitter,
+            v(0.0, 70.0, 0.0),
+            v(0.0, 0.0, 0.0),
+        );
+        // 40 ticks : la goutte suspendue expire (relâche un `Falling*`), la
+        // goutte tombante atteint le sol (son local) et l'émetteur produit ses
+        // enfants 8 ticks durant.
+        for _ in 0..40 {
+            ps.tick(1);
+        }
+        let caps = (
+            ps.explosion_children_scratch.capacity(),
+            ps.drip_spawns_scratch.capacity(),
+            ps.drip_sounds_scratch.capacity(),
+        );
+        assert!(caps.0 >= 6, "6 enfants par tick : capacité {} ", caps.0);
+        assert!(caps.1 >= 1, "capacité gouttes filles {}", caps.1);
+        assert!(caps.2 >= 1, "capacité sons {}", caps.2);
+        let _ = ps.take_sounds();
+        for _ in 0..40 {
+            ps.tick(1);
+        }
+        assert_eq!(
+            (
+                ps.explosion_children_scratch.capacity(),
+                ps.drip_spawns_scratch.capacity(),
+                ps.drip_sounds_scratch.capacity(),
+            ),
+            caps,
+            "aucune réallocation après le premier passage"
+        );
+        assert!(ps.drip_spawns_scratch.is_empty());
+        assert!(ps.drip_sounds_scratch.is_empty());
+        assert!(ps.explosion_children_scratch.is_empty());
     }
 
     /// **Mesure reproductible** (`#[ignore]`) : coût d'un tick + extraction de
