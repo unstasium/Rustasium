@@ -423,6 +423,26 @@ fn chunk_local_16(v: i32) -> (i32, usize) {
     (v >> 4, (v & 15) as usize)
 }
 
+/// Tampon `u16` réutilisable pour les bordures (réalloue seulement si la
+/// fenêtre verticale change de taille ; le contenu est entièrement écrasé par
+/// `Chunk::copy_border_*`).
+#[inline]
+fn ensure_border_u16(slot: &mut Option<Box<[u16]>>, len: usize) -> &mut [u16] {
+    if slot.as_ref().is_none_or(|buf| buf.len() != len) {
+        *slot = Some(vec![0u16; len].into_boxed_slice());
+    }
+    &mut slot.as_mut().expect("tampon présent")[..]
+}
+
+/// Idem [`ensure_border_u16`] pour la lumière (`u8`).
+#[inline]
+fn ensure_border_u8(slot: &mut Option<Box<[u8]>>, len: usize) -> &mut [u8] {
+    if slot.as_ref().is_none_or(|buf| buf.len() != len) {
+        *slot = Some(vec![0u8; len].into_boxed_slice());
+    }
+    &mut slot.as_mut().expect("tampon présent")[..]
+}
+
 pub struct World {
     pub chunks: ChunkMap,
     /// Index des chunks dont la palette contient un bloc `end_portal` ou
@@ -3155,8 +3175,26 @@ impl World {
         y0: usize,
         y1: usize,
     ) -> NeighborBorders {
+        let mut out = NeighborBorders::full_window(y0, y1.saturating_sub(y0));
+        self.neighbor_borders_window_into(key, y0, y1, &mut out);
+        out
+    }
+
+    /// Variante de [`Self::neighbor_borders_window`] qui écrit dans `out` en
+    /// réutilisant les tableaux `Box<[_]>` déjà alloués (même fenêtre → aucune
+    /// allocation ; fenêtre différente → seuls les tableaux de taille changée
+    /// sont réalloués). Utilisée par le coordinateur de l'`AsyncMesher` (pool
+    /// de bordures recyclées entre lots) et par le pool de `FocusGrid` du
+    /// moteur de lumière.
+    pub(crate) fn neighbor_borders_window_into(
+        &mut self,
+        key: ChunkKey,
+        y0: usize,
+        y1: usize,
+        out: &mut NeighborBorders,
+    ) {
         self.maybe_flush_light_near(key);
-        self.neighbor_borders_range(key, y0, y1)
+        self.neighbor_borders_range_into(key, y0, y1, out);
     }
 
     /// Fenêtre verticale `(y0, y1)` minimale couvrant toutes les bordures lues
@@ -3186,7 +3224,15 @@ impl World {
     /// Copie des bordures **sans** passage du moteur de lumière (le moteur
     /// lui-même l'utilise : un `flush_light` récursif serait infini).
     pub(crate) fn neighbor_borders_raw(&self, key: ChunkKey) -> NeighborBorders {
-        self.neighbor_borders_range(key, 0, CHUNK_SIZE_Y)
+        let mut out = NeighborBorders::full_window(0, CHUNK_SIZE_Y);
+        self.neighbor_borders_raw_into(key, &mut out);
+        out
+    }
+
+    /// Variante de [`Self::neighbor_borders_raw`] sans allocation quand `out`
+    /// possède déjà des tableaux de la bonne taille (pool du moteur de lumière).
+    pub(crate) fn neighbor_borders_raw_into(&self, key: ChunkKey, out: &mut NeighborBorders) {
+        self.neighbor_borders_range_into(key, 0, CHUNK_SIZE_Y, out);
     }
 
     /// Bordures limitées à la fenêtre verticale `[y0, y1)` (lignes hors
@@ -3215,15 +3261,22 @@ impl World {
         y0: usize,
         y1: usize,
     ) -> NeighborBorders {
+        let mut out = NeighborBorders::full_window(y0, y1.saturating_sub(y0));
+        self.neighbor_borders_range_into(key, y0, y1, &mut out);
+        out
+    }
+
+    /// Cœur de [`Self::neighbor_borders_range`] qui réutilise les tableaux de
+    /// `out` (aucune allocation quand les tailles correspondent).
+    fn neighbor_borders_range_into(
+        &self,
+        key: ChunkKey,
+        y0: usize,
+        y1: usize,
+        out: &mut NeighborBorders,
+    ) {
         let (cx, cz) = key;
-        let (neg_x, neg_x_state, neg_x_light) =
-            self.border_column_both(cx - 1, cz, CHUNK_SIZE_X - 1, y0, y1);
-        let (pos_x, pos_x_state, pos_x_light) = self.border_column_both(cx + 1, cz, 0, y0, y1);
-        let (neg_z, neg_z_state, neg_z_light) =
-            self.border_row_both(cx, cz - 1, CHUNK_SIZE_Z - 1, y0, y1);
-        let (pos_z, pos_z_state, pos_z_light) = self.border_row_both(cx, cz + 1, 0, y0, y1);
-        let rows = y1.saturating_sub(y0);
-        NeighborBorders {
+        let NeighborBorders {
             neg_x,
             pos_x,
             neg_z,
@@ -3236,65 +3289,111 @@ impl World {
             pos_x_state,
             neg_z_state,
             pos_z_state,
+            y0: out_y0,
+            rows: out_rows,
+        } = out;
+        self.border_column_both_into(
+            cx - 1,
+            cz,
+            CHUNK_SIZE_X - 1,
             y0,
-            rows,
-        }
+            y1,
+            neg_x,
+            neg_x_state,
+            neg_x_light,
+        );
+        self.border_column_both_into(
+            cx + 1,
+            cz,
+            0,
+            y0,
+            y1,
+            pos_x,
+            pos_x_state,
+            pos_x_light,
+        );
+        self.border_row_both_into(
+            cx,
+            cz - 1,
+            CHUNK_SIZE_Z - 1,
+            y0,
+            y1,
+            neg_z,
+            neg_z_state,
+            neg_z_light,
+        );
+        self.border_row_both_into(cx, cz + 1, 0, y0, y1, pos_z, pos_z_state, pos_z_light);
+        *out_y0 = y0;
+        *out_rows = y1.saturating_sub(y0);
     }
 
-    /// Colonne `x` d'un voisin (`[z * CHUNK_SIZE_Y + y]`), blocs + lumière
-    /// sous un seul verrou ; `None` si le voisin n'est pas chargé.
-    fn border_column_both(
+    /// Colonne `x` d'un voisin (`[z * rows + (y - y0)]`), blocs + lumière sous
+    /// un seul verrou, écrite dans les tableaux réutilisables de `out`
+    /// (`None` si le voisin n'est pas chargé).
+    #[allow(clippy::too_many_arguments)]
+    fn border_column_both_into(
         &self,
         cx: i32,
         cz: i32,
         x: usize,
         y0: usize,
         y1: usize,
-    ) -> (Option<Box<[u16]>>, Option<Box<[u16]>>, Option<Box<[u8]>>) {
+        blocks: &mut Option<Box<[u16]>>,
+        states: &mut Option<Box<[u16]>>,
+        light: &mut Option<Box<[u8]>>,
+    ) {
         let Some(arc) = self.chunks.get(&(cx, cz)) else {
-            return (None, None, None);
+            *blocks = None;
+            *states = None;
+            *light = None;
+            return;
         };
         let Ok(chunk) = arc.lock() else {
-            return (None, None, None);
+            *blocks = None;
+            *states = None;
+            *light = None;
+            return;
         };
         let rows = y1.saturating_sub(y0);
-        let mut blocks = vec![0u16; rows * CHUNK_SIZE_Z];
-        let mut states = vec![0u16; rows * CHUNK_SIZE_Z];
-        let mut light = vec![0u8; rows * CHUNK_SIZE_Z];
-        chunk.copy_border_column(x, y0, y1, &mut blocks, &mut states, &mut light);
-        (
-            Some(blocks.into_boxed_slice()),
-            Some(states.into_boxed_slice()),
-            Some(light.into_boxed_slice()),
-        )
+        let len = rows * CHUNK_SIZE_Z;
+        let b = ensure_border_u16(blocks, len);
+        let s = ensure_border_u16(states, len);
+        let l = ensure_border_u8(light, len);
+        chunk.copy_border_column(x, y0, y1, b, s, l);
     }
 
-    /// Ligne `z` d'un voisin (`[x * CHUNK_SIZE_Y + y]`), blocs + lumière sous
-    /// un seul verrou ; `None` si le voisin n'est pas chargé.
-    fn border_row_both(
+    /// Ligne `z` d'un voisin (`[x * rows + (y - y0)]`), blocs + lumière sous un
+    /// seul verrou, écrite dans les tableaux réutilisables de `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn border_row_both_into(
         &self,
         cx: i32,
         cz: i32,
         z: usize,
         y0: usize,
         y1: usize,
-    ) -> (Option<Box<[u16]>>, Option<Box<[u16]>>, Option<Box<[u8]>>) {
+        blocks: &mut Option<Box<[u16]>>,
+        states: &mut Option<Box<[u16]>>,
+        light: &mut Option<Box<[u8]>>,
+    ) {
         let Some(arc) = self.chunks.get(&(cx, cz)) else {
-            return (None, None, None);
+            *blocks = None;
+            *states = None;
+            *light = None;
+            return;
         };
         let Ok(chunk) = arc.lock() else {
-            return (None, None, None);
+            *blocks = None;
+            *states = None;
+            *light = None;
+            return;
         };
         let rows = y1.saturating_sub(y0);
-        let mut blocks = vec![0u16; rows * CHUNK_SIZE_X];
-        let mut states = vec![0u16; rows * CHUNK_SIZE_X];
-        let mut light = vec![0u8; rows * CHUNK_SIZE_X];
-        chunk.copy_border_row(z, y0, y1, &mut blocks, &mut states, &mut light);
-        (
-            Some(blocks.into_boxed_slice()),
-            Some(states.into_boxed_slice()),
-            Some(light.into_boxed_slice()),
-        )
+        let len = rows * CHUNK_SIZE_X;
+        let b = ensure_border_u16(blocks, len);
+        let s = ensure_border_u16(states, len);
+        let l = ensure_border_u8(light, len);
+        chunk.copy_border_row(z, y0, y1, b, s, l);
     }
 
     /// Obtient un bloc en coordonnées monde (niveau **bloc**)
@@ -4536,6 +4635,10 @@ impl AsyncMesher {
 
         // Thread coordinateur
         thread::spawn(move || {
+            // Pool de bordures recyclées d'un lot au suivant : les tableaux
+            // `Box<[_]>` d'une colonne remaillée à la même fenêtre verticale
+            // sont réutilisés sans allocation (12 tableaux par colonne).
+            let mut nb_pool: Vec<NeighborBorders> = Vec::new();
             // 1re requête bloquante, puis on draine tout ce qui est disponible.
             while let Ok(first) = rx.recv() {
                 // Lot dédupliqué : une clé retirée de `pending` redevient
@@ -4576,7 +4679,7 @@ impl AsyncMesher {
                 let mut jobs: Vec<(
                     ChunkKey,
                     Arc<Mutex<Chunk>>,
-                    Arc<NeighborBorders>,
+                    NeighborBorders,
                     Vec<SectionKey>,
                 )> = Vec::new();
                 {
@@ -4606,9 +4709,12 @@ impl AsyncMesher {
                     for (chunk_key, arc, keys) in job_groups {
                         let (y0, y1) =
                             World::mesh_border_window(keys.iter().map(|k| k.sy));
-                        let nb = Arc::new(world_lock.neighbor_borders_window(
-                            chunk_key, y0, y1,
-                        ));
+                        let mut nb = nb_pool
+                            .pop()
+                            .unwrap_or_else(|| NeighborBorders::full_window(y0, y1 - y0));
+                        world_lock.neighbor_borders_window_into(
+                            chunk_key, y0, y1, &mut nb,
+                        );
                         jobs.push((chunk_key, arc, nb, keys));
                     }
                 }
@@ -4623,7 +4729,7 @@ impl AsyncMesher {
                 // Maillage parallèle HORS verrou du World. Les bordures de chaque
                 // colonne ont été copiées AVANT de verrouiller le chunk principal
                 // (jamais deux verrous de chunk tenus à la fois).
-                jobs.par_iter().for_each(|(_, chunk_arc, nb, keys)| {
+                let recycled: Vec<NeighborBorders> = jobs.into_par_iter().map(|(_, chunk_arc, nb, keys)| {
                     // Pas d'invalidation globale sur `edit_revision` : une
                     // édition salit déjà précisément les sections concernées
                     // (chunk édité + voisins de bord, fenêtre de run comprise)
@@ -4655,7 +4761,7 @@ impl AsyncMesher {
                                 let key = &keys[indices[0]];
                                 meshes[indices[0]] = Some(
                                     GreedyMesher::mesh_section_with_borders_and_tints(
-                                        &chunk, nb, key.sy, &tints,
+                                        &chunk, &nb, key.sy, &tints,
                                     ),
                                 );
                             } else {
@@ -4663,7 +4769,7 @@ impl AsyncMesher {
                                     indices.iter().map(|&i| keys[i].sy).collect();
                                 for (sy, mesh) in
                                     GreedyMesher::mesh_window_with_borders_and_tints(
-                                        &chunk, nb, first, &tints,
+                                        &chunk, &nb, first, &tints,
                                     )
                                 {
                                     if let Some(pos) =
@@ -4684,7 +4790,9 @@ impl AsyncMesher {
                         }
                     }
                     active_worker.fetch_sub(keys.len(), Ordering::Relaxed);
-                });
+                    nb
+                }).collect();
+                nb_pool.extend(recycled);
             }
         });
 
@@ -5037,6 +5145,92 @@ mod tests {
                 assert!(band.cell_index(0, y1).is_none());
             }
         }
+    }
+
+    /// La copie dans une structure réutilisée (`*_into`) donne exactement les
+    /// mêmes tableaux que la copie allouante, y compris après un changement de
+    /// fenêtre verticale (réallocation ciblée) et avec un voisin absent puis
+    /// rechargé.
+    #[test]
+    fn neighbor_borders_into_identiques_et_reutilises() {
+        use crate::world::block::default_state;
+        assert!(crate::minecraft_data::init());
+        let mut world = World::with_seed(23);
+        let states = [0u16, default_state(1), default_state(8), default_state(9)];
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                let arc = Arc::new(Mutex::new(Chunk::new(cx, cz)));
+                {
+                    let mut c = arc.lock().unwrap();
+                    for y in 0..CHUNK_SIZE_Y {
+                        for z in 0..16 {
+                            for x in 0..16 {
+                                let st = states[(x + z * 3 + y * 7 + cx.rem_euclid(3) as usize
+                                    + cz.rem_euclid(3) as usize * 5) % states.len()];
+                                c.set_state(x, y, z, st);
+                                c.set_light(x, y, z, ((x * 5 + y * 11 + z * 13) & 0x37) as u8);
+                            }
+                        }
+                    }
+                }
+                world.chunks.insert((cx, cz), arc);
+            }
+        }
+        let assert_same = |a: &NeighborBorders, b: &NeighborBorders, label: &str| {
+            assert_eq!(a.y0, b.y0, "y0 {label}");
+            assert_eq!(a.rows, b.rows, "rows {label}");
+            let pairs = [
+                (&a.neg_x, &b.neg_x, "neg_x"),
+                (&a.pos_x, &b.pos_x, "pos_x"),
+                (&a.neg_z, &b.neg_z, "neg_z"),
+                (&a.pos_z, &b.pos_z, "pos_z"),
+                (&a.neg_x_state, &b.neg_x_state, "neg_x_state"),
+                (&a.pos_x_state, &b.pos_x_state, "pos_x_state"),
+                (&a.neg_z_state, &b.neg_z_state, "neg_z_state"),
+                (&a.pos_z_state, &b.pos_z_state, "pos_z_state"),
+            ];
+            for (x, y, name) in pairs {
+                assert_eq!(x, y, "blocs {label} {name}");
+            }
+            let lights = [
+                (&a.neg_x_light, &b.neg_x_light),
+                (&a.pos_x_light, &b.pos_x_light),
+                (&a.neg_z_light, &b.neg_z_light),
+                (&a.pos_z_light, &b.pos_z_light),
+            ];
+            for (x, y) in lights {
+                assert_eq!(x, y, "lumière {label}");
+            }
+        };
+
+        let mut reused = NeighborBorders::full_window(0, CHUNK_SIZE_Y);
+        let mut band_fills = 0usize;
+        for (y0, y1) in [(0usize, CHUNK_SIZE_Y), (63, 129), (191, 257), (63, 129)] {
+            let fresh = world.neighbor_borders_range((0, 0), y0, y1);
+            let before = reused.neg_x.as_ref().map(|b| b.as_ptr());
+            world.neighbor_borders_range_into((0, 0), y0, y1, &mut reused);
+            assert_same(&fresh, &reused, &format!("fenêtre {y0}..{y1}"));
+            if y0 == 63 && y1 == 129 {
+                band_fills += 1;
+                if band_fills == 2 {
+                    // Même taille de fenêtre (66 lignes) → tampon réutilisé.
+                    assert_eq!(before, reused.neg_x.as_ref().map(|b| b.as_ptr()));
+                }
+            }
+        }
+        // Voisin absent → None ; rechargé → re-rempli sans changement d'API.
+        let saved = world.chunks.remove(&(1, 0));
+        world.neighbor_borders_range_into((0, 0), 63, 129, &mut reused);
+        assert!(reused.pos_x.is_none());
+        assert!(reused.pos_x_state.is_none());
+        assert!(reused.pos_x_light.is_none());
+        let fresh_missing = world.neighbor_borders_range((0, 0), 63, 129);
+        assert_same(&fresh_missing, &reused, "voisin absent");
+        world.chunks.insert((1, 0), saved.unwrap());
+        world.neighbor_borders_range_into((0, 0), 63, 129, &mut reused);
+        let fresh_back = world.neighbor_borders_range((0, 0), 63, 129);
+        assert_same(&fresh_back, &reused, "voisin rechargé");
+        assert!(reused.pos_x.is_some());
     }
 
     /// éclaire la colonne frontalière (le mesher éclaire les faces de bordure).
@@ -7450,6 +7644,63 @@ mod tests {
             ms_full / n as f64,
             ms_band / n as f64
         );
+    }
+
+    /// **Bench (ignoré)** : bordures copiées dans une structure neuve
+    /// (allocation de 12 `Box<[_]>`) contre une structure réutilisée (pool de
+    /// l'`AsyncMesher` / `FocusGrid`), sur une bande de 66 lignes (édition
+    /// typique) et une colonne complète (chargement).
+    /// `cargo test --bin minecraft_rs --profile test bench_bordures_reutilisees -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_bordures_reutilisees() {
+        assert!(crate::minecraft_data::init());
+        let mut world = World::with_seed(42);
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                let arc = Arc::new(Mutex::new(Chunk::new(cx, cz)));
+                {
+                    let mut c = arc.lock().unwrap();
+                    for x in 0..16 {
+                        for z in 0..16 {
+                            for y in 0..100 {
+                                c.set_block(x, y, z, if y < 60 { 1 } else { 8 });
+                            }
+                        }
+                    }
+                    for i in 0..CHUNK_SIZE_Y * 16 {
+                        c.set_light(i % 16, i / 16, 0, 0xAB);
+                    }
+                }
+                world.chunks.insert((cx, cz), arc);
+            }
+        }
+        let mut acc = 0u64;
+        let n = 4000usize;
+        for (label, y0, y1) in [("bande 66 lignes", 63usize, 129usize), ("colonne 384", 0, CHUNK_SIZE_Y)] {
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                let nb = world.neighbor_borders_range((0, 0), y0, y1);
+                acc = acc.wrapping_add(u64::from(nb.pos_x.as_ref().unwrap()[100]));
+                acc = acc.wrapping_add(u64::from(nb.neg_z_light.as_ref().unwrap()[100]));
+            }
+            let ms_alloc = t.elapsed().as_secs_f64() * 1000.0;
+            let mut reused = NeighborBorders::full_window(y0, y1 - y0);
+            world.neighbor_borders_range_into((0, 0), y0, y1, &mut reused);
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                world.neighbor_borders_range_into((0, 0), y0, y1, &mut reused);
+                acc = acc.wrapping_add(u64::from(reused.pos_x.as_ref().unwrap()[100]));
+                acc = acc.wrapping_add(u64::from(reused.neg_z_light.as_ref().unwrap()[100]));
+            }
+            let ms_reuse = t.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "[BORDURES-REUSE] {label}, {n} copies : neuve {ms_alloc:.2} ms ({:.3} ms/copie), réutilisée {ms_reuse:.2} ms ({:.3} ms/copie), gain ×{:.2}, acc={acc}",
+                ms_alloc / n as f64,
+                ms_reuse / n as f64,
+                ms_alloc / ms_reuse.max(1e-9),
+            );
+        }
     }
 
     /// `World::fill_states_box` : lecture groupée (un verrou par chunk) —

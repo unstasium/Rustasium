@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Moteur bordures : tampons `NeighborBorders` réutilisés (mesher asynchrone et lumière)
+- **`world/world.rs` (`neighbor_borders_*_into`, `ensure_border_u16/u8`)** :
+  nouveaux chemins de copie des 4 bordures dans une structure `NeighborBorders`
+  **réutilisée** : les 12 tableaux `Box<[u16/u8]>` sont conservés quand la
+  fenêtre verticale garde la même taille (aucune allocation par colonne
+  remaillée ni par chunk éclairé), et réalloués uniquement si la fenêtre
+  change. Les chemins historiques (`neighbor_borders*`) délèguent en gardant
+  exactement les mêmes valeurs.
+- **`world/world.rs` (`AsyncMesher`)** : le coordinateur du mesher asynchrone
+  entretient un **pool de `NeighborBorders`** recyclé d'un lot au suivant
+  (`into_par_iter` restitue la bordure du job) au lieu d'allouer 12 tableaux
+  par colonne à chaque lot.
+- **`world/light.rs` (`FocusBuffers` / `FocusGrid`)** : le pool de tampons
+  `FocusGrid` inclut désormais la bordure `NeighborBorders` ; `prepare_focus`
+  la remplit via `neighbor_borders_raw_into` et la restitue au pool, ce qui
+  supprime l'allocation des 12 tableaux à chaque flush de lumière.
+- **Mesure reproductible** (`bench_bordures_reutilisees`, `#[ignore]`) :
+  4 000 copies d'une bande de 66 lignes : **25,03 ms → 22,05 ms** (×1,14) ;
+  4 000 colonnes complètes (384 lignes) : **135,15 ms → 126,97 ms** (×1,06).
+- **Tests** : `world::world::tests::neighbor_borders_into_identiques_et_reutilises`
+  (égalité stricte avec la copie allouante pour plusieurs fenêtres, réemploi
+  du même tampon à taille égale, voisin absent → `None` puis rechargé) ;
+  tests `neighbor_borders*`, `light` et `async_mesher` verts.
+
 ### Moteur mesher : extras de section en un seul balayage
 - **`world/mesher/mod.rs` (`emit_section_extras`) / `world/mesher/fluid.rs`** :
   la passe des fluides (`emit_fluid_blocks`, qui relisait les 4 096 cellules

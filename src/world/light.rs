@@ -333,6 +333,10 @@ struct FocusBuffers {
     palette: Vec<(u8, u8)>,
     emitted: Vec<(u32, u8)>,
     writes: Vec<(ChunkKey, usize, Layer, u8)>,
+    /// Bordures des 4 voisins : `NeighborBorders` conserve ses tableaux
+    /// `Box<[_]>` d'un focus au suivant (même fenêtre complète 0..384 → aucune
+    /// allocation après le premier chunk du pool).
+    nb: NeighborBorders,
 }
 
 /// Plafond du pool thread-local (`16 × ~196 Kio` ≈ 3,1 Mio).
@@ -366,6 +370,7 @@ fn take_focus_buffers(count: usize) -> FocusBuffers {
             palette: Vec::new(),
             emitted: Vec::new(),
             writes: Vec::new(),
+            nb: NeighborBorders::full_window(0, CHUNK_SIZE_Y),
         },
     }
 }
@@ -1575,6 +1580,7 @@ impl World {
                     palette: grid.palette,
                     emitted: grid.emitted,
                     writes: grid.writes,
+                    nb: grid.nb,
                 });
             }
         }
@@ -1614,7 +1620,7 @@ impl World {
                 }
             }
         }
-        let nb = self.neighbor_borders_raw(key);
+        self.neighbor_borders_raw_into(key, &mut buffers.nb);
         Some(FocusGrid {
             key,
             sky_enabled,
@@ -1622,7 +1628,7 @@ impl World {
             filter: buffers.filter,
             palette: buffers.palette,
             emitted: buffers.emitted,
-            nb,
+            nb: buffers.nb,
             writes: buffers.writes,
         })
     }
