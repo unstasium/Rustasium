@@ -1,5 +1,45 @@
 ## [Unreleased]
 
+### Gameplay / IA : buts de raiders restants (`HoldGroundAttack`) et regards ciblés
+- **`entity/ai/mod.rs` / `entity/ai/tables.rs` / `entity/ai/targeting.rs`** :
+  `Goal::HoldGroundAttack` (port de `Raider.HoldGroundAttackGoal`,
+  `Raider.java:278-341`) ajouté aux tables `PILLAGER` (priorité 2) et
+  `VINDICATOR` (priorité 3, après `PathfindToRaid` comme l'ordre d'insertion
+  Vanilla) : patrouilleur hors raid, avec cible, non agressif et dont le
+  dernier attaquant n'est pas le joueur → `navigation.stop()`, cri
+  `setTarget` aux autres raiders à ≤ 8 blocs (`TargetAlert::HoldGroundShout`,
+  appliqué après la boucle des ticks comme les autres alertes), puis au-delà
+  de 10 blocs regard vers la cible (`LookControl.setLookAt(30, 30)`) et
+  ambiance 1/50 (`entity.pillager.ambient` / `entity.vindicator.ambient`) ;
+  à ≤ 10 blocs `setAggressive(true)` ; à l'arrêt, cri
+  `setTarget` + `setAggressive(true)`. `requiresUpdateEveryTick` et drapeaux
+  MOVE|LOOK exacts.
+- **`entity/mob.rs`** : drapeau générique `AiState::aggressive`
+  (`Mob.DATA_MOB_FLAGS_ID` bit 4, `Mob::set_aggressive`/`is_aggressive`) posé
+  par `MeleeAttack.start`/`stop` et `HoldGroundAttack`, remis à faux à la perte
+  de cible, lu par `render_aggressive`. Champ `hold_ground_look` pour le regard
+  de `HoldGroundAttack`. Écart documenté : `getCurrentRaid() == null` est
+  approché par `!self.raid` (le mob ne porte pas de pointeur `Raid`).
+- **`MoveTowardsRestrictionGoal`** câblé sur `BLAZE` (5) et `GUARDIAN` (5) avec
+  la vitesse exacte par espèce (`behaviors::move_towards_restriction_speed` :
+  Blaze/Gardien 1.0, marchand errant 0.35) ; `ElderGuardian` pose sa
+  restriction `blockPosition ± 16` au premier tick de
+  `customServerAiStep` (comme `ElderGuardian.java:65-67`).
+- **`LookAtPlayerGoal` ciblés** : `Goal::LookAtMob` filtre désormais la
+  sous-classe Vanilla — `Strider.class` pour le Strider (priorité 9 ajoutée),
+  `Guardian.class` (Gardien + Gardien ancien) pour le Gardien (priorité 8
+  ajoutée, portée 12, probabilité 0.01 via
+  `behaviors::look_at_mob_probability`) — les autres mobs gardent
+  `Mob.class` (portée 15 pour le Pillager, 8 sinon).
+- **Écart documenté** : `Guardian` pose `MOVE|LOOK` sur sa restriction en
+  Vanilla ; le moteur garde `MOVE` statique pour toutes les espèces
+  (`GoalMeta::flags` par but). Restent non portés dans la base `Raider` :
+  `ObtainRaidLeaderBannerGoal` 1 et `RaiderCelebration` 5.
+- **Tests** : `pillard_en_patrouille_crie_a_ses_allies_et_tient_la_position`,
+  `regard_vers_mob_filtre_strider_et_gardien`,
+  `gardien_ancien_pose_sa_restriction_de_16_blocs` ; modules `entity::ai` et
+  tests ciblés `entity::mob` verts.
+
 ### Gameplay : entonnoir — `entityInside` des items dans la forme SUCK exacte
 - **`world/block_entity/hopper.rs` (`hopper_suck_shape_intersects`,
   `HopperState::entity_inside_items`, `HopperState::add_item_entity`,

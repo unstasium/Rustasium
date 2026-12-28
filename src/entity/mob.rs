@@ -333,6 +333,10 @@ pub const LOOK_AT_PLAYER_RANGE: f32 = 8.0;
 /// Probabilité par tick de sélecteur du second `LookAtPlayerGoal<Mob>`
 /// (`LookAtPlayerGoal.DEFAULT_PROBABILITY = 0.02F`, toujours le défaut).
 pub const LOOK_AT_MOB_PROBABILITY: f32 = 0.02;
+/// `Raider.HoldGroundAttackGoal(this, 10.0F)` : rayon de la cible au-dessus
+/// duquel le raider tient sa position, regarde et grogne (`hostileRadiusSqr`
+/// = 10² = 100).
+pub const HOLD_GROUND_HOSTILE_RADIUS: f32 = 10.0;
 /// Cooldown entre deux attaques (ticks) — Vanilla `MeleeAttackGoal.attackInterval`
 /// = 20 (MeleeAttackGoal.java:21).
 pub const ATTACK_COOLDOWN_TICKS: i32 = 20;
@@ -2939,6 +2943,20 @@ pub struct AiState {
     pub pending_target_alerts: Vec<(EntityId, TargetAlert)>,
     /// Règle `universalAnger` (défaut Vanilla `false`), alimentée par l'app.
     pub universal_anger: bool,
+    /// `Mob.DATA_MOB_FLAGS_ID` bit 4 (`isAggressive`/`setAggressive`) :
+    /// drapeau générique posé par les buts de combat (`MeleeAttack`, arrêt de
+    /// `HoldGroundAttack`, `RangedBow`/`RangedCrossbow` en Vanilla) et lu par
+    /// `HoldGroundAttack` (`!isAggressive()`), le rendu des illagers/piglins
+    /// et les buts de ciblage.
+    pub aggressive: bool,
+    /// `Raider.HoldGroundAttackGoal` : position des yeux de la cible visée à
+    /// plus de 10 blocs (`LookControl.setLookAt(target, 30, 30)`), lue par
+    /// `update_head` quand le but est actif.
+    pub hold_ground_look: Option<Vector3<f32>>,
+    /// `Raider.HoldGroundAttackGoal.stop` : cri `setTarget` +
+    /// `setAggressive(true)` aux raiders proches, traité par le tick du mob
+    /// (le `stop` de but n'a pas accès aux entités voisines).
+    pub pending_hold_ground_shout: Option<(EntityId, bool)>,
     /// Flux PRNG dédié au `targetSelector` (`nextInt(randomInterval)` des
     /// `NearestAttackableTargetGoal`). Écart documenté : Vanilla tire sur
     /// `mob.getRandom()` ; ce flux séparé évite de décaler le flux historique
@@ -3296,6 +3314,9 @@ impl AiState {
             owner_last_hurt_mob: None,
             pending_target_alerts: Vec::new(),
             universal_anger: false,
+            aggressive: false,
+            hold_ground_look: None,
+            pending_hold_ground_shout: None,
             target_rng: 0x9E37_79B9,
             avoid_threat: None,
             avoid_speeds: None,
@@ -6681,6 +6702,42 @@ impl Mob {
         view.find(id).cloned().unwrap_or_else(|| {
             super::ai::entity_view::snapshot_mob(self, None, Some(world))
         })
+    }
+
+    /// `Raider.HoldGroundAttackGoal` start/stop : `getNearbyEntities(
+    /// Raider.class, shoutTargeting, this, bbox.inflate(8, 8, 8))` puis
+    /// `setTarget(target)` (et `setAggressive(true)` à l'arrêt). Le cri est
+    /// appliqué après la boucle des ticks via `apply_target_alerts` (même
+    /// décalage d'au plus un tick que les alertes de ciblage).
+    fn hold_ground_shout(
+        &mut self,
+        world: &World,
+        view: &EntityView,
+        target_id: EntityId,
+        aggressive: bool,
+    ) {
+        let self_id = EntityId::mob(self.uid);
+        let self_snap = self.target_self_snapshot(world, view);
+        let search = self_snap.inflated_aabb(8.0, 8.0, 8.0);
+        for other in view.entities() {
+            if other.id == self_id || !other.alive {
+                continue;
+            }
+            if !other.kind.is_some_and(is_raider_kind) {
+                continue;
+            }
+            // `shoutTargeting = forNonCombat().range(8.0)
+            // .ignoreLineOfSight().ignoreInvisibilityTesting()`.
+            if (other.position - self.position).magnitude2() > 8.0 * 8.0 {
+                continue;
+            }
+            if !super::ai::entity_view::aabb_intersects(&search, &other.aabb()) {
+                continue;
+            }
+            self.ai
+                .pending_target_alerts
+                .push((other.id, TargetAlert::HoldGroundShout { target: target_id, aggressive }));
+        }
     }
 
     /// `TargetGoal.getFollowDistance()` = `FOLLOW_RANGE × facteur` (0.5 pour
@@ -11410,6 +11467,18 @@ impl Mob {
                     self.pending_elder_guardian_curse = true;
                 }
             }
+        }
+        // `ElderGuardian.customServerAiStep` (ElderGuardian.java:65-67) :
+        // `if (!hasRestriction()) restrictTo(blockPosition(), 16)`.
+        if self.kind == MobKind::ElderGuardian && !self.has_restriction() {
+            self.restrict_to(
+                [
+                    self.position.x.floor() as i32,
+                    self.position.y.floor() as i32,
+                    self.position.z.floor() as i32,
+                ],
+                16,
+            );
         }
         // `Shulker.tick` (l. 184-197) + blessures différées (téléportation,
         // duplication) : état serveur avant les buts.
@@ -25727,6 +25796,17 @@ impl Mob {
         }
         self.ai.goal_selector = goal_selector;
         self.ai.target_selector = target_selector;
+        if let Some((target_id, aggressive)) = self.ai.pending_hold_ground_shout.take() {
+            self.hold_ground_shout(&*world, view, target_id, aggressive);
+        }
+        // Sans cible, les buts de combat Vanilla remettent `setAggressive(false)`
+        // à leur `stop()` (`MeleeAttackGoal`, `RangedBowAttackGoal`,
+        // `RangedCrossbowAttackGoal`) ; les buts arc/arbalète du moteur vivent
+        // hors sélecteur, ce nettoyage évite un drapeau agressif orphelin qui
+        // bloquerait `HoldGroundAttack` à la cible suivante.
+        if self.ai.target.is_none() {
+            self.ai.aggressive = false;
+        }
         self.refresh_active_goal();
         damage
     }
@@ -26766,6 +26846,20 @@ impl Mob {
                 self.ai.raider_stuck = false;
                 self.ai.target.is_none()
             }
+            Goal::HoldGroundAttack => {
+                // `Raider.HoldGroundAttackGoal.canUse` (Raider.java:290-293) :
+                // `getCurrentRaid() == null && isPatrolling() &&
+                // getTarget() != null && !isAggressive() && (lastHurtByMob ==
+                // null || lastHurtByMob.getType() != PLAYER)`.
+                // Écart : `getCurrentRaid() == null` est approché par
+                // `!self.raid` (membre d'un raid) ; le moteur n'a pas de
+                // pointeur Raid par entité.
+                !self.raid
+                    && self.patrolling
+                    && self.ai.target.is_some()
+                    && !self.ai.aggressive
+                    && self.ai.last_hurt_by_mob != Some(EntityId::PLAYER)
+            }
             Goal::MoveTowardsTarget => {
                 // `MoveTowardsTargetGoal.canUse` : cible vivante à ≤ 32 blocs
                 // (d² ≤ 1024) puis `DefaultRandomPos.getPosTowards(16, 7,
@@ -26953,7 +27047,7 @@ impl Mob {
                 // (Mob.class, bbox.inflate(range, 3, range)), forNonCombat()
                 // .range(range))` — le mob vivant le plus proche (hors soi)
                 // mesuré depuis les yeux du mob, ligne de vue comprise.
-                if rand01(&mut self.rng) >= LOOK_AT_MOB_PROBABILITY {
+                if rand01(&mut self.rng) >= behaviors::look_at_mob_probability(self.kind) {
                     self.ai.look_at_target = None;
                     self.ai.look_at_target_eye = None;
                     return false;
@@ -26974,6 +27068,22 @@ impl Mob {
                             &cand.aabb(),
                         )
                     {
+                        continue;
+                    }
+                    // `LookAtPlayerGoal(this, Strider.class, 8.0F)`
+                    // (Strider.java:160) et `LookAtPlayerGoal(this,
+                    // Guardian.class, 12.0F, 0.01F)` (Guardian.java:81) :
+                    // la sous-classe ciblée filtre les candidats ; les
+                    // autres `Goal::LookAtMob` visent `Mob.class`.
+                    let class_ok = match self.kind {
+                        MobKind::Strider => cand.kind == Some(MobKind::Strider),
+                        MobKind::Guardian | MobKind::ElderGuardian => matches!(
+                            cand.kind,
+                            Some(MobKind::Guardian | MobKind::ElderGuardian)
+                        ),
+                        _ => true,
+                    };
+                    if !class_ok {
                         continue;
                     }
                     if !self.target_conditions_test(
@@ -27593,6 +27703,15 @@ impl Mob {
                 }
                 !self.ai.raider_stuck
             }
+            Goal::HoldGroundAttack => {
+                // `Goal.canContinueToUse` = `canUse()` : le drapeau
+                // `aggressive` posé au tick/arrêt arrête le but.
+                !self.raid
+                    && self.patrolling
+                    && self.ai.target.is_some()
+                    && !self.ai.aggressive
+                    && self.ai.last_hurt_by_mob != Some(EntityId::PLAYER)
+            }
             Goal::MoveTowardsTarget => {
                 // `MoveTowardsTargetGoal.canContinueToUse` : navigation non
                 // terminée, cible vivante et toujours à ≤ 32 blocs.
@@ -27899,8 +28018,10 @@ impl Mob {
             }
             Goal::MeleeAttack => {
                 // `MeleeAttackGoal.start` : `ticksUntilNextAttack = 0` (le
-                // chemin est recalculé par `follow_target` au tick).
+                // chemin est recalculé par `follow_target` au tick) et
+                // `setAggressive(true)` (MeleeAttackGoal.java:71).
                 self.ai.attack_cooldown = 0;
+                self.ai.aggressive = true;
                 // `Fox.FoxMeleeAttackGoal.start` : `setIsInterested(false)`.
                 if self.kind == MobKind::Fox {
                     self.fox_set_interested(false);
@@ -27995,7 +28116,8 @@ impl Mob {
                 // `MoveTowardsRestrictionGoal.start` :
                 // `getNavigation().moveTo(x, y, z, 0.35D)`.
                 if let Some(target) = self.ai.walk_target {
-                    let speed = self.kind.speed() * 0.35;
+                    let speed = self.kind.speed()
+                        * behaviors::move_towards_restriction_speed(self.kind);
                     if !self.follow_target(world, target, speed) {
                         self.ai.walk_target = None;
                     }
@@ -28016,6 +28138,20 @@ impl Mob {
                     self.ai.nav.stop();
                     let speed = self.movement_speed() * 1.05;
                     let _ = self.follow_target(world, target, speed);
+                }
+            }
+            Goal::HoldGroundAttack => {
+                // `Raider.HoldGroundAttackGoal.start` (Raider.java:295-303) :
+                // `navigation.stop()` puis `setTarget(getTarget())` sur les
+                // raiders proches (`shoutTargeting`, 8 blocs, ignorance de
+                // la ligne de vue et de l'invisibilité). Le cri est traité
+                // après le tick des sélecteurs (`pending_hold_ground_shout`).
+                self.ai.nav.stop();
+                self.ai.walk_target = None;
+                self.ai.walk_timeout = 0;
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                if let Some(target_id) = self.ai.target {
+                    self.ai.pending_hold_ground_shout = Some((target_id, false));
                 }
             }
             Goal::MoveTowardsTarget => {
@@ -28315,8 +28451,10 @@ impl Mob {
         match goal {
             Goal::MeleeAttack => {
                 // `MeleeAttackGoal.stop` : navigation.stop() (la cible du
-                // moteur est le joueur ; pas de champ cible à effacer).
+                // moteur est le joueur ; pas de champ cible à effacer) et
+                // `setAggressive(false)` (MeleeAttackGoal.java:82).
                 self.ai.nav.stop();
+                self.ai.aggressive = false;
                 // `PolarBearMeleeAttackGoal.stop` : `setStanding(false)`.
                 if self.kind == MobKind::PolarBear {
                     self.polar_bear_set_standing(false);
@@ -28453,6 +28591,16 @@ impl Mob {
                     }
                 }
                 self.ai.nav.stop();
+            }
+            Goal::HoldGroundAttack => {
+                // `Raider.HoldGroundAttackGoal.stop` (Raider.java:305-315) :
+                // si la cible existe, `setTarget` + `setAggressive(true)` aux
+                // raiders proches puis `setAggressive(true)` sur soi.
+                if let Some(target_id) = self.ai.target {
+                    self.ai.pending_hold_ground_shout = Some((target_id, true));
+                    self.ai.aggressive = true;
+                }
+                self.ai.hold_ground_look = None;
             }
             Goal::MoveTowardsTarget => {
                 // `MoveTowardsTargetGoal.stop` : cible mémorisée effacée.
@@ -28926,7 +29074,8 @@ impl Mob {
                 // `moveTo` au `start` ; le suivi de chemin l'avance.
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
                 if let Some(target) = self.ai.walk_target {
-                    let speed = self.kind.speed() * 0.35;
+                    let speed = self.kind.speed()
+                        * behaviors::move_towards_restriction_speed(self.kind);
                     let _ = self.follow_target(world, target, speed);
                 }
                 None
@@ -29016,6 +29165,39 @@ impl Mob {
                     let _ = self.follow_target(world, pos, speed);
                 } else {
                     self.step_existing_nav(speed);
+                }
+                None
+            }
+            Goal::HoldGroundAttack => {
+                // `Raider.HoldGroundAttackGoal.tick` (Raider.java:322-335) :
+                // à plus de 10 blocs de la cible, `setLookAt(target, 30, 30)`
+                // et 1/50 `playAmbientSound()` ; à ≤ 10 blocs,
+                // `setAggressive(true)`.
+                if let Some(target_id) = self.ai.target {
+                    if let Some(t) = view.find(target_id) {
+                        let d2 = (t.position - self.position).magnitude2();
+                        if d2 > HOLD_GROUND_HOSTILE_RADIUS * HOLD_GROUND_HOSTILE_RADIUS {
+                            self.ai.hold_ground_look = Some(Vector3::new(
+                                t.position.x,
+                                t.position.y + t.eye_height,
+                                t.position.z,
+                            ));
+                            if rand_int(&mut self.rng, 50) == 0 {
+                                let sound = match self.kind {
+                                    MobKind::Pillager => "entity.pillager.ambient",
+                                    _ => "entity.vindicator.ambient",
+                                };
+                                self.push_sound_event(sound, 1.0, 1.0);
+                            }
+                        } else {
+                            self.ai.aggressive = true;
+                            self.ai.hold_ground_look = None;
+                        }
+                    } else {
+                        self.ai.hold_ground_look = None;
+                    }
+                } else {
+                    self.ai.hold_ground_look = None;
                 }
                 None
             }
@@ -31835,6 +32017,15 @@ impl Mob {
             (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
         } else if let Some(target_eye) = self
             .ai
+            .hold_ground_look
+            .filter(|_| self.ai.goal_is_active(Goal::HoldGroundAttack))
+        {
+            // `Raider.HoldGroundAttackGoal.tick` :
+            // `LookControl.setLookAt(target, 30, 30)`.
+            let eye = self.eye_position();
+            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+        } else if let Some(target_eye) = self
+            .ai
             .look_at_target_eye
             .filter(|_| self.ai.goal_is_active(Goal::LookAtMob))
         {
@@ -32173,6 +32364,16 @@ impl Mob {
     /// mooshroom) restent dans [`Mob::variants`] (voir le rapport de lot).
     /// Nom court de l'item en main principale (`None` si main vide ou item
     /// inconnu du registre).
+    /// `Mob.setAggressive(boolean)` : drapeau `DATA_MOB_FLAGS_ID` bit 4.
+    pub fn set_aggressive(&mut self, value: bool) {
+        self.ai.aggressive = value;
+    }
+
+    /// `Mob.isAggressive()`.
+    pub fn is_aggressive(&self) -> bool {
+        self.ai.aggressive
+    }
+
     /// `Mob.restrictTo(BlockPos, int)` : centre et rayon de restriction.
     pub fn restrict_to(&mut self, center: [i32; 3], radius: i32) {
         self.ai.restriction_center = center;
@@ -32339,7 +32540,8 @@ impl Mob {
             MobKind::Piglin => self.ai.piglin_angry || self.ai.piglin_hunt_target.is_some(),
             MobKind::PiglinBrute => self.piglin_brute.as_ref().is_some_and(|s| s.aggressive),
             _ => {
-                self.ai.target.is_some()
+                self.ai.aggressive
+                    || self.ai.target.is_some()
                     || self.ai.goal_is_active(Goal::MeleeAttack)
                     || self.ai.goal_is_active(Goal::RangedAttack)
                     || self.ai.ranged.charging
@@ -44705,6 +44907,165 @@ mod brain_v3_tests {
         // Portée du second regard : 15 pour le Pillager, 8 pour les autres.
         assert_eq!(crate::entity::ai::behaviors::look_at_mob_range(MobKind::Pillager), 15.0);
         assert_eq!(crate::entity::ai::behaviors::look_at_mob_range(MobKind::Evoker), 8.0);
+    }
+
+    /// `Raider.HoldGroundAttackGoal` (pillager priorité 2, vindicateur 3) :
+    /// patrouilleur hors raid avec cible crie la cible aux raiders à ≤ 8 blocs,
+    /// regarde la cible et reste non agressif au-delà de 10 blocs, puis
+    /// devient agressif à ≤ 10 blocs ; l'arrêt crie `setTarget` +
+    /// `setAggressive(true)` aux alliés proches.
+    #[test]
+    fn pillard_en_patrouille_crie_a_ses_allies_et_tient_la_position() {
+        let mut world = flat_world();
+        let mut rng = 0x51u32;
+        let mut leader = Mob::new(MobKind::Pillager, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        leader.patrolling = true;
+        leader.ai.clear_goals();
+        leader.ai.goal_selector.add_goal(2, Goal::HoldGroundAttack);
+        let mut ally = Mob::new(MobKind::Vindicator, Vector3::new(13.5, 300.0, 8.5), &mut rng);
+        ally.patrolling = true;
+        ally.no_ai = true;
+        let target = Mob::new(MobKind::Zombie, Vector3::new(30.5, 300.0, 8.5), &mut rng);
+        let target_id = EntityId::mob(target.uid);
+        leader.ai.target = Some(target_id);
+        let mut mobs = vec![leader, ally, target];
+        let view = EntityView::capture(&mobs, None, Some(&world), 2);
+        assert!(mobs[0].goal_can_use(
+            &world,
+            Goal::HoldGroundAttack,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+        // Hors raid, cible à 22 blocs (> 10) : cri `setTarget` sans
+        // agressivité, regard vers la cible.
+        mobs[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+        assert!(mobs[0]
+            .ai
+            .goal_selector
+            .is_running_goal(&Goal::HoldGroundAttack));
+        assert_eq!(
+            mobs[0].ai.pending_target_alerts,
+            vec![(
+                EntityId::mob(mobs[1].uid),
+                TargetAlert::HoldGroundShout {
+                    target: target_id,
+                    aggressive: false
+                }
+            )]
+        );
+        crate::entity::ai::apply_target_alerts(&mut mobs);
+        assert_eq!(mobs[1].ai.target, Some(target_id));
+        assert!(!mobs[1].ai.aggressive);
+        assert!(!mobs[0].ai.aggressive);
+        assert!(mobs[0].ai.hold_ground_look.is_some());
+
+        // Cible à 6 blocs (≤ 10) : le pillard devient agressif, le but
+        // s'arrête au tick suivant et crie cible + agressivité aux alliés.
+        mobs[2].position = Vector3::new(14.5, 300.0, 8.5);
+        let view = EntityView::capture(&mobs, None, Some(&world), 2);
+        mobs[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+        assert!(mobs[0].ai.aggressive, "cible à 6 blocs : agressif");
+        assert!(mobs[0].ai.hold_ground_look.is_none());
+        let view = EntityView::capture(&mobs, None, Some(&world), 2);
+        mobs[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+        assert!(!mobs[0]
+            .ai
+            .goal_selector
+            .is_running_goal(&Goal::HoldGroundAttack));
+        assert!(mobs[0].ai.pending_hold_ground_shout.is_none());
+        assert!(mobs[0].ai.pending_target_alerts.contains(&(
+            EntityId::mob(mobs[1].uid),
+            TargetAlert::HoldGroundShout {
+                target: target_id,
+                aggressive: true
+            }
+        )));
+        crate::entity::ai::apply_target_alerts(&mut mobs);
+        assert!(mobs[1].ai.aggressive, "allié raider marqué agressif");
+
+        // Un raider en raid (`self.raid`) ou déjà agressif n'active pas le
+        // but ; un dernier attaquant joueur le bloque aussi.
+        let mut in_raid = spawn(MobKind::Pillager, 8.5, 300.0, 8.5);
+        in_raid.patrolling = true;
+        in_raid.raid = true;
+        in_raid.ai.target = Some(target_id);
+        let view = EntityView::capture(&[in_raid.clone(), mobs[2].clone()], None, Some(&world), 2);
+        assert!(!in_raid.goal_can_use(&world, Goal::HoldGroundAttack, false, None, false, &view, 2));
+        let mut hurt_by_player = spawn(MobKind::Pillager, 8.5, 300.0, 8.5);
+        hurt_by_player.patrolling = true;
+        hurt_by_player.ai.target = Some(target_id);
+        hurt_by_player.ai.last_hurt_by_mob = Some(EntityId::PLAYER);
+        let view = EntityView::capture(&[hurt_by_player.clone(), mobs[2].clone()], None, Some(&world), 2);
+        assert!(!hurt_by_player.goal_can_use(&world, Goal::HoldGroundAttack, false, None, false, &view, 2));
+    }
+
+    /// `LookAtPlayerGoal<Strider>` (9) et `LookAtPlayerGoal<Guardian>`
+    /// (8, 12 blocs, 0.01) : `Goal::LookAtMob` filtre la sous-classe
+    /// Vanilla même si un autre mob est plus proche.
+    #[test]
+    fn regard_vers_mob_filtre_strider_et_gardien() {
+        let mut world = flat_world();
+        let mut rng = 0x71u32;
+        let owner = Mob::new(MobKind::Strider, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        let other = Mob::new(MobKind::Strider, Vector3::new(13.5, 300.0, 8.5), &mut rng);
+        let cow = Mob::new(MobKind::Cow, Vector3::new(10.5, 300.0, 8.5), &mut rng);
+        let other_id = EntityId::mob(other.uid);
+        let mut strider = owner.clone();
+        strider.ai.clear_goals();
+        strider.ai.goal_selector.add_goal(9, Goal::LookAtMob);
+        let view = EntityView::capture(&[strider.clone(), other.clone(), cow.clone()], None, Some(&world), 2);
+        let mut found = false;
+        for _ in 0..1500 {
+            if strider.goal_can_use(&world, Goal::LookAtMob, false, None, false, &view, 2) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "LookAtMob doit finir par tirer (p=0.02)");
+        assert_eq!(strider.ai.look_at_target, Some(other_id), "seul un strider est visé");
+
+        // Gardien : portée 12, probabilité 0.01, filtre Guardian/ElderGuardian.
+        let guardian = Mob::new(MobKind::Guardian, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        let elder = Mob::new(MobKind::ElderGuardian, Vector3::new(18.5, 300.0, 8.5), &mut rng);
+        let zombie = Mob::new(MobKind::Zombie, Vector3::new(12.5, 300.0, 8.5), &mut rng);
+        let elder_id = EntityId::mob(elder.uid);
+        let mut guardian = guardian;
+        guardian.ai.clear_goals();
+        guardian.ai.goal_selector.add_goal(8, Goal::LookAtMob);
+        let view = EntityView::capture(&[guardian.clone(), elder.clone(), zombie.clone()], None, Some(&world), 2);
+        let mut found = false;
+        for _ in 0..2500 {
+            if guardian.goal_can_use(&world, Goal::LookAtMob, false, None, false, &view, 2) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "le gardien vise un gardien à ≤ 12 blocs (p=0.01)");
+        assert_eq!(guardian.ai.look_at_target, Some(elder_id));
+        assert_eq!(crate::entity::ai::behaviors::look_at_mob_range(MobKind::Guardian), 12.0);
+        assert_eq!(crate::entity::ai::behaviors::look_at_mob_probability(MobKind::Guardian), 0.01);
+        assert_eq!(crate::entity::ai::behaviors::look_at_mob_probability(MobKind::Strider), 0.02);
+    }
+
+    /// `ElderGuardian.customServerAiStep` : pose `restrictTo(blockPosition,
+    /// 16)` au premier tick s'il n'a pas encore de restriction.
+    #[test]
+    fn gardien_ancien_pose_sa_restriction_de_16_blocs() {
+        let mut world = flat_world();
+        let mut elder = spawn(MobKind::ElderGuardian, 8.5, 300.0, 8.5);
+        assert!(!elder.has_restriction());
+        elder.tick(&mut world, None);
+        assert!(elder.has_restriction());
+        assert_eq!(elder.restrict_center(), [8, 300, 8]);
+        assert_eq!(elder.restrict_radius(), 16.0);
+        // La restriction n'est jamais réécrite si elle existe déjà.
+        elder.restrict_to([0, 0, 0], 4);
+        elder.tick(&mut world, None);
+        assert_eq!(elder.restrict_center(), [0, 0, 0]);
+        assert_eq!(elder.restrict_radius(), 4.0);
     }
 
     #[test]

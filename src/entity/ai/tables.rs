@@ -206,8 +206,9 @@ const TURTLE: &[GoalSpec] = &[
 ];
 
 /// Strider.java:149-164. `StriderGoToLavaGoal` 4 (MoveToBlock 1.0/8/2,
-/// `StriderPathNavigation` accepte la lave) est porté ;
-/// LookAtPlayerGoal<Strider> 9 reste non portable (une seule cible joueur).
+/// `StriderPathNavigation` accepte la lave) est porté ; `LookAtPlayerGoal
+/// <Strider>` 9 est porté par `Goal::LookAtMob` (filtre `Strider.class`,
+/// portée 8, probabilité 0.02).
 const STRIDER: &[GoalSpec] = &[
     g(1, Goal::Panic),
     g(2, Goal::Breed),
@@ -217,6 +218,7 @@ const STRIDER: &[GoalSpec] = &[
     g(7, Goal::Wander),
     g(8, Goal::LookAtPlayer),
     g(8, Goal::RandomLookAround),
+    g(9, Goal::LookAtMob),
 ];
 
 /// Wolf.java:99-120. `SitWhenOrderedToGoal` 2, `FollowOwnerGoal` 6
@@ -399,8 +401,10 @@ const WITCH: &[GoalSpec] = &[
 /// l'étourdissement et le rugissement (`aiStep`/`roar`) sont avancés par
 /// `Mob::tick_ravager`. Le passager (`getControllingPassenger`) est porté par
 /// `AiState::ravager_rider`/`Mob::ravager_ai_enabled` (`updateControlFlags`) ;
-/// le pilier tire à l'arbalète via `Mob::tick_rider`. Non portables :
-/// HoldGroundAttackGoal 3, sélecteurs de cible de raid.
+/// le pilier tire à l'arbalète via `Mob::tick_rider`. `HoldGroundAttackGoal`
+/// n'est pas enregistré par le Ravager en 1.20.1 (seuls Pillager et
+/// Vindicator l'ajoutent). Restent non portés : sélecteurs de cible de raid
+/// et buts de base `Raider` (`ObtainRaidLeaderBannerGoal`, `RaiderCelebration`).
 /// `LookAtPlayerGoal<Mob>` 10 est porté par `Goal::LookAtMob`.
 const RAVAGER: &[GoalSpec] = &[
     g(0, Goal::Float),
@@ -414,13 +418,16 @@ const RAVAGER: &[GoalSpec] = &[
 
 /// Vindicator.java:61-... `VindicatorBreakDoorGoal` 1 et `RaiderOpenDoorGoal`
 /// 2 portés par la casse/ouverture de porte de `MeleeAttack` (hard) ;
-/// `PathfindToRaid` 3 et `RaiderMoveThroughVillage` 4 (base `Raider`, avant
-/// `MeleeAttack` 4) ; `VindicatorJohnnyAttackGoal` 4 est dans le
-/// `targetSelector` ; non porté : HoldGroundAttackGoal 3. `LookAtPlayerGoal<Mob>` 10 est porté par
-/// `Goal::LookAtMob`.
+/// `HoldGroundAttackGoal` 3 (base `Raider`, avant `MeleeAttack` 4) ;
+/// `PathfindToRaid` 3 et `RaiderMoveThroughVillage` 4 (base `Raider`) ;
+/// `VindicatorJohnnyAttackGoal` 4 est dans le `targetSelector`.
+/// `LookAtPlayerGoal<Mob>` 10 est porté par `Goal::LookAtMob`. Restent hors
+/// table les buts non portés de la base `Raider` (`ObtainRaidLeaderBannerGoal`
+/// 1, `RaiderCelebration` 5).
 const VINDICATOR: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(3, Goal::PathfindToRaid),
+    g(3, Goal::HoldGroundAttack),
     g(4, Goal::RaiderMoveThroughVillage),
     g(4, Goal::MeleeAttack),
     g(8, Goal::Wander),
@@ -428,13 +435,16 @@ const VINDICATOR: &[GoalSpec] = &[
     g(10, Goal::LookAtMob),
 ];
 
-/// Pillager.java:65-... `RangedCrossbowAttackGoal` 3 est porté par
+/// Pillager.java:65-... `HoldGroundAttackGoal` 2 (`Raider.HoldGroundAttack`,
+/// cri 8 blocs, rayon hostile 10), `RangedCrossbowAttackGoal` 3 porté par
 /// `Mob::crossbow_attack_tick` (armement 25, pause 20..39, tir 1.6) ;
 /// `PathfindToRaid` 3 et `RaiderMoveThroughVillage` 4 (base `Raider`).
-/// Non porté : HoldGroundAttackGoal 2. `LookAtPlayerGoal<Mob>`
-/// 10 (portée 15, probabilité 0.02) est porté par `Goal::LookAtMob`.
+/// `LookAtPlayerGoal<Mob>` 10 (portée 15, probabilité 0.02) est porté par
+/// `Goal::LookAtMob`. Restent hors table les buts non portés de la base
+/// `Raider` (`ObtainRaidLeaderBannerGoal` 1, `RaiderCelebration` 5).
 const PILLAGER: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(2, Goal::HoldGroundAttack),
     g(3, Goal::PathfindToRaid),
     g(4, Goal::RaiderMoveThroughVillage),
     g(8, Goal::Wander),
@@ -447,7 +457,8 @@ const PILLAGER: &[GoalSpec] = &[
 /// `EvokerCastingSpellGoal` 1) sont portés par l'automate dédié
 /// `Mob::tick_evoker` (durées et cooldowns Vanilla) ; `Avoid` 2, `Wander` 8 et
 /// `LookAtPlayer` 9 restent dans le sélecteur générique ; `LookAtMob` 10
-/// porte `LookAtPlayerGoal<Mob>`. Non portables : sélecteurs de cible.
+/// porte `LookAtPlayerGoal<Mob>`. Non portés : sélecteurs de cible et buts
+/// de base `Raider` (`ObtainRaidLeaderBannerGoal`, `RaiderCelebration`).
 const EVOKER: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(2, Goal::Avoid),
@@ -496,9 +507,11 @@ const SHULKER: &[GoalSpec] = &[
 const GHAST: &[GoalSpec] = &[g(7, Goal::LookAtPlayer)];
 
 /// Blaze.java:42-53. `BlazeAttackGoal` 4 (boules de feu, `Mob::tick_blaze`)
-/// est porté hors sélecteur ; `MoveTowardsRestrictionGoal` 5 (structure)
-/// reste non porté.
+/// est porté hors sélecteur ; `MoveTowardsRestrictionGoal` 5 est porté
+/// (`Goal::MoveTowardsRestriction`, vitesse 1.0 — sans restriction posée,
+/// inerte comme Vanilla).
 const BLAZE: &[GoalSpec] = &[
+    g(5, Goal::MoveTowardsRestriction),
     g(7, Goal::Wander),
     g(8, Goal::LookAtPlayer),
     g(8, Goal::RandomLookAround),
@@ -506,14 +519,19 @@ const BLAZE: &[GoalSpec] = &[
 
 /// Guardian.java:74-86 (aussi ElderGuardian). `GuardianAttackGoal` 4 (pour
 /// suivre la cible, faisceau 80/60 ticks, `indirectMagic` + `mobAttack`) est
-/// porté par `Goal::GuardianAttack` → `Mob::tick_guardian` ; sélecteur de
-/// cible `T_GUARDIAN` (`GuardianAttackSelector` Player|Squid|Axolotl à
-/// `d² > 9`). Non portables : `MoveTowardsRestrictionGoal` 5,
-/// `LookAtPlayerGoal<Guardian>` 8, nage.
+/// porté par `Goal::GuardianAttack` → `Mob::tick_guardian` ;
+/// `MoveTowardsRestrictionGoal` 5 (vitesse 1.0 ; l'ElderGuardian pose sa
+/// restriction 16 blocs dans `customServerAiStep`) et
+/// `LookAtPlayerGoal<Guardian>` 8 (portée 12, probabilité 0.01, filtre
+/// `Guardian.class` via `Goal::LookAtMob`) sont portés ; sélecteur de cible
+/// `T_GUARDIAN` (`GuardianAttackSelector` Player|Squid|Axolotl à `d² > 9`).
+/// Reste non portée la nage 3D (`WaterBoundPathNavigation`).
 const GUARDIAN: &[GoalSpec] = &[
     g(4, Goal::GuardianAttack),
+    g(5, Goal::MoveTowardsRestriction),
     g(7, Goal::Wander),
     g(8, Goal::LookAtPlayer),
+    g(8, Goal::LookAtMob),
     g(9, Goal::RandomLookAround),
 ];
 

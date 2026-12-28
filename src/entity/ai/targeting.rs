@@ -1010,6 +1010,9 @@ pub enum TargetAlert {
     SetTarget(EntityId),
     /// `ResetUniversalAngerTargetGoal` → `((NeutralMob)other).stopBeingAngry()`.
     StopBeingAngry,
+    /// `Raider.HoldGroundAttackGoal.start/stop` : `raider.setTarget(target)`
+    /// (remplace la cible existante) et, à l'arrêt, `setAggressive(true)`.
+    HoldGroundShout { target: EntityId, aggressive: bool },
 }
 
 /// Vérifie qu'un `EntitySnapshot` correspond à `class` (helper).

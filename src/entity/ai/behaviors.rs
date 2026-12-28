@@ -1476,13 +1476,38 @@ pub const fn look_at_player_only_horizontal(kind: MobKind) -> bool {
 }
 
 /// Portée du second `LookAtPlayerGoal(this, Mob.class, ...)` (Illagers,
-/// Vex, Ravager, marchand errant) : 15 pour le Pillager (Pillager.java:72),
-/// 8 pour tous les autres (Vex.java:95, Vindicator.java:75, Evoker.java:60,
-/// Ravager.java:71, Illusioner.java:70, WanderingTrader.java:79).
+/// Vex, Ravager, marchand errant) et des variantes ciblant une sous-classe
+/// précise : 15 pour le Pillager (Pillager.java:72), 12 pour le Gardien
+/// (`LookAtPlayerGoal(this, Guardian.class, 12.0F, 0.01F)`,
+/// Guardian.java:81), 8 pour tous les autres (Vex.java:95,
+/// Vindicator.java:75, Evoker.java:60, Ravager.java:71, Illusioner.java:70,
+/// WanderingTrader.java:79, Strider.java:160).
 pub fn look_at_mob_range(kind: MobKind) -> f32 {
     match kind {
         MobKind::Pillager => 15.0,
+        MobKind::Guardian | MobKind::ElderGuardian => 12.0,
         _ => 8.0,
+    }
+}
+
+/// Vitesse de `MoveTowardsRestrictionGoal` : `0.35` pour le marchand errant
+/// (WanderingTrader.java:76), `1.0` pour le Blaze (Blaze.java:44) et le
+/// Gardien (Guardian.java:75).
+pub fn move_towards_restriction_speed(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::WanderingTrader => 0.35,
+        _ => 1.0,
+    }
+}
+
+/// Probabilité par tick de sélecteur de `LookAtPlayerGoal<Mob>` : défaut
+/// `0.02F` (`LookAtPlayerGoal.DEFAULT_PROBABILITY`) ; la variante
+/// `LookAtPlayerGoal<Guardian>(12.0F, 0.01F)` (Guardian.java:81) passe
+/// `0.01F`.
+pub fn look_at_mob_probability(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Guardian | MobKind::ElderGuardian => 0.01,
+        _ => 0.02,
     }
 }
 

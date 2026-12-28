@@ -255,6 +255,18 @@ pub fn apply_target_alerts(mobs: &mut [Mob]) {
                     mobs[index].ai.target = Some(target_id);
                 }
             }
+            TargetAlert::HoldGroundShout { target, aggressive } => {
+                let valid = target.is_player()
+                    || mobs
+                        .iter()
+                        .any(|m| EntityId::mob(m.uid) == target && m.is_alive());
+                if valid {
+                    mobs[index].ai.target = Some(target);
+                    if aggressive {
+                        mobs[index].ai.aggressive = true;
+                    }
+                }
+            }
             TargetAlert::StopBeingAngry => mobs[index].stop_being_angry(),
         }
     }
@@ -459,6 +471,15 @@ pub enum Goal {
     /// lorsqu'il l'atteint ; mémorise les POI visités (3 derniers).
     /// Drapeau MOVE.
     RaiderMoveThroughVillage,
+    /// Vanilla `Raider.HoldGroundAttackGoal` (`Raider.java:278-341`,
+    /// 1.20.1) : pillager priorité 2, vindicateur priorité 3. Membre d'une
+    /// patrouille (hors raid, cible présente, non agressif, dernier attaquant
+    /// non joueur) : arrête la navigation, crie la cible aux raiders à ≤ 8
+    /// blocs ; à plus de 10 blocs de la cible, la regarde (`setLookAt(30,
+    /// 30)`) et joue son ambiance 1/50 ; à ≤ 10 blocs, devient agressif (et
+    /// à l'arrêt crie aussi `setAggressive(true)`). Drapeaux MOVE|LOOK,
+    /// `requiresUpdateEveryTick`.
+    HoldGroundAttack,
     /// Vanilla `MoveTowardsTargetGoal` (`MoveTowardsTargetGoal.java`,
     /// golem de fer priorité 2, vitesse 0.9, portée 32) : cible vivante à
     /// ≤ 32 blocs, choisit `DefaultRandomPos.getPosTowards(16, 7,
@@ -626,6 +647,7 @@ impl GoalMeta for Goal {
             | Goal::RaiderMoveThroughVillage
             | Goal::MoveTowardsTarget
             | Goal::MoveBackToVillage => GoalFlags::MOVE,
+            Goal::HoldGroundAttack => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::Beg => GoalFlags::LOOK,
             Goal::PandaSit => GoalFlags::MOVE,
             Goal::PandaLieOnBack | Goal::PandaSneeze => GoalFlags::NONE,
@@ -680,6 +702,7 @@ impl GoalMeta for Goal {
                 | Goal::RangedAttack
                 | Goal::ShulkerAttack
                 | Goal::GuardianAttack
+                | Goal::HoldGroundAttack
                 | Goal::SlimeJump
                 | Goal::OcelotAttack
                 | Goal::CatLieOnBed
@@ -2341,6 +2364,7 @@ mod tests {
             (Goal::RaiderMoveThroughVillage, GoalFlags::MOVE, false),
             (Goal::MoveTowardsTarget, GoalFlags::MOVE, false),
             (Goal::MoveBackToVillage, GoalFlags::MOVE, false),
+            (Goal::HoldGroundAttack, GoalFlags::MOVE | GoalFlags::LOOK, true),
             (Goal::Beg, GoalFlags::LOOK, false),
         ];
         for (goal, flags, every_tick) in cases {
