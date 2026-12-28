@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Gameplay : le Ravager détruit les feuilles et piétine les cultures (`Ravager.aiStep`, `CropBlock`/`PitcherCropBlock.entityInside`)
+- **`world/block/crops.rs`** : `ravager_tramples(block)` identifie les cultures
+  Vanilla 1.20.1 `CropBlock` (`wheat`, `carrots`, `potatoes`, `beetroots`,
+  `torchflower_crop`) et `pitcher_crop` (PitcherCropBlock), hors tiges
+  (`pumpkin_stem`/`melon_stem`) et `nether_wart`.
+- **`entity/mob.rs`** :
+  - `refresh_inside_blocks` collecte les cultures traversées par un Ravager
+    avec `mobGriefing` dans `pending_ravager_destroy` (équivalent
+    `entityInside` → `destroyBlock(pos, true, ravager)`), consommé par l'app ;
+  - `ravager_horizontal_breaks(&World)` : en collision horizontale avec
+    `mobGriefing`, scanne l'AABB gonflée de `0.2` et renvoie les feuilles
+    (`LeavesBlock`, `leaves::is_leaves`) ainsi que le drapeau de saut
+    (`jumpFromGround` si aucune feuille n'est cassée et que le Ravager est au
+    sol).
+- **`app/mobs.rs`** : détruit les positions (feuilles et cultures restantes)
+  avec `world.set_state_world(..., AIR)`, tire le butin Vanilla via
+  `resolve_block_drops_state` (PRNG `world.random_tick_rng`), pousse les
+  `ItemEntity` avec `App::rng`, joue `dig_block` + particules `spawn_block_break`
+  hors verrou et pose `ai.jump` pour le saut du Ravager.
+- **Écart documenté** : le saut `jumpFromGround` est appliqué au déplacement du
+  tick suivant (`ai.jump`), là où Java saute après `super.aiStep` dans le même
+  tick (le `move` du moteur a déjà eu lieu avant le traitement de l'app).
+- **Tests** : `world::block::crops::tests::ravager_detruit_les_cultures_mais_pas_les_tiges`,
+  `entity::mob::tests::ravager_casse_feuilles_et_collecte_cultures`.
+
 ### Moteur worldgen : remplissage en lot, interpolateurs à la demande et aquifère sans divisions
 - **`world/chunk.rs`** : nouveau `Chunk::replace_states_from_slice` (même
   table dense réutilisée par thread que `Chunk::from_states`) qui reconstruit

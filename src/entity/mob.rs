@@ -4991,6 +4991,10 @@ pub struct Mob {
     /// entityInside` : entité en feu + `mobGriefing` + `mayInteract`), drainés
     /// par `app::mobs::update_mobs` (écriture monde + son/particules).
     pub pending_powder_snow_breaks: Vec<(i32, i32, i32)>,
+    /// Cultures traversées par un Ravager (`CropBlock.entityInside` /
+    /// `PitcherCropBlock.entityInside`, `mobGriefing`) : positions à détruire
+    /// avec butin par l'app après le tick.
+    pub pending_ravager_destroy: Vec<(i32, i32, i32)>,
     /// Écrasement d'œufs de tortue demandé par `Block.fallOn` / `Block.stepOn`
     /// (`Entity.move` → `checkFallDamage` puis `stepOn`), drainé par
     /// `app::mobs::update_mobs` (le monde n'est pas modifiable dans `move`).
@@ -7938,6 +7942,7 @@ impl Mob {
             was_in_powder_snow: false,
             jumping: false,
             pending_powder_snow_breaks: Vec::new(),
+            pending_ravager_destroy: Vec::new(),
             pending_turtle_egg_breaks: Vec::new(),
         };
         mob.ai.target_rng = seed.wrapping_mul(0x9E37_79B9).max(1);
@@ -9405,6 +9410,50 @@ impl Mob {
     /// avec le PRNG du monde (`Level.random`).
     pub fn take_turtle_egg_break_requests(&mut self) -> Vec<TurtleEggBreakRequest> {
         std::mem::take(&mut self.pending_turtle_egg_breaks)
+    }
+
+    /// Cultures à détruire par un Ravager ce tick (`CropBlock.entityInside` /
+    /// `PitcherCropBlock.entityInside`), à consommer par l'app (`destroyBlock`
+    /// avec butin).
+    pub fn take_pending_ravager_destroy(&mut self) -> Vec<(i32, i32, i32)> {
+        std::mem::take(&mut self.pending_ravager_destroy)
+    }
+
+    /// `Ravager.aiStep` : quand un Ravager vivant en collision horizontale a
+    /// `mobGriefing`, toutes les feuilles de son AABB gonflée de `0.2` sont
+    /// détruites (`destroyBlock(pos, true, this)`). Renvoie les positions des
+    /// feuilles et `true` si aucun bloc n'a été cassé alors qu'il est au sol
+    /// (Vanilla saute : `jumpFromGround()`).
+    pub fn ravager_horizontal_breaks(&self, world: &World) -> (Vec<(i32, i32, i32)>, bool) {
+        if self.kind != MobKind::Ravager
+            || !self.mob_griefing
+            || !self.horizontal_collision
+            || self.is_dead()
+        {
+            return (Vec::new(), false);
+        }
+        let aabb = self.aabb();
+        let x0 = (aabb.min.x - 0.2).floor() as i32;
+        let y0 = (aabb.min.y - 0.2).floor() as i32;
+        let z0 = (aabb.min.z - 0.2).floor() as i32;
+        let x1 = (aabb.max.x + 0.2).floor() as i32;
+        let y1 = (aabb.max.y + 0.2).floor() as i32;
+        let z1 = (aabb.max.z + 0.2).floor() as i32;
+        let mut out = Vec::new();
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                for z in z0..=z1 {
+                    let state = world.get_state_world(x, y, z);
+                    if crate::world::block::leaves::is_leaves(
+                        crate::world::block::block_of_state(state),
+                    ) {
+                        out.push((x, y, z));
+                    }
+                }
+            }
+        }
+        let jump = out.is_empty() && self.on_ground;
+        (out, jump)
     }
 
     /// `Entity.isInPowderSnow` du dernier tick (`checkInsideBlocks`).
@@ -31900,6 +31949,8 @@ impl Mob {
         let mut sweet_berry_aged = false;
         let mut bubble_reset_fall = false;
         let mut breaks = Vec::new();
+        let ravager_trampling = self.kind == MobKind::Ravager && self.mob_griefing;
+        let mut ravager_destroy = Vec::new();
         for x in x0..=x1 {
             for y in y0..=y1 {
                 for z in z0..=z1 {
@@ -31953,6 +32004,13 @@ impl Mob {
                             breaks.push((x, y, z));
                         }
                     }
+                    if ravager_trampling
+                        && crate::world::block::crops::ravager_tramples(
+                            crate::world::block::block_of_state(state),
+                        )
+                    {
+                        ravager_destroy.push((x, y, z));
+                    }
                 }
             }
         }
@@ -31963,6 +32021,9 @@ impl Mob {
             stuck.unwrap_or_else(|| Vector3::new(0.0, 0.0, 0.0));
         self.in_powder_snow = in_powder;
         self.pending_powder_snow_breaks = breaks;
+        if self.kind == MobKind::Ravager {
+            self.pending_ravager_destroy = ravager_destroy;
+        }
         // `Entity.move` : `if (isOnFire() && isInPowderSnow) setRemainingFireTicks(-fireImmuneTicks)`
         // (les mobs n'ont pas de `getFireImmuneTicks` > 1 : extinction à 0).
         if in_powder && self.is_on_fire() {
@@ -46366,6 +46427,62 @@ mod brain_v3_tests {
             golem.position.x < start_x - 1.0,
             "le golem doit se rapprocher du village : x={} (départ {start_x})",
             golem.position.x
+        );
+    }
+
+    /// `Ravager.aiStep` : en collision horizontale avec `mobGriefing`, les
+    /// feuilles de l'AABB gonflée de 0,2 sont cassées (et le Ravager saute au
+    /// sol si rien n'est cassé) ; `CropBlock.entityInside` collecte les
+    /// cultures traversées.
+    #[test]
+    fn ravager_casse_feuilles_et_collecte_cultures() {
+        crate::minecraft_data::init();
+        let mut world = flat_world();
+        let leaves = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("oak_leaves").unwrap(),
+        );
+        let wheat = crate::world::block::state_with(
+            crate::minecraft_data::id_by_name("wheat").unwrap(),
+            &[("age", "0")],
+        )
+        .unwrap();
+        // Feuille dans l'AABB du Ravager (largeur 1,95 × hauteur 2,2 autour de
+        // 16,5..17,5 et y 300..302,2).
+        world.set_state_world(16, 301, 17, leaves);
+        let mut ravager = spawn(MobKind::Ravager, 16.5, 300.0, 16.5);
+        ravager.horizontal_collision = true;
+        ravager.on_ground = true;
+        let (positions, jump) = ravager.ravager_horizontal_breaks(&world);
+        assert!(positions.contains(&(16, 301, 17)), "positions={positions:?}");
+        assert!(!jump, "des feuilles ont été cassées : pas de saut");
+
+        // Aucune feuille : au sol → saut.
+        let empty = flat_world();
+        let (none, jump) = ravager.ravager_horizontal_breaks(&empty);
+        assert!(none.is_empty());
+        assert!(jump, "au sol sans feuille : jumpFromGround");
+
+        // Sans collision horizontale ou sans mobGriefing : rien.
+        ravager.horizontal_collision = false;
+        let (none, jump) = ravager.ravager_horizontal_breaks(&world);
+        assert!(none.is_empty() && !jump);
+        ravager.horizontal_collision = true;
+        ravager.mob_griefing = false;
+        let (none, jump) = ravager.ravager_horizontal_breaks(&world);
+        assert!(none.is_empty() && !jump);
+
+        // Culture traversée : `entityInside` la met en attente de destruction
+        // (`no_update` : sur de la pierre, `neighbor_update` la retirerait
+        // avant le test).
+        assert!(world.set_state_world_no_update(16, 300, 16, wheat));
+        ravager.mob_griefing = true;
+        ravager.horizontal_collision = false;
+        ravager.refresh_inside_blocks(&world);
+        assert!(
+            ravager
+                .take_pending_ravager_destroy()
+                .contains(&(16, 300, 16)),
+            "culture sous le Ravager collectée"
         );
     }
 

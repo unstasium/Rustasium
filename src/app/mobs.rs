@@ -749,6 +749,12 @@ impl App {
         // (`PowderSnowBlock.entityInside`, `mobGriefing`) : positions pour le
         // son de casse et les particules hors verrou.
         let mut powder_snow_breaks: Vec<(i32, i32, i32)> = Vec::new();
+        // Ravager (`CropBlock`/`PitcherCropBlock.entityInside` et
+        // `Ravager.aiStep` collision horizontale → feuilles) : blocs détruits
+        // avec butin et effets différés hors verrou.
+        let mut ravager_breaks: Vec<((i32, i32, i32), u16, u16)> = Vec::new();
+        let mut ravager_drops: Vec<(crate::app::gameplay::DropSpawn, (i32, i32, i32))> =
+            Vec::new();
         // Chunks dont un œuf de tortue a été écrasé par un mob ce tick
         // (`TurtleEggBlock.stepOn`/`fallOn`), re-maillés hors verrou.
         let mut turtle_egg_dirty: Vec<crate::world::world::ChunkKey> = Vec::new();
@@ -972,6 +978,51 @@ impl App {
                             crate::world::chunk::BLOCK_AIR,
                         );
                         powder_snow_breaks.push((bx, by, bz));
+                    }
+                }
+                // `Ravager.aiStep` et `CropBlock`/`PitcherCropBlock.entityInside` :
+                // un Ravager avec `mobGriefing` détruit les feuilles de sa
+                // boîte gonflée de 0,2 en collision horizontale (et saute si
+                // rien n'est cassé au sol) ainsi que les cultures traversées
+                // (`destroyBlock(pos, true, ravager)` : butin + effets).
+                if mob.kind == MobKind::Ravager && !mob.is_dead() && mob.mob_griefing {
+                    let (leaf_positions, should_jump) =
+                        mob.ravager_horizontal_breaks(&world);
+                    let mut positions = mob.take_pending_ravager_destroy();
+                    positions.extend(leaf_positions);
+                    if !positions.is_empty() {
+                        let mut drop_rng = world.random_tick_rng;
+                        for (bx, by, bz) in positions {
+                            let state = world.get_state_world(bx, by, bz);
+                            let block = crate::world::block::block_of_state(state);
+                            let is_crop =
+                                crate::world::block::crops::ravager_tramples(block);
+                            let is_leaf = crate::world::block::leaves::is_leaves(block);
+                            if !is_crop && !is_leaf {
+                                continue;
+                            }
+                            world.set_state_world(
+                                bx,
+                                by,
+                                bz,
+                                crate::world::chunk::BLOCK_AIR,
+                            );
+                            for spawn in crate::app::gameplay::resolve_block_drops_state(
+                                block,
+                                state,
+                                None,
+                                &mut drop_rng,
+                            ) {
+                                ravager_drops.push((spawn, (bx, by, bz)));
+                            }
+                            ravager_breaks.push(((bx, by, bz), block, state));
+                        }
+                        world.random_tick_rng = drop_rng;
+                    }
+                    if should_jump {
+                        // `Ravager.aiStep` : `jumpFromGround()` (saut appliqué
+                        // au prochain déplacement, `ai.jump`).
+                        mob.ai.jump = true;
                     }
                 }
                 // `TurtleEggBlock.fallOn`/`stepOn` : un mob au sol sur des œufs
@@ -1763,6 +1814,37 @@ impl App {
                         Vector3::new(center[0], center[1], center[2]),
                     );
                 }
+            }
+        }
+        // Ravager : butin des feuilles/cultures détruites (hors verrou).
+        for (spawn, (bx, by, bz)) in ravager_drops {
+            if spawn.count == 0 {
+                continue;
+            }
+            let mut drop_rng = self.rng;
+            let entity = crate::entity::ItemEntity::spawn_item(
+                spawn.item_id,
+                spawn.block_id,
+                spawn.count,
+                bx,
+                by,
+                bz,
+                &mut drop_rng,
+            );
+            self.rng = drop_rng;
+            self.items.push(entity);
+        }
+        // Effets de casse des blocs détruits par un Ravager (hors verrou).
+        for ((x, y, z), block, _state) in ravager_breaks {
+            let center = [x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5];
+            if let Some(a) = &mut self.audio {
+                a.dig_block(block, center);
+            }
+            if let Some(r) = &mut self.renderer {
+                r.particles_mut().spawn_block_break(
+                    block,
+                    Vector3::new(center[0], center[1], center[2]),
+                );
             }
         }
         // Positions des passagers après le déplacement des véhicules.

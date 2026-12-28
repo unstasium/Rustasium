@@ -52,6 +52,21 @@ pub fn crop_max_age(block_name: &str) -> Option<u32> {
     }
 }
 
+/// `CropBlock.entityInside` / `PitcherCropBlock.entityInside` : un Ravager
+/// (avec `mobGriefing`) détruit les cultures qu'il traverse. Les
+/// `CropBlock` de 1.20.1 sont `wheat`, `carrots`, `potatoes`, `beetroots` et
+/// `torchflower_crop` ; `pitcher_crop` a sa propre surcharge. Les tiges
+/// (`StemBlock`), tiges attachées et `nether_wart` n'en font pas partie.
+pub fn ravager_tramples(block: u16) -> bool {
+    if !crate::world::block::is_installed() {
+        return false;
+    }
+    matches!(
+        crate::minecraft_data::block_name(block),
+        "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop" | "pitcher_crop"
+    )
+}
+
 /// Vrai si `block` est une tige de citrouille ou de melon (`StemBlock`).
 pub fn is_stem_block(block: u16) -> bool {
     matches!(
@@ -787,5 +802,28 @@ mod tests {
             block_of_state(torchflower),
             crate::minecraft_data::id_by_name("torchflower").unwrap()
         );
+    }
+
+    /// `CropBlock.entityInside` / `PitcherCropBlock.entityInside` : les
+    /// cultures (dont pitcher) sont piétinées par un Ravager, pas les tiges
+    /// ni la verrue du Nether.
+    #[test]
+    fn ravager_detruit_les_cultures_mais_pas_les_tiges() {
+        data();
+        for name in [
+            "wheat",
+            "carrots",
+            "potatoes",
+            "beetroots",
+            "torchflower_crop",
+            "pitcher_crop",
+        ] {
+            let id = crate::minecraft_data::id_by_name(name).expect(name);
+            assert!(ravager_tramples(id), "{name} doit être détruit");
+        }
+        for name in ["pumpkin_stem", "melon_stem", "nether_wart"] {
+            let id = crate::minecraft_data::id_by_name(name).expect(name);
+            assert!(!ravager_tramples(id), "{name} ne doit pas être détruit");
+        }
     }
 }
