@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Moteur rendu : snapshot des block entities invalidé uniquement par les types rendus
+- **`world/block_entity/mod.rs`** : nouveau compteur `Registry::render_epoch`,
+  distinct de l'`epoch` de version, et prédicat `render_visible_kind` (types
+  réellement lus par `app/frame.rs` : coffre, panneau, feu de camp, générateur,
+  balise, conduit, bannière, bloc de structure, crâne, pot décoré, cloche, table
+  d'enchantement, boîte de shulker, bureau de lecture). Les mutations de valeur
+  des fourneaux, hoppers, tonneaux, distributeurs, blocs de commande et
+  capteurs sculk (cuisson/cooldown à chaque tick) ne bumpent plus que la version
+  (`insert_if_changed`/`get_mut`) et n'invalident plus `snapshot_all_shared` :
+  les panneaux/coffres ne sont plus clonés ni retriés à chaque tick en
+  présence d'un fourneau ou d'un hopper actif. Les ajouts/retraits/changements
+  de type et les mutations d'un type rendu invalident toujours le cache.
+- **Écart documenté** : les valeurs des types non rendus peuvent rester celles
+  du dernier instantané partagé ; `snapshot_all` reste la lecture complète
+  fraîche.
+- **Mesure reproductible** (`bench_snapshot_fourneau_actif`, 2 000 panneaux +
+  10 fourneaux actifs, 100 itérations) : clone systématique 107,71 ms contre
+  **1,63 ms (×66)** pour le cache partagé + `tick_all`, soit 0,016 ms/itération.
+- **Tests** : `snapshot_partage_ignore_mutation_fourneau_mais_pas_panneau` ;
+  `world::block_entity` (349 passés, 5 ignorés) verts.
+
 ### Gameplay : le Ravager détruit les feuilles et piétine les cultures (`Ravager.aiStep`, `CropBlock`/`PitcherCropBlock.entityInside`)
 - **`world/block/crops.rs`** : `ravager_tramples(block)` identifie les cultures
   Vanilla 1.20.1 `CropBlock` (`wheat`, `carrots`, `potatoes`, `beetroots`,

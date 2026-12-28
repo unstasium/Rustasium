@@ -1402,6 +1402,33 @@ pub fn container_signal_at(world: &crate::world::world::World, pos: Pos) -> Opti
 
 // ────────────────────────── Registre (par position) ─────────────────────────
 
+/// Type lu par le snapshot de rendu (`app/frame.rs` →
+/// `build_block_entity_render_data_partial_into`). Les autres types
+/// (fourneau, hopper, tonneau, distributeur, bloc de commande, capteurs
+/// sculk, ruche…) ne sont pas dessinés par la passe block entity : leur
+/// mutation de valeur ne doit pas invalider le snapshot partagé.
+#[inline]
+pub fn render_visible_kind(kind: BlockEntityKind) -> bool {
+    matches!(
+        kind,
+        BlockEntityKind::Chest
+            | BlockEntityKind::Sign
+            | BlockEntityKind::HangingSign
+            | BlockEntityKind::Campfire
+            | BlockEntityKind::Spawner
+            | BlockEntityKind::Beacon
+            | BlockEntityKind::Conduit
+            | BlockEntityKind::Banner
+            | BlockEntityKind::Structure
+            | BlockEntityKind::Skull
+            | BlockEntityKind::DecoratedPot
+            | BlockEntityKind::Bell
+            | BlockEntityKind::EnchantingTable
+            | BlockEntityKind::ShulkerBox
+            | BlockEntityKind::Lectern
+    )
+}
+
 /// Registre des block entities avec estampilles de mutation par position.
 ///
 /// `tick_filtered` copie hors verrou uniquement les entités à ticker (et les
@@ -1417,7 +1444,14 @@ struct Registry {
     /// `positions_of` et `tick_filtered` ne parcourent plus tout le registre
     /// (des milliers de panneaux sans tick) pour trouver un type.
     by_kind: HashMap<BlockEntityKind, HashSet<Pos>>,
+    /// Compteur monotone des versions par position (propriété `versions`).
     epoch: u64,
+    /// Compteur d'invalidation du **snapshot de rendu** : seuls les types
+    /// réellement lus par le rendu (`render_visible_kind`) et les changements
+    /// de présence l'incrémentent. Les mutations de valeur des fourneaux,
+    /// hoppers, tonneaux, distributeurs… (cuisson/cooldown à chaque tick)
+    /// n'invalident donc plus le cache et ne clonent plus tous les panneaux.
+    render_epoch: u64,
 }
 
 impl Registry {
@@ -1427,6 +1461,7 @@ impl Registry {
             versions: HashMap::new(),
             by_kind: HashMap::new(),
             epoch: 0,
+            render_epoch: 0,
         }
     }
 
@@ -1442,6 +1477,14 @@ impl Registry {
             self.epoch = 1;
         }
         self.versions.insert(pos, self.epoch);
+    }
+
+    #[inline]
+    fn bump_render_epoch(&mut self) {
+        self.render_epoch = self.render_epoch.wrapping_add(1);
+        if self.render_epoch == 0 {
+            self.render_epoch = 1;
+        }
     }
 
     fn index_add(&mut self, pos: Pos, kind: BlockEntityKind) {
@@ -1469,18 +1512,38 @@ impl Registry {
     }
 
     /// Insère seulement si l'entité diffère de l'entrée présente : un tick
-    /// sans changement ne bump ni la version ni l'`epoch` du snapshot de rendu
-    /// (sinon le cache de rendu était invalidé à chaque tick de 20 Hz).
+    /// sans changement ne bump ni la version ni l'`epoch`. Une mutation de
+    /// **valeur** d'un type non rendu (fourneau, hopper, tonneau, distributeur,
+    /// bloc de commande…) n'invalide pas non plus le snapshot de rendu : seul
+    /// un changement de type/présence ou une mutation d'un type lu par le
+    /// rendu (`render_visible_kind`) incrémente `render_epoch`.
     fn insert_if_changed(&mut self, pos: Pos, be: BlockEntity) -> bool {
-        if self.entries.get(&pos) == Some(&be) {
+        let Some(old) = self.entries.get(&pos) else {
+            self.insert(pos, be);
+            return true;
+        };
+        if old == &be {
             return false;
         }
-        self.insert(pos, be);
+        let old_kind = old.kind();
+        let new_kind = be.kind();
+        let bump_render = old_kind != new_kind || render_visible_kind(old_kind);
+        self.touch(pos);
+        let old = self.entries.insert(pos, be);
+        if old_kind != new_kind {
+            self.index_remove(pos, old_kind);
+            self.index_add(pos, new_kind);
+        }
+        if bump_render {
+            self.bump_render_epoch();
+        }
+        let _ = old;
         true
     }
 
     fn insert(&mut self, pos: Pos, be: BlockEntity) -> Option<BlockEntity> {
         self.touch(pos);
+        self.bump_render_epoch();
         let kind = be.kind();
         let old = self.entries.insert(pos, be);
         match old.as_ref().map(BlockEntity::kind) {
@@ -1500,17 +1563,21 @@ impl Registry {
             let kind = be.kind();
             self.index_remove(pos, kind);
             self.touch(pos);
+            self.bump_render_epoch();
         }
         old
     }
 
     fn get_mut(&mut self, pos: Pos) -> Option<&mut BlockEntity> {
-        if self.entries.contains_key(&pos) {
-            self.touch(pos);
-            self.entries.get_mut(&pos)
-        } else {
-            None
+        let visible = match self.entries.get(&pos) {
+            Some(be) => render_visible_kind(be.kind()),
+            None => return None,
+        };
+        self.touch(pos);
+        if visible {
+            self.bump_render_epoch();
         }
+        self.entries.get_mut(&pos)
     }
 
     fn clear(&mut self) {
@@ -1522,6 +1589,7 @@ impl Registry {
             if self.epoch == 0 {
                 self.epoch = 1;
             }
+            self.bump_render_epoch();
         }
     }
 
@@ -1902,7 +1970,7 @@ pub fn snapshot_all() -> Vec<(Pos, BlockEntity)> {
     out
 }
 
-/// Cache du snapshot de rendu partagé, indexé sur l'`epoch` du registre.
+/// Cache du snapshot de rendu partagé, indexé sur `render_epoch` du registre.
 struct SnapshotCache {
     epoch: Option<u64>,
     data: std::sync::Arc<Vec<(Pos, BlockEntity)>>,
@@ -1919,17 +1987,24 @@ fn snapshot_cache() -> &'static Mutex<SnapshotCache> {
 }
 
 /// Comme [`snapshot_all`], mais **partage** la copie triée entre les frames
-/// tant que le registre n'a pas changé (`Registry::epoch`, incrémenté par
-/// `insert`/`remove`/`get_mut`/`clear`). Le rendu (`app/frame.rs`) évite ainsi
-/// de cloner tous les panneaux/coffres et de retrier à chaque frame ; un
+/// tant que le registre n'a pas changé visuellement (`Registry::render_epoch`,
+/// incrémenté par `insert`/`remove`/`clear`, par une mutation d'un type rendu
+/// et par un changement de type/présence ; les mutations de valeur des
+/// fourneaux/hoppers/tonneaux/distributeurs ne l'invalident pas). Le rendu
+/// (`app/frame.rs`) évite ainsi de cloner tous les panneaux/coffres et de
+/// retrier à chaque frame, même avec des fourneaux ou hoppers actifs ; un
 /// `Arc` est renvoyé (clone O(1) sur cache chaud). En cas de changement,
 /// l'instantané est reconstruit sous le verrou du registre (ordre
 /// registre → cache, jamais l'inverse).
+///
+/// Écart documenté : les valeurs des types non rendus peuvent rester celles
+/// du dernier instantané construit (le rendu les ignore) ; `snapshot_all`
+/// reste la lecture complète et fraîche.
 pub fn snapshot_all_shared() -> std::sync::Arc<Vec<(Pos, BlockEntity)>> {
     let Ok(reg) = registry().lock() else {
         return std::sync::Arc::new(Vec::new());
     };
-    let epoch = reg.epoch;
+    let epoch = reg.render_epoch;
     if let Ok(cache) = snapshot_cache().lock() {
         if cache.epoch == Some(epoch) {
             return cache.data.clone();
@@ -4016,6 +4091,110 @@ mod tests {
         assert_eq!(updated, Some(true));
         forget(p0);
         forget(p1);
+    }
+
+    /// Le snapshot de rendu partagé n'est pas invalidé par les mutations de
+    /// valeur des types non rendus (fourneau qui cuit à chaque tick), mais
+    /// l'est immédiatement par une mutation d'un type rendu (panneau).
+    #[test]
+    fn snapshot_partage_ignore_mutation_fourneau_mais_pas_panneau() {
+        let _guard = test_lock();
+        data();
+        clear_registry();
+        let sign_pos = (100_100, 64, 0);
+        let furnace_pos = (100_101, 64, 0);
+        store(sign_pos, BlockEntity::Sign(sign::SignState::default()));
+        let mut furnace = FurnaceState::default();
+        let raw_iron = crate::minecraft_data::item_id_u16("raw_iron").expect("raw_iron");
+        let coal = crate::minecraft_data::item_id_u16("coal").expect("coal");
+        furnace.slots[crate::container::furnace::SLOT_INPUT] =
+            ItemStack::new_item(raw_iron, 1);
+        furnace.slots[crate::container::furnace::SLOT_FUEL] = ItemStack::new_item(coal, 1);
+        store(furnace_pos, BlockEntity::Furnace(furnace));
+
+        let snap0 = snapshot_all_shared();
+        for _ in 0..3 {
+            tick_all();
+        }
+        let changed = with_entity_mut(furnace_pos, |be| match be {
+            BlockEntity::Furnace(f) => f.cooking_progress > 0 || f.lit_time > 0,
+            _ => false,
+        });
+        assert_eq!(changed, Some(true), "le fourneau a bien avancé");
+        let snap1 = snapshot_all_shared();
+        assert!(
+            std::sync::Arc::ptr_eq(&snap0, &snap1),
+            "les mutations du fourneau ne doivent pas invalider le snapshot de rendu"
+        );
+
+        let changed = with_entity_mut(sign_pos, |be| match be {
+            BlockEntity::Sign(s) => {
+                s.set_line(true, 0, "modifie");
+                true
+            }
+            _ => false,
+        });
+        assert_eq!(changed, Some(true));
+        let snap2 = snapshot_all_shared();
+        assert!(
+            !std::sync::Arc::ptr_eq(&snap0, &snap2),
+            "un panneau modifié doit invalider le snapshot"
+        );
+        let updated = snap2.iter().find(|(p, _)| *p == sign_pos).and_then(|(_, be)| match be {
+            BlockEntity::Sign(s) => Some(s.front[0] == "modifie"),
+            _ => None,
+        });
+        assert_eq!(updated, Some(true));
+        clear_registry();
+    }
+
+    /// Mesure reproductible : 2000 panneaux + 10 fourneaux actifs, `tick_all`
+    /// + snapshot à chaque itération. Compare le clone complet systématique
+    /// (`snapshot_all`) au cache partagé insensible aux fourneaux.
+    /// `cargo test --bin minecraft_rs --profile test bench_snapshot_fourneau_actif -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn bench_snapshot_fourneau_actif() {
+        data();
+        clear_registry();
+        for i in 0..2000 {
+            store(
+                (i, 64, 0),
+                BlockEntity::Sign(sign::SignState::default()),
+            );
+        }
+        let raw_iron = crate::minecraft_data::item_id_u16("raw_iron").expect("raw_iron");
+        let coal = crate::minecraft_data::item_id_u16("coal").expect("coal");
+        for i in 0..10 {
+            let mut f = FurnaceState::default();
+            f.slots[crate::container::furnace::SLOT_INPUT] =
+                ItemStack::new_item(raw_iron, 64);
+            f.slots[crate::container::furnace::SLOT_FUEL] =
+                ItemStack::new_item(coal, 64);
+            store((i, 63, 0), BlockEntity::Furnace(f));
+        }
+        tick_all();
+        let iterations = 100usize;
+        let mut acc = 0usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iterations {
+            tick_all();
+            acc += snapshot_all().len();
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        for _ in 0..iterations {
+            tick_all();
+            let snap = snapshot_all_shared();
+            acc += snap.len();
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        std::hint::black_box(acc);
+        println!(
+            "[SNAPSHOT-FOURNEAU] {iterations} itérations (2000 panneaux + 10 fourneaux actifs) : clone systématique {old_ms:.2} ms, cache partagé + tick_all {new_ms:.2} ms ({:.3} ms/iteration)",
+            new_ms / iterations as f64
+        );
+        clear_registry();
     }
 
     /// Avant/après du snapshot de rendu pour 2000 panneaux (60 frames,
