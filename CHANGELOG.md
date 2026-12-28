@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur mesher asynchrone : bordures copiées par bande de runs demandée
+- **`world/world.rs` (`AsyncMesher`, `World::neighbor_borders_window`,
+  `World::mesh_border_window`)** : le coordinateur ne copie plus la colonne
+  entière des 4 voisins (384 lignes × 4 × blocs/états/lumière = 12 tableaux)
+  pour chaque lot, mais seulement la **fenêtre verticale minimale** couvrant
+  les fenêtres de runs (±1 couche) des sections réellement demandées. Pour un
+  lot d'éditions (1 à 3 sections voisines), une section isolée ne copie que
+  66 lignes au lieu de 384 (×5,8 moins de cellules sous le verrou du monde).
+  Les règles de flush de lumière locales hors streaming sont factorisées dans
+  `maybe_flush_light_near` (comportement inchangé).
+- **Mesure reproductible** (`bench_copier_bordures`, existant) :
+  2000 copies complètes **76,34 ms** (0,038 ms/colonne) contre 2000 bandes de
+  section **14,42 ms** (0,007 ms/section), acc=960336.
+- **Tests** : `world::world::tests::async_mesher_bordures_en_bande_identiques_a_la_colonne_complete`
+  (deux fenêtres disjointes, bordures de voisins riches en blocs/lumière/eau :
+  géométrie, UV, AO, lumière, alpha et indices identiques au maillage avec
+  colonne complète ; fenêtres exactes `[63, 321]`, `[63, 129]`, `[0, 65]`,
+  `[319, 384]`) ; 4 tests `async_mesher` et `neighbor_borders_band` verts.
+
 ### Gameplay : colonnes de bulles et support différé des plantes hautes
 - **`world/block/bubble_column.rs`** (nouveau) : portage de
   `BubbleColumnBlock`, `SoulSandBlock` et `MagmaBlock` — `canExistIn`

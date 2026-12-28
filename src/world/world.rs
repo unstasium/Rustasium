@@ -3133,10 +3133,54 @@ impl World {
         // bordure salit les sections déjà maillées (`compute_light_pass` →
         // `prepare_changed_sections`) : le mesh se corrige à la frame suivante
         // au lieu de bloquer la frame courante.
+        self.maybe_flush_light_near(key);
+        self.neighbor_borders_raw(key)
+    }
+
+    /// Synchronise la lumière locale du voisinage avant une copie de bordures,
+    /// uniquement hors streaming (cf. [`Self::neighbor_borders`]).
+    fn maybe_flush_light_near(&mut self, key: ChunkKey) {
         if self.light_dirty && self.chunk_budget.is_none() {
             self.flush_light_near(key);
         }
-        self.neighbor_borders_raw(key)
+    }
+
+    /// Comme [`Self::neighbor_borders`], mais ne copie que la fenêtre verticale
+    /// `[y0, y1)` (mêmes règles de flush de lumière). L'`AsyncMesher` s'en sert
+    /// pour ne copier que les bandes de runs réellement demandées par un lot
+    /// d'éditions au lieu de la colonne entière (4 × 16 × 384 cellules).
+    pub(crate) fn neighbor_borders_window(
+        &mut self,
+        key: ChunkKey,
+        y0: usize,
+        y1: usize,
+    ) -> NeighborBorders {
+        self.maybe_flush_light_near(key);
+        self.neighbor_borders_range(key, y0, y1)
+    }
+
+    /// Fenêtre verticale `(y0, y1)` minimale couvrant toutes les bordures lues
+    /// par le maillage des sections `sections` : chaque section lit la fenêtre
+    /// de runs [`crate::world::mesher::RUN_SECTIONS`] qui la contient, plus une
+    /// couche au-dessus et au-dessous (grille `scan_start - 1`/`scan_end`).
+    /// Sans section, renvoie la fenêtre complète.
+    pub(crate) fn mesh_border_window(
+        sections: impl IntoIterator<Item = u8>,
+    ) -> (usize, usize) {
+        let run = crate::world::mesher::RUN_SECTIONS;
+        let mut y0 = CHUNK_SIZE_Y;
+        let mut y1 = 0usize;
+        for sy in sections {
+            let first = (sy as usize / run) * run * SECTION_SIZE;
+            let end = ((sy as usize / run + 1) * run * SECTION_SIZE).min(CHUNK_SIZE_Y);
+            y0 = y0.min(first.saturating_sub(1));
+            y1 = y1.max((end + 1).min(CHUNK_SIZE_Y));
+        }
+        if y0 > y1 {
+            (0, CHUNK_SIZE_Y)
+        } else {
+            (y0, y1.max(y0))
+        }
     }
 
     /// Copie des bordures **sans** passage du moteur de lumière (le moteur
@@ -4520,47 +4564,52 @@ impl AsyncMesher {
                 // une seule prise de verrou de chunk par colonne et les
                 // sections d'une même fenêtre de runs sont maillées en un seul
                 // balayage de 64 blocs.
+                //
+                // Fenêtre verticale couvrant les sections demandées d'une
+                // colonne : pour un lot d'éditions (1 à 3 sections voisines),
+                // copier la colonne entière (384 lignes × 4 voisins) est
+                // inutile, seul le maillage de la bande de runs (±1 couche)
+                // lira ces bordures.
+                let mut job_groups: Vec<(ChunkKey, Arc<Mutex<Chunk>>, Vec<SectionKey>)> =
+                    Vec::new();
+                let mut job_count = 0usize;
                 let mut jobs: Vec<(
                     ChunkKey,
                     Arc<Mutex<Chunk>>,
                     Arc<NeighborBorders>,
                     Vec<SectionKey>,
                 )> = Vec::new();
-                let mut job_count = 0usize;
                 {
                     let mut world_lock = match world.lock() {
                         Ok(w) => w,
                         Err(_) => break,
                     };
                     let mut included: HashSet<SectionKey> = HashSet::new();
-                    // Les 24 sections d'une colonne partagent exactement les
-                    // mêmes bordures : les copier une fois par chunk (et les
-                    // partager via `Arc`) divise par 24 le travail effectué
-                    // sous le verrou du monde. Sans ce cache, un lot de ~800
-                    // sections copiait 800 × 4 × 6 144 cellules en bloquant le
-                    // thread de rendu (frames de 100–200 ms pendant le
-                    // streaming).
-                    let mut borders: HashMap<ChunkKey, Arc<NeighborBorders>> = HashMap::new();
                     let mut group_of: HashMap<ChunkKey, usize> = HashMap::new();
                     for key in &batch {
                         let chunk_key = key.chunk_key();
                         if let Some(arc) = world_lock.chunks.get(&chunk_key).cloned() {
                             if included.insert(*key) {
                                 job_count += 1;
-                                let nb = borders
-                                    .entry(chunk_key)
-                                    .or_insert_with(|| {
-                                        Arc::new(world_lock.neighbor_borders(chunk_key))
-                                    })
-                                    .clone();
                                 if let Some(&idx) = group_of.get(&chunk_key) {
-                                    jobs[idx].3.push(*key);
+                                    job_groups[idx].2.push(*key);
                                 } else {
-                                    group_of.insert(chunk_key, jobs.len());
-                                    jobs.push((chunk_key, arc, nb, vec![*key]));
+                                    group_of.insert(chunk_key, job_groups.len());
+                                    job_groups.push((chunk_key, arc, vec![*key]));
                                 }
                             }
                         }
+                    }
+                    // Les bordures ne sont copiées qu'une fois par colonne et
+                    // limitées à la fenêtre verticale des sections demandées.
+                    jobs.reserve(job_groups.len());
+                    for (chunk_key, arc, keys) in job_groups {
+                        let (y0, y1) =
+                            World::mesh_border_window(keys.iter().map(|k| k.sy));
+                        let nb = Arc::new(world_lock.neighbor_borders_window(
+                            chunk_key, y0, y1,
+                        ));
+                        jobs.push((chunk_key, arc, nb, keys));
                     }
                 }
                 // Le lot effectif peut différer du lot demandé : chunks déchargés
@@ -5442,6 +5491,126 @@ mod tests {
             assert_eq!(mesh.opaque_indices, b.opaque_indices, "indices opaques {sy}");
             assert_eq!(mesh.cutout_vertices, b.cutout_vertices, "sommets cutout {sy}");
             assert_eq!(mesh.transparent_vertices, b.transparent_vertices, "transparents {sy}");
+        }
+    }
+
+    /// L'`AsyncMesher` ne copie que la bande verticale des fenêtres de runs
+    /// demandées par le lot, même quand les sections maillées sont riches en
+    /// blocs de bordure : le mesh obtenu reste identique octet pour octet à
+    /// celui construit avec les bordures complètes (384 lignes).
+    #[test]
+    fn async_mesher_bordures_en_bande_identiques_a_la_colonne_complete() {
+        crate::world::mesher::greedy::init_test_registry();
+        let mut world = World::with_seed(21);
+        world.get_or_create_chunk(0, 0);
+        let east = world.get_or_create_chunk(1, 0);
+        let north = world.get_or_create_chunk(0, -1);
+        // Blocs de bordure des voisins à plusieurs hauteurs : y ≈ 70 (fenêtre
+        // 1, sections 4..7), y ≈ 260 (fenêtre 4, sections 16..19).
+        {
+            let mut c = east.lock().unwrap();
+            for y in [70usize, 72, 80, 260] {
+                c.set_block(0, y, 8, BLOCK_STONE);
+            }
+            c.set_block(0, 80, 7, crate::world::chunk::BLOCK_TORCH);
+        }
+        {
+            let mut c = north.lock().unwrap();
+            for y in [70usize, 72, 80, 260] {
+                c.set_block(8, y, 15, BLOCK_STONE);
+            }
+            c.set_block(8, 80, 14, crate::world::chunk::BLOCK_DANDELION);
+        }
+        {
+            let mut c = world.chunks[&(0, 0)].lock().unwrap();
+            for y in 60..100 {
+                c.set_block(15, y, 8, BLOCK_STONE);
+                c.set_block(8, y, 0, BLOCK_STONE);
+            }
+            for y in 250..280 {
+                c.set_block(15, y, 8, BLOCK_STONE);
+            }
+            c.set_block(4, 70, 4, crate::world::chunk::BLOCK_WATER);
+        }
+        // Sections demandées : sy = 5 (fenêtre 1, lignes 63..129) et sy = 16
+        // (fenêtre 4, lignes 255..321) — deux fenêtres disjointes.
+        world.flush_light();
+        let sections = [5u8, 16];
+        let expected: Vec<_> = {
+            let c = world.chunks[&(0, 0)].clone();
+            let c = c.lock().unwrap();
+            let mut out = Vec::new();
+            for &sy in &sections {
+                let nb = world.neighbor_borders_raw((0, 0));
+                out.push(GreedyMesher::mesh_section_with_borders(&c, &nb, sy));
+            }
+            out
+        };
+        let window = World::mesh_border_window(sections);
+        assert_eq!(window, (63, 321), "fenêtre couvrant les deux bandes ±1");
+        assert!(window.1 - window.0 < CHUNK_SIZE_Y, "moins que la colonne entière");
+        // Une section isolée ne copie que sa bande de runs (66 lignes) au lieu
+        // des 384 lignes de la colonne.
+        assert_eq!(World::mesh_border_window([5u8]), (63, 129));
+        assert_eq!(World::mesh_border_window([0u8]), (0, 65));
+        assert_eq!(World::mesh_border_window([23u8]), (319, 384));
+        assert_eq!(World::mesh_border_window(std::iter::empty()), (0, CHUNK_SIZE_Y));
+
+        let world = Arc::new(Mutex::new(world));
+        let mesher = AsyncMesher::new(world.clone());
+        for &sy in &sections {
+            mesher.request_mesh(SectionKey::at(0, 0, sy as usize));
+        }
+        let mut received = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while received < sections.len() && Instant::now() < deadline {
+            {
+                let mut w = world.lock().unwrap();
+                received += mesher.collect_finished(&mut w);
+            }
+            if received < sections.len() {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(received, sections.len(), "sections maillées");
+        let w = world.lock().unwrap();
+        for (i, &sy) in sections.iter().enumerate() {
+            let mesh_arc = w.section_meshes[&SectionKey::at(0, 0, sy as usize)].clone();
+            let mesh = mesh_arc.lock().unwrap();
+            let mesh = mesh.as_ref().unwrap();
+            let b = &expected[i];
+            assert_eq!(mesh.opaque_vertices.len(), b.opaque_vertices.len(), "nombre de sommets {sy}");
+            // Compare tout sauf la teinte de biome : la graine publiée
+            // globalement (`set_world_seed`) peut changer sous les tests
+            // parallèles qui créent d'autres mondes ; bordures, lumière, AO,
+            // UV et positions restent déterministes.
+            let geometry = |v: &crate::world::mesher::GreedyVertex| {
+                (
+                    v.local_units(),
+                    v.face_id(),
+                    v.ao_code(),
+                    v.light(),
+                    v.alpha_test(),
+                    v.block_id(),
+                    v.quad_size(),
+                    v.layer(),
+                    v.no_shade(),
+                    v.tex_coords(),
+                )
+            };
+            for (i, (lv, rv)) in mesh.opaque_vertices.iter().zip(b.opaque_vertices.iter()).enumerate() {
+                assert_eq!(geometry(lv), geometry(rv), "sommet {i} de la section {sy}");
+            }
+            assert_eq!(mesh.opaque_indices, b.opaque_indices, "indices {sy}");
+            assert_eq!(mesh.cutout_vertices.len(), b.cutout_vertices.len(), "cutout {sy}");
+            for (i, (lv, rv)) in mesh.cutout_vertices.iter().zip(b.cutout_vertices.iter()).enumerate() {
+                assert_eq!(geometry(lv), geometry(rv), "cutout {i} section {sy}");
+            }
+            assert_eq!(mesh.transparent_vertices.len(), b.transparent_vertices.len(), "eau {sy}");
+            for (i, (lv, rv)) in mesh.transparent_vertices.iter().zip(b.transparent_vertices.iter()).enumerate() {
+                assert_eq!(geometry(lv), geometry(rv), "eau {i} section {sy}");
+            }
+            assert_eq!(mesh.transparent_indices, b.transparent_indices, "indices eau {sy}");
         }
     }
 
