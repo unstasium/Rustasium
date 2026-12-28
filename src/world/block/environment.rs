@@ -19,7 +19,9 @@
 //   - `SpreadingSnowyDirtBlock.randomTick` : herbe/mycelium → terre si
 //     `canBeGrass` est faux (bloc plein au-dessus / eau) ; sinon, si la
 //     lumière au-dessus est ≥ 9, 4 tentatives d'extension sur une terre
-//     voisine (offsets `rand(3)-1, rand(5)-3, rand(3)-1`).
+//     voisine (offsets `rand(3)-1, rand(5)-3, rand(3)-1`) ;
+//   - `NyliumBlock.randomTick` : `canBeNylium` (occultation au-dessus < 15,
+//     `LightEngine.getLightBlockInto`) sinon retour en `netherrack`.
 //
 // **Lumière réelle** (moteur `world::light`) : les random ticks lisent la
 // lumière du chunk quand elle est initialisée (`Chunk::light_init`) :
@@ -495,7 +497,13 @@ fn is_farmland_or_path_block(block: u16) -> bool {
 pub fn is_environment_block(block: u16) -> bool {
     matches!(
         crate::minecraft_data::block_name(block),
-        "ice" | "snow" | "farmland" | "grass_block" | "mycelium"
+        "ice"
+            | "snow"
+            | "farmland"
+            | "grass_block"
+            | "mycelium"
+            | "crimson_nylium"
+            | "warped_nylium"
     )
 }
 
@@ -506,7 +514,15 @@ pub fn candidate_blocks() -> &'static [u16] {
         return &[];
     }
     BLOCKS.get_or_init(|| {
-        ["ice", "snow", "farmland", "grass_block", "mycelium"]
+        [
+            "ice",
+            "snow",
+            "farmland",
+            "grass_block",
+            "mycelium",
+            "crimson_nylium",
+            "warped_nylium",
+        ]
             .iter()
             .filter_map(|n| crate::minecraft_data::id_by_name(n))
             .collect()
@@ -521,6 +537,7 @@ pub fn random_tick(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<ChunkKey> 
         "snow" => melt_snow(world, pos),
         "farmland" => tick_farmland(world, pos),
         "grass_block" | "mycelium" => tick_grass(world, pos, rng),
+        "crimson_nylium" | "warped_nylium" => tick_nylium(world, pos),
         _ => Vec::new(),
     }
 }
@@ -743,6 +760,36 @@ pub fn try_trample_farmland(
         return Vec::new();
     }
     turn_to_dirt(world, pos)
+}
+
+// ─────────────────────────────── Nylium ──────────────────────────────────────
+
+/// `NyliumBlock.canBeNylium` : `LightEngine.getLightBlockInto(level, nylium,
+/// pos, above, abovePos, UP, above.getLightBlock(level, abovePos)) < 15`.
+/// Un bloc au-dessus occultant (filtre 15) fait repasser le nylium en
+/// netherrack ; l'air ou un bloc translucide le laisse en place.
+fn can_be_nylium(world: &World, pos: Pos) -> bool {
+    let above = world.get_state_world(pos.0, pos.1 + 1, pos.2);
+    crate::world::chunk::light::state_light_filter(above) < 15
+}
+
+/// `NyliumBlock.randomTick` : retour en `netherrack` si `canBeNylium` est faux.
+pub fn tick_nylium(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let mut dirty: Vec<ChunkKey> = Vec::new();
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    if !matches!(
+        crate::minecraft_data::block_name(block_of_state(state)),
+        "crimson_nylium" | "warped_nylium"
+    ) {
+        return dirty;
+    }
+    if !can_be_nylium(world, pos) {
+        let netherrack = crate::minecraft_data::id_by_name("netherrack")
+            .map(default_state)
+            .unwrap_or(crate::world::chunk::BLOCK_STONE);
+        edit_world(world, pos, netherrack, &mut dirty);
+    }
+    dirty
 }
 
 // ─────────────────────────────── Herbe / mycelium ────────────────────────────
@@ -1270,7 +1317,15 @@ mod tests {
             assert_eq!(random_tick_dispatch(state), RandomTickKind::World);
         }
         let candidates = candidate_blocks();
-        for name in ["ice", "snow", "farmland", "grass_block", "mycelium"] {
+        for name in [
+            "ice",
+            "snow",
+            "farmland",
+            "grass_block",
+            "mycelium",
+            "crimson_nylium",
+            "warped_nylium",
+        ] {
             let id = crate::minecraft_data::id_by_name(name).unwrap();
             assert!(candidates.contains(&id), "{name} candidat");
         }
@@ -1742,6 +1797,51 @@ mod tests {
             all_ms / sim_ms.max(1e-9)
         );
         assert!(sim_ms < all_ms, "le carré de simulation doit être plus rapide");
+    }
+
+    #[test]
+    fn nylium_redevient_netherrack_sous_un_bloc_occultant() {
+        data();
+        let nylium = crate::minecraft_data::id_by_name("crimson_nylium").unwrap();
+        let warped = crate::minecraft_data::id_by_name("warped_nylium").unwrap();
+        let netherrack = crate::minecraft_data::id_by_name("netherrack").unwrap();
+        let mut world = empty_world(7);
+        stone_floor(&mut world, 299, 5, 11);
+        let set = |world: &mut World, x: i32, y: i32, z: i32, state: u16| {
+            if let Some(arc) = world.get_chunk(x.div_euclid(16), z.div_euclid(16)) {
+                arc.lock().unwrap().set_state(
+                    x.rem_euclid(16) as usize,
+                    y as usize,
+                    z.rem_euclid(16) as usize,
+                    state,
+                );
+            }
+        };
+        // Nylium à l'air libre : conservé.
+        set(&mut world, 8, 300, 8, default_state(nylium));
+        let dirty = random_tick(&mut world, (8, 300, 8), &mut 1);
+        assert!(dirty.is_empty(), "air au-dessus : nylium conservé");
+        assert_eq!(block_of_state(world.get_state_world(8, 300, 8)), nylium);
+        // Bloc plein au-dessus (filtre 15) : retour en netherrack.
+        set(&mut world, 8, 301, 8, default_state(BLOCK_STONE));
+        let dirty = random_tick(&mut world, (8, 300, 8), &mut 1);
+        assert!(dirty.contains(&(0, 0)));
+        assert_eq!(
+            block_of_state(world.get_state_world(8, 300, 8)),
+            netherrack
+        );
+        // Même règle pour le nylium déformé, et air translucide (verre) laisse.
+        set(&mut world, 8, 300, 8, default_state(warped));
+        let glass = crate::minecraft_data::id_by_name("glass").unwrap();
+        set(&mut world, 8, 301, 8, default_state(glass));
+        let filter = crate::world::chunk::light::state_light_filter(default_state(glass));
+        if filter < 15 {
+            assert!(random_tick(&mut world, (8, 300, 8), &mut 1).is_empty());
+            assert_eq!(block_of_state(world.get_state_world(8, 300, 8)), warped);
+        }
+        set(&mut world, 8, 301, 8, default_state(BLOCK_STONE));
+        assert!(!random_tick(&mut world, (8, 300, 8), &mut 1).is_empty());
+        assert_eq!(block_of_state(world.get_state_world(8, 300, 8)), netherrack);
     }
 }
 

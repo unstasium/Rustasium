@@ -678,6 +678,11 @@ pub struct World {
     /// `(x, y, z, yaw)` en coordonnées monde moteur, consommés par
     /// `app::mobs::update_mobs`.
     pub pending_tadpole_spawns: Vec<(f64, f64, f64, f32)>,
+    /// Zombified piglins à créer par `NetherPortalBlock.randomTick`
+    /// (`EntityType.ZOMBIFIED_PIGLIN.spawn(..., STRUCTURE)` à `pos.above()`) :
+    /// positions bloc du portail, consommées par
+    /// `App::spawn_pending_portal_spawns`.
+    pub pending_portal_spawns: Vec<(f64, f64, f64)>,
     /// Bébés tortues/sniffers éclos par `TurtleEggBlock`/`SnifferEggBlock`,
     /// consommés par `App::spawn_pending_egg_spawns` (`app/gameplay.rs`).
     pub pending_egg_spawns: Vec<EggSpawn>,
@@ -702,6 +707,9 @@ pub struct World {
     /// `doWardenSpawning`, consultées par `SculkShriekerBlockEntity.canRespond`.
     pub difficulty: u8,
     pub do_warden_spawning: bool,
+    /// Règle de jeu `doMobSpawning` (lue par `NetherPortalBlock.randomTick`),
+    /// synchronisée par l'app depuis `gamerules` (défaut projet false).
+    pub do_mob_spawning: bool,
     /// Boîtes englobantes `(min, max)` des Wardens vivants, publiées par
     /// l'app avant le tick du monde : `WardenSpawnTracker.hasNearbyWarden`
     /// (`AABB.ofSize(center, 48, 48, 48)`) les consulte avant d'augmenter
@@ -1085,6 +1093,7 @@ impl World {
             pending_sculk_shriek_particles: Vec::new(),
             pending_warden_spawns: Vec::new(),
             pending_tadpole_spawns: Vec::new(),
+            pending_portal_spawns: Vec::new(),
             pending_egg_spawns: Vec::new(),
             pending_sculk_shrieker_darkness: Vec::new(),
             vibration_log: Vec::new(),
@@ -1092,6 +1101,7 @@ impl World {
             // `Difficulty.NORMAL` et `doWardenSpawning=true` (défauts Vanilla).
             difficulty: 2,
             do_warden_spawning: true,
+            do_mob_spawning: false,
             warden_boxes: Vec::new(),
             // Règle `doFireTick` (défaut Vanilla true), synchronisée par l'app.
             do_fire_tick: true,

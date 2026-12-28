@@ -1715,6 +1715,7 @@ impl App {
                     world.difficulty = self.worlds.difficulty.min(3) as u8;
                     world.do_warden_spawning =
                         self.game_rules.get("doWardenSpawning") != 0;
+                    world.do_mob_spawning = self.game_rules.get("doMobSpawning") != 0;
                     // `Entity.checkInsideBlocks` / `DetectorRailBlock` : publie les
                     // entités de l'app dans les instantanés thread-local lus par
                     // `WorldRedstone` pendant le tick du monde (plaques, fils de

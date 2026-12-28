@@ -10330,6 +10330,40 @@ impl App {
         count
     }
 
+    /// `NetherPortalBlock.randomTick` : `ZombifiedPiglin` apparu au-dessus du
+    /// portail (`EntityType.spawn(..., STRUCTURE)`) via
+    /// `World::pending_portal_spawns`. Position au centre du bloc de portail,
+    /// lacet aléatoire `nextFloat() × 360`, épée en or par défaut
+    /// (`ZombifiedPiglin.populateDefaultEquipmentSlots`).
+    pub fn spawn_pending_portal_spawns(&mut self) -> usize {
+        let pending = match self.world.lock() {
+            Ok(mut world) => std::mem::take(&mut world.pending_portal_spawns),
+            Err(_) => return 0,
+        };
+        if pending.is_empty() {
+            return 0;
+        }
+        let count = pending.len();
+        let mut rng = self.rng;
+        for (x, y, z) in pending {
+            let mut mob = crate::entity::mob::Mob::new(
+                crate::entity::registry::MobKind::ZombifiedPiglin,
+                Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5),
+                &mut rng,
+            );
+            let yaw = crate::entity::rand01(&mut rng) * 360.0;
+            mob.yaw = yaw;
+            mob.head_yaw = yaw;
+            if let Some(id) = crate::minecraft_data::item_id_u16("golden_sword") {
+                mob.equipment.main_hand.stack =
+                    crate::inventory::ItemStack::new_item(id, 1);
+            }
+            self.mobs.push(mob);
+        }
+        self.rng = rng;
+        count
+    }
+
     /// Fait apparaître les bébés tortues/sniffers éclos par les blocs œufs
     /// (`TurtleEggBlock.tick`, `SnifferEggBlock.tick` →
     /// `World::pending_egg_spawns`). `setAge` applique l'âge négatif Vanilla
@@ -19200,6 +19234,34 @@ mod tests {
         assert!(sniffer.baby);
         assert_eq!(sniffer.get_age(), -48000);
         assert!((sniffer.yaw - 45.0).abs() < 1e-4);
+    }
+
+    /// `NetherPortalBlock.randomTick` → `World::pending_portal_spawns` :
+    /// l'app crée un `ZombifiedPiglin` centré au-dessus du portail, avec son
+    /// épée en or par défaut.
+    #[test]
+    fn portail_nether_fait_apparaitre_un_piglin_zombifie_dans_app() {
+        data();
+        use crate::entity::registry::MobKind;
+        let mut app = App::new();
+        app.audio = None;
+        app.mobs.clear();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.pending_portal_spawns.push((4.0, 65.0, 8.0));
+        }
+        assert_eq!(app.spawn_pending_portal_spawns(), 1);
+        assert_eq!(app.mobs.len(), 1);
+        let piglin = &app.mobs[0];
+        assert_eq!(piglin.kind, MobKind::ZombifiedPiglin);
+        assert_eq!(piglin.position.x, 4.5);
+        assert_eq!(piglin.position.y, 65.0);
+        assert_eq!(piglin.position.z, 8.5);
+        let sword = crate::minecraft_data::item_id_u16("golden_sword").unwrap();
+        assert_eq!(piglin.equipment.main_hand.stack.id, sword);
+        assert_eq!(piglin.equipment.main_hand.stack.count, 1);
+        // La file est vidée : un second appel ne recrée rien.
+        assert_eq!(app.spawn_pending_portal_spawns(), 0);
     }
 
     /// **Plan lointain** : `render_distance × 64` (Vanilla), plus de coupure

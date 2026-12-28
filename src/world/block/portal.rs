@@ -9,6 +9,8 @@
 //! - `world/level/portal/PortalForcer.java` (`findPortalAround`,
 //!   `createPortal` : spirale de 16, `canHostFrame`, cadre d'obsidienne
 //!   2×3, plateforme de secours) ;
+//! - `world/level/block/NetherPortalBlock.java` (`randomTick` : apparition de
+//!   `ZombifiedPiglin` en Overworld sous `doMobSpawning`/difficulté) ;
 //! - `world/entity/Entity.java` (`findDimensionEntryPoint`,
 //!   `DimensionType.getTeleportationScale`, `getDimensionChangingDelay` =
 //!   **300 ticks**).
@@ -98,6 +100,82 @@ pub fn portal_state(axis: PortalAxis) -> u16 {
 /// `NetherPortalBlock` : vrai si l'état est un bloc de portail.
 pub fn is_portal_state(state: u16) -> bool {
     crate::world::block::block_of_state(state) == portal_block_id()
+}
+
+/// `NetherPortalBlock.randomTick` (1.20.1) : dans une dimension naturelle
+/// (`natural()` vrai = Overworld), sous `doMobSpawning`, `nextInt(2000) <
+/// difficulty.getId()` fait apparaître un `ZombifiedPiglin` au-dessus du bloc
+/// non-portail sous la colonne de portail si `isValidSpawn` est vrai.
+///
+/// La position du portail (cellule du bloc de portail le plus bas) est mise en
+/// file dans `World::pending_portal_spawns` ; l'app crée l'entité
+/// (`App::spawn_pending_portal_spawns`) et applique son équipement de spawn
+/// (`golden_sword`, `finalizeSpawn`). Écart documenté : `setPortalCooldown()`
+/// n'a pas d'effet observable côté mobs (le moteur ne fait voyager que le
+/// joueur), et les prédicats `isValidSpawn` spécifiques à certains blocs
+/// (`always`/`never`/`ice`/`frosted_ice`) sont approchés par la liste
+/// ci-dessous + `isFaceSturdy(UP)` + émission de lumière < 14 (règle par
+/// défaut de `BlockBehaviour`).
+pub fn random_tick(world: &mut World, pos: (i32, i32, i32), rng: &mut u32) {
+    use crate::world::gen::dimension::Dimension;
+    if !world.do_mob_spawning || world.dimension != Dimension::Overworld {
+        return;
+    }
+    if !is_portal_state(world.get_state_world(pos.0, pos.1, pos.2)) {
+        return;
+    }
+    if crate::entity::rand_int(rng, 2000) >= u32::from(world.difficulty.min(3)) {
+        return;
+    }
+    let (mut x, _, mut z) = pos;
+    let mut y = pos.1;
+    // `while (level.getBlockState(pos).is(this)) pos = pos.below();`
+    let min_y = -2048;
+    while y > min_y && is_portal_state(world.get_state_world(x, y, z)) {
+        y -= 1;
+    }
+    let below = world.get_state_world(x, y, z);
+    if is_valid_spawn_state(below) {
+        world
+            .pending_portal_spawns
+            .push((x as f64, (y + 1) as f64, z as f64));
+    }
+}
+
+/// `BlockState.isValidSpawn` pour `EntityType.ZOMBIFIED_PIGLIN`
+/// (`BlockBehaviour.Properties.isValidSpawn` par défaut + exceptions
+/// `Blocks::always`/`Blocks::never` des blocs pleins concernés).
+fn is_valid_spawn_state(state: u16) -> bool {
+    let block = crate::world::block::block_of_state(state);
+    if crate::minecraft_data::block_by_id(block).is_none() {
+        return false;
+    }
+    let name = crate::minecraft_data::block_name(block);
+    if matches!(
+        name,
+        "soul_sand" | "mud" | "redstone_lamp" | "carved_pumpkin" | "jack_o_lantern"
+    ) {
+        return true;
+    }
+    if name == "bedrock"
+        || name == "barrier"
+        || name == "glass"
+        || name == "tinted_glass"
+        || name.ends_with("_stained_glass")
+        || name.ends_with("_trapdoor")
+        || name == "scaffolding"
+        || name == "chorus_flower"
+    {
+        return false;
+    }
+    let emit = crate::minecraft_data::block_by_id(block)
+        .map(|info| info.emit_light)
+        .unwrap_or(0);
+    emit < 14
+        && crate::world::gen::shape_update::is_face_sturdy(
+            state,
+            crate::world::gen::block_predicate::Dir::Up,
+        )
 }
 
 /// Axe d'un état de portail (`None` si ce n'est pas un portail).
@@ -1866,4 +1944,67 @@ mod tests {
         assert_eq!(end_portal_frame_analog_output(0), 0);
     }
 
+    #[test]
+    fn random_tick_portail_fait_apparaitre_un_piglin_zombifie_overworld() {
+        data();
+        let mut world = World::with_seed(42);
+        world.get_or_create_chunk(0, 0);
+        let obsidian = crate::minecraft_data::id_by_name("obsidian").unwrap();
+        world.set_state_world_no_update(8, 64, 8, crate::world::block::default_state(obsidian));
+        world.set_state_world_no_update(8, 65, 8, portal_state(PortalAxis::X));
+        world.set_state_world_no_update(8, 66, 8, portal_state(PortalAxis::X));
+        world.do_mob_spawning = true;
+        world.difficulty = 3;
+        let mut rng = 12345u32;
+        for _ in 0..20_000 {
+            random_tick(&mut world, (8, 65, 8), &mut rng);
+            if !world.pending_portal_spawns.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(world.pending_portal_spawns, vec![(8.0, 65.0, 8.0)]);
+    }
+
+    #[test]
+    fn random_tick_portail_respecte_paix_do_mob_spawning_et_dimension() {
+        data();
+        let obsidian = crate::minecraft_data::id_by_name("obsidian").unwrap();
+        let mut setup = |dimension: Dimension| {
+            let mut world = World::with_seed_and_dimension(42, dimension);
+            world.get_or_create_chunk(0, 0);
+            world.set_state_world_no_update(
+                8,
+                64,
+                8,
+                crate::world::block::default_state(obsidian),
+            );
+            world.set_state_world_no_update(8, 65, 8, portal_state(PortalAxis::X));
+            world.do_mob_spawning = true;
+            world.difficulty = 3;
+            world
+        };
+        // Paisible : jamais de spawn, même avec doMobSpawning.
+        let mut peaceful = setup(Dimension::Overworld);
+        peaceful.difficulty = 0;
+        let mut rng = 1u32;
+        for _ in 0..3000 {
+            random_tick(&mut peaceful, (8, 65, 8), &mut rng);
+        }
+        assert!(peaceful.pending_portal_spawns.is_empty());
+        // Règle doMobSpawning désactivée.
+        let mut no_rule = setup(Dimension::Overworld);
+        no_rule.do_mob_spawning = false;
+        let mut rng = 1u32;
+        for _ in 0..3000 {
+            random_tick(&mut no_rule, (8, 65, 8), &mut rng);
+        }
+        assert!(no_rule.pending_portal_spawns.is_empty());
+        // Nether : `dimensionType().natural()` faux, aucun spawn.
+        let mut nether = setup(Dimension::Nether);
+        let mut rng = 1u32;
+        for _ in 0..3000 {
+            random_tick(&mut nether, (8, 65, 8), &mut rng);
+        }
+        assert!(nether.pending_portal_spawns.is_empty());
+    }
 }

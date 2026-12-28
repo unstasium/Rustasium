@@ -28,6 +28,8 @@
 //   - `waterlog`    : rétention de `waterlogged` (état `waterlogged=true`
 //                     exposé comme source d'eau par le moteur de fluides) ;
 //   - `amethyst`    : `budding_amethyst` (croissance des cristaux, support) ;
+//   - `mushroom`    : petits champignons (`MushroomBlock` : propagation, cap
+//                     de 5, support `#mushroom_grow_block` et lumière < 13) ;
 //   - `dripstone`   : `pointed_dripstone` (croissance, fusion, chute, fluide
 //                     vers chaudron/argile, dégâts de stalagmite) ;
 //   - `big_dripleaf`: `BigDripleafBlock` (`tilt`, ticks planifiés, entité au
@@ -64,6 +66,7 @@ pub mod growth;
 pub mod infested;
 pub mod leaves;
 pub mod lectern;
+pub mod mushroom;
 pub mod pitcher;
 pub mod portal;
 pub mod redstone_ore;
@@ -124,8 +127,10 @@ pub fn random_tick_dispatch(state: u16) -> RandomTickKind {
         || amethyst::is_budding_amethyst(block)
         || dripstone::is_pointed_dripstone(block)
         || growth::is_growth_block(block)
+        || mushroom::is_mushroom_block(block)
         || pitcher::is_pitcher_crop(block)
         || chorus::is_chorus_flower(block)
+        || portal::is_portal_state(state)
         || turtle_egg::is_turtle_egg_block(block)
         || redstone_ore::is_lit_state(state)
     {
@@ -172,11 +177,13 @@ pub fn random_tick_candidate_blocks() -> &'static [u16] {
         blocks.extend_from_slice(amethyst::candidate_blocks());
         blocks.extend_from_slice(dripstone::candidate_blocks());
         blocks.extend_from_slice(growth::candidate_blocks());
+        blocks.extend_from_slice(mushroom::candidate_blocks());
         blocks.extend_from_slice(pitcher::candidate_blocks());
         blocks.extend_from_slice(chorus::candidate_blocks());
         blocks.extend(crate::minecraft_data::id_by_name("turtle_egg"));
         blocks.extend(crate::minecraft_data::id_by_name("redstone_ore"));
         blocks.extend(crate::minecraft_data::id_by_name("deepslate_redstone_ore"));
+        blocks.push(portal::portal_block_id());
         blocks.sort_unstable();
         blocks.dedup();
         blocks
@@ -218,12 +225,17 @@ pub fn random_tick_world(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<Chun
         dripstone::random_tick(world, pos, rng)
     } else if growth::is_growth_block(block) {
         growth::random_tick(world, pos, state, rng)
+    } else if mushroom::is_mushroom_block(block) {
+        mushroom::random_tick(world, pos, rng)
     } else if pitcher::is_pitcher_crop(block) {
         pitcher::random_tick(world, pos, rng)
     } else if chorus::is_chorus_flower(block) {
         chorus::random_tick(world, pos, rng)
     } else if turtle_egg::is_turtle_egg_block(block) {
         turtle_egg::random_tick(world, pos, rng)
+    } else if portal::is_portal_state(state) {
+        portal::random_tick(world, pos, rng);
+        Vec::new()
     } else {
         Vec::new()
     }
@@ -330,6 +342,8 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         big_dripleaf::neighbor_update(world, pos)
     } else if growth::is_cave_vines(block) {
         growth::cave_vines_neighbor_update(world, pos)
+    } else if mushroom::is_mushroom_block(block) {
+        mushroom::neighbor_update(world, pos)
     } else if pitcher::is_pitcher_crop(block) {
         pitcher::neighbor_update(world, pos)
     } else if chorus::is_chorus_flower(block) || chorus::is_chorus_plant(block) {

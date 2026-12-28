@@ -21,6 +21,43 @@
   accidentées : **0,042–0,044 ms** au stride 1, 790 quads, dans le bruit).
 - **Tests** : suite `world::lod` (20 tests + 2 nouveaux benchmarks ignorés).
 
+### Gameplay : champignons, nylium et portails du Nether
+- **`world/block/mushroom.rs`** (nouveau) : portage de
+  `MushroomBlock.randomTick` (tirage `nextInt(25) == 0`, comptage des
+  mêmes champignons dans `pos(-4,-1,-4)..=pos(4,1,4)` plafonné à 5,
+  4 pas aléatoires `(nextInt(3)-1, nextInt(2)-nextInt(2), nextInt(3)-1)`
+  depuis la position courante, pose finale via `setBlock(..., 2)`),
+  `canSurvive` (`#minecraft:mushroom_grow_block` ou
+  `getRawBrightness(pos, 0) < 13` + dessous `isSolidRender`) et
+  `BushBlock.updateShape` (retrait si support perdu). Branché dans
+  `random_tick_dispatch`/`random_tick_world`/`block_neighbor_update` et le
+  pré-filtre de palette.
+- **`world/gen/tags.rs`** : tag `#minecraft:mushroom_grow_block` 1.20.1
+  (mycélium, podzol, nylium carmin/déformé).
+- **`world/block/environment.rs`** : `NyliumBlock.randomTick` pour
+  `crimson_nylium`/`warped_nylium` — retour en `netherrack` quand un bloc
+  occultant au-dessus (`getLightBlockInto >= 15`) coupe la lumière ; ajoutés
+  au dispatch et aux candidats de palette.
+- **`world/block/portal.rs`** : `NetherPortalBlock.randomTick` — en Overworld
+  (`Dimension::natural`), sous `doMobSpawning` et
+  `nextInt(2000) < difficulté`, scan vers le bas jusqu'au bloc sous la colonne
+  de portail puis `pending_portal_spawns` si `isValidSpawn` (approximation
+  documentée des exceptions `always`/`never` et règle par défaut
+  `isFaceSturdy(UP)` + lumière émise < 14).
+- **`world/world.rs` / `app/frame.rs` / `app/gameplay.rs` / `app/mobs.rs`** :
+  `World::do_mob_spawning` synchronisé depuis `gamerules`,
+  `World::pending_portal_spawns` drainé par
+  `App::spawn_pending_portal_spawns` (ZombifiedPiglin centré au-dessus du
+  portail, lacet `nextFloat() × 360`, épée en or par défaut), appelé dans
+  `App::update_mobs`.
+- **Écarts documentés** : RNG xorshift du moteur au lieu de `RandomSource` ;
+  `setPortalCooldown` sans effet observable côté mobs ; `finalizeSpawn`
+  complet des piglins de portail non rejoué hors équipement par défaut.
+- **Tests** : 5 tests `world::block::mushroom::tests`, 1 test nylium dans
+  `environment`, 2 tests portail (`portal::tests`), 1 test app
+  `portail_nether_fait_apparaitre_un_piglin_zombifie_dans_app`, assertions
+  `mushroom_grow_block` dans `world::gen::tags`.
+
 ### Moteur rendu : géométrie des items au sol et reflet reconstruits en tampons réutilisés
 - **`render/models.rs`** : nouveaux `build_item_vertices_lit_into` et
   `build_item_glint_vertices_lit_into` (sommets/indices écrits dans des `Vec`

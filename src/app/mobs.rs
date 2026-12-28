@@ -586,6 +586,8 @@ impl App {
         self.spawn_pending_wardens();
         // Frai de grenouille éclos au tick monde (`FrogspawnBlock.tick`).
         self.spawn_pending_tadpoles();
+        // Portails du Nether : zombified piglins (`NetherPortalBlock.randomTick`).
+        self.spawn_pending_portal_spawns();
         // Œufs de tortue et de sniffer éclos (`TurtleEggBlock`/`SnifferEggBlock`).
         self.spawn_pending_egg_spawns();
 

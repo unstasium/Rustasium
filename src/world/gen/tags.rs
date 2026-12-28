@@ -36,6 +36,15 @@ fn tag_names(tag: &str) -> Option<&'static [&'static str]> {
             "muddy_mangrove_roots",
         ],
         "sand" => &["sand", "red_sand", "suspicious_sand"],
+        // `data/minecraft/tags/blocks/mushroom_grow_block.json` (1.20.1) :
+        // support des petits champignons (`MushroomBlock.canSurvive`) et des
+        // énormes champignons (`HugeMushroomFeature`).
+        "mushroom_grow_block" => &[
+            "mycelium",
+            "podzol",
+            "crimson_nylium",
+            "warped_nylium",
+        ],
         // `data/minecraft/tags/blocks/enchantment_power_provider.json`
         // (1.20.1) : comptage des bibliothèques de
         // `EnchantmentTableBlock.isValidBookShelf`. Le tag transmetteur ne
@@ -777,5 +786,9 @@ mod tests {
         assert!(is_in_tag("minecraft:dirt", block_id("grass_block")));
         assert!(is_in_tag("minecraft:dirt", block_id("mycelium")));
         assert!(!is_in_tag("minecraft:dirt", block_id("stone")));
+        for name in ["mycelium", "podzol", "crimson_nylium", "warped_nylium"] {
+            assert!(is_in_tag("minecraft:mushroom_grow_block", block_id(name)));
+        }
+        assert!(!is_in_tag("minecraft:mushroom_grow_block", block_id("stone")));
     }
 }
