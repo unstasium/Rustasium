@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Gameplay : bruits de pas et événements `STEP`/`SWIM` fidèles à `Entity.move`
+- **`physics/player.rs`** : nouveaux champs `PlayerPhysics::move_dist`
+  (`Entity.moveDist`), `next_step` (`Entity.nextStep`, initial 1,0),
+  `crystal_sound_intensity`/`last_crystal_sound_tick` et file
+  `pending_step` (`StepTrigger`/`StepSoundCue`/`StepGameEvent`). À chaque tick,
+  `record_movement_step` reproduit `Entity.move` : `moveDist += distance × 0,6`
+  (composante Y comptée seulement sur bloc grimpable), émission uniquement si
+  `Player.getMovementEmission()` n'est pas `NONE` (vol créatif ou accroupi au
+  sol), déclenchement dès `moveDist > nextStep` et non plus sur un minuteur
+  fixe (`step_timer` supprimé de `App`), `getOnPos`/`getOnPosLegacy` calculés
+  en f64 (en f32, `300.0 - 1e-5` s'arrondit à `300.0`), puis
+  `vibrationAndSoundEffectsFromBlock` avec les deux positions, `nextStep =
+  floor(moveDist) + 1`, repli `isInWater` → natation + `GameEvent.Swim`.
+  Sons `Player.playStepSound` : combinaison `INSIDE_STEP_SOUND_BLOCKS`/
+  `COMBINATION_STEP_SOUND_BLOCKS` (tapis, neige, racines, pétales, etc. —
+  son normal du dessus + son étouffé ×1/3 volume/×0,8 pitch du support),
+  eau (bruit de nage + pas étouffé), tintement d'améthyste
+  (`CRYSTAL_SOUND_BLOCKS`, délai 20 ticks, intensité `×0,997^Δt + 0,07`).
+- **`app/gameplay.rs`** : `update_footsteps()` consomme les pas de la physique
+  et traduit chaque `StepSoundCue` en `SoundEvent` (pas de bloc, `Swim`,
+  `AmethystBlockChime` avec pitch aléatoire Vanilla) et émet
+  `GameEvent::Step` (état affecté) ou `GameEvent::Swim`.
+- **Tests** : `physics::player` **70 passés** (nouveaux
+  `pas_declenche_en_distance_avec_son_et_evenement_step`,
+  `accroupi_et_vol_creatif_silencieux`, `combinaison_tapis_et_bloc_support`,
+  `tintement_amethyste_avec_delai_de_20_ticks`).
+
 ### Moteur rendu et physique : éclairage groupé des particules/météo et grille de collision partagée
 - **`world/world.rs`** : `get_light_world_batch` regroupe désormais les
   positions par chunk dans une `HashMap` (O(n) au lieu d'une recherche linéaire

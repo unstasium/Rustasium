@@ -207,7 +207,6 @@ impl App {
             } else {
                 audio::AudioEngine::new()
             },
-            step_timer: 0.0,
             mining_target: None,
             mining_progress: 0.0,
             destroy_cooldown: 0.0,

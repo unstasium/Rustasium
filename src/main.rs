@@ -664,8 +664,6 @@ struct App {
     needs_rebuild: bool,
     // Moteur audio (None si pas de périphérique)
     audio: Option<audio::AudioEngine>,
-    // Minuterie pour les bruits de pas (secondes)
-    step_timer: f32,
     // Minage (durée selon la dureté)
     mining_target: Option<(i32, i32, i32)>,
     mining_progress: f32,

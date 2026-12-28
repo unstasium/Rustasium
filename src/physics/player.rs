@@ -479,6 +479,140 @@ pub fn get_fov_degrees(
     d0
 }
 
+/// Origine d'un déclenchement de son/événement de pas (`Entity.move`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StepSoundCue {
+    /// Son `Block(Step)` d'un bloc (`Un muffled`/normal ou étouffé :
+    /// `volume_scale` 1/3 et `pitch_scale` 0,8 pour `playMuffledStepSound`).
+    Block {
+        block_id: u16,
+        volume_scale: f32,
+        pitch_scale: f32,
+    },
+    /// Nage (`Entity.waterSwimSound`) : volume `f1` déjà calculé depuis la
+    /// vitesse (`0.35 × min(1, |v| pondéré)`), pitch aléatoire dans la plage
+    /// `SoundEvent::Swim`.
+    Swim { volume_scale: f32 },
+    /// Tintement d'améthyste (`Entity.playAmethystStepSound`) : intensité
+    /// courante (`crystalSoundIntensity`), pitch tiré côté audio.
+    AmethystChime { intensity: f32 },
+}
+
+/// Événement de jeu émis par un pas (`GameEvent.STEP` ou `SWIM`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepGameEvent {
+    Step,
+    Swim,
+}
+
+/// Un déclenchement de pas produit par `Entity.move` (consommé par l'app).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StepTrigger {
+    /// Jusqu'à trois sons (pas normal, combinaison = 2, nage = 1 + étouffé).
+    pub sounds: [Option<StepSoundCue>; 3],
+    /// Nombre de sons valides en tête de `sounds`.
+    pub sound_count: u8,
+    /// Événement de jeu éventuel (`GameEvent.STEP`/`SWIM`).
+    pub event: Option<StepGameEvent>,
+    /// État affecté du contexte (`GameEvent.Context.of(entity, state)`).
+    pub event_state: Option<u16>,
+    /// Position source de l'événement (centre de l'entité après le pas).
+    pub position: [f64; 3],
+}
+
+impl StepTrigger {
+    pub fn empty(position: [f64; 3]) -> Self {
+        Self {
+            sounds: [None; 3],
+            sound_count: 0,
+            event: None,
+            event_state: None,
+            position,
+        }
+    }
+
+    fn push_sound(&mut self, cue: StepSoundCue) {
+        let i = self.sound_count as usize;
+        if i < self.sounds.len() {
+            self.sounds[i] = Some(cue);
+            self.sound_count += 1;
+        }
+    }
+
+    /// Sons valides dans l'ordre.
+    pub fn sound_cues(&self) -> impl Iterator<Item = StepSoundCue> + '_ {
+        self.sounds[..self.sound_count as usize]
+            .iter()
+            .filter_map(|c| *c)
+    }
+}
+
+/// `Entity.isStateClimbable` pour le joueur : tag `#climbable` + poudreuse.
+fn step_state_climbable(state: u16) -> bool {
+    if state == 0 {
+        return false;
+    }
+    let name =
+        crate::minecraft_data::block_name(crate::world::block::block_of_state(state));
+    matches!(
+        name,
+        "ladder"
+            | "vine"
+            | "scaffolding"
+            | "weeping_vines"
+            | "weeping_vines_plant"
+            | "twisting_vines"
+            | "twisting_vines_plant"
+            | "cave_vines"
+            | "cave_vines_plant"
+            | "powder_snow"
+    )
+}
+
+/// `BlockTags.INSIDE_STEP_SOUND_BLOCKS` (1.20.1).
+fn step_state_inside(state: u16) -> bool {
+    if state == 0 {
+        return false;
+    }
+    let name =
+        crate::minecraft_data::block_name(crate::world::block::block_of_state(state));
+    matches!(
+        name,
+        "powder_snow"
+            | "sculk_vein"
+            | "glow_lichen"
+            | "lily_pad"
+            | "small_amethyst_bud"
+            | "pink_petals"
+    )
+}
+
+/// `BlockTags.COMBINATION_STEP_SOUND_BLOCKS` (1.20.1) : `#wool_carpets` +
+/// `moss_carpet`, `snow`, `nether_sprouts`, `warped_roots`, `crimson_roots`.
+fn step_state_combination(state: u16) -> bool {
+    if state == 0 {
+        return false;
+    }
+    let name =
+        crate::minecraft_data::block_name(crate::world::block::block_of_state(state));
+    name.ends_with("_carpet")
+        || matches!(
+            name,
+            "snow" | "nether_sprouts" | "warped_roots" | "crimson_roots"
+        )
+}
+
+/// `BlockTags.CRYSTAL_SOUND_BLOCKS` (1.20.1).
+fn step_state_crystal(state: u16) -> bool {
+    if state == 0 {
+        return false;
+    }
+    matches!(
+        crate::minecraft_data::block_name(crate::world::block::block_of_state(state)),
+        "amethyst_block" | "budding_amethyst"
+    )
+}
+
 /// État physique du joueur
 #[derive(Debug, Clone, Copy)]
 pub struct PlayerPhysics {    /// Position des pieds (bas de l'AABB) — position du dernier tick
@@ -679,6 +813,19 @@ pub struct PlayerPhysics {    /// Position des pieds (bas de l'AABB) — positio
     /// zéro. Le créatif en vol (`abilities.flying`) l'ignore
     /// (`Player.makeStuckInBlock`).
     pub stuck_speed_multiplier: Vector3<f32>,
+    /// `Entity.moveDist` : distance 3D parcourue ×0,6 (`Entity.move`), avec la
+    /// composante Y annulée hors bloc grimpable ; base de `nextStep`.
+    pub move_dist: f32,
+    /// `Entity.nextStep` : seuil du prochain bruit de pas
+    /// (`(int)moveDist + 1`, initial 1,0).
+    pub next_step: f32,
+    /// `Entity.crystalSoundIntensity` (tintement d'améthyste, 0..1).
+    pub crystal_sound_intensity: f32,
+    /// `Entity.lastCrystalSoundPlayTick` (`tickCount` du dernier tintement).
+    pub last_crystal_sound_tick: i64,
+    /// Pas en attente de lecture par l'app (consommé par
+    /// [`PlayerPhysics::take_pending_step`]).
+    pub pending_step: Option<StepTrigger>,
 }
 
 /// `Entity.moveRelative` : ajoute `input × amount` à la vitesse horizontale ;
@@ -782,6 +929,11 @@ impl PlayerPhysics {
             pending_horse_jump: None,
             last_input: PlayerInput::default(),
             stuck_speed_multiplier: Vector3::new(0.0, 0.0, 0.0),
+            move_dist: 0.0,
+            next_step: 1.0,
+            crystal_sound_intensity: 0.0,
+            last_crystal_sound_tick: 0,
+            pending_step: None,
         }
     }
 
@@ -1087,6 +1239,185 @@ impl PlayerPhysics {
     /// `None` quand `hurtTime − partialTick < 0`.
     pub fn render_hurt_tilt(&self, partial: f32, strength: f32) -> Option<f32> {
         hurt_tilt_degrees(self.hurt_time, self.hurt_duration, self.hurt_dir, partial, strength)
+    }
+
+    /// Consomme le déclenchement de pas en attente (un par tick au plus).
+    pub fn take_pending_step(&mut self) -> Option<StepTrigger> {
+        self.pending_step.take()
+    }
+
+    /// `Entity.walkingStepSound` / `Player.playStepSound` pour le joueur :
+    /// remplit les sons du déclenchement `trigger` pour l'état `state` au
+    /// bloc `pos` (position grille). Retourne vrai si un tintement d'améthyste
+    /// a été ajouté (sans effet sur la valeur de retour de Vanilla).
+    fn push_player_step_sound(
+        &mut self,
+        world: &World,
+        pos: (i32, i32, i32),
+        state: u16,
+        trigger: &mut StepTrigger,
+    ) {
+        // `Entity.walkingStepSound` : `playStepSound` puis tintement améthyste
+        // si `state` est dans `#crystal_sound_blocks` et délai ≥ 20 ticks.
+        // `Player.playStepSound` : dans l'eau → nage + pas étouffé ; sinon
+        // bloc primaire (au-dessus si `INSIDE_STEP_SOUND_BLOCKS` ou
+        // `COMBINATION_STEP_SOUND_BLOCKS`) et combinaison éventuelle.
+        let block_id = crate::world::block::block_of_state(state);
+        if self.in_water {
+            let speed = self.velocity;
+            let f1 = (speed.x * speed.x * 0.2 + speed.y * speed.y + speed.z * speed.z * 0.2)
+                .max(0.0)
+                .sqrt();
+            let vol = (f1 * 0.35).min(1.0);
+            trigger.push_sound(StepSoundCue::Swim { volume_scale: vol });
+            // `playMuffledStepSound` : volume 0.05 (pas 0.15 → ×1/3), pitch ×0.8.
+            trigger.push_sound(StepSoundCue::Block {
+                block_id,
+                volume_scale: 1.0 / 3.0,
+                pitch_scale: 0.8,
+            });
+        } else {
+            let above_pos = (pos.0, pos.1 + 1, pos.2);
+            let above = world.get_state_world(above_pos.0, above_pos.1, above_pos.2);
+            let primary_pos = if step_state_inside(above) || step_state_combination(above) {
+                above_pos
+            } else {
+                pos
+            };
+            let primary_state = if primary_pos == pos {
+                state
+            } else {
+                above
+            };
+            if primary_pos != pos && step_state_combination(primary_state) {
+                // `playCombinationStepSounds(above, original)` : son normal du
+                // bloc du dessus puis son étouffé du bloc d'origine.
+                trigger.push_sound(StepSoundCue::Block {
+                    block_id: crate::world::block::block_of_state(primary_state),
+                    volume_scale: 1.0,
+                    pitch_scale: 1.0,
+                });
+                trigger.push_sound(StepSoundCue::Block {
+                    block_id,
+                    volume_scale: 1.0 / 3.0,
+                    pitch_scale: 0.8,
+                });
+            } else {
+                trigger.push_sound(StepSoundCue::Block {
+                    block_id: crate::world::block::block_of_state(primary_state),
+                    volume_scale: 1.0,
+                    pitch_scale: 1.0,
+                });
+            }
+        }
+        // `shouldPlayAmethystStepSound` + `playAmethystStepSound`.
+        let tick = self.render_tick as i64;
+        if step_state_crystal(state) && tick >= self.last_crystal_sound_tick + 20 {
+            let elapsed = (tick - self.last_crystal_sound_tick).max(0) as f64;
+            self.crystal_sound_intensity *= (0.997f64).powf(elapsed) as f32;
+            self.crystal_sound_intensity =
+                (self.crystal_sound_intensity + 0.07).min(1.0);
+            self.last_crystal_sound_tick = tick;
+            trigger.push_sound(StepSoundCue::AmethystChime {
+                intensity: self.crystal_sound_intensity,
+            });
+        }
+    }
+
+    /// `Entity.vibrationAndSoundEffectsFromBlock` + branche `Entity.move` pour
+    /// le joueur : met à jour `moveDist`/`nextStep` et produit un
+    /// [`StepTrigger`] quand `moveDist > nextStep`.
+    ///
+    /// `disp` est le déplacement réellement effectué ce tick (après collision),
+    /// `move_intent_y` la composante Y du déplacement demandé avant collision
+    /// (pour la condition `isCrouching && movement.y == 0`).
+    fn record_movement_step(
+        &mut self,
+        world: &World,
+        disp: Vector3<f32>,
+        move_intent_y: f32,
+    ) {
+        // `Player.getMovementEmission` : NONE si vol (abilities.flying) ou
+        // accroupi au sol → ni walkDist/moveDist, ni sons/événements.
+        if self.flying || (self.on_ground && self.sneaking) {
+            return;
+        }
+        let bx = self.position.x.floor() as i32;
+        let bz = self.position.z.floor() as i32;
+        // `getOnPos()` (getOnPos(1e-5)) : pas de `mainSupportingBlockPos` suivi
+        // dans le moteur → `floor(y - 1e-5)`.
+        // Calcul en f64 : en f32, `300.0 - 1e-5` s'arrondit à `300.0` (ulp
+        // ~3e-5 à cette magnitude), ce qui décalerait le bloc sous les pieds.
+        let y1 = (self.position.y as f64 - 1.0e-5).floor() as i32;
+        let state1 = world.get_state_world(bx, y1, bz);
+        let climbable = step_state_climbable(state1);
+        let dy = if climbable { disp.y } else { 0.0 };
+        self.move_dist +=
+            (disp.x * disp.x + dy * dy + disp.z * disp.z).sqrt() * 0.6;
+        if !(self.move_dist > self.next_step)
+            || crate::world::block::is_air_state(state1)
+        {
+            return;
+        }
+        // `getOnPosLegacy()` = getOnPos(0.2) : `floor(y - 0.2)`.
+        let y_legacy = (self.position.y as f64 - 0.2).floor() as i32;
+        let same_pos = y_legacy == y1;
+        let (state_legacy, pos_legacy) = if same_pos {
+            (state1, (bx, y1, bz))
+        } else {
+            (world.get_state_world(bx, y_legacy, bz), (bx, y_legacy, bz))
+        };
+        let (on_ground, sneaking, swimming) =
+            (self.on_ground, self.sneaking, self.swimming);
+        let condition = move |state: u16| -> bool {
+            if crate::world::block::is_air_state(state) {
+                return false;
+            }
+            let climb = step_state_climbable(state);
+            (on_ground || climb || (sneaking && move_intent_y == 0.0)) && !swimming
+        };
+        let mut trigger = StepTrigger::empty([
+            self.position.x as f64,
+            self.position.y as f64,
+            self.position.z as f64,
+        ]);
+        let mut accepted = false;
+        // Premier appel : `(blockpos legacy, blockstate legacy, sounds=true,
+        // events=flag2)`. Emet toujours l'état legacy comme état affecté.
+        if condition(state_legacy) {
+            self.push_player_step_sound(world, pos_legacy, state_legacy, &mut trigger);
+            if same_pos {
+                trigger.event = Some(StepGameEvent::Step);
+                trigger.event_state = Some(state_legacy);
+            }
+            accepted = true;
+        }
+        // Second appel si les positions diffèrent : `(getOnPos, state1,
+        // sounds=false, events=true)`.
+        if !same_pos && condition(state1) {
+            if trigger.event.is_none() {
+                trigger.event = Some(StepGameEvent::Step);
+                trigger.event_state = Some(state1);
+            }
+            accepted = true;
+        }
+        if accepted {
+            self.next_step = (self.move_dist.floor() + 1.0) as f32;
+            // Un seul déclenchement en attente : un tick ne peut en produire
+            // qu'un (Entity.move appelé une fois par tick).
+            self.pending_step = Some(trigger);
+        } else if self.in_water {
+            self.next_step = (self.move_dist.floor() + 1.0) as f32;
+            let speed = self.velocity;
+            let f1 = (speed.x * speed.x * 0.2 + speed.y * speed.y + speed.z * speed.z * 0.2)
+                .max(0.0)
+                .sqrt();
+            trigger.push_sound(StepSoundCue::Swim {
+                volume_scale: (f1 * 0.35).min(1.0),
+            });
+            trigger.event = Some(StepGameEvent::Swim);
+            self.pending_step = Some(trigger);
+        }
     }
 
     /// `Entity.move` : `walkDist += distance × 0,6`, puis `Player.aiStep` :
@@ -1760,6 +2091,10 @@ impl PlayerPhysics {
 
         self.position = final_pos;
         self.on_ground = on_ground;
+
+        // `Entity.move` : `walkDist`/`moveDist` et bruits de pas
+        // (`Player.getMovementEmission` + `vibrationAndSoundEffectsFromBlock`).
+        self.record_movement_step(world, disp, disp.y);
 
         // 4b. Distance de chute (`Entity.checkFallDamage` l.1114-1127, appelé
         //     par `Entity.move`) : l'eau la remet à zéro
@@ -4255,4 +4590,201 @@ mod tests {
         fly.tick_flying(&world, &input);
         assert!(!fly.soul_speed_active, "Soul Speed inactif en vol");
     }
+
+    /// `Entity.move` : `moveDist` avance de `distance × 0,6`, et dès
+    /// `moveDist > nextStep` un bruit de pas `Block(Step)` + `GameEvent.Step`
+    /// est produit avec l'état du bloc sous les pieds (`getOnPosLegacy`).
+    #[test]
+    fn pas_declenche_en_distance_avec_son_et_evenement_step() {
+        assert!(crate::minecraft_data::init());
+        let world = flat_world();
+        let stone = crate::world::block::default_state(BLOCK_STONE);
+        let input = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+        let mut p = grounded(1.5, 8.5);
+        let start = p.position.x;
+        let mut trigger = None;
+        let mut ticks = 0;
+        while trigger.is_none() && ticks < 60 {
+            p.tick(&world, &input);
+            ticks += 1;
+            trigger = p.take_pending_step();
+        }
+        let trigger = trigger.unwrap_or_else(|| {
+            panic!(
+                "un pas doit être émis : ticks={ticks} moveDist={} nextStep={} pos={:?} disp?",
+                p.move_dist, p.next_step, p.position
+            )
+        });
+        let moved = p.position.x - start;
+        assert!(moved > 0.5, "déplacement {moved}");
+        assert!(p.move_dist > 1.0, "moveDist = {}", p.move_dist);
+        // Le pas suivant est calé sur `(int)moveDist + 1`.
+        assert!((p.next_step - (p.move_dist.floor() + 1.0)).abs() < 1e-5);
+        assert_eq!(trigger.sound_count, 1);
+        assert_eq!(trigger.event, Some(StepGameEvent::Step));
+        assert_eq!(trigger.event_state, Some(stone));
+        assert!(matches!(
+            trigger.sound_cues().next(),
+            Some(StepSoundCue::Block {
+                block_id,
+                volume_scale,
+                pitch_scale,
+            }) if block_id == BLOCK_STONE
+                && (volume_scale - 1.0).abs() < 1e-6
+                && (pitch_scale - 1.0).abs() < 1e-6
+        ));
+        assert!((trigger.position[0] - p.position.x as f64).abs() < 1e-4);
+        // `moveDist` ne compte pas la composante Y hors bloc grimpable.
+        let mut air = grounded(1.5, 8.5);
+        air.on_ground = false;
+        air.velocity = Vector3::new(0.0, -0.2, 0.0);
+        let before = air.move_dist;
+        air.tick(&world, &PlayerInput::default());
+        assert!(
+            (air.move_dist - before).abs() < 1e-4,
+            "chute verticale hors grimpable : {}",
+            air.move_dist - before
+        );
+    }
+
+    /// `Player.getMovementEmission` : accroupi au sol ou en vol créatif,
+    /// aucun `moveDist` ni bruit de pas (`Entity.move` court-circuite).
+    #[test]
+    fn accroupi_et_vol_creatif_silencieux() {
+        assert!(crate::minecraft_data::init());
+        let world = flat_world();
+        let input = PlayerInput {
+            forward: true,
+            sneak: true,
+            ..Default::default()
+        };
+        let mut p = grounded(1.5, 8.5);
+        p.sneaking = true;
+        for _ in 0..20 {
+            p.tick(&world, &input);
+        }
+        assert_eq!(p.move_dist, 0.0, "accroupi : moveDist inchangé");
+        assert!(p.take_pending_step().is_none(), "accroupi : aucun pas");
+
+        let mut fly = grounded(1.5, 8.5);
+        fly.flying = true;
+        let fly_input = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            fly.tick_flying(&world, &fly_input);
+        }
+        assert_eq!(fly.move_dist, 0.0, "vol : moveDist inchangé");
+        assert!(fly.take_pending_step().is_none(), "vol : aucun pas");
+    }
+
+    /// `Player.playStepSound` : tapis dans la cellule au-dessus du bloc de
+    /// support → `playCombinationStepSounds` (son du tapis puis son étouffé du
+    /// bloc de support, volume ×1/3 et pitch ×0,8).
+    #[test]
+    fn combinaison_tapis_et_bloc_support() {
+        assert!(crate::minecraft_data::init());
+        let mut world = flat_world();
+        let carpet = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("white_carpet").expect("white_carpet"),
+        );
+        for x in 0..32 {
+            for z in 0..16 {
+                world.set_state_world(x, 300, z, carpet);
+            }
+        }
+        // Tapis : hauteur de collision 1/16 → pieds à 300,0625.
+        let mut p = PlayerPhysics::new(Point3::new(1.5, 300.0625, 8.5));
+        p.on_ground = true;
+        let input = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+        let mut trigger = None;
+        for _ in 0..20 {
+            p.tick(&world, &input);
+            if let Some(t) = p.take_pending_step() {
+                trigger = Some(t);
+                break;
+            }
+        }
+        let trigger = trigger.expect("pas sur tapis");
+        let cues: Vec<_> = trigger.sound_cues().collect();
+        assert_eq!(cues.len(), 2, "combinaison = 2 sons : {cues:?}");
+        assert!(matches!(
+            cues[0],
+            StepSoundCue::Block {
+                block_id,
+                volume_scale: 1.0,
+                pitch_scale: 1.0,
+            } if block_id
+                == crate::world::block::block_of_state(carpet)
+        ));
+        assert!(matches!(
+            cues[1],
+            StepSoundCue::Block {
+                block_id,
+                volume_scale,
+                pitch_scale,
+            } if block_id == BLOCK_STONE
+                && (volume_scale - 1.0 / 3.0).abs() < 1e-5
+                && (pitch_scale - 0.8).abs() < 1e-5
+        ));
+        assert_eq!(trigger.event, Some(StepGameEvent::Step));
+        // Positions différentes (`getOnPos` = cellule des pieds/tapis,
+        // `getOnPosLegacy` = support) : le son vient du support legacy et
+        // l'événement `STEP` est émis par le second appel avec le tapis.
+        let expected_state = world.get_state_world(
+            (p.position.x - 0.5).round() as i32,
+            300,
+            (p.position.z - 0.5).round() as i32,
+        );
+        assert_eq!(trigger.event_state, Some(expected_state));
+    }
+
+    /// `Entity.shouldPlayAmethystStepSound` : tintement sur améthyste limité à
+    /// un toutes les 20 ticks, avec intensité `×0,997^Δt + 0,07` bornée à 1.
+    #[test]
+    fn tintement_amethyste_avec_delai_de_20_ticks() {
+        assert!(crate::minecraft_data::init());
+        let mut world = flat_world();
+        let amethyst = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("amethyst_block").expect("amethyst_block"),
+        );
+        for x in 0..32 {
+            for z in 0..16 {
+                world.set_state_world(x, 299, z, amethyst);
+            }
+        }
+        let input = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+        let mut p = grounded(1.5, 8.5);
+        let mut chimes = 0;
+        let mut intensities = Vec::new();
+        for _ in 0..60 {
+            p.tick(&world, &input);
+            if let Some(t) = p.take_pending_step() {
+                for cue in t.sound_cues() {
+                    if let StepSoundCue::AmethystChime { intensity } = cue {
+                        chimes += 1;
+                        intensities.push(intensity);
+                    }
+                }
+            }
+        }
+        assert!(chimes >= 1, "au moins un tintement");
+        assert!(
+            chimes <= 3,
+            "un tintement toutes les 20 ticks seulement : {chimes} en 60 ticks"
+        );
+        assert!((intensities[0] - 0.07).abs() < 1e-4);
+        assert!(p.crystal_sound_intensity >= intensities[0]);
+    }
+
 }

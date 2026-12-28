@@ -8016,51 +8016,79 @@ impl App {
         self.perf_update_ms = t_update.elapsed().as_secs_f32() * 1000.0;
     }
 
-    /// Joue les bruits de pas quand le joueur marche au sol.
-    pub fn update_footsteps(&mut self, actions: &[Action], dt: f32) {
-        let moving = actions.contains(&Action::Forward)
-            || actions.contains(&Action::Backward)
-            || actions.contains(&Action::Left)
-            || actions.contains(&Action::Right);
-
-        let (on_ground, pos, sneaking) = match &self.player {
-            Some(p) => (p.on_ground, p.position, p.sneaking),
-            None => return,
+    /// Joue les bruits de pas et émet les événements `STEP`/`SWIM` produits
+    /// par la physique (`Entity.move`, file `PlayerPhysics::pending_step`).
+    ///
+    /// Le déclenchement est calculé en distance (`moveDist`/`nextStep`) comme
+    /// Vanilla, avec les règles `Player.playStepSound` (combinaison
+    /// tapis/neige, étouffé dans l'eau, tintement d'améthyste) ; cette méthode
+    /// ne fait que traduire les [`crate::physics::player::StepSoundCue`] en
+    /// sons et événements de jeu.
+    pub fn update_footsteps(&mut self) {
+        let Some(player) = self.player.as_mut() else {
+            return;
         };
-
-        if on_ground && moving {
-            self.step_timer -= dt;
-            if self.step_timer <= 0.0 {
-                self.step_timer = 0.36; // ~2.8 pas/seconde
-                                        // Son de pas **spatialisé** par type de bloc (Vanilla `SoundType`).
-                let below = if let Ok(mut world) = self.world.lock() {
-                    let bx = pos.x.floor() as i32;
-                    let by = (pos.y - 0.1).floor() as i32;
-                    let bz = pos.z.floor() as i32;
-                    let below_state = world.get_state_world(bx, by, bz);
-                    let below = crate::world::block::block_of_state(below_state);
-                    // `Entity.walkDist` → `GameEvent.STEP` (tag `vibrations`,
-                    // ignoré accroupi) ; l'état du bloc sous les pieds sert de
-                    // contexte (`dampens_vibrations` : laine/tapis).
-                    crate::world::game_event::emit(
-                        &mut world,
-                        crate::world::game_event::GameEvent::Step,
-                        [pos.x as f64, pos.y as f64, pos.z as f64],
-                        crate::world::game_event::GameEventContext::new(
-                            sneaking,
-                            Some(below_state),
-                        ),
-                    );
-                    below
-                } else {
-                    0
-                };
-                if let Some(a) = &mut self.audio {
-                    a.step_block(below, [pos.x, pos.y, pos.z]);
+        let Some(trigger) = player.take_pending_step() else {
+            return;
+        };
+        let sneaking = self.player.as_ref().map(|p| p.sneaking).unwrap_or(false);
+        let pos = [trigger.position[0] as f32, trigger.position[1] as f32, trigger.position[2] as f32];
+        if let Some(a) = &mut self.audio {
+            use crate::audio::{BlockAction, SoundEvent};
+            use crate::physics::player::StepSoundCue;
+            for cue in trigger.sound_cues() {
+                match cue {
+                    StepSoundCue::Block {
+                        block_id,
+                        volume_scale,
+                        pitch_scale,
+                    } => {
+                        a.play_at_varied(
+                            SoundEvent::of_block(block_id, BlockAction::Step),
+                            pos,
+                            volume_scale,
+                            pitch_scale,
+                        );
+                    }
+                    StepSoundCue::Swim { volume_scale } => {
+                        a.play_at_varied(SoundEvent::Swim, pos, volume_scale, 1.0);
+                    }
+                    StepSoundCue::AmethystChime { intensity } => {
+                        let mut rng = self.rng;
+                        let rand = crate::entity::rand01(&mut rng);
+                        self.rng = rng;
+                        let volume = 0.1 + intensity * 1.2;
+                        let pitch = 0.5 + intensity * rand * 1.2;
+                        a.play_at_varied(
+                            SoundEvent::AmethystBlockChime,
+                            pos,
+                            volume,
+                            pitch,
+                        );
+                    }
                 }
             }
-        } else {
-            self.step_timer = 0.0;
+        }
+        if let Some(event) = trigger.event {
+            let game_event = match event {
+                crate::physics::player::StepGameEvent::Step => {
+                    crate::world::game_event::GameEvent::Step
+                }
+                crate::physics::player::StepGameEvent::Swim => {
+                    crate::world::game_event::GameEvent::Swim
+                }
+            };
+            if let Ok(mut world) = self.world.lock() {
+                crate::world::game_event::emit(
+                    &mut world,
+                    game_event,
+                    trigger.position,
+                    crate::world::game_event::GameEventContext::new(
+                        sneaking,
+                        trigger.event_state,
+                    ),
+                );
+            }
         }
     }
 

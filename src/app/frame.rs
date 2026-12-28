@@ -2680,8 +2680,9 @@ impl App {
                 }
             }
 
-            // Bruits de pas (calés sur les déplacements au sol)
-            self.update_footsteps(&actions, frame_dt);
+            // Bruits de pas (déclenchés par `Entity.move` en distance :
+            // `moveDist > nextStep`, file `PlayerPhysics::pending_step`).
+            self.update_footsteps();
 
             // Génération de terrain hors du thread principal : workers dédiés,
             // le thread principal n'insère que les chunks terminés (budgets de
