@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Gameplay rendu : couleurs `DyeColor` exactes, mouton `jeb_` et entités `Dinnerbone`/`Grumm`
+- **`render/entity/variants.rs`** : `SheepColor::rgb` reprend les constantes
+  exactes `DyeColor.getTextureDiffuseColors` 1.20.1 (colliers chat/loup,
+  poisson tropical) et `SheepColor::sheep_fur_rgb`/`sheep_fur_tint` portent
+  `Sheep.createSheepColor` (blanc `0.9019608`, autres `rgb × 0.75`) pour la
+  couche `sheep_fur.png` ; `EntityVisualData` gagne `upside_down`,
+  `upside_down_height` et `sheep_fur_tint`.
+- **`render/entity/model.rs`** : `world_transform_upside_down` insère
+  `LivingEntityRenderer.setupRotations` tête en bas
+  (`translate(0, bbHeight + 0.1, 0) · rotateZ(180°)`) entre le lacet et
+  `scale(-1,-1,1)`.
+- **`render/entity/mod.rs`** : `prepare_entity` inverse tangage/lacet relatif
+  de la tête et applique la transformation retournée ; la couche de laine d'un
+  mouton accepte la teinte dynamique `sheep_fur_tint`.
+- **`entity/mob.rs`** : `render_visuals` détecte `Dinnerbone`/`Grumm` (codes
+  `§` retirés comme `ChatFormatting.stripFormatting`) avec la hauteur de
+  collision `getBbHeight` ; `render_visuals_at` calcule la teinte arc-en-ciel
+  du mouton `jeb_` non tondu (`tickCount / 25 + getId()`, interpolation sur
+  25 ticks, comme `SheepFurLayer`).
+- **Tests** : `couleurs_dye_exactes_et_toison_mouton`,
+  `entite_retournee_dinnerbone_et_grumm`,
+  `noms_speciaux_dinnerbone_grumm_et_jeb_mouton` et mises à jour des tests de
+  couches de variantes.
+
 ### Gameplay créatif : variantes de peintures et de blocs de lumière portées par les items
 - **`minecraft_data/item_meta.rs`** : nouveaux champs `painting_variant`
   (`EntityTag.variant`, nom court) et `block_state_level`

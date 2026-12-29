@@ -19,7 +19,7 @@
 // La géométrie est pure (aucun accès GPU) : `model_vertices` produit directement
 // des `EntityVertex` en espace monde, testables sans device.
 use super::EntityVertex;
-use cgmath::{Matrix4, Point3, Rad, Transform};
+use cgmath::{Matrix4, Point3, Rad, SquareMatrix, Transform};
 
 /// Matrice de transformation (espace modèle → parent, puis monde).
 pub type Mat4 = Matrix4<f32>;
@@ -636,6 +636,18 @@ pub fn model_vertices_ext(
 /// - `Ry(180° − yaw)` place l'avant du modèle (`−Z` local, face NORTH) vers
 ///   l'avant monde de l'entité (yaw 0 = +Z comme Vanilla).
 pub fn world_transform(data: &super::EntityRenderData) -> Mat4 {
+    world_transform_with_setup(data, None)
+}
+
+/// Variante `LivingEntityRenderer.setupRotations` pour une entité retournée
+/// (`isEntityUpsideDown` : `Dinnerbone`/`Grumm`) : `T(pos) · Ry(180−yaw) ·
+/// T(0, bbHeight + 0.1, 0) · Rz(180°) · S(−1,−1,1) · scale(renderer) ·
+/// T(0,−1,501,0)` (l.199-204, l.95-97 du renderer 1.20.1).
+pub fn world_transform_upside_down(data: &super::EntityRenderData, bb_height: f32) -> Mat4 {
+    world_transform_with_setup(data, Some(bb_height))
+}
+
+fn world_transform_with_setup(data: &super::EntityRenderData, upside_down: Option<f32>) -> Mat4 {
     let s = data.scale;
     let [rx, ry, rz] = data.renderer_scale;
     let yaw = Rad((180.0 - data.yaw).to_radians());
@@ -644,12 +656,20 @@ pub fn world_transform(data: &super::EntityRenderData) -> Mat4 {
         data.position[1],
         data.position[2],
     ));
-    // `LivingEntityRenderer.render` : `T(pos) · Ry(180−yaw) · S(−1,−1,1) ·
-    // scale(renderer) · T(0,−1,501,0)`. `T(0,−1,5)` reste à droite de
-    // l'échelle : les pieds du modèle restent sur `position` quelle que soit
-    // l'échelle du renderer (comme Vanilla).
+    // `LivingEntityRenderer.render` : `T(pos) · Ry(180−yaw) · setupRotations ·
+    // S(−1,−1,1) · scale(renderer) · T(0,−1,501,0)`. `T(0,−1,5)` reste à
+    // droite de l'échelle : les pieds du modèle restent sur `position` quelle
+    // que soit l'échelle du renderer (comme Vanilla).
+    let setup = match upside_down {
+        Some(bb_height) => {
+            Matrix4::from_translation(cgmath::vec3(0.0, bb_height + 0.1, 0.0))
+                * Matrix4::from_angle_z(Rad(std::f32::consts::PI))
+        }
+        None => Matrix4::identity(),
+    };
     position
         * Matrix4::from_angle_y(yaw)
+        * setup
         * Matrix4::from_nonuniform_scale(-s * rx, -s * ry, s * rz)
         * Matrix4::from_translation(cgmath::vec3(0.0, -24.0 / UNITS_PER_BLOCK, 0.0))
 }

@@ -259,31 +259,62 @@ impl SheepColor {
         SheepColor::Black,
     ];
 
-    /// `DyeColor.getTextureDiffuseColor()` (RGB 0..1) pour teinter la laine.
+    /// Couleur RVB `DyeColor.getTextureDiffuseColors()` (constante 24 bits du
+    /// registre 1.20.1, `DyeColor.java` l.13-28) : `[r/255, g/255, b/255]`.
+    ///
+    /// Sert aux couches qui teintent directement avec `DyeColor` : colliers
+    /// (`CatCollarLayer`/`WolfCollarLayer`), poisson tropical
+    /// (`TropicalFishRenderer`/`TropicalFishPatternLayer`), tapis de lama. La
+    /// laine du mouton passe par [`Self::sheep_fur_tint`], qui applique la
+    /// formule distincte de `Sheep.createSheepColor`.
     pub fn rgb(self) -> [f32; 3] {
-        match self {
-            SheepColor::White => [0.98, 0.98, 0.98],
-            SheepColor::Orange => [0.94, 0.50, 0.13],
-            SheepColor::Magenta => [0.75, 0.30, 0.72],
-            SheepColor::LightBlue => [0.40, 0.60, 0.85],
-            SheepColor::Yellow => [0.95, 0.85, 0.20],
-            SheepColor::Lime => [0.45, 0.75, 0.15],
-            SheepColor::Pink => [0.93, 0.55, 0.65],
-            SheepColor::Gray => [0.30, 0.30, 0.30],
-            SheepColor::LightGray => [0.55, 0.55, 0.55],
-            SheepColor::Cyan => [0.15, 0.55, 0.60],
-            SheepColor::Purple => [0.50, 0.22, 0.68],
-            SheepColor::Blue => [0.20, 0.25, 0.65],
-            SheepColor::Brown => [0.42, 0.28, 0.15],
-            SheepColor::Green => [0.20, 0.45, 0.15],
-            SheepColor::Red => [0.65, 0.15, 0.12],
-            SheepColor::Black => [0.08, 0.08, 0.08],
+        let hex: u32 = match self {
+            SheepColor::White => 0xF9_FFFE,
+            SheepColor::Orange => 0xF9_801D,
+            SheepColor::Magenta => 0xC7_4EBD,
+            SheepColor::LightBlue => 0x3A_B3DA,
+            SheepColor::Yellow => 0xFE_D83D,
+            SheepColor::Lime => 0x80_C71F,
+            SheepColor::Pink => 0xF3_8BAA,
+            SheepColor::Gray => 0x47_4F52,
+            SheepColor::LightGray => 0x9D_9D97,
+            SheepColor::Cyan => 0x16_9C9C,
+            SheepColor::Purple => 0x89_32B8,
+            SheepColor::Blue => 0x3C_44AA,
+            SheepColor::Brown => 0x83_5432,
+            SheepColor::Green => 0x5E_7C16,
+            SheepColor::Red => 0xB0_2E26,
+            SheepColor::Black => 0x1D_1D21,
+        };
+        [
+            ((hex >> 16) & 0xFF) as f32 / 255.0,
+            ((hex >> 8) & 0xFF) as f32 / 255.0,
+            (hex & 0xFF) as f32 / 255.0,
+        ]
+    }
+
+    /// `Sheep.createSheepColor(DyeColor)` (l.91-98) : le blanc vaut
+    /// `0.9019608` par composante, les autres couleurs `rgb × 0.75`.
+    pub fn sheep_fur_rgb(self) -> [f32; 3] {
+        if self == SheepColor::White {
+            [0.901_960_8, 0.901_960_8, 0.901_960_8]
+        } else {
+            let [r, g, b] = self.rgb();
+            [r * 0.75, g * 0.75, b * 0.75]
         }
     }
 
-    /// Teinte de la laine seule (`1.0` alpha, couleur `DyeColor`).
+    /// Teinte `DyeColor.getTextureDiffuseColors()` (`1.0` alpha) : colliers,
+    /// poisson tropical, tapis de lama.
     pub fn wool_tint(self) -> Tint {
         let [r, g, b] = self.rgb();
+        [r, g, b, 1.0]
+    }
+
+    /// Teinte de la toison (`Sheep.getColorArray`, utilisée par
+    /// `SheepFurLayer` sur `sheep_fur.png`).
+    pub fn sheep_fur_tint(self) -> Tint {
+        let [r, g, b] = self.sheep_fur_rgb();
         [r, g, b, 1.0]
     }
 
@@ -1068,7 +1099,7 @@ impl EntityVariant {
                 if *sheared {
                     NO_TINT
                 } else {
-                    color.wool_tint()
+                    color.sheep_fur_tint()
                 }
             }
             EntityVariant::TropicalFish(v) => v.pattern_tint(),
@@ -1192,6 +1223,15 @@ pub struct EntityVisualData {
     /// `T(bloc) · T(0.5,0,0.5) · T(0,0.4,0) · Ry(yaw) · T(0,-0.2,0) ·
     /// Rx(-30°) · S(f)`). `None` = aucune transformation supplémentaire.
     pub render_transform: Option<cgmath::Matrix4<f32>>,
+    /// `LivingEntityRenderer.isEntityUpsideDown` : nom personnalisé
+    /// (formatage `§` retiré) égal à `Dinnerbone` ou `Grumm`.
+    pub upside_down: bool,
+    /// `getBbHeight()` de l'entité pour `setupRotations` tête en bas
+    /// (`translate(0, bbHeight + 0.1, 0) · rotateZ(180°)`).
+    pub upside_down_height: f32,
+    /// Teinte de toison dynamique (`SheepFurLayer`, mouton `jeb_`) : remplace
+    /// la teinte statique de `sheep_fur.png` quand `Some`.
+    pub sheep_fur_tint: Option<Tint>,
 }
 
 impl EntityVisualData {
@@ -1356,7 +1396,7 @@ mod tests {
             Some("minecraft/textures/entity/sheep/sheep_fur.png")
         );
         assert_eq!(sheep.tint(), NO_TINT, "la peau n'est pas teintée");
-        assert_eq!(sheep.overlay_tint()[0], SheepColor::Red.rgb()[0]);
+        assert_eq!(sheep.overlay_tint()[0], SheepColor::Red.sheep_fur_rgb()[0]);
         assert_eq!(
             EntityVariant::Sheep {
                 color: SheepColor::Red,
@@ -1494,4 +1534,30 @@ mod tests {
             assert!(exe_dir.join(path).exists(), "texture absente : {path}");
         }
     }
+    /// `DyeColor.getTextureDiffuseColors` exact et `Sheep.createSheepColor`
+    /// (`blanc = 0.9019608`, autres × 0.75).
+    #[test]
+    fn couleurs_dye_exactes_et_toison_mouton() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        assert!(close(SheepColor::White.rgb()[0], 249.0 / 255.0));
+        assert!(close(SheepColor::White.rgb()[1], 255.0 / 255.0));
+        assert!(close(SheepColor::White.rgb()[2], 254.0 / 255.0));
+        assert!(close(SheepColor::Red.rgb()[0], 176.0 / 255.0));
+        assert!(close(SheepColor::Red.rgb()[1], 46.0 / 255.0));
+        assert!(close(SheepColor::Red.rgb()[2], 38.0 / 255.0));
+        assert!(close(SheepColor::Black.rgb()[0], 29.0 / 255.0));
+        // Toison : blanc spécial, autres = diffuse × 0,75.
+        for c in SheepColor::ALL {
+            if c == SheepColor::White {
+                assert!(close(c.sheep_fur_rgb()[0], 0.901_960_8));
+            } else {
+                let rgb = c.rgb();
+                let fur = c.sheep_fur_rgb();
+                for i in 0..3 {
+                    assert!(close(fur[i], rgb[i] * 0.75), "{c:?}");
+                }
+            }
+        }
+    }
 }
+

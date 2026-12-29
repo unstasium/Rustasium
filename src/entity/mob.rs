@@ -32598,6 +32598,7 @@ impl Mob {
         visual.animation.attack_ticks = self.attack_anim_at(a);
         visual.animation.death_time =
             ((self.death_time as f32 + a) / DEATH_TICKS as f32).clamp(0.0, 1.0);
+        visual.sheep_fur_tint = self.sheep_rainbow_tint(a);
         if self.kind == MobKind::Panda {
             if let Some(st) = self.panda.as_ref() {
                 let lerp = |o: f32, c: f32| o + (c - o) * a;
@@ -33585,14 +33586,68 @@ impl Mob {
         if self.left_handed {
             std::mem::swap(&mut equipment.main_hand, &mut equipment.off_hand);
         }
+        // `LivingEntityRenderer.isEntityUpsideDown` : `ChatFormatting.
+        // stripFormatting(getName().getString())` vaut `Dinnerbone` ou
+        // `Grumm` (mobs ; le joueur n'a pas de nom personnalisé ici).
+        let upside_down = self.custom_name.as_deref().is_some_and(|name| {
+            let plain = strip_chat_formatting(name);
+            plain == "Dinnerbone" || plain == "Grumm"
+        });
+        let upside_down_height = if upside_down { self.height() } else { 0.0 };
+        let sheep_fur_tint = self.sheep_rainbow_tint(0.0);
         EntityVisualData {
             variant,
             equipment,
             animation,
             light: None,
             render_transform: None,
+            upside_down,
+            upside_down_height,
+            sheep_fur_tint,
         }
     }
+
+    /// `SheepFurLayer.render` : un mouton `jeb_` non tondu teinte sa toison
+    /// d'un arc-en-ciel interpolé sur 25 ticks (`tickCount / 25 + getId()`
+    /// choisit la couleur courante et la suivante dans `DyeColor.values()`).
+    fn sheep_rainbow_tint(&self, partial: f32) -> Option<[f32; 4]> {
+        use crate::render::entity::variants::SheepColor;
+        if self.kind != MobKind::Sheep
+            || self.variants.sheep_sheared.unwrap_or(false)
+            || self.custom_name.as_deref() != Some("jeb_")
+        {
+            return None;
+        }
+        let tick = self.age_ticks;
+        let i = tick / 25 + self.entity_id;
+        let j = SheepColor::ALL.len() as i32;
+        let k = i.rem_euclid(j) as usize;
+        let l = (i + 1).rem_euclid(j) as usize;
+        let f3 = ((tick % 25) as f32 + partial) / 25.0;
+        let a = SheepColor::ALL[k].sheep_fur_rgb();
+        let b = SheepColor::ALL[l].sheep_fur_rgb();
+        Some([
+            a[0] * (1.0 - f3) + b[0] * f3,
+            a[1] * (1.0 - f3) + b[1] * f3,
+            a[2] * (1.0 - f3) + b[2] * f3,
+            1.0,
+        ])
+    }
+}
+
+/// `ChatFormatting.stripFormatting` : retire chaque `§` et le caractère qui
+/// suit (code de style/couleur).
+fn strip_chat_formatting(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{00a7}' {
+            chars.next();
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// `Profession` (`minecraft_data`) → [`VillagerProfession`] de rendu.
@@ -46913,5 +46968,32 @@ mod brain_v3_tests {
             fox.tick(&mut world, None);
         }
         assert_ne!(fox.ai.active, Some(Goal::Panic));
+    }
+
+    /// `Dinnerbone`/`Grumm` (même avec codes de formatage `§`) retournent le
+    /// rendu ; `jeb_` anime la teinte de la toison d'un mouton non tondu.
+    #[test]
+    fn noms_speciaux_dinnerbone_grumm_et_jeb_mouton() {
+        let mut mob = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
+        assert!(!mob.render_visuals().upside_down);
+        mob.set_custom_name(Some("Dinnerbone".to_string()));
+        let v = mob.render_visuals();
+        assert!(v.upside_down);
+        assert!((v.upside_down_height - mob.height()).abs() < 1e-6);
+        mob.set_custom_name(Some("\u{00a7}cGrumm".to_string()));
+        assert!(mob.render_visuals().upside_down);
+        mob.set_custom_name(Some("Dinnerbone2".to_string()));
+        assert!(!mob.render_visuals().upside_down);
+
+        let mut sheep = spawn(MobKind::Sheep, 8.5, 300.0, 8.5);
+        assert!(sheep.render_visuals().sheep_fur_tint.is_none());
+        sheep.set_custom_name(Some("jeb_".to_string()));
+        let tint0 = sheep.render_visuals_at(0.0).sheep_fur_tint.expect("jeb_");
+        let tint_half = sheep.render_visuals_at(0.5).sheep_fur_tint.expect("jeb_");
+        assert_ne!(tint0, tint_half);
+        // `tickCount=0, id=0` → DyeColor White → Orange, f3 = 0 à partial 0.
+        assert_eq!(tint0, SheepColor::White.sheep_fur_tint());
+        sheep.variants.sheep_sheared = Some(true);
+        assert!(sheep.render_visuals().sheep_fur_tint.is_none());
     }
 }

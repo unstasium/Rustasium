@@ -683,7 +683,17 @@ fn prepare_entity(data: &EntityRenderData, visuals: &EntityVisualData) -> Prepar
         shaken.yaw += shake;
         shaken.head_yaw -= shake;
     }
-    let transform = model::world_transform(&shaken);
+    // `LivingEntityRenderer.render` l.80-84 : tête en bas → `xRot` et le lacet
+    // relatif de la tête sont multipliés par −1 avant `setupAnim`.
+    if visuals.upside_down {
+        shaken.head_pitch = -shaken.head_pitch;
+        shaken.head_yaw = -shaken.head_yaw;
+    }
+    let transform = if visuals.upside_down {
+        model::world_transform_upside_down(&shaken, visuals.upside_down_height)
+    } else {
+        model::world_transform(&shaken)
+    };
     let tex_size = models::tex_size(shaken.model);
     let panda_transform = if shaken.model == ModelKind::Panda {
         panda_render_transform(&shaken, &visuals.animation)
@@ -911,6 +921,13 @@ fn visit_entity_layers_scratch<F>(
     }
 
     for (path, tint) in visuals.overlays(d.model) {
+        // `SheepFurLayer` : un mouton `jeb_` remplace la teinte statique par
+        // la couleur arc-en-ciel interpolée (`EntityVisualData::sheep_fur_tint`).
+        let tint = if path == variants::SheepColor::fur_texture() {
+            visuals.sheep_fur_tint.unwrap_or(tint)
+        } else {
+            tint
+        };
         // Trois couches ont leur **propre géométrie** (comme les
         // `RenderLayer`/`ModelLayers` Vanilla) :
         //   - laine du mouton (`SheepFurModel`, 0.6/1.75/0.5) ;
@@ -1825,7 +1842,7 @@ mod tests {
             "minecraft/textures/entity/sheep/sheep_fur.png"
         );
         assert_eq!(layers[0].tint, variants::NO_TINT, "peau non teintée");
-        assert_eq!(layers[1].tint, SheepColor::Red.wool_tint());
+        assert_eq!(layers[1].tint, SheepColor::Red.sheep_fur_tint());
         // La couche de laine a la géométrie de `SheepFurModel` (tête +0.6,
         // corps +1.75, pattes de hauteur 6 gonflées de 0.5) : elle déborde
         // latéralement la peau (le corps gonflé est plus large).
@@ -1851,6 +1868,17 @@ mod tests {
                 .iter()
                 .all(|&i| (i as usize) < layer.vertices.len()));
         }
+
+        // Mouton `jeb_` : la teinte dynamique remplace la teinte statique de la
+        // seule couche de laine, la peau reste non teintée.
+        let rainbow = EntityVisualData {
+            sheep_fur_tint: Some([0.1, 0.2, 0.3, 1.0]),
+            ..visuals
+        };
+        let rainbow_layers = entity_layers_ext(&sheep, &rainbow);
+        assert_eq!(rainbow_layers.len(), 2);
+        assert_eq!(rainbow_layers[0].tint, variants::NO_TINT);
+        assert_eq!(rainbow_layers[1].tint, [0.1, 0.2, 0.3, 1.0]);
 
         // Mouton tondu : une seule couche (pas de `sheep_fur`).
         let sheared = EntityVisualData {
@@ -2653,4 +2681,66 @@ mod tests {
         }
     }
 
+    /// `LivingEntityRenderer.isEntityUpsideDown` : `Dinnerbone`/`Grumm`
+    /// inverse le tangage et le lacet relatif de la tête et retourne le modèle
+    /// autour de `getBbHeight() + 0.1` (`setupRotations`).
+    #[test]
+    fn entite_retournee_dinnerbone_et_grumm() {
+        let base = EntityRenderData {
+            model: ModelKind::Zombie,
+            position: [0.0, 0.0, 0.0],
+            yaw: 0.0,
+            head_yaw: 25.0,
+            head_pitch: 15.0,
+            limb_swing: 0.0,
+            limb_swing_amount: 0.0,
+            scale: 1.0,
+            renderer_scale: [1.0; 3],
+        };
+        let visuals = EntityVisualData {
+            upside_down: true,
+            upside_down_height: 1.95,
+            ..EntityVisualData::default()
+        };
+        let prepared = prepare_entity(&base, &visuals);
+        assert_eq!(prepared.data.head_yaw, -25.0);
+        assert_eq!(prepared.data.head_pitch, -15.0);
+        let normal = prepare_entity(&base, &EntityVisualData::default());
+        assert_eq!(normal.data.head_yaw, 25.0);
+        assert_ne!(normal.transform, prepared.transform);
+
+        // Base neutre (sans rotation de tête) : `Rz(π)` après `S(−1,−1,1)`
+        // correspond à `y' = h + 0,1 − y` et `x' = −x` par rapport au rendu
+        // normal, sur chaque sommet du modèle dans le même ordre.
+        let neutral = EntityRenderData {
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            ..base
+        };
+        let (v_norm, _) = base_entity_geometry(&neutral, &EntityVisualData::default());
+        let (v_up, _) = base_entity_geometry(
+            &neutral,
+            &EntityVisualData {
+                upside_down: true,
+                upside_down_height: 1.95,
+                ..EntityVisualData::default()
+            },
+        );
+        assert_eq!(v_norm.len(), v_up.len());
+        for (n, u) in v_norm.iter().zip(v_up.iter()) {
+            assert!(
+                (u.position[1] - (1.95 + 0.1 - n.position[1])).abs() < 1e-4,
+                "y normal {} → retourné {}",
+                n.position[1],
+                u.position[1]
+            );
+            assert!(
+                (u.position[0] + n.position[0]).abs() < 1e-4,
+                "x normal {} → retourné {}",
+                n.position[0],
+                u.position[0]
+            );
+        }
+    }
 }
+
