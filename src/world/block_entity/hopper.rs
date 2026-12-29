@@ -55,12 +55,11 @@
 //     `hopper_minecart_suck_with_world` qui la résout ; un alambic au-dessus
 //     du wagonnet est reconnu avec le monde (`state_at` + faces).
 
-use std::collections::HashMap;
 
 use super::{BlockEntity, Pos};
 use crate::inventory::{ItemStack, MAX_STACK};
 use crate::minecraft_data::ItemMeta;
-use crate::world::world::World;
+use crate::world::world::{PosMap, World};
 use mc_anvil::nbt::Tag;
 
 /// Slots d'un hopper (`HopperBlockEntity.HOPPER_CONTAINER_SIZE`).
@@ -196,7 +195,7 @@ impl HopperState {
     /// `pos` : position du bloc ; `neighbors` : les **autres** block entities
     /// (le hopper lui-même n'y est pas). Les transferts modifient `neighbors`
     /// (poussée/aspiration), comme le monde Vanilla.
-    pub fn tick(&mut self, pos: Pos, neighbors: &mut HashMap<Pos, BlockEntity>) {
+    pub fn tick(&mut self, pos: Pos, neighbors: &mut PosMap<BlockEntity>) {
         self.tick_with_world(pos, neighbors, None);
     }
 
@@ -207,7 +206,7 @@ impl HopperState {
     pub fn tick_with_world(
         &mut self,
         pos: Pos,
-        neighbors: &mut HashMap<Pos, BlockEntity>,
+        neighbors: &mut PosMap<BlockEntity>,
         world: Option<&mut World>,
     ) {
         self.tick_with_world_items(pos, neighbors, world, None);
@@ -218,7 +217,7 @@ impl HopperState {
     pub fn tick_with_world_items(
         &mut self,
         pos: Pos,
-        neighbors: &mut HashMap<Pos, BlockEntity>,
+        neighbors: &mut PosMap<BlockEntity>,
         world: Option<&mut World>,
         items: Option<&mut Vec<crate::entity::ItemEntity>>,
     ) {
@@ -230,7 +229,7 @@ impl HopperState {
     pub fn tick_with_world_items_carts(
         &mut self,
         pos: Pos,
-        neighbors: &mut HashMap<Pos, BlockEntity>,
+        neighbors: &mut PosMap<BlockEntity>,
         mut world: Option<&mut World>,
         mut items: Option<&mut Vec<crate::entity::ItemEntity>>,
         mut carts: Option<&mut Vec<crate::world::vehicle::Minecart>>,
@@ -297,7 +296,7 @@ impl HopperState {
     fn eject_items(
         &mut self,
         pos: Pos,
-        neighbors: &mut HashMap<Pos, BlockEntity>,
+        neighbors: &mut PosMap<BlockEntity>,
         mut world: Option<&mut World>,
     ) -> bool {
         // Métadonnées NBT de la source et de chaque cible (nom, enchantements,
@@ -450,7 +449,7 @@ impl HopperState {
     fn suck_in_items(
         &mut self,
         pos: Pos,
-        neighbors: &mut HashMap<Pos, BlockEntity>,
+        neighbors: &mut PosMap<BlockEntity>,
         items: Option<&mut Vec<crate::entity::ItemEntity>>,
         carts: Option<&mut Vec<crate::world::vehicle::Minecart>>,
         world: Option<&mut World>,
@@ -1226,7 +1225,7 @@ fn is_hopper_container_block_entity(be: &BlockEntity) -> bool {
     )
 }
 
-fn resolve_pos(neighbors: &HashMap<Pos, BlockEntity>, pos: Pos) -> Option<Pos> {
+fn resolve_pos(neighbors: &PosMap<BlockEntity>, pos: Pos) -> Option<Pos> {
     if neighbors.contains_key(&pos) {
         return Some(pos);
     }
@@ -1553,7 +1552,7 @@ mod tests {
     use crate::world::chunk::{BLOCK_IRON_ORE, BLOCK_OAK_PLANKS, BLOCK_STONE};
 
     /// Petit monde local : positions → block entities (comme le registre).
-    fn world(entries: Vec<(Pos, BlockEntity)>) -> HashMap<Pos, BlockEntity> {
+    fn world(entries: Vec<(Pos, BlockEntity)>) -> PosMap<BlockEntity> {
         entries.into_iter().collect()
     }
 
@@ -1569,7 +1568,7 @@ mod tests {
         BlockEntity::Chest(c)
     }
 
-    fn chest_stack(map: &HashMap<Pos, BlockEntity>, pos: Pos, slot: usize) -> ItemStack {
+    fn chest_stack(map: &PosMap<BlockEntity>, pos: Pos, slot: usize) -> ItemStack {
         match map.get(&pos) {
             Some(BlockEntity::Chest(c)) => c.slots[slot],
             _ => panic!("coffre attendu en {pos:?}"),
@@ -1791,7 +1790,7 @@ mod tests {
         use crate::minecraft_data::ItemMeta;
 
         let pos = (0, 64, 0);
-        let mut map = HashMap::new();
+        let mut map = PosMap::default();
         let item_id = crate::minecraft_data::item_id_u16("diamond").expect("diamond");
         let mut rng = 7u32;
         let mut item = ItemEntity::spawn_item(item_id, item_id, 2, 0, 65, 0, &mut rng);
@@ -1828,7 +1827,7 @@ mod tests {
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
         use crate::world::vehicle::{Minecart, MinecartKind};
         let pos = (0, 64, 0);
-        let mut map = HashMap::new();
+        let mut map = PosMap::default();
         let mut cart = Minecart::new(MinecartKind::Chest, cgmath::Vector3::new(0.5, 65.0, 0.5));
         cart.inventory[2] = ItemStack::new(BLOCK_STONE, 3);
         let mut carts = vec![cart];
@@ -1926,7 +1925,7 @@ mod tests {
         use crate::entity::ItemEntity;
 
         let pos = (0, 64, 0);
-        let mut map = HashMap::new();
+        let mut map = PosMap::default();
         let mut rng = 5u32;
         let item_id = crate::minecraft_data::item_id_u16("coal").expect("coal");
         // Item large de 0.25 centré en x=0.0 (x ∈ -0.125..0.125) : il touche le
@@ -2456,7 +2455,7 @@ mod tests {
             .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
         let stand_id = crate::minecraft_data::id_by_name("brewing_stand").expect("brewing_stand");
         world.set_block_world(stand.0, stand.1, stand.2, stand_id);
-        let mut map: HashMap<Pos, BlockEntity> = HashMap::new();
+        let mut map: PosMap<BlockEntity> = PosMap::default();
         let item_id = |name: &str| crate::minecraft_data::item_id_u16(name).expect(name);
 
         // Dessus → uniquement l'ingrédient (slot 3) : la verrue nether passe.

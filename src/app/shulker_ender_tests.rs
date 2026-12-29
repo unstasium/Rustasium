@@ -608,7 +608,7 @@ fn shulker_hopper_et_distributeur() {
     let dispenser_id = block_id("dispenser");
 
     // Hopper : aspiration depuis une boîte de shulker au-dessus.
-    let mut map = std::collections::HashMap::new();
+    let mut map: crate::world::world::PosMap<BlockEntity> = Default::default();
     let suck_shulker = (20, 101, 0);
     let suck_hopper = (20, 100, 0);
     let mut sh = ShulkerBoxState::new();
@@ -818,7 +818,7 @@ fn ender_chest_ui_persistance_et_casse() {
     }
 
     // Hoppers : aucun block entity → aucun conteneur à proximité.
-    let mut map = std::collections::HashMap::new();
+    let mut map: crate::world::world::PosMap<BlockEntity> = Default::default();
     let mut h = HopperState::default();
     h.slots[0] = ItemStack::new(BLOCK_STONE, 1);
     h.tick((p2.0, p2.1 + 1, p2.2), &mut map);

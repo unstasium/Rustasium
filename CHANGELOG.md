@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur block entities : index par type dense et cartes de tick à hachage rapide
+- **`world/block_entity/mod.rs`** : le registre remplace son
+  `HashMap<BlockEntityKind, PosSet>` par un vecteur dense indexé par
+  `BlockEntityKind::index()`/`from_index()` (`COUNT` = 27) ; `insert`,
+  `remove`, `forget_kind`, `positions_of` et `tick_filtered` n'ont plus de
+  hachage SipHash sur le type et parcourent les types dans un ordre
+  déterministe. La carte `entries`/`versions` de la copie hors verrou de
+  `tick_filtered` (reconstruite à chaque tick) passe en `PosMap` (`ChunkHasher`)
+  ainsi que les cartes de voisinage de `BlockEntity::tick*` et de
+  `hopper::HopperState::tick*` (`neighbors: &mut PosMap<BlockEntity>`).
+- **Mesure reproductible** (`#[ignore]`) :
+  `bench_carte_travail_tick_hachage` (200 000 recherches sur 64 positions) :
+  **SipHash 3,30 ms → ChunkHasher 0,93 ms (×3,54)**.
+- **Tests** : `index_dense_des_types_et_positions` (aller-retour
+  `index`/`from_index`, noms uniques, changement de type et retrait) ; suites
+  `world::block_entity::tests` (46 verts, 7 ignorés),
+  `world::block_entity::hopper::tests` (25 verts) et
+  `app::shulker_ender_tests::shulker_hopper_et_distributeur`.
+
 ### Moteur rendu/mesher : caches de variantes/modèles et lots d'entités sans hachage SipHash
 - **`world/mesher/models.rs`** : `VARIANTS` (clé `(bloc, état)`), `MODELS`
   (nom de modèle) et le cache worker `THREAD_VARIANTS` passent en tables à

@@ -204,6 +204,24 @@ pub enum BlockEntityKind {
 }
 
 impl BlockEntityKind {
+    /// Nombre de variantes de l'énumération (index dense du registre).
+    pub const COUNT: usize = BlockEntityKind::Jigsaw as usize + 1;
+
+    /// Index dense `0..COUNT` pour les tables indexées par type.
+    #[inline]
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Réciproque de [`Self::index`] (tables denses parcourues par index).
+    #[inline]
+    pub fn from_index(index: usize) -> Self {
+        debug_assert!(index < Self::COUNT);
+        // Sûr : l'énumération est sans champ et ses variantes couvrent
+        // exactement `0..COUNT` dans l'ordre de déclaration.
+        unsafe { std::mem::transmute::<u8, BlockEntityKind>(index as u8) }
+    }
+
     /// Nom persisté (`block_entities.json`).
     pub fn name(self) -> &'static str {
         match self {
@@ -504,7 +522,7 @@ impl BlockEntity {
     ///
     /// `neighbors` : les **autres** block entities du registre (le hopper y
     /// pousse/aspire) ; `self` n'y est pas.
-    pub fn tick(&mut self, pos: Pos, neighbors: &mut HashMap<Pos, BlockEntity>) {
+    pub fn tick(&mut self, pos: Pos, neighbors: &mut PosMap<BlockEntity>) {
         self.tick_with_world(pos, neighbors, None);
     }
 
@@ -513,7 +531,7 @@ impl BlockEntity {
     pub fn tick_with_world(
         &mut self,
         pos: Pos,
-        neighbors: &mut HashMap<Pos, BlockEntity>,
+        neighbors: &mut PosMap<BlockEntity>,
         world: Option<&mut crate::world::world::World>,
     ) {
         self.tick_with_world_items(pos, neighbors, world, None);
@@ -524,7 +542,7 @@ impl BlockEntity {
     pub fn tick_with_world_items(
         &mut self,
         pos: Pos,
-        neighbors: &mut HashMap<Pos, BlockEntity>,
+        neighbors: &mut PosMap<BlockEntity>,
         world: Option<&mut crate::world::world::World>,
         items: Option<&mut Vec<crate::entity::ItemEntity>>,
     ) {
@@ -536,7 +554,7 @@ impl BlockEntity {
     pub fn tick_with_world_items_carts(
         &mut self,
         pos: Pos,
-        neighbors: &mut HashMap<Pos, BlockEntity>,
+        neighbors: &mut PosMap<BlockEntity>,
         mut world: Option<&mut crate::world::world::World>,
         items: Option<&mut Vec<crate::entity::ItemEntity>>,
         carts: Option<&mut Vec<crate::world::vehicle::Minecart>>,
@@ -1494,7 +1512,7 @@ struct Registry {
     /// Index `type → positions` tenu à jour par `insert`/`remove`/`clear` :
     /// `positions_of` et `tick_filtered` ne parcourent plus tout le registre
     /// (des milliers de panneaux sans tick) pour trouver un type.
-    by_kind: HashMap<BlockEntityKind, PosSet>,
+    by_kind: Vec<PosSet>,
     /// Compteur monotone des versions par position (propriété `versions`).
     epoch: u64,
     /// Compteur d'invalidation du **snapshot de rendu** : seuls les types
@@ -1510,7 +1528,7 @@ impl Registry {
         Self {
             entries: PosMap::default(),
             versions: PosMap::default(),
-            by_kind: HashMap::new(),
+            by_kind: (0..BlockEntityKind::COUNT).map(|_| PosSet::default()).collect(),
             epoch: 0,
             render_epoch: 0,
         }
@@ -1539,27 +1557,15 @@ impl Registry {
     }
 
     fn index_add(&mut self, pos: Pos, kind: BlockEntityKind) {
-        self.by_kind.entry(kind).or_default().insert(pos);
+        self.by_kind[kind.index()].insert(pos);
     }
 
     fn index_remove(&mut self, pos: Pos, kind: BlockEntityKind) {
-        let empty = match self.by_kind.get_mut(&kind) {
-            Some(set) => {
-                set.remove(&pos);
-                set.is_empty()
-            }
-            None => false,
-        };
-        if empty {
-            self.by_kind.remove(&kind);
-        }
+        self.by_kind[kind.index()].remove(&pos);
     }
 
     fn positions_of_kind(&self, kind: BlockEntityKind) -> Vec<Pos> {
-        self.by_kind
-            .get(&kind)
-            .map(|set| set.iter().copied().collect())
-            .unwrap_or_default()
+        self.by_kind[kind.index()].iter().copied().collect()
     }
 
     /// Insère seulement si l'entité diffère de l'entrée présente : un tick
@@ -1634,7 +1640,9 @@ impl Registry {
     fn clear(&mut self) {
         if !self.entries.is_empty() {
             self.entries.clear();
-            self.by_kind.clear();
+            for set in &mut self.by_kind {
+                set.clear();
+            }
             self.versions.clear();
             self.epoch = self.epoch.wrapping_add(1);
             if self.epoch == 0 {
@@ -2327,23 +2335,20 @@ fn tick_filtered(
     // réécrire que les entrées inchangées depuis la copie : un `store`/`take`
     // concurrent (fermeture de fenêtre, test parallèle) n'est jamais écrasé
     // par un état périmé.
-    let (mut map, versions, keys): (HashMap<Pos, BlockEntity>, HashMap<Pos, u64>, Vec<Pos>) = {
+    let (mut map, versions, keys): (PosMap<BlockEntity>, PosMap<u64>, Vec<Pos>) = {
         let Ok(reg) = registry().lock() else {
             return;
         };
         let any_hopper = only.map_or(true, |k| k == BlockEntityKind::Hopper)
-            && reg
-                .by_kind
-                .get(&BlockEntityKind::Hopper)
-                .is_some_and(|set| !set.is_empty());
-        let mut map = HashMap::new();
-        let mut versions = HashMap::new();
+            && !reg.by_kind[BlockEntityKind::Hopper.index()].is_empty();
+        let mut map: PosMap<BlockEntity> = PosMap::default();
+        let mut versions: PosMap<u64> = PosMap::default();
         let mut keys = Vec::new();
         let mut take_pos = |pos: Pos,
                             selected_tick: bool,
                             neighbor: bool,
-                            map: &mut HashMap<Pos, BlockEntity>,
-                            versions: &mut HashMap<Pos, u64>,
+                            map: &mut PosMap<BlockEntity>,
+                            versions: &mut PosMap<u64>,
                             keys: &mut Vec<Pos>| {
             if !selected_tick && !neighbor {
                 return;
@@ -2359,16 +2364,23 @@ fn tick_filtered(
         };
         match only {
             Some(k) => {
-                if let Some(positions) = reg.by_kind.get(&k) {
-                    let selected_tick = block_entity_needs_tick(k);
-                    let neighbor = any_hopper && is_hopper_container_kind(k);
-                    for &pos in positions {
-                        take_pos(pos, selected_tick, neighbor, &mut map, &mut versions, &mut keys);
-                    }
+                let positions = &reg.by_kind[k.index()];
+                let selected_tick = block_entity_needs_tick(k);
+                let neighbor = any_hopper && is_hopper_container_kind(k);
+                for &pos in positions {
+                    take_pos(pos, selected_tick, neighbor, &mut map, &mut versions, &mut keys);
                 }
             }
             None => {
-                for (&kind, positions) in &reg.by_kind {
+                // Ordre déterministe par variante (l'ancien `HashMap` itérait
+                // dans un ordre arbitraire) ; chaque type n'est visité que s'il
+                // a des positions et qu'il est utile au tick.
+                for index in 0..BlockEntityKind::COUNT {
+                    let positions = &reg.by_kind[index];
+                    if positions.is_empty() {
+                        continue;
+                    }
+                    let kind = BlockEntityKind::from_index(index);
                     let selected_tick = block_entity_needs_tick(kind);
                     let neighbor = any_hopper && is_hopper_container_kind(kind);
                     if !selected_tick && !neighbor {
@@ -5460,4 +5472,76 @@ mod tests {
         clear_registry();
     }
 
+
+    /// L'index dense `kind.index()/from_index` couvre les 29 variantes sans
+    /// collision et `positions_of` reste cohérent après insertion, changement
+    /// de type et retrait d'une position.
+    #[test]
+    fn index_dense_des_types_et_positions() {
+        data();
+        let _guard = test_lock();
+        let mut names = std::collections::HashSet::new();
+        for index in 0..BlockEntityKind::COUNT {
+            let kind = BlockEntityKind::from_index(index);
+            assert_eq!(kind.index(), index);
+            assert!(names.insert(kind.name()), "nom unique : {}", kind.name());
+        }
+        assert_eq!(names.len(), BlockEntityKind::COUNT);
+        assert_eq!(BlockEntityKind::COUNT, 27);
+
+        let pos_a = (9100, 64, 9100);
+        let pos_b = (9101, 64, 9100);
+        let _ = forget(pos_a);
+        let _ = forget(pos_b);
+        assert!(!positions_of(BlockEntityKind::Furnace).contains(&pos_a));
+        store(pos_a, BlockEntity::Chest(ChestState::single()));
+        store(pos_b, BlockEntity::Hopper(HopperState::default()));
+        assert!(positions_of(BlockEntityKind::Chest).contains(&pos_a));
+        assert!(positions_of(BlockEntityKind::Hopper).contains(&pos_b));
+
+        // Même position, type différent : l'ancien index est retiré.
+        store(pos_a, BlockEntity::Furnace(Default::default()));
+        assert!(!positions_of(BlockEntityKind::Chest).contains(&pos_a));
+        assert!(positions_of(BlockEntityKind::Furnace).contains(&pos_a));
+
+        assert!(forget(pos_b));
+        assert!(!positions_of(BlockEntityKind::Hopper).contains(&pos_b));
+        let _ = forget(pos_a);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 200 000 recherches dans la
+    /// carte de travail du tick (`PosMap`, 64 positions) : `HashMap` SipHash
+    /// par défaut contre `ChunkHasher`.
+    /// `cargo test ... bench_carte_travail_tick_hachage -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_carte_travail_tick_hachage() {
+        use std::collections::HashMap;
+        use std::time::Instant;
+        let keys: Vec<Pos> = (0..64i32)
+            .map(|i| ((i % 8) * 3, 60 + i % 12, (i / 8) * 5))
+            .collect();
+        let old: HashMap<Pos, u64> = keys.iter().enumerate().map(|(i, &p)| (p, i as u64)).collect();
+        let new: PosMap<u64> = keys.iter().enumerate().map(|(i, &p)| (p, i as u64)).collect();
+        const N: usize = 200_000;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            for i in 0..N {
+                std::hint::black_box(old.get(&keys[i & 63]));
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = Instant::now();
+            for i in 0..N {
+                std::hint::black_box(new.get(&keys[i & 63]));
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "[bench carte de travail tick] {N} recherches : SipHash {best_old:.3} ms → ChunkHasher {best_new:.3} ms (×{:.2})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
+    }
 }
