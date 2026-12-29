@@ -264,6 +264,16 @@ impl App {
     ///
     /// (`start_world` branche `save.game_mode` sur ce champ via
     /// `GameMode::from_index`.)
+    /// `Minecraft.showOnlyReducedInfo()` : `player.isReducedDebugInfo() ||
+    /// options.reducedDebugInfo().get()`. En solo le drapeau du joueur est
+    /// initialisé depuis la gamerule `reducedDebugInfo` à la connexion puis
+    /// mis à jour quand la règle change (`GameRules.RULE_REDUCEDDEBUGINFO`),
+    /// il est donc équivalent ici à la valeur courante de la règle.
+    pub fn show_only_reduced_info(&self) -> bool {
+        self.game_rules.get("reducedDebugInfo") != 0
+            || self.opts.index(options::Opt::ReducedDebugInfo) == 1
+    }
+
     pub fn set_game_mode(&mut self, mode: gamerules::GameMode) {
         // Quitter le mode spectateur détache la caméra (`ServerPlayer.setCamera`
         // n'est conservé que tant que `gameMode == SPECTATOR`).
@@ -521,6 +531,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Minecraft.showOnlyReducedInfo` = gamerule `reducedDebugInfo` OU option
+    /// client `reducedDebugInfo` ; `/gamerule reducedDebugInfo true` active la
+    /// réduction (comme l'événement d'entité 22/23 envoyé par le callback Java).
+    #[test]
+    fn reduced_debug_info_gamerule_ou_option() {
+        use crate::options::Opt;
+        let mut app = App::new();
+        assert!(!app.show_only_reduced_info());
+        crate::command::run_command(&mut app, "/gamerule reducedDebugInfo true");
+        assert!(app.show_only_reduced_info());
+        crate::command::run_command(&mut app, "/gamerule reducedDebugInfo false");
+        assert!(!app.show_only_reduced_info());
+        app.opts.set_index(Opt::ReducedDebugInfo, 1);
+        assert!(app.show_only_reduced_info());
+        app.opts.set_index(Opt::ReducedDebugInfo, 0);
+        assert!(!app.show_only_reduced_info());
+    }
 
     /// `Player.getLuck()` = attribut `generic.luck` (base/modificateurs
     /// `/attribute`) + effets Luck/Unluck (`+1`/`−1` par niveau).

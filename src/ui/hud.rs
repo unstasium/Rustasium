@@ -1943,6 +1943,10 @@ pub fn debug_local_difficulty_line(effective: f32, special: f32, day_time: i64) 
 /// Photo des données réelles assemblées par `app/gui.rs` pour
 /// `DebugScreenOverlay.getGameInformation` (colonne de gauche).
 pub struct DebugGameInfo<'a> {
+    /// `Minecraft.showOnlyReducedInfo()` : gamerule `reducedDebugInfo` ou
+    /// option client `reducedDebugInfo` (colonne réduite de
+    /// `DebugScreenOverlay.getGameInformation`).
+    pub reduced: bool,
     pub fps: i32,
     pub max_framerate: i32,
     pub vsync: bool,
@@ -1978,6 +1982,42 @@ pub struct DebugGameInfo<'a> {
 /// limitée aux lignes calculables avec l'état du port (pas de « Mode », pas de
 /// « Time », pas de « Targeted Block » à gauche).
 pub fn debug_game_information(info: &DebugGameInfo<'_>) -> Vec<String> {
+    if info.reduced {
+        // `DebugScreenOverlay.getGameInformation` branche `showOnlyReducedInfo` :
+        // version, fps, stats de chunks/entités, P/T, ligne vide, puis
+        // `Chunk-relative: %d %d %d` sur `blockPos & 15` (X, Y et Z).
+        return vec![
+            "Minecraft 1.20.1 (1.20.1/vanilla)".to_string(),
+            debug_fps_string(
+                info.fps,
+                info.max_framerate,
+                info.vsync,
+                info.graphics,
+                info.clouds,
+                info.biome_blend,
+            ),
+            debug_chunk_stats_line(
+                info.drawn_chunks,
+                info.total_chunks,
+                true,
+                info.view_distance,
+            ),
+            debug_entity_stats_line(
+                info.rendered_entities,
+                info.entity_count,
+                info.culled_entities,
+                info.simulation_distance,
+            ),
+            debug_particle_line(info.particles, info.entity_count),
+            String::new(),
+            format!(
+                "Chunk-relative: {} {} {}",
+                info.block_x & 15,
+                info.block_y & 15,
+                info.block_z & 15
+            ),
+        ];
+    }
     let mut lines = vec![
         "Minecraft 1.20.1 (1.20.1/vanilla)".to_string(),
         debug_fps_string(
@@ -2026,6 +2066,7 @@ pub fn debug_system_information(
     target: Option<(i32, i32, i32, &str)>,
     gpu: Option<&str>,
     display: Option<(u32, u32)>,
+    reduced: bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some((w, h)) = display {
@@ -2033,6 +2074,11 @@ pub fn debug_system_information(
     }
     if let Some(gpu) = gpu {
         lines.push(format!("GPU: {}", gpu));
+    }
+    if reduced {
+        // `showOnlyReducedInfo` : la cible (bloc/fluide/entité) n'est pas
+        // collectée ni affichée.
+        return lines;
     }
     if let Some((x, y, z, name)) = target {
         lines.push(String::new());
@@ -3565,6 +3611,7 @@ mod tests {
     #[test]
     fn colonne_debug_gauche_ordre_vanilla() {
         let info = DebugGameInfo {
+            reduced: false,
             fps: 60,
             max_framerate: 260,
             vsync: true,
@@ -3615,12 +3662,13 @@ mod tests {
     /// précédé d'une ligne vide (ordre `getSystemInformation`).
     #[test]
     fn colonne_debug_systeme_bloc_vise() {
-        assert!(debug_system_information(None, None, None).is_empty());
+        assert!(debug_system_information(None, None, None, false).is_empty());
         assert_eq!(
             debug_system_information(
                 Some((1, 2, 3, "minecraft:stone")),
                 None,
-                None
+                None,
+                false
             ),
             vec![
                 String::new(),
@@ -3629,7 +3677,67 @@ mod tests {
             ]
         );
         assert_eq!(
-            debug_system_information(None, Some("Test GPU"), Some((1280, 720))),
+            debug_system_information(None, Some("Test GPU"), Some((1280, 720)), false),
+            vec![
+                "Display: 1280x720".to_string(),
+                "GPU: Test GPU".to_string()
+            ]
+        );
+    }
+
+    /// `reducedDebugInfo` : colonne réduite exacte de `DebugScreenOverlay`
+    /// (`Chunk-relative` seulement, pas de cible ni de coordonnées/biome).
+    #[test]
+    fn colonne_debug_reduite_vanilla() {
+        let info = DebugGameInfo {
+            reduced: true,
+            fps: 60,
+            max_framerate: 260,
+            vsync: true,
+            graphics: "fancy",
+            clouds: "fancy",
+            biome_blend: 2,
+            drawn_chunks: 10,
+            total_chunks: 20,
+            view_distance: 12,
+            rendered_entities: 3,
+            entity_count: 7,
+            culled_entities: 1,
+            simulation_distance: 12,
+            particles: 0,
+            dimension: "minecraft:overworld",
+            forced_chunks: 0,
+            x: -1.25,
+            y: 64.9,
+            z: 17.5,
+            block_x: -2,
+            block_y: 64,
+            block_z: 17,
+            yaw: 0.0,
+            pitch: 0.0,
+            client_light: 15,
+            sky_light: 15,
+            block_light: 0,
+            biome: "minecraft:plains",
+            local_difficulty: Some((2.0, 0.0, 0)),
+        };
+        let lines = debug_game_information(&info);
+        assert_eq!(lines.len(), 7);
+        assert_eq!(lines[0], "Minecraft 1.20.1 (1.20.1/vanilla)");
+        assert!(lines[1].starts_with("60 fps T: "));
+        assert_eq!(lines[2], "C: 10/20 (s) D: 12");
+        assert_eq!(lines[3], "E: 3/7, B: 1, SD: 12");
+        assert_eq!(lines[4], "P: 0. T: 7");
+        assert_eq!(lines[5], "");
+        // `-2 & 15 = 14`, `64 & 15 = 0`, `17 & 15 = 1`.
+        assert_eq!(lines[6], "Chunk-relative: 14 0 1");
+        assert_eq!(
+            debug_system_information(
+                Some((1, 2, 3, "minecraft:stone")),
+                Some("Test GPU"),
+                Some((1280, 720)),
+                true
+            ),
             vec![
                 "Display: 1280x720".to_string(),
                 "GPU: Test GPU".to_string()

@@ -21,7 +21,10 @@
 //     (l. 154). Le filtrage `isInvisible()` est porté
 //     (`EntityHitbox.invisible`, alimenté par
 //     `entity::effect::is_invisible(&mob.effects)` et les effets du joueur
-//     local) ; `showOnlyReducedInfo` (`reducedDebugInfo`) n'est pas modélisé.
+//     local) ; `showOnlyReducedInfo` (`reducedDebugInfo`) est appliqué par
+//     l'appelant (`App::show_only_reduced_info` dans `app/frame.rs`, colonnes
+//     F3 réduites dans `app/gui.rs`/`ui/hud.rs`) — la croix de débogage 3D
+//     axis-aligned de `Gui.renderCrosshair` reste hors périmètre.
 //   · `getEyeHeight()` est celui du moteur Rust (`height × 0.85`, cf.
 //     `Mob::eye_position`) ; Vanilla a des valeurs par espèce.
 //   · Le joueur local n'a d'hitbox qu'en vue 3ᵉ personne, comme Vanilla

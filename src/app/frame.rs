@@ -3207,6 +3207,10 @@ impl App {
         let mut frame_positions = std::mem::take(&mut self.frame_scratch_positions);
         let mut frame_lights = std::mem::take(&mut self.frame_scratch_lights);
         let mut frame_block_rows = std::mem::take(&mut self.frame_scratch_block_rows);
+        // `showOnlyReducedInfo()` masque hitboxes et bordures de chunks
+        // (`EntityRenderDispatcher.render` / `DebugRenderer.render`), les
+        // bascules F3+B / F3+G restant mémorisées indépendamment.
+        let reduced_info = self.show_only_reduced_info();
         if let Some(renderer) = &mut self.renderer {
             renderer.set_partial_tick(partial);
             renderer.update_uniforms(&self.mvp_matrix, [camera_pos.x, camera_pos.y, camera_pos.z]);
@@ -3697,8 +3701,8 @@ impl App {
             // Aides de débogage F3 : hitboxes (F3+B) et bordures de chunks
             // (F3+G). Géométrie en coordonnées monde ; construite uniquement
             // quand le toggle correspondant est actif.
-            let show_hitboxes = renderer.debug_hitboxes_enabled();
-            let show_chunk_borders = renderer.debug_chunk_borders_enabled();
+            let show_hitboxes = !reduced_info && renderer.debug_hitboxes_enabled();
+            let show_chunk_borders = !reduced_info && renderer.debug_chunk_borders_enabled();
             if show_hitboxes || show_chunk_borders {
                 let mut hitboxes: Vec<crate::render::debug::EntityHitbox> = Vec::new();
                 if show_hitboxes {

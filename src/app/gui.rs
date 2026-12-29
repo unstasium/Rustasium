@@ -145,6 +145,7 @@ impl App {
         // Recharge d'attaque (attribut `ATTACK_SPEED` + arme + effets) lue avant
         // l'emprunt mutable du renderer.
         let player_attack_speed = self.player_attack_speed();
+        let reduced_info = self.show_only_reduced_info();
         let Some(renderer) = &mut self.renderer else {
             return;
         };
@@ -863,6 +864,7 @@ impl App {
                             moon,
                         );
                         let lines = menu::debug_game_information(&menu::DebugGameInfo {
+                            reduced: reduced_info,
                             fps: fps_now as i32,
                             max_framerate: self.opts.get(options::Opt::MaxFramerate) as i32,
                             vsync: self.opts.index(options::Opt::VSync) == 1,
@@ -908,9 +910,10 @@ impl App {
                         (
                             lines,
                             menu::debug_system_information(
-                                target,
+                                if reduced_info { None } else { target },
                                 crate::render::gpu_name(),
                                 display,
+                                reduced_info,
                             ),
                         )
                     }
