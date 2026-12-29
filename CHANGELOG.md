@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Moteur LOD distant : anneaux comblés à chaque déplacement et éviction GPU des colonnes lointaines
+- **`render/lod_render.rs`** : le balayage des anneaux lointains repart
+  désormais du premier anneau (`near_radius + 1`) à **tout** changement de
+  centre (y compris un déplacement d'un chunk, où de nouvelles colonnes
+  entrent sur le bord avant de chaque anneau), de réglages, de graine ou de
+  dimension (`DistantScanKey` + `next_distant_ring`), au lieu de ne repartir
+  que pour un saut > 2 chunks — auparavant les colonnes du bord avant
+  restaient définitivement manquantes après un déplacement lent. Le coût du
+  balayage reste borné par `LOD_DISTANT_SCAN_BUDGET` clés/frame.
+- **`render/lod_render.rs`** : à saturation de `MAX_LOD_COLUMNS`, la colonne
+  GPU la plus lointaine (distance de Chebyshev ; colonnes `distant` évincées
+  avant les colonnes chargées à distance égale) est évincée au profit d'une
+  colonne strictement plus proche (`farthest_gpu_column`,
+  `gpu_candidate_admitted`, `LodLayer::make_room_for`), sur les trois chemins
+  d'admission (candidats chargés, téléversement chargé, téléversement
+  lointain et anneaux). Corrige le blocage définitif du LOD autour du joueur
+  une fois le plafond atteint par des colonnes restées derrière lui.
+- **Tests** : `anneau_lointain_repart_a_tout_changement_de_centre_ou_reglages`,
+  `eviction_gpu_choisit_la_colonne_la_plus_lointaine`,
+  `plafond_gpu_evince_les_colonnes_lointaines_au_profit_des_proches` + les
+  12 tests `render::lod_render` verts.
+
 ### Moteur worldgen : chemin rapide sans division dans `PerlinNoise::wrap`
 - **`world/gen/noise.rs`** : `PerlinNoise::wrap` court-circuite le calcul
   `v − floor(v / 2²⁵ + 0,5) × 2²⁵` pour les coordonnées dans

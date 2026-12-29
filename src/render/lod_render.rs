@@ -49,7 +49,16 @@
 //     la surface) et appliqué par la lightmap `@group(1)` ; les flancs
 //     réutilisent la lumière de la cellule de surface ;
 //   · le nombre de colonnes GPU est plafonné par `MAX_LOD_COLUMNS` (les
-//     anneaux les plus proches sont prioritaires).
+//     anneaux les plus proches sont prioritaires) ; à saturation, la colonne
+//     la plus lointaine (colonnes lointaines avant les colonnes chargées à
+//     distance égale) peut être évincée au profit d'une colonne plus proche,
+//     ce qui fait tourner le LOD autour du joueur au lieu de rester bloqué
+//     sur des colonnes restées derrière lui ;
+//   · le balayage des anneaux lointains repart du premier anneau lointain
+//     (`near_radius + 1`) dès que le centre (même d'un seul chunk), les
+//     réglages, la graine ou la dimension changent, afin de combler les
+//     colonnes nouvellement entrées sur le bord avant de chaque anneau ; le
+//     coût reste borné par `LOD_DISTANT_SCAN_BUDGET` clés examinées/frame.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -533,6 +542,78 @@ pub fn distant_job_priority(center: ChunkKey, key: ChunkKey) -> i64 {
     dx.max(dz)
 }
 
+/// État dont dépend le balayage des anneaux lointains : tout changement
+/// (centre, réglages, graine, dimension) impose de repartir du premier anneau
+/// pour combler les colonnes nouvellement entrées dans le carré (et les cas
+/// de stride modifié). Un déplacement d'un seul chunk fait entrer de nouvelles
+/// colonnes sur le bord avant de *chaque* anneau, pas seulement à l'extérieur.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DistantScanKey {
+    center: ChunkKey,
+    settings: LodSettings,
+    seed: i64,
+    dimension: crate::world::gen::dimension::Dimension,
+}
+
+/// Prochain anneau à scanner après un éventuel changement de centre/réglages :
+/// repart de `near_radius + 1` dès que l'état change, sinon conserve `ring`
+/// (sans jamais redescendre sous `near_radius + 1`).
+fn next_distant_ring(
+    previous: Option<DistantScanKey>,
+    current: DistantScanKey,
+    ring: i32,
+) -> i32 {
+    if previous != Some(current) {
+        current.settings.near_radius + 1
+    } else {
+        ring.max(current.settings.near_radius + 1)
+    }
+}
+
+/// Colonne GPU la plus lointaine du centre (candidat à l'éviction quand le
+/// plafond `MAX_LOD_COLUMNS` est atteint) : distance de Chebyshev maximale,
+/// départage en faveur des colonnes lointaines (`distant`) puis de la clé la
+/// plus grande (déterminisme).
+fn farthest_gpu_column<I>(center: ChunkKey, columns: I) -> Option<(ChunkKey, i64, bool)>
+where
+    I: IntoIterator<Item = (ChunkKey, bool)>,
+{
+    let mut best: Option<(ChunkKey, i64, bool)> = None;
+    for (key, distant) in columns {
+        let d = distant_job_priority(center, key);
+        let replace = match best {
+            None => true,
+            Some((best_key, best_d, best_distant)) => {
+                d > best_d
+                    || (d == best_d && distant && !best_distant)
+                    || (d == best_d && distant == best_distant && key > best_key)
+            }
+        };
+        if replace {
+            best = Some((key, d, distant));
+        }
+    }
+    best
+}
+
+/// Décide si une nouvelle colonne GPU peut évincer la victime la plus
+/// lointaine : uniquement si elle est strictement plus proche (ou à distance
+/// égale, si la victime est lointaine et la candidate issue d'un chunk
+/// chargé), ce qui évite tout thrashing entre colonnes d'un même anneau.
+fn gpu_candidate_admitted(
+    center: ChunkKey,
+    key: ChunkKey,
+    loaded: bool,
+    victim: (ChunkKey, i64, bool),
+) -> bool {
+    let (victim_key, victim_d, victim_distant) = victim;
+    if key == victim_key {
+        return true;
+    }
+    let d = distant_job_priority(center, key);
+    d < victim_d || (d == victim_d && loaded && victim_distant)
+}
+
 /// Paramètres LOD effectifs pour une frame : le rayon pleine résolution ne
 /// descend jamais sous la distance de rendu (`render_distance`) pour éviter
 /// que la LOD ne recouvre les chunks déjà dessinés en pleine résolution.
@@ -584,9 +665,9 @@ pub struct LodLayer {
     visible: Vec<usize>,
     /// Prochain anneau de Chebyshev à compléter en colonnes lointaines.
     distant_ring: i32,
-    /// Dernier centre utilisé pour le balayage lointain (réinitialise
-    /// `distant_ring` après un déplacement important).
-    distant_center: Option<ChunkKey>,
+    /// Dernier état de balayage lointain (centre, réglages, graine,
+    /// dimension) : sert à réinitialiser `distant_ring` dès qu'il change.
+    distant_scan: Option<DistantScanKey>,
     /// Cache CPU borné des meshes lointains (LRU) : un mesh généré par les
     /// workers y reste après élagage GPU et évite toute régénération.
     store: LodStore,
@@ -638,7 +719,7 @@ impl LodLayer {
             origins_dirty: false,
             visible: Vec::new(),
             distant_ring: 0,
-            distant_center: None,
+            distant_scan: None,
             store: LodStore::default(),
             distant_workers: None,
             pending_distant: ChunkValueMap::default(),
@@ -704,6 +785,37 @@ impl LodLayer {
             arena.free_range(range);
         }
         Some(old)
+    }
+
+    /// Garantit une place GPU pour la colonne `key` : si le plafond
+    /// `MAX_LOD_COLUMNS` est atteint, évince la colonne la plus lointaine
+    /// lorsqu'elle est plus éloignée que la candidate (`loaded` = chunk
+    /// chargé). Retourne faux si aucune éviction n'est justifiée.
+    fn make_room_for(&mut self, center: ChunkKey, key: ChunkKey, loaded: bool) -> bool {
+        self.make_room_for_with_limit(center, key, loaded, MAX_LOD_COLUMNS)
+    }
+
+    fn make_room_for_with_limit(
+        &mut self,
+        center: ChunkKey,
+        key: ChunkKey,
+        loaded: bool,
+        limit: usize,
+    ) -> bool {
+        if self.columns.contains_key(&key) || self.columns.len() < limit {
+            return true;
+        }
+        let Some(victim) =
+            farthest_gpu_column(center, self.columns.iter().map(|(k, c)| (*k, c.distant)))
+        else {
+            return false;
+        };
+        if !gpu_candidate_admitted(center, key, loaded, victim) {
+            return false;
+        }
+        self.remove_column(victim.0);
+        self.order_dirty = true;
+        true
     }
 
     /// Buffers GPU de l'arène (vertex, index), si l'arène a déjà été créée.
@@ -781,19 +893,20 @@ impl LodLayer {
             (camera_pos[2].floor() as i32).div_euclid(16),
         );
 
-        let center_changed = self.distant_center != Some(center);
-        // Déplacement important (téléportation) : repartir du début des
-        // anneaux lointains pour combler d'abord la nouvelle zone proche.
-        if let Some(prev) = self.distant_center {
-            let jump = (prev.0 - center.0).abs().max((prev.1 - center.1).abs());
-            if jump > 2 {
-                self.distant_ring = settings.near_radius + 1;
-            }
-        }
-        self.distant_center = Some(center);
-        if self.distant_ring <= settings.near_radius {
-            self.distant_ring = settings.near_radius + 1;
-        }
+        let distant_scan = DistantScanKey {
+            center,
+            settings,
+            seed,
+            dimension,
+        };
+        let center_changed = self
+            .distant_scan
+            .is_some_and(|prev| prev.center != center);
+        // Tout déplacement (même d'un chunk) ou changement de réglages/graine/
+        // dimension fait entrer de nouvelles colonnes sur le bord avant de
+        // chaque anneau : repartir du premier anneau pour les combler.
+        self.distant_ring = next_distant_ring(self.distant_scan, distant_scan, self.distant_ring);
+        self.distant_scan = Some(distant_scan);
 
         // Élagage + candidats des chunks chargés : ne refait le balayage (et
         // les allocations/tris) que si le centre, les réglages, le nombre de
@@ -870,7 +983,7 @@ impl LodLayer {
                 if self.pending_loaded.get(&key) == Some(&(stride, revision)) {
                     continue; // déjà soumise au worker
                 }
-                if self.columns.len() >= MAX_LOD_COLUMNS && !self.columns.contains_key(&key) {
+                if !self.make_room_for(center, key, true) {
                     remaining_candidates = true;
                     break;
                 }
@@ -1009,9 +1122,7 @@ impl LodLayer {
                 let Some(mesh) = result.mesh else {
                     continue;
                 };
-                if self.columns.len() >= MAX_LOD_COLUMNS
-                    && !self.columns.contains_key(&result.key)
-                {
+                if !self.make_room_for(center, result.key, true) {
                     continue;
                 }
                 let mut column = {
@@ -1074,7 +1185,7 @@ impl LodLayer {
             if world.chunks.contains_key(&key) || self.columns.contains_key(&key) {
                 continue;
             }
-            if self.columns.len() >= MAX_LOD_COLUMNS {
+            if !self.make_room_for(center, key, false) {
                 self.ready_distant.push_front(key);
                 break;
             }
@@ -1102,7 +1213,7 @@ impl LodLayer {
 
         // 3. Soumission des anneaux lointains (du plus proche au plus loin),
         // sans générer de chunk complet ni bloquer le thread principal.
-        if settings.enabled && self.columns.len() < MAX_LOD_COLUMNS {
+        if settings.enabled {
             let max_radius = settings.max_radius;
             let mut ring = self.distant_ring.max(settings.near_radius + 1);
             let mut scanned = 0usize;
@@ -1138,7 +1249,9 @@ impl LodLayer {
                         self.ready_distant.push_back(key);
                         continue;
                     }
-                    if self.columns.len() + self.pending_distant.len() >= MAX_LOD_COLUMNS {
+                    if self.columns.len() + self.pending_distant.len() >= MAX_LOD_COLUMNS
+                        && !self.make_room_for(center, key, false)
+                    {
                         ring_complete = false;
                         break;
                     }
@@ -1469,6 +1582,164 @@ mod tests {
         assert_eq!(layer.drawn_triangles, 0);
         layer.clear_visible();
         assert!(layer.visible().is_empty());
+    }
+
+    fn test_column(key: ChunkKey, stride: u8, distant: bool) -> LodColumn {
+        LodColumn {
+            key,
+            revision: 1,
+            stride,
+            min_y: 0.0,
+            max_y: 10.0,
+            distant,
+            buffers: Some(LodRange {
+                index_count: 6,
+                first_index: 0,
+                base_vertex: 0,
+                vertex_alloc: ArenaAlloc {
+                    offset: 0,
+                    capacity: 16,
+                    used: 16,
+                },
+                index_alloc: ArenaAlloc {
+                    offset: 0,
+                    capacity: 24,
+                    used: 24,
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn anneau_lointain_repart_a_tout_changement_de_centre_ou_reglages() {
+        use crate::world::gen::dimension::Dimension;
+        let settings = LodSettings {
+            near_radius: 16,
+            ..LodSettings::default()
+        };
+        let base = DistantScanKey {
+            center: (0, 0),
+            settings,
+            seed: 42,
+            dimension: Dimension::Overworld,
+        };
+        // Même état : l'anneau courant est conservé.
+        assert_eq!(next_distant_ring(Some(base), base, 37), 37);
+        // Déplacement d'un seul chunk : repart au premier anneau lointain
+        // (les nouvelles colonnes entrent sur le bord avant de chaque anneau).
+        let moved = DistantScanKey {
+            center: (1, 0),
+            ..base
+        };
+        assert_eq!(next_distant_ring(Some(base), moved, 37), 17);
+        let moved_diag = DistantScanKey {
+            center: (0, -1),
+            ..base
+        };
+        assert_eq!(next_distant_ring(Some(base), moved_diag, 17), 17);
+        // Changement de graine, de dimension ou de réglages : repart aussi.
+        assert_eq!(
+            next_distant_ring(Some(base), DistantScanKey { seed: 43, ..base }, 90),
+            17
+        );
+        assert_eq!(
+            next_distant_ring(
+                Some(base),
+                DistantScanKey {
+                    dimension: Dimension::End,
+                    ..base
+                },
+                90
+            ),
+            17
+        );
+        let wider = LodSettings {
+            near_radius: 24,
+            ..settings
+        };
+        assert_eq!(
+            next_distant_ring(
+                Some(base),
+                DistantScanKey {
+                    settings: wider,
+                    ..base
+                },
+                90
+            ),
+            25
+        );
+        // Premier appel : premier anneau lointain.
+        assert_eq!(next_distant_ring(None, base, 0), 17);
+        // Jamais sous `near_radius + 1`.
+        assert_eq!(next_distant_ring(Some(base), base, 3), 17);
+    }
+
+    #[test]
+    fn eviction_gpu_choisit_la_colonne_la_plus_lointaine() {
+        let center = (0, 0);
+        let cols = vec![
+            ((10, 0), false),
+            ((-40, 5), true), // distance 40
+            ((3, 39), true),  // distance 39
+            ((0, 40), true),  // distance 40, clé plus grande → départagée
+        ];
+        let victim = farthest_gpu_column(center, cols).expect("des colonnes");
+        assert_eq!(victim.0, (0, 40));
+        assert_eq!(victim.1, 40);
+        assert!(victim.2);
+
+        // À distance égale, une colonne chargée n'est évincée qu'en dernier
+        // recours (priorité aux colonnes lointaines).
+        let cols = vec![((40, 0), false), ((0, 40), true)];
+        assert_eq!(
+            farthest_gpu_column(center, cols).expect("victime").0,
+            (0, 40)
+        );
+        assert!(farthest_gpu_column(center, std::iter::empty()).is_none());
+
+        // Admission : une candidate strictement plus proche évince la plus
+        // lointaine ; à distance égale seule une colonne chargée peut évincer
+        // une colonne lointaine ; une candidate plus lointaine est refusée.
+        let victim = ((0, 40), 40, true);
+        assert!(gpu_candidate_admitted(center, (0, 39), false, victim));
+        assert!(!gpu_candidate_admitted(center, (0, 41), false, victim));
+        assert!(!gpu_candidate_admitted(center, (40, 0), false, victim));
+        assert!(gpu_candidate_admitted(center, (40, 0), true, victim));
+        assert!(!gpu_candidate_admitted(
+            center,
+            (0, 40),
+            true,
+            ((40, 0), 40, false)
+        ));
+        assert!(gpu_candidate_admitted(center, (0, 40), false, victim));
+    }
+
+    #[test]
+    fn plafond_gpu_evince_les_colonnes_lointaines_au_profit_des_proches() {
+        let center = (0, 0);
+        let mut layer = LodLayer::new();
+        // Simule un plafond de 2 colonnes toutes deux très lointaines.
+        layer.columns.insert((192, 0), test_column((192, 0), 8, true));
+        layer.columns.insert((0, -192), test_column((0, -192), 8, true));
+        // Une colonne plus proche est admise et évince la plus lointaine
+        // (à distance égale, la clé la plus grande est évincée).
+        assert!(layer.make_room_for_with_limit(center, (0, 100), false, 2));
+        assert!(!layer.columns.contains_key(&(192, 0)));
+        assert!(layer.order_dirty);
+        layer.columns.insert((0, 100), test_column((0, 100), 8, true));
+        // Une colonne encore plus lointaine est refusée sans éviction.
+        assert!(!layer.make_room_for_with_limit(center, (0, -193), false, 2));
+        assert!(layer.columns.contains_key(&(0, -192)));
+        assert!(layer.columns.contains_key(&(0, 100)));
+        // Une colonne chargée à distance égale évince une colonne lointaine.
+        let mut layer = LodLayer::new();
+        layer.columns.insert((0, 192), test_column((0, 192), 8, true));
+        layer.columns.insert((0, -100), test_column((0, -100), 8, true));
+        assert!(layer.make_room_for_with_limit(center, (0, -192), true, 2));
+        assert!(!layer.columns.contains_key(&(0, 192)));
+        layer.columns.insert((0, -192), test_column((0, -192), 8, false));
+        assert!(layer.columns.contains_key(&(0, -192)));
+        assert!(layer.columns.contains_key(&(0, -100)));
     }
 }
 
