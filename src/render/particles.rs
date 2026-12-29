@@ -89,9 +89,13 @@
 // - le nombre de particules est plafonné (`MAX_PARTICLES`, identique à
 //   `ParticleEngine.MAX_PARTICLES_PER_LAYER`).
 
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cgmath::Vector3;
+
+use crate::world::world::ChunkHasher;
 
 use crate::minecraft_data::{FireworkExplosion, FireworkShape, Fireworks};
 use crate::world::chunk::light::{block_light_of, pack_light, sky_light_of, FULL_SKY};
@@ -4081,11 +4085,15 @@ fn kind_texture_name_at(kind: ParticleKind, age01: f32) -> &'static str {
     kind_texture_name_at_sprite(kind, age01, 0)
 }
 
+/// Table `nom de texture → UV` à hachage rapide (`ChunkHasher`) : évite le
+/// SipHash sur le nom à chaque particule et chaque frame.
+type FastUvMap = HashMap<String, ([f32; 2], [f32; 2]), BuildHasherDefault<ChunkHasher>>;
+
 /// Atlas CPU des textures `assets/minecraft/textures/particle/*.png`.
 struct ParticleAtlas {
     view: wgpu::TextureView,
     sampler: wgpu::Sampler,
-    regions: std::collections::HashMap<String, ([f32; 2], [f32; 2])>,
+    regions: FastUvMap,
     fallback: ([f32; 2], [f32; 2]),
 }
 
@@ -4108,7 +4116,7 @@ impl ParticleAtlas {
         let height = rows * cell;
         let mut atlas =
             image::RgbaImage::from_pixel(width, height, image::Rgba([255, 0, 255, 255]));
-        let mut regions = std::collections::HashMap::new();
+        let mut regions: FastUvMap = FastUvMap::default();
         let mut fallback = (
             [0.0, 0.0],
             [cell as f32 / width as f32, cell as f32 / height as f32],
@@ -4302,7 +4310,7 @@ pub struct ParticleRenderer {
     /// `textures/particle`.
     item_bind_group: wgpu::BindGroup,
     /// UV des icônes d'item, clé = nom d'atlas (`minecraft_textures_item_*`).
-    item_uvs: std::collections::HashMap<String, ([f32; 2], [f32; 2])>,
+    item_uvs: FastUvMap,
     item_fallback: ([f32; 2], [f32; 2]),
     ubo: wgpu::Buffer,
     quad_vertex_buffer: wgpu::Buffer,
@@ -4457,7 +4465,7 @@ impl ParticleRenderer {
         // Icônes d'items : l'atlas dynamique global contient déjà
         // `textures/item/*.png` (et les icônes de blocs) sous leurs noms
         // `minecraft_textures_*`.
-        let item_uvs: std::collections::HashMap<String, ([f32; 2], [f32; 2])> = texture_atlas
+        let item_uvs: FastUvMap = texture_atlas
             .entries
             .iter()
             .map(|(name, entry)| {
@@ -6149,6 +6157,78 @@ mod tests {
         assert!(ps.drip_spawns_scratch.is_empty());
         assert!(ps.drip_sounds_scratch.is_empty());
         assert!(ps.explosion_children_scratch.is_empty());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : résolution UV des particules,
+    /// table SipHash par défaut contre `FastUvMap` (`ChunkHasher`) sur les
+    /// noms de sprites Vanilla, 2 000 000 de recherches.
+    /// `cargo test --bin minecraft_rs --profile test bench_particle_uv_map -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_particle_uv_map() {
+        let names: Vec<String> = (0..8)
+            .map(|i| format!("generic_{i}"))
+            .chain((0..16).map(|i| format!("explosion_{i}")))
+            .chain((0..26).map(|i| format!("sga_{}", (b'a' + i) as char)))
+            .chain((0..12).map(|i| format!("cherry_{i}")))
+            .chain((0..11).map(|i| format!("sculk_soul_{i}")))
+            .chain((0..16).map(|i| format!("sonic_boom_{i}")))
+            .chain(["flame", "lava", "note", "heart", "glint", "splash_0", "bubble"].map(String::from))
+            .collect();
+        let lookups: Vec<&str> = (0..2_000_000usize)
+            .map(|i| names[i % names.len()].as_str())
+            .collect();
+        let build_slow = || -> HashMap<String, ([f32; 2], [f32; 2])> {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.clone(), ([i as f32 * 0.001, 0.0], [0.01, 0.01])))
+                .collect()
+        };
+        let build_fast = || -> FastUvMap {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.clone(), ([i as f32 * 0.001, 0.0], [0.01, 0.01])))
+                .collect()
+        };
+        let slow = build_slow();
+        let fast = build_fast();
+        let run_slow = || -> usize {
+            let mut acc = 0usize;
+            for name in &lookups {
+                if let Some((a, _)) = slow.get(*name) {
+                    acc = acc.wrapping_add(a[0] as usize);
+                }
+            }
+            std::hint::black_box(acc)
+        };
+        let run_fast = || -> usize {
+            let mut acc = 0usize;
+            for name in &lookups {
+                if let Some((a, _)) = fast.get(*name) {
+                    acc = acc.wrapping_add(a[0] as usize);
+                }
+            }
+            std::hint::black_box(acc)
+        };
+        let _ = (run_slow(), run_fast());
+        let mut old = f64::MAX;
+        let mut new = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let a = run_slow();
+            old = old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = run_fast();
+            new = new.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box((a, b));
+        }
+        println!(
+            "particle uv map (2M lookups) : SipHash {old:.2} ms → ChunkHasher {new:.2} ms (×{:.2})",
+            old / new.max(1e-9)
+        );
+        assert!(new < old);
     }
 
     /// **Mesure reproductible** (`#[ignore]`) : coût d'un tick + extraction de

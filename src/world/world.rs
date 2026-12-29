@@ -7578,6 +7578,34 @@ mod tests {
         assert_ne!(h((1, 1)), h((0, 0)));
     }
 
+    #[test]
+    fn chunk_hasher_bytes_stable_et_distincts() {
+        use std::hash::Hasher;
+        let h = |s: &str| {
+            let mut hasher = ChunkHasher::default();
+            Hasher::write(&mut hasher, s.as_bytes());
+            hasher.finish()
+        };
+        assert_eq!(h("generic_0"), h("generic_0"));
+        for s in ["generic_0", "generic_00", "a", "b", "explosion_15", "creeper_spawn_egg"] {
+            let mut hasher = ChunkHasher::default();
+            std::hash::Hash::hash(&s, &mut hasher);
+            assert_eq!(hasher.finish(), {
+                let mut again = ChunkHasher::default();
+                std::hash::Hash::hash(&s, &mut again);
+                again.finish()
+            });
+        }
+        let names = ["generic_0", "generic_1", "explosion_0", "sga_a", "cherry_11", ""];
+        for (i, a) in names.iter().enumerate() {
+            for (j, b) in names.iter().enumerate() {
+                if i != j {
+                    assert_ne!(h(a), h(b), "{a:?} vs {b:?}");
+                }
+            }
+        }
+    }
+
     /// Le maillage d'une section avec les bordures en **bande** (`±1` autour
     /// de la fenêtre de runs) est identique champ pour champ au maillage avec
     /// les bordures complètes, sur un terrain généré 3×3.

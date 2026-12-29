@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+### Moteur rendu : atlas de particules à hachage rapide et cache d'UV
+- **`render/particles.rs`** : `ParticleAtlas::regions` et `Renderer::item_uvs`
+  passent en `FastUvMap` (`String → UV` avec `ChunkHasher`, style FxHash) ;
+  `prepare` ne paie plus le SipHash par particule et par frame pour résoudre
+  le sprite (`uv_at`, particules `Item`/`BlockBreak`).
+- **Mesure reproductible** (`#[ignore]`) : `bench_particle_uv_map`
+  (2 000 000 de recherches de sprites Vanilla) :
+  **SipHash 30,19 ms → ChunkHasher 22,39 ms (×1,35)**.
+- **Tests** : `chunk_hasher_bytes_stable_et_distincts` (stabilité et
+  distinction du hachage d'octets des noms de textures) ; suite
+  `render::particles::tests` (52 verts, 2 ignorés).
+
 ### Moteur hachage : cartes de positions du registre de block entities et du monde à hachage rapide
 - **`world/world.rs`** : nouveaux alias `PosMap<V>` / `PosSet`
   (`(i32, i32, i32)` avec `ChunkHasher`, style FxHash) ; `village_starts_seen`
