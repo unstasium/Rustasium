@@ -461,7 +461,7 @@ pub struct ChunkWrapVisitor {
     /// Mémoïsation par nœud d'origine (identité) : un sous-graphe partagé
     /// n'est mappé qu'une fois (les `Holder` multiples vers la même fonction
     /// nommée ne dupliquent plus les wrappers/tableaux `flat_cache`).
-    memo: HashMap<usize, DfRef>,
+    memo: HashMap<usize, DfRef, std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>>,
     cell_width: i32,
     cell_height: i32,
     cell_count_xz: i32,
@@ -646,7 +646,7 @@ impl NoiseChunk {
             ctx: ctx.clone(),
             interpolators: Vec::new(),
             cell_caches: Vec::new(),
-            memo: HashMap::new(),
+            memo: HashMap::default(),
             cell_width,
             cell_height,
             cell_count_xz,

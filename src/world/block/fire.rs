@@ -169,9 +169,11 @@ const FLAMMABLE_PLANTS: &[&str] = &[
 ];
 
 /// Table `igniteOdds`/`burnOdds` (Vanilla `FireBlock.bootStrap`), résolue en
-/// IDs Prismarine à la demande.
-fn flammability() -> &'static HashMap<u16, (u32, u32)> {
-    static TABLE: OnceLock<HashMap<u16, (u32, u32)>> = OnceLock::new();
+/// IDs Prismarine à la demande puis densifiée en `Vec` indexé par ID de bloc :
+/// `ignite_odds`/`burn_odds` sont appelés plusieurs fois par tick de feu
+/// (voisins 3×3×6), un accès direct remplace le hachage `HashMap`.
+fn flammability() -> &'static [(u32, u32)] {
+    static TABLE: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut table: HashMap<u16, (u32, u32)> = HashMap::new();
         let mut put = |name: String, ignite: u32, burn: u32| {
@@ -234,7 +236,12 @@ fn flammability() -> &'static HashMap<u16, (u32, u32)> {
         put("small_dripleaf".into(), 60, 100);
         put("hanging_roots".into(), 30, 60);
         put("glow_lichen".into(), 15, 100);
-        table
+        let max_id = table.keys().copied().max().unwrap_or(0) as usize;
+        let mut dense = vec![(0u32, 0u32); max_id + 1];
+        for (id, odds) in table {
+            dense[id as usize] = odds;
+        }
+        dense
     })
 }
 
@@ -244,7 +251,7 @@ pub fn ignite_odds(state: u16) -> u32 {
         return 0;
     }
     flammability()
-        .get(&block_of_state(state))
+        .get(block_of_state(state) as usize)
         .map(|&(ignite, _)| ignite)
         .unwrap_or(0)
 }
@@ -255,7 +262,7 @@ pub fn burn_odds(state: u16) -> u32 {
         return 0;
     }
     flammability()
-        .get(&block_of_state(state))
+        .get(block_of_state(state) as usize)
         .map(|&(_, burn)| burn)
         .unwrap_or(0)
 }

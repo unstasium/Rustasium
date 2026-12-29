@@ -651,8 +651,9 @@ pub struct OverworldGenerator {
     pub biome_zoom_seed: i64,
     /// Carvers configurés (`configured_carver/*.json`, P2d).
     pub carvers: super::carver::CarverRegistry,
-    /// Liste des carvers (`air`) par biome, indexée par `BiomeId`.
-    pub carver_lists: Vec<Vec<String>>,
+    /// Liste des carvers (`air`) par biome, indexée par `BiomeId` et résolue
+    /// en index de [`super::carver::CarverRegistry`] au chargement.
+    pub carver_lists: Vec<Vec<usize>>,
     /// Features/décorations (`configured_feature`/`placed_feature`, P2d).
     pub features: super::feature::FeatureRegistry,
     /// Structures (P2e) : registre (structures + sets + tags de biomes).
@@ -950,10 +951,13 @@ impl OverworldGenerator {
 
         // P2d : carvers configurés + listes par biome (`BiomeGenerationSettings`).
         let carvers = super::carver::CarverRegistry::load(root, dimension.carvers())?;
-        let mut carver_lists = vec![Vec::new(); registry.len()];
+        let mut carver_lists: Vec<Vec<usize>> = vec![Vec::new(); registry.len()];
         for (i, biome) in registry.iter().enumerate() {
             if let Some((_, list)) = biome.carvers.iter().find(|(kind, _)| kind == "air") {
-                carver_lists[i] = list.clone();
+                carver_lists[i] = list
+                    .iter()
+                    .filter_map(|name| carvers.index_of(name))
+                    .collect();
             }
         }
 
@@ -1954,8 +1958,9 @@ impl OverworldGenerator {
         super::biome::biome_key(self.biome_at(x, y, z))
     }
 
-    /// `BiomeGenerationSettings.getCarvers(Carving.AIR)` du biome.
-    pub fn carvers_of_biome(&self, biome: BiomeId) -> &[String] {
+    /// `BiomeGenerationSettings.getCarvers(Carving.AIR)` du biome, résolus en
+    /// index de carver.
+    pub fn carvers_of_biome(&self, biome: BiomeId) -> &[usize] {
         self.carver_lists
             .get(biome.0 as usize)
             .map(|v| v.as_slice())

@@ -1,5 +1,50 @@
 ## [Unreleased]
 
+### Moteur worldgen : résolution indexée des carvers et tags de biomes sans allocation
+- **`world/gen/carver.rs` / `world/gen/chunk_gen.rs`** : `CarverRegistry`
+  stocke les carvers dans un `Vec` avec index `by_name` (`ChunkHasher`) ;
+  `OverworldGenerator::carver_lists` est résolu en **index de carver** au
+  chargement et `apply_carvers` n'effectue plus de recherche
+  `HashMap<String, _>` SipHash par biome des 17×17 chunks voisins (accès direct
+  `get_by_index`). API conservée `get(nom)`, nouveaux `index_of` et
+  `get_by_index`. Benchmark reproductible
+  `bench_carver_lookup_name_vs_index` : 1 156 000 résolutions 24,06 ms → 0,07 ms
+  (×343).
+- **`world/gen/structure/mod.rs`** : `BiomeTags::get` n'alloue plus de clé
+  (`&str` emprunté quand le préfixe `minecraft:` est présent, ce qui couvre tous
+  les appels internes `blocking_biome`/filtres de placement) et passe sur une
+  table `ChunkHasher` ; `by_short`/`set_by_short` également en `ChunkHasher`.
+  Benchmark reproductible `bench_biome_tags_lookup` : 500 000 lectures
+  37,95 ms → 26,54 ms (×1,43).
+- **`world/gen/noise_chunk.rs`** : le mémoïsateur de nœuds du graphe de densité
+  (`ChunkWrapVisitor::memo`) passe à `ChunkHasher` ; **`world/chunk.rs`** :
+  `biome_overrides` (`/fillbiome`) passe à `StateHasher` ; **`world/block/fire.rs`** :
+  la table de combustibilité (`igniteOdds`/`burnOdds`) est densifiée en `Vec`
+  indexé par ID de bloc au lieu d'un `HashMap` SipHash consulté à chaque
+  voisin.
+- **Tests** : `biome_tags_get_sans_allocation_et_prefixes`,
+  `carver_registry_index_et_get_par_nom`, sujets `world::gen::carver::tests`
+  et `world::gen::structure::tests`.
+
+### Gameplay/UI : `reducedDebugInfo` fidèle (`showOnlyReducedInfo`)
+- **`app/mod.rs`** : `App::show_only_reduced_info()` = gamerule
+  `reducedDebugInfo` OU option client `options.reducedDebugInfo`
+  (`Minecraft.showOnlyReducedInfo` ; en solo le drapeau du joueur reflète la
+  gamerule, mise à jour par le callback `GameRules.RULE_REDUCEDDEBUGINFO`).
+- **`ui/hud.rs` / `app/gui.rs`** : colonne F3 réduite exacte de
+  `DebugScreenOverlay.getGameInformation` (`Chunk-relative: %d %d %d` sur
+  `blockPos & 15`, sans coordonnées/biome/difficulté) et colonne système sans
+  `Targeted Block` (`showOnlyReducedInfo` court-circuite la collecte de la
+  cible).
+- **`app/frame.rs`** : `EntityRenderDispatcher.render` et
+  `DebugRenderer.render` masquent hitboxes (F3+B) et bordures de chunks (F3+G)
+  quand `showOnlyReducedInfo()` est vrai, les bascules restant mémorisées.
+  Écart documenté (`render/debug.rs`) : la croix de débogage 3D axis-aligned de
+  `Gui.renderCrosshair` n'est pas portée.
+- **Tests** : `reduced_debug_info_gamerule_ou_option`,
+  `colonne_debug_reduite_vanilla` ; suites `ui::hud::tests` et `app::tests`.
+
+
 ### Moteur : grille de bits dense du `DiscreteVoxelShape`, hachage rapide POI/BFS
 - **`world/gen/shape_update.rs`** : `DiscreteVoxelShape` remplace son
   `HashSet<(i32, i32, i32)>` par une grille de bits dense (`Vec<u64>`,

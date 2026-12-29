@@ -831,25 +831,51 @@ impl ConfiguredCarver {
     }
 }
 
-/// Registre des carvers configurés (nom → carver).
+/// Registre des carvers configurés.
+///
+/// Les listes par biome sont résolues en **index** au chargement du générateur
+/// (`OverworldGenerator::carver_lists`), ce qui remplace les recherches
+/// `HashMap<String, _>` répétées pour chaque biome des 17×17 chunks voisins de
+/// `apply_carvers` par un accès direct `Vec[index]`. `by_name` reste disponible
+/// pour les appelants qui partent d'un nom de registre.
 #[derive(Default)]
 pub struct CarverRegistry {
-    carvers: HashMap<String, ConfiguredCarver>,
+    carvers: Vec<ConfiguredCarver>,
+    by_name: HashMap<String, usize, std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>>,
 }
 
 impl CarverRegistry {
     /// Charge `configured_carver/<nom>.json` pour les noms donnés.
     pub fn load(root: &Path, names: &[&str]) -> Result<Self, String> {
-        let mut carvers = HashMap::new();
+        let mut carvers = Vec::with_capacity(names.len());
+        let mut by_name = HashMap::default();
         for name in names {
             let carver = ConfiguredCarver::load(root, name)?;
-            carvers.insert(format!("minecraft:{name}"), carver);
+            let index = carvers.len();
+            by_name.insert(format!("minecraft:{name}"), index);
+            carvers.push(carver);
         }
-        Ok(Self { carvers })
+        Ok(Self { carvers, by_name })
     }
 
+    /// Carver par nom de registre (`minecraft:cave`, …).
     pub fn get(&self, name: &str) -> Option<&ConfiguredCarver> {
-        self.carvers.get(name)
+        self.by_name
+            .get(name)
+            .and_then(|&index| self.carvers.get(index))
+    }
+
+    /// Index d'un carver par nom de registre (pour résoudre les listes par
+    /// biome une seule fois).
+    #[inline]
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name).copied()
+    }
+
+    /// Carver par index résolu (`carver_lists`).
+    #[inline]
+    pub fn get_by_index(&self, index: usize) -> Option<&ConfiguredCarver> {
+        self.carvers.get(index)
     }
 
     pub fn len(&self) -> usize {
@@ -891,8 +917,8 @@ pub fn apply_carvers(
             let biome = generator.biome_at_quart_cached(min_x >> 2, 0, min_z >> 2);
             let carvers = generator.carvers_of_biome(biome);
             let mut l = 0i64;
-            for carver_name in carvers {
-                let Some(carver) = generator.carvers.get(carver_name) else {
+            for &carver_index in carvers {
+                let Some(carver) = generator.carvers.get_by_index(carver_index) else {
                     continue;
                 };
                 // `WorldgenRandom.setLargeFeatureSeed(seed + l, cx, cz)`.
@@ -939,6 +965,63 @@ mod tests {
                 _ => assert!(carver.cave.is_some()),
             }
         }
+    }
+
+    #[test]
+    fn carver_registry_index_et_get_par_nom() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let root = Path::new(super::super::router::DEFAULT_DATA_ROOT);
+        let names = ["cave", "cave_extra_underground", "canyon"];
+        let reg = CarverRegistry::load(root, &names).expect("carvers");
+        assert_eq!(reg.len(), names.len());
+        for (i, name) in names.iter().enumerate() {
+            let key = format!("minecraft:{name}");
+            assert_eq!(reg.index_of(&key), Some(i));
+            let by_name = reg.get(&key).expect("get par nom");
+            let by_idx = reg.get_by_index(i).expect("get par index");
+            assert_eq!(by_name.name, *name);
+            assert_eq!(by_name.name, by_idx.name);
+            assert_eq!(by_name.probability.to_bits(), by_idx.probability.to_bits());
+        }
+        assert_eq!(reg.index_of("minecraft:absent"), None);
+        assert!(reg.get_by_index(names.len()).is_none());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 1 000 000 de résolutions de
+    /// carver par biome (motif `apply_carvers` : 17×17 voisins × 2 carvers) —
+    /// ancienne table `HashMap<String, usize>` SipHash contre index résolus.
+    #[test]
+    #[ignore]
+    fn bench_carver_lookup_name_vs_index() {
+        let names = [
+            "minecraft:cave".to_string(),
+            "minecraft:cave_extra_underground".to_string(),
+            "minecraft:canyon".to_string(),
+        ];
+        let mut old: HashMap<String, usize> = HashMap::new();
+        for (i, n) in names.iter().enumerate() {
+            old.insert(n.clone(), i);
+        }
+        let indices = [0usize, 1usize];
+        let lookups = 289 * 2 * 2000usize;
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for i in 0..lookups {
+            let name = &names[i % 2];
+            acc += old.get(name).copied().unwrap_or(0);
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        let mut acc2 = 0usize;
+        for i in 0..lookups {
+            acc2 += indices[i % 2];
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(acc, acc2);
+        println!(
+            "[CARVER-LOOKUP-BENCH] {lookups} résolutions : HashMap SipHash {old_ms:.2} ms, index résolu {new_ms:.2} ms, gain ×{:.2}",
+            old_ms / new_ms.max(1e-9)
+        );
     }
 
     #[test]

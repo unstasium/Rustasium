@@ -412,7 +412,7 @@ pub struct Chunk {
     /// qx` avec `qx`/`qz` dans `0..4` et `qy` dans `0..96` (y moteur / 4).
     /// Une cellule absente reprend le biome du générateur worldgen ; vide
     /// par défaut (aucune allocation par chunk).
-    pub(crate) biome_overrides: HashMap<usize, BiomeId>,
+    pub(crate) biome_overrides: HashMap<usize, BiomeId, BuildHasherDefault<StateHasher>>,
 }
 
 impl Chunk {
@@ -453,7 +453,7 @@ impl Chunk {
             structure_item_spawns: Vec::new(),
             structure_template_entity_spawns: Vec::new(),
             pending_end_gateways: Vec::new(),
-            biome_overrides: HashMap::new(),
+            biome_overrides: HashMap::default(),
         }
     }
 
@@ -596,7 +596,7 @@ impl Chunk {
                 structure_item_spawns: Vec::new(),
                 structure_template_entity_spawns: Vec::new(),
                 pending_end_gateways: Vec::new(),
-                biome_overrides: HashMap::new(),
+                biome_overrides: HashMap::default(),
             }
         })
     }

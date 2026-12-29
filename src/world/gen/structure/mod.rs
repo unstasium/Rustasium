@@ -38,6 +38,7 @@ pub mod template;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -50,6 +51,12 @@ use bounding::BoundingBox;
 use placement::{ExclusionZone, FrequencyReduction, SpreadType, StructurePlacement, StructureSet};
 use structures::Piece;
 use template::StructureTemplate;
+use crate::world::world::ChunkHasher;
+
+/// Table de chaînes à hachage rapide (`ChunkHasher`) : les registres de
+/// structures et tags de biomes sont consultés à chaque chunk (placement,
+/// `blocking_biome`, exclusion de sets).
+type FastStringMap<V> = HashMap<String, V, BuildHasherDefault<ChunkHasher>>;
 
 /// `Structure.terrainAdaptation` (réexport pour les appelants).
 pub use beardifier::TerrainAdjustment;
@@ -143,7 +150,7 @@ impl StructureStart {
 
 /// Tags de biomes (`tags/worldgen/biome/*.json`), résolus en `BiomeId`.
 pub struct BiomeTags {
-    map: HashMap<String, Vec<BiomeId>>,
+    map: FastStringMap<Vec<BiomeId>>,
 }
 
 impl BiomeTags {
@@ -188,7 +195,7 @@ impl BiomeTags {
                 .unwrap_or_default();
             raw.insert(format!("minecraft:{stem}"), values);
         }
-        let mut map = HashMap::new();
+        let mut map: FastStringMap<Vec<BiomeId>> = FastStringMap::default();
         let names: Vec<String> = raw.keys().cloned().collect();
         for name in names {
             let mut visiting = Vec::new();
@@ -199,18 +206,17 @@ impl BiomeTags {
     }
 
     /// Biomes d'un tag (`#minecraft:has_structure/...`).
+    ///
+    /// Chemin chaud (`blocking_biome` de chaque cellule de mineshaft, filtres de
+    /// placement) : aucune allocation quand le nom porte déjà le préfixe
+    /// `minecraft:` (cas de tous les appels internes), hachage rapide.
+    #[inline]
     pub fn get(&self, name: &str) -> &[BiomeId] {
-        let name = if name.starts_with('#') {
-            name.to_string()
-        } else {
-            format!("#{}", name)
-        };
-        let short = name.trim_start_matches('#');
-        let key = if short.starts_with("minecraft:") {
-            short.to_string()
-        } else {
-            format!("minecraft:{}", short)
-        };
+        let short = name.strip_prefix('#').unwrap_or(name);
+        if short.starts_with("minecraft:") {
+            return self.map.get(short).map(|v| v.as_slice()).unwrap_or(&[]);
+        }
+        let key = format!("minecraft:{short}");
         self.map.get(&key).map(|v| v.as_slice()).unwrap_or(&[])
     }
 }
@@ -259,9 +265,9 @@ pub struct StructureRegistry {
     pub structures: Vec<StructureDef>,
     pub sets: Vec<ResolvedStructureSet>,
     /// Nom court → index.
-    pub by_short: HashMap<String, usize>,
+    pub by_short: FastStringMap<usize>,
     /// Index du set par nom (`minecraft:desert_pyramids`).
-    pub set_by_short: HashMap<String, usize>,
+    pub set_by_short: FastStringMap<usize>,
     pub biome_tags: BiomeTags,
     /// Positions de ring (strongholds) par index de set, calculées à la
     /// demande. La clé booléenne distingue les positions **brutes** (sans
@@ -287,10 +293,10 @@ impl StructureRegistry {
         Self {
             structures: Vec::new(),
             sets: Vec::new(),
-            by_short: HashMap::new(),
-            set_by_short: HashMap::new(),
+            by_short: FastStringMap::default(),
+            set_by_short: FastStringMap::default(),
             biome_tags: BiomeTags {
-                map: HashMap::new(),
+                map: FastStringMap::default(),
             },
             rings: RefCell::new(HashMap::default()),
             seed,
@@ -371,7 +377,7 @@ impl StructureRegistry {
         // `hasBiomesForStructureSet` : ne garder que les structures dont au
         // moins un biome est possible dans la dimension.
         let mut structures = Vec::with_capacity(all_structures.len());
-        let mut by_short = HashMap::new();
+        let mut by_short: FastStringMap<usize> = FastStringMap::default();
         for def in all_structures {
             if !def.biomes.iter().any(|b| possible_biomes.contains(b)) {
                 continue;
@@ -389,7 +395,7 @@ impl StructureRegistry {
             .collect();
         set_files.sort();
         let mut sets = Vec::new();
-        let mut set_by_short = HashMap::new();
+        let mut set_by_short: FastStringMap<usize> = FastStringMap::default();
         for path in &set_files {
             let short = path
                 .file_stem()
@@ -751,4 +757,90 @@ pub fn decoration_seed(level_seed: i64, chunk_x: i32, chunk_z: i32) -> i64 {
 /// `BiomeSource::possible_biomes` (filtre des sets).
 pub fn possible_biomes(source: &BiomeSource) -> Vec<BiomeId> {
     source.possible_biomes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tags_de_test() -> (HashMap<String, Vec<BiomeId>>, BiomeTags) {
+        let entries: Vec<(&str, Vec<BiomeId>)> = vec![
+            ("minecraft:mineshaft_blocking", vec![BiomeId(7)]),
+            ("minecraft:required_ocean_monument_surrounding", vec![BiomeId(3), BiomeId(4)]),
+            ("minecraft:has_structure/village_plains", vec![BiomeId(1)]),
+        ];
+        let mut old: HashMap<String, Vec<BiomeId>> = HashMap::new();
+        let mut new: FastStringMap<Vec<BiomeId>> = FastStringMap::default();
+        for (k, v) in entries {
+            old.insert(k.to_string(), v.clone());
+            new.insert(k.to_string(), v);
+        }
+        (old, BiomeTags { map: new })
+    }
+
+    fn old_get<'a>(map: &'a HashMap<String, Vec<BiomeId>>, name: &str) -> &'a [BiomeId] {
+        let name = if name.starts_with('#') {
+            name.to_string()
+        } else {
+            format!("#{}", name)
+        };
+        let short = name.trim_start_matches('#');
+        let key = if short.starts_with("minecraft:") {
+            short.to_string()
+        } else {
+            format!("minecraft:{}", short)
+        };
+        map.get(&key).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    #[test]
+    fn biome_tags_get_sans_allocation_et_prefixes() {
+        let (old, new) = tags_de_test();
+        for name in [
+            "#minecraft:mineshaft_blocking",
+            "minecraft:mineshaft_blocking",
+            "#mineshaft_blocking",
+            "mineshaft_blocking",
+            "#minecraft:required_ocean_monument_surrounding",
+            "#minecraft:has_structure/village_plains",
+            "#minecraft:absent",
+            "",
+        ] {
+            assert_eq!(new.get(name), old_get(&old, name), "nom {name:?}");
+        }
+        assert_eq!(new.get("#minecraft:mineshaft_blocking"), &[BiomeId(7)]);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 500 000 lectures de tag de
+    /// biome (`blocking_biome` / filtres de placement) — ancienne version
+    /// `HashMap` SipHash + allocations de clé contre table `ChunkHasher` sans
+    /// allocation. Le résultat lu est identique.
+    #[test]
+    #[ignore]
+    fn bench_biome_tags_lookup() {
+        let (old, new) = tags_de_test();
+        let names = [
+            "#minecraft:mineshaft_blocking",
+            "#minecraft:required_ocean_monument_surrounding",
+            "#minecraft:has_structure/village_plains",
+        ];
+        let iters = 500_000usize;
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for i in 0..iters {
+            acc += old_get(&old, names[i % names.len()]).len();
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        let mut acc2 = 0usize;
+        for i in 0..iters {
+            acc2 += new.get(names[i % names.len()]).len();
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(acc, acc2);
+        println!(
+            "[BIOME-TAGS-BENCH] {iters} lectures : HashMap+alloc SipHash {old_ms:.2} ms, ChunkHasher sans alloc {new_ms:.2} ms, gain ×{:.2}",
+            old_ms / new_ms.max(1e-9)
+        );
+    }
 }
