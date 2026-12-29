@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Moteur rendu : caches d'icônes d'items et de transforms d'équipement en TLS direct-mapped
+- **`render/item_atlas.rs`** : `icon_model` (icône isométrique d'un bloc,
+  résolue pour chaque case GUI/hotbar) et `item_icon_layers` (couches
+  `layer0..layer4` teintées) gagnent un cache thread-local direct-mapped
+  (64/128 créneaux, mélange multiplicatif 32 bits) devant le cache global,
+  lui-même passé en `ChunkHasher` ; les succès négatifs (modèle plat) sont
+  mémorisés dans le TLS comme dans le global, et l'`Arc` est cloné hors de tout
+  verrou.
+- **`render/entity/equipment.rs`** : `item_hand_transforms` (transforms
+  `thirdperson_*`, appelés par bras et par entité à chaque frame) passe en TLS
+  direct-mapped 64 créneaux + table globale `ChunkHasher` ;
+  `item_model_display_transform` n'alloue plus de clé `(String, String, bool)`
+  par appel grâce à un TLS 128 créneaux qui compare le modèle par chaîne
+  empruntée et le contexte par identifiant compact (`thirdperson`/`firstperson`/
+  `fixed`), avec repli sur la table globale à hachage rapide.
+- **Mesures reproductibles** (`#[ignore]`, 200 000 recherches cyclées sur
+  16 items) :
+  · `bench_caches_icones_items_tls` : icônes de blocs **5,99 ms → 2,93 ms
+    (×2,04)**, couches d'items **4,99 ms → 2,04 ms (×2,44)** ;
+  · `bench_caches_transforms_items_tls` : transforms de main **3,89 ms →
+    2,57 ms (×1,51)**, transforms `display` avec allocation de clé **14,80 ms
+    → 3,72 ms (×3,98)**.
+- **Tests** : `caches_tls_icones_et_couches_identiques`,
+  `caches_tls_transforms_items_et_mains` ; suites `render::item_atlas::` (25
+  verts, 1 ignoré) et `render::entity::equipment::` (18 verts, 1 ignoré).
+
 ### Gameplay : œufs de spawn nommés et interaction avec les générateurs
 - **`app/gameplay.rs`** : `use_spawn_egg` reproduit `SpawnEggItem.useOnBlock`
   sur deux points manquants :

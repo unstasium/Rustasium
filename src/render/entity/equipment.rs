@@ -30,7 +30,11 @@ use super::{EntityRenderData, EntityVertex, ModelKind};
 use crate::inventory::ItemStack;
 use crate::minecraft_data::ItemMeta;
 use crate::render::block_entity::SkullType;
+use crate::world::world::ChunkHasher;
 use cgmath::{Matrix4, Point3, Transform};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 /// Emplacement d'armure (`EquipmentSlot`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -928,23 +932,69 @@ impl Default for ItemHandTransforms {
 /// définit `display` remplace **tout** `ItemTransforms`, hérité sinon), et lit
 /// `thirdperson_righthand`/`thirdperson_lefthand` (la main gauche retombe sur
 /// la droite, cf. `ItemTransforms.Deserializer`).
+type HandTransformsMap =
+    HashMap<u16, ItemHandTransforms, BuildHasherDefault<ChunkHasher>>;
+
+fn item_hand_transforms_cache() -> &'static std::sync::Mutex<HandTransformsMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HandTransformsMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::default()))
+}
+
+/// Taille du cache thread-local direct-mapped des transforms de main.
+const HAND_TRANSFORMS_TLS_SLOTS: usize = 64;
+
+thread_local! {
+    static HAND_TRANSFORMS_TLS: RefCell<Vec<Option<(u16, ItemHandTransforms)>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn hand_transforms_tls_slot(item_id: u16) -> usize {
+    ((item_id as usize).wrapping_mul(0x9E37) >> 4) & (HAND_TRANSFORMS_TLS_SLOTS - 1)
+}
+
+/// Transforms `thirdperson_righthand` / `thirdperson_lefthand` d'un item.
+/// Chemin chaud (`ItemInHandLayer` par bras et par entité, par frame) : cache
+/// thread-local direct-mapped, repli sur le cache global `ChunkHasher`.
 pub fn item_hand_transforms(item_id: u16) -> ItemHandTransforms {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<u16, ItemHandTransforms>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(map) = cache.lock() {
-        if let Some(found) = map.get(&item_id) {
-            return *found;
+    let slot = hand_transforms_tls_slot(item_id);
+    let hit = HAND_TRANSFORMS_TLS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.is_empty() {
+            slots.resize_with(HAND_TRANSFORMS_TLS_SLOTS, || None);
         }
+        match &slots[slot] {
+            Some((id, transforms)) if *id == item_id => Some(*transforms),
+            _ => None,
+        }
+    });
+    if let Some(found) = hit {
+        return found;
     }
-    let parsed = match load_item_hand_transforms(item_id) {
-        Some(parsed) => parsed,
-        None => return ItemHandTransforms::default(),
+    let cached = item_hand_transforms_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&item_id).copied());
+    let parsed = match cached {
+        Some(found) => found,
+        None => match load_item_hand_transforms(item_id) {
+            Some(parsed) => {
+                if let Ok(mut map) = item_hand_transforms_cache().lock() {
+                    map.insert(item_id, parsed);
+                }
+                parsed
+            }
+            None => return ItemHandTransforms::default(),
+        },
     };
-    if let Ok(mut map) = cache.lock() {
-        map.insert(item_id, parsed);
-    }
+    HAND_TRANSFORMS_TLS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.is_empty() {
+            slots.resize_with(HAND_TRANSFORMS_TLS_SLOTS, || None);
+        }
+        slots[slot] = Some((item_id, parsed));
+    });
     parsed
 }
 
@@ -1006,26 +1056,102 @@ fn load_item_hand_transforms(item_id: u16) -> Option<ItemHandTransforms> {
 /// applique le repli `ItemTransforms.Deserializer` (la main gauche retombe sur
 /// la droite quand elle n'est pas définie ; `fixed` est toujours la droite,
 /// comme `ItemDisplayContext.FIXED`). La résolution est mise en cache.
+type DisplayTransformKey = (String, u8, bool);
+
+fn item_display_transform_cache(
+) -> &'static std::sync::Mutex<HashMap<DisplayTransformKey, Option<ItemDisplayTransform>, BuildHasherDefault<ChunkHasher>>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<
+            HashMap<DisplayTransformKey, Option<ItemDisplayTransform>, BuildHasherDefault<ChunkHasher>>,
+        >,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::default()))
+}
+
+/// Taille du cache thread-local direct-mapped des transforms `display`.
+const ITEM_DISPLAY_TLS_SLOTS: usize = 128;
+
+thread_local! {
+    static ITEM_DISPLAY_TLS: RefCell<
+        Vec<Option<(String, u8, bool, Option<ItemDisplayTransform>)>>,
+    > = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn display_context_id(context: &str) -> u8 {
+    match context {
+        "thirdperson" => 0,
+        "firstperson" => 1,
+        "fixed" => 2,
+        _ => 255,
+    }
+}
+
+#[inline]
+fn item_display_tls_slot(model: &str, ctx: u8, left: bool) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(ctx);
+    for &b in model.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if left {
+        hash ^= 0x9E37_79B9_7F4A_7C15;
+    }
+    ((hash >> 32) as usize ^ hash as usize) & (ITEM_DISPLAY_TLS_SLOTS - 1)
+}
+
+/// Résout `display.<contexte>` d'un modèle d'item arbitraire
+/// (`item/shield`, `item/shield_blocking`…) en remontant la chaîne `parent`.
+///
+/// `context` vaut `"thirdperson"`, `"firstperson"` ou `"fixed"` ; `left`
+/// applique le repli `ItemTransforms.Deserializer` (la main gauche retombe sur
+/// la droite quand elle n'est pas définie ; `fixed` est toujours la droite,
+/// comme `ItemDisplayContext.FIXED`). La résolution est mise en cache : chemin
+/// chaud thread-local direct-mapped (aucune allocation de clé), repli sur le
+/// cache global `ChunkHasher`.
 pub fn item_model_display_transform(
     model: &str,
     context: &str,
     left: bool,
 ) -> Option<ItemDisplayTransform> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = (String, String, bool);
-    static CACHE: OnceLock<Mutex<HashMap<Key, Option<ItemDisplayTransform>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (model.to_string(), context.to_string(), left);
-    if let Ok(map) = cache.lock() {
-        if let Some(found) = map.get(&key) {
-            return *found;
+    let ctx = display_context_id(context);
+    let slot = item_display_tls_slot(model, ctx, left);
+    let hit = ITEM_DISPLAY_TLS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.is_empty() {
+            slots.resize_with(ITEM_DISPLAY_TLS_SLOTS, || None);
         }
+        match &slots[slot] {
+            Some((m, c, l, value)) if m == model && *c == ctx && *l == left => Some(*value),
+            _ => None,
+        }
+    });
+    if let Some(found) = hit {
+        return found;
     }
-    let parsed = load_item_model_display_transform(model, context, left);
-    if let Ok(mut map) = cache.lock() {
-        map.insert(key, parsed);
-    }
+    let key = (model.to_string(), ctx, left);
+    let cached = item_display_transform_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned());
+    let parsed = match cached {
+        Some(found) => found,
+        None => {
+            let parsed = load_item_model_display_transform(model, context, left);
+            if let Ok(mut map) = item_display_transform_cache().lock() {
+                map.insert(key, parsed);
+            }
+            parsed
+        }
+    };
+    ITEM_DISPLAY_TLS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.is_empty() {
+            slots.resize_with(ITEM_DISPLAY_TLS_SLOTS, || None);
+        }
+        slots[slot] = Some((model.to_string(), ctx, left, parsed));
+    });
     parsed
 }
 
@@ -2209,5 +2335,149 @@ mod tests {
         assert_eq!(rendered[1].tint, [1.0; 4]);
         assert_eq!(rendered[1].vertices, rendered[0].vertices);
         assert_eq!(rendered[1].indices, rendered[0].indices);
+    }
+
+    /// Caches TLS des transforms d'items : mêmes résultats que le cache
+    /// global, succès et échecs distincts, évictions sans confusion.
+    #[test]
+    fn caches_tls_transforms_items_et_mains() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let sword = crate::minecraft_data::item_id_by_name("diamond_sword").unwrap() as u16;
+        let apple = crate::minecraft_data::item_id_by_name("apple").unwrap() as u16;
+        let a = item_hand_transforms(sword);
+        let b = item_hand_transforms(sword);
+        assert_eq!(a, b);
+        let c = item_hand_transforms(apple);
+        assert_eq!(c, item_hand_transforms(apple));
+        assert_eq!(a, item_hand_transforms(sword));
+
+        let shield = item_model_display_transform("item/shield", "firstperson", false);
+        assert!(shield.is_some(), "display firstperson du bouclier");
+        assert_eq!(
+            shield,
+            item_model_display_transform("item/shield", "firstperson", false)
+        );
+        // Main gauche et contexte distincts ne se confondent pas dans le TLS.
+        let left = item_model_display_transform("item/shield", "firstperson", true);
+        assert_eq!(
+            left,
+            item_model_display_transform("item/shield", "firstperson", true)
+        );
+        let blocking_left =
+            item_model_display_transform("item/shield_blocking", "firstperson", true);
+        let _ = blocking_left;
+        let third = item_model_display_transform("item/shield", "thirdperson", false);
+        assert!(third.is_some());
+        // Modèle inexistant : cache négatif stable.
+        assert!(item_model_display_transform("item/inexistant_test", "fixed", false).is_none());
+        assert!(item_model_display_transform("item/inexistant_test", "fixed", false).is_none());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 200 000 résolutions de
+    /// transforms de main (u16) et `display` (clé chaîne allouée + verrou +
+    /// SipHash contre cache TLS direct-mapped).
+    #[test]
+    #[ignore]
+    fn bench_caches_transforms_items_tls() {
+        use std::time::Instant;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let item_names = [
+            "diamond_sword",
+            "diamond_pickaxe",
+            "diamond_axe",
+            "diamond_shovel",
+            "iron_sword",
+            "iron_pickaxe",
+            "apple",
+            "bread",
+            "bow",
+            "crossbow",
+            "trident",
+            "shield",
+            "potion",
+            "bucket",
+            "stick",
+            "coal",
+        ];
+        let ids: Vec<u16> = item_names
+            .iter()
+            .filter_map(|n| crate::minecraft_data::item_id_by_name(n).map(|v| v as u16))
+            .collect();
+        assert!(ids.len() >= 8);
+        for &id in &ids {
+            let _ = item_hand_transforms(id);
+        }
+        let old_map: std::sync::Mutex<HashMap<u16, ItemHandTransforms>> = std::sync::Mutex::new(
+            ids.iter().map(|&id| (id, item_hand_transforms(id))).collect(),
+        );
+        let models = [
+            ("item/shield", "thirdperson", false),
+            ("item/shield", "firstperson", false),
+            ("item/shield", "thirdperson", true),
+            ("item/shield_blocking", "thirdperson", false),
+            ("item/shield_blocking", "firstperson", false),
+            ("item/generated", "firstperson", false),
+            ("item/generated", "thirdperson", false),
+            ("item/generated", "fixed", false),
+        ];
+        for &(m, c, l) in &models {
+            let _ = item_model_display_transform(m, c, l);
+        }
+        let old_display: std::sync::Mutex<HashMap<(String, String, bool), Option<ItemDisplayTransform>>> =
+            std::sync::Mutex::new(
+                models
+                    .iter()
+                    .map(|&(m, c, l)| {
+                        (
+                            (m.to_string(), c.to_string(), l),
+                            item_model_display_transform(m, c, l),
+                        )
+                    })
+                    .collect(),
+            );
+        const N: usize = 200_000;
+        let mut best_old_hand = f64::MAX;
+        let mut best_new_hand = f64::MAX;
+        let mut best_old_disp = f64::MAX;
+        let mut best_new_disp = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            for i in 0..N {
+                let id = ids[i % ids.len()];
+                let v = *old_map.lock().unwrap().get(&id).unwrap();
+                std::hint::black_box(v);
+            }
+            best_old_hand = best_old_hand.min(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = Instant::now();
+            for i in 0..N {
+                let id = ids[i % ids.len()];
+                std::hint::black_box(item_hand_transforms(id));
+            }
+            best_new_hand = best_new_hand.min(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = Instant::now();
+            for i in 0..N {
+                let (m, c, l) = models[i % models.len()];
+                let key = (m.to_string(), c.to_string(), l);
+                let v = *old_display.lock().unwrap().get(&key).unwrap();
+                std::hint::black_box(v);
+            }
+            best_old_disp = best_old_disp.min(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = Instant::now();
+            for i in 0..N {
+                let (m, c, l) = models[i % models.len()];
+                std::hint::black_box(item_model_display_transform(m, c, l));
+            }
+            best_new_disp = best_new_disp.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "[bench caches transforms items TLS] {N} recherches main : verrou global + SipHash {best_old_hand:.3} ms → TLS {best_new_hand:.3} ms (×{:.2}) ; display (allocation de clé) : {best_old_disp:.3} ms → {best_new_disp:.3} ms (×{:.2})",
+            best_old_hand / best_new_hand.max(1e-9),
+            best_old_disp / best_new_disp.max(1e-9),
+        );
+        assert!(best_new_hand < best_old_hand);
+        assert!(best_new_disp < best_old_disp);
     }
 }

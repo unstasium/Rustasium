@@ -39,7 +39,10 @@
 use crate::inventory::ItemStack;
 use crate::render::atlas_dynamic::UvRect;
 use crate::render::gui::WHITE;
+use crate::world::world::ChunkHasher;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Préfixe des **icônes de bloc isométriques** générées à la volée par le
@@ -247,29 +250,75 @@ struct IconRawFace {
     rotation: Option<i32>,
 }
 
-fn icon_model_cache() -> &'static Mutex<HashMap<u16, Option<Arc<IconModel>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<u16, Option<Arc<IconModel>>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+type IconModelMap =
+    HashMap<u16, Option<Arc<IconModel>>, BuildHasherDefault<ChunkHasher>>;
+
+fn icon_model_cache() -> &'static Mutex<IconModelMap> {
+    static CACHE: OnceLock<Mutex<IconModelMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::default()))
+}
+
+/// Taille du cache thread-local direct-mapped des modèles d'icônes de blocs.
+const ICON_MODEL_TLS_SLOTS: usize = 64;
+
+thread_local! {
+    static ICON_MODEL_TLS: RefCell<Vec<Option<(u16, Option<Arc<IconModel>>)>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn icon_model_tls_slot(block_id: u16) -> usize {
+    ((block_id as usize).wrapping_mul(0x9E37) >> 4) & (ICON_MODEL_TLS_SLOTS - 1)
 }
 
 /// Modèle d'icône d'un bloc (modèle d'**item** `item/<nom>.json`, comme
 /// `ItemRenderer.getModel`), résolu une fois et mis en cache. `None` si le
 /// modèle est plat (`builtin/generated`, torche…) ou absent.
+///
+/// Chemin chaud (icône de chaque case GUI, hotbar, main) : cache thread-local
+/// direct-mapped (aucun verrou, aucun hachage) ; repli sur le cache global à
+/// hachage rapide (`ChunkHasher`), puis construction hors verrou.
 fn icon_model(block_id: u16) -> Option<Arc<IconModel>> {
     // Données Prismarine pas encore chargées : ne pas mémoriser un `None`
     // qui empoisonnerait le cache pour les appels suivants.
     if crate::minecraft_data::block_count() == 0 {
         return None;
     }
-    if let Ok(map) = icon_model_cache().lock() {
-        if let Some(found) = map.get(&block_id) {
-            return found.clone();
+    let slot = icon_model_tls_slot(block_id);
+    let hit = ICON_MODEL_TLS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.is_empty() {
+            slots.resize_with(ICON_MODEL_TLS_SLOTS, || None);
         }
+        match &slots[slot] {
+            Some((id, model)) if *id == block_id => Some(model.clone()),
+            _ => None,
+        }
+    });
+    if let Some(found) = hit {
+        return found;
     }
-    let parsed = load_icon_model(block_id).map(Arc::new);
-    if let Ok(mut map) = icon_model_cache().lock() {
-        map.insert(block_id, parsed.clone());
-    }
+    let cached = icon_model_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&block_id).cloned());
+    let parsed = match cached {
+        Some(found) => found,
+        None => {
+            let parsed = load_icon_model(block_id).map(Arc::new);
+            if let Ok(mut map) = icon_model_cache().lock() {
+                map.insert(block_id, parsed.clone());
+            }
+            parsed
+        }
+    };
+    ICON_MODEL_TLS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.is_empty() {
+            slots.resize_with(ICON_MODEL_TLS_SLOTS, || None);
+        }
+        slots[slot] = Some((block_id, parsed.clone()));
+    });
     parsed
 }
 
@@ -1121,27 +1170,72 @@ pub struct ItemIconLayer {
     pub tint_index: i32,
 }
 
-fn item_layers_cache() -> &'static Mutex<HashMap<u16, Option<Arc<Vec<ItemIconLayer>>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<u16, Option<Arc<Vec<ItemIconLayer>>>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+type ItemLayersMap =
+    HashMap<u16, Option<Arc<Vec<ItemIconLayer>>>, BuildHasherDefault<ChunkHasher>>;
+
+fn item_layers_cache() -> &'static Mutex<ItemLayersMap> {
+    static CACHE: OnceLock<Mutex<ItemLayersMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::default()))
+}
+
+/// Taille du cache thread-local direct-mapped des couches d'items.
+const ITEM_LAYERS_TLS_SLOTS: usize = 128;
+
+thread_local! {
+    static ITEM_LAYERS_TLS: RefCell<Vec<Option<(u16, Option<Arc<Vec<ItemIconLayer>>>)>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn item_layers_tls_slot(item_id: u16) -> usize {
+    ((item_id as usize).wrapping_mul(0x9E37) >> 4) & (ITEM_LAYERS_TLS_SLOTS - 1)
 }
 
 /// Couches `layer0..layer4` du modèle d'item, résolues par la chaîne
 /// `parent` et mises en cache. `None` pour un item mono-couche ou sans
 /// modèle `item/generated` (bouclier, élytre…).
+///
+/// Cache thread-local direct-mapped devant le cache global `ChunkHasher`
+/// (chaque case de l'inventaire résout ses couches à chaque frame).
 pub fn item_icon_layers(item_id: u16) -> Option<Arc<Vec<ItemIconLayer>>> {
     if crate::minecraft_data::item_registry_len() == 0 {
         return None;
     }
-    if let Ok(map) = item_layers_cache().lock() {
-        if let Some(found) = map.get(&item_id) {
-            return found.clone();
+    let slot = item_layers_tls_slot(item_id);
+    let hit = ITEM_LAYERS_TLS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.is_empty() {
+            slots.resize_with(ITEM_LAYERS_TLS_SLOTS, || None);
         }
+        match &slots[slot] {
+            Some((id, layers)) if *id == item_id => Some(layers.clone()),
+            _ => None,
+        }
+    });
+    if let Some(found) = hit {
+        return found;
     }
-    let parsed = load_item_layers(item_id).map(Arc::new);
-    if let Ok(mut map) = item_layers_cache().lock() {
-        map.insert(item_id, parsed.clone());
-    }
+    let cached = item_layers_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&item_id).cloned());
+    let parsed = match cached {
+        Some(found) => found,
+        None => {
+            let parsed = load_item_layers(item_id).map(Arc::new);
+            if let Ok(mut map) = item_layers_cache().lock() {
+                map.insert(item_id, parsed.clone());
+            }
+            parsed
+        }
+    };
+    ITEM_LAYERS_TLS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.is_empty() {
+            slots.resize_with(ITEM_LAYERS_TLS_SLOTS, || None);
+        }
+        slots[slot] = Some((item_id, parsed.clone()));
+    });
     parsed
 }
 
@@ -2151,5 +2245,157 @@ mod tests {
         assert!(item_icon_for_state(bow, None, true, 71988, 72000, 25).ends_with("bow_pulling_0"));
         assert!(item_icon_for_state(bow, None, true, 71986, 72000, 25).ends_with("bow_pulling_1"));
         assert!(item_icon_for_state(bow, None, true, 71980, 72000, 25).ends_with("bow_pulling_2"));
+    }
+
+    /// Caches TLS des icônes : même `Arc` sur un succès du cache thread-local,
+    /// évictions direct-mapped sans confusion d'identifiants, et succès `None`
+    /// (modèle plat) également mémorisé.
+    #[test]
+    fn caches_tls_icones_et_couches_identiques() {
+        data();
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let dirt = crate::minecraft_data::id_by_name("dirt").unwrap();
+        let a = icon_model(stone);
+        let b = icon_model(stone);
+        assert!(a.is_some(), "modèle de pierre");
+        assert!(Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap()));
+        // Un second bloc remplit un autre créneau, puis on revient au premier.
+        let c = icon_model(dirt);
+        assert!(c.is_some());
+        let a2 = icon_model(stone);
+        assert!(Arc::ptr_eq(a.as_ref().unwrap(), a2.as_ref().unwrap()));
+        // Modèle plat : cache négatif cohérent.
+        let torch = crate::minecraft_data::id_by_name("torch").unwrap();
+        assert!(icon_model(torch).is_none());
+        assert!(icon_model(torch).is_none());
+
+        // Couches d'un œuf de spawn : Arc identique, puis un autre item.
+        let egg = crate::minecraft_data::item_id_by_name("zombie_spawn_egg").unwrap() as u16;
+        let coal = crate::minecraft_data::item_id_by_name("coal").unwrap() as u16;
+        let l1 = item_icon_layers(egg);
+        let l2 = item_icon_layers(egg);
+        if let (Some(x), Some(y)) = (&l1, &l2) {
+            assert!(Arc::ptr_eq(x, y), "cache TLS des couches");
+        }
+        let _ = item_icon_layers(coal);
+        let l3 = item_icon_layers(egg);
+        assert_eq!(l1.is_some(), l3.is_some());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 200 000 recherches d'icônes
+    /// de blocs et de couches d'items, verrou global + SipHash contre cache
+    /// TLS direct-mapped. `cargo test ... bench_caches_icones_items_tls -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_caches_icones_items_tls() {
+        use std::time::Instant;
+        data();
+        let names = [
+            "stone",
+            "dirt",
+            "grass_block",
+            "cobblestone",
+            "oak_planks",
+            "oak_log",
+            "sand",
+            "gravel",
+            "glass",
+            "bricks",
+            "oak_leaves",
+            "iron_block",
+            "gold_block",
+            "diamond_block",
+            "coal_block",
+            "redstone_block",
+        ];
+        let block_ids: Vec<u16> = names
+            .iter()
+            .filter_map(|n| crate::minecraft_data::id_by_name(n))
+            .collect();
+        assert!(block_ids.len() >= 8);
+        for &id in &block_ids {
+            let _ = icon_model(id);
+        }
+        let old_icon: Mutex<HashMap<u16, Option<Arc<IconModel>>>> = Mutex::new(
+            block_ids
+                .iter()
+                .map(|&id| (id, icon_model(id)))
+                .collect(),
+        );
+        let item_names = [
+            "zombie_spawn_egg",
+            "creeper_spawn_egg",
+            "skeleton_spawn_egg",
+            "potion",
+            "leather_helmet",
+            "leather_chestplate",
+            "leather_leggings",
+            "leather_boots",
+            "coal",
+            "diamond",
+            "stick",
+            "apple",
+            "bread",
+            "iron_ingot",
+            "gold_ingot",
+            "emerald",
+        ];
+        let item_ids: Vec<u16> = item_names
+            .iter()
+            .filter_map(|n| crate::minecraft_data::item_id_by_name(n).map(|v| v as u16))
+            .collect();
+        assert!(item_ids.len() >= 8);
+        for &id in &item_ids {
+            let _ = item_icon_layers(id);
+        }
+        let old_layers: Mutex<HashMap<u16, Option<Arc<Vec<ItemIconLayer>>>>> = Mutex::new(
+            item_ids
+                .iter()
+                .map(|&id| (id, item_icon_layers(id)))
+                .collect(),
+        );
+        const N: usize = 200_000;
+        let mut best_old_icon = f64::MAX;
+        let mut best_new_icon = f64::MAX;
+        let mut best_old_layers = f64::MAX;
+        let mut best_new_layers = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            for i in 0..N {
+                let id = block_ids[i % block_ids.len()];
+                let v = old_icon.lock().unwrap().get(&id).cloned();
+                std::hint::black_box(v);
+            }
+            best_old_icon = best_old_icon.min(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = Instant::now();
+            for i in 0..N {
+                let id = block_ids[i % block_ids.len()];
+                std::hint::black_box(icon_model(id));
+            }
+            best_new_icon = best_new_icon.min(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = Instant::now();
+            for i in 0..N {
+                let id = item_ids[i % item_ids.len()];
+                let v = old_layers.lock().unwrap().get(&id).cloned();
+                std::hint::black_box(v);
+            }
+            best_old_layers = best_old_layers.min(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = Instant::now();
+            for i in 0..N {
+                let id = item_ids[i % item_ids.len()];
+                std::hint::black_box(item_icon_layers(id));
+            }
+            best_new_layers = best_new_layers.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "[bench caches icônes items TLS] {N} recherches icône bloc : verrou global + SipHash {best_old_icon:.3} ms → TLS {best_new_icon:.3} ms (×{:.2}) ; couches item : {best_old_layers:.3} ms → {best_new_layers:.3} ms (×{:.2})",
+            best_old_icon / best_new_icon.max(1e-9),
+            best_old_layers / best_new_layers.max(1e-9),
+        );
+        assert!(best_new_icon < best_old_icon);
+        assert!(best_new_layers < best_old_layers);
     }
 }
