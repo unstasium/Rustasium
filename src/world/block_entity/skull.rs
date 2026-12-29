@@ -247,11 +247,11 @@ impl SkullAnimation {
 
 type Pos = (i32, i32, i32);
 
-fn animations() -> &'static std::sync::Mutex<std::collections::HashMap<Pos, SkullAnimation>> {
+fn animations() -> &'static std::sync::Mutex<crate::world::world::PosMap<SkullAnimation>> {
     static MAP: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<Pos, SkullAnimation>>,
+        std::sync::Mutex<crate::world::world::PosMap<SkullAnimation>>,
     > = std::sync::OnceLock::new();
-    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    MAP.get_or_init(|| std::sync::Mutex::new(crate::world::world::PosMap::default()))
 }
 
 /// Adaptateur lecture seule pour `hasNeighborSignal(pos)` (le noyau redstone

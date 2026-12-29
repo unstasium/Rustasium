@@ -73,6 +73,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use crate::world::world::PosMap;
 use mc_anvil::nbt::Tag;
 use serde::{Deserialize, Serialize};
 
@@ -134,9 +135,9 @@ pub fn blocks_open_at(world: &crate::world::world::World, pos: (i32, i32, i32)) 
 /// de fermeture). Vanilla stocke un `ChestLidController` par
 /// `EnderChestBlockEntity` ; celui-ci n'ayant aucun état persistant, la table
 /// reste hors du registre des block entities.
-fn lid_table() -> &'static Mutex<HashMap<(i32, i32, i32), ChestLidController>> {
-    static TABLE: OnceLock<Mutex<HashMap<(i32, i32, i32), ChestLidController>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+fn lid_table() -> &'static Mutex<PosMap<ChestLidController>> {
+    static TABLE: OnceLock<Mutex<PosMap<ChestLidController>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(PosMap::default()))
 }
 
 /// `EnderChestBlockEntity.triggerEvent(1, count)` : `count > 0` demande

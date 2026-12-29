@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Moteur block entities : tables globales de tick/rendu à hachage rapide
+- **`world/block_entity/{skull,beehive,spawner,ender_chest,pending_loot}.rs`** :
+  les cartes globales indexées par position (`animations` des têtes de
+  dragon/piglin, `hives` des ruches, `client_spins` des générateurs,
+  `lid_table` des coffres de l'End, `pending` du butin en attente) passent de
+  `HashMap` SipHash par défaut à `ChunkHasher` (`PosMap` pour les clés tuple,
+  `HivesMap` pour la clé `feature::Pos`) — mêmes entrées, même comportement,
+  hachage déterministe sans SipHash sur les consultations par tick/frame.
+  Benchmark reproductible existant :
+  `bench_carte_travail_tick_hachage` ; suites `world::block_entity::` ciblées.
+
 ### Gameplay/rendu : baguette de débogage (`DebugStickItem`)
 - **`world/block/registry.rs`** : nouveaux helpers fidèles `block_properties`,
   `relative_block_property` (`Util.findNextInIterable`/`findPreviousInIterable`,

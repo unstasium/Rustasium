@@ -20,14 +20,15 @@
 // restent en attente (quelques octets par coffre) ; un monde rechargé
 // repopule la carte en régénérant les chunks (worldgen déterministe).
 
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+
+use crate::world::world::PosMap;
 
 use super::Pos;
 
-fn pending() -> &'static Mutex<HashMap<Pos, u16>> {
-    static PENDING: OnceLock<Mutex<HashMap<Pos, u16>>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+fn pending() -> &'static Mutex<PosMap<u16>> {
+    static PENDING: OnceLock<Mutex<PosMap<u16>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(PosMap::default()))
 }
 
 /// Associe la table `table` (`chests/desert_pyramid`, préfixe `minecraft:`

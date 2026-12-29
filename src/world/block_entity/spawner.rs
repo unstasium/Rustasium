@@ -68,6 +68,8 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use crate::world::world::PosMap;
+
 use crate::entity::registry::MobKind;
 use crate::world::gen::rng::LegacyRandomSource;
 
@@ -557,9 +559,9 @@ struct ClientSpin {
     o_spin: f64,
 }
 
-fn client_spins() -> &'static Mutex<HashMap<Pos, ClientSpin>> {
-    static SPINS: OnceLock<Mutex<HashMap<Pos, ClientSpin>>> = OnceLock::new();
-    SPINS.get_or_init(|| Mutex::new(HashMap::new()))
+fn client_spins() -> &'static Mutex<PosMap<ClientSpin>> {
+    static SPINS: OnceLock<Mutex<PosMap<ClientSpin>>> = OnceLock::new();
+    SPINS.get_or_init(|| Mutex::new(PosMap::default()))
 }
 
 /// Oublie la rotation cliente d'une position (retrait du block entity).

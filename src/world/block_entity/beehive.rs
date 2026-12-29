@@ -29,7 +29,10 @@
 // `BeehiveBlock.java` (l. 55-101, 165-176).
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::{Mutex, OnceLock};
+
+use crate::world::world::{ChunkHasher, PosMap};
 
 use cgmath::Vector3;
 use mc_anvil::nbt::Tag as AnvilTag;
@@ -218,9 +221,15 @@ fn hive_position_of(mob: &Mob) -> Option<(i32, i32, i32)> {
     mob.hive_pos()
 }
 
-fn hives() -> &'static Mutex<HashMap<Pos, BeehiveState>> {
-    static HIVES: OnceLock<Mutex<HashMap<Pos, BeehiveState>>> = OnceLock::new();
-    HIVES.get_or_init(|| Mutex::new(HashMap::new()))
+/// Table globale `feature::Pos -> BeehiveState` à hachage rapide
+/// (`ChunkHasher`, style FxHash) : consultée à chaque tick par les abeilles et
+/// par le rendu. `PosMap` est réservé aux clés tuple `(x, y, z)` du monde ;
+/// ici la clé est le `Pos` de `world::gen::feature` (dérive `Hash`).
+type HivesMap = HashMap<Pos, BeehiveState, BuildHasherDefault<ChunkHasher>>;
+
+fn hives() -> &'static Mutex<HivesMap> {
+    static HIVES: OnceLock<Mutex<HivesMap>> = OnceLock::new();
+    HIVES.get_or_init(|| Mutex::new(HivesMap::default()))
 }
 
 /// Vrai si le bloc est une ruche ou un nid (`BlockTags.BEEHIVES`).
