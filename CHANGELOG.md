@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Moteur rendu / particules : arrêt sur collision fidèle et flocons de poudreuse
+- **`render/particles.rs`** :
+  - `Particle` porte `on_ground` et `stopped_by_collision` : `particle_move`
+    reproduit `Particle.move` (`if (!stoppedByCollision)`), pose
+    `stoppedByCollision` quand `|dy avant| >= 1e-5` et `|dy après| < 1e-5`,
+    et la particule reste ensuite figée (`onGround` conservé) au lieu de
+    re-sonder la gravité à chaque tick ;
+  - nouveau `ParticleSystem::spawn_powder_snow_snowflake(x, block_y, z)` :
+    `PowderSnowBlock.entityInside` côté client — tirage `nextBoolean()` puis
+    `SNOWFLAKE` à `(x, block_y + 1, z)`, vitesse horizontale
+    `randomBetween(-1, 1) × 0.083333336`, `yd = 0.05`, sur le flux visuel
+    `ambient_rng` (sans perturber le RNG de jeu).
+- **`app/gameplay.rs` / `app/mobs.rs`** : émission des flocons pour le joueur
+  (cellules de poudreuse exactes de l'AABB, déplacement `prev_position` →
+  `position`) et pour les mobs en mouvement dans la poudreuse (hauteur de
+  bloc approchée par `floor(position.y)`, écart documenté).
+- **Écarts documentés** : pour les mobs, la hauteur de cellule émise est
+  approchée par `floor(position.y)` (les cellules scannées ne sont pas
+  conservées hors du tick) ; le flux RNG visuel est séparé du `RandomSource`
+  de niveau, comme les autres émetteurs de ce module.
+- **Tests** : `flocon_de_poudreuse_emis_selon_le_tirage` et extension
+  `particule_collision_sol_has_physics_et_speed_up` (`stoppedByCollision`
+  fige la position) ; `ticks_dedies_bulle_courant_et_cerisier` repasse seul
+  (liaison de monde globale partagée entre tests parallèles).
+
+
 ### Audio / chutes : sons de chute du joueur et son du bloc d'atterrissage
 - **`audio/sound_type.rs`** : `BlockAction::Fall` (`SoundType.getFallSound`),
   `fall_group()` (exceptions Vanilla `lily_pad` → `block.big_dripleaf`, `crop`/

@@ -2143,6 +2143,18 @@ impl App {
                 );
             }
         }
+        // `PowderSnowBlock.entityInside` (client) : mobs en mouvement dans la
+        // poudreuse (cellule approchée par `floor(position.y)`).
+        let powder_snow_mobs: Vec<(Vector3<f32>, i32)> = self
+            .mobs
+            .iter()
+            .filter(|m| {
+                m.is_in_powder_snow()
+                    && (m.position.x != m.prev_position.x
+                        || m.position.z != m.prev_position.z)
+            })
+            .map(|m| (m.position, m.position.y.floor() as i32))
+            .collect();
         if let Some(renderer) = &mut self.renderer {
             // Verrou du monde en `try_lock` (jamais bloquant : si l'appelant
             // tient déjà le monde, la teinte de biome retombe sur le blanc
@@ -2151,6 +2163,9 @@ impl App {
             use crate::entity::mob::MobParticleKind;
             use crate::render::particles::ParticleKind;
             let particles = renderer.particles_mut();
+            for (pos, block_y) in powder_snow_mobs {
+                particles.spawn_powder_snow_snowflake(pos.x, block_y, pos.z);
+            }
             for p in mob_particles {
                 match p.kind {
                     MobParticleKind::EntityEffect => {

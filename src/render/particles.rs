@@ -44,9 +44,9 @@
 //   horizontale ×0.7, `speedUpWhenYMotionIsBlocked` ×1.1) quand un monde est
 //   lié (`bind_world`, verrou `try_lock` non bloquant) ; `hasPhysics=false`
 //   respecté (`Crit`, `DragonBreath`, `Enchantment`, `Heart`, `Glow`…).
-//   Écarts : `stoppedByCollision` n'est pas mémorisé (vitesse Y remise à 0 à
-//   l'impact, équivalent au repos tant que le sol reste présent) ; la largeur
-//   dynamique de `WakeParticle` reste 0.01 et `CherryParticle` utilise
+//   `stoppedByCollision` et `onGround` sont mémorisés (`Particle.move`) : une
+//   particule dont la chute est bloquée reste figée aux ticks suivants ; la
+//   largeur dynamique de `WakeParticle` reste 0.01 et `CherryParticle` utilise
 //   `size/2` exact ; les types dont `tick` Java ne bouge pas (`HugeExplosion`)
 //   gardent leur intégration sans déplacement ; les trajectoires
 //   paramétriques sont portées : `PortalParticle` (origine + vitesse ×
@@ -271,6 +271,11 @@ fn particle_bb_size(kind: ParticleKind, size: f32) -> f32 {
 /// que `hasPhysics` est vrai), remet `xd`/`zd` à zéro sur blocage, applique
 /// `speedUpWhenYMotionIsBlocked` et renvoie `onGround` (`dy < 0` bloqué).
 fn particle_move(p: &mut Particle, world: Option<&World>) -> bool {
+    // `Particle.move` : `if (!this.stoppedByCollision)` — une particule posée
+    // reste figée (position, `onGround` inchangé) malgré la gravité/le RNG.
+    if p.stopped_by_collision {
+        return p.on_ground;
+    }
     let orig = p.velocity;
     let mut moved = orig;
     if let Some(world) = world {
@@ -300,23 +305,29 @@ fn particle_move(p: &mut Particle, world: Option<&World>) -> bool {
     if moved.x != 0.0 || moved.y != 0.0 || moved.z != 0.0 {
         p.position += moved;
     }
-    let on_ground = orig.y != moved.y && orig.y < 0.0;
+    // `if (Math.abs(d1) >= 1.0E-5F && Math.abs(p_107247_) < 1.0E-5F)`
+    // `stoppedByCollision = true;` (Java : `d1` = dy avant collision, le
+    // second = dy après collision).
+    if orig.y.abs() >= 1.0e-5 && moved.y.abs() < 1.0e-5 {
+        p.stopped_by_collision = true;
+    }
+    p.on_ground = orig.y != moved.y && orig.y < 0.0;
     if orig.x != moved.x {
         p.velocity.x = 0.0;
     }
     if orig.z != moved.z {
         p.velocity.z = 0.0;
     }
-    if on_ground {
-        // Approximation de `stoppedByCollision` : la vitesse verticale est
-        // annulée à l'impact (la gravité la re-sonde au tick suivant).
+    if p.on_ground {
+        // Vitesse verticale annulée à l'impact (la particule est de toute
+        // façon figée par `stoppedByCollision` au tick suivant).
         p.velocity.y = 0.0;
     }
     if particle_speeds_up_when_y_blocked(p.kind) && p.position.y == old_y {
         p.velocity.x *= 1.1;
         p.velocity.z *= 1.1;
     }
-    on_ground
+    p.on_ground
 }
 
 /// Types de particules courantes de Vanilla 1.20.1.
@@ -1348,6 +1359,11 @@ pub struct Particle {
     pub spin_accel: f32,
     /// Tirage `CherryParticle.particleRandom` (dérive latérale).
     pub particle_random: f32,
+    /// `Particle.onGround` : `d1 != dy && d1 < 0` au dernier `move`.
+    pub on_ground: bool,
+    /// `Particle.stoppedByCollision` : une fois le déplacement vertical
+    /// bloqué, `move` devient inerte (la particule reste figée).
+    pub stopped_by_collision: bool,
 }
 
 /// Signal de vibration (`VibrationSignalParticle`) : la particule voyage en
@@ -1672,6 +1688,8 @@ impl ParticleSystem {
                 spin,
                 spin_accel,
                 particle_random,
+                on_ground: false,
+                stopped_by_collision: false,
             });
         }
     }
@@ -1729,6 +1747,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -1768,6 +1788,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -1797,6 +1819,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -1824,6 +1848,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -1857,6 +1883,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -1999,6 +2027,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -2050,6 +2080,8 @@ impl ParticleSystem {
                     spin: 0.0,
                     spin_accel: 0.0,
                     particle_random: 0.0,
+                    on_ground: false,
+                    stopped_by_collision: false,
                 });
             }
         }
@@ -2133,6 +2165,8 @@ impl ParticleSystem {
                         spin: 0.0,
                         spin_accel: 0.0,
                         particle_random: 0.0,
+                        on_ground: false,
+                        stopped_by_collision: false,
                     });
                 }
             }
@@ -2184,7 +2218,33 @@ impl ParticleSystem {
             spin,
             spin_accel,
             particle_random,
+            on_ground: false,
+            stopped_by_collision: false,
         });
+    }
+
+    /// `PowderSnowBlock.entityInside` côté client (1.20.1) : une entité qui
+    /// se déplace dans la poudreuse tire `nextBoolean()` ; si vrai, émet un
+    /// `SNOWFLAKE` à `(x, blockY + 1, z)` avec une vitesse horizontale
+    /// `randomBetween(-1, 1) × 0.083333336` et `yd = 0.05`. Le tirage utilise
+    /// le flux `ambient_rng` (visuel, sans perturber le RNG de jeu).
+    /// Renvoie vrai si une particule a été émise.
+    pub fn spawn_powder_snow_snowflake(&mut self, x: f32, block_y: i32, z: f32) -> bool {
+        let roll = next_u32_state(&mut self.ambient_rng);
+        if roll < 0x8000_0000 {
+            return false;
+        }
+        let next_f = |rng: &mut u32| {
+            (next_u32_state(rng) >> 8) as f32 / 16_777_216.0
+        };
+        let vx = (next_f(&mut self.ambient_rng) * 2.0 - 1.0) * 0.083_333_336;
+        let vz = (next_f(&mut self.ambient_rng) * 2.0 - 1.0) * 0.083_333_336;
+        self.spawn_with_velocity(
+            ParticleKind::Snowflake,
+            Vector3::new(x, block_y as f32 + 1.0, z),
+            Vector3::new(vx, 0.05, vz),
+        );
+        true
     }
 
     /// Variante de [`Self::spawn_with_velocity`] avec une couleur imposée
@@ -2227,6 +2287,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -2263,6 +2325,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -2291,6 +2355,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -2328,6 +2394,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -2365,6 +2433,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -2413,6 +2483,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -2473,6 +2545,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -2523,6 +2597,8 @@ impl ParticleSystem {
                     spin: 0.0,
                     spin_accel: 0.0,
                     particle_random: 0.0,
+                    on_ground: false,
+                    stopped_by_collision: false,
                 });
             }
         }
@@ -2555,6 +2631,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -2583,6 +2661,8 @@ impl ParticleSystem {
                 spin: 0.0,
                 spin_accel: 0.0,
                 particle_random: 0.0,
+                on_ground: false,
+                stopped_by_collision: false,
             });
         } else {
             self.spawn_huge_explosion(center, 1.0);
@@ -2678,6 +2758,8 @@ impl ParticleSystem {
                     spin: 0.0,
                     spin_accel: 0.0,
                     particle_random: 0.0,
+                    on_ground: false,
+                    stopped_by_collision: false,
                 });
             }
         }
@@ -2728,6 +2810,8 @@ impl ParticleSystem {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         });
     }
 
@@ -2888,6 +2972,8 @@ impl ParticleSystem {
                     spin: 0.0,
                     spin_accel: 0.0,
                     particle_random: 0.0,
+                    on_ground: false,
+                    stopped_by_collision: false,
                 });
             }
         }
@@ -4770,6 +4856,8 @@ mod tests {
             spin: 0.0,
             spin_accel: 0.0,
             particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
         }
     }
 
@@ -6095,6 +6183,8 @@ mod tests {
                     spin: 0.0,
                     spin_accel: 0.0,
                     particle_random: 0.0,
+                    on_ground: false,
+                    stopped_by_collision: false,
                 });
             }
             ps
@@ -6680,6 +6770,17 @@ mod tests {
         assert!((p.position.y - 201.0).abs() < 1e-4, "y = {}", p.position.y);
         assert_eq!(p.velocity.y, 0.0, "vitesse verticale annulée à l'impact");
         assert!((p.position.x - 5.5).abs() < 1e-6);
+        // Au tick suivant, la chute résiduelle est bloquée à zéro : Java pose
+        // `stoppedByCollision` quand `|dy avant| >= 1e-5` et `|dy après| < 1e-5`.
+        p.velocity = v(0.0, -0.2, 0.0);
+        let _ = particle_move(&mut p, Some(&world));
+        assert!(p.stopped_by_collision, "chute bloquée : stoppedByCollision");
+        // `Particle.move` inerte ensuite : même avec une vitesse horizontale,
+        // la position ne bouge plus et `onGround` reste vrai.
+        p.velocity = v(0.3, -0.2, 0.1);
+        let again = particle_move(&mut p, Some(&world));
+        assert!(again, "onGround conservé après arrêt");
+        assert_eq!(p.position, cgmath::Vector3::new(5.5, 201.0, 5.5));
 
         // Blocage horizontal contre la face est du bloc : xd remis à zéro.
         let mut q = manual_particle(ParticleKind::Smoke, v(6.25, 200.0, 5.5));
@@ -6708,6 +6809,41 @@ mod tests {
         assert!(!particle_move(&mut free, None));
         assert!((free.position.y - 200.85).abs() < 1e-4);
     }
+    /// `PowderSnowBlock.entityInside` : `nextBoolean()` ~50 %, flocon à
+    /// `y = blockY + 1`, vitesse horizontale dans ±0.0833 et `yd = 0.05`.
+    #[test]
+    fn flocon_de_poudreuse_emis_selon_le_tirage() {
+        let mut ps = ParticleSystem::new(7);
+        let mut emitted = 0;
+        let mut rolls = 0;
+        for i in 0..200 {
+            let before = ps.particles.len();
+            if ps.spawn_powder_snow_snowflake(3.5, 64 + (i % 2), 8.5) {
+                emitted += 1;
+                let p = ps.particles.last().expect("flocon");
+                assert_eq!(p.kind, ParticleKind::Snowflake);
+                assert_eq!(p.position.x, 3.5);
+                assert_eq!(p.position.z, 8.5);
+                assert!(
+                    (p.position.y - (64 + (i % 2)) as f32 - 1.0).abs() < 1e-6
+                );
+                assert!((p.velocity.y - 0.05).abs() < 1e-6);
+                assert!(p.velocity.x.abs() <= 0.083_333_34);
+                assert!(p.velocity.z.abs() <= 0.083_333_34);
+                assert_eq!(ps.particles.len(), before + 1);
+            } else {
+                assert_eq!(ps.particles.len(), before);
+            }
+            rolls += 1;
+        }
+        assert_eq!(rolls, 200);
+        assert!(
+            (60..=140).contains(&emitted),
+            "tirage 50/50 : {} / 200 émissions",
+            emitted
+        );
+    }
+
     /// `pickSprite` : portail, table d'enchantement et mycélium tirent une
     /// frame au hasard à la naissance ; le mycélium tire son gris 0.2..0.3.
     #[test]

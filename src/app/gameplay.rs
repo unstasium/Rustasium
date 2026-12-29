@@ -6851,8 +6851,11 @@ impl App {
     /// (`mob.ai.riding.is_none()`).
     ///
     /// Restent non portés (documentés) :
-    ///   · particules de flocon côté client de `PowderSnowBlock.entityInside`
-    ///     (le serveur — destruction, facteur, `isInPowderSnow` — est porté) ;
+    ///   · particules de flocon de `PowderSnowBlock.entityInside` côté client :
+    ///     émises pour le joueur et les mobs en mouvement dans la poudreuse
+    ///     (`ParticleSystem::spawn_powder_snow_snowflake`, RNG visuel
+    ///     `ambient_rng`) ; pour un mob, la hauteur de bloc est approchée par
+    ///     `floor(position.y)` (pas de liste de cellules conservée) ;
     ///   · cramming des passagers de mobs (leur tick `rideTick` n'appelle pas
     ///     `aiStep` dans ce moteur).
     /// Applique les `Block.pushEntitiesUp` mis en file par le monde : le
@@ -7448,7 +7451,28 @@ impl App {
             }
         }
 
-        // ── 4a. `PowderSnowBlock.entityInside` : entité en feu traversant de
+        // ── 4a. `PowderSnowBlock.entityInside` (branche cliente) : une entité
+        //    qui se déplace (`xOld != x || zOld != z`) dans la poudreuse émet,
+        //    sur `nextBoolean()`, un `SNOWFLAKE` au-dessus de chaque bloc de
+        //    poudreuse traversé (`y + 1`, vitesse ±0.0833, yd 0.05).
+        if in_powder_snow && !powder_snow_cells.is_empty() {
+            let moved = player.position.x != player.prev_position.x
+                || player.position.z != player.prev_position.z;
+            if moved {
+                if let Some(renderer) = &mut self.renderer {
+                    let particles = renderer.particles_mut();
+                    for &(_, block_y, _) in &powder_snow_cells {
+                        particles.spawn_powder_snow_snowflake(
+                            player.position.x,
+                            block_y,
+                            player.position.z,
+                        );
+                    }
+                }
+            }
+        }
+
+        // ── 4b. `PowderSnowBlock.entityInside` : entité en feu traversant de
         //    la poudreuse → `destroyBlock(pos, false)` (air, sans drop, son de
         //    casse + particules `Block`). Le joueur est toujours autorisé
         //    (`entity instanceof Player`), les mobs seulement si `mobGriefing`
