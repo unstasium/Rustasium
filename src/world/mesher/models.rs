@@ -107,6 +107,16 @@ impl GreedyMesher {
         let base_z = (ctx.chunk.chunk_z * CHUNK_SIZE_Z as i32 + z as i32) as f32;
         let double_sided = is_cross(id);
         let cutout = is_cutout(id);
+        // Décalage déterministe Vanilla des plantes (`OffsetType` XZ/XYZ) :
+        // hash `Mth.getSeed(x, 0, z)`, identique pour toutes les faces et
+        // boîtes du modèle (calculé une fois par bloc, pas par face).
+        let block_name = crate::minecraft_data::block_name(id);
+        let plant_offset = block_model::plant_offset(
+            &block_name,
+            base_x.floor() as i32,
+            base_z.floor() as i32,
+        );
+        let has_plant_offset = plant_offset != [0.0; 3];
 
         for b in &model.boxes {
             for face in &b.faces {
@@ -147,23 +157,23 @@ impl GreedyMesher {
                     ]
                 });
 
-                // Décalage déterministe Vanilla des plantes (`OffsetType` XZ/XYZ) :
-                // hash `Mth.getSeed(x, 0, z)`, appliqué à tout le modèle.
-                let block_name = crate::minecraft_data::block_name(id);
-                let offset = block_model::plant_offset(
-                    &block_name,
-                    base_x.floor() as i32,
-                    base_z.floor() as i32,
-                );
-                if offset != [0.0; 3] {
+                if has_plant_offset {
                     for c in world.iter_mut() {
-                        c[0] += offset[0];
-                        c[1] += offset[1];
-                        c[2] += offset[2];
+                        c[0] += plant_offset[0];
+                        c[1] += plant_offset[1];
+                        c[2] += plant_offset[2];
                     }
                 }
 
-                let uvs = texture_uv(&face.texture)
+                let uvs = face
+                    .cached_uv
+                    .get()
+                    .copied()
+                    .or_else(|| {
+                        let uv = texture_uv(&face.texture)?;
+                        let _ = face.cached_uv.set(uv);
+                        Some(uv)
+                    })
                     .unwrap_or_else(|| UvRect::new(0, 0, 16, 16, 4096, 4096));
                 let min = [uvs.u_min, uvs.v_min];
                 let max = [uvs.u_max, uvs.v_max];
@@ -2088,6 +2098,83 @@ mod tests {
             "[VARIANTS-TLS] {} états × {iterations} × {workers} threads : verrou global {old_ms:.2} ms, cache worker {new_ms:.2} ms, gain ×{:.1}",
             states.len(),
             old_ms / new_ms.max(1e-6)
+        );
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : émission d'une section riche en
+    /// blocs non cubiques (escaliers, clôtures, vitres, torches, dalles) —
+    /// coût par section de l'émission modèle (UV d'atlas mémoïsées par face,
+    /// offset de plante et nom de bloc calculés une fois par bloc).
+    /// `cargo test --bin minecraft_rs --profile test bench_emission_modeles_non_cubiques -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_emission_modeles_non_cubiques() {
+        data();
+        let names = [
+            "oak_stairs",
+            "oak_fence",
+            "glass_pane",
+            "torch",
+            "oak_slab",
+            "cobblestone_wall",
+            "grass",
+            "oak_door",
+        ];
+        let mut states: Vec<u16> = Vec::new();
+        for name in names {
+            let block = id(name);
+            states.push(default_state(block));
+        }
+        // Atlas minimal couvrant les textures des modèles (les noms sont ceux
+        // des faces résolues) ; sans effet si un autre test l'a déjà posé.
+        let mut atlas = std::collections::HashMap::new();
+        let mut idx = 0u32;
+        for &state in &states {
+            let block = crate::world::block::block_of_state(state);
+            if let Some(entries) = variant_entries(block, state).first().cloned() {
+                for bx in &entries.model.boxes {
+                    for face in &bx.faces {
+                        if !atlas.contains_key(&face.texture) {
+                            let x = (idx % 32) * 16;
+                            let y = (idx / 32) * 16;
+                            atlas.insert(
+                                face.texture.clone(),
+                                UvRect::new(x, y, 16, 16, 4096, 4096),
+                            );
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+        crate::world::mesher::set_texture_atlas(atlas);
+
+        let mut chunk = Chunk::new(0, 0);
+        // 8 couches (y 96..104) : ~2048 blocs non cubiques alternés.
+        for y in 96..104usize {
+            for z in 0..16usize {
+                for x in 0..16usize {
+                    let state = states[(x + z * 3 + y) % states.len()];
+                    chunk.set_state(x, y, z, state);
+                }
+            }
+        }
+        let nb = crate::world::world::NeighborBorders::default();
+        let tints = ChunkBiomeTints::new(&chunk, None);
+        // Préchauffe (résolution des variantes + cache UV).
+        let warm = GreedyMesher::mesh_section_with_borders_and_tints(&chunk, &nb, 6, &tints);
+        let iterations = 40usize;
+        let t = std::time::Instant::now();
+        let mut total_vertices = 0usize;
+        for _ in 0..iterations {
+            let mesh = GreedyMesher::mesh_section_with_borders_and_tints(&chunk, &nb, 6, &tints);
+            total_vertices = mesh.vertex_count;
+            std::hint::black_box(&mesh);
+        }
+        let elapsed_ms = t.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+        assert_eq!(warm.vertex_count, total_vertices);
+        println!(
+            "[MODELS-EMIT] section 2048 blocs non cubiques : {elapsed_ms:.3} ms/section ({total_vertices} sommets)"
         );
     }
 

@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur mesher : UV d'atlas mémoïsées par face et offset de plante par bloc
+- **`world/block_model.rs`** : `ModelFace::cached_uv` (`OnceLock<UvRect>`)
+  mémorise l'UV résolue dans l'atlas global au premier maillage réussi ; un
+  échec (atlas absent) n'est pas mémoïsé pour laisser un test/chargement
+  ultérieur installer l'atlas. Les faces d'un même `ResolvedModel` (partagé
+  par `Arc` entre blocs/variantes) ne refont plus de hachage
+  `HashMap<String, UvRect>` par face et par bloc.
+- **`world/mesher/models.rs`** : `emit_model_part` calcule le nom de bloc et
+  `plant_offset` (`Mth.getSeed`, `OffsetType`) **une fois par bloc** au lieu
+  d'une fois par boîte/face ; lecture de l'UV mémoïsée par `ModelFace`.
+- **Mesure reproductible** : `bench_emission_modeles_non_cubiques`
+  (`#[ignore]`) maille une section de 2048 blocs non cubiques (escaliers,
+  clôtures, vitres, torches, dalles, murs, herbe, porte) :
+  `cargo test --bin minecraft_rs --profile test bench_emission_modeles_non_cubiques -- --ignored --nocapture`
+  → **2,036 ms/section** (49 152 sommets) sur la machine de référence.
+- **Tests** : suites `world::mesher::models::tests` (24), `world::block_model`
+  (16), `render::destroy` (9) vertes.
+
 ### Gameplay entités : axolotl au seau, chat `all_black`, hoglin, lapin, panique
 - **`entity/breeding.rs`** :
   - `Axolotl.usePlayerItem` : nourrir un axolotl (adulte en love ou bébé) avec

@@ -80,6 +80,12 @@ pub struct ModelFace {
     /// Rotation UV (`BlockFaceUV.rotation / 90`, 0..3) : décale l'index des
     /// 4 coins UV comme `BlockFaceUV.getShiftedIndex`.
     pub rotation: u8,
+    /// Cache thread-safe de l'UV résolue dans l'atlas global, rempli au
+    /// premier maillage réussi. Évite un hachage `HashMap<String, UvRect>` par
+    /// face et par bloc pour les modèles non cubiques (le même `ModelFace` est
+    /// partagé par tous les blocs d'une variante via `Arc<ResolvedModel>`).
+    /// Un échec (atlas pas encore installé) n'est pas mémoïsé.
+    pub cached_uv: std::sync::OnceLock<crate::render::atlas_dynamic::UvRect>,
 }
 
 /// Rotation UV d'une face, normalisée en quarts de tour (0..3).
@@ -251,6 +257,7 @@ pub fn load_block_model(name: &str) -> Option<ResolvedModel> {
                     uv,
                     texture: atlas,
                     rotation: uv_rotation_quarters(face.rotation.unwrap_or(0)),
+                    cached_uv: std::sync::OnceLock::new(),
                 });
             }
             if faces.is_empty() {
@@ -1559,6 +1566,7 @@ fn build_code_model(parts: &[CodePart], outer: &Xf) -> ResolvedModel {
                     uv,
                     texture: cube.texture.clone(),
                     rotation: 0,
+                    cached_uv: std::sync::OnceLock::new(),
                 });
             }
             if faces.is_empty() {

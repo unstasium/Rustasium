@@ -463,6 +463,7 @@ mod tests {
             uv: [0.0, 0.0, 16.0, 16.0],
             texture: "minecraft_textures_block_stone".to_string(),
             rotation: 0,
+            cached_uv: std::sync::OnceLock::new(),
         };
         // Dalle visuelle : boîte 0..16 × 0..8 × 0..16, face Up seulement.
         let b = ModelBox {
