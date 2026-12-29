@@ -1,5 +1,61 @@
 ## [Unreleased]
 
+### Gameplay hurleurs sculk : `WardenSpawnTracker` par joueur et commande dédiée
+- **`world/block_entity/sculk_shrieker.rs`** : le tracker d'avertissement
+  (`ticks_since_last_warning`, `warning_level`, `cooldown_ticks`, cooldown
+  200 ticks, décroissance après 12000 ticks) n'est plus porté par chaque
+  hurleur mais par le joueur local (`World::warden_tracker`), comme
+  `ServerPlayer.getWardenSpawnTracker()` en 1.20.1 : plusieurs hurleurs
+  partagent désormais le même niveau (1 → 2 → 3 → 4), le même cooldown et
+  invoquent le Warden ensemble. `tryWarn` vérifie le joueur vivant non
+  spectateur publié par l'app (`World::warden_player_position`/`alive`/
+  `spectator`) et `hasNearbyWarden` ; `tick_world` avance le tracker **une
+  fois par tick du monde** (et non une fois par hurleur). Le block entity
+  persiste uniquement `warning_level` + `shrieking_ticks` (les anciennes clés
+  natives sont ignorées à la lecture).
+- **Persistance/import-export** : `player.json` (`PlayerSave::
+  warden_spawn_tracker`), NBT Java `warden_spawn_tracker`
+  (`WardenSpawnTracker.CODEC` ; `PlayerEdit::warden_spawn_tracker` dans
+  `tools/mc-anvil`) avec aller-retour testé ; le `World` reste la source
+  d'état unique côté simulation (`App` la synchronise au chargement/save).
+- **Commande** `/warden_spawn_tracker clear | set <warning_level 0..4>`
+  (`WardenSpawnTrackerCommand`) : messages Vanilla, bornes Brigadier et
+  synchronisation immédiate avec le `World`.
+- **Tests** : `deux_hurleurs_partagent_le_tracker_du_joueur`,
+  `try_warn_exige_un_joueur_vivant_non_spectateur`,
+  `tick_world_avance_le_tracker_une_fois_par_tick`,
+  `warden_tracker_nbt_java_aller_retour`,
+  `warden_spawn_tracker_clear_set_et_bornes`,
+  `warden_spawn_tracker_java_import_export`,
+  `patch_player_warden_spawn_tracker_tag`, cycle `player.json` et suite
+  `world::block_entity::sculk_shrieker::tests` (18 verts).
+
+### Moteur/gameplay : `InhabitedTime` des chunks et difficulté locale fidèle
+- **`world/chunk.rs` / `world/tick.rs`** : ajout du champ
+  `Chunk::inhabited_time` (`ChunkAccess.get/set/incrementInhabitedTime`,
+  importé via `set_java_data` depuis le NBT Java `InhabitedTime`). À chaque
+  tick du monde, `ServerChunkCache.tickChunks` est reproduit : +1 pour chaque
+  chunk chargé dont le centre est à moins de 128 blocs du joueur
+  (`ChunkMap.playerIsCloseEnoughForSpawning`, spectateurs exclus). Accès
+  `World::inhabited_time_at` / `set_inhabited_time_at` ; export Anvil
+  `InhabitedTime` réel au lieu de 0.
+- **Difficulté locale (`DifficultyInstance`)** : `World::tick` incrémente
+  l'`InhabitedTime`, consommé par la taille des slimes, l'armure/armes/
+  enchantements des zombies et squelettes, les effets d'araignée
+  (`entity::spawn::finalize_natural_spawn`), `PatrolSpawner`,
+  `PhantomSpawner`, les pièges à squelettes/éclairs (`app::mobs`) et la ligne
+  F3 de difficulté locale (`app::gui`), au lieu de `inhabited_time = 0`.
+- **Stabilité/stack** : `LocalPlayerState` et les tampons de tick par chunk
+  sont encadrés (`Box`) dans `World` (`TickScratch`) pour ne pas gonfler les
+  frames de pile des tests ; le test multi-cas
+  `traite_vache_mooshroom_et_bol` encadre ses `App` (`Box`) afin de rester
+  sous la pile par défaut des threads de test (2 Mio).
+- **Tests** : `inhabited_time_incremente_les_chunks_proches_du_joueur`,
+  `inhabited_time_java_import_export` ; suites `world::tick::tests` (24
+  verts, 4 ignorés), `world::custom_spawners::tests` (5 verts),
+  `entity::spawn::tests` (37 verts) et
+  `app::mobs::tests::traite_vache_mooshroom_et_bol`.
+
 ### Moteur block entities : index par type dense et cartes de tick à hachage rapide
 - **`world/block_entity/mod.rs`** : le registre remplace son
   `HashMap<BlockEntityKind, PosSet>` par un vecteur dense indexé par

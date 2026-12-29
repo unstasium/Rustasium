@@ -422,7 +422,7 @@ fn build_chunk_nbt(
             Tag::String("minecraft:full".to_string()),
         ),
         ("LastUpdate".to_string(), Tag::Long(0)),
-        ("InhabitedTime".to_string(), Tag::Long(0)),
+        ("InhabitedTime".to_string(), Tag::Long(chunk.inhabited_time())),
         (
             "sections".to_string(),
             Tag::List {

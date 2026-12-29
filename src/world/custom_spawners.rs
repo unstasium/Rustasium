@@ -21,8 +21,9 @@
 //     du source Java, pas les valeurs bit à bit ;
 //   · `getRandomPlayer()` sur un seul joueur ne consomme pas de tirage
 //     `nextInt(1)` (comme le spawner du marchand errant) ;
-//   · `getCurrentDifficultyAt(pos)` utilise `inhabited_time = 0` (le moteur ne
-//     suit pas l'`InhabitedTime` par chunk) ;
+//   · `getCurrentDifficultyAt(pos)` utilise l'`InhabitedTime` réel du chunk
+//     (`World::inhabited_time_at`, incrémenté par `World::tick`) ; les chunks
+//     absents ou les tests sans joueur retombent sur 0 ;
 //   · `isValidEmptySpawnBlock` reprend la simplification du moteur : ni cube de
 //     collision plein, ni fluide, ni rose de Wither ; `isBlockDangerous` et le
 //     tag `prevent_mob_spawning_inside` ne sont pas distingués bloc par bloc ;
@@ -150,7 +151,7 @@ impl PhantomSpawner {
         let (effective, _) = crate::ui::hud::difficulty_instance(
             difficulty as i32,
             input.day_time,
-            0,
+            world.inhabited_time_at(px, pz),
             crate::ui::hud::moon_brightness(input.day_time),
         );
         if !(effective > crate::entity::rand01(rng) * 3.0) {
@@ -264,7 +265,7 @@ impl PatrolSpawner {
         let (effective, _) = crate::ui::hud::difficulty_instance(
             input.difficulty.min(3) as i32,
             input.day_time,
-            0,
+            world.inhabited_time_at(x, z),
             crate::ui::hud::moon_brightness(input.day_time),
         );
         let k1 = effective.ceil() as i32 + 1;

@@ -415,7 +415,7 @@ pub fn precipitation_tick(world: &mut World, rng: &mut u32) -> Vec<ChunkKey> {
     // Vanilla `ServerChunkCache.tickChunks` ne parcourt que les chunks
     // « ticking » (distance de simulation) ; sans joueur, tous les chunks
     // chargés triés. Le tampon de clés est réutilisé entre ticks.
-    let mut keys = std::mem::take(&mut world.tick_keys_scratch);
+    let mut keys = std::mem::take(&mut world.tick_scratch.keys);
     crate::world::tick::collect_tick_chunk_keys(world, &mut keys);
     for &key in &keys {
         // Positions en cache dans le chunk (invalidées à chaque pose/retrait
@@ -449,7 +449,7 @@ pub fn precipitation_tick(world: &mut World, rng: &mut u32) -> Vec<ChunkKey> {
             }
         }
     }
-    world.tick_keys_scratch = keys;
+    world.tick_scratch.keys = keys;
     dirty
 }
 

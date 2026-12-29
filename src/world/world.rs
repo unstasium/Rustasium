@@ -569,6 +569,49 @@ fn ensure_border_u8(slot: &mut Option<Box<[u8]>>, len: usize) -> &mut [u8] {
     &mut slot.as_mut().expect("tampon présent")[..]
 }
 
+/// État du joueur local unique lu par le moteur (`ServerPlayer` côté app) :
+/// tracker de hurleurs sculk, position des pieds et drapeaux vivant/spectateur.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalPlayerState {
+    /// `ServerPlayer.wardenSpawnTracker` : niveau d'avertissement partagé par
+    /// tous les hurleurs sculk, cooldown 200 ticks et décroissance après
+    /// 12000 ticks. Avancé une fois par `World::tick` ; persisté par l'app.
+    pub tracker: crate::world::block_entity::sculk_shrieker::WardenSpawnTracker,
+    /// Position des pieds (coordonnées monde) ; `None` = aucun joueur (tests
+    /// purs) : `WardenSpawnTracker.tryWarn` ne produit aucun avertissement et
+    /// l'`InhabitedTime` n'avance pas.
+    pub position: Option<[f64; 3]>,
+    /// `ServerPlayer.isAlive()`.
+    pub alive: bool,
+    /// `ServerPlayer.isSpectator()` : exclu de `getNearbyPlayers` et de
+    /// `ChunkMap.playerIsCloseEnoughForSpawning`.
+    pub spectator: bool,
+    /// Chunk du joueur, centre des random ticks (renseigné par
+    /// [`World::update_around_player`]). `None` = tous les chunks chargés
+    /// (tests, mondes sans joueur).
+    pub simulation_center: Option<ChunkKey>,
+}
+
+impl Default for LocalPlayerState {
+    fn default() -> Self {
+        Self {
+            tracker: Default::default(),
+            position: None,
+            alive: true,
+            spectator: false,
+            simulation_center: None,
+        }
+    }
+}
+
+/// Tampons réutilisables du tick par chunk (aucune allocation par tick).
+#[derive(Default)]
+pub(crate) struct TickScratch {
+    pub(crate) keys: Vec<ChunkKey>,
+    pub(crate) world_ticks: Vec<(usize, usize, usize)>,
+    pub(crate) in_place: Vec<(usize, usize, usize)>,
+}
+
 pub struct World {
     pub chunks: ChunkMap,
     /// Index des chunks dont la palette contient un bloc `end_portal` ou
@@ -774,6 +817,11 @@ pub struct World {
     /// Hurleurs sculk du monde : avertissement, cooldown et écoute des
     /// vibrations (`SculkShriekerBlockEntity`), indexés par position.
     pub sculk_shriekers: PosMap<crate::world::block_entity::sculk_shrieker::SculkShriekerState>,
+    /// État du joueur local unique publié par l'app avant le tick du monde
+    /// (`ServerPlayer` : `wardenSpawnTracker`, position des pieds, vivant,
+    /// spectateur). Groupé et encadré (`Box`) pour ne pas gonfler la taille
+    /// sur pile de `World` (plusieurs `World` temporaires dans les tests).
+    pub local_player: Box<LocalPlayerState>,
     /// Catalyseurs sculk du monde : curseurs du `SculkSpreader`
     /// (`SculkCatalystBlockEntity`), indexés par position.
     pub sculk_catalysts: PosMap<crate::world::block_entity::sculk_catalyst::SculkCatalystState>,
@@ -869,20 +917,13 @@ pub struct World {
     /// vraie, les explosions de TNT (`PrimedTnt`, `MinecartTNT`) utilisent
     /// `DESTROY_WITH_DECAY`. Synchronisée par l'app depuis `gamerules`.
     pub tnt_explosion_drop_decay: bool,
-    /// Chunk du joueur, centre des random ticks (renseigné par
-    /// [`World::update_around_player`]). `None` = tous les chunks chargés
-    /// (tests, mondes sans joueur).
-    pub simulation_center: Option<ChunkKey>,
-    /// Tampon réutilisé par les phases de tick par chunk (`random_tick_pass`,
+
+
+    /// Tampons réutilisés par les phases de tick par chunk (`random_tick_pass`,
     /// `precipitation_tick`, `ice_and_snow_tick`) : la liste triée des clés
-    /// du carré de simulation (ou de tous les chunks chargés sans joueur).
-    /// Évite une allocation + un tri de tous les chunks à chaque tick.
-    pub(crate) tick_keys_scratch: Vec<ChunkKey>,
-    /// Tampons réutilisés par `random_tick_pass` (comportements monde et
-    /// éditions locales différés) : aucune allocation par tick dans la boucle
-    /// des sections.
-    pub(crate) random_tick_world_scratch: Vec<(usize, usize, usize)>,
-    pub(crate) random_tick_in_place_scratch: Vec<(usize, usize, usize)>,
+    /// du carré de simulation, les comportements monde et les éditions locales
+    /// différées (groupés dans un seul `Box` pour la taille de `World`).
+    pub(crate) tick_scratch: Box<TickScratch>,
     /// Rayon (en chunks, carré) des random ticks autour du joueur
     /// (Vanilla `simulationDistance`).
     pub simulation_distance: i32,
@@ -1229,6 +1270,7 @@ impl World {
             pending_dispenser_mob_equip: Vec::new(),
             sculk_sensors: PosMap::default(),
             sculk_shriekers: PosMap::default(),
+            local_player: Box::new(LocalPlayerState::default()),
             sculk_catalysts: PosMap::default(),
             end_gateways: PosMap::default(),
             pending_sculk_catalyst_effects: Vec::new(),
@@ -1257,10 +1299,7 @@ impl World {
             lava_source_conversion: false,
             // Règle `tntExplosionDropDecay` (défaut Vanilla false).
             tnt_explosion_drop_decay: false,
-            simulation_center: None,
-            tick_keys_scratch: Vec::new(),
-            random_tick_world_scratch: Vec::new(),
-            random_tick_in_place_scratch: Vec::new(),
+            tick_scratch: Box::default(),
             simulation_distance: RENDER_DISTANCE,
             // PRNG xorshift des random ticks, dérivé de la graine (jamais 0).
             random_tick_rng: (seed as u64).wrapping_mul(0x9E37_79B9) as u32 | 1,
@@ -3896,7 +3935,9 @@ impl World {
 
         // Centre des random ticks (rayon `simulation_distance`) : les chunks
         // proches du joueur sont les seuls random-tickés (Vanilla).
-        self.simulation_center = Some(center);
+        self.local_player.simulation_center = Some(center);
+        self.local_player.position =
+            Some([player_pos.x as f64, player_pos.y as f64, player_pos.z as f64]);
 
         // Cible de streaming (centre + distance) : un changement invalide les
         // jobs asynchrones en vol (époque). Le chemin synchrone n'utilise pas

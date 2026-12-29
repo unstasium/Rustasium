@@ -3133,6 +3133,12 @@ impl App {
                     self.worlds.shoulder_right.as_ref(),
                     player_uuid,
                 )),
+                warden_spawn_tracker: Some(
+                    self.world
+                        .lock()
+                        .map(|world| world.local_player.tracker.to_java_tag())
+                        .unwrap_or_else(|_| mc_anvil::nbt::Tag::Compound(Vec::new())),
+                ),
                 last_death_location: self
                     .worlds
                     .last_death_location
@@ -3865,7 +3871,6 @@ impl App {
                         crate::world::block_entity::sculk_shrieker::SculkShriekerState::default();
                     state.warning_level = (*warning_level)
                         .clamp(0, crate::world::block_entity::sculk_shrieker::MAX_WARNING_LEVEL);
-                    state.tracker.warning_level = state.warning_level;
                     BlockEntity::SculkShrieker(state)
                 }
                 (JavaBeKind::Other, "minecraft:sculk_shrieker") => {
@@ -3877,7 +3882,6 @@ impl App {
                         .and_then(|t| t.as_i32())
                         .unwrap_or(0)
                         .clamp(0, crate::world::block_entity::sculk_shrieker::MAX_WARNING_LEVEL);
-                    state.tracker.warning_level = state.warning_level;
                     BlockEntity::SculkShrieker(state)
                 }
                 (
@@ -3995,6 +3999,16 @@ impl App {
             .get("ShoulderEntityRight")
             .and_then(crate::entity::shoulder::ShoulderParrot::from_java_tag);
         self.worlds.shoulder_time = 0;
+        // `ServerPlayer.wardenSpawnTracker` (`WardenSpawnTracker.CODEC`,
+        // compound `warden_spawn_tracker` ; absent = valeurs par défaut).
+        let warden_tracker = player
+            .raw
+            .get("warden_spawn_tracker")
+            .map(crate::world::block_entity::sculk_shrieker::WardenSpawnTracker::from_java_tag)
+            .unwrap_or_default();
+        if let Ok(mut world) = self.world.lock() {
+            world.local_player.tracker = warden_tracker;
+        }
         // `Player.LastDeathLocation` (`GlobalPos.CODEC`) : cible de la
         // boussole de récupération (y converti en coordonnées moteur).
         self.worlds.last_death_location = player
@@ -5765,6 +5779,43 @@ mod tests {
         assert_eq!(
             crate::ui::hud::effect_lines(&app.worlds.effects),
             vec!["Speed III 00:15"]
+        );
+    }
+
+    /// `warden_spawn_tracker` Java : lu à l'import (`apply_java_player`) et
+    /// réécrit à l'export (`java_edits` → `PlayerEdit::warden_spawn_tracker`).
+    #[test]
+    fn warden_spawn_tracker_java_import_export() {
+        use crate::world::block_entity::sculk_shrieker::WardenSpawnTracker;
+        let mut app = App::default();
+        app.audio = None;
+        app.player = Some(crate::physics::PlayerPhysics::new(cgmath::Point3::new(
+            0.5, 64.0, 0.5,
+        )));
+        let mut player = player_synthetique();
+        player.raw = Tag::Compound(vec![(
+            "warden_spawn_tracker".into(),
+            Tag::Compound(vec![
+                ("ticks_since_last_warning".into(), Tag::Int(120)),
+                ("warning_level".into(), Tag::Int(3)),
+                ("cooldown_ticks".into(), Tag::Int(77)),
+            ]),
+        )]);
+        app.java_player_source = Some(player.clone());
+        app.apply_java_player(&player);
+        assert_eq!(
+            app.world.lock().unwrap().local_player.tracker,
+            WardenSpawnTracker::new(120, 3, 77)
+        );
+
+        let (_edits, player_edit, _skipped) = app.java_edits();
+        let player_edit = player_edit.expect("PlayerEdit");
+        let tag = player_edit
+            .warden_spawn_tracker
+            .expect("warden_spawn_tracker exporté");
+        assert_eq!(
+            WardenSpawnTracker::from_java_tag(&tag),
+            WardenSpawnTracker::new(120, 3, 77)
         );
     }
 
@@ -9168,7 +9219,6 @@ mod tests {
         match block_entity::get((4, 70, 2)) {
             Some(BlockEntity::SculkShrieker(state)) => {
                 assert_eq!(state.warning_level, 2);
-                assert_eq!(state.tracker.warning_level, 2);
             }
             other => panic!("hurleur sculk attendu, obtenu {other:?}"),
         }

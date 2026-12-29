@@ -227,10 +227,20 @@ impl App {
         if triggers.is_empty() {
             return;
         }
+        let inhabited_time = self
+            .world
+            .lock()
+            .map(|world| {
+                world.inhabited_time_at(
+                    ppos.x.floor() as i32,
+                    ppos.z.floor() as i32,
+                )
+            })
+            .unwrap_or(0);
         let (_, special) = crate::ui::hud::difficulty_instance(
             self.worlds.difficulty.min(3) as i32,
             self.world_time,
-            0,
+            inhabited_time,
             crate::ui::hud::moon_brightness(self.world_time),
         );
         let mut rng = self.rng;
@@ -4255,10 +4265,22 @@ impl App {
         if self.weather >= 2 {
             let do_mob_spawning = self.game_rules.do_mob_spawning();
             let effective_difficulty = if do_mob_spawning {
+                let inhabited_time = self
+                    .player
+                    .as_ref()
+                    .and_then(|p| {
+                        self.world.lock().ok().map(|world| {
+                            world.inhabited_time_at(
+                                p.position.x.floor() as i32,
+                                p.position.z.floor() as i32,
+                            )
+                        })
+                    })
+                    .unwrap_or(0);
                 let (effective, _) = crate::ui::hud::difficulty_instance(
                     self.worlds.difficulty.min(3) as i32,
                     self.world_time,
-                    0,
+                    inhabited_time,
                     crate::ui::hud::moon_brightness(self.world_time),
                 );
                 effective
@@ -15813,7 +15835,7 @@ mod tests {
     #[test]
     fn traite_vache_mooshroom_et_bol() {
         // Vache adulte + seau vide → milk_bucket.
-        let mut app = combat_app();
+        let mut app = Box::new(combat_app());
         let p = app.player.as_ref().unwrap().position;
         let mut rng = 0xCAFEu32;
         app.mobs.push(Mob::new(
@@ -15828,7 +15850,7 @@ mod tests {
         assert!(app.inventory.selected_stack().item);
 
         // Mooshroom adulte + seau vide → milk_bucket aussi (`super.mobInteract`).
-        let mut app = combat_app();
+        let mut app = Box::new(combat_app());
         let p = app.player.as_ref().unwrap().position;
         let mut mooshroom = Mob::new(
             MobKind::Mooshroom,
@@ -15846,7 +15868,7 @@ mod tests {
         );
 
         // Bébé vache : pas de traite (`PASS`), seau inchangé.
-        let mut app = combat_app();
+        let mut app = Box::new(combat_app());
         let p = app.player.as_ref().unwrap().position;
         app.mobs.push(Mob::new_baby(
             MobKind::Cow,
@@ -15859,7 +15881,7 @@ mod tests {
 
         // Créatif : le seau reste en main, le `milk_bucket` est ajouté à
         // l'inventaire (`ItemUtils.createFilledResult` + `instabuild`).
-        let mut app = combat_app();
+        let mut app = Box::new(combat_app());
         app.game_mode = crate::gamerules::GameMode::Creative;
         let p = app.player.as_ref().unwrap().position;
         app.mobs.push(Mob::new(
@@ -15878,7 +15900,7 @@ mod tests {
             .any(|s| s.item && s.id == milk_id && s.count == 1));
 
         // Mooshroom adulte + bol → mushroom_stew, variante inchangée.
-        let mut app = combat_app();
+        let mut app = Box::new(combat_app());
         let p = app.player.as_ref().unwrap().position;
         let mut mooshroom = Mob::new(
             MobKind::Mooshroom,
@@ -15898,7 +15920,7 @@ mod tests {
         );
 
         // Bébé mooshroom + bol : PASS, bol inchangé.
-        let mut app = combat_app();
+        let mut app = Box::new(combat_app());
         let p = app.player.as_ref().unwrap().position;
         app.mobs.push(Mob::new_baby(
             MobKind::Mooshroom,
@@ -15910,7 +15932,7 @@ mod tests {
         assert_eq!(held_item_for_test(&app), Some("bowl"));
 
         // Vache ordinaire + bol : PASS (pas de ragoût).
-        let mut app = combat_app();
+        let mut app = Box::new(combat_app());
         let p = app.player.as_ref().unwrap().position;
         app.mobs.push(Mob::new(
             MobKind::Cow,

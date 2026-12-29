@@ -2738,16 +2738,21 @@ fn finalize_natural_spawn(
 ) -> FinalizeExtras {
     let mut extras = FinalizeExtras::default();
     let kind = mob.kind;
+    let spawn_x = mob.position.x.floor() as i32;
+    let spawn_z = mob.position.z.floor() as i32;
+    let local_difficulty = |world: &World, x: i32, z: i32| {
+        crate::ui::hud::difficulty_instance(
+            env.difficulty as i32,
+            env.day_time,
+            world.inhabited_time_at(x, z),
+            crate::ui::hud::moon_brightness(env.day_time),
+        )
+    };
     if matches!(kind, MobKind::Slime | MobKind::MagmaCube) {
         // `Slime.finalizeSpawn` (Slime.java:298-307).
         let mut i = rand_int(rng, 3) as i32;
         if i < 2 {
-            let (_, special) = crate::ui::hud::difficulty_instance(
-                env.difficulty as i32,
-                env.day_time,
-                0,
-                crate::ui::hud::moon_brightness(env.day_time),
-            );
+            let (_, special) = local_difficulty(world, spawn_x, spawn_z);
             if rand01(rng) < 0.5 * special {
                 i += 1;
             }
@@ -2781,12 +2786,7 @@ fn finalize_natural_spawn(
     }
     if kind.is_zombie() {
         // `Zombie.finalizeSpawn` (Zombie.java:414-463) + `ZombieGroupData`.
-        let (_, special) = crate::ui::hud::difficulty_instance(
-            env.difficulty as i32,
-            env.day_time,
-            0,
-            crate::ui::hud::moon_brightness(env.day_time),
-        );
+        let (_, special) = local_difficulty(world, spawn_x, spawn_z);
         if rand01(rng) < 0.55 * special {
             mob.can_pick_up_loot = true;
         }
@@ -2864,12 +2864,7 @@ fn finalize_natural_spawn(
         // et tête d'Halloween. `WitherSkeleton.populateDefaultEquipmentSlots`
         // remplace l'arc par une épée en pierre sans appeler `super` : pas
         // d'armure commune pour lui.
-        let (_, special) = crate::ui::hud::difficulty_instance(
-            env.difficulty as i32,
-            env.day_time,
-            0,
-            crate::ui::hud::moon_brightness(env.day_time),
-        );
+        let (_, special) = local_difficulty(world, spawn_x, spawn_z);
         if kind != MobKind::WitherSkeleton {
             mob.spawn_generic_armor_slots(rng, special, env.difficulty == 3);
         }
@@ -2911,12 +2906,7 @@ fn finalize_natural_spawn(
         let effect = if !rolled {
             let mut chosen = None;
             if env.difficulty == 3 {
-                let (_, special) = crate::ui::hud::difficulty_instance(
-                    env.difficulty as i32,
-                    env.day_time,
-                    0,
-                    crate::ui::hud::moon_brightness(env.day_time),
-                );
+                let (_, special) = local_difficulty(world, spawn_x, spawn_z);
                 if rand01(rng) < 0.1 * special {
                     chosen = Some(match rand_int(rng, 5) {
                         0 | 1 => "minecraft:speed",

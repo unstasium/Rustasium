@@ -233,6 +233,11 @@ impl App {
             attributes_nbt,
             shoulder_left: self.worlds.shoulder_left.as_ref().map(|p| p.to_saved()),
             shoulder_right: self.worlds.shoulder_right.as_ref().map(|p| p.to_saved()),
+            warden_spawn_tracker: self
+                .world
+                .lock()
+                .map(|world| world.local_player.tracker)
+                .unwrap_or_default(),
             last_death_location: self
                 .worlds
                 .last_death_location
@@ -573,6 +578,9 @@ impl App {
         self.worlds.shoulder_left = None;
         self.worlds.shoulder_right = None;
         self.worlds.shoulder_time = 0;
+        if let Ok(mut world) = self.world.lock() {
+            world.local_player.tracker = Default::default();
+        }
         self.worlds.last_death_location = None;
         // Monde natif : état joueur complet relu de `player.json` (santé,
         // faim, XP, effets, inventaire + ItemMeta + curseur). L'absence de
@@ -632,6 +640,9 @@ impl App {
                 .shoulder_right
                 .as_ref()
                 .map(crate::entity::shoulder::ShoulderParrot::from_saved);
+            if let Ok(mut world) = self.world.lock() {
+                world.local_player.tracker = player_save.warden_spawn_tracker;
+            }
             self.worlds.last_death_location = player_save
                 .last_death_location
                 .as_ref()
@@ -4305,9 +4316,16 @@ mod tests {
         app.player_health.food.set_exhaustion(2.25);
         app.player_health.food.set_tick_timer(17);
         app.player_health.food.set_last_food_level(13);
-        // XP + XpSeed.
+        // XP + XpSeed + tracker de hurleurs sculk.
         app.worlds.experience.set_from_java(17, 0.25, 420);
         app.worlds.xp_seed = Some(987_654);
+        app.world
+            .lock()
+            .unwrap()
+            .local_player
+            .tracker = crate::world::block_entity::sculk_shrieker::WardenSpawnTracker::new(
+            240, 3, 77,
+        );
         // Effets avec chaîne `hiddenEffect` (Speed I 100 ticks → Speed II 50).
         let mut effects = ActiveEffects::default();
         effects.add(ActiveEffect {
@@ -4447,6 +4465,11 @@ mod tests {
         assert!((app2.worlds.experience.progress - 0.25).abs() < 1e-6);
         assert_eq!(app2.worlds.experience.total, 420);
         assert_eq!(app2.worlds.xp_seed, Some(987_654));
+        assert_eq!(
+            app2.world.lock().unwrap().local_player.tracker,
+            crate::world::block_entity::sculk_shrieker::WardenSpawnTracker::new(240, 3, 77),
+            "warden_spawn_tracker restauré depuis player.json"
+        );
         let speed = app2
             .worlds
             .effects

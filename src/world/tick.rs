@@ -104,7 +104,7 @@ pub(crate) fn chunk_key_of(pos: Pos) -> ChunkKey {
 /// sont pas chargées sont présentes : l'appelant doit tester `chunks`.
 pub(crate) fn collect_tick_chunk_keys(world: &World, out: &mut Vec<ChunkKey>) {
     out.clear();
-    match world.simulation_center {
+    match world.local_player.simulation_center {
         Some(center) if world.simulation_distance <= 64 => {
             let r = world.simulation_distance.max(0);
             let side = (2 * r + 1) as usize;
@@ -436,6 +436,10 @@ impl World {
 
         // Un pas d'horloge par tick de monde : blocs et fluides la partagent.
         self.ticks.advance();
+
+        // `ServerChunkCache.tickChunks` : `incrementInhabitedTime(j)` pour les
+        // chunks à moins de 128 blocs du joueur (`anyPlayerCloseEnoughForSpawning`).
+        self.increment_inhabited_times();
 
         // Phase 1 : ticks planifiés de blocs. Les notifications de voisinage
         // de cette phase sont **groupées** et traitées par la phase 2.
@@ -779,6 +783,66 @@ impl World {
         dirty
     }
 
+    /// `ChunkAccess.getInhabitedTime()` du chunk contenant `(x, z)` (`0` si
+    /// chunk non chargé).
+    pub fn inhabited_time_at(&self, x: i32, z: i32) -> i64 {
+        let key = (
+            x.div_euclid(CHUNK_SIZE_X as i32),
+            z.div_euclid(CHUNK_SIZE_Z as i32),
+        );
+        self.chunks
+            .get(&key)
+            .and_then(|arc| arc.lock().ok().map(|c| c.inhabited_time()))
+            .unwrap_or(0)
+    }
+
+    /// Fixe l'`InhabitedTime` du chunk contenant `(x, z)` (tests/outils).
+    pub fn set_inhabited_time_at(&mut self, x: i32, z: i32, ticks: i64) -> bool {
+        let key = (
+            x.div_euclid(CHUNK_SIZE_X as i32),
+            z.div_euclid(CHUNK_SIZE_Z as i32),
+        );
+        let Some(arc) = self.chunks.get(&key) else {
+            return false;
+        };
+        let Ok(mut chunk) = arc.lock() else {
+            return false;
+        };
+        chunk.set_inhabited_time(ticks);
+        true
+    }
+
+    /// `ServerChunkCache.tickChunks` : incrémente l'`InhabitedTime` de 1 de
+    /// chaque chunk chargé dont le centre est à moins de 128 blocs du joueur
+    /// (`ChunkMap.playerIsCloseEnoughForSpawning`, spectateurs exclus). Le
+    /// joueur local unique vient de `World::local_player`.
+    fn increment_inhabited_times(&mut self) {
+        let Some(player) = self.local_player.position else {
+            return;
+        };
+        if self.local_player.spectator {
+            return;
+        }
+        let center_cx = (player[0] / CHUNK_SIZE_X as f64).floor() as i32;
+        let center_cz = (player[2] / CHUNK_SIZE_Z as f64).floor() as i32;
+        const SPAWN_RADIUS_CHUNKS: i32 = 9;
+        for cx in (center_cx - SPAWN_RADIUS_CHUNKS)..=(center_cx + SPAWN_RADIUS_CHUNKS) {
+            for cz in (center_cz - SPAWN_RADIUS_CHUNKS)..=(center_cz + SPAWN_RADIUS_CHUNKS) {
+                let dx = (cx * CHUNK_SIZE_X as i32 + 8) as f64 - player[0];
+                let dz = (cz * CHUNK_SIZE_Z as i32 + 8) as f64 - player[2];
+                if dx * dx + dz * dz >= 16384.0 {
+                    continue;
+                }
+                let Some(arc) = self.chunks.get(&(cx, cz)) else {
+                    continue;
+                };
+                if let Ok(mut chunk) = arc.lock() {
+                    chunk.increment_inhabited_time(1);
+                }
+            }
+        }
+    }
+
     /// Phase « random ticks » (Vanilla `ServerLevel.tickChunk`) : renvoie les
     /// chunks dont un bloc a changé. Utilise le PRNG du monde.
     pub fn tick_random(&mut self) -> Vec<ChunkKey> {
@@ -854,7 +918,7 @@ impl World {
         // souvent bien supérieure) à chaque tick. Les clés absentes sont
         // simplement ignorées par le `get` ci-dessous ; le comportement et
         // l'ordre des tirages RNG sont inchangés.
-        let mut keys = std::mem::take(&mut self.tick_keys_scratch);
+        let mut keys = std::mem::take(&mut self.tick_scratch.keys);
         if crop_only {
             keys.clear();
             keys.extend(self.chunks.keys().copied());
@@ -864,8 +928,8 @@ impl World {
         }
         // Scratch réutilisés d'un chunk à l'autre et d'un tick à l'autre
         // (aucune allocation par chunk ni par tick pour ces deux files).
-        let mut world_ticks = std::mem::take(&mut self.random_tick_world_scratch);
-        let mut in_place_changes = std::mem::take(&mut self.random_tick_in_place_scratch);
+        let mut world_ticks = std::mem::take(&mut self.tick_scratch.world_ticks);
+        let mut in_place_changes = std::mem::take(&mut self.tick_scratch.in_place);
         for &key in &keys {
             if !crop_only && !self.chunk_in_simulation_range(key) {
                 continue;
@@ -988,9 +1052,9 @@ impl World {
                 }
             }
         }
-        self.tick_keys_scratch = keys;
-        self.random_tick_world_scratch = world_ticks;
-        self.random_tick_in_place_scratch = in_place_changes;
+        self.tick_scratch.keys = keys;
+        self.tick_scratch.world_ticks = world_ticks;
+        self.tick_scratch.in_place = in_place_changes;
         dirty
     }
 
@@ -1000,7 +1064,7 @@ impl World {
     /// [`World::update_around_player`]). Sans joueur connu, tous les chunks
     /// chargés sont simulés (tests, mondes sans joueur).
     fn chunk_in_simulation_range(&self, key: ChunkKey) -> bool {
-        match self.simulation_center {
+        match self.local_player.simulation_center {
             None => true,
             Some(center) => {
                 (key.0 - center.0).abs() <= self.simulation_distance
@@ -1355,7 +1419,7 @@ mod tests {
             fill_section(&world, key, seed_state, section);
         }
         world.set_random_tick_speed(3);
-        world.simulation_center = Some(key);
+        world.local_player.simulation_center = Some(key);
         world.simulation_distance = 0;
 
         let sections = SECTIONS_PER_CHUNK as u64;
@@ -1410,7 +1474,7 @@ mod tests {
             fill_section(&world, key, seed_state, section);
         }
         world.set_random_tick_speed(3);
-        world.simulation_center = Some(key);
+        world.local_player.simulation_center = Some(key);
         world.simulation_distance = 0;
 
         let (ages_before, _) = age_stats(&world, key);
@@ -1452,7 +1516,7 @@ mod tests {
         fill_section(&world, key, stone, 2);
         fill_section(&world, key, leaves, 20);
         world.set_random_tick_speed(3);
-        world.simulation_center = Some(key);
+        world.local_player.simulation_center = Some(key);
         world.simulation_distance = 0;
 
         let s0 = world.random_tick_samples;
@@ -1515,7 +1579,7 @@ mod tests {
         let almost = state_with(BLOCK_WHEAT, &[("age", "6")]).unwrap();
         fill_section(&world, key, almost, 0);
         world.set_random_tick_speed(3);
-        world.simulation_center = Some(key);
+        world.local_player.simulation_center = Some(key);
         world.simulation_distance = 0;
 
         let mut grew = 0usize;
@@ -1566,7 +1630,7 @@ mod tests {
             fill_section(&world, key, presque, 0);
         }
         world.set_random_tick_speed(3);
-        world.simulation_center = Some((0, 0));
+        world.local_player.simulation_center = Some((0, 0));
         world.simulation_distance = 1;
 
         let mut dirty = Vec::new();
@@ -2030,7 +2094,7 @@ mod tests {
             st = st.saturating_add(97);
         }
         let mut world = World::with_seed(1);
-        world.simulation_center = Some((0, 0));
+        world.local_player.simulation_center = Some((0, 0));
         world.simulation_distance = 8;
         for cx in -8..=8 {
             for cz in -8..=8 {
@@ -2111,7 +2175,7 @@ mod tests {
                     )));
             }
         }
-        world.simulation_center = Some((0, 0));
+        world.local_player.simulation_center = Some((0, 0));
         world.simulation_distance = 8;
         let iterations = 200;
         let mut sum_old = 0usize;
@@ -2225,6 +2289,76 @@ mod tests {
             old / new.max(1e-9)
         );
         assert!(new < old);
+    }
+
+    /// `InhabitedTime` : `World::tick` incrémente de 1 les chunks dont le
+    /// centre est à moins de 128 blocs du joueur ; au-delà (ou sans joueur,
+    /// ou spectateur) aucun changement.
+    #[test]
+    fn inhabited_time_incremente_les_chunks_proches_du_joueur() {
+        data();
+        let mut world = World::with_seed(7);
+        for cx in -10..=10 {
+            for cz in -2..=2 {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        // Joueur au centre du chunk (0, 0) : (8.0, 64.0, 8.0).
+        world.local_player.position = Some([8.0, 64.0, 8.0]);
+        world.local_player.spectator = false;
+        for _ in 0..5 {
+            world.tick();
+        }
+        // Le chunk (0, 0) et ses voisins à moins de 128 blocs : +5.
+        assert_eq!(world.inhabited_time_at(8, 8), 5);
+        assert_eq!(world.inhabited_time_at(8 + 7 * 16, 8), 5, "centre à 112 blocs");
+        // Centre du chunk (8, 0) à 136 blocs : hors portée.
+        assert_eq!(world.inhabited_time_at(8 + 8 * 16, 8), 0);
+        assert_eq!(world.inhabited_time_at(8, 8 + 8 * 16), 0);
+
+        // Spectateur : plus d'incrément.
+        world.local_player.spectator = true;
+        world.tick();
+        assert_eq!(world.inhabited_time_at(8, 8), 5);
+        // Sans joueur : plus d'incrément.
+        world.local_player.spectator = false;
+        world.local_player.position = None;
+        world.tick();
+        assert_eq!(world.inhabited_time_at(8, 8), 5);
+        // Horloge du monde : 7 ticks, l'arrêt du compteur ne l'affecte pas.
+        assert_eq!(world.ticks.now(), 7);
+    }
+
+    /// `InhabitedTime` importé d'un chunk Java est conservé et réécrit à
+    /// l'export Anvil.
+    #[test]
+    fn inhabited_time_java_import_export() {
+        use crate::world::java_chunk::{JavaChunkData, JavaChunkSource};
+        data();
+        let root = mc_anvil::nbt::Tag::Compound(vec![
+            ("DataVersion".into(), mc_anvil::nbt::Tag::Int(3465)),
+            ("xPos".into(), mc_anvil::nbt::Tag::Int(0)),
+            ("zPos".into(), mc_anvil::nbt::Tag::Int(0)),
+            ("yPos".into(), mc_anvil::nbt::Tag::Int(-4)),
+            ("Status".into(), mc_anvil::nbt::Tag::String("minecraft:full".into())),
+            ("InhabitedTime".into(), mc_anvil::nbt::Tag::Long(12_345)),
+            ("sections".into(), mc_anvil::nbt::Tag::List { elem_type: 10, items: vec![] }),
+        ]);
+        let java = JavaChunkData::from_root(&root, JavaChunkSource::default());
+        let mut chunk = crate::world::chunk::Chunk::new(0, 0);
+        chunk.set_java_data(java);
+        assert_eq!(chunk.inhabited_time(), 12_345);
+        let exported = crate::world::java_chunk_export::export_chunk_nbt(
+            &chunk,
+            crate::world::gen::dimension::Dimension::Overworld,
+            42,
+        );
+        assert_eq!(
+            exported.get("InhabitedTime").and_then(mc_anvil::nbt::Tag::as_i64),
+            Some(12_345)
+        );
+        chunk.increment_inhabited_time(7);
+        assert_eq!(chunk.inhabited_time(), 12_352);
     }
 
     /// Mesure reproductible (ignorée) : file de neighbor updates sur un motif

@@ -1699,7 +1699,7 @@ mod tests {
                 .chunks
                 .insert((cx, cz), Arc::new(Mutex::new(chunk)));
         }
-        world.simulation_center = center;
+        world.local_player.simulation_center = center;
         world.simulation_distance = distance;
         world
     }
@@ -1769,7 +1769,7 @@ mod tests {
                     );
                 }
             }
-            world.simulation_center = center;
+            world.local_player.simulation_center = center;
             world.simulation_distance = 8;
             world
         };
@@ -1871,7 +1871,7 @@ pub fn ice_and_snow_tick(
 
     // Chunks « ticking » uniquement (distance de simulation quand un joueur
     // est connu, sinon tous les chunks chargés triés), tampon réutilisé.
-    let mut keys = std::mem::take(&mut world.tick_keys_scratch);
+    let mut keys = std::mem::take(&mut world.tick_scratch.keys);
     crate::world::tick::collect_tick_chunk_keys(world, &mut keys);
     for &key in &keys {
         // Clé du carré de simulation non chargée : ignorée sans tirage RNG,
@@ -1961,7 +1961,7 @@ pub fn ice_and_snow_tick(
             }
         }
     }
-    world.tick_keys_scratch = keys;
+    world.tick_scratch.keys = keys;
     dirty.sort_unstable();
     dirty.dedup();
     dirty

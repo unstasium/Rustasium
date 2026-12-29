@@ -1702,7 +1702,23 @@ impl App {
                 crate::container::set_limited_crafting(
                     self.game_rules.get("doLimitedCrafting") != 0,
                 );
+                let local_player_position = self.player.as_ref().map(|p| {
+                    [
+                        p.position.x as f64,
+                        p.position.y as f64,
+                        p.position.z as f64,
+                    ]
+                });
+                let local_player_alive = !self.dead && !self.player_health.is_dead();
+                let local_player_spectator =
+                    self.game_mode == crate::gamerules::GameMode::Spectator;
                 if let Ok(mut world) = self.world.lock() {
+                    // Conditions du joueur local lues par
+                    // `WardenSpawnTracker.tryWarn` (`world.local_player.tracker`
+                    // est porté et tické par le monde, persisté par l'app).
+                    world.local_player.position = local_player_position;
+                    world.local_player.alive = local_player_alive;
+                    world.local_player.spectator = local_player_spectator;
                     // `randomTickSpeed` (règle de jeu) → random ticks par section 16³.
                     let speed = self.game_rules.get("randomTickSpeed").clamp(0, 4096) as u32;
                     world.set_random_tick_speed(speed);

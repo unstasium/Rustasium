@@ -37,6 +37,9 @@
 //   /damage <target> <amount> [<damageType> [at <location>|by <entity>
 //     [from <cause>]]] (DamageCommand)
 //   /ride <target> mount <vehicle> | /ride <target> dismount (RideCommand)
+//   /warden_spawn_tracker clear | set <warning_level 0..4>
+//     (WardenSpawnTrackerCommand ; tracker du joueur local partagé entre
+//     tous les hurleurs sculk, synchronisé avec le `World` et persisté)
 //   /schedule function <name> <time> [append|replace] ;
 //     /schedule clear <function> (ScheduleCommand)
 //   /reload (ReloadCommand)
@@ -2238,6 +2241,24 @@ fn build() -> CommandDispatcher {
         }
     }
 
+    // /warden_spawn_tracker clear | set <warning_level 0..4>
+    // (WardenSpawnTrackerCommand ; source = joueur local unique).
+    {
+        let n = d.literal(root, "warden_spawn_tracker");
+        let clear = d.literal(n, "clear");
+        d.executes(clear, exec_warden_spawn_tracker);
+        let set = d.literal(n, "set");
+        let level = d.argument(
+            set,
+            "warning_level",
+            ArgumentType::Integer {
+                min: Some(0),
+                max: Some(4),
+            },
+        );
+        d.executes(level, exec_warden_spawn_tracker);
+    }
+
     // /forceload add|remove|query|all (ForceLoadCommand)
     {
         let n = d.literal(root, "forceload");
@@ -3783,6 +3804,54 @@ fn exec_spawnpoint(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSynta
                 dimension,
                 player,
             ],
+        ),
+    );
+    Ok(1)
+}
+
+/// `/warden_spawn_tracker clear|set <warning_level>` (`WardenSpawnTrackerCommand`,
+/// 1.20.1) : cible le joueur local (`getPlayerOrException`), remet à zéro ou
+/// borne le niveau 0..=4 dans le tracker partagé par les hurleurs sculk.
+fn exec_warden_spawn_tracker(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    if app.player.is_none() {
+        return Err(simple(msg(
+            "argument.entity.notfound.player",
+            "No player was found",
+        )));
+    }
+    let player_name = app.player_name.clone();
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple(
+            "command.failed",
+        ));
+    };
+    if ctx.last_node_name == "clear" {
+        world.local_player.tracker.reset();
+        success(
+            ctx,
+            fmt_msg(
+                "commands.warden_spawn_tracker.clear.success.single",
+                "Reset spawn tracker for %s",
+                &[player_name],
+            ),
+        );
+        return Ok(1);
+    }
+    let level = match ctx.args.get("warning_level") {
+        Some(crate::command::types::ArgValue::Int(v)) => *v,
+        _ => 0,
+    }
+    .clamp(0, crate::world::block_entity::sculk_shrieker::MAX_WARNING_LEVEL);
+    world.local_player.tracker.set_warning_level(level);
+    success(
+        ctx,
+        fmt_msg(
+            "commands.warden_spawn_tracker.set.success.single",
+            "Set spawn tracker warning level to %s for %s",
+            &[level.to_string(), player_name],
         ),
     );
     Ok(1)
@@ -20749,6 +20818,38 @@ mod tests {
                 "peaceful".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn warden_spawn_tracker_clear_set_et_bornes() {
+        let mut app = test_app();
+        // `/set 2` : niveau 2 synchronisé dans le monde immédiatement.
+        let lines = run_command(&mut app, "/warden_spawn_tracker set 2");
+        assert_eq!(
+            text(&lines),
+            "Set spawn tracker warning level to 2 for Player"
+        );
+        assert_eq!(
+            app.world.lock().unwrap().local_player.tracker.warning_level,
+            2
+        );
+        // Hors bornes 0..=4 : erreur de syntaxe Brigadier, état inchangé.
+        let (count, lines) = run_command_outcome(&mut app, "/warden_spawn_tracker set 5");
+        assert_eq!(count, 0);
+        assert!(!lines.is_empty());
+        assert_eq!(
+            app.world.lock().unwrap().local_player.tracker.warning_level,
+            2
+        );
+        let lines = run_command(&mut app, "/warden_spawn_tracker clear");
+        assert_eq!(text(&lines), "Reset spawn tracker for Player");
+        assert_eq!(
+            app.world.lock().unwrap().local_player.tracker,
+            Default::default()
+        );
+        // Suggestions des deux branches et de l'argument.
+        let (_start, candidates) = suggestions_for_input("/warden_spawn_tracker ");
+        assert_eq!(candidates, vec!["clear".to_string(), "set".to_string()]);
     }
 
     #[test]

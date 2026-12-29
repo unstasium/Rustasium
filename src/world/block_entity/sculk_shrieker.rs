@@ -10,7 +10,11 @@
 //     et `playWardenReplySound` ;
 //   · `net.minecraft.world.entity.monster.warden.WardenSpawnTracker` :
 //     `warning_level`, cooldown 200 ticks, décroissance après 12000 ticks,
-//     `MAX_WARNING_LEVEL = 4`.
+//     `MAX_WARNING_LEVEL = 4` ; le tracker est porté **par le joueur**
+//     (`World::local_player.tracker`, persisté dans `player.json` + NBT Java
+//     `playerdata`), pas par le hurleur :
+//     plusieurs hurleurs partagent donc le même niveau d'avertissement et le
+//     même cooldown, comme Vanilla.
 //
 // Dans `tryRespond`, Vanilla applique aussi
 // `Warden.applyDarknessAround(level, center, null, 40)` (Darkness 260 ticks,
@@ -19,12 +23,16 @@
 // demande dans `pending_sculk_shrieker_darkness` ; l'app (`app/frame.rs`)
 // l'applique au joueur (le `World` ne possède pas les effets du joueur).
 //
-// Écarts documentés (le moteur n'a ni entité joueur persistante ni entité
-// Warden dans le `World`) :
-//   · `WardenSpawnTracker.tryWarn` est porté par chaque hurleur (le Vanilla le
-//     stocke sur le joueur) : sur une session locale à un joueur le résultat
-//     est identique ; `hasNearbyWarden` consulte `World::warden_boxes`,
-//     boîtes des Wardens vivants publiées par l'app avant le tick du monde ;
+// Écarts documentés (le moteur n'a pas d'entité Warden dans le `World`) :
+//   · `WardenSpawnTracker.tryWarn` est porté pour le **joueur local unique**
+//     (`World::local_player` : `position`/`alive`/`spectator` publiés par
+//     l'app avant le tick du monde) : source de la vibration = joueur local,
+//     liste des joueurs proches à 16 blocs réduite à ce joueur.
+//     `hasNearbyWarden` consulte `World::warden_boxes`, boîtes des Wardens
+//     vivants publiées par l'app avant le tick du monde ;
+//   · `WardenSpawnTracker.tick` est avancé une fois par tick du monde
+//     (`world::tick`, dans `tick_world`), pas une fois par hurleur
+//     (`World::local_player.tracker`) ;
 //   · `trySummonWarden` effectue exactement la recherche `SpawnUtil` (20
 //     essais, ±5 XZ, ±6 Y, `ON_TOP_OF_COLLIDER`) et publie la position dans
 //     `World::pending_warden_spawns` ; la création du `Mob` Warden est faite
@@ -77,21 +85,15 @@ pub const KEY_TICKS_SINCE_LAST_WARNING: &str = "ticks_since_last_warning";
 pub const KEY_SHRIEKING_TICKS: &str = "shrieking_ticks";
 
 /// `WardenSpawnTracker` (champs et bornes Vanilla).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Sérialisé dans `player.json` (`warden_spawn_tracker`) et dans le compound
+/// NBT Java `warden_spawn_tracker` (`ServerPlayer.addAdditionalSaveData`).
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(default)]
 pub struct WardenSpawnTracker {
     pub ticks_since_last_warning: i32,
     pub warning_level: i32,
     pub cooldown_ticks: i32,
-}
-
-impl Default for WardenSpawnTracker {
-    fn default() -> Self {
-        Self {
-            ticks_since_last_warning: 0,
-            warning_level: 0,
-            cooldown_ticks: 0,
-        }
-    }
 }
 
 impl WardenSpawnTracker {
@@ -142,15 +144,50 @@ impl WardenSpawnTracker {
     pub fn set_warning_level(&mut self, level: i32) {
         self.warning_level = level.clamp(0, MAX_WARNING_LEVEL);
     }
+
+    /// Encodage NBT Java (`WardenSpawnTracker.CODEC` :
+    /// `ticks_since_last_warning`, `warning_level`, `cooldown_ticks`).
+    pub fn to_java_tag(&self) -> mc_anvil::nbt::Tag {
+        use mc_anvil::nbt::Tag;
+        Tag::Compound(vec![
+            (
+                KEY_TICKS_SINCE_LAST_WARNING.to_string(),
+                Tag::Int(self.ticks_since_last_warning.max(0)),
+            ),
+            (
+                KEY_WARNING_LEVEL.to_string(),
+                Tag::Int(self.warning_level.clamp(0, MAX_WARNING_LEVEL)),
+            ),
+            (
+                KEY_COOLDOWN_TICKS.to_string(),
+                Tag::Int(self.cooldown_ticks.max(0)),
+            ),
+        ])
+    }
+
+    /// Décodage NBT Java (`WardenSpawnTracker.CODEC` ; champs absents = 0,
+    /// entiers négatifs refusés par `ExtraCodecs.NON_NEGATIVE_INT` → 0).
+    pub fn from_java_tag(tag: &mc_anvil::nbt::Tag) -> Self {
+        let get = |key: &str| {
+            tag.get(key)
+                .and_then(mc_anvil::nbt::Tag::as_i32)
+                .unwrap_or(0)
+                .max(0)
+        };
+        Self::new(
+            get(KEY_TICKS_SINCE_LAST_WARNING),
+            get(KEY_WARNING_LEVEL),
+            get(KEY_COOLDOWN_TICKS),
+        )
+    }
 }
 
 /// État d'un hurleur (partie `SculkShriekerBlockEntity` + `VibrationSystem.Data`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SculkShriekerState {
-    /// Miroir de `SculkShriekerBlockEntity.warningLevel`.
+    /// Miroir de `SculkShriekerBlockEntity.warningLevel` (rempli par
+    /// `tryToWarn`, remis à 0 par `tryShriek`).
     pub warning_level: i32,
-    /// Horloge du tracker (cooldown + décroissance).
-    pub tracker: WardenSpawnTracker,
     /// Ticks restants de `shrieking=true` (`SHRIEKING_TICKS`).
     pub shrieking_ticks: i32,
     /// Vibration en cours de trajet (`Data.currentVibration`).
@@ -165,7 +202,6 @@ impl Default for SculkShriekerState {
     fn default() -> Self {
         Self {
             warning_level: 0,
-            tracker: WardenSpawnTracker::default(),
             shrieking_ticks: 0,
             vibration: None,
             selector: VibrationSelector::new(),
@@ -334,6 +370,9 @@ pub fn tick_world(world: &mut World) -> Vec<ChunkKey> {
     positions.sort_unstable();
     positions.dedup();
     let now = world.ticks.now();
+    // `ServerPlayer.tick` → `wardenSpawnTracker.tick()` : une fois par tick
+    // du monde et par joueur, indépendamment du nombre de hurleurs.
+    world.local_player.tracker.tick();
 
     for pos in positions {
         let cx = pos.0.div_euclid(CHUNK_SIZE_X as i32);
@@ -349,8 +388,6 @@ pub fn tick_world(world: &mut World) -> Vec<ChunkKey> {
         }
         let (mut st, registered) = adopt_state(world, pos);
         let before = st.clone();
-        st.tracker.tick();
-        st.warning_level = st.tracker.warning_level;
 
         // `SculkShriekerBlock.tick` : fin des 90 ticks de hurlement.
         if st.shrieking_ticks > 0 {
@@ -463,19 +500,41 @@ pub fn has_nearby_warden(world: &World, pos: Pos) -> bool {
     })
 }
 
-/// `SculkShriekerBlockEntity.tryToWarn` : incrémente le tracker si possible
-/// (`WardenSpawnTracker.tryWarn` : vide si un Warden est à moins de 24 blocs
-/// du centre ou si le cooldown court).
-fn try_to_warn(world: &mut World, pos: Pos, st: &mut SculkShriekerState) -> bool {
+/// `WardenSpawnTracker.tryWarn` pour le joueur local unique :
+///   · `hasNearbyWarden` (cube 48 autour du bloc) → vide ;
+///   · joueurs proches = joueur local (source de la vibration) s'il est vivant
+///     et non spectateur ; l'absence de joueur (ou spectateur/mort) → vide ;
+///   · si le tracker du joueur local est en cooldown → vide ;
+///   · sinon `increaseWarningLevel()` puis `copyData` (même joueur) et renvoie
+///     le nouveau niveau.
+pub fn try_warn(world: &mut World, pos: Pos) -> Option<i32> {
     if has_nearby_warden(world, pos) {
-        return false;
+        return None;
     }
-    if st.tracker.on_cooldown() {
-        return false;
+    if world.local_player.position.is_none()
+        || !world.local_player.alive
+        || world.local_player.spectator
+    {
+        return None;
     }
-    st.tracker.increase_warning_level();
-    st.warning_level = st.tracker.warning_level;
-    true
+    if world.local_player.tracker.on_cooldown() {
+        return None;
+    }
+    world.local_player.tracker.increase_warning_level();
+    Some(world.local_player.tracker.warning_level)
+}
+
+/// `SculkShriekerBlockEntity.tryToWarn` : incrémente le tracker du joueur si
+/// possible et reporte le niveau dans `SculkShriekerState::warning_level`
+/// (comme `OptionalInt.ifPresent` en Java).
+fn try_to_warn(world: &mut World, pos: Pos, st: &mut SculkShriekerState) -> bool {
+    match try_warn(world, pos) {
+        Some(level) => {
+            st.warning_level = level;
+            true
+        }
+        None => false,
+    }
 }
 
 /// `SculkShriekerBlockEntity.shriek` : `shrieking=true`, tick planifié à 90,
@@ -658,18 +717,13 @@ fn next_f32(world: &mut World) -> f32 {
 // ─────────────────────── Persistance / intégration ─────────────────────────
 
 impl SculkShriekerState {
-    /// Champs persistés (`block_entities.json`). `warning_level` et
-    /// `listener` sont les clés NBT Vanilla.
+    /// Champs persistés (`block_entities.json`). `warning_level` est la clé
+    /// NBT Vanilla du hurleur (`saveAdditional`) ; le tracker de cooldown et
+    /// de décroissance vit sur le joueur (`World::local_player.tracker`). Les clés
+    /// `cooldown_ticks`/`ticks_since_last_warning` d'anciennes sauvegardes
+    /// sont ignorées à la lecture (elles n'étaient pas Vanilla).
     pub fn save_data(&self, data: &mut std::collections::HashMap<String, i64>) {
         data.insert(KEY_WARNING_LEVEL.to_string(), self.warning_level as i64);
-        data.insert(
-            KEY_COOLDOWN_TICKS.to_string(),
-            self.tracker.cooldown_ticks as i64,
-        );
-        data.insert(
-            KEY_TICKS_SINCE_LAST_WARNING.to_string(),
-            self.tracker.ticks_since_last_warning as i64,
-        );
         data.insert(
             KEY_SHRIEKING_TICKS.to_string(),
             self.shrieking_ticks as i64,
@@ -680,11 +734,6 @@ impl SculkShriekerState {
         let get = |key: &str| data.get(key).copied().unwrap_or(0) as i32;
         let mut st = SculkShriekerState::default();
         st.warning_level = get(KEY_WARNING_LEVEL).clamp(0, MAX_WARNING_LEVEL);
-        st.tracker = WardenSpawnTracker::new(
-            get(KEY_TICKS_SINCE_LAST_WARNING),
-            st.warning_level,
-            get(KEY_COOLDOWN_TICKS),
-        );
         st.shrieking_ticks = get(KEY_SHRIEKING_TICKS).max(0).min(SHRIEKING_TICKS);
         st
     }
@@ -762,6 +811,11 @@ mod tests {
                 world.get_or_create_chunk(cx, cz);
             }
         }
+        // Joueur local présent près des hurleurs des tests : sans joueur
+        // vivant non spectateur, `WardenSpawnTracker.tryWarn` reste vide.
+        world.local_player.position = Some([4.5, 100.0, 4.5]);
+        world.local_player.alive = true;
+        world.local_player.spectator = false;
         world
     }
 
@@ -944,7 +998,113 @@ mod tests {
         world.set_state_world(4, 100, 4, state);
         try_shriek(&mut world, pos, &mut st);
         assert_eq!(st.warning_level, 0, "tryShriek remet warningLevel à 0");
-        assert!(st.tracker.on_cooldown());
+        assert!(world.local_player.tracker.on_cooldown());
+    }
+
+    /// Le tracker appartient **au joueur** (pas au hurleur) : deux hurleurs
+    /// distincts partagent niveau d'avertissement et cooldown, comme
+    /// `ServerPlayer.getWardenSpawnTracker()` en Vanilla.
+    #[test]
+    fn deux_hurleurs_partagent_le_tracker_du_joueur() {
+        let mut world = test_world();
+        let a = (4, 100, 4);
+        let b = (20, 100, 4);
+        set_floor(&mut world, 4, 99, 4);
+        set_floor(&mut world, 20, 99, 4);
+        assert!(install(&mut world, a, true));
+        assert!(install(&mut world, b, true));
+
+        let mut st_a = SculkShriekerState::default();
+        try_shriek(&mut world, a, &mut st_a);
+        assert_eq!(st_a.warning_level, 1);
+        assert_eq!(world.local_player.tracker.warning_level, 1);
+        assert_eq!(
+            world.local_player.tracker.cooldown_ticks,
+            WARNING_LEVEL_INCREASE_COOLDOWN
+        );
+
+        // Cooldown partagé : le second hurleur ne peut pas avertir.
+        let mut st_b = SculkShriekerState::default();
+        try_shriek(&mut world, b, &mut st_b);
+        assert_eq!(st_b.warning_level, 0);
+        assert!(!is_shrieking(world.get_state_world(b.0, b.1, b.2)));
+
+        // Cooldown écoulé : le second hurleur reprend au niveau 2.
+        world.local_player.tracker.cooldown_ticks = 0;
+        try_shriek(&mut world, b, &mut st_b);
+        assert_eq!(st_b.warning_level, 2);
+        assert_eq!(world.local_player.tracker.warning_level, 2);
+    }
+
+    /// `tryWarn` exige un joueur vivant non spectateur ; sans joueur publié
+    /// (ou mort/spectateur), aucun avertissement ni hurlement.
+    #[test]
+    fn try_warn_exige_un_joueur_vivant_non_spectateur() {
+        for (position, alive, spectator) in [
+            (None, true, false),
+            (Some([4.5, 100.0, 4.5]), false, false),
+            (Some([4.5, 100.0, 4.5]), true, true),
+        ] {
+            let mut world = test_world();
+            let pos = (4, 100, 4);
+            assert!(install(&mut world, pos, true));
+            world.local_player.position = position;
+            world.local_player.alive = alive;
+            world.local_player.spectator = spectator;
+            let mut st = SculkShriekerState::default();
+            assert_eq!(try_warn(&mut world, pos), None);
+            assert!(!try_to_warn(&mut world, pos, &mut st));
+            try_shriek(&mut world, pos, &mut st);
+            assert_eq!(st.warning_level, 0);
+            assert!(!is_shrieking(world.get_state_world(4, 100, 4)));
+        }
+    }
+
+    /// `WardenSpawnTracker.tick` avance une fois par tick du monde, pas une
+    /// fois par hurleur ; la décroissance à 12000 ticks s'applique aussi.
+    #[test]
+    fn tick_world_avance_le_tracker_une_fois_par_tick() {
+        let mut world = test_world();
+        for pos in [(4, 100, 4), (20, 100, 4)] {
+            assert!(install(&mut world, pos, true));
+        }
+        world.local_player.tracker = WardenSpawnTracker::new(0, 1, 5);
+        tick_world(&mut world);
+        assert_eq!(world.local_player.tracker.cooldown_ticks, 4, "un seul décrément");
+        assert_eq!(world.local_player.tracker.ticks_since_last_warning, 1);
+
+        world.local_player.tracker = WardenSpawnTracker::new(
+            DECREASE_WARNING_LEVEL_EVERY_INTERVAL,
+            3,
+            0,
+        );
+        tick_world(&mut world);
+        assert_eq!(world.local_player.tracker.warning_level, 2);
+        assert_eq!(world.local_player.tracker.ticks_since_last_warning, 0);
+    }
+
+    /// `WardenSpawnTracker.CODEC` Java : aller-retour du compound NBT,
+    /// champs absents = 0, entiers négatifs ramenés à 0.
+    #[test]
+    fn warden_tracker_nbt_java_aller_retour() {
+        use mc_anvil::nbt::Tag;
+        let tracker = WardenSpawnTracker::new(120, 3, 77);
+        let tag = tracker.to_java_tag();
+        assert_eq!(tag.get("ticks_since_last_warning"), Some(&Tag::Int(120)));
+        assert_eq!(tag.get("warning_level"), Some(&Tag::Int(3)));
+        assert_eq!(tag.get("cooldown_ticks"), Some(&Tag::Int(77)));
+        assert_eq!(WardenSpawnTracker::from_java_tag(&tag), tracker);
+
+        let empty = Tag::Compound(Vec::new());
+        assert_eq!(WardenSpawnTracker::from_java_tag(&empty), WardenSpawnTracker::default());
+        let mut negative = Tag::Compound(Vec::new());
+        negative.set("ticks_since_last_warning", Tag::Int(-5));
+        negative.set("warning_level", Tag::Int(99));
+        negative.set("cooldown_ticks", Tag::Int(-2));
+        let parsed = WardenSpawnTracker::from_java_tag(&negative);
+        assert_eq!(parsed.ticks_since_last_warning, 0);
+        assert_eq!(parsed.warning_level, MAX_WARNING_LEVEL);
+        assert_eq!(parsed.cooldown_ticks, 0);
     }
 
     #[test]
@@ -1028,16 +1188,17 @@ mod tests {
         assert_eq!(st.warning_level, 1);
     }
 
-    /// La sérialisation conserve `warning_level`, le cooldown et le compteur.
+    /// La sérialisation conserve `warning_level` et `shrieking_ticks` ; le
+    /// cooldown et le compteur de ticks sont portés par le joueur.
     #[test]
     fn sentinel_state_round_trips_through_saved_entry() {
         use crate::world::block_entity::{self, BlockEntity, BlockEntityKind};
         let mut data = std::collections::HashMap::new();
         let mut st = SculkShriekerState::default();
         st.warning_level = 3;
-        st.tracker = WardenSpawnTracker::new(120, 3, 77);
         st.shrieking_ticks = 42;
         st.save_data(&mut data);
+        assert!(!data.contains_key(KEY_COOLDOWN_TICKS), "tracker sur le joueur");
         let saved = crate::saves::SavedBlockEntity {
             pos: [4, 100, 4],
             kind: "sculk_shrieker".to_string(),
@@ -1053,8 +1214,6 @@ mod tests {
         };
         assert!(BlockEntityKind::from_name("sculk_shrieker").is_some());
         assert_eq!(back.warning_level, 3);
-        assert_eq!(back.tracker.cooldown_ticks, 77);
-        assert_eq!(back.tracker.ticks_since_last_warning, 120);
         assert_eq!(back.shrieking_ticks, 42);
     }
 

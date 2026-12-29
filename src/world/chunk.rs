@@ -367,6 +367,12 @@ pub struct Chunk {
     pub chunk_x: i32,
     pub chunk_z: i32,
 
+    /// `ChunkAccess.inhabitedTime` : ticks passés avec un joueur à portée
+    /// d'apparition (< 128 blocs du centre du chunk). Alimente
+    /// `Level.getCurrentDifficultyAt` (`DifficultyInstance`) et la clé NBT
+    /// `InhabitedTime` (export Anvil). Importé depuis le NBT Java.
+    inhabited_time: i64,
+
     /// Indique si le mesh doit être régénéré
     pub dirty: bool,
 
@@ -439,6 +445,7 @@ impl Chunk {
             light_stale: false,
             chunk_x,
             chunk_z,
+            inhabited_time: 0,
             dirty: true,
             java: None,
             cauldron_cache: None,
@@ -581,6 +588,7 @@ impl Chunk {
                 light_stale: false,
                 chunk_x,
                 chunk_z,
+                inhabited_time: 0,
                 dirty: true,
                 java: None,
                 cauldron_cache: None,
@@ -812,9 +820,29 @@ impl Chunk {
         self.java.as_deref()
     }
 
-    /// Attache les données brutes d'un chunk Java importé.
+    /// Attache les données brutes d'un chunk Java importé (et reprend son
+    /// `InhabitedTime` comme `ChunkSerializer.read`).
     pub fn set_java_data(&mut self, data: crate::world::java_chunk::JavaChunkData) {
+        self.inhabited_time = data.inhabited_time;
         self.java = Some(Box::new(data));
+    }
+
+    /// `ChunkAccess.getInhabitedTime()` (ticks).
+    #[inline]
+    pub fn inhabited_time(&self) -> i64 {
+        self.inhabited_time
+    }
+
+    /// `ChunkAccess.setInhabitedTime(long)`.
+    #[inline]
+    pub fn set_inhabited_time(&mut self, ticks: i64) {
+        self.inhabited_time = ticks;
+    }
+
+    /// `ChunkAccess.incrementInhabitedTime(long)`.
+    #[inline]
+    pub fn increment_inhabited_time(&mut self, delta: i64) {
+        self.inhabited_time = self.inhabited_time.saturating_add(delta);
     }
 
     /// Convertit coordonnées locales (0-15, 0-383, 0-15) en index linéaire

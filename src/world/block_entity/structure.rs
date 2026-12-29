@@ -2002,7 +2002,6 @@ pub fn block_entity_from_nbt(pos: Pos, tag: &AnvilTag, block_id: u16) -> Option<
             let mut state = super::sculk_shrieker::SculkShriekerState::default();
             state.warning_level = int_field(tag, "warning_level", 0)
                 .clamp(0, super::sculk_shrieker::MAX_WARNING_LEVEL);
-            state.tracker.warning_level = state.warning_level;
             BlockEntity::SculkShrieker(state)
         }
         "minecraft:chiseled_bookshelf" => {

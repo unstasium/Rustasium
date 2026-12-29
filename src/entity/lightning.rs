@@ -53,7 +53,7 @@
 // tirage `nextDouble() < difficulté × 0,01` + sol non-paratonnerre, éclair
 // `visualOnly` et cheval `SkeletonTrap`) est câblé dans
 // `app::mobs::tick_lightning` (tirage `rand01` f32, difficulté locale
-// `difficulty_instance` avec `inhabited_time = 0`).
+// `difficulty_instance` avec l'`InhabitedTime` du chunk du joueur).
 
 use cgmath::Vector3;
 

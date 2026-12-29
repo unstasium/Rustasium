@@ -187,6 +187,10 @@ pub struct PlayerEdit {
     pub shoulder_left: Option<Tag>,
     /// `ShoulderEntityRight` : même convention.
     pub shoulder_right: Option<Tag>,
+    /// `warden_spawn_tracker` (`WardenSpawnTracker.CODEC` : compound
+    /// `ticks_since_last_warning`/`warning_level`/`cooldown_ticks`) ; `None`
+    /// conserve le NBT d'origine.
+    pub warden_spawn_tracker: Option<Tag>,
     /// `LastDeathLocation` (`GlobalPos` : dimension + bloc en coordonnées
     /// **Java**) ; `None` conserve le NBT d'origine.
     pub last_death_location: Option<(String, [i32; 3])>,
@@ -1252,6 +1256,11 @@ fn patch_player_tag(player: &mut Tag, edit: &PlayerEdit) -> bool {
             },
         );
     }
+    if let Some(tag) = &edit.warden_spawn_tracker {
+        if tag.as_compound().is_some() {
+            player.set("warden_spawn_tracker", tag.clone());
+        }
+    }
     if let Some((dimension, pos)) = &edit.last_death_location {
         player.set(
             "LastDeathLocation",
@@ -2173,6 +2182,7 @@ mod tests {
                     dimension: None,
                     shoulder_left: None,
                     shoulder_right: None,
+                    warden_spawn_tracker: None,
                     last_death_location: None,
                 }),
             )
@@ -2239,6 +2249,7 @@ mod tests {
             dimension: Some("minecraft:the_nether".into()),
             shoulder_left: None,
             shoulder_right: None,
+            warden_spawn_tracker: None,
             last_death_location: None,
         };
         world
@@ -2380,6 +2391,7 @@ mod tests {
                     dimension: Some("minecraft:the_nether".into()),
                     shoulder_left: None,
                     shoulder_right: None,
+                    warden_spawn_tracker: None,
                     last_death_location: None,
                 }),
             )
@@ -2905,6 +2917,7 @@ mod tests {
             dimension: Some("minecraft:overworld".into()),
             shoulder_left: None,
             shoulder_right: None,
+            warden_spawn_tracker: None,
             last_death_location: None,
         }
     }
@@ -3524,6 +3537,50 @@ mod tests {
 
         fs::remove_dir_all(&dir).ok();
     }
+    /// `warden_spawn_tracker` : le compound `WardenSpawnTracker.CODEC` est
+    /// remplacé quand fourni, conservé quand `None`.
+    #[test]
+    fn patch_player_warden_spawn_tracker_tag() {
+        let mut player = Tag::Compound(vec![
+            ("Pos".into(), Tag::List { elem_type: 6, items: vec![] }),
+            (
+                "warden_spawn_tracker".into(),
+                Tag::Compound(vec![("warning_level".into(), Tag::Int(1))]),
+            ),
+        ]);
+        let mut edit = sample_player_edit();
+        edit.warden_spawn_tracker = Some(Tag::Compound(vec![
+            ("ticks_since_last_warning".into(), Tag::Int(120)),
+            ("warning_level".into(), Tag::Int(3)),
+            ("cooldown_ticks".into(), Tag::Int(77)),
+        ]));
+        assert!(patch_player_tag(&mut player, &edit));
+        let tag = player.get("warden_spawn_tracker").expect("clé écrite");
+        assert_eq!(
+            tag.get("warning_level").and_then(Tag::as_i32),
+            Some(3)
+        );
+        assert_eq!(
+            tag.get("ticks_since_last_warning").and_then(Tag::as_i32),
+            Some(120)
+        );
+        assert_eq!(tag.get("cooldown_ticks").and_then(Tag::as_i32), Some(77));
+
+        let mut keep = Tag::Compound(vec![(
+            "warden_spawn_tracker".into(),
+            Tag::Compound(vec![("warning_level".into(), Tag::Int(2))]),
+        )]);
+        let mut no_change = sample_player_edit();
+        no_change.warden_spawn_tracker = None;
+        assert!(patch_player_tag(&mut keep, &no_change));
+        assert_eq!(
+            keep.get("warden_spawn_tracker")
+                .and_then(|t| t.get("warning_level"))
+                .and_then(Tag::as_i32),
+            Some(2)
+        );
+    }
+
     /// `ShoulderEntityLeft`/`Right` : compound remplacé, compound vide retiré,
     /// `None` conserve le NBT d'origine.
     #[test]

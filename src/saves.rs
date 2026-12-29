@@ -5610,6 +5610,11 @@ pub struct PlayerSave {
     /// Perroquet sur l'épaule droite (`ShoulderEntityRight`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shoulder_right: Option<crate::entity::shoulder::SavedShoulderParrot>,
+    /// `ServerPlayer.wardenSpawnTracker` (`ticks_since_last_warning`,
+    /// `warning_level`, `cooldown_ticks`) : partagé entre tous les hurleurs
+    /// sculk, persisté aussi en NBT Java `warden_spawn_tracker`.
+    pub warden_spawn_tracker:
+        crate::world::block_entity::sculk_shrieker::WardenSpawnTracker,
     /// `Player.LastDeathLocation` (`GlobalPos` : dimension + bloc, y moteur).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_death_location: Option<SavedGlobalPos>,
@@ -5631,6 +5636,7 @@ impl Default for PlayerSave {
             attributes_nbt: None,
             shoulder_left: None,
             shoulder_right: None,
+            warden_spawn_tracker: Default::default(),
             last_death_location: None,
             inventory: SavedInventory::default(),
         }
@@ -8598,6 +8604,9 @@ mod tests {
                 custom_name: Some("Poli".into()),
             }),
             shoulder_right: None,
+            warden_spawn_tracker: crate::world::block_entity::sculk_shrieker::WardenSpawnTracker::new(
+                120, 3, 77,
+            ),
             last_death_location: None,
             effects_nbt: Some(effects_hex),
             inventory: SavedInventory {
@@ -8629,6 +8638,10 @@ mod tests {
         assert_eq!(empty.food.food_level, crate::entity::hunger::MAX_FOOD);
         assert_eq!(empty.food.saturation, crate::entity::hunger::START_SATURATION);
         assert_eq!(empty.experience, SavedExperience::default());
+        assert_eq!(
+            empty.warden_spawn_tracker,
+            crate::world::block_entity::sculk_shrieker::WardenSpawnTracker::default()
+        );
         assert!(empty.inventory.slots.is_empty());
         assert!(empty.effects_nbt.is_none());
 

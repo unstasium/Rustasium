@@ -816,7 +816,7 @@ impl App {
                         let by = p.position.y.floor() as i32;
                         let bz = p.position.z.floor() as i32;
                         let dbg = renderer.debug_stats();
-                        let (light, biome, target, dimension) =
+                        let (light, biome, target, dimension, inhabited_time) =
                             match self.world.lock() {
                                 Ok(world) => {
                                     let light = world.get_light_world(bx, by, bz);
@@ -839,9 +839,15 @@ impl App {
                                         )
                                         .map(crate::world::gen::biome_key)
                                         .unwrap_or("unknown");
-                                    (light, biome, target, world.dimension.key())
+                                    (
+                                        light,
+                                        biome,
+                                        target,
+                                        world.dimension.key(),
+                                        world.inhabited_time_at(bx, bz),
+                                    )
                                 }
-                                Err(_) => (0, "unknown", None, "minecraft:overworld"),
+                                Err(_) => (0, "unknown", None, "minecraft:overworld", 0),
                             };
                         let sky = crate::world::chunk::light::sky_light_of(light) as i32;
                         let block_light =
@@ -853,7 +859,7 @@ impl App {
                         let (effective, special) = menu::difficulty_instance(
                             self.worlds.difficulty as i32,
                             self.world_time,
-                            0,
+                            inhabited_time,
                             moon,
                         );
                         let lines = menu::debug_game_information(&menu::DebugGameInfo {
