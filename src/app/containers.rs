@@ -906,7 +906,34 @@ impl App {
             .map(str::to_string);
         let player_luck = self.player_luck();
         let mut rng = self.rng;
-        let unpacked = state.unpack_loot_with_luck_at(Some(key), player_luck, &mut rng);
+        let explore_world = self
+            .world
+            .lock()
+            .ok()
+            .map(|w| (w.generator.seed(), w.dimension));
+        let resolve_map = |decoration: &str,
+                           zoom: u8,
+                           _radius: i32,
+                           _skip: bool|
+         -> Option<i32> {
+            let (seed, dimension) = explore_world?;
+            let kind = crate::world::map::MapDecorationType::by_name(decoration)
+                .unwrap_or(crate::world::map::MapDecorationType::Mansion);
+            crate::world::map::create_exploration_map(
+                kind,
+                zoom,
+                (pos.0, pos.1, pos.2),
+                seed,
+                dimension,
+            )
+            .map(|target| target.map_id)
+        };
+        let unpacked = state.unpack_loot_with_luck_at_resolved(
+            Some(key),
+            player_luck,
+            &mut rng,
+            Some(&resolve_map),
+        );
         self.rng = rng;
         if unpacked {
             if let Some(table) = loot_table {
@@ -1030,7 +1057,34 @@ impl App {
             .map(str::to_string);
         let player_luck = self.player_luck();
         let mut rng = self.rng;
-        let unpacked = state.unpack_loot_with_luck_at(Some(pos), player_luck, &mut rng);
+        let explore_world = self
+            .world
+            .lock()
+            .ok()
+            .map(|w| (w.generator.seed(), w.dimension));
+        let resolve_map = |decoration: &str,
+                           zoom: u8,
+                           _radius: i32,
+                           _skip: bool|
+         -> Option<i32> {
+            let (seed, dimension) = explore_world?;
+            let kind = crate::world::map::MapDecorationType::by_name(decoration)
+                .unwrap_or(crate::world::map::MapDecorationType::Mansion);
+            crate::world::map::create_exploration_map(
+                kind,
+                zoom,
+                (pos.0, pos.1, pos.2),
+                seed,
+                dimension,
+            )
+            .map(|target| target.map_id)
+        };
+        let unpacked = state.unpack_loot_with_luck_at_resolved(
+            Some(pos),
+            player_luck,
+            &mut rng,
+            Some(&resolve_map),
+        );
         self.rng = rng;
         if unpacked {
             if let Some(table) = loot_table {
@@ -1118,7 +1172,34 @@ impl App {
             .map(str::to_string);
         let player_luck = self.player_luck();
         let mut rng = self.rng;
-        let unpacked = state.unpack_loot_with_luck_at(Some(pos), player_luck, &mut rng);
+        let explore_world = self
+            .world
+            .lock()
+            .ok()
+            .map(|w| (w.generator.seed(), w.dimension));
+        let resolve_map = |decoration: &str,
+                           zoom: u8,
+                           _radius: i32,
+                           _skip: bool|
+         -> Option<i32> {
+            let (seed, dimension) = explore_world?;
+            let kind = crate::world::map::MapDecorationType::by_name(decoration)
+                .unwrap_or(crate::world::map::MapDecorationType::Mansion);
+            crate::world::map::create_exploration_map(
+                kind,
+                zoom,
+                (pos.0, pos.1, pos.2),
+                seed,
+                dimension,
+            )
+            .map(|target| target.map_id)
+        };
+        let unpacked = state.unpack_loot_with_luck_at_resolved(
+            Some(pos),
+            player_luck,
+            &mut rng,
+            Some(&resolve_map),
+        );
         self.rng = rng;
         if unpacked {
             if let Some(table) = loot_table {
@@ -1259,7 +1340,34 @@ impl App {
             .map(str::to_string);
         let player_luck = self.player_luck();
         let mut rng = self.rng;
-        let unpacked = state.unpack_loot_with_luck_at(Some(pos), player_luck, &mut rng);
+        let explore_world = self
+            .world
+            .lock()
+            .ok()
+            .map(|w| (w.generator.seed(), w.dimension));
+        let resolve_map = |decoration: &str,
+                           zoom: u8,
+                           _radius: i32,
+                           _skip: bool|
+         -> Option<i32> {
+            let (seed, dimension) = explore_world?;
+            let kind = crate::world::map::MapDecorationType::by_name(decoration)
+                .unwrap_or(crate::world::map::MapDecorationType::Mansion);
+            crate::world::map::create_exploration_map(
+                kind,
+                zoom,
+                (pos.0, pos.1, pos.2),
+                seed,
+                dimension,
+            )
+            .map(|target| target.map_id)
+        };
+        let unpacked = state.unpack_loot_with_luck_at_resolved(
+            Some(pos),
+            player_luck,
+            &mut rng,
+            Some(&resolve_map),
+        );
         self.rng = rng;
         if unpacked {
             if let Some(table) = loot_table {

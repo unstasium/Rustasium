@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Gameplay / butin : cartes d'exploration des coffres d'épave et ruines
+- **`minecraft_data/loot.rs`** : fonction `exploration_map`
+  (`ExplorationMapFunction`) portée : transforme `minecraft:map` en
+  `filled_map` avec `ItemMeta::map_id` quand le contexte fournit un résolveur
+  (`LootContext::with_exploration_map`, câblé par l'ouverture des conteneurs) ;
+  paramètres `decoration`, `zoom`, `search_radius`, `skip_existing_chunks`
+  transmis exactement (`red_x`, zoom 1 des tables `shipwreck_map`/`underwater_ruin`).
+  Écart documenté : pas de `Decorations`/`display.MapColor` sur l'item (la
+  décoration est appliquée directement aux `MapItemSavedData`), destination
+  `#minecraft:on_treasure_maps` (`buried_treasure`) uniquement.
+- **`world/map.rs`** : recherche générique
+  `find_nearest_mapped_structure` (partagée avec les cartes de cartographe),
+  `create_exploration_map` (`MapItem.create` au zoom demandé + aperçu de biomes
+  + décoration `+`), `MapDecorationType::by_name`.
+- **`app/containers.rs`** : ouverture des coffres, tonneaux, boîtes de shulker
+  et distributeurs/goutteurs fournit le résolveur (graine/dimension du monde,
+  origine au bloc) via `unpack_loot_with_luck_at_resolved`.
+- **Tests** : `exploration_map_transforme_la_carte_et_transmet_les_parametres`,
+  `exploration_map_sans_resolveur_laisse_la_carte_vierge`,
+  `world::map::tests::carte_d_exploration_trouve_un_tresor_enterre` ;
+  suites `loot` (23), `world::map::tests` (26 + 1 ignoré) et
+  `app::containers::tests` (102) vertes.
+
 ### Gameplay / butin : fonctions Vanilla complètes et métadonnées des conteneurs
 - **`minecraft_data/loot.rs`** :
   - conditions portées par les **fonctions** (`LootItemConditionalFunction`,

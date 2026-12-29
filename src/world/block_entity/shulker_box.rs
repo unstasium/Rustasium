@@ -629,15 +629,29 @@ impl ShulkerBoxState {
         luck: f32,
         rng: &mut u32,
     ) -> bool {
+        self.unpack_loot_with_luck_at_resolved(pos, luck, rng, None)
+    }
+
+    /// Variante complète : `resolver` résout `exploration_map` (monde + cartes).
+    pub fn unpack_loot_with_luck_at_resolved(
+        &mut self,
+        pos: Option<Pos>,
+        luck: f32,
+        rng: &mut u32,
+        resolver: Option<&crate::minecraft_data::loot::ExplorationMapResolver<'_>>,
+    ) -> bool {
         let Some(index) = self.loot_table.take() else {
             return false;
         };
         if !self.is_empty() {
             return false;
         }
-        let ctx = crate::minecraft_data::loot::LootContext::bare()
+        let mut ctx = crate::minecraft_data::loot::LootContext::bare()
             .with_luck(luck)
             .with_meta_functions();
+        if let Some(resolver) = resolver {
+            ctx = ctx.with_exploration_map(resolver);
+        }
         let drops = crate::minecraft_data::loot::roll_drops_index(index, &ctx, rng);
         let metas = crate::minecraft_data::loot::fill_slots_drops(&mut self.slots, drops);
         if let Some(pos) = pos {

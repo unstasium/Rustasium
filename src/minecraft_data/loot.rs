@@ -29,7 +29,7 @@
 //   (`IntRange`), `apply_bonus`, `set_damage`, `set_name`,
 //   `enchant_randomly`, `enchant_with_levels`, `set_potion`,
 //   `furnace_smelt` (`SmeltItemFunction`), `set_stew_effect`,
-//   `set_instrument`.
+//   `set_instrument`, `exploration_map` (via un résolveur de contexte).
 //
 // ## Approximations documentées
 //
@@ -68,8 +68,15 @@
 //   `goat_horns` (les autres tags instrument sont vides) ;
 // - `furnace_smelt` : recette `smelting` 1.20.1 via
 //   `minecraft_data::recipes::smelting_result` (pile inconnue conservée) ;
+// - `exploration_map` : ne s'applique qu'à `minecraft:map` quand le contexte
+//   fournit un résolveur ([`LootContext::with_exploration_map`], câblé par
+//   l'ouverture des conteneurs avec le monde) ; la structure cible est
+//   `#minecraft:on_treasure_maps` (`buried_treasure`) et la carte produite
+//   devient un `filled_map` avec `ItemMeta::map_id` ; la décoration est déjà
+//   appliquée aux `MapItemSavedData` (pas de `Decorations`/`MapColor` sur
+//   l'item) ;
 // - fonctions non modélisées (`set_nbt`, `copy_name`, `copy_nbt`, `copy_state`,
-//   `set_contents`, `exploration_map`, `fill_player_head`, `set_attributes`,
+//   `set_contents`, `fill_player_head`, `set_attributes`,
 //   `set_banner_pattern`, `set_enchantments`, `set_lore`, `set_container_loot_table`) :
 //   **ignorées** (l'item reste tel quel) ; les drops d'explosion reconstituent
 //   `copy_name`/`copy_nbt`/`set_contents` depuis les états de block entities ;
@@ -256,6 +263,12 @@ impl<'a> HeldTool<'a> {
 /// `looting` : niveau de `Enchantments.MOB_LOOTING` du tueur joueur
 /// (`EnchantmentHelper.getMobLooting`), 0 sans Looting. N'est lu que par les
 /// tables d'entités, quand le tueur est le joueur.
+/// Résolveur d'`exploration_map` fourni par l'appelant qui a le monde et le
+/// registre de cartes : `(decoration, zoom, search_radius, skip_existing) ->
+/// Some(map_id)` ou `None` si aucune structure cible n'existe.
+pub type ExplorationMapResolver<'a> =
+    dyn Fn(&str, u8, i32, bool) -> Option<i32> + 'a;
+
 pub struct LootContext<'a> {
     pub state: Option<u16>,
     pub neighbor: &'a dyn Fn(i32, i32, i32) -> Option<u16>,
@@ -271,6 +284,9 @@ pub struct LootContext<'a> {
     /// `Explosion.BlockInteraction.DESTROY_WITH_DECAY` (condition
     /// `survives_explosion`, fonction `explosion_decay`).
     pub explosion_radius: Option<f32>,
+    /// Résolveur d'`exploration_map` (aucun hors monde : la fonction est
+    /// ignorée et la carte reste une `map` ordinaire).
+    pub exploration_map: Option<&'a ExplorationMapResolver<'a>>,
 }
 
 fn no_neighbor(_dx: i32, _dy: i32, _dz: i32) -> Option<u16> {
@@ -291,6 +307,7 @@ impl<'a> LootContext<'a> {
             meta_functions: false,
             looting: 0,
             explosion_radius: None,
+            exploration_map: None,
         }
     }
 
@@ -307,6 +324,7 @@ impl<'a> LootContext<'a> {
             meta_functions: false,
             looting: 0,
             explosion_radius: None,
+            exploration_map: None,
         }
     }
 
@@ -322,6 +340,7 @@ impl<'a> LootContext<'a> {
             meta_functions: false,
             looting: 0,
             explosion_radius: None,
+            exploration_map: None,
         }
     }
 
@@ -341,6 +360,7 @@ impl<'a> LootContext<'a> {
             meta_functions: false,
             looting: 0,
             explosion_radius: None,
+            exploration_map: None,
         }
     }
 
@@ -381,6 +401,15 @@ impl<'a> LootContext<'a> {
     /// `explosion_decay`).
     pub fn with_explosion_radius(mut self, radius: f32) -> Self {
         self.explosion_radius = Some(radius);
+        self
+    }
+
+    /// Fournit le résolveur d'`exploration_map` (monde + registre de cartes).
+    pub fn with_exploration_map(
+        mut self,
+        resolver: &'a ExplorationMapResolver<'a>,
+    ) -> Self {
+        self.exploration_map = Some(resolver);
         self
     }
 }
@@ -568,6 +597,14 @@ enum FunctionKind {
     /// `set_instrument` (`SetInstrumentFunction`) : identifiant de tag
     /// d'instruments (sans `#`).
     SetInstrument { options: String },
+    /// `exploration_map` (`ExplorationMapFunction`) : transforme une `map` en
+    /// `filled_map` vers la structure la plus proche.
+    ExplorationMap {
+        decoration: String,
+        zoom: u8,
+        search_radius: i32,
+        skip_existing_chunks: bool,
+    },
     /// `explosion_decay` (`ApplyExplosionDecay`) : chaque élément de la pile
     /// survit avec `1 / rayon` quand `explosion_radius` est fourni.
     ExplosionDecay,
@@ -1388,6 +1425,35 @@ fn apply_item_functions(
                     enchant_with_levels(drop, level, *treasure, rng);
                 }
             }
+            FunctionKind::ExplorationMap {
+                decoration,
+                zoom,
+                search_radius,
+                skip_existing_chunks,
+            } => {
+                if !ctx.meta_functions || stack_item_name(drop.stack) != "map" {
+                    continue;
+                }
+                let Some(resolver) = ctx.exploration_map else {
+                    continue;
+                };
+                let Some(map_id) = resolver(
+                    decoration,
+                    *zoom,
+                    *search_radius,
+                    *skip_existing_chunks,
+                ) else {
+                    continue;
+                };
+                let Some(filled_map_id) = crate::minecraft_data::item_id_by_name("filled_map")
+                    .and_then(|id| u16::try_from(id).ok())
+                else {
+                    continue;
+                };
+                let count = drop.stack.count;
+                drop.stack = crate::inventory::ItemStack::new_item(filled_map_id, count);
+                drop.meta = Some(crate::minecraft_data::ItemMeta::with_map_id(map_id));
+            }
             FunctionKind::ExplosionDecay => {
                 if let Some(radius) = ctx.explosion_radius {
                     let chance = 1.0 / radius;
@@ -1926,9 +1992,28 @@ fn parse_function_kind(json: &Value) -> Option<FunctionKind> {
                 options: normalize(options),
             })
         }
+        "exploration_map" => Some(FunctionKind::ExplorationMap {
+            decoration: json
+                .get("decoration")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mansion")
+                .to_lowercase(),
+            zoom: json
+                .get("zoom")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(2)
+                .clamp(0, 4) as u8,
+            search_radius: json
+                .get("search_radius")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(50) as i32,
+            skip_existing_chunks: json
+                .get("skip_existing_chunks")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        }),
         "explosion_decay" => Some(FunctionKind::ExplosionDecay),
-        // `set_nbt`, `copy_*`, `set_contents`, `exploration_map`… : ignorées
-        // (documenté en tête).
+        // `set_nbt`, `copy_*`, `set_contents`… : ignorées (documenté en tête).
         _ => None,
     }
 }
@@ -2874,5 +2959,75 @@ mod tests {
         }
         assert!(raw > 0, "bœuf cru sans feu");
         assert!(cooked > 0, "steak cuit en feu");
+    }
+
+    /// `exploration_map` : une `map` devient `filled_map` avec `map_id` du
+    /// résolveur (décoration/zoom/rayon transmis), puis `set_name` s'applique.
+    #[test]
+    fn exploration_map_transforme_la_carte_et_transmet_les_parametres() {
+        data();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let resolver = |decoration: &str, zoom: u8, radius: i32, skip: bool| {
+            calls
+                .borrow_mut()
+                .push((decoration.to_string(), zoom, radius, skip));
+            Some(77)
+        };
+        let table = parse_table(&serde_json::json!({
+            "pools": [{
+                "rolls": 1.0,
+                "entries": [{
+                    "type": "minecraft:item",
+                    "name": "minecraft:map",
+                    "functions": [
+                        {
+                            "function": "minecraft:exploration_map",
+                            "decoration": "red_x",
+                            "zoom": 1,
+                            "skip_existing_chunks": false
+                        },
+                        {
+                            "function": "minecraft:set_name",
+                            "name": {"translate": "filled_map.buried_treasure"}
+                        }
+                    ]
+                }]
+            }]
+        }));
+        let ctx = LootContext::bare()
+            .with_meta_functions()
+            .with_exploration_map(&resolver);
+        let mut rng = 9u32;
+        let mut out = Vec::new();
+        generate_table(&table, &ctx, &mut rng, &mut out);
+        assert_eq!(calls.borrow().as_slice(), &[("red_x".to_string(), 1, 50, false)]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(stack_name(&out[0].stack), "filled_map");
+        let meta = out[0].meta.as_ref().expect("métadonnées");
+        assert_eq!(meta.map_id, Some(77));
+        assert!(meta.custom_name.is_some());
+    }
+
+    /// Sans résolveur (contexte sans monde), `exploration_map` est ignorée et
+    /// la `map` reste une carte vierge (le `set_name` peut s'appliquer).
+    #[test]
+    fn exploration_map_sans_resolveur_laisse_la_carte_vierge() {
+        data();
+        let table = parse_table(&serde_json::json!({
+            "pools": [{
+                "rolls": 1.0,
+                "entries": [{
+                    "type": "minecraft:item",
+                    "name": "minecraft:map",
+                    "functions": [{"function": "minecraft:exploration_map"}]
+                }]
+            }]
+        }));
+        let ctx = LootContext::bare().with_meta_functions();
+        let mut rng = 9u32;
+        let mut out = Vec::new();
+        generate_table(&table, &ctx, &mut rng, &mut out);
+        assert_eq!(stack_name(&out[0].stack), "map");
+        assert!(out[0].meta.is_none());
     }
 }

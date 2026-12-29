@@ -315,6 +315,25 @@ impl MapDecorationType {
         )
     }
 
+    /// Nom JSON de `MapDecoration.Type` (minuscules, ex. `red_x`, `mansion`)
+    /// utilisé par `ExplorationMapFunction`.
+    pub fn by_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "player" => Self::Player,
+            "frame" => Self::Frame,
+            "red_marker" => Self::RedMarker,
+            "blue_marker" => Self::BlueMarker,
+            "target_x" => Self::TargetX,
+            "target_point" => Self::TargetPoint,
+            "player_off_map" => Self::PlayerOffMap,
+            "player_off_limits" => Self::PlayerOffLimits,
+            "mansion" => Self::Mansion,
+            "monument" => Self::Monument,
+            "red_x" => Self::RedX,
+            _ => return None,
+        })
+    }
+
     /// `Type.mapColor` si `hasMapColor` (mansion/monument).
     pub fn map_color(self) -> Option<i32> {
         match self {
@@ -1669,6 +1688,18 @@ fn find_nearest_explorer_structure(
             &["mansion", "woodland_mansion"]
         }
     };
+    find_nearest_mapped_structure(names, origin, seed, dimension)
+}
+
+/// Recherche générique d'une structure d'un tag de carte parmi `names`
+/// (`findNearestMapStructure` : anneaux de `RandomSpread`, structure valide la
+/// plus proche, `locate_pos`).
+fn find_nearest_mapped_structure(
+    names: &[&str],
+    origin: (i32, i32, i32),
+    seed: i64,
+    dimension: crate::world::gen::dimension::Dimension,
+) -> Option<(i32, i32, i32)> {
     crate::world::gen::with_world_gen_dim(seed, dimension, |gen| {
         let target_structures: Vec<usize> = names
             .iter()
@@ -1853,6 +1884,50 @@ pub fn create_treasure_map(
             });
             data.add_decoration(
                 kind.decoration(),
+                "+",
+                target.0 as f64,
+                target.2 as f64,
+                180.0,
+            );
+        }
+        id
+    });
+    Some(TreasureMapTarget {
+        map_id,
+        x: target.0,
+        z: target.2,
+    })
+}
+
+/// `ExplorationMapFunction.run` : carte d'exploration vers la structure la
+/// plus proche du tag `#minecraft:on_treasure_maps` (`buried_treasure`),
+/// `MapItem.create(level, x, z, zoom, true, true)`, aperçu de biomes et
+/// décoration `+` (`red_x` pour les cartes d'épave). Retourne l'id de carte
+/// créée et la cible, ou `None` si aucune structure n'est trouvée.
+pub fn create_exploration_map(
+    decoration: MapDecorationType,
+    zoom: u8,
+    origin: (i32, i32, i32),
+    seed: i64,
+    dimension: crate::world::gen::dimension::Dimension,
+) -> Option<TreasureMapTarget> {
+    let target = find_nearest_mapped_structure(&["buried_treasure"], origin, seed, dimension)?;
+    let dim_key = DimensionKey::from_builtin(dimension);
+    let map_id = with_registry(|reg| {
+        let id = reg.create_fresh(
+            target.0 as f64,
+            target.2 as f64,
+            zoom,
+            true,
+            true,
+            dim_key,
+        );
+        if let Some(data) = reg.get_mut(id) {
+            crate::world::gen::with_world_gen_dim(seed, dimension, |gen| {
+                render_biome_preview_map(data, gen);
+            });
+            data.add_decoration(
+                decoration,
                 "+",
                 target.0 as f64,
                 target.2 as f64,
@@ -2698,6 +2773,30 @@ mod tests {
             "renderBiomePreviewMap doit colorer la prévisualisation"
         );
     }
+    /// Carte d'exploration (`ExplorationMapFunction`) : trouve le trésor
+    /// enterré le plus proche, crée la carte au zoom demandé avec la
+    /// décoration `red_x` (`+`) et l'aperçu de biomes.
+    #[test]
+    fn carte_d_exploration_trouve_un_tresor_enterre() {
+        use crate::world::gen::dimension::Dimension;
+        crate::minecraft_data::init();
+        let target = create_exploration_map(
+            MapDecorationType::RedX,
+            1,
+            (8, 64, 8),
+            42,
+            Dimension::Overworld,
+        )
+        .expect("trésor enterré de la graine 42");
+        let data = map_data(target.map_id).expect("MapItemSavedData");
+        assert_eq!(data.scale, 1);
+        assert!(data.tracking_position && data.unlimited_tracking);
+        let decoration = data.decorations.get("+").expect("décoration +");
+        assert_eq!(decoration.kind, MapDecorationType::RedX);
+        assert!(data.colors.iter().any(|&c| c != 0), "aperçu de biomes");
+        assert_eq!(MapDecorationType::by_name("red_x"), Some(MapDecorationType::RedX));
+    }
+
     /// **Bench (ignoré)** : échantillonnage d'une carte à l'échelle 4 (cellule
     /// 16×16 = 256 colonnes) sur un chunk de terrain réel : ancien chemin
     /// (un verrou + scan 24 sections par colonne via `sample_column`) contre
