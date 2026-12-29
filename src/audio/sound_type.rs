@@ -1,7 +1,7 @@
 // audio/sound_type.rs - Table `SoundType` Vanilla (1.20.1) et mapping bloc → type
 //
-// Vanilla associe à chaque bloc un `SoundType` (nom + volume/pitch + trois
-// `SoundEvent` : casse, pas, pose). Les fichiers `.ogg` correspondants sont ceux
+// Vanilla associe à chaque bloc un `SoundType` (nom + volume/pitch + cinq
+// `SoundEvent` : casse, pas, pose, coup, chute). Les fichiers `.ogg` correspondants sont ceux
 // de `assets/minecraft/sounds/` (`dig/…` pour la casse **et** la pose, `step/…`
 // pour les pas) — les listes de ce module sont recopiées du `sounds.json`
 // Vanilla 1.20.1, y compris le nombre de variantes (4 à 14 selon le type).
@@ -48,6 +48,9 @@ pub enum BlockAction {
     Step,
     /// Pose.
     Place,
+    /// Chute sur un bloc (`LivingEntity.playBlockFallSound` : volume ×0,5,
+    /// pitch ×0,75, `SoundEvents.<TYPE>_FALL`).
+    Fall,
 }
 
 impl SoundType {
@@ -63,6 +66,57 @@ impl SoundType {
             BlockAction::Break => self.break_files,
             BlockAction::Step | BlockAction::Hit => self.step_files,
             BlockAction::Place => self.place_files,
+            BlockAction::Fall => self.fall_files(),
+        }
+    }
+
+    /// Groupe `sounds.json` du son de chute (`SoundType.getFallSound()`).
+    /// La plupart des types réutilisent leur groupe `block.<type>` ; les
+    /// exceptions Vanilla de `SoundType.java` sont explicites.
+    pub fn fall_group(&self) -> &'static str {
+        match self.name {
+            "empty" => "block.empty",
+            "lily_pad" => "block.big_dripleaf",
+            "sweet_berry_bush" | "crop" => "block.grass",
+            "nether_wart" => "block.stone",
+            "small_amethyst_bud" => "block.amethyst_cluster",
+            _ => self.group,
+        }
+    }
+
+    /// Fichiers `block.<type>.fall` (`sounds.json` 1.20.1). Égaux aux fichiers
+    /// de pas pour la majorité des types ; les trois exceptions de la liste de
+    /// variantes (fongus muet, lianes pleureuses en `roots/break*`, ambre sans
+    /// `step13`) sont reprises telles quelles.
+    pub fn fall_files(&self) -> &'static [&'static str] {
+        const WEEPING_VINES_FALL: &[&str] = &[
+            "block/roots/break1",
+            "block/roots/break2",
+            "block/roots/break3",
+            "block/roots/break4",
+            "block/roots/break5",
+            "block/roots/break6",
+        ];
+        const AMETHYST_FALL: &[&str] = &[
+            "block/amethyst/step1",
+            "block/amethyst/step2",
+            "block/amethyst/step3",
+            "block/amethyst/step4",
+            "block/amethyst/step5",
+            "block/amethyst/step6",
+            "block/amethyst/step7",
+            "block/amethyst/step8",
+            "block/amethyst/step9",
+            "block/amethyst/step10",
+            "block/amethyst/step11",
+            "block/amethyst/step12",
+            "block/amethyst/step14",
+        ];
+        match self.name {
+            "empty" | "fungus" => &[],
+            "weeping_vines" => WEEPING_VINES_FALL,
+            "amethyst_block" | "amethyst_cluster" | "small_amethyst_bud" => AMETHYST_FALL,
+            _ => self.step_files,
         }
     }
 }
@@ -3061,5 +3115,53 @@ mod couverture {
                 expected
             );
         }
+    }
+    /// Son de chute (`SoundType.getFallSound`, `playBlockFallSound` : volume
+    /// ×0,5, pitch ×0,75) : groupes `block.<type>.fall`, fichiers de pas,
+    /// exceptions Vanilla (lily_pad/crop/baies/nether_wart/ambre/fongus).
+    #[test]
+    fn son_de_chute_des_types_de_bloc() {
+        let stone = crate::audio::SoundEvent::of_type(STONE, BlockAction::Fall).spec();
+        assert_eq!(stone.name.to_string(), "block.stone.fall");
+        assert_eq!(
+            stone.files,
+            &[
+                "step/stone1",
+                "step/stone2",
+                "step/stone3",
+                "step/stone4",
+                "step/stone5",
+                "step/stone6"
+            ]
+        );
+        assert_eq!(stone.volume, 0.5);
+        assert_eq!(stone.pitch, 0.75);
+        assert_eq!(stone.category, crate::audio::SoundCategory::Blocks);
+        // Métal : pitch 1.5 → chute 1.125.
+        let metal = crate::audio::SoundEvent::of_type(METAL, BlockAction::Fall).spec();
+        assert_eq!(metal.pitch, 1.125);
+        // Exceptions de groupe (SoundType.java 1.20.1).
+        for (ty, group) in [
+            (LILY_PAD, "block.big_dripleaf"),
+            (CROP, "block.grass"),
+            (SWEET_BERRY_BUSH, "block.grass"),
+            (NETHER_WART, "block.stone"),
+            (AMETHYST_BUD, "block.amethyst_cluster"),
+            (FUNGUS, "block.fungus"),
+        ] {
+            assert_eq!(ty.fall_group(), group, "{}", ty.name);
+            let spec = crate::audio::SoundEvent::of_type(ty, BlockAction::Fall).spec();
+            assert_eq!(spec.name.to_string(), format!("{group}.fall"));
+        }
+        // Fongus : `block.fungus.fall` est vide dans sounds.json.
+        assert!(FUNGUS.fall_files().is_empty());
+        // Lianes pleureuses : `block/roots/break*` (6 fichiers).
+        assert_eq!(WEEPING_VINES.fall_files().len(), 6);
+        assert_eq!(WEEPING_VINES.fall_files()[0], "block/roots/break1");
+        // Ambre : variante `step13` absente du son de chute.
+        let amethyst = AMETHYST_CLUSTER.fall_files();
+        assert!(amethyst.contains(&"block/amethyst/step12"));
+        assert!(!amethyst.contains(&"block/amethyst/step13"));
+        assert!(amethyst.contains(&"block/amethyst/step14"));
     }
 }

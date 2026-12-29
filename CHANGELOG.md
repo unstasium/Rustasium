@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Audio / chutes : sons de chute du joueur et son du bloc d'atterrissage
+- **`audio/sound_type.rs`** : `BlockAction::Fall` (`SoundType.getFallSound`),
+  `fall_group()` (exceptions Vanilla `lily_pad` → `block.big_dripleaf`, `crop`/
+  `sweet_berry_bush` → `block.grass`, `nether_wart` → `block.stone`,
+  `small_amethyst_bud` → `block.amethyst_cluster`) et `fall_files()` (fichiers
+  `*.fall` de `sounds.json` 1.20.1 : pas par défaut, fongus muet, lianes
+  pleureuses `roots/break*`, ambre sans `step13`).
+- **`audio/footsteps.rs` / `audio/mod.rs`** : `BlockAction::Fall` résolu avec
+  volume `getVolume() × 0,5` et pitch `getPitch() × 0,75` (`fall_volume`/
+  `fall_pitch`, `SoundSource.BLOCKS`) ; nouveaux événements
+  `SoundEvent::PlayerBigFall` (`entity.player.big_fall`, `damage/fallbig`) et
+  `SoundEvent::PlayerSmallFall` (`entity.player.small_fall`,
+  `damage/fallsmall`, volume 1 / pitch 1).
+- **`app/gameplay.rs`** : `LivingEntity.causeFallDamage` pour le joueur — son
+  `big_fall` si dégâts > 4, sinon `small_fall`, puis `playBlockFallSound` du
+  bloc d'atterrissage avant l'application des dégâts.
+- **`entity/mob.rs` / `app/mobs.rs`** : `Mob::cause_fall_damage` prend l'id du
+  bloc d'atterrissage et émet `pending_block_fall_sounds`
+  (`playBlockFallSound`, silencieux si `Silent`/air), consommé par l'app en
+  `SoundEvent::Block(ty, BlockAction::Fall)` ; suppression de l'écart
+  documenté sur `playBlockFallSound`.
+- **Écarts documentés** : les passagers d'une monture ne reçoivent toujours
+  pas les dégâts de chute du véhicule ; les chutes dans l'eau/vol plané gardent
+  leur chemin existant.
+- **Tests** : `son_de_chute_des_types_de_bloc`, `sons_de_chute_du_joueur`,
+  assertion bloc d'atterrissage dans
+  `chute_des_mobs_degats_immunites_et_blocs_d_atterrissage` ; filtre `chute`
+  (22 tests) vert.
+
+
 ### Gameplay / IA : recherche d'items au sol du renard (`FoxSearchForItemsGoal`)
 - **`entity/ai/mod.rs` / `entity/ai/tables.rs`** : portage de
   `Fox.FoxSearchForItemsGoal` (Fox.java:1141-1179, priorité 11 dans la table

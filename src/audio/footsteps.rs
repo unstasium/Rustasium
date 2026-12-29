@@ -416,6 +416,10 @@ pub enum SoundEvent {
     // ── Entités génériques ───────────────────────────────────────────────────
     /// Joueur blessé (`entity.player.hurt`).
     PlayerHurt,
+    /// Chute du joueur > 4 dégâts (`entity.player.big_fall`, son `damage/fallbig`).
+    PlayerBigFall,
+    /// Chute du joueur ≤ 4 dégâts (`entity.player.small_fall`).
+    PlayerSmallFall,
     /// Balayage à l'épée (`entity.player.attack.sweep`).
     PlayerAttackSweep,
     /// Coup critique (`entity.player.attack.crit`).
@@ -1351,6 +1355,18 @@ pub fn place_pitch(ty: SoundType) -> f32 {
     ty.pitch * 0.8
 }
 
+/// Volume Vanilla d'une chute (`LivingEntity.playBlockFallSound` :
+/// `soundtype.getVolume() * 0.5F`).
+pub fn fall_volume(ty: SoundType) -> f32 {
+    ty.volume * 0.5
+}
+
+/// Pitch Vanilla d'une chute (`LivingEntity.playBlockFallSound` :
+/// `soundtype.getPitch() * 0.75F`).
+pub fn fall_pitch(ty: SoundType) -> f32 {
+    ty.pitch * 0.75
+}
+
 /// Volume Vanilla d'un coup de minage : `(volume + 1) / 8`
 /// (`MultiPlayerGameMode.continueDestroyBlock`).
 pub fn hit_volume(ty: SoundType) -> f32 {
@@ -1371,6 +1387,9 @@ pub fn hit_pitch(ty: SoundType) -> f32 {
 /// `SoundType.group` ne peut pas représenter. Les cas concernés sont résolus
 /// ici, d'après `net.minecraft.world.level.block.SoundType`.
 fn block_sound_name(ty: SoundType, action: BlockAction, action_name: &'static str) -> SoundName {
+    if action == BlockAction::Fall {
+        return SoundName(ty.fall_group(), "fall");
+    }
     let step_or_hit = || match action {
         BlockAction::Hit => "hit",
         _ => "step",
@@ -1417,6 +1436,7 @@ impl SoundEvent {
                     BlockAction::Hit => ("hit", Action::Step),
                     BlockAction::Step => ("step", Action::Step),
                     BlockAction::Place => ("place", Action::Place),
+                    BlockAction::Fall => ("fall", Action::Step),
                 };
                 // `SoundType` ne porte que volume/pitch de base : chaque action
                 // applique la formule de l'appelant Vanilla (`LevelRenderer` /
@@ -1426,6 +1446,7 @@ impl SoundEvent {
                     BlockAction::Hit => (hit_volume(ty), hit_pitch(ty)),
                     BlockAction::Step => (step_volume(ty), step_pitch(ty)),
                     BlockAction::Place => (place_volume(ty), place_pitch(ty)),
+                    BlockAction::Fall => (fall_volume(ty), fall_pitch(ty)),
                 };
                 SoundSpec {
                     name: block_sound_name(ty, action, name),
@@ -3752,6 +3773,27 @@ impl SoundEvent {
                 Synth::block(Material::Cloth, Action::Break),
             )
             .with_pitch_range(0.9, 1.1),
+            SoundEvent::PlayerBigFall => sound(
+                SoundName("entity.player.big_fall", ""),
+                &["damage/fallbig"],
+                SoundCategory::Player,
+                // `LivingEntity.causeFallDamage` : `playSound(sound, 1.0F, 1.0F)`.
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Cloth, Action::Break),
+            ),
+            SoundEvent::PlayerSmallFall => sound(
+                SoundName("entity.player.small_fall", ""),
+                &["damage/fallsmall"],
+                SoundCategory::Player,
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Cloth, Action::Break),
+            ),
             SoundEvent::PlayerDeath => sound(
                 SoundName("entity.player.death", ""),
                 &["damage/hit1", "damage/hit2", "damage/hit3"],
@@ -4501,6 +4543,8 @@ mod tests {
             SoundEvent::BowShoot,
             SoundEvent::ArrowHit,
             SoundEvent::PlayerHurt,
+            SoundEvent::PlayerBigFall,
+            SoundEvent::PlayerSmallFall,
             SoundEvent::PlayerAttackSweep,
             SoundEvent::PlayerAttackCrit,
             SoundEvent::PlayerAttackStrong,
@@ -4827,6 +4871,25 @@ mod tests {
             SoundEvent::UnderwaterLoop.spec()
         );
         assert!(!SoundEvent::UiButtonClick.spec().positional);
+    }
+
+    /// Sons de chute du joueur (`LivingEntity.causeFallDamage` →
+    /// `Player.getFallSounds` : `entity.player.big_fall` si dégâts > 4,
+    /// sinon `entity.player.small_fall`, volume 1 / pitch 1).
+    #[test]
+    fn sons_de_chute_du_joueur() {
+        let big = SoundEvent::PlayerBigFall.spec();
+        assert_eq!(big.name.to_string(), "entity.player.big_fall");
+        assert_eq!(big.files, &["damage/fallbig"]);
+        assert_eq!(big.category, SoundCategory::Player);
+        assert_eq!(big.volume, 1.0);
+        assert_eq!(big.pitch, 1.0);
+        assert_eq!(big.pitch_range, (1.0, 1.0));
+        let small = SoundEvent::PlayerSmallFall.spec();
+        assert_eq!(small.name.to_string(), "entity.player.small_fall");
+        assert_eq!(small.files, &["damage/fallsmall"]);
+        assert_eq!(small.category, SoundCategory::Player);
+        assert_eq!(small.pitch_range, (1.0, 1.0));
     }
 
     /// Sons de pêche (`sounds.json` 1.20.1) : noms, fichiers, catégorie

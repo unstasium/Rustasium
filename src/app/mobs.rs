@@ -1337,6 +1337,23 @@ impl App {
                         sound.pitch,
                     ));
                 }
+                // `LivingEntity.playBlockFallSound` : son de chute du bloc
+                // sous les pieds (volume ×0,5 / pitch ×0,75, `SoundSource.BLOCKS`).
+                for block_id in mob.take_pending_block_fall_sounds() {
+                    let ty = crate::audio::sound_type_for_block(block_id);
+                    if ty.is_silent() {
+                        continue;
+                    }
+                    if let Some(a) = &mut self.audio {
+                        a.play_at(
+                            crate::audio::SoundEvent::Block(
+                                ty,
+                                crate::audio::BlockAction::Fall,
+                            ),
+                            [mob.position.x, mob.position.y, mob.position.z],
+                        );
+                    }
+                }
                 mob_particles.extend(mob.take_pending_particles());
                 if let Some(state) = mob.villager.as_mut() {
                     villager_particles.extend(state.take_pending_particles());

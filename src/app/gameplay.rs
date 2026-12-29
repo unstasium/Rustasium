@@ -7866,6 +7866,33 @@ impl App {
                     fall_damage_with_jump_boost(fall_distance, mult, jump_boost)
                 };
                 if damage > 0 {
+                    // `LivingEntity.causeFallDamage` : son de chute
+                    // (`Player.getFallSounds` : big si > 4, sinon small, vol 1
+                    // pitch 1), puis `playBlockFallSound` du bloc d'atterrissage
+                    // (volume ×0,5 / pitch ×0,75, `SoundSource.BLOCKS`).
+                    if let Some(a) = &mut self.audio {
+                        let pos = [
+                            player.position.x,
+                            player.position.y,
+                            player.position.z,
+                        ];
+                        let fall_sound = if damage > 4 {
+                            crate::audio::SoundEvent::PlayerBigFall
+                        } else {
+                            crate::audio::SoundEvent::PlayerSmallFall
+                        };
+                        a.play_at(fall_sound, pos);
+                        let ty = crate::audio::sound_type_for_block(landing_block);
+                        if !ty.is_silent() {
+                            a.play_at(
+                                crate::audio::SoundEvent::Block(
+                                    ty,
+                                    crate::audio::BlockAction::Fall,
+                                ),
+                                pos,
+                            );
+                        }
+                    }
                     self.apply_environment_damage(
                         damage as f32,
                         EXHAUSTION_FALL,

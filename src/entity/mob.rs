@@ -4970,6 +4970,9 @@ pub struct Mob {
     /// (`playSound(name, source, vol, pitch)` Vanilla : lama, shulker,
     /// golem de neige, noyé, sorcière, gardien).
     pub pending_sound_events: Vec<MobSoundEvent>,
+    /// Blocs sous les pieds lors d'une chute (`LivingEntity.playBlockFallSound`)
+    /// — ids résolus en `SoundEvent::Block(ty, BlockAction::Fall)` par l'app.
+    pub pending_block_fall_sounds: Vec<u16>,
     /// `Shulker.onPeekAmountChange` : poussée d'ouverture produite ce tick,
     /// consommée par `app::mobs::update_mobs`.
     pub pending_shulker_push: Option<ShulkerPushEvent>,
@@ -7965,6 +7968,7 @@ impl Mob {
             pending_fangs: Vec::new(),
             pending_sounds: Vec::new(),
             pending_sound_events: Vec::new(),
+            pending_block_fall_sounds: Vec::new(),
             pending_shulker_push: None,
             pending_game_events: Vec::new(),
             pending_player_poison_ticks: 0,
@@ -10387,13 +10391,20 @@ impl Mob {
     /// son de chute `entity.hostile|generic.{small,big}_fall` (seuil 4) et
     /// dégâts `DamageKind::Fall` (sans armure, EPF Chute/Protection).
     ///
-    /// Écarts documentés : `playBlockFallSound` (son du bloc sous les pieds)
-    /// et les dégâts aux passagers d'une monture ne sont pas émis ici (le
-    /// `Mob` ne voit ni le type de son de bloc ni l'état de vie du cavalier
-    /// joueur). `TurtleEggBlock.fallOn`/`stepOn` sont émis par
+    /// `playBlockFallSound` est émis via `pending_block_fall_sounds` (id du
+    /// bloc d'atterrissage, consommé par l'app en
+    /// `SoundEvent::Block(ty, BlockAction::Fall)`).
+    /// Écart documenté : les dégâts aux passagers d'une monture ne sont pas
+    /// émis ici (le `Mob` ne voit pas l'état de vie du cavalier joueur).
+    /// `TurtleEggBlock.fallOn`/`stepOn` sont émis par
     /// `move_and_collide` vers `pending_turtle_egg_breaks`, consommés par
     /// `app::mobs::update_mobs` (PRNG du monde, `mobGriefing`).
-    pub fn cause_fall_damage(&mut self, distance: f32, multiplier: f32) -> bool {
+    pub fn cause_fall_damage(
+        &mut self,
+        distance: f32,
+        multiplier: f32,
+        landing_block: u16,
+    ) -> bool {
         if self.fall_damage_immune() {
             return false;
         }
@@ -10415,6 +10426,7 @@ impl Mob {
         if matches!(self.kind, MobKind::Llama | MobKind::TraderLlama) && distance < 6.0 {
             // `Llama.causeFallDamage` : `playBlockFallSound()` puis `true`
             // sans blesser l'animal sous 6 blocs.
+            self.play_block_fall_sound(landing_block);
             return true;
         }
         if !self.is_abstract_horse() {
@@ -10428,6 +10440,8 @@ impl Mob {
             };
             self.pending_sounds.push(sound);
         }
+        // `LivingEntity.causeFallDamage` : `playBlockFallSound()` avant le hurt.
+        self.play_block_fall_sound(landing_block);
         self.hurt_kind(damage as f32, DamageKind::Fall)
     }
 
@@ -12618,6 +12632,30 @@ impl Mob {
             })
             .collect();
         out.extend(std::mem::take(&mut self.pending_sound_events));
+        if self.silent {
+            return Vec::new();
+        }
+        out
+    }
+
+    /// `LivingEntity.playBlockFallSound` : son `SoundType.getFallSound()` du
+    /// bloc sous les pieds (`y − 0,2`), volume ×0,5 / pitch ×0,75 ; silencieux
+    /// pour l'air ou un `SoundType` muet. L'app résout l'id en
+    /// `SoundEvent::Block(ty, BlockAction::Fall)`.
+    fn play_block_fall_sound(&mut self, landing_block: u16) {
+        if self.silent || landing_block == crate::world::chunk::BLOCK_AIR {
+            return;
+        }
+        let name = crate::minecraft_data::block_name(landing_block);
+        if matches!(name, "air" | "cave_air" | "void_air" | "unknown" | "") {
+            return;
+        }
+        self.pending_block_fall_sounds.push(landing_block);
+    }
+
+    /// Blocs de chute du tick à convertir par l'app en sons de bloc.
+    pub fn take_pending_block_fall_sounds(&mut self) -> Vec<u16> {
+        let out = std::mem::take(&mut self.pending_block_fall_sounds);
         if self.silent {
             return Vec::new();
         }
@@ -31917,8 +31955,9 @@ impl Mob {
                         crate::world::block::block_of_state(state),
                     );
                     let distance = self.fall_distance;
+                    let landing_block = crate::world::block::block_of_state(state);
                     if crate::world::block::dripstone::is_hurting_stalagmite(state) {
-                        self.cause_fall_damage(distance + 2.0, 2.0);
+                        self.cause_fall_damage(distance + 2.0, 2.0, landing_block);
                     } else {
                         let multiplier = match name {
                             "hay_block" => 0.2,
@@ -31930,7 +31969,7 @@ impl Mob {
                             _ if name.ends_with("_bed") => 0.5,
                             _ => 1.0,
                         };
-                        self.cause_fall_damage(distance, multiplier);
+                        self.cause_fall_damage(distance, multiplier, landing_block);
                         // `Block.updateEntityAfterFallOn` (SlimeBlock/BedBlock).
                         if delta.y < 0.0 {
                             if name == "slime_block" {
@@ -41508,6 +41547,23 @@ mod tests {
         assert!(cow.on_ground, "la vache atterrit");
         assert_eq!(cow.health, 3.0, "chute ≈ 10 blocs = 7 dégâts");
         assert_eq!(cow.fall_distance, 0.0, "fallDistance remis à zéro");
+        // `LivingEntity.playBlockFallSound` : bloc d'atterrissage (pierre).
+        let fall_blocks = cow.take_pending_block_fall_sounds();
+        assert!(!fall_blocks.is_empty(), "son de chute du bloc émis");
+        assert_eq!(
+            crate::minecraft_data::block_name(fall_blocks[0]),
+            "stone",
+            "bloc sous les pieds (y − 0,2)"
+        );
+        // Appel direct : `playBlockFallSound` pousse l'id du bloc sous les
+        // pieds et le mob est blessé (`LivingEntity.causeFallDamage`).
+        let stone_id = crate::minecraft_data::id_by_name("stone").unwrap();
+        let mut cow_direct = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
+        assert!(cow_direct.cause_fall_damage(10.0, 1.0, stone_id));
+        assert_eq!(cow_direct.health, 3.0);
+        assert_eq!(cow_direct.take_pending_block_fall_sounds(), vec![stone_id]);
+        cow_direct.silent = true;
+        assert!(!cow_direct.pending_block_fall_sounds.contains(&stone_id));
 
         // Poulet : immunisé (`fall_damage_immune`) → aucun dégât.
         let mut chicken = spawn(MobKind::Chicken, 12.5, 310.5, 8.5);
