@@ -32,7 +32,7 @@ use crate::render::atlas_dynamic::UvRect;
 use crate::render::block_entity::BlockEntityVertex;
 use crate::world::chunk::Face;
 use cgmath::{Matrix4, Point3, Quaternion, Rad, Rotation3, Transform, Vector3};
-use std::collections::HashMap;
+use crate::render::atlas_dynamic::UvMap;
 
 /// Texture du dos du cadre d'objet (`block/item_frame.png`).
 pub const FRAME_TEXTURE: &str = "minecraft_textures_block_item_frame";
@@ -543,7 +543,7 @@ fn frame_light(frame: &ItemFrameRenderData) -> [f32; 2] {
 /// Première texture d'item présente dans l'atlas (icône d'atlas GUI).
 fn item_atlas_entry(
     stack: ItemStack,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) -> Option<(String, [f32; 4])> {
     crate::render::item_atlas::stack_icon_candidates(stack)
         .into_iter()
@@ -576,7 +576,7 @@ fn push_map_content(
     idx: &mut Vec<u32>,
     frame: &ItemFrameRenderData,
     colors: &[u8],
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     use crate::world::map::{MapDecoration, MAP_SIZE};
     let white = crate::render::block_entity::resolve_uv(uvs, "minecraft_textures_misc_white");
@@ -647,7 +647,7 @@ fn push_frame_item(
     out: &mut Vec<BlockEntityVertex>,
     idx: &mut Vec<u32>,
     frame: &ItemFrameRenderData,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let Some(stack) = frame.item else {
         return;
@@ -737,7 +737,7 @@ fn push_frame_item(
 fn push_frame_item_glint(
     mesh: &mut crate::render::entity::glint::GlintMesh,
     frame: &ItemFrameRenderData,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     use crate::render::entity::glint::{GLINT_ATLAS_ID, GLINT_ITEM_TEXTURE, GLINT_SCALE_ITEM};
     if !frame.foil || frame.map {
@@ -777,7 +777,7 @@ fn push_frame(
     out: &mut Vec<BlockEntityVertex>,
     idx: &mut Vec<u32>,
     frame: &ItemFrameRenderData,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let wood = crate::render::block_entity::resolve_uv(uvs, FRAME_WOOD_TEXTURE);
     let back = crate::render::block_entity::resolve_uv(
@@ -817,7 +817,7 @@ fn push_painting(
     out: &mut Vec<BlockEntityVertex>,
     idx: &mut Vec<u32>,
     painting: &PaintingRenderData,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let tex_key = variant_texture(&painting.variant);
     let front = crate::render::block_entity::resolve_uv(uvs, &tex_key);
@@ -1082,7 +1082,7 @@ fn push_end_crystal(
     out: &mut Vec<BlockEntityVertex>,
     idx: &mut Vec<u32>,
     crystal: &EndCrystalRenderData,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
     time: f32,
 ) {
     let Some(atlas) = uvs.get(END_CRYSTAL_TEXTURE).copied() else {
@@ -1180,7 +1180,7 @@ fn push_end_crystal(
 /// Géométrie de toutes les entités décoratives (pure, testable sans GPU).
 pub fn build_decoration_vertices(
     decorations: &[DecorationRenderData],
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
     time: f32,
 ) -> (Vec<BlockEntityVertex>, Vec<u32>) {
     let mut vertices = Vec::new();
@@ -1194,7 +1194,7 @@ pub fn build_decoration_vertices(
 /// capacité est déjà suffisante (même patron que `build_block_entity_mesh_into`).
 pub fn build_decoration_vertices_into(
     decorations: &[DecorationRenderData],
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
     time: f32,
     vertices: &mut Vec<BlockEntityVertex>,
     indices: &mut Vec<u32>,
@@ -1211,7 +1211,7 @@ pub fn build_decoration_vertices_into(
 /// cadres non-cartes dont la pile `hasFoil()` produisent de la géométrie.
 pub fn build_decoration_glint(
     decorations: &[DecorationRenderData],
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) -> crate::render::entity::glint::GlintMesh {
     let mut mesh = crate::render::entity::glint::GlintMesh::default();
     build_decoration_glint_into(decorations, uvs, &mut mesh);
@@ -1222,7 +1222,7 @@ pub fn build_decoration_glint(
 /// (tampons vidés sans libérer leur capacité).
 pub fn build_decoration_glint_into(
     decorations: &[DecorationRenderData],
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
     mesh: &mut crate::render::entity::glint::GlintMesh,
 ) {
     mesh.vertices.clear();
@@ -1237,7 +1237,7 @@ pub fn build_decoration_glint_into(
 /// Géométrie d'une entité décorative (horloge fixe pour les tests).
 pub fn decoration_vertices(
     decoration: &DecorationRenderData,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) -> (Vec<BlockEntityVertex>, Vec<u32>) {
     decoration_vertices_at(decoration, uvs, 0.0)
 }
@@ -1245,7 +1245,7 @@ pub fn decoration_vertices(
 /// Géométrie d'une entité décorative avec l'horloge de rendu.
 pub fn decoration_vertices_at(
     decoration: &DecorationRenderData,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
     time: f32,
 ) -> (Vec<BlockEntityVertex>, Vec<u32>) {
     let mut vertices = Vec::new();
@@ -1258,7 +1258,7 @@ pub fn decoration_vertices_at(
 /// locaux sont décalés de la base courante, aucune allocation temporaire).
 pub fn decoration_vertices_into(
     decoration: &DecorationRenderData,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
     time: f32,
     vertices: &mut Vec<BlockEntityVertex>,
     indices: &mut Vec<u32>,
@@ -1302,8 +1302,8 @@ mod tests {
     use crate::render::atlas_dynamic::UvRect;
     use crate::world::chunk::Face;
 
-    fn uv_map() -> HashMap<String, UvRect> {
-        let mut uvs = HashMap::new();
+    fn uv_map() -> UvMap {
+        let mut uvs = UvMap::default();
         for (index, key) in [
             FRAME_TEXTURE,
             GLOW_FRAME_TEXTURE,

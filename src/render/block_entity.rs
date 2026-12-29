@@ -51,7 +51,8 @@
 use crate::render::atlas_dynamic::UvRect;
 use bytemuck::{Pod, Zeroable};
 use cgmath::{Matrix4, Point3, Rad, Transform};
-use std::collections::HashMap;
+use crate::render::atlas_dynamic::{AtlasEntryMap, UvMap};
+use crate::render::gui::text::GlyphMap;
 
 /// Unités modèle (texels) par bloc.
 pub const UNITS_PER_BLOCK: f32 = 16.0;
@@ -1402,7 +1403,7 @@ pub fn block_entity_instances_with_camera_into(
 }
 
 /// Résout l'UV d'atlas d'une texture, avec repli documenté (jamais de panic).
-pub fn resolve_uv(uvs: &HashMap<String, UvRect>, name: &str) -> UvRect {
+pub fn resolve_uv(uvs: &UvMap, name: &str) -> UvRect {
     uvs.get(name)
         .copied()
         .or_else(|| uvs.get(FALLBACK_TEXTURE).copied())
@@ -1426,7 +1427,7 @@ pub struct BlockEntityMesh {
 /// Géométrie de toutes les instances (pure, testable sans GPU).
 pub fn build_block_entity_vertices(
     instances: &[BlockEntityInstance],
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
     time: f32,
 ) -> (Vec<BlockEntityVertex>, Vec<u32>) {
     let mesh = build_block_entity_mesh(instances, uvs, time, 0.0);
@@ -1437,7 +1438,7 @@ pub fn build_block_entity_vertices(
 /// `game_time` est `RenderSystem.getShaderGameTime()` (0..1).
 pub fn build_block_entity_mesh(
     instances: &[BlockEntityInstance],
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
     time: f32,
     game_time: f32,
 ) -> BlockEntityMesh {
@@ -1467,7 +1468,7 @@ pub fn build_block_entity_mesh(
 #[allow(clippy::too_many_arguments)]
 pub fn build_block_entity_mesh_into(
     instances: &[BlockEntityInstance],
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
     time: f32,
     game_time: f32,
     vertices: &mut Vec<BlockEntityVertex>,
@@ -1494,7 +1495,7 @@ pub fn build_block_entity_mesh_into(
 /// Géométrie d'une instance.
 pub fn block_entity_vertices(
     instance: &BlockEntityInstance,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
     time: f32,
 ) -> (Vec<BlockEntityVertex>, Vec<u32>) {
     let (v, i, _) = block_entity_vertices_with_aux(instance, uvs, time);
@@ -1503,7 +1504,7 @@ pub fn block_entity_vertices(
 
 fn block_entity_vertices_with_aux(
     instance: &BlockEntityInstance,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
     time: f32,
 ) -> (Vec<BlockEntityVertex>, Vec<u32>, Vec<EndPortalAuxVertex>) {
     let mut out = Vec::new();
@@ -1517,7 +1518,7 @@ fn block_entity_vertices_with_aux(
 #[allow(clippy::too_many_arguments)]
 fn block_entity_vertices_into(
     instance: &BlockEntityInstance,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
     time: f32,
     game_time: f32,
     mut out: &mut Vec<BlockEntityVertex>,
@@ -2102,7 +2103,7 @@ const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 /// inventée : atlas absent → repli documenté de [`resolve_uv`].
 fn moving_block_textures(
     block_id: u16,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) -> [UvRect; 3] {
     let name = crate::minecraft_data::block_name(block_id);
     let by_name = resolve_uv(uvs, &format!("minecraft_textures_block_{}", name));
@@ -2221,7 +2222,7 @@ fn push_structure_indicator(
     size: [i32; 3],
     show_bounding_box: bool,
     transform: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let rect = resolve_uv(uvs, FALLBACK_TEXTURE);
     let tint = mode.color();
@@ -2316,7 +2317,7 @@ fn push_moving_piston(
     sticky: bool,
     short: bool,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     if !head {
         let [top, side, bottom] = moving_block_textures(block_id, uvs);
@@ -2378,7 +2379,7 @@ fn push_decorated_pot(
     right: &str,
     front: &str,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     /// Décalage vers l'extérieur, en blocs (0,05 texel).
     const OUT: f32 = 0.05 / 16.0;
@@ -2448,7 +2449,7 @@ fn push_chest(
     side: ChestSide,
     lid_angle: f32,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let rect = resolve_uv(uvs, variant.texture_name());
     let tex = [64.0, 64.0];
@@ -2521,7 +2522,7 @@ fn push_sign(
     front: &SignText,
     back: &SignText,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let rect = resolve_uv(uvs, wood.texture_name());
     let tex = [64.0, 32.0];
@@ -2601,7 +2602,7 @@ fn push_hanging_sign(
     front: &SignText,
     back: &SignText,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let rect = resolve_uv(uvs, wood.hanging_texture_name());
     let tex = [64.0, 32.0];
@@ -2699,7 +2700,7 @@ fn push_hanging_sign_text(
     text: &SignText,
     front: bool,
     origin: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     // Le décalage vertical `-0.32` est déjà replié dans `origin` par
     // `push_hanging_sign` ; `translateSignText` applique `TEXT_OFFSET` restant
@@ -2729,7 +2730,7 @@ fn push_sign_text(
     text: &SignText,
     front: bool,
     origin: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     push_sign_text_quads(
         out,
@@ -2749,7 +2750,7 @@ fn push_sign_text(
 /// Premier glyphe de repli (`FontSet.computeBakedGlyph` → `SpecialGlyphs.MISSING`
 /// / `?` ASCII) ; `None` si la table n'a aucun glyphe.
 fn sign_glyph(
-    glyphs: &HashMap<char, crate::render::gui::text::FontGlyph>,
+    glyphs: &GlyphMap,
     ch: char,
 ) -> Option<crate::render::gui::text::FontGlyph> {
     glyphs
@@ -2760,7 +2761,7 @@ fn sign_glyph(
 
 /// Avance d'un caractère pour la police bitmap par défaut (largeur `Font.width`).
 fn sign_glyph_advance(
-    glyphs: &HashMap<char, crate::render::gui::text::FontGlyph>,
+    glyphs: &GlyphMap,
     ch: char,
 ) -> f32 {
     sign_glyph(glyphs, ch).map(|g| g.advance).unwrap_or(0.0)
@@ -2776,7 +2777,7 @@ fn sign_glyph_advance(
 fn sign_first_line(
     line: &str,
     max_width: f32,
-    glyphs: &HashMap<char, crate::render::gui::text::FontGlyph>,
+    glyphs: &GlyphMap,
 ) -> (Vec<char>, f32) {
     let max = max_width.max(1.0);
     let chars: Vec<char> = line.chars().collect();
@@ -2829,7 +2830,7 @@ fn push_sign_text_quads(
     scale: f32,
     line_height: f32,
     max_width: f32,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let glyphs = crate::render::gui::text::cached_font_glyphs();
     let base = *origin * Matrix4::from_translation(cgmath::vec3(0.5, y_offset, 0.5));
@@ -2955,7 +2956,7 @@ fn push_banner(
     standing: bool,
     yaw: f32,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
     time: f32,
     position: [f32; 3],
 ) {
@@ -3069,7 +3070,7 @@ fn push_beacon(
     sections: &[BeaconBeamSection],
     time: f32,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let rect = resolve_uv(uvs, BEACON_BEAM_TEXTURE);
     let f = (time * 20.0).rem_euclid(40.0);
@@ -3234,7 +3235,7 @@ fn push_conduit(
     camera_pitch: f32,
     time: f32,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let base = resolve_uv(uvs, CONDUIT_BASE_TEXTURE);
     let cage = resolve_uv(uvs, CONDUIT_CAGE_TEXTURE);
@@ -3403,7 +3404,7 @@ fn push_book(
     o_open: f32,
     phase: f32,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let partial = (phase * 20.0).fract();
     let f = state_time as f32 + partial;
@@ -3445,7 +3446,7 @@ fn push_lectern_book(
     out: &mut Vec<BlockEntityVertex>,
     idx: &mut Vec<u32>,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let root = *world
         * Matrix4::from_translation(cgmath::vec3(0.5, 1.0625, 0.5))
@@ -3466,7 +3467,7 @@ fn push_book_model(
     f: f32,
     flip_a: f32,
     flip_b: f32,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let rect = resolve_uv(uvs, ENCHANTING_BOOK_TEXTURE);
     let tex = [64.0, 32.0];
@@ -3581,7 +3582,7 @@ fn push_bell(
     swing: f32,
     axis: BellAxis,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let rect = resolve_uv(uvs, BELL_BODY_TEXTURE);
     let tex = [32.0, 32.0];
@@ -3635,7 +3636,7 @@ fn push_shulker(
     facing: ShulkerFacing,
     peek: f32,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let rect = resolve_uv(uvs, color.texture_name());
     let tex = [64.0, 64.0];
@@ -3704,7 +3705,7 @@ fn push_campfire(
     items: &[crate::inventory::ItemStack; 4],
     _time: f32,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     use crate::render::entity::equipment::stack_fixed_display_transform;
     for (j, stack) in items.iter().enumerate() {
@@ -3770,7 +3771,7 @@ fn push_spawner(
     _idx: &mut Vec<u32>,
     _spin: f32,
     _world: &Matrix4<f32>,
-    _uvs: &HashMap<String, UvRect>,
+    _uvs: &UvMap,
 ) {
 }
 
@@ -3787,7 +3788,7 @@ fn push_bed(
     head: bool,
     yaw: f32,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let rect = resolve_uv(uvs, color.texture_name());
     let tex = [64.0, 64.0];
@@ -3876,7 +3877,7 @@ fn push_skull(
     yaw: f32,
     animation: f32,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let rect = resolve_uv(uvs, kind.texture_name());
     let px = |v: f32| v / 16.0;
@@ -4117,7 +4118,7 @@ fn push_end_portal(
     idx: &mut Vec<u32>,
     aux: &mut Vec<EndPortalAuxVertex>,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let sky = resolve_uv(uvs, END_SKY_TEXTURE);
     let portal = resolve_uv(uvs, END_PORTAL_TEXTURE);
@@ -4183,7 +4184,7 @@ fn push_end_gateway(
     faces: u8,
     time: f32,
     world: &Matrix4<f32>,
-    uvs: &HashMap<String, UvRect>,
+    uvs: &UvMap,
 ) {
     let spawning = age < 200.0;
     let cooling_down = teleport_cooldown > 0;
@@ -4564,7 +4565,7 @@ pub struct BlockEntityRenderer {
     vertex_count: u32,
     index_count: u32,
     /// UV d'atlas par nom de texture (clonées depuis `DynamicTextureAtlas`).
-    uvs: HashMap<String, UvRect>,
+    uvs: UvMap,
     /// Données brutes de l'app (converties en instances à chaque `prepare`).
     data: Vec<BlockEntityRenderData>,
     /// Entités décoratives (cadres d'objet, tableaux) : même atlas/pipeline,
@@ -4606,7 +4607,7 @@ impl BlockEntityRenderer {
         device: &wgpu::Device,
         pipeline_layout: &wgpu::PipelineLayout,
         format: wgpu::TextureFormat,
-        entries: &HashMap<String, crate::render::atlas_dynamic::AtlasEntry>,
+        entries: &AtlasEntryMap,
     ) -> Self {
         let shader = super::pipelines::create_block_entity_shader(device);
         let pipeline = super::pipelines::create_block_entity_pipeline(
@@ -4907,8 +4908,8 @@ fn mix(h: &mut u64, x: u64) {
 mod tests {
     use super::*;
 
-    fn uvs() -> HashMap<String, UvRect> {
-        let mut map = HashMap::new();
+    fn uvs() -> UvMap {
+        let mut map = UvMap::default();
         // Une région unique (et distincte) par texture utilisée.
         let mut names = vec![
             FALLBACK_TEXTURE,
@@ -5571,14 +5572,14 @@ mod tests {
     #[test]
     fn vide_sans_effet() {
         assert!(block_entity_instances(&[], 3.0).is_empty());
-        let (v, i) = build_block_entity_vertices(&[], &HashMap::new(), 3.0);
+        let (v, i) = build_block_entity_vertices(&[], &UvMap::default(), 3.0);
         assert!(v.is_empty());
         assert!(i.is_empty());
     }
 
     #[test]
     fn textures_absentes_sans_panique() {
-        let empty = HashMap::new();
+        let empty = UvMap::default();
         let fallback = resolve_uv(&empty, "texture/inexistante");
         assert!(fallback.u_max > fallback.u_min);
         assert!(fallback.v_max > fallback.v_min);

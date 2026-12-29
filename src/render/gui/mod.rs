@@ -5,7 +5,7 @@ pub mod text;
 pub use text::{char_width, WHITE};
 
 use bytemuck::{Pod, Zeroable};
-use std::collections::HashMap;
+use crate::render::atlas_dynamic::FastStringMap;
 
 use text::{compute_font_widths, compute_sga_font_widths};
 
@@ -88,20 +88,20 @@ pub struct GuiRenderer {
     vertex_capacity: usize,
     pub vertices: Vec<GuiVertex>,
     pub screen: (f32, f32),
-    regions: HashMap<String, AtlasRegion>,
+    regions: FastStringMap<AtlasRegion>,
     /// Largeur d'avance de chaque glyphe (calculée depuis font/ascii.png)
     font_widths: [f32; 256],
     /// Largeurs de la police SGA (`minecraft:alt`, ascii_sga.png).
     font_widths_sga: [f32; 256],
     /// Table des glyphes de la police par défaut 1.20.1 (unicode + accents).
-    font_glyphs: std::collections::HashMap<char, text::FontGlyph>,
+    font_glyphs: text::GlyphMap,
     pub enabled: bool,
 }
 
 impl GuiRenderer {
     pub fn new(
         device: &wgpu::Device,
-        atlas_region_map: &HashMap<String, AtlasRegion>,
+        atlas_region_map: &FastStringMap<AtlasRegion>,
         atlas_view: &wgpu::TextureView,
         atlas_sampler: &wgpu::Sampler,
         target_format: wgpu::TextureFormat,

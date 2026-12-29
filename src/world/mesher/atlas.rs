@@ -1,5 +1,5 @@
 // world/mesher/atlas.rs - Atlas global des blocs et des textures nommées (UVs)
-use crate::render::atlas_dynamic::UvRect;
+use crate::render::atlas_dynamic::{UvMap, UvRect};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -50,10 +50,10 @@ pub fn block_atlas_uv(block_id: u16, face_name: &str) -> Option<UvRect> {
 }
 
 /// Atlas de textures indexé par nom (utilisé par le parseur de modèles JSON).
-static GLOBAL_TEXTURES: OnceLock<HashMap<String, UvRect>> = OnceLock::new();
+static GLOBAL_TEXTURES: OnceLock<UvMap> = OnceLock::new();
 
 /// Définit l'atlas de textures global (nom -> UVs), appelé au démarrage.
-pub fn set_texture_atlas(map: HashMap<String, UvRect>) {
+pub fn set_texture_atlas(map: UvMap) {
     let _ = GLOBAL_TEXTURES.set(map);
 }
 

@@ -611,7 +611,7 @@ pub struct Renderer {
     /// les buffers quand le dernier stand disparaît).
     armor_stands_rendered: bool,
     /// Cache des textures de couches (variantes/armures) par chemin `assets/`.
-    entity_texture_cache: std::collections::HashMap<String, wgpu::BindGroup>,
+    entity_texture_cache: crate::render::atlas_dynamic::FastStringMap<wgpu::BindGroup>,
     // Aperçu du joueur dans l'inventaire (`InventoryScreen.renderBg`) :
     // rectangle GUI, UBO de projection dédié, buffers et équipement porté.
     player_preview_rect: Option<[f32; 4]>,
@@ -744,8 +744,8 @@ impl Renderer {
             init::create_hand_resources(&device);
 
         // Construire la carte des régions pour le GUI (nom -> bornes UV + taille)
-        let mut gui_regions: std::collections::HashMap<String, AtlasRegion> =
-            std::collections::HashMap::new();
+        let mut gui_regions: crate::render::atlas_dynamic::FastStringMap<AtlasRegion> =
+            crate::render::atlas_dynamic::FastStringMap::default();
         for (name, entry) in &atlas.entries {
             gui_regions.insert(
                 name.clone(),
@@ -760,10 +760,8 @@ impl Renderer {
 
         // Atlas de textures par nom (utilisé par le parseur de modèles JSON)
         {
-            let mut tex_atlas: std::collections::HashMap<
-                String,
-                crate::render::atlas_dynamic::UvRect,
-            > = std::collections::HashMap::new();
+            let mut tex_atlas: crate::render::atlas_dynamic::UvMap =
+                crate::render::atlas_dynamic::UvMap::default();
             for (name, entry) in &atlas.entries {
                 tex_atlas.insert(name.clone(), entry.uv);
             }
@@ -882,7 +880,7 @@ impl Renderer {
         // Cache des textures de couches : les 77 textures de famille sont déjà
         // chargées ; les variantes/armures sont ajoutées à la demande. Les bind
         // groups sont **déplacés** (wgpu ne les clone pas) dans le cache.
-        let entity_texture_cache: std::collections::HashMap<String, wgpu::BindGroup> =
+        let entity_texture_cache: crate::render::atlas_dynamic::FastStringMap<wgpu::BindGroup> =
             ModelKind::ALL
                 .into_iter()
                 .zip(entity_bind_groups)

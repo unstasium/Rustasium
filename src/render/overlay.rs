@@ -40,7 +40,7 @@
 // vignette est celle de `renderVignette`, en niveaux de gris (multiplicative).
 // Ne pas ajouter de teinte rouge ici sans référence Java.
 
-use crate::render::atlas_dynamic::AtlasEntry;
+use crate::render::atlas_dynamic::{AtlasEntry, AtlasEntryMap, FastStringMap};
 use crate::render::EnvironmentOverlay;
 use std::collections::HashMap;
 use std::path::Path;
@@ -485,7 +485,7 @@ pub struct OverlayRenderer {
     underwater_bind_group: wgpu::BindGroup,
     underwater_vertex_buffer: wgpu::Buffer,
     underwater_vertex_count: u32,
-    regions: HashMap<String, IconRegion>,
+    regions: FastStringMap<IconRegion>,
 }
 
 impl OverlayRenderer {
@@ -496,7 +496,7 @@ impl OverlayRenderer {
         format: wgpu::TextureFormat,
         atlas_view: &wgpu::TextureView,
         atlas_sampler: &wgpu::Sampler,
-        entries: &HashMap<String, AtlasEntry>,
+        entries: &AtlasEntryMap,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Overlay Shader"),
@@ -676,7 +676,7 @@ impl OverlayRenderer {
             multiview: None,
         });
 
-        let mut regions = HashMap::new();
+        let mut regions: FastStringMap<IconRegion> = FastStringMap::default();
         for (name, entry) in entries {
             // `misc/*` (overlays) et `block/*` (icône de particule de
             // `renderTex`, feu `fire_1`).

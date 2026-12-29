@@ -15,6 +15,18 @@
 // la magnification reste `Nearest` (pixel art net).
 use image::{Rgba, RgbaImage};
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+
+use crate::world::world::ChunkHasher;
+
+/// Table `String -> V` à hachage rapide (`ChunkHasher`, style FxHash) :
+/// utilisée par les tables de textures et de régions consultées à chaque frame
+/// (items au sol, GUI, block entities, entités).
+pub type FastStringMap<V> = HashMap<String, V, BuildHasherDefault<ChunkHasher>>;
+/// Table `nom de texture -> UV` de l'atlas dynamique.
+pub type UvMap = FastStringMap<UvRect>;
+/// Table `nom de texture -> entrée` (UV + dimensions + animation).
+pub type AtlasEntryMap = FastStringMap<AtlasEntry>;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 use wgpu::{
@@ -647,7 +659,7 @@ pub struct DynamicTextureAtlas {
     /// régression visuelle possible pour les sprites d'interface.
     pub gui_sampler: Sampler,
     pub size: (u32, u32),
-    pub entries: std::collections::HashMap<String, AtlasEntry>,
+    pub entries: AtlasEntryMap,
     pub bind_group_layout: wgpu::BindGroupLayout,
     pub bind_group: wgpu::BindGroup,
     /// Textures animées (eau, lave, feu, portail…) et leur horloge.
@@ -735,7 +747,7 @@ impl DynamicTextureAtlas {
             sampler,
             gui_sampler,
             size,
-            entries: std::collections::HashMap::new(),
+            entries: AtlasEntryMap::default(),
             bind_group_layout,
             bind_group,
             animated: Vec::new(),

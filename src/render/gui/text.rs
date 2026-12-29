@@ -1,6 +1,12 @@
 // render/gui/text.rs - Police bitmap Minecraft : glyphes, texte et largeurs
 use super::GuiRenderer;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+use crate::world::world::ChunkHasher;
+
+/// Table `char -> glyphe` de la police bitmap (consultée par caractère et par
+/// frame pour le GUI et les panneaux) à hachage rapide.
+pub type GlyphMap = HashMap<char, FontGlyph, BuildHasherDefault<ChunkHasher>>;
 
 /// Calcule les largeurs réelles des glyphes depuis assets/minecraft/textures/font/ascii.png
 pub(super) fn compute_font_widths() -> [f32; 256] {
@@ -82,9 +88,9 @@ impl FontGlyph {
 }
 
 /// Planche ASCII seule (repli hors installation avec `assets/`).
-fn default_ascii_glyphs() -> HashMap<char, FontGlyph> {
+fn default_ascii_glyphs() -> GlyphMap {
     let widths = compute_font_widths();
-    let mut glyphs = HashMap::new();
+    let mut glyphs: GlyphMap = GlyphMap::default();
     for code in 0x20u32..=0x7Eu32 {
         let ch = char::from_u32(code).unwrap();
         glyphs.insert(
@@ -121,7 +127,7 @@ fn font_region_and_path(file: &str) -> Option<(&'static str, String)> {
 
 /// Charge un provider `bitmap` de `include/default.json` (grille 16 colonnes de
 /// codepoints) : largeur d'encre et avance comme `BitmapProvider.load`.
-fn load_bitmap_provider(provider: &serde_json::Value, out: &mut HashMap<char, FontGlyph>) {
+fn load_bitmap_provider(provider: &serde_json::Value, out: &mut GlyphMap) {
     let Some(file) = provider.get("file").and_then(|v| v.as_str()) else {
         return;
     };
@@ -202,7 +208,7 @@ fn load_bitmap_provider(provider: &serde_json::Value, out: &mut HashMap<char, Fo
 }
 
 /// Charge les providers d'un fichier `include/*.json`.
-fn load_bitmap_include(path: &str, out: &mut HashMap<char, FontGlyph>) {
+fn load_bitmap_include(path: &str, out: &mut GlyphMap) {
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
@@ -222,8 +228,8 @@ fn load_bitmap_include(path: &str, out: &mut HashMap<char, FontGlyph>) {
 /// Charge la table complète des glyphes (`font/default.json` → `include/space`
 /// + `include/default` : nonlatin_european, accented, ascii ; ordre Vanilla,
 /// le premier provider qui déclare un codepoint gagne).
-pub(super) fn load_font_glyphs() -> HashMap<char, FontGlyph> {
-    let mut glyphs: HashMap<char, FontGlyph> = HashMap::new();
+pub(super) fn load_font_glyphs() -> GlyphMap {
+    let mut glyphs: GlyphMap = GlyphMap::default();
     if let Ok(text) = std::fs::read_to_string("assets/minecraft/font/default.json") {
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
             if let Some(providers) = json.get("providers").and_then(|v| v.as_array()) {
@@ -276,8 +282,8 @@ pub(super) fn load_font_glyphs() -> HashMap<char, FontGlyph> {
 
 /// Table des glyphes partagée (chargée une seule fois) : utilisée par le GUI
 /// et par le texte des panneaux (`SignRenderer.renderSignText`).
-pub(crate) fn cached_font_glyphs() -> &'static HashMap<char, FontGlyph> {
-    static GLYPHS: std::sync::OnceLock<HashMap<char, FontGlyph>> = std::sync::OnceLock::new();
+pub(crate) fn cached_font_glyphs() -> &'static GlyphMap {
+    static GLYPHS: std::sync::OnceLock<GlyphMap> = std::sync::OnceLock::new();
     GLYPHS.get_or_init(load_font_glyphs)
 }
 

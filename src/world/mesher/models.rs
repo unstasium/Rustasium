@@ -1005,7 +1005,7 @@ mod tests {
     #[test]
     fn textures_buche_orientes_par_axe() {
         data();
-        let mut map = std::collections::HashMap::new();
+        let mut map = crate::render::atlas_dynamic::UvMap::default();
         map.insert(
             "minecraft_textures_block_oak_log_top".to_string(),
             UvRect::new(0, 0, 16, 16, 4096, 4096),
@@ -2127,7 +2127,7 @@ mod tests {
         }
         // Atlas minimal couvrant les textures des modèles (les noms sont ceux
         // des faces résolues) ; sans effet si un autre test l'a déjà posé.
-        let mut atlas = std::collections::HashMap::new();
+        let mut atlas = crate::render::atlas_dynamic::UvMap::default();
         let mut idx = 0u32;
         for &state in &states {
             let block = crate::world::block::block_of_state(state);

@@ -1,8 +1,12 @@
 // render/models.rs - Géométrie des modèles (joueur, main, items, panorama)
 use crate::world::mesher::GreedyVertex;
 use bytemuck::{Pod, Zeroable};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::world::world::ChunkHasher;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -1972,23 +1976,63 @@ pub fn hand_item_transform(p: [f32; 3]) -> [f32; 3] {
 /// la géométrie locale (UV d'atlas, teinte, IDs) ne dépend que du bloc.
 type ItemFaceMesh = Arc<(Vec<GreedyVertex>, Vec<u32>)>;
 
-fn item_face_cache() -> &'static Mutex<HashMap<u16, ItemFaceMesh>> {
-    static CACHE: OnceLock<Mutex<HashMap<u16, ItemFaceMesh>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn item_face_cache() -> &'static Mutex<HashMap<u16, ItemFaceMesh, BuildHasherDefault<ChunkHasher>>>
+{
+    static CACHE: OnceLock<Mutex<HashMap<u16, ItemFaceMesh, BuildHasherDefault<ChunkHasher>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::default()))
+}
+
+/// Taille du cache thread-local direct-mapped des faces d'items.
+const ITEM_FACE_TLS_SLOTS: usize = 64;
+
+thread_local! {
+    static ITEM_FACE_TLS: RefCell<Vec<Option<(u16, ItemFaceMesh)>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn item_face_tls_slot(block_id: u16) -> usize {
+    ((block_id as usize).wrapping_mul(0x9E37) >> 4) & (ITEM_FACE_TLS_SLOTS - 1)
 }
 
 /// Récupère (ou construit et mémorise) les 6 faces locales d'un item.
-/// `Arc` cloné hors du verrou : aucun lock détenu pendant la composition.
+/// Chemin chaud : cache thread-local direct-mapped (aucun verrou, aucun
+/// hachage) ; repli sur le cache global à hachage rapide puis construction,
+/// `Arc` cloné hors de tout verrou.
 fn item_faces(block_id: u16) -> ItemFaceMesh {
-    if let Ok(map) = item_face_cache().lock() {
-        if let Some(faces) = map.get(&block_id) {
-            return Arc::clone(faces);
+    let slot = item_face_tls_slot(block_id);
+    let hit = ITEM_FACE_TLS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.is_empty() {
+            slots.resize_with(ITEM_FACE_TLS_SLOTS, || None);
         }
+        match &slots[slot] {
+            Some((id, faces)) if *id == block_id => Some(Arc::clone(faces)),
+            _ => None,
+        }
+    });
+    if let Some(faces) = hit {
+        return faces;
     }
-    let faces = Arc::new(build_item_faces(block_id));
-    if let Ok(mut map) = item_face_cache().lock() {
-        map.insert(block_id, Arc::clone(&faces));
-    }
+    let cached = item_face_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&block_id).map(Arc::clone));
+    let faces = cached.unwrap_or_else(|| {
+        let faces = Arc::new(build_item_faces(block_id));
+        if let Ok(mut map) = item_face_cache().lock() {
+            map.insert(block_id, Arc::clone(&faces));
+        }
+        faces
+    });
+    ITEM_FACE_TLS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.is_empty() {
+            slots.resize_with(ITEM_FACE_TLS_SLOTS, || None);
+        }
+        slots[slot] = Some((block_id, Arc::clone(&faces)));
+    });
     faces
 }
 
@@ -3553,9 +3597,29 @@ mod tests {
 
 /// Cache des faces plates d'un item pur, indexé par id d'item et teinte
 /// `ItemColors` (les teintes dépendent de l'item : cuir, œuf de spawn).
-fn icon_face_cache() -> &'static Mutex<HashMap<(u16, u32), ItemFaceMesh>> {
-    static CACHE: OnceLock<Mutex<HashMap<(u16, u32), ItemFaceMesh>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+type IconFaceKey = (u16, u32);
+
+fn icon_face_cache(
+) -> &'static Mutex<HashMap<IconFaceKey, ItemFaceMesh, BuildHasherDefault<ChunkHasher>>> {
+    static CACHE: OnceLock<Mutex<HashMap<IconFaceKey, ItemFaceMesh, BuildHasherDefault<ChunkHasher>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::default()))
+}
+
+/// Taille du cache thread-local direct-mapped des faces d'icônes.
+const ICON_FACE_TLS_SLOTS: usize = 128;
+
+thread_local! {
+    static ICON_FACE_TLS: RefCell<Vec<Option<(IconFaceKey, ItemFaceMesh)>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn icon_face_tls_slot(key: IconFaceKey) -> usize {
+    let mixed = (key.0 as usize)
+        .wrapping_mul(0x9E37)
+        ^ (key.1 as usize).wrapping_mul(0x85EB_CA6B);
+    (mixed ^ (mixed >> 13)) & (ICON_FACE_TLS_SLOTS - 1)
 }
 
 /// Faces de rendu d'une entité d'item : quad plat à l'icône d'item pour un
@@ -3598,20 +3662,43 @@ fn item_render_faces(
 /// Faces plates (avant/arrière) d'un item pur, mémorisées par id d'item et
 /// teinte.
 fn icon_faces(item_id: u16, uv: crate::render::atlas_dynamic::UvRect, tint: [f32; 3]) -> ItemFaceMesh {
-    let key = (
+    let key: IconFaceKey = (
         item_id,
         tint.iter()
             .fold(0u32, |acc, c| acc.rotate_left(8) ^ c.to_bits()),
     );
-    if let Ok(map) = icon_face_cache().lock() {
-        if let Some(faces) = map.get(&key) {
-            return Arc::clone(faces);
+    let slot = icon_face_tls_slot(key);
+    let hit = ICON_FACE_TLS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.is_empty() {
+            slots.resize_with(ICON_FACE_TLS_SLOTS, || None);
         }
+        match &slots[slot] {
+            Some((k, faces)) if *k == key => Some(Arc::clone(faces)),
+            _ => None,
+        }
+    });
+    if let Some(faces) = hit {
+        return faces;
     }
-    let faces = Arc::new(build_icon_faces_tinted(item_id, uv, tint));
-    if let Ok(mut map) = icon_face_cache().lock() {
-        map.insert(key, Arc::clone(&faces));
-    }
+    let cached = icon_face_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).map(Arc::clone));
+    let faces = cached.unwrap_or_else(|| {
+        let faces = Arc::new(build_icon_faces_tinted(item_id, uv, tint));
+        if let Ok(mut map) = icon_face_cache().lock() {
+            map.insert(key, Arc::clone(&faces));
+        }
+        faces
+    });
+    ICON_FACE_TLS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.is_empty() {
+            slots.resize_with(ICON_FACE_TLS_SLOTS, || None);
+        }
+        slots[slot] = Some((key, Arc::clone(&faces)));
+    });
     faces
 }
 
@@ -4350,4 +4437,86 @@ mod items_into_tests {
         assert!(best_new < best_old);
         items.clear();
     }
+    /// Cache TLS des faces d'items et d'icônes : une deuxième requête renvoie
+    /// exactement le même `Arc` (aucune reconstruction), les teintes distinctes
+    /// restent distinctes, et l'éviction TLS garde la géométrie du cache global.
+    #[test]
+    fn caches_tls_faces_items_et_icones_identiques() {
+        assert!(crate::minecraft_data::init());
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let a = item_faces(stone);
+        let b = item_faces(stone);
+        assert!(Arc::ptr_eq(&a, &b), "cache TLS : même Arc");
+        assert_eq!(a.0.len(), 24);
+        // Plus de blocs que de créneaux TLS : les évictions retombent sur le
+        // cache global et produisent toujours la même géométrie.
+        let evicted = (0..ITEM_FACE_TLS_SLOTS as u16 + 8)
+            .map(|i| item_faces(stone + i))
+            .collect::<Vec<_>>();
+        let evicted_again = (0..ITEM_FACE_TLS_SLOTS as u16 + 8)
+            .map(|i| item_faces(stone + i))
+            .collect::<Vec<_>>();
+        assert!(evicted
+            .iter()
+            .zip(evicted_again.iter())
+            .all(|(x, y)| x.0 == y.0 && x.1 == y.1));
+
+        let coal = crate::minecraft_data::item_id_by_name("coal").unwrap() as u16;
+        let uv = UvRect::new(0, 0, 16, 16, 4096, 4096);
+        let i1 = icon_faces(coal, uv, [0.8, 0.6, 0.4]);
+        let i2 = icon_faces(coal, uv, [0.8, 0.6, 0.4]);
+        assert!(Arc::ptr_eq(&i1, &i2), "cache TLS des icônes : même Arc");
+        assert_eq!(i1.0.len(), 8);
+        let i3 = icon_faces(coal, uv, [0.2, 0.2, 0.2]);
+        assert_ne!(i1.0, i3.0, "teintes distinctes mises en cache séparément");
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 200 000 recherches de faces
+    /// d'items cyclées sur 16 blocs. Avant : verrou global + `HashMap` SipHash
+    /// à chaque appel ; après : cache thread-local direct-mapped (aucun verrou
+    /// ni hachage). Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_caches_faces_items_tls -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_caches_faces_items_tls() {
+        use std::time::Instant;
+        assert!(crate::minecraft_data::init());
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let block_ids: Vec<u16> = (0..16).map(|i| stone + i).collect();
+        for &id in &block_ids {
+            let _ = item_faces(id);
+        }
+        let old_map: Mutex<HashMap<u16, ItemFaceMesh>> = Mutex::new(
+            block_ids
+                .iter()
+                .map(|&id| (id, item_faces(id)))
+                .collect(),
+        );
+        const N: usize = 200_000;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            for i in 0..N {
+                let id = block_ids[i & 15];
+                let faces = old_map.lock().unwrap().get(&id).cloned().unwrap();
+                std::hint::black_box(faces);
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = Instant::now();
+            for i in 0..N {
+                let id = block_ids[i & 15];
+                let faces = item_faces(id);
+                std::hint::black_box(faces);
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "[bench caches faces items TLS] {N} recherches : verrou global + SipHash {best_old:.3} ms → TLS {best_new:.3} ms (×{:.2})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
+    }
+
 }

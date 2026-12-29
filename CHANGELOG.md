@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Moteur rendu : tables de textures, glyphes et caches d'items à hachage rapide
+- **`render/atlas_dynamic.rs`** : nouveaux alias `FastStringMap<V>`, `UvMap`
+  et `AtlasEntryMap` (`HashMap` à `ChunkHasher`, style FxHash) ; les entrées de
+  l'atlas dynamique (`entries`), l'atlas de textures du mesher
+  (`world/mesher/atlas.rs`), les régions du GUI (`GuiRenderer::regions`), les
+  régions d'overlay (`OverlayRenderer::regions`), le cache de bind groups
+  d'entités (`Renderer::entity_texture_cache`) et les tables UV des block
+  entities/décorations (`render/block_entity.rs`,
+  `render/entity/decoration.rs`) quittent le SipHash par défaut, consulté par
+  nom à chaque frame.
+- **`render/gui/text.rs`** : la table des glyphes de la police bitmap
+  (`GlyphMap`, `char → FontGlyph`) passe en `ChunkHasher` ; lookup par
+  caractère au rendu du texte GUI/panneaux.
+- **`render/models.rs`** : `item_faces` et `icon_faces` ajoutent un cache
+  thread-local direct-mapped (64/128 créneaux) devant le cache global
+  (désormais à hachage rapide), supprimant verrou et hachage par item rendu.
+- **Mesure reproductible** (`#[ignore]`) :
+  `bench_caches_faces_items_tls` (200 000 recherches cyclées sur 16 blocs,
+  verrou global + SipHash contre TLS) : **5,80 ms → 2,92 ms (×1,99)**.
+- **Tests** : `caches_tls_faces_items_et_icones_identiques` (même `Arc`,
+  évictions TLS et teintes distinctes) ; suites `render::` (852 verts,
+  10 ignorés) et `world::mesher::` (84 verts, 9 ignorés).
+
 ### Moteur teintes : cache des colonnes natives à hachage rapide et surcharges vides
 - **`world/mesher/biome_color.rs`** : le cache global des colonnes natives
   (`seed, wx, wz, y, radius`) passe de SipHash par défaut à `ChunkHasher`
