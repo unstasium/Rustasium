@@ -10,7 +10,7 @@ use crate::world::mesher::{GreedyMesh, GreedyMesher};
 use crate::world::poi::{PoiManager, PoiType};
 use cgmath::Point3;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -229,6 +229,9 @@ fn special_block_ids() -> SpecialBlockIds {
 }
 
 /// Taille verticale d'une section de rendu/mesh.
+/// Capacité du journal borné des éditions de blocs (`World::edit_log`).
+const EDIT_LOG_CAPACITY: usize = 4096;
+
 pub const SECTION_SIZE: usize = 16;
 /// Nombre de sections dans une colonne 1.20.1 (384 / 16).
 pub const SECTION_COUNT: usize = CHUNK_SIZE_Y / SECTION_SIZE;
@@ -627,6 +630,11 @@ pub struct World {
     /// asynchrone compare cette valeur avant/après : si elle a changé, un
     /// snapshot de bordures a pu devenir périmé et le mesh est rejeté.
     edit_revision: Arc<AtomicU64>,
+    /// Journal borné des dernières éditions `(révision, x, z)` : permet aux
+    /// consommateurs (colonnes de météo) de savoir si une édition depuis leur
+    /// dernière synchronisation touche leur zone au lieu de reconstruire sur
+    /// n'importe quelle édition du monde.
+    edit_log: VecDeque<(u64, i32, i32)>,
     /// Chunks déjà décorés (`ChunkStatus.FEATURES` appliqué).
     decorated: ChunkSet,
     /// `CarvingMask` de l'étape CARVERS par chunk (utilisé par le placement
@@ -1150,6 +1158,7 @@ impl World {
             world_preset: WorldPreset::Normal,
             next_mesh_revision: 0,
             edit_revision: Arc::new(AtomicU64::new(0)),
+            edit_log: VecDeque::new(),
             decorated: ChunkSet::default(),
             carving_masks: ChunkValueMap::default(),
             fluid_dirty: Vec::new(),
@@ -2876,6 +2885,34 @@ impl World {
         self.edit_revision.load(Ordering::SeqCst)
     }
 
+    /// Vrai si au moins une édition de bloc depuis `since_revision` (non
+    /// comprise) coupe le rectangle inclusif `min_x..=max_x × min_z..=max_z`.
+    ///
+    /// Si le journal borné (`EDIT_LOG_CAPACITY`) ne remonte plus jusqu'à
+    /// `since_revision`, des éditions ont pu être évincées : renvoie `true`
+    /// par prudence (reconstruction conservatrice).
+    pub fn edits_in_rect_since(
+        &self,
+        since_revision: u64,
+        min_x: i32,
+        max_x: i32,
+        min_z: i32,
+        max_z: i32,
+    ) -> bool {
+        let current = self.edit_revision.load(Ordering::SeqCst);
+        if current <= since_revision {
+            return false;
+        }
+        match self.edit_log.front() {
+            Some(&(oldest, _, _)) if oldest > since_revision + 1 => return true,
+            None => return true,
+            _ => {}
+        }
+        self.edit_log.iter().any(|&(rev, x, z)| {
+            rev > since_revision && x >= min_x && x <= max_x && z >= min_z && z <= max_z
+        })
+    }
+
     pub fn get_chunk(&self, chunk_x: i32, chunk_z: i32) -> Option<Arc<Mutex<Chunk>>> {
         self.chunks.get(&(chunk_x, chunk_z)).cloned()
     }
@@ -3116,7 +3153,11 @@ impl World {
 
         // Toute édition invalide les snapshots de bordures en vol : les workers
         // de l'AsyncMesher comparent cette révision et rejettent un mesh périmé.
-        self.edit_revision.fetch_add(1, Ordering::SeqCst);
+        let revision = self.edit_revision.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.edit_log.len() >= EDIT_LOG_CAPACITY {
+            self.edit_log.pop_front();
+        }
+        self.edit_log.push_back((revision, x, z));
 
         // Voisins dont le maillage dépend de cette édition (pile fixe : aucune
         // allocation sur le chemin chaud d'une édition intérieure).

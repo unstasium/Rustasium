@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur météo : invalidation localisée des colonnes de pluie/neige
+- **`world/world.rs`** : journal borné `edit_log` (`EDIT_LOG_CAPACITY = 4096`)
+  des dernières éditions `(révision, x, z)` et
+  `World::edits_in_rect_since(since_rev, min_x, max_x, min_z, max_z)` :
+  détecte si une édition depuis la dernière synchronisation touche un
+  rectangle, avec repli conservateur (`true`) quand le journal a débordé ou
+  ne remonte plus jusqu'à la révision demandée.
+- **`render/weather.rs`** : la reconstruction des colonnes de pluie/neige ne
+  dépend plus du compteur global d'éditions (toute édition dans le monde
+  forçait la reconstruction des 441 colonnes) ; `edits_affect_rain_columns`
+  limite l'invalidation à la boîte des colonnes visibles (rayon `RAIN_RADIUS`,
+  bornes incluses) et la révision est acquittée même quand l'édition est hors
+  zone.
+- **Tests** : `editions_hors_zone_meteo_n_invalident_pas_les_colonnes`
+  (édition lointaine ignorée, édition/de-struction dans la boîte, bord inclus,
+  débordement du journal) ; suite `render::weather` (20 tests + 1 ignoré)
+  verte.
+
 ### Moteur LOD : capacité GPU accrue et workers adaptatifs
 - **`render/lod_render.rs`** : `MAX_LOD_COLUMNS` passe de 8 192 à 32 768
   (buffer d'origines 512 Kio) : la capacité couvre désormais les colonnes hors

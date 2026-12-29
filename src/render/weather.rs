@@ -11,9 +11,13 @@
 //   `MOTION_BLOCKING` du chunk chargé, blocs posés/détruits compris) ; pour les
 //   colonnes dont le chunk n'est pas chargé, repli sur la hauteur de surface du
 //   worldgen (`base_height_of(MotionBlocking)`) puis `camY ± 10` sans graine.
-//   La géométrie est reconstruite dès que le compteur global d'éditions du
-//   monde change (`World::edit_revision_value`, en plus du déplacement de 2
-//   blocs) : une édition sous la pluie déplace la colonne à la frame suivante ;
+//   La géométrie est reconstruite dès qu'une édition de bloc touche la boîte
+//   des colonnes visibles (`World::edits_in_rect_since` comparée à la révision
+//   mémorisée, en plus du déplacement de 2 blocs) : une édition sous la pluie
+//   déplace la colonne à la frame suivante, une édition lointaine ne force
+//   plus la reconstruction des 441 colonnes ; si le journal borné du monde
+//   déborde (éditions innombrables entre deux frames), la reconstruction
+//   redevient conservatrice ;
 // - l'éclairage (`LevelRenderer.getLightColor`) est échantillonné par colonne
 //   dans le `World` à `l2 = max(sol, camY)` et porté par le sommet : la couleur
 //   est `(1, 1, 1, alpha)` et la lumière packée `[block, sky]` est échantillonnée
@@ -43,6 +47,21 @@
 // (`renderSnowAndRain`) ; `SnowflakeParticle` n'est émis que par
 // `PowderSnowBlock`, hors météo.
 //
+/// Vrai si une édition de bloc depuis `since_revision` touche le carré de
+/// colonnes de pluie/neige rendues autour de `camera` (rayon `radius`, bornes
+/// incluses comme la boucle `-radius..=radius` de `build_columns_with_light_into`).
+pub fn edits_affect_rain_columns(
+    world: &World,
+    since_revision: u64,
+    camera: [f32; 3],
+    radius: i32,
+) -> bool {
+    let cx = camera[0].floor() as i32;
+    let cz = camera[2].floor() as i32;
+    let r = radius.max(0);
+    world.edits_in_rect_since(since_revision, cx - r, cx + r, cz - r, cz + r)
+}
+
 // Niveau de pluie : [`WeatherLevels`] porte `Level.oRainLevel/rainLevel` et
 // `oThunderLevel/thunderLevel` : `ServerLevel.advanceWeatherCycle` fait varier
 // les niveaux de ±0.01 par tick, `Level.getRainLevel(partialTick)` interpole
@@ -1369,11 +1388,20 @@ impl WeatherRenderer {
             .as_ref()
             .map(|w| w.edit_revision_value())
             .unwrap_or(0);
+        let edits_stale = if edit_revision < self.built_edit_revision {
+            true
+        } else if edit_revision == self.built_edit_revision {
+            false
+        } else {
+            world_guard.as_ref().is_none_or(|w| {
+                edits_affect_rain_columns(w, self.built_edit_revision, camera, radius)
+            })
+        };
         let stale = match self.built_at {
             Some(prev) => {
                 self.built_weather != self.weather
                     || self.built_radius != radius
-                    || self.built_edit_revision != edit_revision
+                    || edits_stale
                     || (rain_level - self.built_rain_level).abs() > 0.01
                     || (pos.0 - prev.0).abs() >= 2
                     || (pos.2 - prev.2).abs() >= 2
@@ -1381,6 +1409,12 @@ impl WeatherRenderer {
             }
             None => true,
         };
+        if !stale {
+            // Les éditions hors zone sont ignorées pour la géométrie mais la
+            // révision est quand même acquittée : seules les suivantes seront
+            // comparées.
+            self.built_edit_revision = edit_revision;
+        }
 
         if stale {
             if self.precip_cache.len() > 4096 {
@@ -1797,6 +1831,57 @@ mod tests {
         assert!((top - 80.0).abs() < 0.01);
         let bottom = verts.iter().map(|v| v.position[1]).fold(f32::MAX, f32::min);
         assert!((bottom - 60.0).abs() < 0.01);
+    }
+
+    /// Invalidation localisée : seules les éditions dans la boîte des colonnes
+    /// de pluie marquent la géométrie périmée.
+    #[test]
+    fn editions_hors_zone_meteo_n_invalident_pas_les_colonnes() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::world::chunk::{Chunk, BLOCK_AIR, BLOCK_STONE};
+        use crate::world::block::default_state;
+        use std::sync::{Arc, Mutex};
+        let mut world = World::with_seed(42);
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(Mutex::new(Chunk::new(cx, cz))));
+            }
+        }
+        let camera = [0.5_f32, 80.0, 0.5];
+        let radius = RAIN_RADIUS;
+        let built = world.edit_revision_value();
+        // Édition dans le chunk voisin chargé (1, 1), hors boîte rayon 10
+        // (x/z 16..31) → pas de rebuild.
+        world.set_state_world(20, 70, 20, default_state(BLOCK_STONE));
+        let rev_after_far = world.edit_revision_value();
+        assert_eq!(rev_after_far, built + 1);
+        assert!(!edits_affect_rain_columns(&world, built, camera, radius));
+        // Édition dans la boîte (bord inclus) → rebuild.
+        world.set_state_world(10, 70, -10, default_state(BLOCK_STONE));
+        assert!(edits_affect_rain_columns(
+            &world,
+            rev_after_far,
+            camera,
+            radius
+        ));
+        // Une fois acquittée à la révision courante, plus de rebuild.
+        let rev = world.edit_revision_value();
+        assert!(!edits_affect_rain_columns(&world, rev, camera, radius));
+        // Destruction dans la boîte → rebuild.
+        world.set_state_world(10, 70, -10, BLOCK_AIR);
+        assert!(edits_affect_rain_columns(&world, rev, camera, radius));
+        // Débordement du journal borné : reconstruction conservatrice.
+        let base = world.edit_revision_value();
+        for i in 0..5000 {
+            let x = 20 + (i % 8) as i32;
+            let z = 20 + ((i / 8) % 8) as i32;
+            let y = (i / 64) as i32;
+            world.set_state_world(x, y, z, default_state(BLOCK_STONE));
+        }
+        assert!(world.edit_revision_value() >= base + 5000);
+        assert!(edits_affect_rain_columns(&world, base, camera, radius));
     }
 
     /// La heightmap `MOTION_BLOCKING` lit le chunk chargé : poser un bloc
