@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Gameplay : gel (`TicksFrozen`) persisté et ralentissement fidèle
+- **`saves.rs`** : `SavedMob.ticks_frozen` (`TicksFrozen`, sérialisé seulement
+  si > 0, compatibilité anciens fichiers) capturé par `from_mob` et restauré
+  borné 0..=140 par `to_mob`.
+- **`world/java_entity.rs`** : `apply_entity_base_nbt` lit `TicksFrozen`
+  (`Entity.readAdditionalSaveData` : `setTicksFrozen(getInt(...))`, borné) ;
+  `mob_entity_nbt` écrit `TicksFrozen` (Int) seulement s'il est > 0 et retire
+  la clé à 0 (`Entity.saveWithoutId`).
+- **`app/java_import.rs`** : `apply_java_player` restaure `TicksFrozen` du
+  joueur Java sur `player_health.breath` (clé commune `Entity`, 0 si absente).
+- **`entity/mob.rs`** : `Mob::tick_freeze` recalcule le modificateur
+  transitoire `frost_speed_modifier` (`LivingEntity.tryAddFrost` :
+  `-0,05 × percentFrozen`, seulement si le bloc sous les pieds n'est pas de
+  l'air, `getBlockStateOnLegacy` à `floor(x)`, `floor(y - 0,2)`, `floor(z)`),
+  consommé par `movement_speed` ; écart documenté : `mainSupportingBlockPos`
+  non suivi (même approximation que le joueur).
+- **Tests** : `ticks_frozen_java_import_export`,
+  `gel_des_mobs_poudreuse_ralentissement_et_immunites` (assertion du
+  modificateur transitoire), `saved_mob_persistance_etendue` ; suites
+  `world::java_entity::tests` (57) et `saves::tests` (63) vertes.
+
+
 ### Moteur LOD : extraction asynchrone des colonnes de chunks chargés
 - **`world/lod_worker.rs`** : `LodJob` porte une source `LodJobSource`
   (`Worldgen` ou `Loaded(Arc<Mutex<Chunk>>)`), les deux partageant la même

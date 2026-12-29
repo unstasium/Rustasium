@@ -2635,6 +2635,11 @@ pub struct SavedMob {
     pub death_loot_dropped: bool,
     /// `Entity.remainingFireTicks` (`Fire`).
     pub fire_ticks: i32,
+    /// `Entity.getTicksFrozen()` (`TicksFrozen`, 0..=140) : progression du gel
+    /// en poudreuse, persistée comme Vanilla (`Entity.addAdditionalSaveData`
+    /// n'écrit la clé que si > 0).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub ticks_frozen: i32,
     /// `Entity.fallDistance` (blocs de chute en cours, NBT Java
     /// `FallDistance`). `serde(default)` : anciens fichiers = 0.
     #[serde(default, skip_serializing_if = "is_zero_f32")]
@@ -4335,6 +4340,7 @@ impl SavedMob {
             death_time: mob.death_time,
             death_loot_dropped: mob.death_loot_dropped,
             fire_ticks: mob.fire_ticks,
+            ticks_frozen: mob.ticks_frozen,
             fall_distance: mob.fall_distance,
             despawn_delay: mob.despawn_delay,
             wander_target: mob.ai.wander_target,
@@ -4508,6 +4514,9 @@ impl SavedMob {
             mob.persistence_required = v;
         }
         mob.fire_ticks = self.fire_ticks;
+        mob.ticks_frozen = self
+            .ticks_frozen
+            .clamp(0, crate::entity::breath::TICKS_REQUIRED_TO_FREEZE);
         mob.fall_distance = self.fall_distance.max(0.0);
         mob.despawn_delay = self.despawn_delay;
         mob.ai.wander_target = self.wander_target;
@@ -7970,6 +7979,7 @@ mod tests {
         mob.death_time = 3;
         mob.death_loot_dropped = true;
         mob.fire_ticks = 40;
+        mob.ticks_frozen = 73;
         mob.fall_distance = 6.5;
         mob.leash = Some(LeashHolder::Knot { x: 5, y: 70, z: -2 });
         mob.effects.add(ActiveEffect {
@@ -8035,6 +8045,7 @@ mod tests {
         assert_eq!(back.death_time, 3);
         assert!(back.death_loot_dropped);
         assert_eq!(back.fire_ticks, 40);
+        assert_eq!(back.ticks_frozen, 73, "TicksFrozen persistant");
         assert_eq!(back.fall_distance, 6.5, "FallDistance persistant");
         assert_eq!(back.leash, Some(LeashHolder::Knot { x: 5, y: 70, z: -2 }));
         let weakness = back.effects.get("minecraft:weakness").expect("effet relu");

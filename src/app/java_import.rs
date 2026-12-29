@@ -3989,6 +3989,16 @@ impl App {
         self.player_health
             .food
             .set_exhaustion(player.exhaustion.max(0.0));
+        // `LivingEntity.readAdditionalSaveData` : `TicksFrozen` (clé commune
+        // d'`Entity`, absente = 0) restauré sur l'état de gel du joueur.
+        self.player_health.breath.set_ticks_frozen(
+            player
+                .raw
+                .get("TicksFrozen")
+                .and_then(|tag| tag.as_i32())
+                .unwrap_or(0)
+                .clamp(0, crate::entity::breath::TICKS_REQUIRED_TO_FREEZE),
+        );
 
         self.inventory = crate::inventory::Inventory::default();
         for item in &player.inventory {

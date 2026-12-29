@@ -4556,6 +4556,12 @@ pub struct Mob {
     /// (`LivingEntity.aiStep`). Le ralentissement `−0,05 × percentFrozen` est
     /// appliqué à `MOVEMENT_SPEED` par [`Mob::movement_speed`].
     pub ticks_frozen: i32,
+    /// Modificateur de vitesse transitoire du gel
+    /// (`LivingEntity.tryAddFrost` : `-0,05 × percentFrozen` en `ADDITION`
+    /// sur `MOVEMENT_SPEED`), recalculé à chaque `aiStep` par
+    /// [`Mob::tick_freeze`] seulement si le bloc sous les pieds n'est pas de
+    /// l'air (`getBlockStateOnLegacy().isAir()`).
+    pub frost_speed_modifier: f32,
     /// `Entity.fallDistance` (blocs tombés depuis le dernier contact) :
     /// accumulé par [`Mob::move_and_collide`] (`checkFallDamage`), remis à
     /// zéro à l'atterrissage, dans l'eau et sous Slow Falling/Lévitation.
@@ -7775,6 +7781,7 @@ impl Mob {
             death_loot_dropped: false,
             fire_ticks: 0,
             ticks_frozen: 0,
+            frost_speed_modifier: 0.0,
             fall_distance: 0.0,
             on_ground: false,
             horizontal_collision: false,
@@ -10261,11 +10268,16 @@ impl Mob {
     }
 
     /// `LivingEntity.aiStep` (l. 2555-2568), bloc « freezing » : gel dans la
-    /// poudreuse, dégel hors poudreuse, dégât `freeze` 1,0 tous les 40 ticks
-    /// une fois entièrement gelé. Écart documenté : `isInPowderSnow` est celui
-    /// du `move` du tick précédent (`checkInsideBlocks` tourne après la
-    /// physique dans ce moteur), d'où un tick de latence sur l'entrée/sortie.
-    fn tick_freeze(&mut self, _world: &World) {
+    /// poudreuse, dégel hors poudreuse, `removeFrost`/`tryAddFrost`
+    /// (`getBlockStateOnLegacy().isAir()` → pas de ralentissement), puis dégât
+    /// `freeze` 1,0 tous les 40 ticks une fois entièrement gelé.
+    /// Écarts documentés : `isInPowderSnow` est celui du `move` du tick
+    /// précédent (`checkInsideBlocks` tourne après la physique dans ce
+    /// moteur), d'où un tick de latence sur l'entrée/sortie ; le bloc sous
+    /// les pieds suit `floor(x)`, `floor(y - 0,2)`, `floor(z)`
+    /// (`getOnPosLegacy` sans `mainSupportingBlockPos`, approximation
+    /// documentée commune au joueur et aux mobs).
+    fn tick_freeze(&mut self, world: &World) {
         if self.is_dead() {
             return;
         }
@@ -10276,6 +10288,21 @@ impl Mob {
             self.ticks_frozen =
                 (self.ticks_frozen - crate::entity::breath::FREEZE_DECREASE).max(0);
         }
+        // `removeFrost()` + `tryAddFrost()` : modificateur transitoire
+        // recalculé chaque tick ; `getBlockStateOnLegacy()` = position
+        // `floor(x)`, `floor(y - 0,2)`, `floor(z)`.
+        let below = world.get_state_world(
+            self.position.x.floor() as i32,
+            (self.position.y - 0.2).floor() as i32,
+            self.position.z.floor() as i32,
+        );
+        self.frost_speed_modifier = if self.ticks_frozen > 0
+            && !crate::world::block::is_air_state(below)
+        {
+            -0.05 * self.percent_frozen()
+        } else {
+            0.0
+        };
         if self.age_ticks % crate::entity::breath::FREEZE_DAMAGE_INTERVAL as i32 == 0
             && self.is_fully_frozen()
             && self.can_freeze()
@@ -30068,13 +30095,9 @@ impl Mob {
         };
         // `LivingEntity.tryAddFrost` : modificateur ADDITION
         // `SPEED_MODIFIER_POWDER_SNOW_ADDITION` = `−0,05 × getPercentFrozen()`
-        // (appliqué seulement si le bloc sous les pieds n'est pas de l'air ;
-        // ici tant que `ticksFrozen > 0`).
-        let frost = if self.ticks_frozen > 0 {
-            -0.05 * self.percent_frozen()
-        } else {
-            0.0
-        };
+        // (appliqué seulement si le bloc sous les pieds n'est pas de l'air) ;
+        // valeur transitoire recalculée par `tick_freeze`.
+        let frost = self.frost_speed_modifier;
         (base + frost).max(0.0)
             * crate::physics::player::movement_multiplier(&self.effects)
     }
@@ -34612,6 +34635,10 @@ mod tests {
         assert!(
             (cow.movement_speed() - (base_speed - 0.05)).abs() < 1e-5,
             "gel : −0,05 sur MOVEMENT_SPEED"
+        );
+        assert!(
+            (cow.frost_speed_modifier + 0.05).abs() < 1e-6,
+            "tryAddFrost : modificateur transitoire posé au tick"
         );
         // Ticks 142..=160 : à 160 (multiple de 40) un dégât freeze tombe.
         let before = cow.health;

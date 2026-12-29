@@ -2315,6 +2315,13 @@ pub fn apply_entity_base_nbt(raw: &Tag, mob: &mut Mob) {
     if let Some(flag) = raw.get("Invulnerable").and_then(nbt_bool) {
         mob.invulnerable = flag;
     }
+    // `Entity.readAdditionalSaveData` (`Entity.java:1706`) :
+    // `setTicksFrozen(tag.getInt("TicksFrozen"))` (absent → 0).
+    mob.ticks_frozen = raw
+        .get("TicksFrozen")
+        .and_then(nbt_int)
+        .unwrap_or(0)
+        .clamp(0, crate::entity::breath::TICKS_REQUIRED_TO_FREEZE);
     // `LivingEntity.readAdditionalSaveData` : `Attributes` (liste de
     // compounds `Name`/`Base`/`Modifiers`, filtrés sur les attributs fournis
     // par l'espèce comme `AttributeMap.load`/`getInstance`).
@@ -3084,6 +3091,13 @@ pub fn mob_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], mob: &Mob) -> Tag {
     nbt.set("OnGround", Tag::Byte(mob.on_ground as i8));
     // `Entity.addAdditionalSaveData` (`Entity.java:1586`).
     nbt.set("FallDistance", Tag::Float(mob.fall_distance));
+    // `Entity.saveWithoutId` (`Entity.java:1613-1617`) : `TicksFrozen` écrit
+    // seulement s'il est strictement positif.
+    if mob.ticks_frozen > 0 {
+        nbt.set("TicksFrozen", Tag::Int(mob.ticks_frozen));
+    } else {
+        nbt.remove("TicksFrozen");
+    }
     // `Mob.addAdditionalSaveData` (Mob.java:359-362).
     nbt.set("CanPickUpLoot", Tag::Byte(mob.can_pick_up_loot as i8));
     nbt.set("PersistenceRequired", Tag::Byte(mob.persistence_required as i8));
@@ -8443,6 +8457,36 @@ mod tests {
         assert_eq!(out.get("FallDistance"), Some(&Tag::Float(3.5)));
         let old = mob_entity_nbt(None, [1, 2, 3, 4], &mob_of(MobKind::Cow));
         assert_eq!(old.get("FallDistance"), Some(&Tag::Float(0.0)));
+    }
+
+    /// `Entity.TicksFrozen` : lu à l'import (`setTicksFrozen`), écrit à
+    /// l'export seulement s'il est > 0 (`Entity.saveWithoutId`), et retiré
+    /// quand le mob dégèle.
+    #[test]
+    fn ticks_frozen_java_import_export() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut cow = mob_of(MobKind::Cow);
+        apply_variant_nbt(
+            &compound(&[("TicksFrozen", Tag::Int(55))]),
+            &mut cow,
+        );
+        assert_eq!(cow.ticks_frozen, 55);
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &cow);
+        assert_eq!(out.get("TicksFrozen"), Some(&Tag::Int(55)));
+        // Valeur négative ou > 140 bornée comme le compteur de gel moteur.
+        let mut dirty = mob_of(MobKind::Cow);
+        apply_variant_nbt(
+            &compound(&[("TicksFrozen", Tag::Int(999))]),
+            &mut dirty,
+        );
+        assert_eq!(dirty.ticks_frozen, crate::entity::breath::TICKS_REQUIRED_TO_FREEZE);
+        // Dégel : la clé n'est plus exportée (absent → setTicksFrozen(0)).
+        cow.ticks_frozen = 0;
+        let thawed = mob_entity_nbt(Some(&out), [1, 2, 3, 4], &cow);
+        assert!(thawed.get("TicksFrozen").is_none());
+        let mut back = mob_of(MobKind::Cow);
+        apply_variant_nbt(&thawed, &mut back);
+        assert_eq!(back.ticks_frozen, 0);
     }
     /// Shulker NBT Java : `AttachFace`/`Peek`/`Color` (byte 16 = incolore)
     /// relus à l'import et réécrits à l'export, armure couverte synchronisée.
