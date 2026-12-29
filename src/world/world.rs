@@ -201,6 +201,13 @@ pub type ChunkValueMap<V> = HashMap<ChunkKey, V, BuildHasherDefault<ChunkHasher>
 /// Ensemble de `ChunkKey` à hachage rapide (`ChunkHasher`).
 pub type ChunkSet = HashSet<ChunkKey, BuildHasherDefault<ChunkHasher>>;
 
+/// Table `Pos → V` à hachage rapide (`ChunkHasher`) pour les cartes chaudes
+/// à clé de position `(x, y, z)` (block entities, sculk, fluides).
+pub type PosMap<V> = HashMap<(i32, i32, i32), V, BuildHasherDefault<ChunkHasher>>;
+
+/// Ensemble de positions `(x, y, z)` à hachage rapide (`ChunkHasher`).
+pub type PosSet = HashSet<(i32, i32, i32), BuildHasherDefault<ChunkHasher>>;
+
 /// Table `SectionKey → V` à hachage rapide (`ChunkHasher`).
 pub type SectionValueMap<V> =
     HashMap<SectionKey, V, BuildHasherDefault<ChunkHasher>>;
@@ -763,28 +770,19 @@ pub struct World {
     /// Capteurs sculk du monde : état de vibration (sélection, trajet,
     /// fréquence) indexé par position. La phase/puissance reste dans l'état de
     /// bloc (`sculk_sensor_phase`, `power`).
-    pub sculk_sensors: HashMap<
-        (i32, i32, i32),
-        crate::world::block_entity::sculk_sensor::SculkSensorState,
-    >,
+    pub sculk_sensors: PosMap<crate::world::block_entity::sculk_sensor::SculkSensorState>,
     /// Hurleurs sculk du monde : avertissement, cooldown et écoute des
     /// vibrations (`SculkShriekerBlockEntity`), indexés par position.
-    pub sculk_shriekers: HashMap<
-        (i32, i32, i32),
-        crate::world::block_entity::sculk_shrieker::SculkShriekerState,
-    >,
+    pub sculk_shriekers: PosMap<crate::world::block_entity::sculk_shrieker::SculkShriekerState>,
     /// Catalyseurs sculk du monde : curseurs du `SculkSpreader`
     /// (`SculkCatalystBlockEntity`), indexés par position.
-    pub sculk_catalysts: HashMap<
-        (i32, i32, i32),
-        crate::world::block_entity::sculk_catalyst::SculkCatalystState,
-    >,
+    pub sculk_catalysts: PosMap<crate::world::block_entity::sculk_catalyst::SculkCatalystState>,
     /// Passerelles de l'End (`TheEndGatewayBlockEntity` : âge, cooldown,
     /// `exitPortal`, `exactTeleport`), indexées par position **moteur**
     /// (`y` local). Alimentée à la pose du bloc, par la décoration (config
     /// `EndGatewayFeature`), par `App::restore_block_entities` et par
     /// `end_gateway` ; persistée dans `block_entities.json`.
-    pub end_gateways: HashMap<(i32, i32, i32), crate::world::block_entity::EndGatewayState>,
+    pub end_gateways: PosMap<crate::world::block_entity::EndGatewayState>,
     /// Sons des catalyseurs sculk à jouer (`block.sculk_catalyst.bloom`,
     /// `block.sculk.spread`, poses de pousses sculk).
     pub pending_sculk_catalyst_effects: Vec<
@@ -937,12 +935,12 @@ pub struct World {
     pub(crate) fluid_update_queue: Vec<(i32, i32, i32)>,
     /// Ensemble des positions déjà visitées par la cascade de fluides
     /// courante (capacité conservée entre les appels).
-    pub(crate) fluid_update_visited: HashSet<(i32, i32, i32)>,
+    pub(crate) fluid_update_visited: PosSet,
     /// Positions dont la dernière édition a retiré un bloc `frosted_ice`
     /// (`neighborChanged` Vanilla reçoit l'ancien bloc) : au prochain
     /// `on_neighbor_changed`, les voisines `frosted_ice` encore présentes
     /// réévaluent `fewerNeigboursThan(2)`.
-    pub(crate) neighbor_removed_frosted: HashSet<(i32, i32, i32)>,
+    pub(crate) neighbor_removed_frosted: PosSet,
     /// Lumière en attente de recalcul complet (chunks non initialisés ou
     /// périmés). Évite que `neighbor_borders` — appelé pour **chaque** chunk
     /// maillé — ne scanne et verrouille tout le monde à chaque fois (O(n²)).
@@ -1092,7 +1090,7 @@ pub struct World {
     /// d'instanciation par l'app.
     pending_initial_mob_spawns: Vec<crate::entity::spawn::InitialMobSpawn>,
     /// Starts de village déjà mis en attente/instanciés (dédup reload/régén).
-    village_starts_seen: HashSet<(i32, i32)>,
+    village_starts_seen: ChunkSet,
     /// Chunks dont les POI de village ont déjà été scannés (dédup).
     village_chunks_scanned: ChunkSet,
 }
@@ -1183,8 +1181,8 @@ impl World {
             carving_masks: ChunkValueMap::default(),
             fluid_dirty: Vec::new(),
             fluid_update_queue: Vec::new(),
-            fluid_update_visited: HashSet::new(),
-            neighbor_removed_frosted: HashSet::new(),
+            fluid_update_visited: PosSet::default(),
+            neighbor_removed_frosted: PosSet::default(),
             light_dirty: false,
             light_pending: ChunkSet::default(),
             light_scan_needed: false,
@@ -1229,10 +1227,10 @@ impl World {
             pending_dispenser_pattern_mobs: Vec::new(),
             pending_dispenser_armor: Vec::new(),
             pending_dispenser_mob_equip: Vec::new(),
-            sculk_sensors: HashMap::new(),
-            sculk_shriekers: HashMap::new(),
-            sculk_catalysts: HashMap::new(),
-            end_gateways: HashMap::new(),
+            sculk_sensors: PosMap::default(),
+            sculk_shriekers: PosMap::default(),
+            sculk_catalysts: PosMap::default(),
+            end_gateways: PosMap::default(),
             pending_sculk_catalyst_effects: Vec::new(),
             pending_sculk_catalyst_particles: Vec::new(),
             pending_sculk_charge_events: Vec::new(),
@@ -1299,7 +1297,7 @@ impl World {
             pending_structure_item_spawns: Vec::new(),
             pending_structure_template_spawns: Vec::new(),
             pending_initial_mob_spawns: Vec::new(),
-            village_starts_seen: HashSet::new(),
+            village_starts_seen: ChunkSet::default(),
             village_chunks_scanned: ChunkSet::default(),
         }
     }

@@ -378,7 +378,7 @@ pub struct Renderer {
     // Scratch réutilisé pour construire la liste des candidats d'upload.
     upload_scratch: Vec<crate::world::world::SectionKey>,
     // Ensemble de déduplication des candidats d'upload (capacité conservée).
-    upload_queued: std::collections::HashSet<crate::world::world::SectionKey>,
+    upload_queued: crate::world::world::SectionSet,
     // Tampons réutilisés par le plan de synchronisation des chunks (add/update/
     // remove) : aucune allocation par frame de streaming.
     sync_add: Vec<crate::world::world::SectionKey>,
@@ -1132,7 +1132,7 @@ impl Renderer {
             sync_scratch: Vec::new(),
             pending_uploads: Vec::new(),
             upload_scratch: Vec::new(),
-            upload_queued: std::collections::HashSet::new(),
+            upload_queued: crate::world::world::SectionSet::default(),
             sync_add: Vec::new(),
             sync_update: Vec::new(),
             sync_remove: Vec::new(),

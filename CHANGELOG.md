@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur hachage : cartes de positions du registre de block entities et du monde à hachage rapide
+- **`world/world.rs`** : nouveaux alias `PosMap<V>` / `PosSet`
+  (`(i32, i32, i32)` avec `ChunkHasher`, style FxHash) ; `village_starts_seen`
+  passe en `ChunkSet`. Cinq cartes chaudes du monde migrent du SipHash par
+  défaut : `sculk_sensors`, `sculk_shriekers`, `sculk_catalysts`,
+  `end_gateways`, `fluid_update_visited`, `neighbor_removed_frosted`.
+- **`world/block_entity/mod.rs`** : le registre interne (`entries`,
+  `versions`, `by_kind` par type) et les tables latérales
+  (`raw_item_metas`, `lock_codes`, `container_custom_names`, `owners`)
+  utilisent `PosMap` / `PosSet` ; les fonctions publiques de tick conservent
+  leur carte de travail en `HashMap` (aucun changement d'API).
+- **`render/mod.rs`** : `upload_queued` passe en `SectionSet`.
+- **`world/block_entity/sculk_*.rs`** : accesseurs `states` alignés sur
+  `PosMap`.
+- **Mesure reproductible** (`#[ignore]`) : `bench_pos_map_hachage_rapide`
+  (insertion de 2000 positions puis 200 000 recherches/mises à jour) :
+  **SipHash 8,65 ms → ChunkHasher 2,66 ms (×3,25)**.
+
 ### Moteur ticks : files de planification et de voisins à hachage rapide
 - **`world/tick.rs`** : `TickScheduler::pending` (`(Pos, TickKind)`) et
   `NeighborQueue::queued` (`Pos`) passent du SipHash par défaut à

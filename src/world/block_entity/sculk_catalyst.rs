@@ -2021,7 +2021,7 @@ pub fn state_at(world: &World, pos: Pos) -> Option<&SculkCatalystState> {
 }
 
 /// Table position → état (tests/diagnostics).
-pub fn states(world: &World) -> &HashMap<Pos, SculkCatalystState> {
+pub fn states(world: &World) -> &crate::world::world::PosMap<SculkCatalystState> {
     &world.sculk_catalysts
 }
 

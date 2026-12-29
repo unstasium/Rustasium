@@ -134,8 +134,10 @@ pub use skull::SkullState;
 pub use spawner::{SpawnWave, SpawnerState};
 pub use structure::{StructureMode, StructureState};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+
+use crate::world::world::{PosMap, PosSet};
 
 use crate::inventory::ItemStack;
 use crate::minecraft_data::ItemMeta;
@@ -1487,12 +1489,12 @@ pub fn render_visible_kind(kind: BlockEntityKind) -> bool {
 /// changement concurrent, l'écriture est inconditionnelle (une seule copie au
 /// lieu de deux clones complets du registre par tick).
 struct Registry {
-    entries: HashMap<Pos, BlockEntity>,
-    versions: HashMap<Pos, u64>,
+    entries: PosMap<BlockEntity>,
+    versions: PosMap<u64>,
     /// Index `type → positions` tenu à jour par `insert`/`remove`/`clear` :
     /// `positions_of` et `tick_filtered` ne parcourent plus tout le registre
     /// (des milliers de panneaux sans tick) pour trouver un type.
-    by_kind: HashMap<BlockEntityKind, HashSet<Pos>>,
+    by_kind: HashMap<BlockEntityKind, PosSet>,
     /// Compteur monotone des versions par position (propriété `versions`).
     epoch: u64,
     /// Compteur d'invalidation du **snapshot de rendu** : seuls les types
@@ -1506,8 +1508,8 @@ struct Registry {
 impl Registry {
     fn new() -> Self {
         Self {
-            entries: HashMap::new(),
-            versions: HashMap::new(),
+            entries: PosMap::default(),
+            versions: PosMap::default(),
             by_kind: HashMap::new(),
             epoch: 0,
             render_epoch: 0,
@@ -1642,7 +1644,7 @@ impl Registry {
         }
     }
 
-    fn replace_all(&mut self, map: HashMap<Pos, BlockEntity>) {
+    fn replace_all(&mut self, map: PosMap<BlockEntity>) {
         self.clear();
         for (pos, be) in map {
             self.insert(pos, be);
@@ -1660,10 +1662,10 @@ fn registry() -> &'static Mutex<Registry> {
 /// `ItemMeta::to_nbt_preserving` au moment de la sauvegarde : les champs
 /// inconnus (`lore`, attributs, `CustomModelData`…) ne sont donc jamais perdus
 /// par un chargement → sauvegarde. vidé par [`clear_registry`]/[`forget`].
-fn raw_item_metas() -> &'static Mutex<HashMap<Pos, Vec<Option<mc_anvil::nbt::Tag>>>> {
-    static RAW_METAS: OnceLock<Mutex<HashMap<Pos, Vec<Option<mc_anvil::nbt::Tag>>>>> =
+fn raw_item_metas() -> &'static Mutex<PosMap<Vec<Option<mc_anvil::nbt::Tag>>>> {
+    static RAW_METAS: OnceLock<Mutex<PosMap<Vec<Option<mc_anvil::nbt::Tag>>>>> =
         OnceLock::new();
-    RAW_METAS.get_or_init(|| Mutex::new(HashMap::new()))
+    RAW_METAS.get_or_init(|| Mutex::new(PosMap::default()))
 }
 
 // ─────────────── Verrous `LockCode` (`BaseContainerBlockEntity.lockKey`) ──────
@@ -1674,9 +1676,9 @@ fn raw_item_metas() -> &'static Mutex<HashMap<Pos, Vec<Option<mc_anvil::nbt::Tag
 // gardent leur verrou dans une table latérale par position, comme les
 // métadonnées d'item. Persistance : `SavedBlockEntity.extra["lock_key"]`
 // (`LockCode.key`, absent/vide = `NO_LOCK`).
-fn lock_codes() -> &'static Mutex<HashMap<Pos, shulker_box::LockCode>> {
-    static LOCKS: OnceLock<Mutex<HashMap<Pos, shulker_box::LockCode>>> = OnceLock::new();
-    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+fn lock_codes() -> &'static Mutex<PosMap<shulker_box::LockCode>> {
+    static LOCKS: OnceLock<Mutex<PosMap<shulker_box::LockCode>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(PosMap::default()))
 }
 
 /// `LockCode` de la table latérale pour `pos` (`None` si absent/vide).
@@ -1764,9 +1766,9 @@ pub fn can_unlock_at(
 // lu/écrit par `app::java_import` et `block_entity::structure` (templates et
 // `/data`). La boîte de shulker et la table d'enchantement portent leur nom
 // dans leur propre état.
-fn container_custom_names() -> &'static Mutex<HashMap<Pos, String>> {
-    static NAMES: OnceLock<Mutex<HashMap<Pos, String>>> = OnceLock::new();
-    NAMES.get_or_init(|| Mutex::new(HashMap::new()))
+fn container_custom_names() -> &'static Mutex<PosMap<String>> {
+    static NAMES: OnceLock<Mutex<PosMap<String>>> = OnceLock::new();
+    NAMES.get_or_init(|| Mutex::new(PosMap::default()))
 }
 
 /// `CustomName` latéral d'un conteneur (`BaseContainerBlockEntity.getName`),
@@ -2178,9 +2180,9 @@ pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 /// peut être exportée par un autre, dans une région absente. En test,
 /// `export_all` ne voit donc que les entrées du thread courant.
 #[cfg(test)]
-fn owners() -> &'static Mutex<HashMap<Pos, std::thread::ThreadId>> {
-    static OWNERS: OnceLock<Mutex<HashMap<Pos, std::thread::ThreadId>>> = OnceLock::new();
-    OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
+fn owners() -> &'static Mutex<PosMap<std::thread::ThreadId>> {
+    static OWNERS: OnceLock<Mutex<PosMap<std::thread::ThreadId>>> = OnceLock::new();
+    OWNERS.get_or_init(|| Mutex::new(PosMap::default()))
 }
 
 fn mark_owner(pos: Pos) {
@@ -2895,7 +2897,7 @@ pub fn export_all() -> Vec<SavedBlockEntity> {
     };
     // Copie des compounds bruts : aucun verrou de table n'est tenu pendant
     // `to_saved` (qui peut relire la table brute pour lectern/brushable/jukebox).
-    let raw_map: HashMap<Pos, Vec<Option<mc_anvil::nbt::Tag>>> = raw_item_metas()
+    let raw_map: PosMap<Vec<Option<mc_anvil::nbt::Tag>>> = raw_item_metas()
         .lock()
         .map(|raw| raw.clone())
         .unwrap_or_default();
@@ -3017,8 +3019,8 @@ fn is_nameable_container_kind(kind: &str) -> bool {
 /// leur compound NBT brut est conservé pour un futur export.
 pub fn import_all(list: &[SavedBlockEntity]) -> usize {
     let mut restored = 0;
-    let mut map: HashMap<Pos, BlockEntity> = HashMap::new();
-    let mut raws: HashMap<Pos, Vec<Option<mc_anvil::nbt::Tag>>> = HashMap::new();
+    let mut map: PosMap<BlockEntity> = PosMap::default();
+    let mut raws: PosMap<Vec<Option<mc_anvil::nbt::Tag>>> = PosMap::default();
     // Le monde chargé remplace l'état précédent : aucune métadonnée orpheline
     // (positions d'une autre dimension/monde) ne doit subsister.
     crate::container::clear_all_block_entity_meta();
@@ -5322,6 +5324,65 @@ mod tests {
             best.as_secs_f64() * 1000.0 / 2000.0
         );
         clear_registry();
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : hachage des cartes de
+    /// positions du registre (`Pos → BlockEntity` / `versions`) et des tables
+    /// latérales, SipHash par défaut contre `ChunkHasher` (`PosMap`).
+    /// Insertion de 2000 positions puis 200 000 recherches/mises à jour.
+    /// `cargo test --bin minecraft_rs --profile test bench_pos_map_hachage_rapide -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_pos_map_hachage_rapide() {
+        const COUNT: usize = 2000;
+        const LOOKUPS: usize = 200_000;
+        let run_siphash = || -> usize {
+            let mut map: HashMap<Pos, u64> = HashMap::new();
+            for i in 0..COUNT as i32 {
+                map.insert((i * 7 % 512, 64 + (i % 96), i / 512), i as u64);
+            }
+            let mut acc = 0usize;
+            for k in 0..LOOKUPS {
+                let pos = ((k % 512) as i32 * 7 % 512, 64 + (k % 96) as i32, 0);
+                if let Some(&v) = map.get(&pos) {
+                    acc = acc.wrapping_add(v as usize);
+                }
+                map.insert(pos, k as u64);
+            }
+            std::hint::black_box(acc)
+        };
+        let run_fast = || -> usize {
+            let mut map: PosMap<u64> = PosMap::default();
+            for i in 0..COUNT as i32 {
+                map.insert((i * 7 % 512, 64 + (i % 96), i / 512), i as u64);
+            }
+            let mut acc = 0usize;
+            for k in 0..LOOKUPS {
+                let pos = ((k % 512) as i32 * 7 % 512, 64 + (k % 96) as i32, 0);
+                if let Some(&v) = map.get(&pos) {
+                    acc = acc.wrapping_add(v as usize);
+                }
+                map.insert(pos, k as u64);
+            }
+            std::hint::black_box(acc)
+        };
+        let _ = (run_siphash(), run_fast());
+        let mut old = f64::MAX;
+        let mut new = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let a = run_siphash();
+            old = old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = run_fast();
+            new = new.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box((a, b));
+        }
+        println!(
+            "pos map : SipHash {old:.2} ms → ChunkHasher {new:.2} ms (×{:.2})",
+            old / new.max(1e-9)
+        );
+        assert!(new < old);
     }
 
     /// `BaseContainerBlockEntity.CustomName` : table latérale par position,

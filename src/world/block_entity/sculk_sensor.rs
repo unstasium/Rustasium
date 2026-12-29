@@ -657,7 +657,7 @@ pub fn forget(world: &mut World, pos: Pos) -> bool {
 }
 
 /// Table position → état (tests/diagnostics).
-pub fn states(world: &World) -> &HashMap<Pos, SculkSensorState> {
+pub fn states(world: &World) -> &crate::world::world::PosMap<SculkSensorState> {
     &world.sculk_sensors
 }
 

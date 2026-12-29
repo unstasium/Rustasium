@@ -733,7 +733,7 @@ pub fn state_at(world: &World, pos: Pos) -> Option<&SculkShriekerState> {
 }
 
 /// Table position → état (tests/diagnostics).
-pub fn states(world: &World) -> &std::collections::HashMap<Pos, SculkShriekerState> {
+pub fn states(world: &World) -> &crate::world::world::PosMap<SculkShriekerState> {
     &world.sculk_shriekers
 }
 
