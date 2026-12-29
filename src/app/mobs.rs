@@ -8765,12 +8765,27 @@ impl App {
     /// `GolemSensor.golemDetected` (mémoire 600 ticks) : aucun nouveau golem
     /// tant qu'un golem est à ≤ 16 blocs.
     ///
-    /// Écarts documentés : `MemoryModuleType.LAST_SLEPT` n'est pas suivi par
-    /// [`crate::entity::villager::VillagerState`] → « veut un golem » est
-    /// approximé par « possède un lit (`home`) », et `GolemSensor` est
-    /// approximé par la proximité d'un golem (≤ 16 blocs). La stratégie
-    /// `LEGACY_IRON_GOLEM` est réduite à « sol solide + 3 blocs d'air ».
+    /// Écarts documentés : la sonde `GolemSensor` (cadence 200 ticks) est
+    /// exécutée dans cette passe à 1 Hz au lieu du tick du Brain ; l'ordre des
+    /// villageois est celui de `App::mobs` et la stratégie `LEGACY_IRON_GOLEM`
+    /// est réduite à « sol solide + 3 blocs d'air ».
     fn tick_village_golems(&mut self) {
+        let golems: Vec<Vector3<f32>> = self
+            .mobs
+            .iter()
+            .filter(|m| m.kind == MobKind::IronGolem && m.is_alive())
+            .map(|m| m.position)
+            .collect();
+        // `GolemSensor` : mémoire `GOLEM_DETECTED_RECENTLY` (600 ticks) si un
+        // golem est dans la boîte gonflée (16, 16, 16) du villageois.
+        for mob in &mut self.mobs {
+            if !mob.is_alive() {
+                continue;
+            }
+            if let Some(v) = mob.villager.as_mut() {
+                v.tick_golem_sensor(mob.position, &golems);
+            }
+        }
         let villagers: Vec<Vector3<f32>> = self
             .mobs
             .iter()
@@ -8778,19 +8793,13 @@ impl App {
                 m.is_alive()
                     && m.villager
                         .as_ref()
-                        .is_some_and(|v| v.home.is_some())
+                        .is_some_and(|v| v.wants_to_spawn_golem())
             })
             .map(|m| m.position)
             .collect();
         if villagers.len() < 5 {
             return;
         }
-        let golems: Vec<Vector3<f32>> = self
-            .mobs
-            .iter()
-            .filter(|m| m.kind == MobKind::IronGolem && m.is_alive())
-            .map(|m| m.position)
-            .collect();
         let mut rng = self.rng;
         for anchor in &villagers {
             let anchor = *anchor;
@@ -8805,14 +8814,24 @@ impl App {
             if agreeing < 5 {
                 continue;
             }
-            if golems
-                .iter()
-                .any(|g| (*g - anchor).magnitude2() <= 16.0 * 16.0)
-            {
-                continue;
-            }
             if self.try_spawn_village_golem(anchor, &mut rng) {
                 self.rng = rng;
+                // `list.forEach(GolemSensor::golemDetected)` : tous les
+                // villageois du `AABB.inflate(10)` du créateur (ici autour de
+                // l'ancre) reçoivent la mémoire de 600 ticks.
+                for mob in &mut self.mobs {
+                    if !mob.is_alive() {
+                        continue;
+                    }
+                    let near = (mob.position.x - anchor.x).abs() <= 10.0
+                        && (mob.position.y - anchor.y).abs() <= 10.0
+                        && (mob.position.z - anchor.z).abs() <= 10.0;
+                    if near {
+                        if let Some(v) = mob.villager.as_mut() {
+                            v.mark_golem_detected();
+                        }
+                    }
+                }
                 return;
             }
         }
@@ -15388,8 +15407,9 @@ mod tests {
     }
 
     /// `Villager.spawnGolemIfNeeded` (Villager.java:811-822) : 5 villageois
-    /// consentants (ici avec un lit) à ≤ 10 blocs → un golem de village à
-    /// proximité, une seule fois tant qu'il est à ≤ 16 blocs.
+    /// consentants (`LAST_SLEPT` récent, ici initialisé) à ≤ 10 blocs → un
+    /// golem de village à proximité, une seule fois (mémoire `GolemSensor`
+    /// de 600 ticks).
     #[test]
     fn village_golem_apparait_avec_cinq_villageois() {
         use crate::minecraft_data::Profession;
@@ -15423,6 +15443,7 @@ mod tests {
             );
             let mut state = villager::VillagerState::new(Profession::Farmer, i as u64 + 1);
             state.home = Some(Pos::new(p.x as i32 + i, p.y as i32, p.z as i32));
+            state.last_slept = Some(0);
             villager.villager = Some(state);
             app.mobs.push(villager);
         }

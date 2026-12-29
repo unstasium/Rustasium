@@ -349,8 +349,7 @@ const PARROT: &[GoalSpec] = &[
 
 /// IronGolem.java:67-83. `MoveTowardsTargetGoal` 2 et `MoveBackToVillageGoal` 2
 /// sont portés par `Goal::MoveTowardsTarget` et `Goal::MoveBackToVillage` ;
-/// `GolemRandomStrollInVillageGoal` 4 reste approché par `Wander` (le golem ne
-/// connaît pas les POI/villageois « wantsToSpawnGolem » dans `Mob::tick`) ;
+/// `GolemRandomStrollInVillageGoal` 4 est porté par `Goal::GolemRandomStroll` ;
 /// `OfferFlower` 5 est porté par `Mob::tick_offer_flower` (appelée par l'app
 /// avant les ticks, avec les positions des villageois). Sélecteurs de cible
 /// (`DefendVillageTargetGoal`, `HurtByTargetGoal`,
@@ -361,7 +360,7 @@ const IRON_GOLEM: &[GoalSpec] = &[
     g(1, Goal::MeleeAttack),
     g(2, Goal::MoveTowardsTarget),
     g(2, Goal::MoveBackToVillage),
-    g(4, Goal::Wander),
+    g(4, Goal::GolemRandomStroll),
     g(7, Goal::LookAtPlayer),
     g(8, Goal::RandomLookAround),
 ];

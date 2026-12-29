@@ -107,6 +107,9 @@ pub struct EntitySnapshot {
     pub target: Option<EntityId>,
     /// `Villager.getPlayerReputation` (uniquement pour un villageois).
     pub player_reputation: Option<i32>,
+    /// `Villager.wantsToSpawnGolem(gameTime)` (uniquement pour un
+    /// villageois) : filtre de `GolemRandomStrollInVillageGoal`.
+    pub wants_golem: bool,
     /// `Entity.isLeashed()` (`getLeashHolder() != null`) : un lama en laisse
     /// peut servir de tête de caravane (`LlamaFollowCaravanGoal`).
     pub leashed: bool,
@@ -209,6 +212,10 @@ pub fn snapshot_mob(mob: &crate::entity::mob::Mob, index: Option<usize>, world: 
             .villager
             .as_ref()
             .map(|v| v.current_player_reputation()),
+        wants_golem: mob
+            .villager
+            .as_ref()
+            .is_some_and(|v| v.wants_to_spawn_golem()),
         leashed: mob.leash.is_some(),
         caravan_head: mob.ai.caravan_head,
         has_caravan_tail: false,
@@ -242,6 +249,7 @@ pub fn snapshot_player(player: &PlayerPhysics) -> EntitySnapshot {
         player_created: false,
         target: None,
         player_reputation: None,
+        wants_golem: false,
         leashed: false,
         caravan_head: None,
         has_caravan_tail: false,
@@ -580,6 +588,7 @@ mod tests {
             player_created: false,
             target: None,
             player_reputation: None,
+            wants_golem: false,
             leashed: false,
             caravan_head: None,
             has_caravan_tail: false,

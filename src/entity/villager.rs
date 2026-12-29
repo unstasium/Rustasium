@@ -887,6 +887,13 @@ pub const SLEEP_MIN_HEIGHT_ABOVE_BED: f64 = 0.4;
 pub const SLEEP_COOLDOWN_AFTER_WAKE: i64 = 40;
 /// `SleepInBed` refuse de se rendormir 100 ticks après `LAST_WOKEN`.
 pub const WAKE_COOLDOWN: i64 = 100;
+/// `Villager.golemSpawnConditionsMet` : `LAST_SLEPT` date de moins de 24000
+/// ticks pour qu'un villageois consente à la création d'un golem de fer.
+pub const GOLEM_SLEEP_MEMORY_TICKS: i64 = 24_000;
+/// `GolemSensor.MEMORY_TIME_TO_LIVE` = 600 ticks.
+pub const GOLEM_DETECTED_MEMORY_TICKS: i64 = 600;
+/// `GolemSensor.GOLEM_SCAN_RATE` = 200 ticks.
+pub const GOLEM_SENSOR_SCAN_RATE: i64 = 200;
 /// `AcquirePoi.SCAN_RANGE` = 48 et `ValidateNearbyPoi.MAX_DISTANCE` = 16.
 pub const POI_SCAN_RANGE: f64 = 48.0;
 pub const POI_VALIDATE_RANGE: f64 = 16.0;
@@ -1392,6 +1399,14 @@ pub struct VillagerState {
     pub sleeping: bool,
     /// `MemoryModuleType.LAST_WOKEN` : dernier réveil (ticks de jeu).
     pub last_woken: i64,
+    /// `MemoryModuleType.LAST_SLEPT` : endormissement (`Villager.startSleeping`),
+    /// `None` tant que le villageois n'a jamais dormi.
+    pub last_slept: Option<i64>,
+    /// `MemoryModuleType.GOLEM_DETECTED_RECENTLY` : expiration (ticks de jeu)
+    /// posée par `GolemSensor.golemDetected` (600 ticks).
+    pub golem_detected_until: i64,
+    /// Prochaine sonde `GolemSensor` (cadence 200 ticks, `GolemSensor`).
+    pub next_golem_scan: i64,
     /// `SleepInBed.nextOkStartTime` : réveil → 40 ticks avant de se rendormir.
     pub next_sleep_time: i64,
     /// Le joueur commerce avec ce villageois (`TradingPlayer` non nul).
@@ -1553,6 +1568,9 @@ impl VillagerState {
             day_time: 0,
             sleeping: false,
             last_woken: 0,
+            last_slept: None,
+            golem_detected_until: 0,
+            next_golem_scan: 0,
             next_sleep_time: 0,
             trading: false,
             hostile: None,
@@ -2248,6 +2266,44 @@ impl VillagerState {
         }
     }
 
+    /// `Villager.wantsToSpawnGolem(gameTime)` : conditions de sommeil
+    /// (`golemSpawnConditionsMet` : `gameTime - LAST_SLEPT < 24000`) et pas
+    /// de golem détecté récemment (`GolemSensor`, mémoire 600 ticks).
+    pub fn wants_to_spawn_golem(&self) -> bool {
+        let Some(last_slept) = self.last_slept else {
+            return false;
+        };
+        if !(self.game_time - last_slept < GOLEM_SLEEP_MEMORY_TICKS) {
+            return false;
+        }
+        self.game_time >= self.golem_detected_until
+    }
+
+    /// `GolemSensor.golemDetected` : mémoire `GOLEM_DETECTED_RECENTLY` de 600
+    /// ticks (`setMemoryWithExpiry`).
+    pub fn mark_golem_detected(&mut self) {
+        self.golem_detected_until = self.game_time + GOLEM_DETECTED_MEMORY_TICKS;
+    }
+
+    /// `GolemSensor.tick` (cadence 200 ticks) avec le test
+    /// `checkForNearbyGolem` : dès qu'un golem de fer est dans la boîte
+    /// gonflée `(16, 16, 16)` de la `NearestLivingEntitySensor`, la mémoire
+    /// `GOLEM_DETECTED_RECENTLY` est rafraîchie.
+    pub fn tick_golem_sensor(&mut self, position: Vector3<f32>, golems: &[Vector3<f32>]) {
+        if self.game_time < self.next_golem_scan {
+            return;
+        }
+        self.next_golem_scan = self.game_time + GOLEM_SENSOR_SCAN_RATE;
+        let seen = golems.iter().any(|g| {
+            (g.x - position.x).abs() <= 16.0
+                && (g.y - position.y).abs() <= 16.0
+                && (g.z - position.z).abs() <= 16.0
+        });
+        if seen {
+            self.mark_golem_detected();
+        }
+    }
+
     /// Avance l'horloge locale d'un tick et applique la décroissance.
     pub fn tick_gossip(&mut self) {
         self.game_time = self.game_time.saturating_add(1);
@@ -2928,6 +2984,7 @@ fn try_sleep(
     let (head, facing) = bed_head(world, home)?;
     sleep::set_bed_occupied(world, head, facing, true);
     state.sleeping = true;
+    state.last_slept = Some(state.game_time);
     state.last_woken = 0;
     clear_move(state);
     bed_sleep_position(world, home)
@@ -10757,4 +10814,31 @@ mod tests {
         );
         assert_eq!(mobs[0].villager.as_ref().unwrap().bed_jump_remaining, 0);
     }
+    /// `Villager.wantsToSpawnGolem` (sommeil < 24000 ticks) et `GolemSensor`
+    /// (mémoire 600 ticks, sonde 200 ticks).
+    #[test]
+    fn villageois_veut_un_golem_selon_sommeil_et_capteur() {
+        let mut state = VillagerState::new(Profession::Farmer, 1);
+        assert!(!state.wants_to_spawn_golem(), "jamais dormi : refus");
+        state.game_time = 1_000;
+        state.last_slept = Some(1_000);
+        assert!(state.wants_to_spawn_golem());
+        state.game_time = 1_000 + GOLEM_SLEEP_MEMORY_TICKS - 1;
+        assert!(state.wants_to_spawn_golem(), "borne 23999 ticks");
+        state.game_time = 1_000 + GOLEM_SLEEP_MEMORY_TICKS;
+        assert!(!state.wants_to_spawn_golem(), "24000 ticks : sommeil expiré");
+        state.last_slept = Some(state.game_time);
+        let pos = Vector3::new(0.0, 64.0, 0.0);
+        state.tick_golem_sensor(pos, &[Vector3::new(8.0, 64.0, 0.0)]);
+        assert!(!state.wants_to_spawn_golem(), "golem détecté à 8 blocs");
+        state.game_time += GOLEM_DETECTED_MEMORY_TICKS - 1;
+        assert!(!state.wants_to_spawn_golem(), "mémoire encore active");
+        state.game_time += 1;
+        assert!(state.wants_to_spawn_golem(), "mémoire de 600 ticks expirée");
+        // Sonde à cadence 200 : un golem apparu avant l'échéance n'est pas vu.
+        state.next_golem_scan = state.game_time + 200;
+        state.tick_golem_sensor(pos, &[Vector3::new(8.0, 64.0, 0.0)]);
+        assert!(state.wants_to_spawn_golem(), "pas de scan avant 200 ticks");
+    }
+
 }

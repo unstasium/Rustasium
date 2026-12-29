@@ -16,6 +16,42 @@
   `precipitation_et_glace_restreints_aux_chunks_ticking`,
   `render::weather::tests::precipitation_par_biome` verts.
 
+### Gameplay/IA : golem de fer — `GolemRandomStrollInVillageGoal` et consentement des villageois
+- **`entity/villager.rs`** : `VillagerState` suit désormais
+  `MemoryModuleType.LAST_SLEPT` (posé par `startSleeping`), la mémoire
+  `GOLEM_DETECTED_RECENTLY` (600 ticks, `GolemSensor.golemDetected`) et la
+  sonde `GolemSensor` (cadence 200 ticks, boîte gonflée `(16, 16, 16)` autour
+  du villageois). Nouveaux `wants_to_spawn_golem()` fidèle
+  (`gameTime - LAST_SLEPT < 24000` et pas de golem détecté),
+  `mark_golem_detected()` et `tick_golem_sensor()`.
+- **`entity/ai/mod.rs` · `tables.rs`** : nouveau but `Goal::GolemRandomStroll`
+  (drapeau `MOVE`, sans `requiresUpdateEveryTick`), priorité 4 du golem de fer
+  (`IronGolem.registerGoals`, vitesse 0,6, intervalle 240 réduit = 120,
+  `checkNoActionTime = false`).
+- **`entity/mob.rs`** : portage fidèle de `GolemRandomStrollInVillageGoal.
+  getPosition` — deux tirages `nextFloat` ; `< 0,3` → `LandRandomPos.getPos
+  (10, 7)` ; sinon villageois consentant (`wantsToSpawnGolem`, AABB gonflée
+  de 32, tirage uniforme) et/ou POI occupé dans une section de village
+  (`SectionPos.cube ±2`, `sectionsToVillage == 0`, POI `Occupancy.IS_OCCUPIED`
+  à ≤ 8 en X/Z et distance 3D ≤ 64 autour du centre de section), dans l'ordre
+  `f < 0,7` villageois puis POI, sinon POI puis villageois, avec repli
+  `LandRandomPos(10, 7)`. Cibles `land_random_pos` / `land_random_pos_towards`
+  partagées avec `MoveBackToVillageGoal`. Écart documenté : ordre des POI
+  trié par position avant le tirage (itération HashMap Java non garantie).
+- **`entity/ai/entity_view.rs`** : `EntitySnapshot::wants_golem` expose
+  `wantsToSpawnGolem` aux buts du sélecteur.
+- **`app/mobs.rs`** : `tick_village_golems` utilise le consentement exact
+  (plus d'approximation « possède un lit »), met à jour la sonde
+  `GolemSensor` par villageois et marque `golemDetected` (600 ticks) pour
+  tous les villageois du `AABB.inflate(10)` après une apparition réussie.
+  Écart documenté : la sonde tourne dans la passe à 1 Hz de l'app au lieu du
+  tick du Brain.
+- **Tests** : `golem_randonne_dans_le_village_et_vers_les_villageois_consentants`,
+  `villageois_veut_un_golem_selon_sommeil_et_capteur`,
+  `village_golem_apparait_avec_cinq_villageois` (mis à jour avec
+  `last_slept`), suites `entity::ai` (35 verts), `golem` (31 verts),
+  `village` (112 verts).
+
 ### Gameplay/IA : patrouille longue distance des raiders (`PatrollingMonster.LongDistancePatrolGoal`)
 - **`entity/ai/mod.rs` · `tables.rs`** : nouveau but `Goal::LongDistancePatrol`
   (drapeau `MOVE`, pas de `requiresUpdateEveryTick`), priorité 4 de

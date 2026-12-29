@@ -27796,6 +27796,26 @@ impl Mob {
                     None => false,
                 }
             }
+            Goal::GolemRandomStroll => {
+                // `GolemRandomStrollInVillageGoal` hérite de
+                // `RandomStrollGoal(0.6, 240, false)` : pas de test de
+                // `noActionTime`, tirage `reducedTickDelay(240)` = 120, puis
+                // `getPosition()` spécial du golem.
+                if self.ai.ravager_rider.is_some() {
+                    return false;
+                }
+                if rand_int(&mut self.rng, ai::reduced_tick_delay(240).max(1) as u32) != 0 {
+                    return false;
+                }
+                match self.pick_golem_stroll_target(world, view) {
+                    Some(target) => {
+                        self.ai.walk_target = Some(target);
+                        self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                        true
+                    }
+                    None => false,
+                }
+            }
             Goal::MoveBackToVillage => {
                 // `MoveBackToVillageGoal.canUse` : hors village puis
                 // `RandomStrollGoal.canUse` (intervalle 10, forceTrigger faux,
@@ -28640,7 +28660,7 @@ impl Mob {
                     && target.alive
                     && (target.position - self.position).magnitude2() <= 32.0 * 32.0
             }
-            Goal::MoveBackToVillage => {
+            Goal::MoveBackToVillage | Goal::GolemRandomStroll => {
                 // `RandomStrollGoal.canContinueToUse` : navigation non
                 // terminée et pas véhicule.
                 !self.nav_is_done() && self.ai.ravager_rider.is_none()
@@ -29088,7 +29108,7 @@ impl Mob {
                     let _ = self.follow_target(world, target, speed);
                 }
             }
-            Goal::MoveBackToVillage => {
+            Goal::MoveBackToVillage | Goal::GolemRandomStroll => {
                 // `RandomStrollGoal.start` : navigation.moveTo(wanted, 0.6).
                 if let Some(target) = self.ai.walk_target {
                     self.ai.nav.stop();
@@ -29550,7 +29570,7 @@ impl Mob {
                 self.ai.nav.stop();
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
             }
-            Goal::MoveBackToVillage => {
+            Goal::MoveBackToVillage | Goal::GolemRandomStroll => {
                 // `RandomStrollGoal.stop` : navigation.stop().
                 self.ai.nav.stop();
                 self.ai.walk_target = None;
@@ -30198,7 +30218,7 @@ impl Mob {
                 self.step_existing_nav(speed);
                 None
             }
-            Goal::MoveBackToVillage => {
+            Goal::MoveBackToVillage | Goal::GolemRandomStroll => {
                 // `RandomStrollGoal` : navigation vers la cible (vitesse 0.6).
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
                 self.run_wander_at(world, 0.6);
@@ -31902,6 +31922,161 @@ impl Mob {
     /// Choisit une cible d'errance **atteignable** : quelques essais hors de
     /// l'eau, validés par une recherche A* (un trou > 4 blocs ou un mur sans
     /// passage est rejeté).
+    /// `GolemRandomStrollInVillageGoal.getPosition` : tirage
+    /// `nextFloat()` puis `nextFloat() < 0.3` → `LandRandomPos(10, 7)` ;
+    /// sinon villageois consentant / POI occupé de section de village selon
+    /// `f < 0.7`, avec repli `LandRandomPos(10, 7)`.
+    fn pick_golem_stroll_target(
+        &mut self,
+        world: &World,
+        view: &EntityView,
+    ) -> Option<Vector3<f32>> {
+        let f = rand01(&mut self.rng);
+        if rand01(&mut self.rng) < 0.3 {
+            return behaviors::land_random_pos(
+                world,
+                self.kind,
+                self.position,
+                &mut self.rng,
+                10,
+                7,
+            );
+        }
+        let (first_villager, second_villager) = if f < 0.7 { (true, false) } else { (false, true) };
+        let first = if first_villager {
+            self.golem_pos_towards_villager(world, view)
+        } else {
+            self.golem_pos_towards_poi(world)
+        };
+        if let Some(pos) = first {
+            return Some(pos);
+        }
+        let second = if second_villager {
+            self.golem_pos_towards_villager(world, view)
+        } else {
+            self.golem_pos_towards_poi(world)
+        };
+        if let Some(pos) = second {
+            return Some(pos);
+        }
+        behaviors::land_random_pos(
+            world,
+            self.kind,
+            self.position,
+            &mut self.rng,
+            10,
+            7,
+        )
+    }
+
+    /// `GolemRandomStrollInVillageGoal.getPositionTowardsVillagerWhoWantsGolem` :
+    /// villageois vivants `wantsToSpawnGolem` dans l'AABB gonflée de 32,
+    /// tirage uniforme, puis `LandRandomPos.getPosTowards(10, 7, pos)`.
+    fn golem_pos_towards_villager(
+        &mut self,
+        world: &World,
+        view: &EntityView,
+    ) -> Option<Vector3<f32>> {
+        let self_id = EntityId::mob(self.uid);
+        let self_snap = self.target_self_snapshot(world, view);
+        let search = self_snap.inflated_aabb(32.0, 32.0, 32.0);
+        let mut candidates: Vec<Vector3<f32>> = Vec::new();
+        for other in view.entities() {
+            if other.id == self_id
+                || other.kind != Some(MobKind::Villager)
+                || !other.alive
+                || !other.wants_golem
+            {
+                continue;
+            }
+            if super::ai::entity_view::aabb_intersects(&search, &other.aabb()) {
+                candidates.push(other.position);
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let idx = rand_int(&mut self.rng, candidates.len() as u32) as usize;
+        let target = candidates[idx.min(candidates.len() - 1)];
+        let delta = target - self.position;
+        behaviors::land_random_pos_towards(
+            world,
+            self.kind,
+            self.position,
+            &mut self.rng,
+            10,
+            7,
+            delta.x,
+            delta.z,
+            std::f32::consts::FRAC_PI_2,
+        )
+    }
+
+    /// `GolemRandomStrollInVillageGoal.getPositionTowardsPoi` : section de
+    /// village (`sectionsToVillage == 0`) dans le cube ±2, POI occupé à ≤ 8
+    /// blocs (carré X/Z puis distance 3D ≤ 64) autour du centre, tirage
+    /// uniforme, puis `LandRandomPos.getPosTowards(10, 7, bottomCenter)`.
+    fn golem_pos_towards_poi(&mut self, world: &World) -> Option<Vector3<f32>> {
+        let bx = self.position.x.floor() as i32;
+        let by = self.position.y.floor() as i32;
+        let bz = self.position.z.floor() as i32;
+        let (csx, csy, csz) = (bx >> 4, by >> 4, bz >> 4);
+        let mut sections: Vec<(i32, i32, i32)> = Vec::new();
+        for sx in (csx - 2)..=(csx + 2) {
+            for sy in (csy - 2)..=(csy + 2) {
+                for sz in (csz - 2)..=(csz + 2) {
+                    if world.sections_to_village((sx, sy, sz)) == 0 {
+                        sections.push((sx, sy, sz));
+                    }
+                }
+            }
+        }
+        if sections.is_empty() {
+            return None;
+        }
+        let s = sections[rand_int(&mut self.rng, sections.len() as u32) as usize % sections.len()];
+        let center = (s.0 * 16 + 8, s.1 * 16 + 8, s.2 * 16 + 8);
+        let mut pois: Vec<(i32, i32, i32)> = Vec::new();
+        for record in world.pois.iter() {
+            // `PoiManager.Occupancy.IS_OCCUPIED` : au moins un ticket pris.
+            if record.free_tickets == record.max_tickets {
+                continue;
+            }
+            let p = record.pos;
+            if (p.x as i64 - center.0 as i64).abs() > 8
+                || (p.z as i64 - center.2 as i64).abs() > 8
+            {
+                continue;
+            }
+            let dx = p.x - center.0;
+            let dy = p.y - center.1;
+            let dz = p.z - center.2;
+            if (dx * dx + dy * dy + dz * dz) as i64 > 64 {
+                continue;
+            }
+            pois.push((p.x, p.y, p.z));
+        }
+        if pois.is_empty() {
+            return None;
+        }
+        // Ordre stable (l'itération Java des sections n'est pas garantie).
+        pois.sort_unstable();
+        let block = pois[rand_int(&mut self.rng, pois.len() as u32) as usize % pois.len()];
+        let target = Vector3::new(block.0 as f32 + 0.5, block.1 as f32, block.2 as f32 + 0.5);
+        let delta = target - self.position;
+        behaviors::land_random_pos_towards(
+            world,
+            self.kind,
+            self.position,
+            &mut self.rng,
+            10,
+            7,
+            delta.x,
+            delta.z,
+            std::f32::consts::FRAC_PI_2,
+        )
+    }
+
     fn pick_wander_target(&mut self, world: &World) -> Option<Vector3<f32>> {
         // `GoalUtils.mobRestricted` : quand le mob a une restriction et qu'il
         // en est proche (`rayon + range + 1`), `DefaultRandomPos.getPos` exige
@@ -47786,6 +47961,76 @@ mod brain_v3_tests {
             golem.position.x < start_x - 1.0,
             "le golem doit se rapprocher du village : x={} (départ {start_x})",
             golem.position.x
+        );
+    }
+
+    /// **Golem de fer** : `GolemRandomStrollInVillageGoal` (priorité 4,
+    /// vitesse 0.6, intervalle 240 réduit = 120) cible un villageois
+    /// consentant (`wantsToSpawnGolem`) ou un POI occupé d'une section de
+    /// village, avec repli `LandRandomPos(10, 7)`.
+    #[test]
+    fn golem_randonne_dans_le_village_et_vers_les_villageois_consentants() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        use crate::entity::villager::VillagerState;
+        use crate::minecraft_data::Profession;
+        let mut world = flat_world();
+        for x in 0..32 {
+            for z in 0..32 {
+                for y in 290..=299 {
+                    world.set_block_world(x, y, z, BLOCK_STONE);
+                }
+            }
+        }
+        let meeting = crate::world::gen::feature::Pos::new(12, 300, 8);
+        world
+            .pois_mut()
+            .add_default(meeting, crate::world::poi::PoiType::Meeting)
+            .unwrap();
+        world.pois_mut().reserve(meeting).unwrap();
+        let mut golem = spawn(MobKind::IronGolem, 5.5, 300.0, 8.5);
+        golem.ai.clear_goals();
+        golem
+            .ai
+            .goal_selector
+            .add_goal(4, Goal::GolemRandomStroll);
+        let mut rng = 5u32;
+        let mut villager = Mob::new(MobKind::Villager, Vector3::new(9.5, 300.0, 12.5), &mut rng);
+        let mut st = VillagerState::new(Profession::Farmer, 1);
+        st.last_slept = Some(0);
+        villager.villager = Some(st);
+        let view = EntityView::capture(&[golem.clone(), villager.clone()], None, Some(&world), 2);
+        assert!(
+            golem.golem_pos_towards_villager(&world, &view).is_some(),
+            "villageois consentant à ≤ 32 blocs : cible trouvée"
+        );
+        let mut unwilling = villager.clone();
+        unwilling.villager.as_mut().unwrap().last_slept = None;
+        let view_no = EntityView::capture(&[golem.clone(), unwilling.clone()], None, Some(&world), 2);
+        assert!(
+            golem.golem_pos_towards_villager(&world, &view_no).is_none(),
+            "sans sommeil récent, le villageois ne consent pas"
+        );
+        assert!(
+            (0..100).any(|_| golem.golem_pos_towards_poi(&world).is_some()),
+            "POI occupé dans une section de village : cible trouvée"
+        );
+        let start = golem.position;
+        let mut activated = false;
+        for _ in 0..600 {
+            let view = EntityView::capture(&[golem.clone(), villager.clone()], None, Some(&world), 2);
+            golem.tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            if golem
+                .ai
+                .goal_selector
+                .is_running_goal(&Goal::GolemRandomStroll)
+            {
+                activated = true;
+            }
+        }
+        assert!(activated, "GolemRandomStroll doit s'activer (tirage 1/120)");
+        assert!(
+            (golem.position - start).magnitude2() > 0.01,
+            "le golem se déplace vers sa cible du village"
         );
     }
 

@@ -157,9 +157,10 @@
 //     l'app), `Goal::LongDistancePatrol`
 //     (`PatrollingMonster.LongDistancePatrolGoal`, cibles de compagnons
 //     relayées par l'app) et `Goal::RaiderMoveThroughVillage`
-//     (`Raider.RaiderMoveThroughVillageGoal`) ; restent absents
-//     `GolemRandomStrollInVillageGoal` exact, perroquet
-//     (`LandOnOwnersShoulderGoal`), lit,
+//     (`Raider.RaiderMoveThroughVillageGoal`) et
+//     `Goal::GolemRandomStroll` (`GolemRandomStrollInVillageGoal`) ;
+//     restent absents perroquet (`LandOnOwnersShoulderGoal`, porté côté
+//     `entity::shoulder`/app), lit,
 //     commerce générique, jardinage,
 //     œufs de tortue, pillage de blocs (enderman) ;
 //     la caravane de lamas est portée par
@@ -496,6 +497,16 @@ pub enum Goal {
     /// saute (`nextInt(adjustedTickDelay(50))` = 1/25) s'il n'est pas
     /// passager. Drapeau MOVE.
     RaiderCelebration,
+    /// Vanilla `GolemRandomStrollInVillageGoal` (`GolemRandomStrollInVillageGoal.java`,
+    /// priorité 4 du golem de fer, vitesse 0.6, intervalle 240 réduit = 120,
+    /// `checkNoActionTime = false`) : `getPosition` tire deux `nextFloat` ;
+    /// `< 0.3` → `LandRandomPos.getPos(10, 7)` ; sinon, selon `f < 0.7`,
+    /// essaie d'abord un villageois consentant (`wantsToSpawnGolem`, AABB
+    /// gonflée 32, tirage uniforme) puis un POI occupé dans une section de
+    /// village (`SectionPos.cube ±2`, `sectionsToVillage == 0`, centre ±8,
+    /// `Occupancy.IS_OCCUPIED`), ou l'inverse ; repli `LandRandomPos(10, 7)`.
+    /// Drapeau MOVE, sans `requiresUpdateEveryTick`.
+    GolemRandomStroll,
     /// Vanilla `PatrollingMonster.LongDistancePatrolGoal`
     /// (`PatrollingMonster.java:133-206`, priorité 4 de tous les
     /// `PatrollingMonster` : pillager, vindicator, evoker, illusioner, witch,
@@ -694,7 +705,8 @@ impl GoalMeta for Goal {
             | Goal::ObtainRaidLeaderBanner
             | Goal::RaiderCelebration
             | Goal::MoveTowardsTarget
-            | Goal::MoveBackToVillage => GoalFlags::MOVE,
+            | Goal::MoveBackToVillage
+            | Goal::GolemRandomStroll => GoalFlags::MOVE,
             Goal::HoldGroundAttack => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::Beg => GoalFlags::LOOK,
             Goal::PandaSit => GoalFlags::MOVE,
@@ -2450,6 +2462,7 @@ mod tests {
             (Goal::RaiderMoveThroughVillage, GoalFlags::MOVE, false),
             (Goal::MoveTowardsTarget, GoalFlags::MOVE, false),
             (Goal::MoveBackToVillage, GoalFlags::MOVE, false),
+            (Goal::GolemRandomStroll, GoalFlags::MOVE, false),
             (Goal::HoldGroundAttack, GoalFlags::MOVE | GoalFlags::LOOK, true),
             (Goal::ObtainRaidLeaderBanner, GoalFlags::MOVE, false),
             (Goal::RaiderCelebration, GoalFlags::MOVE, false),

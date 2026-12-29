@@ -1050,6 +1050,7 @@ mod tests {
             player_created: false,
             target: None,
             player_reputation: None,
+            wants_golem: false,
             leashed: false,
             caravan_head: None,
             has_caravan_tail: false,
