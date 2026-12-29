@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur redstone : file de ticks planifiés en tas min + hachage rapide
+- **`redstone/ticks.rs`** : `RedstoneTicks` remplace son `BTreeMap<(échéance,
+  priorité, ordre), Pos>` par un tas min `BinaryHeap<Reverse<…>>` et ses
+  `HashMap` par défaut (SipHash) par les cartes `PosMap` à `ChunkHasher` du
+  monde (`pending`, `comparator_output`, `moving`). Ordre de service Vanilla
+  `(échéance, priorité, sous-ordre)` strictement identique, déduplication et
+  API inchangées ; aucune allocation par tick.
+- **Mesure reproductible** (`bench_redstone_ticks_scheduler`, `#[ignore]`,
+  20 000 positions, délais 0..200, priorités mêlées, 8 rounds, meilleur
+  couple schedule + drain) : `BTreeMap`+`HashMap` 39,64 ms → `BinaryHeap`+
+  `PosMap` 24,65 ms, **gain ×1,61**.
+- **Tests** : `tas_min_equivaut_a_l_ancien_btreemap` (2 000 planifications
+  avec doublons refusés, drain tick par tick comparé à une file de référence),
+  les 5 tests `redstone::ticks` et les 125 tests `redstone` verts.
+
+
 ### Gameplay : piles d'objets — vie `Health` et explosion fidèles (`ItemEntity.hurt`)
 - **`entity/mod.rs`** : champ `ItemEntity.health` (défaut `5`, `ITEM_DEFAULT_HEALTH`),
   `hurt_by_explosion` (`ItemEntity.hurt` l. 253-272) : l'étoile du Nether est

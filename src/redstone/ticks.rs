@@ -56,9 +56,11 @@
 //   - historique anti-spam des torches (8 extinctions / 60 ticks) ;
 //   - mouvement en cours de chaque `moving_piston` (bloc final, tête ou bloc
 //     poussé/tiré, sens, extension/rétraction).
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 use super::{Dir, Pos};
+use crate::world::world::PosMap;
 
 /// `TickPriority` Vanilla (1.20.1) : **plus la valeur est petite, plus le tick
 /// est servi tôt** à échéance égale. Le module utilise `High`, `VeryHigh` et
@@ -126,19 +128,21 @@ impl MovingPiston {
 pub struct RedstoneTicks {
     /// Tick courant du module.
     now: u64,
-    /// `(échéance, priorité, ordre d'insertion)` → position. La clé composite
-    /// garantit l'ordre Vanilla et un départage stable.
-    queue: BTreeMap<(u64, TickPriority, u64), Pos>,
-    /// Position → échéance déjà planifiée (déduplication).
-    pending: HashMap<Pos, u64>,
+    /// Tas min `(échéance, priorité, ordre d'insertion)` → position (clé
+    /// inversée par `Reverse`) : même ordre total que l'ancien `BTreeMap`,
+    /// services en O(log n) sans parcours d'arbre ni allocations par tick.
+    queue: BinaryHeap<Reverse<(u64, TickPriority, u64, Pos)>>,
+    /// Position → échéance déjà planifiée (déduplication), à hachage rapide
+    /// (`PosMap`, `ChunkHasher`) comme les autres cartes chaudes du monde.
+    pending: PosMap<u64>,
     /// Ordre d'insertion monotone (`subTickOrder`).
     seq: u64,
     /// Sortie analogique mémorisée des comparateurs (0 absent).
-    comparator_output: HashMap<Pos, u8>,
+    comparator_output: PosMap<u8>,
     /// Historique `(position, tick)` des extinctions de torches.
     torch_burnout: Vec<(Pos, u64)>,
     /// `moving_piston` en cours → état final et métadonnées de mouvement.
-    moving: HashMap<Pos, MovingPiston>,
+    moving: PosMap<MovingPiston>,
 }
 
 impl RedstoneTicks {
@@ -167,7 +171,8 @@ impl RedstoneTicks {
         }
         let due = self.now + u64::from(delay);
         self.seq += 1;
-        self.queue.insert((due, priority, self.seq), pos);
+        self.queue
+            .push(Reverse((due, priority, self.seq, pos)));
         self.pending.insert(pos, due);
         true
     }
@@ -192,11 +197,11 @@ impl RedstoneTicks {
     pub(crate) fn take_due(&mut self) -> Vec<Pos> {
         self.now += 1;
         let mut due = Vec::new();
-        while let Some((&(due_tick, priority, seq), &pos)) = self.queue.iter().next() {
+        while let Some(&Reverse((due_tick, _priority, _seq, pos))) = self.queue.peek() {
             if due_tick > self.now {
                 break;
             }
-            self.queue.remove(&(due_tick, priority, seq));
+            self.queue.pop();
             self.pending.remove(&pos);
             due.push(pos);
         }
@@ -354,4 +359,134 @@ mod tests {
             .collect();
         assert_eq!(positions, vec![(0, 0, 1), (1, 2, 3), (2, 0, 0)]);
     }
+    /// Le tas `BinaryHeap` + `PosMap` conserve exactement l'ordre Vanilla
+    /// `(échéance, priorité, ordre d'insertion)` de l'ancien `BTreeMap` :
+    /// mêmes services, mêmes départs à égalité d'échéance et de priorité, et
+    /// déduplication inchangée.
+    #[test]
+    fn tas_min_equivaut_a_l_ancien_btreemap() {
+        let mut ticks = RedstoneTicks::new();
+        let mut model: std::collections::BTreeMap<(u64, TickPriority, u64), Pos> =
+            std::collections::BTreeMap::new();
+        let mut pending: std::collections::HashMap<Pos, u64> = std::collections::HashMap::new();
+        let mut seq = 0u64;
+        for i in 0..2_000i32 {
+            let pos = (i % 37 - 18, i / 37 - 4, i % 11 - 5);
+            let delay = ((i * 7) % 5) as u8;
+            let priority = match i % 4 {
+                0 => TickPriority::VeryHigh,
+                1 => TickPriority::High,
+                2 => TickPriority::Normal,
+                _ => TickPriority::Low,
+            };
+            let ok = ticks.schedule_with_priority(pos, delay, priority);
+            if !pending.contains_key(&pos) {
+                seq += 1;
+                let due = ticks.now() + delay as u64;
+                model.insert((due, priority, seq), pos);
+                pending.insert(pos, due);
+                assert!(ok, "nouvelle position planifiée");
+            } else {
+                assert!(!ok, "doublon refusé");
+            }
+            // Replanification vraie d'une position déjà échue plus tard.
+            if i % 17 == 0 {
+                assert!(ticks.is_scheduled(pos));
+            }
+        }
+        assert_eq!(ticks.len(), model.len());
+        for _ in 0..=6 {
+            let got = ticks.take_due();
+            let now = ticks.now();
+            let mut want = Vec::new();
+            while let Some((&key, &pos)) = model.iter().next() {
+                if key.0 > now {
+                    break;
+                }
+                model.remove(&key);
+                pending.remove(&pos);
+                want.push(pos);
+            }
+            assert_eq!(got, want, "tick {now}");
+        }
+        assert_eq!(ticks.len(), 0);
+        assert!(model.is_empty());
+        assert!(pending.is_empty());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 20 000 positions uniques
+    /// planifiées avec délais 0..200 et priorités mêlées, puis drainage
+    /// complet (200 ticks), ×8 rounds. Compare l'ancien couple
+    /// `BTreeMap<(u64, TickPriority, u64), Pos>` + `HashMap<Pos, u64>`
+    /// (SipHash) au nouveau tas min `BinaryHeap` + `PosMap`.
+    /// `cargo test --bin minecraft_rs --profile test bench_redstone_ticks_scheduler -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_redstone_ticks_scheduler() {
+        use std::collections::{BTreeMap, HashMap};
+        const N: usize = 20_000;
+        const ROUNDS: usize = 8;
+        let positions: Vec<Pos> = (0..N)
+            .map(|i| ((i % 100) as i32 - 50, (i / 100) as i32 % 20, (i / 2000) as i32 - 5))
+            .collect();
+        let delays: Vec<u8> = (0..N).map(|i| ((i * 17) % 200) as u8).collect();
+        let priorities: Vec<TickPriority> = (0..N)
+            .map(|i| match i % 4 {
+                0 => TickPriority::VeryHigh,
+                1 => TickPriority::High,
+                2 => TickPriority::Normal,
+                _ => TickPriority::Low,
+            })
+            .collect();
+
+        let t0 = std::time::Instant::now();
+        let mut old_acc = 0usize;
+        for _ in 0..ROUNDS {
+            let mut queue: BTreeMap<(u64, TickPriority, u64), Pos> = BTreeMap::new();
+            let mut pending: HashMap<Pos, u64> = HashMap::new();
+            let mut seq = 0u64;
+            for i in 0..N {
+                let pos = positions[i];
+                if pending.contains_key(&pos) {
+                    continue;
+                }
+                seq += 1;
+                let due = delays[i] as u64;
+                queue.insert((due, priorities[i], seq), pos);
+                pending.insert(pos, due);
+            }
+            for tick in 1..=200u64 {
+                let mut due = Vec::new();
+                while let Some((&(due_tick, priority, seq), &pos)) = queue.iter().next() {
+                    if due_tick > tick {
+                        break;
+                    }
+                    queue.remove(&(due_tick, priority, seq));
+                    pending.remove(&pos);
+                    due.push(pos);
+                }
+                old_acc += due.len();
+            }
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let mut new_acc = 0usize;
+        for _ in 0..ROUNDS {
+            let mut ticks = RedstoneTicks::new();
+            for i in 0..N {
+                ticks.schedule_with_priority(positions[i], delays[i], priorities[i]);
+            }
+            for _ in 0..200 {
+                new_acc += ticks.take_due().len();
+            }
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_acc, new_acc);
+        println!(
+            "[REDSTONE-TICKS] {N} positions × {ROUNDS} rounds : BTreeMap+HashMap {old_ms:.2} ms → BinaryHeap+PosMap {new_ms:.2} ms (×{:.2})",
+            old_ms / new_ms.max(1e-6)
+        );
+    }
+
 }
