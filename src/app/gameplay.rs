@@ -13476,6 +13476,30 @@ impl App {
         self.rng
     }
 
+    /// Drop d'un tableau : `EntityTag.variant` conservé sur la pile
+    /// (`Painting.storeVariant` / `HangingEntityItem`), pour reposer la même
+    /// variante.
+    fn spawn_painting_drop(&mut self, variant: &str, position: Vector3<f32>) {
+        if let Some(id) = crate::minecraft_data::item_id_by_name("painting")
+            .and_then(|id| u16::try_from(id).ok())
+        {
+            let meta = crate::minecraft_data::ItemMeta {
+                painting_variant: Some(variant.to_string()),
+                ..Default::default()
+            };
+            self.spawn_drop_at_with_meta(
+                ItemStack {
+                    id,
+                    count: 1,
+                    item: true,
+                    ..Default::default()
+                },
+                Some(meta),
+                position,
+            );
+        }
+    }
+
     /// Fait apparaître une pile à une position d'entité (`spawnAtLocation`),
     /// sans la lier au regard du joueur. Utilisé par les cadres/tableaux.
     fn spawn_drop_at(&mut self, stack: ItemStack, position: Vector3<f32>) {
@@ -14330,21 +14354,9 @@ impl App {
                     a.play_at(crate::audio::SoundEvent::ItemFrameBreak, sound_pos);
                 }
             }
-            Decoration::Painting(_) => {
+            Decoration::Painting(painting) => {
                 if !creative && entity_drops {
-                    if let Some(id) = crate::minecraft_data::item_id_by_name("painting")
-                        .and_then(|id| u16::try_from(id).ok())
-                    {
-                        self.spawn_drop_at(
-                            ItemStack {
-                                id,
-                                count: 1,
-                                item: true,
-                                ..Default::default()
-                            },
-                            position,
-                        );
-                    }
+                    self.spawn_painting_drop(&painting.variant, position);
                 }
                 if let Some(a) = &mut self.audio {
                     a.play_at(crate::audio::SoundEvent::PaintingBreak, sound_pos);
@@ -14420,7 +14432,8 @@ impl App {
         _player: &PlayerPhysics,
     ) -> bool {
         use crate::entity::decoration::{
-            item_frame_fits, pick_painting_variant, painting_fits, Decoration, ItemFrame, Painting,
+            item_frame_fits, pick_painting_variant, painting_fits, Decoration, ItemFrame,
+            Painting,
         };
         let stack = self.inventory.selected_stack();
         if stack.is_empty() || !stack.item {
@@ -14463,10 +14476,29 @@ impl App {
             }
             true
         } else if is_painting {
-            let Some((variant, width, height)) = pick_painting_variant(
-                |w, h| painting_fits(world, tile, hit.face, w, h, &self.worlds.decorations),
-                &mut self.rng,
-            ) else {
+            let requested = self
+                .inventory
+                .held_meta()
+                .and_then(|meta| meta.painting_variant.clone());
+            let chosen = if let Some(name) = requested.as_deref() {
+                // `HangingEntityItem.useOn` : `updateCustomEntityTag` charge
+                // `EntityTag.variant` sur le tableau après `Painting.create` ;
+                // `survives()` est ensuite vérifié sur la variante demandée
+                // (une variante inconnue retombe sur la variante par défaut).
+                let name = name.strip_prefix("minecraft:").unwrap_or(name);
+                let pixels = |n: &str| crate::render::entity::decoration::variant_pixels(n);
+                let name = if pixels(name).is_some() { name } else { "kebab" };
+                pixels(name).and_then(|(w, h)| {
+                    painting_fits(world, tile, hit.face, w, h, &self.worlds.decorations)
+                        .then_some((name, w, h))
+                })
+            } else {
+                pick_painting_variant(
+                    |w, h| painting_fits(world, tile, hit.face, w, h, &self.worlds.decorations),
+                    &mut self.rng,
+                )
+            };
+            let Some((variant, width, height)) = chosen else {
                 return false;
             };
             let Some(painting) = Painting::new(
@@ -14541,21 +14573,9 @@ impl App {
                         self.spawn_drop_at(frame_item, decoration.position());
                     }
                 }
-                crate::entity::decoration::Decoration::Painting(_) => {
+                crate::entity::decoration::Decoration::Painting(painting) => {
                     if !self.game_mode.is_creative_like() && entity_drops {
-                        if let Some(id) = crate::minecraft_data::item_id_by_name("painting")
-                            .and_then(|id| u16::try_from(id).ok())
-                        {
-                            self.spawn_drop_at(
-                                ItemStack {
-                                    id,
-                                    count: 1,
-                                    item: true,
-                                    ..Default::default()
-                                },
-                                decoration.position(),
-                            );
-                        }
+                        self.spawn_painting_drop(&painting.variant, decoration.position());
                     }
                 }
             }
@@ -14650,21 +14670,9 @@ impl App {
                         );
                     }
                 }
-                crate::entity::decoration::Decoration::Painting(_) => {
+                crate::entity::decoration::Decoration::Painting(painting) => {
                     if !self.game_mode.is_creative_like() && entity_drops {
-                        if let Some(id) = crate::minecraft_data::item_id_by_name("painting")
-                            .and_then(|id| u16::try_from(id).ok())
-                        {
-                            self.spawn_drop_at(
-                                ItemStack {
-                                    id,
-                                    count: 1,
-                                    item: true,
-                                    ..Default::default()
-                                },
-                                decoration.position(),
-                            );
-                        }
+                        self.spawn_painting_drop(&painting.variant, decoration.position());
                     }
                     if let Some(a) = &mut self.audio {
                         let p = decoration.position();
@@ -14760,6 +14768,25 @@ impl App {
         ) else {
             return false;
         };
+
+        // `LightBlock` : `BlockStateTag.level` de l'item fixe le niveau de
+        // lumière posé (`getStateForPlacement` recopie la propriété `level`
+        // de la pile ; `15` par défaut sans tag).
+        if crate::minecraft_data::block_name(placement.block_id) == "light" {
+            if let Some(level) = self
+                .inventory
+                .held_meta()
+                .and_then(|meta| meta.block_state_level)
+            {
+                let level = level.min(15).to_string();
+                if let Some(state) = crate::world::block::state_with_over(
+                    placement.state,
+                    &[("level", level.as_str())],
+                ) {
+                    placement.state = state;
+                }
+            }
+        }
 
         // Formes de connexion/voisinage de l'état posé (`BlockItem` :
         // `getStateForPlacement` de barrières/murets/escaliers calcule les
@@ -33607,4 +33634,89 @@ mod tests {
         assert_eq!(crate::world::block_entity::container_custom_name(pos), None);
         crate::world::block_entity::clear_registry();
     }
+    /// Variantes créatives posées : `BlockStateTag.level` règle le niveau du
+    /// bloc `light`, `EntityTag.variant` impose la variante du tableau, et
+    /// la casse du tableau la transporte dans le drop.
+    #[test]
+    fn variantes_creatives_posees_light_et_tableau() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        let mut app = App::new();
+        app.audio = None;
+        app.game_mode = gamerules::GameMode::Creative;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 63.0, 3.5)));
+        app.player.as_mut().unwrap().camera.yaw = 270.0;
+        app.player.as_mut().unwrap().camera.pitch = 0.0;
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(0, 64, 0, BLOCK_STONE);
+            w.set_block_world(1, 64, 0, BLOCK_STONE);
+            w.set_block_world(0, 65, 0, BLOCK_STONE);
+            w.set_block_world(1, 65, 0, BLOCK_STONE);
+            for (x, y, z) in [(0, 64, 1), (1, 64, 1), (0, 65, 1), (1, 65, 1)] {
+                w.set_block_world(x, y, z, BLOCK_AIR);
+            }
+        }
+        // Bloc de lumière niveau 7 (`LightBlock.setLightOnStack`).
+        let light_item = crate::minecraft_data::item_id_by_name("light").unwrap() as u16;
+        app.inventory.slots[0] = ItemStack::new_item(light_item, 1);
+        app.inventory.set_meta(
+            app.inventory.selected_slot(),
+            Some(crate::minecraft_data::ItemMeta {
+                block_state_level: Some(7),
+                ..Default::default()
+            }),
+        );
+        let player = app.player.clone().unwrap();
+        let world_arc = app.world.clone();
+        let mut w = world_arc.lock().unwrap();
+        assert!(app.place_block(&mut w, &flat_hit((0, 64, 0), Face::South), &player));
+        let state = w.get_state_world(0, 64, 1);
+        assert_eq!(crate::minecraft_data::block_name(crate::world::block::block_of_state(state)), "light");
+        assert_eq!(crate::world::block::property(state, "level"), Some("7"));
+        drop(w);
+
+        // Tableau variante `pool` (32×16) malgré un 2×2 libre (la variante
+        // demandée l'emporte via `EntityTag.variant`).
+        let painting_item = crate::minecraft_data::item_id_by_name("painting").unwrap() as u16;
+        app.inventory.slots[0] = ItemStack::new_item(painting_item, 1);
+        app.inventory.set_meta(
+            app.inventory.selected_slot(),
+            Some(crate::minecraft_data::ItemMeta {
+                painting_variant: Some("pool".to_string()),
+                ..Default::default()
+            }),
+        );
+        {
+            let world_arc = app.world.clone();
+            let mut w = world_arc.lock().unwrap();
+            assert!(app.try_place_hanging(
+                &mut w,
+                &flat_hit((0, 64, 0), Face::South),
+                &player
+            ));
+        }
+        let crate::entity::decoration::Decoration::Painting(painting) =
+            &app.worlds.decorations[0]
+        else {
+            panic!("tableau attendu");
+        };
+        assert_eq!(painting.variant, "pool");
+        assert_eq!((painting.width, painting.height), (32, 16));
+
+        app.game_mode = gamerules::GameMode::Survival;
+        app.items.clear();
+        assert!(app.hurt_decoration(0));
+        let drop = app
+            .items
+            .iter()
+            .find(|i| i.item_id == painting_item)
+            .expect("tableau lâché");
+        assert_eq!(
+            drop.meta.as_ref().and_then(|m| m.painting_variant.as_deref()),
+            Some("pool")
+        );
+    }
+
 }

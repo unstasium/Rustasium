@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Gameplay créatif : variantes de peintures et de blocs de lumière portées par les items
+- **`minecraft_data/item_meta.rs`** : nouveaux champs `painting_variant`
+  (`EntityTag.variant`, nom court) et `block_state_level`
+  (`BlockStateTag.level`, 0..14 ; 15 par défaut omis comme
+  `LightBlock.setLightOnStack`), lus/écrits en NBT (`from_nbt` /
+  `write_to_nbt`) en préservant les sous-champs inconnus d'`EntityTag` et
+  `BlockStateTag`, et conservés par la meule (`grindstone`).
+- **`container/creative.rs`** : `CreativeVariant::item_meta` traduit
+  `Painting(nom)` / `Light(niveau)` en `ItemMeta` ; les docs d'écart sont
+  mis à jour.
+- **`app/containers.rs`** : le picker créatif attache la variante au
+  curseur (clic, shift-clic, clic molette) et compare les métadonnées pour
+  distinguer deux piles du même item (`light:7` vs `light:0`, peintures
+  entre elles) ; la poubelle vide aussi `cursor_meta`.
+- **`app/gameplay.rs`** : la pose d'un `light` recopie `block_state_level`
+  dans la propriété `level` de l'état ; la pose d'une peinture choisit la
+  variante `EntityTag.variant` demandée (repli `kebab` si inconnue, refus si
+  elle ne tient pas) au lieu d'un tirage aléatoire ; les trois chemins de
+  drop d'un tableau (dégâts, support cassé, tick) conservent la variante
+  dans l'item lâché (`spawn_painting_drop`).
+- **Tests** : `variantes_peinture_et_lumiere_nbt_et_preservation`,
+  `variantes_emettent_les_metadonnees_nbt_attendues`,
+  `creative_variantes_attachent_les_metadonnees_au_curseur`,
+  `variantes_creatives_posees_light_et_tableau`.
+
 ### Moteur rendu : atlas de particules à hachage rapide et cache d'UV
 - **`render/particles.rs`** : `ParticleAtlas::regions` et `Renderer::item_uvs`
   passent en `FastUvMap` (`String → UV` avec `ChunkHasher`, style FxHash) ;

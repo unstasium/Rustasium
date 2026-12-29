@@ -288,6 +288,10 @@ fn remove_non_curses(
         lodestone_pos: base_meta.lodestone_pos,
         lodestone_dimension: base_meta.lodestone_dimension.clone(),
         lodestone_tracked: base_meta.lodestone_tracked,
+        // Variantes NBT `EntityTag`/`BlockStateTag` : hors enchantements,
+        // conservées par la copie du tag dans `GrindstoneMenu.removeNonCurses`.
+        painting_variant: base_meta.painting_variant.clone(),
+        block_state_level: base_meta.block_state_level,
     };
     // `AnvilMenu.calculateIncreasedRepairCost` : base * 2 + 1, appliqué une
     // fois par malédiction (la base est relue après chaque écriture).

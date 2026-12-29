@@ -783,6 +783,14 @@ pub struct ItemMeta {
     /// `Some(false)` désactive la vérification de présence de la magnétite ;
     /// `None` (absent) = valeur Vanilla par défaut (`true`).
     pub lodestone_tracked: Option<bool>,
+    /// `EntityTag.variant` d'un item `painting` (`HangingEntityItem` +
+    /// `Painting.storeVariant`/`loadVariant`) : nom court (`kebab`,
+    /// `donkey_kong`…). `None` = pas d'`EntityTag` (pose aléatoire).
+    pub painting_variant: Option<String>,
+    /// `BlockStateTag.level` d'un item `light` (`LightBlock.setLightOnStack`) :
+    /// niveau 0..=14 (le niveau 15 par défaut n'écrit pas de tag, comme
+    /// Vanilla). `None` = niveau par défaut du bloc (`15`).
+    pub block_state_level: Option<u8>,
 }
 
 impl Eq for ItemMeta {}
@@ -833,6 +841,8 @@ impl ItemMeta {
             && self.lodestone_pos.is_none()
             && self.lodestone_dimension.is_none()
             && self.lodestone_tracked.is_none()
+            && self.painting_variant.is_none()
+            && self.block_state_level.filter(|level| *level < 15).is_none()
     }
 
     /// `CompassItem.isLodestoneCompass` : `LodestoneDimension` ou
@@ -1710,6 +1720,37 @@ impl ItemMeta {
                 }
             }
         }
+
+        // `Painting.storeVariant` : `EntityTag.variant` (`minecraft:<nom>`),
+        // en préservant les autres sous-champs d'`EntityTag` d'une pile
+        // importée (`facing`, etc.).
+        if let Some(variant) = &self.painting_variant {
+            let mut entity_tag = match tag.get("EntityTag") {
+                Some(Tag::Compound(v)) => v.clone(),
+                _ => Vec::new(),
+            };
+            let full = with_namespace(variant);
+            let full = if full.starts_with("minecraft:") {
+                full
+            } else {
+                format!("minecraft:{full}")
+            };
+            let mut entity = Tag::Compound(entity_tag);
+            entity.set("variant", Tag::String(full));
+            tag.set("EntityTag", entity);
+        }
+
+        // `LightBlock.setLightOnStack` : `BlockStateTag.level` en chaîne,
+        // seulement pour un niveau différent de 15.
+        if let Some(level) = self.block_state_level.filter(|level| *level < 15) {
+            let mut state_tag = match tag.get("BlockStateTag") {
+                Some(Tag::Compound(v)) => v.clone(),
+                _ => Vec::new(),
+            };
+            let mut state = Tag::Compound(state_tag);
+            state.set("level", Tag::String(level.to_string()));
+            tag.set("BlockStateTag", state);
+        }
     }
 
     /// Variante de [`ItemMeta::to_nbt`] qui part d'un compound existant et
@@ -1955,6 +1996,25 @@ impl ItemMeta {
             .get("LodestoneTracked")
             .and_then(tag_i32)
             .map(|v| v != 0);
+
+        // Variantes d'objets créatifs : `EntityTag.variant` (tableau) et
+        // `BlockStateTag.level` (bloc de lumière, chaîne ou entier).
+        meta.painting_variant = tag
+            .get("EntityTag")
+            .and_then(|entity| entity.get("variant"))
+            .and_then(|v| v.as_str())
+            .map(|name| normalize(name).to_string())
+            .filter(|name| !name.is_empty());
+        meta.block_state_level = tag
+            .get("BlockStateTag")
+            .and_then(|state| state.get("level"))
+            .and_then(|value| {
+                value
+                    .as_str()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .or_else(|| tag_i32(value).and_then(|v| u8::try_from(v).ok()))
+            })
+            .filter(|level| *level < 15);
 
         // Livres : `pages` (`getList("pages", 8)`) ; les entrées non-texte
         // retombent sur une chaîne vide comme `ListTag.getString`.
@@ -3760,4 +3820,68 @@ mod tests {
         assert_eq!(tag.get("LodestoneTracked"), Some(&Tag::Byte(0)));
         assert_eq!(ItemMeta::from_nbt(&tag).lodestone_tracked, Some(false));
     }
+    #[test]
+    fn variantes_peinture_et_lumiere_nbt_et_preservation() {
+        let meta = ItemMeta {
+            painting_variant: Some("donkey_kong".to_string()),
+            block_state_level: Some(7),
+            ..Default::default()
+        };
+        let tag = meta.to_nbt();
+        assert_eq!(
+            tag.get("EntityTag")
+                .and_then(|entity| entity.get("variant"))
+                .and_then(Tag::as_str),
+            Some("minecraft:donkey_kong")
+        );
+        assert_eq!(
+            tag.get("BlockStateTag")
+                .and_then(|state| state.get("level"))
+                .and_then(Tag::as_str),
+            Some("7")
+        );
+        let back = ItemMeta::from_nbt(&tag);
+        assert_eq!(back.painting_variant.as_deref(), Some("donkey_kong"));
+        assert_eq!(back.block_state_level, Some(7));
+        assert_eq!(back, meta);
+
+        // Les sous-champs inconnus d'EntityTag sont préservés.
+        let mut base = Tag::Compound(Vec::new());
+        let mut entity = Tag::Compound(Vec::new());
+        entity.set("facing", Tag::Byte(2));
+        base.set("EntityTag", entity);
+        let merged = meta.to_nbt_preserving(&base);
+        assert_eq!(
+            merged
+                .get("EntityTag")
+                .and_then(|entity| entity.get("facing"))
+                .and_then(Tag::as_i8),
+            Some(2)
+        );
+        assert_eq!(
+            merged
+                .get("EntityTag")
+                .and_then(|entity| entity.get("variant"))
+                .and_then(Tag::as_str),
+            Some("minecraft:donkey_kong")
+        );
+
+        // Le niveau 15 par défaut n'écrit pas de tag et ne rend pas la pile
+        // « non vide ».
+        let level15 = ItemMeta {
+            block_state_level: Some(15),
+            ..Default::default()
+        };
+        assert!(level15.is_empty());
+        assert!(level15.to_nbt().get("BlockStateTag").is_none());
+        let parsed15 = ItemMeta::from_nbt(&{
+            let mut t = Tag::Compound(Vec::new());
+            let mut bst = Tag::Compound(Vec::new());
+            bst.set("level", Tag::String("15".to_string()));
+            t.set("BlockStateTag", bst);
+            t
+        });
+        assert_eq!(parsed15.block_state_level, None);
+    }
+
 }

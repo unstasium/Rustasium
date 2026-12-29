@@ -2467,6 +2467,7 @@ impl App {
             Some(CreativeHit::Slot(menu::creative::CreativeSlotRef::Destroy)) => {
                 if let Some(c) = self.container.as_mut() {
                     c.cursor = ItemStack::EMPTY;
+                    c.cursor_meta = None;
                 }
             }
             Some(CreativeHit::Slot(menu::creative::CreativeSlotRef::Player(index))) => {
@@ -2506,12 +2507,19 @@ impl App {
                 // 1 exemplaire (ou ±1 avec le même item porté), shift = pile
                 // maximale **sur le curseur** ; un curseur d'un autre item est
                 // vidé (gauche) ou décrémenté (droit).
-                let (single, full) = {
+                let (single, full, item_meta) = {
                     let Some(state) = self.container.as_mut().and_then(|c| c.creative.as_mut())
                     else {
                         return;
                     };
-                    (state.slot_single_stack(i), state.slot_stack(i))
+                    let variant = state.slot_variant(i);
+                    let single = state.slot_single_stack(i);
+                    let full = state.slot_stack(i);
+                    (
+                        single,
+                        full,
+                        variant.and_then(crate::container::creative::CreativeVariant::item_meta),
+                    )
                 };
                 let Some(single) = single else { return };
                 let Some(c) = self.container.as_mut() else {
@@ -2519,15 +2527,18 @@ impl App {
                 };
                 if shift {
                     c.cursor = full.unwrap_or(single);
+                    c.cursor_meta = item_meta;
                     return;
                 }
                 if c.cursor.is_empty() {
                     c.cursor = single;
-                } else if c.cursor.id == single.id {
+                    c.cursor_meta = item_meta;
+                } else if c.cursor.id == single.id && c.cursor_meta == item_meta {
                     if right {
                         c.cursor.count = c.cursor.count.saturating_sub(1);
                         if c.cursor.count == 0 {
                             c.cursor = ItemStack::EMPTY;
+                            c.cursor_meta = None;
                         }
                     } else {
                         let max = c.cursor.max_stack();
@@ -2539,9 +2550,11 @@ impl App {
                     c.cursor.count = c.cursor.count.saturating_sub(1);
                     if c.cursor.count == 0 {
                         c.cursor = ItemStack::EMPTY;
+                        c.cursor_meta = None;
                     }
                 } else {
                     c.cursor = ItemStack::EMPTY;
+                    c.cursor_meta = None;
                 }
             }
             None => {
@@ -5962,14 +5975,20 @@ impl App {
                     }
                 }
                 Some(menu::creative::CreativeSlotRef::Grid(index)) => {
-                    let stack = self
+                    let picked = self
                         .container
                         .as_mut()
                         .and_then(|c| c.creative.as_mut())
-                        .and_then(|state| state.slot_stack(index));
-                    if let (Some(stack), Some(c)) = (stack, self.container.as_mut()) {
+                        .and_then(|state| {
+                            let meta = state
+                                .slot_variant(index)
+                                .and_then(crate::container::creative::CreativeVariant::item_meta);
+                            state.slot_stack(index).map(|stack| (stack, meta))
+                        });
+                    if let (Some((stack, meta)), Some(c)) = (picked, self.container.as_mut()) {
                         if c.cursor.is_empty() {
                             c.cursor = stack;
+                            c.cursor_meta = meta;
                         }
                     }
                 }
@@ -12728,4 +12747,71 @@ mod tests {
         block_entity::clear_container_custom_name(brew_pos);
         block_entity::clear_registry();
     }
+    /// Le picker créatif attache les variantes NBT à la pile du curseur :
+    /// `light:7` → `BlockStateTag.level = 7`, `painting:<variante>` →
+    /// `EntityTag.variant`.
+    #[test]
+    fn creative_variantes_attachent_les_metadonnees_au_curseur() {
+        let (mut app, _registry_guard) = test_app_registry();
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        app.open_creative_picker();
+        {
+            let state = app
+                .container
+                .as_mut()
+                .and_then(|c| c.creative.as_mut())
+                .expect("picker");
+            state.set_tab(CreativeTab::OpBlocks);
+        }
+        let layout = picker_layout(&mut app);
+        // `op_blocks` : 9 items opérateur, puis light:15..0 (flat 9..24) et
+        // les 4 peintures (25..28). light:7 est donc la case 17.
+        let light_rect = layout
+            .slots
+            .iter()
+            .find(|s| s.slot == CreativeSlotRef::Grid(17))
+            .unwrap()
+            .rect;
+        click(&mut app, light_rect, false, false);
+        let c = app.container.as_ref().unwrap();
+        let light_id = crate::minecraft_data::item_id_by_name("light").unwrap() as u16;
+        assert_eq!(
+            c.cursor.id,
+            crate::container::creative::creative_stack(light_id, 1).id
+        );
+        assert_eq!(
+            c.cursor_meta.as_ref().and_then(|m| m.block_state_level),
+            Some(7)
+        );
+
+        // Peinture : variante de la case 25 recopiée dans le curseur.
+        let expected_variant = {
+            let state = app
+                .container
+                .as_mut()
+                .and_then(|c| c.creative.as_mut())
+                .unwrap();
+            state
+                .slot_variant(25)
+                .and_then(crate::container::creative::CreativeVariant::painting)
+                .expect("variante peinture")
+        };
+        app.container.as_mut().unwrap().cursor = ItemStack::EMPTY;
+        app.container.as_mut().unwrap().cursor_meta = None;
+        let painting_rect = layout
+            .slots
+            .iter()
+            .find(|s| s.slot == CreativeSlotRef::Grid(25))
+            .unwrap()
+            .rect;
+        click(&mut app, painting_rect, false, false);
+        let c = app.container.as_ref().unwrap();
+        assert_eq!(
+            c.cursor_meta
+                .as_ref()
+                .and_then(|m| m.painting_variant.as_deref()),
+            Some(expected_variant)
+        );
+    }
+
 }

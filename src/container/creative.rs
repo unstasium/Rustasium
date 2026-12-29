@@ -50,10 +50,10 @@
 //   · **variantes de piles** (peintures presets `EntityTag.variant`, niveaux
 //     de `light` `BlockStateTag.level`) : les entrées et leur ordre Java sont
 //     portés (`CreativeVariant`, `CreativeState::item_variant` /
-//     `slot_variant`), mais
-//     `ItemStack` ne porte ni `EntityTag` ni `BlockStateTag` — le clic prélève
-//     la pile de base (`painting` / `light`), sans le tag de variante ; la
-//     pose d'une peinture tire toujours une variante au hasard ;
+//     `slot_variant`) ; le picker attache la variante au curseur via
+//     `ItemMeta` (`CreativeVariant::item_meta` : `painting_variant` /
+//     `block_state_level`), la pose d'une peinture utilise la variante
+//     demandée et celle d'un bloc de lumière recopie le niveau ;
 //   · **œufs d'apparition** : les teintes par mob (`SPAWN_EGG_COLORS`) ne sont
 //     pas composées par `render/item_atlas.rs` (texture `item/spawn_egg.png`
 //     utilisée telle quelle) ;
@@ -596,6 +596,25 @@ impl CreativeVariant {
         }
     }
 
+    /// `ItemMeta` porté par la pile prélevée pour cette variante :
+    /// `Painting` → `EntityTag.variant` (`painting_variant`) ; `Light` →
+    /// `BlockStateTag.level` (`block_state_level`, omis pour le niveau 15
+    /// comme `LightBlock.setLightOnStack`).
+    pub fn item_meta(self) -> Option<crate::minecraft_data::ItemMeta> {
+        match self {
+            CreativeVariant::Painting(name) => Some(crate::minecraft_data::ItemMeta {
+                painting_variant: Some(name.to_string()),
+                ..Default::default()
+            }),
+            CreativeVariant::Light(level) if level < 15 => {
+                Some(crate::minecraft_data::ItemMeta {
+                    block_state_level: Some(level),
+                    ..Default::default()
+                })
+            }
+            CreativeVariant::Light(_) => None,
+        }
+    }
 }
 
 /// Entrée ordonnée d'un onglet : nom registry + variante éventuelle.
@@ -1014,11 +1033,8 @@ impl CreativeState {
     /// Variante de la pile d'index plat `index` dans la liste courante
     /// (`items()`) : peinture preset (`CreativeVariant::Painting`) ou niveau de
     /// lumière (`CreativeVariant::Light`). `None` pour un item simple ou hors
-    /// liste.
-    ///
-    /// Écart documenté : `ItemStack` ne portant pas `EntityTag`/
-    /// `BlockStateTag`, la variante n'est pas attachée à la pile prélevée par
-    /// [`Self::slot_stack`] / [`Self::slot_single_stack`].
+    /// liste. La métadonnée NBT correspondante est portée par
+    /// [`CreativeVariant::item_meta`].
     pub fn item_variant(&mut self, index: usize) -> Option<CreativeVariant> {
         self.items();
         self.variants.get(index).copied().flatten()
@@ -1806,4 +1822,28 @@ mod tests {
             crate::minecraft_data::id_by_name("glass_pane").unwrap()
         );
     }
+    #[test]
+    fn variantes_emettent_les_metadonnees_nbt_attendues() {
+        use crate::minecraft_data::ItemMeta;
+        assert_eq!(
+            CreativeVariant::Painting("donkey_kong").item_meta(),
+            Some(ItemMeta {
+                painting_variant: Some("donkey_kong".to_string()),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            CreativeVariant::Light(7).item_meta(),
+            Some(ItemMeta {
+                block_state_level: Some(7),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            CreativeVariant::Light(15).item_meta(),
+            None,
+            "niveau 15 par défaut : aucun BlockStateTag"
+        );
+    }
+
 }
