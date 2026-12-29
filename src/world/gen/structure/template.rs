@@ -69,10 +69,16 @@
 //!     ignorés sans perte observable (documenté).
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::io::Read;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
+
+use crate::world::world::ChunkHasher;
+
+/// Table `String → V` à hachage rapide (`ChunkHasher`) : dépôt des templates.
+type FastStringMap<V> = HashMap<String, V, BuildHasherDefault<ChunkHasher>>;
 
 use serde_json::Value;
 
@@ -997,9 +1003,9 @@ fn block_entity_nbt(
 
 type TemplateRepoEntry = (StructureTemplate, String);
 
-fn template_repository() -> &'static Mutex<HashMap<String, TemplateRepoEntry>> {
-    static REPO: OnceLock<Mutex<HashMap<String, TemplateRepoEntry>>> = OnceLock::new();
-    REPO.get_or_init(|| Mutex::new(HashMap::new()))
+fn template_repository() -> &'static Mutex<FastStringMap<TemplateRepoEntry>> {
+    static REPO: OnceLock<Mutex<FastStringMap<TemplateRepoEntry>>> = OnceLock::new();
+    REPO.get_or_init(|| Mutex::new(FastStringMap::default()))
 }
 
 /// `StructureTemplateManager.getOrCreate` + `fillFromWorld` + `setAuthor` :
@@ -1062,9 +1068,12 @@ type PendingBlockEntityKey = (
     (i32, i32, i32),
 );
 
-fn pending_block_entities() -> &'static Mutex<HashMap<PendingBlockEntityKey, Tag>> {
-    static PENDING: OnceLock<Mutex<HashMap<PendingBlockEntityKey, Tag>>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+type PendingBlockEntityMap =
+    HashMap<PendingBlockEntityKey, Tag, BuildHasherDefault<ChunkHasher>>;
+
+fn pending_block_entities() -> &'static Mutex<PendingBlockEntityMap> {
+    static PENDING: OnceLock<Mutex<PendingBlockEntityMap>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(PendingBlockEntityMap::default()))
 }
 
 /// Met en attente le NBT (`saveWithId`) d'un block entity de template en

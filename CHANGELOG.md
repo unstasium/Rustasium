@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Moteur worldgen/features : caches de biomes, feuillages et templates à hachage rapide
+- **`world/gen/feature/mod.rs`** : `WorldGenRegion::biome_cache` (clé
+  `(qx, qy, qz)`, relue à chaque `BiomeFilter` et à chaque pose de feature)
+  passe en `PosMap` (`ChunkHasher`) ; les tables `global_index`, `placed_all`,
+  `configured_all` et les caches du `ConfiguredLoader` (`cache`,
+  `placed_cache`) ainsi que `feature_index` passent en `FastStringMap`
+  (`ChunkHasher`).
+- **`world/gen/feature/tree.rs`** : les ensembles de positions du feuillage
+  (`leaf_set`) et les deux ensembles du BFS `updateLeaves` (`shape`,
+  `scheduled`) passent en `PosSet` à `ChunkHasher` — consultés pour chaque
+  feuille et chaque pas de propagation de distance d'un arbre.
+- **`world/gen/structure/template.rs`** : le dépôt des templates
+  (`template_repository`, lu à chaque placement de pièce) et la file des block
+  entities de structure (`pending_block_entities`, clé
+  `(dimension, graine, position)`) passent en tables à `ChunkHasher`.
+- **Mesure reproductible** (`#[ignore]`) :
+  `bench_biome_quart_cache_hachage` (200 000 recherches sur 64 clés) :
+  **SipHash 3,29 ms → ChunkHasher 0,88 ms (×3,76)**.
+- **Tests** : `caches_hachage_rapide_equivalents` ; suites
+  `world::gen::feature::` (8 verts, 1 ignoré) et
+  `world::gen::structure::template::` (11 verts).
+
 ### Moteur worldgen/structures : caches chauds des générateurs et structures à hachage rapide
 - **`world/gen/chunk_gen.rs`** : `structure_flags`, `fixed_biomes`,
   `world_presets`, `gradient_randoms`, le cache des starts

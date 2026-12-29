@@ -40,6 +40,7 @@ pub mod tree;
 pub mod types;
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::MutexGuard;
@@ -64,6 +65,11 @@ use super::value_providers::{
 };
 use crate::world::block::block_of_state;
 use crate::world::chunk::{Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Z};
+use crate::world::world::{ChunkHasher, PosMap};
+
+/// Table `String → V` à hachage rapide (`ChunkHasher`) pour les caches du
+/// registre de features, consultés à la pose de chaque feature et au chargement.
+type FastStringMap<V> = HashMap<String, V, BuildHasherDefault<ChunkHasher>>;
 
 /// Position absolue (bloc).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -788,7 +794,7 @@ pub struct StepFeatureData {
 /// Registre des features (chargé une fois par générateur).
 pub struct FeatureRegistry {
     /// Index (étape, position) de chaque placed feature nommée.
-    pub global_index: HashMap<String, (usize, usize)>,
+    pub global_index: FastStringMap<(usize, usize)>,
     /// Listes globales par étape (ordre `FeatureSorter`).
     pub steps: Vec<StepFeatureData>,
     /// Indices globaux par biome et par étape (`biome_steps[biome][step]`).
@@ -797,11 +803,11 @@ pub struct FeatureRegistry {
     pub unsupported_types: Vec<String>,
     /// Toutes les placed features chargées (biomes **et** références inline
     /// des `random_selector`/`random_patch`/…), par nom.
-    pub placed_all: HashMap<String, Rc<PlacedFeature>>,
+    pub placed_all: FastStringMap<Rc<PlacedFeature>>,
     /// Toutes les configured features chargées par nom (y compris celles
     /// référencées seulement par un `random_selector`, comme les champignons
     /// géants).
-    pub configured_all: HashMap<String, Rc<ConfiguredFeature>>,
+    pub configured_all: FastStringMap<Rc<ConfiguredFeature>>,
 }
 
 impl FeatureRegistry {
@@ -811,9 +817,9 @@ impl FeatureRegistry {
         let registry = biome_registry()?;
         let mut loader = ConfiguredLoader {
             root: root.to_path_buf(),
-            cache: HashMap::new(),
+            cache: FastStringMap::default(),
             in_progress: Vec::new(),
-            placed_cache: HashMap::new(),
+            placed_cache: FastStringMap::default(),
             placed_in_progress: Vec::new(),
             unsupported: Vec::new(),
         };
@@ -830,14 +836,14 @@ impl FeatureRegistry {
                 }
             }
         }
-        let mut placed: HashMap<String, Rc<PlacedFeature>> = HashMap::new();
+        let mut placed: FastStringMap<Rc<PlacedFeature>> = FastStringMap::default();
         for name in &placed_names {
             let pf = load_placed_feature(&mut loader, name)?;
             placed.insert(name.clone(), pf);
         }
         // 2) `FeatureSorter` : ordre global par étape + index par biome.
         let sorter = build_features_per_step(possible_biomes, &placed)?;
-        let mut global_index = HashMap::new();
+        let mut global_index: FastStringMap<(usize, usize)> = FastStringMap::default();
         for (step, data) in sorter.iter().enumerate() {
             for (i, pf) in data.features.iter().enumerate() {
                 global_index.insert(pf.name.clone(), (step, i));
@@ -860,7 +866,7 @@ impl FeatureRegistry {
         }
         // Les placed features référencées inline (arbres des `random_selector`,
         // `random_patch`…) rejoignent le registre complet.
-        let mut placed_all: HashMap<String, Rc<PlacedFeature>> = loader.placed_cache.clone();
+        let mut placed_all: FastStringMap<Rc<PlacedFeature>> = loader.placed_cache.clone();
         for (name, pf) in placed {
             placed_all.insert(name, pf);
         }
@@ -965,9 +971,9 @@ fn template_pool_feature_names(root: &Path) -> Vec<String> {
 /// Chargeur récursif des `configured_feature` (références par nom + inline).
 pub(crate) struct ConfiguredLoader {
     root: std::path::PathBuf,
-    cache: HashMap<String, Rc<ConfiguredFeature>>,
+    cache: FastStringMap<Rc<ConfiguredFeature>>,
     in_progress: Vec<String>,
-    placed_cache: HashMap<String, Rc<PlacedFeature>>,
+    placed_cache: FastStringMap<Rc<PlacedFeature>>,
     placed_in_progress: Vec<String>,
     unsupported: Vec<String>,
 }
@@ -1910,10 +1916,10 @@ struct FeatureData {
 /// (ordre trié) produisant un postordre inversé.
 fn build_features_per_step(
     possible_biomes: &[BiomeId],
-    placed: &HashMap<String, Rc<PlacedFeature>>,
+    placed: &FastStringMap<Rc<PlacedFeature>>,
 ) -> Result<Vec<StepFeatureData>, String> {
     let registry = biome_registry()?;
-    let mut feature_index: HashMap<String, i32> = HashMap::new();
+    let mut feature_index: FastStringMap<i32> = FastStringMap::default();
     let mut next_index = 0i32;
     // listes par biome : (feature_index, step, name)
     let mut per_biome: Vec<Vec<(i32, i32, String)>> = Vec::new();
@@ -2053,7 +2059,7 @@ pub struct WorldGenRegion<'a> {
     /// appelés des centaines de fois par chunk (positions voisines → mêmes
     /// cellules quart) ; Vanilla refait le `Climate.Sampler` + RTree à chaque
     /// fois, ce cache ne change pas le résultat, seulement le coût.
-    biome_cache: std::cell::RefCell<HashMap<(i32, i32, i32), BiomeId>>,
+    biome_cache: std::cell::RefCell<PosMap<BiomeId>>,
 }
 
 impl<'a> WorldGenRegion<'a> {
@@ -2080,7 +2086,7 @@ impl<'a> WorldGenRegion<'a> {
             max_y,
             generator,
             carving_mask,
-            biome_cache: std::cell::RefCell::new(HashMap::new()),
+            biome_cache: std::cell::RefCell::new(PosMap::default()),
         }
     }
 
@@ -2105,7 +2111,7 @@ impl<'a> WorldGenRegion<'a> {
             max_y,
             generator,
             carving_mask,
-            biome_cache: std::cell::RefCell::new(HashMap::new()),
+            biome_cache: std::cell::RefCell::new(PosMap::default()),
         }
     }
 
@@ -3268,9 +3274,9 @@ mod coverage_tests {
         let dir = root.join("configured_feature");
         let mut loader = ConfiguredLoader {
             root: root.clone(),
-            cache: HashMap::new(),
+            cache: FastStringMap::default(),
             in_progress: Vec::new(),
-            placed_cache: HashMap::new(),
+            placed_cache: FastStringMap::default(),
             placed_in_progress: Vec::new(),
             unsupported: Vec::new(),
         };
@@ -3301,5 +3307,76 @@ mod coverage_tests {
             loader.unsupported
         );
         assert!(parsed >= 50, "fichiers parsés : {parsed}");
+    }
+
+    /// Les tables rapides (`ChunkHasher`) donnent exactement les mêmes
+    /// résultats que `HashMap`/`HashSet` par défaut, sans collision ni perte
+    /// sur les clés de position, de biome quart et de nom de feature.
+    #[test]
+    fn caches_hachage_rapide_equivalents() {
+        let mut old_pos: HashMap<(i32, i32, i32), BiomeId> = HashMap::new();
+        let mut new_pos: PosMap<BiomeId> = PosMap::default();
+        let mut old_str: HashMap<String, i32> = HashMap::new();
+        let mut new_str: FastStringMap<i32> = FastStringMap::default();
+        for i in 0..200i32 {
+            let key = ((i % 7) * 4096 - 8192, i - 100, (i % 11) * 1024);
+            let value = BiomeId(i as u16);
+            old_pos.insert(key, value);
+            new_pos.insert(key, value);
+            let name = format!("minecraft:feature_{}", i % 64);
+            old_str.insert(name.clone(), i);
+            new_str.insert(name, i);
+        }
+        for i in 0..200i32 {
+            let key = ((i % 7) * 4096 - 8192, i - 100, (i % 11) * 1024);
+            assert_eq!(old_pos.get(&key), new_pos.get(&key));
+            assert_eq!(new_pos.get(&key), Some(&BiomeId(i as u16)));
+            let name = format!("minecraft:feature_{}", i % 64);
+            assert_eq!(old_str.get(&name), new_str.get(&name));
+            let last = (i % 64) + 64 * ((199 - (i % 64)) / 64);
+            assert_eq!(new_str.get(&name), Some(&last));
+        }
+        assert_eq!(old_pos.len(), new_pos.len());
+        assert_eq!(old_str.len(), new_str.len());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 200 000 recherches dans le
+    /// cache des biomes quart (`PosMap`, clé `(qx, qy, qz)`) sur 64 clés :
+    /// `HashMap` SipHash par défaut contre `ChunkHasher`.
+    /// `cargo test ... bench_biome_quart_cache_hachage -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_biome_quart_cache_hachage() {
+        use std::collections::HashMap;
+        use std::hash::BuildHasherDefault;
+        use std::time::Instant;
+        let keys: Vec<(i32, i32, i32)> = (0..64)
+            .map(|i| ((i % 8) * 5 - 20, i / 8 - 4, (i % 7) * 5 - 15))
+            .collect();
+        let old: HashMap<(i32, i32, i32), BiomeId> =
+            keys.iter().enumerate().map(|(i, &k)| (k, BiomeId(i as u16))).collect();
+        let new: PosMap<BiomeId> =
+            keys.iter().enumerate().map(|(i, &k)| (k, BiomeId(i as u16))).collect();
+        const N: usize = 200_000;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            for i in 0..N {
+                std::hint::black_box(old.get(&keys[i & 63]));
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = Instant::now();
+            for i in 0..N {
+                std::hint::black_box(new.get(&keys[i & 63]));
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let _ = BuildHasherDefault::<crate::world::world::ChunkHasher>::default();
+        eprintln!(
+            "[bench biome quart cache] {N} recherches : SipHash {best_old:.3} ms → ChunkHasher {best_new:.3} ms (×{:.2})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
     }
 }

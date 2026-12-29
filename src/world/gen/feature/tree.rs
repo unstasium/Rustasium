@@ -21,6 +21,9 @@
 //! (`super::super::shape_update`), comme Vanilla : les blocs voisins au bord
 //! de l'arbre (barrières, murets, escaliers, vignes…) sont mis à jour.
 
+use std::collections::HashSet;
+use std::hash::BuildHasherDefault;
+
 use serde_json::Value;
 
 use super::super::block_predicate::Dir;
@@ -37,6 +40,11 @@ use super::super::value_providers::{parse_int_provider, IntProvider};
 use super::{ConfiguredLoader, Pos, WorldGenRegion};
 use crate::world::block::{block_of_state, property, state_with, state_with_over};
 use crate::world::chunk::BLOCK_GRASS_BLOCK;
+use crate::world::world::ChunkHasher;
+
+/// Ensemble de positions de feuillage/arbre à hachage rapide (`ChunkHasher`) :
+/// consulté pour chaque feuille et chaque pas du BFS `updateLeaves`.
+type PosSet = HashSet<Pos, BuildHasherDefault<ChunkHasher>>;
 
 /// `TreeConfiguration`.
 #[derive(Clone, Debug)]
@@ -1086,7 +1094,7 @@ pub fn place_tree(
     }
     let mut logs: Vec<Pos> = Vec::new();
     let mut leaves: Vec<Pos> = Vec::new();
-    let mut leaf_set: std::collections::HashSet<Pos> = std::collections::HashSet::new();
+    let mut leaf_set: PosSet = PosSet::default();
     let attachments = place_trunk(region, rng, config, k1, blockpos, &mut logs);
     for attachment in attachments {
         create_foliage(
@@ -1181,16 +1189,15 @@ fn update_leaves(
     logs: &[Pos],
     decorators: &[Pos],
     roots: &[Pos],
-) -> std::collections::HashSet<Pos> {
-    use std::collections::HashSet;
-    let mut shape: HashSet<Pos> = HashSet::new();
+) -> PosSet {
+    let mut shape: PosSet = PosSet::default();
     for pos in decorators.iter().chain(roots.iter()) {
         if bbox.is_inside(pos.x, pos.y, pos.z) {
             shape.insert(*pos);
         }
     }
     let mut buckets: Vec<Vec<Pos>> = vec![Vec::new(); 7];
-    let mut scheduled: HashSet<Pos> = HashSet::new();
+    let mut scheduled: PosSet = PosSet::default();
     for pos in logs {
         if bbox.is_inside(pos.x, pos.y, pos.z) && scheduled.insert(*pos) {
             buckets[0].push(*pos);
@@ -2074,7 +2081,7 @@ fn place_leaves_row(
     y_offset: i32,
     double_trunk: bool,
     leaves: &mut Vec<Pos>,
-    leaf_set: &mut std::collections::HashSet<Pos>,
+    leaf_set: &mut PosSet,
 ) {
     let kind = skip_kind(&config.foliage_placer);
     let i = if double_trunk { 1 } else { 0 };
@@ -2102,7 +2109,7 @@ fn try_place_leaf(
     config: &TreeConfig,
     pos: Pos,
     leaves: &mut Vec<Pos>,
-    leaf_set: &mut std::collections::HashSet<Pos>,
+    leaf_set: &mut PosSet,
 ) {
     if !valid_tree_pos(region, pos) {
         return;
@@ -2123,7 +2130,7 @@ fn create_foliage(
     foliage_height: i32,
     radius: i32,
     leaves: &mut Vec<Pos>,
-    leaf_set: &mut std::collections::HashSet<Pos>,
+    leaf_set: &mut PosSet,
 ) {
     let offset = match &config.foliage_placer {
         FoliagePlacer::Blob { offset, .. }
@@ -2497,7 +2504,7 @@ fn place_leaves_row_with_hanging(
     hanging_leaves_chance: f32,
     hanging_leaves_extension_chance: f32,
     leaves: &mut Vec<Pos>,
-    leaf_set: &mut std::collections::HashSet<Pos>,
+    leaf_set: &mut PosSet,
 ) {
     place_leaves_row(
         region,
@@ -2568,7 +2575,7 @@ fn try_place_extension(
     anchor: Pos,
     pos: Pos,
     leaves: &mut Vec<Pos>,
-    leaf_set: &mut std::collections::HashSet<Pos>,
+    leaf_set: &mut PosSet,
 ) -> bool {
     let dist = (pos.x - anchor.x).abs() + (pos.y - anchor.y).abs() + (pos.z - anchor.z).abs();
     if dist >= 7 {
@@ -2724,7 +2731,7 @@ fn place_decorator(
             required_empty_blocks,
             directions,
         } => {
-            let mut set: std::collections::HashSet<Pos> = std::collections::HashSet::new();
+            let mut set: PosSet = PosSet::default();
             let mut shuffled: Vec<Pos> = leaves.to_vec();
             shuffle(&mut shuffled, rng);
             for leaf in shuffled {
