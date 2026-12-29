@@ -70,7 +70,9 @@ pub fn edits_affect_rain_columns(
 // `getRainLevel(partialTick)` (`renderSnowAndRain`) et `tickRain` utilise
 // `getRainLevel(1.0F)`.
 
+use crate::world::world::ChunkHasher;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use wgpu::util::DeviceExt;
@@ -1028,6 +1030,11 @@ pub fn tick_rain_world(
     .splashes
 }
 
+/// Tables `(x, z) → précipitation/hauteur` des colonnes de météo : clés de
+/// position consultées par chaque colonne et à chaque reconstruction après un
+/// déplacement de 2 blocs ; `ChunkHasher` remplace le SipHash par défaut.
+type WeatherCacheMap<V> = HashMap<(i32, i32), V, BuildHasherDefault<ChunkHasher>>;
+
 /// Uniforms de la météo (112 octets).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -1066,10 +1073,10 @@ pub struct WeatherRenderer {
     /// Dernier compteur d'éditions du monde utilisé pour reconstruire les
     /// colonnes (`World::edit_revision_value`).
     built_edit_revision: u64,
-    precip_cache: HashMap<(i32, i32), Precipitation>,
+    precip_cache: WeatherCacheMap<Precipitation>,
     /// Sommets de colonne (`MOTION_BLOCKING`, y local) par (x, z), dérivés du
     /// worldgen de la graine (même cache que les précipitations).
-    height_cache: HashMap<(i32, i32), i32>,
+    height_cache: WeatherCacheMap<i32>,
     /// Tampons réutilisés d'une reconstruction à l'autre (aucune allocation
     /// de géométrie/lumière par déplacement de 2 blocs).
     scratch: WeatherScratch,
@@ -1318,8 +1325,8 @@ impl WeatherRenderer {
             built_rain_level: 0.0,
             built_radius: RAIN_RADIUS,
             built_edit_revision: 0,
-            precip_cache: HashMap::new(),
-            height_cache: HashMap::new(),
+            precip_cache: HashMap::default(),
+            height_cache: HashMap::default(),
             scratch: WeatherScratch::default(),
             light_positions_scratch: Vec::new(),
             light_values_scratch: Vec::new(),

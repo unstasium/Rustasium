@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur worldgen/météo : caches de colonnes de biomes, précipitations et hauteurs à hachage rapide
+- **`world/gen/chunk_gen.rs`** : la table partagée `biome_column_cache`
+  (clé `(Dimension, graine, WorldPreset, source, quart_x, quart_z)`), relue
+  par chaque colonne de la région 3×3 des neuf passes de décoration, passe de
+  SipHash par défaut à `ChunkHasher` (`BuildHasherDefault`) sans changer le
+  contenu des colonnes ni l'isolation par graine/preset/dimension.
+- **`render/weather.rs`** : `precip_cache` et `height_cache` (clé `(x, z)`,
+  consultées pour chaque colonne de pluie/neige à chaque reconstruction) et
+  **`render/overlay.rs`** : `head_block_cache` (`bloc → icône de particule`
+  du rendu dans la tête) passent en `ChunkHasher`.
+- **Mesure reproductible** (`#[ignore]`) :
+  `bench_biome_column_cache_hachage` (200 000 recherches sur 64 clés) :
+  **SipHash 6,40 ms → ChunkHasher 2,29 ms (×2,79)**.
+- **Tests** : `biome_column_cache_is_isolated_per_seed_and_dimension`,
+  `biome_caches_are_isolated_per_world_preset` et suites
+  `world::gen::tests_presets::` (4 verts), `render::weather::tests` (20 verts,
+  1 ignoré), `world::gen::tests_golden::biome_column_cache*`.
+
 ### Moteur rendu : caches d'icônes d'items et de transforms d'équipement en TLS direct-mapped
 - **`render/item_atlas.rs`** : `icon_model` (icône isométrique d'un bloc,
   résolue pour chaque case GUI/hotbar) et `item_icon_layers` (couches

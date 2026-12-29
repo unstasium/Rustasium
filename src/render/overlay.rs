@@ -43,6 +43,8 @@
 use crate::render::atlas_dynamic::{AtlasEntry, AtlasEntryMap, FastStringMap};
 use crate::render::EnvironmentOverlay;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+use crate::world::world::ChunkHasher;
 use std::path::Path;
 
 /// Couleur de `Gui.renderVignette` : `setColor(f1, f1, f1, 1)` en blending
@@ -472,7 +474,7 @@ pub struct OverlayRenderer {
     /// `assets/minecraft/models` : résolution de `getParticleIcon` à la demande.
     models_dir: std::path::PathBuf,
     /// Cache `bloc → région de son icône de particule` (`renderTex`).
-    head_block_cache: HashMap<u16, Option<IconRegion>>,
+    head_block_cache: HashMap<u16, Option<IconRegion>, BuildHasherDefault<ChunkHasher>>,
     /// `getParticleIcon(NETHER_PORTAL.defaultBlockState())` : région résolue
     /// une fois (`block/nether_portal`), utilisée par `renderPortalOverlay`.
     portal_region: Option<IconRegion>,
@@ -762,7 +764,7 @@ impl OverlayRenderer {
             vignette_vertex_end: u32::MAX,
             scope_scale: 0.5,
             models_dir,
-            head_block_cache: HashMap::new(),
+            head_block_cache: HashMap::default(),
             portal_region,
             bind_group,
             ubo,

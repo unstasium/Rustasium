@@ -584,15 +584,19 @@ const BIOME_COLUMN_CACHE_MAX: usize = 131_072;
 /// `RwLock` et non `Mutex` : les lectures (très majoritaires : les neuf passes
 /// de décoration par module 3 relisent les mêmes colonnes) sont concurrentes
 /// entre workers rayon ; seules les insertions prennent le verrou exclusif.
+/// La table utilise `ChunkHasher` (style FxHash) : sa clé mêle dimension,
+/// graine, preset, source et coordonnées quart, consultée à chaque colonne de
+/// région de décoration.
 /// Avec l'ancien `Mutex` et une capacité de 16 384 colonnes, le cache était
 /// vidé plusieurs fois par préchargement et chaque lecture sérialisait les 32
 /// workers (≈ 3× moins de parallélisme mesuré sur le préchargement rayon 32).
-fn biome_column_cache(
-) -> &'static RwLock<HashMap<(Dimension, i64, WorldPreset, u16, i32, i32), Arc<Vec<BiomeId>>>> {
-    static CACHE: OnceLock<
-        RwLock<HashMap<(Dimension, i64, WorldPreset, u16, i32, i32), Arc<Vec<BiomeId>>>>,
-    > = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+type BiomeColumnKey = (Dimension, i64, WorldPreset, u16, i32, i32);
+type BiomeColumnMap =
+    HashMap<BiomeColumnKey, Arc<Vec<BiomeId>>, std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>>;
+
+fn biome_column_cache() -> &'static RwLock<BiomeColumnMap> {
+    static CACHE: OnceLock<RwLock<BiomeColumnMap>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::default()))
 }
 
 /// Vide le cache de colonnes de biomes (tests : vérifie qu'un vidage — la
@@ -2047,3 +2051,59 @@ pub(crate) fn get_fiddled_distance(
 
 /// Un `Rc<OverworldGenerator>` partagé par les appelants (cache thread-local).
 pub type SharedGenerator = Rc<OverworldGenerator>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **Mesure reproductible** (`#[ignore]`) : 200 000 recherches dans la clé
+    /// de colonne de biomes quart, SipHash par défaut contre `ChunkHasher`.
+    /// `cargo test ... bench_biome_column_cache_hachage -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_biome_column_cache_hachage() {
+        use std::collections::HashMap;
+        use std::hash::BuildHasherDefault;
+        use std::time::Instant;
+        use crate::world::world::ChunkHasher;
+        let keys: Vec<BiomeColumnKey> = (0..64)
+            .map(|i| {
+                (
+                    Dimension::Overworld,
+                    91_i64,
+                    WorldPreset::Normal,
+                    1_u16,
+                    (i % 8) * 37 - 128,
+                    (i / 8) * 41 - 64,
+                )
+            })
+            .collect();
+        let column: Arc<Vec<BiomeId>> = Arc::new(vec![BiomeId(0)]);
+        let old: HashMap<BiomeColumnKey, Arc<Vec<BiomeId>>> =
+            keys.iter().map(|&k| (k, Arc::clone(&column))).collect();
+        let new: HashMap<BiomeColumnKey, Arc<Vec<BiomeId>>, BuildHasherDefault<ChunkHasher>> =
+            keys.iter().map(|&k| (k, Arc::clone(&column))).collect();
+        const N: usize = 200_000;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            for i in 0..N {
+                let v = old.get(&keys[i & 63]).cloned();
+                std::hint::black_box(v);
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = Instant::now();
+            for i in 0..N {
+                let v = new.get(&keys[i & 63]).cloned();
+                std::hint::black_box(v);
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "[bench biome column cache] {N} recherches : SipHash {best_old:.3} ms → ChunkHasher {best_new:.3} ms (×{:.2})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
+    }
+}
