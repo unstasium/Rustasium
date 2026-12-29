@@ -1,5 +1,43 @@
 ## [Unreleased]
 
+### Gameplay conteneurs : `CustomName` (`copy_name`) persisté, affiché et exporté
+- **`world/block_entity/mod.rs`** : table latérale `container_custom_names`
+  par position (`container_custom_name`, `store_container_custom_name`,
+  `clear_container_custom_name`, `clear_all_container_custom_names`) pour les
+  conteneurs `Copy` de `BaseContainerBlockEntity` (coffre/coffre piégé,
+  tonneau, entonnoir, fourneau/fumoir/haut fourneau, distributeur/goutteur,
+  balise) et l'alambic ; vidée par `forget`, `forget_many`, `clear_registry`,
+  `drop_at_with_meta` et au rechargement ; exportée en
+  `SavedBlockEntity.extra["custom_name"]` (`export_all`) et restaurée par
+  `import_all` (y compris les alambics).
+- **`world/block_entity/structure.rs`** + **`world/gen/structure/template.rs`** :
+  `block_entity_to_nbt`/`block_entity_from_nbt` écrivent/relisent
+  `CustomName` (composant JSON 1.20) pour ces conteneurs (`/data`, templates
+  de structure) ; `brewing_stand_to_anvil` l'écrit aussi et le chargement
+  d'un template restaure le nom latéral de l'alambic.
+- **`app/java_import.rs`** + **`world/java_block_entities.rs`** :
+  `JavaBeKind::container_custom_name`/`is_side_nameable_container` ;
+  l'import Java range le `CustomName` décodé dans la table latérale et
+  l'export le réécrit dans le compound Anvil (`write_container_lock` et
+  `brewing_stand_nbt`), y compris pour un coffre à butin non ouvert.
+- **`container/mod.rs`**, **`container/stations.rs`**, **`ui/container.rs`** :
+  `Container::custom_title` alimenté par `container_custom_name` dans les
+  constructeurs de coffre, tonneau, fourneau, entonnoir, distributeur,
+  alambic et balise ; `container_title` le préfère au titre par défaut
+  (`BaseContainerBlockEntity.getName`).
+- **`app/gameplay.rs`** + **`world/block_entity/explosion.rs`** : `copy_name`
+  à la casse — le nom du bloc est capturé avant `drop_contents` puis posé sur
+  l'item du conteneur lâché (le contenu séparé ne l'hérite pas) ; la casse
+  par explosion attache aussi le nom latéral à l'item du bloc.
+- **Tests** : `nom_personnalise_conteneur_persistance_et_structure`,
+  `nom_personnalise_conteneur_titre_et_casse`,
+  `custom_name_conteneurs_java_import_export`,
+  `casse_coffre_nomme_conserve_copy_name` ; suites
+  `world::block_entity::tests` (45), `app::containers::tests` (103),
+  `world::java_block_entities::tests` (13),
+  `world::block_entity::structure::tests` (20) et
+  `world::block_entity::explosion::tests` (11) vertes.
+
 ### Moteur mesher : UV d'atlas mémoïsées par face et offset de plante par bloc
 - **`world/block_model.rs`** : `ModelFace::cached_uv` (`OnceLock<UvRect>`)
   mémorise l'UV résolue dans l'atlas global au premier maillage réussi ; un

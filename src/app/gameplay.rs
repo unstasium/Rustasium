@@ -5481,6 +5481,28 @@ impl App {
             .collect()
     }
 
+    /// `copy_name` (`BaseContainerBlockEntity`) : recopie le `CustomName`
+    /// latéral du bloc sur ses items lâchés par `spawn_drops_state` (le bloc
+    /// cassé lui-même ; jamais les contenus séparés).
+    fn attach_container_custom_name_to_drops(
+        &mut self,
+        from: usize,
+        block_id: u16,
+        name: Option<&str>,
+    ) {
+        let Some(name) = name.filter(|name| !name.is_empty()) else {
+            return;
+        };
+        for ent in self.items.iter_mut().skip(from) {
+            if ent.block_id == block_id {
+                let meta = ent.meta.get_or_insert_with(Default::default);
+                if meta.custom_name.is_none() {
+                    meta.custom_name = Some(name.to_string());
+                }
+            }
+        }
+    }
+
     /// Variante avec **état + voisinage** du bloc cassé (neige par tranches,
     /// moitié de porte/lit, `location_check` de l'herbe haute).
     pub fn spawn_drops_state(
@@ -5509,6 +5531,12 @@ impl App {
             self.spawn_decorated_pot_drops(tool, bx, by, bz);
             return;
         }
+        // `copy_name` : nom personnalisé du block entity conteneur encore
+        // présent (les chemins qui le retirent avant l'appel — casse à main
+        // nue — le transmettent explicitement après coup).
+        let container_name =
+            crate::world::block_entity::container_custom_name((bx, by, bz));
+        let drops_start = self.items.len();
         let mut rng = self.rng;
         let spawns = resolve_block_drops_state_tool(block_id, state, neighbors, tool, &mut rng);
         self.rng = rng;
@@ -5538,6 +5566,11 @@ impl App {
             }
             self.items.push(ent);
         }
+        self.attach_container_custom_name_to_drops(
+            drops_start,
+            block_id,
+            container_name.as_deref(),
+        );
     }
 
     /// `DecoratedPotBlock.getDrops` (1.20.1) : avec un outil du tag
@@ -13220,6 +13253,11 @@ impl App {
                         );
                     let is_jigsaw =
                         crate::world::block_entity::jigsaw::is_jigsaw_block(id);
+                    // `copy_name` : lu avant `drop_contents` (qui oublie le
+                    // block entity et son nom latéral) puis recopié sur
+                    // l'item du bloc cassé après `spawn_drops_state`.
+                    let container_custom_name =
+                        crate::world::block_entity::container_custom_name((bx, by, bz));
                     if is_shulker {
                         // `ShulkerBoxBlock.getDrops`/`playerWillDestroy` :
                         // boîte + contenu dans `BlockEntityTag.Items` (créatif :
@@ -13288,7 +13326,13 @@ impl App {
                     // boîte de shulker a déjà été déposée avec son contenu par
                     // `drop_contents` ci-dessus : pas de second drop de table.
                     if !self.game_mode.is_creative_like() && !is_shulker && tile_drops {
+                        let drops_start = self.items.len();
                         self.spawn_drops_state(id, broken_state, Some(&neighbors), bx, by, bz);
+                        self.attach_container_custom_name_to_drops(
+                            drops_start,
+                            id,
+                            container_custom_name.as_deref(),
+                        );
                     }
                     // Crâne/tête : le block entity est retiré après lecture de
                     // ses métadonnées par `spawn_drops_state` (même en créatif).
@@ -33489,5 +33533,78 @@ mod tests {
         assert!(app.use_block(&mut w, &hit_up));
         let state = w.get_state_world(pos.0, pos.1, pos.2);
         assert_eq!(crate::world::block::property(state, "facing"), Some("west"));
+    }
+
+    /// Casse à main nue d'un coffre renommé : `copy_name` recopie le
+    /// `CustomName` latéral sur l'item du coffre (capturé avant
+    /// `drop_contents`, qui oublie le block entity) ; le contenu tombe sans
+    /// hériter du nom du bloc.
+    #[test]
+    fn casse_coffre_nomme_conserve_copy_name() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        crate::world::block_entity::clear_registry();
+        use crate::world::chunk::BLOCK_STONE;
+        let mut app = App::new();
+        app.audio = None;
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        let pos = (4, 100, 4);
+        let chest = crate::minecraft_data::id_by_name("chest").unwrap();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(pos.0, pos.1, pos.2, chest);
+        }
+        let mut state = crate::world::block_entity::ChestState::single();
+        state.slots[0] = ItemStack::new(BLOCK_STONE, 2);
+        crate::world::block_entity::store(
+            pos,
+            crate::world::block_entity::BlockEntity::Chest(state),
+        );
+        crate::world::block_entity::store_container_custom_name(pos, Some("Coffre du port"));
+        app.player = Some(PlayerPhysics::new(Point3::new(4.5, 100.0, 6.0)));
+        app.player.as_mut().unwrap().on_ground = true;
+        app.targeted_block = Some(pos);
+        app.input_state.pressed_mouse.insert(MouseButton::Left);
+        let before = app.items.len();
+        for _ in 0..400 {
+            app.update_mining(physics::TICK_SECONDS);
+            if app.world.lock().unwrap().get_block_world(pos.0, pos.1, pos.2)
+                == crate::world::chunk::BLOCK_AIR
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            app.world.lock().unwrap().get_block_world(pos.0, pos.1, pos.2),
+            crate::world::chunk::BLOCK_AIR,
+            "coffre cassé"
+        );
+        let chest_drop = app
+            .items
+            .iter()
+            .skip(before)
+            .find(|e| e.block_id == chest)
+            .expect("item coffre lâché");
+        assert_eq!(
+            chest_drop.meta.as_ref().and_then(|m| m.custom_name.as_deref()),
+            Some("Coffre du port")
+        );
+        let stone_drop = app
+            .items
+            .iter()
+            .skip(before)
+            .find(|e| e.block_id == BLOCK_STONE)
+            .expect("contenu lâché");
+        assert!(
+            stone_drop
+                .meta
+                .as_ref()
+                .and_then(|m| m.custom_name.as_deref())
+                .is_none(),
+            "le contenu ne prend pas le nom du coffre"
+        );
+        assert_eq!(crate::world::block_entity::container_custom_name(pos), None);
+        crate::world::block_entity::clear_registry();
     }
 }

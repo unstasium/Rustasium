@@ -1487,7 +1487,7 @@ pub fn block_entity_to_nbt(pos: Pos, be: &BlockEntity, block_id: u16) -> Option<
     };
     // `BaseContainerBlockEntity.saveAdditional` : `lockKey.addToTag(tag)`
     // (n'écrit `Lock` que si non vide, retire l'ancien sinon).
-    if matches!(
+    let nameable_side = matches!(
         be.kind(),
         super::BlockEntityKind::Chest
             | super::BlockEntityKind::Barrel
@@ -1496,8 +1496,8 @@ pub fn block_entity_to_nbt(pos: Pos, be: &BlockEntity, block_id: u16) -> Option<
             | super::BlockEntityKind::Dispenser
             | super::BlockEntityKind::Dropper
             | super::BlockEntityKind::Beacon
-            | super::BlockEntityKind::ShulkerBox
-    ) {
+    );
+    if nameable_side || matches!(be.kind(), super::BlockEntityKind::ShulkerBox) {
         match super::lock_code_of_be(pos, be) {
             Some(lock) => {
                 if tag.get("Lock").and_then(|t| t.as_str()) != Some(lock.key.as_str()) {
@@ -1507,6 +1507,21 @@ pub fn block_entity_to_nbt(pos: Pos, be: &BlockEntity, block_id: u16) -> Option<
             }
             None => {
                 tag.remove("Lock");
+            }
+        }
+    }
+    // `CustomName` latéral des conteneurs `Copy` (la boîte de shulker l'écrit
+    // déjà depuis son état dans la branche ci-dessus).
+    if nameable_side {
+        match super::container_custom_name(pos) {
+            Some(name) => {
+                tag.set(
+                    "CustomName",
+                    AnvilTag::String(crate::minecraft_data::component_json_text(&name)),
+                );
+            }
+            None => {
+                tag.remove("CustomName");
             }
         }
     }
@@ -1767,12 +1782,33 @@ pub fn brewing_stand_to_anvil(
         AnvilTag::Short(state.brew_time.min(i16::MAX as u32) as i16),
     );
     tag.set("Fuel", AnvilTag::Byte(state.fuel_uses.min(127) as i8));
-    // `BaseContainerBlockEntity.saveAdditional` : `Lock` du verrou latéral.
+    // `BaseContainerBlockEntity.saveAdditional` : `Lock` et `CustomName` du
+    // verrou/nom latéraux.
     tag.remove("Lock");
     if let Some(lock) = super::side_lock_code(pos) {
         lock.add_to_anvil(&mut tag);
     }
+    match super::container_custom_name(pos) {
+        Some(name) => {
+            tag.set(
+                "CustomName",
+                AnvilTag::String(crate::minecraft_data::component_json_text(&name)),
+            );
+        }
+        None => {
+            tag.remove("CustomName");
+        }
+    }
     tag
+}
+
+/// `CustomName` texte brut d'un compound Anvil (`Component.Serializer` →
+/// texte lisible), pour les types dont le nom vit dans la table latérale.
+pub fn custom_name_from_anvil(tag: &AnvilTag) -> Option<String> {
+    tag.get("CustomName")
+        .and_then(|t| t.as_str())
+        .map(crate::minecraft_data::component_plain_text)
+        .filter(|name| !name.is_empty())
 }
 
 /// `BlockEntity.load` d'un compound Anvil capturé dans un template.
@@ -2039,6 +2075,7 @@ pub fn block_entity_from_nbt(pos: Pos, tag: &AnvilTag, block_id: u16) -> Option<
         } else {
             super::clear_lock_code(pos);
         }
+        super::store_container_custom_name(pos, custom_name_from_anvil(tag).as_deref());
     }
     Some(be)
 }

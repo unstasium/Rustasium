@@ -1368,6 +1368,11 @@ pub fn container_title(c: &Container, layout: &ContainerLayout) -> String {
     } else if c.ender.is_some() {
         // `EnderChestBlock.CONTAINER_TITLE` : `container.enderchest`.
         crate::ui::lang_or("container.enderchest", "Ender Chest")
+    } else if let Some(name) = &c.custom_title {
+        // `BaseContainerBlockEntity.getName` : `CustomName` sinon nom par
+        // défaut du menu (coffre, tonneau, fourneau, entonnoir, distributeur,
+        // goutteur, alambic, balise).
+        name.clone()
     } else if c.barrel.is_some() {
         crate::ui::lang_or("container.barrel", "Barrel")
     } else if c.kind == ContainerKind::Enchanting {

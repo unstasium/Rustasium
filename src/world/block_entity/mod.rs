@@ -1755,6 +1755,59 @@ pub fn can_unlock_at(
     }
 }
 
+// ───── Noms personnalisés des conteneurs (`BaseContainerBlockEntity.name`) ───
+//
+// `ChestState`, `BarrelState`, `HopperState`, `FurnaceState`, `DispenserState`,
+// `BeaconState` et l'alambic restent `Copy` : leur `CustomName` vit dans une
+// table latérale par position (comme `LockCode`). Persistance :
+// `SavedBlockEntity.extra["custom_name"]` ; le NBT Java (`CustomName`) est
+// lu/écrit par `app::java_import` et `block_entity::structure` (templates et
+// `/data`). La boîte de shulker et la table d'enchantement portent leur nom
+// dans leur propre état.
+fn container_custom_names() -> &'static Mutex<HashMap<Pos, String>> {
+    static NAMES: OnceLock<Mutex<HashMap<Pos, String>>> = OnceLock::new();
+    NAMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `CustomName` latéral d'un conteneur (`BaseContainerBlockEntity.getName`),
+/// `None` si absent ou vide.
+pub fn container_custom_name(pos: Pos) -> Option<String> {
+    container_custom_names()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&pos).cloned())
+        .filter(|name| !name.is_empty())
+}
+
+/// Enregistre (ou efface si `None`/vide) le `CustomName` latéral d'un
+/// conteneur.
+pub fn store_container_custom_name(pos: Pos, name: Option<&str>) {
+    if let Ok(mut map) = container_custom_names().lock() {
+        match name.filter(|name| !name.is_empty()) {
+            Some(name) => {
+                map.insert(pos, name.to_string());
+            }
+            None => {
+                map.remove(&pos);
+            }
+        }
+    }
+}
+
+/// Oublie le `CustomName` latéral d'une position.
+pub fn clear_container_custom_name(pos: Pos) {
+    if let Ok(mut map) = container_custom_names().lock() {
+        map.remove(&pos);
+    }
+}
+
+/// Vide tous les noms latéraux (changement de monde / registre).
+pub fn clear_all_container_custom_names() {
+    if let Ok(mut map) = container_custom_names().lock() {
+        map.clear();
+    }
+}
+
 /// Bloc dont le block entity Vanilla porte un `LockCode`
 /// (`BaseContainerBlockEntity.lockKey`) : tous les conteneurs de base et la
 /// balise (`BeaconBlockEntity`, 1.20.1). La boîte de shulker est exclue : son
@@ -1916,6 +1969,7 @@ pub fn clear_item_meta_slot(pos: Pos, slot: usize) {
 pub fn forget(pos: Pos) -> bool {
     clear_item_meta(pos);
     clear_lock_code(pos);
+    clear_container_custom_name(pos);
     spawner::remove_client_spin(pos);
     crate::container::brewing::clear_state(pos);
     let removed = registry()
@@ -1936,6 +1990,7 @@ pub fn forget_many(positions: &[Pos]) -> usize {
     for &pos in positions {
         clear_item_meta(pos);
         clear_lock_code(pos);
+        clear_container_custom_name(pos);
         spawner::remove_client_spin(pos);
         crate::container::brewing::clear_state(pos);
     }
@@ -2095,6 +2150,7 @@ pub fn clear_registry() {
         raw.clear();
     }
     clear_all_lock_codes();
+    clear_all_container_custom_names();
     spawner::clear_client_spins();
     crate::container::brewing::clear_all_states();
     shulker_box::clear_collision_pushes();
@@ -2744,9 +2800,11 @@ pub fn drop_at_with_meta(
     partner: Option<Pos>,
     rng: &mut u32,
 ) -> Vec<(ItemStack, Option<ItemMeta>)> {
-    // Le bloc cassé perd son verrou (une moitié survivante de double coffre
-    // garde le sien, libéré par son propre `pos`).
+    // Le bloc cassé perd son verrou et son `CustomName` (une moitié
+    // survivante de double coffre garde les siens, libérés par son propre
+    // `pos`).
     clear_lock_code(pos);
+    clear_container_custom_name(pos);
     // Alambic : fioles (piles de potion), ingrédient et carburant tombent avec
     // le bloc. Un alambic à couple de coffres n'existe pas : la liste est vide
     // dans les branches coffre ci-dessous.
@@ -2914,8 +2972,42 @@ pub fn export_all() -> Vec<SavedBlockEntity> {
     // Alambics : type propre (`brewing_stand`), persisté dans le même fichier
     // pour que le rechargement restaure progression, carburant et fioles.
     out.extend(crate::container::brewing::export_states());
+    // `BaseContainerBlockEntity.saveAdditional` : `CustomName` des conteneurs
+    // dont l'état runtime est `Copy` (table latérale par position).
+    for saved in out.iter_mut() {
+        if is_nameable_container_kind(&saved.kind) {
+            let pos = (
+                saved.pos[0] as i32,
+                saved.pos[1] as i32,
+                saved.pos[2] as i32,
+            );
+            if let Some(name) = container_custom_name(pos) {
+                saved.extra.insert(
+                    "custom_name".to_string(),
+                    serde_json::Value::String(name),
+                );
+            }
+        }
+    }
     out.sort_by_key(|saved| saved.pos);
     out
+}
+
+/// Types persistés dont le `CustomName` vit dans la table latérale
+/// (`BaseContainerBlockEntity` + alambic).
+fn is_nameable_container_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "chest"
+            | "barrel"
+            | "hopper"
+            | "furnace"
+            | "dispenser"
+            | "dropper"
+            | "beacon"
+            | "brewing_stand"
+            | "brewing"
+    )
 }
 
 /// Remplace le registre par les entrées fournies (`block_entities.json`) —
@@ -2932,7 +3024,19 @@ pub fn import_all(list: &[SavedBlockEntity]) -> usize {
     crate::container::clear_all_block_entity_meta();
     crate::container::brewing::clear_all_states();
     clear_all_lock_codes();
+    clear_all_container_custom_names();
     for saved in list {
+        if is_nameable_container_kind(&saved.kind) {
+            let pos = (
+                saved.pos[0] as i32,
+                saved.pos[1] as i32,
+                saved.pos[2] as i32,
+            );
+            store_container_custom_name(
+                pos,
+                saved.extra.get("custom_name").and_then(|v| v.as_str()),
+            );
+        }
         if saved.kind == "brewing_stand" || saved.kind == "brewing" {
             if crate::container::brewing::import_states(std::slice::from_ref(saved)) == 1 {
                 restored += 1;
@@ -5216,6 +5320,81 @@ mod tests {
         println!(
             "bench positions_of (2000 panneaux + 40 coffres, 2000 appels) : {:.3} ms/appel, acc={acc}",
             best.as_secs_f64() * 1000.0 / 2000.0
+        );
+        clear_registry();
+    }
+
+    /// `BaseContainerBlockEntity.CustomName` : table latérale par position,
+    /// persistée en `block_entities.json` (`extra.custom_name`), relue par
+    /// `import_all`, écrite/lue en NBT de structure (`/data`, templates) et
+    /// effacée par `forget`/`clear_registry`. Couvre aussi l'alambic.
+    #[test]
+    fn nom_personnalise_conteneur_persistance_et_structure() {
+        data();
+        clear_registry();
+        let pos = (701, 64, 701);
+        store(
+            pos,
+            BlockEntity::Chest(crate::world::block_entity::chest::ChestState::single()),
+        );
+        store_container_custom_name(pos, Some("Coffre du port"));
+        assert_eq!(container_custom_name(pos).as_deref(), Some("Coffre du port"));
+
+        // Sauvegarde native : `extra.custom_name`.
+        let exported = export_all();
+        let saved = exported
+            .iter()
+            .find(|e| e.pos == [701, 64, 701])
+            .expect("entrée exportée");
+        assert_eq!(
+            saved.extra.get("custom_name").and_then(|v| v.as_str()),
+            Some("Coffre du port")
+        );
+        // Rechargement : la table latérale est restaurée.
+        clear_registry();
+        assert_eq!(container_custom_name(pos), None, "clear_registry vide");
+        import_all(&[saved.clone()]);
+        assert_eq!(container_custom_name(pos).as_deref(), Some("Coffre du port"));
+
+        // NBT de structure / `/data` : `CustomName` en composant JSON 1.20.
+        let chest_id = crate::minecraft_data::id_by_name("chest").unwrap();
+        let be = get(pos).expect("coffre");
+        let tag = structure::block_entity_to_nbt(pos, &be, chest_id).expect("NBT");
+        assert_eq!(
+            tag.get("CustomName").and_then(|t| t.as_str()),
+            Some("{\"text\":\"Coffre du port\"}")
+        );
+        clear_container_custom_name(pos);
+        let restored = structure::block_entity_from_nbt(pos, &tag, chest_id).expect("coffre relu");
+        assert!(matches!(restored, BlockEntity::Chest(_)));
+        assert_eq!(container_custom_name(pos).as_deref(), Some("Coffre du port"));
+
+        // Effacement : `forget` retire aussi le nom latéral.
+        assert!(forget(pos));
+        assert_eq!(container_custom_name(pos), None);
+
+        // Alambic : même persistance (`brewing_stand` dans export_all).
+        let brew_pos = (702, 64, 701);
+        crate::container::brewing::store_state(
+            brew_pos,
+            crate::container::brewing::BrewingState::new(),
+        );
+        store_container_custom_name(brew_pos, Some("Alambic du labo"));
+        let exported = export_all();
+        let saved = exported
+            .iter()
+            .find(|e| e.pos == [702, 64, 701])
+            .expect("alambic exporté");
+        assert_eq!(saved.kind, "brewing_stand");
+        assert_eq!(
+            saved.extra.get("custom_name").and_then(|v| v.as_str()),
+            Some("Alambic du labo")
+        );
+        clear_registry();
+        import_all(&[saved.clone()]);
+        assert_eq!(
+            container_custom_name(brew_pos).as_deref(),
+            Some("Alambic du labo")
         );
         clear_registry();
     }

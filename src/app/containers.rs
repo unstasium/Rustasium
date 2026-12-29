@@ -12669,4 +12669,63 @@ mod tests {
         );
         app.close_container();
     }
+
+    /// `BaseContainerBlockEntity.getName` : le `CustomName` latéral devient le
+    /// titre du menu (coffre, tonneau, fourneau, distributeur, balise,
+    /// alambic) et `copy_name` le recopie sur l'item lâché à la casse.
+    #[test]
+    fn nom_personnalise_conteneur_titre_et_casse() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        block_entity::clear_registry();
+        let pos = (821, 64, 821);
+        let chest_id = crate::minecraft_data::id_by_name("chest").unwrap();
+        let mut state = ChestState::single();
+        state.slots[0] = ItemStack::new(BLOCK_STONE, 2);
+        block_entity::store(pos, BlockEntity::Chest(state));
+        block_entity::store_container_custom_name(pos, Some("Coffre de l'atelier"));
+
+        let layout = menu::container_layout(ContainerKind::Chest, 320.0, 240.0, 1.0);
+        let c = Container::new_chest(pos, ChestState::single());
+        assert_eq!(menu::container_title(&c, &layout), "Coffre de l'atelier");
+        let barrel_layout = menu::container_layout(ContainerKind::Chest, 320.0, 240.0, 1.0);
+        let barrel_pos = (822, 64, 821);
+        block_entity::store_container_custom_name(barrel_pos, Some("Tonneau secret"));
+        let bc = Container::new_barrel(barrel_pos, BarrelState::single());
+        assert_eq!(menu::container_title(&bc, &barrel_layout), "Tonneau secret");
+        let brew_pos = (823, 64, 821);
+        block_entity::store_container_custom_name(brew_pos, Some("Alambic du labo"));
+        let brewc = Container::new_brewing(brew_pos);
+        let brew_layout = menu::container_layout(ContainerKind::Brewing, 320.0, 240.0, 1.0);
+        assert_eq!(menu::container_title(&brewc, &brew_layout), "Alambic du labo");
+        block_entity::clear_container_custom_name(pos);
+        let c2 = Container::new_chest(pos, ChestState::single());
+        assert_eq!(menu::container_title(&c2, &layout), "Chest");
+
+        // Casse : l'item du coffre porte le nom personnalisé (`copy_name`).
+        block_entity::store_container_custom_name(pos, Some("Coffre de l'atelier"));
+        let before = app.items.len();
+        app.spawn_drops_state(
+            chest_id,
+            crate::world::block::default_state(chest_id),
+            None,
+            pos.0,
+            pos.1,
+            pos.2,
+        );
+        let ent = app
+            .items
+            .iter()
+            .skip(before)
+            .find(|e| e.block_id == chest_id)
+            .expect("drop du coffre");
+        assert_eq!(
+            ent.meta.as_ref().and_then(|m| m.custom_name.as_deref()),
+            Some("Coffre de l'atelier")
+        );
+        block_entity::forget(pos);
+        block_entity::clear_container_custom_name(barrel_pos);
+        block_entity::clear_container_custom_name(brew_pos);
+        block_entity::clear_registry();
+    }
 }

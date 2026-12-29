@@ -55,6 +55,7 @@ impl Container {
     pub fn new_brewing(pos: Pos) -> Self {
         let mut c = Self::new(ContainerKind::Brewing);
         c.brewing_pos = Some(pos);
+        c.custom_title = crate::world::block_entity::container_custom_name(pos);
         c
     }
 

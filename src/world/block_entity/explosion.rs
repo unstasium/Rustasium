@@ -632,6 +632,15 @@ fn collect_block_entity_drops(
                 ..ItemMeta::default()
             }
         }),
+        // `BaseContainerBlockEntity` : `copy_name` de la table de butin du
+        // bloc (coffre, tonneau, fourneau, entonnoir, distributeur, balise,
+        // alambic) recopie le `CustomName` latéral dans l'item lâché.
+        _ if super::is_lockable_container_block(block) => {
+            super::container_custom_name(pos).map(|custom_name| ItemMeta {
+                custom_name: Some(custom_name),
+                ..ItemMeta::default()
+            })
+        }
         _ => None,
     };
     if let Some(meta) = tile_meta {

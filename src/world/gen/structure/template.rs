@@ -1215,6 +1215,11 @@ pub fn materialize_block_entity_nbt(pos: (i32, i32, i32), nbt: &Tag, state: u16)
             return false;
         };
         crate::container::brewing::store_state(pos, brew);
+        crate::world::block_entity::store_container_custom_name(
+            pos,
+            crate::world::block_entity::structure::custom_name_from_anvil(&anvil)
+                .as_deref(),
+        );
         return true;
     }
     let Some(be) = crate::world::block_entity::structure::block_entity_from_nbt(

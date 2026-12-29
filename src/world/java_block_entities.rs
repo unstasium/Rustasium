@@ -308,6 +308,13 @@ impl JavaBlockEntity {
     pub fn lock_code(&self) -> Option<crate::world::block_entity::shulker_box::LockCode> {
         self.kind.lock_code()
     }
+
+    /// `CustomName` texte brut des block entities dont le nom vit dans la
+    /// table latérale du moteur (`BaseContainerBlockEntity` hors boîte de
+    /// shulker, plus l'alambic et la balise).
+    pub fn container_custom_name(&self) -> Option<&str> {
+        self.kind.container_custom_name()
+    }
 }
 
 impl JavaBeKind {
@@ -325,6 +332,33 @@ impl JavaBeKind {
             _ => None,
         }?;
         (!key.is_empty()).then(|| LockCode::new(key))
+    }
+
+    /// Variante `CustomName` des types dont le nom est rangé dans la table
+    /// latérale par position (`container_custom_name` / `store_container_custom_name`).
+    /// La boîte de shulker et la table d'enchantement portent leur nom dans
+    /// leur propre état et sont exclues ici.
+    pub fn container_custom_name(&self) -> Option<&str> {
+        match self {
+            JavaBeKind::Chest { custom_name, .. }
+            | JavaBeKind::TrappedChest { custom_name, .. }
+            | JavaBeKind::Container { custom_name, .. }
+            | JavaBeKind::BrewingStand { custom_name, .. }
+            | JavaBeKind::Beacon { custom_name, .. } => custom_name.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Vrai si le type range son `CustomName` dans la table latérale.
+    pub fn is_side_nameable_container(&self) -> bool {
+        matches!(
+            self,
+            JavaBeKind::Chest { .. }
+                | JavaBeKind::TrappedChest { .. }
+                | JavaBeKind::Container { .. }
+                | JavaBeKind::BrewingStand { .. }
+                | JavaBeKind::Beacon { .. }
+        )
     }
 }
 

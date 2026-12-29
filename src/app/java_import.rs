@@ -504,6 +504,19 @@ fn brewing_stand_nbt(
     if let Some(lock) = crate::world::block_entity::side_lock_code(pos) {
         lock.add_to_anvil(&mut tag);
     }
+    // `BaseContainerBlockEntity.saveAdditional` : `CustomName` de la table
+    // latérale (absent = pas de nom personnalisé).
+    match crate::world::block_entity::container_custom_name(pos) {
+        Some(name) => {
+            tag.set(
+                "CustomName",
+                Tag::String(crate::minecraft_data::component_json_text(&name)),
+            );
+        }
+        None => {
+            tag.remove("CustomName");
+        }
+    }
     tag
 }
 
@@ -519,6 +532,22 @@ fn write_container_lock(tag: &mut Tag, pos: (i32, i32, i32), be: &BlockEntity) {
         }
         None => {
             tag.remove("Lock");
+        }
+    }
+    // `BaseContainerBlockEntity.saveAdditional` : `CustomName` latéral des
+    // conteneurs `Copy`. La boîte de shulker écrit le sien depuis son état
+    // (branche dédiée) et ne doit pas être effacée ici.
+    if !matches!(be, BlockEntity::ShulkerBox(_)) {
+        match crate::world::block_entity::container_custom_name(pos) {
+            Some(name) => {
+                tag.set(
+                    "CustomName",
+                    Tag::String(crate::minecraft_data::component_json_text(&name)),
+                );
+            }
+            None => {
+                tag.remove("CustomName");
+            }
         }
     }
 }
@@ -3244,6 +3273,12 @@ impl App {
             // bas). Persisté en `SavedBlockEntity.extra["lock_key"]`.
             if let Some(lock) = be.kind.lock_code() {
                 block_entity::store_lock_code(pos, lock);
+            }
+            if be.kind.is_side_nameable_container() {
+                block_entity::store_container_custom_name(
+                    pos,
+                    be.kind.container_custom_name(),
+                );
             }
             match &be.kind {
                 JavaBeKind::Chest { items, .. }
@@ -9496,6 +9531,99 @@ mod tests {
             .and_then(|d| d.get("CustomBossEvents"))
             .and_then(|t| t.get("demo:bar"))
             .is_some());
+    }
+
+    /// `BaseContainerBlockEntity.CustomName` : import Java d'un coffre et
+    /// d'un alambic renommés, conservation en sauvegarde native et réécriture
+    /// du composant JSON 1.20 à l'export.
+    #[test]
+    fn custom_name_conteneurs_java_import_export() {
+        use crate::world::block_entity;
+        use mc_anvil::nbt::Tag;
+
+        let mut app = test_app();
+        let _guard = block_entity::test_lock();
+        block_entity::clear_registry();
+        let chest_pos = (93, 100, 93);
+        let chest_raw = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:chest".into())),
+            ("x".to_string(), Tag::Int(chest_pos.0)),
+            ("y".to_string(), Tag::Int(36)),
+            ("z".to_string(), Tag::Int(chest_pos.2)),
+            (
+                "CustomName".to_string(),
+                Tag::String("{\"text\":\"Coffre du port\"}".into()),
+            ),
+            (
+                "Items".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![],
+                },
+            ),
+        ]);
+        let brew_pos = (94, 100, 93);
+        let brew_raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:brewing_stand".into()),
+            ),
+            ("x".to_string(), Tag::Int(brew_pos.0)),
+            ("y".to_string(), Tag::Int(36)),
+            ("z".to_string(), Tag::Int(brew_pos.2)),
+            (
+                "CustomName".to_string(),
+                Tag::String("{\"text\":\"Alambic du labo\"}".into()),
+            ),
+        ]);
+        let parsed = vec![
+            crate::world::java_block_entities::parse_block_entity(&chest_raw)
+                .expect("coffre Java"),
+            crate::world::java_block_entities::parse_block_entity(&brew_raw)
+                .expect("alambic Java"),
+        ];
+        app.java_block_entity_raw.insert(chest_pos, chest_raw);
+        app.java_block_entity_raw.insert(brew_pos, brew_raw);
+        app.import_java_block_entities(&parsed);
+        assert_eq!(
+            block_entity::container_custom_name(chest_pos).as_deref(),
+            Some("Coffre du port")
+        );
+        assert_eq!(
+            block_entity::container_custom_name(brew_pos).as_deref(),
+            Some("Alambic du labo")
+        );
+        // Sauvegarde native : `extra.custom_name`.
+        let exported = block_entity::export_all();
+        for (pos, name) in [(chest_pos, "Coffre du port"), (brew_pos, "Alambic du labo")] {
+            let saved = exported
+                .iter()
+                .find(|e| e.pos == [pos.0 as i64, pos.1 as i64, pos.2 as i64])
+                .expect("entrée exportée");
+            assert_eq!(
+                saved.extra.get("custom_name").and_then(|v| v.as_str()),
+                Some(name)
+            );
+        }
+        // Export Java : `CustomName` en composant JSON 1.20.
+        let (edits, _) = app.java_block_entity_edits();
+        let chest_edit = edits
+            .iter()
+            .find(|e| (e.x, e.y + 64, e.z) == chest_pos)
+            .expect("édition coffre");
+        assert_eq!(
+            chest_edit.nbt.get("CustomName").and_then(Tag::as_str),
+            Some("{\"text\":\"Coffre du port\"}")
+        );
+        let brew_edit = edits
+            .iter()
+            .find(|e| (e.x, e.y + 64, e.z) == brew_pos)
+            .expect("édition alambic");
+        assert_eq!(
+            brew_edit.nbt.get("CustomName").and_then(Tag::as_str),
+            Some("{\"text\":\"Alambic du labo\"}")
+        );
+        block_entity::clear_registry();
     }
 
 }

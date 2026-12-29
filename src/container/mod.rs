@@ -843,6 +843,10 @@ pub struct Container {
     /// Nom personnalisé de la table ouverte (`EnchantmentTableBlockEntity.
     /// CustomName` lu par `getMenuProvider` → titre du menu).
     pub enchanting_title: Option<String>,
+    /// `CustomName` d'un conteneur de base (`BaseContainerBlockEntity.name`) :
+    /// prioritaire sur le titre par défaut dans `container_title` (coffre,
+    /// tonneau, fourneau, entonnoir, distributeur/goutteur, alambic, balise).
+    pub custom_title: Option<String>,
     /// Alambic : fioles, ingrédient, carburant et progression.
     pub brewing: brewing::BrewingState,
     /// Position de l'alambic ouvert.
@@ -956,6 +960,7 @@ impl Container {
             enchanting: enchanting::EnchantingState::new(),
             enchanting_pos: None,
             enchanting_title: None,
+            custom_title: None,
             brewing: brewing::BrewingState::new(),
             brewing_pos: None,
             stonecutter: stonecutter::StonecutterState::new(),
@@ -1054,6 +1059,7 @@ impl Container {
         let mut c = Self::new(state.kind.container_kind());
         c.furnace = state;
         c.furnace_pos = Some(pos);
+        c.custom_title = crate::world::block_entity::container_custom_name(pos);
         c.load_block_entity_meta(pos);
         c
     }
@@ -1072,6 +1078,7 @@ impl Container {
         let mut c = Self::new(kind.container_kind());
         c.furnace = state;
         c.furnace_pos = Some(pos);
+        c.custom_title = crate::world::block_entity::container_custom_name(pos);
         c.load_block_entity_meta(pos);
         c
     }
@@ -1083,6 +1090,7 @@ impl Container {
         let mut c = Self::new(ContainerKind::Chest);
         c.chest = state;
         c.chest_pos = Some(pos);
+        c.custom_title = crate::world::block_entity::container_custom_name(pos);
         c.load_block_entity_meta(pos);
         c
     }
@@ -1092,6 +1100,7 @@ impl Container {
         let mut c = Self::new(ContainerKind::Hopper);
         c.hopper = state;
         c.hopper_pos = Some(pos);
+        c.custom_title = crate::world::block_entity::container_custom_name(pos);
         c.load_block_entity_meta(pos);
         c
     }
@@ -1103,6 +1112,7 @@ impl Container {
         let mut c = Self::new(ContainerKind::Dispenser);
         c.dispenser = Some(state);
         c.dispenser_pos = Some(pos);
+        c.custom_title = crate::world::block_entity::container_custom_name(pos);
         c.load_block_entity_meta(pos);
         c
     }
@@ -1114,6 +1124,7 @@ impl Container {
         let mut c = Self::new(ContainerKind::Chest);
         c.barrel = Some(state);
         c.barrel_pos = Some(pos);
+        c.custom_title = crate::world::block_entity::container_custom_name(pos);
         c.load_block_entity_meta(pos);
         c
     }
@@ -1155,6 +1166,7 @@ impl Container {
     ) -> Self {
         let mut c = Self::new(ContainerKind::Beacon);
         c.beacon = Some(BeaconMenuState::new(pos, levels, primary, secondary));
+        c.custom_title = crate::world::block_entity::container_custom_name(pos);
         c
     }
 
