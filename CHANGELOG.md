@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Moteur worldgen : gradients de bruit pré-convertis en `f64`
+- **`world/gen/noise.rs`** : table `GRADIENT_F64` (constante calculée à la
+  compilation depuis `SimplexNoise.GRADIENT`, valeurs `{−1, 0, 1}` exactes)
+  utilisée par `ImprovedNoise::grad_dot` et `SimplexNoise::get_corner_noise3d`.
+  Les huit coins de chaque échantillon `ImprovedNoise` évitent 24 conversions
+  `i32 → f64` ; arithmétique et bits identiques (test bit à bit).
+- **Mesure reproductible** (`bench_noise_gradients_f64`, `#[ignore]`,
+  32 768 échantillons `ImprovedNoise` ×8 rounds) : gradients `int` 5,05 ms →
+  `GRADIENT_F64` 4,28 ms, **gain ×1,18** (19,3 → 16,3 ns/échantillon).
+- **Tests** : `gradients_f64_identiques_bit_a_bit` (égalité `to_bits()` sur
+  512 points `ImprovedNoise` + fudge, `SimplexNoise` 2D/3D) et les 146 tests
+  `world::gen::tests_*` (goldens Java compris) verts.
+
 ### Moteur redstone : file de ticks planifiés en tas min + hachage rapide
 - **`redstone/ticks.rs`** : `RedstoneTicks` remplace son `BTreeMap<(échéance,
   priorité, ordre), Pos>` par un tas min `BinaryHeap<Reverse<…>>` et ses

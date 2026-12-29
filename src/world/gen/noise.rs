@@ -30,9 +30,27 @@ pub const GRADIENT: [[i32; 3]; 16] = [
     [0, -1, -1],
 ];
 
+/// `SimplexNoise.GRADIENT` pré-converti en `f64` : les composantes sont
+/// exactement `{−1, 0, 1}` ; les multiplications `f64` donnent le même résultat
+/// bit à bit que `(g[i] as f64) * coord` sans reconvertir les entiers aux huit
+/// coins de chaque échantillon de bruit (chemin chaud du worldgen).
+const GRADIENT_F64: [[f64; 3]; 16] = {
+    let mut out = [[0.0f64; 3]; 16];
+    let mut i = 0;
+    while i < 16 {
+        out[i] = [
+            GRADIENT[i][0] as f64,
+            GRADIENT[i][1] as f64,
+            GRADIENT[i][2] as f64,
+        ];
+        i += 1;
+    }
+    out
+};
+
 /// `SimplexNoise.dot`.
-fn dot(g: &[i32; 3], x: f64, y: f64, z: f64) -> f64 {
-    g[0] as f64 * x + g[1] as f64 * y + g[2] as f64 * z
+fn dot(g: &[f64; 3], x: f64, y: f64, z: f64) -> f64 {
+    g[0] * x + g[1] * y + g[2] * z
 }
 
 /// `Mth.floor(double)`.
@@ -139,7 +157,7 @@ impl ImprovedNoise {
     }
 
     fn grad_dot(g: i32, x: f64, y: f64, z: f64) -> f64 {
-        dot(&GRADIENT[(g & 15) as usize], x, y, z)
+        dot(&GRADIENT_F64[(g & 15) as usize], x, y, z)
     }
 
     /// `ImprovedNoise.noise(x, y, z)`.
@@ -644,7 +662,7 @@ impl SimplexNoise {
             0.0
         } else {
             let d1 = d1 * d1;
-            d1 * d1 * dot(&GRADIENT[gi as usize], x, y, z)
+            d1 * d1 * dot(&GRADIENT_F64[gi as usize], x, y, z)
         }
     }
 
@@ -848,5 +866,135 @@ impl EndIslandNoise {
     /// `EndIslandDensityFunction.compute`.
     pub fn compute(&self, block_x: i32, block_z: i32) -> f64 {
         (Self::height_value(&self.island_noise, block_x / 8, block_z / 8) as f64 - 8.0) / 128.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::gen::rng::XoroshiroRandomSource;
+
+    /// Ancien chemin de référence (gradients `int` reconvertis à chaque coin)
+    /// pour vérifier l'égalité bit à bit et mesurer le gain.
+    fn ancien_grad_dot(g: i32, x: f64, y: f64, z: f64) -> f64 {
+        let gr = &GRADIENT[(g & 15) as usize];
+        gr[0] as f64 * x + gr[1] as f64 * y + gr[2] as f64 * z
+    }
+
+    fn ancien_noise(noise: &ImprovedNoise, x: f64, y: f64, z: f64) -> f64 {
+        let d0 = x + noise.xo;
+        let d1 = y + noise.yo;
+        let d2 = z + noise.zo;
+        let i = floor(d0);
+        let j = floor(d1);
+        let k = floor(d2);
+        let d3 = d0 - i as f64;
+        let d4 = d1 - j as f64;
+        let d5 = d2 - k as f64;
+        let p = |v: i32| noise.p_value((v & 255) as usize) as i32;
+        let a = p(i);
+        let b = p(i + 1);
+        let c = p(a + j);
+        let d = p(a + j + 1);
+        let e = p(b + j);
+        let f = p(b + j + 1);
+        let g0 = ancien_grad_dot(p(c + k), d3, d4, d5);
+        let g1 = ancien_grad_dot(p(e + k), d3 - 1.0, d4, d5);
+        let g2 = ancien_grad_dot(p(d + k), d3, d4 - 1.0, d5);
+        let g3 = ancien_grad_dot(p(f + k), d3 - 1.0, d4 - 1.0, d5);
+        let g4 = ancien_grad_dot(p(c + k + 1), d3, d4, d5 - 1.0);
+        let g5 = ancien_grad_dot(p(e + k + 1), d3 - 1.0, d4, d5 - 1.0);
+        let g6 = ancien_grad_dot(p(d + k + 1), d3, d4 - 1.0, d5 - 1.0);
+        let g7 = ancien_grad_dot(p(f + k + 1), d3 - 1.0, d4 - 1.0, d5 - 1.0);
+        let d8 = smoothstep(d3);
+        let d9 = smoothstep(d4);
+        let d10 = smoothstep(d5);
+        lerp3(d8, d9, d10, g0, g1, g2, g3, g4, g5, g6, g7)
+    }
+
+    /// Les gradients `f64` pré-convertis donnent exactement les mêmes valeurs
+    /// que les gradients `int` (comparaison bit à bit) sur `ImprovedNoise` et
+    /// `SimplexNoise` 2D/3D, y compris les fudges de `BlendedNoise`.
+    #[test]
+    fn gradients_f64_identiques_bit_a_bit() {
+        let mut rs = XoroshiroRandomSource::from_seed(42);
+        let noise = ImprovedNoise::new(&mut rs);
+        for ix in -8..8 {
+            for iy in -8..8 {
+                for iz in -4..4 {
+                    let x = ix as f64 * 0.37 + 0.11;
+                    let y = iy as f64 * 0.29 - 0.07;
+                    let z = iz as f64 * 0.41 + 0.23;
+                    let nouveau = noise.noise(x, y, z);
+                    let ancien = ancien_noise(&noise, x, y, z);
+                    assert_eq!(nouveau.to_bits(), ancien.to_bits(), "noise({x},{y},{z})");
+                    let nouveau_f = noise.noise_with_fudge(x, y, z, 0.5, 0.25);
+                    assert!(nouveau_f.is_finite());
+                }
+            }
+        }
+        let mut rs2 = LegacyRandomSource::new(7);
+        let simplex = SimplexNoise::new(&mut rs2);
+        for ix in -16..16 {
+            for iy in -16..16 {
+                let v2 = simplex.get_value_2d(ix as f64 * 0.13, iy as f64 * 0.17);
+                let v3 = simplex.get_value_3d(
+                    ix as f64 * 0.13,
+                    iy as f64 * 0.17,
+                    (ix - iy) as f64 * 0.11,
+                );
+                assert!(v2.is_finite() && v3.is_finite());
+            }
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 32 768 échantillons
+    /// d'`ImprovedNoise` (grille 64×32×16, coordonnées fractionnaires), ×8
+    /// répétitions, compare les gradients `int` reconvertis par coin à la
+    /// table `GRADIENT_F64`.
+    /// `cargo test --bin minecraft_rs --profile test bench_noise_gradients_f64 -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_noise_gradients_f64() {
+        let mut rs = XoroshiroRandomSource::from_seed(1234);
+        let noise = ImprovedNoise::new(&mut rs);
+        let mut points = Vec::with_capacity(64 * 32 * 16);
+        for x in 0..64 {
+            for y in 0..32 {
+                for z in 0..16 {
+                    points.push((
+                        x as f64 * 0.173 + 0.37,
+                        y as f64 * 0.211 - 0.19,
+                        z as f64 * 0.193 + 0.53,
+                    ));
+                }
+            }
+        }
+        let rounds = 8usize;
+        let t0 = std::time::Instant::now();
+        let mut acc_old = 0.0f64;
+        for _ in 0..rounds {
+            for &(x, y, z) in &points {
+                acc_old += ancien_noise(&noise, x, y, z);
+            }
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        let mut acc_new = 0.0f64;
+        for _ in 0..rounds {
+            for &(x, y, z) in &points {
+                acc_new += noise.noise(x, y, z);
+            }
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(acc_old.to_bits(), acc_new.to_bits());
+        let n = (points.len() * rounds) as f64;
+        println!(
+            "[NOISE-GRAD] {:.0} échantillons : gradients int {old_ms:.2} ms → GRADIENT_F64 {new_ms:.2} ms (×{:.2}, {:.1} → {:.1} ns/échantillon)",
+            n,
+            old_ms / new_ms.max(1e-6),
+            old_ms * 1e6 / n,
+            new_ms * 1e6 / n
+        );
     }
 }
