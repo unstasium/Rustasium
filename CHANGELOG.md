@@ -1,5 +1,39 @@
 ## [Unreleased]
 
+### Moteur persistance : autosave périodique et indicateur HUD fidèles
+- **`app/mod.rs`**, **`main.rs`**, **`app/frame.rs`** : compteur serveur
+  `App::autosave_ticks` (`MinecraftServer.tickCount`) et
+  `App::tick_autosave` appelé à chaque tick de jeu après `tick_world_clock`.
+  Toutes les 6000 ticks (`AUTOSAVE_INTERVAL_TICKS` =
+  `MinecraftServer.AUTOSAVE_INTERVAL`), `save_world` est appelé
+  (`saveEverything(true, false, false)` → `saveAllChunks`) sauf si
+  `/save-off` a posé `no_save` (`ServerLevel.noSave`, saut du niveau dans
+  `saveAllChunks`) ou si aucun monde n'est ouvert. Le compteur et
+  l'indicateur sont remis à zéro au chargement d'un monde
+  (`finish_world_load`).
+- **`ui/hud.rs`** : `AutosaveIndicator` (port de
+  `Gui.autosaveIndicatorValue` / `lastAutosaveIndicatorValue` et
+  `Gui.tickAutosaveIndicator` : lissage `Mth.lerp(0.2, valeur, cible)`),
+  `alpha(frame_time)` (`floor(255 × clamp(lerp(frameTime, last, value)))`,
+  seuil de dessin `> 8`), `saving_indicator_text_pos` et
+  `draw_saving_indicator` (`Gui.renderSavingIndicator` : texte
+  `menu.savingLevel` blanc avec ombre en bas à droite à
+  `(screenWidth − largeur − 10, screenHeight − 15)` GUI px).
+- **`app/gui.rs`** : dessin de l'indicateur en fin de `Gui.render` dans
+  l'état `Playing`, conditionné à l'option `showAutosaveIndicator`
+  (`Opt::ShowAutosave`, défaut ON) avec `frame_time` = fraction de tick.
+  Écart documenté : sauvegarde synchrone dans le tick, l'état `saving` est
+  donc maintenu le temps du tick d'indicateur pour que le texte apparaisse
+  (le serveur intégré Java sauvegarde sur un autre thread).
+- **`command/commands.rs`** : commentaire `/save-off` aligné (l'autosave
+  périodique existe désormais et respecte `no_save`).
+- **Tests** : `indicateur_autosave_lissage_alpha_et_position` (lissage,
+  interpolation d'alpha, seuil, géométrie, reset) et
+  `autosave_periodique_respecte_no_save_et_indicateur` (pas d'écriture à
+  5999 ticks, écriture à 6000, montée 0,2 puis décroissance, `no_save`,
+  absence de monde) ; suites `app::session::tests` (43 + 1 ignoré) et
+  `ui::hud` (60) vertes.
+
 ### Gameplay conteneurs : `CustomName` (`copy_name`) persisté, affiché et exporté
 - **`world/block_entity/mod.rs`** : table latérale `container_custom_names`
   par position (`container_custom_name`, `store_container_custom_name`,

@@ -496,6 +496,128 @@ pub fn draw_selected_item_name(
     );
 }
 
+// ── Indicateur de sauvegarde automatique (`Gui.renderSavingIndicator` /
+//    `Gui.tickAutosaveIndicator`, 1.20.1) ──────────────────────────────────
+
+/// `Gui.AUTOSAVE_FADE_SPEED_FACTOR` : lissage 20 Hz de la valeur d'indicateur.
+pub const AUTOSAVE_FADE_SPEED_FACTOR: f32 = 0.2;
+/// `Gui.SAVING_TEXT` : clé de traduction du texte affiché en bas à droite.
+pub const SAVING_TEXT_KEY: &str = "menu.savingLevel";
+/// Repli `en_us` si les traductions ne sont pas chargées.
+pub const SAVING_TEXT_FALLBACK: &str = "Saving world";
+
+/// État de l'indicateur d'autosave (`Gui.autosaveIndicatorValue` et
+/// `Gui.lastAutosaveIndicatorValue`). `saving` reflète
+/// `MinecraftServer.isCurrentlySaving()`.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct AutosaveIndicator {
+    value: f32,
+    last_value: f32,
+    saving: bool,
+}
+
+impl AutosaveIndicator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Valeur courante (`Gui.autosaveIndicatorValue`).
+    pub fn value(&self) -> f32 {
+        self.value
+    }
+
+    /// Valeur au tick précédent (`Gui.lastAutosaveIndicatorValue`).
+    pub fn last_value(&self) -> f32 {
+        self.last_value
+    }
+
+    /// `MinecraftServer.isCurrentlySaving()`.
+    pub fn is_saving(&self) -> bool {
+        self.saving
+    }
+
+    pub fn set_saving(&mut self, saving: bool) {
+        self.saving = saving;
+    }
+
+    /// `Gui.tickAutosaveIndicator` : mémorise l'ancienne valeur puis lisse vers
+    /// `1` pendant une sauvegarde et vers `0` sinon, au facteur `0.2`.
+    pub fn tick(&mut self) {
+        let target = if self.saving { 1.0 } else { 0.0 };
+        self.last_value = self.value;
+        self.value += AUTOSAVE_FADE_SPEED_FACTOR * (target - self.value);
+    }
+
+    /// `Gui.renderSavingIndicator` : opacité `floor(255 × clamp(lerp(frameTime,
+    /// last, value), 0, 1))` ; le texte n'est dessiné que si `alpha > 8`.
+    pub fn alpha(&self, frame_time: f32) -> u8 {
+        let t = frame_time.clamp(0.0, 1.0);
+        let lerped = self.last_value + t * (self.value - self.last_value);
+        (255.0 * lerped.clamp(0.0, 1.0)).floor() as u8
+    }
+
+    /// Remet l'indicateur à zéro (changement de monde).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Position en **pixels** du coin haut-gauche du texte « Saving world » :
+/// `screenWidth − j − 10`, `screenHeight − 15` en unités GUI, multiplié par
+/// `scale` (le `j` de Vanilla est la largeur du texte en GUI px, donc
+/// `text_width_px = j × scale`).
+pub fn saving_indicator_text_pos(
+    screen_w: f32,
+    screen_h: f32,
+    scale: f32,
+    text_width_px: f32,
+) -> [f32; 2] {
+    [
+        screen_w - text_width_px - 10.0 * scale,
+        screen_h - 15.0 * scale,
+    ]
+}
+
+/// Texte « Saving world » dans la langue active (repli `en_us`).
+fn saving_text() -> &'static str {
+    let s = crate::minecraft_data::lang(SAVING_TEXT_KEY);
+    if s.is_empty() {
+        SAVING_TEXT_FALLBACK
+    } else {
+        s
+    }
+}
+
+/// Dessine l'indicateur d'autosave (`Gui.renderSavingIndicator`) : texte blanc
+/// avec ombre en bas à droite, alpha interpolé, seulement si l'option
+/// `showAutosaveIndicator` est active et `alpha > 8`.
+pub fn draw_saving_indicator(
+    gui: &mut GuiRenderer,
+    scale: f32,
+    enabled: bool,
+    indicator: &AutosaveIndicator,
+    frame_time: f32,
+) {
+    if !enabled || (indicator.value() <= 0.0 && indicator.last_value() <= 0.0) {
+        return;
+    }
+    let alpha = indicator.alpha(frame_time);
+    if alpha <= 8 {
+        return;
+    }
+    let text = saving_text();
+    let text_w = gui.text_width(text, scale);
+    let (sw, sh) = gui.screen;
+    let [x, y] = saving_indicator_text_pos(sw, sh, scale, text_w);
+    gui.draw_text(
+        text,
+        x,
+        y,
+        scale,
+        [1.0, 1.0, 1.0, alpha as f32 / 255.0],
+    );
+}
+
 /// Dessine le HUD in-game : hotbar, cœurs, armure, faim, air, sélection.
 ///
 /// La barre de vie suit les PV réels (`PlayerHealth.health`, régénérés par
@@ -4680,4 +4802,58 @@ mod tab_list_tests {
         assert!((front[0] - 160.0).abs() < 1e-4);
         assert!((front[1] - 120.0).abs() < 1e-4);
     }
+
+    /// Indicateur d'autosave : lissage `Mth.lerp(0.2, value, cible)`, alpha
+    /// `floor(255 × lerp(frameTime, last, value))`, seuil de dessin > 8,
+    /// position GUI `(screenWidth − largeur − 10, screenHeight − 15)`.
+    #[test]
+    fn indicateur_autosave_lissage_alpha_et_position() {
+        let mut ind = AutosaveIndicator::new();
+        assert_eq!(ind.value(), 0.0);
+        assert_eq!(ind.alpha(0.0), 0);
+        assert_eq!(ind.alpha(1.0), 0);
+
+        // Sauvegarde en cours : 0 → 0.2 au premier tick, last = 0.
+        ind.set_saving(true);
+        ind.tick();
+        assert!((ind.value() - 0.2).abs() < 1e-6);
+        assert_eq!(ind.last_value(), 0.0);
+        assert_eq!(ind.alpha(0.0), 0);
+        assert_eq!(ind.alpha(0.5), 25); // floor(255 × 0.1) = 25
+        assert_eq!(ind.alpha(1.0), 51); // floor(255 × 0.2) = 51
+        assert!(ind.alpha(1.0) > 8);
+
+        // Deuxième tick : 0.2 + 0.2 × 0.8 = 0.36, last = 0.2.
+        ind.tick();
+        assert!((ind.value() - 0.36).abs() < 1e-6);
+        assert!((ind.last_value() - 0.2).abs() < 1e-6);
+        assert_eq!(ind.alpha(1.0), 91);
+
+        // Fin de sauvegarde : décroît vers 0 (0.36 × 0.8 = 0.288).
+        ind.set_saving(false);
+        ind.tick();
+        assert!((ind.value() - 0.288).abs() < 1e-6);
+        assert!((ind.last_value() - 0.36).abs() < 1e-6);
+        assert!(ind.alpha(0.0) > 8);
+
+        // Asymptotique : jamais négatif, alpha nul après reset.
+        for _ in 0..200 {
+            ind.tick();
+        }
+        assert!(ind.value() >= 0.0 && ind.value() < 1e-6);
+        ind.reset();
+        assert_eq!(ind, AutosaveIndicator::new());
+        assert_eq!(ind.alpha(0.0), 0);
+
+        // Position : GUI (width − largeur − 10, height − 15) × scale.
+        // Écran 427×240 GUI à scale 3 → 1281×720 px, texte 54 GUI px (162 px).
+        assert_eq!(
+            saving_indicator_text_pos(1281.0, 720.0, 3.0, 162.0),
+            [1281.0 - 162.0 - 30.0, 720.0 - 45.0]
+        );
+        assert_eq!(SAVING_TEXT_KEY, "menu.savingLevel");
+        assert_eq!(SAVING_TEXT_FALLBACK, "Saving world");
+        assert!((AUTOSAVE_FADE_SPEED_FACTOR - 0.2).abs() < f32::EPSILON);
+    }
+
 }

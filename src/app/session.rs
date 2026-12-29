@@ -307,6 +307,8 @@ impl App {
         // restaurés avant la création du joueur pour que son spawn et l'horloge
         // reprennent là où la session précédente les avait laissés.
         self.world_time = save.world_time;
+        self.autosave_ticks = 0;
+        self.autosave_indicator.reset();
         self.weather = save.weather.min(2);
         self.weather_time = save.weather_time;
         self.weather_levels = crate::render::weather::WeatherLevels::new();
@@ -3059,6 +3061,69 @@ mod tests {
             300,
             "cooldown de changement de dimension"
         );
+        cleanup(&dir);
+    }
+
+    /// Autosave Vanilla : plusieurs de 6000 ticks serveur, sautée par
+    /// `/save-off` (`no_save`) ou sans monde ouvert, et alimente l'indicateur
+    /// (`Gui.tickAutosaveIndicator` : 0 → 0.2 au tick de sauvegarde puis
+    /// décroissance 0.04, 0.008…).
+    #[test]
+    fn autosave_periodique_respecte_no_save_et_indicateur() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut save = saves::WorldSave {
+            name: "AutoSave".into(),
+            seed: 23,
+            ..saves::WorldSave::default()
+        };
+        let dir = temp_world("autosave", &mut save);
+        let mut app = test_app();
+        app.world_dir = Some(dir.clone());
+        app.world = Arc::new(Mutex::new(World::with_seed(23)));
+        app.world_time = 4242;
+
+        // Tick 5999 : pas encore d'échéance, rien n'est écrit.
+        app.autosave_ticks = App::AUTOSAVE_INTERVAL_TICKS - 2;
+        app.tick_autosave();
+        let raw = std::fs::read_to_string(saves::world_path(&dir).join("level.json")).unwrap();
+        let saved: saves::WorldSave = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved.world_time, 0, "avant 6000 ticks : aucune écriture");
+        assert_eq!(app.autosave_indicator.value(), 0.0);
+
+        // Tick 6000 : `saveEverything` écrit le monde et l'indicateur monte à 0.2.
+        app.tick_autosave();
+        let raw = std::fs::read_to_string(saves::world_path(&dir).join("level.json")).unwrap();
+        let saved: saves::WorldSave = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved.world_time, 4242);
+        assert!((app.autosave_indicator.value() - 0.2).abs() < 1e-6);
+        assert_eq!(app.autosave_indicator.last_value(), 0.0);
+        assert!(!app.autosave_indicator.is_saving());
+        assert!(app.autosave_indicator.alpha(1.0) > 8);
+        assert_eq!(app.autosave_ticks, App::AUTOSAVE_INTERVAL_TICKS);
+
+        // Tick suivant : l'indicateur redescend (0.2 × 0.8 = 0.16).
+        app.tick_autosave();
+        assert!((app.autosave_indicator.value() - 0.16).abs() < 1e-6);
+        assert!((app.autosave_indicator.last_value() - 0.2).abs() < 1e-6);
+
+        // `/save-off` : l'échéance passe sans écriture.
+        app.no_save = true;
+        app.world_time = 9999;
+        app.autosave_ticks = App::AUTOSAVE_INTERVAL_TICKS - 1;
+        app.tick_autosave();
+        let raw = std::fs::read_to_string(saves::world_path(&dir).join("level.json")).unwrap();
+        let saved: saves::WorldSave = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved.world_time, 4242, "noSave : autosave sautée");
+        assert!((app.autosave_indicator.value() - 0.128).abs() < 1e-6);
+
+        // Sans dossier de monde ouvert (`world_dir = None`) : rien non plus.
+        app.no_save = false;
+        app.world_dir = None;
+        app.autosave_ticks = App::AUTOSAVE_INTERVAL_TICKS - 1;
+        app.tick_autosave();
+        let raw = std::fs::read_to_string(saves::world_path(&dir).join("level.json")).unwrap();
+        let saved: saves::WorldSave = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved.world_time, 4242);
         cleanup(&dir);
     }
 

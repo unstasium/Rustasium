@@ -590,6 +590,13 @@ struct App {
     /// `ServerLevel.noSave` (`/save-off` / `/save-on`) : sauvegarde
     /// automatique désactivée ; `/save-all` force toujours l'écriture.
     no_save: bool,
+    /// Compteur de ticks serveur (`MinecraftServer.tickCount`) : déclenche
+    /// l'autosave toutes les 6000 ticks (`AUTOSAVE_INTERVAL`).
+    autosave_ticks: u64,
+    /// Indicateur de sauvegarde automatique (`Gui.autosaveIndicatorValue` /
+    /// `lastAutosaveIndicatorValue`, `Gui.tickAutosaveIndicator`) affiché en
+    /// bas à droite si `showAutosaveIndicator` est actif.
+    autosave_indicator: crate::ui::hud::AutosaveIndicator,
     // Multiplayer : liste de serveurs + édition
     servers: Vec<servers::ServerEntry>,
     server_selected: Option<usize>,

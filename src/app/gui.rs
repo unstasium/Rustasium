@@ -690,6 +690,19 @@ impl App {
                     let (w, h) = renderer.gui.screen;
                     renderer.gui.draw_rect([0.0, 0.0, w, h], color);
                 }
+                // `Gui.renderSavingIndicator` : dernier élément de `Gui.render`,
+                // texte « Saving world » en bas à droite pendant l'autosave
+                // (option `showAutosaveIndicator`, défaut ON).
+                let show_autosave = self.opts.index(options::Opt::ShowAutosave) == 1;
+                let frame_time = (self.tick_accumulator / crate::physics::TICK_SECONDS)
+                    .clamp(0.0, 1.0);
+                crate::ui::hud::draw_saving_indicator(
+                    &mut renderer.gui,
+                    scale,
+                    show_autosave,
+                    &self.autosave_indicator,
+                    frame_time,
+                );
             }
             GameState::Inventory | GameState::Crafting | GameState::Furnace => {
                 // Vanilla n'affiche **pas** le HUD (hotbar/cœurs/faim/XP) derrière

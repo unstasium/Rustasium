@@ -146,6 +146,8 @@ impl App {
             modified_blocks: std::collections::HashMap::new(),
             world_dir: None,
             no_save: false,
+            autosave_ticks: 0,
+            autosave_indicator: crate::ui::hud::AutosaveIndicator::new(),
             servers: Vec::new(),
             server_selected: None,
             server_entries: Vec::new(),
@@ -366,6 +368,34 @@ impl App {
         // `oThunderLevel/thunderLevel` varient de ±0.01 par tick.
         self.weather_levels
             .tick(self.weather >= 1, self.weather == 2);
+    }
+
+    /// Intervalle d'autosave Vanilla (`MinecraftServer.AUTOSAVE_INTERVAL`) :
+    /// 6000 ticks serveur, soit 5 minutes à 20 Hz.
+    pub const AUTOSAVE_INTERVAL_TICKS: u64 = 6000;
+
+    /// Tick de sauvegarde automatique (`MinecraftServer.tickServer` +
+    /// `Gui.tickAutosaveIndicator`).
+    ///
+    /// Chaque tick incrémente le compteur serveur ; tous les 6000 ticks, si
+    /// la sauvegarde automatique n'est pas coupée (`/save-off`,
+    /// `ServerLevel.noSave`) et qu'un monde est ouvert, `save_world` est
+    /// appelé (comme `saveEverything(true, false, false)` → `saveAllChunks`
+    /// qui saute les niveaux en `noSave`). `save_world` étant synchrone, la
+    /// sauvegarde s'achève dans ce même tick : l'état `saving` est maintenu
+    /// le temps du tick d'indicateur pour que l'affichage (`Gui`) observe la
+    /// sauvegarde comme avec le serveur intégré Java, puis relâché.
+    pub fn tick_autosave(&mut self) {
+        self.autosave_ticks = self.autosave_ticks.wrapping_add(1);
+        let due = self.autosave_ticks % Self::AUTOSAVE_INTERVAL_TICKS == 0;
+        if due && !self.no_save && self.world_dir.is_some() {
+            self.autosave_indicator.set_saving(true);
+            self.save_world();
+            self.autosave_indicator.tick();
+            self.autosave_indicator.set_saving(false);
+        } else {
+            self.autosave_indicator.tick();
+        }
     }
 
     /// Ouvre l'écran de mort si les PV sont à 0 (dégâts des mobs, `/kill`) —

@@ -1599,6 +1599,10 @@ impl App {
                 // `Gui.tick` : compte à rebours du nom d'item tenu (20 Hz).
                 self.tick_tool_highlight();
                 self.tick_world_clock(); // heure du monde + fin de météo
+                // `MinecraftServer.tickServer` : autosave toutes les 6000
+                // ticks (`saveEverything(true, false, false)`) + `Gui.tick`
+                // de l'indicateur (`tickAutosaveIndicator`).
+                self.tick_autosave();
                 // Critères automatiques (`ServerPlayer.tick`/`doTick`) :
                 // `tick` à chaque tick, `location` (20 ticks), `enter_block`.
                 self.tick_advancement_triggers();

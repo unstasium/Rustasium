@@ -81,10 +81,10 @@
 // ── `/save-all`, `/save-off`, `/save-on` ────────────────────────────────────
 // `save-all [flush]` affiche les deux messages Vanilla puis appelle
 // `App::save_world` en synchrone (`flush` sans effet, pas de file disque) ;
-// `save-off`/`save-on` basculent `App::no_save` (`ServerLevel.noSave`).
-// Écart documenté : le moteur n'a pas encore de sauvegarde automatique
-// périodique, `no_save` est donc l'état de référence pour une future
-// planification ; `/save-all` force toujours l'écriture comme Vanilla
+// `save-off`/`save-on` basculent `App::no_save` (`ServerLevel.noSave`), que
+// respecte l'autosave périodique de l'App (`App::tick_autosave`, toutes les
+// 6000 ticks serveur comme `MinecraftServer.AUTOSAVE_INTERVAL`) ;
+// `/save-all` force toujours l'écriture comme Vanilla
 // (`saveAllChunks(..., force = true)`).
 //
 // ── `/teammsg` / `/tm` (TeamMsgCommand) ─────────────────────────────────────
