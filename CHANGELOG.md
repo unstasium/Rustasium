@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur worldgen : chemin rapide sans division dans `PerlinNoise::wrap`
+- **`world/gen/noise.rs`** : `PerlinNoise::wrap` court-circuite le calcul
+  `v − floor(v / 2²⁵ + 0,5) × 2²⁵` pour les coordonnées dans
+  `[-16 777 200, 16 777 200]` (où le quotient arrondi vaut 0 et `wrap` renvoie
+  `v`), avec une marge de 16 autour de la frontière `±16 777 216` pour que les
+  cas d'arrondi `f64` restent tranchés par la formule complète. Appelé pour
+  chaque octave de `PerlinNoise::get_value` et par `BlendedNoise::compute`
+  (terrain, biomes, Nether, End). Égalité bit à bit garantie par test.
+- **Mesure reproductible** (`bench_noise_wrap_rapide`, `#[ignore]`, 32 768
+  points × 8 répétitions sur un `PerlinNoise` à 5 octaves, meilleur des deux
+  passages) : wrap complet 23,25–28,57 ms → chemin rapide 17,39–19,73 ms,
+  **gain ×1,34–1,45** (88,7–109,0 → 66,3–75,3 ns/échantillon).
+- **Tests** : `wrap_rapide_identique_bit_a_bit` (bornes, voisinage des
+  frontières, grandes coordonnées, 20 000 tirages aléatoires) et les 273 tests
+  `world::gen::` verts (14 ignorés).
+
 ### Gameplay : nom des wagonnets et métadonnées des contenus de véhicules lâchés
 - **`app/gameplay.rs`** : à la destruction d'un wagonnet par attaque
   (`AbstractMinecart.destroy`), le nom personnalisé (`CustomName`) est recopié

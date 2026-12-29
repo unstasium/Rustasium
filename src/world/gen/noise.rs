@@ -371,7 +371,18 @@ impl PerlinNoise {
     }
 
     /// `PerlinNoise.wrap`.
+    ///
+    /// Chemin rapide : dans `[-16777200, 16777200]`, le quotient arrondi
+    /// `floor(v / 33554432 + 0.5)` vaut `0` et `wrap` renvoie `v` tel quel.
+    /// C'est la quasi-totalité des appels (coordonnées de terrain multipliées
+    /// par le facteur de fréquence) : on évite la division, la conversion
+    /// `f64 → i64` et la soustraction. La marge de 16 autour de la frontière
+    /// `±16777216` (où l'arrondi `f64` de `v / 2²⁵ + 0.5` peut basculer à
+    /// `1.0`) laisse le calcul complet trancher exactement ces cas limites.
     pub fn wrap(v: f64) -> f64 {
+        if v >= -16_777_200.0 && v <= 16_777_200.0 {
+            return v;
+        }
         v - lfloor(v / 33554432.0 + 0.5) as f64 * 33554432.0
     }
 }
@@ -946,6 +957,138 @@ mod tests {
                 assert!(v2.is_finite() && v3.is_finite());
             }
         }
+    }
+
+    /// `wrap` avec chemin rapide : égalité bit à bit avec la formule complète
+    /// sur les bornes sensibles, les grandes coordonnées et des valeurs
+    /// aléatoires (y compris signe et NaN).
+    #[test]
+    fn wrap_rapide_identique_bit_a_bit() {
+        fn ancien_wrap(v: f64) -> f64 {
+            v - lfloor(v / 33554432.0 + 0.5) as f64 * 33554432.0
+        }
+        let edge = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            16_777_199.999,
+            16_777_200.0,
+            16_777_200.001,
+            16_777_216.0,
+            33_554_431.999,
+            33_554_432.0,
+            33_554_432.5,
+            -16_777_199.999,
+            -16_777_200.0,
+            -16_777_200.001,
+            -16_777_216.0,
+            -33_554_432.0,
+            -33_554_432.5,
+            -33_554_433.0,
+            67_108_864.0,
+            -67_108_864.0,
+            1.0e9,
+            -1.0e9,
+            1.0e15,
+            -1.0e15,
+            f64::NAN,
+        ];
+        for &v in &edge {
+            let a = PerlinNoise::wrap(v);
+            let b = ancien_wrap(v);
+            if v.is_nan() {
+                assert!(a.is_nan() && b.is_nan());
+                assert_eq!(a.is_sign_negative(), b.is_sign_negative());
+            } else {
+                assert_eq!(a.to_bits(), b.to_bits(), "wrap({v})");
+            }
+        }
+        let mut rs = XoroshiroRandomSource::from_seed(99);
+        for _ in 0..20_000 {
+            let scale = match rs.next_int_bounded(4) {
+                0 => 1.0e4,
+                1 => 6.0e7,
+                2 => 1.0e12,
+                _ => 1.0e17,
+            };
+            let v = (rs.next_double() * 2.0 - 1.0) * scale;
+            assert_eq!(
+                PerlinNoise::wrap(v).to_bits(),
+                ancien_wrap(v).to_bits(),
+                "wrap({v})"
+            );
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) :
+    /// `cargo test --bin minecraft_rs --profile test bench_noise_wrap_rapide -- --ignored --nocapture`
+    /// Compare `PerlinNoise::get_value` (5 octaves) avec l'ancien `wrap`
+    /// complet contre le chemin rapide, sur 32 768 points de terrain ×8.
+    #[test]
+    #[ignore]
+    fn bench_noise_wrap_rapide() {
+        fn ancien_wrap(v: f64) -> f64 {
+            v - lfloor(v / 33554432.0 + 0.5) as f64 * 33554432.0
+        }
+        fn ancien_get_value(noise: &PerlinNoise, x: f64, y: f64, z: f64) -> f64 {
+            let mut d0 = 0.0;
+            let mut d1 = noise.lowest_freq_input_factor;
+            let mut d2 = noise.lowest_freq_value_factor;
+            for (i, level) in noise.noise_levels.iter().enumerate() {
+                if let Some(n) = level {
+                    let d3 = n.noise(
+                        ancien_wrap(x * d1),
+                        ancien_wrap(y * d1),
+                        ancien_wrap(z * d1),
+                    );
+                    d0 += noise.amplitudes[i] * d3 * d2;
+                }
+                d1 *= 2.0;
+                d2 /= 2.0;
+            }
+            d0
+        }
+        let mut rs = LegacyRandomSource::new(12345);
+        let noise = PerlinNoise::create_legacy(&mut rs, -3, &[1.0, 1.0, 1.0, 1.0, 1.0]);
+        let mut points = Vec::with_capacity(32 * 16 * 64);
+        for x in 0..32 {
+            for y in 0..16 {
+                for z in 0..64 {
+                    points.push((
+                        x as f64 * 4.37 + 0.5,
+                        y as f64 * 8.11 + 64.0,
+                        z as f64 * 4.37 + 0.25,
+                    ));
+                }
+            }
+        }
+        let rounds = 8usize;
+        let t0 = std::time::Instant::now();
+        let mut a0 = 0.0f64;
+        for _ in 0..rounds {
+            for &(x, y, z) in &points {
+                a0 += ancien_get_value(&noise, x, y, z);
+            }
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        let mut a1 = 0.0f64;
+        for _ in 0..rounds {
+            for &(x, y, z) in &points {
+                a1 += noise.get_value(x, y, z);
+            }
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(a0.to_bits(), a1.to_bits());
+        let n = (points.len() * rounds) as f64;
+        println!(
+            "[NOISE-WRAP] {:.0} échantillons : wrap complet {old_ms:.2} ms → chemin rapide {new_ms:.2} ms (×{:.2}, {:.1} → {:.1} ns/échantillon)",
+            n,
+            old_ms / new_ms.max(1e-6),
+            old_ms * 1e6 / n,
+            new_ms * 1e6 / n
+        );
     }
 
     /// **Mesure reproductible** (`#[ignore]`) : 32 768 échantillons
