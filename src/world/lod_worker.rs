@@ -45,9 +45,10 @@
 //     `World::build_lod_column` reste l'enveloppe synchrone équivalente.
 //
 // Écarts documentés (aucune invention) :
-//   · le nombre de workers est fixe (`DEFAULT_LOD_WORKERS`) et ne s'adapte pas
-//     à la charge : le budget de constructions par frame et le plafond de
-//     tâches en vol bornent le travail ;
+//   · le nombre de workers est dimensionné au parallélisme matériel
+//     (`default_lod_workers`, borné 2..=8 comme les workers de streaming) ;
+//     le budget de constructions par frame et le plafond de tâches en vol
+//     bornent toujours le travail et la mémoire ;
 //   · l'annulation en cours est coopérative : le worker ne s'interrompt
 //     qu'aux points de contrôle (colonnes/tranches verticales des hauteurs,
 //     points de biome) et pas au milieu d'un appel de bruit ; le générateur
@@ -65,9 +66,18 @@ use crate::world::lod::{
 };
 use crate::world::world::ChunkKey;
 
-/// Nombre de workers par défaut (reste modeste : le serveur a déjà les
-/// workers de maillage et de chargement de monde).
+/// Nombre minimal de workers LOD (plancher de `default_lod_workers`).
 pub const DEFAULT_LOD_WORKERS: usize = 2;
+
+/// Nombre de workers LOD par défaut : parallélisme matériel borné à 8 (même
+/// plafond que les workers de génération de chunks), minimum
+/// `DEFAULT_LOD_WORKERS` pour que le pool reste utile sur un cœur.
+pub fn default_lod_workers() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(DEFAULT_LOD_WORKERS, 8)
+}
 
 /// Plafond par défaut de tâches simultanément en vol (soumises, non drainées).
 pub const DEFAULT_MAX_LOD_IN_FLIGHT: usize = 24;
@@ -1058,6 +1068,17 @@ mod tests {
             keys.len(),
             pool.submitted().min(DEFAULT_LOD_WORKERS as u64),
         );
+    }
+
+    #[test]
+    fn workers_lod_par_defaut_adaptes_au_parallelisme() {
+        let expected = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(DEFAULT_LOD_WORKERS, 8);
+        let workers = default_lod_workers();
+        assert_eq!(workers, expected);
+        assert!((DEFAULT_LOD_WORKERS..=8).contains(&workers));
     }
 
     #[test]

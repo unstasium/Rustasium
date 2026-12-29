@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Moteur LOD : capacité GPU accrue et workers adaptatifs
+- **`render/lod_render.rs`** : `MAX_LOD_COLUMNS` passe de 8 192 à 32 768
+  (buffer d'origines 512 Kio) : la capacité couvre désormais les colonnes hors
+  zone pleine résolution jusqu'à un rayon de 90 chunks (181² − 33² = 31 672),
+  soit toute la bande stride 2 et une large part de la bande stride 4 des
+  réglages par défaut (auparavant plafonné vers le rayon 47).
+- **`world/lod_worker.rs`** : nouveau `default_lod_workers()` dimensionné au
+  parallélisme matériel (`available_parallelism`, borné 2..=8 comme les
+  workers de streaming) ; `DistantLodWorkers` est créé avec ce nombre au lieu
+  de 2 fixes. Le budget de constructions par frame et le plafond de tâches en
+  vol restent inchangés (mémoire et temps bornés).
+- **Tests** : `capacite_lod_couvre_le_rayon_utile_et_buffer_origines`,
+  `workers_lod_par_defaut_adaptes_au_parallelisme` ; suites `lod` (39 tests)
+  vertes.
+
 ### Gameplay : gel (`TicksFrozen`) persisté et ralentissement fidèle
 - **`saves.rs`** : `SavedMob.ticks_frozen` (`TicksFrozen`, sérialisé seulement
   si > 0, compatibilité anciens fichiers) capturé par `from_mob` et restauré

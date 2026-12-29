@@ -56,7 +56,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::render::draw::{ArenaAlloc, ArenaAllocator, Frustum};
 use crate::world::lod::{LodMesh, LodSettings, LodStore, LodVertex};
 use crate::world::lod_worker::{
-    DistantLodWorkers, LodJob, LodJobResult, LodJobSource, SubmitOutcome, DEFAULT_LOD_WORKERS,
+    default_lod_workers, DistantLodWorkers, LodJob, LodJobResult, LodJobSource, SubmitOutcome,
     DEFAULT_MAX_LOD_IN_FLIGHT,
 };
 use crate::world::world::{ChunkKey, ChunkValueMap, World};
@@ -65,8 +65,12 @@ use crate::world::world::{ChunkKey, ChunkValueMap, World};
 pub const LOD_WGSL: &str = include_str!("lod.wgsl");
 
 /// Nombre maximal de colonnes LOD simultanément dessinées (capacité du buffer
-/// d'origines : 8192 × 16 o = 128 Kio).
-pub const MAX_LOD_COLUMNS: usize = 8192;
+/// d'origines : 32 768 × 16 o = 512 Kio). Couvre les colonnes hors zone pleine
+/// résolution jusqu'à un rayon de 90 chunks (181² − 33² = 31 672 colonnes),
+/// donc toute la bande stride 2 et une large part de la bande stride 4 des
+/// réglages par défaut (le cache CPU `LodStore` reste borné par son budget
+/// mémoire de 64 Mio).
+pub const MAX_LOD_COLUMNS: usize = 32_768;
 
 /// Constructions de colonnes LOD autorisées par frame (budget CPU/GPU).
 pub const LOD_BUILDS_PER_FRAME: usize = 4;
@@ -875,7 +879,7 @@ impl LodLayer {
                 };
                 let workers = self
                     .distant_workers
-                    .get_or_insert_with(|| DistantLodWorkers::new(DEFAULT_LOD_WORKERS));
+                    .get_or_insert_with(|| DistantLodWorkers::new(default_lod_workers()));
                 let job = LodJob {
                     key,
                     stride,
@@ -1140,7 +1144,7 @@ impl LodLayer {
                     }
                     let workers = self
                         .distant_workers
-                        .get_or_insert_with(|| DistantLodWorkers::new(DEFAULT_LOD_WORKERS));
+                        .get_or_insert_with(|| DistantLodWorkers::new(default_lod_workers()));
                     let job = LodJob {
                         key,
                         stride,
@@ -1362,6 +1366,22 @@ mod tests {
         assert_eq!(a, distant_revision(42, Dimension::Overworld, 8));
         assert!(LOD_DISTANT_SCAN_BUDGET >= LOD_BUILDS_PER_FRAME);
         assert!(crate::world::lod::LodSettings::default().max_radius > 16);
+    }
+
+    #[test]
+    fn capacite_lod_couvre_le_rayon_utile_et_buffer_origines() {
+        assert_eq!(
+            LOD_ORIGINS_BUFFER_SIZE,
+            (MAX_LOD_COLUMNS * std::mem::size_of::<[f32; 4]>()) as u64
+        );
+        // Colonnes LOD hors zone pleine résolution (`near_radius = 16`) dans
+        // un carré de rayon 90 : (2·90+1)² − (2·16+1)² = 31 672.
+        let near = crate::world::lod::LodSettings::default().near_radius;
+        let radius = 90i32;
+        let inside = (2 * near + 1).pow(2) as usize;
+        let total = (2 * radius + 1).pow(2) as usize;
+        assert!(total - inside <= MAX_LOD_COLUMNS);
+        assert!((total - inside) > (2 * 47 + 1usize).pow(2) - inside);
     }
 
     #[test]
