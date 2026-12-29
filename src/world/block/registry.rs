@@ -152,12 +152,27 @@ pub fn state_with(block_id: u16, props: &[(&str, &str)]) -> Option<u16> {
         };
     };
 
-    let mut indices = def.default_indices.clone();
-    for (name, value) in props {
-        let i = def.properties.iter().position(|p| p.name == *name)?;
-        indices[i] = def.properties[i].index_of(value)?;
+    // Indices de l'état par défaut sur la pile : zéro allocation dans le
+    // chemin chaud (worldgen, templates, mises à jour de forme) ; les blocs
+    // Vanilla ont au plus 7 propriétés. Repli alloué au-delà de 16.
+    let prop_count = def.properties.len();
+    let mut stack = [0usize; 16];
+    if prop_count <= stack.len() {
+        let indices = &mut stack[..prop_count];
+        indices.copy_from_slice(&def.default_indices[..prop_count]);
+        for (name, value) in props {
+            let i = def.properties.iter().position(|p| p.name == *name)?;
+            indices[i] = def.properties[i].index_of(value)?;
+        }
+        Some(def.encode(indices))
+    } else {
+        let mut indices = def.default_indices.clone();
+        for (name, value) in props {
+            let i = def.properties.iter().position(|p| p.name == *name)?;
+            indices[i] = def.properties[i].index_of(value)?;
+        }
+        Some(def.encode(&indices))
     }
-    Some(def.encode(&indices))
 }
 
 /// Définitions des propriétés d'un bloc, dans l'ordre de `blocks.json`
@@ -538,4 +553,63 @@ mod tests {
         // Un bloc inconnu garde son ID.
         assert_eq!(default_state(9999), 9999);
     }
+
+    /// Référence historique de `state_with` (clone du vecteur d'indices) pour
+    /// la mesure de gain et l'équivalence.
+    fn state_with_slow(block_id: u16, props: &[(&str, &str)]) -> Option<u16> {
+        let def = REGISTRY
+            .get()
+            .and_then(|r| r.blocks_by_id.get(block_id as usize))
+            .and_then(|def| def.as_ref())?;
+        let mut indices = def.default_indices.clone();
+        for (name, value) in props {
+            let i = def.properties.iter().position(|p| p.name == *name)?;
+            indices[i] = def.properties[i].index_of(value)?;
+        }
+        Some(def.encode(&indices))
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 200 000 constructions d'état
+    /// `state_with` sur des blocs variés (escaliers, bûches, cultures, eau,
+    /// murs) — ancien clone de vecteur vs tableau sur la pile.
+    /// `cargo test --bin minecraft_rs --profile test bench_state_with_zero_alloc -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_state_with_zero_alloc() {
+        data();
+        let cases: Vec<(u16, &[(&str, &str)])> = vec![
+            (BLOCK_OAK_STAIRS, &[("facing", "east")]),
+            (BLOCK_OAK_STAIRS, &[("facing", "west"), ("half", "top")]),
+            (BLOCK_OAK_LOG, &[("axis", "x")]),
+            (BLOCK_WATER, &[("level", "7")]),
+            (crate::minecraft_data::id_by_name("wheat").unwrap(), &[("age", "5")]),
+            (crate::minecraft_data::id_by_name("oak_fence").unwrap(), &[("north", "true"), ("east", "true")]),
+            (crate::minecraft_data::id_by_name("cobblestone_wall").unwrap(), &[("up", "true"), ("south", "low")]),
+        ];
+        let n = 200_000usize;
+        let mut acc_slow = 0u64;
+        let mut acc_fast = 0u64;
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let (b, p) = cases[i % cases.len()];
+                acc_slow += state_with_slow(b, p).unwrap_or(0) as u64;
+            }
+            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let (b, p) = cases[i % cases.len()];
+                acc_fast += state_with(b, p).unwrap_or(0) as u64;
+            }
+            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(acc_slow, acc_fast);
+        println!(
+            "[STATE-WITH] {n} appels : clone {best_slow:.3} ms → pile {best_fast:.3} ms (×{:.2})",
+            best_slow / best_fast.max(1e-9)
+        );
+    }
+
 }

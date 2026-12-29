@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Moteur registre d'états : `state_with` sans allocation de vecteur
+- **`world/block/registry.rs`** : `state_with` copie les indices par défaut dans
+  un tableau `[usize; 16]` sur la pile (les blocs Vanilla ont au plus 7
+  propriétés) au lieu de cloner `default_indices` à chaque appel ; repli alloué
+  conservé au-delà de 16 propriétés. Appelé massivement par le worldgen
+  (features, templates, mises à jour de forme).
+- **Mesure reproductible** (`bench_state_with_zero_alloc`, `#[ignore]`,
+  200 000 constructions sur escaliers/bûches/cultures/eau/clôture/muret,
+  meilleur de 5) : clone 7,30 ms → pile 5,03 ms, **gain ×1,45**.
+- **Tests** : `all_states_decode_encode_round_trip` (tous les ~24 000 états),
+  `state_with_builds_real_states`, `state_with_over_conserve_les_autres_proprietes`
+  et les 7 tests `world::block::registry::tests` verts.
+
 ### Moteur LOD : table dense `état → couleur RVB` pour le maillage lointain
 - **`world/lod.rs`** : `state_rgb` lit désormais une table dense
   `STATE_RGB_TABLE` (~72 Kio pour les ~24 000 états, construite une fois depuis
