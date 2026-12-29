@@ -308,17 +308,44 @@ impl Hasher for ViewHasher {
 
 type ViewBuildHasher = BuildHasherDefault<ViewHasher>;
 
+/// Stockage des cases de [`EntityGrid`] : grille dense compacte en CSR
+/// (`offsets` préfixes + `entries`, sans hachage ni allocation par case)
+/// quand l'emprise est bornée, sinon table creuse à hachage rapide
+/// (`ViewBuildHasher`) pour les entités très étalées.
+#[derive(Clone, Debug)]
+enum EntityGridStorage {
+    Dense {
+        origin: (i32, i32, i32),
+        dims: (usize, usize, usize),
+        offsets: Vec<u32>,
+        entries: Vec<u32>,
+    },
+    Sparse(HashMap<(i32, i32, i32), Vec<u32>, ViewBuildHasher>),
+}
+
+/// Plafond de cases de la grille dense (`256 Kio` d'offsets au plus) : au-delà
+/// on garde la table creuse (ou le balayage complet pour un AABB pathologique).
+const ENTITY_GRID_MAX_DENSE_CELLS: i64 = 65_536;
+
 /// Grille spatiale interne de l'`EntityView` (cases cubiques de 16 blocs —
 /// une requête de portée 16 ne visite qu'au plus 8 cases, entités insérées
 /// dans toutes les cases que leur AABB recouvre). Accélère les requêtes
 /// `for_each_in_aabb` des buts de ciblage (`findTarget`) et des alertes
 /// inter-mobs sans changer l'ordre d'itération d'origine (indices triés
 /// croissants).
-#[derive(Clone, Debug, Default)]
+///
+/// Optimisation moteur : les cases sont stockées dans une grille **dense** en
+/// CSR quand l'emprise reste sous `ENTITY_GRID_MAX_DENSE_CELLS`, sans hachage
+/// ni `Vec` par case ; repli sur une table creuse à hachage rapide
+/// (`ViewHasher`) au-delà. Les entités à AABB non finies ou démesurées vont
+/// dans `overflow`, retourné par toutes les requêtes.
+#[derive(Clone, Debug)]
 struct EntityGrid {
-    cells: HashMap<(i32, i32, i32), Vec<u32>, ViewBuildHasher>,
-    /// AABB non finies ou démesurées : retournées par toutes les requêtes.
+    storage: EntityGridStorage,
+    /// Entités aux AABB non finies ou démesurées : retournées par toutes les requêtes.
     overflow: Vec<u32>,
+    /// Nombre total de snapshots (pour le repli balayage complet).
+    total: usize,
 }
 
 const ENTITY_GRID_CELL: f32 = 16.0;
@@ -349,40 +376,180 @@ fn grid_cells_for_aabb(aabb: &Aabb) -> Option<((i32, i32, i32), (i32, i32, i32))
     (count <= ENTITY_GRID_MAX_CELLS).then_some((lo, hi))
 }
 
+impl Default for EntityGrid {
+    fn default() -> Self {
+        Self {
+            storage: EntityGridStorage::Dense {
+                origin: (0, 0, 0),
+                dims: (0, 0, 0),
+                offsets: vec![0],
+                entries: Vec::new(),
+            },
+            overflow: Vec::new(),
+            total: 0,
+        }
+    }
+}
+
 impl EntityGrid {
     fn build(entities: &[EntitySnapshot]) -> Self {
-        let mut cells: HashMap<(i32, i32, i32), Vec<u32>, ViewBuildHasher> =
-            HashMap::with_hasher(ViewBuildHasher::default());
+        let total = entities.len();
+        let mut bounds: Vec<((i32, i32, i32), (i32, i32, i32), usize)> =
+            Vec::with_capacity(total);
         let mut overflow = Vec::new();
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut min_z = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        let mut max_z = i32::MIN;
         for (index, entity) in entities.iter().enumerate() {
             let aabb = entity.aabb();
             let Some((lo, hi)) = grid_cells_for_aabb(&aabb) else {
                 overflow.push(index as u32);
                 continue;
             };
-            for x in lo.0..=hi.0 {
-                for y in lo.1..=hi.1 {
-                    for z in lo.2..=hi.2 {
-                        cells.entry((x, y, z)).or_default().push(index as u32);
+            bounds.push((lo, hi, index));
+            min_x = min_x.min(lo.0);
+            min_y = min_y.min(lo.1);
+            min_z = min_z.min(lo.2);
+            max_x = max_x.max(hi.0);
+            max_y = max_y.max(hi.1);
+            max_z = max_z.max(hi.2);
+        }
+        if bounds.is_empty() {
+            return Self {
+                storage: EntityGridStorage::Dense {
+                    origin: (0, 0, 0),
+                    dims: (0, 0, 0),
+                    offsets: vec![0],
+                    entries: Vec::new(),
+                },
+                overflow,
+                total,
+            };
+        }
+        let dx = i64::from(max_x) - i64::from(min_x) + 1;
+        let dy = i64::from(max_y) - i64::from(min_y) + 1;
+        let dz = i64::from(max_z) - i64::from(min_z) + 1;
+        let total_cells = dx.saturating_mul(dy).saturating_mul(dz);
+        let storage = if total_cells <= ENTITY_GRID_MAX_DENSE_CELLS {
+            let dims = (dx as usize, dy as usize, dz as usize);
+            let cells = dims.0 * dims.1 * dims.2;
+            let cell_index = |x: i32, y: i32, z: i32| -> usize {
+                let ix = (x - min_x) as usize;
+                let iy = (y - min_y) as usize;
+                let iz = (z - min_z) as usize;
+                (ix * dims.1 + iy) * dims.2 + iz
+            };
+            // Première passe : compteurs par case → offsets préfixes.
+            let mut offsets = vec![0u32; cells + 1];
+            for &(lo, hi, _) in &bounds {
+                for x in lo.0..=hi.0 {
+                    for y in lo.1..=hi.1 {
+                        for z in lo.2..=hi.2 {
+                            offsets[cell_index(x, y, z) + 1] += 1;
+                        }
                     }
                 }
             }
+            for i in 1..=cells {
+                offsets[i] += offsets[i - 1];
+            }
+            // Seconde passe : entrées compactes (indices de snapshots triés).
+            let mut entries = vec![0u32; offsets[cells] as usize];
+            let mut cursor = offsets[..cells].to_vec();
+            for &(lo, hi, index) in &bounds {
+                for x in lo.0..=hi.0 {
+                    for y in lo.1..=hi.1 {
+                        for z in lo.2..=hi.2 {
+                            let cell = cell_index(x, y, z);
+                            let pos = cursor[cell] as usize;
+                            entries[pos] = index as u32;
+                            cursor[cell] += 1;
+                        }
+                    }
+                }
+            }
+            EntityGridStorage::Dense {
+                origin: (min_x, min_y, min_z),
+                dims,
+                offsets,
+                entries,
+            }
+        } else {
+            let mut cells: HashMap<(i32, i32, i32), Vec<u32>, ViewBuildHasher> =
+                HashMap::with_capacity_and_hasher(total.min(1024), ViewBuildHasher::default());
+            for &(lo, hi, index) in &bounds {
+                for x in lo.0..=hi.0 {
+                    for y in lo.1..=hi.1 {
+                        for z in lo.2..=hi.2 {
+                            cells.entry((x, y, z)).or_default().push(index as u32);
+                        }
+                    }
+                }
+            }
+            EntityGridStorage::Sparse(cells)
+        };
+        Self {
+            storage,
+            overflow,
+            total,
         }
-        Self { cells, overflow }
     }
 
-    fn candidates_into(&self, aabb: &Aabb, total: usize, out: &mut Vec<usize>) {
+    fn candidates_into(&self, aabb: &Aabb, _total: usize, out: &mut Vec<usize>) {
         out.clear();
         let Some((lo, hi)) = grid_cells_for_aabb(aabb) else {
-            out.extend(0..total);
+            out.extend(0..self.total);
             return;
         };
         out.extend(self.overflow.iter().map(|&i| i as usize));
-        for x in lo.0..=hi.0 {
-            for y in lo.1..=hi.1 {
-                for z in lo.2..=hi.2 {
-                    if let Some(list) = self.cells.get(&(x, y, z)) {
-                        out.extend(list.iter().map(|&i| i as usize));
+        match &self.storage {
+            EntityGridStorage::Dense {
+                origin,
+                dims,
+                offsets,
+                entries,
+            } => {
+                if dims.0 == 0 || dims.1 == 0 || dims.2 == 0 {
+                    out.sort_unstable();
+                    out.dedup();
+                    return;
+                }
+                let ox = i64::from(origin.0);
+                let oy = i64::from(origin.1);
+                let oz = i64::from(origin.2);
+                let x0 = i64::from(lo.0).max(ox);
+                let x1 = i64::from(hi.0).min(ox + dims.0 as i64 - 1);
+                let y0 = i64::from(lo.1).max(oy);
+                let y1 = i64::from(hi.1).min(oy + dims.1 as i64 - 1);
+                let z0 = i64::from(lo.2).max(oz);
+                let z1 = i64::from(hi.2).min(oz + dims.2 as i64 - 1);
+                if x0 <= x1 && y0 <= y1 && z0 <= z1 {
+                    for x in x0..=x1 {
+                        let ix = (x - ox) as usize;
+                        for y in y0..=y1 {
+                            let iy = (y - oy) as usize;
+                            for z in z0..=z1 {
+                                let iz = (z - oz) as usize;
+                                let cell = (ix * dims.1 + iy) * dims.2 + iz;
+                                let start = offsets[cell] as usize;
+                                let end = offsets[cell + 1] as usize;
+                                out.extend(entries[start..end].iter().map(|&i| i as usize));
+                            }
+                        }
+                    }
+                }
+            }
+            EntityGridStorage::Sparse(cells) => {
+                for x in lo.0..=hi.0 {
+                    for y in lo.1..=hi.1 {
+                        for z in lo.2..=hi.2 {
+                            if let Some(list) = cells.get(&(x, y, z)) {
+                                out.extend(list.iter().map(|&i| i as usize));
+                            }
+                        }
                     }
                 }
             }
@@ -674,6 +841,114 @@ mod tests {
         }
         assert!(view.find(EntityId::mob(999_999)).is_none());
         assert_eq!(view.players().count(), 0);
+    }
+
+    /// Grille dense CSR : repli table creuse quand l'emprise dépasse le
+    /// plafond (deux entités très éloignées) et entités `overflow` (AABB non
+    /// finie) — mêmes candidats qu'un balayage complet.
+    #[test]
+    fn index_spatial_repli_creux_et_overflow() {
+        let mut entities = vec![
+            snap(1, Vector3::new(8.5, 64.0, 8.5), 0.6, 1.95),
+            snap(2, Vector3::new(10_000_000.5, 64.0, 8.5), 0.6, 1.95),
+            snap(3, Vector3::new(f32::NAN, 64.0, 8.5), 0.6, 1.95),
+        ];
+        entities.push(snap(4, Vector3::new(8.9, 64.0, 8.9), 0.6, 1.95));
+        let view = EntityView::new(entities, 2);
+        assert!(matches!(view.grid.storage, EntityGridStorage::Sparse(_)));
+        let q = box_aabb([5.0, 63.0, 5.0], [12.0, 66.0, 12.0]);
+        let mut got = Vec::new();
+        view.for_each_in_aabb(&q, |e| {
+            got.push(e.id.0);
+            true
+        });
+        // 1 et 4 dans la boîte, 3 en overflow (retournée par toute requête),
+        // 2 trop loin.
+        assert_eq!(got, vec![1, 3, 4]);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : construction + 200 requêtes de
+    /// la grille spatiale `EntityView` (500 entités réparties sur 128 blocs),
+    /// ancienne table creuse à hachage rapide + `Vec` par case contre grille
+    /// dense CSR.
+    #[test]
+    #[ignore]
+    fn bench_entity_grid_dense_vs_hash() {
+        let n = 500usize;
+        let mut entities = Vec::with_capacity(n);
+        let mut seed = 0x5151u32;
+        for i in 0..n {
+            let x = (crate::entity::rand01(&mut seed) - 0.5) * 128.0;
+            let z = (crate::entity::rand01(&mut seed) - 0.5) * 128.0;
+            entities.push(snap(i as u64 + 1, Vector3::new(x, 64.0, z), 0.6, 1.95));
+        }
+        let queries: Vec<Aabb> = entities
+            .iter()
+            .map(|e| {
+                box_aabb(
+                    [e.position.x - 8.0, e.position.y - 4.0, e.position.z - 8.0],
+                    [e.position.x + 8.0, e.position.y + 4.0, e.position.z + 8.0],
+                )
+            })
+            .collect();
+        let rounds = 50usize;
+        // Ancien chemin : HashMap<cellule, Vec<u32>> à hachage rapide.
+        let t0 = std::time::Instant::now();
+        let mut old_checksum = 0usize;
+        for _ in 0..rounds {
+            let mut cells: HashMap<(i32, i32, i32), Vec<u32>, ViewBuildHasher> =
+                HashMap::with_capacity_and_hasher(n, ViewBuildHasher::default());
+            for (i, e) in entities.iter().enumerate() {
+                let Some((lo, hi)) = grid_cells_for_aabb(&e.aabb()) else {
+                    continue;
+                };
+                for x in lo.0..=hi.0 {
+                    for y in lo.1..=hi.1 {
+                        for z in lo.2..=hi.2 {
+                            cells.entry((x, y, z)).or_default().push(i as u32);
+                        }
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            for q in &queries {
+                out.clear();
+                let Some((lo, hi)) = grid_cells_for_aabb(q) else {
+                    continue;
+                };
+                for x in lo.0..=hi.0 {
+                    for y in lo.1..=hi.1 {
+                        for z in lo.2..=hi.2 {
+                            if let Some(list) = cells.get(&(x, y, z)) {
+                                out.extend(list.iter().map(|&i| i as usize));
+                            }
+                        }
+                    }
+                }
+                out.sort_unstable();
+                out.dedup();
+                old_checksum += out.iter().sum::<usize>();
+            }
+        }
+        let old = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let mut new_checksum = 0usize;
+        for _ in 0..rounds {
+            let grid = EntityGrid::build(&entities);
+            let mut out = Vec::new();
+            for q in &queries {
+                grid.candidates_into(q, entities.len(), &mut out);
+                new_checksum += out.iter().sum::<usize>();
+            }
+        }
+        let new = t1.elapsed();
+        assert_eq!(old_checksum, new_checksum);
+        let old_ms = old.as_secs_f64() * 1000.0 / rounds as f64;
+        let new_ms = new.as_secs_f64() * 1000.0 / rounds as f64;
+        eprintln!(
+            "[entity_view grille] {n} entités × {rounds} tours : hash+Vec {old_ms:.3} ms/tour → dense CSR {new_ms:.3} ms/tour (×{:.2})",
+            old_ms / new_ms.max(1e-9)
+        );
     }
 
     /// Mesure reproductible (ignorée) : requêtes de ciblage sur 500 mobs

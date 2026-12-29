@@ -39,3 +39,10015 @@
   `dauphin_moistness_gotfish_et_tresor_java_roundtrip`,
   `dauphin_etat_roundtrip_natif` verts.
 
+### Moteur IA/perf : grille spatiale `EntityView` dense CSR
+- **`entity/ai/entity_view.rs`** : `EntityGrid` stocke désormais les cases
+  16³ dans une grille **dense** compacte en CSR (`offsets` préfixes +
+  `entries`, sans hachage ni `Vec` par case) quand l'emprise reste sous
+  65 536 cases ; repli sur la table creuse à hachage rapide `ViewBuildHasher`
+  au-delà, et `overflow` pour les AABB non finies/démesurées. Ordre des
+  candidats (indices triés) et résultats strictement identiques.
+- **Mesure reproductible** (`bench_entity_grid_dense_vs_hash`, `#[ignore]`,
+  500 entités × 50 tours : construction + 200 requêtes) : table creuse
+  `HashMap<Vec>` 0,122 ms/tour → dense CSR 0,074 ms/tour, **gain ×1,66**.
+- **Tests** : `index_spatial_equivalent_au_balayage_complet`,
+  `index_spatial_repli_creux_et_overflow`,
+  `requetes_spatiales_reentrantes_et_tampon_reutilise` verts.
+
+### Moteur météo : cache de précipitation direct-mappé (`environment::precipitation_at`)
+- **`world/block/environment.rs`** : remplacement du `HashMap` SipHash
+  (clé 5 champs `(graine, dimension, x, y Vanilla, z)`, vidé à 8192 entrées)
+  par un cache **direct-mappé** de 4096 slots sans allocation, indexé par
+  `ChunkHasher` (recherche/écriture en `RefCell<Vec<Entry>>` réutilisée).
+  Mêmes résultats (aucun faux positif : test sur 4608 clés > capacité avec
+  collisions et relecture stable), aucune dépendance au vidage périodique.
+- **Mesure reproductible** (`bench_precipitation_cache_direct_mappe`,
+  `#[ignore]`, 2048 clés chaudes, 50 passes, meilleur de 3) :
+  `HashMap` SipHash 0,0419 ms/passe → direct-mappé 0,0118 ms/passe,
+  **gain ×3,54**.
+- **Tests** : `cache_precipitation_direct_mappe_sans_faux_positif`,
+  `precipitations_par_biome_pluie_neige_sec`,
+  `precipitation_et_glace_restreints_aux_chunks_ticking`,
+  `render::weather::tests::precipitation_par_biome` verts.
+
+### Gameplay/IA : golem de fer — `GolemRandomStrollInVillageGoal` et consentement des villageois
+- **`entity/villager.rs`** : `VillagerState` suit désormais
+  `MemoryModuleType.LAST_SLEPT` (posé par `startSleeping`), la mémoire
+  `GOLEM_DETECTED_RECENTLY` (600 ticks, `GolemSensor.golemDetected`) et la
+  sonde `GolemSensor` (cadence 200 ticks, boîte gonflée `(16, 16, 16)` autour
+  du villageois). Nouveaux `wants_to_spawn_golem()` fidèle
+  (`gameTime - LAST_SLEPT < 24000` et pas de golem détecté),
+  `mark_golem_detected()` et `tick_golem_sensor()`.
+- **`entity/ai/mod.rs` · `tables.rs`** : nouveau but `Goal::GolemRandomStroll`
+  (drapeau `MOVE`, sans `requiresUpdateEveryTick`), priorité 4 du golem de fer
+  (`IronGolem.registerGoals`, vitesse 0,6, intervalle 240 réduit = 120,
+  `checkNoActionTime = false`).
+- **`entity/mob.rs`** : portage fidèle de `GolemRandomStrollInVillageGoal.
+  getPosition` — deux tirages `nextFloat` ; `< 0,3` → `LandRandomPos.getPos
+  (10, 7)` ; sinon villageois consentant (`wantsToSpawnGolem`, AABB gonflée
+  de 32, tirage uniforme) et/ou POI occupé dans une section de village
+  (`SectionPos.cube ±2`, `sectionsToVillage == 0`, POI `Occupancy.IS_OCCUPIED`
+  à ≤ 8 en X/Z et distance 3D ≤ 64 autour du centre de section), dans l'ordre
+  `f < 0,7` villageois puis POI, sinon POI puis villageois, avec repli
+  `LandRandomPos(10, 7)`. Cibles `land_random_pos` / `land_random_pos_towards`
+  partagées avec `MoveBackToVillageGoal`. Écart documenté : ordre des POI
+  trié par position avant le tirage (itération HashMap Java non garantie).
+- **`entity/ai/entity_view.rs`** : `EntitySnapshot::wants_golem` expose
+  `wantsToSpawnGolem` aux buts du sélecteur.
+- **`app/mobs.rs`** : `tick_village_golems` utilise le consentement exact
+  (plus d'approximation « possède un lit »), met à jour la sonde
+  `GolemSensor` par villageois et marque `golemDetected` (600 ticks) pour
+  tous les villageois du `AABB.inflate(10)` après une apparition réussie.
+  Écart documenté : la sonde tourne dans la passe à 1 Hz de l'app au lieu du
+  tick du Brain.
+- **Tests** : `golem_randonne_dans_le_village_et_vers_les_villageois_consentants`,
+  `villageois_veut_un_golem_selon_sommeil_et_capteur`,
+  `village_golem_apparait_avec_cinq_villageois` (mis à jour avec
+  `last_slept`), suites `entity::ai` (35 verts), `golem` (31 verts),
+  `village` (112 verts).
+
+### Gameplay/IA : patrouille longue distance des raiders (`PatrollingMonster.LongDistancePatrolGoal`)
+- **`entity/ai/mod.rs` · `tables.rs`** : nouveau but `Goal::LongDistancePatrol`
+  (drapeau `MOVE`, pas de `requiresUpdateEveryTick`), priorité 4 de
+  `PatrollingMonster.registerGoals` ajoutée aux six raiders (pillager,
+  vindicator, evoker, illusionniste, sorcière, ravageur) avant
+  `RaiderMoveThroughVillage`.
+- **`entity/mob.rs`** : portage fidèle du but 1.20.1 — conditions `canUse`
+  (`patrolling`, sans cible ni monture, `patrol_target` défini, cooldown
+  `gameTime < cooldownUntil` écoulé), quand la navigation est terminée :
+  compagnons `canJoinPatrol` dans l'AABB gonflée de 16 (`EntitySnapshot::
+  can_join_patrol`, raider hors raid actif) ; sans compagnon
+  `patrolling = false` ; chef à ≤ 10 blocs du centre → `findPatrolTarget()`
+  (`±500`, deux `nextInt(1000)` X puis Z) ; sinon point tourné à 90° × 0,4
+  puis 10 blocs plus loin sur la hauteur `MOTION_BLOCKING_NO_LEAVES` ;
+  vitesses 0,7 (membre) et 0,595 (chef) ; échec de navigation → point
+  aléatoire ±8 et cooldown 200 ticks ; le chef transmet le point à ses
+  compagnons (`pending_patrol_target` appliqué par `app::mobs` après la
+  boucle). NBT `PatrolTarget`/`PatrolLeader`/`Patrolling` persistés pour les
+  raiders. Écart documenté : `isVehicle` approximé par `ravager_rider`.
+- **Tests** : `patrouille_longue_distance_priorite_et_drapeaux`,
+  `patrouille_longue_distance_but_et_compagnons`, `patrouille_nbt_aller_retour`,
+  `longue_patrouille_chef_recopie_la_cible_aux_compagnons`.
+
+
+### Gameplay/IA : zombies attaquent et détruisent les œufs de tortue (`ZombieAttackTurtleEggGoal`)
+- **`entity/ai/mod.rs` · `tables.rs`** : nouveau but `Goal::RemoveTurtleEgg`
+  (drapeaux `MOVE|JUMP`, `requiresUpdateEveryTick`), priorité 4 dans les
+  tables zombies (`Zombie`, `Husk`, `ZombieVillager`, `Drowned` et
+  `ZombifiedPiglin`, qui héritent tous de `Zombie.registerGoals`).
+- **`entity/mob.rs`** : portage fidèle de `RemoveBlockGoal` /
+  `ZombieAttackTurtleEggGoal` (1.20.1) — garde `mobGriefing`, délai
+  `reducedTickDelay(20)` après recherche, recherche `MoveToBlockGoal`
+  (portée 24, verticale 3, `findNearestBlock` en spirale), validation
+  `turtle_egg` avec deux blocs d'air au-dessus, suivi de cible et distance
+  acceptée 1,14, saut `yd = ±0,3`, 3 particules `ITEM` (`egg`, dispersion
+  0,08, vitesse 0,15) par tick, son `entity.zombie.destroy_egg` (0,5, pitch
+  `0,9 + rand·0,2`) tous les 6 ticks, retrait du bloc après 60 ticks avec
+  20 `POOF` et son `entity.turtle.egg_break` (0,7, même pitch), puis
+  `fallDistance = 1,0` à l'arrêt. Écarts documentés : le PRNG visuel est
+  celui du mob (les particules sont générées côté client dans Vanilla) et
+  les sons passent par `World::pending_block_sounds` (position du bloc).
+- **Tests** : `zombie_attaque_et_detruit_les_oeufs_de_tortue`,
+  `priorites_vanilla_par_mob` (priorité 4 des cinq espèces héritières),
+  `flags_et_requires_every_tick_vanilla` ; suites `entity::mob::tests`
+  (279 verts), `entity::ai` (34 verts).
+
+### Moteur IA/perf : grille spatiale des mobs dense CSR (au lieu de `HashMap` + `Vec` par case)
+- **`entity/mob.rs`** : `MobSpatialGrid` stocke les cases dans une grille
+  **dense** compacte en CSR (`offsets` préfixes + `entries` compactes, sans
+  hachage ni allocation par case) quand l'emprise de l'essaim reste sous
+  65 536 cases ; repli sur une table creuse à hachage rapide `ChunkHasher`
+  (ex-SipHash) au-delà, et balayage complet pour les AABB pathologiques ou
+  non finies. Ensemble de candidats et compteurs rigoureusement identiques
+  (tri des indices conservé dans les cellules, déduplication `seen`
+  inchangée). Grille vide gérée sans allocation massive.
+- **Mesure reproductible** (`bench_mob_spatial_grid_dense_vs_hash`,
+  `#[ignore]`, 512 vaches × 20 ticks, 512 requêtes par tick) :
+  SipHash + `Vec` 12,83 ms (0,64 ms/tick) → dense CSR 2,90 ms (0,14 ms/tick),
+  **gain ×4,43**, `candidats=18000` identiques.
+- **Tests** : `grille_spatiale_mobs_espaces_et_query_hors_borne`
+  (repli creux, grille vide, requête hors bornes),
+  `grille_cramming_identique_au_balayage_complet` (app) et benchmark
+  ignoré ci-dessus verts.
+
+### Gameplay/world : siège de village (`VillageSiege`) et zombies de siège
+- **`world/custom_spawners.rs`** : portage de `VillageSiege` (1.20.1) —
+  tirage 1/10 au minuit exact (`getTimeOfDay == 0.5`), mise en place autour
+  d'un joueur dans un village (`is_village_at`, hors biome
+  `#without_zombie_sieges`), 10 directions à 32 blocs, `WORLD_SURFACE`
+  (`world_surface_y` sur la colonne chargée) et 20 zombies tentés un toutes
+  les 2 ticks ; nouveau `VillageSiegeState`/`VillageSiegeInput`.
+- **`entity/spawn.rs`** : `finalize_event_zombie_spawn` réutilise
+  `finalize_natural_spawn` pour le `Zombie.finalizeSpawn(..., EVENT, ...)`
+  (bébé/jockey, casse-portes, équipement, Halloween, attributs) et renvoie
+  les compagnons éventuels (poule jockey).
+- **`app/mobs.rs` / `main.rs`** : `WorldsUi::village_siege` tické dans
+  `tick_custom_spawners` après `CatSpawner` (avant le marchand errant),
+  création du zombie à la position de siège avec lacet
+  `random.nextFloat() * 360°`.
+- **Tests** : `village_siege_gate_jour_nuit_et_minuit`,
+  `village_siege_mise_en_place_puis_zombies_toutes_les_deux_ticks`,
+  `siege_village_spawner_custom_zombies` ; suites `world::custom_spawners`
+  (7 verts) et `app::mobs` ciblée.
+
+### Rendu block entities : `BrushableBlockRenderer` (item des blocs suspects)
+- **`render/block_entity.rs`** : nouveau `BlockEntityKind::Brushable`/
+  instance et `push_brushable` — l'item en attente dépasse du sable/gravier
+  dès `dusted > 0` selon `BrushableBlockRenderer.translations` (`(0.5, 0,
+  0.5)` décalé de `dusted/10 × 0.75` vers la face), puis `Ry(75°)`,
+  `Ry(11° + 90° si est/ouest)`, `S(0.5)` et `display.fixed` ; deux quads
+  recto/verso à l'icône d'atlas.
+- **`app/frame.rs`** : émission de la donnée `Brushable` depuis
+  `BlockEntity::Brushable` (propriété `dusted`, `hit_direction`), avec la
+  lumière du bloc voisin dans la direction brossée
+  (`getLightColor(..., pos.relative(direction))`) ; aucune géométrie si
+  `dusted == 0` ou item vide.
+- **Tests** : `brushable_dessine_l_item_selon_dusted_et_direction`,
+  `brushable_render_data_expose_item_dusted_et_direction` ; suites
+  `render::block_entity` (41 verts) et `app::frame` (15 verts).
+
+### Moteur worldgen : résolution indexée des carvers et tags de biomes sans allocation
+- **`world/gen/carver.rs` / `world/gen/chunk_gen.rs`** : `CarverRegistry`
+  stocke les carvers dans un `Vec` avec index `by_name` (`ChunkHasher`) ;
+  `OverworldGenerator::carver_lists` est résolu en **index de carver** au
+  chargement et `apply_carvers` n'effectue plus de recherche
+  `HashMap<String, _>` SipHash par biome des 17×17 chunks voisins (accès direct
+  `get_by_index`). API conservée `get(nom)`, nouveaux `index_of` et
+  `get_by_index`. Benchmark reproductible
+  `bench_carver_lookup_name_vs_index` : 1 156 000 résolutions 24,06 ms → 0,07 ms
+  (×343).
+- **`world/gen/structure/mod.rs`** : `BiomeTags::get` n'alloue plus de clé
+  (`&str` emprunté quand le préfixe `minecraft:` est présent, ce qui couvre tous
+  les appels internes `blocking_biome`/filtres de placement) et passe sur une
+  table `ChunkHasher` ; `by_short`/`set_by_short` également en `ChunkHasher`.
+  Benchmark reproductible `bench_biome_tags_lookup` : 500 000 lectures
+  37,95 ms → 26,54 ms (×1,43).
+- **`world/gen/noise_chunk.rs`** : le mémoïsateur de nœuds du graphe de densité
+  (`ChunkWrapVisitor::memo`) passe à `ChunkHasher` ; **`world/chunk.rs`** :
+  `biome_overrides` (`/fillbiome`) passe à `StateHasher` ; **`world/block/fire.rs`** :
+  la table de combustibilité (`igniteOdds`/`burnOdds`) est densifiée en `Vec`
+  indexé par ID de bloc au lieu d'un `HashMap` SipHash consulté à chaque
+  voisin.
+- **Tests** : `biome_tags_get_sans_allocation_et_prefixes`,
+  `carver_registry_index_et_get_par_nom`, sujets `world::gen::carver::tests`
+  et `world::gen::structure::tests`.
+
+### Gameplay/UI : `reducedDebugInfo` fidèle (`showOnlyReducedInfo`)
+- **`app/mod.rs`** : `App::show_only_reduced_info()` = gamerule
+  `reducedDebugInfo` OU option client `options.reducedDebugInfo`
+  (`Minecraft.showOnlyReducedInfo` ; en solo le drapeau du joueur reflète la
+  gamerule, mise à jour par le callback `GameRules.RULE_REDUCEDDEBUGINFO`).
+- **`ui/hud.rs` / `app/gui.rs`** : colonne F3 réduite exacte de
+  `DebugScreenOverlay.getGameInformation` (`Chunk-relative: %d %d %d` sur
+  `blockPos & 15`, sans coordonnées/biome/difficulté) et colonne système sans
+  `Targeted Block` (`showOnlyReducedInfo` court-circuite la collecte de la
+  cible).
+- **`app/frame.rs`** : `EntityRenderDispatcher.render` et
+  `DebugRenderer.render` masquent hitboxes (F3+B) et bordures de chunks (F3+G)
+  quand `showOnlyReducedInfo()` est vrai, les bascules restant mémorisées.
+  Écart documenté (`render/debug.rs`) : la croix de débogage 3D axis-aligned de
+  `Gui.renderCrosshair` n'est pas portée.
+- **Tests** : `reduced_debug_info_gamerule_ou_option`,
+  `colonne_debug_reduite_vanilla` ; suites `ui::hud::tests` et `app::tests`.
+
+
+### Moteur : grille de bits dense du `DiscreteVoxelShape`, hachage rapide POI/BFS
+- **`world/gen/shape_update.rs`** : `DiscreteVoxelShape` remplace son
+  `HashSet<(i32, i32, i32)>` par une grille de bits dense (`Vec<u64>`,
+  index local `(x·sy + y)·sz + z`) — `is_full` est un test de bit O(1) sans
+  hachage, utilisé pour chaque voxel/face de `for_all_faces`
+  (`StructureTemplate.updateShapeAtEdge` / `updateFromNeighbourShapes`).
+  Benchmark reproductible `bench_discrete_voxel_shape` : 16³ creux ×200
+  `HashSet` 58,97 ms → bitset dense 6,48 ms (×9,10), même nombre de faces.
+- **`world/poi.rs`** : `PoiManager` passe ses cartes `records`/`chunks` et son
+  ensemble de positions par chunk à `ChunkHasher` (`BuildHasherDefault`) ;
+  benchmark `bench_poi_hachage_rapide` : 20 000 POI
+  add/reserve/remove 4,10 ms → 2,08 ms (×1,97).
+- **`world/block/sponge.rs`** et **`world/block/leaves.rs`** : ensembles
+  `visited` des parcours en largeur passés à `PosSet` (`ChunkHasher`) ;
+  **`world/block/portal.rs`** : suppression du `HashSet` `seen` inutile dans
+  `find_closest_portal` (les clés `(tcx+dcx, tcz+dcz)` sont uniques).
+- **Tests** : suites `world::poi::tests` (9 verts), `world::gen::shape_update::tests`
+  (8 verts), `world::block::sponge::tests` (9 verts), `world::block::leaves::tests`
+  (8 verts), `world::block::portal::tests` (17 verts) et benchmarks ignorés
+  ci-dessus verts.
+
+### Gameplay/audio : chute d'enclume fidèle (`AnvilBlock.falling`/`onLand`/`onBrokenAfterFall`)
+- **`entity/falling_block.rs`** : les enclumes (`anvil`/`chipped_anvil`/
+  `damaged_anvil`, `is_anvil_block`) reçoivent `setHurtsEntities(2.0F, 40)`
+  au départ de la chute (`AnvilBlock.falling`, comme Vanilla), blessent donc
+  les entités de leur AABB à l'atterrissage ; nouveaux
+  `anvil_degrades_on_impact` (`0.05 + i × 0.05` avec `i = ceil(fallDistance −
+  1)`) et `apply_anvil_damage` (`AnvilBlock.damage` : `anvil` →
+  `chipped_anvil` → `damaged_anvil` en conservant `facing`, puis
+  `cancel_drop` sur `damaged_anvil` sans modifier `block_state`).
+- **`app/gameplay.rs`** : `update_falling_blocks` consomme le PRNG de jeu
+  pour l'usure à l'impact (tirage seulement si dégâts > 0, comme le
+  court-circuit Java), distingue l'anclume détruite (`AnvilBlock.damage` →
+  `cancelDrop`) des blocs suspects et joue `levelEvent 1031`
+  (`SoundEvent::AnvilLand`, volume 0,3) à la pose ou `levelEvent 1029`
+  (`SoundEvent::AnvilDestroy`, volume 1,0) à la casse/destruction.
+- **Tests** : `anvil_falling_hurts_degrades_keeps_facing_and_breaks_cancel_drop`
+  et `anvil_falling_hurts_entities_and_degraded_breaks_without_drop` (dégâts
+  joueur/mob, pose sans usure, destruction d'une `damaged_anvil` sans item) ;
+  suites `entity::falling_block` (13 verts) et ciblée `app::gameplay`
+  (1 vert).
+
+### Moteur block entities : tables globales de tick/rendu à hachage rapide
+- **`world/block_entity/{skull,beehive,spawner,ender_chest,pending_loot}.rs`** :
+  les cartes globales indexées par position (`animations` des têtes de
+  dragon/piglin, `hives` des ruches, `client_spins` des générateurs,
+  `lid_table` des coffres de l'End, `pending` du butin en attente) passent de
+  `HashMap` SipHash par défaut à `ChunkHasher` (`PosMap` pour les clés tuple,
+  `HivesMap` pour la clé `feature::Pos`) — mêmes entrées, même comportement,
+  hachage déterministe sans SipHash sur les consultations par tick/frame.
+  Benchmark reproductible existant :
+  `bench_carte_travail_tick_hachage` ; suites `world::block_entity::` ciblées.
+
+### Gameplay/rendu : baguette de débogage (`DebugStickItem`)
+- **`world/block/registry.rs`** : nouveaux helpers fidèles `block_properties`,
+  `relative_block_property` (`Util.findNextInIterable`/`findPreviousInIterable`,
+  sélection de la première propriété suivante ou de la dernière précédente
+  quand aucune n'est choisie) et `cycle_state_property` (`BlockState.cycle` :
+  rotation de la valeur dans l'ordre `blocks.json`/`getPossibleValues`, booléen
+  `true`/`false`, énumérations et entiers croissants).
+- **`minecraft_data/item_meta.rs`** : `DebugProperty` (compound bloc →
+  propriété) porté par `ItemMeta::debug_properties` et
+  `debug_property`/`set_debug_property`, sérialisé/relu sans perte et préservé
+  par la meule ; `is_empty`/`to_nbt_preserving` cohérents.
+- **`app/gameplay.rs`** : `DebugStickItem.handleInteraction` porté —
+  clic gauche (`canAttackBlock`) sélectionne la propriété suivante/précédente
+  dans l'action bar (`item.minecraft.debug_stick.select`) et bloque toujours la
+  casse du bloc ; clic droit (`useOn`, après PASS du bloc) fait tourner la
+  propriété sélectionnée ou la première (`item.minecraft.debug_stick.update`),
+  en arrière si accroupi, écrit l'état sans notification de voisinage (drapeaux
+  18) et remaillle ; bloc sans propriétés → message `empty` ; capacité game
+  master approchée par le créatif (échelle solo sans niveau de permission,
+  même règle que les blocs de commande/jigsaw).
+- **`render/entity/glint.rs`** : `debug_stick` ajouté aux items toujours
+  refletés (`DebugStickItem.isFoil` = vrai).
+- **Tests** : `debug_property_baguette_ecrite_lue_et_preservee` (NBT,
+  normalisation de clé, retrait) et
+  `baguette_de_debogage_selection_cycle_et_messages_vanilla` (cycle avant/arrière,
+  sélection clic gauche, bloc non cassé, refus en survie, message `empty`) ;
+  suites `item_meta::tests` (37 verts), `block::registry::tests` (7 verts),
+  `render::entity::glint::tests` (6 verts).
+
+### Gameplay/UI : interactions et montabilité des wagonnets fidèles
+- **`app/mobs.rs` / `app/gameplay.rs`** : `board_nearest_vehicle` ne monte plus
+  que les wagonnets `Rideable` (les wagonnets coffre/entonnoir/fourneau/TNT/
+  générateur/bloc de commande ne se montent pas, comme
+  `Minecart.interact`/`AbstractMinecart.interact` 1.20.1) ; nouveau
+  `interact_nearest_container_minecart` (`AbstractMinecartContainer.interact`/
+  `MinecartChest.interact`) qui ouvre directement `ChestMenu` (27 slots) ou
+  `HopperMenu` (5 slots) sans monter, avec `GameEvent.CONTAINER_OPEN` pour le
+  wagonnet-coffre ; nouveau `interact_nearest_command_block_minecart`
+  (`BaseCommandBlock.usedBy`, créatif/op) qui ouvre
+  `MinecartCommandBlockEditScreen` (sinon PASS).
+- **`app/containers.rs` / `ui/screens/command_block.rs`** :
+  `open_minecart_container` extrait du menu de monture, nouvel éditeur de
+  wagonnet (`open_minecart_editor` : `getPreviousY() = 150`, sans boutons de
+  mode/conditional/autoexec) dont `Done` applique commande + `TrackOutput` au
+  `BaseCommandBlock` du wagonnet (reset `successCount`, effacement de
+  `LastOutput` si décoché).
+- **Tests** : `minecart_interactions_menu_edition_et_montabilite_fideles`
+  (menu coffre/entonnoir via clic droit, pas de montée, éditeur créatif
+  seulement, types non montables) ; suites `app::mobs::tests` ciblées.
+
+### Commandes : `/data entity` sur les mobs vivants
+- **`command/commands.rs`** : `data_entity_access` résout un sélecteur unique
+  (`EntityArgument.getEntity` : joueur ou mob vivant) ; `mob_data_nbt` expose
+  le NBT `Entity.saveWithoutId` d'un mob (réutilise `mob_entity_nbt`/
+  `new_mob_nbt` et complète `Fire`, `Air`, `PortalCooldown`, `Invulnerable`,
+  `NoGravity`, `ActiveEffects`). `/data get entity`, `/data merge|modify|remove
+  entity` et `/execute if data entity` fonctionnent sur les mobs ;
+  `apply_mob_data_nbt` (`EntityDataAccessor.setData`) relit les champs communs,
+  variantes/équipement/attributs/effets, position/rotation/motion, santé et
+  restaure l'UUID d'origine ; le NBT brut Java du mob est mis à jour pour
+  préserver les champs inconnus. Le joueur reste en lecture seule
+  (`commands.data.entity.invalid`).
+- **`/execute store … entity`** et **`/tellraw` `nbt` `entity`** acceptent
+  désormais les mobs (même sérialiseur).
+- **Tests** : `data_entity_mob_get_merge_modify_remove_et_joueur_refuse`
+  (lecture complète, `if data`, merge/modify/remove, source storage, refus
+  joueur, sélecteur multiple, tellraw nbt mob) ; suites `data_` (46 verts) et
+  `tellraw` (1 vert).
+
+### Gameplay/audio : usure et sons d'enclume fidèles (`AnvilMenu.onTake` / `AnvilBlock.damage`)
+- **`container/anvil.rs`** : constantes/transitions Vanilla
+  `ANVIL_DEGRADE_CHANCE` (0,12), `AnvilDamage` et `damage_anvil`
+  (`anvil` → `chipped_anvil` → `damaged_anvil` → détruit, `NotAnvil` sinon).
+- **`app/containers.rs`** : à la prise effective d'un résultat d'enclume
+  (`finish_container_action`), hors créatif, tirage de 12 % ; en cas d'usure
+  le bloc est remplacé en conservant `facing` ou détruit en air (puis
+  remaillage demandé), et le son de niveau 1030 (`block.anvil.use`) ou 1029
+  (`block.anvil.destroy`) est joué au centre du bloc, comme
+  `LevelRenderer` 1.20.1.
+- **`audio/footsteps.rs`** : nouveaux `SoundEvent::AnvilUse`,
+  `SoundEvent::AnvilDestroy` et `SoundEvent::AnvilLand` (réservé au futur
+  câblage de la chute ; volume 1,0 / 1,0 / 0,3, pitch 0,9..1,0, fichiers
+  `random/anvil_use`, `random/anvil_break`, `random/anvil_land`).
+- **Tests** : `usure_de_l_enclume_et_transitions_vanilla`,
+  `enclume_s_use_et_se_detruit_a_la_prise_hors_creatif` (usure en chaîne avec
+  `facing` conservé, destruction, absence d'usure en créatif) ; suites
+  `container::anvil::tests` (14 verts), `audio::footsteps::tests` (29 verts)
+  et `audio::` (87 verts).
+
+### Gameplay : enclume fidèle (`AnvilMenu.createResult` / `onTake`)
+- **`container/anvil.rs`** : réécriture de `compute` selon `AnvilMenu.java`
+  1.20.1 :
+  · application d'un **livre enchanté** sur tout item (compatibilité
+    `canEnchant` sauf créatif/livre, choix du niveau, plafond, coût de rareté
+    `/2` pour un livre, coût d'incompatibilité +1 par conflit, refus si aucun
+    enchantement n'est applicable) ;
+  · fusion des enchantements à coût exact `poids × nouveau niveau` (et
+    `i = 40` si pile > 1), durabilité combinée `+12 %` avec coût `+2` ;
+  · réparation avec matériau : boucle Vanilla consommant plusieurs
+    exemplaires (`repairItemCountCost`), couverture complète des outils
+    (`TieredItem`), armures (`ArmorMaterial`), élytre et bouclier ;
+  · renommage : retrait d'un nom personnalisé sur champ vide, refus au-delà
+    de 50 caractères, coût d'un renommage seul plafonné à 39 et pénalité
+    `RepairCost` non augmentée ; `AnvilState::take` vide la gauche et ne
+    consomme à droite que les matériaux utilisés, en préservant les autres
+    champs `ItemMeta` du résultat (`display_color`, carte, etc.).
+- **Tests** : `livre_enchanté_applique_ses_enchantements_avec_cout_divise`,
+  `livre_enchanté_incompatibilités_et_penalites`,
+  `renommage_seul_est_plafonne_a_39_et_vide_retire_le_nom`,
+  `take_laisse_les_materiaux_non_consumes_et_preserve_les_champs_meta` ;
+  mise à jour des coûts Vanilla (`combining_same_items…`,
+  `anvil_repair_rename_combine_and_cost`) ; suites `container::anvil::tests`
+  (13 verts), tests `anvil` (25 verts) et
+  `minecraft_data::item_meta::tests` (36 verts).
+
+### Gameplay/NBT : livres enchantés `StoredEnchantments` fidèles
+- **`minecraft_data/item_meta.rs`** : `ItemMeta::from_nbt` lit désormais
+  `StoredEnchantments` (livres enchantés) en plus d'`Enchantments`, avec la
+  même liste unifiée côté moteur ; un livre importé de Java conserve donc ses
+  enchantements (affichage, enchantements, enclume).
+  `write_to_nbt` conserve la clé `StoredEnchantments` déjà présente dans le
+  tag (livre importé) au lieu de la réécrire en `Enchantments`, et vide les
+  deux clés quand la liste est vidée. Nouvelle API
+  `write_to_nbt_for_item`/`to_nbt_for_item` (`EnchantedBookItem` →
+  `StoredEnchantments`, autres items → `Enchantments`), utilisée par
+  l'export Java (`app::java_import::write_item_meta`), les piles de troc
+  (`trades::item_stack_to_nbt_with_meta`) et les `BlockEntityTag.Items` /
+  `RecordItem` imbriqués (`..`).
+- **Tests** : `livre_enchanté_stored_enchantments_lu_ecrit_et_preserve`
+  (lecture, conservation de la clé, forçage par type d'item, effacement) ;
+  `write_item_meta_livre_enchanté_stored_enchantments` (export Java livre vs
+  épée) ; suite `minecraft_data::item_meta::tests` (36 verts) et
+  `minecraft_data::trades::tests` (24 verts).
+
+### Gameplay hurleurs sculk : `WardenSpawnTracker` par joueur et commande dédiée
+- **`world/block_entity/sculk_shrieker.rs`** : le tracker d'avertissement
+  (`ticks_since_last_warning`, `warning_level`, `cooldown_ticks`, cooldown
+  200 ticks, décroissance après 12000 ticks) n'est plus porté par chaque
+  hurleur mais par le joueur local (`World::warden_tracker`), comme
+  `ServerPlayer.getWardenSpawnTracker()` en 1.20.1 : plusieurs hurleurs
+  partagent désormais le même niveau (1 → 2 → 3 → 4), le même cooldown et
+  invoquent le Warden ensemble. `tryWarn` vérifie le joueur vivant non
+  spectateur publié par l'app (`World::warden_player_position`/`alive`/
+  `spectator`) et `hasNearbyWarden` ; `tick_world` avance le tracker **une
+  fois par tick du monde** (et non une fois par hurleur). Le block entity
+  persiste uniquement `warning_level` + `shrieking_ticks` (les anciennes clés
+  natives sont ignorées à la lecture).
+- **Persistance/import-export** : `player.json` (`PlayerSave::
+  warden_spawn_tracker`), NBT Java `warden_spawn_tracker`
+  (`WardenSpawnTracker.CODEC` ; `PlayerEdit::warden_spawn_tracker` dans
+  `tools/mc-anvil`) avec aller-retour testé ; le `World` reste la source
+  d'état unique côté simulation (`App` la synchronise au chargement/save).
+- **Commande** `/warden_spawn_tracker clear | set <warning_level 0..4>`
+  (`WardenSpawnTrackerCommand`) : messages Vanilla, bornes Brigadier et
+  synchronisation immédiate avec le `World`.
+- **Tests** : `deux_hurleurs_partagent_le_tracker_du_joueur`,
+  `try_warn_exige_un_joueur_vivant_non_spectateur`,
+  `tick_world_avance_le_tracker_une_fois_par_tick`,
+  `warden_tracker_nbt_java_aller_retour`,
+  `warden_spawn_tracker_clear_set_et_bornes`,
+  `warden_spawn_tracker_java_import_export`,
+  `patch_player_warden_spawn_tracker_tag`, cycle `player.json` et suite
+  `world::block_entity::sculk_shrieker::tests` (18 verts).
+
+### Moteur/gameplay : `InhabitedTime` des chunks et difficulté locale fidèle
+- **`world/chunk.rs` / `world/tick.rs`** : ajout du champ
+  `Chunk::inhabited_time` (`ChunkAccess.get/set/incrementInhabitedTime`,
+  importé via `set_java_data` depuis le NBT Java `InhabitedTime`). À chaque
+  tick du monde, `ServerChunkCache.tickChunks` est reproduit : +1 pour chaque
+  chunk chargé dont le centre est à moins de 128 blocs du joueur
+  (`ChunkMap.playerIsCloseEnoughForSpawning`, spectateurs exclus). Accès
+  `World::inhabited_time_at` / `set_inhabited_time_at` ; export Anvil
+  `InhabitedTime` réel au lieu de 0.
+- **Difficulté locale (`DifficultyInstance`)** : `World::tick` incrémente
+  l'`InhabitedTime`, consommé par la taille des slimes, l'armure/armes/
+  enchantements des zombies et squelettes, les effets d'araignée
+  (`entity::spawn::finalize_natural_spawn`), `PatrolSpawner`,
+  `PhantomSpawner`, les pièges à squelettes/éclairs (`app::mobs`) et la ligne
+  F3 de difficulté locale (`app::gui`), au lieu de `inhabited_time = 0`.
+- **Stabilité/stack** : `LocalPlayerState` et les tampons de tick par chunk
+  sont encadrés (`Box`) dans `World` (`TickScratch`) pour ne pas gonfler les
+  frames de pile des tests ; le test multi-cas
+  `traite_vache_mooshroom_et_bol` encadre ses `App` (`Box`) afin de rester
+  sous la pile par défaut des threads de test (2 Mio).
+- **Tests** : `inhabited_time_incremente_les_chunks_proches_du_joueur`,
+  `inhabited_time_java_import_export` ; suites `world::tick::tests` (24
+  verts, 4 ignorés), `world::custom_spawners::tests` (5 verts),
+  `entity::spawn::tests` (37 verts) et
+  `app::mobs::tests::traite_vache_mooshroom_et_bol`.
+
+### Moteur block entities : index par type dense et cartes de tick à hachage rapide
+- **`world/block_entity/mod.rs`** : le registre remplace son
+  `HashMap<BlockEntityKind, PosSet>` par un vecteur dense indexé par
+  `BlockEntityKind::index()`/`from_index()` (`COUNT` = 27) ; `insert`,
+  `remove`, `forget_kind`, `positions_of` et `tick_filtered` n'ont plus de
+  hachage SipHash sur le type et parcourent les types dans un ordre
+  déterministe. La carte `entries`/`versions` de la copie hors verrou de
+  `tick_filtered` (reconstruite à chaque tick) passe en `PosMap` (`ChunkHasher`)
+  ainsi que les cartes de voisinage de `BlockEntity::tick*` et de
+  `hopper::HopperState::tick*` (`neighbors: &mut PosMap<BlockEntity>`).
+- **Mesure reproductible** (`#[ignore]`) :
+  `bench_carte_travail_tick_hachage` (200 000 recherches sur 64 positions) :
+  **SipHash 3,30 ms → ChunkHasher 0,93 ms (×3,54)**.
+- **Tests** : `index_dense_des_types_et_positions` (aller-retour
+  `index`/`from_index`, noms uniques, changement de type et retrait) ; suites
+  `world::block_entity::tests` (46 verts, 7 ignorés),
+  `world::block_entity::hopper::tests` (25 verts) et
+  `app::shulker_ender_tests::shulker_hopper_et_distributeur`.
+
+### Moteur rendu/mesher : caches de variantes/modèles et lots d'entités sans hachage SipHash
+- **`world/mesher/models.rs`** : `VARIANTS` (clé `(bloc, état)`), `MODELS`
+  (nom de modèle) et le cache worker `THREAD_VARIANTS` passent en tables à
+  `ChunkHasher` (`VariantMap`/`ModelMap`), consultées pour chaque bloc non
+  cubique maillé et chaque variante d'état résolue.
+- **`render/entity/mod.rs`** : les index `lookup_opaque`/`lookup_atlas` de
+  `EntityBatchScratch` (chemin `String` par couche, à chaque frame) passent en
+  `FastStringMap` ; `batch_entity_layers` regroupe les couches par texture
+  avec une recherche linéaire sur les lots uniques (1 à 4 par entité) au lieu
+  d'un `HashMap` SipHash avec deux clones de `String` par couche.
+- **Mesures reproductibles** (`#[ignore]`) :
+  · `bench_cache_variantes_hachage_rapide` (200 000 recherches sur 64 clés) :
+    **SipHash 2,29 ms → ChunkHasher 0,77 ms (×2,96)** ;
+  · `bench_groupement_couches_entites` (300 couches / 12 textures) :
+    **SipHash 0,070 ms → linéaire 0,049 ms (×1,45)**.
+- **Tests** : `caches_modeles_hachage_rapide_equivalents`,
+  `groupement_couches_entites_ordre_et_contenu` ; suites
+  `world::mesher::models::` (25 verts, 3 ignorés) et
+  `render::entity::tests` (27 verts, 2 ignorés).
+
+### Moteur worldgen/features : caches de biomes, feuillages et templates à hachage rapide
+- **`world/gen/feature/mod.rs`** : `WorldGenRegion::biome_cache` (clé
+  `(qx, qy, qz)`, relue à chaque `BiomeFilter` et à chaque pose de feature)
+  passe en `PosMap` (`ChunkHasher`) ; les tables `global_index`, `placed_all`,
+  `configured_all` et les caches du `ConfiguredLoader` (`cache`,
+  `placed_cache`) ainsi que `feature_index` passent en `FastStringMap`
+  (`ChunkHasher`).
+- **`world/gen/feature/tree.rs`** : les ensembles de positions du feuillage
+  (`leaf_set`) et les deux ensembles du BFS `updateLeaves` (`shape`,
+  `scheduled`) passent en `PosSet` à `ChunkHasher` — consultés pour chaque
+  feuille et chaque pas de propagation de distance d'un arbre.
+- **`world/gen/structure/template.rs`** : le dépôt des templates
+  (`template_repository`, lu à chaque placement de pièce) et la file des block
+  entities de structure (`pending_block_entities`, clé
+  `(dimension, graine, position)`) passent en tables à `ChunkHasher`.
+- **Mesure reproductible** (`#[ignore]`) :
+  `bench_biome_quart_cache_hachage` (200 000 recherches sur 64 clés) :
+  **SipHash 3,29 ms → ChunkHasher 0,88 ms (×3,76)**.
+- **Tests** : `caches_hachage_rapide_equivalents` ; suites
+  `world::gen::feature::` (8 verts, 1 ignoré) et
+  `world::gen::structure::template::` (11 verts).
+
+### Moteur worldgen/structures : caches chauds des générateurs et structures à hachage rapide
+- **`world/gen/chunk_gen.rs`** : `structure_flags`, `fixed_biomes`,
+  `world_presets`, `gradient_randoms`, le cache des starts
+  (`structure_cache`) et celui des templates NBT (`templates`) passent de
+  SipHash par défaut à `ChunkHasher` (`BuildHasherDefault`) ; leurs clés
+  (dimension/graine, `(set, chunk)`, nom de règle/template) sont consultées à
+  chaque génération de chunk et de structure.
+- **`world/gen/mod.rs`** : cache thread-local `WORLDGEN` des générateurs
+  (`WorldGenKey` → `Rc<OverworldGenerator>`) en `ChunkHasher`.
+- **`world/gen/noise_chunk.rs`** : cache `PreliminarySurface`
+  (`(x, z)` quart → hauteur préliminaire) en `ChunkHasher`.
+- **`world/gen/structure/manager.rs`** : cache des hauteurs de structures
+  (`(HeightmapKind, x, z)`, consulté des centaines de fois par pièce pour les
+  mineshafts et décorations) en `ChunkHasher`.
+- **`world/gen/structure/mod.rs`**, **`world/gen/structure/jigsaw.rs`**,
+  **`world/gen/biome.rs`** : caches des rings de stronghold, pools/templates/
+  boîtes jigsaw et index des biomes par clé en `ChunkHasher`.
+- **Mesure reproductible** (`#[ignore]`) :
+  `bench_structure_height_cache_hachage` (200 000 recherches sur 64 clés) :
+  **SipHash 3,23 ms → ChunkHasher 0,89 ms (×3,65)**.
+- **Tests** : `village_start_expose_centre_et_villageois`,
+  `cell_cache_indexing_matches_java`,
+  `interpolator_corners_match_raw_router_bit_for_bit`,
+  `fixed_biome_source_matches_vanilla_overrides`, suites
+  `world::gen::structure::jigsaw::tests` (2 verts) et
+  `world::gen::tests_presets::` (4 verts).
+
+### Moteur worldgen/météo : caches de colonnes de biomes, précipitations et hauteurs à hachage rapide
+- **`world/gen/chunk_gen.rs`** : la table partagée `biome_column_cache`
+  (clé `(Dimension, graine, WorldPreset, source, quart_x, quart_z)`), relue
+  par chaque colonne de la région 3×3 des neuf passes de décoration, passe de
+  SipHash par défaut à `ChunkHasher` (`BuildHasherDefault`) sans changer le
+  contenu des colonnes ni l'isolation par graine/preset/dimension.
+- **`render/weather.rs`** : `precip_cache` et `height_cache` (clé `(x, z)`,
+  consultées pour chaque colonne de pluie/neige à chaque reconstruction) et
+  **`render/overlay.rs`** : `head_block_cache` (`bloc → icône de particule`
+  du rendu dans la tête) passent en `ChunkHasher`.
+- **Mesure reproductible** (`#[ignore]`) :
+  `bench_biome_column_cache_hachage` (200 000 recherches sur 64 clés) :
+  **SipHash 6,40 ms → ChunkHasher 2,29 ms (×2,79)**.
+- **Tests** : `biome_column_cache_is_isolated_per_seed_and_dimension`,
+  `biome_caches_are_isolated_per_world_preset` et suites
+  `world::gen::tests_presets::` (4 verts), `render::weather::tests` (20 verts,
+  1 ignoré), `world::gen::tests_golden::biome_column_cache*`.
+
+### Moteur rendu : caches d'icônes d'items et de transforms d'équipement en TLS direct-mapped
+- **`render/item_atlas.rs`** : `icon_model` (icône isométrique d'un bloc,
+  résolue pour chaque case GUI/hotbar) et `item_icon_layers` (couches
+  `layer0..layer4` teintées) gagnent un cache thread-local direct-mapped
+  (64/128 créneaux, mélange multiplicatif 32 bits) devant le cache global,
+  lui-même passé en `ChunkHasher` ; les succès négatifs (modèle plat) sont
+  mémorisés dans le TLS comme dans le global, et l'`Arc` est cloné hors de tout
+  verrou.
+- **`render/entity/equipment.rs`** : `item_hand_transforms` (transforms
+  `thirdperson_*`, appelés par bras et par entité à chaque frame) passe en TLS
+  direct-mapped 64 créneaux + table globale `ChunkHasher` ;
+  `item_model_display_transform` n'alloue plus de clé `(String, String, bool)`
+  par appel grâce à un TLS 128 créneaux qui compare le modèle par chaîne
+  empruntée et le contexte par identifiant compact (`thirdperson`/`firstperson`/
+  `fixed`), avec repli sur la table globale à hachage rapide.
+- **Mesures reproductibles** (`#[ignore]`, 200 000 recherches cyclées sur
+  16 items) :
+  · `bench_caches_icones_items_tls` : icônes de blocs **5,99 ms → 2,93 ms
+    (×2,04)**, couches d'items **4,99 ms → 2,04 ms (×2,44)** ;
+  · `bench_caches_transforms_items_tls` : transforms de main **3,89 ms →
+    2,57 ms (×1,51)**, transforms `display` avec allocation de clé **14,80 ms
+    → 3,72 ms (×3,98)**.
+- **Tests** : `caches_tls_icones_et_couches_identiques`,
+  `caches_tls_transforms_items_et_mains` ; suites `render::item_atlas::` (25
+  verts, 1 ignoré) et `render::entity::equipment::` (18 verts, 1 ignoré).
+
+### Gameplay : œufs de spawn nommés et interaction avec les générateurs
+- **`app/gameplay.rs`** : `use_spawn_egg` reproduit `SpawnEggItem.useOnBlock`
+  sur deux points manquants :
+  · clic sur un bloc `spawner` : `SpawnerBlockEntity.setEntityId` remplace
+    l'entité générée via `spawner::set_entity` (entité du block entity
+    persistée), émet `GameEvent.BLOCK_CHANGE` et consomme l'œuf sans créer de
+    mob (branche Vanilla sans test `instabuild`) ;
+  · `EntityType.appendCustomNameConfig` : le nom personnalisé de l'œuf
+    (`display.Name`, `ItemMeta::custom_name`) est appliqué au mob après
+    `finalizeSpawn` via `Mob::set_custom_name` (règle `Johnny` du vindicator
+    comprise). Le relâchement d'un seau de mob utilise aussi
+    `Mob::set_custom_name` plutôt qu'une écriture directe du champ.
+- **Écart documenté** dans l'en-tête de `use_spawn_egg` : `getType(tag)` /
+  `EntityTag.id` (surtype d'œuf) et `updateCustomEntityTag(EntityTag)` ne
+  sont pas modélisés (`ItemMeta` ne conserve pas l'`EntityTag` brut d'un œuf).
+- **Tests** : `oeuf_de_spawn_nom_et_spawner` (nom personnalisé, `Johnny`,
+  remplacement d'entité de spawner, consommation, aucun mob créé) ; suites
+  `oeuf_de_spawn*` (2 verts), `world::block_entity::spawner::` (11 verts) et
+  `seau_de_mob*` (2 verts).
+
+### Moteur rendu : tables de textures, glyphes et caches d'items à hachage rapide
+- **`render/atlas_dynamic.rs`** : nouveaux alias `FastStringMap<V>`, `UvMap`
+  et `AtlasEntryMap` (`HashMap` à `ChunkHasher`, style FxHash) ; les entrées de
+  l'atlas dynamique (`entries`), l'atlas de textures du mesher
+  (`world/mesher/atlas.rs`), les régions du GUI (`GuiRenderer::regions`), les
+  régions d'overlay (`OverlayRenderer::regions`), le cache de bind groups
+  d'entités (`Renderer::entity_texture_cache`) et les tables UV des block
+  entities/décorations (`render/block_entity.rs`,
+  `render/entity/decoration.rs`) quittent le SipHash par défaut, consulté par
+  nom à chaque frame.
+- **`render/gui/text.rs`** : la table des glyphes de la police bitmap
+  (`GlyphMap`, `char → FontGlyph`) passe en `ChunkHasher` ; lookup par
+  caractère au rendu du texte GUI/panneaux.
+- **`render/models.rs`** : `item_faces` et `icon_faces` ajoutent un cache
+  thread-local direct-mapped (64/128 créneaux) devant le cache global
+  (désormais à hachage rapide), supprimant verrou et hachage par item rendu.
+- **Mesure reproductible** (`#[ignore]`) :
+  `bench_caches_faces_items_tls` (200 000 recherches cyclées sur 16 blocs,
+  verrou global + SipHash contre TLS) : **5,80 ms → 2,92 ms (×1,99)**.
+- **Tests** : `caches_tls_faces_items_et_icones_identiques` (même `Arc`,
+  évictions TLS et teintes distinctes) ; suites `render::` (852 verts,
+  10 ignorés) et `world::mesher::` (84 verts, 9 ignorés).
+
+### Moteur teintes : cache des colonnes natives à hachage rapide et surcharges vides
+- **`world/mesher/biome_color.rs`** : le cache global des colonnes natives
+  (`seed, wx, wz, y, radius`) passe de SipHash par défaut à `ChunkHasher`
+  (`NativeColumnMap`) ; il est relu pour chaque section maillée (24 × 256
+  colonnes par chunk chargé).
+- **`world/chunk.rs`** : `biome_override_local` retourne immédiatement `None`
+  quand le chunk n'a aucune surcharge `/fillbiome` (cas courant), sans hacher
+  une table vide.
+- **Mesure reproductible** (`#[ignore]`) : `bench_native_column_cache_hachage`
+  (2 000 clés puis 200 000 recherches) : **SipHash 5,37 ms → ChunkHasher
+  1,87 ms (×2,87)**.
+- **Tests** : suite `world::mesher::biome_color::tests` (12 verts, 2 mesures
+  ignorées) et `world::chunk::tests` (14 verts, 1 mesure ignorée).
+
+### Moteur mesher : cache thread-local des couches d'atlas
+- **`world/mesher/greedy.rs`** : `register_atlas_layer` remplace son cache
+  « dernière entrée » par un cache thread-local direct-mapped de 64 entrées
+  (mélange multiplicatif 32 bits) : les faces alternées d'un même bloc
+  (dessus/côtés/dessous) ne verrouillent plus la table globale ni ne la
+  hachinent à chaque quad ; la table globale `AtlasLayerRegistry::map` passe
+  en `ChunkHasher`.
+- **Mesure reproductible** (`#[ignore]`) : `bench_register_atlas_layer_cache_tls`
+  (200 000 appels cyclés sur 16 combinaisons bloc/face pré-enregistrées) :
+  **verrou + table 4,24 ms → cache TLS 1,17 ms (×3,62)**.
+- **Tests** : suite `world::mesher::greedy::tests` (16 verts, 1 mesure ignorée).
+
+### Gameplay rendu : couleurs `DyeColor` exactes, mouton `jeb_` et entités `Dinnerbone`/`Grumm`
+- **`render/entity/variants.rs`** : `SheepColor::rgb` reprend les constantes
+  exactes `DyeColor.getTextureDiffuseColors` 1.20.1 (colliers chat/loup,
+  poisson tropical) et `SheepColor::sheep_fur_rgb`/`sheep_fur_tint` portent
+  `Sheep.createSheepColor` (blanc `0.9019608`, autres `rgb × 0.75`) pour la
+  couche `sheep_fur.png` ; `EntityVisualData` gagne `upside_down`,
+  `upside_down_height` et `sheep_fur_tint`.
+- **`render/entity/model.rs`** : `world_transform_upside_down` insère
+  `LivingEntityRenderer.setupRotations` tête en bas
+  (`translate(0, bbHeight + 0.1, 0) · rotateZ(180°)`) entre le lacet et
+  `scale(-1,-1,1)`.
+- **`render/entity/mod.rs`** : `prepare_entity` inverse tangage/lacet relatif
+  de la tête et applique la transformation retournée ; la couche de laine d'un
+  mouton accepte la teinte dynamique `sheep_fur_tint`.
+- **`entity/mob.rs`** : `render_visuals` détecte `Dinnerbone`/`Grumm` (codes
+  `§` retirés comme `ChatFormatting.stripFormatting`) avec la hauteur de
+  collision `getBbHeight` ; `render_visuals_at` calcule la teinte arc-en-ciel
+  du mouton `jeb_` non tondu (`tickCount / 25 + getId()`, interpolation sur
+  25 ticks, comme `SheepFurLayer`).
+- **Tests** : `couleurs_dye_exactes_et_toison_mouton`,
+  `entite_retournee_dinnerbone_et_grumm`,
+  `noms_speciaux_dinnerbone_grumm_et_jeb_mouton` et mises à jour des tests de
+  couches de variantes.
+
+### Gameplay créatif : variantes de peintures et de blocs de lumière portées par les items
+- **`minecraft_data/item_meta.rs`** : nouveaux champs `painting_variant`
+  (`EntityTag.variant`, nom court) et `block_state_level`
+  (`BlockStateTag.level`, 0..14 ; 15 par défaut omis comme
+  `LightBlock.setLightOnStack`), lus/écrits en NBT (`from_nbt` /
+  `write_to_nbt`) en préservant les sous-champs inconnus d'`EntityTag` et
+  `BlockStateTag`, et conservés par la meule (`grindstone`).
+- **`container/creative.rs`** : `CreativeVariant::item_meta` traduit
+  `Painting(nom)` / `Light(niveau)` en `ItemMeta` ; les docs d'écart sont
+  mis à jour.
+- **`app/containers.rs`** : le picker créatif attache la variante au
+  curseur (clic, shift-clic, clic molette) et compare les métadonnées pour
+  distinguer deux piles du même item (`light:7` vs `light:0`, peintures
+  entre elles) ; la poubelle vide aussi `cursor_meta`.
+- **`app/gameplay.rs`** : la pose d'un `light` recopie `block_state_level`
+  dans la propriété `level` de l'état ; la pose d'une peinture choisit la
+  variante `EntityTag.variant` demandée (repli `kebab` si inconnue, refus si
+  elle ne tient pas) au lieu d'un tirage aléatoire ; les trois chemins de
+  drop d'un tableau (dégâts, support cassé, tick) conservent la variante
+  dans l'item lâché (`spawn_painting_drop`).
+- **Tests** : `variantes_peinture_et_lumiere_nbt_et_preservation`,
+  `variantes_emettent_les_metadonnees_nbt_attendues`,
+  `creative_variantes_attachent_les_metadonnees_au_curseur`,
+  `variantes_creatives_posees_light_et_tableau`.
+
+### Moteur rendu : atlas de particules à hachage rapide et cache d'UV
+- **`render/particles.rs`** : `ParticleAtlas::regions` et `Renderer::item_uvs`
+  passent en `FastUvMap` (`String → UV` avec `ChunkHasher`, style FxHash) ;
+  `prepare` ne paie plus le SipHash par particule et par frame pour résoudre
+  le sprite (`uv_at`, particules `Item`/`BlockBreak`).
+- **Mesure reproductible** (`#[ignore]`) : `bench_particle_uv_map`
+  (2 000 000 de recherches de sprites Vanilla) :
+  **SipHash 30,19 ms → ChunkHasher 22,39 ms (×1,35)**.
+- **Tests** : `chunk_hasher_bytes_stable_et_distincts` (stabilité et
+  distinction du hachage d'octets des noms de textures) ; suite
+  `render::particles::tests` (52 verts, 2 ignorés).
+
+### Moteur hachage : cartes de positions du registre de block entities et du monde à hachage rapide
+- **`world/world.rs`** : nouveaux alias `PosMap<V>` / `PosSet`
+  (`(i32, i32, i32)` avec `ChunkHasher`, style FxHash) ; `village_starts_seen`
+  passe en `ChunkSet`. Cinq cartes chaudes du monde migrent du SipHash par
+  défaut : `sculk_sensors`, `sculk_shriekers`, `sculk_catalysts`,
+  `end_gateways`, `fluid_update_visited`, `neighbor_removed_frosted`.
+- **`world/block_entity/mod.rs`** : le registre interne (`entries`,
+  `versions`, `by_kind` par type) et les tables latérales
+  (`raw_item_metas`, `lock_codes`, `container_custom_names`, `owners`)
+  utilisent `PosMap` / `PosSet` ; les fonctions publiques de tick conservent
+  leur carte de travail en `HashMap` (aucun changement d'API).
+- **`render/mod.rs`** : `upload_queued` passe en `SectionSet`.
+- **`world/block_entity/sculk_*.rs`** : accesseurs `states` alignés sur
+  `PosMap`.
+- **Mesure reproductible** (`#[ignore]`) : `bench_pos_map_hachage_rapide`
+  (insertion de 2000 positions puis 200 000 recherches/mises à jour) :
+  **SipHash 8,65 ms → ChunkHasher 2,66 ms (×3,25)**.
+
+### Moteur ticks : files de planification et de voisins à hachage rapide
+- **`world/tick.rs`** : `TickScheduler::pending` (`(Pos, TickKind)`) et
+  `NeighborQueue::queued` (`Pos`) passent du SipHash par défaut à
+  `ChunkHasher` (style FxHash, déjà utilisé par les cartes de chunks) via
+  `BuildHasherDefault`. Ces ensembles sont touchés à chaque tick planifié et
+  à chaque neighbour update (`schedule`/`take_due_where_into`/
+  `pop_due_where`, `push`/`pop`).
+- **`world/world.rs`** : `ChunkHasher` implémente aussi `write_u16`,
+  `write_i64`, `write_u64`, `write_isize` (les hachages existants de
+  `ChunkKey`/`SectionKey` sont inchangés) pour hacher sans repli octet par
+  octet les discriminants et entiers 64 bits des nouvelles clés.
+- **Mesures reproductibles** (`#[ignore]`, machine de référence) :
+  - `bench_take_due_where_into` (service de 128 ticks planifiés par round,
+    20 000 rounds) : **129,71 ms → 91,93 ms** (×1,41) pour le service avec
+    tampon réutilisé ;
+  - nouveau `bench_neighbor_queue_hachage_rapide` (push 128 / pop 80 par
+    round, 80 000 rounds) : SipHash **317,71 ms → 133,17 ms** (×2,39).
+- **Tests** : suite `world::tick::tests` (22 verts, 4 mesures ignorées) et
+  compilation `--profile test` verte.
+
+### Moteur persistance : autosave périodique et indicateur HUD fidèles
+- **`app/mod.rs`**, **`main.rs`**, **`app/frame.rs`** : compteur serveur
+  `App::autosave_ticks` (`MinecraftServer.tickCount`) et
+  `App::tick_autosave` appelé à chaque tick de jeu après `tick_world_clock`.
+  Toutes les 6000 ticks (`AUTOSAVE_INTERVAL_TICKS` =
+  `MinecraftServer.AUTOSAVE_INTERVAL`), `save_world` est appelé
+  (`saveEverything(true, false, false)` → `saveAllChunks`) sauf si
+  `/save-off` a posé `no_save` (`ServerLevel.noSave`, saut du niveau dans
+  `saveAllChunks`) ou si aucun monde n'est ouvert. Le compteur et
+  l'indicateur sont remis à zéro au chargement d'un monde
+  (`finish_world_load`).
+- **`ui/hud.rs`** : `AutosaveIndicator` (port de
+  `Gui.autosaveIndicatorValue` / `lastAutosaveIndicatorValue` et
+  `Gui.tickAutosaveIndicator` : lissage `Mth.lerp(0.2, valeur, cible)`),
+  `alpha(frame_time)` (`floor(255 × clamp(lerp(frameTime, last, value)))`,
+  seuil de dessin `> 8`), `saving_indicator_text_pos` et
+  `draw_saving_indicator` (`Gui.renderSavingIndicator` : texte
+  `menu.savingLevel` blanc avec ombre en bas à droite à
+  `(screenWidth − largeur − 10, screenHeight − 15)` GUI px).
+- **`app/gui.rs`** : dessin de l'indicateur en fin de `Gui.render` dans
+  l'état `Playing`, conditionné à l'option `showAutosaveIndicator`
+  (`Opt::ShowAutosave`, défaut ON) avec `frame_time` = fraction de tick.
+  Écart documenté : sauvegarde synchrone dans le tick, l'état `saving` est
+  donc maintenu le temps du tick d'indicateur pour que le texte apparaisse
+  (le serveur intégré Java sauvegarde sur un autre thread).
+- **`command/commands.rs`** : commentaire `/save-off` aligné (l'autosave
+  périodique existe désormais et respecte `no_save`).
+- **Tests** : `indicateur_autosave_lissage_alpha_et_position` (lissage,
+  interpolation d'alpha, seuil, géométrie, reset) et
+  `autosave_periodique_respecte_no_save_et_indicateur` (pas d'écriture à
+  5999 ticks, écriture à 6000, montée 0,2 puis décroissance, `no_save`,
+  absence de monde) ; suites `app::session::tests` (43 + 1 ignoré) et
+  `ui::hud` (60) vertes.
+
+### Gameplay conteneurs : `CustomName` (`copy_name`) persisté, affiché et exporté
+- **`world/block_entity/mod.rs`** : table latérale `container_custom_names`
+  par position (`container_custom_name`, `store_container_custom_name`,
+  `clear_container_custom_name`, `clear_all_container_custom_names`) pour les
+  conteneurs `Copy` de `BaseContainerBlockEntity` (coffre/coffre piégé,
+  tonneau, entonnoir, fourneau/fumoir/haut fourneau, distributeur/goutteur,
+  balise) et l'alambic ; vidée par `forget`, `forget_many`, `clear_registry`,
+  `drop_at_with_meta` et au rechargement ; exportée en
+  `SavedBlockEntity.extra["custom_name"]` (`export_all`) et restaurée par
+  `import_all` (y compris les alambics).
+- **`world/block_entity/structure.rs`** + **`world/gen/structure/template.rs`** :
+  `block_entity_to_nbt`/`block_entity_from_nbt` écrivent/relisent
+  `CustomName` (composant JSON 1.20) pour ces conteneurs (`/data`, templates
+  de structure) ; `brewing_stand_to_anvil` l'écrit aussi et le chargement
+  d'un template restaure le nom latéral de l'alambic.
+- **`app/java_import.rs`** + **`world/java_block_entities.rs`** :
+  `JavaBeKind::container_custom_name`/`is_side_nameable_container` ;
+  l'import Java range le `CustomName` décodé dans la table latérale et
+  l'export le réécrit dans le compound Anvil (`write_container_lock` et
+  `brewing_stand_nbt`), y compris pour un coffre à butin non ouvert.
+- **`container/mod.rs`**, **`container/stations.rs`**, **`ui/container.rs`** :
+  `Container::custom_title` alimenté par `container_custom_name` dans les
+  constructeurs de coffre, tonneau, fourneau, entonnoir, distributeur,
+  alambic et balise ; `container_title` le préfère au titre par défaut
+  (`BaseContainerBlockEntity.getName`).
+- **`app/gameplay.rs`** + **`world/block_entity/explosion.rs`** : `copy_name`
+  à la casse — le nom du bloc est capturé avant `drop_contents` puis posé sur
+  l'item du conteneur lâché (le contenu séparé ne l'hérite pas) ; la casse
+  par explosion attache aussi le nom latéral à l'item du bloc.
+- **Tests** : `nom_personnalise_conteneur_persistance_et_structure`,
+  `nom_personnalise_conteneur_titre_et_casse`,
+  `custom_name_conteneurs_java_import_export`,
+  `casse_coffre_nomme_conserve_copy_name` ; suites
+  `world::block_entity::tests` (45), `app::containers::tests` (103),
+  `world::java_block_entities::tests` (13),
+  `world::block_entity::structure::tests` (20) et
+  `world::block_entity::explosion::tests` (11) vertes.
+
+### Moteur mesher : UV d'atlas mémoïsées par face et offset de plante par bloc
+- **`world/block_model.rs`** : `ModelFace::cached_uv` (`OnceLock<UvRect>`)
+  mémorise l'UV résolue dans l'atlas global au premier maillage réussi ; un
+  échec (atlas absent) n'est pas mémoïsé pour laisser un test/chargement
+  ultérieur installer l'atlas. Les faces d'un même `ResolvedModel` (partagé
+  par `Arc` entre blocs/variantes) ne refont plus de hachage
+  `HashMap<String, UvRect>` par face et par bloc.
+- **`world/mesher/models.rs`** : `emit_model_part` calcule le nom de bloc et
+  `plant_offset` (`Mth.getSeed`, `OffsetType`) **une fois par bloc** au lieu
+  d'une fois par boîte/face ; lecture de l'UV mémoïsée par `ModelFace`.
+- **Mesure reproductible** : `bench_emission_modeles_non_cubiques`
+  (`#[ignore]`) maille une section de 2048 blocs non cubiques (escaliers,
+  clôtures, vitres, torches, dalles, murs, herbe, porte) :
+  `cargo test --bin minecraft_rs --profile test bench_emission_modeles_non_cubiques -- --ignored --nocapture`
+  → **2,036 ms/section** (49 152 sommets) sur la machine de référence.
+- **Tests** : suites `world::mesher::models::tests` (24), `world::block_model`
+  (16), `render::destroy` (9) vertes.
+
+### Gameplay entités : axolotl au seau, chat `all_black`, hoglin, lapin, panique
+- **`entity/breeding.rs`** :
+  - `Axolotl.usePlayerItem` : nourrir un axolotl (adulte en love ou bébé) avec
+    un `tropical_fish_bucket` remplace la pile tenue par un `water_bucket`
+    (quantité 1, créatif compris) au lieu de la décrémenter ;
+  - `Hoglin.mobInteract` / `Hoglin.getBreedOffspring` : un hoglin nourri et
+    tout petit hoglin naissent `PersistenceRequired` ;
+  - `Rabbit.getBreedOffspring` : le tirage de variante du biome
+    (`getRandomRabbitVariant`, `nextInt(100)`) est désormais consommé à chaque
+    naissance via `resolve_breeding_with_biomes`, et le 1/20 garde la variante
+    du biome du parent initiateur (au lieu du repli parent A) ;
+  - `interact_with_item` et `resolve_breeding` conservent leur signature
+    (repli biome ordinaire / appelant sans monde).
+- **`render/entity/variants.rs`** : ajout de `CatVariant::AllBlack` (11 robes,
+  `all_black.png`, NBT `minecraft:all_black`) ; `ALL` et sérialisation
+  Java/JSON suivent automatiquement.
+- **`app/mobs.rs`** :
+  - `CatSpawner` : `FULL_MOON_SPAWNS` = `all_black` (pleine lune > 0,9),
+    `DEFAULT_SPAWNS` = 10 robes (`black` inclus, hors `all_black`), hutte de
+    sorcière force `all_black` + persistance ;
+  - `finalize_structure_mob` (`Cat.finalizeSpawn` des templates jigsaw) :
+    10 robes par défaut, et `CATS_SPAWN_AS_BLACK` (`is_in_swamp_hut`) force
+    `all_black` + `setPersistenceRequired()` ;
+  - reproduction : le biome est lu au bloc du parent initiateur (verrou monde
+    non bloquant, repli biome ordinaire en cas de contention).
+- **`entity/mob.rs`** :
+  - `Mob::is_freezing` (`(isInPowderSnow || wasInPowderSnow) && canFreeze`) et
+    prédicat commun `should_animal_panic` (`lastHurtByMob || isFreezing ||
+    isOnFire`) ;
+  - `Goal::Panic` : `shouldPanic` étendu (gel + feu ; Panda gel/feu uniquement,
+    Fox jamais en défense) et `lookForWater` fidèle (recherche Manhattan
+    `BlockPos.findClosestMatch(origin, 5, 1, ...)`, carré 2×2 pour
+    `AnimalPanic` quand `ceil(bbWidth) == 2`, cible `atBottomCenterOf`) ;
+  - branches `AnimalPanic` des cerveaux (Allay, Goat, Sniffer, Camel, Frog) :
+    même prédicat gel/feu et fuite vers l'eau si en feu.
+- **Tests** : `axolotl_seau_poisson_tropical_devient_seau_d_eau`,
+  `hoglin_nourri_et_petit_deviennent_persistants`,
+  `lapin_reproduction_variante_du_biome`, `chat_all_black_hutte_de_sorciere`,
+  `panique_gel_feu_et_recherche_d_eau` ; suites `entity::breeding` (38),
+  `entity::mob` ciblées, `world::java_entity` (57) et variantes vertes.
+
+### Moteur météo : invalidation localisée des colonnes de pluie/neige
+- **`world/world.rs`** : journal borné `edit_log` (`EDIT_LOG_CAPACITY = 4096`)
+  des dernières éditions `(révision, x, z)` et
+  `World::edits_in_rect_since(since_rev, min_x, max_x, min_z, max_z)` :
+  détecte si une édition depuis la dernière synchronisation touche un
+  rectangle, avec repli conservateur (`true`) quand le journal a débordé ou
+  ne remonte plus jusqu'à la révision demandée.
+- **`render/weather.rs`** : la reconstruction des colonnes de pluie/neige ne
+  dépend plus du compteur global d'éditions (toute édition dans le monde
+  forçait la reconstruction des 441 colonnes) ; `edits_affect_rain_columns`
+  limite l'invalidation à la boîte des colonnes visibles (rayon `RAIN_RADIUS`,
+  bornes incluses) et la révision est acquittée même quand l'édition est hors
+  zone.
+- **Tests** : `editions_hors_zone_meteo_n_invalident_pas_les_colonnes`
+  (édition lointaine ignorée, édition/de-struction dans la boîte, bord inclus,
+  débordement du journal) ; suite `render::weather` (20 tests + 1 ignoré)
+  verte.
+
+### Moteur LOD : capacité GPU accrue et workers adaptatifs
+- **`render/lod_render.rs`** : `MAX_LOD_COLUMNS` passe de 8 192 à 32 768
+  (buffer d'origines 512 Kio) : la capacité couvre désormais les colonnes hors
+  zone pleine résolution jusqu'à un rayon de 90 chunks (181² − 33² = 31 672),
+  soit toute la bande stride 2 et une large part de la bande stride 4 des
+  réglages par défaut (auparavant plafonné vers le rayon 47).
+- **`world/lod_worker.rs`** : nouveau `default_lod_workers()` dimensionné au
+  parallélisme matériel (`available_parallelism`, borné 2..=8 comme les
+  workers de streaming) ; `DistantLodWorkers` est créé avec ce nombre au lieu
+  de 2 fixes. Le budget de constructions par frame et le plafond de tâches en
+  vol restent inchangés (mémoire et temps bornés).
+- **Tests** : `capacite_lod_couvre_le_rayon_utile_et_buffer_origines`,
+  `workers_lod_par_defaut_adaptes_au_parallelisme` ; suites `lod` (39 tests)
+  vertes.
+
+### Gameplay : gel (`TicksFrozen`) persisté et ralentissement fidèle
+- **`saves.rs`** : `SavedMob.ticks_frozen` (`TicksFrozen`, sérialisé seulement
+  si > 0, compatibilité anciens fichiers) capturé par `from_mob` et restauré
+  borné 0..=140 par `to_mob`.
+- **`world/java_entity.rs`** : `apply_entity_base_nbt` lit `TicksFrozen`
+  (`Entity.readAdditionalSaveData` : `setTicksFrozen(getInt(...))`, borné) ;
+  `mob_entity_nbt` écrit `TicksFrozen` (Int) seulement s'il est > 0 et retire
+  la clé à 0 (`Entity.saveWithoutId`).
+- **`app/java_import.rs`** : `apply_java_player` restaure `TicksFrozen` du
+  joueur Java sur `player_health.breath` (clé commune `Entity`, 0 si absente).
+- **`entity/mob.rs`** : `Mob::tick_freeze` recalcule le modificateur
+  transitoire `frost_speed_modifier` (`LivingEntity.tryAddFrost` :
+  `-0,05 × percentFrozen`, seulement si le bloc sous les pieds n'est pas de
+  l'air, `getBlockStateOnLegacy` à `floor(x)`, `floor(y - 0,2)`, `floor(z)`),
+  consommé par `movement_speed` ; écart documenté : `mainSupportingBlockPos`
+  non suivi (même approximation que le joueur).
+- **Tests** : `ticks_frozen_java_import_export`,
+  `gel_des_mobs_poudreuse_ralentissement_et_immunites` (assertion du
+  modificateur transitoire), `saved_mob_persistance_etendue` ; suites
+  `world::java_entity::tests` (57) et `saves::tests` (63) vertes.
+
+
+### Moteur LOD : extraction asynchrone des colonnes de chunks chargés
+- **`world/lod_worker.rs`** : `LodJob` porte une source `LodJobSource`
+  (`Worldgen` ou `Loaded(Arc<Mutex<Chunk>>)`), les deux partageant la même
+  file priorisée et le même pool de workers ; `LodJobResult::loaded` distingue
+  le résultat. Un worker verrouille brièvement le chunk chargé et produit
+  `build_column_lod_for_dimension_seed` (même mesh que l'ancien calcul
+  synchrone). `World::build_lod_column` reste l'enveloppe synchrone.
+- **`render/lod_render.rs`** : le balayage des chunks chargés ne construit
+  plus les meshes sur le thread principal : il soumet des tâches
+  `Loaded` (priorité Chebyshev, plafond `DEFAULT_MAX_LOD_IN_FLIGHT`), suit
+  `pending_loaded`, annule/évince comme les tâches lointaines, valide
+  (chunk toujours chargé, révision et stride inchangés) puis téléverse au
+  budget `LOD_BUILDS_PER_FRAME` ; un résultat libère un créneau et relance
+  le balayage des candidats restants.
+- **Tests** :
+  `workers_produisent_le_meme_mesh_pour_un_chunk_charge` (worker vs
+  synchrone, `loaded == true`) ; suites `world::lod_worker` (7),
+  `render::lod_render` (8) et `world::lod::` (15) vertes.
+
+
+### Correctif import Java : `CustomName` des wagonnets préservé
+- **`world/java_entity.rs`** : `minecart_entity_nbt` ne supprime plus
+  `CustomName` sur les wagonnets non-`CommandBlock` : `CustomName` est un champ
+  commun d'`Entity` (`Entity.saveWithoutId`), pas une donnée de
+  `BaseCommandBlock` ; seules les clés propres au bloc de commande
+  (`Command`, `SuccessCount`, `TrackOutput`, `LastOutput`,
+  `UpdateLastExecution`, `LastExecution`) sont retirées.
+- **Tests** : `vehicule_importe_preserve_sans_retrait` repasse (le test
+  `replace_states_from_slice_equivaut_a_from_states`, flaky en parrallèle,
+  repasse seul).
+
+### Commandes : `/raid`, `/save-all` / `/save-off` / `/save-on`, `/teammsg`
+- **`world/raid.rs`** :
+  - `RaidManager::nearby_raid` / `nearby_raid_mut` : `Raids.getNearbyRaid`
+    (raid actif le plus proche à moins de 96 blocs, distance 3D au carré
+    `< VALID_RAID_RADIUS_SQR`), en plus de la recherche exacte `raid_at` ;
+  - `Raid::bad_omen_level` / `set_bad_omen_level` / `max_bad_omen_level` /
+    `total_raiders_alive` / `health_of_living_raiders` / `total_health` ;
+    `total_health` cumule les PV maximaux des raiders à chaque vague.
+- **`command/commands.rs`** :
+  - `/raid start <omenlvl>|stop|check|sound <type>|spawnleader|setomen
+    <level>|glow` (`RaidCommand`) : vérifications Vanilla (spectateur,
+    `disableRaids`, dimension Overworld, raid déjà actif à moins de 96 blocs,
+    niveau maximal 5), messages exacts, `Glowing` 1000 ticks amp. 1 sur les
+    raiders du raid, pillard capitaine à bannière funeste invoqué par
+    `spawnleader`, `event.raid.horn` pour `sound "local"` ;
+  - `/save-all [flush]`, `/save-off`, `/save-on` (`SaveAllCommand` /
+    `SaveOffCommand` / `SaveOnCommand`) : messages Vanilla, sauvegarde
+    synchrone immédiate via `App::save_world`, bascule `App::no_save` ;
+  - `/teammsg <message>` et alias `/tm` (`TeamMsgCommand`) :
+    `chat.type.team.sent` si le joueur appartient à une équipe, sinon
+    `commands.teammsg.failed.noteam`.
+- **`main.rs` / `app/mod.rs` / `app/mobs.rs`** : champ `App::no_save`
+  (`ServerLevel.noSave`), accès `pub(crate)` à `village_center_near` et
+  `equip_ominous_banner` (réexport `equip_ominous_banner_on_mob`).
+- **Écarts documentés** : santé des raiders dans `/raid check` fondée sur les
+  PV maximaux des raiders listés (les dégâts des entités mobiles ne sont pas
+  synchronisés dans l'état pur du raid) ; `/raid start 0` refusé (un raid à
+  niveau 0 ne démarre pas) ; centre du village via `village_center_near`
+  (approximation POI existante) ; `/save-all flush` identique à `/save-all`
+  (écriture synchrone, pas de file disque) ; pas encore de sauvegarde
+  automatique périodique côté moteur (`no_save` conservé comme état de
+  référence) ; `/teammsg` mono-joueur (seul le joueur local reçoit).
+- **Tests** : `commande_raid_et_cycle_complet`,
+  `commandes_sauvegarde_save_all_off_on`, `commande_teammsg_et_alias_tm`,
+  `raid_proche_dans_96_blocs` ; filtre `command::commands` et `command` verts.
+
+### Rendu : ornementations d'armure (`HumanoidArmorLayer.renderTrim`)
+- **`render/entity/equipment.rs`** : `TrimMaterial` (10 matériaux Vanilla) et
+  `ArmorTrimSpec` (`ItemMeta.trim` → motif + matériau, 16 motifs de
+  `TrimPatterns`), suffixes de palette `*_darker` sur armure du même matériau
+  (`ArmorTrim.getColorPaletteSuffix`), chemin de texture synthétique
+  `trims/models/armor/<motif>[_leggings]_<palette>.png` ; `ArmorPiece` porte
+  `trim`, `ArmorPiece::from_stack_with_meta` lit `ItemMeta.trim` et
+  `ArmorLayer::trim_texture_path` expose la couche supplémentaire (même
+  géométrie que la pièce, teinte blanche) émise après la base par les couches
+  d'équipement des entités et du joueur (`render/models.rs`).
+- **`render/entity/texture.rs`** : portage de `PalettedPermutations`
+  (`apply_palette_permutation` : permutation RGB + multiplication d'alpha,
+  pixels transparents inchangés) et composition à la demande des textures
+  d'ornementation depuis `trims/models/armor/*` et `color_palettes/*` ;
+  `parse_trim_texture_path` reconnaît les chemins synthétiques ; repli
+  transparent si masque/palette absents.
+- **`app/frame.rs`** : l'aperçu du joueur passe par
+  `ArmorPiece::from_stack_with_meta`, propageant teinte, reflet et
+  ornementation depuis la métadonnée de pile.
+- **Écarts documentés** : les armor stands ne conservent pas `ItemMeta` par
+  pièce dans leur équipement (pas d'ornementation rendue sur les stands) ;
+  les icônes 2D d'inventaire n'ajoutent pas l'overlay de trim.
+- **Tests** : `ornementation_armure_couche_et_palette`,
+  `permutation_palette_ornementation`, `chemins_textures_ornementation` ;
+  suites `render::entity::equipment` (17) et `render::entity::texture` (4)
+  vertes.
+
+### Moteur rendu / particules : arrêt sur collision fidèle et flocons de poudreuse
+- **`render/particles.rs`** :
+  - `Particle` porte `on_ground` et `stopped_by_collision` : `particle_move`
+    reproduit `Particle.move` (`if (!stoppedByCollision)`), pose
+    `stoppedByCollision` quand `|dy avant| >= 1e-5` et `|dy après| < 1e-5`,
+    et la particule reste ensuite figée (`onGround` conservé) au lieu de
+    re-sonder la gravité à chaque tick ;
+  - nouveau `ParticleSystem::spawn_powder_snow_snowflake(x, block_y, z)` :
+    `PowderSnowBlock.entityInside` côté client — tirage `nextBoolean()` puis
+    `SNOWFLAKE` à `(x, block_y + 1, z)`, vitesse horizontale
+    `randomBetween(-1, 1) × 0.083333336`, `yd = 0.05`, sur le flux visuel
+    `ambient_rng` (sans perturber le RNG de jeu).
+- **`app/gameplay.rs` / `app/mobs.rs`** : émission des flocons pour le joueur
+  (cellules de poudreuse exactes de l'AABB, déplacement `prev_position` →
+  `position`) et pour les mobs en mouvement dans la poudreuse (hauteur de
+  bloc approchée par `floor(position.y)`, écart documenté).
+- **Écarts documentés** : pour les mobs, la hauteur de cellule émise est
+  approchée par `floor(position.y)` (les cellules scannées ne sont pas
+  conservées hors du tick) ; le flux RNG visuel est séparé du `RandomSource`
+  de niveau, comme les autres émetteurs de ce module.
+- **Tests** : `flocon_de_poudreuse_emis_selon_le_tirage` et extension
+  `particule_collision_sol_has_physics_et_speed_up` (`stoppedByCollision`
+  fige la position) ; `ticks_dedies_bulle_courant_et_cerisier` repasse seul
+  (liaison de monde globale partagée entre tests parallèles).
+
+
+### Audio / chutes : sons de chute du joueur et son du bloc d'atterrissage
+- **`audio/sound_type.rs`** : `BlockAction::Fall` (`SoundType.getFallSound`),
+  `fall_group()` (exceptions Vanilla `lily_pad` → `block.big_dripleaf`, `crop`/
+  `sweet_berry_bush` → `block.grass`, `nether_wart` → `block.stone`,
+  `small_amethyst_bud` → `block.amethyst_cluster`) et `fall_files()` (fichiers
+  `*.fall` de `sounds.json` 1.20.1 : pas par défaut, fongus muet, lianes
+  pleureuses `roots/break*`, ambre sans `step13`).
+- **`audio/footsteps.rs` / `audio/mod.rs`** : `BlockAction::Fall` résolu avec
+  volume `getVolume() × 0,5` et pitch `getPitch() × 0,75` (`fall_volume`/
+  `fall_pitch`, `SoundSource.BLOCKS`) ; nouveaux événements
+  `SoundEvent::PlayerBigFall` (`entity.player.big_fall`, `damage/fallbig`) et
+  `SoundEvent::PlayerSmallFall` (`entity.player.small_fall`,
+  `damage/fallsmall`, volume 1 / pitch 1).
+- **`app/gameplay.rs`** : `LivingEntity.causeFallDamage` pour le joueur — son
+  `big_fall` si dégâts > 4, sinon `small_fall`, puis `playBlockFallSound` du
+  bloc d'atterrissage avant l'application des dégâts.
+- **`entity/mob.rs` / `app/mobs.rs`** : `Mob::cause_fall_damage` prend l'id du
+  bloc d'atterrissage et émet `pending_block_fall_sounds`
+  (`playBlockFallSound`, silencieux si `Silent`/air), consommé par l'app en
+  `SoundEvent::Block(ty, BlockAction::Fall)` ; suppression de l'écart
+  documenté sur `playBlockFallSound`.
+- **Écarts documentés** : les passagers d'une monture ne reçoivent toujours
+  pas les dégâts de chute du véhicule ; les chutes dans l'eau/vol plané gardent
+  leur chemin existant.
+- **Tests** : `son_de_chute_des_types_de_bloc`, `sons_de_chute_du_joueur`,
+  assertion bloc d'atterrissage dans
+  `chute_des_mobs_degats_immunites_et_blocs_d_atterrissage` ; filtre `chute`
+  (22 tests) vert.
+
+
+### Gameplay / IA : recherche d'items au sol du renard (`FoxSearchForItemsGoal`)
+- **`entity/ai/mod.rs` / `entity/ai/tables.rs`** : portage de
+  `Fox.FoxSearchForItemsGoal` (Fox.java:1141-1179, priorité 11 dans la table
+  `FOX`, drapeau MOVE, sans `requiresUpdateEveryTick`) :
+  - `Goal::FoxSearchForItems` : `canUse` main vide, sans cible ni dernier
+    attaquant, `Fox.canMove()`, tirage `nextInt(reducedTickDelay(10)) == 0`
+    (1/5) et item autorisé à ≤ 8 blocs ; `canContinueToUse` retombe sur
+    `canUse()` comme Vanilla (tirage rejoué au cleanup) ;
+  - `start`/`tick` naviguent vers le premier item autorisé à 1,2× vitesse ;
+  - `ai::assign_fox_context` (appelé par `app::mobs::update_mobs` avant les
+    ticks) fournit la position du premier `ItemEntity` sans délai de
+    ramassage et vivant dont l'AABB coupe celle du renard gonflée de 8 blocs.
+- **Écarts documentés** : la liste d'items est un instantané par tick capturé
+  avant la boucle des mobs (le tick d'un mob ne voit pas les items) ; le
+  ramassage au contact reste `app::mobs::fox_pickup_items` (`Mob.aiStep`).
+- **Tests** : `assign_fox_context_choisit_le_premier_item_autorise`,
+  `renard_cherche_et_rejoint_un_item_au_sol` ; filtre `renard` (16 tests) et
+  `fox` (6 tests) verts.
+
+
+### Gameplay / bossbars : persistance des barres personnalisées et `CustomBossEvents` Java
+- **`world/bossbar.rs`** : portage de `CustomBossEvent.save`/`load` et
+  `CustomBossEvents.save`/`load` :
+  - `CustomBossBar` porte les drapeaux Vanilla `darken_screen`,
+    `play_boss_music` et `create_world_fog` (défauts `false`, exposés dans
+    `BossBarState`/HUD) ;
+  - `CustomBossBars::write_anvil_tag` / `from_anvil_tag` sérialisent et relisent
+    le compound `Data.CustomBossEvents` (`Name`, `Visible`, `Value`, `Max`,
+    `Color`, `Overlay`, `DarkenScreen`, `PlayBossMusic`, `CreateWorldFog`,
+    `Players` en UUID `IntArray`) ; helpers `uuid_to_string` /
+    `parse_uuid_string` (format canonique `8-4-4-4-12`).
+- **Persistance** :
+  - `level.json` natif : nouveau champ rétrocompatible `custom_bossbars`
+    (`SavedBossBar`, absent = liste vide) ; `App::save_world` capture l'état du
+    `World` et `finish_world_load`/`finish_portal_load` le restaurent (les
+    portails inter-dimensions conservent les barres) ;
+  - monde Java : `saves::parse_java_save` lit `Data.CustomBossEvents` (affiché
+    et restauré au chargement) ; le chargement remappe l'UUID Java du joueur
+    local vers son pseudo et ignore les UUID distants (écart documenté) ;
+  - export Java : `java_level_edit` écrit `Data.CustomBossEvents` via
+    `bossbar::write_anvil_tag` (UUID du joueur local depuis
+    `java_player_source`, UUID déjà présents conservés) ; `mc-anvil` gagne le
+    champ `LevelEdit::custom_boss_events` (`patch_level` écrit le compound).
+- **Écarts documentés** : destinataires limités au joueur local (pas de liste
+  de joueurs distants) ; les pseudos sans UUID Java connu ne sont pas exportés
+  dans `Players` ; aucune commande `/bossbar` pour les drapeaux
+  `DarkenScreen`/`PlayBossMusic`/`CreateWorldFog` (non exposés par Vanilla).
+- **Tests** : `persistance_nbt_custom_boss_events_et_uuid`,
+  `saved_bossbars_json_et_remap_uuid_local`,
+  `save_world_persiste_les_bossbars_personnalisees`,
+  `java_level_edit_exporte_les_custom_boss_events` ; `mc-anvil` (44 + 9 + 1)
+  et filtres `bossbar` (10) verts.
+
+### Gameplay / véhicules : wagonnets générateur et bloc de commande
+- **`world/vehicle.rs`** : portage de `MinecartSpawner` et
+  `MinecartCommandBlock` (Minecraft Java 1.20.1) :
+  - `Minecart::spawner` porte un `BaseSpawner` (`SpawnerState`) ; l'application
+    le ticke sur la position bloc du wagonnet (`BaseSpawner.serverTick`, même
+    validation `noCollision`/`maxNearbyEntities` et `delay()` 200..800 que les
+    spawners de bloc, portée joueur 16 blocs, gel hors portée) ;
+  - `Minecart::command_block` porte un `BaseCommandBlock`
+    (`CommandBlockData`) ; sur rail activateur alimenté,
+    `activateMinecart`/`performCommand` déclenche l'exécution après un
+    cooldown de 4 ticks (`tickCount - lastActivated >= 4`), refuse une
+    commande déjà exécutée au même tick (`lastExecution`), gère le cas
+    spécial `Searge` et remet `successCount` à 0 ;
+  - les commandes partent dans `World::pending_commands`
+    (`CommandSource::MinecartCommandBlock(id)`), sont exécutées hors verrou
+    comme celles des blocs de commande et le retour met à jour
+    `successCount`/`lastSuccess`/`executions`/`lastOutput` du wagonnet (retour
+    `chat.type.admin` et `commandBlockOutput`/`sendCommandFeedback` comme les
+    blocs).
+- **`world/block_entity/spawner.rs`** : helpers NBT `from_anvil_tag` /
+  `write_anvil_tag` partagés (`BaseSpawner.load`/`save` pour `mob_spawner` et
+  `MinecartSpawner` : `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`,
+  `MaxNearbyEntities`, `RequiredPlayerRange`, `SpawnRange`, `SpawnData`,
+  `SpawnPotentials`).
+- **`world/command_block.rs`** : helpers `write_base_command_nbt` /
+  `read_base_command_nbt` (`BaseCommandBlock.save`/`load`), réutilisés par les
+  blocs et le wagonnet de bloc de commande.
+- **Persistance et import/export Java** : `SavedMinecart` persiste l'état
+  `BaseSpawner` (`spawner`) et `BaseCommandBlock` (`command_block`) en JSON
+  natif rétrocompatible ; `minecart_from_java` / `minecart_entity_nbt`
+  importent et réexportent les mêmes champs NBT (`SpawnData`,
+  `SpawnPotentials`, `Command`, `SuccessCount`, `CustomName`, `TrackOutput`,
+  `LastOutput`, `UpdateLastExecution`, `LastExecution`), champs inconnus
+  préservés.
+- **Écarts documentés** : écran d'édition du wagonnet de bloc de commande non
+  câblé côté UI ; `SpawnData` personnalisé approché par `MobKind` ; rotation
+  cliente de l'entité affichée du `SpawnerRenderer` non portée pour le
+  wagonnet ; `onlyOpCanSetNbt` non vérifié.
+- **Tests** : `minecart_command_block_cooldown_et_activation`,
+  `minecart_spawner_et_command_block_initialises_par_type`,
+  `minecart_command_block_execute_sur_rail_activateur`,
+  `minecart_spawner_genere_des_mobs_et_respecte_la_portee`,
+  `saved_minecart_spawner_et_command_block_roundtrip`,
+  `wagonnet_spawner_et_command_block_nbt_aller_retour` ; suite `minecart`
+  (30 tests) verte.
+
+### Moteur IA : navigation aquatique 3D (`WaterBoundPathNavigation` / `SwimNodeEvaluator`)
+- **`entity/pathfinding.rs`** : portage de `WaterBoundPathNavigation` et
+  `SwimNodeEvaluator` (Minecraft Java 1.20.1) :
+  - `SwimAccess` classe chaque cellule dans la boîte d'entité
+    `floor(bb+1)` comme Java (`WATER` si fluide eau/waterloggé, `BREACH` pour
+    l'air sans fluide au-dessus d'eau, `BLOCKED` sinon) ;
+  - `find_swim_path` / `find_swim_path_with` / `find_swim_path_budget` : A*
+    aquatique avec `costMalus = max(0, malus)` + 8 si fluide vide
+    (`BREACH` = 4 + 8), 6 cardinaux dans l'ordre Java (`DOWN, UP, NORTH,
+    SOUTH, WEST, EAST`) puis 4 diagonales horizontales (`N+E, E+S, S+W, W+N`)
+    conditionnées aux deux cardinaux acceptés, heuristique euclidienne ×1,5,
+    `walkedDistance < 48`, budgets 256 puis 1024 (documentés) ;
+  - `PathNavigation` gagne `water_bound` / `allow_breaching` :
+    `canUpdatePath` = `allow_breaching` ou position dans un liquide,
+    `getStart` = `floor(pos.y + 0.5)`, suivi 3D avec
+    `maxDistanceToWaypoint` (`bbWidth > 0.75 ? bbWidth/2 : 0.75 - bbWidth/2`)
+    et `|dy| < 1`, sans saut, pas borné à la distance du nœud pour éviter le
+    dépassement ;
+  - **câblage** : poissons (cod, saumon, poisson tropical, poisson-globe),
+    têtard, calmars et poulpes luisants, dauphin (`allow_breaching`), gardien
+    et gardien ancien utilisent la navigation aquatique ; `ai/behaviors.rs`
+    valide les cibles de nage/fuite par `find_swim_path_budget` ;
+    `Mob::apply_physics` consomme la composante verticale du chemin en eau.
+  - **Écarts documentés** : tags d'eau via `fluid_of_state_or_waterlogged`,
+    `canMoveDirectly` (coupe de coin) non utilisé par le suivi moteur,
+    budgets fixes au lieu de `followRange × 16`, contrôles de déplacement
+    aquatiques spécifiques (`FishMoveControl`, `GuardianMoveControl`,
+    `SmoothSwimmingMoveControl`…) toujours approchés par la physique générique.
+- **Tests** : `swim_evaluateur_classe_eau_breach_et_bloc`,
+  `swim_chemin_3d_contourne_et_change_de_profondeur`,
+  `swim_voisins_ordre_et_diagonales_conditionnees`,
+  `path_navigation_water_bound_suit_le_chemin_3d` ; banc reproductible
+  ignoré `swim_pathfinding_bench` (**~0,55 ms/recherche** sur 120 requêtes ×
+  4 trajets, 1650 nœuds cumulés) ; suites `entity::pathfinding` (27 + 3
+  ignorés), `entity::mob::tests` (274), `entity::ai` (33 + 1 ignoré) vertes.
+
+### Gameplay / butin : cartes d'exploration des coffres d'épave et ruines
+- **`minecraft_data/loot.rs`** : fonction `exploration_map`
+  (`ExplorationMapFunction`) portée : transforme `minecraft:map` en
+  `filled_map` avec `ItemMeta::map_id` quand le contexte fournit un résolveur
+  (`LootContext::with_exploration_map`, câblé par l'ouverture des conteneurs) ;
+  paramètres `decoration`, `zoom`, `search_radius`, `skip_existing_chunks`
+  transmis exactement (`red_x`, zoom 1 des tables `shipwreck_map`/`underwater_ruin`).
+  Écart documenté : pas de `Decorations`/`display.MapColor` sur l'item (la
+  décoration est appliquée directement aux `MapItemSavedData`), destination
+  `#minecraft:on_treasure_maps` (`buried_treasure`) uniquement.
+- **`world/map.rs`** : recherche générique
+  `find_nearest_mapped_structure` (partagée avec les cartes de cartographe),
+  `create_exploration_map` (`MapItem.create` au zoom demandé + aperçu de biomes
+  + décoration `+`), `MapDecorationType::by_name`.
+- **`app/containers.rs`** : ouverture des coffres, tonneaux, boîtes de shulker
+  et distributeurs/goutteurs fournit le résolveur (graine/dimension du monde,
+  origine au bloc) via `unpack_loot_with_luck_at_resolved`.
+- **Tests** : `exploration_map_transforme_la_carte_et_transmet_les_parametres`,
+  `exploration_map_sans_resolveur_laisse_la_carte_vierge`,
+  `world::map::tests::carte_d_exploration_trouve_un_tresor_enterre` ;
+  suites `loot` (23), `world::map::tests` (26 + 1 ignoré) et
+  `app::containers::tests` (102) vertes.
+
+### Gameplay / butin : fonctions Vanilla complètes et métadonnées des conteneurs
+- **`minecraft_data/loot.rs`** :
+  - conditions portées par les **fonctions** (`LootItemConditionalFunction`,
+    `conditions` du JSON) évaluées avant exécution : `set_count` de bougie
+    selon `candles`, verrue du Nether à maturité (`age == 3`), `furnace_smelt`
+    conditionné par `entity_properties flags.is_on_fire` (nouveau contexte
+    `LootContext::with_entity_on_fire`, permissif si absent) ;
+  - nouvelles fonctions : `limit_count` (`IntRange` min/max/plafond, melon ≤ 9
+    et glowstone ≤ 4 même avec Fortune III), `set_name` (composant texte résolu
+    dans la langue active), `furnace_smelt` (recette `smelting` 1.20.1,
+    `copyWithCount`), `set_stew_effect` (effet tiré + durée × 20 sauf instantané),
+    `set_instrument` (`#minecraft:regular_goat_horns`/`screaming_goat_horns`/
+    `goat_horns`) ;
+  - nouvelle fonction publique `fill_slots_drops` : répartit `LootDrop` dans les
+    slots en conservant `ItemMeta` (pas de fusion d'une pile à métadonnées).
+  - **Écarts documentés** : `set_nbt`, `copy_name`, `copy_nbt`, `copy_state`,
+    `set_contents`, `exploration_map`, `set_attributes`, `set_banner_pattern`,
+    `set_enchantments`, `set_lore`, `set_container_loot_table` restent ignorés.
+- **Conteneurs** (`world/block_entity/{chest,barrel,shulker_box,dispenser}.rs`,
+  `world/block_entity/{mod,explosion}.rs`, `app/containers.rs`) :
+  - `unpack_loot_with_luck_at(Some(pos), …)` tire les tables avec
+    `with_meta_functions()` et écrit les `ItemMeta` (enchantements, nom,
+    potion, ragoût, instrument, fumage…) dans la table latérale du block
+    entity ; utilisé par l'ouverture des coffres (clé canonique), tonneaux,
+    boîtes de shulker, distributeurs/goutteurs, explosions, casse et
+    `take_shulker_box_drop_meta` ;
+  - `BlockEntity::drain_with_meta` / `drop_at_with_meta` : la casse et les
+    explosions conservent les métadonnées NBT des piles de tous les conteneurs
+    (y compris les fioles d'alambic et le livre d'un bureau de lecture) ; les
+    slots masqués d'un coffre simple ne tombent toujours pas ; `drop_at` reste
+    le wrapper historique `Vec<ItemStack>`.
+- **Tests** : 6 nouveaux tests `minecraft_data::loot::tests` (conditions de
+  fonction bougie/verrue, `limit_count`, `set_name`, `set_stew_effect`,
+  `set_instrument`, `furnace_smelt`), test
+  `world::block_entity::tests::butin_et_casse_conservent_les_metadonnees_des_piles` ;
+  suites `loot` (21), `app::containers::tests` (102), `world::block_entity::`
+  (350 + 5 ignorés) et `cargo check` verts.
+
+### Moteur pathfinding : `FlyNodeEvaluator` 3D et `FlyingPathNavigation` complète
+- **`entity/pathfinding.rs`** : portage de `FlyNodeEvaluator`, `BlockPathTypes`
+  et du `PathFinder` volant (Minecraft 1.20.1) :
+  - `BlockPathType` (25 variantes) avec la table de malus Vanilla exacte
+    (`BLOCKED -1`, `WATER 8`, `DANGER_FIRE 8`, `DAMAGE_FIRE 16`, …) ;
+  - classification des cellules (`getBlockPathTypeRaw` : air, trappes/
+    nénuphar/grande fougère, poudreuse, cactus/baies, miel, cacao,
+    rosier/flèche, lave, blocs en feu, portes bois/fer ouvertes/fermées,
+    rails, feuilles, clôtures/murets/portails fermés ; tags approchés par
+    noms Prismarine documentés), ajustement au-dessus d'un sol
+    (`OPEN → WALKABLE`), `checkNeighbourBlocks` (danger feu/autre, bord d'eau,
+    dégâts prudents), agrégation de la boîte d'entité
+    `floor(bb+1)` × 3 dimensions (FENCE prioritaire, pire malus, boîte de
+    largeur 1), `evaluateBlockPathType` (`canPassDoors = true`) ;
+  - A* 3D à **26 voisins** dans l'ordre exact du Java (6 cardinaux, 12 arêtes
+    conditionnées aux cardinaux, 8 coins conditionnés aux voisins
+    précédents), `costMalus = max(0, malus) + 1` si `WALKABLE`, distance
+    euclidienne, `h × 1.5` (départ sans le facteur), `walkedDistance < 48`,
+    budgets `MAX_FLY_EXPLORED_NODES` (512) / `_RETRY` (2048), tampons
+    `NodeMap` et liste de voisins réutilisés par thread ;
+  - `FlyingPathNavigation` : ligne de vol libre conservée comme raccourci
+    exact (`can_reach_direction`), sinon recherche 3D puis suivi des nœuds
+    (`getEntityPosAtNode`, `maxDistanceToWaypoint = bbWidth > 0.75 ?
+    bbWidth/2 : 0.75 − bbWidth/2`, `|dy| < 1`), arrêt si introuvable/épuisé ;
+  - surcharges de malus par espèce : perroquet `DANGER_FIRE`/`DAMAGE_FIRE`/
+    `COCOA = -1` (`Parrot` constructeur) ;
+  - **Écarts documentés** : tags approchés par noms, pas de candidats de
+    départ aléatoires, hauteur minimale `0`, raccourci de ligne directe.
+- **Mesure reproductible** (`fly_pathfinding_bench`, ignoré, 4 requêtes × 30
+  tours autour d'un mur x=10..11, y=300..308) : **~1,07 ms/recherche**
+  (2190 nœuds cumulés, varies 0,89–1,07 ms selon charge).
+- **Tests** : `fly_block_path_types_malus_vanilla`,
+  `fly_classification_des_cellules_et_boite_d_entite`,
+  `fly_path_3d_diagonales_et_obstacle`,
+  `flying_path_navigation_suit_le_chemin_3d` ; test existant
+  `ligne_de_vol_libre_et_flying_path_navigation` mis à jour (contournement
+  du mur + cible scellée). Suite `entity::pathfinding` (23 + 2 ignorés),
+  `entity::mob::tests` (274) et `cargo check` verts.
+
+### Gameplay / moteur : règles de jeu restantes câblées
+- **Conversion des fluides en source** (`world/fluid/sim.rs`, `world/world.rs`,
+  `app/frame.rs`) : `FluidKind::can_convert_to_source_with` lit
+  `World::water_source_conversion` / `World::lava_source_conversion`,
+  synchronisés depuis `waterSourceConversion` / `lavaSourceConversion`
+  (`WaterFluid`/`LavaFluid.canConvertToSource`) : désactiver l'eau empêche les
+  sources infinies d'eau, activer la lave autorise les sources infinies de lave.
+- **`doLimitedCrafting`** (`container/mod.rs`, `minecraft_data/recipes.rs`,
+  `app/*`) : `match_any_crafting_ref` retourne la `RecipeRef` trouvée ; en
+  `doLimitedCrafting=true`, `Container::refresh` (`ResultContainer.
+  setRecipeUsed`) masque le résultat des recettes façonnées/sans forme non
+  débloquées dans le livre ; les recettes spéciales (`CustomRecipe`) restent
+  autorisées. Règle publiée au thread local par `install_container`,
+  `App::frame` et `/gamerule` (rafraîchit la fenêtre ouverte).
+- **`sendCommandFeedback` / `commandBlockOutput`** (`command/dispatcher.rs`,
+  `command/commands.rs`, `app/frame.rs`) : `Context::system_feedback` sépare
+  les `sendSystemMessage` directs (`/say`, `/me`, `/msg`, `/tellraw`) des
+  retours `sendSuccess` ; `sendCommandFeedback=false` filtre ces derniers (et
+  pas les erreurs). Les blocs de commande exécutent via `run_command_outcome`,
+  écrivent `last_output` seulement si `sendCommandFeedback` et `trackOutput`,
+  et publient la ligne admin dans le chat local si `commandBlockOutput` et
+  `sendCommandFeedback` (catégorie grise, préfixe `[<nom>: …]`).
+- **`doImmediateRespawn`** (`app/mod.rs`) : `check_player_death` enchaîne
+  directement `respawn_player` sans écran de mort quand la règle est active.
+- **Tests** : `world::fluid::sim::tests::regles_conversion_source_eau_et_lave`,
+  `container::tests::limited_crafting_bloque_les_recettes_non_debloquees`,
+  `app::tests::do_immediate_respawn_saute_ecran_de_mort`,
+  `command::commands::attribute_command_tests::send_command_feedback_et_command_block_output`.
+
+### Gameplay worldgen/croissance : pousse de bambou (`BambooSaplingBlock`)
+- **`world/block/growth.rs`** : `bamboo_sapling` ajouté aux blocs à random tick
+  (`candidate_blocks`) et à `BambooSaplingBlock.canSurvive` (`#bamboo_plantable_on`) ;
+  nouveau plan pur `bamboo_sapling_plan` : `nextInt(3) == 0` (tirage consommé
+  en premier), case au-dessus vide et lumière brute ≥ 9 → pose de
+  `bamboo[leaves=small]` au-dessus (`BambooSaplingBlock.growBamboo`), la
+  pousse restant en place.
+- **`world/gen/shape_update.rs` (`bush_update_shape`)** : `updateShape` de la
+  pousse → air si le support n'est plus `#bamboo_plantable_on`, et conversion
+  en `bamboo` par défaut quand le voisin du dessus (`dir == UP`) est un
+  `bamboo` (conversion appliquée au passage de voisinage après la pousse et
+  aux bords de volume worldgen).
+- **Tests** : `world::block::growth::tests::pousse_de_bambou_conditions_et_pousse_au_dessus`,
+  `world::gen::shape_update::tests::pousse_de_bambou_convertie_par_un_bambou_au_dessus`.
+
+### Gameplay : cirage manuel au miel et taille des citrouilles aux cisailles
+- **`world/block/copper.rs`** : table publique `waxed_block_for` =
+  `HoneycombItem.WAXABLES` (16 blocs de cuivre 1.20.1 → variantes `waxed_*`).
+- **`app/gameplay.rs` (`try_use_tool_on_block`)** :
+  - **miel** (`HoneycombItem.useOn`) : clic droit sur un bloc de cuivre non
+    ciré → état ciré en conservant toutes les propriétés communes
+    (`withPropertiesOf`), `ITEM_USED_ON_BLOCK` avant consommation, `shrink(1)`
+    **même en créatif** (aucun test `instabuild` dans le Java),
+    `GameEvent.BLOCK_CHANGE`, son `item.honeycomb.wax_on` (catégorie Blocks),
+    statistique `ITEM_USED`, re-maillage ; `PASS` sans consommation sur un bloc
+    déjà ciré ou non ciréable ;
+  - **cisailles sur citrouille** (`PumpkinBlock.use`) : `carved_pumpkin[facing]`
+    avec la face cliquée ou la direction horizontale **opposée** du joueur si
+    la face est verticale, son `block.pumpkin.carve`, 4 `pumpkin_seeds` lâchées
+    à `centre + direction × 0,65`, `y + 0,1`, vitesse
+    `(0,05·dx + rand·0,02, 0,05, 0,05·dz + rand·0,02)` (deux tirages `rand`),
+    durabilité 1 (Solidité), `GameEvent.SHEAR`, statistique `ITEM_USED`.
+- **Tests** : `miel_cire_les_16_blocs_de_cuivre_et_conserve_les_proprietes`,
+  `cisailles_taillent_la_citrouille_et_lachent_4_graines`,
+  `world::block::copper::tests::table_waxables_couvre_les_16_blocs_de_cuivre` ;
+  `world::block::copper` (10), `outils_hache_econce_decire_et_desoxyde` verts.
+
+### Moteur rendu : snapshot des block entities invalidé uniquement par les types rendus
+- **`world/block_entity/mod.rs`** : nouveau compteur `Registry::render_epoch`,
+  distinct de l'`epoch` de version, et prédicat `render_visible_kind` (types
+  réellement lus par `app/frame.rs` : coffre, panneau, feu de camp, générateur,
+  balise, conduit, bannière, bloc de structure, crâne, pot décoré, cloche, table
+  d'enchantement, boîte de shulker, bureau de lecture). Les mutations de valeur
+  des fourneaux, hoppers, tonneaux, distributeurs, blocs de commande et
+  capteurs sculk (cuisson/cooldown à chaque tick) ne bumpent plus que la version
+  (`insert_if_changed`/`get_mut`) et n'invalident plus `snapshot_all_shared` :
+  les panneaux/coffres ne sont plus clonés ni retriés à chaque tick en
+  présence d'un fourneau ou d'un hopper actif. Les ajouts/retraits/changements
+  de type et les mutations d'un type rendu invalident toujours le cache.
+- **Écart documenté** : les valeurs des types non rendus peuvent rester celles
+  du dernier instantané partagé ; `snapshot_all` reste la lecture complète
+  fraîche.
+- **Mesure reproductible** (`bench_snapshot_fourneau_actif`, 2 000 panneaux +
+  10 fourneaux actifs, 100 itérations) : clone systématique 107,71 ms contre
+  **1,63 ms (×66)** pour le cache partagé + `tick_all`, soit 0,016 ms/itération.
+- **Tests** : `snapshot_partage_ignore_mutation_fourneau_mais_pas_panneau` ;
+  `world::block_entity` (349 passés, 5 ignorés) verts.
+
+### Gameplay : le Ravager détruit les feuilles et piétine les cultures (`Ravager.aiStep`, `CropBlock`/`PitcherCropBlock.entityInside`)
+- **`world/block/crops.rs`** : `ravager_tramples(block)` identifie les cultures
+  Vanilla 1.20.1 `CropBlock` (`wheat`, `carrots`, `potatoes`, `beetroots`,
+  `torchflower_crop`) et `pitcher_crop` (PitcherCropBlock), hors tiges
+  (`pumpkin_stem`/`melon_stem`) et `nether_wart`.
+- **`entity/mob.rs`** :
+  - `refresh_inside_blocks` collecte les cultures traversées par un Ravager
+    avec `mobGriefing` dans `pending_ravager_destroy` (équivalent
+    `entityInside` → `destroyBlock(pos, true, ravager)`), consommé par l'app ;
+  - `ravager_horizontal_breaks(&World)` : en collision horizontale avec
+    `mobGriefing`, scanne l'AABB gonflée de `0.2` et renvoie les feuilles
+    (`LeavesBlock`, `leaves::is_leaves`) ainsi que le drapeau de saut
+    (`jumpFromGround` si aucune feuille n'est cassée et que le Ravager est au
+    sol).
+- **`app/mobs.rs`** : détruit les positions (feuilles et cultures restantes)
+  avec `world.set_state_world(..., AIR)`, tire le butin Vanilla via
+  `resolve_block_drops_state` (PRNG `world.random_tick_rng`), pousse les
+  `ItemEntity` avec `App::rng`, joue `dig_block` + particules `spawn_block_break`
+  hors verrou et pose `ai.jump` pour le saut du Ravager.
+- **Écart documenté** : le saut `jumpFromGround` est appliqué au déplacement du
+  tick suivant (`ai.jump`), là où Java saute après `super.aiStep` dans le même
+  tick (le `move` du moteur a déjà eu lieu avant le traitement de l'app).
+- **Tests** : `world::block::crops::tests::ravager_detruit_les_cultures_mais_pas_les_tiges`,
+  `entity::mob::tests::ravager_casse_feuilles_et_collecte_cultures`.
+
+### Moteur worldgen : remplissage en lot, interpolateurs à la demande et aquifère sans divisions
+- **`world/chunk.rs`** : nouveau `Chunk::replace_states_from_slice` (même
+  table dense réutilisée par thread que `Chunk::from_states`) qui reconstruit
+  palette, indices 8/16 bits, compteurs de section et `light_stale` en une
+  passe ; `Chunk::set_state` ne relit plus filtre/émission de chaque état une
+  fois que `light_stale` est déjà vrai (worldgen, chargement, démolitions en
+  masse).
+- **`world/gen/chunk_gen.rs` (`fill_from_noise`)** : les états remplis sont
+  accumulés dans un tampon `thread_local` réutilisé puis écrits par
+  `replace_states_from_slice` (plus de `set_state` par voxel) ; les
+  interpolateurs `vein_toggle`/`vein_ridged` ne sont rafraîchis qu'aux blocs où
+  `OreVeinifier` les lit réellement (plage y `-60..=50`), le contexte de
+  position (`in_cell_*` + compteur d'interpolation) restant posé à chaque voxel
+  par `NoiseChunk::set_block_pos` ; repli `density` sans cache dense :
+  rafraîchissement explicite avant évaluation.
+- **`world/gen/noise_chunk.rs`** : `set_block_pos` / `refresh_interpolators`
+  (un seul passage y→x→z, mêmes `t` et mêmes opérations flottantes que
+  `update_for_y/x/z` conservés pour les colonnes de hauteur).
+- **`world/gen/aquifer.rs`** : divisions euclidiennes par 16 remplacées par
+  des décalages arithmétiques (`>> 4`) pour les grilles X/Z (exact pour négatifs
+  comme positifs), indexation `#[inline]` des fonctions chaudes.
+- **Mesure reproductible** (`bench_generation_chunk`, 8 chunks graine 42 hors
+  chargement du générateur, `--ignored --test-threads=1`) :
+  **14,03 ms/chunk → 13,27 ms/chunk** (×1,06), digest identique (`165`).
+- **Tests** : `world::gen::` (267 passés, 6 ignorés) dont
+  `tests_surface::parallel_generation_matches_serial` ; nouveau
+  `world::chunk::tests::replace_states_from_slice_equivaut_a_from_states`.
+
+### Moteur : hachage rapide (`ChunkHasher`) des cartes chaudes du monde et du rendu
+- **`world/world.rs`** : nouveaux alias `ChunkValueMap<V>`, `ChunkSet` et
+  `SectionValueMap<V>` (table `HashMap`/`HashSet` avec
+  `BuildHasherDefault<ChunkHasher>` au lieu du SipHash par défaut, comme
+  `ChunkMap`/`SectionSet`). Toutes les cartes chaudes de `World` passent sur ce
+  hachage : `portal_chunks`, `meshes`/`mesh_revisions`,
+  `section_meshes`/`section_mesh_revisions`, `lod_revisions`,
+  `meshed_sections`, `meshed_chunks`, `decorated`, `carving_masks`,
+  `light_pending`, `decorate_candidates`, `decorate_in_flight`,
+  `mesh_complete_chunks`, `mesh_requested_sections`,
+  `village_chunks_scanned`, ainsi que `AsyncMesher::pending`, les lots de
+  chargement/décoration et les ensembles `touched`/`received` de la lumière.
+  `ChunkHasher` est déterministe et sans usage cryptographique.
+- **Hors `World`** : `Streaming` (`in_flight`), cache LOD (`LodStore`),
+  couche de rendu LOD (`LodLayer::columns`/`pending_distant`) et snapshots de
+  la passerelle de l'End utilisent les mêmes alias rapides.
+- **`render/draw.rs`** : `plan_chunk_sync`, `plan_chunk_sync_into` et
+  `pending_upload_is_current` deviennent génériques sur le `BuildHasher` (`S:
+  BuildHasher`) pour accepter `SectionValueMap` sans copie ; les tests et
+  appelants existants avec `HashMap` par défaut restent compatibles.
+- **Mesure reproductible** (`bench_plan_chunk_sync_4000`, 4 000 sections ×
+  200 tours, `--ignored --test-threads=1`) : synchronisation à tampons
+  réutilisés **0,214 ms** (SipHash) → **0,178 ms** (`ChunkHasher`), soit
+  **×1,20** ; le banc compare désormais les deux hachages dans le même run.
+- **Tests** : `world::world` (59), `world::light` (5), `world::streaming` (8),
+  `render::draw` (41), `render::lod_render` (8), `world::lod` (21),
+  `world::block_entity::end_gateway` (6) verts.
+
+### Moteur lecture par lots : regroupement par table ouverte sans tri ni allocation
+- **`world/world.rs` (`LightQueryScratch`)** : les lectures groupées
+  `get_light_world_batch_into` (particules, entités, météo, rendu par frame) et
+  `block_state_light_world_batch_into` (block entities) remplacent le tri
+  `O(n log n)` du tampon thread-local par une **table ouverte** réutilisée
+  `(cx, cz) → groupe` avec groupes à tampons recyclés. Un seul verrou par chunk
+  touché, ordre de sortie identique (index d'origine), aucune allocation entre
+  appels ; les positions hors bornes/chunks absents gardent leurs valeurs par
+  défaut (`FULL_SKY` / `(BLOCK_AIR, 0, FULL_SKY)`).
+- **Correction du banc ignoré `bench_be_lookup_batch`** (`app/frame.rs`) : il
+  mesurait la variante allouante `block_state_light_world_batch` (et échouait
+  sur son assertion quand l'allocation annulait le gain) ; il mesure désormais
+  le chemin réel `block_state_light_world_batch_into` avec tampon réutilisé.
+- **Mesures reproductibles** (même machine, `--ignored --test-threads=1`) :
+  - `bench_be_lookup_batch` (2048 lectures) : unitaire 0,026 ms, groupé
+    **0,015 ms (×1,7)** — avant : 0,028 vs 0,029 ms (assertion en échec) ;
+  - `bench_block_state_light_batch_into` (5000 × 64 lectures) : réutilisé
+    **4,735 ms** contre 10,260 ms avant (×2,17) ; alloué 4,843 ms contre
+    14,395 ms (×2,97) ;
+  - `bench_light_world_batch` (2048 positions × 200) : **2,20 ms** contre
+    3,46 ms avant (×1,57 ; ×3,29 face à l'ancien `HashMap+Vec`).
+- **Tests** : `get_light_world_batch_equivaut_get_light_world`,
+  `block_state_light_world_batch_into_equivaut_et_reutilise`,
+  `bloc_etat_lumiere_groupe_equivaut_aux_accesseurs` verts.
+
+### Gameplay / moteur d'apparition : `LocalMobCapCalculator` et formule exacte des plafonds
+- **`entity/spawn.rs`** : portage de `NaturalSpawner.SpawnState` et
+  `LocalMobCapCalculator` (1.20.1) :
+  - plafond global exact `maxInstancesPerChunk × spawnableChunkCount / 289`
+    (`MAGIC_NUMBER`, `NATURAL_SPAWN_CHUNK_COUNT` = 289 pour un joueur unique via
+    `FixedPlayerDistanceChunkTracker(8)`) ;
+  - plafond **local par joueur** : compteurs par catégorie des mobs dont le
+    chunk est à moins de 128 blocs du joueur (`ChunkMap.euclideanDistanceSquared`
+    sur le centre `(cx·16+8, cz·16+8) < 16384`), incrémentés à chaque apparition
+    (`afterSpawn` → `addMob`) ; un chunk sans joueur proche refuse l'apparition ;
+  - `category_counts` et `LocalMobCapCalculator::new` **excluent** les mobs
+    persistants et `requires_custom_persistence()` (`NaturalSpawner.createState`) ;
+    `SpawnPotential::new` utilise désormais la méthode du mob au lieu du seul
+    `java_uuid` ;
+  - exclusion du rayon de 24 blocs autour du **point de spawn du monde**
+    (`isRightDistanceToPlayerAndSpawnPoint`), avec `SpawnOptions { spawn_origin,
+    spawnable_chunk_count }` et `spawn_tick_with_options` ; `spawn_tick` garde
+    son interface historique (options par défaut) ;
+  - **`app/mobs.rs`** transmet `self.spawn_pos` comme point de spawn du monde.
+- **Écarts documentés** : un seul joueur local (pas de multi-joueurs) ; le
+  moteur continue d'échantillonner `SPAWN_ATTEMPTS_PER_CYCLE` sections par
+  cycle au lieu de parcourir les 289 chunks simulés par tick.
+- **Tests** : `compteurs_excluent_persistants_et_custom_persistants`,
+  `local_mob_cap_par_joueur_et_proximite`, `spawn_state_formule_chunks_spawnables`,
+  `distance_joueur_et_point_de_spawn_exclu`,
+  `plafond_local_integre_et_persistants_ignores` ; 48 tests `entity::spawn` verts.
+
+
+### Gameplay : célébration de défaite de raid et obtention de la bannière de chef (`Raider`)
+- **`entity/ai/mod.rs` / `entity/ai/tables.rs`** : buts Vanilla de la base
+  `Raider` ajoutés à tous les raiders (`Pillager`, `Vindicator`, `Evoker`,
+  `Illusioner`, `Ravager`, `Witch`) avec les priorités/ordre d'insertion
+  exacts (`Raider.registerGoals` avant les buts de la sous-classe) :
+  - `Goal::ObtainRaidLeaderBanner` (priorité 1, drapeau MOVE) : dans un raid
+    actif, si `canBeLeader`, tête sans bannière funeste et aucun chef vivant
+    (`Raid.getLeader(wave) == null`, approché par raid sans chef vivant), marche
+    vers la première bannière funeste au sol dans l'AABB gonflée `(16, 8, 16)`
+    (vitesse ×1,15) et la ramasse à ≤ 1,414 bloc ;
+  - `Goal::RaiderCelebration` (priorité 5, drapeau MOVE) : raid en défaite
+    (`isLoss`), vivant, sans cible → `IS_CELEBRATING` ; joue le son de
+    célébration de l'espèce (`entity.pillager/vindicator/evoker/ravager/witch/
+    illusioner.celebrate` ou `illusioner.ambient`, `1/50` par tick non
+    silencieux) et saute `1/25` hors passager.
+- **`entity/mob.rs`** : `Mob::head_is_ominous_banner` (`ItemStack.matches`
+  bannière blanche + motifs funestes), `celebrate_sound`, champs runtime
+  `raid_loss` / `raid_has_leader` / `raid_banner_item` /
+  `pending_pickup_leader_banner` / `celebrating`, `set_patrol_leader` pose
+  aussi `patrolling = true` (`PatrollingMonster.setPatrolLeader`), pose de bras
+  `IllagerArmPose::Celebrating` du Vindicator.
+- **`app/mobs.rs`** : `assign_raid_banner_contexts` (contexte raid/item avant
+  le tick), `raider_pickup_banners` (port de `Raider.pickUpItem` : tête
+  équipée avec `ItemMeta`, ancienne tête déposée selon la chance
+  `max(rand − 0,1, 0) < dropChance`, `dropChance` tête 2,0 comme
+  `Raid.setLeader`, `patrol_leader`/`patrolling`, item consommé).
+- **`world/raid.rs` / `app/mobs.rs` / `saves.rs`** : un raid terminé n'est
+  plus retiré immédiatement : `remove_finished` ne retire que les raids
+  `stop()`-pés, le raid reste `CELEBRATION_TICKS` (600 ticks) avec sa barre de
+  boss (« Raid - Victory »/« Raid - Defeat »), l'événement
+  victoire/défaite (`finished_announced`) n'est émis qu'une fois (et marqué
+  annoncé au rechargement d'une sauvegarde terminée).
+- **Écarts documentés** : le moteur ne suit pas la vague de chaque raider ;
+  `Raid.getLeader(wave)` est approché par « un chef vivant du raid porte la
+  bannière » ; les entités item vivant côté app, la cible de bannière est
+  fournie au mob avant le tick (`raid_banner_item`) et le ramassage est
+  appliqué après la boucle des ticks.
+- **Tests** : `raider_celebration_defaite_son_saut_et_pose_vindicator`,
+  `obtain_raid_leader_banner_can_use_et_tick`,
+  `set_patrol_leader_active_patrolling`,
+  `raid_banniere_ramassee_et_celebration_de_defaite` ; modules
+  `entity::mob::tests` (273), `entity::ai` (33), `app::mobs::tests` (116),
+  `world::raid` (48) et `saves::tests` (61) verts.
+
+### Moteur lumière : flush complet sans allocation par chunk (tampons recyclés + colonne de ciel en une passe)
+- **`world/light.rs` (`FocusGrid`, `FocusBuffers`)** : le recalcul complet de
+  lumière (préparation + BFS par chunk) réutilise désormais ses tampons
+  (graines sky/block, graines « pull » de bordure, file BFS `VecDeque`) via le
+  pool thread-local `FOCUS_BUFFER_POOL`, en plus des tampons déjà recyclés
+  (palette, émission, écritures, grille, bordures). Les tampons sont vidés au
+  recyclage comme au prélèvement (aucun état résiduel) et le pool reste borné
+  à `FOCUS_BUFFER_POOL_CAP`.
+- **`world/light.rs` (`FocusGrid::compute_focus`)** : la descente des colonnes
+  de ciel remplit la lumière au passage et s'arrête au premier bloc occultant
+  (une seule boucle au lieu de deux : recherche de `run_bottom` puis
+  remplissage `rb..384`).
+- **`world/light.rs` (`FocusGrid::increase`)** : chemin chaud local — les
+  voisins dans le chunk focus écrivent directement `light`/`filter` sans
+  repasser par `filter_at`/`get`/`set` (même point fixe, frontière traitée par
+  le chemin existant).
+- **`world/chunk.rs` (`Chunk::fill_light_filter_and_emitted`)** : le choix
+  `indices`/`indices16` est fait une fois par chunk pour remplir le filtre de
+  lumière et la liste des sources émettrices, au lieu d'un test par voxel.
+- **Mesure reproductible** (`bench_light_flush_chunks`, 64 chunks, meilleur de
+  5 passes, binaires comparés en alternance sous charge machine) :
+  **110,4 ms → 104,6 ms (×1,06)**, soit 1,72 → 1,63 ms/chunk.
+- **Tests** : `flush_complet_recycle_les_tampons` (tampons rendus vides au
+  pool, capacité conservée, pool borné au flush suivant) ; module
+  `world::chunk::light::tests` vert (19 passés, 3 ignorés).
+
+### Moteur rendu : `texOffs` signé et UV bouclées des modèles d'entités
+- **`render/entity/model.rs`** : `Cube.tex_offs` passe de `[u32; 2]` à
+  `[i32; 2]` (et les helpers de modèles d'entités qui relayent des `texOffs`),
+  ce qui permet de porter fidèlement les `texOffs` négatifs de Vanilla 1.20.1.
+  Les UV en texels négatifs sont bouclées comme le `GL_REPEAT` des textures
+  d'entités (`wrap_texel_pair` : intervalle `≤ 0` translaté de la taille de
+  texture, ex. nageoire `[-2, 0]` → `[30, 32]` pour une texture 32×32).
+- **Modèles restaurés** : `EnderDragon` (`left_wing`/`right_wing` et leurs
+  pointes `texOffs(-56, 88)` / `texOffs(-56, 144)` : la membrane visible
+  échantillonne `[0, 56]` au lieu de `[56, 112]`), `SalmonModel.right_fin`
+  (`texOffs(-4, 0)`), `PufferfishSmallModel.back_fin` (`texOffs(-3, 0)`),
+  `TropicalFishModelA.tail` (`texOffs(22, -6)`) et `top_fin` (`texOffs(10, -5)`),
+  `CodModel.top_fin` (`texOffs(20, -6)`). Les écarts documentés correspondants
+  sont retirés des en-têtes et les tests de modèles mis à jour.
+- **Tests** : `model::tests::tex_offs_signe_et_bouclage_uv` + tests des cinq
+  familles de modèles ; `cargo check --bin minecraft_rs --profile test` vert.
+
+### Gameplay / IA : buts de raiders restants (`HoldGroundAttack`) et regards ciblés
+- **`entity/ai/mod.rs` / `entity/ai/tables.rs` / `entity/ai/targeting.rs`** :
+  `Goal::HoldGroundAttack` (port de `Raider.HoldGroundAttackGoal`,
+  `Raider.java:278-341`) ajouté aux tables `PILLAGER` (priorité 2) et
+  `VINDICATOR` (priorité 3, après `PathfindToRaid` comme l'ordre d'insertion
+  Vanilla) : patrouilleur hors raid, avec cible, non agressif et dont le
+  dernier attaquant n'est pas le joueur → `navigation.stop()`, cri
+  `setTarget` aux autres raiders à ≤ 8 blocs (`TargetAlert::HoldGroundShout`,
+  appliqué après la boucle des ticks comme les autres alertes), puis au-delà
+  de 10 blocs regard vers la cible (`LookControl.setLookAt(30, 30)`) et
+  ambiance 1/50 (`entity.pillager.ambient` / `entity.vindicator.ambient`) ;
+  à ≤ 10 blocs `setAggressive(true)` ; à l'arrêt, cri
+  `setTarget` + `setAggressive(true)`. `requiresUpdateEveryTick` et drapeaux
+  MOVE|LOOK exacts.
+- **`entity/mob.rs`** : drapeau générique `AiState::aggressive`
+  (`Mob.DATA_MOB_FLAGS_ID` bit 4, `Mob::set_aggressive`/`is_aggressive`) posé
+  par `MeleeAttack.start`/`stop` et `HoldGroundAttack`, remis à faux à la perte
+  de cible, lu par `render_aggressive`. Champ `hold_ground_look` pour le regard
+  de `HoldGroundAttack`. Écart documenté : `getCurrentRaid() == null` est
+  approché par `!self.raid` (le mob ne porte pas de pointeur `Raid`).
+- **`MoveTowardsRestrictionGoal`** câblé sur `BLAZE` (5) et `GUARDIAN` (5) avec
+  la vitesse exacte par espèce (`behaviors::move_towards_restriction_speed` :
+  Blaze/Gardien 1.0, marchand errant 0.35) ; `ElderGuardian` pose sa
+  restriction `blockPosition ± 16` au premier tick de
+  `customServerAiStep` (comme `ElderGuardian.java:65-67`).
+- **`LookAtPlayerGoal` ciblés** : `Goal::LookAtMob` filtre désormais la
+  sous-classe Vanilla — `Strider.class` pour le Strider (priorité 9 ajoutée),
+  `Guardian.class` (Gardien + Gardien ancien) pour le Gardien (priorité 8
+  ajoutée, portée 12, probabilité 0.01 via
+  `behaviors::look_at_mob_probability`) — les autres mobs gardent
+  `Mob.class` (portée 15 pour le Pillager, 8 sinon).
+- **Écart documenté** : `Guardian` pose `MOVE|LOOK` sur sa restriction en
+  Vanilla ; le moteur garde `MOVE` statique pour toutes les espèces
+  (`GoalMeta::flags` par but). Restent non portés dans la base `Raider` :
+  `ObtainRaidLeaderBannerGoal` 1 et `RaiderCelebration` 5.
+- **Tests** : `pillard_en_patrouille_crie_a_ses_allies_et_tient_la_position`,
+  `regard_vers_mob_filtre_strider_et_gardien`,
+  `gardien_ancien_pose_sa_restriction_de_16_blocs` ; modules `entity::ai` et
+  tests ciblés `entity::mob` verts.
+
+### Gameplay : entonnoir — `entityInside` des items dans la forme SUCK exacte
+- **`world/block_entity/hopper.rs` (`hopper_suck_shape_intersects`,
+  `HopperState::entity_inside_items`, `HopperState::add_item_entity`,
+  `HopperState::tick_with_world_items_carts`)** : port fidèle de
+  `HopperBlockEntity.entityInside` + `tryMoveItems` : au tick du hopper, si le
+  transfert planifié (`pushItemsTick` : éjection puis `suckInItems`) n'a rien
+  changé et que le hopper n'est pas plein, un `ItemEntity` dont l'AABB
+  intersecte la forme `Hopper.SUCK` est versé par `addItem(hopper, item)` sans
+  consulter de conteneur au-dessus, et le premier succès pose le cooldown de 8
+  ticks. Un item posé sur un hopper surmonté d'un conteneur (vide ou
+  incompatible) est donc désormais aspiré comme Vanilla.
+- **Forme SUCK exacte** : `INSIDE = (2,11,2)-(14,16,14)/16` ∪
+  `ABOVE = (0,16,0)-(16,32,16)/16` (au lieu de la boîte englobante qui
+  acceptait à tort les coins hors `INSIDE`), utilisée par `suckInItems`
+  (items au sol) et `entityInside`. `add_item_entity` factorise l'insertion
+  commune (`pickup_stack`, premier slot vide borné à `MAX_STACK`, fusion
+  `isSameItemSameTags`, métadonnées `ItemMeta` conservées).
+- **Tests** : `entity_inside_sucks_item_with_container_above` (remplace le
+  test de l'écart documenté, qui vérifiait que le conteneur au-dessus bloquait
+  l'aspiration au sol), `suck_shape_exacte_et_coin_hors_forme` ; filtre
+  `hopper` (47 tests) vert.
+- **Écart restant** : `entityInside` est déclenché au tick du hopper plutôt
+  qu'au tick de l'entité (même tick de jeu, délai < 1 tick) ; le wagonnet-
+  entonnoir conserve sa propre AABB gonflée de `0.25` (hors périmètre).
+
+### Moteur lumière : tampons réutilisés pour les éditions incrémentales
+- **`world/light.rs` (`LightScratch`, `LIGHT_SCRATCH`, `LightGrid`)** : les
+  éditions incrémentales de lumière (pose/casse de bloc, tick aléatoire,
+  sources, colonne de ciel) réutilisent un pool thread-local de tampons
+  (chunks touchés, file BFS, file locale du lot par chunk, bordures, graines
+  d'augmentation/retrait/pull) au lieu d'allouer `HashSet`/`VecDeque`/`Vec` à
+  chaque édition. Les tampons sont rendus vides au pool (test
+  `edition_incrementale_recycle_les_tampons`).
+- **`world/light.rs` (`LightGrid::chunk_lock`)** : cache local des verrous de
+  chunks en **tableau fixe de 16 entrées** (3×3 voisins + marge) sans
+  `RefCell`/`Vec` : plus d'allocation ni d'emprunt dynamique par accès ; au-delà
+  du cache, repli direct sur `World::chunks` (même comportement).
+- **Mesures reproductibles** (`#[ignore]`, meilleur de 5 passes, 500
+  allers-retours) : édition torche **75,72 ms → 75,0 ms (×1,01)** ; édition
+  colonne de ciel **22,36 ms → 20,65 ms (×1,08)**. Les benchmarks
+  `bench_incremental_torch_toggle`/`bench_incremental_sky_edit` prennent
+  désormais le meilleur de 5 passes (la variance d'un passage unique sur
+  machine partagée masquait les écarts).
+- **Tests** : `world::chunk::light::tests` (18 passés, 3 ignorés) et
+  `edition_incrementale_recycle_les_tampons` verts.
+
+### Gameplay : raids (pathfind, mouvement dans le village, recrutement) et buts du golem de fer
+- **`entity/ai/mod.rs` / `entity/ai/tables.rs`** : nouveaux buts fidèles
+  `Goal::PathfindToRaid` (`PathfindToRaidGoal`, priorité 3 des six `Raider`
+  — pillager, vindicator, évocateur, illusionniste, sorcière, ravager),
+  `Goal::RaiderMoveThroughVillage` (`Raider.RaiderMoveThroughVillageGoal`,
+  priorité 4, vitesse 1.05, `distanceToPoi = 1`, POI `HOME` non visité à
+  ≤ 48 blocs choisi par le mélange `PoiManager.getRandom`, 3 derniers POI
+  visités), `Goal::MoveTowardsTarget` (`MoveTowardsTargetGoal`, golem de fer
+  priorité 2, portée 32, `DefaultRandomPos.getPosTowards(16, 7, π/2)`) et
+  `Goal::MoveBackToVillage` (`MoveBackToVillageGoal`, golem priorité 2,
+  section de village la plus proche dans ±2 sections recherchée par
+  `World::find_section_closest_to_village`, `getPosTowards(10, 7, π/2)`).
+  Les tables Vanilla conservent l'ordre d'insertion aux priorités ex æquo
+  (Raider avant `MeleeAttack` 4 du vindicator/ravager, `PathfindToRaid` avant
+  le regard 3 de la sorcière).
+- **`entity/mob.rs`** : implémentation `canUse`/`canContinueToUse`/`start`/
+  `stop`/`tick` de ces quatre buts (`DefaultRandomPos.getPosTowards` via le
+  helper existant, `Path`/`PathNavigation` du moteur, `closerToCenterThan`
+  exact, `setNoActionTime(0)` du départ de `RaiderMoveThroughVillageGoal`,
+  mémorisation des POI visités) ; `PathfindToRaid` émet
+  `pending_raid_recruit` toutes les 20 ticks (`tickCount > recruitmentTick`)
+  et lit `Mob::raid_center` (centre du raid actif le plus proche, poussé par
+  l'app).
+- **`world/raid.rs` / `app/mobs.rs`** : `Raid::join_raider` /
+  `RaidManager::join_raider_at` (`Raid.joinRaid(group, raider, null, true)`)
+  et application de `recruitNearby` après la boucle des ticks : les raiders
+  vivants non affiliés à ≤ 16 blocs (AABB gonflée) et `noActionTime <= 2400`
+  rejoignent le raid actif sans être déplacés. `World::raid_center` est
+  renseigné par mob raider à partir des raids actifs.
+- **Tests** : `pillard_en_raid_marche_vers_le_centre_et_recrute`,
+  `raider_traverse_le_village_et_visite_les_maisons`,
+  `golem_de_fer_avance_vers_sa_cible`, `golem_de_fer_rentre_au_village`,
+  `app::mobs::tests::recrutement_de_raid_integre_les_pillards_proches`,
+  `world::raid::tests::join_raider_ajoute_un_raider_au_raid_actif` ; modules
+  `entity::ai`, `entity::mob::tests`, `app::mobs::tests`, `world::raid`
+  verts.
+- **Écarts restants** : `GolemRandomStrollInVillageGoal` exact (POI/villageois
+  `wantsToSpawnGolem` non modélisés dans `Mob::tick`) reste approché par
+  `Wander` ; `raider_home_poi_unvisited` trie les POI par position avant le
+  mélange (l'ordre de HashMap Java n'est pas garanti) ; le recrutement ajoute
+  un `RaidSpawn` sans `totalHealth`/barre de vie détaillée (le raid du moteur
+  ne suit que les vivants) ; `PathfindToRaid` ignore `isVehicle` hors
+  `ravager_rider` (seul porteur de passager modélisé).
+
+### Moteur ticks : service des ticks planifiés sans allocation
+- **`world/tick.rs` (`TickScheduler::take_due_where_into`)** : variante sans
+  allocation de `take_due_where` : vide le tampon `taken` fourni et y place
+  les ticks échus dans l'ordre échéance/priorité/insertion ; les ticks échus
+  refusés sont remis en tas via un tampon `kept_back` interne réutilisé (plus
+  de `Vec` local par tick). `take_due_where` délègue (comportement identique).
+- **`world/tick.rs` (`World::serve_due_block_ticks`)** : le service des ticks
+  de blocs réutilise `World::last_served_ticks` comme tampon de sortie
+  (`std::mem::take` puis restauration) au lieu d'allouer un `Vec` `served`
+  à chaque tick ; les ticks de fluides continuent de s'ajouter au même
+  vecteur.
+- **Mesure reproductible** (`bench_take_due_where_into`, `#[ignore]`) :
+  20 000 ticks × 128 ticks planifiés (planification comprise) :
+  **131,07 ms → 128,65 ms (×1,02)** ; le gain porte sur l'allocation du
+  tampon de service à chaque tick de monde.
+- **Tests** : `world::tick::tests::take_due_where_into_equivaut_et_reutilise_le_tampon`
+  (égalité stricte avec `take_due_where`, ticks refusés conservés, capacité du
+  tampon réutilisée) ; 22 tests `world::tick::` verts.
+
+### Tests : isolation graine de maillage et champignons géants sur support Vanilla
+- **`world/mesher/mod.rs` (`fenetres_avec_teintes_partagees_identiques_par_fenetre`)** :
+  la comparaison « teintes partagées / teintes recréées par fenêtre » fixe
+  désormais la graine **explicite 123 des deux côtés** au lieu de laisser la
+  seconde passe lire `WORLD_SEED`, graine globale modifiable par les tests
+  parallèles (échec intermittent sur les sommets de section 7).
+- **`world/block_entity/dispenser.rs`
+  (`dispenser_bone_meal_azalea_mushrooms_and_fungi`)** : les champignons brun
+  et rouge poussés en poudre d'os sont posés sur du **mycélium**
+  (`#mushroom_grow_block`, aussi `#dirt`) ; sur terre nue en plein ciel la
+  lumière 15 les fait correctement disparaître par `MushroomBlock.canSurvive`
+  depuis le portage des petits champignons, ce qui rendait le test rouge.
+  Les mêmes features `huge_brown_mushroom` / `huge_red_mushroom` sont exercées.
+- **Tests** : les deux tests ciblés passent ; suite complète relancée verte.
+
+### Moteur LOD : synchronisation de frame sans allocation par annulation/élagage
+- **`world/lod_worker.rs` (`QueueState::cancel_where_into`,
+  `DistantLodWorkers::cancel_queued_into` / `drain_ready_into`)** : la file des
+  tâches LOD lointaines est compactée **en place** au lieu de reconstruire un
+  `Vec` de conservation à chaque frame (même quand aucune tâche n'est annulée) ;
+  les résultats prêts sont drainés dans un tampon réutilisé. Les wrappers
+  allouants historiques (`cancel_queued`, `drain_ready`) délèguent.
+- **`world/lod.rs` (`LodStore::prune_outside`)** : élagage en place via
+  `HashMap::retain` avec recomptage des octets, sans `Vec` temporaire lors
+  d'un déplacement.
+- **`render/lod_render.rs` (`LodLayer`)** : tampons `cancelled_scratch` et
+  `drained_scratch` conservés d'une frame à l'autre pour les annulations et
+  les résultats du pool de workers lointains (capacité réutilisée).
+- **Mesure reproductible** (`bench_cancel_where_en_place`, `#[ignore]`) :
+  200 000 compactions d'une file de 24 tâches sans annulation :
+  **29,82 ms → 2,06 ms** (×14,47).
+- **Tests** : `world::lod_worker::tests::annulation_en_place_compacte_et_reutilise_le_tampon`
+  (ordre des tâches conservées, tampon vidé/réutilisé, compteurs du pool) ;
+  tests `lod_worker`, `render::lod_render` et `world::lod` verts.
+
+### Moteur bordures : tampons `NeighborBorders` réutilisés (mesher asynchrone et lumière)
+- **`world/world.rs` (`neighbor_borders_*_into`, `ensure_border_u16/u8`)** :
+  nouveaux chemins de copie des 4 bordures dans une structure `NeighborBorders`
+  **réutilisée** : les 12 tableaux `Box<[u16/u8]>` sont conservés quand la
+  fenêtre verticale garde la même taille (aucune allocation par colonne
+  remaillée ni par chunk éclairé), et réalloués uniquement si la fenêtre
+  change. Les chemins historiques (`neighbor_borders*`) délèguent en gardant
+  exactement les mêmes valeurs.
+- **`world/world.rs` (`AsyncMesher`)** : le coordinateur du mesher asynchrone
+  entretient un **pool de `NeighborBorders`** recyclé d'un lot au suivant
+  (`into_par_iter` restitue la bordure du job) au lieu d'allouer 12 tableaux
+  par colonne à chaque lot.
+- **`world/light.rs` (`FocusBuffers` / `FocusGrid`)** : le pool de tampons
+  `FocusGrid` inclut désormais la bordure `NeighborBorders` ; `prepare_focus`
+  la remplit via `neighbor_borders_raw_into` et la restitue au pool, ce qui
+  supprime l'allocation des 12 tableaux à chaque flush de lumière.
+- **Mesure reproductible** (`bench_bordures_reutilisees`, `#[ignore]`) :
+  4 000 copies d'une bande de 66 lignes : **25,03 ms → 22,05 ms** (×1,14) ;
+  4 000 colonnes complètes (384 lignes) : **135,15 ms → 126,97 ms** (×1,06).
+- **Tests** : `world::world::tests::neighbor_borders_into_identiques_et_reutilises`
+  (égalité stricte avec la copie allouante pour plusieurs fenêtres, réemploi
+  du même tampon à taille égale, voisin absent → `None` puis rechargé) ;
+  tests `neighbor_borders*`, `light` et `async_mesher` verts.
+
+### Moteur mesher : extras de section en un seul balayage
+- **`world/mesher/mod.rs` (`emit_section_extras`) / `world/mesher/fluid.rs`** :
+  la passe des fluides (`emit_fluid_blocks`, qui relisait les 4 096 cellules
+  de la section) et la passe des modèles non cubiques (seconde lecture des
+  4 096 cellules) sont fusionnées en **un seul balayage de la grille** : chaque
+  cellule lit son état une fois et émet son fluide éventuel puis son modèle.
+  L'ordre exact des couches est conservé (les modèles translucides sont
+  différés après les fluides dans la même liste transparente ; opaque/cutout
+  restent dans l'ordre de balayage). `emit_fluid_blocks` est retiré,
+  `emit_fluid_block` exposé `pub(super)`.
+- **Tests** : `world::mesher::tests::extras_fluides_et_modeles_en_un_seul_balayage`
+  (dalle waterloggée → eau transparente + modèle, fleur croisée en cutout avec
+  alpha test) ; 84 tests `world::mesher::` inchangés et verts.
+
+### Moteur mesher asynchrone : bordures copiées par bande de runs demandée
+- **`world/world.rs` (`AsyncMesher`, `World::neighbor_borders_window`,
+  `World::mesh_border_window`)** : le coordinateur ne copie plus la colonne
+  entière des 4 voisins (384 lignes × 4 × blocs/états/lumière = 12 tableaux)
+  pour chaque lot, mais seulement la **fenêtre verticale minimale** couvrant
+  les fenêtres de runs (±1 couche) des sections réellement demandées. Pour un
+  lot d'éditions (1 à 3 sections voisines), une section isolée ne copie que
+  66 lignes au lieu de 384 (×5,8 moins de cellules sous le verrou du monde).
+  Les règles de flush de lumière locales hors streaming sont factorisées dans
+  `maybe_flush_light_near` (comportement inchangé).
+- **Mesure reproductible** (`bench_copier_bordures`, existant) :
+  2000 copies complètes **76,34 ms** (0,038 ms/colonne) contre 2000 bandes de
+  section **14,42 ms** (0,007 ms/section), acc=960336.
+- **Tests** : `world::world::tests::async_mesher_bordures_en_bande_identiques_a_la_colonne_complete`
+  (deux fenêtres disjointes, bordures de voisins riches en blocs/lumière/eau :
+  géométrie, UV, AO, lumière, alpha et indices identiques au maillage avec
+  colonne complète ; fenêtres exactes `[63, 321]`, `[63, 129]`, `[0, 65]`,
+  `[319, 384]`) ; 4 tests `async_mesher` et `neighbor_borders_band` verts.
+
+### Gameplay : colonnes de bulles et support différé des plantes hautes
+- **`world/block/bubble_column.rs`** (nouveau) : portage de
+  `BubbleColumnBlock`, `SoulSandBlock` et `MagmaBlock` — `canExistIn`
+  (colonne ou eau source), `getColumnState` (`soul_sand` → montée
+  `drag=false`, `magma_block` → descente `drag=true`), `updateColumn`
+  (remplissage de la colonne vers le haut), ticks planifiés 20 ticks des
+  sources et 5 ticks des colonnes (`canSurvive` : dessous colonne/magma/sable
+  des âmes), `onPlace` et hooks de voisinage. Les effets d'entité
+  `onAboveBubbleCol` / `onInsideBubbleColumn` (bornes et pas Vanilla,
+  `resetFallDistance`) sont exposés purs et appliqués au joueur
+  (`app::gameplay::update_environment`), aux mobs
+  (`Mob::refresh_inside_blocks`, eau/bulle comprise), aux piles d'objets
+  (`ItemEntity::tick`) et aux bateaux (`Boat::onAboveBubbleColumn`,
+  `tickBubbleColumn` : décompte 60 ticks, poussée ±, éjection, angle de bulle
+  interpolé dans `render/entity/vehicle.rs`).
+- **`world/raycast.rs` / `app/gameplay.rs`** : `BucketPickup` d'une colonne
+  de bulles — le seau vide la retire en `water_bucket`, la bouteille en verre
+  la traite comme une source d'eau sans la retirer ; `GameEvent.FLUID_PICKUP`
+  et statistiques inchangés.
+- **`world/block/growth.rs` / `world/block/big_dripleaf.rs` /
+  `world/block/mod.rs`** : support différé Vanilla — `updateShape` de
+  `sugar_cane`, `cactus`, `bamboo` et `big_dripleaf_stem` planifie un tick à
+  1 tick si `canSurvive` devient faux ; le `tick` détruit la plante ; le
+  bambou cycle `AGE` quand le voisin du dessus a un âge supérieur. Écart
+  documenté : la destruction par retrait de support retire le bloc sans
+  émettre son butin (même convention que `coral`/`sapling`).
+- **Tests** : 8 tests `world::block::bubble_column::tests`, 1 test joueur
+  (poussée montante/descendante, reset de chute, seau/bouteille), 1 test
+  `ItemEntity`, 1 test `Boat` (poussées 0,6/2,7/−0,7 et éjection), 1 test
+  raycast, 1 test support différé (`growth`), 1 test tige (`big_dripleaf`).
+  Écarts documentés : `entityInside` du joueur appliqué en fin de tick ;
+  `updateShape` de colonne approché sans direction explicite.
+
+### Moteur mesher asynchrone : teintes de biome partagées par colonne
+- **`world/mesher/mod.rs`** : nouveaux `mesh_section_with_borders_and_tints`
+  et `mesh_window_with_borders_and_tints` qui acceptent un `ChunkBiomeTints`
+  déjà construit ; les variantes historiques (`mesh_window_with_borders`,
+  `mesh_section_with_borders`) délèguent avec une instance par appel et
+  produisent exactement les mêmes meshes.
+- **`world/world.rs` (`AsyncMesher`)** : le worker construit **une** instance
+  de `ChunkBiomeTints` par colonne et la partage entre toutes ses fenêtres de
+  runs et sections isolées, au lieu d'en recréer une par fenêtre (qui
+  reconstruisait les palettes Java et les résolutions de colonnes à chaque
+  fenêtre, surtout avec des surcharges `/fillbiome` où le cache global est
+  court-circuité).
+- **Mesure reproductible** (`#[ignore]`) :
+  `bench_fenetres_teintes_partagees` (16 colonnes avec surcharge de biome,
+  meilleur sur 3) : **45,82 ms → 45,00 ms** (×1,02) ; gain structurel : une
+  seule instance de teintes et mémo de biomes par colonne au lieu de 6.
+- **Tests** : `fenetres_avec_teintes_partagees_identiques_par_fenetre` (égalité
+  stricte sommets/indices opaques et eau pour toutes les fenêtres, avec
+  surcharge de biome).
+
+### Moteur mesher : états de bordure exacts pour le maillage et les fluides
+- **`world/mesher/greedy.rs`** : `MeshCtx::state` et `state_and_block` lisent
+  désormais les snapshots **par état** des bordures de chunks
+  (`NeighborBorders::*_state`, déjà alimentés pour le moteur de lumière) au
+  lieu de retomber sur l'état par défaut du bloc voisin. Les variantes
+  orientées en bordure (escaliers, dalles, barrières, fluides de niveau N,
+  blocs waterloggés) sont donc vues exactes pour la fusion greedy, l'AO,
+  l'occlusion et les modèles connectés, comme Vanilla. Repli documenté
+  inchangé (état par défaut du bloc) si le snapshot d'état est absent ou pour
+  une diagonale de coin.
+- **`world/mesher/fluid.rs`** : la hauteur aux coins, le flux (`getFlow`) et
+  l'occultation des faces lisent les niveaux d'eau/lave exacts du voisin en
+  bordure de chunk (un voisin `water[level=1]` crée une pente et non une
+  source par défaut) ; écart retiré de l'en-tête.
+- **`world/mesher/models.rs` / `world/fluid/mod.rs`** : limitations de
+  bordure mises à jour dans les en-têtes.
+- **Tests** : `greedy::tests::etat_de_bordure_exact_par_snapshot` (états exacts
+  +, -z, repli sans snapshot d'état, diagonale, ancien appelant bloc seul) et
+  `fluid::tests::flux_utilise_etat_de_bordure_exact`.
+
+### Moteur LOD : construction des colonnes sans allocations intermédiaires
+- **`world/lod.rs`** : nouveau scratch thread-local `LodScratch` (grille de
+  cellules, masque de fusion, points et hauteurs worldgen, paquets par cellule)
+  emprunté et restitué par `build_column_lod_*` et
+  `build_worldgen_column_lod_cancelled` ; la grille et les tampons de travail
+  sont réutilisés d'une colonne à l'autre. Le `LodMesh` final conserve son
+  `Vec` déplacé (aucune copie supplémentaire, `shrink_to_fit` unique).
+- **`world/gen/chunk_gen.rs`** : nouveaux
+  `column_base_heights_batched_cancelled_into` et
+  `column_base_heights_batched_cancelled_into_cells` (alias public
+  `HeightBatchedPending`) qui écrivent dans un vecteur de résultats et des
+  paquets par cellule fournis par l'appelant ; les variantes existantes
+  délèguent et gardent exactement le même résultat bit à bit.
+- **Mesures reproductibles** (`#[ignore]`) :
+  `bench_lod_hauteurs_reutilisees` (hauteurs worldgen, allocation contre
+  réutilisation : **9,050 ms → 9,049 ms** au stride 1, parité — le temps est
+  dominé par le bruit de `NoiseChunk`, les allocations par colonne sont
+  supprimées) et `bench_lod_colonne_accidentee` (colonnes chargées
+  accidentées : **0,042–0,044 ms** au stride 1, 790 quads, dans le bruit).
+- **Tests** : suite `world::lod` (20 tests + 2 nouveaux benchmarks ignorés).
+
+### Gameplay : champignons, nylium et portails du Nether
+- **`world/block/mushroom.rs`** (nouveau) : portage de
+  `MushroomBlock.randomTick` (tirage `nextInt(25) == 0`, comptage des
+  mêmes champignons dans `pos(-4,-1,-4)..=pos(4,1,4)` plafonné à 5,
+  4 pas aléatoires `(nextInt(3)-1, nextInt(2)-nextInt(2), nextInt(3)-1)`
+  depuis la position courante, pose finale via `setBlock(..., 2)`),
+  `canSurvive` (`#minecraft:mushroom_grow_block` ou
+  `getRawBrightness(pos, 0) < 13` + dessous `isSolidRender`) et
+  `BushBlock.updateShape` (retrait si support perdu). Branché dans
+  `random_tick_dispatch`/`random_tick_world`/`block_neighbor_update` et le
+  pré-filtre de palette.
+- **`world/gen/tags.rs`** : tag `#minecraft:mushroom_grow_block` 1.20.1
+  (mycélium, podzol, nylium carmin/déformé).
+- **`world/block/environment.rs`** : `NyliumBlock.randomTick` pour
+  `crimson_nylium`/`warped_nylium` — retour en `netherrack` quand un bloc
+  occultant au-dessus (`getLightBlockInto >= 15`) coupe la lumière ; ajoutés
+  au dispatch et aux candidats de palette.
+- **`world/block/portal.rs`** : `NetherPortalBlock.randomTick` — en Overworld
+  (`Dimension::natural`), sous `doMobSpawning` et
+  `nextInt(2000) < difficulté`, scan vers le bas jusqu'au bloc sous la colonne
+  de portail puis `pending_portal_spawns` si `isValidSpawn` (approximation
+  documentée des exceptions `always`/`never` et règle par défaut
+  `isFaceSturdy(UP)` + lumière émise < 14).
+- **`world/world.rs` / `app/frame.rs` / `app/gameplay.rs` / `app/mobs.rs`** :
+  `World::do_mob_spawning` synchronisé depuis `gamerules`,
+  `World::pending_portal_spawns` drainé par
+  `App::spawn_pending_portal_spawns` (ZombifiedPiglin centré au-dessus du
+  portail, lacet `nextFloat() × 360`, épée en or par défaut), appelé dans
+  `App::update_mobs`.
+- **Écarts documentés** : RNG xorshift du moteur au lieu de `RandomSource` ;
+  `setPortalCooldown` sans effet observable côté mobs ; `finalizeSpawn`
+  complet des piglins de portail non rejoué hors équipement par défaut.
+- **Tests** : 5 tests `world::block::mushroom::tests`, 1 test nylium dans
+  `environment`, 2 tests portail (`portal::tests`), 1 test app
+  `portail_nether_fait_apparaitre_un_piglin_zombifie_dans_app`, assertions
+  `mushroom_grow_block` dans `world::gen::tags`.
+
+### Moteur rendu : géométrie des items au sol et reflet reconstruits en tampons réutilisés
+- **`render/models.rs`** : nouveaux `build_item_vertices_lit_into` et
+  `build_item_glint_vertices_lit_into` (sommets/indices écrits dans des `Vec`
+  fournis, vidés et capacité conservée) ; les builders historiques restent des
+  enveloppes compatibles. Plus aucune allocation de `Vec` par reconstruction
+  des piles d'items au sol ni de leur passe de reflet.
+- **`render/draw.rs` / `render/mod.rs`** : `Renderer::set_items_lit` emprunte
+  quatre tampons persistants (`item_vertex_scratch`, `item_index_scratch`,
+  `item_glint_vertex_scratch`, `item_glint_index_scratch`), puis les remet en
+  place après téléversement (y compris sur sortie vide).
+- **`render/entity/glint.rs`** : `GlintBuffers::upload_slices` et
+  `GlintRenderer::set_items_slices` téléversent des tranches empruntées sans
+  construire de `GlintMesh` propriétaire.
+- **Mesure reproductible** (`bench_items_into_tampons_reutilises`, ignoré,
+  800 piles × 120 frames, meilleur sur 3) : **6,438 ms → 5,772 ms**
+  (**×1,12**) et suppression des quatre allocations par mise à jour.
+- **Tests** : nouveau `items_into_equivaut_aux_builders_et_reutilise_les_tampons`
+  (égalité stricte sommets/indices/reflet, capacités conservées après liste
+  plus courte puis vide).
+
+### Projectiles de mobs vers les mobs (arc, arbalète, trident, shulker)
+- **`entity/projectile.rs`** : nouveaux constructeurs à cible arbitraire
+  `arrow_from_mob_at`, `crossbow_arrow_from_mob_at`, `trident_from_mob_at` et
+  `shulker_bullet_from_mob_at` (position + hauteur de cible, formule Vanilla
+  `target.getY(1/3)` = `y + hauteur/3`) ; les constructeurs historiques
+  délèguent avec `PlayerPhysics` (aucune régression). `ShulkerBullet` porte
+  `shulker_target_uid` (uid stable d'un mob ciblé) : le guidage par segments
+  (`tick_shulker_bullet`), la gravité de repli quand la cible meurt/disparaît
+  et `select_next_move_direction_at` suivent le mob tick après tick, comme
+  `finalTarget` Vanilla.
+- **Crédit d'attaque** : `Mob::hurt_from_mob_projectile_entity` /
+  `credit_mob_attacker` enregistrent `lastHurtByMob` (expiration 100 ticks) et
+  les ripostes zoglin/hoglin/piglin brute sur les impacts de projectiles d'un
+  mob (flèche, trident, boule de neige, projectile de shulker), conformément à
+  `LivingEntity.hurt` (`setLastHurtByMob` quand `getEntity()` est vivant) ;
+  `hurt_from_mob_index_inner` partage ce helper.
+- **`entity/mob.rs`** : `RangedBowAttackGoal` (`ranged_attack_tick`) et
+  `RangedCrossbowAttackGoal`/`CrossbowAttack` (`crossbow_attack_tick`)
+  acceptent désormais une cible mob du `targetSelector` résolue dans
+  l'`EntityView` (portée de poursuite, ligne de vue, strafe et armement
+  inchangés) ; `DrownedTridentAttackGoal` (`canUse`/`canContinueToUse` et
+  `ranged_goal_tick`) vise un mob vivant à portée ou le joueur ;
+  `ShulkerAttackGoal` tire sur une cible mob (`shulker_target_uid`) ;
+  `tick_rider_with_view` transmet la vue aux passagers tireurs (pillager sur
+  Ravager, squelette de piège) et `app::mobs::update_mobs` la fournit.
+- **Docs** : écarts retirés/mis à jour dans `entity/projectile.rs`,
+  `entity/mob.rs`, `entity/ai/mod.rs` et `entity/drops.rs`.
+- **Tests** : `squelette_tire_sur_une_cible_mob_via_le_selecteur`,
+  `noye_tire_son_trident_sur_une_cible_mob`,
+  `pillard_tire_a_l_arbalete_sur_une_cible_mob`,
+  `shulker_tire_sur_une_cible_mob_et_projectile_guide` et assertion
+  `lastHurtByMob` dans `fleche_de_mob_touche_un_autre_mob_et_ignore_le_tireur`.
+
+### Gameplay : Frost Walker et glace givrée (`FrostedIceBlock`)
+- **`world/block/frosted_ice.rs`** (nouveau) : portage fidèle de
+  `FrostedIceBlock` (`age` 0..=3) : `randomTick`/`tick` avec
+  `(nextInt(3) == 0 || fewerNeigboursThan(4))` et seuil de lumière
+  `getMaxLocalRawBrightness > 11 - age - getLightBlock`, `slightlyMelt`
+  (incrément d'âge flags 2, puis `melt` en eau source hors ultra-chaud et air
+  au Nether), boucle des voisines qui vieillit/planifie les voisines encore
+  gelées (`nextInt(20, 40)`), replanification sinon ;
+  `neighborChanged` : sur retrait d'un `frosted_ice` (ancien bloc comme
+  `Level.blockUpdated`), les 6 voisines givrées ayant moins de 2 voisines
+  givrées fondent — l'ancien bloc est mémorisé par `set_state_world_no_update`
+  (`World::neighbor_removed_frosted`) et traité dans `on_neighbor_changed`.
+- **Frost Walker** (`FrostWalkerEnchantment.onEntityMoved`,
+  `apply_frost_walker`) : entité au sol, rayon `min(16, 2 + niveau)`, eau
+  source sous les pieds (`blockpos.y - 1`) convertie en `frosted_ice` si la
+  cellule au-dessus est vide et dans le rayon (`closerToCenterThan`), tick de
+  fonte planifié `nextInt(60, 120)`. Branché pour le joueur via
+  `PlayerPhysics::last_block_pos` dans `App::update_environment`
+  (`LivingEntity.onChangedBlock`) avec remaillage des chunks touchés.
+- **`world/block/mod.rs`** : dispatch `random_tick`/`scheduled_tick` et
+  pré-filtre de palette pour `frosted_ice`.
+- **Écarts documentés** : `isUnobstructed` (aucune entité dans la case cible)
+  non testé faute d'accès aux entités depuis `World` ; Frost Walker côté mobs
+  non branché ; RNG xorshift du moteur au lieu de `RandomSource`.
+- **Tests** : 9 tests `world::block::frosted_ice::tests` (comptage des
+  voisines, fusion douce jusqu'à l'eau, fonte Nether, lumière/replanification,
+  propagation aux voisines, `neighborChanged` isolement/préservation, Frost
+  Walker eau source/eau courante et rayon par niveau) ; `world::block` étendu
+  au pré-filtre `frosted_ice`.
+
+### Moteur fluides : notifications et courants sans allocation par édition
+### Moteur fluides : notifications et courants sans allocation par édition
+- **`world/fluid/sim.rs`** : `on_neighbor_changed` et `notify_fluid_neighbors`
+  passent leurs graines dans des tables sur pile (plus de `Vec` temporaire ni
+  de `seeds.clone()` par édition) ; la cascade `process_fluid_updates` réutilise
+  des tampons de travail (`World::fluid_update_queue`/`fluid_update_visited`,
+  capacité conservée entre appels, vidés avant chaque passe) au lieu d'allouer
+  un `Vec` et un `HashSet` par notification.
+- **`get_spread`/`SlopeCache`** : la liste des directions d'étalement (4 max)
+  est renvoyée sur pile (`SpreadList`, plus de `Vec` par étalement) et le cache
+  de trous d'eau est une table ouverte sur pile 256 cases (hachage
+  multiplicatif, sondage linéaire) au lieu d'un `HashMap` alloué à chaque
+  `spreadToSides` ; en cas de table pleine le calcul est refait sans mise en
+  cache (mêmes valeurs). Sémantique et déterminisme inchangés.
+- **Mesure reproductible** (`bench_simulation_fluides`, ignoré, mieux sur 3,
+  60 ticks eau + lave avec `flush_neighbor_updates` + `tick_fluids` par tick,
+  même checksum) : **18,495 ms → 16,666 ms** (×1,11).
+- **Tests** : nouveau `notifications_reutilisent_les_tampons_de_travail`
+  (capacités stables après la première cascade) ; `world::fluid` 29 passés
+  (1 ignoré).
+
+### Gameplay : éponges — absorption de l'eau (`SpongeBlock`) et séchage au Nether (`WetSpongeBlock`)
+- **`world/block/sponge.rs`** (nouveau) : portage fidèle de `SpongeBlock`
+  (`tryAbsorbWater`/`removeWaterBreadthFirstSearch`) : parcours en largeur
+  ordre `Direction.values()`, profondeur 6 et plafond de 65 positions
+  (l'éponge + 64 blocs d'eau), eau source/fluide → air, eau courante → air,
+  blocs `waterlogged=true` vidés sans casser l'hôte, plantes aquatiques
+  (`kelp`/`kelp_plant`/`seagrass`/`tall_seagrass`) cassées avec butin déposé,
+  autres blocs porteurs d'eau (`bubble_column`) non absorbés. Passage de
+  l'éponge en `wet_sponge` sans notification (`setBlock(..., 2)`) et
+  `levelEvent(2001, pos, Block.getId(water))`. Les notifications de voisinage
+  des blocs retirés sont différées après le parcours (comme
+  `CollectingNeighborUpdater`), ce qui préserve la limite Vanilla de 64 blocs.
+  Hook `onPlace`/`neighborChanged` branché dans `world/block/mod.rs`.
+- **`WetSpongeBlock.onPlace`** : en dimension ultra-chaude (Nether),
+  l'éponge mouillée redevient `sponge` (`setBlock(..., 3)`), émet
+  `levelEvent(2009)` (8 particules `CLOUD`) et joue `block.fire.extinguish`
+  (volume 1,0, pitch `(1 + rand·0,2) × 0,7`).
+- **`world/block_entity/dispenser.rs`** : nouvel événement de niveau
+  `DispenserLevelEvent::WetSpongeDry` + émetteur `emit_wet_sponge_dry_event`.
+- **`render/particles.rs`** : nouveau type `ParticleKind::Cloud` manquant
+  (`ParticleTypes.CLOUD`, `PlayerCloudParticle.NormalProvider`) : textures
+  `cloud.json` (`generic_7 → generic_0`), friction 0,96, gravité nulle, durée
+  17..65, taille 0,375..0,75, gris `1 − rand·0,3` par particule, alpha 1.
+- **`app/frame.rs`** : traite l'événement `2009` (8 nuages à
+  `(x+rand, y+1,2, z+rand)`) ; le son `block.fire.extinguish` passe par
+  `World::pending_block_sounds`.
+- **Tests** : 9 nouveaux tests `world::block::sponge::tests` (absorption,
+  profondeur 6, plafond 64, mur non-eau, plantes, waterlogging, séchage
+  Nether/Overworld, pose via `block_neighbor_update`) et
+  `render::particles::tests::particule_nuage_cloud_fidele` ; `sponge` 10,
+  `render::weather` 19, `render::particules` 19 verts.
+
+### Moteur météo : reconstruction des colonnes sans allocation par déplacement
+- **`render/weather.rs`** : nouveau `WeatherScratch` et
+  `build_columns_with_light_into` (pluie et neige écrites dans quatre `Vec`
+  réutilisés), builder historique conservé comme enveloppe allouante
+  équivalente ; table `rain_size_arrays` mise en cache dans `OnceLock`
+  (plus de 1024 `sqrt` ni de deux `Vec` par reconstruction) ;
+  `WeatherRenderer` réutilise ses tampons de géométrie, de positions/lumières
+  de colonnes et une grille plate `(2r+1)²` au lieu d'un `HashMap<(x,z),u8>`
+  à chaque déplacement de 2 blocs ; téléversement GPU en deux tranches
+  (pluie, neige) sans assemblage combiné.
+- **Mesure reproductible** (`bench_meteo_colonnes_tampons_reutilises`, ignoré,
+  500 reconstructions rayon 10 pluie+neige, meilleur sur 3) : **8,189 ms →
+  7,301 ms** (×1,12) et suppression des allocations par reconstruction.
+- **Tests** : nouveau
+  `scratch_into_equivaut_au_builder_et_reutilise_les_tampons` (égalité stricte
+  sommets/indices/colonnes, capacités conservées) ; `render::weather::tests`
+  19 passés (1 ignoré).
+
+### Dripstone et chaudrons : événements de niveau 1504/1045/1046/1047 et `BLOCK_CHANGE`
+- **`world/block/dripstone.rs`** : `maybe_transfer_fluid` émet désormais
+  `GameEvent.BLOCK_CHANGE` au bloc source lors de `mud → clay` (contexte sans
+  entité, état argile), puis `levelEvent(1504)` à la pointe de la stalactite
+  (goutte suspendue eau/lave), dans les deux branches (argile et chaudron),
+  comme `PointedDripstoneBlock.maybeTransferFluid` (l. 150-196).
+- **`world/block/cauldron.rs`** : `scheduled_tick` (goutte reçue) émet
+  `GameEvent.BLOCK_CHANGE` sur l'état résultant puis `levelEvent(1047)` (eau)
+  / `1046` (lave) (`CauldronBlock`/`LayeredCauldronBlock.receiveStalactiteDrip`) ;
+  `lower_water` (`lowerFillLevel`) et la fonte au feu de la neige poudreuse
+  émettent aussi `BLOCK_CHANGE`. En-tête corrigé : le chaudron n'appelle pas
+  `Block.pushEntitiesUp` en 1.20.1.
+- **`world/block_entity/dispenser.rs`** : `DispenserLevelEvent` accueille
+  `DripstoneDrip { pos, lava }`, `PointedDripstoneLand { pos }` et
+  `CauldronDrip { pos, lava }`, avec les émetteurs
+  `emit_dripstone_drip_event`, `emit_pointed_dripstone_land_event`,
+  `emit_cauldron_drip_event`.
+- **`app/frame.rs`** : la goutte `1504` est créée en `DrippingDripstoneWater`/
+  `DrippingDripstoneLava` à `(x+0.5, y+0.25, z+0.5)` (formule Vanilla) ; les
+  sons locaux 1045/1046/1047 sont joués en volume 2,0 avec pitch
+  `0.9 + rand×0.1`.
+- **`app/gameplay.rs`** : `update_falling_blocks` émet le son
+  `PointedDripstoneLand` (1045) quand une stalactite `pointed_dripstone` se
+  brise à l'atterrissage avec `doEntityDrops` (`onBrokenAfterFall`).
+- **`audio/footsteps.rs`** : nouveaux `SoundEvent::PointedDripstoneLand`,
+  `PointedDripstoneDripLavaIntoCauldron`,
+  `PointedDripstoneDripWaterIntoCauldron` (fichiers et noms `sounds.json`
+  exacts, catégorie `Blocks`, repli synthèse).
+- **Tests** : nouveaux `transfert_fluide_emet_block_change_et_goutte_1504`,
+  `goutte_dans_chaudron_emet_block_change_et_son` et assertions dans
+  `spec_gouttes_dripstone_et_miel` ; `dripstone` 11, `cauldron` 15, `audio::footsteps`,
+  `dispenser` et modules rendu/particules touchés verts (199 tests ciblés).
+
+### Moteur particules : ticks sans allocation (enfants d'explosion et gouttes)
+- **`render/particles.rs`** : `ParticleSystem` conserve trois tampons scratch
+  (`explosion_children_scratch`, `drip_spawns_scratch`, `drip_sounds_scratch`) ;
+  `tick_explosion_emitters` et la boucle `tick` des gouttes les vident puis
+  les réutilisent (`std::mem::take`/`drain`/remise en place) au lieu
+  d'allouer trois `Vec` à chaque tick, même sans goutte ni émetteur.
+- **Mesure reproductible** (`bench_particules_tick_et_render`, ignoré, 8 000
+  particules × 60 frames, meilleur sur 3) : tick **5,449 ms → 4,373 ms**
+  (0,091 → 0,073 ms/frame, ×1,25) ; `render_data`/`render_data_into` inchangés.
+- **Tests** : nouveau `tick_reutilise_les_tampons_scratch` (goutte suspendue,
+  goutte tombante avec son local sur sol pierre, émetteur d'explosion : les
+  trois tampons ont une capacité non nulle puis stable, et sont vidés après
+  chaque pas) ; `render::particles::tests` 50 passés (1 ignoré).
+
+### Moteur rendu : décorations et reflets reconstruits dans des tampons réutilisés
+- **`render/entity/decoration.rs`** : nouveaux `decoration_vertices_into`,
+  `build_decoration_vertices_into` et `build_decoration_glint_into` ; les
+  builders historiques restent des enveloppes compatibles. Plus aucun `Vec`
+  temporaire par décoration (cadre, tableau, cristal/faisceau) ni par frame
+  dans `build_decoration_vertices_into` (indices décalés en place sur les
+  tampons de sortie).
+- **`render/block_entity.rs`** : le `BlockEntityRenderer` conserve
+  `decoration_vertices_scratch` / `decoration_indices_scratch` et reconstruit
+  le `GlintMesh` des cadres en place (`build_decoration_glint_into`) au lieu
+  d'allouer un `Vec` et un mesh par préparation.
+- **`render/passes.rs`** : `set_armor_stands` compare la liste entrante à la
+  précédente (même court-circuit par valeur que `set_data`/`set_decorations`)
+  et réutilise son tampon sans `to_vec()` par frame.
+- **Mesure reproductible** (`bench_decoration_into`, ignoré, 300 décorations
+  cadres+tableaux × 60 frames, meilleur sur 3) : **22,808 ms → 21,348 ms**
+  (×1,07) et suppression des allocations par décoration/frame.
+- **Tests** : nouveau `decoration_into_equivaut_aux_builders_et_reutilise_les_tampons`
+  (égalité stricte sommets/indices/reflet, capacités conservées, tampon vidé
+  identique au builder unitaire) ; `render::entity::decoration` + modules
+  touchés verts.
+
+### Gameplay : événements `BLOCK_CHANGE` du feu de camp et statistique de cloche par projectile
+- **`world/block_entity/campfire.rs` / `world/block_entity/mod.rs`** :
+  `CampfireState::tick` renvoie le nombre d'aliments terminés ce tick ;
+  `tick_with_world_items_carts` émet un `GameEvent.BLOCK_CHANGE` par aliment
+  cuit (`CampfireBlockEntity.cookTick`, l.57, contexte `Context.of(state)`
+  sans entité) — les capteurs/hurleurs sculk et le journal de vibrations le
+  reçoivent désormais.
+- **`app/gameplay.rs`** : `use_campfire` émet `GameEvent.BLOCK_CHANGE` après un
+  `placeFood` réussi (`CampfireBlockEntity.placeFood`, l.159). L'en-tête du
+  module et celui de `waterlog`/`chorus` sont alignés sur le code réel.
+- **`app/mobs.rs`** : un impact de projectile sur une cloche incrémente
+  `Stats.BELL_RING` seulement si le projectile appartient au joueur
+  (`BellBlock.onProjectileHit` → `onHit(..., player, true)`) ; les effets
+  différés de `world::projectile_hit` (`bell_rings`, `target_hit`) sont
+  consommés de bout en bout.
+- **Tests** : nouveau
+  `cuisson_retourne_le_nombre_cuit_et_emet_block_change` (retour de `tick`,
+  événement BLOCK_CHANGE journalisé, drop cuit) ; assertions ajoutées à
+  `feu_de_camp_pose_eteint_et_rallume` (vibration `BLOCK_CHANGE`) et
+  `projectile_impact_cible_bougie_et_cloche_dans_update_projectiles`
+  (`bell_ring` +1). Modules : campfire 26, projectile_hit 8, gameplay/mobs
+  ciblés verts.
+
+### Moteur random ticks : pré-filtre de palette mémorisé et tampons réutilisés
+- **`world/chunk.rs`** : nouveau cache par chunk du pré-filtre `maybeHas`
+  (`has_random_tick_candidates`, bits connus/trouvés par slot, invalidé dès que
+  la longueur de palette change — la palette étant en ajout seul). Un chunk
+  sans bloc candidat n'est plus re-scanné à chaque tick ; `section_has_candidates`
+  utilise une table `palette -> bool` sur pile (≤ 256 entrées) au lieu d'un
+  `Vec<bool>` alloué à la première interrogation de chaque section.
+- **`world/tick.rs` / `world/world.rs`** : `random_tick_pass` réutilise les
+  tampons `random_tick_world_scratch` / `random_tick_in_place_scratch` du monde
+  d'un tick à l'autre (fin des `Vec` alloués/libérés à chaque tick dès qu'une
+  culture pousse ou qu'un comportement monde se déclenche).
+- **Mesure reproductible** (`bench_prefiltre_palette_random_ticks`, ignoré,
+  289 chunks, palette 120 états sans candidat, verrouillage réel par chunk) :
+  **0,1975 ms/tick → 0,0042 ms/tick** (×46,8) pour l'étape de pré-filtre.
+- **Tests** : nouveau `cache_palette_random_ticks_invalide_a_l_ajout_d_etat`
+  (faux → vrai après ajout d'un état candidat, cohérent avec
+  `contains_any_block_sorted`) ; `world::tick::tests` 22 passés (2 ignorés),
+  `world::chunk::` 30 passés (4 ignorés).
+
+### Effets : `FactorCalculationData` des `hiddenEffect` conservé et promu (Darkness)
+- **`entity/effect.rs`** : chaque maillon `EffectChain` porte désormais son
+  propre `FactorData` (`MobEffectInstance.factorData`). La sérialisation NBT
+  récursive écrit `FactorCalculationData` dans chaque compound `HiddenEffect`
+  (et non plus sur la seule tête visible), `from_nbt` relit chaque rampe,
+  et le relais à l'expiration de la tête visible (`setDetailsFrom`) transfère
+  la rampe du maillon caché promu. Seule la tête visible voit sa rampe
+  avancer par tick, comme Vanilla.
+- **Tests** : nouveau `hidden_darkness_factor_data_conserve_et_promu`
+  (création d'un caché, écriture/lecture NBT d'égalité stricte, promotion et
+  premier pas de rampe) ; `entity::effect::tests` **24 passés**.
+
+### Moteur lumière : tampons de préparation des grilles focus recyclés
+- **`world/light.rs`** : `prepare_focus` réutilise un pool thread-local borné
+  (16 entrées, ~3 Mio max) de `FocusBuffers` (`light`, `filter`, table de
+  palette `(filtre, émission)`, `emitted`, `writes`) et recycle les tampons de
+  chaque lot après application dans `compute_light_pass`. Fini les deux
+  `Box<[u8]>` de 98 Kio + listes allouées/libérées par chunk à chaque flush de
+  lumière (streaming : 4 chunks/lot, 8/frame). Les tables de filtre/émission
+  par palette sont calculées une fois par chunk dans un tampon réutilisé au
+  lieu de deux `Vec` temporaires.
+- **Mesure reproductible** (`bench_light_flush_chunks`, ignoré, 64 chunks 8×8,
+  meilleur sur 5) : **1,785 ms/chunk → 1,745 ms/chunk** (×1,02) et surtout
+  suppression des allocations de 196 Kio × 64 par flush complet.
+- **Tests** : `world::chunk::light::tests` 17 passés (3 ignorés).
+
+### Moteur rendu : lots d'entités reconstruits dans un scratch réutilisé
+- **`render/entity/mod.rs`** : nouveau `EntityBatchScratch` (`build`) et
+  `entity_layer_batches_into` ; le slab de sommets/indices, les clés de
+  texture, les tables de recherche, les listes par texture et les tampons de
+  sortie (`vertices`, `indices`, `batches`) sont conservés d'une
+  reconstruction à l'autre au lieu d'être alloués à chaque frame.
+  `entity_layer_batches` reste l'enveloppe compatible.
+- **`render/mod.rs` / `render/passes.rs`** : le `Renderer` conserve un
+  `entity_batch_scratch` ; les armor stands et la conversion UV de l'atlas GUI
+  sont écrits directement dans ses tampons, puis seules les plages de lots
+  sont échangées avec le champ persistant `entity_layer_batches`.
+- **Mesure reproductible** (`bench_entity_layer_batches_200`, ignoré, 200
+  entités variées, meilleur sur 5×20) : **1,142 ms/appel → 1,094 ms/appel**
+  (×1,04) avec scratch réutilisé, et suppression des allocations par frame
+  (slab, maps, listes).
+- **Tests** : nouveau `scratch_reutilise_equivaut_aux_lots_sans_allocation`
+  (listes différentes puis vide, aucun résidu) ; `render::entity::tests`
+  **25 passés** (1 ignoré).
+
+### Rendu particules : ticks dédiés, `pickSprite` et animation exacte des frames
+- **`render/particles.rs`** : `BubbleColumnUp` est retirée hors de l'eau
+  (`FluidTags.WATER`, bloc waterloggé compris) ; `CurrentDown` suit la spirale
+  `xd/zd += 0,6·cos/sin(angle)`, `*= 0,07`, sans collision ni gravité, et
+  disparaît hors eau ou au sol ; `CherryLeaves` applique la dérive latérale
+  `cos/sin(particleRandom·60°)·2·f^1,25·0,0025`, la gravité directe `7,5e-4`,
+  la rotation `rotSpeed`/`spinAcceleration`/`roll` et le retrait au sol ou
+  lorsque `xd`/`zd` est bloqué. Champs `sprite`/`roll`/`spin`/`spin_accel`/
+  `particle_random` sur `Particle`, transmis dans `ParticleRenderData`.
+- **Frames de sprite** : `SpriteSet.get(get(age, lifetime))` exact
+  (`floor(age01 × (len − 1))`) ; `pickSprite` tire une frame à la naissance
+  pour portail (generic 0..7), table d'enchantement (sga_a..sga_z), portail
+  inversé/mycélium (generic 0..7) et pétales de cerisier (cherry 0..11) ;
+  mycélium teinté gris `0,2..0,3` au lieu de `0,25` fixe. `roll` du cerisier
+  appliqué au quad GPU.
+- **Tests** : `pick_sprite_et_couleur_mycelium`,
+  `ticks_dedies_bulle_courant_et_cerisier`, `textures_vanilla_et_animation`
+  et `render::particles::tests` (77 passés, 1 ignoré).
+
+### Blocs et block entity : événements de niveau 2001/2005 et capteur sculk calibré fidèles
+- **`world/block_entity/dispenser.rs`** : nouveaux points d'émission publics
+  `emit_growth_particles(world, pos, count)` (`levelEvent` 1505/2005 via
+  `BoneMealItem.addGrowthParticles`, file de particules drainée par
+  `app/frame.rs`) et `emit_block_break_level_event(world, pos, state)`
+  (`levelEvent` 2001 `BlockBreak`, particules de destruction + son `SoundType`
+  déjà traités par la frame).
+- **`world/block/turtle_egg.rs`** : `on_place` émet `levelEvent(2005)` (15
+  particules `HAPPY_VILLAGER`, `count = 0`) quand l'œuf est posé sur du sable ;
+  `decrease_eggs` émet `levelEvent(2001)` avec l'ancien état au décrément
+  `eggs > 1` comme au retrait du dernier œuf (`destroyBlock(pos, false)`) ;
+  `random_tick` d'éclosion émet un `levelEvent(2001)` **par œuf** dans la boucle
+  Vanilla, avant chaque tortue. Écarts correspondants retirés de l'en-tête.
+- **`world/block/scaffolding.rs`** : la destruction par instabilité
+  (`destroyBlock(pos, true)` → `levelEvent(2001)`) émet désormais l'événement
+  2001 avec l'état d'échafaudage, en plus du son et du butin existants.
+- **`world/block_entity/sculk_sensor.rs`** : `CalibratedSculkSensorBlock.
+  getActiveTicks()` vaut **10** (et non 30) : nouveau `CALIBRATED_ACTIVE_TICKS`
+  et `active_ticks_for(block)`, utilisés à l'activation
+  (`receive_vibration`) et à la reprise d'état actif après rechargement. La
+  sortie analogique, le filtrage arrière, le `facing` et le rayon 16 restent
+  inchangés.
+- **Tests** : `evenements_2005_et_2001_de_pose_et_casse` (pose, décrément,
+  retrait, éclosion 3 œufs = 3 événements 2001),
+  `calibrated_sensor_active_ticks_10`, `scaffolding::tests` (10) et
+  `sculk_sensor::tests` (14) verts, `turtle_egg::tests` (8) verts.
+
+### Moteur worldgen : cache de colonnes de biomes quart sans famine ni sérialisation
+- **`world/gen/chunk_gen.rs`** : le cache partagé des colonnes de biomes quart
+  (`region_biomes` / `biome_quart_column`, utilisées par la décoration) passe
+  de `Mutex` à `RwLock` (lectures concurrentes entre workers rayon, verrou
+  exclusif réservé aux insertions) et de 16 384 à 131 072 colonnes. Un
+  préchargement rayon 32 couvre 71×71 chunks × 4×4 colonnes (80 656 colonnes,
+  rayon maximal 40 : 104 976) : l'ancien cache était vidé plusieurs fois et
+  les neuf passes de décoration par module 3 recalculent le bruit de biomes
+  au lieu de relire les colonnes ; chaque lecture sérialisait en plus tous les
+  workers. Les colonnes restent bit-à-bit identiques (`biome_at_quart`), seule
+  la réutilisation mémoire du cache change.
+- **Mesure reproductible** (`chargement_froid_chaud_32`, ignoré, 5 041 chunks,
+  rayon de rendu 32, même machine) : froid **53,4 s → 38,2 s** (×1,40), chaud
+  **40,9 s → 24,4 s** (×1,67) ; décoration 4 761 chunks **21,0 s → 7,2 s**
+  (froid) et **21,0 s → 5,6 s** (chaud), soit **4,41 → 1,17 ms/chunk** à chaud.
+  `[DECO-PROFILE]` : biomes 12,83 → 0,07 ms/chunk à chaud (features inchangées
+  à 4,5 ms/chunk).
+- **Tests** : `biome_quart_column_matches_point_sampling_seed91`,
+  `region_biomes_matches_direct_sampling`,
+  `biome_column_cache_is_isolated_per_seed_and_dimension`,
+  `parallel_generation_matches_serial` et `world::gen::tests_presets` verts.
+
+### Moteur boucle de rendu : lectures lumière/blocs sans allocation par frame
+- **`world/world.rs`** : nouveau
+  `block_state_light_world_batch_into(positions, out)` (même regroupement par
+  chunk et un verrou par chunk que `block_state_light_world_batch`, qui devient
+  une enveloppe) ; `get_light_world_batch_into` était déjà disponible.
+- **`app/frame.rs` / `main.rs` / `app/mod.rs`** :
+  `build_block_entity_render_data_partial_into` remplit des tampons réutilisés
+  (positions, lignes bloc+état+lumière, sortie) ; `App` conserve trois tampons
+  de frame (`frame_scratch_positions`, `frame_scratch_lights`,
+  `frame_scratch_block_rows`) consommés par les items au sol, les mobs, les
+  projectiles/véhicules/laisses et les block entities. Fini les `Vec` de
+  positions et de résultats alloués à chaque frame pour ces lectures groupées.
+- **Mesure reproductible** (`bench_block_state_light_batch_into`, ignoré,
+  5 000 × 64 lectures sur 4 chunks, minimum sur 3 essais) : **4,998 ms** →
+  **4,445 ms** (**×1,12**) et suppression des deux allocations par appel ; le
+  gain principal est la disparition des allocations par frame dans
+  `App::on_redraw`.
+- **Tests** : nouveau
+  `block_state_light_world_batch_into_equivaut_et_reutilise` (parité avec
+  l'accesseur unitaire, ordre, bords/hors bornes et capacité conservée) ;
+  `world::world::tests` **49 passés** (7 ignorés), `app::frame::tests`
+  **14 passés**.
+### Moteur rendu : préparation des block entities sans allocation par instance
+- **`render/block_entity.rs`** : nouveaux
+  `block_entity_instances_with_camera_into` (vide et remplit un `Vec`
+  réutilisé) et `build_block_entity_mesh_into` (écrit sommets, indices et
+  attributs `end_portal` directement à la suite dans trois tampons fournis) ;
+  `BlockEntityRenderer` conserve ces tampons d'une reconstruction à l'autre
+  (animations, portails, conduit, livre…) au lieu d'allouer trois `Vec` par
+  instance puis de recopier/remapper dans un maillage agrégé. Les enveloppes
+  publiques existantes (`block_entity_instances_with_camera`,
+  `build_block_entity_mesh`) restent inchangées pour les tests et appelants.
+  Mêmes sommets/indices/auxiliaires, `glow` et `GameTime` compris.
+- **Mesure reproductible** (`bench_prepare_block_entities_rebuild`, ignoré,
+  300 entités animées × 60 frames, minimum sur 3 essais) : **42,026 ms** →
+  **12,055 ms** (**×3,49**).
+- **Tests** : nouveau `mesh_into_identique_et_sans_reallocation` (parité exacte
+  avec portail/passerelle mélangés + capacité conservée) ;
+  `render::block_entity::tests` **40 passés** (2 ignorés).
+### Rendu/audio : sons locaux `animateTick` fidèles (ancre, colonne à bulles, feu, bougie, portail, feu de camp)
+- **`render/particles_ambient.rs`** : nouveaux sons locaux
+  `RESPAWN_ANCHOR_AMBIENT` (ancre chargée, `nextInt(100) == 0`, centre du bloc ;
+  tirage du son placé **avant** les coordonnées de la particule comme dans
+  `RespawnAnchorBlock.animateTick`) et `BUBBLE_COLUMN_UPWARDS_AMBIENT` /
+  `BUBBLE_COLUMN_WHIRLPOOL_AMBIENT` (`nextInt(200) == 0`, volume
+  `0,2 + rand×0,2`, pitch `0,9 + rand×0,15`, position du coin du bloc).
+  `AmbientSoundEvent` porte désormais `volume`/`pitch` (multiplicateurs
+  d'instance) et les ambiances existantes transmettent leur tirage Vanilla :
+  feu de camp (`0,5+rand`, pitch `rand×0,7+0,6`), bougie/feu (`1+rand`,
+  pitch `rand×0,7+0,3`), portail (`0,5`, pitch `rand×0,4+0,8`).
+- **`audio/footsteps.rs`** : nouveaux `SoundEvent::RespawnAnchorAmbient`,
+  `BubbleColumnUpwardsAmbient`, `BubbleColumnWhirlpoolAmbient` (noms et
+  fichiers `sounds.json`/`assets` 1.20.1 exacts) ; les volumes/pitch médians
+  codés en dur dans les specs de `FireAmbient`, `CandleAmbient`,
+  `PortalAmbient`, `CampfireCrackle` repassent à 1,0 pour ne pas multiplier
+  deux fois le tirage d'instance.
+- **`app/frame.rs`** : mappe les nouveaux sons et joue tous les
+  `AmbientSoundEvent` via `AudioEngine::play_at_varied`.
+- **Écarts documentés** : aucun comportement inventé ; les sons de
+  `RespawnAnchorBlock`/`BubbleColumnBlock` sont ceux de `animateTick` 1.20.1.
+- **Tests** : `render::particles_ambient::tests` **28 passés** dont
+  `sons_ambiance_ancre_et_colonne_a_bulles`, `audio::footsteps::tests`
+  **28 passés** (dont `nouveaux_evenements_ont_un_son`).
+
+### Moteur streaming : plan de synchronisation des chunks sans allocation
+- **`render/draw.rs`** : `plan_chunk_sync_into` remplit trois tampons
+  `(add, update, remove)` fournis par le `Renderer` (réutilisés d'une frame à
+  l'autre) ; `plan_chunk_sync` reste comme enveloppe compatible. Dans
+  `sync_chunk_meshes`, l'ensemble de déduplication des candidats
+  (`upload_queued`) et les trois tampons du plan vivent sur le `Renderer` :
+  plus aucune `HashSet` ni `Vec` allouée par frame de streaming.
+- **Mesure reproductible** (`bench_plan_chunk_sync_4000`, ignoré, 4 000
+  sections, 32 mises à jour + 8 retraits + 8 ajouts, minimum sur 5 essais ×
+  200 appels) : **0,218 ms** → **0,214 ms** (×1,02) pour le seul plan ; le gain
+  principal est la disparition des allocations par frame pendant le streaming.
+- **Tests** : `render::draw::translucent_sort_tests` verts.
+
+### Moteur rendu : couches d'entités sans clones intermédiaires ni allocations par calque
+- **`render/entity/mod.rs`** : `entity_layers_ext` et `entity_layer_batches`
+  partagent désormais un même parcours (`prepare_entity` →
+  `visit_entity_layers_scratch`) qui construit la géométrie de base une seule
+  fois dans des tampons réutilisés d'une entité à l'autre. Les overlays qui
+  reprennent la géométrie de base (selle, yeux d'Enderman, creeper chargé,
+  fissures de golem, variantes) émettent directement des emprunts à cette
+  couche déjà transformée au lieu de cloner sommets et indices par calque ;
+  les transformations finales (panda, lumière, bascule de mort, teinte de
+  dégâts, `render_transform`) sont factorisées dans
+  `apply_visual_transforms`.
+- **`render/entity/model.rs`** : nouveau
+  `render_posed_extended_indices` qui ajoute sommets et indices d'un modèle
+  dans des `Vec` réutilisables (aucune allocation de `Vec` par modèle/couche).
+- **`render/entity/mod.rs`** : `entity_layer_batches` regroupe les calques via
+  un slab contigu et des clés de texture internées (recherche par `&str`, sans
+  allocation par calque) au lieu d'une `HashMap` de `Vec<EntityLayer>`
+  temporaires ; `entity_vertices_ext`/`entities_vertices_ext` ne calculent que
+  la couche de base (ni overlays ni équipement).
+- **Mesure reproductible** (`bench_entity_layer_batches_200`, ignoré, 200
+  entités variées, minimum sur 5 essais × 20 appels) : **1,331 ms** →
+  **1,148 ms** par appel (**−13,8 %**, ×1,16), géométrie identique.
+- **Tests** : nouveau `chemin_rapide_batches_identique_a_la_reference`
+  (parité exacte sommets/indices/plages avec la référence
+  `entity_layers_ext` + `batch_entity_layers` sur toutes les familles),
+  `render::*` **832 passés** (3 ignorés, benchmarks).
+
+### Tests : difficulté normale dans deux tests d'import Java
+- **`app/java_import.rs`** : `mort_mob_importe_droppe_equipement_avec_tag` et
+  `nouveau_mob_java_recu_uuid_et_exporte` fixent `worlds.difficulty = 2` :
+  depuis le port de `Mob.checkDespawn`, la difficulté Paix par défaut de
+  `App::new` purgéait le zombie mort ou vivant avant l'assertion (comportement
+  Vanilla). Aucun changement du comportement moteur.
+
+### Moteur mesher asynchrone : sections groupées par fenêtre de runs (×2,2)
+- **`world/mesher/mod.rs`** : nouveau `GreedyMesher::mesh_window_with_borders`
+  qui maille une fenêtre alignée de `RUN_SECTIONS` (4 sections / 64 blocs) en
+  un seul balayage avec les teintes de biome calculées une seule fois et
+  renvoie un mesh par section (vide à son origine exacte comprise).
+- **`world/world.rs`** : le coordinateur de l'`AsyncMesher` regroupe les jobs
+  par colonne (une prise de verrou de chunk par colonne au lieu d'une par
+  section) puis par fenêtre de runs ; une section isolée garde
+  `mesh_section_with_borders`, plusieurs sections d'une même fenêtre passent
+  par `mesh_window_with_borders`. Fin de la redondance ×4 du scan de 64 blocs
+  pendant le chargement/streaming.
+- **Mesure reproductible** (`bench_mesh_window_vs_sections`, ignoré) : sur 16
+  colonnes de terrain réel, sections isolées **92,56 ms** → fenêtres groupées
+  **41,75 ms** (**×2,22**), nombre de quads identique.
+- **Tests** : `mesh_window_with_borders_identique_aux_sections_isolees` et
+  `async_mesher_fenetre_groupee_identique` verts, `async_mesher` **3 passés**.
+
+### Moteur lumière et boucle de jeu : sources sparse et lectures groupées sans allocation
+- **`world/light.rs`** : `FocusGrid` ne porte plus de tableau `emission` de
+  98 Kio par chunk ; `prepare_focus` collecte les seules sources émettrices
+  `(index, émission)` pendant la copie du filtre, et `compute_focus` démarre le
+  BFS blocklight depuis cette liste sans re-scanner les 98 304 voxels. Mémoire
+  en vol réduite (lot de 256 chunks : −24 Mio) et un balayage complet supprimé
+  par chunk éclairé.
+- **`world/world.rs`** : `get_light_world_batch_into` et
+  `block_state_light_world_batch` abandonnent la `HashMap<(i32,i32), Vec<…>>`
+  (une allocation par chunk touché et par frame) au profit d'un tampon
+  `Vec<LightQueryEntry>` thread-local réutilisé, trié par clé de chunk, avec
+  un seul verrou par chunk. Nouveau benchmark ignoré
+  `bench_light_world_batch` : sur 2 048 positions dans 4 chunks, **7,88 ms →
+  3,46 ms** (×2,27) sur 200 passages.
+- **Tests** : `light::tests` **17 passés** (2 ignorés), `batch` **4 passés**
+  (2 ignorés), `bench_light_world_batch` vert.
+
+### Gameplay : poudre de béton, coraux morts hors de l'eau et étiquette sur porte-armure
+- **`world/block/concrete_powder.rs`** (nouveau) : port de `ConcretePowderBlock`
+  1.20.1 — `shouldSolidify`/`touchesLiquid` (eau dans la case ou voisin d'eau
+  non pleine sur la face regardant la poudre), `getStateForPlacement` (pose
+  directe en `<couleur>_concrete`), `onLand` (béton à l'atterrissage si
+  l'ancien état est de l'eau ou contact d'eau), `updateShape` par
+  `block_neighbor_update` (conversion dès qu'une eau arrive au contact).
+  `FallingBlock::tick` détecte la chute dans l'eau (`flag1` de
+  `FallingBlockEntity.tick`) et `App::update_falling_blocks` pose et fige la
+  poudre même si le dessous est libre.
+- **`world/block/coral.rs`** (nouveau) : port de `CoralBlock`, `CoralPlantBlock`,
+  `CoralFanBlock` et `CoralWallFanBlock` — `scanForWater` (waterlogged ou eau
+  dans un voisin, blocs waterlogged compris), `onPlace`/`updateShape`
+  planifient `60 + rand(40)` ticks hors de l'eau, `tick` remplace par
+  `dead_<nom>` (`waterlogged=false`, `facing` conservé pour l'éventail mural),
+  `canSurvive` (support plein dessous ou face arrière pour le mur),
+  `getStateForPlacement` (`waterlogged` = eau source amount 8, choix du
+  `facing` mural via les directions du joueur). Branché dans `App::place_block`
+  et `placement_can_survive`.
+- **`app/gameplay.rs`** : `NameTagItem.interactLivingEntity` sur un porte-armure
+  (`custom_name` posé, une étiquette consommée même en créatif ; une étiquette
+  sans nom reste un PASS) — remplace le refus documenté.
+- **Écarts documentés** : PRNG xorshift du moteur pour les délais de corail ;
+  destruction du corail sans support sans dépôt de butin (convention des autres
+  blocs) ; `getDustColor` reste la table de couleurs de carte existante.
+- **Tests** : `world::block` **205 passés** (2 ignorés), dont
+  `concrete_powder::tests` (2) et `coral::tests` (3), `falling_block` 13
+  passés, `app::gameplay::tests::etiquette_renomme_un_porte_armure` vert.
+
+### Gameplay : bruits de pas et événements `STEP`/`SWIM` fidèles à `Entity.move`
+- **`physics/player.rs`** : nouveaux champs `PlayerPhysics::move_dist`
+  (`Entity.moveDist`), `next_step` (`Entity.nextStep`, initial 1,0),
+  `crystal_sound_intensity`/`last_crystal_sound_tick` et file
+  `pending_step` (`StepTrigger`/`StepSoundCue`/`StepGameEvent`). À chaque tick,
+  `record_movement_step` reproduit `Entity.move` : `moveDist += distance × 0,6`
+  (composante Y comptée seulement sur bloc grimpable), émission uniquement si
+  `Player.getMovementEmission()` n'est pas `NONE` (vol créatif ou accroupi au
+  sol), déclenchement dès `moveDist > nextStep` et non plus sur un minuteur
+  fixe (`step_timer` supprimé de `App`), `getOnPos`/`getOnPosLegacy` calculés
+  en f64 (en f32, `300.0 - 1e-5` s'arrondit à `300.0`), puis
+  `vibrationAndSoundEffectsFromBlock` avec les deux positions, `nextStep =
+  floor(moveDist) + 1`, repli `isInWater` → natation + `GameEvent.Swim`.
+  Sons `Player.playStepSound` : combinaison `INSIDE_STEP_SOUND_BLOCKS`/
+  `COMBINATION_STEP_SOUND_BLOCKS` (tapis, neige, racines, pétales, etc. —
+  son normal du dessus + son étouffé ×1/3 volume/×0,8 pitch du support),
+  eau (bruit de nage + pas étouffé), tintement d'améthyste
+  (`CRYSTAL_SOUND_BLOCKS`, délai 20 ticks, intensité `×0,997^Δt + 0,07`).
+- **`app/gameplay.rs`** : `update_footsteps()` consomme les pas de la physique
+  et traduit chaque `StepSoundCue` en `SoundEvent` (pas de bloc, `Swim`,
+  `AmethystBlockChime` avec pitch aléatoire Vanilla) et émet
+  `GameEvent::Step` (état affecté) ou `GameEvent::Swim`.
+- **Tests** : `physics::player` **70 passés** (nouveaux
+  `pas_declenche_en_distance_avec_son_et_evenement_step`,
+  `accroupi_et_vol_creatif_silencieux`, `combinaison_tapis_et_bloc_support`,
+  `tintement_amethyste_avec_delai_de_20_ticks`).
+
+### Moteur rendu et physique : éclairage groupé des particules/météo et grille de collision partagée
+- **`world/world.rs`** : `get_light_world_batch` regroupe désormais les
+  positions par chunk dans une `HashMap` (O(n) au lieu d'une recherche linéaire
+  par position) ; nouvelle variante `get_light_world_batch_into(positions, out)`
+  qui réutilise le tampon d'appel (plus d'allocation `Vec<u8>` par frame).
+- **`render/particles.rs`** : `ParticleRenderer::prepare` rassemble les
+  positions des particules (jusqu'à 16 384) et échantillonne leur lumière en
+  **un seul lot** par chunk via `get_light_world_batch_into`, au lieu d'un
+  verrou de chunk par particule. Tampons `light_positions_scratch`/
+  `light_scratch` réutilisés chaque frame. Nouvelle fonction pure
+  `fill_particle_instances_lit` (les tests existants gardent la variante à
+  closure). Tests : nouveau `fill_particle_instances_lit_indexe_les_lumieres`,
+  `render::particles` **73 passés** (1 ignoré).
+- **`render/weather.rs`** : `WeatherRenderer::prepare` pré-échantillonne la
+  lumière de toutes les colonnes de pluie/neige (rayon `rain_radius`) en un lot
+  par chunk avant `build_columns_with_light` ; un seul verrou par chunk touché
+  au lieu d'un par colonne. Tests : `render::weather` **18 passés**.
+- **`physics/collision.rs`** : `sweep_movement_ctx` pré-lit **une seule**
+  grille d'états (union des boîtes des trois axes, `SweepGrid`) au lieu d'un
+  `fill_states_box` par axe (Y, puis horizontal dominant, puis second
+  horizontal) ; repli inchangé au-delà de `SWEEP_GRID_MAX_CELLS`. Bénéficie aux
+  mobs, particules, items au sol, TNT, blocs tombants et wagons. Nouveau test
+  `grille_partagee_equivaut_balayage_par_axe` et benchmark reproductible
+  `bench_balayage_partage_vs_par_axe` (mesuré : **553 ns vs 728 ns** par
+  déplacement, **×1,32**). Tests : `physics::collision` **22 passés** (1 ignoré),
+  `get_light_world_batch_equivaut_get_light_world` vert.
+
+### Moteur rendu : cache d'ordre des sections sans re-tri ni hachage par frame
+- **`render/mod.rs`** : nouveau compteur `ChunkRenderer::chunk_layout_revision`
+  distinct de `chunk_data_revision` ; seule une **disposition** modifiée
+  (ajout/retrait de section, remplacement en échec, `clear`) l'incrémente.
+- **`render/draw.rs`** : `sync_chunk_meshes`/`upload_chunk_mesh` et
+  `update_chunk_mesh` remplacent désormais une section **en place** via
+  `push_restoring_index` (`swap_remove` puis échange avec la fin) au lieu de
+  retirer/empiler : l'index et l'ordre de `chunk_data` sont conservés pour un
+  simple re-maillage, donc `ChunkOrderCache::ensure` n'est plus invalidé par un
+  upload de géométrie. `cull_chunks` lit directement `chunk_layout_revision` :
+  plus de parcours O(sections) + hachage FNV de toutes les clés à chaque frame.
+- **Tests** : `render::` **830 passés** (2 ignorés), dont nouveau
+  `render::draw::tests::remplacement_en_place_conserve_l_ordre_de_chunk_data`.
+
+### Apparition naturelle : équipement, enchantements et attributs de spawn fidèles
+- **`entity/mob.rs`** : nouveaux helpers de `finalizeSpawn` (1.20.1) :
+  - `spawn_generic_armor_slots` (`Mob.populateDefaultEquipmentSlots`) : tirage
+    `nextFloat < 0,15 × special`, palier `nextInt(2)` + 3 × `nextFloat < 0,095`,
+    boucle `feet`→`legs`→`chest`→`head` avec arrêt `nextFloat < (hard ? 0,1 :
+    0,25)` et `Mob.getEquipmentForSlot` (cuir/or/mailles/fer/diamant) ;
+  - `spawn_zombie_weapon` (`Zombie.populateDefaultEquipmentSlots`) :
+    `nextFloat < (hard ? 0,05 : 0,01)` puis `nextInt(3)` épée en fer (`0`) sinon
+    pelle en fer ;
+  - `spawn_enchant_equipment` (`Mob.populateDefaultEquipmentEnchantments`) :
+    arme (`nextFloat < 0,25 × special`, niveau `5 + special × nextInt(18)`),
+    puis armure `feet`→`head` (`nextFloat < 0,5 × special`), via
+    `EnchantmentHelper.enchantItem(..., false)` (`enchant_item_with_levels`) ;
+  - `handle_zombie_spawn_attributes` (`Zombie.handleAttributes`) : base
+    `SPAWN_REINFORCEMENTS_CHANCE` (`nextDouble × 0,1`, forfait 0 sans tirage
+    pour `ZombifiedPiglin`), recul `nextDouble × 0,05` (addition), portée de
+    suivi `nextDouble × 1,5 × special > 1` (multiplication totale), chef
+    (`nextFloat < special × 0,05`) : renforts, `MAX_HEALTH` ×
+    `(1 + nextDouble × 3 + 1)`, `canBreakDoors` forcé (sauf `Drowned`) ;
+  - `apply_halloween_head` (`Zombie`/`AbstractSkeleton`) : tête vide, 31/10,
+    `nextFloat < 0,25` → lanterne de citrouille (`nextFloat < 0,1`) ou citrouille
+    sculptée, chance de drop d'armure tête 0.
+- **`entity/spawn.rs`** : `finalize_natural_spawn` exécute ces étapes dans
+  l'ordre Vanilla pour la famille zombie (armure commune pour
+  Zombie/Husk/ZombieVillager, arme déjà tirée pour `Drowned`, épée en or pour
+  `ZombifiedPiglin`, enchantements pour tous) et ajoute la branche
+  `AbstractSkeleton` (armure commune + enchantements + `canPickUpLoot`
+  `nextFloat < 0,55 × special` + Halloween ; `WitherSkeleton` sans armure ni
+  enchantement). Le squelette compagnon d'araignée passe aussi par
+  `finalizeSpawn` (ordre Java avant les effets d'araignée). Date d'Halloween
+  calculée en UTC (`current_utc_month_day`).
+- **Écarts documentés** : date UTC au lieu de la date locale Java ; UUID fixes
+  des modificateurs permanents (pas d'UUID aléatoires) ; l'équipement de base de
+  `apply_spawn_equipment` reste tiré dans `Mob::new` (avant `finalizeSpawn`).
+- **Tests** : `entity::spawn::tests` **32 passés** (nouveaux
+  `finalize_spawn_zombie_et_squelette_equipement_enchantements_attributs`,
+  `tete_halloween_conditionnelle_et_sans_tirage_hors_date`),
+  `app::mobs::tests` **114 passés** (1 ignoré).
+
+
+### Moteur rendu/IA : lumière des entités par lots et sorties rapides des contextes de tick
+- **`world/world.rs`** : nouveau `World::get_light_world_batch(&[(i32,i32,i32)])`
+  — variante groupée de `get_light_world` (regroupement par chunk, un seul
+  verrou par chunk touché, résultat dans l'ordre d'entrée, `FULL_SKY` hors
+  bornes/chunk absent).
+- **`app/frame.rs`** : échantillonnage lightmap des items au sol, des mobs
+  visibles et de toutes les entités non-vivantes (projectiles, laisses
+  attachée/support, TNT amorcé, blocs tombants, orbes d'XP, bateaux, wagonnets)
+  passe par `get_light_world_batch` en une seule passe par frame au lieu d'un
+  hachage + verrou par entité/segment.
+- **`entity/ai/mod.rs`** : sorties rapides sans allocation ni balayage O(n²)
+  dans `assign_evoker_context` (sans Evoker), `assign_iron_golem_targets`
+  (sans golem de fer), `assign_snow_golem_targets` (sans golem de neige) et
+  `assign_parents` (adultes effacés puis retour immédiat sans bébé).
+- **`entity/breeding.rs`** : `assign_mates` efface `mate_pos` puis ne construit
+  l'instantané que des mobs éligibles (`in_love` actif) ; sans partenaire
+  possible (< 2), aucune allocation ni double boucle (ordre des ex æquo
+  conservé).
+- **Tests** : `world::world` **47 passés** (5 ignorés, nouveau
+  `get_light_world_batch_equivaut_get_light_world` : bords de chunk, chunks
+  absents, y hors bornes, doublons), `app::frame` **20 passés** (3 ignorés),
+  `entity::ai` **33 passés** (1 ignoré), `entity::breeding` **35 passés**.
+
+### Gameplay et blocs : fidélité des cultures, vibrations, crédit joueur et extinction par potion
+- **Cultures** (`world/block/crops.rs`, `neighbor_update`) : `CropBlock.canSurvive`
+  complet — le support `farmland` **et** la lumière suffisante
+  (`getRawBrightness >= 8 || canSeeSky`, même convention que `pitcher_crop` :
+  max ciel/bloc du chunk ou ciel 15) sont vérifiés au `updateShape` ; poser un
+  toit au-dessus d'un blé l'arrache désormais immédiatement.
+- **Grande dripleaf** (`world/block/big_dripleaf.rs`, `set_tilt`) :
+  `GameEvent.BLOCK_CHANGE` émis sur les bascules `causesVibration()`
+  (`none`/`partial`/`full`, jamais `unstable`) au centre du bloc, comme
+  `BigDripleafBlock.java:217-219` ; capteurs et hurleurs sculk réagissent.
+- **Crédit joueur borné à 100 ticks** (`entity/mob.rs`) :
+  `Mob::hurt_by_player_time` (`LivingEntity.lastHurtByPlayerTime`) décompté
+  dans `Mob::tick` (`baseTick`), `hurt_by_player` retombe à `false` à
+  expiration ; `hurt_from_player` et les projectiles du joueur réarment le
+  timer via `Mob::mark_hurt_by_player` (butin `killed_by_player`/Looting,
+  Bad Omen, catalyseur sculk ne restent plus crédités indéfiniment).
+- **Potion d'eau** (`app/mobs.rs`, `ThrownPotion.dowseFire`) : extinction
+  fidèle — feu de camp : son `block.fire.extinguish` (0,5 / `2,6 ± 0,8`),
+  20 gerbes de fumée (`CampfireBlock.dowse`), `dowse()` du block entity et
+  `GameEvent.BLOCK_CHANGE` ; bougie : fumée aux `PARTICLE_OFFSETS`, son
+  `block.candle.extinguish` (1,0/1,0) et `BLOCK_CHANGE` (les feux de camp
+  testés recevaient auparavant `lit=false` sans son ni particules).
+- **Tests** : `world::block::crops` **12 passés** (nouveau
+  `culture_supprimee_dans_l_obscurite_et_conservee_avec_lumiere`),
+  `world::block::big_dripleaf` **5 passés** (nouveau
+  `bascules_emettent_la_vibration_block_change`), `entity::mob::tests` (nouveau
+  `credit_joueur_expire_apres_100_ticks`), `app::mobs` **114 passés** (dont
+  `eau_eteint_les_feux`/`eau_eteint_bougie_avec_son_et_fumee`),
+  `world::game_event` **5 passés**.
+
+### Moteur : poussée des fluides — lectures groupées par chunk
+- **`physics/fluid.rs`** (`update_fluid_height_and_do_fluid_pushing`) : les
+  états lus par `fluid_height`/`get_flow` (cellule, dessus, 4 voisins
+  horizontaux, dessous/faces de chute) sont chargés une fois dans une grille
+  étendue d'un bloc via `World::fill_states_box` (un verrou par chunk touché,
+  tampon pile de 2048 cellules, repli voxel pour les AABB géantes), au lieu
+  d'environ 8-10 hachages + verrous par cellule de fluide à chaque tick.
+  Sémantique Vanilla inchangée (ordre des sommes, dégonflage 0,001, seuils
+  `0.4`/`0.0045`, normalisation joueur/mob).
+- **Tests** : `physics::fluid` **9 passés** (nouveaux
+  `lecture_groupee_equivaut_reference_sur_bord_de_chunk` — équivalence exacte
+  avec la référence voxel par voxel sur 4 chunks, eau/lave, joueur/mob — et
+  `repli_voxel_grande_aabb`).
+
+### Spawners personnalisés : phantoms (insomnie), patrouilles de pillards, chats de village/hutte
+- **`world/custom_spawners.rs`** (nouveau) : portage fidèle de `PhantomSpawner`,
+  `PatrolSpawner` et `CatSpawner` (1.20.1) — minuteries (`nextTick`) et ordre
+  exact des tirages :
+  - `PhantomSpawner` : `60 + randInt(60)` × 20 ticks, `doInsomnia`,
+    `skyDarken >= 5`, joueur non spectateur à `y >= sea_level` avec ciel
+    visible, `DifficultyInstance.isHarderThan(rand × 3)`, `time_since_rest`
+    (`nextInt(j) >= 72000`), position `+20..34` en Y et `±10` en X/Z,
+    `isValidEmptySpawnBlock`, lot `1 + randInt(difficulty + 1)` au même point ;
+  - `PatrolSpawner` : `12000 + randInt(1200)` ticks, `doPatrolSpawning`, jour
+    ≥ 5 et `Level.isDay()` (`skyDarken < 4`), 1 chance sur 5, joueur hors
+    village (≤ 2 sections), décalage `±(24..47)`, `hasChunksAt(±10)`, biome
+    hors `#without_patrol_spawns`, hauteur
+    `MOTION_BLOCKING_NO_LEAVES`, chef (`findPatrolTarget`, deux tirages
+    `nextInt(1000)`) puis membres dispersés `nextInt(5) − nextInt(5)`, lumière
+    de bloc ≤ 8 et difficulté non paisible ;
+  - `CatSpawner` : délai 1200 ticks sous `doMobSpawning`, décalage `±(8..31)`,
+    `hasChunksAt(±10)`, position `ON_GROUND` valide, village (POI `HOME`
+    occupés à ≤ 48 blocs > 4, plafond 5 chats) ou structure `swamp_hut`
+    (plafond 1 chat, pièce contenant le point via le gestionnaire de
+    structures).
+- **`app/mobs.rs`** : `tick_custom_spawners` dans l'ordre Vanilla
+  `Phantom` → `Patrol` → `Cat` → `WanderingTrader`, uniquement en Overworld et
+  sous la règle `doMobSpawning` comme `ServerChunkCache.tickChunks` ; création
+  des entités (`MobKind::Phantom`, `Pillager`, `Cat`), bannière funeste +
+  cible pour le chef de patrouille (`patrol_leader`, `patrolling`), robe de
+  chat `DEFAULT_SPAWNS` (9 robes) ou `all_black` en pleine lune
+  (`moonBrightness > 0.9`) / hutte des marais avec `persistence_required`.
+- **`entity::mob`** : champs `patrolling` / `patrol_target` et
+  `removeWhenFarAway` fidèle des raiders (`raid` → jamais ; sinon
+  `!patrolling || d2 > 16384`).
+- **Statistiques** : `time_since_rest` (`minecraft:time_since_rest`) suivi et
+  persisté (`progress.json` / `SavedStatistics`), incrémenté hors sommeil,
+  remis à zéro au coucher et à la mort ; ligne General formatée en temps.
+- **Écarts documentés** : PRNG xorshift du moteur (ordre des tirages respecté,
+  pas les valeurs Java) ; `inhabited_time = 0` pour `getCurrentDifficultyAt` ;
+  pas de tirage `nextInt(1)` pour le joueur unique ; `isValidEmptySpawnBlock`
+  simplifié (pas de distinction `isBlockDangerous`/tag
+  `prevent_mob_spawning_inside`, sources de signal approchées) ;
+  `LongDistancePatrolGoal` non porté (les patrouilles gardent leurs buts
+  ordinaires) ; comptage des POI limité aux POI chargés.
+- **Tests** : `world::custom_spawners` **5 passés** (minuteries/tirages,
+  phantom, patrouille avec chef, chat, aides monde), `app::mobs` nouveaux
+  `patrouille_pillards_spawner_custom_avec_chef` et
+  `spawners_custom_coupes_par_domobspawning` (suites `app::mobs::tests` +
+  `entity::spawn::tests` **143 passés**, 1 ignoré), `statistics::tests`
+  **25 passés** (nouveau `time_since_rest_incremente_et_se_remet_a_zero`),
+  `entity::mob::tests::pillard_patrouille_et_raid_deseepawn` **1 passé**.
+
+### Moteur : déchargement ciblé, collisions groupées, cache d'env et ticks de sections
+- **Déchargement des chunks** (`world/world.rs`, `update_around_player`) : au
+  lieu de 5 `retain` balayant toutes les sections du monde à chaque
+  déchargement, retrait ciblé des `SECTION_COUNT` clés de chaque colonne
+  déchargée (`section_mesh_revisions`, `section_meshes`, `meshed_sections`,
+  `dirty_sections`, `mesh_requested_sections`, `mesh_complete_chunks`).
+  Complexité O(déchargés × sections) au lieu de O(sections totales) ; la
+  génération de mesh de section n'est incrémentée que par colonne ayant
+  effectivement une révision (même sémantique qu'avant).
+- **Collisions** (`physics/collision.rs`, `check_aabb_collision`) : lecture
+  groupée des états de la boîte via `World::fill_states_box` (un verrou par
+  chunk touché au lieu d'un verrou + hachage par voxel), formes connectées
+  (barrières/murets/vitres) résolues depuis la grille de pile avec repli
+  `get_state_world` hors boîte — même résultat que l'accesseur voxel par
+  voxel (utilisé par `maybe_back_off_from_edge` et `try_step_up_ctx`).
+- **Frame** (`app/frame.rs`) : `MC_NO_SYNC_MESH`, `MC_PERF` et `MC_STATS` lus
+  une seule fois (`OnceLock`) au lieu d'un `std::env::var` + allocation par
+  frame ; le `HashSet` des chunks sales n'est plus construit quand le tick ne
+  signale aucune clé (filtré sur ces seules clés, file entière toujours
+  consultée).
+- **Sections modifiées** (`world/world.rs`, `prepare_changed_sections`) : le
+  drapeau `dirty` du chunk et les sections sales sont posés sous le verrou
+  déjà pris (plus de second verrou/hachage par section via
+  `prepare_section_remesh`).
+- **Tests** : nouveau
+  `world::world::tests::dechargement_retire_ciblement_les_sections_du_chunk`
+  (toutes les maps de sections purgées pour la colonne déchargée, voisin
+  conservé) ; `world::world` **48 passés** (5 ignorés), `physics::collision`
+  **21 passés** (1 ignoré), `app::frame` **20 passés** (3 ignorés).
+
+### Moteur : lectures bloc+état+lumière des block entities groupées par chunk
+- **`World::block_state_light_world_batch`** (`world/world.rs`) : variante
+  groupée de `block_state_light_world` pour le rendu des block entities ; les
+  positions sont regroupées par chunk (liste à plat, recherche linéaire sur
+  les seuls chunks présents) et chaque chunk n'est verrouillé qu'une fois au
+  lieu d'un verrou + hachage de chunk par position. Même résultat que
+  l'accesseur unitaire (position hors hauteur ou chunk absent → `air`, lumière
+  plein ciel) et ordre d'entrée conservé.
+- **`app/frame.rs`** : `build_block_entity_render_data_partial` lit bloc, état
+  et lumière en un appel groupé par frame (plus de second `Vec` intermédiaire) ;
+  suppression des verrous répétés par entrée du snapshot.
+- **Mesure reproductible** (`bench_be_lookup_batch`, ignoré, même poste) :
+  2048 lectures réparties sur 16 chunks — unitaire **0,027 ms**, groupé
+  **0,022 ms** (×1,2 ; jusqu'à davantage sur un registre concentré dans
+  quelques chunks).
+- **Tests** : nouveau
+  `app::frame::block_entity_batch_lookup_tests::batch_lookup_identique_au_lookup_unitaire`
+  (égalité stricte avec l'accesseur unitaire, y compris Y hors bornes et chunk
+  absent) ; `app::frame` **20 passés** (3 ignorés), `world::world` **53 passés**
+  (5 ignorés).
+
+### Rendu : entité affichée et particules des générateurs de monstres (`SpawnerRenderer`)
+- **`world::block_entity::spawner`** : rotation cliente fidèle à
+  `BaseSpawner.clientTick` dans une table latérale (`spin`/`oSpin`, sans
+  invalidation du snapshot des block entities) : hors portée du joueur ou sans
+  entité affichée, `oSpin = spin` ; sinon `spin += 1000 / (spawnDelay + 200)`
+  modulo 360, à 20 Hz par `App::tick_block_entity_client_animations`. La
+  fonction `client_tick_all` retourne les spawners actifs (émission des
+  particules `SMOKE` puis `FLAME` à une position aléatoire du bloc) et
+  `spin_degrees_at(pos, partial)` fournit `Mth.lerp(partial, oSpin, spin) × 10`.
+  Nettoyage de la table sur `forget`/`forget_many`/`forget_kind`/`clear_registry`.
+- **`render::entity::EntityVisualData::render_transform`** : transformation
+  monde finale optionnelle appliquée à toutes les couches de l'entité après
+  `world_transform`/bascule de mort, intégrée à l'empreinte GPU de
+  `Renderer::set_entities_with_visuals` (ré-upload dès que la rotation change).
+- **`app/frame.rs`** : `build_spawner_display_entities` reproduit
+  `SpawnerRenderer.render` : entité par défaut de `SpawnData.id`
+  (`state.entity`), transformation `T(bloc) · T(0.5,0,0.5) · T(0,0.4,0) ·
+  Ry(spin × 10°) · T(0,−0.2,0) · Rx(−30°) · S(f)` avec
+  `f = 0.53125 / max(bbWidth, bbHeight)` si > 1, échelle Giant 6.0 et
+  `default_renderer_scale` par espèce (`entity::mob`), lumière du bloc du
+  spawner. Le rendu passe par la passe entités existante (modèles/textures
+  Vanilla des mobs) ; la passe atlas des block entities n'émet toujours aucun
+  quad pour le spawner.
+- **Écarts documentés** : le `spawnDelay` client distinct de Vanilla n'est pas
+  dupliqué (le moteur n'a qu'un compteur serveur, utilisé pour la vitesse) ;
+  l'aléa des particules clientes utilise le flux visuel `ambient_rng` séparé
+  au lieu du `Level.random` partagé ; les propriétés NBT `SpawnData` d'entité
+  (variantes, équipement, nom) ne sont pas reflétées par l'entité affichée.
+- **Tests** : `world::block_entity::spawner::tests` **10 passés** (nouveau
+  `client_spin_avance_a_portee_et_s_interpole`), `render::entity` **416
+  passés** (nouveau `render_transform_applique_echelle_et_translation`),
+  `app::frame::spawner_display_tests` **1 passé**, `block_entity` **406
+  passés** (6 ignorés).
+
+### Apparition naturelle : bébés zombies, jockeys poulet/araignée, effets d'araignée et squelettes armés
+- **`Zombie.finalizeSpawn` / `ZombieGroupData`** : tirage bébé 5 %
+  (`nextFloat() < 0.05`) partagé par le groupe (`zombie_baby`), tirage
+  `canPickUpLoot` (`55 % × specialMultiplier`), `canBreakDoors`
+  (`supportsBreakDoorGoal` hors Drowned, `special × 0,1`), jockeys poulet
+  (`5 %` sur une poule existante vivante/non montée/non montante dans l'AABB
+  gonflée `(5, 3, 5)` → `Chicken.isChickenJockey = true` et bébé zombie
+  dessus ; sinon `5 %` de créer une nouvelle poule compagnon finalisée à la
+  position du zombie et marquée jockey).
+- **`Chicken`** : champ `chicken_jockey` persisté NBT `IsChickenJockey`
+  (import/export), `removeWhenFarAway = isChickenJockey` (une poule normale
+  reste, une poule jockey peut se désépawn) et XP de mort 10 pour un jockey.
+- **`Spider.finalizeSpawn`** : squelette cavalier `1 %` (`nextInt(100) == 0`)
+  équipé et monté sur l'araignée ; `SpiderEffectsGroupData` en difficulté
+  Hard (`10 % × specialMultiplier`) : effet infini vitesse/force/
+  régénération/invisibilité partagé par le groupe (`Spider` et `CaveSpider`).
+- **Squelettes armés** : `AbstractSkeleton.populateDefaultEquipmentSlots` →
+  arc en main (`Skeleton`, `Stray`) ; `WitherSkeleton` → épée en pierre.
+- **Bébés non `AgeableMob`** : `MobKind::is_ageable()` (partagé avec
+  `entity::spawn`) — un bébé zombie/piglin/hoglin ne grandit plus au tick
+  (`AgeableMob.aiStep` réservé aux vrais `AgeableMob`).
+- **Écarts restants documentés** : `Zombie.handleAttributes` (bonus de
+  résistance/recul/portée/leader, renforts), décorations Halloween, tirage
+  d'armes propre à `Zombie`/`AbstractSkeleton` (toujours via
+  `apply_spawn_equipment`).
+- **Tests** : `entity::spawn::tests` **30 passés** (nouveau
+  `finalize_spawn_jockeys_et_effets_araignee`), `entity::mob::tests` **257
+  passés** (nouveau `bebe_zombie_ne_grandit_pas_et_chicken_jockey_nbt`),
+  `app::mobs::tests` **111 passés** (1 ignoré).
+
+### Désépawn des mobs : `Mob.checkDespawn` fidèle (distance par catégorie, `noActionTime`, Paix)
+- **`entity::mob`** : port de `Mob.checkDespawn` / `Mob.removeWhenFarAway` /
+  `Mob.requiresCustomPersistence` / `Mob.shouldDespawnInPeaceful` et des
+  surcharges 1.20.1 (`WitherBoss`, `EnderDragon`, `Raider`, `Cat`, `Ocelot`,
+  `ZombieVillager`, `AbstractFish`, `Axolotl`, `Animal`, `AbstractGolem`,
+  `Villager`, `WanderingTrader`, `Allay`, `Warden`…).
+  - Champs `Mob::no_action_time` et `Mob::world_sky_darken` ; incréments
+    `Monster.updateNoActionTime` (+2 si `getLightLevelDependentMagicValue`
+    > 0,5, surcharges Blaze/Vex), `Raider.updateNoActionTime` (+2), remise à
+    zéro par `LivingEntity.hurt`, cible joueur/golem d'un raider et
+    `Piglin.onCrossbowAttackPerformed`, `Mob.serverAiStep` (+1) ;
+  - distance de désépawn par catégorie (`MobCategory::despawn_distance` :
+    64 pour `WaterAmbient`, 128 sinon ; `no_despawn_distance` = 32), retrait
+    instantané au-delà, tirage 1/800 après 600 ticks sans action, reset sous
+    32 blocs ; persistance `PersistenceRequired`/`requiresCustomPersistence`
+    (passager, enderman porteur de bloc, poisson/axolotl sorti d'un seau,
+    raider en raid, UUID Java conservé par politique d'import) ;
+  - Paix : retrait des monstres (exceptions `Piglin`, `Hoglin`, `Shulker`,
+    `EnderDragon`, slime de taille 0) ; le Wither n'est retiré qu'en Paix
+    (sinon `noActionTime = 0`), le dragon ignore le désépawn.
+- **`app::mobs`** : `check_despawn` appelé avant le tick de chaque mob (comme
+  `ServerLevel.tickNonPassenger`), avec `sky_darken` du tick ; suppression de
+  l'ancien `spawn::despawn_far` (seuils 128/160 et 1/800 non fidèles).
+- **Écarts documentés** : jockeys poulet et patrouilles non engendrés
+  (`Chicken`/`PatrollingMonster.removeWhenFarAway` simplifiés) ; mobs à UUID
+  Java protégés ; cible golem de fer du `Raider` lue via le snapshot de tick.
+- **Tests** : `entity::spawn::tests` **29 passés** (nouveaux
+  `despawn_a_distance`, `despawn_paisible_et_exceptions`,
+  `despawn_persistance_et_surcharges`, `villageois_ne_despawn_pas`),
+  `entity::mob::tests` **256 passés** (nouveau
+  `no_action_time_increments_et_blessure`), `app::mobs::tests` **111 passés**
+  (1 ignoré).
+
+### Moteur météo et ticks : chunks ticking de simulation, cache palette chaudron, tampon de clés
+- **`world::tick::collect_tick_chunk_keys`** : liste triée des clés à ticker —
+  carré `(2·simulation_distance+1)²` autour de `simulation_center` s'il est
+  connu (Vanilla `ServerChunkCache.tickChunks` ne ticke que les chunks
+  « ticking »), sinon tous les chunks chargés triés ; tampon
+  `World::tick_keys_scratch` réutilisé entre ticks (aucune allocation/tri de
+  la carte complète).
+- **`precipitation_tick`** et **`ice_and_snow_tick`** restreints aux chunks
+  ticking quand un joueur est connu (fidélité + performance : les chunks hors
+  distance de simulation ne consomment plus de tirages RNG et ne sont plus
+  verrouillés) ; `random_tick_pass` réutilise aussi le tampon et évite le
+  clonage d'`Arc` par chunk.
+- **`Chunk::cauldron_positions`** : pré-filtre de palette avant le balayage
+  des sections (un chunk sans chaudron mémorise une liste vide sans parcourir
+  98 304 voxels) ; `precipitation_tick` s'appuie directement sur ce cache.
+- **Mesures reproductibles** : `bench_meteo_simulation_carre` (65×65 chunks
+  RD 32, carré de simulation 289 chunks) : **0,272 → 0,010 ms/tick (×27,8)** ;
+  `bench_precipitation_et_neige` reste à ~0,14 ms/tick (RNG identique).
+- **Tests** : `world::block::environment::tests` **15 passés** (nouveau
+  `precipitation_et_glace_restreints_aux_chunks_ticking`), `world::tick::tests`
+  **20 passés** (1 ignoré, dont `random_ticks_bornees_par_le_rayon_de_simulation`).
+
+### Apparition naturelle : règles aquatiques/slime et `finalizeSpawn` complet
+- **`entity::spawn` — règles d'espèce fidèles (1.20.1)** :
+  - `Slime.checkSlimeSpawnRules` : branche marais/mangrove (`y` Vanilla
+    50..70, `nextFloat() < 0.5`, `nextFloat() < moonBrightness`,
+    `getMaxLocalRawBrightness <= nextInt(8)`) et branche chunks slime
+    (`WorldgenRandom.seedSlimeChunk(cx, cz, graine, 987234911)` avec
+    arithmétique `int` Java, `nextInt(10) == 0`, `y < 40`) ; helpers publics
+    [`slime_chunk_seed`], [`is_slime_chunk`], [`slime_surface_rule`],
+    [`slime_chunk_rule`] ;
+  - `WaterAnimal.checkSurfaceWaterAnimalSpawnRules` (calmar, morue, saumon,
+    poisson-globe, dauphin) : `sea_level − 13 ..= sea_level`, eau dessous et
+    au-dessus ; `TropicalFish.checkTropicalFishSpawnRules` avec
+    `#allows_tropical_fish_spawns_at_any_height` (`lush_caves`) ;
+  - `Drowned.checkDrownedSpawnRules` : `nextInt(15)` en rivière
+    (`#more_frequent_drowned_spawns`), sinon `nextInt(40)` et
+    `y < sea_level − 5`, après le test de luminosité ;
+  - `Guardian.checkGuardianSpawnRules` (`nextInt(20) == 0` ou ciel caché via
+    `canSeeSkyFromBelowWater`) ; `Turtle` (`y < sea_level + 4`) ;
+    `Ocelot` (`nextInt(3) != 0`) ;
+  - `SpawnEnv::day_time` (heure du monde) alimente `getMoonBrightness` et la
+    difficulté locale ; câblé depuis `App::world_time`.
+- **`finalizeSpawn` naturel** (`NaturalSpawner.spawnCategoryForPosition`) :
+  `SpawnGroupData` partagé par tentative de marche — `AgeableMobGroupData`
+  (5 % de bébé à partir du 2ᵉ membre), `RabbitGroupData` (100 %, variante
+  partagée, tirage `nextInt(100)` conservé à chaque lapin), `FoxGroupData`
+  (variante partagée, bébé à partir du 3ᵉ renard), `Panda` (gènes
+  principal/caché + 20 % bébé), `Ocelot`/`PolarBear` (100 %) et `Parrot`
+  (variante + jamais bébé) ; `Sheep.getRandomSheepColor`, gènes de panda
+  (`PandaGene::get_random`, santé recalculée) et `Slime.finalizeSpawn`
+  (`nextInt(3)` + bonus `0.5 × specialMultiplier`, tailles 1/2/4, PV
+  taille²).
+- **Écarts restants documentés** : équipements/objets de `finalizeSpawn`
+  hors `apply_spawn_equipment` (coquille de nautile du noyé, jockeys
+  zombie/poulet/araignée, effets d'araignée, renforts de zombie) ;
+  `LocalMobCapCalculator` équivalent au plafond par catégorie à joueur
+  unique ; blocs alternatifs des ours polaires et `Ocelot.checkSpawnObstruction`
+  (feuilles au sol) inchangés.
+- **Tests** : `entity::spawn::tests` **27 passés** (nouveaux
+  `chunks_slime_graine_et_drapeau`, `regles_aquatiques_slime_et_gardien`,
+  `slime_chunk_integration_et_surface_eau`,
+  `finalize_spawn_naturel_groupes_et_variantes`), `app::mobs` **111 passés**
+  (1 ignoré).
+
+### Spawn naturel : surcharges de structures (`spawn_overrides`) et `mobSpawnCost`
+- **`entity::spawn::spawners_at`** : `structure_spawn_override` (port de
+  `StructureManager.getAllStructuresAt` + `ChunkGenerator.getMobsAt`) consulte
+  les starts de structure référencés par le chunk et applique
+  `spawn_overrides[catégorie]` (forteresse du Nether : blaze, zombified
+  piglin, wither skeleton, squelette, magma cube ; monument : guardian ;
+  avant-poste : pillager ; hutte des marais : chat/sorcière ; listes vides de
+  la cité ancienne et des catégories interdites du monument) avec
+  `bounding_box` `piece` (`structureHasPieceAt` par boîte de pièce) ou `full`
+  (boîte du start) en coordonnées worldgen Vanilla. Les surcharges sont
+  lues depuis le JSON `structure/*.json` (`StructureDef::spawn_overrides`).
+- **Profils de structure** : `structure_spawn_profile` porte
+  `SpawnPlacements` + règles Vanilla pour les mobs absents du spawn naturel
+  en biome (WitherSkeleton, Guardian/ElderGuardian, Pillager avec
+  `SpawnLight::Patrolling` : difficulté non paisible et lumière de bloc ≤ 8,
+  Cat) ; `can_spawn_at` les utilise via `spawn_rules_profile` sans changer
+  `spawn_profile` (tests existants préservés).
+- **`mobSpawnCost`** : lecture de `spawn_costs` des biomes
+  (`energy_budget`, `charge`) et port de `PotentialCalculator` /
+  `NaturalSpawner.SpawnState` (`SpawnPotential`) : charges initiales des mobs
+  existants non persistants, refus si `charge × Σ(charge_i / distance) >
+  energy_budget` (infini à distance nulle), ajout de la charge après
+  apparition.
+- **Écarts documentés** : `LocalMobCapCalculator` (plafond local par chunk)
+  non porté ; ordre déterministe des structures ; `Slime.checkSlimeSpawnRules`
+  (slime chunks) reste simplifié en `BASE_MONSTER` ; `getMobsAt` ne parcourt
+  que les starts référencés par le chunk courant (équivalent pratique à
+  `getAllStructuresAt` pour les boîtes qui intersectent le chunk).
+- **Tests** : `entity::spawn` **23 passés** ciblés `entity::spawn::tests`
+  (nouveaux `surcharges_de_structure_parsee_et_profils_associes`,
+  `couts_de_spawn_du_biome_et_energie_potentielle`,
+  `forteresse_nether_surcharge_les_spawns_du_biome`).
+
+### Moteur : profileur continu et pie chart F3+Maj (`ContinuousProfiler`/`renderFpsMeter`)
+- **`render::profiler`** : portage de `ContinuousProfiler`/`ActiveProfiler`/
+  `FilledProfileResults`/`ResultField` (1.20.1). Collecte hiérarchique par
+  chemin (`root\u{1e}…`), durées cumulées/compteurs/max/min, calcul fidèle de
+  `get_times(path)` (parts directes et globales, dénominateurs
+  `max(enfants, parent)` puis `max(root, …)`, ligne `unspecified`,
+  tri décroissant puis nom, couleur `(hashCode & 0xAAAAAA) + 0x444444`),
+  `demangle_path`, navigation `debug_key_press` (0 remonte, 1..9 entre dans
+  l'enfant direct, `unspecified` non navigable).
+- **Rendu/UI** : `render::profiler::draw_fps_pie` reproduit
+  `Minecraft.renderFpsMeter` (disque aplati 160×80 px, tranches
+  `floor(percentage/4)+1` segments, bande inférieure de 10 px à moitié
+  d'intensité, titre `[0] chemin` + `%` global, lignes `[n] nom` + parts
+  directe/globale), via un nouveau `GuiRenderer::draw_triangle` (texel blanc
+  de `widgets.gui`, conversion sRGB→linéaire).
+- **Câblage app** : `App::pie_profiler`/`pie_results`/`pie_path` activés
+  quand l'écran F3 est ouvert et Maj tenu (`renderDebugCharts`), entrées
+  cumulées entre frames, résultats affichés de la frame précédente
+  (`fpsPieResults`), sections `tick`, `gui`, `render` et `world` mesurées
+  dans `on_redraw` ; touches `0..9` en F3+Maj dévient de la hotbar vers
+  `debug_key_press` dans `app/keyboard.rs`.
+- **Écarts documentés** : pas de `MetricsRecorder`/JFR ni de
+  `SingleTickProfiler` ; pas de compteurs `incrementCounter` (aucun site
+  d'appel moteur) ; fond rouge alpha 0 de Vanilla omis ; la bande inférieure
+  du disque est approchée par triangles (segments à cheval sur l'équateur
+  ignorés) ; instrumentation limitée aux grandes phases de frame, pas à
+  chaque sous-système Vanilla.
+- **Tests** : `render::profiler` **5 passés** (parts directes/globales,
+  `unspecified`, couleur/démanglement, navigation clavier, cumul multi-ticks).
+
+### Génération de monde : créatures initiales de chunk (`spawnMobsForChunkGeneration`)
+- **`entity::spawn::initial_mob_spawns_for_chunk`** : portage fidèle de
+  `NoiseBasedChunkGenerator.spawnOriginalMobs` / `NaturalSpawner.
+  spawnMobsForChunkGeneration` (`ChunkStatus.SPAWN`, 1.20.1). Tirage des
+  groupes avec le `WorldgenRandom` Legacy re-semencé par
+  `setDecorationSeed(graine, minX, minZ)`, boucle `while nextFloat() <
+  creature_spawn_probability`, tirage pondéré dans `spawners.creature` du
+  biome (`creature_spawn_probability` désormais parsé dans
+  `world::gen::biome::Biome`, défaut 0,1), groupe `minCount..=maxCount`,
+  marche aléatoire `±5`/4 tentatives par membre avec retour dans le chunk
+  (`j1`/`k1`), hauteur `MOTION_BLOCKING_NO_LEAVES` (+ descente sous toit du
+  Nether), clamp horizontal `width/2`, règles de placement/blocs du profil
+  (`ON_GROUND`/`IN_LAVA`, `Strider.checkStriderSpawnRules` sur toute la
+  colonne de lave), puis `finalizeSpawn` : bébés `AgeableMob` 5 % à partir
+  du 2ᵉ membre, lapin 100 % + variante de biome, renard `FoxGroupData`
+  (bébé à partir du 3ᵉ), variante de grenouille. Flux de finalisation
+  séparé (équivalent `ServerLevel.random`) pour ne pas perturber la
+  séquence des positions.
+- **Moteur/monde** : `NoiseGeneratorSettings::disable_mob_generation` parsé
+  (`disable_mob_generation`, vrai pour l'End → aucune créature) ;
+  `World::spawn_initial_mobs_for_chunk` appelé après la décoration
+  synchrone et asynchrone (`finish_decoration`), file
+  `pending_initial_mob_spawns` drainée par
+  `App::spawn_pending_initial_mobs` dans `update_mobs` (indépendant de
+  `doMobSpawning`, comme la génération Vanilla) avec application du lacet,
+  de l'âge et des variantes ; exclus pour les mondes Java/dimensions
+  custom/superflat.
+- **Écarts documentés** : lumière de surface supposée 15 (les créatures ne
+  naissent qu'au sommet `MOTION_BLOCKING_NO_LEAVES` ; pas de test de
+  luminosité/biome secondaire) ; `isPathfindable(LAND)` approché par
+  `is_passable` hors lave ; `finalizeSpawn` des variantes utilise un flux
+  Legacy déterministe dérivé de la graine de décoration au lieu du
+  `ServerLevel.random` non déterministe ; groupes `FoxGroupData`/
+  `RabbitGroupData` réduits aux règles d'âge et de variante (pas de
+  `SpawnGroupData` partagé entre entités d'un même groupe au-delà) ;
+  génération initiale non rejouée pour un chunk importé/chargé depuis une
+  sauvegarde.
+- **Tests** : `entity::spawn` **30 passés** (nouveau
+  `creatures_initiales_du_chunk_plaines`), `app::mobs` **111 passés**
+  (1 ignoré ; nouveau
+  `app_spawn_pending_initial_mobs_applique_age_et_variantes`),
+  `world::gen::tests` **167 passés** (5 ignorés).
+
+### Échafaudage : stabilité, waterlogging, chute et collision contextuelle (`ScaffoldingBlock`)
+- **`world::block::scaffolding`** : portage fidèle de `ScaffoldingBlock` 1.20.1 —
+  `getDistance` (`distance` 0..7 depuis le dessous rigide ou les voisins
+  horizontaux), `bottom`, `waterlogged` à la pose, `canSurvive` (`distance < 7`),
+  `onPlace`/`updateShape` (tick de stabilité à 1 tick + tick d'eau 5 ticks si
+  waterloggé), `tick` (recalcul `distance`/`bottom` ; distance 7 avec ancienne
+  distance 7 → `FallingBlockEntity.fall` avec `waterlogged=false` et état de
+  fluide « legacy » ; sinon `destroyBlock(pos, true)` → butin, son
+  `block.scaffolding.break`, `GameEvent.BLOCK_DESTROY`).
+- **`physics::collision`** : `getCollisionShape` contextuel de l'échafaudage —
+  forme stable (plateau supérieur + 4 coins) si l'entité est au-dessus et ne
+  descend pas ; plaque de fond 2/16 si `distance != 0 && bottom` et au-dessus du
+  bloc inférieur ; vide sinon (on descend à travers en s'accroupissant). Le
+  contexte réutilise `EntityCollisionContext` (`descending`, `entity_bottom`).
+- **Câblage app** : `resolve_placement` (`getStateForPlacement`), remplacement
+  d'un échafaudage cliqué par un échafaudage tenu (`canBeReplaced`),
+  `placement_can_survive`, `onPlace` à la pose et à l'atterrissage d'un bloc
+  tombant, drainage de `World::pending_scaffolding_drops` vers
+  `spawn_drops_state`.
+- **Écarts documentés** : contour visuel/`getShape` dépendant de l'objet tenu
+  non distingué (les appels sans contexte utilisent la forme stable),
+  particules `levelEvent(2001)` de casse non émises par le module.
+- **Tests** : `world::block::scaffolding` **10 passés**, test app
+  `pose_echafaudage_distance_bottom_waterlogged_et_tick`, `world::block` **197
+  passés** (1 ignoré), `physics::collision` **21 passés** (1 ignoré),
+  `world::tick` **20 passés** (1 ignoré).
+
+### Distributeur : `BucketTag` complet et nom personnalisé des seaux/œufs
+- **`world::block_entity::dispenser`** (`Behavior::MobBucket`) : le
+  distributeur relit désormais le `ItemMeta` du slot comme l'utilisation
+  manuelle (`App::use_mob_bucket`) : `from_bucket = true` (`MobBucketItem.spawn`
+  → `setFromBucket(true)`), `Mob::apply_bucket_tag` sur `ItemMeta::bucket_tag`
+  (`BucketVariantTag` du poisson tropical/axolotl, `Variant`, `Health`, `Age`,
+  `HuntingCooldown`, drapeaux `NoAI`/`Silent`/`NoGravity`/`Glowing`/
+  `Invulnerable`) et nom personnalisé du seau (`display.Name` →
+  `appendCustomNameConfig`).
+- **`Behavior::SpawnEgg`** : un œuf de spawn renommé transmet aussi son
+  `ItemMeta::custom_name` au mob créé (`EntityType.spawn(level, stack, …)` →
+  `appendCustomNameConfig`).
+- **Tests** : `world::block_entity::dispenser` **50 passés** (nouveau
+  `dispenser_mob_bucket_applique_bucket_tag_et_nom`).
+
+### Moteur rendu/mesher : fin du double rendu des blocs à block entity (BER)
+- **`world::block_model::uses_block_entity_renderer`** : nouvelle table des
+  blocs dont la géométrie Vanilla est entièrement produite par un
+  `BlockEntityRenderer` (`blockstates` → `builtin/entity` vide) : coffres
+  (`chest`/`trapped_chest`/`ender_chest`), boîtes de shulker, conduit,
+  panneaux (debout, muraux et suspendus), bannières et crânes/têtes.
+  Exceptions conservées en base statique : **lit** (le moteur n'émet pas de
+  block entity `Bed` dans `app/frame.rs`) et **pot décoré** (son BER n'ajoute
+  que les faces de motif par-dessus la base statique).
+- **`world::mesher::models`** : `build_variant_entry` renvoie `None` quand le
+  modèle JSON est vide pour ces familles (au lieu du repli `code_model`), et
+  le repli sans `blockstate` de `emit_model_block` les ignore aussi. Résultat
+  visible : plus de couvercle de coffre statique resté fermé sous le couvercle
+  animé, plus de crânes/bannières/panneaux/shulkers/conduits dessinés en
+  double en z-fighting. `code_model` reste utilisé pour les icônes d'item
+  (`render/item_atlas`), les wagonnets et les tests `world::block_model`.
+- **Documentation** : commentaires « glitch connu » corrigés dans
+  `render/block_entity.rs`, `world/block_entity/ender_chest.rs` et
+  `world/block_entity/skull.rs`.
+- **Tests** : `world::mesher` **79 passés** (4 ignorés ; tests des familles
+  BER mis à jour pour vérifier le maillage statique vide, lit et pot décoré
+  conservés), `world::block_model` **16 passés**.
+
+### Projectiles : collisions mob→mob complètes (`Projectile.canHitEntity`)
+- **`entity::projectile::Projectile::find_hit_entity`** : la branche
+  `ProjectileOwner::Mob` ne se limite plus au joueur ni aux exceptions
+  boule de neige/crachat de lama. Comme Vanilla (`Projectile.canHitEntity`
+  n'exclut que le tireur et les entités déjà percées), tout projectile de mob
+  (flèches, trident du noyé, flèche d'arbalète, projectile de shulker, boules
+  de feu, potion…) touche désormais les autres mobs vivants, en plus du
+  joueur : le tireur est exclu par `owner_index` (repli `owner_pos` pour un
+  constructeur direct) et `pierced_mobs` est respecté ; le joueur et les mobs
+  sont comparés par distance de clip.
+- **`app::mobs::update_mobs`** : `owner_index` est renseigné sur **tous** les
+  projectiles de mob au moment du `take_pending_projectile` (auparavant seuls
+  le lama et le golem de neige le posaient), ce qui permet d'exclure le
+  tireur pour les flèches, tridents, shulkers et potions.
+- **Écart restant documenté** : `owner_index`/`pierced_mobs` restent des index
+  de slice `mobs` (pas d'UUID d'entité stable), sensibles au compactage des
+  mobs entre deux ticks, comme avant.
+- **Tests** : `entity::mob::projectile` **60 passés** (nouveaux
+  `fleche_de_mob_touche_un_autre_mob_et_ignore_le_tireur`,
+  `boule_de_feu_de_mob_touche_un_autre_mob`), tests `fleche_` **28 passés**,
+  `app::mobs::tests` **110 passés** (1 ignoré).
+
+### Moteur chargement : `Chunk::from_states` par table dense réutilisée (×2,0)
+- **`world::chunk::Chunk::from_states`** : la construction de palette depuis
+  98 304 états n'utilise plus de `HashMap` par voxel. Une table d'identités
+  dense `u16 → index` (65 536 entrées `u32`, estampille de génération 16 bits)
+  vit en `thread_local` par worker et est recyclée d'un chunk à l'autre (purge
+  complète à la 65 535ᵉ génération) ; la table `état → index` de `set_state`
+  est ensuite construite depuis la seule palette finale (8 bits ou 16 bits),
+  au lieu d'un second `HashMap` intermédiaire.
+- **Mesure reproductible** (`bench_palette_chunk`, profil test) :
+  `from_states` sur un chunk réel de 98 304 états passe de **0,55 ms à 0,28
+  ms/opération** (×1,96) ; `set_state` reste à ~15 ns/édition.
+- **Tests** : `world::chunk::tests` **13 passés** (1 ignoré, bench), dont
+  `from_states_builds_palette_and_16bit` (palette 8 bits, bascule 16 bits,
+  unicité, air en index 0).
+
+### Nuages d'effet : potion de base, NBT Java complet et persistance native (`entities.json`)
+- **`entity::boss::AreaEffectCloud`** : ajout du champ `potion` (`setPotion` /
+  `getPotion`) séparé des effets `addEffect`. Au tick, les effets de la potion
+  de base sont reconstruits avec `mapDuration(d / 4)` puis suivis des effets
+  ajoutés, comme `AreaEffectCloud.tick` ; `updateColor` suit
+  `PotionUtils.getColor(getAllEffects)` (0 sans potion ni effet, couleur
+  `NO_EFFECT_POTION_COLOR` pour une potion sans effet, `fixedColor` prioritaire).
+  Nouveaux setters de persistance : `tick_count`, `reapplication_delay`,
+  `rng_state`, `breath_cloud`, `is_fixed_color`. `ThrownPotion` d'une potion
+  persistante enregistre désormais la potion de base dans `Potion` et ne
+  recopie plus ses effets dans `Effects`.
+- **Export/import Java** (`world::java_entity`) : `area_effect_cloud_nbt`
+  écrit `Age`, `ReapplicationDelay`, `Potion` et `Color` (seulement si
+  `fixedColor`) depuis l'état moteur ; `area_effect_cloud_from_java` restaure
+  `Age`, `ReapplicationDelay` et `Potion` dans l'ordre Vanilla (couleur fixée
+  avant potion/effets). Seul `Owner` (UUID) reste non modélisé et conservé brut.
+- **Persistance native** (`saves::SavedAreaEffectCloud` / `SavedCloudEffect`,
+  `entities.json`) : tous les champs Vanilla (position, rayon, `RadiusOnUse`,
+  `RadiusPerTick`, durée, attente, réapplication, `DurationOnUse`, âge, couleur
+  fixée ou dérivée, particule, potion, effets) + `rng_state` et `breath_cloud`
+  moteur. Snapshot dans `App::native_entities_snapshot`, restauration dans
+  `App::restore_native_entities` (sans doublon, après nettoyage du registre).
+  Écart : `victims` reste transitoire, comme Vanilla.
+- **Tests** : `entity::boss::tests` **57 passés** (nouveau
+  `cloud_potion_de_base_et_couleur_aucun_effet`), `world::java_entity::tests`
+  **55 passés** (nouveau `area_effect_cloud_potion_de_base_et_effets_separes`,
+  préservation brute mise à jour), `saves::tests` **61 passés** (nouveau
+  `saved_area_effect_cloud_round_trip`), `projectile::tests::potion` **7
+  passés**, `app::session::tests::native_dynamic_state_snapshot_restore` OK.
+
+### Moteur : voyage de portail chargé en arrière-plan (fin du gel de 2–4 s)
+- **Chargement asynchrone des dimensions** (`app/session.rs`, `app/frame.rs`,
+  `main.rs`) : `try_portal_travel` ne bloque plus le thread de rendu. Après
+  détection du portail, cooldown et sauvegarde de la dimension quittée, il
+  soumet le chargement (génération 5×5 + maillage + import Java éventuel) au
+  worker du canal de monde, pose le nouvel état `WorldsUi::portal_load` et
+  affiche l'écran modal `multiplayer.downloadingTerrain` (« Loading
+  terrain... », `ReceivingLevelScreen`). `update_world_screens` récupère le
+  monde sans bloquer puis `finish_portal_load` calcule le portail de sortie,
+  téléporte le joueur, réinitialise l'état dynamique de la dimension et
+  rétablit la capture souris.
+- **Modalité réelle** : pendant le chargement, la boucle de physique 20 Hz, les
+  entrées clavier/souris/molette, le glissement de conteneurs, les fourneaux,
+  la synchro des bibliothèques et `MC_AUTOPLAY_CMDS` sont suspendus ; le
+  brouillard/chargement reste animé au rythme des frames. En cas d'échec du
+  worker, la dimension courante est conservée (retour en `Playing` pour un
+  portail, menu pour un chargement initial).
+- **Tests** : `app::session::tests`
+  `portal_travel_java_overworld_vers_nether` (vérifie le démarrage
+  asynchrone : la dimension courante reste Overworld avant la pompe de frames
+  puis devient Nether) et `overworld_end_portal_travels_to_end_platform` ;
+  `portal_cooldown_decroit_a_chaque_tick` inchangé ; les **29** tests
+  `portal`/session ciblés passent (1 ignoré).
+
+### Moteur mesher : grille de fenêtre recyclée et boucle greedy sans index
+- **`world::mesher::greedy`** : la `MeshGrid` d'une fenêtre (18 × H+2 × 18,
+  quatre vecteurs : états, blocs, lumière, opacité) est mise en scratch
+  thread-local à la destruction et reprise (`clear`/`resize`) à la fenêtre
+  suivante : plus d'allocation de ~107 Kio par fenêtre et par chunk. Les
+  tranches du greedy reçoivent désormais l'index linéaire de base et les pas
+  `u`/`v` (plus de `grid.index` ni de closure de coordonnées par cellule) ;
+  la teinte de biome et la propriété du run restent indexées par `(u, v)`.
+  Résultat octet pour octet identique (`mesh_column_sections_identique_aux_sections_isolees`).
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, profil test) :
+  16 colonnes en **45,9 ms → 42,1 ms** (2,87 → 2,63 ms/colonne, −8,3 %),
+  mêmes **84 717 quads**.
+- **Tests** : `world::mesher` **79 passés** (4 ignorés).
+
+### Jigsaw vivant : `FeaturePoolElement` posé réellement (décor des villages et sculk)
+- **`world::gen::structure::runtime`** : `LiveJigsawWorld::place_feature`
+  n'est plus un no-op. Le nouveau `place_feature_in_world` résout la
+  `PlacedFeature` du registre (`minecraft:oak`, `flower_plain`, `pile_hay`,
+  `sculk_patch_ancient_city`…) et la pose avec le RNG de la pièce via
+  `place_placed_without_biome` (même aléa que le worldgen). Une
+  `WorldGenRegion` 3×3 est construite sur les chunks **déjà chargés** autour
+  de l'origine (repli sur le chunk central seul si un voisin manque, échec
+  propre si le chunk central est absent). Les écritures sont ensuite
+  restaurées puis rejouées par le chemin normal des éditions du `World`
+  (`set_state_world_no_update` : retrait des block entities au changement de
+  bloc, lumière incrémentale, révisions de maillage et `edit_revision`), avec
+  préservation de `light_stale` pour ne pas forcer un recalcul complet.
+- **Écarts restants** : le worldgen (génération de chunks) garde sa vue
+  `WorldGenRegion` mono-chunk documentée (écritures hors chunk ignorées comme
+  pour les templates) ; la vue vivante couvre désormais les voisins chargés.
+- **Tests** : `world::gen::structure::runtime::tests`
+  (`place_feature_in_world_pose_et_ecrit_dans_le_monde` : `pile_hay` en 3×3,
+  débordement dans le chunk voisin avec révision d'édition, repli mono-chunk,
+  chunk central absent, nom inconnu ; plus le test existant
+  `generate_jigsaw_in_world_pose_pieces_et_keep_jigsaws`) et les **51**
+  tests `world::gen::structure` passent.
+
+### Dragon de l'End : phase `Dying` fidèle et destruction du nuage de souffle
+- **`DragonDeathPhase`** (`entity/boss.rs`) : la phase `Dying` exécute
+  désormais le vrai comportement Vanilla au lieu de sauter directement à
+  `tickDeath`. Cible de vol = bas-centre du podium
+  (`Vec3.atBottomCenterOf(getHeightmapPos(MOTION_BLOCKING,
+  EndPodiumFeature.getLocation(fightOrigin)))`) fournie par
+  `BossContext::podium` (repli `perch`), calculée par l'App depuis le monde
+  réel (`motion_blocking_heightmap_y`) ; à chaque tick où le dragon est
+  vivant, la santé vaut 1 si la distance² au podium est dans `[100, 22500]`
+  (sans collisions horizontale/verticale, dragon `noPhysics`), sinon 0. Le
+  dragon vole donc vers le podium (`aiStep` + `getFlyTargetLocation`,
+  vitesse 3.0) et ne déclenche `tickDeath` qu'une fois à moins de 10 blocs
+  (ou hors de la fenêtre). Les PV à 0 entrent bien dans la branche
+  `isDeadOrDying()` sans re-exécuter `doServerTick`.
+- **`DragonSittingFlamingPhase.end()`** : le nuage de souffle créé au tick 10
+  est détruit dès que la phase se termine (`Takeoff` ou `SittingScanning`) :
+  nouvel événement `BossEvent::DismissBreathCloud`, marqueur `breath_cloud`
+  sur `AreaEffectCloud` et `dismiss_dragon_breath_clouds()` appelé par
+  `app::mobs` — les nuages de `DragonFireball.onHit` ne sont pas touchés.
+- **Hauteur `MOTION_BLOCKING`** (`app/mobs.rs`) : `motion_blocking_heightmap_y`
+  convertit les Y Vanilla en Y local moteur par `Dimension::to_local_y` /
+  `to_vanilla_y` (Overworld `+64`, Nether/End inchangé) ; corrige la hauteur
+  de l'œuf du dragon et la cible de mort dans l'End et l'Overworld.
+- **Écarts documentés** : collisions horizontale/verticale supposées fausses
+  pendant `Dying` ; `DragonDeathPhase.doClientTick` (`EXPLOSION_EMITTER` tous
+  les 10 ticks de phase) reste couvert par l'émetteur serveur `tickDeath`
+  180..200 (pas de doublon).
+- **Tests** : `entity::boss::tests` **56 passés** dont
+  `dragon_dying_phase_podium_et_bascule_de_sante`,
+  `sitting_flaming_end_dismisses_only_breath_cloud`,
+  `dragon_death_animation_emits_xp_12000` (mort forcée via santé 0) ;
+  `app::mobs::tests` **110 passés** (1 ignoré), dont les 4 tests `dragon_*`
+  et `end_fight_*`.
+
+### Export/import Java : Y local moteur par dimension (Nether/End sans décalage)
+- **Export Anvil** (`world/java_chunk_export.rs`) :
+  `engine_local_y_start(dimension, section_y)` utilise désormais
+  `Dimension::to_local_y(section_y * 16)` — Overworld `y + 64`, Nether et End
+  `y` (`min_y = 0`) — au lieu d'un `+64` universel qui décalait de 64 blocs les
+  sections, la lumière et les heightmaps des chunks Nether/End générés. Les
+  heightmaps balaient la vraie plage verticale de la dimension
+  (`local_start..local_end` convertie par `to_local_y`/`to_vanilla_y`).
+- **Import Java** (`world/java_runtime.rs`) : `engine_tick_pos` convertit le Y
+  monde des `block_ticks`/`fluid_ticks` via `Dimension::to_local_y` (+64 en
+  Overworld, inchangé en Nether/End). L'export des ticks
+  (`scheduled_tick_to_java`/`ticks_by_chunk`) applique la conversion inverse
+  `Dimension::to_vanilla_y` selon la dimension du monde exporté.
+- **Import Anvil** (`world/java.rs`) : `import_chunk` reçoit le `min_y` de la
+  dimension (`Dimension::min_y`) et calcule `base_y = section_y * 16 − min_y`
+  (Overworld +64, Nether/End 0) ; `load_chunk`/`load_chunk_from_dir_with_min_y`
+  propagent le `min_y` (dimensions custom : convention historique `-64`).
+  Écart restant documenté : les positions du joueur et des entités Java
+  (`parse_entity`, `player_pos`, POI) restent converties en `y + 64` universel
+  dans ce module, à raccorder au `min_y` de la dimension dans une vague
+  dédiée.
+- **Tests** : `nether_and_end_export_use_engine_y_offset` corrigé (Y monde 0/1
+  ↔ y moteur 0/1), `tick_y_is_converted_to_engine_space` couvre Overworld,
+  Nether et End, `nether_end_export_import_roundtrip_preserves_y` (Y monde
+  0/255) et `world::java` **166 passés** (1 ignoré) ;
+  `scheduled_ticks_export_vanilla_shape_and_chunk_routing` et
+  `export_java_ecrit_les_ticks_planifies_du_chunk` passent.
+
+### Export Java : ticks planifiés (`block_ticks`/`fluid_ticks`) fidèles
+- **Export Anvil** (`world/java_chunk_export.rs`, `app/java_import.rs`) : les
+  ticks en attente de la file unifiée (`World::ticks`, snapshot trié
+  `TickScheduler::pending_ticks`) sont répartis par chunk
+  (`ticks_by_chunk`/`ticks_for_chunk`) et écrits au format `SavedTick` 1.20.1 :
+  `i` (`minecraft:<bloc>` / `minecraft:water`/`lava`), `x`/`y`/`z` en Y
+  **monde** (`y_moteur − 64`), `t` = délai restant `due_tick − now` (comme
+  `ChunkSerializer.saveTicks` → `SavedTick.saveTick`), `p` = priorité Vanilla
+  (`HIGH` = -1, `NORMAL` = 0). Les ticks de blocs et de fluides sont
+  désormais exportés avec leurs chunks générés (au lieu de listes vides).
+- **Import Java** (`world/java_ticks.rs`, `world/java_runtime.rs`) : `t` est
+  correctement interprété comme un **délai restant** (`SavedTick.unpack`
+  ajoute le délai au `gameTime`), et non comme une échéance absolue ; `p`
+  négatif (`EXTREMELY_HIGH`/`VERY_HIGH`/`HIGH`) mappe sur
+  `TickPriority::High`, sinon `Normal` (écart documenté pour LOW+).
+- **`PostProcessing`** reste vide par section : le worldgen moteur n'émet pas
+  de `markForPostProcessing` (écart documenté) ; les chunks importés
+  conservent leur NBT brut.
+- **Tests** : `java_ticks` **6 passés**, `java_runtime` **7 passés** (dont
+  `delay_and_priority_mapping`), `java_chunk_export`
+  `scheduled_ticks_export_vanilla_shape_and_chunk_routing`,
+  `export_java_ecrit_les_ticks_planifies_du_chunk`.
+
+### IA villages : `MoveThroughVillageGoal` (zombies) et `StrollThroughVillageGoal` (renards)
+- **`Goal::MoveThroughVillage`** (`entity/ai/mod.rs`, `entity/mob.rs`,
+  `entity/ai/tables.rs`) : but Vanilla 1.20.1 des zombies/husks/zombies
+  villageois (priorité 6, vitesse 1.0, `onlyAtNight`, `distanceToPoi = 4`) —
+  la nuit près d'un village (`isCloseToVillage(6)`), `LandRandomPos(15, 7)`
+  scoré par `-distSqr(poi de village occupé non visité, mob)` (POI à ≤ 10
+  blocs, `PoiTypeTags.VILLAGE` occupés), chemin A* vers le POI, arrêt à
+  `bbWidth + 4`, mémorisation des 15 derniers POI visités (FIFO) et ajout à
+  la visite à l'arrêt (< 4 blocs du centre ou chemin terminé). Table dédiée
+  `ZOMBIFIED_PIGLIN` (surcharge`addBehaviourGoals` sans ce but).
+- **`Goal::StrollThroughVillage`** (`FoxStrollThroughVillageGoal` priorité 9,
+  `Fox.java:176/1181`) : la nuit près d'un village, intervalle 200 réduit =
+  100, `LandRandomPos(15, 7)` scoré `-sectionsToVillage(section du candidat)`
+  (distance Manhattan aux centres de village occupés), cible
+  `wantedPos` ; tick Vanilla : si navigation terminée et cible à ≥ 10 blocs,
+  point à 40 % du chemin vers la cible puis 10 blocs au-delà, hauteur
+  `MOTION_BLOCKING_NO_LEAVES` (feuilles exclues), sinon erreur ±8×±8 ;
+  `canFoxMove` (ni endormi, ni assis, ni en défense, sans cible) et
+  `Fox.clearStates()` au `start`.
+- **Helper** `behaviors::land_random_pos_scored` : port de
+  `LandRandomPos.getPos(mob, xz, y, ToDoubleFunction<BlockPos>)` (10
+  candidats, meilleur score strict).
+- **Écarts documentés** : pas de repli `DefaultRandomPos.getPosTowards` ni
+  de contrôle des portes en bois sur le chemin de `MoveThroughVillageGoal`
+  (l'A* moteur traite les portes fermées comme bloquantes) ; `isVehicle` non
+  modélisé.
+- **Tests** : `entity::ai::` **33 passés** (1 ignoré), priorités Zombie/Husk/
+  ZombifiedPiglin/Fox ; `entity::mob::tests::zombie_move_through_village_nuit_poi_et_visites`,
+  `renard_stroll_through_village_nuit_et_can_fox_move` ; filtre `renard_`
+  **15 passés** ; filtre `zombie` **3 passés** (dont les deux nouveaux).
+
+### Moteur villages : `sectionsToVillage` fidèle (POI occupés, Manhattan 3D par sections)
+- **`World::sections_to_village` / `is_village_at` / `is_close_to_village`**
+  (`world/world.rs`) : portage du `PoiManager.DistanceTracker` /
+  `ServerLevel.isVillage`/`isCloseToVillage` — distance de Manhattan 3D en
+  sections 16³ au POI de village (`home`/`meeting`/`job_site`) **occupé** le
+  plus proche (`isOccupied` : `free_tickets != max_tickets`, donc un POI
+  libre ne crée plus de centre de village), plafond 7 et refus des distances
+  > 6 comme Vanilla ; `nearby_village_section_center` ignore également les POI
+  non occupés. `is_village_at` et `nearby_village_section_center` passent par
+  `sections_to_village`.
+- **Villageois** (`entity/villager.rs`, `is_close_to_village`) : délègue à
+  `World::is_village_at` — corrige l'ancienne boîte `±31` en coordonnées de
+  blocs qui comptait à tort les sections négatives (`-31 >> 4 == -2`) et les
+  sections diagonales (Manhattan 2).
+- **Tests** : `world::world::raid_world_tests` **2 passés** (nouveau
+  `sections_to_village_manhattan_occupe_et_negatif` : POI libre ignoré,
+  Manhattan/limites 6-7, section négative, POI non-village) ;
+  filtre `raid` **43 passés** ; `app::mobs` seed de village occupé ajusté
+  (`PoiManager::reserve`).
+
+### Commandes : `/debug function` (trace synchrone des fonctions avec `DebugCommand.Tracer`)
+- **`/debug function <nom|#tag>`** (`command/commands.rs`) : exécute les
+  fonctions d'un data pack **synchroniquement** en écrivant une trace
+  `debug/debug-trace-<horodatage>.txt` au format Vanilla (`Tracer` /
+  `TraceCallbacks`) : `[C] <commande>`, ` -> <résultat>` sur la même ligne,
+  `[R = <résultat>] <commande>` quand un message `[M] …` a coupé la ligne
+  (retour de commande/succès), `[F] <id> size=<n>` pour un `/function`
+  imbriqué différé (`delayFunctionCall`), `[E] <message>` à la profondeur +1
+  sans interrompre la suite. `/return` abandonne la profondeur courante sans
+  toucher à l'appelant ; un `/debug function` imbriqué rapporte
+  `commands.debug.function.noRecursion` au traceur ; erreurs de fonction/tag
+  inconnus identiques à `/function` ; messages et code de retour Vanilla
+  (`commands.debug.function.success.single|multiple`, nombre de commandes
+  exécutées, `FunctionEntry` imbriqué compté comme dans
+  `ExecutionContext.runTopCommand`).
+- **Écarts documentés** : dossier `saves/<monde>/debug/` (ou `saves/debug/`)
+  au lieu de la racine serveur ; trace tamponnée en mémoire puis écrite en
+  fin d'exécution plutôt qu'en flux `PrintWriter`.
+- **Tests** : `command::commands::tests` **113 passés**, dont
+  `debug_function_trace_une_fonction_synchroniquement`,
+  `debug_function_imbrication_erreurs_et_return`,
+  `debug_function_tag_et_fonction_inconnue`,
+  `debug_function_imbrique_rapporte_no_recursion`.
+
+### Rendu : chaîne complète des gouttes `DripParticle` et sons locaux
+- **Particules `DripParticle`** (`render/particles.rs`) : les gouttes
+  suspendues (`DrippingWater`, `DrippingDripstoneWater`,
+  `DrippingDripstoneLava`, `DrippingHoney`, `DrippingObsidianTear`)
+  relâchent maintenant leur enfant `FALLING_*` à expiration
+  (`DripHangParticle.preMoveUpdate`) ; nouvelles particules `FallingWater`,
+  `FallingLava`, `FallingDripstoneWater`, `FallingDripstoneLava`,
+  `FallingHoney`, `FallingObsidianTear`, `LandingLava`, `LandingHoney`,
+  `LandingObsidianTear` (`FALLING_*/LANDING_*`, sprites `drip_fall`/
+  `drip_land`, larmes d'obsidienne lumineuses 240 comme en Vanilla).
+- **Physique et atterrissage** : `DripParticle` soustrait sa gravité
+  directement (`0.06` pour l'eau/lave, `0.01` pour miel/larme d'obsidienne,
+  `0.005` pour la fleur de spore) — valeurs converties dans la convention
+  moteur `0.04·gravity` (correction des gouttes existantes qui étaient 25×
+  trop lentes) ; `postMoveUpdate` des gouttes suspendues amortit la vitesse
+  par `×0.02` ; au contact du sol (`Particle.move`), les `Falling*` sont
+  retirées et créent `SPLASH`/`LANDING_LAVA`/`LANDING_HONEY`/
+  `LANDING_OBSIDIAN_TEAR` ; `FallingSporeBlossom` est retirée au sol ; les
+  gouttes d'eau/lave disparaissent en entrant dans leur fluide
+  (`fluidState.getType() == type && y < blockY + height`).
+- **Sons locaux** (`audio/footsteps.rs`, `app/frame.rs`) : à l'atterrissage
+  d'une goutte de dripstone ou de miel, `ParticleSystem` met en file un
+  `ParticleLocalSound` (`take_sounds`) joué par l'audio :
+  `block.pointed_dripstone.drip_water` (volume 0.3..1), `.drip_lava` et
+  `block.beehive.drip` (`sounds.json` volume 0.3 × 0.3..1, atténuation 8).
+- **Tests** : `render::particles::tests` **46 passés** (1 ignoré : bench),
+  dont `gouttes_suspendues_relachent_leur_enfant_tombant`,
+  `gravite_directe_des_gouttes_drip`,
+  `goutte_suspendue_amortit_sa_vitesse_par_0_02` ;
+  `render::particles_ambient::tests` **27 passés** ;
+  `audio::footsteps::tests::spec_gouttes_dripstone_et_miel`.
+
+### Moteur lumière : BFS incrémental par lots de chunk
+- **`LightGrid::increase` / `LightGrid::decrease`** (`world/light.rs`) : la
+  diffusion et le retrait de lumière verrouillaient le mutex du chunk à
+  **chaque** voisin (`spread_cell` / `decrease_neighbor`) — plusieurs milliers
+  de verrous par torche sur 384 blocs de hauteur. Les voisins d'un même chunk
+  sont désormais traités sous **un seul verrou** (filtre, niveau et écriture en
+  accès direct, émission de bloc restaurée dans le même verrou pour
+  `decrease`) ; seuls les voisins de bordure passent encore par le chemin
+  inter-chunk, après libération du verrou courant (jamais deux verrous de chunk
+  tenus simultanément). Le point fixe maximal obtenu est identique à la
+  diffusion Vanilla (`LightEngine.propagateIncrease`/`propagateDecrease`).
+- **Mesure reproductible** (`world::chunk::light::tests::bench_incremental_torch_toggle`,
+  `--ignored`, 500 allers-retours pose/casse d'une torche au centre d'une
+  région 3×3 de chunks éclairés, même machine/profil test) : **310,4 ms →
+  76,2–86,5 ms** (0,621 ms → 0,152–0,173 ms par aller-retour, ≈ ×3,6 à ×4,1).
+  La colonne de ciel reste à ~26 ms (0,052 ms/aller-retour).
+- **Tests** : `world::chunk::light::tests` **17 passés** (2 ignorés : benches),
+  dont `pose_et_casse_de_torche_mise_a_jour_incrementale`,
+  `blocklight_inter_chunks`, `flush_parallele_propage_entre_chunks` et
+  `colonne_de_ciel_pose_et_casse`.
+
+### Gameplay : résistance au recul (netherite et attributs des mobs) et amortissement d'explosion
+- **Résistance au recul** (`LivingEntity.knockback`, `LivingEntity.java:1388`) :
+  la force est multipliée par `1 − KNOCKBACK_RESISTANCE` avant la formule
+  (`projectile::knockback_velocity_with_resistance`), laissant la vitesse
+  inchangée à résistance 1.
+  · **Joueur** : `ArmorInfo::knockback_resistance` lit `ArmorMaterials` (0,1 par
+  pièce netherite), `Inventory::armor_knockback_resistance` somme les quatre
+  pièces (borné à 1), transmise à `PlayerPhysics::knockback_resistance` avant
+  chaque tick ; appliquée aux coups de mêlée des mobs (zombie, warden, vex,
+  blaze, gardien, ravager, golem de fer…), aux flèches/projectiles, aux
+  attaques de mouton… de chèvre (`RamTarget`) et aux poussées de hoglin/zoglin
+  (`HoglinBase.throwTarget` : `ATTACK_KNOCKBACK − résistance`, aucune poussée
+  si `d2 <= 0`).
+  · **Mobs** : `Mob::knockback_resistance` combine l'attribut de l'espèce
+  (golem de fer/warden 1,0, ravager 0,75, hoglin 0,60) et les pièces netherite
+  équipées (0,1 chacune) ; appliquée aux coups du joueur (mêlée + Knockback
+  d'enchantement/sprint, balayage), aux projectiles (flèches/tridents/lancers/
+  crachats/boules du shulker), aux coups inter-mobs via `EntitySnapshot`
+  (`knockback_resistance` capturée) et aux `PiglinTarget`/`IronGolemTarget`/
+  `BrainTarget`.
+- **Protection contre les explosions** (`ProtectionEnchantment.
+  getExplosionKnockbackAfterDampener`) : `explosion_knockback_after_dampener`
+  (`entity::enchant_effects`) réduit le recul de `clamp(1 − niveau × 0,15, 0, 1)`
+  avec le niveau **maximal** de l'équipement (`Inventory::armor_max_enchant_level`,
+  `Mob::equipment_max_enchant_level`), appliqué au recul d'explosion du joueur
+  et des mobs dans `app/frame.rs`.
+- **Tests** : `entity::enchant_effects::tests::amortissement_recul_explosion`,
+  `entity::mob::projectile::tests::recul_vanilla_formule`,
+  `inventory::tests::resistance_recul_netherite_et_max_enchantement`,
+  `entity::mob::tests::resistance_au_recul_des_mobs_attribut_et_netherite`,
+  `app::gameplay::tests::resistance_au_recul_netherite_transmise_a_la_physique` ;
+  filtres `recul` **12 passés**, `inventory::tests` **28 passés**,
+  `entity::enchant_effects::tests` **22 passés**,
+  `entity::mob::projectile::tests` **58 passés**, `entity::ai::` **33 passés**
+  (1 ignoré : bench).
+
+### Moteur lumière : colonne de ciel mise à jour sous un seul verrou
+- **`LightGrid::update_sky_column`** (`world/light.rs`) : la colonne de ciel
+  appartient entièrement au chunk de `(x, z)` ; le scan du haut vers le premier
+  bloc occultant, la remise à `15` des cellules au-dessus et la collecte des
+  cellules à éteindre se font désormais sous **un seul verrou** de chunk (au
+  lieu de `filter_at`/`get`/`set` qui verrouillaient chacun par voxel, soit
+  ≈ 700 à 1 100 verrous par pose/casse en plein ciel sur 384 blocs). Le BFS
+  `decrease`/`increase` reste inchangé, hors verrou.
+- **Mesure reproductible** (`world::chunk::light::tests::bench_incremental_sky_edit`,
+  `--ignored`, 500 allers-retours pose/casse d'un bloc de pierre dans une
+  colonne ouverte, même machine/profil test) : **30,6 ms → 22,5 ms**
+  (0,061 ms → 0,045 ms par aller-retour, ≈ ×1,36).
+- **Tests** : `world::chunk::light::tests` **17 passés** (2 ignorés : benches),
+  dont `colonne_de_ciel_pose_et_casse`, `skylight_colonne_sous_bloc_et_verre`,
+  `blocklight_inter_chunks` et `recalcul_bordure_eclaire_le_voisin_charge`.
+
+### Moteur collisions : tables denses et fin des allocations dans les connexions
+- **Connexions / `is_face_full`** (`world/block_model.rs`) :
+  `is_face_full` court-circuite le cas à une boîte (cube plein, dalle, escalier
+  simple) sans allouer `axis_coords`/projections, et `boxes_cover_cube` rejette
+  en O(n) avant toute allocation ; table dense `state_face_full[état][face]`
+  précalculée (utilisée par `neighbor_face_sturdy` à chaque voisin de
+  barrière/muret/vitre au lieu de recalculer `is_face_full` par appel) ;
+  `set_props_if_changed` passe par un seul décodage/encodage `state_with_over`
+  au lieu de plusieurs `property()` + un second décodage.
+- **`state_with_over`** (`world/block/registry.rs`) : tableau d'indices sur la
+  pile (`[usize; 16]`, les blocs Vanilla ont ≤ 7 propriétés) au lieu d'un
+  `vec!` par cellule connectée (chemin chaud collisions/mesher).
+- **Collisions** (`physics/collision.rs`, `world/block_model.rs`) : table dense
+  `FastStateCollision` (boîtes, famille de connexion, drapeau poudreuse) lue en
+  un accès dans `boxes_for_state_ctx` au lieu de quatre `OnceLock` /
+  `state_count()` par voxel ; `connected_state_with_family` évite un second
+  `state_connect_family`.
+- **Mesure reproductible** (`physics::collision::tests::bench_collision_marche_et_obstacles`,
+  `--ignored`, 200 000 `resolve_collision` sur terrain plat avec dalles,
+  escaliers, barrière et muret, même machine/profil test) : **457,7 ms → 288,8 ms**
+  (≈ ×1,58, 2,29 µs → 1,44 µs/appel).
+- **Tests** : `physics::collision::tests` **21 passés** (1 ignoré : bench),
+  `world::block_model::tests` **11 passés**.
+
+### Audio : musique de biome (`Biome.getBackgroundMusic`) et `Musics.END_BOSS`
+- **Données de biome** (`world/gen/biome.rs`) : `Biome::music_event` résout
+  l'événement `music` des fichiers `worldgen/biome/*.json` en nom court sans
+  namespace (`music.overworld.badlands`, `music.nether.crimson_forest`…) ;
+  nouveau helper `biome_tag::plays_underwater_music` portant le tag
+  `#minecraft:plays_underwater_music` (`#is_ocean` ∪ `#is_river`, résolution
+  récursive des tags depuis `worldgen/tags/worldgen/biome/`).
+- **Gestionnaire de musique** (`audio/music.rs`) : `MusicSituation` gagne
+  `EndBoss` (`music.dragon`, 0..0 ticks, `replaceCurrentMusic = true`) et
+  `Biome(&'static str)` (pistes chargées depuis `sounds.json` pour tous les
+  événements `music.*`, silence de jeu 12 000–24 000 ticks,
+  `replaceCurrentMusic = false`, évitement de répétition immédiate par
+  événement) ; `MusicManager::is_playing_event` expose
+  `MusicManager.isPlayingMusic` et `AudioEngine::is_playing_music_event` le
+  relaie.
+- **Sélection** (`app/frame.rs`, `situational_music`) : port de
+  `Minecraft.getSituationalMusic` — End (boss → `END_BOSS`, sinon `END`) ;
+  sous l'eau si le biome est dans `#plays_underwater_music` ou si la piste
+  `music.under_water` est déjà en cours ; créatif hors Nether → `CREATIVE` ;
+  sinon musique du biome (`Biome.getBackgroundMusic`) ou `Musics.GAME`.
+- **Tests** : `audio::music::tests` **13 passés** (dont
+  `musique_de_biome_et_boss_de_l_end`),
+  `app::frame::situational_music_tests`,
+  `world::gen::biome::tests::musique_de_biome_et_tag_sous_marin`.
+
+### Gameplay : enchantements de déplacement (Depth Strider, Swift Sneak, Soul Speed)
+- **Physique** (`physics/player.rs`) : les trois enchantements de bottes/jambières
+  étaient calculés par `entity::enchant_effects` mais jamais consommés par la
+  physique. `PlayerPhysics` porte désormais `depth_strider`, `swift_sneak` et
+  `soul_speed` (renseignés par `App::update_physics`), et applique les formules
+  Vanilla 1.20.1 :
+  · **Depth Strider** (`LivingEntity.travel`, branche eau) : niveau borné à 3,
+    ×0,5 hors sol ; traînée horizontale `f4 += (0.54600006 − f4) × f6/3`
+    (sprint 0,9 / nage 0,8, puis `DOLPHINS_GRACE` 0,96 prioritaire) et impulsion
+    `f5 += (getSpeed() − 0,02) × f6/3` ;
+  · **Swift Sneak** (`LocalPlayer.aiStep` → `Input.tick`) : facteur accroupi
+    `clamp(0.3 + 0.15 × niveau, 0, 1)` au lieu de 0,3 fixe (III = 75 %) ;
+  · **Soul Speed** (`LivingEntity.baseTick` / `tryAddSoulSpeed` /
+    `getBlockSpeedFactor`) : actif sur `soul_sand`/`soul_soil` sous
+    `getBlockPosBelowThatAffectsMyMovement`, hors vol et hors vol plané, bloc des
+    pieds non aérien ; annule le ×0,4 du sable des âmes et applique
+    `1.3 + 0.105 × niveau` à l'attribut `MOVEMENT_SPEED` (I = 1,405).
+- **Câblage app** (`app/gameplay.rs`) : niveaux relus sur l'armure avant chaque
+  tick ; Soul Speed actif → usure des bottes 4 %/tick hors créatif
+  (`tryAddSoulSpeed`, avec Solidité) et particules `SOUL` + son
+  `particle.soul_escape` (`tickCount % 5 == 0`, vitesse horizontale non nulle,
+  hors spectateur, volume 0/0,6 et pitch `0,6 + rand × 0,4`).
+- **Tests** : `physics::player::tests::depth_strider_trainee_aquatique`,
+  `swift_sneak_accelere_l_accroupi`,
+  `soul_speed_annule_ralentissement_et_accelere`,
+  `app::gameplay::tests::enchantements_de_deplacement_transmis_a_la_physique` ;
+  `physics::player::tests` **66 passés**.
+
+### Rendu : collisions de blocs et `move()` des particules (`Particle.move`)
+- **Physique des particules** (`render/particles.rs`) : portage de
+  `Particle.move` quand un monde est lié (`bind_world`, verrou `try_lock`
+  non bloquant tenu une fois par tick) — AABB par type (`setSize` : 0.01 pour
+  pluie/éclats/`DripParticle`, 0.02 pour bulles/villegeois, 0.25 pour fumée de
+  feu de camp, `size/2` exact pour `CherryParticle`, 0.2 par défaut), balayage
+  `physics::collision::sweep_movement` (`Entity.collideBoundingBox`), limite
+  Vanilla `100²`, `xd`/`zd` remis à zéro sur blocage, `onGround` qui applique
+  la traînée horizontale ×0.7 après la friction, `hasPhysics=false` respecté
+  (`Crit`/`DamageIndicator`, `DragonBreath`, `Enchantment`, `Heart`/
+  `AngryVillager`, `Sneeze`, `SculkCharge`/`SculkChargePop`, `EntityEffect`,
+  `CurrentDown`, `SporeBlossomAir`, `Glow`/`WaxOn`/`WaxOff`/`ElectricSpark`)
+  et `speedUpWhenYMotionIsBlocked` ×1.1 (`Smoke`/`LargeSmoke`/`Ash`, `Heart`/
+  `AngryVillager`, `Note`, `Dust`/`DustColorTransition`, `EntityEffect`,
+  `Glow`/`WaxOn`/`WaxOff`/`ElectricSpark`).
+- **Écarts documentés** : `stoppedByCollision` n'est pas mémorisé (la vitesse
+  verticale est annulée à l'impact, équivalent au repos tant que le sol reste
+  présent) ; largeur dynamique de `WakeParticle` laissée à 0.01 ; types sans
+  déplacement dans leur `tick` Java (`HugeExplosion`) inchangés.
+- **Tests** : `render::particles::tests` **43 passés** (1 ignoré), dont
+  `particule_collision_sol_has_physics_et_speed_up` (sol pierre, blocage
+  horizontal, traversée `CritParticle`, `speedUp` de `NoteParticle`, intégration
+  sans monde lié).
+
+### Moteur éditions de blocs : chemin chaud de `set_state_world` accéléré
+- **`set_state_world_no_update` / `mark_block_sections_dirty`**
+  (`world/world.rs`) : les IDs spéciaux consultés à chaque édition
+  (`lightning_rod`, `lodestone`, `end_gateway`, `end_portal`) sont résolus une
+  fois dans `OnceLock` (fin des `id_by_name` / `block_name` par édition) ;
+  `dirty_sections` passe sur `ChunkHasher` (`SectionSet` FxHash au lieu du
+  SipHash par défaut, avec `write_u8` dédié) ; `light_props_differ` n'est
+  évalué qu'une fois ; la liste des voisins sales et les fenêtres de runs
+  utilisent des tableaux fixes sur la pile (fin des `Vec` par édition) ;
+  `touch_chunk_dirty` verrouille le chunk sans cloner l'`Arc`.
+- **Mesure reproductible** (`world::world::tests::bench_set_state_world`,
+  `--ignored`, 200 000 éditions pierre ↔ terre dans un chunk éclairé, profil
+  test) : édition intérieure **168 → 59 ns** (≈ ×2,8), édition en bord de chunk
+  **406 → 140 ns** (≈ ×2,9).
+- **Tests** : `world::world::tests` **45 passés** (5 ignorés),
+  `world::chunk::` **30 passés** (2 ignorés), `physics::collision::tests`
+  **21 passés** (1 ignoré), `world::tick::tests` **20 passés** (1 ignoré).
+
+### Moteur chargement : `Chunk::from_states` en une seule passe
+- **Import Anvil** (`world/chunk.rs`) : `Chunk::from_states` construisait la
+  palette en un premier parcours de 98 304 états puis refaisait un second
+  parcours avec une recherche `HashMap` et une division par section par voxel.
+  Le chunk est désormais construit en **une seule passe** par section : la
+  palette (état → index) et les indices 8/16 bits sont écrits ensemble, la
+  bascule 16 bits (> 256 états) recopie le préfixe déjà écrit, et les compteurs
+  `section_non_air`/`section_non_air_counts` sont accumulés par section sans
+  division. Ordre de palette et invariant « air à l'index 0 » inchangés.
+- **Mesure reproductible** (`world::chunk::tests::bench_palette_chunk`,
+  `--ignored`, 50 × 98 304 états, même machine/profil test, mesures alternées) :
+  `from_states` **0,87 ms → 0,72 ms** par chunk (≈ −17 %).
+- **Tests** : `world::chunk::tests` **13 passés** (dont
+  `from_states_builds_palette_and_16bit`), `world::java::` **30 passés**.
+
+### Statistiques Vanilla : interactions, ouvertures et actions du joueur câblées
+- **Module `statistics.rs` / `saves.rs`** : ajout des compteurs `minecraft:custom`
+  1.20.1 encore absents du General (`interact_with_{anvil,beacon,brewingstand,campfire,cartography_table,grindstone,lectern,loom,smithing_table,stonecutter}`,
+  `inspect_{dropper,hopper,dispenser}`, `open_{chest,barrel,enderchest,shulker_box}`,
+  `trigger_trapped_chest`, `play_record`, `sleep_in_bed`, `bell_ring`,
+  `target_hit`, `eat_cake_slice`, `fill_cauldron`, `use_cauldron`,
+  `clean_{armor,banner,shulker_box}`, `pot_flower`,
+  `talked_to_villager`, `traded_with_villager`, `enchant_item`,
+  `raid_trigger`, `raid_win`), persistés dans `progress.json`
+  (`SavedStatistics`, rétrocompatible via `serde(default)`) et affichés dans
+  l'onglet General (libellés `stat.minecraft.*` triés).
+- **Câblage fidèle** :
+  · `app/containers.rs` : ouverture coffre/coffre piégé (`getOpenChestStat`),
+  entonnoir (`inspect_hopper`), tonneau, boîte de shulker, coffre de l'Ender,
+  distributeur/goutteur (`inspect_*`), balise, enchantement appliqué
+  (`enchant_item`), commerce prélevé (`traded_with_villager`) ;
+  · `app/gameplay.rs` : stations artisanales (`interact_with_*` sauf table
+  d'enchantement, absente de `Stats.java`), pupitre, cloche, pot de fleurs,
+  part de gâteau (gâteau et gâteau-bougie), juke-box (`play_record`),
+  feu de camp (nourriture placée), chaudron (`fill_cauldron`/`use_cauldron` et
+  `clean_*`), lit (`sleep_in_bed`), pêche (`fish_caught`), objet jeté par le
+  joueur (`drop` : touche Q, clic hors fenêtre, curseur), dégâts infligés au
+  corps à corps (`damage_dealt`, retirés réels comme `Player.attack`) ;
+  · `app/mobs.rs` : villageois ouvert (`talked_to_villager`), cible touchée à
+  l'arc (`target_hit`), raid déclenché/gagné (`raid_trigger`/`raid_win`),
+  coup de poing de secours (`damage_dealt`).
+- **Tests** : `statistics::tests::statistiques_interactions_et_actions_completes`,
+  `app::containers::tests::open_containers_increment_vanilla_stats`,
+  `app::gameplay::tests::clic_droit_stations_incrementent_statistiques`.
+
+### Artisanat : restes d'ingrédients des recettes ordinaires (`craftRemainder`)
+- **Module `container/special_recipes.rs` / `container/mod.rs`** :
+  `crafting_remainder` porte les cinq `Item.Properties.craftRemainder` de
+  `Items.java` 1.20.1 (seaux d'eau/de lave/lait → seau vide ; bouteille de miel
+  et souffle du dragon → bouteille vide). `Container::refresh` alimente
+  `craft_remaining` pour les recettes façonnées/sans forme ordinaires, et
+  `consume_craft_ingredients` rend le reste dans la case vidée : un gâteau rend
+  ses 3 seaux, un bloc de miel rend ses 4 bouteilles en verre (au lieu de les
+  consommer).
+- **Tests** : `container::tests::reste_d_ingredient_ordinaire_seau_et_bouteille`.
+
+### Artisanat : recettes spéciales Vanilla (teinture, bannières, livres, feux d'artifice, cartes, réparation, shulker, flèches)
+- **Module `container/special_recipes.rs`** : portage fidèle des 11 recettes
+  spéciales `CustomRecipe` encore non simulées (14/14 avec bouclier, ragoût et
+  pot décoré) :
+  · `ArmorDyeRecipe` + `DyeableLeatherItem.dyeArmor` (armure en cuir et armure
+    de cheval en cuir, table diffuse exacte, moyenne pondérée par le canal max,
+    couleur existante incluse) ;
+  · `BannerDuplicateRecipe` (même couleur, ≤ 6 motifs, bannière à motifs rendue
+    dans la grille par `getRemainingItems`) ;
+  · `BookCloningRecipe` (3×3, 1 livre écrit tagué + N livres vierges → N copies
+    `generation + 1`, livre écrit original rendu, génération ≥ 2 refusée) ;
+  · `FireworkRocketRecipe` (papier + 1..3 poudres + étoiles : ×3 fusées,
+    `Flight` = poudre, explosions des étoiles dans l'ordre de la grille) ;
+  · `FireworkStarRecipe` (forme `fire_charge`/`feather`/`gold_nugget`/têtes,
+    `Trail` diamant, `Flicker` poussière lumineuse, `Colors` des teintures) ;
+  · `FireworkStarFadeRecipe` (étoile + teintures → `FadeColors`, reste copié) ;
+  · `MapCloningRecipe` (3×3, carte remplie + N cartes vierges → N+1 copies) ;
+  · `MapExtendingRecipe` (couronne de 8 papiers + carte remplie échelle < 4 non
+    d'exploration → `map_scale_direction = 1`) ;
+  · `RepairItemRecipe` (deux outils/armures identiques non empilés :
+    `damage = max − (a + b + 5 % max)`, seules les malédictions fusionnées au
+    niveau max) ;
+  · `ShulkerBoxColoring` (boîte + teinture → boîte colorée, tag/`ItemMeta`
+    recopié) ;
+  · `TippedArrowRecipe` (grille 3×3 exacte 8 flèches + potion persistante
+    centrale → 8 flèches imprégnées `Potion` + `CustomPotionEffects`).
+- **Conteneur** (`container/mod.rs`) : `Container::refresh` évalue ces recettes
+  avant le matcher générique ; nouveau champ `craft_remaining` et
+  `consume_craft_ingredients(inv)` reproduisent `ResultSlot.onTake` +
+  `getRemainingItems` (reste remis dans la case vidée, cumulé si identique,
+  sinon versé à l'inventaire). `advancement_craft_snapshot` transmet la
+  source `<recette>.json` de ces recettes à `RecipeCraftedTrigger`.
+- **Tests** : `container::special_recipes::tests` **7 passés**,
+  `container::tests::recettes_speciales_duplication_banniere_et_copie_livre`,
+  `container::` **241 passés**, `advancement` **97 passés**.
+
+### Moteur mesher : bordures de voisins compactées sur la bande de section
+- **Fenêtre compacte** (`world/world.rs`, `world/chunk.rs`, `world/mesher/greedy.rs`,
+  `world/light.rs`) : `NeighborBorders` porte `y0`/`rows` et
+  `cell_index(t, y)` ; `neighbor_borders_band` n'alloue plus 12 tableaux de
+  `16 × 384` cellules (≈ 123 Kio) par re-maillage de section mais
+  `16 × rows` (≈ 21 Kio pour une fenêtre de 66 couches, ×6 moins), et
+  `copy_border_column`/`copy_border_row` écrivent l'index compact
+  `[t * rows + (y − y0)]` avec la lumière copiée dans la même boucle. La copie
+  complète (`y0 = 0`, `rows = 384`) garde exactement l'ancienne disposition
+  `[t * 384 + y]` (aucun changement pour le mesher asynchrone ni la lumière).
+  `MeshCtx::block`/`light` et `FocusGrid::border_cell` passent par
+  `cell_index`.
+- **Mesure reproductible**
+  (`world::world::tests::bench_copier_bordures`, `--ignored`, 2 000 copies,
+  même machine/profil test) : bande de section **14,31 ms → 11,95 ms**
+  (≈ −17 %), copie complète inchangée (≈ 64 ms).
+- **Tests** : `world::world::tests::neighbor_borders_band_egale_la_fenetre_du_complet`
+  vérifie en plus `y0`/`rows`, la longueur compacte des tableaux et les bornes
+  de `cell_index` ; `mesher::` **79 passés**, `world::chunk::` **30 passés**,
+  `neighbor_borders` **3 passés**.
+
+### Rendu : cœurs gelés, tremblement `isShaking` et brouillard de cécité
+- **Cœurs gelés** (`ui/hud.rs`, `app/gui.rs`) : `heart_type_for_effects`
+  prend `fully_frozen` (`Player.isFullyFrozen()` = `ticks_frozen >= 140`) après
+  Poison et Wither, comme `Gui.HeartType.forPlayer` : un joueur entièrement
+  gelé affiche les cœurs `Frozen` (`icons.png`, déjà cartographiés).
+- **Tremblement `isShaking`** (`render/entity/animation.rs`,
+  `render/entity/mod.rs`, `entity/mob.rs`) : nouvel état
+  `EntityAnimationState::shaking` alimenté par `Mob::is_fully_frozen()` et
+  `ZombieVillager.is_converting()` (comme `LivingEntityRenderer.isShaking` /
+  `ZombieVillagerRenderer.isShaking`) ; `entity_layers_ext` applique
+  `cos(tickCount × 3,25) × π × 0,4` degrés au lacet de tout mob concerné (le
+  cas Strider `isSuffocating` reste combiné) et `is_idle` en tient compte.
+- **Brouillard de cécité** (`render/sky.rs`, `render/mod.rs`,
+  `app/frame.rs`) : `Renderer::set_blindness` publie la durée de l'effet
+  `minecraft:blindness` (`-1` infini) ; `fog_parameters` applique
+  `BlindnessFogFunction` (`f = 5` si infini, sinon `lerp(min(1, durée/20),
+  distance·16, 5)`, `start = 0.25f`, `end = f`) avant Darkness et avant l'eau,
+  lave/poudreuse gardant la priorité ; `effective_fog_color` applique
+  `getModifiedVoidDarkness` (`(1 − durée/20)²` dans les 19 derniers ticks).
+  L'ordre des priorités de `FogRenderer.setupFog` est désormais respecté
+  (lave/poudreuse > effets > eau > dimension).
+- **Tests** : `ui::hud::tests` **32 passés** (dont
+  `etat_des_coeurs_depuis_les_effets` étendu à Frozen),
+  `render::sky::tests` **19 passés** (dont `brouillard_cecite_vanilla`),
+  `render::entity::tests` **22 passés** (tremblement générique sur un modèle
+  autre que Strider), `gel_des_mobs_poudreuse_ralentissement_et_immunites`.
+
+### Moteur mesher : cache de variantes multi-entrées par worker
+- **Cache thread-local** (`world/mesher/models.rs`) : au-delà de
+  `LAST_VARIANT` (dernier état), chaque worker de l'`AsyncMesher` garde un
+  cache `RefCell<HashMap<(bloc, état), Arc<Vec<Arc<VariantEntry>>>>>`
+  (borné à 8 192 entrées, vidé au-delà). Les sections alternant plusieurs
+  états non cubiques (végétation, clôtures, murets, escaliers, vitres,
+  portes…) ne prennent plus le `Mutex` global ni ne re-clonent la table à
+  chaque appel ; la table globale reste construite/consultée à froid, les
+  entrées renvoyées sont les mêmes `Arc`.
+- **Mesure reproductible**
+  (`world::mesher::models::tests::bench_variantes_par_thread`, `--ignored`,
+  8 états non cubiques × 2 000 × 4 workers concurrents) : verrou global
+  **7,16 ms** → cache worker **1,63 ms** (≈ ×4,4).
+- **Tests** : `world::mesher::` **79 passés** (4 ignorés : benches), dont
+  `world::mesher::models::tests` **24 passés**.
+
+### Moteur streaming : sélection des chunks manquants sans tri complet
+- **Sélection** (`world/streaming.rs`) : `limit_to_nearest` utilise
+  `select_nth_unstable_by_key` (clé totale identique `(distance², x, z)`) pour
+  isoler les `budget` clés les plus proches parmi toutes les clés manquantes,
+  puis ne trie que ces `budget` clés (16 par défaut en jeu) au lieu de trier
+  les ~2 000–2 600 clés du carré de streaming à chaque frame ; `budget == 0`
+  vide directement la liste. `sort_by_distance` partage la même clé et passe
+  en tri instable (déjà uniquement ordonné par clé totale). Ensemble et ordre
+  finaux strictement identiques à l'ancien tri complet + troncature.
+- **Mesure reproductible**
+  (`world::streaming::tests::bench_limit_to_nearest`, `--ignored`, 2 209 clés
+  47×47, budget 16, 50 itérations) : tri complet **4,79 ms** → sélection
+  **1,20 ms** (≈ ×4), avec vérification d'égalité exacte de la liste obtenue.
+- **Tests** : `world::streaming::tests` **8 passés** (1 ignoré : bench),
+  dont `limit_to_nearest_orders_and_truncates`.
+
+### Moteur block entities : ticks stables sans réécriture ni invalidation du snapshot de rendu
+- **Registre** (`world/block_entity/mod.rs`) : `Registry::insert_if_changed`
+  compare l'entité (dérivation `PartialEq`) et ne réécrit ni ne bumpe la
+  version/`epoch` que si le tick a réellement changé l'état ; `tick_filtered`
+  l'utilise à la réécriture. `registered_entries()` (couples position/type en
+  un verrou) et `forget_many()` (retraits en un verrou, mêmes nettoyages
+  latéraux que `forget`) réduisent les verrous globaux de l'élagage
+  (`app/containers.rs::prune_block_entity_registry`, désormais un
+  `registered_entries` + un `forget_many` au lieu d'un `registered_positions`,
+  un `kind_at` et un `forget` par position).
+- **Sculk** (`sculk_sensor.rs`, `sculk_shrieker.rs`, `sculk_catalyst.rs`) :
+  l'état adopté est mémorisé avant tick et l'écriture persistée n'a lieu que
+  s'il a changé (ou s'il n'était pas encore enregistré). Un capteur/hurleur/
+  catalyseur au repos ne bumpe plus l'epoch du registre à 20 Hz, ce qui laisse
+  le snapshot de rendu partagé valide (fin des clones/tris de toutes les block
+  entities 20 fois par seconde).
+- **Mesure reproductible**
+  (`world::block_entity::tests::bench_snapshot_partage_apres_tick`, `--ignored`,
+  2040 block entities, 100 itérations) : clone/tri systématique **88,21 ms**
+  (0,882 ms/itération) → cache partagé + `tick_all` **2,32 ms**
+  (0,023 ms/itération, ≈ ×38).
+- **Tests** : `world::block_entity::tests::tick_sans_changement_ne_bumpe_pas_la_version`,
+  `world::block_entity::sculk_sensor::tests::capteur_au_repos_ne_reecrit_pas_l_etat`,
+  `sculk_` **48 passés**, `world::block_entity::tests` **41 passés** (les deux
+  tests historiques sans `test_lock` repassent seuls, flakiness préexistante).
+
+### Moteur météo : précipitation et hauteur de ciel accélérées (cache de chaudrons, tables denses)
+- **Précipitation** (`world/block/mod.rs`, `world/block/cauldron.rs`,
+  `world/chunk.rs`) : `precipitation_tick` ne trie plus toutes les clés de
+  chunks chargés ni ne rescanne 98 304 voxels par chunk à chaudron et par
+  tick ; il filtre d'abord les chunks par palette (`Chunk::contains_any_block_ids`,
+  qui lit `palette_blocks` sans repasser par `block_of_state`), trie seulement
+  ces clés (même ordre de tirages RNG que Vanilla) et lit les positions de
+  chaudrons dans un cache par chunk (`Chunk::cauldron_positions`, invalidé par
+  `set_state` quand un chaudron est posé ou retiré, seulement si le cache
+  existe). Ajout de `cauldron::block_ids()` et d'une table dense
+  `cauldron::is_cauldron` (au lieu d'une recherche de nom de bloc par appel).
+- **Hauteur de ciel** (`world/block/environment.rs`, `world/chunk.rs`) :
+  `ice_and_snow_tick` utilise `Chunk::highest_motion_blocking_y` (saut des
+  sections 16³ vides) au lieu de balayer ~300 blocs d'air au-dessus du relief ;
+  `sky_open` parcourt la colonne depuis le sommet en sautant les sections
+  vides et s'arrête dès qu'il passe sous `y` (équivalent exact, y compris pour
+  un cauldron à `y = 300`).
+- **Mesure reproductible** (`world::block::environment::tests::bench_precipitation_et_neige`,
+  `--ignored`, 10×10 chunks, terrain 80 blocs, 25 chaudrons, 100 ticks, même
+  machine/profil test) : précipitation **3,717 ms/tick → 0,140 ms/tick**
+  (≈ ×26) à suite RNG et état de chaudron identiques à l'ancien algorithme ;
+  neige/glace 0,018 ms/tick.
+- **Tests** : `world::block::` **187 passés** (1 ignoré),
+  `world::chunk::` **30 passés** (2 ignorés), `world::tick::` **20 passés**
+  (1 ignoré), `weather` **20 passés**, dont
+  `cache_positions_chaudron_invalide_aux_editions` et
+  `world::block::cauldron::tests::world_tick_applique_la_pluie`.
+
+### Artisanat : recette spéciale du pot décoré (`DecoratedPotRecipe`)
+- **Module `container/decorated_pot.rs`** : portage fidèle de
+  `DecoratedPotRecipe` (3×3 uniquement, cases en croix 1/3/5/7 avec un item du
+  tag `#minecraft:decorated_pot_ingredients` — brique ou fragment de poterie —
+  et les cinq autres cases vides) ; le résultat `decorated_pot` porte
+  `BlockEntityTag.sherds` dans l'ordre `Decorations(back, left, right, front)`
+  = grille 1, 3, 5, 7, préfixé `minecraft:` comme `Decorations.save`. Le pot
+  posé reprend ensuite ses quatre faces par le chemin existant
+  (`DecoratedPotBlockEntity.setFromItem`).
+- **Conteneur** (`container/mod.rs`) : `Container::refresh` évalue la recette
+  spéciale après bouclier/ragoût et transmet `result_meta` jusqu'au curseur.
+- **Advancement** (`app/containers.rs`) : `advancement_craft_snapshot`
+  identifie `decorated_pot` et transmet les quatre ingrédients de la croix à
+  `RecipeCraftedTrigger` (déclenche `adventure/craft_decorated_pot_using_only_sherds`
+  uniquement quand les quatre sont des fragments, pas des briques).
+- **Tests** : `container::decorated_pot::tests::` **2 passés**,
+  `container::tests::pot_decore_recette_speciale_et_sherds`, `container::`
+  **233 passés**, `ragoût_suspect` **5 passés**, `decorated_pot` **9 passés**.
+
+### Moteur mesher : fenêtres entièrement vides ignorées dans `mesh_column_sections`
+- **Court-circuit** (`world/mesher/mod.rs`) : `GreedyMesher::mesh_column_sections`
+  ne construit plus la grille dense 18 × 66 × 18 ni n'extrait les six faces
+  pour une fenêtre de [`RUN_SECTIONS`] sections dont toutes les sections sont
+  vides (ciel au-dessus du terrain, profondeur sous le terrain) : elle émet
+  directement ses sections `None`, résultat identique bit pour bit à
+  `mesh_section_with_borders` (aucune face ne peut démarrer ni se fusionner
+  dans une fenêtre vide).
+- **Mesure reproductible** (`world::mesher::tests::bench_mesh_column_sections_16`,
+  16 colonnes seed 42, même machine, profil test) : **3,76 ms/colonne →
+  2,88 ms/colonne** (≈ −23 %) à nombre de quads identique (84 717).
+- **Tests** : `world::mesher::tests::` **8 passés** (2 ignorés : benches),
+  dont `mesh_column_sections_identique_aux_sections_isolees` qui vérifie
+  l'identité exacte sommets/indices/sections avec le maillage section par
+  section.
+
+### Création de monde : coffre bonus posé une seule fois au spawn initial (`generateBonusChest`)
+- **Champ `initialized`** (`saves.rs`) : `WorldSave` porte
+  `PrimaryLevelData.isInitialized` (`serde(default = true)` : les anciens
+  `level.json` et les mondes Java restent « initialisés ») ; `create_from` le
+  met à `false` pour un monde natif neuf, ce qui déclenche le spawn initial au
+  premier chargement puis sa persistance immédiate dans `level.json`.
+- **Pose fidèle** (`world/gen/feature/types.rs`) : `BonusChestFeature.place`
+  est factorisé en `place_bonus_chest_in` sur un trait `BonusChestLevel`
+  (`WorldGenRegion` pour la décoration, adaptateur `World` au chargement) ;
+  même ordre `Util.toShuffledList` (x puis z), heightmap
+  `MOTION_BLOCKING_NO_LEAVES` du chunk de spawn, coffre + table
+  `chests/spawn_bonus_chest` (`nextLong` consommé) et torches sur les côtés à
+  support solide. Le coffre est enregistré comme vrai block entity
+  `ChestState` portant la `LootTable` et ses écritures rejoignent
+  `states.json` ; le RNG est dérivé de la graine du monde (écart documenté :
+  le worker n'a pas le `serverlevel.random` partagé).
+- **Tests** : `app::session::tests::bonus_chest_pose_une_fois_au_chargement_neuf`
+  (coffre unique, torches, `LootTable`, `states.json`, pas de seconde pose au
+  rechargement), `world::gen::tests_features::bonus_chest_places_chest_loot_table_and_torches`,
+  `saves::tests::` **60 passés**, `load_world_blocking*` **7 passés**.
+
+### Moteur worldgen : génération de terrain accélérée (veines hors plage, biomes de carvers en cache, surface sans recherche de noms)
+- **Veines de minerai** (`world/gen/ore_veinifier.rs`) : garde de plage
+  équivalente à Java (`cuivre y ∈ [0, 50]`, `fer y ∈ [-60, -8]`) — hors de
+  `[-60, 50]`, `compute` renvoie `None` sans évaluer `vein_toggle` (71 % du
+  monde vertical).
+- **Boucle `fillFromNoise`** (`world/gen/chunk_gen.rs`) : quand la densité est
+  positive, l'aquifère renvoie toujours `None` (`should_schedule_fluid_update`
+  remis à faux sans autre effet) ; le remplissage consulte directement
+  `ore_veinifier` sans dispatch dynamique ni sélection d'aquifère.
+- **Biomes des carvers** (`world/gen/carver.rs`) : `apply_carvers` lit les
+  biomes des 17×17 chunks voisins via `biome_at_quart_cached` (cache
+  thread-local, mêmes valeurs, recoupement entre chunks) au lieu de recalculer
+  le multi-noise 289 fois par chunk.
+- **Surface `buildSurface`** (`world/gen/surface.rs`) : lecture groupée
+  état + bloc (`state_and_block_in_bounds`) et tests air/fluide/pierre sur
+  l'ID de bloc (table de palette), sans `block_of_state` ni comparaison de noms
+  par voxel ; `is_fluid_block` (`world/gen/blocks.rs`) se réduit aux IDs
+  `water`/`lava` (équivalent exact de `minecraft_data::is_fluid`).
+- **Registre d'états** (`world/block/registry.rs`) : table dense
+  `default_state_of_block` pour `default_state` (un appel par voxel non-air
+  en génération) et raccourci `state == 0` dans `is_air_state`.
+- **Mesure reproductible** (`world::gen::tests_structures::structures_performance`,
+  16 chunks graine 42, même machine, profil test) : terrain + structures
+  **15,20 ms/chunk → 13,86–13,87 ms/chunk** (≈ −9 %), sur la base du wave
+  précédent à 15,20 ms/chunk.
+- **Tests** : `world::gen::tests_structures::` **46 passés** (dont
+  `structures_performance`), `world::gen::tests_surface::` **14 passés**
+  (1 ignoré), `world::gen::tests_chunk::` **18 passés**,
+  `world::gen::tests::` **21 passés**, `world::block::registry::` **7 passés**.
+
+
+### Rendu : particules `SCULK_CHARGE`/`SCULK_CHARGE_POP`, `SONIC_BOOM` et `EGG_CRACK` (événements 3006/3009 et rotation des quads)
+- **Particules sculk** (`render/particles.rs`) : ajout de
+  `ParticleKind::SculkCharge { roll_bits }` (`SculkChargeParticle` : friction
+  0,96, `scale(1.5)`, durée 8..19, sprites `sculk_charge_0..6`),
+  `SculkChargePop` (`SculkChargePopParticle` : durée 6..9,
+  `sculk_charge_pop_0..3`) et `SonicBoom` (`SonicBoomParticle` : durée 16,
+  largeur 3, `sonic_boom_0..15`, lumière pleine). Éclairage `240`
+  (`pack_light(0,15)`) pour les charges et pops, plein jour pour `SONIC_BOOM`.
+- **`levelEvent(3006)`** (`render/particles.rs`,
+  `world/block_entity/sculk_catalyst.rs`, `app/frame.rs`) :
+  `SculkSpreader.updateCursors` met en file `SculkChargeEvent { pos, value,
+  full_block }` dans `World::pending_sculk_charge_events` (pop à charge
+  éteinte avec `isCollisionShapeFullBlock` lu sur le monde, charge
+  `(i << 6) | pack(facings)` pour les curseurs survivants, tri déterministe
+  des positions). `ParticleSystem::spawn_sculk_charge_event` rejoue
+  `LevelRenderer.levelEvent(3006)` : 40 pops rayon 0,45 sur bloc plein ou 20
+  rayon 0,25, faces `facings` à offset 0,35 ou six faces à 0,57/0,65 si `b0 ==
+  0`, vitesses `±0,005`, son `block.sculk.charge` avec tirage
+  `0,3 + 0,1·k` et volume/pitch Vanilla. Nouvelle entrée audio
+  `SoundEvent::SculkBlockCharge` (`block/sculk/charge1..5`).
+- **`SONIC_BOOM` du Warden** (`entity/mob.rs`, `app/mobs.rs`) :
+  `MobParticleKind::SonicBoom`, une particule par bloc de `1` à
+  `floor(distance) + 6` le long du rayon (de `position + 1,6` vers les yeux de
+  la cible) ; nouveau tirage gris `r·0,6 + 0,4` dans le constructeur.
+- **`EGG_CRACK`** (`render/particles.rs`, `world/block/sniffer_egg.rs`,
+  `app/frame.rs`) : `ParticleKind::EggCrack`
+  (`SuspendedTownParticle.EggCrackProvider`, durée 20..100, friction 0,99,
+  vitesse ×0,02, sprite `glint`) ; `levelEvent(3009)` émis par
+  `SnifferEggBlock.onPlace` sur mousse (`World::pending_egg_crack_events`) et
+  rendu par `spawn_egg_crack_faces` (3..6 particules par face, six faces,
+  vitesse uniforme ±0,5).
+- **Rotation des quads** (`render/particles.wgsl`, `render/particles.rs`) :
+  `ParticleInstance` porte `roll` (attribut GPU 7) ; le vertex shader applique
+  `rotateZ(roll)` (`SingleQuadParticle.render`) — `SculkCharge` transmet le
+  `roll` Vanilla (π pour DOWN ou pour UP selon la branche), les autres types
+  restent à 0.
+- **Tests** : `render::particles::` **42 passés** (1 ignoré), dont
+  `level_event_3006_charge_pop_et_son`, `level_event_3009_egg_crack_six_faces`,
+  `instance_gpu_porte_le_roll_sculk_charge` et
+  `particules_sculk_charge_pop_sonic_boom_et_egg_crack` ;
+  `world::block_entity::sculk_catalyst::` **14 passés** (dont
+  `level_event_3006_emis_par_le_spreader`), `world::block::sniffer_egg::`
+  **3 passés**, `warden_*` **16 passés**, `audio::footsteps::` **27 passés** ;
+  `shader_validation::tous_les_shaders_wgsl_compilent` vert.
+
+
+### Sauvegarde native : heure du monde, météo et point de spawn persistés
+- **`level.json` enrichi** (`saves.rs`) : `WorldSave` porte désormais
+  `world_time` (heure en ticks, `DayTime`/`Time`), `weather` (0 clair,
+  1 pluie, 2 orage), `weather_time` (`rainTime`/`thunderTime`, défaut -1) et
+  `spawn` (point de spawn/réapparition en coordonnées moteur, `None` = spawn
+  généré). Tous ont des défauts Vanilla (`serde(default)`) : les anciens
+  `level.json` restent lisibles.
+- **Import Java** (`saves.rs`) : `load_java_save` lit `DayTime`/`Time`,
+  `raining`/`thundering`, `rainTime`/`thunderTime` et `SpawnX/Y/Z` (convertis
+  en coordonnées moteur `y + 64`) dans le `WorldSave` en lecture seule.
+- **Session** (`app/session.rs`) : `finish_world_load` restaure l'horloge, la
+  météo (avec `WeatherLevels::prepare_weather`) et le point de spawn (utilisé
+  pour le joueur et l'autoplay) ; `save_world` réécrit ces champs dans
+  `level.json` et le cache `world_saves` (lit, ancre, `/setworldspawn` et
+  sommeil comprises). Les mondes Java restent en lecture seule.
+- **Tests** : `save_world_persiste_heure_meteo_et_spawn` (aller-retour disque
+  et compatibilité d'un `level.json` sans champs).
+
+### Physique : friction, vitesse et saut des blocs (glace, slime, sable des âmes, miel)
+- **Propriétés Vanilla des blocs** (`world/block/mod.rs`) : `block_friction`
+  (glace/glace compactée/glace givrée 0,98, glace bleue 0,989, bloc de slime
+  0,8, défaut 0,6), `block_speed_factor` (sable des âmes 0,4, bloc de miel
+  0,4), `block_jump_factor` (miel 0,5), et lectures positionnelles fidèles à
+  `Entity.getBlockPosBelowThatAffectsMyMovement` (`getOnPos(0.500001F)`) /
+  `Entity.getBlockSpeedFactor` (eau et colonne de bulles sans repli sur le
+  bloc du dessous). `world::vehicle::block_friction` délègue désormais à ce
+  helper (bateaux, orbes d'XP, véhicules).
+- **Joueur** (`physics/player.rs`) : la physique lit la friction du bloc sous
+  les pieds pour l'accélération et la traînée au sol (glissade sur glace,
+  glace bleue, slime), applique `speedFactor` au déplacement horizontal
+  (ralentissement sable des âmes/miel) en marche et en vol créatif, et
+  applique `jumpFactor` à la base 0,42 du saut (saut réduit sur miel, Jump
+  Boost additif inchangé).
+- **Mobs** (`entity/mob.rs`) : friction dynamique sous les pieds (déplacement
+  libre, `LivingEntity.travel`, `FlyingMob.travel`), `jumpFactor` au saut des
+  buts, et `speedFactor` appliqué au déplacement/vitesse horizontale dans
+  `move_and_collide`.
+- **Montures et items** (`app/mobs.rs`, `entity/mod.rs`) : les chevaux/chameaux
+  montés utilisent la friction réelle du bloc sous eux ; `ItemEntity` lit la
+  friction du bloc sous lui (`getBlockPosBelowThatAffectsMyMovement`) pour sa
+  traînée au sol (0,98 × friction).
+- **Tests** : `friction_glace_facteurs_sable_ames_et_miel` (propriétés,
+  ralentissement sable des âmes, glissade sur glace, saut sur miel) ;
+  `physics::` **91 passés** (1 ignoré) et `entity::mob::tests` **252 passés**.
+
+### Moteur lumière : bordures par état et recalcul complet propagé aux voisins chargés
+- **Bordures inter-chunks par état** (`world/chunk.rs`, `world/world.rs`,
+  `world/light.rs`) : `copy_border_column`/`copy_border_row` copient aussi
+  les **états** (`palette`) en plus des blocs, exposés dans
+  `NeighborBorders` (`neg_x_state`, `pos_x_state`, `neg_z_state`,
+  `pos_z_state`) ; `FocusGrid::border_cell`/`filter_at` lisent le filtre par
+  état (`state_light_filter`) avec repli sur le bloc si l'état manque.
+- **Propagation complète au recalcul** (`world/light.rs`) : après une passe,
+  la seconde passe inclut désormais **tous les chunks chargés** ayant reçu
+  une écriture de bordure (pas seulement ceux de la file), donc une source
+  allumée en bordure d'un chunk recalculé éclaire l'intérieur du voisin déjà
+  chargé. Un chunk **déjà éclairé** recalculé (écriture directe, décoration,
+  aplatissement) réinclut ses 4 voisins chargés dans la même passe : les
+  baisses inter-chunks (fourneau/source retiré en bordure) ne laissent plus
+  de lumière résiduelle. Le chargement initial et le budget progressif ne
+  s'étendent pas aux voisins non éclairés (comportement des budgets inchangé).
+- **Tests** : `recalcul_bordure_eclaire_le_voisin_charge` (fourneau `lit=true`
+  en bordure → blocklight 12/7/2 dans le voisin, puis extinction → 0 partout) ;
+  `world::chunk::light` **17 passés** (1 ignoré, mesure manuelle).
+
+### Moteur worldgen : boucle `fillFromNoise` accélérée (densité directe, aquifères précalculés, gradients paresseux)
+- **Densité finale lue directement** (`world/gen/noise_chunk.rs`,
+  `world/gen/chunk_gen.rs`) : le cache dense `cache_all_in_cell` de la
+  densité finale est exposé (`density_cell_cache`/`borrow_values`) et
+  `fill_from_noise` lit la valeur interpolée par index dans le tableau de la
+  cellule au lieu de traverser le graphe `DensityFunction` à chaque voxel ;
+  `state_from_density` applique ensuite la règle matériau (aquifère puis
+  filons) sur cette densité déjà connue. Même valeur bit-à-bit
+  (`cache_all_in_cell` + `fillFromNoise`).
+- **Contexte `NoiseChunk` sans `RefCell`** (`noise_chunk.rs`) : `Ctx` passe
+  de `Rc<RefCell<Ctx>>` à `Rc<Ctx>` avec champs `Cell` (valeurs `Copy`
+  seulement) ; `update_for_y/x/z` et les caches dense/interpolateur lisent et
+  écrivent les champs sans contrôle d'emprunt runtime (mêmes valeurs,
+  `block_pos` inchangé).
+- **Aquifères précalculés par nœud de grille** (`world/gen/aquifer.rs`) :
+  les 12 centres `(x, y, z)` de chaque nœud 16×12×16 sont calculés une fois
+  par chunk dans `candidate_positions` (`PositionalFactory::at` est sans état,
+  aucun ordre de tirage partagé) ; `compute_substance` ne reconstruit plus
+  les centres ni ne décode `BlockPos.asLong` à chaque voxel
+  (`select_three_nearest_xyz`, mêmes comparaisons `>=` que Java) et
+  `get_aquifer_status` prend les coordonnées décodées avec un seul emprunt
+  mutable au cache.
+- **Gradients verticaux paresseux** (`world/gen/chunk_gen.rs`) :
+  `VerticalGradientRule::test_lazy` ne résout la fabrique positionnelle
+  (`gradient_random`, emprunt `RefCell` + clonage) que dans la bande de
+  transition `i < y < j` où un tirage est réellement consommé ; en dessous
+  (`true`) / au-dessus (`false`) la fabrique n'est pas touchée. Tirages et
+  résultats identiques.
+- **Mesures reproductibles** (`structures_performance`, 16 chunks
+  `generate_chunk` graine 42, même machine, test profile) :
+  **18,24 ms/chunk → 15,21–15,30 ms/chunk** (≈ −17 %) ; ablation interne :
+  `fill` ~13,2 → ~11,2 ms/chunk dont aquifère ~5,6 → ~3,7 ms/chunk.
+- **Tests** : `world::gen::` **264 passés** (5 ignorés), dont déterminisme,
+  cross-validation Java des aquifères/gradients et `aquifer_nearest_xyz_equivalent_a_packed` (32 jeux
+  aléatoires × 3 points, égalités incluses) ; `world::gen::tests_structures::structures_performance` vert.
+
+### Pêche : arrêt sans canne, accroche balayée et persistance de `fishAngle`
+- **Arrêt de la ligne** (`world/fishing.rs`, `app/mobs.rs`) : portage de
+  `FishingHook.shouldStopFishing` — nouvelle API
+  `tick_with_owner_and_rod(world, owner, has_rod)` / `should_stop_fishing`.
+  `App::tick_fishing` vérifie qu'une canne (`fishing_rod`) est tenue en main
+  principale **ou** en seconde main (`Inventory.slots[OFFHAND_SLOT]`) ; sinon
+  la ligne est remontée silencieusement (`discard()`, sans son ni usure),
+  comme changer d'objet en main en jeu. L'ancienne
+  `tick_with_owner` reste équivalente avec `has_rod = true`.
+- **Accroche balayée** (`world/fishing.rs`, `app/mobs.rs`) : le bouchon
+  expose `bobber_prev_pos` → `bobber_pos` (déplacement réel du tick) et
+  `App::find_fishing_hook_collision` teste le segment contre chaque AABB
+  d'entité gonflée de `0,3` (`clip_segment_aabb` / `swept_aabb_hit`, méthode
+  des dalles, `Some(0)` si déjà dedans), en retenant l'intersection la plus
+  proche du départ (`ProjectileUtil.getHitResultOnMoveVector` /
+  `EntityHitResult`). Un bouchon rapide ne traverse plus une entité entre deux
+  positions.
+- **Persistance** (`saves.rs`) : `SavedFishing::fish_angle` (défaut `0.0`
+  pour les anciennes sauvegardes) sauvegarde/restaure
+  `FishingHook.fishAngle` ; la file de particules et le pitch de touche
+  restent documentés comme non persistés.
+- **Écarts mis à jour** : en-tête de `world/fishing.rs` (vanilla teste
+  `position + deltaMovement` avant gravité/déplacement, écart < 1 tick de
+  gravité ; l'état « joueur retiré/mort » reste évalué par l'appelant).
+- **Tests** : `should_stop_fishing_exige_une_canne`,
+  `accroche_balayee_segment_aabb`,
+  `positions_balayees_du_bouchon_mises_a_jour`,
+  `fishing_rod_changement_d_item_remonte_la_ligne`,
+  `entities_round_trip_villager_item_boat_boss` (round-trip `fish_angle`) ;
+  `world::fishing` 24 verts, pêche `app::mobs` 3 verts.
+
+### Moteur : section vide du mesher court-circuitée (sans grille de fenêtre)
+- **Mesher** (`world/mesher/mod.rs`) : `mesh_section_with_seed` renvoie
+  directement un `GreedyMesh` vide à l'origine exacte de la section quand
+  toute sa plage est vide (`Chunk::section_is_empty`) au lieu de construire la
+  `MeshGrid` de la fenêtre `RUN_SECTIONS` (64 blocs) et de parcourir 6 faces.
+  Les runs verticaux restent émis par la section de leur `y` de départ : le
+  résultat est identique (aucun quad ne peut démarrer dans une section vide,
+  aucun extra n'y existe), vérifié par le test d'équivalence
+  `mesh_column_sections_identique_aux_sections_isolees`.
+- **Mesure reproductible** (`bench_gain_32_colonnes`, 32 colonnes générées,
+  `--ignored`) : maillage des 24 sections par colonne **327,0 ms → 198,1–202,2
+  ms** (≈ −39 %) ; `bench_mesh_column_sections_16` inchangé à 3,74 ms/colonne
+  (84 717 quads, même sortie). Les sections vidées par une édition ne coûtent
+  plus qu'une allocation vide au lieu d'un scan de fenêtre.
+- **Tests** : `section_vide_maillage_vide_sans_scan`,
+  `mesh_column_sections_identique_aux_sections_isolees` ; `world::mesher`
+  vert.
+
+
+### Gameplay : clic gauche/droit sur blocs de note, minerais de redstone et œuf de dragon
+- **Bloc de note** (`app/gameplay.rs`, `statistics.rs`, `saves.rs`) :
+  `NoteBlock.attack` au clic gauche en survie (`MultiPlayerGameMode.startDestroyBlock`,
+  hors créatif) rejoue la note sans la cycler et accorde `Stats.PLAY_NOTEBLOCK` ;
+  le clic droit accorde `Stats.TUNE_NOTEBLOCK`. Nouvelles statistiques
+  `tune_noteblock`/`play_noteblock` (écran General trié, `progress.json`).
+- **Minerai de redstone** (`world/block/redstone_ore.rs`, `render/particles_ambient.rs`,
+  `app/frame.rs`, `app/gameplay.rs`, `app/mobs.rs`) : portage de
+  `RedStoneOreBlock` — `interact` pose `lit=true` et émet la poussière `DUST`
+  `0xFF0000` sur les faces dont le voisin n'est pas `isSolidRender`
+  (`is_solid_render_state` sur la forme d'état) ; `use` renvoie `SUCCESS` ou
+  `PASS` (bloc plaçable sur la face) ; `attack` et `stepOn` (joueur et mobs
+  au sol, sans accroupi) allument le minerai ; `randomTick` éteint `lit=true`
+  (candidats de random tick + `RandomTickKind::World`) ; fichiers de
+  particules `pending_dust_particles` drainés par la frame.
+- **Œuf de dragon** (`world/block/dragon_egg.rs`, `app/gameplay.rs`) : portage
+  de `DragonEggBlock.use`/`attack`/`teleport` — jusqu'à 1000 essais dans un
+  cube 16×8×16 (`nextInt`), contrôle de la bordure du monde et de l'air,
+  `setBlock(...,2)` sur la cible + retrait notifié à l'origine, 128 particules
+  `PORTAL` par téléportation (`pending_portal_particles`) ; le minage s'arrête
+  si l'œuf est déplacé.
+- **Écarts documentés** : PRNG xorshift du moteur pour `nextFloat`/`nextDouble`
+  (mêmes bornes, valeurs différentes) ; l'œuf ne distingue pas client/serveur
+  (état + particules émis ensemble).
+- **Tests** : `bloc_de_note_clic_droit_et_gauche_statistiques`,
+  `minerai_de_redstone_allumage_clic_droit_gauche`,
+  `oeuf_de_dragon_clic_droit_et_gauche_teleporte`,
+  `world::block::redstone_ore` (4 verts), `world::block::dragon_egg` (3 verts),
+  `statistics::tests` (dont persistance), `render::particles_ambient` 27 verts,
+  `world::block::environment` 13 verts, `world::tick` 20 verts.
+
+### Rendu : particules `FALLING_DUST` et `DUST_COLOR_TRANSITION` (blocs tombants, sable suspect, capteur sculk)
+- **Nouveaux types** (`render/particles.rs`) :
+  - `ParticleKind::FallingDust { block_id }` (`ParticleTypes.FALLING_DUST`,
+    `BlockParticleOption` + `FallingDustParticle`) : sprites `generic_7→0`,
+    durée `max((int)(32/(r·0.8+0.2)·0.9), 1)` (28..144), gravité `0.003`/tick
+    (`0.075`), friction 0.98, `quadSize *= 0.675` (largeur 0.135..0.27),
+    courbe `Grow32`. Couleur `falling_dust_color(block_id)` fidèle à
+    `FallingDustParticle.Provider` : sable `14406560`, sable rouge `11098145`,
+    gravier `0x807C7B`, œuf de dragon `0` (noir), ancre/béton en poudre via
+    `MapColor` (`MAP_COLOR_RGB`), sable/gravier suspects blanc `0xFFFFFF`.
+  - `ParticleKind::DustColorTransition { from, to }` (`DustColorTransitionParticle`) :
+    `from`/`to` randomisés par particule (`f = r·0.4+0.6` partagé, puis par
+    canal `(r·0.2+0.8)·canal·f`), durée `max((int)(8/(r·0.8+0.2)), 1)`,
+    friction 0.96, courbe `Grow32`, couleur rendue interpolée `from → to` sur
+    `age / (lifetime + 1)` (`lerpColors`).
+  - `ParticleSystem::spawn_falling_dust` et `spawn_dust_color_transition`.
+- **Émetteurs `animateTick`** (`render/particles_ambient.rs`) :
+  - `FallingBlock.animateTick` et `BrushableBlock.animateTick` : tirage 1/16,
+    si `FallingBlock.isFree(below)` (air/feu/fluide/remplaçable) →
+    `FALLING_DUST` à `(x + rand, y − 0.05, z + rand)`
+    (`ParticleUtils.spawnParticleBelow`) ;
+  - `SculkSensorBlock.animateTick` (`sculk_sensor` et
+    `calibrated_sculk_sensor`) : en phase `ACTIVE`, `Direction.getRandom`
+    (`nextInt(6)`, UP/DOWN écartés), `DUST_COLOR_TRANSITION` `SCULK_TO_REDSTONE`
+    (`from = 3790560`, `to = 0xFF0000`) sur la face latérale à `y + 0.25` avec
+    `yd = nextFloat·0.04`.
+- **Écarts mis à jour** : `BlockParticleOption` (`FALLING_DUST`) et
+  `DustColorTransitionOptions` ne sont plus documentés comme absents ; restent
+  documentés `BlockDust` générique (commande `/particle`), les gouttes
+  suspendues sans enfant `FALLING_*` et la rotation (`roll`) de
+  `FallingDustParticle`.
+- **Tests** : `falling_dust_particle_vanille`,
+  `dust_color_transition_interpole_from_vers_to`,
+  `bloc_tombant_et_brushable_emettent_falling_dust`,
+  `capteur_sculk_actif_emet_transition_de_couleur` ; `render::particles` 65
+  verts (1 ignoré).
+
+### Gameplay : attribution des dégâts d'explosion à leur auteur (`TrappedTnt`/creeper/projectile)
+- **Source propagée** (`world/block_entity/explosion.rs`) : `EntityDamage` porte
+  `source: Option<TntOwner>` (`Explosion.getDamageSource().getEntity()` =
+  `getIndirectSourceEntity`) ; nouvelle `damage_for_target_with_source`
+  (l'ancienne `damage_for_target` reste équivalente avec `None`), utilisée par
+  `explode_impl` avec la source vive de l'explosion (propriétaire du TNT,
+  tireur d'un projectile, mob explosif).
+- **Application fidèle** (`entity/mob.rs`, `app/frame.rs`) : nouveau
+  `Mob::hurt_from_explosion` : source joueur → `hurt_from_player`
+  (`hurt_by_player`, `DamageKind::Player`, immunité de l'Allay aimé, ripostes),
+  source mob → `hurt_from_mob` (`last_attacker_kind` pour le butin), source
+  nulle → dégâts environnementaux `Generic`. Le tick monde applique désormais
+  les dégâts d'explosion aux mobs par ce chemin (au lieu de `hurt` brut).
+- **Documentation** (`tnt.rs`, `explosion.rs`) : l'écart « la source n'est pas
+  transmise aux dégâts publiés » est fermé ; reste documenté le creeper chargé
+  explosant (`TntOwner::Mob(Creeper)` sans drapeau chargé pour la tête de
+  creeper) et Blast Protection non modélisée.
+- **Tests** : `world::block_entity::explosion::tests::entity_damage_propagates_source`,
+  `entity::mob::tests::degats_explosion_attribues_a_la_source`
+  (joueur / creeper / nul / Allay aimé) ; 11 tests du module explosion verts.
+
+### Moteur : extras du mesher sur la grille de fenêtre et tables denses de classification
+- **Extras (fluides + modèles non cubiques)** (`world/mesher/mod.rs`,
+  `world/mesher/fluid.rs`, `world/mesher/greedy.rs`) : `emit_section_extras` et
+  `emit_fluid_blocks` relisent l'état/bloc depuis la `MeshGrid` de la fenêtre
+  (`state_block`/`state`, index linéaire) au lieu de refaire un accès palette
+  par cellule ; la grille est partagée avec le greedy (construite une fois par
+  fenêtre, sections incluses). Même ordre d'émission, sortie identique.
+- **Classification des blocs** (`world/chunk.rs`) : tables denses
+  `NON_CUBE_TABLE` et `CROSS_TABLE` pour `is_non_cube`/`is_cross` (un appel par
+  cellule non-air du mesher), avec repli direct tant que les données
+  Prismarine ou le registre de rendu ne sont pas installés.
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, 16 colonnes 4×4,
+  `--ignored`) : 4,89 ms/colonne avant la vague 1 → 3,93 ms après la vague 1 →
+  **3,73–3,76 ms** après cette passe (59,7–60,1 ms), soit **~23 %** de gain
+  total à 84 717 quads identiques.
+- **Tests** : `world::mesher` 78 verts (3 ignorés) ; maillage identique
+  section par section et grille égale à `MeshCtx` conservés.
+
+### Moteur : mesher en grille dense de fenêtre et caches d'états (fluide, lumière, occlusion)
+- **Mesher** (`world/mesher/greedy.rs`, `world/mesher/mod.rs`) : nouvelle
+  `MeshGrid` construite une seule fois par fenêtre de maillage (18 × H+2 × 18,
+  bordure de 1 bloc) qui préextrait état, bloc, lumière colorée
+  (`getLightColor`, émissions comprises) et opacité AO pour chaque cellule
+  (grille du chunk, snapshots `NeighborBorders`, bornes verticales et hors
+  monde compris). Le greedy 2D et le calcul AO + lumière par coin lisent
+  ensuite leurs voisins par simple index linéaire au lieu de ~35 accès
+  palette/bornes par face visible ; AO et lumière sont calculés ensemble en
+  une seule passe sur les 9 cellules. Sortie identique au maillage précédent
+  (test de colonne section par section + nouveau test d'égalité exacte de la
+  grille avec `MeshCtx` sur toutes les cellules/bornes).
+- **Caches d'états** (`world/fluid/mod.rs`, `world/light.rs`,
+  `world/chunk.rs`) : tables denses construites une fois par état
+  `fluid + waterlogged` (1 octet : type de fluide, `waterlogged` vrai,
+  présence de la propriété) et chemin rapide `OnceLock` des tables de lumière
+  par état (plus de relecture de `REGISTRY`/`state_count` à chaque appel) ;
+  table dense `bloc -> occulte ?` pour `is_occluding` (8 appels par face
+  visible de l'AO + culling), avec repli sûr tant que le registre de rendu
+  n'est pas installé.
+- **Accès chauds** (`world/chunk.rs`, `world/mesher/greedy.rs`) : lecture
+  combinée état/bloc/lumière en un seul calcul d'index
+  (`state_block_light_in_bounds`/`state_block_light_at_index`,
+  `state_and_light_in_bounds`), `MeshCtx::light_color` en accès direct dans le
+  chunk, balayages fluides/modèles par index linéaire en sautant l'air.
+- **Mesures reproductibles** (`bench_mesh_column_sections_16`, 16 colonnes
+  4×4, `--ignored`) : **4,89 ms/colonne** (78,3 ms) avant → **3,91–3,97
+  ms/colonne** (62,5–63,6 ms) après, soit **~19 %** de temps de maillage en
+  moins, à nombre de quads identique (84 717) ; `extract` 64,1 → ~55 ms,
+  `extras` 13,3 → 12,3 ms.
+- **Stabilité des tests** : fixture de
+  `render::particles_ambient::tests::passerelle_de_l_end_emet_ses_particules_portail`
+  dégagée autour de la passerelle (le terrain du seed 44 pouvait être rocheux,
+  donc occulter 2 faces dès que le registre de rendu était installé par un
+  autre test du binaire).
+- **Tests** : `grille_de_fenetre_egale_les_lectures_mesh_ctx` ;
+  `world::mesher` 78 verts (3 ignorés), `world::chunk` 29, `world::light` 5,
+  `world::fluid` 29, `physics::` 90 ; suite complète 4 888 verts (hors 33
+  ignorés) après correction de la fixture ci-dessus.
+
+### Rendu : particules paramétriques et `animateTick` manquants (feuilles, dripstone, passerelle de l'End)
+- **Trajectoires fidèles** (`render/particles.rs`) : `Particle` porte sa
+  position de naissance (`start`) ; `PortalParticle` (origine + vitesse ×
+  `1-(-f+2f²)` + remontée `1-f`, sans gravité/friction), `ReversePortalParticle`
+  (`+= velocity·f`, courbe de taille `1-t/1.5`), `EnchantmentTableParticle`
+  (origine + vitesse·`1-f` − `t⁴·1.2`) ; `CritParticle` assombrit `g ×0.96`,
+  `b ×0.9` par tick ; `SnowflakeParticle` applique la traînée supplémentaire
+  `(0.95, 0.9, 0.95)`.
+- **Nouveaux types** : `DrippingDripstoneWater` et `DrippingDripstoneLava`
+  (`ParticleTypes.DRIPPING_DRIPSTONE_*`, `CoolingDripHangParticle` avec couleur
+  qui refroidit à chaque tick, textures `drip_hang`).
+- **`LeavesBlock.animateTick`** (`render/particles_ambient.rs`) : sous la pluie
+  (`environment::is_raining_at(pos.above())`), tirage 1/15, goutte
+  `DRIPPING_WATER` sous la feuille si le bloc dessous n'occulte pas / n'a pas
+  une face du dessus pleine (`is_face_sturdy`).
+- **`PointedDripstoneBlock.animateTick`** : stalactite `can_drip`, tirage
+  `nextFloat <= 0.12`, fluide au-dessus via `dripstone::drip_fluid_source`
+  (`f < 0.02 || canFillCauldron`), particule eau/lave à
+  `(x+0.5, y+0.25, z+0.5)` (repli lave dans le Nether).
+- **`EndGatewayBlock.animateTick`** : `end_gateway::particle_amount_at`
+  (`getParticleAmount` = faces rendues) et particules `PORTAL` dans le cube de
+  la passerelle avec les tirages exacts de Vanilla.
+- **Tests** : `trajectoires_parametriques_portail_et_enchantement`,
+  `critique_assombrit_et_flocon_traine`, `feuilles_sous_pluie_gouttent`,
+  `stalactite_emet_une_goutte_dripstone`,
+  `passerelle_de_l_end_emet_ses_particules_portail` ; `render::particles` 36
+  verts (1 ignoré), `render::particles_ambient` 25 verts.
+
+### Marchand errant : buts Vanilla complets (`WanderingTrader.registerGoals`) et restriction
+- **Table de buts** (`entity/ai/mod.rs`, `entity/ai/tables.rs`) :
+  `WANDERING_TRADER` reprend l'ordre et les priorités de
+  `WanderingTrader.registerGoals()` — `FloatGoal` 0, `UseItemGoal` potion
+  d'invisibilité 0 (nuit && non invisible), `UseItemGoal` seau de lait 0
+  (jour && invisible), `TradeWithPlayerGoal` 1, `AvoidEntityGoal` 1,
+  `PanicGoal` 1, `LookAtTradingPlayerGoal` 1, `WanderToPositionGoal` 2
+  (arrêt 2.0, vitesse 0.35), `MoveTowardsRestrictionGoal` 4 (0.35),
+  `WaterAvoidingRandomStrollGoal` 8 (0.35), `InteractGoal` 9 (portée 3,
+  probabilité 1) et `LookAtPlayerGoal<Mob>` 10. Nouveaux buts
+  `Goal::UseInvisibility`, `UseMilk`, `TradeWithPlayer`,
+  `LookAtTradingPlayer`, `WanderToPosition`, `MoveTowardsRestriction`,
+  `Interact` avec drapeaux Vanilla (`TradeWithPlayer` JUMP|MOVE,
+  `Interact` LOOK|MOVE, `LookAtTradingPlayer` LOOK, etc.).
+- **Consommation d'objet** (`entity/mob.rs`) : port `LivingEntity.
+  updatingUsingItem`/`completeUsingItem` (`start_using_item`,
+  `stop_using_item`, `tick_using_item`) avec durée 32 ticks, sons
+  `entity.wandering_trader.drink_potion`/`drink_milk` tous les 4 ticks
+  (volume 0.5, pitch `rand·0.1+0.9`), effet Invisibilité 3600 ticks pour la
+  potion, `removeAllEffects` pour le lait, sons `disappeared`/`reappeared` au
+  `stop` du `UseItemGoal` (volume 1.0, pitch `rand·0.2+0.9`) ; l'objet en main
+  est équipé puis vidé, l'animation `using_item` (bras levé) est alimentée.
+- **Commerce et regard** : `TradeWithPlayerGoal` immobilise le marchand au sol
+  à ≤ 4 blocs du joueur qui commerce (vivant, hors eau, non blessé) et remet
+  `trading=false` à l'arrêt ; `LookAtTradingPlayerGoal` et `InteractGoal`
+  tournent la tête vers le joueur (regard actif dans `update_head`).
+- **Restriction / `WanderTarget`** : `Mob::restrict_to`/`clear_restriction`/
+  `is_within_restriction` (centre + rayon), `MoveTowardsRestrictionGoal` via
+  `behaviors::default_random_pos_towards_restricted` (10 tentatives
+  `DefaultRandomPos.getPosTowards`, rapprochement du centre, stabilité au sol,
+  `GoalUtils.hasMalus`), filtre de restriction dans `pick_wander_target`
+  (`GoalUtils.mobRestricted`) et vitesse d'errance 0.35 du marchand ;
+  `WanderTarget` est persisté en NBT Java (`write_goal_nbt`/`apply_goal_nbt`)
+  et `entities.json` (`SavedMob::wander_target`). À l'apparition,
+  `App::tick_wandering_trader` applique `setWanderTarget` +
+  `restrictTo(pos, 16)` comme `WanderingTraderSpawner.spawn`.
+- **Brain villageois** : `villager::run_brain` est désormais réservé à
+  `MobKind::Villager` ; le marchand errant (qui a `registerGoals` en Vanilla)
+  passe par son `GoalSelector`.
+- **Tests** : `marchand_errant_potion_invisibilite_et_lait`,
+  `marchand_errant_commerce_et_regard`,
+  `marchand_errant_wander_target_et_restriction`,
+  `marchand_errant_wander_target_nbt`, drapeaux des nouveaux buts dans
+  `flags_et_requires_every_tick_vanilla` ; `entity::ai::` 33 verts,
+  `marchand_errant` 6 verts.
+
+### Moteur : mise à jour générique des formes de blocs au voisinage (`updateShape`)
+- **Moteur vivant** (`world/fluid/sim.rs`, `world/gen/shape_update.rs`) :
+  `World::on_neighbor_changed` applique désormais `Block.updateFromNeighbourShapes`
+  (`shape_update::update_from_neighbour_shapes` via la vue lecture seule
+  `ReadOnlyShapeWorld`) à la position éditée et à ses 6 voisins, comme
+  `Level.setBlock(..., 3)` → `updateNeighbourShapes`/`updateOrDestroy` :
+  connexions des barrières/murets/barreaux/vignes, formes des escaliers,
+  coffres doubles, portes/plantes, supports (torches, boutons, panneaux,
+  neige…). Un état devenant de l'air dépose son butin
+  (`World::pending_piston_drops`, équivalent `destroyBlock(pos, true)`) ; une
+  forme modifiée est réécrite via `set_state_world_no_update`, marque le chunk
+  sale et se propage par la file de neighbor updates (itératif, sans
+  récursion). Les poses du joueur, `/setblock`/`/fill`/`/clone`, pistons et
+  éditions de blocs bénéficient ainsi des formes de connexion exactes.
+- **Pose joueur / commandes** : `shape_for_placement` (`BlockInput.place`
+  avec repli sur l'état demandé si le résultat est de l'air) applique
+  `updateFromNeighbourShapes` à la pose joueur (`app::gameplay`), `/setblock`
+  et `/fill` ; `/clone` conserve la forme copiée mais les voisins sont mis à
+  jour par le monde. Un bloc retiré par `updateShape` libère son block entity
+  (`block_entity::take`) et dépose son butin.
+- **Robustesse** : destruction groupée d'explosion drainée après le lot
+  (`defer_neighbor_updates`) pour que les blocs tombés par support restent
+  dans `destroyed`/`drops` ; `hear_bells` ignore les cloches du registre
+  global absentes du `World` courant (cloche de test/monde précédent) ;
+  `MangrovePropaguleBlock.canSurvive` suspendue vérifie bien les feuilles
+  **au-dessus** (`pos.above()`).
+- **Tests** : `voisinage_met_a_jour_les_formes_de_connexion` (barrière
+  connectée/déconnectée, escalier `outer_right`, forme de pose),
+  `casser_le_support_d_une_torche_la_retire_avec_butin` ; fixtures de tests
+  recâlées sur des états Vanilla valides (porte haute/basse, lit tête/pied,
+  supports des plantes, panneau suspendu, ramassage d'XP à ticks échelonnés) ;
+  suite complète du binaire moteur : **4 878 tests passés, 0 échec**
+  (33 ignorés).
+
+### Redstone : `canSurvive` des composants (support, butin et retrait)
+- **Formes de support** (`world/gen/shape_update.rs`) : helpers publics
+  `is_face_sturdy`, `is_face_rigid` et `can_support_center_state` (exclusion
+  `#fence_gates` vers le bas) ; `update_shape` porte désormais
+  `DiodeBlock.canSurvive` (répéteur/comparateur sur support rigide dessous) et
+  `FaceAttachedHorizontalDirectionalBlock` (boutons/leviers : face `floor`,
+  `ceiling` ou `wall` selon `connected`).
+- **Noyau redstone** (`redstone/mod.rs`) : nouveaux hooks `supports_face`,
+  `supports_rigid`, `supports_center`, `supports_wire` (défaut `true` pour les
+  grilles de test sans formes) ; `check_can_survive` casse avec son butin
+  (`drop_block_resources`) et notifie le voisinage quand le support disparaît :
+  poudre (`isFaceSturdy(UP)` ou `hopper` dessous, `RedStoneWireBlock.
+  canSurviveOn`), torche au sol (`canSupportCenter(UP)`), torche murale (face
+  `facing` du bloc d'accroche), répéteur/comparateur (support rigide dessous),
+  bouton/levier (face `connected`), plaque (rigide ou centre dessous).
+- **Intégration** (`redstone/integration.rs`) : `WorldRedstone` évalue les
+  formes réelles du monde (`is_face_sturdy`/`is_face_rigid`/
+  `can_support_center_state`, hopper pour la poudre).
+- **Tests** : `poudre_tombe_sans_support_et_hopper_porte`,
+  `torches_tombent_sans_support`, `diodes_boutons_leviers_plaques_tombent_sans_support`,
+  `support_des_composants_sur_formes_reelles` (pierre, barrière CENTER, hopper),
+  `boutons_leviers_et_diodes_exigent_un_support` ; `redstone::` 105 verts,
+  `shape_update` 7 verts.
+
+### Environnement : random ticks sur la lumière réelle du moteur
+- **Lumière réelle** (`world/block/environment.rs`) : `block_light_at`,
+  `sky_light_at`, `raw_brightness_at` et `max_local_raw_brightness` lisent le
+  moteur `world::light` (packed `sky<<4|block`) quand le chunk est éclairé
+  (`Chunk::light_init`), avec repli documenté « colonne ouverte au ciel +
+  heure du jour » (15 jour / 4 nuit, 0 sous un occultant) pour les chunks non
+  éclairés.
+- **Glace / neige fidèles** : `IceBlock.randomTick` fond à la **lumière de
+  bloc** (`blockLight > 11 - getLightBlock`, filtre d'état
+  `state_light_filter`) et non plus au soleil ; `SnowLayerBlock.randomTick`
+  fond si `blockLight > 11` avec dépôt du butin (`dropResources` →
+  `World::pending_piston_drops`) avant retrait ; la glace ne fond plus au jour
+  sans source et fond près d'une torche.
+- **Végétation** : `canBeGrass` ne tue plus l'herbe sous un toit mais dégagée
+  au-dessus (seule l'occultation pleine du bloc au-dessus compte,
+  `state_light_filter < 15`) ; l'extension herbe/mycelium, les pousses
+  (`SaplingBlock`, position au-dessus), la croissance des cultures/tiges
+  (`GrowthView::brightness_at`) et `PitcherCropBlock.sufficientLight` lisent
+  la lumière réelle (`getMaxLocalRawBrightness` / `getRawBrightness(pos, 0)`).
+- **Tests** : `glace_fond_a_la_lumiere_de_bloc_et_pas_au_soleil`,
+  `neige_fond_a_la_lumiere_de_bloc_et_pas_au_soleil` (jour sans fonte, torche
+  → eau/air + butin, toit), `random_tick_monde_glace_fond` (torche + flush) ;
+  `environment` 13 verts, `sapling` 16 verts, `growth` 17 verts, `tick` 20
+  verts, `dispenser` 49 verts.
+
+### Moteur : accès aux blocs/états/lumière sans divisions ni bornes redondantes
+- **Décomposition rapide des coordonnées** (`world/world.rs`,
+  `chunk_local_16`) : `get_state_world`, `get_block_world`, `get_light_world`,
+  `shadow_cell_world` et `block_state_light_world` remplacent
+  `div_euclid`/`rem_euclid(16)` par un décalage arithmétique et un masque
+  (`>> 4`, `& 15`, exact pour les coordonnées négatives), retournent tôt hors
+  bornes verticales sans verrouiller le chunk, et lisent la palette via les
+  accesseurs **déjà validés** (`state_in_bounds`, `block_in_bounds`,
+  `light_in_bounds`, `state_and_block_in_bounds`) au lieu de refaire les
+  contrôles de bornes à chaque appel.
+- **Balayage groupé** (`World::fill_states_box`, `Chunk::
+  state_at_index_in_bounds`) : la boucle interne parcourt les lignes `z` en
+  incrémentant l'index linéaire de `+16` (plus de `get_state` borné ni de
+  multiplication par voxel), avec écriture contiguë dans la sortie ; équivalence
+  exacte vérifiée par `fill_states_box_equivaut_get_state_world`.
+- **Mesure reproductible** (`bench_acces_bloc_monde`, `--ignored`) : sur la
+  même machine et 2 000 000 d'appels, `get_state_world` passe de 15,6 à
+  13,4 ns/appel (−14 %) et `get_block_world` de 14,5 à 12,9 ns/appel (−11 %).
+- **Tests** : `fill_states_box_equivaut_get_state_world`, `neighbor_borders_*`
+  (3 verts), `world::world::tests` verts.
+
+### Persistance native : orbes d'expérience et blocs tombants dans `entities.json`
+- **Schéma** (`saves.rs`) : `SavedEntities` gagne `xp_orbs` (valeur, `count`,
+  `health`, âge, position, vélocité, `on_ground`) et `falling_blocks`
+  (`block_id`, `block_state`, position, vélocité, âge, `fall_distance`,
+  `hurt_entities`, `fall_damage_per_distance`, `fall_damage_max`,
+  `cancel_drop`) ; structs `SavedXpOrb`/`SavedFallingBlock` avec défauts
+  Vanilla (`Count` 1, `Health` 5, `FallDamageMax` 40) et `extra` aplati, donc
+  rétrocompatibles avec les anciens `entities.json` (champs absents → vides).
+- **Câblage** (`app/mobs.rs`, `app/session.rs`) : `native_entities_snapshot`
+  capture les deux registres thread-local (orbes et blocs tombants vivants) ;
+  `restore_native_entities` les remplace sans doublon ; au changement de monde
+  ou de dimension, `reset_native_dynamic_state` vide aussi les orbes et blocs
+  tombants (aucune fuite d'état d'une dimension à l'autre). Les mondes Java
+  restent en lecture seule (export Anvil inchangé).
+- **Tests** : `xp_orbs_et_blocs_tombants_serialises_et_retrocompatibles`
+  (aller-retour JSON, défauts, ancien fichier vide) ;
+  `native_dynamic_state_snapshot_restore` étendu aux orbes (`Count` 2,
+  `Health` 4, âge, vélocité) et au bloc tombant (`hurtEntities`, âge,
+  distance de chute) ; `saves::tests` verts.
+
+### Orbes d'expérience : physique, fusion, `Count`, `takeXpDelay` et Mending fidèles
+- **Physique** (`entity/xp_orb.rs`) : portage complet de `ExperienceOrb.tick` :
+  œil dans l'eau → poussée `(×0,99, +0,0005 borné à 0,06, ×0,99)` sans
+  gravité (`isEyeInFluid(WATER)` via l'état de fluide réel, œil à
+  `height × 0,85` = 0,425) ; gravité `-0,03` sinon ; bloc des pieds dans la
+  lave → vitesse aléatoire `(rand−rand)×0,2, 0,2, (rand−rand)×0,2` (PRNG avancé
+  de 4 tirages) ; déplacement par axes avec collision (`sweep_axis`), friction
+  du bloc sous les pieds (`getOnPos(0,999999F)` : glace 0,98, blue ice 0,989,
+  slime 0,8, défaut 0,6, `× 0,98` au sol), rebond vertical `× −0,9`, âge
+  incrémenté après le déplacement (`>= 6000` → retrait).
+- **Fusion et état** : `XpOrb` porte désormais `health` (5 par défaut),
+  `count` (1 par défaut) et `on_ground` ; la fusion (`ExperienceOrb.merge`)
+  n'accepte que la **même valeur** et additionne `count` en gardant l'âge
+  minimum (au lieu d'additionner les valeurs) ; `experience_orb_nbt` écrit et
+  relit `Health`/`Count`/`Age`/`Value` (bornes Vanilla, `Count` minimum 1).
+- **Ramassage** (`app/gameplay.rs`, `physics/player.rs`) : `Player.takeXpDelay`
+  porté (décrémenté au début de `update_physics`, posé à 2 par
+  `ExperienceOrb.playerTouch`) : un seul ramassage par fenêtre de 2 ticks,
+  `orb.count` décrémenté et orbe conservée tant que `count > 0`. L'orbe tick
+  avant le test de ramassage ; `ExperienceOrb.award` reste découpé aux paliers
+  Vanilla.
+- **Mending** (`inventory.rs`, `app/gameplay.rs`) : `repair_mending_items`
+  reproduit `ExperienceOrb.repairPlayerItems` + `EnchantmentHelper.
+  getRandomItemWith(MENDING, …)`: tirage aléatoire parmi les six emplacements
+  d'équipement endommagés (main principale, secondaire, pieds, jambes, torse,
+  tête), réparation `min(value × 2, damage)`, coût `durabilité / 2`, récursion
+  sur le reliquat avec le quirk Vanilla (bornage par la valeur de l'orbe), et
+  seul le reliquat est crédité en XP. Mending ne s'applique plus au minage ni
+  à la pêche (Vanilla ne le fait que sur les orbes) ; `apply_mending` et
+  `mending_with_xp` (réparation sur l'XP bancaire, main + armure en ordre fixe)
+  sont remplacés.
+- **Tests** : `water_buoyancy_matches_experience_orb_tick`,
+  `lava_gives_random_upward_pop`, `ground_friction_and_bounce_follow_block`,
+  `merge_same_position_orbs` (mise à jour),
+  `mending_repere_l_outil_avec_l_xp_d_une_orbe`,
+  `mending_choisit_au_hasard_et_suit_le_quirk_du_java`,
+  `mending_consomme_de_l_xp_et_repare_deux_points_par_xp` (mise à jour),
+  `experience_orb_nbt_aller_retour` (Health/Count) ; `xp_orb` 14 verts,
+  `mending` 5 verts, `experience_orb` 6 verts, `java_entity::tests` 54 verts.
+
+### Rails : formes `RailState` fidèles (courbes, pentes, carrefours) et support
+- **`RailState`/`BaseRailBlock`** (`redstone/rail.rs`) : portage de
+  `RailState.updateConnections`/`removeSoftConnections`/`hasNeighborRail`/
+  `countPotentialConnections`/`connectTo`/`place` et de `BaseRailBlock.onPlace`/
+  `neighborChanged`/`updateDir`/`shouldBeRemoved`. Les quatre rails (`rail`,
+  `powered_rail`, `detector_rail`, `activator_rail`) recalculent désormais leur
+  forme à la pose et au voisinage : lignes, courbes (`south_east`,
+  `south_west`, `north_west`, `north_east` pour le rail simple), pentes
+  ascendantes (`ascending_*`) et propagation de la forme aux rails connectés ;
+  les trois rails `isStraight` gardent leurs formes droites/ascendantes.
+  `RailBlock.updateState` recalcule un carrefour à 3 connexions quand la source
+  du changement est un émetteur (`registry::emits`) ; `PoweredRailBlock`/
+  `ActivatorRailBlock` gardent la mise à jour de `powered` ; le rail détecteur
+  re-vérifie `checkPressed` à la pose et refuse d'émettre sans support
+  (`DetectorRailBlock.checkPressed`).
+- **Support et butin** : `canSupportRigidBlock` réutilise la forme de collision
+  réelle (`shape_update::can_support_rigid_block` : `isFaceSturdy(UP,
+  SupportType.RIGID)` via les boîtes de collision, avec les exceptions
+  Vanilla) ; un rail sans support dessous (ou sans support du côté de sa pente
+  ascendante) est détruit avec son butin (`drop_block_resources` →
+  `pending_piston_drops`, drainé par l'app).
+- **Pose joueur** (`app/gameplay.rs`) : `BaseRailBlock.getStateForPlacement`
+  (axe `east_west`/`north_south` selon la direction horizontale du joueur,
+  `waterlogged` selon l'eau présente) et `canSurvive` (support rigide dessous
+  et côté de pente) dans `resolve_placement`/`placement_can_survive`.
+- **Câblage** (`redstone/integration.rs`) : `WorldRedstone::supports_rail` lit
+  la forme de collision exacte ; nouveau hook `RedstoneWorld::drop_block_resources`.
+- **Tests** : `rail_simple_courbe_au_carrefour_et_propage_la_forme`,
+  `rail_pente_ascendante_et_destruction_sans_support`,
+  `rails_propulses_se_alignent_sur_leur_axe_place`,
+  `placement_graines_et_redstone_supports_vanilla` (rails) ; `redstone::` 115
+  verts, intégration rails comprise.
+
+### Rendu : ombres portées des entités fidèles (`EntityRenderDispatcher.renderShadow`)
+- **Géométrie CPU** (`render/shadows.rs` `ShadowCaster`, `ShadowQuad`,
+  `build_shadow_quads`, `World::shadow_cell_world`) : remplace le quad unique
+  cuit sous l'entité par le portage de `renderShadow`/`renderBlockShadow` :
+  atténuation par distance `f = (1 - d²/256) × shadowStrength`, rayon
+  `shadowRadius` du renderer (moitié pour les bébés), boucles z → x → y sur
+  les couches `floor(y - min(f/0.5, r))..=floor(y)`, filtre
+  `isCollisionShapeFullBlock` (une boîte de collision pleine) et lumière
+  locale brute > 3 (`max(blockLight, skyLight - skyDarken)` avec
+  `skyDarken = (1 - sky_darken) × 11`), alpha `clamp(f2 × 0.5 × brightness)`
+  via `LightTexture.getBrightness`, UV `-Δ/(2r) + 0.5` et quad au sommet du
+  bloc du dessous. `RenderShape.INVISIBLE` (barrière, structure void, lumière)
+  filtré par nom (écart documenté).
+- **Rayons Vanilla** (`mob_shadow_radius`) : table complète des `shadowRadius`
+  des renderers de mobs (Allay 0.4, Ravager 1.1, Ghast 1.5, Wither 1.0,
+  Horse 1.1, ChestedHorse 0.87/0.92, ElderGuardian 1.2, Panda 0.9, Warden 0.9,
+  Shulker/ArmorStand 0, Slime/MagmaCube `0.25 × taille`, Pufferfish
+  `0.1 + 0.1 × puffState`, etc.), force 0.75 pour items/orbes, 1.0 sinon.
+- **Shader et GPU** (`render/shadow.wgsl`, `render/shadows.rs`) : attribut
+  d'alpha par sommet, texture noire × alpha de sommet (suppression du `0.55`
+  inventé), `set_quads` avec empreinte (aucun upload si inchangé).
+- **Câblage** (`app/frame.rs`, `render/draw.rs`, `render/passes.rs`,
+  `app/settings.rs`) : casters collectés pour joueur 3ᵉ personne, mobs
+  visibles, piles d'items, TNT, blocs tombants, orbes d'XP, bateaux et
+  wagonnets ; option **`EntityShadows`** désormais appliquée
+  (`Renderer::set_entity_shadows_enabled`) et documentée dans `app/settings.rs`
+  (retirée des options sans effet).
+- **Tests** : `ombre_projetee_sur_blocs_pleins_avec_uv_et_alpha_vanilla`,
+  `ombre_atténuée_par_distance_bébé_et_lumière` ; `render::shadows` 2 verts,
+  `render::entity::tests` 22 verts, `app::settings` 4 verts.
+
+### Raids : spawn sur la surface réelle et défaite liée au village
+- **Résolution du point de spawn** (`world/raid.rs` `RaidWorld`,
+  `Raid::spawn_wave_in`/`tick_in`/`start_in`, `world/world.rs`
+  `World::raid_spawn_y`) : `findRandomSpawnPos` tire jusqu'à 20 candidats par
+  tentative (0..=3, facteur `2 - k`, jitter `nextInt(5)`), chacun résolu
+  comme Vanilla : `hasChunksAt(±10)` (tous les chunks chargés),
+  `WORLD_SURFACE`, `isSpawnPositionOk(ON_GROUND)` (ou neige sous air), et
+  rejet des deux premières tentatives à l'intérieur d'un village
+  (`!isVillage(blockpos) || attempt >= 2`). Sans colonne valide le raid
+  s'arrête (`Raid.stop`). Les raiders ne sont plus enterrés au Y du centre.
+- **Village et défaite** (`World::is_village_at`,
+  `World::nearby_village_section_center`, `Raid::tick_in`) : approximation de
+  `ServerLevel.isVillage` par les POI de village (`home`/`meeting`/`job_site`)
+  de la section ou d'une section adjacente par une face ; hors village, le
+  centre est déplacé vers la section de village la plus proche dans un cube
+  de ±2 sections (`Raid.moveRaidCenterToNearbyVillageSection`), puis, s'il
+  n'est toujours pas dans un village : `LOSS` si des groupes sont apparus,
+  arrêt sinon. `RaidManager::tick_all_in` réindexe le raid si le centre change
+  de chunk. Tuer un villageois ne provoque plus de défaite immédiate.
+- **Câblage** (`app/mobs.rs` `AppRaidWorld`) : `tick_raids` et `start_raid_at`
+  utilisent le monde réel. Écart documenté : seuls les POI chargés de
+  `world.pois` comptent (pas de chargement à la demande ni de BFS > 1 section).
+- **Tests** : `spawn_wave_in_utilise_la_hauteur_du_monde_et_echoue_proprement`,
+  `tick_in_deplace_vers_village_et_perd_hors_village`,
+  `raid_spawn_et_village_suivent_les_poi_et_les_chunks` ; `world::raid` 28
+  verts, filtre `raid` 42 verts, `bad_omen` 5 verts.
+
+### Table d'enchantement : graine joueur persistée, recomptage des bibliothèques et nouvelles offres
+- **`Player.XpSeed`** (`app/containers.rs` `ensure_enchantment_seed`,
+  `container/enchanting.rs` `next_enchantment_seed`) : la table lit désormais la
+  graine persistée du joueur (`worlds.xp_seed`) au lieu d'une graine 0 fixe ;
+  absente ou nulle (Vanilla `Player.readAdditionalSaveData` la retient comme
+  non initialisée), une graine non nulle est dérivée de la graine du monde et
+  de l'XP, mémorisée puis sauvegardée dans `player.json`. Au chargement,
+  `XpSeed == 0` est normalisé en absence.
+- **`EnchantmentMenu.slotsChanged`** (`sync_enchanting_after_action`) : tout
+  changement de l'item ou du lapis dans la table ouverte recompte les
+  bibliothèques autour de la table (le résultat n'est plus figé à
+  l'ouverture) et régénère les offres ; après application d'une offre
+  (`Player.onEnchantmentPerformed`), une nouvelle graine joueur est tirée,
+  persistée et reportée sur la table (au lieu de `graine + 1`).
+- **Tags** (`world/gen/tags.rs`) : `#minecraft:enchantment_power_provider`
+  (bookshelf, chiseled_bookshelf) utilisé par le comptage ; le transmetteur
+  reste `is_air_state` (air, cave_air, void_air).
+- **Écart documenté** : le `RandomSource` du joueur Java n'étant ni persisté ni
+  suivi, les nouveaux tirages sont dérivés de la graine précédente et d'un sel
+  (XP, position de la table) plutôt que non déterministes.
+- **Tests** : `table_enchantement_graine_joueur_recompte_et_change_apres_offre`,
+  `enchantment_power_tags_resolve` ; `app::containers` 101 verts,
+  `container::` 230 verts, `app::session` 39 verts (1 ignoré).
+
+### Moteur : états de blocs lus par boîte en un verrou par chunk (collisions)
+- **`World::fill_states_box`** (`world/world.rs`) : remplit une boîte inclusive
+  d'états de blocs en regroupant par chunk (un seul hachage et un seul verrou
+  par colonne touchée), résultat identique à `get_state_world` y compris
+  chunks absents et `y` hors bornes.
+- **Balayage de collision** (`physics/collision.rs` `sweep_axis_ctx`) : les
+  états de la boîte balayée (marge d'un bloc Vanilla) sont lus dans un tampon
+  de pile (≤ 1024 cellules, fallback voxel par voxel au-delà) ; les formes
+  contextuelles poudreuse et les connexions virtuelles de clôtures/murets/
+  vitres consultent la grille et retombent sur le monde hors grille. Aucun
+  changement de résultat : même marge, même epsilon, même ordre.
+- **Mesure reproductible** (`bench_collision_marche_et_obstacles`, ignoré,
+  même poste) : 200 000 `resolve_collision` 791,83 ms → 528,76 ms
+  (0,0040 → 0,0026 ms/appel, ×1,50), checksum identique `1287151.9`.
+- **Tests** : `fill_states_box_equivaut_get_state_world` (bords de chunk,
+  chunks absents, `y` négatif/≥384), `physics::` 90 verts (1 ignoré).
+
+### Véhicules : wagonnet-fourneau (`MinecartFurnace`) complet
+- **Interaction** (`world/vehicle.rs` `Minecart::furnace_interact`,
+  `app/mobs.rs` `App::interact_nearest_furnace_minecart`, appelée par
+  `app/gameplay.rs` avant la montée des véhicules) : charbon/charbon de bois
+  → `+3600` ticks de carburant si `fuel + 3600 <= 32000`, consommé hors
+  créatif, puis poussée `(xPush, zPush) = wagonnet − joueur` si `fuel > 0` ;
+  une main vide réoriente la poussée sans consommer. Le wagonnet-fourneau ne
+  se monte plus (`MinecartFurnace.interact` ne délègue pas à
+  `super.interact` en 1.20.1) : `board_nearest_vehicle` l'ignore.
+- **Tick et physique** : carburant décroissant de 1/tick, poussée remise à
+  zéro à l'épuisement, `getMaxSpeed` fourneau `4/20` (`3/20` dans l'eau),
+  `applyNaturalSlowdown` fourneau (poussée normalisée ajoutée à
+  `vitesse × 0.8`, `×0.1` dans l'eau, puis friction commune `0.997/0.96` et
+  `×0.95` dans l'eau, sinon `vitesse × 0.98`), réalignement de la poussée sur
+  la direction du mouvement (`moveAlongTrack`), déplacement borné par la
+  vitesse maximale. `VehicleEvent::Smoke` à `(x, y + 0.8, z)` tiré à 1/4
+  (`nextTick(4) == 0`), consommé par `app/frame.rs` en `LARGE_SMOKE`.
+- **Rendu** (`render/entity/vehicle.rs`) : `MinecartRenderData::lit` =
+  `has_fuel()`, `display_state()` applique `lit=true` au fourneau de display,
+  et `append_display_block_state` résout la variante de blockstate
+  (`furnace_on`) au lieu du modèle par défaut.
+- **Tests** : `furnace_interact_ajoute_carburant_et_orientee_poussee`,
+  `furnace_carburant_decremente_poussee_et_fumee`,
+  `furnace_vitesse_max_et_poussee_sur_rail`,
+  `furnace_minecart_interact_et_non_montable`, état `lit` du rendu ;
+  `world::vehicle` 21 verts, `render::entity::vehicle` 16 verts, filtre
+  `vehicle` 42 verts.
+
+### Moteur de rendu : lecture groupée bloc+état+lumière des block entities
+- **`World::block_state_light_world`** (`world/world.rs`) : un seul hachage
+  de chunk et un seul verrou donnent `(bloc, état, lumière)` ; équivalent exact
+  des trois accesseurs séparés (chunk absent et `y` hors bornes → air / 0 /
+  `FULL_SKY`).
+- **Block entities** (`app/frame.rs`) : `build_block_entity_render_data_partial`
+  ne fait plus 3 lectures monde par entrée ; le partenaire de double coffre
+  compare l'id de bloc (plus de `block_name`), la lumière des deux moitiés vient
+  de la lecture groupée. `build_piston_render_data` lit état + lumière du
+  piston/des blocs tirés en une passe, et la boucle des coffres de l'End fait
+  de même. `build_end_portal_render_data` sort immédiatement si
+  `portal_chunks` est vide.
+- **Mesure reproductible** (`bench_block_entity_lookup_groupe`, ignoré) :
+  1024 lectures séparées 0,028 ms vs groupées 0,010 ms (×2,91, même poste).
+- **Tests** : `bloc_etat_lumiere_groupe_equivaut_aux_accesseurs` (6 cas dont
+  hors bornes/absent), `app::frame::tests` 14 verts.
+### Moteur LOD : mémoires des colonnes compacte et éviction en masse
+- **Capacités du `MeshBuilder`** (`world/lod.rs`) : l'indice de réservation
+  passe de `cells × 16` sommets (`cells × 32` indices) à `cells × 4` sommets
+  (`cells × 6` indices), et `finish` appelle `shrink_to_fit` sur les deux
+  `Vec` avant la mise en cache : une colonne plate stride 1 ne retient plus
+  ~98 Kio mais ~0,4 Kio (×~223), une colonne stride 4 ~6 Kio → ~0,4 Kio.
+- **`LodMesh::byte_size`** compte désormais la **capacité** allouée des `Vec`
+  (et non `len`), donc `LodStore` ne sous-estime plus le budget mémoire.
+- **`LodStore::evict_until_fit`** : un seul tri des victimes par `last_used`
+  puis retrait jusqu'à tenir dans le budget, au lieu d'un `min_by_key` sur
+  toute la table par victime (O(n²) lors d'une baisse de budget/du
+  rattrapage).
+- **Tests** : capacité compacte vérifiée dans `maillage_plat_grosseur_et_bornes`,
+  nouveau `eviction_en_masse_garde_les_plus_recentes` (200 colonnes, budget
+  réduit à 10), `lod` 34 verts (5 ignorés) + bench `bench_lod_colonne_terrain`
+  reproductible.
+### Inventaire : malédiction du lien (`ArmorSlot.mayPickup`)
+- **`Container::player_creative`** (`container/mod.rs`, `stations.rs`) :
+  `set_station_creative` mémorise le mode créatif du joueur et
+  `App::install_container` (`app/containers.rs`) le transmet désormais à
+  **toutes** les fenêtres ouvertes (`Container::is_player_creative` =
+  `player_creative || creative.is_some()`).
+- **`cursed_armor_locked`** : une pièce dans un slot d'armure (`Player(36..40)`)
+  non vide portant `binding_curse` est verrouillée en survie, fidèle à
+  `InventoryMenu.ArmorSlot.mayPickup` : refusée au clic (`PICKUP`), au
+  shift-clic (`QUICK_MOVE`), à l'échange hotbar/off-hand (`SWAP`), au jet
+  (`THROW`) et au ramassage double-clic (`PICKUP_ALL`) ; elle reste retirable
+  en créatif.
+- **Tests** : `binding_curse_verrouille_armure_en_survie_seulement` (survie,
+  créatif, objet maudit hors armure), `container::tests` + `ui::container`
+  97 verts, `app::containers` 100 verts.
+### Gameplay : toile d'araignée et Jump Boost sur les dégâts de chute
+- **Toile d'araignée** (`world/block/environment.rs`) : `stuck_multiplier_for_block`
+  renvoie le facteur `WebBlock.entityInside` `(0.25, 0.05, 0.25)` pour toute
+  entité (joueur et mobs via `stuck_multiplier_in_aabb`/`consume_stuck_speed`),
+  au lieu de ne rien faire.
+- **Jump Boost** (`entity/effect.rs`, `entity/health.rs`, `app/gameplay.rs`) :
+  `jump_boost_fall_bonus` (`amplifier + 1`, 0 si absent) est soustrait par
+  `fall_damage_with_jump_boost` = `LivingEntity.calculateFallDamage`
+  `ceil((distance − 3 − boost) × mult)`, y compris sur stalagmite
+  (`stalagmite_fall_damage_with_jump_boost` = `causeFallDamage(distance + 2, 2)`).
+- **Tests** : facteur `cobweb` (entité vivante ou non) dans
+  `facteurs_make_stuck_in_block_vanilla`, barème `fall_damage_with_jump_boost`,
+  et `jump_boost_reduit_les_degats_de_chute` (bloc normal, Jump Boost I/II,
+  stalagmite) ; 18 tests « chute » verts.
+### Entités : persistance native des TNT amorcés
+- **`SavedPrimedTnt`** (`saves.rs`, `entities.json` `primed_tnt`) : position,
+  vélocité, `fuse` et `on_ground` sont sérialisés (`serde(default)`,
+  rétrocompatible avec les anciens `entities.json`), comme
+  `PrimedTnt.addAdditionalSaveData` (`Fuse`) + la base `Entity`
+  (`Pos`/`Motion`/`OnGround`). Le propriétaire n'est pas persisté (`None` au
+  rechargement), fidèle au NBT Vanilla qui n'écrit que `Fuse`.
+- **Registre TNT** (`world/block_entity/tnt.rs`) : `snapshot_primed` /
+  `restore_primed` à côté de `clear_primed` ; `native_entities_snapshot`
+  (`app/mobs.rs`) et `restore_native_entities` les utilisent ;
+  `reset_native_dynamic_state` vide en plus les TNT amorcés et leurs effets
+  en attente pour qu'un changement de monde n'hérite de rien.
+- **Tests** : aller-retour JSON et disque de `primed_tnt` (`saves::tests`,
+  59 verts), snapshot/restauration App avec TNT et propriétaire effacé
+  (`native_dynamic_state_snapshot_restore`), `block_entity::tnt` 15 verts.
+
+### Moteur et pêche : balayage de collision complet et bouchon sur formes réelles
+- **Balayage directionnel + marge Vanilla** (`physics/collision.rs`,
+  `sweep_axis_ctx`) : la requête de boîtes est étendue selon le signe du
+  déplacement puis d'un bloc de chaque côté, comme `BlockCollisions`
+  (`floor(min)-1 .. floor(max)+1`, `BlockCollisions.java:47-51`). Les formes
+  de collision qui dépassent leur cellule (clôture/muret hauts de 1,5 bloc,
+  pointe de stalagmite…) ne sont plus manquées par le balayage.
+- **Bouchon de pêche** (`world/fishing.rs`) : `move_bobber` utilise
+  `sweep_movement` sur l'AABB Vanilla `0,25 × 0,25` (`EntityType.FISHING_BOBBER`)
+  au lieu de l'ancienne boîte pleine approchée par pas de 0,2 ; dalles,
+  escaliers et clôtures sont respectés et les drapeaux `on_ground` /
+  `horizontal_collision` suivent `Entity.move`. `open_water_type_for_block`
+  vérifie désormais la forme de collision vide et l'eau source **ou**
+  waterloggée (`FishingHook.getOpenWaterTypeForBlock`).
+- **Tests** : `collision_formes_fines_cloture_et_dalle` (sommet de clôture à
+  1,5 et dalle à 0,5), `world::fishing` 20 verts, `physics::` 90 verts
+  (1 ignoré), `world::mesher` 77 verts.
+
+### Moteur : teintes de biome en un passage et configuration worldgen sans verrou
+- **`ChunkBiomeTints::resolve`** (`world/mesher/biome_color.rs`) calcule les
+  teintes herbe/feuillage/eau dans un **seul** parcours de la grille
+  `(2r+1)²` (au lieu de trois appels indépendants à `calculate_block_tint`) :
+  chaque biome est lu une fois et les trois canaux RVB sont cumulés, résultat
+  identique bit à bit (division entière Vanilla par `(2r+1)²`). Le mémo de
+  biomes utilise `ChunkHasher` et le générateur `Rc<OverworldGenerator>` est
+  résolu une seule fois par chunk au lieu d'un `world_gen_rc` par échantillon.
+- **Configuration worldgen sans verrou** (`gen/chunk_gen.rs`) :
+  `world_gen_config_for` met en cache par thread le couple
+  `(preset, biome fixe)` et l'invalide par révision atomique à chaque
+  `set_world_preset`/`set_fixed_biome` ; `biome_at_quart_cached` utilise un
+  hachage rapide et un seul emprunt ; `world_gen_rc_dim_with_preset`
+  (`gen/mod.rs`) garde un cache à une entrée du dernier générateur.
+- **Mesure reproductible** (`bench_teintes_froides_16_chunks`, ignorée, même
+  poste) : 16 chunks / 4 096 colonnes, teintes à froid 2,89 → 2,43 ms/chunk
+  (46,22 → 38,94 ms au total, ×1,19).
+- **Tests** : `world::mesher` 77 verts (3 ignorés), presets 4, biome unique 1,
+  goldens 4 (dont isolation des caches par preset/graine).
+
+### Correctifs : test de persistance du creeper allumé
+- `saved_mob_persistance_etendue` (`saves.rs`) marque désormais le creeper
+  `ignited` avant l'aller-retour : `Creeper.readAdditionalSaveData` rétablit
+  `swell_dir = 1` depuis `Fuse` uniquement si `ignited` est vrai (sinon `-1`),
+  ce qui alignait le test sur un état incohérent depuis le portage de
+  l'allumage du creeper.
+
+### Événements de jeu : explosions, consommation, utilisation d'item et équipement (capteurs sculk)
+- **`Explosion.explode`** (`world/block_entity/explosion.rs`) : tout
+  `explode_impl` (TNT, creepers, lits, crânes du Wither, fusées…) émet
+  d'abord `GameEvent::Explode` (fréquence 15) au centre via
+  `game_event::emit`, au lieu de ne jamais alimenter les capteurs sculk / le
+  Warden.
+- **Cycle d'utilisation d'item** (`app/gameplay.rs`) : `try_use_item` et
+  `tick_item_use` deviennent des enveloppes autour de leur logique existante
+  et émettent `ItemInteractStart` quand `use_item` démarre réellement
+  (arc, bouclier, nourriture, arbalète, trident, pinceau…) et
+  `ItemInteractFinish` (fréquence 3) quand une utilisation active s'arrête
+  (fin naturelle, relâchement, changement d'item, pinceau terminé).
+- **Consommation** : `finish_eating` émet `GameEvent::Drink` (fréquence 8)
+  pour les potions bues (`PotionItem.finishUsingItem`) et `GameEvent::Eat`
+  pour les aliments et le miel (`LivingEntity.eat`), avant la fin
+  d'utilisation.
+- **Équipement** : `equip_held_armor` réussi émet `GameEvent::Equip`
+  (fréquence 5) comme `LivingEntity.onEquipItem`.
+- **Contexte** : émission à la position du joueur avec le drapeau accroupi
+  via un verrou non bloquant (`try_lock`) pour ne jamais risquer d'inter-blocage
+  si le monde est déjà verrouillé par l'appelant.
+- **Tests** : `evenements_de_jeu_consommation_et_equipement` (EAT puis
+  ITEM_INTERACT_FINISH dans l'ordre, DRINK sur potion, EQUIP sur casque) et
+  `explosion_emet_game_event_explode` (EXPLODE journalisé au centre, fréquence
+  15) ; 10 tests explosion et tests de consommation verts.
+
+### Moteur : arène GPU unique et multi-draw indirect pour la couche LOD lointaine
+- **Arène LOD partagée** (`render/lod_render.rs`) : `LodArena` (vertex + index
+  uniques, `ArenaAllocator` avec free-list, croissance par doublement avec
+  copie GPU) remplace les deux buffers créés par colonne ; chaque colonne ne
+  conserve que son `LodRange` (`first_index`, `base_vertex`, allocations
+  libérées au déchargement/remplacement) et les téléversements écrivent
+  directement dans l'arène (`queue.write_buffer` à l'offset alloué).
+- **Dessin groupé** (`render/passes.rs`, `render/mod.rs`) : les colonnes
+  visibles sont dessinées sur l'arène unique avec `multi_draw_indexed_indirect`
+  (arguments `index_count, 1, first_index, base_vertex, instance = index
+  d'ordre`) quand `MULTI_DRAW_INDIRECT` + `INDIRECT_FIRST_INSTANCE` sont
+  disponibles, sinon repli `draw_indexed` par colonne sans changement de
+  buffers ; le nombre de draws LOD est exposé (`lod_draw_calls_last_frame`)
+  avec les statistiques d'arène (`lod_arena_stats`). Le nombre de draw calls
+  passe de jusqu'à 8192 à 1 sur GPU compatible, sans changer le rendu.
+- **Tests** : `arguments_indirects_et_ranges_d_arene` (offset → `first_index`/
+  `base_vertex`, colonne vide ignorée, args indirects exacts), 8 tests
+  `render::lod_render` verts.
+
+### Ocelot : particules de confiance (événements 40/41)
+- **`Ocelot.mobInteract`** (`entity/breeding.rs`) : après un poisson cru/cuit
+  consommé, tirage 1/3 → `Trusting=true` + `spawnTrustingParticles(true)`
+  (7 `HEART`, événement 41), sinon `spawnTrustingParticles(false)` (7 `SMOKE`,
+  événement 40) via `Mob::spawn_particle_event` (positions `getRandomX(1)`/
+  `getRandomY()+0,5`/`getRandomZ(1)` et vitesses gaussiennes ×0,02, comme
+  Vanilla) ; l'écart documenté des événements 40/41 est levé.
+- **Tests** : `ocelot_confiance_et_perroquet` (7 cœurs au succès, 7 fumées à
+  l'échec, ocelot toujours sauvage).
+
+### Moteur : palette de chunk à hachage rapide et `from_states` en une passe
+- **Hasher de palette** (`world/chunk.rs`) : `StateHasher` (style FxHash) pour
+  les tables `palette_index` / `palette_index16` (`u16 → u8/u16`), qui
+  utilisaient SipHash à chaque `set_state` ; les 256 entrées de palette sont
+  indexées sans hachage cryptographique.
+- **`set_state` sans `block_of_state` redondant** : `set_at` /
+  `index16_or_insert` renvoient l'ID de bloc depuis `palette_blocks`
+  (calculé une seule fois à l'insertion dans la palette) ; l'ancien état lit
+  `get_block_at` au lieu de `block_of_state(old)`.
+- **`from_states` en une passe** : la palette, `palette_blocks`, les indices
+  et les compteurs `section_non_air` sont construits dans un seul parcours
+  des 98 304 états (au lieu de deux + conversion `HashMap`), avec la table
+  rapide ; comportement identique (palette 8/16 bits, invariant air=0).
+- **Mesure reproductible** (`bench_palette_chunk`, ignorée, même poste) :
+  `from_states` 2,32 → 0,90 ms/chunk (×2,58) ; `set_state` (204 800 éditions)
+  18,6 → 11,8 ns/édition (×1,58), compteur de contrôle identique (4 874 200).
+- **Tests** : `from_states_builds_palette_and_16bit`,
+  `section_videe_retrouve_section_is_empty`, round-trip palette, etc. verts.
+
+### Dragon de l'End : effets client (particules, ailes, rugissements) et sons de boss fidèles
+- **`doClientTick` émulé** (`entity/boss.rs`) : `EnderDragon` suit désormais
+  `flapTime`/`oFlapTime` (`f9 = 0,2 / (vitesse horizontale × 10 + 1) × 2^vy`,
+  +0,1 en phase assise, ×0,5 dans un mur) et émet `isFlapping()` → son
+  d'ailes. `EnderDragon.growlTime` (100, puis `200 + rand(200)`) déclenche le
+  rugissement d'ambiance hors phases assises.
+- **Particules** : `BossEvent::Particle` (`BossParticleKind::DragonBreath` /
+  `Explosion` / `ExplosionEmitter`) ; `DragonLandingPhase.doClientTick` émet
+  8 particules `DRAGON_BREATH` par tick (anneau de 8 directions, gaussiennes
+  `±0,5`, vitesse `-dir×0,08`/`-dir.y×0,3` + vitesse du dragon),
+  `DragonSittingFlamingPhase` 8×6 particules aux ticks pairs `< 10`
+  (vitesses `-dir.xz×0,08×j`, `-dir.y×0,6`).
+- **Mort du dragon** (`tickDeath`) : `EXPLOSION_EMITTER` aux ticks 180..=200
+  avec décalages `(rand−0,5)×8`, `(rand−0,5)×4`, `(rand−0,5)×8` à `y+2`
+  (remplace l'ancien événement d'explosion factice), et montée de 0,1
+  bloc/tick (`move(SELF, (0, 0,1, 0))`). Les tirages visuels utilisent un
+  flux `fx_rng` distinct pour ne pas décaler les décisions de phase.
+- **Sons de boss** (`app/mobs.rs`) : `boss_sound_event` résout les fichiers
+  Vanilla via `audio::mob_event` (`enderdragon` : growl/wings/end ; `wither` :
+  idle/shoot/death) au lieu des replis génériques `MobAmbient`/`MobDeath` ;
+  les particules de boss sont injectées dans le `ParticleSystem`.
+- **Tests** : `dragon_client_effects_particules_et_sons`,
+  `dragon_death_animation_emits_xp_12000` (21 émetteurs, montée de 20 blocs) ;
+  53 tests `entity::boss` verts, 107 tests `app::mobs` verts (1 test
+  villageois connu instable en parallèle, vert seul).
+
+### Moteur : révisions LOD agrégées O(1), cache de balayage et tampons de particules réutilisés
+- **Révision LOD par colonne** (`world/world.rs`) : `World::lod_revisions`
+  maintient la révision agrégée en O(1) à chaque `store_section_mesh`
+  (ajout, remplacement, passage à un mesh vide) et `store_mesh`, et la retire
+  au déchargement. `lod_column_revision` ne relit plus les 24 entrées de
+  `section_mesh_revisions` par colonne à chaque frame.
+- **Mesure reproductible** (`bench_lod_revision_agregee`, ignoré, même poste) :
+  6 500 chunks × 200 passages — ancien parcours 734,76 ms → agrégé 16,79 ms
+  (×43,8), sommes identiques.
+- **Cache de balayage LOD** (`render/lod_render.rs`) : le balayage des chunks
+  chargés (élagage + collecte/tri des candidats) n'est relancé que si le
+  centre, les réglages, le nombre de chunks ou `section_mesh_generation`
+  changent, si des candidats restent en attente (budget) ou tous les 60 frames
+  (rescan de sécurité) ; tampons `doomed_scratch`/`candidates_scratch`
+  réutilisés entre frames. Test `needs_loaded_scan_evite_le_balayage_au_repos`.
+- **Particules** (`render/particles.rs`) : `ParticleRenderer::prepare` réutilise
+  deux tampons d'instances persistants (`normal_scratch`/`item_scratch`) et
+  écrit directement les tranches normales puis éclats d'item dans le buffer
+  GPU (plus de `Vec` temporaires ni de recopie dans un troisième vecteur par
+  frame). Extraction pure `fill_particle_instances` testée sans GPU
+  (`fill_particle_instances_reutilise_les_tampons` : contenus, ordre, alpha,
+  lumière et capacités inchangées après deux passes).
+- **Tests** : `lod_column_revision_agregee_suit_les_meshs_et_le_dechargement`,
+  `needs_loaded_scan_evite_le_balayage_au_repos`,
+  `fill_particle_instances_reutilise_les_tampons` ; 32 tests `lod` ciblés verts.
+
+
+### Entités : explosion complète du creeper et allumage au briquet/charge de feu
+- **Explosion Vanilla** (`entity/mob.rs`, `app/mobs.rs`) : `Creeper.explodeCreeper`
+  publie une `CreeperExplosionRequest` (position + rayon `explosionRadius ×
+  (isPowered ? 2 : 1)`) au lieu de ne blesser que le joueur. `update_mobs`
+  déclenche le moteur `explosion` commun (TNT/boules de feu) : destruction des
+  blocs et butin sous `mobGriefing` (sinon `KEEP`), règle
+  `mobExplosionDropDecay`, dégâts et recul des entités publiées (joueur et
+  autres mobs, avec occlusion `getSeenPercent`), particules et
+  `getIndirectSourceEntity` = creeper pour les TNT en chaîne.
+- **Nuage persistant** : `Creeper.spawnLingeringCloud` — si le creeper porte
+  des effets actifs à l'explosion, un `AreaEffectCloud` (rayon 2,5, rayon par
+  utilisation −0,5, attente 10 ticks, durée `/ 2`, rayon par tick
+  `−rayon / durée`, effets copiés avec leur couleur/visibilité/instantanéité)
+  est poussé dans le registre `entity::boss` et tické par la boucle de jeu.
+- **Allumage** (`Creeper.mobInteract`, `#minecraft:creeper_igniters`) : clic
+  droit au briquet ou à la charge de feu sur un creeper → son d'utilisation,
+  pitch aléatoire Vanilla, `DATA_IS_IGNITED` (`ignited` NBT persisté) ;
+  briquet usé d'un point (pas en créatif), charge de feu consommée. Un creeper
+  allumé force `swellDir = 1` et explose même sans cible à portée.
+- **Tests** : `creeper_meche_1_5s_et_explosion` (requête, rayon, formule,
+  allumage), `creeper_explosion_blocs_degats_butin_et_nuage` (blocs détruits,
+  dégâts joueur, butin, nuage), `creeper_allumage_briquet_et_charge_de_feu` ;
+  13 tests `creeper` ciblés verts.
+
+
+### Moteur : tampons réutilisables du pathfinding A* et requêtes ponctuelles sans allocation
+- **Tampons par thread** (`entity/pathfinding.rs`) : `SearchScratch` conserve
+  entre deux recherches les tables `NodeMap` (`states`, `floors`, `infos`), le
+  tas ouvert (`BinaryHeap`) et le tampon de lissage. Les deux essais partagent
+  toujours les caches de lecture du monde ; le tas est vidé avant chaque
+  tentative (aucune entrée résiduelle d'un appel à l'autre).
+- **Requêtes ponctuelles sans allocation** : `aabb_collides`,
+  `standable_mode`, `floor_node_mode`, `has_support`, `hazard_at`, `water_at`
+  passent par `PathAccess::uncached` (tables vides, aucun `Vec` de 128 entrées
+  par appel), au lieu d'un `PathAccess` complet.
+- **Mesure reproductible** (`pathfinding_bench`, même poste, profil test) :
+  200 recherches sur le banc 0,117 → 0,111 ms/recherche (×1,05) ; les appels
+  ponctuels n'allouent plus. Résultats A* inchangés (nœuds identiques).
+- **Tests** : `recherches_successives_sans_etat_residuel` (mêmes chemins après
+  des recherches successives) ; 18 tests `entity::pathfinding::tests` verts.
+
+### Entités et rendu : particules de repas et d'éternuement du panda (`ITEM`/`SNEEZE`)
+- **`ParticleKind::Sneeze`** (`render/particles.rs`) : `PlayerCloudParticle` /
+  `SneezeProvider` fidèle — frames `sneeze.json` `generic_7 → generic_0`,
+  teinte `(200, 50, 120)`, alpha 0.4, friction 0.96, gravité nulle,
+  durée `max((int)(8/(r·0.8+0.3)) × 2.5, 1)` = 17..65, largeur
+  0.375..0.75 et courbe `clamp(t·32)`.
+- **Panda** (`entity/mob.rs`) : `addEatingParticles` émet 6 éclats `ITEM` de
+  la pile en main à `eatCounter % 5 == 0` (mêmes tirages/rotations
+  `xRot`/`yRot`/`yBodyRot` et vitesse qu'en Java ; `Math.random()` de la
+  composante Y est remplacé par un flux local déterministe, écart documenté) ;
+  `afterSneeze` émet `SNEEZE` devant le panda à `getEyeY − 0.1` avec la
+  vitesse horizontale courante.
+- **Câblage** (`MobParticleKind::Sneeze`/`Item` → `app::mobs`) vers
+  `ParticleSystem::spawn_with_velocity`/`spawn_item_particle`.
+- **Tests** : `particule_eternuement_sneeze_fidele`,
+  `panda_particules_repas_et_eternuement` ; 65 tests particules/pathfinding/panda
+  ciblés verts.
+
+### Correctifs : brûlure `ON_FIRE` hors armure et attentes d'armure des mobs
+- **`DamageKind::OnFire`** (`entity/mob.rs`) : la brûlure continue
+  (`LivingEntity.tick` → `hurt(1.0F, on_fire)`) suit le tag Vanilla
+  `BYPASSES_ARMOR` (`DamageTypes.ON_FIRE`) et ignore désormais l'armure (les
+  dégâts `in_fire`/`lava` restent réduits par l'armure, comme Vanilla).
+- **Tests ajustés** pour l'armure de base Vanilla du Zombie (2 points) :
+  projectiles (flèches, percement, flèche spectrale, flèche trempée, potion
+  instantanée, flèche Flamme), mêlée (attribut `ATTACK_DAMAGE`, balayage,
+  critique et Climbable/passager) et `/damage` — valeurs nettes via
+  `damage_after_armor` ou chiffres documentés.
+
+### Moteur : `EntityView` sans allocation par requête et hachage rapide
+- **Tampon de candidats réutilisé** (`entity/ai/entity_view.rs`) :
+  `for_each_in_aabb` ne crée plus de `Vec` à chaque requête ; un tampon
+  `RefCell<Vec<usize>>` propre à la vue est sorti avant l'itération (appels
+  réentrants sûrs) puis remis en place, sans allocation après la première
+  requête du tick.
+- **Hasher interne** : `ViewHasher` (style FxHash) pour la table
+  `EntityId → indice` (`find`) et la grille spatiale `EntityGrid::cells`,
+  qui utilisaient SipHash. Aucun changement d'ordre (indices triés) ni de
+  sémantique.
+- **Mesure reproductible** (`index_spatial_bench`, ignoré, même poste) :
+  500 requêtes × 50 tours sur 500 mobs — grille 0,229 → 0,117 ms/tour
+  (×1,96), `find` 0,007 → 0,002 ms/tour (×3,5) ; balayage linéaire de
+  référence ~0,7 ms/tour (grille ×5,8).
+- **Tests** : `requetes_spatiales_reentrantes_et_tampon_reutilise` (ordre,
+  réutilisation du tampon, requête imbriquée, plage non finie) ;
+  `index_spatial_equivalent_au_balayage_complet` reste vert.
+
+### Entités et moteur : Shulker complet (état, armure, persistance, variante)
+- **État** (`entity/mob.rs`) : `ShulkerState.color` (`Option<SheepColor>`
+  pour `DATA_COLOR_ID`), AABB dynamique `makeBoundingBox` étirée le long de
+  `opposite(attachFace)` par `getPhysicalPeek(currentPeekAmount)` (1×1 fermé,
+  jusqu'à 2 blocs ouvert), œil à 0,5 (`getStandingEyeHeight`), poussée
+  `onPeekAmountChange` exposée par `ShulkerPushEvent`/`take_shulker_push`
+  (tranche balayée `getProgressDeltaAabb`, delta `step × f2`, appliquée aux
+  mobs et au joueur par `app::mobs` — écart : déplacement direct sans
+  balayage de collision), et `GameEvent::CONTAINER_OPEN`/`CONTAINER_CLOSE`
+  (changement de pic) / `TELEPORT` (téléportation) émis effectivement.
+- **Armure couverte** : modificateur permanent `Covered armor bonus` (+20
+  `ARMOR`, UUID Vanilla `7E0292F2-9434-48D5-A29F-9583AF7DF27F`) présent
+  fermé et retiré ouvert (`sync_shulker_covered_armor`) ; `Mob::armor_defense`
+  additionne désormais l'attribut `ARMOR` (base d'espèce, modificateurs dont
+  `/attribute`) aux pièces portées, et `effective_attribute` les reflète.
+  Corollaire fidèle : le Zombie de base a 2 points d'armure Vanilla
+  (`Zombie.createAttributes`), ce qui ajuste ses dégâts nets (feu, lave,
+  projectiles) dans les tests concernés.
+- **Variante et rendu** (`render/entity/variants.rs`) : `EntityVariant::Shulker
+  { color }` résout `textures/entity/shulker/shulker[_<couleur>].png` (17
+  textures) ; `Mob::render_visuals` expose la couleur ; le clone de
+  `hitByShulkerBullet` recopie la variante (`setVariant(getVariant())`).
+- **Persistance** (`saves.rs`) : `SavedShulker { attach_face, raw_peek, color }`
+  dans `SavedMob` (JSON natif) ; resynchronisation de l'armure couverte au
+  chargement.
+- **Import/export Java** (`world/java_entity.rs`) : `AttachFace`, `Peek` et
+  `Color` (byte 16 = incolore) relus et réécrits, avec armure couverte
+  resynchronisée.
+- **Tests** : `shulker_aabb_peek_armure_et_poussee`,
+  `shulker_persiste_face_peek_couleur_et_armure`,
+  `shulker_java_import_export_champs`, `variantes_shulker_textures` ;
+  mises à jour des attentes d'armure des mobs et de la poussée de clone.
+
+### IA : `LookAtPlayerGoal<Mob>` (`Goal::LookAtMob`)
+- **But** (`entity/ai/mod.rs`, `entity/ai/tables.rs`, `entity/mob.rs`) :
+  `Goal::LookAtMob` ajouté à la priorité 10 des tables `Ravager`,
+  `Vindicator`, `Pillager`, `Evoker`, `Illusioner`, `Vex` et
+  `WanderingTrader` (drapeau LOOK, cadence réduite). `canUse` tire
+  `nextFloat() < 0.02` puis choisit le mob vivant le plus proche (hors soi,
+  `Mob.class`) dans la boîte gonflée `(portée, 3, portée)` via
+  `TargetingConditions::forNonCombat().range(portée)` (ligne de vue et
+  visibilité comprises), mesuré depuis les yeux ; `canContinueToUse` exige
+  cible vivante, `d² ≤ portée²`, `lookTime > 0` ; `start` arme
+  `reducedTickDelay(40 + rand(40))` = 20..39 ; `tick` mémorise la position
+  des yeux `getEyeY()` et décrémente `lookTime` ; `stop` efface cible et
+  compteur ; `update_head` vise cette position des yeux (prise en compte
+  dans l'ordre de priorité du regard).
+- **Portées** (`entity/ai/behaviors.rs`) : `look_at_mob_range` = 15 pour le
+  Pillager (`Pillager.java:72`), 8 pour les six autres (`Vex.java:95`,
+  `Vindicator.java:75`, `Evoker.java:60`, `Ravager.java:71`,
+  `Illusioner.java:70`, `WanderingTrader.java:79`).
+- **Tests** : `regard_vers_le_mob_le_plus_proche_et_probabilite_0_02`
+  (probabilité, choix du plus proche, `start`/`tick`/`stop`, portée,
+  position des yeux), `regard_vers_mob_actif_apres_tick_du_selecteur`
+  (démarrage réel via `tick_ctx_with_view`) ; `flags_et_requires_every_tick_vanilla`
+  et priorités Vex mis à jour.
+
+### Moteur : index `by_kind` du registre des block entities
+- **Registre** (`world/block_entity/mod.rs`) : `Registry::by_kind`
+  (`BlockEntityKind → HashSet<Pos>`, type rendu `Hash`) maintenu par
+  `insert`/`remove`/`clear` (y compris remplacement d'une position par un
+  autre type). `positions_of` (appelé plusieurs fois par tick par les
+  conteneurs, particules, villageois, sculk…) et `forget_kind` ne parcourent
+  plus tout le registre (des milliers de panneaux sans tick).
+- **Tick** (`tick_filtered`) : ne sélectionne plus les block entities d'un
+  type donné et les conteneurs voisins d'un hopper qu'à travers l'index
+  (`block_entity_needs_tick` / `is_hopper_container_kind`), sans balayage
+  complet des panneaux/bannières/crânes.
+- **Mesure reproductible** (`bench_positions_of_registre`, ignoré) : 2 000
+  panneaux + 40 coffres, 2 000 appels `positions_of(Chest)`/`Sign)` —
+  0,006 ms/appel avant, 0,001 ms/appel après (×6) sur ce poste ;
+  `bench_tick_registre_signes` reste à ~0,02 ms/tick.
+- **Tests** : `index_par_type_coherent_apres_mutations` (remplacement de
+  type, `forget`, `forget_kind`, `clear_registry`) ; les 40 tests
+  `world::block_entity::tests` restent verts.
+
+### IA : caravane de lamas (`LlamaFollowCaravanGoal`)
+- **But** (`entity/ai/mod.rs`, `entity/ai/tables.rs`, `entity/mob.rs`) :
+  `Goal::LlamaFollowCaravan` ajouté à la priorité 2 des tables `Llama` et
+  `TraderLlama` (drapeau MOVE, cadence réduite comme Java). Un lama non
+  attaché et hors caravane cherche dans la boîte gonflée `(9, 4, 9)` la tête
+  de caravane la plus proche sans queue (`inCaravan && !hasCaravanTail`),
+  sinon un lama attaché sans queue (`isLeashed && !hasCaravanTail`), avec la
+  règle de distance `d² < 4` et `firstIsLeashed` (profondeur 8) ; il rejoint
+  la tête (`joinCaravan`) puis la suit à `max(distance − 2, 0)` blocs, accélère
+  de ×1,2 au-delà de 26 blocs (jusqu'à 3,0, compteur
+  `reducedTickDelay(40)` = 20) et abandonne quand la tête meurt, perd la
+  laisse ou reste trop loin (`stop` remet la vitesse à 2,1 et quitte la
+  caravane).
+- **Vue d'entités** (`entity/ai/entity_view.rs`) : `EntitySnapshot` porte
+  `leashed`, `caravan_head` et `has_caravan_tail` (ce dernier dérivé à la
+  capture `EntityView::capture` des relations montantes) ; snapshots de test
+  mis à jour. Écart documenté : la queue est dérivée des têtes à la capture
+  suivante (deux lamas qui rejoignent la même tête dans le même tick voient
+  le snapshot de début de tick).
+- **Tests** : `caravane_de_lamas_rejoint_la_tete_attachee_et_forme_une_chaine`,
+  `caravane_de_lamas_continuation_acceleration_et_arret`,
+  `caravane_de_lamas_suit_la_tete_en_marchant` ;
+  `flags_et_requires_every_tick_vanilla` et `priorites_vanilla_par_mob` mis à
+  jour pour la priorité 2.
+
+### IA : `VexCopyOwnerTargetGoal` et propriétaire des Vex invoqués
+- **Propriétaire** (`entity/mob.rs` `VexState::owner`, `app/mobs.rs`) :
+  l'Évocateur transmet son uid stable (`Mob::uid`) aux Vex qu'il invoque
+  (`EvokerSummonSpellGoal.performSpellCasting` → `Vex.setOwner`).
+- **But de ciblage** (`entity/ai/targeting.rs`, `entity/mob.rs`,
+  `entity/ai/tables.rs`) : `TargetGoalKind::VexCopyOwnerTarget` à la priorité
+  2 de `T_VEX`, entre `HurtByTargetGoal` et `Nearest<Player>(true)`. Le Vex
+  copie la cible de son propriétaire lorsque
+  `TargetingConditions.forNonCombat().ignoreLineOfSight().ignoreInvisibilityTesting()`
+  et `canAttack` la valident ; il la poursuit dans `FOLLOW_RANGE` et la
+  perd avec la cible de l'Évocateur.
+- **Tests** : `vex_recopie_la_cible_de_son_evocateur` (copie puis absence de
+  cible propriétaire).
+
+### Moteur et IA : poudreuse contextuelle et `ClimbOnTopOfPowderSnowGoal`
+- **Collision contextuelle de la poudreuse** (`physics/collision.rs`) :
+  `EntityCollisionContext` (`fall_distance`, `walk_on_powder_snow`,
+  `descending`, `entity_bottom`) et `block_collision_boxes_for_state_at_ctx` /
+  `sweep_axis_ctx` / `sweep_movement_ctx` / `resolve_collision_ctx`
+  reproduisent `PowderSnowBlock.getCollisionShape` 1.20.1 : forme vide par
+  défaut, boîte `0..0,9` si `fallDistance > 2,5`, forme pleine si l'entité
+  peut marcher sur la poudreuse (`#powder_snow_walkable_mobs` ou bottes en
+  cuir), est au-dessus du bloc (`entityBottom > y + 1 − 1e-5`, comparaison
+  f64 comme Vanilla) et ne descend pas (accroupie). Les balayages sans
+  contexte conservent la forme stockée.
+- **Joueur** (`physics/player.rs`, `app/gameplay.rs`) : champ
+  `wear_leather_boots` (bottes en cuir aux pieds, renseigné depuis
+  l'inventaire) ; avec bottes le joueur marche sur la poudreuse, sans bottes
+  ou accroupi il s'y enfonce. Escalade `handleRelativeFrictionAndCalculateMovement`
+  (vitesse verticale 0,2 en collision horizontale ou saut avec les pieds dans
+  la poudreuse).
+- **Mobs** (`entity/mob.rs`) : `can_walk_on_powder_snow` (lapin, endermite,
+  silverfish, renard ou bottes en cuir), `was_in_powder_snow` (mise à jour
+  `Entity.baseTick`), drapeau `jumping` du tick et escalade à 0,2 avec
+  collision contextuelle dans `move_and_collide` / `try_step_up`.
+- **But** (`entity/ai/mod.rs`, `entity/ai/tables.rs`, `entity/mob.rs`) :
+  `Goal::ClimbOnTopOfPowderSnow` (drapeau JUMP, tick chaque tick) ajouté aux
+  tables du renard (0), du lapin (1), de l'endermite (1) et du silverfish (1) :
+  si le mob était/est dans la poudreuse et que le bloc au-dessus est de la
+  poudreuse ou a une collision vide, il saute chaque tick.
+- **Tests** : `poudreuse_collision_contextuelle`,
+  `bottes_en_cuir_marchent_sur_la_poudreuse`,
+  `escalade_poudreuse_des_mobs_marcheurs`.
+
+### Moteur : random ticks bornés au carré de simulation et streaming sans balayage global
+- **Random ticks** (`world/tick.rs::random_tick_pass`) : avec un centre de
+  simulation connu (jeu normal), la liste des clés est générée directement en
+  parcourant le carré `(2·simulation_distance+1)²` dans l'ordre `(cx, cz)` —
+  identique au tri de `ChunkKey` — au lieu de collecter, trier puis parcourir
+  **tous** les chunks chargés (distance de rendu) à chaque tick. Les clés
+  absentes restent ignorées par `chunks.get` ; les tirages RNG et les compteurs
+  `random_tick_samples` sont inchangés (hors simulation : même chemin trié
+  qu'avant, `crop_only` également).
+- **Streaming** (`world/world.rs::has_pending_streaming`) : un seul parcours
+  du carré de streaming (`render_distance + marge`) vérifie à la fois les
+  chunks manquants et les chunks chargés sans mesh dans la distance de rendu ;
+  le second balayage `chunks.keys()` O(N) à chaque frame du fast path
+  disparaît.
+- **Mesure reproductible** (`bench_collecte_cles_random_ticks`, ignoré) :
+  4 225 chunks chargés, distance de simulation 8, 200 itérations —
+  ancienne collecte+tri 0,0621 ms/tick (4 225 clés) contre 0,0003 ms/tick
+  (289 clés) sur ce poste.
+- **Tests** : `random_ticks_bornees_par_le_rayon_de_simulation`,
+  `pre_filtre_palette_random_ticks_equivalents_et_plus_rapide`,
+  `retain_pass_equivalence` (inchangés, verts).
+
+### Sculk : garde `hasNearbyWarden` et advancement « It Spreads »
+- **Hurleur sculk** (`world/block_entity/sculk_shrieker.rs`) :
+  `has_nearby_warden` (`WardenSpawnTracker.hasNearbyWarden`) teste les boîtes
+  des Wardens vivants (`World::warden_boxes`, cube de 48 blocs centré sur le
+  bloc, soit ±24) ; `try_to_warn` renvoie faux quand un Warden est à portée,
+  donc ni incrément de `warning_level` ni hurlement (`tryShriek`), comme
+  Vanilla. L'app publie `world.warden_boxes` depuis `App::mobs` (Wardens
+  vivants, AABB réelle) juste avant `world.tick()` (`app/frame.rs`).
+- **Advancement « It Spreads »** (`world/game_event.rs`,
+  `world/block_entity/sculk_catalyst.rs`, `app/mobs.rs`) :
+  `EmitOutcome::catalyst_bloom` porte la position du catalyseur qui a reçu
+  `ENTITY_DIE` et fleuri ; à la mort d'un mob tué par le joueur
+  (`Mob::hurt_by_player`, approximation de `getLastHurtByMob() instanceof
+  ServerPlayer`), l'app construit l'instantané complet de la victime et une
+  source `minecraft:player_attack` puis déclenche
+  `advancement_kill_mob_near_sculk_catalyst` — l'advancement
+  `adventure/kill_mob_near_sculk_catalyst` est désormais atteignable.
+- **Tests** : `nearby_warden_blocks_warning_increase` (AABB à 24 blocs
+  bloque, 25 blocs laisse passer), `mort_pres_d_un_catalyseur_declenche_it_spreads`
+  (avec et sans crédit joueur).
+- **Écarts restants** : `World` ne porte toujours pas les entités ; la
+  publication de `warden_boxes` se fait dans la boucle de frame, pas dans un
+  `ServerLevel` unifié ; la source de dégâts exacte (`lastDamageSource`,
+  flèche, etc.) reste approximée en `player_attack`.
+
+### Blocs : `BlockEntityTag.Lock` des conteneurs appliqué à la pose
+- **`place_block`** (`app/gameplay.rs`) : après `register_placed_block_entity`,
+  si le bloc posé est un conteneur à `LockCode` (`BaseContainerBlockEntity`
+  — coffre, coffre piégé, tonneau, hopper, fourneau/fumoir/haut fourneau,
+  distributeur/goutteur -, alambic et balise `BeaconBlockEntity`), la clé
+  `ItemMeta::lock` (`BlockEntityTag.Lock` de la pile tenue) est enregistrée
+  dans la table latérale (`store_lock_key`) ; une pile sans verrou efface un
+  éventuel verrou résiduel. La boîte de shulker reste gérée par son propre
+  état (`ShulkerBoxState.lock`).
+- **`world::block_entity::is_lockable_container_block`** : liste exacte des
+  blocs concernés (le bibliothèque sculptée n'a pas de `LockCode` en 1.20.1).
+- **Comportement** : `/give chest{BlockEntityTag:{Lock:"clef"}}` posé produit
+  un coffre verrouillé : sans clé ou avec un autre nom d'item, l'ouverture est
+  refusée ; avec un item nommé « clef » en main, elle passe
+  (`can_unlock_at`) ; spectateur toujours autorisé.
+- **Tests** : `pose_conteneur_applique_le_verrou_de_l_item` (les 11 blocs
+  concernés : pose, verrou présent, refus sans clé/autre clé, ouverture avec
+  la clé, spectateur).
+- **Écarts restants** : à la casse, les conteneurs autres que la boîte de
+  shulker ne transportent toujours pas `BlockEntityTag` dans l'item
+  (Vanilla `BlockEntity.saveToItem` ne le fait pas pour eux ; seuls les
+  champs que le jeu écrit explicitement sont concernés). `CustomName` de
+  `BlockEntityTag` n'est toujours pas distingué de `display.Name` dans
+  `ItemMeta`.
+
+### Moteur : sections vidées retirées de `section_non_air` (compteur exact par section)
+- **`Chunk`** (`world/chunk.rs`) : nouveau compteur `section_non_air_counts`
+  (`[u16; 32]`) maintenu en O(1) par `set_state` (initialisé dans
+  `from_states`) ; quand le dernier bloc non-air d'une section 16³ est
+  remplacé par de l'air, le bit correspondant de `section_non_air` est effacé.
+  Avant, le bit restait à 1 à vie : la section était re-maillée par
+  `World::mark_chunk_sections_dirty`, scannée par la LOD
+  (`sample_cell`) et `highest_non_air_y` parcourait 16 blocs d'air
+  supplémentaires par colonne.
+- **Tests** : `section_videe_retrouve_section_is_empty` (section 5 vidée après
+  pose/retrait, section 4 à deux blocs, `from_states` puis retrait).
+
+### Boîtes de shulker : `BlockEntityTag.Lock` transporté par l'item (`ItemMeta::lock`)
+- **`ItemMeta`** (`minecraft_data/item_meta.rs`) : nouveau champ `lock`
+  (`Option<String>`) lu depuis `BlockEntityTag.Lock` (`LockCode.fromTag`, clé
+  vide ignorée = `NO_LOCK`), réécrit par `to_nbt`/`write_to_nbt` (avec `id`
+  `minecraft:shulker_box` s'il ne reste que le verrou) et comparé par
+  `is_empty`.
+- **Boîte de shulker** (`world/block_entity/shulker_box.rs`) :
+  `item_meta_from_state` (casse) recopie `state.lock` dans l'item ;
+  `apply_item_meta_to_state` (pose, distributeur) restaure le verrou depuis
+  l'item — un item `/give` avec `BlockEntityTag:{Lock:"…"}` verrouille donc la
+  boîte posée, et une boîte verrouillée cassée puis reposée garde son cadenas.
+- **Meule** (`container/grindstone.rs`) : `lock` conservé comme les autres
+  champs non-enchantement.
+- **Persistance** : `item_meta` voyage dans le NBT complet de `SavedItemMeta`
+  et dans l'export Java `BlockEntityTag.Lock` (aller-retour).
+- **Tests** : `lock_transporte_par_l_item_shulker` (casse → item → pose, NBT
+  aller-retour, effacement de la clé, clé vide = `NO_LOCK`).
+- **Écarts restants** : `BlockEntityTag.Lock` des autres conteneurs (coffre,
+  tonneau, entonnoir, fourneau, distributeur) n'est toujours pas appliqué à la
+  pose : seul le bloc `shulker_box` consomme les champs `BlockEntityTag` de
+  l'item.
+
+### Advancements : récompenses `AdvancementRewards.grant` (XP, butin, recettes, fonction)
+- **XP** (`app/gameplay.rs`) : un advancement nouvellement obtenu (déclencheur,
+  scan d'inventaire, `/advancement grant`) verse `rewards.experience` via
+  `Experience::add_points` (`Player.giveExperiencePoints`) et joue
+  `entity.player.levelup` quand un palier de 5 niveaux est franchi — une seule
+  fois (rejouer le déclencheur ou re-granter ne redonne rien).
+- **Butin** : tables `rewards.loot` tirées avec `LootContext::bare()` et
+  `with_meta_functions()`, ajoutées à l'inventaire avec leur `ItemMeta`
+  (surplus jeté via `drop_stack_with_meta`) et son `entity.item.pickup`
+  (volume 0,2, pitch Vanilla) si au moins une pile est rangée.
+- **Recettes** : `awardRecipesByKey` → `recipe_book::learn` puis
+  `recipe_unlocked` pour chaque recette nouvellement débloquée.
+- **Fonction** : `rewards.function` planifiée dans `World::data_packs`
+  (`schedule_function`) ; si le mutex du monde était déjà tenu par l'appelant,
+  la fonction est conservée dans `App::pending_advancement_functions` et
+  planifiée par `flush_pending_advancement_functions` (appelé en tête de
+  `run_pending_world_commands`).
+- **Tests** : `advancement_recompense_xp_du_declencheur`,
+  `advancement_recompense_recette_debloquee`,
+  `advancement_recompense_fonction_differee`.
+- **Écarts documentés** : `giveExperiencePoints` n'appelle pas Mending (comme
+  Vanilla, qui ne le fait qu'au ramassage d'une orbe) ; le surplus de butin
+  garde le délai de ramassage moteur au lieu d'être marqué sans délai et ciblé
+  sur le joueur ; une fonction récompense s'exécute au tick suivant (file des
+  data packs) au lieu d'immédiatement.
+
+### Moteur : index des chunks à portail/passerelle de l'End (rendu sans scan verrouillé)
+- **Index maintenu** (`world/world.rs`) : `World::portal_chunks` recense les
+  chunks dont la palette contient un `end_portal` ou `end_gateway`, mis à jour
+  à l'insertion des chunks (génération, chargement Java, asynchrone,
+  dimensions custom), au déchargement, et sur les éditions de ces blocs dans
+  `set_state_world_no_update` (vérification exacte des voxels pour retirer la
+  clé quand le dernier portail/passerelle disparaît, la palette pouvant
+  retenir un état inutilisé).
+- **Rendu** (`app/frame.rs`) : `build_end_portal_render_data` ne verrouille
+  plus tous les chunks chargés à chaque frame (2 extractions de palette par
+  chunk) mais seule la liste triée de `portal_chunks`.
+- **Mesure reproductible** (`bench_end_portal_render_data`, ignoré) : sur
+  3 025 chunks sans portail, ancien balayage ≈ 0,042 ms/frame (verrous de
+  tous les chunks) contre ≈ 0,000 ms avec l'index.
+- **Tests** : `rendu_des_portails_end_utilise_l_index_des_chunks` (pose/retrait
+  de portail et de passerelle, portails multiples dans un même chunk, données
+  de rendu émises pour les seuls chunks concernés).
+
+### Gameplay : œufs de tortue écrasés par les mobs et frai détruit par les blocs tombants
+- **Œufs de tortue (`TurtleEggBlock.stepOn`/`fallOn`)** (`entity/mob.rs`,
+  `entity/registry.rs`, `app/mobs.rs`) : `Mob::move_and_collide` émet vers
+  `pending_turtle_egg_breaks` les demandes d'écrasement comme `Entity.move`
+  (`getOnPosLegacy` = `y − 0,2` : `fallOn` d'abord si `fallDistance > 0` hors
+  `Zombie` et sous-classes — `Zombie`, `Drowned`, `Husk`, `ZombieVillager`,
+  `ZombifiedPiglin` via `MobKind::is_zombie` — puis `stepOn` au sol). L'app
+  les consomme avec le PRNG du monde (`World::random_tick_rng`) et les
+  règles Vanilla : 1/3 en chute, 1/100 en marche, `mobGriefing` requis pour
+  les mobs, tortue et chauve-souris exemptées (`canDestroyEgg`), chunk
+  re-maillé et son `entity.turtle.egg_break` émis par `decrease_eggs`.
+- **Frai de grenouille (`FrogspawnBlock.entityInside`)** (`world/block/frogspawn.rs`,
+  `app/gameplay.rs`) : nouveau `entity_inside_falling_block` appelé par
+  `update_falling_blocks` pour chaque bloc tombant non retiré ; toute cellule
+  de frai croisée par son AABB est détruite (`destroyBlock(pos, false)` : air
+  sans têtards, son `block.frogspawn.break`, pitch `0,8 + rand × 0,4`), avec
+  re-maillage du chunk.
+- **Tests** : `mobs_demandent_ecrasement_des_oeufs_de_tortue` (demandes
+  chute+marche, exemption zombie, marche seule sans chute),
+  `un_mob_ecrase_un_oeuf_de_tortue_selon_mob_griefing` (intégration app avec
+  et sans `mobGriefing`), `bloc_tombant_detruit_le_frai_dans_son_aabb` et
+  `bloc_tombant_detruit_le_frai_de_grenouille` (chute réelle du sable).
+
+### Entités : dégâts des mobs fidèles à `LivingEntity` — invulnérabilité, blocs traversés et gel
+- **Fenêtre d'invulnérabilité** (`entity/mob.rs`) : `Mob` porte `invulnerable_time`
+  et `last_hurt` (constante `INVULNERABLE_TIME = 20`). `hurt_kind_sourced`
+  reproduit `LivingEntity.hurt` (1.20.1, l. 1077-1091) : tant que
+  `invulnerable_time > 10`, un coup brut `<= last_hurt` est ignoré ; un coup
+  plus fort n'inflige que la différence, sans relancer `hurt_time`/le flash ;
+  sinon le coup est complet (`last_hurt` posé, `invulnerable_time = 20`,
+  `hurt_time = HURT_DURATION`). Décrément de 1/tick dans `baseTick` (tick
+  normal et `tick_rider`). Les dégâts continus (feu, lave, eau, cactus, magma,
+  poison…) sont désormais bornés à un coup toutes les 10 ticks comme Vanilla
+  au lieu de s'empiler chaque tick ; les dégâts instantanés dans la même
+  fenêtre (flèche + Harming) ne dépassent plus le brut le plus fort.
+- **Blocs traversés côté mobs** (`entity/mob.rs`) : `refresh_inside_blocks`
+  applique `CactusBlock.entityInside` (1,0 dégât `cactus` au contact de la
+  cellule), `SweetBerryBushBlock.entityInside` (`AGE > 0`, déplacement
+  horizontal ≥ 0,003 depuis `prev_position`, renard/abeille exemptés) et
+  `MagmaBlock.stepOn` (1,0 `hot_floor` au sol via `getOnPosLegacy` `y − 0,2`,
+  sauté par l'immunité au feu, la Résistance au feu et Frost Walker).
+- **Gel** (`entity/mob.rs`, constante `entity::breath`) : `ticks_frozen`
+  (0..=140), `can_freeze` (`#freeze_immune_entity_types` : Stray, Polar Bear,
+  Snow Golem, Wither ; armure `#freeze_immune_wearables` en cuir, y compris
+  l'armure de cheval), +1/tick dans la poudreuse, −2/tick dehors, dégât
+  `freeze` 1,0 tous les 40 ticks une fois entièrement gelé (source `Water`,
+  sans armure, EPF conservés) et ralentissement `−0,05 × percentFrozen` sur
+  `MOVEMENT_SPEED` (`tryAddFrost`, lu par `Mob::movement_speed`).
+- **Tests** (`entity/mob.rs`, `entity/projectile.rs`, `app/gameplay.rs`,
+  `command/commands.rs`) : nouveau `fenetre_invulnerabilite_et_coup_plus_fort`,
+  `degats_environnementaux_des_mobs_cactus_baies_magma`,
+  `gel_des_mobs_poudreuse_ralentissement_et_immunites` ; tests existants
+  ajustés pour tenir compte de la fenêtre (flèche enflammée : 4 brûlures
+  restantes, Harming en fenêtre = différence, coups successifs hors fenêtre).
+- **Écarts documentés** : `TicksFrozen` n'est pas encore persisté/importé ;
+  la latence d'un tick du gel en poudreuse (`isInPowderSnow` du `move`
+  précédent) et le modificateur de gel appliqué dès `ticks_frozen > 0` sans
+  vérifier le bloc sous les pieds (Vanilla l'omet si le bloc est de l'air) ;
+  `DamageKind` ne distingue toujours pas les tags `IS_FIRE`/`IS_FREEZING`/
+  `hot_floor` (garde-feu explicites sur le feu, magma et le gel) ; les
+  `BYPASSES_COOLDOWN` (`out_of_world`/`generic_kill`) ne sont pas modélisés.
+
+### Entités : renard complet — buts (`Fox.java`), confiance, variante biome et ramassage
+- **Buts** (`entity/ai/mod.rs`, `entity/ai/tables.rs`, `entity/mob.rs`) : port des
+  classes internes de `Fox.java` (1.20.1) dans le sélecteur moteur —
+  `FoxFaceplant` 1 (20 ticks, LOOK|JUMP|MOVE), `FoxStalkPrey` 5 (approche
+  discrète > 6 blocs puis accroupi/intéressé, MOVE|LOOK), `FoxPounce` 6
+  (`JumpGoal` MOVE|JUMP, non interruptible : impulsion `(dir × 0,8, 0,9)`,
+  morsure à 2 blocs, faceplant dans la neige, `Fox.isPathClear` 6×3 blocs),
+  `FoxSleep` 7 (de jour, abri `hasShelter`, aucun menaçant, compte à rebours
+  `reducedTickDelay(140)`), `FoxSeekShelter` 6 (orage ou soleil hors village,
+  intervalle `reducedTickDelay(100)`, `getHidePos`), `FoxEatBerries` 10
+  (`MoveToBlockGoal` 1,2 / portée 12 / verticale 1 / distance acceptée 2 /
+  `tryTicks % 100`, attente 40 ticks : `sweet_berry_bush` âge ≥ 2 → âge 1 avec
+  butin `1 + rand(2) + (âge == 3)`, `CaveVines` baies lumineuses) et
+  `FoxPerchAndSearch` 13 (assis, 2..=4 regards `80 + rand(20)`).
+- **Comportements existants ajustés** : `FoxFloatGoal.start`/`FoxBreedGoal`
+  remettent les états à faux, `FoxPanicGoal`/`FoxMeleeAttackGoal`/
+  `FoxLookAtPlayerGoal`/`FoxFollowParentGoal`/`FoxAvoidEntityGoal` respectent
+  défense, confiance, sommeil/accroupissement/faceplant ; `Fox.aiStep` corrige
+  la remise à zéro (sans cible, pas quand une cible existe), le réveil
+  (eau/cible/orage), les particules `levelEvent(2001)` de faceplant et le son
+  `entity.fox.aggro` 5 % en défense ; `ticksSinceEaten` et `finishUsingItem`
+  (aliments 600 ticks, reste `bowl`/`glass_bottle`).
+- **Confiance et variantes** : `Fox.Trusted` (deux UUID, NBT Java `Trusted`
+  IntArray lu/écrit, `fox_trusted` local persisté), ajout des UUID des parents
+  reproducteurs au renardeau (`FoxBreedGoal.breed`), tirage `Fox.Type.byBiome`
+  au spawn naturel (`spawns_snow_foxes` : 10 biomes neige → `snow`), table de
+  ciblage par variante (`DefendTrustedTargetGoal` 3 via `owner_last_hurt_by`
+  miroité par l'app, poules/lapins 4 ou 6, tortueau `BABY_ON_LAND`, poissons
+  d'école 6 ou 4 selon rouge/neige) et reconstruction du `targetSelector`
+  après import/naissance.
+- **App** (`app/mobs.rs`) : `fox_pickup_items` (`Fox.pickUpItem`/`canHoldItem`/
+  `spitOutItem` : main vide ou aliment après `ticksSinceEaten > 0`, surplus
+  relâché, ancien objet recraché `entity.fox.spit` avec délai 40, main
+  garantie au drop) ; sons d'ambiance `entity.fox.sleep`/`fox.screech`
+  (volume 2,0, 1/10 la nuit sans joueur à ≤ 16 blocs)/`fox.ambient`.
+- **Écarts documentés** : `ClimbOnTopOfPowderSnowGoal`,
+  `FoxStrollThroughVillageGoal` et `FoxSearchForItemsGoal` (recherche d'items
+  au sol gérée côté app sans but dédié) non portés ; `FoxPounceGoal.tick` ne
+  maintient pas `xRot` séparé du lacet ; `FoxBehaviorGoal.alertable` approxime
+  les entités via `EntityView` et la confiance ne modélise que le joueur local
+  (UUID distants conservés en NBT) ; `isVillage` de `SeekShelterGoal` approxime
+  par les POI de village à ±31 blocs ; `Fox.Breed` ne remet les états du
+  partenaire à faux que via `assign_mates` ; particules d'item `handleEntityEvent(45)`
+  non émises.
+- **Tests** : 6 tests `entity::mob` (`renard_table_de_buts_metadonnees_et_cibles_par_variante`,
+  `renard_confiance_nbt_et_reproduction`,
+  `renard_dort_de_jour_sous_abri_et_se_reveille`,
+  `renard_croule_et_plonge_sur_la_proie`,
+  `renard_cueille_les_baies_sucrees`,
+  `renard_evite_le_joueur_seulement_sans_confiance_et_mange_en_main`),
+  `entity::spawn::tests::variante_renard_par_biome` et
+  `app::mobs::tests::renard_ramasse_item_surplus_et_recrache_l_ancien` ;
+  suites `entity::mob::tests` (234), `entity::spawn`, `entity::ai`,
+  `entity::breeding`, `world::java_entity`, `app::mobs` vertes (1 échec
+  transitoire connu `villageois_ramassage_et_trade_with_villager_dans_update_mobs`,
+  vert en repasse isolée).
+
+### Gameplay et moteur : apparition naturelle éclairée par la lumière réelle du monde
+- **Lumière de spawn réelle** (`entity/spawn.rs`, `app/mobs.rs`) : port de
+  `Monster.isDarkEnoughToSpawn` (`sky > nextInt(32)`, limite de blocklight par
+  dimension, `getMaxLocalRawBrightness(pos, skyDarken)` ou `(pos, 10)` en
+  orage, seuil `UniformInt 0..=7` Overworld/End, constante 7 et limite 15 au
+  Nether), `Animal.isBrightEnoughToSpawn` (`getRawBrightness(pos, 0) > 8`),
+  `Bat.checkBatSpawnRules` (sous la mer, `nextBoolean` + `nextInt(4)`),
+  `GlowSquid` (mer − 33, raw 0, eau), `Husk`/`Stray` (sombre + `canSeeSky`,
+  skylight 15). Le `World` fournit la lumière packée du chunk
+  (`get_light_world`) : les torches, plafonds et grottes suppriment ou
+  autorisent réellement les apparitions.
+- **Contexte serveur** (`entity/spawn.rs`, `app/mobs.rs`) : `SpawnEnv`
+  (`difficulty`, `sky_darken`, `thunder_level`) remplace le booléen `daytime` ;
+  `sky_darken_for_time` reproduit `Level.updateSkyBrightness` (heure, pluie,
+  orage) et `dimension_time_of_day` `DimensionType.timeOfDay`. Difficulté
+  Paix (`difficulty == 0`) bloque désormais tous les monstres
+  (`Dark`/`DarkSky`/`Any`), conformément à `Monster.checkMonsterSpawnRules`.
+- **Tests** (`entity/spawn.rs`) : lumière réelle (raw brightness, skyDarken,
+  règles Overworld/Nether, orage, créatures), intégration `can_spawn_at`
+  (jour/nuit, Paix, calmar lumineux en eau profonde), `spawn_tick` avec
+  `SpawnEnv`, harnais `flat_app` éclairé (herbe + difficulté Normal dans les
+  tests de spawn) ; 28 tests `entity::spawn` et les tests d'apparition
+  `app::mobs` verts. Initialisation de données ajoutée au test de vague de
+  spawner (`app/containers`).
+- **Écarts documentés** : bonus Halloween des chauves-souris non porté ;
+  `Stray` vérifie le ciel au sommet de la poudreuse ; pas de `mobSpawnCost`
+  ni de structures ; chunk non chargé = `FULL_SKY`.
+
+### Rendu : pluie/neige éclairées par la `LightTexture` (météo fidèle jour/nuit/gamma)
+- **Vertices météo** (`render/weather.rs`) : `WeatherVertex` porte désormais
+  `color = (1, 1, 1, alpha)` et un attribut `light = [block, sky]` (niveaux
+  0..15 bruts en pluie, `0.75·niveau + 3.75` en neige selon
+  `(niveau·3 + 240)/4` de `LevelRenderer.renderSnowAndRain`), au lieu de cuire
+  la luminance dans la couleur RGB. La lumière reste échantillonnée à
+  `l2 = max(sol, camY)` dans le `World`.
+- **Pipeline GPU** (`render/weather.rs`, `render/weather.wgsl`, `render/mod.rs`,
+  `render/passes.rs`) : le layout météo reçoit la lightmap en `@group(1)` et le
+  pass lie `lightmap.bind_group` ; le fragment échantillonne la `LightTexture`
+  16×16 au centre des texels, ce qui applique heure, météo, gamma, vision
+  nocturne et `darkenWorldAmount` à la pluie et à la neige.
+- **Écarts documentés** : `weather_light` reste le modèle monochrome CPU
+  équivalent (tests/docs) ; l'échantillonnage se fait au centre de texel sans
+  interpolation matérielle du nibble (comme les particules).
+- **Tests** : `lumiere_appliquee_aux_colonnes` vérifie `light`/`color` (pluie
+  sombre/clair, formule neige) ; 18 tests `render::weather` et validation WGSL
+  verts.
+
+### Rendu : éclairage des particules par la `LightTexture` (getLightColor Vanilla)
+- **Lumière par particule** (`render/particles.rs`) : port de `Particle.getLightColor`
+  et de ses surcharges 1.20.1 — lumière du bloc échantillonnée via
+  `World::get_light_world` (`get_light_world` verrouillé une fois par frame,
+  handle publié par `app/frame.rs` comme pour la météo) puis surcharges :
+  plein bright `15728880` (`SimpleAnimatedParticle` : `EndRod`, `Firework`,
+  `Totem`, `HugeExplosion`, `SweepAttack`), `240` bloc 15 seul (`Shriek`,
+  `Vibration`, `SculkSoul` émissif, `DrippingObsidianTear`), `Lava` (bloc 15,
+  ciel conservé), montée du blocklight avec l'âge pour `Flame`/`SmallFlame`/
+  `SoulFlame`/`Glow`/`WaxOn`/`WaxOff`/`ElectricSpark`, montée du skylight en
+  `f⁴` pour `Portal`/`ReversePortal`/`Enchantment`.
+- **Pipeline GPU** (`render/particles.rs`, `render/particles.wgsl`,
+  `render/mod.rs`, `render/passes.rs`) : le layout de pipeline particules
+  reçoit la lightmap en `@group(1)`, l'instance porte `[block, sky]` (attribut
+  `location 6`, stride 56 o) et le fragment multiplie la couleur par
+  `textureSample(lightmap_tex, ...)` au centre des texels ; le pass particules
+  lie `self.lightmap.bind_group` en groupe 1.
+- **Écarts documentés** : sans monde lié (tests/rendu hors session) repli
+  `FULL_SKY` ; âge sans `partialTick` ; `TerrainParticle` échantillonne la
+  lumière au centre de la particule (comme `Particle.getLightColor`).
+- **Tests** : 4 tests `render::particles` (`eclairage_par_defaut_conserve_la_lumiere_du_monde`,
+  `eclairage_plein_bright_et_240_vanilla`,
+  `eclairage_flamme_et_lueur_monte_avec_l_age`,
+  `eclairage_portail_et_table_enchantement_monte_le_ciel`) + validation WGSL
+  (`shader_validation`) ; 54 tests `render::particles`/`particles_ambient`
+  verts.
+
+### Gameplay, rendu et import/export Java : boussoles (magnétite, récupération, dernière mort) et icônes dynamiques
+- **Boussole de magnétite** (`minecraft_data/item_meta.rs`, `app/gameplay.rs`,
+  `world/world.rs`) : tags `LodestonePos` (coordonnées Java en NBT, conversion
+  `y ± 64` au passage du moteur), `LodestoneDimension` et `LodestoneTracked`
+  portés par `ItemMeta` (`is_lodestone_compass`, `set_lodestone`) et préservés
+  par la meule ; `CompassItem.useOn` sur un bloc `lodestone` (clic droit,
+  son `item.lodestone_compass.lock`, cas pile unique hors créatif vs nouvelle
+  boussole avec copie du tag + consommation/lâcher si inventaire plein) ;
+  `CompassItem.inventoryTick` vérifie chaque tick que la magnétite existe
+  encore dans sa dimension (sauf `LodestoneTracked=false`) et retire
+  `LodestonePos` sinon. `LodestoneBlock` crée/retire le POI `LODESTONE`
+  (`PoiTypes`) dans `World::set_state_world`. Nom d'infobulle
+  `item.minecraft.lodestone_compass` et reflet `CompassItem.isFoil` déduits du
+  `ItemMeta` (`render/entity/glint.rs`, `ui/container.rs`, `ui/tooltip.rs`,
+  surbrillance du nom tenu).
+- **Boussole de récupération / `LastDeathLocation`** (`app/mod.rs`,
+  `saves.rs`, `app/session.rs`, `app/java_import.rs`, `world/java_player.rs`,
+  `tools/mc-anvil/src/world.rs`) : la mort enregistre la dimension et
+  `blockPosition()` (coordonnées moteur) dans `WorldsUi::last_death_location`,
+  persisté dans `player.json` (`SavedGlobalPos`) et le NBT Java
+  (`LastDeathLocation` `{dimension, pos}` importé/exporté via `PlayerEdit`).
+- **Propriétés d'items client** (`render/item_properties.rs`,
+  `render/item_atlas.rs`, `app/frame.rs`, `ui/container.rs`, `ui/hud.rs`) :
+  portage de `ItemProperties` / `CompassItemPropertyFunction` —
+  `DimensionType.timeOfDay` et `Wobble` pour l'horloge (`clock_00..63` selon
+  les seuils de `models/item/clock.json`), direction vers le spawn partagé ou
+  la magnétite / la dernière mort pour les boussoles (`compass_00..31`,
+  `recovery_compass_00..31`), wobble local 0,8, rotation aléatoire sans cible
+  valide. Contexte monde/joueur publié une fois par frame (sans allocation par
+  icône), routé pour les icônes GUI, hotbar, main 1ʳᵉ personne, items au sol et
+  block entities ; variantes `*_meta` qui transmettent aussi le NBT des piles
+  (boussole magnétisée, arbalète chargée).
+- **Écarts documentés** : tirages `Math.random()` client remplacés par un
+  hachage déterministe de `gameTime` ; un chunk porteur non chargé conserve le
+  verrou de magnétite (pas d'effacement d'une boussole lointaine) ; un item au
+  sol / dans un cadre utilise le contexte joueur publié (direction de boussole
+  relative au joueur) ; `LodestonePos` validé par le bloc réel quand le chunk
+  est chargé.
+- **Tests** : `boussole_magnetisee_lodestone_nbt_aller_retour`,
+  `boussole_magnetisee_nom_et_reflet`,
+  `boussole_magnetisee_verrouillage_et_validation`,
+  `mort_enregistre_la_derniere_position_de_mort`,
+  `derniere_mort_java_convertie_en_coordonnees_moteur`,
+  `player_save_derniere_mort_aller_retour`, 6 tests
+  `render::item_properties`, `icones_horloge_et_boussole_dynamiques` ;
+  suites ciblées `item_atlas`, `ui::tooltip`, `container::grindstone`,
+  `mc-anvil` vertes ; suite moteur complète 4791/4792 (seul échec transitoire
+  `villageois_ramassage_et_trade_with_villager_dans_update_mobs`, vert en
+  repasse isolée).
+
+### Moteur : lumière incrémentale — filtre par état dense et files BFS pré-dimensionnées (×1,07)
+- **Filtre par état** (`world/light.rs`) : `LightGrid::spread_cell` et
+  `LightGrid::filter_at` passent de `block_light_filter(chunk.get_block(..))`
+  (recherche `block_by_id` par cellule) à
+  `state_light_filter(chunk.get_state(..))` sur la table dense par état déjà
+  utilisée par le mesher et `state_light_emission` ; même valeur en 1.20.1
+  (le filtre est porté par le bloc), chemin d'accès unique et sans `Option`.
+- **Files BFS** (`LightGrid::increase`/`decrease`) : `VecDeque` initialisé avec
+  une capacité de `max(seeds, 64)` et `increases` de capacité 16 pour éviter
+  les réallocations pendant la diffusion d'une torche.
+- **Mesure reproductible** (`bench_incremental_torch_toggle`, 500 allers-retours
+  torche) : **0,604 ms → 0,565 ms par aller-retour (×1,07)**.
+- **Tests** : suite `world::chunk::light::tests` (16 verts, 1 ignoré).
+
+### Gameplay, rendu et audio : corne de chèvre (`InstrumentItem`/`Instruments`)
+- **Module des instruments** (`world/instrument.rs`) : les 8 instruments Vanilla
+  (`ponder`, `sing`, `seek`, `feel`, `admire`, `call`, `yearn`, `dream`), durée
+  140 ticks, portée 256 blocs (`range / 16` = volume 16,0), sons
+  `item.goat_horn.sound.0..7`, tags `regular_goat_horns`/`screaming_goat_horns`/
+  `goat_horns` et résolution `InstrumentItem.getInstrument` (tag `instrument`
+  valide, sinon repli `ponder_goat_horn`). `Goat.createHorn` est porté :
+  `UUID.hashCode()` (XOR des quatre `int` du tableau NBT) → graine
+  `LegacyRandomSource` → tirage dans le tag régulier ou hurlant.
+- **Métadonnée `instrument`** (`minecraft_data/item_meta.rs`) : lu/écrit en NBT
+  de premier niveau (`instrument`), compté par `nbt_tag_count`, préservé par
+  la meule ; `SavedItemMeta` le conserve via le compound complet.
+- **Utilisation joueur** (`app/gameplay.rs`) : `InstrumentItem.use` joue
+  l'événement `item.goat_horn.sound.<i>` en `SoundCategory::Records`, émet
+  `GameEvent::InstrumentPlay`, démarre l'utilisation de 140 ticks, pose un
+  cooldown de 140 ticks et accorde `ITEM_USED` sans consommer la corne. Le
+  maintien (`tick_item_use`) décompte `remaining` sans `finishUsingItem` ni
+  particules de nourriture.
+- **Butin de la chèvre** (`entity/mob.rs`, `app/mobs.rs`) : `MobItemDrop`
+  transporte désormais `meta: Option<ItemMeta>` ; la corne cassée sur un bloc
+  `#minecraft:snaps_goat_horn` porte l'instrument tiré par UUID et
+  l'`ItemEntity` déposée conserve la métadonnée.
+- **Infobulle** (`ui/tooltip.rs`) : ligne grise `instrument.minecraft.<id>`
+  ajoutée après le nom (`InstrumentItem.appendHoverText`), y compris sans
+  métadonnées (repli `Ponder`) et sans être masquée par `HideFlags`.
+- **Écarts documentés** : tags d'instruments figés (pas de rechargement data
+  pack) ; mob sans `java_uuid` (création hors App) → hachage 0.
+- **Tests** : 7 tests `world::instrument` (registre, tags, résolution, tirage
+  LegacyRandomSource, volume), NBT `corne_instrument_nbt_aller_retour`,
+  infobulle `corne_de_chevre_affiche_l_instrument`, gameplay
+  `corne_de_chevre_utilisation_cooldown_et_maintien`, butin
+  `goat_corne_lachee_porte_l_instrument_tire_par_uuid`.
+
+### Moteur : copie des bordures voisins — verrou unique, extraction directe et bande de section (×1,62 à ×7,85)
+- **Extraction directe** (`world/chunk.rs`) : `Chunk::copy_border_column` /
+  `copy_border_row` copient blocs (`palette_blocks`) et lumière packée en un
+  seul parcours (indexation directe, boucles `y` extérieures pour la localité
+  mémoire, remplissage constant sans lecture d'indices pour une palette
+  homogène), à la place de `get_block`/`get_light` par voxel avec contrôle de
+  bornes et recherche de palette à chaque cellule.
+- **Un verrou par voisin** (`world/world.rs`, `neighbor_borders_range`) :
+  blocs + lumière du même voisin sont lus sous un seul verrou de chunk (4 au
+  lieu de 8, sans clonage d'`Arc`), toujours jamais deux chunks verrouillés à
+  la fois (anti-interblocage inchangé).
+- **Bande de section au remaillage** (`World::neighbor_borders_band`,
+  `render/draw.rs::update_chunk_mesh`) : le remaillage d'une section après
+  édition ne copie plus que la fenêtre de runs `[RUN_SECTIONS×16 ± 1]` lignes
+  (66 lignes au lieu de 384) ; les tableaux gardent leur indexation complète
+  `[z*384+y]`/`[x*384+y]`, donc le mesher et les flux de streaming complets
+  sont inchangés.
+- **Tests** : `neighbor_borders_band_egale_la_fenetre_du_complet` (égalité
+  exacte blocs/lumière sur la bande, zéros hors bande, monde 3×3),
+  `maillage_section_bande_egale_maillage_complet` (mesh identique champ pour
+  champ aux bordures complètes pour les 24 sections d'un terrain généré) ;
+  suites `world::world::tests` (42 verts, 3 ignorés) et `render::draw`
+  (40 verts) vertes.
+- **Mesure reproductible** (`bench_copier_bordures`, 2 000 copies d'une
+  colonne, 4 voisins) : **0,036 ms/colonne → 0,022 ms/colonne (×1,62)** pour
+  la copie complète ; **0,005 ms/section (×7,85 vs colonne avant)** pour la
+  bande de remaillage d'édition.
+### Gameplay : rose du Wither (`WitherRoseBlock.entityInside`) et règle `doVinesSpread`
+- **Rose du Wither** (`app/gameplay.rs`, `update_environment`) : le scan des
+  blocs traversés reconnaît `wither_rose` ; hors Peaceful et pour un joueur
+  non invulnérable (créatif/spectateur), applique `minecraft:wither` durée
+  40 ticks, amplificateur 0 (`WitherRoseBlock.java:43-53`), via
+  `add_player_effect` (synchro HUD/advancements, sans tenir le verrou du
+  monde). Écart documenté : seuls le joueur local est couvert (les mobs n'ont
+  pas de `checkInsideBlocks` d'effets dans ce moteur).
+- **Règle `doVinesSpread`** (`app/frame.rs`) : synchronisée chaque tick monde
+  vers `block::growth::set_do_vines_spread` (comme `doFireTick`), la règle
+  Vanilla pilotait déjà `VineBlock.randomTick` mais n'était pas alimentée.
+- **Tests** : `rose_du_wither_applique_wither_40_ticks` (Normal = 40 ticks /
+  amplificateur 0, Peaceful = rien, Créatif = rien) ; suite
+  `app::gameplay::tests` ciblée verte.
+### Rendu : ambiances `animateTick` des blocs — alambic, redstone, spores, miel, bulles et portails
+- **Émetteurs ajoutés** (`render/particles_ambient.rs`) : `BrewingStandBlock`
+  (fumée), `CryingObsidianBlock`/`WetSpongeBlock` (goutte sur les faces non
+  pleines), `RespawnAnchorBlock` (`REVERSE_PORTAL` si chargée),
+  `RedStoneOreBlock`/`DeepslateRedstoneOreBlock` (poussières rouges sur les
+  faces exposées si `lit`), `RepeaterBlock` (poussière rouge décalée selon
+  `delay`/`facing`), `LeverBlock` (25 %, position `FACING`/`FACE`),
+  `RedStoneWireBlock` (`spawnParticlesAlongLine` sur les quatre côtés
+  `none`/`side`/`up`, couleur `COLORS[power]`), `WitherRoseBlock` (3 essais
+  de fumée), `SporeBlossomBlock` (`FALLING_SPORE_BLOSSOM` + 14
+  `SPORE_BLOSSOM_AIR` si le bloc tiré n'est pas plein), `EndRodBlock` (1/5,
+  gaussienne ×0,005), `EndPortalBlock` (fumée à `y+0,8`), `MyceliumBlock`
+  (1/10), `CherryLeavesBlock` (1/10 si le dessous n'a pas de face pleine),
+  `BeehiveBlock`/`BeeNestBlock` (`honey_level >= 5`, miel sous la ruche) et
+  `BubbleColumnBlock` (`CURRENT_DOWN` ou deux `BUBBLE_COLUMN_UP`).
+- **Nouveaux types de particules** (`render/particles.rs`) : `DrippingHoney`,
+  `DrippingObsidianTear`, `ReversePortal`, `BubbleColumnUp`, `CurrentDown`,
+  `FallingSporeBlossom`, `SporeBlossomAir`, `CherryLeaves`, `Mycelium` —
+  durées/gravités/frictions/couleurs des constructeurs Vanilla, sprites des
+  `assets/minecraft/particles/*.json` (`drip_hang`, `drip_fall`, `bubble`,
+  `cherry_0..11`, `generic_*`). Correction au passage de la gravité de
+  `DrippingWater` (`DripHangParticle` : 0,06 × 0,02 = 0,0012, appliquée via
+  `yd -= 0,04 · gravity`).
+- **Écarts documentés** : sons locaux `RESPAWN_ANCHOR_AMBIENT` et
+  `BUBBLE_COLUMN_*_AMBIENT` non émis ; `EndGatewayBlock` (particules lues sur
+  le block entity), `LeavesBlock`/`PointedDripstoneBlock` (pluie/fluide),
+  `FALLING_DUST` (brushable/falling block) et `DUST_COLOR_TRANSITION` (capteur
+  sculk actif) restent hors module ; face pleine approchée par la boîte de
+  collision ; gouttes suspendues sans enfant `FALLING_*` ; intégration
+  balistique générique pour `ReversePortal`/`CurrentDown`/`BubbleColumnUp`.
+- **Tests** : 15 nouveaux tests `render::particles_ambient::tests` (textures,
+  chaque grand émetteur, états éteints, colonne de bulles, miel, ancre,
+  spore, redstone) ; suites `render::particles` (50 verts + 1 ignoré) et
+  `render::draw` (40 verts).
+### Moteur : collisions — tables denses d'états, `connected_state` sans allocation et `state_with_over` rapide
+- **Tables denses de collision** (`physics/collision.rs`) :
+  `STATE_COLLISION_BOXES` précalcule une fois par état la tranche `'static` des
+  boîtes (`block_collision_boxes_for_state` n'appelle plus `block_of_state` +
+  `block_by_id` + `state_index` + cas neige à chaque voxel balayé) ;
+  `block_collision_boxes_for_state_at` consulte `state_connect_family` (table
+  dense `état → ConnectFamily`) au lieu de refaire `block_of_state` +
+  `connect_family` (`block_name` + suffixes) par voxel. Repli direct si le
+  registre n'est pas installé ou change de taille.
+- **`connected_state` sans allocation** (`world/block_model.rs`,
+  `world/mesher/models.rs`) : table dense `état → famille` partagée par le
+  mesher et les collisions ; les tableaux de propriétés
+  (`north`/`east`/`south`/`west`/`up`) sont empilés au lieu d'allouer un `Vec`
+  par appel.
+- **`state_with_over` sans chaînes** (`world/block/registry.rs`) : les indices
+  de propriétés de l'état courant sont décodés directement depuis l'offset
+  d'état (encodage mixte Prismarine) puis surchargés par indice — plus de
+  clonage de `Vec<(String, String)>` ni de reconstruction de références à
+  chaque changement de connexion ou de propriété.
+- **Mesure reproductible** (`bench_collision_marche_et_obstacles`, 200 000
+  `resolve_collision` sur terrain plat + dalle/escalier/barrière/muret) :
+  **178,73 ms → 107,03 ms (×1,67)** ; étapes intermédiaires mesurées : tables
+  denses ×1,15 (156,01 ms), déballage de `state_with_over` ×1,46 (107,03 ms).
+  Une capture de grille de chunks par balayage a été testée puis rejetée
+  (162,76 ms : copie + allocation plus coûteuses que les verrous de chunk sur
+  les petites boîtes de balayage).
+- **Tests** : `tables_denses_collision_et_connexions_equivalentes` (équivalence
+  exacte avec le calcul direct pour tous les états du registre),
+  `state_with_over_fidele_sur_plusieurs_blocs` ; suites
+  `physics::collision::tests` (20 verts + 1 ignoré), `world::block_model` (16),
+  `world::block::` (177) vertes.
+
+### Livres : édition (`BookEditScreen`) et lecture en main (`BookViewScreen`)
+- **Édition d'un livre modifiable** (`ui/screens/book.rs`, `app/containers.rs`,
+  `app/keyboard.rs`) : portage de `WritableBookItem.use` →
+  `LocalPlayer.openItemGui` → `BookEditScreen` (clic droit sur un
+  `writable_book`) : fond `book.png`, texte sur 114 px / 14 lignes de 9 px,
+  indicateur de page, curseur clignotant (`frameTick / 6 % 2 == 0`), boutons
+  `PageButton`, `Sign`/`Done`, mode signature (`book.editTitle`,
+  `book.byAuthor`, `book.finalizeWarning`, `Sign and Close` actif seulement si
+  le titre `trim` est non vide, `Cancel`), caractères autorisés
+  `SharedConstants.isAllowedChatCharacter`, validation de page
+  (`length < 1024` UTF-16 et hauteur ≤ 128 px), titre `< 16` UTF-16, jusqu'à
+  100 pages (`appendPageToBook`), navigation curseur/sélection (flèches,
+  Ctrl=mot, Haut/Bas par ligne, Début/Fin, Maj, Page précédente/suivante,
+  Ctrl+A, clic dans le texte), `Done` = `saveChanges(false)` (supprime les
+  pages vides finales puis écrit `pages` dans `ItemMeta`), `Sign and Close` =
+  `ServerGamePacketListenerImpl.signBook` (`written_book` avec `author` =
+  nom du joueur, `title` trimé, pages converties en composants JSON
+  `{"text":…}`), Échap ferme sans enregistrer.
+- **Lecture en main** (`ui/screens/lectern.rs`, `app/containers.rs`,
+  `app/keyboard.rs`) : `WrittenBookItem.use` / `WritableBookItem.use` →
+  `BookViewScreen.BookAccess.fromItem` réutilise l'écran de lecture du bureau
+  (sans `Take Book`, `open_pos()` nul), pages stylées JSON des livres écrits,
+  `book.invalid.tag` en rouge, `PageUp/PageDown` et flèches tournent les pages
+  (`item.book.page_turn`), `clickEvent` `change_page`/`run_command` gérés.
+- **Résolution et métadonnées** (`world/block_entity/lectern.rs`,
+  `minecraft_data/item_meta.rs`, `ui/tooltip.rs`) :
+  `WrittenBookItem.resolveBookComponents` au clic droit (pose `resolved=true`,
+  enveloppe les pages non JSON en littéraux `{"text":…}` si le tag est
+  valide) ; `ItemMeta.book_generation`/`book_resolved` persistés en JSON
+  natif et NBT Java (`generation`, `resolved`) ; infobulle d'un livre écrit
+  (`WrittenBookItem.getName`, `book.byAuthor`, `book.generation.<n>`,
+  masqués par `HideFlags.ADDITIONAL`).
+- **Écarts documentés** : pas de presse-papiers (Ctrl+C/X/V consommés sans
+  effet), pas de sélection par double-clic/glisser, index de curseur en
+  `char` Rust (validation en UTF-16), pas de `filtered_pages`/`filtered_title`
+  (filtrage serveur absent en solo), pages JSON valides non re-sérialisées à
+  la résolution ; `updateLocalCopy` d'une liste vide reste sans page dans
+  `ItemMeta` (limite commune documentée).
+- **Tests** : `ui::screens::book::tests` (8 : validation, découpage,
+  saisie/curseur/mots, limites de page, boutons/pages/clics, titre/signature,
+  enregistrement/pages vides, clic texte), `livre_en_main_ecran_de_lecture`
+  (`ui::screens::lectern::tests`, 7 verts),
+  `livre_modifiable_edition_signature_et_lecture_en_main` (bout en bout),
+  `infobulle_livre_ecrit_titre_auteur_generation` (`ui::tooltip::tests`, 12
+  verts), `livre_generation_et_resolved_nbt`.
+
+### Marchand errant : spawner naturel (`WanderingTraderSpawner`) et disparition (`DespawnDelay`)
+- **Spawner** (`world/wandering_trader.rs`, `app/mobs.rs`) : port de
+  `WanderingTraderSpawner` (1.20.1) — `tickDelay` 1200, `spawnDelay` 24000,
+  `spawnChance` 25 bornée `+25` sur `[25, 75]` (tirage `nextInt(100) >
+  ancienneChance`, succès → chance remise à 25), règle `doTraderSpawning`
+  (retour immédiat sans décrément) et `doMobSpawning` (coupe après remise à
+  24000 du délai). L'appel est branché chaque tick dans `update_mobs`
+  (Overworld uniquement, comme le `CustomSpawner` de `ServerLevel`).
+- **Apparition** : tirage 1/10, POI `meeting` le plus proche dans 48 blocs du
+  joueur (repli position du joueur), `findSpawnPositionNear` (10 essais ±48,
+  heightmap `WORLD_SURFACE`, placement `ON_GROUND` par formes de collision),
+  volume 2×3×2 libre (`hasEnoughSpace`), biome hors
+  `#minecraft:without_wandering_trader_spawns` ; création du marchand
+  (`spawn_villager_kind`, offres 5+1, `DespawnDelay = 48000`) et de deux
+  `TraderLlama` dans ±4 blocs.
+- **Disparition** (`entity/mob.rs`) : `Mob::despawn_delay`, `maybeDespawn`
+  hors commerce (`isTrading` lu sur `VillagerState::trading`) ; persistance
+  native (`SavedMob.despawn_delay`), NBT Java `DespawnDelay`
+  (`write_goal_nbt`/`apply_goal_nbt`).
+- **Persistance du spawner** : `SavedEntities.wandering_trader`
+  (`SavedWanderingTrader` : `spawn_delay`, `spawn_chance`, défauts 0 → 24000/25
+  comme le constructeur Vanilla) écrit/relu dans `entities.json` (écart
+  documenté : Vanilla range ces champs dans `level.dat`).
+- **Écarts documentés** : laisse marchand→lama non attachée (`LeashHolder`
+  sans support entité, les lamas sont créés à côté) ; `PoiManager.find`
+  remplacé par le POI `Meeting` le plus proche chargé ; PRNG du spawner =
+  `App::rng` au lieu d'un `RandomSource` dédié ; objectifs `UseItemGoal`
+  (invisibilité nuit / lait le jour), `WanderToPositionGoal` et restriction
+  restent hors table (déjà documentés).
+- **Tests** : `chance_et_delais_du_spawner_fideles`,
+  `montee_de_chance_et_remise_a_25_apres_succes`,
+  `volume_has_enough_space_et_surface`,
+  `spawn_trouve_un_emplacement_sur_le_sol`,
+  `marchand_errant_spawn_et_etat_persistant`,
+  `marchand_errant_disparait_apres_despawn_delay_hors_commerce`.
+
+### Moteur : mesher par fenêtres de 4 sections, cache de blocs par palette et tables d'émission d'état
+- **Fenêtre unique par 4 sections** (`world/mesher/mod.rs`) :
+  `GreedyMesher::mesh_column_sections` (chemin du streaming) balaie désormais
+  chaque fenêtre `RUN_SECTIONS` (64 blocs) **une seule fois par face** et
+  répartit les quads vers la section de leur `y` de départ, au lieu de
+  rescanner la fenêtre complète pour chacune des 4 sections. Sortie par
+  section **identique octet pour octet** à `mesh_section_with_borders`
+  (sommets, indices, compteurs, origines, fluides et modèles inclus) ; code
+  d'émission des quads factorisé dans `MeshBuffers`.
+  Mesure reproductible `bench_mesh_column_sections_16` (16 colonnes, 84 717
+  quads) : **11,29 ms/colonne → 5,15 ms/colonne (×2,19)**.
+- **Cache de blocs par palette** (`world/chunk.rs`) : `Chunk` maintient
+  `palette_blocks` en parallèle de `palette` (mis à jour aux insertions 8/16
+  bits, `new` et `from_states`) ; `get_block`, `block_at_index` et le nouveau
+  `get_state_and_block` lisent le bloc sans repasser par `block_of_state` à
+  chaque voxel. Accès « déjà bornés » (`state_in_bounds`, `block_in_bounds`,
+  `state_and_block_in_bounds`, `light_in_bounds`) pour le mesher.
+- **Tables denses de lumière par état** (`world/light.rs`) :
+  `state_light_filter`/`state_light_emission` consultent une table
+  `(filtre, émission)` précalculée pour tous les états (fourneaux/fumoir/
+  haut-fourneau `lit` 13 et lampe de redstone `lit` 15 compris), au lieu de
+  refaire `block_of_state` + `block_by_id` + lecture de propriété à chaque
+  appel du mesher ou du moteur de lumière ; repli direct si le registre
+  d'états n'est pas installé.
+- **Tests** : `mesh_column_sections_identique_aux_sections_isolees` (égalité
+  exacte avec les sections isolées, tour de pierre sur 4 sections, eau,
+  bûche, fleur) et `tables_denses_filtre_emission_par_etat` ; suites
+  `world::mesher::tests` (7 verts + 2 ignorés), `world::chunk::` (28 verts
+  + 1 ignoré) et suite complète moteur verte.
+
+### Projectiles de boss : physique et explosion des crânes du Wither (`WitherSkull`)
+- **Physique `AbstractHurtingProjectile`** (`main.rs`, `app/mobs.rs`) :
+  `BossProjectileRuntime` porte désormais `velocity` (`Entity.getDeltaMovement`) ;
+  `DragonFireball` et `WitherSkull` partagent la même intégration fidèle :
+  `v_0 = 0`, `v_{n+1} = (v_n + direction × 0.1) × inertie`, déplacement du tick
+  par la vitesse précédente, test d'impact avant déplacement, inertie `< 1` ;
+  inertie 0.95 (dragon, crâne normal), 0.73 pour le crâne bleu
+  (`WitherSkull.getInertia`), 0.8 dans l'eau (`isInWater`).
+- **Impact et explosion** (`app/mobs.rs`, `world/block_entity/explosion.rs`) :
+  le crâne du Wither détecte le bloc devant sa trajectoire (raycast DDA +
+  boîtes de collision de l'état) ou le joueur ; sur impact il applique
+  `WitherSkull.onHitEntity` (8 dégâts, Wither II 10 s / 40 s en hard) puis
+  `WitherSkull.onHit` : explosion de rayon 1.0 au centre courant, sans dégâts
+  de feu, avec `ExplosionInteraction.MOB` (`mobGriefing` contrôle la
+  destruction, `mobExplosionDropDecay` la décroissance du butin), source
+  `TntOwner::Mob(Wither)` pour les TNT en chaîne, et `discard()`.
+  `explode_wither_skull` implémente aussi la résistance plafonnée à 0.8 du
+  crâne bleu pour tout état non-air hors `minecraft:wither_immune`
+  (`WitherSkull.getBlockExplosionResistance`).
+- **Écarts documentés** : pas de particules de traînée `SMOKE`/`DRAGON_BREATH`
+  ni de bulles dans l'eau émises par ce runtime (rendu hors périmètre) ; les
+  impacts sur d'autres mobs que le joueur ne sont pas testés par le projectile
+  (l'explosion touche les mobs via les cibles publiées).
+- **Docs** : en-têtes `entity/boss.rs` et `main.rs` mis à jour (l'écart
+  « les crânes ne cassent pas de blocs » est retiré).
+- **Tests** : `wither_skulls_physique_inertie_et_explosion_aux_impacts`
+  (v_0/v_1/v_2, inertie 0.95 et 0.73), `wither_skull_detruit_les_blocs_a_l_impact_et_respecte_les_regles`
+  (destruction + butin sous `mobGriefing`, conservation sinon, bedrock
+  `wither_immune`), `wither_skull_explosion_dangerous_resistance_et_immunite`
+  (pierre : crâne normal ≠ bleu, bedrock) ; suites
+  `wither_skull` (5), `dragon_fireball` (3), `world::block_entity::explosion::tests`
+  (9) et `entity::boss::tests` (53) vertes.
+
+### Moteur : random ticks par section candidate (`isRandomlyTicking`) et cache invalidé par édition
+- **Cache par section** (`world/chunk.rs`) : `Chunk` mémorise pour chaque
+  section 16³ (deux créneaux : candidats random ticks généraux / cultures
+  seules de `tick_crops`) si son `maybeHas` est vrai (`section_has_candidates`,
+  calcul paresseux à la première interrogation : palette pré-filtrée en
+  `Vec<bool>` puis 4 096 indices, O(1) ensuite). `Chunk::set_state` invalide
+  uniquement la section modifiée ; `Chunk::new`/`from_states` partent sans
+  cache.
+- **Boucle random ticks** (`world/tick.rs::random_tick_pass`) : seules les
+  sections contenant un bloc candidat tirent `randomTickSpeed` positions, comme
+  `LevelChunkSection.isRandomlyTicking()` dans `ServerLevel.tickChunk` ; les
+  sections vides ou minérales ne consomment plus ni tirages RNG ni lectures.
+  Un chunk typique passe de 72 à 3 tirages par tick (÷24 d'échantillons) ; la
+  croissance d'une culture isolée retrouve le taux Vanilla.
+- **Tests** : `random_tick_sections_candidates_et_invalidation` (sections blé /
+  pierre / feuilles, créneau `crop_only`, retrait puis ajout de candidat
+  invalidant le cache), `random_tick_taux_par_section_partiel` ajusté
+  (3 × 2 sections cultivées au lieu de 3 × 24) ; suites `random_tick` (15) et
+  `world::chunk::` (27 + 1 ignoré) vertes.
+
+
+### IA : `FloatGoal` 0,8, `TemptGoal.canScare`, `LookAtPlayer.onlyHorizontal` et `FollowMobGoal` du perroquet
+- **Nage (`Float`)** (`entity/mob.rs`) : `FloatGoal.tick` / `Swim.tick` tire
+  `nextFloat() < 0.8F` chaque tick (`float_jump`/`float_rolled` sur `AiState`) ;
+  `apply_physics` et `apply_flying_control_physics` n'ajoutent la poussée
+  `jumpInLiquid` +0,04 que les ticks réussis (les Brains qui posent
+  `active = Some(Float)` hors sélecteur font le même tirage dans
+  `float_swim_jump`).
+- **Tentation (`Tempt`)** : `canScare` (chat/ocelot, `canScare = true`) porté
+  par `goal_can_continue` : à moins de 6 blocs, un joueur qui bouge de plus de
+  0,1 bloc ou tourne de plus de 5° interrompt la tentation ; position et
+  rotations mémorisées dans `start` (`tempt_px/py/pz`, `tempt_p_rot_{x,y}`).
+- **Regard (`LookAtPlayer`)** : `onlyHorizontal` (shulker,
+  `behaviors::look_at_player_only_horizontal`) vise la hauteur des yeux du mob
+  (tangage nul) au lieu des yeux du joueur.
+- **`FollowMobGoal`** (`Goal::FollowMob`, table `PARROT` priorité 3, 1.0/3/7) :
+  cible le premier mob vivant non invisible d'une autre classe (hors
+  perroquet) dans l'AABB gonflée de 7, en ordre de vue ; suivi par
+  `FlyingPathNavigation` (perroquet) ou `follow_target`, recalcul toutes les 5
+  ticks (`adjustedTickDelay(10)`), arrêt/écart autour de 3 blocs, regard vers
+  la cible (`follow_mob_pos`), ignoré en laisse ; `stop` libère cible et
+  navigation.
+- **Docs** : écarts `Float` 0,8, `canScare`, `onlyHorizontal`, `FollowMobGoal`
+  et `NearestHealableRaiderTargetGoal` mis à jour dans `entity/ai/*`,
+  `entity/mob.rs` et `entity/breeding.rs`.
+- **Tests** : `float_goal_tire_80_pourcent_par_tick` (≈800/1000 et poussée
+  conditionnée), `tempt_can_scare_chat_et_ocelot` (rotation > 5°, témoin
+  vache), `look_at_player_only_horizontal_pour_le_shulker` (tangage nul vs
+  vache), `follow_mob_perroquet_suit_un_autre_mob` (vache visible suivie,
+  perroquet et mob invisible ignorés) ; suite `entity::` (1561 verts, 5
+  ignorés) et suite complète moteur : **4726 passés, 0 échec, 24 ignorés**.
+
+
+### IA et raids : sorcière soigneuse de raiders (`NearestHealableRaiderTargetGoal`)
+- **Ciblage** (`entity/ai/targeting.rs`, `entity/ai/tables.rs`) :
+  `TargetGoalKind::HealableRaider(NearestSpec)` câblé en priorité 2 de
+  `T_WITCH` (`Raider`, `mustSee`, prédicat `TargetPredicate::RaidHealable`) et
+  `NearestHealableRaiderTargetGoal.canUse` fidèle : cooldown nul, tirage
+  `nextBoolean`, `Raider.hasActiveRaid()` (`mob.raid_active`, miroir runtime
+  posé par `app::mobs` depuis `RaidManager`), cible raider différente d'une
+  sorcière ; `start` arme le cooldown `reducedTickDelay(200)` = 100 ticks
+  (`WitchState::heal_cooldown`, décrémenté à chaque tick comme `Witch.aiStep`,
+  miroir dans `TargetGoalState::cooldown`) ; `TargetPredicate::RaidHealable`
+  évalué par `MobTargetAccess::has_active_raid`.
+- **Combat** (`entity/mob.rs::tick_witch`) : `RangedAttackGoal` sur la cible
+  raider (suivi, arrêt à portée/ligne de vue ≥ 5 ticks, cadence 60) ;
+  `perform_witch_raider_attack` reproduit la branche `target instanceof
+  Raider` de `Witch.performRangedAttack` : potion jetable `healing` si
+  PV ≤ 4, sinon `regeneration`, `shoot(dx, dy + d3×0.2, dz, 0.75, 8)`, son
+  `entity.witch.throw`, puis `setTarget(null)` ; `EntitySnapshot` porte
+  désormais `health`/`max_health`.
+- **Verrouillage du joueur** : `NearestExtra::WitchNotDrinking` exige aussi
+  `heal_cooldown <= 0` (`NearestAttackableWitchTargetGoal.canAttack`), et
+  l'attaque de proximité du joueur dans `tick_witch` respecte ce cooldown ;
+  la potion de Swiftness lit la distance de la cible active (`getTarget()`).
+- **Docs** : écarts « raids absents »/« Witch soigneuse de raiders » retirés
+  de `entity/ai/{mod,targeting,tables}.rs`.
+- **Tests** : `witch_soigne_un_raider_et_bloque_le_joueur_pendant_le_cooldown`
+  (ciblage, soin à ≤ 4 PV, `setTarget(null)`, cooldown 100, joueur bloqué puis
+  réautorisé), `witch_soigne_avec_regeneration_au_dessus_de_4_pv`,
+  `witch_soin_exige_un_raid_actif_et_exclut_les_sorcieres` ; suites
+  `witch_` (9 verts), `entity::` (1557 verts, 5 ignorés) et
+  `app::mobs::` (98 verts + 1 ignoré ; `villageois_ramassage_et_trade_with_villager_dans_update_mobs`
+  connu flaky sous parallélisme, repasse seul vert).
+
+
+### Entités : tirage gaucher 5 % de `Mob.finalizeSpawn` (`LeftHanded`)
+- **Création** (`entity/mob.rs`) : `LEFT_HANDED_SPAWN_CHANCE = 0.05` et tirage
+  `rand01(rng) < 0.05` dans `Mob::with_age` (après les tirages d'équipement
+  existants pour ne pas décaler les séquences RNG historiques ; le NBT importé
+  `LeftHanded` écrase ensuite la valeur, comme `Mob.readAdditionalSaveData`).
+  Le rendu suit déjà `Mob::left_handed` (`main_arm_right`, piles tenues
+  échangées).
+- **Structures** (`app/mobs.rs`) : `finalize_structure_mob` rejoue aussi le
+  tirage gaucher de `Mob.finalizeSpawn` quand `finalize_spawn` est vrai
+  (`MobSpawnType.STRUCTURE`). Écart documenté restant : le bonus permanent de
+  `FOLLOW_RANGE` (`triangle(0, 0.11485)`, `MULTIPLY_BASE`) n'est pas modélisé.
+- **Docs** (`render/entity/animation.rs`) : l'écart « `main_arm_right` reste
+  vrai (NBT `LeftHanded` non modélisé) » est retiré.
+- **Tests** : `finalize_spawn_tire_5_pourcent_de_gauchers` (4000 zombies,
+  ratio ~5 % dans [3 %, 7 %], `main_arm_right` cohérent) ; adaptations des
+  tests sensibles à la séquence RNG : `render_visuals_cable_les_etats_animation`
+  (bras principal du noyé fixé droit pour vérifier `ThrowSpear`),
+  `heritage_lama_force_et_stockage` (borne 1..=5 conforme au bonus 3 % déjà
+  documenté), `play_tag_poursuite_fuite_et_repli` (`behavior_rng` forcé sur le
+  tirage `Stroll` du repli RunOne). Suites `entity::mob::tests` (220 verts),
+  `world::java_entity::tests` (53), `entity::spawn::tests` (18),
+  `structures_finalize_spawn_variantes_et_capture_entites` et suite complète
+  moteur : **4719 passés, 0 échec, 24 ignorés**.
+
+
+### Tortue : particules `levelEvent(2001)` de ponte (`Turtle.aiStep`)
+- **Particules de casse** (`entity/mob.rs`) : `turtle_ai_step_particles` porte
+  le bloc de `Turtle.aiStep` (l. 272-279) appelé en fin de tick (après le but
+  qui incrémente `layEggCounter`) : tortue vivante, `laying_egg`,
+  `layEggCounter >= 1` et multiple de 5, `TurtleEggBlock.onSand` vrai sur le
+  bloc courant, puis `levelEvent(2001, blockpos, Block.getId(état du bloc
+  dessous))`. Le bloc courant n'est pas l'air ; les particules naissent au
+  centre du bloc courant (`blockPosition`) avec la texture du bloc **sous** la
+  tortue. Nouvelle variante `MobParticleKind::BlockBreak` (état de bloc porté
+  par `MobParticle::color`, aucun champ ajouté à la structure).
+- **App** (`app/mobs.rs`) : drain des particules via
+  `spawn_block_break_tinted` avec la teinte de biome du bloc (`block_break_tint`)
+  sous `try_lock` non bloquant (repli blanc neutre si le monde est déjà verrouillé).
+- **Docs** (`render/entity/animation.rs`) : l'écart « particules 2001 non
+  émises » est retiré.
+- **Tests** : `tortue_ponte_emets_particules_casse_toutes_les_5_ticks`
+  (cadence 5 ticks, position/état du bloc dessous, hors ponte, mort, sol non
+  sableux, sable remplacé par de l'air) ; suites `tortue_` (10 verts),
+  `app::mobs::tests` (98 verts + 1 ignoré ; `villageois_ramassage_et_trade_with_villager_dans_update_mobs`
+  connu flaky sous parallélisme, repasse seul vert).
+
+
+### Moteur : échantillonnage LOD et teintes de biome par sections non vides, caches denses du mesher
+- **LOD lointain** (`world/lod.rs`) : `sample_cell` parcourt les sections 16³
+  de haut en bas et saute celles vides via `Chunk::section_is_empty`
+  (`section_non_air`) au lieu de balayer les 384 blocs par échantillon ;
+  sémantique identique (premier solide du haut, premier fluide au-dessus).
+  Bench reproductible `bench_lod_colonne_terrain` (chunk terrain 16×16,
+  meilleur de 40 passes) : stride 2 `0,082 → 0,041 ms` (×2,0), stride 4
+  `0,021 → 0,011 ms` (×1,9), stride 8 `0,006 → 0,003 ms` (×2,0), stride 16
+  `0,002 → 0,001 ms` (×2,0). Test `echantillonnage_saute_les_sections_vides`
+  (sol bas, sol haut y=300, eau posée au-dessus).
+- **Surface la plus haute** (`world/chunk.rs`) : nouvelle méthode
+  `Chunk::highest_non_air_y(x, z)` (parcours par sections non vides, équivalent
+  exact du balayage `(0..384).rev()`), utilisée par la résolution des teintes
+  de biome (`world/mesher/biome_color.rs`) pour éviter de rescanner les
+  sections d'air à chaque colonne ; test d'équivalence
+  `highest_non_air_y_egale_le_balayage_naif` sur toutes les colonnes.
+- **Mesher** (`world/mesher/{atlas,models,mod}.rs`) : table dense des faces
+  d'atlas (`block_atlas_uv` sans hachage par quad), table dense `bloc ->
+  feuilles` pour le routage Fancy/Fast (`render_layer` sans test de suffixe
+  par quad), cache atomique dense des variantes tournées (fin du
+  `Mutex<HashMap>` par quad à état non par défaut) et cache thread-local du
+  dernier état dans `variant_entries`. Bench `bench_mesh_column_sections_16`
+  neutre dans le bruit (11,44 vs 11,56 ms/colonne), suite `world::mesher::`
+  (76 verts), `world::chunk::tests` (12) et `world::lod::tests` (14) verte.
+
+
+### Joueur : soin de 1 PV tous les 20 ticks en Peaceful (`Player.aiStep`)
+- **Santé** (`entity/health.rs`) : `PlayerHealth::tick_survival` applique
+  désormais la moitié santé du bloc Peaceful de `Player.aiStep` (l.480-481) :
+  sous `difficulty == Peaceful && naturalRegeneration`, si
+  `health > 0 && health < max_health && tickCount % 20 == 0` →
+  `heal(1.0)` **avant** `FoodData.tick` (comme `Player.tick` l.236 puis
+  l.244), avec le `tickCount` de `Breath` ; aucun soin hors Peaceful, règle
+  éteinte, PV pleins ou joueur mort.
+- **Constante et docs** (`entity/hunger.rs`) : `PEACEFUL_HEAL_INTERVAL = 20` ;
+  les écarts documentés « moitié santé hors périmètre » sont retirés.
+- **Tests** : `soin_peaceful_tous_les_20_ticks` (pas de soin avant le 20e
+  tick, +1 PV au tick 20, pas de double soin, règle éteinte, Normal, PV
+  pleins) ; suites `entity::health` (42 verts), `entity::hunger` (11 verts)
+  et `faim_peaceful_un_point_tous_les_10_ticks`.
+
+
+### Rendu : fissures du golem de fer (`IronGolemCrackinessLayer`)
+- **État de rendu** (`render/entity/animation.rs`) : nouveau champ
+  `EntityAnimationState::iron_golem_crackiness` (encodage Vanilla 0 = HIGH,
+  1 = MEDIUM, 2 = LOW, 3 = NONE, valeur par défaut 3) alimenté par
+  `Mob::render_visuals` depuis `iron_golem_crackiness(health, max_health)`
+  (désormais publique dans `entity/mob.rs`, seuils 0,25/0,5/0,75).
+- **Couche** (`render/entity/mod.rs`) : `IronGolemCrackinessLayer` ajoute sur
+  le modèle de base du golem la texture
+  `iron_golem_crackiness_{high,medium,low}.png` (même géométrie, sans
+  équipement), absente pour un golem intact.
+- **Tests** : `couche_fissures_golem_de_fer` (absence à 3, trois textures et
+  géométrie conforme aux seuils de santé) ; suite `render::entity` (415 verts).
+
+
+### Rendu : champignons des vaches champignon (`MushroomCowMushroomLayer`)
+- **Géométrie et couches** (`render/entity/projectile.rs`) : trois blocs croisés
+  (`block/cross`, deux plans diagonaux `0.05..0.95` en `rescale` 45°, faces
+  avant et arrière) émis en quads `GreedyVertex` texturés
+  `block/red_mushroom` ou `block/brown_mushroom`. Chaînes de transformation
+  Vanilla exactes : corps `T(0.2,−0.35,0.5)·Ry(−48°)·S(−1,−1,1)·T(−0.5)`,
+  second corps `T(0.2,−0.35,0.5)·Ry(42°)·T(0.1,0,−0.6)·Ry(−48°)·S·T(−0.5)`,
+  tête `head.translateAndRotate` (pivot `(0,4,−8)/16`, ZYX lacet/tangage)
+  `·T(0,−0.7,−0.2)·Ry(−78°)·S·T(−0.5)` puis transformation racine de
+  l'entité (`T(pos)·Ry(180−yaw)·S(−s)·T(0,−1.5,0)`). Nouveau
+  `MooshroomMushroomRenderData` + champ `ProjectileFrame::mooshrooms`.
+- **Câblage app** (`app/frame.rs`, `render/draw.rs`) : collecte des vaches
+  champignon adultes visibles (variante rouge/brune, position/lacet/tête
+  interpolés, lumière du corps) ; le pass des entités non-vivantes est sauté
+  seulement quand aucune n'est présente.
+- **Tests** : `couche_champignons_vache_champignon` (24 sommets / 72 indices,
+  bornes, texture rouge/brune, sensibilité à la rotation de tête, culling
+  hors fenêtre) ; suite `render::entity::projectile` (25 verts).
+
+### Plantes : croissance par random ticks (baies sucrées, lianes lumineuses, fleur de torche, pitcher, chorus)
+- **Buisson à baies sucrées** (`world/block/growth.rs`) :
+  `SweetBerryBushBlock.randomTick` — `age < 3`, `nextInt(5) == 0` consommé
+  avant le test de lumière brute ≥ 9 au-dessus, puis `age + 1`.
+- **Lianes lumineuses** (`growth.rs`, `world/block/mod.rs`) :
+  `CaveVinesBlock.randomTick` (`nextDouble() < 0,1`, âge < 25, air en dessous)
+  → tête suivante `age + 1` avec baies `nextFloat() < 0,11`, ancienne tête
+  convertie en `cave_vines_plant` en conservant ses baies ; support
+  `canSurvive` (liane au-dessus ou face inférieure pleine), conversion
+  tête ↔ corps (`updateShape`, âge `nextInt(25)` pour le retour en tête,
+  uniquement si le corps est encore soutenu au-dessus — une pose isolée
+  n'est pas convertie par un simple voisinage) et tick planifié de
+  destruction (`GrowingPlantBlock.tick`).
+- **Fleur de torche** (`world/block/crops.rs`, `world/block_entity/dispenser.rs`) :
+  `torchflower_crop` intégrée aux cultures (`crop_max_age = 2`, pré-filtre,
+  support farmland, `randomTick` avec tirage `nextInt(3) != 0` puis
+  `CropBlock.randomTick`), âge 1 → bloc `torchflower` (`getStateForAge(2)`) ;
+  poudre d'os +1 sans tirage (distributeur et joueur via `growCrop`).
+- **Pitcher** (`world/block/pitcher.rs`) : `PitcherCropBlock` — `randomTick`
+  surmoitié basse (`getGrowthSpeed`, `nextInt((int)(25/f)+1) == 0`), `grow`
+  jusqu'à l'âge 4 et pose de la moitié haute à partir de l'âge 3 (écriture
+  basse flag 2 puis haute), lumière `getRawBrightness ≥ 8` ou ciel visible
+  approché, `updateShape`/`canSurvive` (farmland, lumière, moitié haute) avec
+  retrait immédiat en air.
+- **Chorus** (`world/block/chorus.rs`) : `ChorusFlowerBlock.randomTick` fidèle
+  (croissance vers le haut sur `end_stone`/tige/air, comptage `j`/`flag1`,
+  branches horizontales tirées `NORTH, EAST, SOUTH, WEST`, fleur morte âge 5,
+  `getStateForPlacement` de `chorus_plant`), `canSurvive` fleur/tige,
+  `updateShape` (connexions de tige, tick planifié 1 si support perdu),
+  `scheduled_tick` de destruction, sons `block.chorus_flower.grow`/`.death`
+  via `World::pending_block_sounds`.
+- **Tests** : `buisson_a_baies_et_liane_lumineuse_croissance`,
+  `liane_lumineuse_support_et_conversion`, `fleur_de_torche_age_et_transition`,
+  `pitcher_croissance_et_moitie_haute`, `pitcher_support_et_moitie_haute`,
+  `chorus_fleur_grandit_vers_le_haut`, `chorus_support_et_tick_planifie` ;
+  suites `world::block::growth` (17), `crops` (11), `pitcher` (2),
+  `chorus` (2), `dispenser` (49), `big_dripleaf` (4), `cargo check`.
+
+### Poudre d'os : usage par le joueur et effets différés des distributeurs
+- **`BoneMealItem.useOn` côté joueur** (`world/block_entity/dispenser.rs`,
+  `app/gameplay.rs`) : clic droit avec de la poudre d'os → `growCrop` sur le
+  bloc cliqué, sinon `growWaterPlant` sur la case devant une face pleine
+  (`isFaceSturdy`). Succès → `levelEvent 1505` (particules `HAPPY_VILLAGER` +
+  son `item.bone_meal.use` à `(volume 1, pitch 1)`), `shrink(1)` hors créatif
+  (pile restaurée en créatif comme `ServerPlayerGameMode.useItemOn`),
+  statistique `ITEM_USED` et re-maillage des chunks modifiés ; échec → PASS
+  sans consommation. Les murs de coraux du joueur reçoivent la face cliquée
+  (`growWaterPlant(..., direction)` : `i == 0` + face horizontale), le
+  distributeur garde `direction = null`.
+- **Effets différés du distributeur câblés** (`app/frame.rs`) :
+  `take_dispenser_particles()` (`HAPPY_VILLAGER` → `HappyVillager`,
+  `LARGE_SMOKE` → `LargeSmoke`) et `take_dispenser_level_events()` :
+  `levelEvent 2000` (10 `SMOKE` selon la formule `LevelRenderer`, orientation
+  de la face) et `levelEvent 2001` (particules de destruction teintées du
+  biome + son de casse `SoundType` via `play_block`). Ces files n'étaient
+  jusqu'ici jamais drainées par la frame.
+- **Tests** : `poudre_d_os_joueur_culture_eau_et_creatif` (culture poussée,
+  consommation/restauration créatif, particules/son, PASS sur pierre,
+  `growWaterPlant`), suites `dispenser_bone_meal*` (7 verts) et
+  `buisson_a_baies_et_lianes_lumineuses`, `cargo check`.
+
+### Projectiles et rendu : particules `SPIT`/`END_ROD`/`EXPLOSION`/`CRIT`/`BUBBLE`
+- **Nouveaux types** (`render/particles.rs`) : `ParticleKind::Spit`
+  (`SpitParticle` = `ExplodeParticle` gravité 0,5, `friction 0,9`, durée
+  `16/(r·0,8+0,2)+2`, sprites `generic_7..0`) et `ParticleKind::EndRod`
+  (`EndRodParticle`, gravité 0,0125, friction 0,91, taille ×0,75, durée
+  `60+rand(12)`, sprites `glitter_7..0`), avec tests de textures.
+- **File pure `ProjectileParticle`** (`entity/projectile.rs`) :
+  `take_particles()` draine les particules émises par les projectiles ;
+  les dispersions de paquets (`ServerLevel.sendParticles` +
+  `ClientPacketListener`) utilisent un flux visuel séparé `fx_rng` (aucun
+  tirage sur le PRNG de jeu).
+- **Émissions fidèles** :
+  · `LlamaSpit` : 7 `SPIT` au premier tick (`age == 0`, vitesses
+    `(v × (0,4+0,1·i), v.y, v.z × (0,4+0,1·i))`, `recreateFromPacket`) ;
+  · `ShulkerBullet` : 1 `END_ROD` par tick à l'ancienne position `+0,15 Y`,
+    2 `EXPLOSION` (dispersion 0,2) à l'impact bloc, 15 `CRIT` sur `hurt()` ;
+  · flèches (`Arrow`/`SpectralArrow`/`Trident`) : 4 `CRIT` par tick si
+    critique (positions le long de la vitesse, vitesse effective ×0,5) et
+    4 `BUBBLE` par tick dans l'eau (vitesse effective ×0,2).
+- **Câblage app** (`app/mobs.rs::update_projectiles`) : drainage par tick et
+  injection dans le `ParticleSystem` du renderer (`ParticleKind` mappé).
+- **Écarts documentés** : jitter `±0,05` de `ExplodeParticle`, jitter
+  aléatoire des constructeurs `CritParticle`/`BubbleParticle`, particules
+  `SpectralArrow` `INSTANT_EFFECT` et fondu de couleur d'`EndRod` non simulés.
+- **Tests** : `particules_des_projectiles_spit_end_rod_explosion_crit_bubble`,
+  suites `render::particles::tests` (28 verts, 1 ignoré),
+  `shulker_bullet` (7 verts) et `cargo check`.
+
+### Pêche : particules `FISHING`/`BUBBLE`/`SPLASH`, `catchingFish` fidèle et pitch d'éclaboussure
+- **Particules** (`render/particles.rs`, `world/fishing.rs`) : nouveau type
+  `ParticleKind::Fishing` (`WakeParticle`, `ParticleTypes.FISHING`, frames
+  `splash_0..3`, taille 0,2..0,4, durée `8/(r·0,8+0,2)`, gravité nulle,
+  friction 0,98) ; `FishingHook.catchingFish` émet les paquets Vanilla
+  `BUBBLE`/`FISHING`/`SPLASH` (approche : deux `FISHING` par tick le long de
+  `fishAngle` + `BUBBLE` 15 % ; attente : `SPLASH` probabilistes `f5` à
+  `2+rand(2)` particules ; touche : 6 `BUBBLE` + 6 `FISHING`), avec contrôle du
+  bloc d'eau sous chaque point d'effet et dispersions gaussiennes client de
+  `ClientPacketListener` sur un flux visuel séparé (`fx_rng`, aucun tirage
+  supplémentaire sur le PRNG de jeu).
+- **Tick fidèle** : ordre Java `nibble → timeUntilHooked → timeUntilLured`,
+  `fishAngle += triangle(0, 9.188)`, tirage `SPLASH` (`f6`, `f7`,
+  `nextInt(2)`), `nibble = nextInt(20, 40)` et pitch Vanilla du son de touche
+  `1 + (rand − rand) × 0,4` (`bite_sound_pitch`).
+- **Câblage app** (`app/mobs.rs::tick_fishing`) : `take_particles()` →
+  `ParticleSystem::spawn_with_velocity`, son `entity.fishing_bobber.splash`
+  joué via `play_at_varied` avec le pitch calculé.
+- **Flottaison** (`world/fishing.rs`) : la surface visée est le haut de la
+  colonne d'eau contiguë (`top + 8/9`) au lieu du haut du bloc local, ce qui
+  stabilise le bouchon lorsqu'il entre dans l'eau à grande vitesse.
+- **Écarts documentés** : `fish_angle`, file de particules et pitch de touche
+  non persistés dans `entities.json`.
+- **Tests** : `particules_bulle_sillage_eclaboussure_et_pitch`,
+  `particules_respectent_le_bloc_d_eau_du_monde`, suite
+  `world::fishing::tests` (19 verts), suite `fishing` (23 verts), et
+  `render::particles::tests` (28 verts, 1 ignoré).
+
+### Moteur : particules — tick sans allocation de traînée et extraction GPU réutilisable
+- **Tick** (`render/particles.rs`) : les étincelles de traînée des feux
+  d'artifice (`SparkParticle.tick`) sont engendrées directement dans le
+  `Vec` des particules à partir des parents présents en début de tick, sans
+  `Vec` intermédiaire collecté chaque tick (même règle : pas de cascade dans
+  le même tick).
+- **Extraction de rendu** : `ParticleSystem::render_data_into(&mut Vec<...>)`
+  vide et remplit un tampon réutilisé ; `render_data()` délègue avec une
+  capacité pré-réservée. Le `Renderer` conserve `particle_scratch`
+  (`render/mod.rs`) et le pass GPU (`render/passes.rs`) l'utilise : plus
+  d'allocation d'un `Vec` de 8 000 instances à chaque frame.
+- **Perf reproductible** (`bench_particules_tick_et_render`, ignoré, 8 000
+  particules × 60 frames, profil test) : tick **2,22 ms → 2,02 ms** ;
+  extraction **3,03 ms → 1,83 ms (×1,66)** ; avec tampon réutilisé **1,80 ms
+  (×1,68)**.
+- **Tests** : suite `render::particles::tests` (28 verts, 1 ignoré), dont le
+  test déterministe de traînée des feux d'artifice et l'extraction.
+
+### Moteur : snapshot de rendu des block entities partagé par frame (`snapshot_all_shared`)
+- **Cache par `epoch`** (`world/block_entity/mod.rs`) : `snapshot_all_shared()`
+  renvoie un `Arc` de la liste triée des états, réutilisé tant que le registre
+  n'a pas changé (`Registry::epoch`, incrémenté par `insert`/`remove`/
+  `get_mut`/`clear`). Le rendu (`app/frame.rs`) n'clone plus tous les
+  panneaux/coffres ni ne retrie à chaque frame ; `snapshot_all()` reste
+  disponible pour les appelants/tests existants.
+- **Perf reproductible** (`bench_snapshot_all_partage`, ignoré) : 2000 panneaux
+  × 60 frames à registre inchangé : **54,158 ms → 0,741 ms (×73,0)** en
+  debug/test ; cache invalidé correctement sur `store` et `with_entity_mut`.
+- **Tests** : `snapshot_all_shared_voit_les_mutations_triees` plus le test
+  existant `snapshot_all_is_read_only_sorted_and_empty_safe`.
+
+### Rendu : texte des panneaux en glyphes bitmap Vanilla (`SignRenderer.renderSignText`)
+- **Glyphes réels** (`render/block_entity.rs`) : chaque ligne de panneau (debout,
+  mural, suspendu, recto/verso) est rendue avec les glyphes de la police
+  bitmap Vanilla (`font/ascii.png`, `accented.png`, `nonlatin_european.png`)
+  au lieu d'un quad plat unique : `translateSignText` exact (`Ry(180°)` verso,
+  `TEXT_OFFSET`, `scale(f, -f, f)` avec `f = 0,015625 × 2/3` ou `× 0,9`),
+  centrage `font.width / 2` (division entière Java), avance par glyphe,
+  première ligne de `Font.split` (`LineBreakFinder` : saut de ligne, dernier
+  espace, coupure au débordement ; largeur max 90 / 60 px), teinte
+  `getDarkColor` (`couleur × 0,4`) hors glow, plein jour + contour 8×
+  `drawInBatch8xOutline` (crème `0xFFF0EBCC` pour du noir, `couleur × 0,4`
+  sinon) en glow.
+- **Police partagée** (`render/gui/text.rs`) : `FontGlyph::tex_size` (planche
+  source en pixels) et `cached_font_glyphs()` (`OnceLock`) partagent la table
+  des glyphes entre le GUI et les panneaux (chargement unique).
+- **Écarts documentés** : le contour des textes lumineux colorés est toujours
+  dessiné (la règle Vanilla de distance 16 blocs / lunette de visée n'est pas
+  évaluée faute de position caméra dans cette passe pure) ; pas de filtrage
+  Unicode/bidi ni de styles par caractère (les lignes de panneau sont du texte
+  brut).
+- **Tests** : `panneau_texte_glyphes_uv_largeur_et_glow` (UV de la planche
+  ASCII, 4 sommets/glyphe, centrage, espace sans géométrie, contour crème +
+  glyphe noir), `panneau_texte_premiere_ligne_et_coupure` (saut de ligne,
+  dernier espace, débordement, largeur max suspendue), mise à jour de
+  `transformations_texte_panneau` ; suite `render::block_entity::tests`
+  (39 verts, 1 ignoré) et `app::frame::tests` (14 verts).
+
+### Moteur : cache de géométrie des block entities statiques (`BlockEntityRenderer::prepare`)
+- **Court-circuit par valeur** (`render/block_entity.rs`) : `set_data` et
+  `set_decorations` comparent la liste à la précédente (`PartialEq`) et
+  réutilisent le `Vec` existant ; plus de clonage ni de reconstruction quand
+  l'app renvoie la même liste à la frame suivante.
+- **Classification horloge** : `block_entity_kind_animates_with_time`
+  (bannière, beacon, conduit, livre de table, shulker, portail/passerelle de
+  l'End) et `decoration_animates_with_time` (cristaux/faisceaux de l'End) ;
+  `block_entity_geometry_needs_rebuild` saute entièrement `prepare`
+  (instances, maillage, glint des cadres) quand rien n'a changé et qu'aucun
+  élément n'est animé par `time`/`game_time`. Les buffers GPU précédents
+  restent valides ; compteur diagnostic `geometry_rebuild_count`.
+- **Perf reproductible** (`bench_prepare_block_entities_statiques`, ignoré) :
+  300 entités statiques (200 panneaux + 100 coffres) × 60 frames :
+  **52,369 ms → 0,832 ms (×62,9)** en debug/test (une seule reconstruction).
+- **Tests** : `cache_geometrie_block_entities_statiques` (classification
+  animé/statique et décision de reconstruction), suite
+  `render::block_entity::tests` (37 verts, 1 ignoré).
+
+### Rendu : `CampfireRenderer` — items en cuisson des feux de camp
+- **Géométrie** (`render/block_entity.rs::push_campfire`) : les items des 4
+  slots (`CampfireBlockEntity.getItems`) sont rendus selon
+  `CampfireRenderer.render` : pour chaque slot `j` occupé,
+  `T(0,5, 0,44921875, 0,5) · Ry(facing − 90°·j) · Rx(90°) ·
+  T(−0,3125, −0,3125, 0) · S(0,375) · display.fixed` (après
+  `T(−0,5, −0,5, −0,5)` absorbé par le quad centré) ; faces recto/verso à
+  l'icône d'atlas et teinte `ItemColors` de la pile (`stack_icon_candidates`).
+- **Transformation `FIXED`** (`render/entity/equipment.rs`) : le contexte
+  `item_model_display_transform("fixed")` et l'aide
+  `stack_fixed_display_transform` résolvent `display.fixed` du modèle
+  d'item/de bloc (`item/generated` : rotation Y 180° ; `block/block` :
+  échelle 0,5), avec cache et repli identité sans asset JSON.
+- **Câblage app** (`app/frame.rs`) : `BlockEntityKind::Campfire` porte les
+  4 slots et le lacet `facing` du blockstate ; le livre/géométrie du feu de
+  camp reste le modèle de bloc (`template_campfire`).
+- **Écarts documentés** : les piles sont dessinées comme les items de cadre
+  (quads plats, pas de cube de bloc extrudé ni de reflet d'enchantement —
+  les repas cuits ne portent pas de `ItemMeta` dans `CampfireState`).
+- **Tests** : `campfire_dessine_les_items_des_slots` (2 quads/slot, hauteur
+  0,44921875, rotation `facing`), extension de
+  `block_entity_render_data_maps_chest_sign_and_campfire` ; suite
+  `render::block_entity::tests` (36 verts) et `block_entity_render_data_maps`
+  (8 verts).
+
+### Entités et rendu : perroquets sur l'épaule du joueur, danse et imitations (`ShoulderRidingEntity`/`Parrot`)
+- **Module `entity::shoulder`** : `ShoulderParrot` (variante, `Silent`, nom
+  personnalisé, compound NBT Java brut optionnel), conversions NBT
+  `ShoulderEntityLeft`/`Right` (`id` perroquet, `Variant` borné par
+  `ByIdMap.CLAMP`, `Silent`, `Owner`, `CustomName`) et sauvegarde native
+  (`SavedShoulderParrot`), carte exacte des 33 imitations
+  `entity.parrot.imitate.*` (dont `CaveSpider`/`Spider` → `spider`),
+  `parrot_ambient_sound` (1/1000 hors Peaceful), `parrot_pitch`.
+- **Pose sur l'épaule** (`app::mobs::update_mobs`) : `LandOnOwnersShoulderGoal`
+  (perroquet apprivoisé du joueur, non assis, sans laisse, cooldown
+  `rideCooldownCounter > 100`, AABB en intersection, propriétaire au sol hors
+  eau/poudreuse/vol/spectateur, épaule gauche puis droite), retrait du mob.
+- **Démontage et sons** (`app::gameplay::update_environment`) :
+  `Player.removeEntitiesOnShoulder` (chute > 0,5, eau, vol, sommeil,
+  poudreuse, grâce de 20 ticks puis réapparition à `(x, y + 0,7, z)` avec
+  propriétaire réassigné), riptide `startAutoSpinAttack`, ambiance 1/200 par
+  épaule (`imitateNearbyMobs` volume 0,7 prioritaire puis `getAmbient`
+  volume 1,0).
+- **Danse et imitations des perroquets** : `Parrot.aiStep` (jukebox en lecture
+  à moins de 3,46 blocs → `partyParrot`, rendu `parrot_party`), tirage
+  `nextInt(400)` d'imitation des mobs proches (20 blocs, volume 0,7) et
+  ambiance `getAmbient` hors Peaceful.
+- **Rendu** (`render/models.rs::player_shoulder_parrot_layers`) :
+  `ParrotOnShoulderLayer` sur le modèle joueur 3ᵉ personne et l'aperçu
+  d'inventaire (`Renderer::set_player_preview_shoulders`), modèle
+  `ParrotModel` état `ON_SHOULDER`, `T(±0,4, accroupi ? −1,3 : −1,5, 0)` après
+  `player_world_transform`, texture de variante, lumière d'entité.
+- **Persistance et Java** : `player.json` (`shoulder_left`/`shoulder_right`),
+  lecture `ShoulderEntityLeft`/`Right` à l'import Java et écriture via
+  `mc_anvil::world::PlayerEdit` (`Some(compound)` remplace, compound vide
+  retire la clé, `None` conserve).
+- **Tests** : `entity::shoulder::tests` (4), `perroquet_sur_epaule_couche_joueur`,
+  `perroquet_epaule_atterrissage_et_demontage`,
+  `perroquet_danse_pres_du_jukebox_en_lecture`,
+  `patch_player_shoulder_entity_tags` ; suites `perroquet` (11 verts) et
+  `mc-anvil` (53 verts).
+
+### Rendu : `CarriedBlockLayer` — bloc porté des Endermans
+- **Géométrie** (`render/entity/projectile.rs::CarriedBlockRenderData`) : le
+  bloc porté (`EnderMan.getCarriedBlock()`, cube `[0,1]³` 0,5, faces
+  `top`/`bottom`/`side` de l'atlas, teinte biome) est transformé comme
+  `CarriedBlockLayer.render` : `T(pos) · Ry(180−yaw) · S(−s,−s,s) ·
+  T(0,−1,5,0) · T(0, 0,6875, −0,75) · Rx(20°) · Ry(45°) ·
+  T(0,25, 0,1875, 0,25) · S(−0,5, −0,5, 0,5) · Ry(90°)` ; dessiné par la passe
+  items/atlas existante (`append_block_cube_transformed`).
+- **Câblage app** (`app/frame.rs`) : un `CarriedBlockRenderData` par Enderman
+  visible portant un bloc, position/lacet interpolés au tick partiel, échelle
+  `scale × renderer_scale`, lumière du corps (`CarriedBlockLayer` reçoit la
+  lumière packée de l'entité) ; culling de fenêtre de packing conservé.
+- **Doc** (`models/enderman.rs`) : l'écart `CarriedBlockLayer` est levé ; reste
+  documenté le `getRenderOffset` aléatoire de `isCreepy`.
+- **Tests** : `enderman_carried_block_layer` (24 sommets/36 indices, centre et
+  enveloppe du cube tourné à yaw 0 et 90°, demi-échelle aux pieds) ; suites
+  `render::entity::projectile::tests` et `render::entity::` vertes.
+
+### Rendu : échelles des renderers Vanilla des mobs (`XxxRenderer.scale`)
+- **Champ `EntityRenderData::renderer_scale: [f32; 3]`** (défaut
+  `[1.0; 3]`) appliqué par `model::world_transform` entre `scale(-1,-1,1)` et
+  `translate(0,-1,5,0)` comme `LivingEntityRenderer.render` ; la géométrie des
+  équipements, les empreintes de cache (`draw.rs`/`passes.rs`) et les couches
+  (`entity_layers_ext`) partagent la même transformation.
+- **Table `Mob::renderer_scale`** (1.20.1) : villageois, commerçant errant,
+  sorcière et illagers `0.9375` ; chat `0.8` ; araignée des cavernes `0.7` ;
+  husk `1.0625` ; wither squelette et ours polaire `1.2` ; ghast `4.5` ;
+  gardien ancien `1.9975 / 0.85 = 2.35` (`ELDER_SIZE_SCALE`) ; chauve-souris
+  `0.35` ; cheval `1.1`, âne `0.87`, mule `0.92` ; phantom
+  `1 + 0.15 × getPhantomSize()` ; slime/magma cube `0.999` ; wither `2.0`.
+- **Slime / magma cube** : `render_data().scale` suit `SlimeRenderer.scale`
+  (`× getSize()` du modèle 8 px) au lieu de l'échelle physique
+  `0.255 × taille` (la physique `Mob::scale()`/AABB reste inchangée) ;
+  l'écart `squish` anisotrope `f3`/`1/f3` est documenté.
+- **Phantom** : l'échelle `getDimensions` reste physique (AABB) ; le rendu
+  utilise `1 + 0.15 × taille` (l'ancien facteur `(0.9 + 0.2·taille)/0.9`
+  n'est plus appliqué au modèle).
+- **Écarts documentés** : `WitherBossRenderer` n'anime pas la croissance
+  d'invulnérabilité de naissance (échelle fixe 2.0) ; `PhantomRenderer`
+  n'applique pas la translation `(0, 1.3125, 0.1875)`.
+- **Tests** : `echelles_renderer_vanilla` (table, slime, bébé villageois,
+  phantom) ; `render::entity::` (412 verts), `phantom_phases_et_taille`,
+  `render_visuals_*`.
+
+### Joueur : élytre équipée au clic droit, malédiction du lien et sons d'équipement (`Equipable.swapWithEquipmentSlot`)
+- **Élytre** (`inventory.rs::equip_swap_slot`, `equip_held_armor`) : le clic
+  droit avec une élytre suit `ElytraItem.use` → `Equipable.swapWithEquipmentSlot`
+  (torse, slot 38 ; la main se vide ou échange avec la pièce portée) ;
+  `app::gameplay::try_use_item` route désormais armures **et** élytre.
+- **Malédiction du lien** : `EnchantmentHelper.hasBindingCurse(itemstack1)` —
+  une pièce portée avec `binding_curse` (métadonnées du slot) bloque l'échange
+  (`InteractionResultHolder.fail`).
+- **Sons d'équipement** (`inventory::equip_sound_for_name`/`equip_sound_for_stack`) :
+  table unique `item.armor.equip_{leather,chain,iron,gold,diamond,netherite,turtle,elytra,generic}`
+  partagée avec le distributeur ; `LivingEntity.onEquipItem` joue le son à la
+  position du joueur (volume 1, pitch 1, catégorie `PLAYERS`) après un échange
+  réussi.
+- **Tests** : `elytra_equipee_au_clic_droit`, extension de
+  `usure_et_equipement` (élytre, binding curse, table des sons) ; suites
+  `inventory::tests` (26 verts) et `dispenser_armor_equips_mob_pickup_loot_and_refuses_panda`.
+
+### Rendu : gonflement de cube par axe (`CubeDeformation` 3 axes) et pattes bébé des équidés
+- **Modèle** (`render/entity/model.rs::Cube::grow`, `Cube::inflated_xyz`,
+  `ModelPart::add_box_inflated_xyz`) : chaque face étend ses bornes X/Y/Z de la
+  composante correspondante (`ModelPart.Cube` : `x0 = maxX + growX`,
+  `y0 = minY - growY`…), UV et `size()` inchangés ; `inflate` reste l'alias
+  uniforme historique (`grow[0]`), tous les modèles existants inchangés.
+- **Cheval / âne / mule / armure** (`models/horse.rs`) : pattes bébé avec
+  `p_170670_.extend(0, 5.5, 0)` (HorseModel.java l.84) — gonflement
+  `[deform, deform + 5.5, deform]` (couche de base `[0, 5.5, 0]`, armure
+  `[0.1, 5.6, 0.1]`), fin de l'écart documenté ; en-tête actualisé (les
+  compteurs d'animation équin sont bien simulés par `HorseAnimState`).
+- **Doc piglin** : clarification — `cloak` n'est pas rendu pour un piglin, et
+  `1.0F, 0.5F` de `PlayerModel.createMesh` sont les échelles UV `uScale`/
+  `vScale`, pas un gonflement non uniforme.
+- **Tests** : `inflate_non_uniforme_par_axe`, assertions `grow` dans
+  `boites_cheval_vanilla`/`boites_armure_cheval_vanilla` ; suites `horse`/
+  `chested_horse` (7 verts) et `render::entity::model::tests` (11 verts).
+
+### Moteur : `Block.pushEntitiesUp` aux conversions de blocs (mud → argile, farmland → terre, neige, sculk, cadre de portail)
+- **Différence de formes de collision** (`physics/collision.rs::collision_only_second_boxes`) :
+  calcul exact `new \ old` (`BooleanOp.ONLY_SECOND` de `Block.pushEntitiesUp`,
+  `Block.java:120-132`) par soustraction booléenne de boîtes (découpage en
+  tranches X/Y/Z), en coordonnées monde.
+- **File monde** (`World::pending_entity_pushes` / `take_pending_entity_pushes`,
+  `world::block::push_entities_up`) : chaque conversion ajoute les boîtes
+  ajoutées ; `PendingEntityPush::displacement_for` reproduit
+  `getEntities(null, shape.bounds())` puis
+  `Shapes.collide(Y, bb.move(0,1,0), [shape], -1)` →
+  `teleportRelative(0, 1 + d0, 0)` borné à 1 bloc.
+- **Application app** (`App::apply_entity_pushes`, drainé juste après
+  `World::tick` dans `app/frame.rs` et au début de `update_environment`) :
+  joueur et mobs recouverts sont soulevés, `prev_position` recalée comme
+  `Entity.moveTo` → `setOldPosAndRot`, vélocité conservée ; entités hors
+  forme intactes.
+- **Câblage fidèle** : `PointedDripstoneBlock` mud + eau → argile (`dripstone.rs`),
+  `FarmBlock.turnToDirt` farmland/chemin → terre (`environment.rs`), couche de
+  neige qui s'épaissit (`ServerLevel.tickChunk` `iceandsnow`), conversion en
+  `sculk` par une veine (`SculkVeinBlock.attemptPlaceSculk`,
+  `sculk_catalyst.rs`), œil de l'Ender dans un cadre de portail
+  (`EnderEyeItem.useOn`, `portal.rs`).
+- **Tests** : `push_entities_up_diff_et_deplacement`,
+  `push_entities_up_soulève_joueur_et_mobs` ; suites `portal` (15 verts),
+  `environment` (14 verts), `dripstone` (8 verts), `sculk_catalyst` (13 verts).
+
+
+### Moteur : accès bloc monde accéléré (table de chunks FxHash, lecture sans clone d'Arc, palette unique) (×2,21)
+- **Table `World::chunks`** (`world/world.rs::ChunkHasher`/`ChunkMap`) : hasher
+  rapide dédié aux clés `(i32, i32)` (mélange par rotation/multiplication +
+  finaliseur splitmix) à la place de SipHash pour le chemin d'accès bloc le
+  plus chaud (physique, rendu, lumière, LOD, IA).
+- **Lecture sans clone d'`Arc`** : `World::get_block_world`,
+  `World::get_state_world`, `World::get_light_world` et
+  `set_state_world_no_update` consultent directement `chunks.get(&clé)` au
+  lieu de cloner l'`Arc` (comptage atomique) sous le verrou ; comportement
+  identique (0/`FULL_SKY` hors chunk chargé).
+- **Palette homogène** (`world/chunk.rs::Chunk::get_at`) : une section dont la
+  palette n'a qu'une entrée (air/stone plein) renvoie l'entrée sans lire
+  l'index de voxel.
+- **Mesure reproductible** (`bench_acces_bloc_monde`, 2 000 000 appels sur une
+  zone 5×5 chunks, même machine) : **54,89 ms → 24,80 ms** en
+  `get_state_world` (27,4 → 12,4 ns/appel) et **53,56 ms → 24,87 ms** en
+  `get_block_world` (26,8 → 12,4 ns/appel), soit **≈ ×2,21**.
+- **Tests** : `chunk_hasher_stable_et_distinct_sur_cles_voisines` ; suites
+  `world::world::tests` (39 verts, 2 ignorés), `world::chunk::` (26 verts,
+  1 ignoré) et `raid` (37 verts).
+
+
+### Raids : équipement enchanté des pillagers et vindicateurs (`Raider.applyRaidBuffs`)
+- **Table des chances** (`world/raid.rs::Raid::enchant_odds` /
+  `enchant_odds_for_level`, `Raid.getEnchantOdds` l.780-791) : 0 pour Bad Omen
+  0/1, 0,1 pour 2, 0,25 pour 3, 0,5 pour 4, 0,75 pour 5.
+- **Pillager** (`entity/mob.rs::Mob::apply_raid_buffs`,
+  `Pillager.applyRaidBuffs` l.218-235) : tirage `nextFloat() <= enchant_odds` ;
+  si vrai, arbalète neuve avec Multishot I et Quick Charge II quand
+  `vague > getNumGroups(NORMAL)` (=5), Quick Charge I quand
+  `vague > getNumGroups(EASY)` (=3), sinon Multishot seul.
+- **Vindicator** (`Vindicator.applyRaidBuffs` l.166-182) : hache en fer neuve
+  en main principale ; si le tirage réussit, Sharpness II (vague > 5) ou
+  Sharpness I (sinon). Le tirage `nextFloat` est consommé pour les deux
+  espèces même quand les chances sont nulles, comme Vanilla.
+- **Câblage** (`app/mobs.rs::spawn_raid_wave_with_enchant_odds`) : les buffs
+  sont appliqués à chaque raider (y compris les cavaliers de ravager) au spawn
+  de la vague, avec les chances du raid (`tick_raids` et `start_raid_at`).
+  `Evoker`/`Illusioner`/`Witch`/`Ravager` restent sans buff (`applyRaidBuffs`
+  vide en 1.20.1).
+- **Tests** : `raid_buffs_equipent_pillagers_et_vindicators`,
+  `enchant_odds_suit_le_niveau_de_bad_omen` ; suite `raid` (37 verts).
+
+
+### Moteur : lumière incrémentale à verrou unique par cellule (×1,76)
+- **Propagation incrémentale** (`world/chunk.rs::light`/`LightGrid`) : la
+  diffusion d'augmentation (`LightGrid::spread_cell`) et le retrait
+  (`LightGrid::decrease_neighbor`) lisent le filtre (`block_light_filter`), le
+  niveau courant, l'émission éventuelle et écrivent la lumière **sous un seul
+  verrou de chunk** au lieu de trois (`filter_at` + `get` + `set` ou
+  `get` + `set` + `emission_at`). Les graines de propagation sont désormais
+  renvoyées directement par `spread_cell`/`decrease_neighbor`, sans relecture
+  du filtre. Comportement Vanilla inchangé : `nouveau = niveau − max(1,
+  filtre)`, restauration d'émission de bloc au retrait, graines d'augmentation
+  des voisins restés plus clairs, ensembles `touched` identiques.
+- **Mesure reproductible** (`bench_incremental_torch_toggle`, 500
+  allers-retours torche sur une région 3×3 éclairée, même machine) :
+  **522,0 ms → 296,0 ms** (1,044 → 0,592 ms/aller-retour, **≈ ×1,76**).
+- **Tests** : suite complète `world::chunk::light::tests` (15 tests verts,
+  dont `pose_et_casse_de_torche_mise_a_jour_incrementale`,
+  `blocklight_inter_chunks`, `colonne_de_ciel_pose_et_casse`,
+  `light_flush_budget_finishes_progressively`).
+
+
+### Entités : vache champignon brune (fleurs → ragoût suspect), tonte étendue (mooshroom, golem de neige)
+- **Fleurs sur vache champignon brune** (`MushroomCow.mobInteract`,
+  l.116-141 ; `app/mobs.rs::try_feed_brown_mooshroom`, appelé par
+  `App::try_use_item` après le bol) : une fleur de `#minecraft:small_flowers`
+  (table `container::suspicious_stew::flower_stew_effect`, 14 fleurs) sur une
+  mooshroom brune à portée mémorise l'effet (`MobVariantData::
+  mooshroom_effect_id`/`mooshroom_effect_duration`), consomme 1 fleur hors
+  créatif, émet 4 particules `EFFECT` (`x + rand/2`, `y + 0.5`, `z + rand/2`,
+  vélocité Y `rand/5`) et joue `entity.mooshroom.eat` (volume 2,0, NEUTRE) ;
+  si un effet est déjà présent, 2 particules `SMOKE` et fleur conservée.
+  Variante rouge ou item hors tag → `PASS`.
+- **Bol** (`try_bowl_nearest_mooshroom`) : si un effet est mémorisé, rend un
+  `suspicious_stew` avec `Effects: [{EffectId, EffectDuration}]`, vide
+  l'effet et joue `entity.mooshroom.suspicious_milk` (au lieu de
+  `mushroom_stew` + `entity.mooshroom.milk`).
+- **Tonte manuelle étendue** (`try_shear_nearest_sheep`, `Shearable`) :
+  cisailles sur mooshroom adulte → son `entity.mooshroom.shear` (PLAYERS),
+  conversion en `Cow` (variante et effet effacés), 5 champignons rouge/brun à
+  `y + bbHeight` (`new ItemEntity`, sans délai de ramassage), `GameEvent.SHEAR`,
+  durabilité −1 ; bébé → `PASS`. Cisailles sur golem de neige avec citrouille
+  → `snow_golem_pumpkin = Some(false)`, `carved_pumpkin` lâchée à `y + 1.7`
+  (`spawnAtLocation(…, 1.7F)`), son `entity.snow_golem.shear` (PLAYERS),
+  `GameEvent.SHEAR`, durabilité −1 ; sans citrouille → `PASS`. Le distributeur
+  efface aussi l'effet mémorisé lors de la tonte d'une mooshroom.
+- **Persistance** : `EffectId`/`EffectDuration` lus et réécrits en NBT Java
+  (`apply_variant_nbt`/`write_variant_tags`, id inconnu ignoré) et dans les
+  sauvegardes natives (`SavedMobVariants::mooshroom_effect_id`/
+  `mooshroom_effect_duration`).
+- **Tests** : `fleurs_mooshroom_brune_ragoût_suspect_et_tonte_etendue`
+  (coquelicot → effet 16/100 ticks + 4 `EFFECT`, seconde fleur → 2 `SMOKE`
+  sans consommation, bol → `suspicious_stew` avec `Effects`, mooshroom rouge
+  `PASS`, tonte → vache + 5 champignons bruns à `y + 1,4` sans délai, bébé
+  `PASS`, golem de neige → citrouille à `y + 1,7` puis `PASS`),
+  `variantes_numeriques_et_templates` étendu (aller-retour NBT
+  `EffectId`/`EffectDuration`, retrait à l'effet vidé, id inconnu ignoré) ;
+  suites `world::java_entity::tests` (53), `saves::tests` (57),
+  `dispenser_shears_mooshroom_and_snow_golem_via_app`, `traite_vache_mooshroom_et_bol`
+  et `cisailles_tondent_mouton_adulte` vertes.
+
+
+### Joueur : mort fidèle (chute de l'inventaire, malédiction de disparition, orbes d'XP)
+- **Chute de l'inventaire** (`app/mod.rs`, `app/containers.rs`) :
+  `App::check_player_death` reproduit `ServerPlayer.die` →
+  `Player.dropEquipment` → `Inventory.dropAll()` hors `keepInventory` et hors
+  spectateur. Chaque pile non vide est retirée de son slot (métadonnées
+  comprises) et lâchée au sol via `App::drop_item_stack_on_death`
+  (`Player.drop(stack, true, false)` : position `eyeY − 0.3`, vélocité
+  aléatoire `(-sin(angle)·f, 0.2, cos(angle)·f)` avec `f = rand × 0.5`,
+  `pickupDelay` 40 ticks, `ItemMeta` conservée). Avec `keepInventory` ou en
+  spectateur, l'inventaire et l'XP sont conservés.
+- **Malédiction de disparition** : `destroyVanishingCursedItems` retire sans
+  les lâcher les piles dont `ItemMeta` porte `vanishing_curse` (niveau > 0).
+- **XP de mort** : `Player.getExperienceReward` (`min(niveau × 7, 100)`) est
+  dispersé en orbes (`ExperienceOrb.award`) sauf si un catalyseur sculk les a
+  consommés (résultat `experience_consumed` de `GameEvent.EntityDie` exploité),
+  puis `XpLevel`/`XpP`/`XpTotal` sont remis à zéro ; l'holobar revient à 0.
+- **Tests** : `mort_joueur_lache_inventaire_detruit_vanishing_et_rend_xp`
+  (3 piles lâchées dont 64 pierres + 3 diamants + bouclier, bottes maudites
+  détruites, 49 orbes d'XP pour 7 niveaux, `pickupDelay` 40, cas
+  `keepInventory` sans drop ni perte d'XP) ; suites `app::tests` (6) et
+  `world::game_event` (5) vertes, `cargo check --bin minecraft_rs --profile test`.
+
+
+### Moteur : pré-filtre de palette des random ticks accéléré (parcours unique + scratch réutilisés)
+- **Pré-filtre par palette** (`world/chunk.rs`, `world/block/crops.rs`,
+  `world/tick.rs`) : `Chunk::contains_any_block_sorted` parcourt la palette
+  **une seule fois** avec une recherche binaire par entrée, au lieu de
+  rescanner toute la palette pour chaque bloc candidat
+  (`candidates.iter().any(contains_block)`). Les listes de candidats
+  (`random_tick_candidate_blocks`, `crop_blocks`) sont triées pour cela et
+  `contains_block` reste inchangé pour la compatibilité.
+- **Scratch réutilisés** (`World::random_tick_pass`) : les vecteurs
+  `world_ticks` et `in_place_changes` sont réutilisés d'un chunk à l'autre
+  (plus d'allocation par chunk et par tick).
+- **Tests / mesure** : `pre_filtre_palette_random_ticks_equivalents_et_plus_rapide`
+  vérifie l'équivalence exacte des verdicts (candidats complets, cultures,
+  liste vide, chunk sans candidat puis avec blé variante) et mesure le
+  micro-bench reproductible (10 000 itérations, chunk 24 états, 55 candidats) :
+  ancien 6,74 ms → nouveau 1,14 ms (≈ ×5,9). Suites `world::tick::tests`
+  (19) et `world::chunk::tests` (11) vertes.
+
+
+### Farmland et chemin de terre : survie sous un bloc solide (`FarmBlock`/`DirtPathBlock`)
+- **`canSurvive` fidèle** (`world/block/environment.rs`) : calcul
+  `BlockState.isSolid` / `legacySolid` de Vanilla à partir des boîtes de
+  collision de l'état (`(x+y+z)/3 >= 35/48` ou hauteur `≥ 1`), en autorisant
+  explicitement les barrières (`*_fence_gate`) et `moving_piston` comme
+  `FarmBlock`/`DirtPathBlock.canSurvive`.
+- **`updateShape`** (`block::block_neighbor_update`) : quand un bloc solide est
+  posé au-dessus d'un `farmland` ou `dirt_path`, un tick de bloc à 1 tick est
+  planifié (`scheduleTick(pos, this, 1)`).
+- **`tick`** (`block::scheduled_tick` → `environment::scheduled_tick`) :
+  `farmland` sans support redevient `dirt` (`FarmBlock.tick`), `dirt_path`
+  redevient `dirt` (`DirtPathBlock.tick` → `FarmBlock.turnToDirt`) ; un
+  `farmland` dont le support est revenu avant le tick survit. `turn_to_dirt`
+  convertit désormais aussi `dirt_path`.
+- **Tests** : `farmland_et_dirt_path_retournent_en_terre_sous_un_bloc_solide`
+  (pierre au-dessus → conservation avant tick puis terre, `oak_fence_gate` et
+  couche de neige laissent survivre) ; suite `world::block::environment` verte.
+
+
+### Commandes et fonctions : `/return`, `/debug start|stop` et contexte d'appel
+- **Contexte d'appel des fonctions** (`world/data_pack.rs`, `world/command_block.rs`,
+  `world/tick.rs`, `app/frame.rs`) : chaque fonction planifiée porte un
+  identifiant d'appel de haut niveau (`call`) et une profondeur (`depth`, +1
+  par `/function` imbriqué) transmis dans `PendingCommand` ; `/function`
+  imbriqué réutilise l'appel courant. `DataPackRegistry::take_tick_commands_ctx`
+  expose ce contexte (l'ancien `take_tick_commands` reste compatible) et
+  `abort_function(call, depth)`/`World::abort_function` retirent les lignes en
+  attente de l'appel à profondeur ≥ cible, comme
+  `ServerFunctionManager.ExecutionContext.abortCurrentDepth`.
+- **`/return <valeur>`** (`command/commands.rs`, `ReturnCommand`) : renvoie la
+  valeur comme compteur d'exécution ; dans une fonction, abandonne la suite de
+  cette fonction et de ses appels imbriqués sans toucher aux autres appels ni
+  à l'appelant (y compris dans le lot de commandes déjà retiré du monde).
+  Écart documenté : les fonctions étant dépliées au tick suivant, la valeur de
+  retour n'est pas encore le résultat immédiat du `/function` appelant.
+- **`/debug start` / `/debug stop`** (`DebugCommand`) : profileur de ticks réel
+  (instant de départ + compteur `World::ticks.now()`), messages Vanilla
+  (`commands.debug.started`/`alreadyRunning`/`notRunning`/`stopped` avec durée
+  `%.2f`, ticks écoulés, ticks/seconde) et codes de retour Vanilla. Écart
+  documenté : `/debug function` (trace synchrone vers `debug/debug-trace-*.txt`)
+  reste non porté.
+- **Tests** : `return_hors_fonction_renvoie_la_valeur_sans_abandon`,
+  `return_dans_une_fonction_abandonne_la_suite_et_preserve_les_autres_appels`,
+  `return_imbrique_abandonne_la_profondeur_courante_seulement`,
+  `debug_start_stop_profile_les_ticks_reels`,
+  `return_abort_ne_touche_que_l_appel_et_la_profondeur_cibles` ; suites
+  `world::data_pack` (8), `command::commands::tests` ciblés et
+  `schedule_fonction_differee_append_replace_clear_et_tags` vertes.
+
+### Gameplay et butin : `Player.getLuck()` (attribut + effets Luck/Unluck) consommé
+- **Effets Luck/Unluck traités** (`entity/effect.rs`) : `MobEffects.LUCK` /
+  `UNLUCK` (`AttributeModifier.Operation.ADDITION` `+1` / `−1` par niveau,
+  amplificateur compris) via `luck_modifier`, additionnés aux effets actifs
+  comme Vanilla.
+- **`App::player_luck()`** (`app/mod.rs`) : `Player.getLuck()` =
+  `(float) getAttributeValue(Attributes.LUCK)` ; la valeur de l'attribut
+  `generic.luck` inclut désormais les modificateurs Luck/Unluck dans
+  `player_attribute_value` (visible aussi par `/attribute … luck get`).
+- **Pêche** (`world/fishing.rs`, `app/mobs.rs`) : `FishingState` porte
+  `player_luck` (synchronisée chaque tick depuis `Player.getLuck()`) et
+  `total_luck() = Luck of the Sea + Player.getLuck()` sans plafond.
+  Catégories et table de butin utilisent la chance flottante exacte
+  `floor(weight + quality × luck)` (`category_weights_with_luck`,
+  `roll_category_with_luck`, `roll_loot_drops_with_luck`), comme
+  `FishingHook.retrieve` (`withLuck((float)this.luck + player.getLuck())`).
+- **Conteneurs et blocs suspects** : `unpack_loot_with_luck(luck, rng)` sur
+  coffre, tonneau, boîte de shulker, distributeur et wagonnet-coffre (les
+  ouvertures par le joueur transmettent `player_luck()`, les tirages sans
+  joueur gardent 0) ; `BrushItem` transmet la chance du joueur à
+  `brush_world` (`BrushableBlockEntity.unpackLootTable(player)`).
+- **`bonus_rolls` des tables de butin** (`minecraft_data/loot.rs`) :
+  `rolls + floor(bonus_rolls.getFloat × luck)` comme
+  `LootPool.addRandomItems` (toutes les tables Vanilla 1.20.1 livrées portent
+  `0.0` ; le terme agit sur les datapacks).
+- **Tests** : `luck_et_unluck_modifient_attribut_luck`,
+  `player_luck_attribut_et_effets`,
+  `chance_du_joueur_ajoutee_au_luck_of_the_sea`,
+  `bonus_rolls_depend_de_la_chance` ; suites `world::fishing` (17),
+  `entity::effect` (23), `minecraft_data::loot` (15), `world::vehicle` (18),
+  `app::tests` (5) et tests ciblés des conteneurs/pinceau verts.
+
+### Moteur : échantillonnage des cartes accéléré (verrou unique par cellule, table de couleurs)
+- **Cellule `i×i` sous un seul verrou** (`world/map.rs`) : `sample_cell`
+  verrouille le chunk une fois par cellule (`i = 1..16`, alignée donc dans un
+  seul chunk), calcule la section haute et l'état `bedrock` une fois, puis
+  échantillonne les colonnes via `sample_column_in_chunk` sur le chunk déjà
+  verrouillé. `counts`/`order` du multiset `MapColor` passent sur tableaux
+  fixes 64 au lieu d'un `Vec` par cellule.
+- **Table `(base, latérale)` indexée par id de bloc** (`map_color_of_state`) :
+  plus de `block_name` + HashMap de noms par bloc lu ; repli documenté si le
+  registre n'est pas encore chargé. Résultats strictement identiques
+  (`sample_cell_equivaut_aux_colonnes_element_par_element`, cellules 1/2/4/8).
+- **Mesure reproductible** (`bench_carte_echantillonnage_16x16`, `#[ignore]`,
+  même machine) : 200 échantillonnages d'une cellule 16×16 d'un chunk de
+  terrain : ancien chemin par colonne ~10,4 ms → 4,9 ms (≈ ×2,1 ; ×1,5 pour
+  la seule partie verrou/chunk une fois avec la table de couleurs déjà
+  chaude). Suite `world::map::tests` (25 tests + bench ignoré) verte.
+
+
+### Attributs joueur : `ATTACK_DAMAGE` et `ATTACK_SPEED` consommés en combat
+- **Calculs centralisés** (`app/mod.rs`) : `App::player_attack_damage()`
+  (attribut `ATTACK_DAMAGE` — base + modificateurs `/attribute`, Force/
+  Faiblesse — plus le bonus de l'arme tenue au-dessus de la base nue) et
+  `App::player_attack_speed()` (attribut `ATTACK_SPEED` + modificateur d'arme
+  au-dessus de 4,0, puis multiplicateur d'effets existant). Sans
+  `/attribute`, les valeurs restent strictement identiques aux anciennes
+  (`held_attack_damage + effets`, `held_attack_speed × multiplicateur`).
+- **Câblage** : mêlée des mobs et des véhicules (`app/gameplay.rs`), recharge
+  de l'attaque à la main (`tick_hand_heights`) et indicateur d'attaque du HUD
+  (`app/gui.rs`). Écart restant documenté : `LUCK` n'est pas encore transmis
+  aux contextes de butin/pêche.
+- **Tests** : `attributs_attack_damage_et_attack_speed_consommes` (défauts,
+  base, modificateur permanent, dégâts réels en mêlée, recharge accélérée) ;
+  `degats_d_attaque_par_item`, `attribute` (11), `app::gui` (8) verts.
+
+
+### Cartes et bannières : marqueurs de bannière fidèles (`MapItem.useOn`, `checkBanners`)
+- **Nom personnalisé des bannières** (`world/block_entity/banner.rs`,
+  `world/block_entity/structure.rs`, `app/java_import.rs`) : `BannerState`
+  porte `custom_name` (posé depuis `ItemMeta.custom_name`, rendu par
+  `item_meta()`, persisté en JSON natif `custom_name` et en NBT Java
+  `CustomName` en composant texte, relu à l'import Java). Écart résiduel :
+  le style riche d'un composant `CustomName` est réduit au texte brut comme
+  les autres noms de block entities.
+- **`MapBanner.fromWorld`** (`world/map.rs`) : lit le block entity bannière du
+  registre (couleur de base `DyeColor`, nom personnalisé en composant JSON) ;
+  `toggle_banner`/chargement NBT transmettent désormais le nom à la décoration
+  (`add_decoration_named`), comme `MapItemSavedData.addDecoration(..., name)`.
+- **`checkBanners` dans `MapItem.update`** (`world/map.rs`) : chaque colonne
+  de bloc échantillonnée (hors Nether, chunk chargé) relit la bannière réelle
+  (`check_banners_at_world`) et retire le marqueur + sa décoration si elle a
+  changé (couleur/nom) ou disparu.
+- **Clic droit carte remplie sur bannière** (`app/gameplay.rs::use_block`) :
+  `MapItem.useOn` bascule le marqueur (`toggle_banner`) sans consommer la
+  carte ni émettre de statistique `ITEM_USED`, comme Vanilla.
+- **Tests** : `banniere_monde_marqueur_nom_et_controle_update`,
+  `carte_remplie_sur_banniere_bascule_le_marqueur`, plus
+  `block_entity::banner` (3), `world::map::tests` (24) et
+  `app::java_import::tests` (48) verts.
+
+
+### Moteur : tick des block entities sans clonage global (registre versionné)
+- **Registre versionné** (`world/block_entity/mod.rs`) : `Registry` interne
+  (`entries` + `versions` par position + époque monotone) ; `insert`, `remove`,
+  `get_mut` et `clear` incrémentent la version de la position. Le tick
+  (hors verrou) ne réécrit une entrée que si sa version n'a pas changé entre-
+  temps : la concurrence `store`/`take` (fermeture de fenêtre, tests) reste
+  protégée sans comparer des copies complètes.
+- **Copie ciblée hors verrou** : `tick_filtered` ne clone plus tout le registre
+  deux fois par tick. Seules sont copiées (une fois) les entités ayant un vrai
+  tick serveur (`Chest`, `Hopper`, `Furnace`, `Barrel`, `Spawner`, `Campfire`,
+  `Dispenser`/`Dropper`, `Beacon`, `ShulkerBox`, `Jukebox`, `Bell`) et, si un
+  hopper tick, les conteneurs voisins qu'il peut lire/modifier. Les panneaux,
+  bannières, crânes, blocs structure, sculptés et tables sans `serverTick`
+  ne sont plus clonés ni réécrits.
+- **Mesure reproductible** (`bench_tick_registre_signes`, `#[ignore]`, même
+  machine) : 2 000 panneaux + 40 coffres, `tick_all` × 100 →
+  **2,86 ms/tick → 0,02 ms/tick** (≈ ×140) ; test de non-régression
+  `tick_all_preserve_les_panneaux_et_transfert_hopper` (panneau/sculpté
+  conservés, hopper → coffre), suite `world::block_entity` (332 tests) verte.
+
+### Commandes et entités : `/attribute` et attributs d'entité
+- **Attributs d'entité** (`entity/attributes.rs`) : portage de `Attributes.java`,
+  `AttributeModifier.java`, `AttributeInstance.java` et `AttributeMap.java` —
+  13 attributs du registre 1.20.1, bornes `RangedAttribute`, opérations
+  `ADDITION`/`MULTIPLY_BASE`/`MULTIPLY_TOTAL`, calcul exact, `sanitizeValue`,
+  modificateurs permanents, NBT `Name`/`Base`/`Modifiers` et chargement filtré
+  sur les attributs fournis par l'espèce (`DefaultAttributes`). Table des
+  attributs par espèce (santé, vitesse, portée, dégâts, recul, armure,
+  renforcement zombie, saut équin ; Slime/MagmaCube/Phantom par taille, bébés
+  Hoglin/Zoglin, lapin tueur).
+- **Intégration gameplay** : `Mob::max_health`, `movement_speed`,
+  `follow_range` et `flying_speed` consultent l'attribut (modifié par
+  `/attribute`), avec effets Speed/Slowness, Force/Faiblesse et Health Boost
+  toujours appliqués ; joueur : `MAX_HEALTH` pilote `PlayerHealth.max_health`
+  (base + Health Boost, bornage des PV), `MOVEMENT_SPEED` multiplie la vitesse
+  de déplacement, `ARMOR`/`ARMOR_TOUGHNESS` s'ajoutent à l'équipement dans le
+  contexte de dégâts et `get` inclut armure/robustesse/effets. Les remplacements
+  de `follow_range` dans l'IA des mobs utilisent la valeur effective.
+- **Commande `/attribute`** (`command/commands.rs`, `command/types.rs`) :
+  `get [scale]`, `base set|get`, `modifier add <uuid> <name> <value>
+  add|multiply|multiply_base`, `modifier remove`, `value get <uuid> [scale]` ;
+  arguments `ResourceArgument<Attribute>` et `UuidArgument` (erreur
+  `argument.uuid.invalid`, suggestions des 13 attributs), messages et
+  compteurs `(int)(valeur × échelle)` Vanilla, refus des entités non vivantes
+  (`commands.attribute.failed.entity`) et des attributs absents.
+- **Persistance** : `SavedMob.attributes_nbt` / `PlayerSave.attributes_nbt`
+  (NBT hexadécimal, rétrocompatibilité des anciennes sauvegardes), NBT Java
+  `Attributes` des mobs relu par `apply_variant_nbt` (import, `/summon NBT`) et
+  réécrit par `mob_entity_nbt` ; import `Attributes` du joueur Java.
+  Écarts documentés : attributs du joueur non réécrits à l'export Java
+  (NBT brut conservé), `attack_speed`/`luck`/`attack_damage` du joueur non
+  consommés par la boucle d'attaque/pêche, modificateurs transitoires
+  d'équipement/effets absents de la carte, bonus aléatoires de spawn du zombie
+  et états dynamiques d'espèce (Shulker couvert, armure de cheval) non
+  matérialisés en modificateurs.
+- **Tests** : `entity::attributes` (6), `attribute_command_tests` (4 :
+  joueur, mob/effets/attribut absent, suggestions/entités non vivantes,
+  persistance native + Java), suites `command::` (164), `entity::mob::tests`
+  (217), `entity::health` (41), `saves::tests` (57), `java_entity` (55) vertes.
+
+### Moteur : météo ancrée sur le monde chargé, réactive aux éditions et formes d'état
+- **Hauteur `MOTION_BLOCKING` réelle** (`render/weather.rs`) : les colonnes de
+  pluie/neige utilisent d'abord `motion_blocking_height` du `World` chargé
+  (blocs posés/détruits compris, collision et fluides évalués par **état** via
+  `collision_boxes_for_state` ré-exporté), avec repli documenté sur la hauteur
+  worldgen pour les chunks non chargés puis `camY ± 10`. La géométrie est
+  reconstruite quand `World::edit_revision_value` change (nouvelle API) en plus
+  du déplacement caméra : une édition sous la pluie déplace la colonne à la
+  frame suivante. Le monde est verrouillé une seule fois par reconstruction
+  (hauteur + lumière + compteur) au lieu d'un verrou par colonne.
+- **Éclaboussures fidèles** (`splash_surface`) : la surface de pluie utilise la
+  forme de l'**état** (`VoxelShape.max(Axis.Y, d0, d1)`) au lieu de la forme du
+  bloc : dalles/escaliers ont leur hauteur réelle (écart supprimé).
+- **Tests** : `hauteur_pluie_suit_le_monde_charge_et_ses_editions`,
+  `eclaboussure_hauteur_de_dalle_par_etat` ; suite `render::weather` verte
+  (20 passés).
+
+### Entités : Illusioner (sorts miroir/cécité, arc) et Vindicator « Johnny »
+- **Illusioner** (`entity/mob.rs`, `entity/ai/{mod,tables,behaviors,targeting}.rs`) :
+  arc en main au spawn (`finalizeSpawn`) ; `RangedBowAttackGoal(0.5, 20, 15)`
+  porté par `Mob::ranged_attack_tick` avec les paramètres propres à l'espèce
+  (20 ticks d'armement + 20 d'intervalle, son `entity.skeleton.shoot`),
+  `FOLLOW_RANGE` 18 et `LookAtPlayer` 1.0 ; automate `SpellcasterIllager`
+  dédié (`Mob::tick_illusioner`) : miroir (priorité 4, 20 ticks de sort,
+  Invisibilité 1200 ticks, cooldown 340, seulement sans Invisibilité active),
+  cécité (priorité 5, 20 ticks, 400 ticks sur le joueur en difficulté Hard
+  uniquement et une fois par cible, cooldown 180), sons
+  `entity.illusioner.prepare_mirror`/`prepare_blindness`/`cast_spell`, particules
+  `ENTITY_EFFECT` couleur du sort, gel du mob et regard sur la cible pendant
+  l'incantation, pose de bras `SPELLCASTING`. Écarts documentés : les 4
+  illusions client (`clientSideIllusionOffsets`), particules `CLOUD` et son
+  `mirror_move` ne sont pas rendus.
+- **Vindicator** (`entity/mob.rs`, `entity/ai/targeting.rs`, `saves.rs`,
+  `world/java_entity.rs`) : hache en fer au spawn ; `is_johnny` (`Johnny`
+  NBT) activé définitivement par le nom personnalisé « Johnny »
+  (`set_custom_name`), cible `VindicatorJohnnyAttackGoal` priorité 4 via
+  `NearestSpec::johnny_only` (toute entité vivante non alliée, `randomInterval`
+  0, `mustSee`/`mustReach`), persistance native (`SavedMob::is_johnny`) et
+  aller-retour Java `Johnny`. `SpellTicks` de `SpellcasterIllager` est
+  désormais lu/écrit en NBT (Evoker et Illusioner). Écart documenté : les
+  bonus de raid (`applyRaidBuffs`, Éclat selon `enchantOdds`) restent à câbler.
+- **Tests** : `illusioner_miroir_invisibilite_et_pose_de_sort`,
+  `illusioner_cecite_en_hard_une_fois_par_cible`,
+  `illusioner_arc_cadence_20_ticks`, `vindicator_hache_fer_et_johnny_cible_tout`,
+  `vindicator_johnny_et_spell_ticks_roundtrip`,
+  `vindicator_johnny_roundtrip_natif` ; suites illagers/évocateur/squelette/
+  sorcière/illager vertes.
+
+### Rendu : lissage des ailes d'élytre du joueur (`elytraRotX/Y/Z`)
+- **Rendu joueur** (`render/models.rs`, `app/frame.rs`) : la 3ᵉ personne passe
+  par `player_extra_layers_smoothed` / `player_elytra_layer_smoothed` avec
+  l'état persistant `App::player_elytra_rot`, appliquant exactement
+  `elytraRot += (cible − courant) × 0,1` par frame comme
+  `AbstractClientPlayer` 1.20.1; l'état est remis à zéro au chargement d'un
+  monde et à la réapparition (`session.rs`/`respawn_player`). L'aperçu
+  d'inventaire et les appels existants gardent la cible non lissée.
+- **Tests** : `elytre_joueur_lisse_entre_les_frames` (premier pas 10 %,
+  convergence, absence de couche sans élytre) ; suites
+  `render::models::cape_elytra_tests` et `render::entity::models::elytra`.
+
+### Entités : noms personnalisés des armor stands et `/summon armor_stand`
+- **NBT et import/export** (`world/java_entity.rs`) : `armor_stand_from_java` lit
+  `CustomName` (composant JSON → texte brut, `Entity.readAdditionalSaveData`) et
+  `armor_stand_nbt` réécrit `CustomName` s'il diffère du NBT importé (même
+  préservation que `mob_entity_nbt`), au lieu de laisser le nom ignoré.
+- **Sauvegarde native** (`saves.rs`, `SavedArmorStand`) : champ
+  `custom_name` rétrocompatible (`skip_serializing_if`) aller-retour JSON.
+- **Commande** (`command/commands.rs`) : `/summon [minecraft:]armor_stand
+  [<pos>] [<nbt>]` crée un `ArmorStand` via `armor_stand_from_java` (position
+  de commande, `Rotation`/`Motion`/`Pose`/équipement/flags/`CustomName`, UUID
+  v4 aléatoire si absent), bornes `Level.isInSpawnableBounds` et message
+  `Summoned new Armor Stand` ; les entités non-mobs restent refusées hors ce
+  type et `item`. Écart documenté : sélecteurs `@e[type=armor_stand]` et
+  `/execute summon armor_stand` ne sont pas encore branchés.
+- **Tests** : `summon_armor_stand_avec_nbt_et_nom`,
+  `armor_stand_nbt_round_trip` (nom), `armor_stand_sauvegarde_native` (nom) ;
+  suites `command::commands::tests::summon`, `saves::tests::armor_stand`,
+  `world::java_entity::tests::armor_stand` et `entity::armor_stand` vertes.
+
+### Moteur : LOD lointain teinté par biome, canopée et couches de neige
+- **Teinte de biome** (`world/lod.rs`, `render/lod_render.rs`) : les colonnes
+  LOD chargées appliquent la teinte Vanilla `BlockColors`/`BiomeColors`
+  (`ChunkBiomeTints::face_tint`) aux surfaces teintées (dessus d'herbe,
+  feuilles/lianes, eau/lave, nénuphar) au lieu de la seule couleur de carte ;
+  les cellules lointaines générées par `build_worldgen_column_lod` prennent
+  la couleur d'eau et d'herbe du biome (`Biome.getWaterColor`/`getGrassColor`),
+  avec repli documenté sur la couleur de carte sans graine/colormap. Nouvelle
+  API `build_column_lod_with_seed` / `build_column_lod_for_dimension_seed` ;
+  `World::build_lod_column` transmet la graine du générateur.
+- **Canopée et neige** (`world/lod.rs`) : la surface échantillonnée retient
+  désormais les feuilles/lianes (forêts visibles de loin au lieu de l'herbe du
+  sol) et la couche de neige (`layers / 8`, poudreuse pleine, non teintée) en
+  plus des blocs opaques et des fluides ; plantes, vitres et clôtures restent
+  ignorées. Écarts documentés : teinte pleine sans luminance de texture,
+  structure/canopée non simulées dans le worldgen lointain.
+- **Tests** : `teinte_biome_canopee_et_couche_de_neige_lod`,
+  `worldgen_lod_lointain_et_palette_biome` (attendu teinté + repli sans biome) ;
+  suites `world::lod` et `world::lod_worker` vertes.
+
+### Scoreboard : critères dynamiques, morts, kills et score de l'écran de mort
+- **Critères Vanilla** (`world/scoreboard.rs`) : `Scoreboard::on_player_death`
+  incrémente tous les objectifs `deathCount` (`ServerPlayer.die`) ;
+  `Scoreboard::on_kill` incrémente `totalKillCount` du tueur,
+  `playerKillCount` si la victime est un joueur, `teamkill.<couleur>` du
+  tueur (couleur de l'équipe de la victime) et `killedByTeam.<couleur>` de
+  la victime (couleur de l'équipe du tueur), en ignorant les équipes sans
+  couleur (`RESET`), comme `awardKillScore`/`handleTeamKill`.
+  `set_criteria_value` reproduit `updateScoreForCriteria`.
+- **Valeurs vivantes** (`ScoreboardCriteriaTracker`,
+  `PlayerCriteriaValues`) : suivi des `lastRecorded*` de `ServerPlayer.doTick`
+  (santé + absorption avec `Mth.ceil`, faim, air, armure, XP totale,
+  niveau) ; `App::update_scoreboard_criteria` est appelé chaque tick de jeu
+  après le tick du joueur, et le suivi est remis à zéro au chargement d'un
+  monde et à la réapparition (`respawn_player`).
+- **Branchement mort/kill** (`app/mod.rs`, `app/mobs.rs`,
+  `app/gameplay.rs`, `app/session.rs`) : `check_player_death` compte une
+  mort (une seule fois, garde idempotente) ; la mort d'un mob tué par le
+  joueur crédite `on_kill` (hors creeper qui explose, retiré sans `die()`).
+- **Écran de mort** (`app/frame.rs`, `death.rs`) : la ligne `Score: N` est
+  désormais toujours dessinée comme `DeathScreen.render` (la source est
+  l'XP totale du joueur en attendant `Player.Score` distinct) ; la cause de
+  mort reste non modélisée (documenté dans `death.rs`).
+- **Tests** : `criteres_dynamiques_mort_et_kills`,
+  `suivi_criteres_lecture_seule_et_changements`,
+  `criteres_scoreboard_mort_et_valeurs_vivantes`,
+  `score_toujours_dessine` ; suites `world::scoreboard`, `app::tests`,
+  `death` et `app::mobs` vertes (le test villageois
+  `villageois_ramassage_et_trade_with_villager_dans_update_mobs`, instable
+  en suite complète, repasse seul).
+
+### Moteur : annulation coopérative des tâches LOD en cours de calcul
+- **Hauteurs worldgen annulables** (`world/gen/chunk_gen.rs`) :
+  `column_base_heights_batched_cancelled` consulte un prédicat
+  d'annulation entre les colonnes et les tranches verticales et renvoie
+  `None` dès qu'il est levé ; `column_base_heights_batched` délègue avec un
+  prédicat toujours faux (résultat identique bit à bit, vérifié par les
+  tests existants).
+- **Colonnes LOD lointaines** (`world/lod.rs`) :
+  `build_worldgen_column_lod_cancelled` vérifie l'annulation avant/pendant
+  l'échantillonnage (hauteurs batchées ou ponctuelles, points de biome) et
+  avant le maillage ; `build_worldgen_column_lod` garde son API et délègue.
+- **Pool de workers** (`world/lod_worker.rs`) : chaque tâche en cours porte
+  un jeton `AtomicBool` enregistré dans l'état partagé ; `cancel_running`
+  lève le jeton des tâches devenues obsolètes (compteur
+  `cancelled_running`, `running()` exposé pour les tests), le worker
+  s'arrête au point de contrôle suivant et libère sa place normalement.
+  `queue` reste priorisée/FIFO, `Drop` joint toujours les workers.
+- **Rendu LOD** (`render/lod_render.rs`) : `cancel_running` est appelé avec
+  le même prédicat que `cancel_queued` à chaque frame ; les résultats
+  annulés restent filtrés par `matches`/`pending_distant`.
+- **Tests** : `worldgen_lod_annulation_cooperative` (jeton levé avant,
+  annulation en cours, parité bit à bit stride 1/8/16),
+  `annulation_cooperative_des_taches_en_cours` (jeton d'une tâche en cours,
+  non-recomptage, tâche non annulée inchangée) ; suites `world::lod` et
+  `lod_worker` vertes (17 passés + 3 ignorés).
+### IA : argenté (réveil des amis, fusion dans la pierre infestée) et cabrage aléatoire des équidés
+- **Blocs infestés** (`world/block/infested.rs`) : correspondance fidèle
+  `InfestedBlock` hôte ↔ infesté pour les 7 couples Vanilla (stone,
+  cobblestone, stone_bricks, mossy/cracked/chiseled_stone_bricks, deepslate
+  avec propriété `axis` conservée) : `is_compatible_host_block`,
+  `is_infested_state`, `infested_state_by_host`, `host_state_by_infested`.
+- **Argenté** (`entity/mob.rs`, `entity/ai/{mod,tables}.rs`) :
+  `Goal::SilverfishWakeFriends` (priorité 3, aucun drapeau) — `Mob::hurt`
+  arme `silverfish_look_for_friends = adjustedTickDelay(20) = 10` sur blessure
+  par entité (joueur/projectile/créature), le tick décrémente puis scanne la
+  boîte ±10×±5×±10 dans l'ordre Java exact (`0,1,-1,2,-2,3,-3,4,-4,5,-5`)
+  et casse (`mobGriefing`) ou remet l'hôte sinon, en s'arrêtant sur
+  `nextBoolean()` ; `Goal::SilverfishMerge` (priorité 5, MOVE, RandomStroll
+  1.0 intervalle 10) — sans cible ni navigation, tirage 1/`reducedTickDelay(10)`
+  d'une direction (`Direction.getRandom`, ordre DOWN/UP/NORTH/SOUTH/WEST/EAST),
+  fusion immédiate dans `start` (bloc hôte → infesté, `discard()`), sinon
+  errance à vitesse 1.0 (`run_wander_at`). Écarts documentés : pas de particule
+  `spawnAnim`/événement de niveau 2001, table de butin infestée sans Silk Touch
+  donc aucun butin lors de la casse par le réveil.
+- **Équidés** (`entity/mob.rs`, `entity/ai/{mod,tables}.rs`) : `Goal::RandomStand`
+  (priorité 9 pour Horse/Donkey/Mule/SkeletonHorse/ZombieHorse,
+  `requires_update_every_tick`, aucun drapeau ; absent du lama/chameau comme
+  Vanilla `canPerformRearing()`) : `nextStand` initialisé à −400
+  (`getAmbientStandInterval`), incrément par `canUse`, tirage
+  `nextInt(1000) < nextStand` puis reset, `!isImmobile()` (mort monté sellé,
+  repas, cabré) et `nextInt(10) == 0` ; `start` cabre (`standIfPossible`) et
+  pousse le son d'ambiance par espèce (`entity.horse/donkey/mule/zombie_horse/
+  skeleton_horse(.ambient_water)/llama/camel.ambient`), `canContinueToUse`
+  faux. Écart documenté : `ai.riding` tient le rôle de `isVehicle` (le joueur
+  monté suspend l'IA côté app).
+- **API** : `Mob::goal_start` prend `&mut World` (la fusion modifie le bloc) ;
+  tests et appel `MobGoalRuntime::start` adaptés.
+- **Tests** : `silverfish_reveille_les_amis_et_fusionne_dans_la_pierre`,
+  `cheval_cabrage_aleatoire_et_son_ambiance`,
+  `correspondance_hote_infeste_et_proprietes` ; suites `silverfish`,
+  `cheval_cabrage`, `infeste` et `entity::ai::` vertes.
+
+### Moteur : file LOD lointaine priorisée, annulation et éviction des tâches obsolètes
+- **File priorisée** (`world/lod_worker.rs`) : `LodJob::priority` (plus petit =
+  plus urgent, ex æquo FIFO par numéro de séquence) ; les workers prennent la
+  meilleure tâche de la file au lieu d'un canal FIFO. `SubmitOutcome`
+  (`Accepted`/`Replaced`/`Rejected`) et `DistantLodWorkers::submit_prioritized`
+  remplacent la pire tâche **encore en file** par une plus urgente quand le
+  plafond de tâches en vol est atteint ; `cancel_queued` retire les tâches
+  devenues obsolètes avant calcul ; `reprioritize_queued` recalcule les
+  priorités quand le centre change ; compteurs `cancelled`/`evicted`/`queued`.
+  File `Vec<QueuedJob>` avec `Condvar` (capacité bornée par l'appelant) ;
+  `Drop` ferme la file et réveille les workers.
+- **Rendu LOD** (`render/lod_render.rs`) : priorité de Chebyshev
+  `distant_job_priority` (anneau croissant, contrairement à la distance² qui
+  inversait coins et côtés) ; à chaque frame, annulation des tâches devenues
+  obsolètes (graine/dimension/révision/stride changés, chunk chargé, hors
+  rayon), repriorisation si le centre a changé, et soumission avec éviction de
+  la pire tâche en attente (`pending_distant` nettoyé des jobs annulés/évincés).
+  Les tâches déjà en cours ne sont pas interrompues (écart documenté : pas de
+  jeton coopératif dans `build_worldgen_column_lod`).
+- **Tests** : `file_prioritaire_fifo_annulation_et_eviction` (ordre, annulation,
+  éviction/repriorisation, compteurs), `priorite_chebyshev_par_anneau_croissant`
+  (tout l'anneau 5 devant l'anneau 6) ; suites `lod` et `lod_worker` vertes
+  (24 passés + 3 ignorés), calcul worker inchangé bit à bit vs synchrone.
+
+### Véhicules : attaque au clic gauche, dégâts/destruction fidèles et secousse de rendu
+- **Dégâts des véhicules** (`world/vehicle.rs`) : champs `hurt_time` (10 ticks,
+  décrémenté par tick), `hurt_dir` (défaut `1`, inversé à chaque coup),
+  `damage` (`+= dégâts × 10`, décroît de 1/tick, destruction si `> 40`) sur
+  `Boat` et `Minecart` (`hurt_time`/`hurt_dir`/`damage` lus par
+  `render/entity/vehicle.rs` au lieu de zéros) ; `Boat` avance aussi
+  `paddle_positions` de π/8 par tick de rame active (comme `Boat.tick`) et le
+  rendu consomme `paddle_state`/`paddle_positions`. `Minecart::aabb`
+  (`0.98 × 0.7`) et noms d'items de destruction (`BoatKind::chest_item_name`,
+  `MinecartKind::drop_item_name` : `MinecartSpawner`/`CommandBlock` →
+  `minecart`) ajoutés.
+- **Attaque joueur** (`app/gameplay.rs::attack_vehicle_with_item`, branchée
+  dans la chaîne du clic gauche après les mobs/armor stands/décorations) :
+  sélection par rayon sur les AABB des bateaux/wagonnets (portée 3 / 5 en
+  créatif), dégâts `ATTACK_DAMAGE × (0,2 + force² × 0,8)` + Tranchant
+  (`MobType.UNDEFINED`, pas de critique sur entité non vivante), recul
+  d'enchantement (`push`), sons de coup forts/faibles et exhaustion 0,1.
+  Destruction (`damage > 40` ou `instabuild` créatif) : item lâché selon
+  `doEntityDrops` hors créatif (bateau/coffre-bateau, wagonnet, variantes
+  coffre/entonnoir/fourneau/TNT/spawner/commande), contenu des coffres /
+  wagonnets-coffres/entonnoirs lâché, passager éjecté, références d'index
+  (monture du joueur, fenêtre de conteneur) recalées. `MinecartTNT.destroy` :
+  à vitesse horizontale² ≥ 0,01 hors créatif, la destruction amorce la mèche
+  (`primeFuse` puis `nextInt(20) + nextInt(20)` sur l'aléa de l'entité, son
+  `entity.tnt.primed`) au lieu de lâcher l'item.
+- **Écarts documentés** : le nom personnalisé d'un wagonnet n'est pas recopié
+  sur l'item lâché, les métadonnées d'items du conteneur ne passent pas par
+  `spawn_drop_at`, et un wagonnet TNT qui explose laisse toujours son entrée
+  dans le vecteur (comportement antérieur, hors périmètre).
+- **Tests** : `attaque_bateau_et_wagonnet_degats_drops_et_tnt` (bateau main nue
+  en 5 coups, bateau-coffre + contenu, TNT à l'arrêt et en mouvement, wagonnet
+  coffre, créatif sans drop + éjection), `etat_degrade_et_rames_lus_depuis_le_vehicule` ;
+  suites ciblées `world::vehicle` (18), `render::entity::vehicle` (16),
+  `app::gameplay::tests` (233) et `app::mobs::tests` (94 + test villageois
+  repassé seul, vert) vertes.
+
+### Moteur : LOD lointain du Nether et hauteurs worldgen groupées (×16,1 en stride 1)
+- **Nether en LOD lointain** (`world/lod.rs`, `world/lod_worker.rs`) : le
+  Nether n'est plus exclu (`None`). Les colonnes lointaines sont désormais
+  maillées sous le toit de bedrock (`lod_top_y_exclusive` = `height − 5`,
+  règle `bedrock_roof` du `surface_rule`), avec palette netherrack et lave
+  sous le niveau de la mer de lave (`sea_level` 32). Les chunks Nether
+  **chargés** ignorent aussi le toit de bedrock dans `sample_cell`
+  (`build_column_lod_for_dimension`) au lieu de rendre un toit plat ; le
+  documentaire de `render/lod_render.rs` et le test worker sont mis à jour.
+- **Hauteurs worldgen groupées** (`world/gen/chunk_gen.rs`) :
+  `column_base_heights_batched` calcule les hauteurs `WORLD_SURFACE_WG` de
+  toute une colonne 16×16 avec un seul `NoiseChunk` (au lieu d'un par point),
+  résultat identique bit à bit à `base_height_below` point par point (test
+  `hauteurs_batch_identiques_au_ponctuel_et_toit_nether_ignore` sur
+  Overworld/End/Nether). La LOD lointaine l'utilise pour `stride ≤ 4` et
+  garde le chemin ponctuel au-delà (le batch y est plus lent : ×0,80).
+- **Mesure reproductible** (`bench_lod_hauteurs_batch_vs_ponctuel`, ignoré) :
+  sur 1 colonne (graine 42, Overworld), ponctuel → batch :
+  stride 1 (256 points) **180,611 ms → 11,188 ms (×16,14)** ;
+  stride 2 (64 points) **44,784 ms → 6,478 ms (×6,91)** ;
+  stride 4 (16 points) **11,221 ms → 5,120 ms (×2,19)** ;
+  stride 8 (4 points) **2,790 ms → 3,475 ms (×0,80, chemin ponctuel gardé)**.
+- **Écart restant** : la LOD lointaine du Nether reste une coque de surface
+  (pas de structures/forteresses, palette netherrack/lave approchée, pas de
+  teinte de biome fine).
+
+### Raids : pré-raid de 300 ticks fidèle (`Raid.raidCooldownTicks`) et persistance
+- **Raid** (`world/raid.rs`) : remplacement de `next_wave_in` par
+  `pre_raid_ticks` (`raidCooldownTicks`, initialisé à `PRE_RAID_TICKS = 300`
+  comme le constructeur Vanilla). Nouvelle `Raid::begin()` fidèle (arme le
+  raid, pré-raid 300 ticks avant la vague 1) ; `Raid::tick()` décrémente le
+  compteur chaque tick, la barre de boss se remplit `(300 − restant) / 300`, et
+  la vague n'apparaît que lorsque le compteur tombe à 0 (le tick même, comme
+  `shouldSpawnGroup`). Entre deux vagues, la mort du dernier raider remet 300
+  ticks. `start()` reste la commodité test/admin à vague immédiate (utilisée par
+  les tests existants et `App::start_raid_at`), documentée comme telle.
+- **API** : `Raid::pre_raid_ticks`/`set_pre_raid_ticks`,
+  `next_wave_ticks`, `is_between_waves` (`Raid.isBetweenWaves`),
+  `has_first_wave_spawned` ; `RaidManager::begin_raid_with_difficulty` /
+  `begin_from_bad_omen_with_difficulty` renvoient le total de vagues sans
+  synthétiser la première.
+- **Câblage jeu** (`app/mobs.rs::tick_raids`) : le déclenchement par Bad Omen
+  passe par `begin_from_bad_omen_with_difficulty` (événement `Started` immédiat,
+  effacement de l'omen, aucune vague avant 300 ticks) ; la vague 1 est ensuite
+  instanciée par `tick_all` avec `RaidEvent::Wave`.
+- **Sauvegarde** (`saves.rs`) : `SavedRaid.pre_raid_ticks` (optionnel,
+  rétrocompatible) persiste le compteur ; `SavedRaid::apply` réinsère le raid
+  via `begin_raid_with_difficulty` puis restaure le compteur exact. Écart
+  documenté restant : la difficulté n'est pas stockée dans `SavedRaid`
+  (restauration en Normal, comportement précédent).
+- **Tests** : `pre_raid_delay_300_ticks_and_boss_bar`,
+  `manager_begin_delays_first_wave_until_tick_300`,
+  `raid_pre_raid_persiste_et_reprend_au_meme_tick`, adaptations de
+  `raid_triggers_waves_and_ends_with_hero` et
+  `raid_captain_carries_and_drops_ominous_banner` (pré-raid vérifié puis 300
+  ticks) ; suites `raid` (35) et `saves::tests` (56) vertes.
+
+### Moteur : tables denses du registre de blocs (mesher ×2,2)
+- **Registre de rendu** (`registry.rs`) : `set_registry` construit des tables
+  denses indexées par ID de bloc (`DENSE` : drapeaux cube plein/opaque/
+  transparent/modèle et teintes par face) ; `is_full_cube`/`is_opaque`/
+  `is_transparent`/`has_model`/`is_cutout`/`tint` n'effectuent plus de hachage
+  `HashMap` (SipHash) par appel — le mesher consulte ces prédicats des dizaines
+  de fois par face visible et la lumière par cellule. Comportement inchangé
+  pour tout ID enregistré, repli `false`/teinte blanche sinon.
+- **Couche de rendu** (`registry::block_layer`) : table dense
+  `Vec<RenderLayer>` au lieu d'un `Mutex<HashMap>` global.
+- **Teinte biome** (`world/mesher/biome_color.rs::tint_class`) : table dense
+  `Vec<TintClass>` construite une seule fois au lieu d'un `Mutex<HashMap>`
+  verrouillé à chaque face candidate (`face_tint`), ce qui sérialisait aussi
+  les workers de maillage.
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, ignoré) :
+  `GreedyMesher::mesh_column_sections` sur 16 colonnes 4×4 déjà générées
+  (meilleure de 3 passes), avant **23,09 ms/colonne** (369 ms), après
+  **10,37 ms/colonne** (166 ms), gain **×2,23** à nombre de quads identique
+  (84 717). Suites `world::mesher` (76 passés + 2 ignorés) et `registry` vertes.
+
+### Biomes : `/fillbiome` et surcharges de biomes par chunk
+- **Stockage** (`world/chunk.rs`) : surcharges quart 4×4×4 par chunk
+  (`biome_overrides`, vide par défaut, index local `(qy*4+qz)*4+qx`),
+  accesseurs locaux/globaux (`biome_override_world`,
+  `biome_override_quart_global`, `set_biome_override_local`).
+- **Résolution** (`world/world.rs`) : `World::biome_id_at_quart` /
+  `biome_id_at` consultent la surcharge du chunk puis le générateur ;
+  `worldgen_biome_id_at_quart` reste le biome d'origine (conversion y moteur →
+  Vanilla). `biome_id_at_quart` est utilisé par `environment::biome_at`,
+  `precipitation_at` (les cellules surchargées court-circuitent le cache),
+  `/execute if|unless biome` (y Vanilla corrigé) et les teintes du mesher
+  (`ChunkBiomeTints::worldgen_biome` ; cache de colonnes désactivé pour un
+  chunk surchargé).
+- **Commande** (`/fillbiome <from> <to> <biome> [replace <filtre>]`,
+  `FillBiomeCommand`) : coins quantifiés `QuartPos.toBlock`, volume comparé à
+  `commandModificationBlockLimit`, chunks chargés exigés, filtre biome exact ou
+  tag (`#minecraft:…`), comptage Vanilla des cellules retenues avant écriture,
+  retrait de la surcharge quand le biome cible est le biome du générateur,
+  sections non vides marquées à re-mailler. Export Anvil : les palettes de
+  biomes reflètent les surcharges.
+- **Écarts documentés** : les surcharges ne sont pas persistées dans la
+  sauvegarde native (`states.json` ne stocke que les états ; un rechargement
+  régénère les biomes du générateur) ; `/locate biome` reste sur le worldgen ;
+  l'import Java d'un chunk conserve sa palette importée jusqu'à une surcharge ;
+  le format binaire exact des réseaux de biomes n'est pas simulé.
+- **Tests** : `fillbiome_pose_filtre_et_erreurs` (multi-cellules, filtre par
+  biome et tag, comptage 0, chunk non chargé, volume, tag refusé),
+  `surcharge_fillbiome_change_la_teinte_du_mesher` ; suites `biome` (78/79
+  avant correction du test d'`execute if biome` à la conversion y Vanilla,
+  repassé vert), `world::block::environment` (13) et `java_chunk_export` (15)
+  vertes.
+
+### Mouton : `Mob.ate()` (laine repoussée, bébé grandi) et `mobGriefing`
+- **`Mob::ate()`** (`entity/mob.rs`) : émet `GameEvent.EAT` à la position du
+  mob (entendu par les capteurs sculk/wither) ; surcharge `Sheep.ate` :
+  retire `Sheared` (`sheep_sheared = Some(false)`) et, pour un bébé, avance
+  l'âge de 60 s (`age_up(60, false)`).
+- **`EatBlockGoal.tick`** : la destruction de l'herbe haute et la conversion
+  herbe → terre sont désormais conditionnées à `mob_griefing` (règle
+  `mobGriefing`) ; `mob.ate()` reste appelé dans les deux cas comme Vanilla.
+- **Écarts documentés** : `levelEvent(2001)` (son/particules de casse) et
+  `GameEvent.EAT` porte un contexte sans entité source (pas d'identité d'entité
+  dans `GameEventContext`).
+- **Tests** : `mouton_mange_l_herbe` vérifie la repousse de laine,
+  `mouton_bebe_mange_sans_mob_griefing` (bloc intact, âge +1200 ticks, laine
+  repoussée) ; suite `entity::mob` ciblée verte.
+
+### Moteur : mesher accéléré (état unique par voxel et émission de lumière rapide)
+- **Extraction greedy** (`world/mesher/greedy.rs`) : `greedy_2d_slice` lit
+  l'état une seule fois par voxel (`ctx.state`), en dérive le bloc
+  (`block_of_state`) et le test de fluide (`FluidKind::of_block`) au lieu de
+  refaire `ctx.block`, deux `ctx.state`, `fluid_of_state` et
+  `should_render_face` (qui relisait la cellule). Nouvelle
+  `MeshCtx::should_render_face_for_block` (même règle et même ordre de
+  lectures voisines que `should_render_face`, qui délègue).
+- **Lumière** (`world/mesher/greedy.rs`, `world/light.rs`) :
+  `MeshCtx::light_color` court-circuite les cellules d'air (`state == 0`) sans
+  consulter l'émission ; `state_light_emission` ne cherche plus la propriété
+  `lit` que pour les quatre états concernés (fourneau/fumoir/haut-fourneau et
+  lampe de redstone), au lieu de toute propriété pour chaque cellule.
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, ignoré) :
+  `GreedyMesher::mesh_column_sections` sur 16 colonnes déjà générées
+  (meilleure de 3 passes), avant **26,95 ms/colonne** (431 ms), après
+  **22,10 ms/colonne** (354 ms), gain **×1,22** à nombre de quads identique
+  (84 717). Suites `world::mesher` (75 passés + 2 ignorés) et
+  `world::chunk::light` (15 passés + 1 ignoré) vertes.
+
+### Villageois : `InteractWith`, `SetWalkTargetFromLookTarget` et `JumpOnBed`
+- **`InteractWith`** (`entity/villager.rs`) : cibles villageois/chats visibles
+  à ≤ 8 blocs (senseur 16 blocs + ligne de vue, `INTERACTION_TARGET`,
+  `LOOK_TARGET`, `WALK_TARGET` 0.5 arrêt 2) dans le `RunOne` IDLE
+  (adultes/bébés) et le repli PLAY ; l'`EntityTracker` suit la cible et
+  `validate_social_interaction_targets` accepte chats et bébés (chat vivant
+  tant que chargé, villageois visible comme `TradeWithVillager`).
+- **`SetWalkTargetFromLookTarget`** : pose une marche 0.5 arrêt 2 vers
+  `LOOK_TARGET` (`VillagerMoveGoal::LookTarget`).
+- **`JumpOnBed`** : bébé + lit `HOME` à ≤ 48 blocs (`NearestBedSensor`
+  simplifié), 100 ticks pour rejoindre, 3..=6 sauts espacés de 5 ticks,
+  `jump_requested` consommé par `run_brain` (transmis à `Mob.ai.jump` même
+  sans cible de marche), arrêt après le dernier saut ou sur lit invalide.
+- **`RunOne` IDLE/PLAY** : tirage pondéré déterministe avec `behavior_rng`
+  dédié (poids Vanilla 2/1/1/1/2/2, `DoNothing(20, 40)` en PLAY et
+  `(30, 60)` en IDLE) ; le package WORK garde son ordre fixe documenté.
+- **Écarts documentés** : ordre fixe des candidats au lieu du `ShufflingList`
+  permuté, `NearestBedSensor` sans cache par lots ni `canReach` A*, `BedJump`
+  toujours actif hors IDLE/PLAY arrêté proprement.
+- **Tests** : `interact_with_villageois_et_chat` (chat suivi puis effacé,
+  bébé vers villageois), `set_walk_target_from_look_target` (pose puis
+  arrivée < 2 blocs), `jump_on_bed_bebe_saute_et_sarrete` (démarrage,
+  décompte, saut/cooldown, `run_brain`, arrêt) ; suite
+  `entity::villager::tests` (62) verte.
+
+### Moteur : cache de chunks locaux pour la lumière incrémentale
+- **Lumière incrémentale** (`world/light.rs`) : `LightGrid` mémorise pendant
+  une édition (`update_light_on_edit`) les verrous `&Mutex<Chunk>` des chunks
+  touchés (entrées positives et négatives), au lieu de refaire un hachage
+  SipHash de `World::chunks` à chaque lecture/écriture/filtre du BFS. La table
+  `World::chunks` est immuable pendant l'édition : le cache reste valide pour
+  toute la durée du `LightGrid` (résultat strictement identique).
+- **Mesure** (`bench_incremental_torch_toggle`, ignoré) : 500 allers-retours
+  torche au centre d'une région 3×3 déjà éclairée, avant **1,971 ms/aller-retour**
+  (985 ms), après **0,981 ms/aller-retour** (490 ms), gain **×2,01**. Suite
+  `world::chunk::light::tests` (15 passés + 1 ignoré) verte.
+
+### Moteur : recherche de chemin A* accélérée (caches et table plate)
+- **Pathfinding** (`entity/pathfinding.rs`) : `PathAccess` mémorise par
+  recherche les états de blocs lus (`World::get_state_world`) et les
+  résultats de `floor_node_mode(x, z, from_y)` ; les deux essais de
+  `find_path` (200 puis 512 nœuds) partagent ces caches (le monde est
+  immuable pendant la recherche). `g`/parent passent de deux
+  `HashMap<Node, _>` (SipHash) à une table plate `NodeMap` à adressage
+  ouvert. `can_reach_direction` réutilise un `PathAccess` sur ses pas.
+  Résultat strictement identique (mêmes voisins, coûts, ordre du tas et
+  lissage).
+- **Mesure** (`pathfinding_bench`, ignoré) : 200 recherches (mur de 20
+  blocs + piliers, 5 requêtes × 40 tours) avant **0,381 ms/recherche**
+  (76,28 ms total), après **0,133 ms/recherche** (26,55 ms total), gain
+  **×2,9**. Suites `entity::pathfinding` (19 passés + 1 ignoré),
+  `entity::boss::tests::dragon_node_graph_and_pathfinding` vertes.
+
+### Villageois : `SocializeAtBell`, `PlayTagWithOtherKids` et `StrollToPoiList`
+- **État** (`entity/villager.rs`) : `VillagerState::interaction_target`
+  (mémoire `INTERACTION_TARGET`, uid stable), `last_stroll_to_secondary`,
+  destinations `VillagerMoveGoal::SocializeBell`/`Play`/`PlayFlee`/
+  `SecondaryJobSite`.
+- **`SocializeAtBell`** (package MEET, passe inter-villageois) : 1/100 par
+  tick, cloche à moins de 4 blocs du centre, au moins un villageois visible
+  (capteur `NearestLivingEntitySensor`, AABB gonflée de 16 + ligne de vue),
+  cible visible la plus proche à distance² ≤ 32 → `INTERACTION_TARGET`,
+  `LOOK_TARGET` et marche 0.3 arrêt 1.
+- **`PlayTagWithOtherKids`** (package PLAY des bébés) : capteur
+  `VillagerBabiesSensor` reconstruit (bébés visibles triés par distance) ;
+  sans bébé visible, repli `VillageBoundRandomStroll` 0.5 borné à l'ancre ou
+  `DoNothing` (sans tirage 1/10) ; sinon 1/10 par tick sans `WALK_TARGET` :
+  si un bébé visible me poursuit, fuite vers un `LandRandomPos(20, 8)` dans
+  le village (10 essais) ; sinon poursuite d'un bébé chassé par 1..=5 amis
+  (sinon du premier bébé visible), `EntityTracker` actualisé à chaque passe,
+  vitesse 0.6 arrêt 1.
+- **`StrollToPoiList`** (package WORK) : tire un `SECONDARY_JOB_SITE`
+  (consomme le PRNG même si le compteur n'a pas expiré), exige l'établi à
+  moins de 6 blocs du centre, marche 0.5 arrêt 1 et arme le compteur à
+  +100 ticks (`game_time > last`).
+- **`TradeWithVillager`** : respecte `INTERACTION_TARGET` (cible imposée)
+  et efface la mémoire adulte quand la cible n'est plus une villageoise
+  vivante et visible.
+- **Écarts documentés** : restent non portés `InteractWith` bébés/adultes
+  générique et chats, `JumpOnBed`, `SetWalkTargetFromLookTarget`, le repli
+  pondéré exact du `RunOne` ; `isVillage` est approximé par un POI de
+  village occupé dans la section courante ou adjacente (sans
+  `DistanceTracker`), `LandRandomPos` sans `GoalUtils.mobRestricted`, et
+  les égalités de comptage des poursuivants sont départagées par uid.
+- **Tests** : `socialize_at_bell_approche_un_villageois_visible`,
+  `stroll_to_poi_list_tire_un_poi_secondaire`,
+  `play_tag_poursuite_fuite_et_repli` ; suite
+  `entity::villager::tests` (59) verte.
+
+### Moteur : index spatial et index par identifiant dans `EntityView`
+- **Index spatial** (`entity/ai/entity_view.rs`) : `EntityGrid` interne à
+  l'`EntityView` (cases cubiques de 16 blocs, entités insérées dans toutes
+  les cases recouvrant leur AABB, repli balayage complet pour les AABB non
+  finies ou démesurées, ordre d'origine garanti par tri et déduplication des
+  indices). Nouvelle API `EntityView::for_each_in_aabb(aabb, f)` qui ne visite
+  que les candidats des cases concernées ; `players()` expose les snapshots
+  joueur.
+- **Index par identifiant** : `EntityView::find`/`contains_entity` passent
+  d'un balayage linéaire à une table `HashMap<EntityId, usize>` ; les
+  joueurs-index sont mémorisés (`player_indices`).
+- **Buts de ciblage et alertes** (`entity/mob.rs`) : `target_find_nearest`
+  (branche `Player.class` sans AABB conservée via `players()`),
+  `nearest_extra_allows` (ours polaire), `hurt_by_alert_others`,
+  `DefendVillageTargetGoal`, `ResetUniversalAngerTargetGoal`,
+  `puffer_scary_nearby`, `pufferfish_touch` et la boucle
+  `AvoidEntityGoal` de `avoid_threat_tick` utilisent l'index spatial avec
+  les mêmes filtres et le même ordre de candidats qu'avant.
+- **Tests** : `index_spatial_equivalent_au_balayage_complet` (160 mobs
+  aléatoires + entité multi-cases + coordonnées non finies, 201 requêtes,
+  ordre strictement croissant, aucun intersecteur manquant, `find`/`players`
+  cohérents) ; mesure reproductible ignorée `index_spatial_bench` : 500
+  requêtes 16×8×16 sur 500 mobs, balayage **0,690 ms/tour** contre grille
+  **0,234 ms/tour** (gain **×3,0**) ; `find` 500×50 : `HashMap`
+  **0,007 ms/tour** contre linéaire **0,062 ms/tour** (gain **×9,4**).
+  Suites `entity::ai::` (32 passés + 1 ignoré), `entity::mob::tests` (210),
+  `entity::villager` (56), `saves::tests` (55), `world::java_entity` (52) et
+  `app::mobs::tests` (94 passés + 1 ignoré, le test parallèle connu
+  `villageois_ramassage_et_trade_...` repassé seul) vertes.
+
+### Villageois : reproduction `VillagerMakeLove` et `FoodLevel`
+- **État** (`entity/villager.rs`) : `VillagerState::food_level` (NBT
+  `FoodLevel`), `breed_target` (uid stable, `BREED_TARGET`), `breed_birth_time`
+  (`birthTimestamp`), `VillagerMoveGoal::Breeding` ; `can_breed_food`
+  (`foodLevel + points de l'inventaire >= 12` et non endormi),
+  `eat_until_full` (ordre des slots, `FOOD_POINTS` pain 4 / pomme de terre,
+  carotte, betterave 1, arrêt dès 12), `digest_food(12)` et
+  `eat_and_digest_food`.
+- **Comportement** (`villager_breeding_tick`, appelée par `app/mobs` après
+  `villager_social_tick`, dans le verrou du monde) : `InteractWith` IDLE
+  (partenaire `canBreed` visible ≤ 8 blocs, ligne de vue, sans
+  `WALK_TARGET`) ; démarrage `VillagerMakeLove` le même tick
+  (`lockGazeAndWalkToEachOther` 0.5, `birthTimestamp = now + 275 +
+  nextInt(50)`) ; à ≤ `sqrt(5)` blocs regard/marche mutuels, 1/35 par tick
+  événement 12 (`HeartAroundSelf`, 5 cœurs) ; à l'échéance les deux
+  `eatAndDigestFood()` puis naissance : POI `HOME` libre ≤ 48 blocs réservé
+  (sinon événement 13 `AngryAroundSelf`), type de l'enfant 50 % biome du
+  parent / 25 %/25 % types des parents, profession `None`, âge −24000,
+  position/zéro rotation du parent, `setAge(6000)` des parents, événement 12
+  sur le bébé, bébé poussé dans `summoned_mobs`. Les villageois hors chunks
+  chargés sont ignorés.
+- **Persistance** : `FoodLevel` relu/écrit dans le NBT Java
+  (`entity/villager.rs::state_from_java`, `world/java_entity.rs`) et
+  `food_level` ajouté à `SavedVillager` (JSON rétrocompatible, omis si nul).
+- **Documentation** : en-tête `entity/villager.rs` mis à jour (écarts
+  restants : `Brain`/`RunOne`, `PlayTagWithOtherKids`, `InteractWith` bébés,
+  `canReach` du lit approché par la présence du POI, `BREED_TARGET` non
+  persisté comme le codec Vanilla absent).
+- **Tests** : `nourriture_can_breed_eat_and_digest_food`,
+  `make_love_naissance_au_lit_et_cooldown` (délai 275..324, cœurs, bébé
+  `None`/âge 24000/`HOME` = lit réservé, parents cooldown 6000, pain
+  consommé), `make_love_sans_lit_angry_et_faim_consommee` (événement 13,
+  nourriture consommée, aucun cooldown) ; assertions `FoodLevel` dans
+  `villageois_round_trip_villager_data` et
+  `saved_villager_gossips_offers_et_inventaire`.
+
+### Entités : particules d'événements Vanilla (cœurs, fumée, `POOF`, villageois)
+- **Pipeline** (`entity/mob.rs`, `app/mobs.rs`) : `MobParticle` porte une
+  `velocity`, nouveaux `MobParticleKind::Heart`/`Smoke`, et `Poof` est
+  désormais rendu avec `ParticleKind::Explosion` (`ParticleTypes.POOF` =
+  `ExplodeParticle`, auparavant `LargeSmoke` par approximation). Helper
+  `Mob::spawn_particle_event` (positions `getRandomX/Y/Z` de l'AABB, vitesse
+  gaussienne ×0,02 via `entity::next_gaussian` Box-Muller, écart documenté sur
+  le RNG Java) et `MobParticle::velocity` propagée aux particules GPU.
+- **Déclencheurs** : `Animal.setInLove` et
+  `Animal.finalizeSpawnChildFromBreeding` → 7 cœurs (événement 18) ;
+  apprivoisement réussi (loup/chat/perroir/cheval) → 7 cœurs (événement 7),
+  échec loup/chat/perroir → 7 fumées (événement 6) ;
+  `LivingEntity.die` → 20 `POOF` (événement 60) ; villageois blessé vivant
+  par le joueur → `VillagerParticleEvent::AngryAroundSelf` (5 `ANGRY_VILLAGER`,
+  événement 13), variantes `HeartAroundSelf` et `VillagerParticleKind::Heart`
+  prêtes pour `VillagerMakeLove` (toujours non porté).
+- **Tests** : `particules_amour_apprivoisement_et_echec`,
+  `villageois_blesse_par_joueur_emet_angry_villager`,
+  `mort_mob_emet_poof_event_60` ; suites `entity::breeding` (35),
+  `entity::villager` (53), `app::mobs::tests` (94 passés + 1 ignoré, le test
+  parallèle `villageois_ramassage_et_trade_...` repassé seul) vertes.
+
+### Entités et seaux : `Glowing`/`Invulnerable` communs et `BucketTag` complet
+- **Champs `Mob`** (`entity/mob.rs`) : `glowing` (`Entity.hasGlowingTag`,
+  NBT `Glowing`) et `invulnerable` (`Entity.isInvulnerable`, NBT
+  `Invulnerable` qui annule les dégâts dans `hurt_kind_sourced`). Lus/écrits
+  avec les autres champs communs à l'import/export Java
+  (`apply_entity_base_nbt`/`mob_entity_nbt`) et persistés dans `SavedMob`
+  (JSON rétrocompatible). Écart documenté : le contour lumineux de `Glowing`
+  n'est pas encore dessiné par `render/entity` (l'état est porté pour le NBT,
+  les seaux et `isCurrentlyGlowing`).
+- **Seaux de mobs** (`minecraft_data/item_meta.rs`, `entity/mob.rs`,
+  `entity/breeding.rs`, `app/gameplay.rs`) : `BucketTag` porte désormais
+  `NoAI`, `Silent`, `NoGravity`, `Glowing`, `Invulnerable` (écrits seulement
+  s'ils sont vrais à la capture, relus sur le mob au relâchement) ; le nom
+  personnalisé passe par `ItemMeta::custom_name` (`Bucketable` →
+  `ItemStack.setHoverName` → `display.Name`, réappliqué via
+  `EntityType.appendCustomNameConfig` au relâchement). `is_empty`,
+  sérialisation NBT et relecture des piles complétés ; `Health`/âge/variante
+  inchangés.
+- **Tests** : `filet_seau_de_mob_bucket_tag_roundtrip`,
+  `mob_entity_champs_communs_base_roundtrip`,
+  `mobs_champs_communs_persistent_nativement`,
+  `seau_de_mob_relache_puis_recapture` (nom, cinq drapeaux, invulnérabilité,
+  aller-retour seau) ; suites `minecraft_data::item_meta` (31), `saves::tests`
+  (55), `world::java_entity` (52), `entity::breeding` (34) vertes.
+
+### Moteur : grille spatiale des mobs pour le cramming (`pushEntities`)
+- **Nouveau module dans `entity/mob.rs`** : `MobSpatialGrid` (cases uniformes de
+  8 blocs, insertion des AABB en O(n), requêtes par AABB avec estampille de
+  déduplication, repli automatique sur balayage complet pour les AABB non
+  finies ou démesurées) et `cramming_passenger_flags` (drapeaux `isVehicle`
+  précalculés en O(n) au lieu d'un balayage par paire). `count_cramming_neighbors` reste
+  disponible comme référence exacte.
+- **Intégration** (`app/mobs.rs::update_mobs`) : la grille est construite une
+  fois par tick et remplace le balayage O(n²) (lui-même O(n³) avec
+  `mob_has_passengers` dans les essaims denses) ; les compteurs et tirages
+  `apply_cramming` sont rigoureusement identiques, l'ordre des mobs traités
+  n'est pas modifié.
+- **Tests** : `grille_cramming_identique_au_balayage_complet` (120 mobs,
+  passagers/montures/joueur, égalité stricte par mob avec la référence) ;
+  mesure reproductible ignorée `grille_cramming_bench` : 512 mobs × 20 ticks,
+  balayage **2,49 ms/tick** contre grille **0,16 ms/tick** (gain **×15,9**),
+  compteurs identiques.
+
+### Entités : NBT commun `CustomName`/`Silent`/`NoAI`/`LeftHanded`, `/summon <nbt>` et étiquettes
+- **Champs `Entity`/`Mob`** (`entity/mob.rs`, `world/java_entity.rs`, `saves.rs`) :
+  `custom_name` (texte brut du composant, `CustomName` JSON 1.20),
+  `custom_name_visible`, `silent`, `no_ai`, `left_handed`. Lus à l'import Java
+  (`apply_entity_base_nbt`, appelé par `apply_variant_nbt`) et réécrits à
+  l'export (`mob_entity_nbt` : `CustomName` préservé si le texte n'a pas changé,
+  `CustomNameVisible`/`Silent`/`NoAI` écrits seulement si vrais, `LeftHanded`
+  toujours) ; persistés dans `SavedMob` (JSON rétrocompatible, clés omises par
+  défaut).
+- **Effets en jeu** : `NoAI` saute buts/Brain/contrôles de déplacement mais
+  conserve gravité, physique, effets et animations ; `Silent` vide les files de
+  sons du mob (`take_*sounds`) ; `LeftHanded` inverse `main_arm_right` des
+  animations et échange les piles tenues de l'équipement rendu ; `custom_name`
+  affiche le nametag des mobs vivants (via `world_name_tags`, 64 blocs,
+  équipe/invisibilité respectées) ; `NameTagItem` sur un mob nommé applique le
+  nom, rend le mob persistant (`PersistenceRequired`) et consomme une unité.
+- **Commande** : `/summon <entité> [x y z] [<nbt>]` avec un compound SNBT
+  (`ArgumentType::NbtCompound`, équilibre accolades/guillemets) appliquant les
+  champs communs, variantes/équipement, `Health`, `Rotation` et `Motion` ;
+  erreurs de syntaxe rejetées sans invoquer l'entité.
+- **Tests** : `mob_entity_champs_communs_base_roundtrip`,
+  `mobs_champs_communs_persistent_nativement`, `no_ai_silent_et_gaucher`,
+  `summon_mob_avec_nbt_et_champs_communs`,
+  `etiquettes_nom_renomment_et_persistent_le_mob`,
+  `nametags_monde_des_mobs_nommes` ; suites `world::java_entity` (52),
+  `saves::tests` (55), `command::` (158), `entity::mob::tests` (210) et
+  nametags GUI vertes.
+
+### Moteur : génération LOD lointaine déportée sur workers + cache CPU borné
+- **Pool de workers dédié** (`world/lod_worker.rs`, `world/mod.rs`) : nouveau
+  module `DistantLodWorkers` (2 threads `mcrs-lod-*` par défaut, canal de
+  tâches FIFO, `DEFAULT_MAX_LOD_IN_FLIGHT = 24` tâches en vol) qui exécute
+  `build_worldgen_column_lod` hors du thread principal ; chaque worker réutilise
+  son générateur worldgen thread-local. `LodJob`/`LodJobResult` portent
+  `key/stride/revision/seed/dimension`, `matches` écarte les résultats obsolètes
+  (graine, dimension, résolution ou révision changées) et `Drop` ferme le canal
+  puis joint tous les workers (aucun thread orphelin).
+- **Couche GPU LOD asynchrone** (`render/lod_render.rs`) : `LodLayer::sync`
+  draine les résultats prêts sans jamais bloquer, les insère dans `LodStore`
+  borné par `memory_budget_bytes` (`prune_outside` au rayon maximal), puis
+  téléverse au plus `LOD_BUILDS_PER_FRAME` colonnes par frame ; les anneaux
+  lointains soumettent des tâches (sans re-soumettre une clé en vol ni une clé
+  prête en cache) au lieu de générer/pousser le terrain sur le thread
+  principal. Un chunk réel chargé reprend toujours la main sur la colonne
+  lointaine ; les scènes désactivées (`enabled = false`) n'utilisent aucun
+  worker. Écarts mis à jour dans les en-têtes (`lod_render.rs`, `lod.rs`).
+- **Tests** : `world::lod_worker::tests` (3 : meshes identiques au calcul
+  synchrone, Nether sans LOD + capacité en vol bornée, `Drop` qui joint
+  proprement) ; suites `lod` (21 passés, 2 benchs ignorés), `render::lod_render`
+  (5) et `world::lod` (10) vertes.
+- **Mesure reproductible** (`lod_worker_bench`, ignoré) : 8 colonnes stride 8 —
+  calcul synchrone bloquant **59,37 ms** sur le thread appelant, contre
+  **0,009 ms** de soumission (attente workers 50,75 ms en arrière-plan, 2
+  workers). Le thread principal ne paie plus la génération worldgen LOD.
+
+### Rendu : faisceau de passerelle de l'End (spawn magenta / cooldown violet)
+- **Faisceau `TheEndGatewayRenderer`** (`render/block_entity.rs`, `app/frame.rs`,
+  `world/block_entity/end_gateway.rs`) : la passerelle de l'End émet désormais
+  le faisceau `end_gateway_beam` (auparavant écart documenté) quand
+  `isSpawning()` (`age < 200`) ou `isCoolingDown()` (`teleportCooldown > 0`),
+  avec les formules Vanilla : `percent` = `getSpawnPercent`/`getCooldownPercent`
+  au `partialTick` de l'horloge d'animation, hauteur `sin(percent × π)` ×
+  `getMaxBuildHeight` (256, End) ou 50, tube de `-i` à `+i`, rotation
+  `(floorMod(gameTime, 40) + partial) × 2.25 − 45°`, rayons `0,15`/`0,175`,
+  alphas `1,0`/`0,125` et couleurs `DyeColor.MAGENTA` (0xC74EBD) /
+  `DyeColor.PURPLE` (0x8932B8). Le cube de portail reste rendu derrière/après,
+  faces filtrées par `shouldRenderFace`.
+- **État transmis** : `EndGatewayFaces`/`EndGateway` portent `teleport_cooldown`
+  en plus de `age` ; `render_state_at` expose `(age, teleportCooldown)` et un
+  état absent n'affiche que le cube (pas de faisceau permanent). Les
+  attributs `end_portal` auxiliaires restent alignés (zéros pour le faisceau).
+- **Tests** : `passerelle_end_faisceau_spawn_et_cooldown` (bornes ±256 au spawn
+  à âge 100, couleurs/alpha et rayons, aucun faisceau à âge 200 sans cooldown,
+  bornes ±50 et violet en cooldown 20), suites `render::block_entity::tests`
+  (35) vertes.
+
+### Pêche : ferrer les entités et usure fidèle de `FishingHook.retrieve`
+- **Entité ferrée** (`world/fishing.rs`, `app/mobs.rs`, `app/gameplay.rs`) :
+  `FishingState::hook_entity` (`HOOKED_IN_ENTITY`) accroche un `ItemEntity` ou
+  un mob vivant quand le bouchon en vol touche leur AABB gonflée de 0,3 ; le
+  bouchon suit alors l'ancre Vanilla `getY(0.8)` (pieds + 0,8 × hauteur),
+  vitesse nulle et compteurs d'eau gelés. Si la cible disparaît,
+  `clear_hooked_entity` repasse en vol (`FLYING`). Libellés et écarts
+  (détection par proximité au lieu d'un raycast swept, entité ferrée non
+  persistée) documentés dans l'en-tête.
+- **Remontée fidèle** : `reel_with_rod_meta` applique les codes de retour de
+  `FishingHook.retrieve` via `ItemStack.hurt_with` (`3` pour un item ferré,
+  `5` pour un mob, `2` au sol, `0` en vol) ; `use_fishing_rod` tire la cible
+  (`pullEntity` : `(joueur − bouchon) × 0,1` ajouté à la vélocité) et déclenche
+  `fishing_rod_hooked` avec l'instantané de l'entité (item ou mob) et un butin
+  vide, ainsi que `item_durability_changed`.
+- **Tests** : `entite_ferree_physique_et_usure_retrieve` (gel des compteurs,
+  suivi d'ancre, codes 3/5/2/0, casse et `Unbreakable`),
+  `fishing_rod_hooks_item_and_pulls_on_reel` (intégration App : accroche,
+  traction, usure, événement) ; suites `fishing` (20), `world::fishing::tests`
+  (16) et `peche` (8) vertes.
+
+### Moteur : éclairage lightmap fidèle de la couche LOD lointaine
+- **Lumière échantillonnée** (`world/lod.rs`) : chaque cellule LOD lit la
+  lumière Vanilla au-dessus de sa surface (`Chunk::get_light`, air au-dessus
+  du sol ou de l'eau) et la stocke dans l'octet alpha du sommet compact
+  `LodVertex` (`sky << 4 | block`) ; les colonnes lointaines générées depuis le
+  worldgen utilisent le plein ciel (`FULL_SKY`). Les clés de fusion gloutonne
+  (dessus et flancs) intègrent la lumière pour ne jamais mélanger deux
+  cellules d'éclairage différent ; les flancs réutilisent la lumière de la
+  cellule de surface (documenté).
+- **Shader et pipeline** (`render/lod.wgsl`, `render/lod_render.rs`,
+  `render/mod.rs`, `render/passes.rs`) : `lod.wgsl` décode la lumière packée et
+  échantillonne la lightmap 16×16 `@group(1)` partagée (jour/nuit, pluie/orage,
+  torches et lave, gamma, vision nocturne, Darkness), comme les chunks pleine
+  résolution ; le pipeline LOD déclare le layout lightmap et la passe terrain
+  lie le bind group lumière.
+- **Tests** : `lumiere_echantillonnee_packee_et_non_fusionnee` (lecture exacte
+  de la lumière, non-fusion inter-lumières, colonne par défaut en plein ciel),
+  mise à jour de `maillage_plat_grosseur_et_bornes`, validation naga de
+  `lod.wgsl` ; suites `lod` (19) et `tous_les_shaders_wgsl_compilent` vertes.
+
+### Moteur : LOD lointain généré depuis le worldgen + alignement vertical corrigé
+- **Alignement vertical LOD** (`world/lod.rs`) : le maillage LOD utilise
+  désormais directement l'index local du chunk (`y = 0..384`, comme le mesher
+  pleine résolution) au lieu d'ajouter `Dimension::min_y()` (décalage de −64
+  blocs en Overworld). `build_column_lod` n'a plus de paramètre `min_y` ;
+  tests mis à jour et nouveau test `lod_alignee_sur_le_mesher_pleine_resolution`
+  comparant stride 1, stride 8 et le dessus du bloc local.
+- **Colonnes lointaines sans chunk** (`world/lod.rs`) : nouveau
+  `build_worldgen_column_lod(seed, dimension, key, stride, revision)` qui
+  échantillonne le worldgen (`base_height` + `biome_at`, sans générer de chunk)
+  sur la grille du stride, avec palette de surface par biome (herbe, sable,
+  neige, pierre, terracotta, mycelium, end_stone) et eau si le biome est
+  aquatique et le sommet sous le niveau de la mer (`sea_local`). Le Nether est
+  exclu (toit de bedrock plat documenté).
+- **Branchage GPU** (`render/lod_render.rs`) : `LodColumn.distant` distingue
+  les colonnes worldgen des colonnes chargées ; `LodLayer::sync` complète les
+  anneaux `near_radius+1..=max_radius` par `ring_columns` au budget
+  `LOD_BUILDS_PER_FRAME`, avec `LOD_DISTANT_SCAN_BUDGET = 4096`, priorité aux
+  anneaux proches, révision synthétique `distant_revision`, remplacement par
+  le mesh exact dès qu'un chunk réel arrive, conservation au déchargement et
+  réinitialisation après un saut > 2 chunks ; diagnostics `distant_built`.
+- **Tests** : `worldgen_lod_lointain_et_palette_biome`,
+  `lod_alignee_sur_le_mesher_pleine_resolution`,
+  `revisions_lointaines_distinctes_et_budget_scan_borne` ; suites
+  `world::lod::tests` (9 + 1 ignoré), `render::lod_render::tests` (5),
+  `render::` (758) vertes.
+
+### Rendu : lightmap Vanilla (Conduit Power, Darkness, barres de boss) et brouillard
+- **Ordre Vanilla rétabli** (`render/lightmap.rs`) : le clamp est appliqué
+  après la soustraction Darkness (et non avant) ; `forceBrightLightmap` (End)
+  ignore Darkness et le voile `darkenWorldAmount`, comme
+  `LightTexture.updateLightTexture`.
+- **Conduit Power / vision sous l'eau** : `water_vision_scale` et
+  `step_water_vision_time` reproduisent `LocalPlayer.getWaterVision` et
+  `waterVisionTime` (0..600, +1/tick les yeux dans l'eau, +10 en spectateur,
+  −10 hors de l'eau), `effective_light_vision` applique la priorité
+  Night Vision > Conduit Power > aucun ; `PlayerPhysics.eye_in_water` est
+  exposé, `App::player_water_vision_time` est avancé à chaque tick.
+- **Barres de boss** (`render/mod.rs`, `app/frame.rs`) :
+  `darkenWorldAmount`/`darkenWorldAmountO` (+0,05 / −0,0125 par tick,
+  interpolation `partialTick`) alimentent `LightmapParams.darken_world` et le
+  brouillard `effective_fog_color` (mélange `(0,7 ; 0,6 ; 0,6)`), avec
+  `boss_overlay_darkens_screen()` aligné sur les barres HUD (dragon, wither,
+  raid, `/bossbar`). Le brouillard est aussi éclairci par `water_vision` sous
+  l'eau et par la vision nocturne hors Darkness (`FogRenderer.setupColor`).
+- **Tests** : `conduit_power_water_vision_et_priorite`,
+  `darken_world_assombrit_et_ignore_end`, `darkness_assombrit_la_lightmap`
+  ajusté à l'ordre Vanilla ; suite `render::lightmap::tests` (13/13) verte.
+
+### Pêche : durabilité de la canne fidèle (Solidité / Unbreakable)
+- **Ferraille** (`world/fishing.rs`, `app/gameplay.rs`) :
+  `FishingState::catch_with_rod_meta` applique `ItemStack.hurt_with` avec la
+  métadonnée de la canne et le PRNG de l'app (Solidité `1/(niveau+1)` par
+  point, `Unbreakable` annule, casse → pile vidée à durabilité maximale) ;
+  `catch_with_rod` reste un raccourci sans métadonnée. `use_fishing_rod`
+  l'utilise avec `rod_meta` et `self.rng` ; commentaires d'écart de
+  `inventory.rs` et `fishing.rs` mis à jour.
+- **Tests** : `catch_with_rod_unbreakable_et_solidite` (Unbreakable + Solidité
+  III ≈ 25 % sur 100 prises) ; suites `world::fishing::tests` (15/15),
+  `fishing` (18) et `peche` (8) vertes.
+
+### Moteur : couche GPU LOD branchée dans le pipeline wgpu
+- **Rendu LOD** (`render/lod_render.rs`, `render/lod.wgsl`, `render/mod.rs`,
+  `render/passes.rs`, `app/frame.rs`) : `LodLayer` gère les colonnes LOD
+  chargées (buffers vertex `LodVertex` 16 o + index u32 par colonne, allocation
+  uniquement sur création/mise à jour), un pipeline opaque dédié (profondeur
+  LessEqual, culling arrière) et un bind group à part (uniforme de scène
+  partagé + buffer storage des origines `vec4<f32>` indexé par
+  `instance_index`). Le shader `lod.wgsl` applique le même brouillard linéaire
+  (ou exponentiel eau) que `shader.wgsl` et valide via naga
+  (`tous_les_shaders_wgsl_compilent`, 16 shaders).
+- **Sélection et budget** : `sync_lod_meshes(&World)` appelé après
+  `sync_chunk_meshes` extrait `World::build_lod_column` pour les colonnes
+  chargées hors rayon pleine résolution (`effective_settings` élargit
+  `near_radius` à `render_distance` pour ne jamais recouvrir les chunks 1:1),
+  à raison de `LOD_BUILDS_PER_FRAME = 4` colonnes/frame, triées par distance ;
+  élagage immédiat des colonnes déchargées, hors rayon ou de stride changé ;
+  révision par colonne `World::lod_column_revision` (max des révisions de
+  sections + mesh de colonne) ; `MC_NO_LOD=1` désactive la couche.
+- **Culling et dessin** : `LodLayer::cull` teste l'AABB de colonne
+  (`column_aabb`) contre le frustum CPU (même `Frustum` que les chunks) et la
+  distance de brouillard, puis la passe terrain dessine chaque colonne visible
+  (`draw_indexed`, instance = index d'ordre) après les chunks et le cutout ;
+  en mode panorama la visibilité LOD est vidée. Diagnostics :
+  `lod_drawn_columns`/`lod_culled_columns`/`lod_drawn_triangles`/`lod_column_count`.
+- **Tests** : `vertex_layout_compact_16_octets`, `origines_et_aabb_des_colonnes`,
+  `parametres_effectifs_ne_recouvrent_pas_la_pleine_resolution`,
+  `couche_vide_et_culling_sans_gpu` ; validation WGSL de `lod.wgsl`.
+- **Écarts restants** : la génération/chargement de chunks au-delà de la zone
+  streamée n'est pas encore branché (seules les colonnes déjà chargées sont
+  maillées en LOD), et la couche garde la coque de surface sans teinte biome
+  ni éclairage échantillonné (cf. `world/lod.rs`).
+
+### Alambic : potions personnalisées, fioles vides et métadonnées de slot
+- **Potions personnalisées conservées** (`container/brewing.rs`) :
+  `PotionExtras` (`CustomPotionEffects` + `CustomPotionColor`) est attaché à
+  chaque fiole (`BrewingState::bottle_extras`) et suit `PotionBrewing.mix`
+  (qui ne réécrit que le tag `Potion` de la pile) à travers toutes les
+  transformations : base/awkward, redstone/glowstone, œil d'araignée fermenté,
+  poudre à canon (splash) et souffle de dragon (lingering).
+  `brew_result_with_extras`, `BrewedPotion::potion_meta_with_extras`,
+  `from_item_meta_with_extras` ; la consommation, les flèches trempées et
+  l'export Java (`Item.tag.Potion` + `CustomPotionEffects` + `CustomPotionColor`)
+  voient déjà ces champs via `ItemMeta`.
+- **Fiole de verre vide** : `glass_bottles[3]` représente `Items.GLASS_BOTTLE`
+  dans les emplacements 0..=2 (accepté par `canPlaceItem`/`slot_stack`,
+  refusé au brassage, extrait tel quel, exclu de `has_bottle` seulement s'il
+  est absent) ; `slot_stack` unifié pour fiole/potion/verre.
+- **Ingrédient et carburant** : `ingredient_meta`/`fuel_meta` conservent les
+  `ItemMeta` (nom, enchantements, NBT) au dépôt via clic, aux transferts
+  hopper/goutteur/wagonnet-entonoir (`insert_item_into_slots` /
+  `take_item_from_slot`), au retour d'inventaire, à la sauvegarde
+  (`to_saved`/`from_saved`, JSON) et aux round-trips NBT de structure
+  (`brewing_state_from_anvil`/`brewing_stand_to_anvil`) ; `ItemMeta`
+  d'ingrédient/carburant désormais visible par `Container::slot_meta` et
+  transféré par `slot_has_meta_state` (`SlotRef::Brew(0..=4)`).
+- **Casse** : `drop_contents_with_partner` draine la table d'alambic avec
+  `drain_with_meta` et dépose chaque pile avec ses métadonnées (`Potion`,
+  effets personnalisés, NBT d'ingrédient/carburant), en libérant verrou et
+  table latérale ; le comparateur compte aussi les bouteilles vides.
+- **Import/export Java** : `potion_from_java_item` + `PotionExtras` à
+  l'import, `brewing_slot_stack_nbt` réutilise `item_stack_to_anvil` pour les
+  5 slots (verre vide, extras, champs inconnus préservés à l'export).
+- **Tests** : `potion_personnalisee_conserve_ses_extras_au_brassage`,
+  `fiole_verre_vide_et_metadonnees_ingredient_carburant`,
+  `extras_fiole_verre_et_metas_round_trip_json`,
+  `alambic_potion_personnalisee_verre_et_meta_ingredient`,
+  `brewing_stand_java_custom_potion_glass_bottle_round_trip` ; suites
+  `brewing` (24), `alambic` (5), `container::` (229), `structure`/`hopper` et
+  `java_import` ciblés verts.
+
+### Pêche : physique du bouchon (`FishingHook`) et ligne réelle
+- **Lancer depuis le joueur** (`world/fishing.rs`, `app/gameplay.rs`) :
+  `FishingState::start_cast_from_player` place le bouchon à
+  `yeux + direction horizontale × 0,3` et lui donne la vitesse Vanilla
+  `(horiz, clamp(-tan(pitch), -5, 5)) × (0,6 / |v| + triangle(0,5,
+  0,0103365))` (un triangle indépendant par composante, trois tirages RNG
+  avant celui de l'attente). Le lancer du joueur utilise ce point d'entrée à
+  la place de l'ancien bouchon fictif posé 8 blocs devant.
+- **Physique du bouchon** (`FishingState::tick_with_owner`,
+  `tick_bobber_physics`, `move_bobber`) : gravité `-0,03` hors eau, traînée
+  `0,92`, collisions balayées par axe (pas ≤ 0,2 bloc) contre les blocs
+  solides avec boîte 0,25 ; au sol ou en collision horizontale la vitesse est
+  annulée, compteur `bobber_life` et remontée automatique à 1200 ticks ;
+  entrée dans l'eau : vitesse × `(0,3, 0,2, 0,3)` et état `BOBBING` ;
+  flottaison sur la surface réelle (`floor(y) + 8/9`, ou `1,0` si de l'eau au
+  dessus), rappel `d0 × rand × 0,2`, traînée horizontale 0,9,
+  `bobber_out_of_water` (0..10). Les compteurs de pêche ne s'avancent que
+  bouchon dans l'eau, comme Vanilla.
+- **Propriétaire** (`app/mobs.rs`) : `tick_fishing` passe la position du
+  joueur ; au-delà de 32 blocs (`distanceToSqr > 1024`) la ligne est remontée
+  automatiquement. `start_cast` reste un bouchon ancré (sauvegardes, tests) ;
+  `FishingState::tick` conserve son comportement.
+- **Tests** : `bouchon_lance_physique_vol_eau_et_proprietaire` (départ,
+  gravité, flottaison à la surface, avancée de la touche, remontée à > 32
+  blocs, vie au sol et 1200 ticks, ancrage historique) ; suites
+  `world::fishing::tests` (14/14), `peche`/`fishing_rod` (10/10),
+  `saves::tests` (54/54).
+- **Écarts restants** : pas de ferrer une entité/objet (`hookedIn`) ; hauteur
+  d'eau constante `8/9`/`1,0` sans niveaux d'écoulement ; pas de particules
+  `FISHING`/`BUBBLE`/`SPLASH` ; la canne changée en main n'est pas vérifiée
+  par le module ; vitesse/état de vol non persistés dans `entities.json`.
+
+### Moteur : couche LOD de rendu lointain (sélection, maillage grossier, cache LRU)
+- **Sélection de résolution** (`world/lod.rs`, `world/mod.rs`) :
+  `LodSettings` (activée par défaut, rayons `near=16`, `mid=48`, `far=96`,
+  `max=192` chunks, normalisation des rayons incohérents) choisit `None`
+  (pleine résolution 1:1) dans le rayon proche ou au-delà du maximum, puis
+  `Some(2)`, `Some(4)` et `Some(8)` blocs par cellule dans les bandes
+  suivantes (`stride_at`, `stride_for_key`).
+- **Maillage grossier déterministe** (`build_column_lod`, `LodMesh`,
+  `LodVertex` 16 octets) : échantillonnage du centre de chaque cellule
+  (`normalize_stride` 1/2/4/8/16), sol opaque le plus haut ou surface d'eau /
+  de lave (`y + 0,875`), couleur de carte Vanilla
+  (`map_color_of_state`/`calculate_rgb_color`), faces supérieures fusionnées
+  en rectangles gloutons, flancs de falaises fusionnés le long des arêtes et
+  jupe de bord (`LOD_SKIRT_DEPTH = 16`) contre les fissures entre colonnes.
+  `World::build_lod_column` extrait une colonne déjà chargée sans génération
+  ni verrou global (réutilisable par les workers de streaming).
+- **Cache borné** (`LodStore`) : budget par défaut 64 Mio, éviction LRU,
+  invalidation par révision de colonne, élagage hors rayon
+  (`prune_outside`), compteurs `hits`/`misses`/`evictions`.
+- **Tests** : `selection_de_resolution_par_bandes_de_distance`,
+  `maillage_plat_grosseur_et_bornes`, `resolution_grossiere_reduit_le_nombre_de_quads`,
+  `falaise_et_flancs_fusionnes`, `eau_au_dessus_du_sol_et_couleur_de_carte`,
+  `cache_lod_lru_budget_et_invalidation`,
+  `world_build_lod_column_sur_chunk_charge` ; benchmark ignoré
+  `lod_benchmark`.
+- **Écarts restants** : buffers GPU/pipeline wgpu et culling des colonnes LOD
+  pas encore branchés dans `render/` ; génération de chunks au-delà de la
+  zone streamée non branchée à la LOD ; couleur de carte sans teinte biome ;
+  coque de surface uniquement (pas de grottes/surplombs) et éclairage
+  directionnel fixe.
+
+### Commandes : `/datapack` et sélection `DataPacks.Enabled` des packs du monde
+- **Commande `/datapack`** (`command/commands.rs`, `command/dispatcher.rs`,
+  `command/types.rs`) : `list [available|enabled]`, `enable <name>
+  [first|last|before <existing>|after <existing>]` et `disable <name>`
+  (DataPackCommand 1.20.1), avec les identifiants `file/<nom>` (dossiers et
+  `.zip` de `<monde>/datapacks/`), les messages Vanilla (`commands.datapack.*`,
+  liste entre crochets), les erreurs `unknown`/`already enabled`/`not enabled`
+  et les suggestions échappées `UNSELECTED_PACKS`/`SELECTED_PACKS`
+  (`"file/Pack"`). L'ordre de `worlds.data_packs` (bas → haute priorité)
+  pilote `before`/`after`/`first`/`last`.
+- **Rechargement filtré** (`world/data_pack.rs`, `minecraft_data/datapack.rs`,
+  `app/session.rs`, `command/commands.rs`) : nouveaux
+  `DataPackRegistry::load_from_world_dir_selected`,
+  `World::load_world_data_packs_selected` et
+  `apply_world_datapacks_selected` ; seuls les packs activés sont chargés
+  (fonctions, tags, prédicats, modificateurs d'item, recettes, butin, tags
+  d'items) dans l'ordre exact de la liste, les packs désactivés restant dans
+  `report.disabled_packs`. Le chargement d'un monde natif, `/reload` et
+  `/datapack` utilisent cette sélection ; les événements `/schedule` en
+  attente sont conservés. `worlds.data_packs` est relu au chargement du monde
+  (`level.json`) et réécrit par `save_world` / `/datapack` (jamais pour un
+  monde Java en lecture seule).
+- **Correctif** : `/reload` et `/datapack` résolvent le vrai dossier du monde
+  (`WorldSave.path` ou `./saves/<dir>`) au lieu de prendre `save.dir` brut.
+- **Tests** : `datapack_list_enable_disable_ordre_et_suggestions`,
+  `chargement_filtre_par_data_packs_actifs_et_ordre`,
+  `apply_world_datapacks_selected_filtre_et_ordonne` ; suites
+  `command::commands::tests`, `world::data_pack::tests`,
+  `minecraft_data::datapack::tests`.
+- **Écarts restants** : `FeatureFlags`/`Pack.getRequestedFeatures` non
+  modélisés (pas de refus `enable.failed.no_flags`) ; seuls les packs intégrés
+  `vanilla`/`bundle` sont connus ; un identifiant avec `/` s'écrit entre
+  guillemets comme dans Brigadier.
+
+### Chute des mobs et effets de statut physiques (Slow Falling, Lévitation, Grâce du dauphin)
+- **Dégâts de chute des mobs** (`entity/mob.rs`) : nouveau `Mob::fall_distance`
+  accumulé par `move_and_collide` (`Entity.checkFallDamage`), remis à zéro à
+  l'atterrissage, dans l'eau et sous Slow Falling/Lévitation. `Mob::calculate_fall_damage`
+  reproduit `LivingEntity.calculateFallDamage` (seuil 3, réduction de `amp+1`
+  par Jump Boost), le tag `fall_damage_immune` (15 espèces : iron/snow golem,
+  shulker, allay, bat, bee, blaze, cat, chicken, ghast, phantom, magma cube,
+  ocelot, parrot, wither) et les surcharges d'espèce : renard (seuil 5), grenouille
+  (−5), chèvre (−10), `AbstractHorse`/chameau (`d × 0,5 − 3`, lama blessé
+  seulement à partir de 6 blocs), plus le gonflement du creeper
+  (`swell += (int)(d × 1,5)`, plafond `maxSwell − 5`) et `entity.horse.land`.
+  `DamageKind::Fall` ignore l'armure (comme `BYPASSES_ARMOR`) mais applique
+  les EPF Chute/Protection, la Résistance et l'absorption.
+- **Blocs d'atterrissage** (`entity/mob.rs`) : `hay_block` ×0,2, `honey_block`
+  ×0,2 + son `block.honey_block.slide`, `slime_block` ×0 + rebond `−vy`,
+  `*_bed` ×0,5 + rebond `−vy × 0,66`, stalagmite (`distance + 2`, ×2) ;
+  sons `entity.hostile|generic.{small,big}_fall` (seuil 4).
+- **Effets physiques sur les mobs** (`entity/mob.rs`) : Slow Falling (gravité
+  0,01 en air), Lévitation (`0,05 × (amp+1)` avec lissage `× 0,2`, `× 0,98`,
+  sans gravité ni vitesse terminale) pour la physique générique, le vol
+  (`apply_flying_control_physics`) et la chauve-souris ; Grâce du dauphin
+  (traînée d'eau horizontale 0,96 au lieu de 0,8) dans la physique de vol et
+  de la chauve-souris.
+- **Persistance** (`saves.rs`, `world/java_entity.rs`) : `SavedMob.fall_distance`
+  (`serde(default)`, omis à 0) et NBT Java `FallDistance` (lecture
+  `apply_variant_nbt`, écriture `mob_entity_nbt`/`new_mob_nbt`).
+- **Tests** : `chute_des_mobs_degats_immunites_et_blocs_d_atterrissage`,
+  `effets_slow_falling_levitation_et_dolphins_grace_sur_les_mobs`,
+  `fall_distance_java_import_export`, `saved_mob_persistance_etendue` étendu ;
+  suites `entity::mob::tests` (209/209), `saves::tests` (54/54),
+  `world::java_entity::tests` (51/51).
+- **Écarts restants** : `TurtleEggBlock.fallOn` (écrasement 1/3 hors zombie
+  selon `mobGriefing`) et `playBlockFallSound` ne sont pas émis depuis
+  `Mob::cause_fall_damage` (le `Mob` ne lit pas `mobGriefing`/le type de son
+  du bloc) ; les dégâts aux passagers d'une monture qui chute ne sont pas
+  propagés au cavalier ; `FlyingMob` (Ghast/Phantom) garde `checkFallDamage`
+  vide comme Vanilla.
+
+### Combat et environnement : foudre, armure des mobs, eau waterloggée et riposte des animaux
+- **Foudre (`Entity.thunderHit` + surcharges)** (`entity/mob.rs`,
+  `app/mobs.rs`) : nouveau `Mob::thunder_hit_with(difficulté, id_éclair)` ;
+  le creeper est chargé puis la base applique l'embrasement 8 s (passage par
+  0 du compteur) et `hurt(lightningBolt, 5,0)`. Le mooshroom bascule
+  rouge ↔ brune une fois par éclair (`entity.mooshroom.convert`, sans dégâts),
+  la tortue subit `Float.MAX_VALUE` sans feu, le cochon devient
+  `ZombifiedPiglin` (épée en or, bébé conservé, vie pleine) et le villageois
+  devient `Witch` (POI libérés par l'app via `release_pois`, persistance
+  requise) hors Paix ; en Paix, cochon/villageois prennent les dégâts de base.
+- **Armure des mobs** (`entity/mob.rs`) : `armor_defense` (points + robustesse
+  des 4 pièces équipées via `inventory::armor_info`) et `armor_epf`
+  (enchantements de protection des pièces) ; `hurt_kind_sourced` applique
+  `CombatRules.getDamageAfterAbsorb` puis Résistance puis EPF, sans usure de
+  l'armure (`LivingEntity.hurtArmor` est vide chez `Mob`). `DamageKind::Water`
+  (noyade, gel, eau sensible) ignore l'armure.
+- **Eau waterloggée** (`world/fluid/mod.rs`, `physics/player.rs`,
+  `entity/mob.rs`, `entity/mod.rs`, `app/gameplay.rs`, `app/mobs.rs`) :
+  nouveau `fluid::is_water_state` utilisé par `PlayerPhysics::water_state`,
+  `landed_in_water`, `Mob::in_water`, `world_pos_in_water`, les buts
+  grenouille/tortue/strider, la monture, l'item au sol et la détection d'eau
+  du joueur (`update_environment`, statistiques de sprint, yeux). Une dalle
+  ou un escalier `waterlogged=true` compte désormais comme source d'eau.
+- **Riposte des animaux apprivoisés** (`app/gameplay.rs`) : un coup de mêlée
+  réussi du joueur renseigne `AiState::owner_last_hurt_mob` (identifiant de la
+  cible + horodatage du tick monde) sur tous les animaux apprivoisés, ce qui
+  active réellement `OwnerHurtTargetGoal`.
+- **Tests** : `foudre_transformations_et_degats_vanilla`,
+  `armure_des_mobs_reduit_les_degats_et_epf`,
+  `eau_waterlogged_compte_pour_la_nage_du_joueur`,
+  `eau_waterlogged_reconnue_par_les_mobs`,
+  `coup_joueur_alimente_owner_last_hurt_mob` ; suites `entity::mob::tests`
+  (206/206 avant eau, tests ciblés après), `physics::player::tests` (61/61),
+  `lightning` (18/18), `creeper` (11/11), `waterlog` (16/16).
+- **Écarts restants** : `NoAI`/nom personnalisé ne sont pas des champs de
+  `Mob` (la conversion en place conserve le NBT brut) ; pas encore
+  d'`invulnerableTime`/i-frames sur `Mob` ; `DamageKind::Generic` regroupe
+  feu/lave/cactus (armure appliquée) et cramming/wither/poison (qui
+  l'ignorent chez Vanilla) et seuls les EPF Protection/Projectile sont
+  distingués faute de types de dégâts dédiés ; l'AABB de fluide waterloggée
+  (collision/nage fines) et la luminosité propre restent non modélisées.
+
+### IA : squelettes évitent le soleil, striders rejoignent la lave
+- **Squelette/Stray/Wither Skeleton** (`entity/ai/{mod,tables}.rs`,
+  `entity/mob.rs`, `entity/ai/behaviors.rs`) : `RestrictSunGoal` (priorité 2)
+  et `FleeSunGoal` 1.0 (priorité 3) ajoutés dans l'ordre Vanilla d'
+  `AbstractSkeleton.registerGoals`. `RestrictSun` active
+  `PathNavigation::avoid_sun` le jour sans casque (`GroundPathNavigation.
+  trimPath` : tronque le chemin au premier nœud à ciel ouvert depuis un
+  départ ombragé) ; `FleeSun` cherche un abri (`getHidePos` : 10 essais
+  ±10/±3/±10, ciel non visible et `getWalkTargetValue < 0`) et suit la cible
+  tant que le chemin reste actif. `walk_target_value` implémente
+  `Monster.getWalkTargetValue` (`0,5 − getLightLevelDependentMagicValue`)
+  pour les mobs de catégorie `Monster`.
+- **Strider** : `StriderState::go_to_lava` (`MoveToBlockState`),
+  `StriderGoToLavaGoal` priorité 4 (MoveToBlock 1.0/8/2, lave au bloc cible
+  avec dessus franchissable LAND, recalcul toutes les 20 ticks, arrêt dès
+  `isInLava`) ; `PathNavigation::walk_on_lava` (vrai pour le strider dans
+  `AiState::new`) rend la lave franchissable et support valide dans
+  `pathfinding.rs` (`StriderPathNavigation.hasValidPathType`/
+  `isStableDestination`, `aabb_blocked` ignore les collisions de lave,
+  nœud de surface de lave admissible), sans toucher au chemin des mobs
+  terrestres.
+- **Tests** : `lave_strider_et_evitement_du_soleil`,
+  `squelette_restrict_sun_et_strider_go_to_lava` ; suites `pathfinding`
+  (19/19), `squelette` (13/13), `strider` (12/12), `entity::ai::` (31/31).
+- **Écarts restants** : `FleeSunGoal` ne tient pas compte du `getForcedSun`
+  ni des casques enchantés (aucun enchantement n'y influe en 1.20.1) ;
+  `RestrictSun` ne modélise pas `GoalUtils.hasGroundPathNavigation` plus fin
+  que `!has_flying_move_control` ; le strider utilise toujours
+  `StriderMoveControl` générique et ne pousse pas les entités sur la lave.
+
+### Piston : butin des blocs détruits, bornes de construction et têtes orphelines
+- **Butin des blocs `DESTROY`** (`redstone/piston.rs`, `redstone/mod.rs`,
+  `redstone/integration.rs`, `world/world.rs`, `app/frame.rs`) : nouveau hook
+  `RedstoneWorld::piston_drop_block` appelé par `move_structure` avant la mise
+  en air de chaque bloc détruit (`PistonBaseBlock.moveBlocks` →
+  `dropResources`) ; l'adaptateur l'empile dans
+  `World::pending_piston_drops` (`take_piston_drops`), drainé par l'app qui
+  crée les vrais items via `spawn_drops_state` (plantes, torches, redstone…).
+  Les blocs poussés dans le néant ne disparaissent plus sans butin.
+- **Bornes de construction** : `RedstoneWorld::min_build_y`/`max_build_y`
+  (0 et `height - 1` du monde réel) vérifiés dans `pushable`
+  (`PistonBaseBlock.isPushable`) y compris les refus aux extrémités (pousser
+  vers le bas depuis `minBuildHeight`, vers le haut depuis
+  `maxBuildHeight - 1`) ; `StructureResolver` transmet désormais la position
+  testée à `pushable` (départ, chaîne collante, front, branchements et
+  traction). La bordure du monde reste un écart documenté.
+- **Têtes orphelines** : nouvelle branche `Kind::PistonHead` dans
+  `neighbor_update` (`piston_head_neighbor_update`, `PistonHeadBlock.
+  canSurvive`/`updateShape`) : une tête dont la base étendue/`moving_piston`
+  a disparu est retirée. Casser la tête elle-même retire la base étendue
+  correspondante (`PistonHeadBlock.onRemove`, `app/gameplay.rs`) avec butin
+  hors créatif et notifications redstone/re-maillage.
+- **Tests** : `piston_butin_bornes_et_tete_orpheline`,
+  `piston_bornes_et_butin_dans_le_monde_reel` ; suite `redstone::` 98/98.
+- **Écarts restants** : bordure du monde non vérifiée dans le noyau ;
+  `moving_piston` toujours ni solide ni maillé ; bloc poussé dans un
+  `DESTROY`/conflit en vol non modélisé ; blocs à block entity détruits par
+  piston sans objet (aucun n'est `DESTROY`).
+
+### Redstone : déclencheurs sensibles aux entités, wagonnets sur rails et détecteur de lumière
+- **Plaques de pression et fils de déclenchement** (`redstone/mod.rs`,
+  `redstone/integration.rs`, `app/frame.rs`, `app/mobs.rs`) : nouveau
+  `RedstoneWorld::all_trigger_contacts` et `process_entity_triggers`
+  (`Entity.checkInsideBlocks`) appelés par `World::tick_redstone` avant les
+  ticks planifiés. L'app publie avant chaque `World::tick` un instantané
+  (`App::publish_redstone_entity_snapshots`) des mobs vivants, items, armor
+  stands, bateaux, wagonnets et projectiles (AABB Vanilla ; chauves-souris et
+  armor stands marqueurs `isIgnoringBlockTriggers()` exclus). Les plaques
+  pondérées comptent alors réellement les entités présentes (or/fer), les
+  plaques pierre/pierre noire n'acceptent que les vivants, les plaques bois
+  tout le monde, et les fils de déclenchement (pièges des temples de la
+  jungle inclus) s'activent au passage puis se relâchent par leurs ticks
+  planifiés (20/10 ticks). Suppression de l'ancien forçage joueur-seul
+  `update_pressure_plates`/`last_pressure_plate` (qui saturait les plaques
+  pondérées à 15).
+- **Rails détecteurs/activateurs avec wagonnets** : `Minecart` mémorise
+  `rail_pos` ; `tick_vehicles` appelle `World::redstone_minecart_pass`
+  (`on_minecart_pass`) pour les rails détecteurs et activateurs traversés.
+  Sondes thread-local `MinecartProbe` publiées par l'app
+  (`set_minecart_probes`) : `minecart_on_rail` (AABB 0,98 × 0,7), sortie
+  analogique des wagonnets-coffres/entonnoirs (`minecart_analog_output`,
+  `signal_from_slots`) ; le rail détecteur écrit `powered=true` et reste
+  alimenté tant que le wagonnet est présent (re-vérification 20 ticks), puis
+  retombe. L'effet activateur (amorçage TNT, désactivation entonnoir) reste
+  appliqué par `Minecart::tick` qui lit `powered`.
+- **Détecteur de lumière du jour** : clic droit branché
+  (`DaylightDetectorBlock.use` → `World::redstone_cycle_daylight` →
+  `cycle_inverted`, `mayBuild` requis) ; `sun_angle` lit l'heure Vanilla
+  réelle (`environment::time_of_day` × 2π, défaut midi 0,0) et
+  `sky_darken` applique la formule `Level.updateSkyBrightness`
+  (`(1 − d2 × d0 × d1) × 11`, pluie `d0 = 1 − 5/16`, orage non exposé = 1,0).
+  La puissance suit désormais progressivement l'angle du soleil au lieu de
+  sauter de 0 à 15.
+- **Tests** : `process_entity_triggers_declenche_plaques_et_fils`,
+  `rails_detecteurs_et_wagonnets_du_monde_reel`,
+  `detecteur_lumiere_clic_et_angle_solaire_reel` ; suite complète
+  4556 passés sur 4557 (l'unique échec
+  `villageois_ramassage_et_trade_with_villager_dans_update_mobs` est un
+  flaky parallèle, vert seul en 2,4 s).
+- **Écarts restants** : la forme des rails n'est toujours pas recalculée
+  automatiquement (`RailState`) ; pas de `canPlaceAt` pour poudre/torche sans
+  support ; les wagonnets-restes (spawner/commande) n'ont pas de sortie
+  analogique propre ; le joueur n'est pas marqué spectateur dans
+  `all_trigger_contacts` (le mode spectateur n'a pas de collision, mais ses
+  contacts ne sont pas filtrés par le noyau).
+
+### Tortue : objectifs complets, ponte et persistance (`Turtle.java`)
+- **Objectifs IA** (`entity/ai/mod.rs`, `ai/tables.rs`, `entity/mob.rs`) :
+  `TurtleLayEgg` (priorité 1, `MoveToBlockGoal` 1.0/16 : cible sable + air
+  au-dessus, compteur `layEggCounter`, pose d'un bloc `turtle_egg` 1..=4,
+  son `entity.turtle.lay_egg`, `GameEvent.BlockPlace`, `setHasEgg(false)` puis
+  `inLove = 600`), `TurtleGoToWater` (priorité 3, portée 24, vitesse bébé 2.0,
+  `verticalSearchStart = -1`), `TurtleGoHome` (priorité 4 : `HasEgg` ou
+  1/350 puis distance au nid > 64, cibles aléatoires `DefaultRandomPos`
+  vers le nid, `stuck`, 300 ticks près du nid) et `TurtleTravel` (priorité 7,
+  exploration aquatique ±512 avec contrôle des chunks chargés à ±34).
+  `TurtleRandomStroll` passe par l'intervalle 100 et les gardes Vanilla
+  (`!inWater && !goingHome && !hasEgg`).
+- **Navigation et cibles** : `TurtleState` porte `home_pos`, `travel_pos`,
+  `going_home`, `travelling`, les `MoveToBlockState` de ponte/eau et la cible
+  de navigation ; `behaviors::default_random_pos_towards_scored` reproduit
+  `DefaultRandomPos.getPosTowards` (10 candidats, stabilité tortue, score
+  `Turtle.getWalkTargetValue` eau/sable/coût lumineux).
+- **Reproduction** : `Turtle.TurtleBreedGoal` (pas de bébé direct :
+  `HasEgg = true`, âges 6000, XP Vanilla) et `canFallInLove` refusé pour une
+  tortue porteuse d'un œuf ; `Sniffer.spawnChildFromBreeding` dépose un item
+  `sniffer_egg` et joue `block.sniffer_egg.plop` (pitch
+  `(rand − rand)·0,2 + 0,5`), sans bébé direct.
+- **Spawn et persistance** : `HomePos` initialisé à la position du bloc au
+  spawn (`Turtle.finalizeSpawn`), `SavedMob.turtle` (`SavedTurtle`), NBT Java
+  `HomePosX/Y/Z`, `TravelPosX/Y/Z` et `HasEgg` en import/export.
+- **Tests** : `tortue_objectifs_ponte_et_persistance`,
+  `tortue_et_sniffer_reproduction_par_oeuf`.
+- **Écarts restants** : `Turtle.aiStep` `levelEvent(2001)` (particules de
+  ponte) non émis ; `TurtleMoveControl`/`Turtle.travel` (vitesses et poussée
+  aquatique propres) non différenciés du déplacement générique ; pas de
+  `TurtleGoToWater`/`GoHome`/`Travel` synchronisés (états runtime seulement) ;
+  `ZombieAttackTurtleEggGoal` non porté (les zombies n'écrasent pas les œufs).
+
+### Œufs de tortue et de Sniffer (`TurtleEggBlock`, `SnifferEggBlock`)
+- **Bloc `turtle_egg`** (`world/block/turtle_egg.rs`) : propriétés `eggs` 1..=4
+  et `hatch` 0..=2, formes `ONE_EGG_AABB`/`MULTIPLE_EGGS_AABB`, support
+  `#minecraft:sand`, empilement au clic droit (plafond 4, accroupi exclu),
+  random tick fidèle (`getTimeOfDay` dans `(0,65 ; 0,69)` ou 1/500, sons
+  `entity.turtle.egg_crack`/`egg_hatch` avec pitch aléatoire, éclosion en
+  `eggs` bébés tortues `age = -24000` et `HomePos = pos`), `onPlace`,
+  `playerDestroy` (`decreaseEggs` : tas décrémenté/restauré, son
+  `entity.turtle.egg_break`), écrasement `stepOn` (1/100, accroupi exclu) et
+  chute `fallOn` (1/3, zombies exclus) avec `canDestroyEgg` (tortue/chauve-
+  souris exclus, `mobGriefing` requis hors joueur).
+- **Bloc `sniffer_egg`** (`world/block/sniffer_egg.rs`) : `hatch` 0..=2,
+  `SHAPE`, boost par `moss_block` (`#minecraft:sniffer_egg_hatch_boost`),
+  planification `4000`/`8000 + rand(300)` ticks à la pose, fissure puis
+  éclosion (`block.sniffer_egg.crack`/`hatch`) d'un bébé Sniffer
+  (`setAge(-48000)`, lacet aléatoire).
+- **Intégration** : `World::pending_egg_spawns` (`EggSpawn`) consommé par
+  `App::spawn_pending_egg_spawns` (appelé dans `update_mobs`) ; `place_block`
+  gère l'empilement des œufs, la pose (`on_place`) et la casse restaurée
+  (`modified_blocks` = état restant) ; `update_environment` applique
+  `stepOn`/`fallOn` du joueur ; `environment::set_time_of_day` /
+  `dimension_time_of_day` alimentent l'heure Vanilla ; tag
+  `sniffer_egg_hatch_boost` ajouté à `world/gen/tags.rs`.
+- **Tests** : `turtle_egg` (7), `sniffer_egg` (3),
+  `oeufs_de_tortue_pose_casse_et_eclosion_dans_app`.
+- **Écarts restants** : particules `levelEvent(2005)`/`2001`/`3009` non
+  émises ; `mobs` (hors joueur) n'appellent pas encore `stepOn`/`fallOn` sur
+  les œufs (seul le joueur écrase) ; le bloc `turtle_egg` reste un cube de
+  collision générique (pas de forme fine dans le moteur physique).
+
+### Alambic : potions consommables et transferts (hoppers, goutteurs, wagonnets-entonnoirs)
+- **Tag `Potion` des fioles** : `BrewedPotion::registry_name`/`potion_meta` et
+  `from_item_meta` (relit `Potion` avec `long_`/`strong_`, eau par défaut si
+  absent/inconnu ; `from_item_meta` remplace le repli « eau » de `stations`).
+  `Container::slot_meta` dérive désormais une métadonnée possédée pour les
+  fioles de l'alambic ; `set_slot_meta` met à jour la potion brassée, le
+  transfert rapide (`quick_move`) et le clic (`reconcile_click_meta`)
+  propagent le tag. Corrige un bug visible : une potion brassée sortie de
+  l'alambic (curseur, inventaire, shift-clic) était une `potion` sans
+  `Potion` et ne donnait aucun effet à la boisson.
+  `station_set_slot` ne rétrograde plus une fiole existante en eau lors des
+  réécritures globales de `quick_move`.
+- **Faces et emplacements Vanilla** : `SLOTS_FOR_UP` (`[3]`),
+  `SLOTS_FOR_DOWN` (`[0,1,2,3]`), `SLOTS_FOR_SIDES` (`[0,1,2,4]`),
+  `can_place_in_slot` (`PotionBrewing.isIngredient`, poudre de blaze,
+  fioles vides), `insert_item_into_slots` (empilement ingrédient/carburant) et
+  `take_item_from_slot` (tag `Potion` sur les fioles) dans `container::brewing`.
+- **Hoppers** (`world/block_entity/hopper.rs`) : poussée dans un alambic dans
+  la direction `facing` (face opposée) et aspiration depuis un alambic
+  au-dessus (`SLOTS_FOR_DOWN`, slot 3 uniquement bouteille de verre), avec
+  priorité sur les wagonnets/items comme `getContainerAt` ; un alambic
+  au-dessus bloque aussi le repli sur les `ItemEntity`. Métadonnée `Potion`
+  conservée dans la table du hopper.
+- **Wagonnet-entonnoir** : même détection d'un alambic au-dessus et
+  prélèvement d'un exemplaire avec `Potion` conservé dans
+  `inventory_meta`.
+- **Goutteur** : insertion dans un alambic devant selon la face opposée au
+  `facing` ; refus sans éjection (la pile reste dans le goutteur) ; tag
+  `Potion` de la pile source transmis.
+- **Tests** : `potion_meta_allers_retour_noms_registre`,
+  `potion_brasse_conserve_son_effet_jusqu_a_la_consommation`,
+  `brewing_quick_move_and_state_round_trip` (métadonnées),
+  `hopper_pousse_et_aspire_l_alambic_avec_potion`,
+  `wagonnet_entonnoir_aspire_l_alambic`,
+  `dropper_insere_dans_l_alambic_selon_la_face`.
+- **Écarts restants** : métadonnées d'ingrédient/carburant non conservées ;
+  fiole de verre vide non représentable ; potions personnalisées
+  (`CustomPotionEffects`) non portées par `BrewedPotion` ; le goutteur ne
+  transmet pas la face aux autres conteneurs `WorldlyContainer` (comportement
+  antérieur inchangé).
+
+### Animations : coup de mêlée des mobs (`swingTime` / `attackAnim`)
+- **`LivingEntity.swing` / `updateSwingTime` / `getAttackAnim`** portés sur
+  `Mob` : champs `swing_time`, `swinging`, `attack_anim`, `o_attack_anim` ;
+  amorce `-1` puis incrément par tick, remise à zéro à
+  `getCurrentSwingDuration()` (6 ticks, `6 − (1 + amp)` avec Haste,
+  `6 + (1 + amp) × 2` avec Mining Fatigue), réamorçage refusé dans la
+  première moitié (`swingTime >= duration / 2`).
+- **Déclenchement** : `Mob::melee_attack_damage` remplace les appels aux
+  dégâts de mêlée des mobs (`MeleeAttackGoal.checkAndPerformAttack` /
+  `MeleeAttack` : `swing(MAIN_HAND)` avant `doHurtTarget`) — mêlée générique,
+  golem de fer, ravager, loup, zombie, piglin/brute, chèvre, blaze, slime,
+  axolotl, warden (branche `MeleeAttack` ; le sonic boom ne balance pas).
+- **Rendu** : `EntityAnimationState::attack_ticks` alimenté depuis
+  `attack_anim` / `attack_anim_at(partial)` (les modèles humanoïdes, zombies,
+  squelettes, illagers et piglins utilisent déjà l'API).
+- **Test** : `animation_coup_de_melee_swing_time`.
+- **Écarts restants** : les attaques scriptées hors mêlée (projectiles,
+  souffle, langue de grenouille) ne déclenchent pas de swing ; `swing()`
+  n'est pas persisté en NBT (comme un état d'animation Vanilla) ; le
+  `LeftHanded` des mobs n'est toujours pas modélisé.
+
+### Entonnoirs : block entity non conteneur ignoré et double coffre du wagonnet-entonnoir
+- **`HopperBlockEntity.getContainerAt`** : un block entity au-dessus qui
+  n'implémente pas `Container` (panneau, générateur, cloche, table
+  d'enchantement…) n'est plus traité comme un conteneur vide ; le hopper
+  retombe sur le wagonnet conteneur puis sur les `ItemEntity` de
+  `Hopper.SUCK`, comme Vanilla (`container == null`).
+- **Wagonnet-entonnoir** : nouvelle API
+  `hopper::hopper_minecart_suck_with_world` (l'ancienne reste un wrapper sans
+  monde) ; un double coffre au-dessus est résolu par sa moitié partenaire
+  (`ChestBlock.getContainer` → clé canonique 54 slots, `take_chest`/
+  `store_chest`), y compris depuis la moitié est. `App` transmet le monde au
+  tick des wagonnets.
+- **Tests** : `non_container_block_entity_above_falls_back_to_items`,
+  `minecart_hopper_resolves_double_chest_partner`.
+- **Écarts restants** : un alambic au-dessus (état géré hors registre
+  générique) n'est pas reconnu comme conteneur par cette liste ; l'aspiration
+  `entityInside` d'un item traversant `Hopper.SUCK` quand un conteneur
+  existe reste couverte par le seul passage `suckInItems`.
+
+### Commandes : `/spectate [<target> [<player>]]` (SpectateCommand)
+- **Commande** : enregistrée avec les trois formes Vanilla ; erreurs
+  `commands.spectate.self`, `commands.spectate.not_spectator`,
+  `argument.entity.notfound.player` (cible `player` non joueur ou source non
+  joueur), succès `success.started`/`success.stopped`. Sans cible, détache la
+  caméra ; quitter le mode spectateur la détache aussi
+  (`ServerPlayer.setCamera`).
+- **Caméra** : `App.spectate_target` (`CommandEntity`) ; `.Camera.setup`
+  utilise les yeux et la direction de visée de l'entité ciblée (mob interpolé
+  via `prev_position`/`prev_yaw`/`head_pitch`, bateau, wagonnet), avec la vue
+  F5 relative à la cible ; une cible disparue retombe sur le joueur.
+- **Rendu spectateur** : le joueur n'est plus dessiné (corps ni bras 1ʳᵉ
+  personne) en mode spectateur, comme `PlayerRenderer.render`
+  (`isSpectator()`) et `GameRenderer.renderItemInHand`.
+- **Tests** : `spectate_cible_et_arret`,
+  `spectate_camera_pose_suit_la_cible`.
+- **Écarts documentés** : un seul joueur local (`player` doit désigner le
+  joueur local) ; hauteur des yeux des mobs `kind.height() × 0,85` et tangage
+  `head_pitch` ; véhicules sans interpolation et wagonnet sans lacet.
+
+### Entonnoirs : aspiration d'un conteneur-entité au-dessus (`getContainerAt`)
+- **`HopperBlockEntity.getContainerAt` (branche entité)** : quand aucun block
+  entity conteneur n'est présent au-dessus d'un hopper de bloc,
+  `suck_in_items` cherche un wagonnet `Container` (`chest_minecart`,
+  `hopper_minecart`, `furnace_minecart`) dont l'AABB `0,98 × 0,7` intersecte
+  le cube `[x, x+1] × [y+1, y+2] × [z, z+1]`. Contrairement à l'ancien écart,
+  le hopper aspire un exemplaire par transfert (métadonnées `ItemMeta`/NBT
+  brut conservées) ; plusieurs candidats sont tirés via `World::fluid_rng`
+  (équivalent `level.random`), et un conteneur-entité présent supprime le
+  repli sur les `ItemEntity` comme Vanilla (`container != null`).
+- **Tick unifié** : `BlockEntity::tick_with_world_items_carts` et
+  `block_entity::tick_all_with_world_items_and_carts` (les anciennes API
+  restent des wrappers sans wagonnets) ; `App::tick_block_entities` transmet
+  `self.worlds.minecarts`. Le block entity conteneur au-dessus garde la
+  priorité sur le wagonnet.
+- **Test** : `sucks_from_container_minecart_above` (coffre wagonnet,
+  hors cube, wagonnet fourneau, priorité du coffre de bloc).
+- **Écarts restants** : un block entity **non conteneur** au-dessus (panneau,
+  générateur…) est encore traité comme un conteneur vide sans repli sur les
+  entités/items ; le wagonnet-entonnoir ne résout toujours pas la moitié
+  canonique d'un double coffre au-dessus.
+
+### Orage : cible entité vivante dans `findLightningTargetAround`
+- **`ServerLevel.findLightningTargetAround`** : après la redirection par le
+  paratonnerre POI, l'AABB `(colonne MOTION_BLOCKING .. haut du monde)`
+  gonflée de 3 blocs collecte les entités vivantes dont la `blockPosition` est
+  à ciel ouvert (`canSeeSky`), puis l'une d'elles est tirée par
+  `random.nextInt(list.size())` et sa `blockPosition()` devient la cible de
+  l'éclair (sinon repli sur la colonne, avec le décalage `above(2)` en bas du
+  monde).
+- **`entity::lightning`** : `LightningTargetCandidate` (blockPosition + AABB)
+  et `find_lightning_target_around_with_candidates` /
+  `try_spawn_with_candidates` ; l'API historique
+  `find_lightning_target_around`/`try_spawn` reste un wrapper sans candidat.
+- **`app::mobs::tick_lightning`** : fournit le joueur vivant non mort et les
+  mobs vivants (AABB réelle) comme candidats ; un éclair peut donc frapper un
+  mob ou le joueur sur une colonne voisine à ≤ 3 blocs, comme Vanilla.
+- **Tests** :
+  `cible_entite_vivante_a_ciel_ouvert_dans_l_aabb_gonflee_de_3` (candidat
+  proche, hors AABB, sous plafond, tirage entre plusieurs candidats).
+- **Écarts documentés** : le haut de l'AABB est fixé à 383 (stockage moteur) ;
+  la sélection utilise le PRNG xorshift du moteur au lieu de `RandomSource`
+  Java ; l'AABB d'entité est approchée par celle fournie par l'app (le joueur
+  n'a pas de tableau d'entités dans `World`) ; les candidats sont ceux connus
+  de l'app (mobs + joueur), pas d'autres entités vivantes.
+
+### Wither : destruction des blocs (`destroyBlocksTick`, `wither_immune`, butin et son)
+- **`WitherBoss.customServerAiStep`** : le compteur `destroy_blocks_ticks`
+  (réarmé à 20 ticks par `WitherBoss.hurt` tant qu'il est à zéro) émet
+  désormais `BossEvent::DestroyBlocks { center }` au tick où il atteint zéro.
+- **Application dans `app::mobs`** : sous la règle `mobGriefing`, le volume
+  `3×3×4` (`x/z = floor(pos) ± 1`, `y = floor(pos) ..= +3`) est parcouru ;
+  chaque bloc non-air hors du tag `BlockTags.WITHER_IMMUNE`
+  (`barrier`, `bedrock`, blocs de commande, `end_portal`/`end_gateway`,
+  `structure_block`, `jigsaw`, `light`, `moving_piston`,
+  `reinforced_deepslate`) est retiré comme `Level.destroyBlock(pos, true,
+  wither)`. Les drops de table hors outil et les contenus de block entities
+  (coffres, shulker, alambic, jukebox…) tombent sous `doTileDrops`, les
+  moitiés de double coffre sont résolues ; `doTileDrops=false` retire les
+  blocs et leurs états sans butin.
+- **Son** : `levelEvent(1022)` joue `entity.wither.break_block` (source
+  hostile, volume 2,0, pitch `(rand − rand) × 0,2 + 1`) dès qu'au moins un
+  bloc a été détruit.
+- **Tag** : `minecraft:wither_immune` ajouté à `world::gen::tags` (liste
+  officielle 1.20.1).
+- **Tests** : `wither_damage_arms_and_emits_destroy_blocks_after_20_ticks`,
+  `wither_destroy_blocks_tick_decrements_vers_zero`,
+  `wither_destroy_blocks_respecte_wither_immune_et_butin`.
+- **Écarts restants** : `levelEvent(1022)` est joué sans le random client
+  (pitch `rand − rand` du PRNG d'app) ; les crânes du Wither ne déclenchent
+  toujours pas d'explosion de blocs (écart documenté dans `entity/boss.rs`) ;
+  l'événement de jeu `BlockDestroy`/particules de casse par le Wither ne sont
+  pas émis ; `GameRules.doMobGriefing` est lu avant la boucle de boss (comme
+  le reste de la boucle).
+
+### Orage : piège à squelettes (`SkeletonHorse` / `SkeletonTrapGoal`)
+- **Apparition dans l'orage** : `app::mobs::tick_lightning` reproduit la
+  branche `ServerLevel.tickChunk` : si `doMobSpawning`, difficulté locale
+  (`ui::hud::difficulty_instance`, `inhabited_time = 0`, phase de lune
+  courante) et tirage `rand01 < difficulté × 0,01` avec un bloc cible qui
+  n'est pas un paratonnerre, l'éclair devient `visualOnly` et un
+  `SkeletonHorse` `SkeletonTrap` est créé au bloc cible (`setAge(0)`).
+- **Déclenchement (`SkeletonTrapGoal`)** : `App::trigger_skeleton_traps`,
+  appelé chaque tick de mobs après la boucle, détecte un cheval-squelette
+  piégé à ≤ 10 blocs d'un joueur vivant non spectateur ; il consomme le
+  piège (`setTrap(false)`, `setTamed(true)`, `setAge(0)`), joue un éclair
+  `visualOnly` à sa position et fait apparaître **quatre squelettes montés**
+  (le cheval piégé + 3 chevaux-squelettes invoqués poussés par
+  `triangle(0, 1,1485)`), chaque squelette équipé d'un arc et d'un casque en
+  fer enchantés par `EnchantmentHelper.enchantItem` (niveau
+  `5 + multiplicateur × rand(18)`, tirage séparé main/tête, `persistenceRequired`).
+  Les cavaliers squelettes utilisent `RangedBowAttackGoal` via `tick_rider`.
+- **Expiration** : `SkeletonHorse.aiStep` (`trapTime++ >= 18 000` → discard)
+  porté dans `Mob::tick_ctx_with_view`.
+- **Persistance** : champs `skeleton_trap`/`skeleton_trap_time` dans `Mob`,
+  `SavedMob` (JSON natif, `serde(default)` pour les anciens saves) et NBT Java
+  `SkeletonTrap`/`SkeletonTrapTime` (lecture/écriture via `apply_variant_nbt` /
+  `mob_entity_nbt`).
+- **Tests** : `piege_squelette_declenche_embuscade_et_expire`,
+  `skeleton_horse_trap_nbt_roundtrip`,
+  `skeleton_horse_trap_roundtrip_natif`.
+- **Écarts restants** : `invulnerableTime = 60` des squelettes/chevaux
+  invoqués n'a pas de champ moteur (même écart que `LivingEntity.hurt` des
+  mobs) ; le tirage `nextDouble()` est approché par `rand01` (f32) ; la
+  difficulté locale utilise `inhabited_time = 0` ; le cheval piégé initial
+  n'est pas marqué `persistenceRequired` (comme Vanilla) et les chevaux
+  invoqués partent à la même position avec la poussée en vitesse.
+
+### Orage : redirection des éclairs vers les paratonnerres
+- **`ServerLevel.findLightningRod` / `findLightningTargetAround`** portés dans
+  `entity::lightning` : la cible de l'éclair utilise désormais la heightmap
+  `MOTION_BLOCKING` **réelle** des chunks chargés (repli générateur si chunk
+  absent), puis cherche le POI `LIGHTNING_ROD` le plus proche à ≤ 128 blocs
+  dont le `y` est exactement `WORLD_SURFACE - 1` (bloc non-air le plus haut de
+  sa colonne) et frappe `rod.above(1)` ; un paratonnerre recouvert ou hors
+  rayon est ignoré.
+- **POI `LIGHTNING_ROD`** : `World::set_state_world_no_update` crée le POI à
+  la pose d'un `lightning_rod` et le retire quand le bloc change (hook
+  équivalent `ServerLevel.onBlockStateChange`, couvre pose joueur, `/setblock`,
+  structures et import).
+- `isRainingAt` lit la hauteur de surface réelle de la colonne cible.
+- **Tests** : `paratonnerre_poi_redirige_la_cible_de_la_foudre` (POI créé à la
+  pose, redirection `above(1)`, limite 128 blocs, paratonnerre recouvert
+  ignoré, POI retiré à la casse).
+- **Écarts restants** : la sélection d'une entité vivante à ciel ouvert dans
+  `findLightningTargetAround` n'est pas portée (cible = colonne ou
+  paratonnerre) ; le test de visibilité du ciel reste approché par la hauteur
+  de surface.
+
+### Blocs de commande : ouverture de l'éditeur au clic droit
+- **`CommandBlock.use` câblé** dans `app/gameplay.rs::use_block` : un clic
+  droit sur `command_block`, `chain_command_block` ou `repeating_command_block`
+  par un joueur créatif/op (`canUseGameMasterBlocks`) ouvre `CommandBlockEditScreen`
+  (`App::open_command_block_editor_with_world`, variante sans re-lock du monde
+  pour éviter le deadlock) ; en survie/aventure le clic reste `PASS`.
+- L'état du bloc est créé à la demande dans `World.command_blocks`
+  (`data_for_state`) pour un bloc importé ou édité hors pose, puis relu par
+  l'éditeur ; `Done` applique commande, sortie, mode, conditionnel et
+  Always Active comme avant.
+- **Test** : `clic_droit_bloc_commande_ouvre_editeur_en_creatif` (survie :
+  PASS, créatif ouvre l'éditeur, création de l'état, modification appliquée).
+- **Écart restant** : le paquet de retour `advMode.setCommand.success` n'est
+  toujours pas émis côté chat ; `/setblock` et import créent l'état comme
+  documenté dans `world/command_block.rs`.
+
+### Commandes Vanilla 4e passe : `/defaultgamemode`, `/stopsound`, `/spreadplayers`
+- **`/defaultgamemode <gamemode>`** : `DefaultGameModeCommands` ; en solo le
+  mode par défaut est appliqué au joueur local (`set_game_mode`, persistance
+  `level.json` existante), message `commands.defaultgamemode.success` et
+  retour = nombre de joueurs changés (comme Vanilla, message toujours émis).
+- **`/stopsound <targets> [* <sound> | <source> [<sound>]]`** :
+  `StopSoundCommand` complet (10 sources `SoundCategory`, `*` sans source,
+  nom `ResourceLocation` normalisé `minecraft:`), messages Vanilla ; côté audio,
+  `AudioEngine` suit désormais les instances one-shot/continues
+  (`TrackedSound`, purge des terminées) et `stop_sounds` coupe par catégorie
+  et/ou nom, musique (`stop_music`), disque (`stop_jukebox`) et boucles
+  d'ambiance/sous-marines ; `stop_all` vide aussi les instances suivies.
+- **`/spreadplayers <center> <spreadDistance> <maxRange> [under <maxHeight>]
+  <respectTeams> <targets>`** : module pur `command::spreadplayers` portant
+  `createInitialPositions`, `spreadPositions` (10 000 itérations max, `d0`
+  minimum, bornes du carré, re-tirage des positions non sûres), `getSpawnY`
+  (poche d'air au-dessus d'un solide depuis `maxHeight + 1`), `isSafe` (bloc
+  ni liquide ni feu sous `maxHeight`) et `LegacyRandomSource` ; exécuteur
+  `SpreadPlayersCommand` (cible `EntityArgument.entities`, `respectTeams` via
+  l'équipe du joueur/`None` pour les non-joueurs, téléportation
+  `x+0.5 / spawnY / z+0.5` joueur, mobs, bateaux et wagonnets, messages de
+  succès/échec `%.2f`).
+- **Écarts documentés** : `/defaultgamemode` ne distingue pas
+  `forcedGameType`/serveur multijoueur ; `/stopsound` cible uniquement le
+  joueur local et ne peut arrêter que les sons suivis par le moteur (les
+  sons synthétisés sans sink ou coupés avant le suivi ne le sont pas) ;
+  `/spreadplayers` travaille en coordonnées locales du monde moteur
+  (`minHeight = 0`, `maxHeight` par défaut 384), ne charge pas les chunks non
+  chargés (air) et ne gère pas les passagers d'une monture téléportée.
+
+### Animations des mobs restants : équidés, calmar, renard, lapin, tortue et ours polaire
+- **`AbstractHorse`** (`HorseAnimState`) : drapeaux `Eating`/`Standing`/
+  `MouthOpen`, compteurs `eatingCounter`/`mouthCounter`/`standCounter`/
+  `tailCounter`/`sprintCounter` et animations `eatAnim`/`standAnim`/`mouthAnim`
+  (avec leurs `*O`) portés depuis `AbstractHorse.aiStep`/`tick` ; repas d'herbe
+  (bloc `grass_block` dessous, `random.nextInt(300)`), queue (`1/200`), soin
+  `1/900`, cabrage `makeMad`/`standIfPossible` (lama/chameau exemptés),
+  blessure `1/3` (`AbstractHorse.hurt`), `handleEating` ouvre la bouche ;
+  `render_visuals`/`render_visuals_at` alimentent `horse_eat_animation`,
+  `horse_stand_animation`, `horse_mouth_animation`, `horse_tail_counter`,
+  interpolation comprise ; NBT `EatingHaystack` lu/écrit ; clear à la monte
+  (`doPlayerRide`) et tick des animations en monte (repas désactivé).
+- **Calmar** (`SquidState`) : `tentacleMovement`/`tentacleAngle`/
+  `oldTentacleAngle`/`tentacleSpeed`/`speed`/`rotateSpeed` (`Squid.aiStep`) :
+  bouclage `2π`, retirage `1/10` de `tentacleSpeed`, formules eau (`sin(f²π)`)
+  et hors eau (`|sin|`), alimentation de `squid_tentacle_angle` interpolé.
+- **Ours polaire** (`PolarBearState`) : `DATA_STANDING_ID` piloté par
+  `PolarBearMeleeAttackGoal.checkAndPerformAttack` (portée `4 + largeur`,
+  double portée, `attack_cooldown <= 10`), avertissement
+  `entity.polar_bear.warning` (cooldown 40 ticks), interpolation client
+  `0..6` → `polar_bear_standing_scale` ; `setStanding(false)` à l'arrêt du but.
+- **Renard** (`FoxAnimState`) : `interestedAngle`/`crouchAmount` (+`*O`),
+  réveil eau/orage/cible, `faceplanted`/`legMotionPos` (approximation par
+  tick documentée), rendu `fox_head_roll_angle`/`fox_crouch_amount` interpolés ;
+  NBT `Sitting`/`Crouching` lu/écrit en plus de `Sleeping`.
+- **Lapin** (`RabbitAnimState`) : `jumpTicks`/`jumpDuration`/`jumping`,
+  `startJumping` (10 ticks), saut au sol (`RabbitMoveControl` simplifié :
+  délai 10 ticks après atterrissage) et `rabbit_jump_completion` interpolé.
+- **Tortue** (`TurtleState`) : `hasEgg`/`layingEgg`/`layEggCounter`,
+  `setHasEgg`/`setLayingEgg`, rendu `turtle_has_egg`/`turtle_laying_egg` ;
+  NBT `HasEgg` lu/écrit.
+- **Écarts documentés** : buts `Fox Faceplant/StalkPrey/Sleep` et
+  `TurtleLayEggGoal` toujours hors sélecteur (états posés par API/NBT) ;
+  `legMotionPos` avance par tick (0,67) au lieu de la frame de rendu ;
+  hitbox dynamique de l'ours debout non mise à l'échelle ; délai de saut du
+  lapin fixé à 10 ticks (vitesse de navigation non exposée) ; tick d'animation
+  d'une monture pilotée hors `tick_vehicles` non couvert.
+### Rendu : couche extérieure du noyé (`DrownedOuterLayer`)
+- **`DrownedModel.createBodyLayer(CubeDeformation)`** : `drowned.rs` expose
+  `create_body_layer(deformation)` (`HumanoidModel.createMesh` gonflé, puis
+  bras/jambe gauches remplacés par des boîtes gonflées **non miroitées**) ;
+  `build_outer()` construit la couche `0.25F` de `DrownedOuterLayer`.
+- **`render::entity::entity_layers_ext`** : pour `ModelKind::Drowned`, ajoute
+  après l'équipement la couche `drowned_outer_layer.png` avec sa propre
+  géométrie gonflée (même pose/animations que le modèle de base, 7 cubes).
+- **Écart documenté** : la couche utilise le rendu standard (pas de
+  `RenderType.entityCutoutNoCull` distinct) ; les tests d'équivalence de
+  géométrie historique excluent désormais `Drowned` comme `Enderman`, et un
+  test dédié couvre la couche.
+
+### Commandes Vanilla 3e passe : chat, liste, triggers et recettes
+- **`/say`, `/me`, `/msg` (`/tell`, `/w`)** : `SayCommand`, `EmoteCommands` et
+  `MsgCommand` avec `MessageArgument` (`GreedyString`, sélecteurs `@p`/`@s`/
+  `@a`/`@e[…]` résolus en noms d'affichage), messages `chat.type.announcement`
+  / `chat.type.emote`, et messages privés sortant + entrant gris italique
+  (`ChatTypeDecoration`). Seul le joueur local existe (cible `@e`/inconnue =
+  `argument.entity.notfound.player`).
+- **`/list [uuids]`** : `ListPlayersCommand` (`commands.list.players`, max 8
+  joueurs du serveur intégré, variante `uuids` via `ender_player_uuid`).
+- **`/trigger <objective> [add|set <value>]`** + **`/scoreboard players
+  enable`** : verrou `Score.locked` par entité/objectif dans
+  `ScoreboardObjective` (`locked` sur tout nouveau score, libéré par
+  `enable`, re-verrouillé à chaque `/trigger`), critère `trigger` obligatoire,
+  erreurs `commands.trigger.failed.invalid`/`unprimed`, messages et valeurs de
+  retour Vanilla.
+- **`/recipe give|take <targets> <recipe|*>`** : `RecipeCommand` +
+  `recipe_book::{forget, forget_all}` et `minecraft_data::recipe_by_id`
+  (résolution `minecraft:<fichier>` ; `source()` couvre désormais aussi
+  stonecutting et smithing), déblocage/oubli, compteurs et erreurs Vanilla
+  (`recipe.notFound`, `commands.recipe.give.failed`/`take.failed`).
+- **Écarts documentés** : messages de chat en texte simple (pas de composants
+  JSON dans `MessageArgument`), sélecteur invalide laissé littéral au lieu
+  d'une erreur de parse, pas de filtrage/signature ; `/list` ne connaît que le
+  joueur local (pas de multijoueur) ; `/recipe *` parcourt les recettes du
+  livre (`book_recipes`) et pas les recettes spéciales/campfire hors registre
+  de livre.
+
+### Rendu : câblage des états d'animation des mobs (`Mob::render_visuals`)
+- **États serveur → rendu** : `render_visuals`/`render_visuals_at` alimentent
+  enfin les champs d'`EntityAnimationState` déjà portés par les modèles :
+  eau/sol/monture/véhicule/agressivité/`delta_movement`, Enderman
+  (`carrying`/`creepy`), shulker (`peek` interpolé), abeille (`has_stung`,
+  `roll` interpolé), chauve-souris (`resting`), phantom (décalage `getId()*3`),
+  chèvre (cornes/`lowerHeadTick`), golem de fer (attaque/offrande), hoglin et
+  zoglin (animation d'attaque), ravager (attaque/étourdissement/rugissement,
+  cou), warden (pose/ticks/attaque/tentacules/cœur), sorcière
+  (`witch_nose_tick_factor`), perroquet (`parrot_flying`), vex (`charging`),
+  axolotl (`playing_dead`/rotation changée), pufferfish, etc.
+- **Équipement et poses** : `has_main_hand_item`/`has_offhand_item`/
+  `main_hand_bow`, `using_item` + `use_item_ticks`/`use_item_duration`
+  (arc/arbalète 25 ticks/potion de sorcière), `ThrowSpear` du noyé au trident,
+  poses d'illagers (`Pillager` arbalète tenue/armée, `Vindicator` attaque,
+  `Evoker` incantation, chapeau de l'`Illusioner`) et de piglins
+  (`DANCING`/`ADMIRING_ITEM`/`ATTACKING_WITH_MELEE_WEAPON`/arbalète).
+- **Animations nouvellement simulées** : `AllayState` (`holding_item_ticks`,
+  danse/rotation `spinning_ticks`) ; `CamelState` (`idleAnimationTimeout`
+  avec RNG client dédié, `sit`/`sitPose`/`standup`/`dash`/idle dérivés des
+  poses) ; `FrogState` (`jumpAnimationState`, croassement/langue/nage
+  stationnaire avec `partialTick`) ; `SnifferState` (états keyframés
+  Digging/Rising/Sniffing/FeelingHappy/Scenting/Searching) ;
+  `GuardianState` (queue/épines lorentées + œil orienté vers la cible du
+  faisceau, ticker client séparé).
+- **`vehicle`** : un mob monté par le joueur local (équidés, chameau, cochon,
+  strider) ou portant un cavalier mob (ravager) expose `isVehicle()` pour les
+  rênes et les poses de monture (`app/frame.rs`).
+- **Écarts restants documentés** : `attack_ticks` (swing `attackAnim`) sans
+  compteur dans `Mob` ; états d'animation Fox/Rabbit/Squid/Turtle/PolarBear et
+  `AbstractHorse` (`stand/eat/mouth/tailCounter`) non simulés ; mémoire de
+  rotations Axolotl non persistée par le rendu ; œil du gardien sans cible =
+  repos (pas de caméra dans `Mob`) ; `LeftHanded`/`parrot_party` non modélisés.
+
+### Cochon et Strider : selle, monte, pilotage à l'objet et boost
+- **Selles Vanilla** (`Saddleable` / `ItemBasedSteering`, `Pig.java`/
+  `Strider.java`) : `Pig` et `Strider` adultes vivants acceptent la selle
+  (`Saddle` booléen, son `entity.pig.saddle`/`entity.strider.saddle` volume
+  0,5), se montent sellés à main vide (ou tout item non alimentaire non
+  accroupi), et ne sont contrôlés que sellés **avec** `carrot_on_a_stick`/
+  `warped_fungus_on_a_stick` en main principale ou secondaire
+  (`getControllingPassenger`).
+- **Pilotage** (`tickRidden`/`getRiddenInput`/`getRiddenSpeed`) : lacet =
+  caméra, tangage ÷ 2, avance continue `(0,0,1)` (pas de WASD latéral),
+  vitesse `MOVEMENT_SPEED × 0,225` (cochon) ou `× 0,35/0,55` selon
+  suffocation (strider), multipliée par `ItemBasedSteering.boostFactor` ;
+  hauteur du cavalier `Strider.getPassengersRidingOffset` (balancement de
+  marche) et `height × 0,75` pour le cochon.
+- **Boost** (`FoodOnAStickItem.use`) : clic droit en selle → `boost()` tire
+  `boostTimeTotal = 140 + nextInt(841)` (PRNG d'entité), `tickBoost` et
+  facteur `1 + 1,15·sin(t/τ·π)`, usure de 1 point (`hurtAndBreak(1)`,
+  Solidité/Unbreakable), remplacement par une `fishing_rod` portant le même
+  tag si l'objet casse ; hors boost réussi, `awardStat(ITEM_USED)` et PASS.
+  `carrot_on_a_stick` (25) et `warped_fungus_on_a_stick` (100) ont désormais
+  leur durabilité Vanilla dans `item_max_damage`.
+- **Persistance / mort** : `Saddle` relu/écrit en NBT Java
+  (`write_goal_nbt`/`apply_goal_nbt`) et donc dans `SavedMob.goal_nbt`
+  (JSON natif + import/export), et un mob sellé lâche sa selle à la mort
+  (`Saddleable.dropEquipment`, `doMobLoot`).
+- **Rendu** : couche `SaddleLayer` (`pig_saddle.png`/`strider_saddle.png`)
+  superposée au modèle dès `isSaddled()` (couvre aussi l'état `saddled` des
+  chevaux/chameaux) ; `EntityAnimationState::saddled` est enfin alimenté par
+  `Mob::render_visuals`.
+- **Écarts documentés** : en monte, l'IA du cochon/strider reste suspendue
+  comme pour les équidés (sans objet de pilotage la monture garde une vitesse
+  nulle au lieu de divaguer) ; le passager d'un strider qui suffoque
+  (`flag2` de `Strider.tick`) n'est pas modélisé ; les sons `eat`/`step_lava`
+  ne sont pas joués.
+
+### Strider : lave, suffocation et sensibilité à l'eau
+- **Lave / suffocation** (`Strider.tick`/`floatStrider`) : `DATA_SUFFOCATING`
+  vrai hors bloc de lave aux pieds/juste dessous (`#minecraft:strider_warm_blocks`
+  = lave) et hors lave ; modificateur `MOVEMENT_SPEED` × 0,66 ; dans la lave,
+  `onGround = true` au-dessus de la forme stable (hauteur 0,5) sans lave
+  au-dessus, sinon `vitesse × 0,5 + 0,05` vertical ; monture suspendue : même
+  calcul/tick de flottement dans `tick_vehicles`.
+- **Eau / pluie** : `isSensitiveToWater` inflige 1 dégât `drown` par tick au
+  strider dans l'eau ou sous la pluie (`isInWaterRainOrBubble`).
+- **Sons** : profil audio `strider` (`entity.strider.ambient`/`hurt`/`death`/
+  `step`), muet en tentation/panique avec `happy` 1/140 et `retreat` 1/60
+  (`Strider.tick`).
+- **Rendu** : texture `strider_cold.png` et tremblement `isShaking`
+  (`cos(tickCount·3,25)·π·0,4` ajouté au lacet du corps) quand
+  `isSuffocating()`, alimentés par `EntityAnimationState::strider_suffocating`.
+
+### Explosions : source indirecte des boules de feu (`LargeFireball.onHit`)
+- **`FireballExplosionEvent`** porte désormais `owner: Option<TntOwner>`
+  (`Projectile.getOwner` : joueur ou `Mob(kind)`) ; `App::update_projectiles`
+  transmet cette source à `explode_with_decay_source`/`explode_keep_blocks_source`
+  (`Explosion.getIndirectSourceEntity` → `TntBlock.wasExploded`). Un TNT
+  détruit par une boule de feu de Ghast/Blaze naît donc avec le bon
+  propriétaire (attribution des dégâts/butin et héritage des chaînes de TNT).
+- **Écarts restants documentés** : les explosions de l'app sans entité source
+  indirecte vivante (cristal/pilier de l'End, wagonnet TNT, ancre de
+  réapparition) restent `owner = None`, comme `getIndirectSourceEntity` en
+  Vanilla ; le creeper ne déclenche pas d'explosion de blocs dans ce moteur.
+
+### Seaux de mobs : capture et relâchement (poissons, axolotl, têtards)
+- **Capture joueur** (`Bucketable.bucketMobPickup`, `AbstractFish`/`Axolotl`/
+  `Tadpole`) : un **seau d'eau** cliqué sur une morue, un saumon, un poisson
+  tropical, un poisson-globe, un axolotl ou un têtard vivant produit le seau
+  de mob correspondant (`cod_bucket`, `salmon_bucket`,
+  `tropical_fish_bucket`, `pufferfish_bucket`, `axolotl_bucket`,
+  `tadpole_bucket`), joue `item.bucket.fill_fish`/`fill_axolotl`/
+  `fill_tadpole`, retire l'entité et déclenche `filled_bucket` (avancement
+  `husbandry/tactical_fishing`, `axolotl_in_a_bucket`).
+- **Relâchement** (`MobBucketItem.use`) : vide le seau dans la portée de
+  5 blocs en posant une source d'eau (waterlogging d'un bloc compatible,
+  évaporation en fumée + `block.fire.extinguish` dans le Nether mais entité
+  bien relâchée), émet `ENTITY_PLACE` et le son
+  `item.bucket.empty_fish`/`empty_axolotl`/`empty_tadpole`, recrée l'entité à
+  `(x+0.5, y, z+0.5)` avec `loadFromBucketTag` + `FromBucket=true`, puis rend
+  un seau vide hors créatif.
+- **Métadonnées de seau** (`BucketTag` dans `ItemMeta`, NBT racine
+  `Health`/`Age`/`Variant`/`BucketVariantTag`/`HuntingCooldown`) : PV,
+  variante et âge de l'axolotl, cooldown de chasse (`HAS_HUNTING_COOLDOWN`),
+  âge du têtard et variante empaquetée du poisson tropical sont conservés
+  entre relâchement, recapture, `ItemMeta`/NBT et sauvegardes.
+- **`FromBucket`** : nouveau champ `Mob::from_bucket` (têtard toujours vrai),
+  persisté en sauvegarde native (`SavedMob.from_bucket`), lu/écrit en NBT Java
+  (`AbstractFish`/`Axolotl`/`Tadpole`, avec `HuntingCooldown` de l'axolotl) et
+  respecté par le désépawn (`requiresCustomPersistence`/`removeWhenFarAway`).
+- **Écarts restants documentés** : `saveDefaultDataToBucketTag` ne conserve
+  pas `CustomName`/`NoAI`/`Silent`/`NoGravity`/`Glowing`/`Invulnerable` (absents
+  du modèle `Mob`/`ItemMeta`, préservés bruts dans `SavedItemMeta.nbt` pour les
+  piles importées) ; le tooltip détaillé du poisson tropical
+  (`MobBucketItem.appendHoverText`) n'est pas rendu.
+
+### Distributeur : équipement d'armure sur les mobs (`ArmorItem.dispenseArmor`)
+- **`App::resolve_dispenser_armor`** résout désormais les demandes sur les
+  **mobs** dans le bloc devant après les armor stands : premier mob dont
+  `Mob.canTakeItem` est vrai (`can_pick_up_loot` + emplacement vide), avec
+  surcharges `Panda`/`Fox`/`Dolphin` (main principale uniquement, donc jamais
+  armure/tête) et `Allay` (faux). Succès = `setItemSlot`, `setDropChance(2,0)`
+  sur le slot, `setPersistenceRequired`, consommation d'un exemplaire et sons
+  `dispense` (+ `fail` → `dispense` en mode optionnel) et `equip_sound`
+  (`item.armor.equip_*`/`equip_generic`) ; échec = éjection par défaut ou tête
+  conservée.
+- **`Mob`** : nouveaux champs `can_pick_up_loot` (vrai pour pilleur, piglins,
+  villageois, renard, dauphin et panda adulte) et `persistence_required`
+  (respecté par `spawn::despawn_far`), relus/écrits en NBT Java
+  (`CanPickUpLoot`/`PersistenceRequired`, import/export) et persistés dans
+  `SavedMob` (`Option<bool>` rétrocompatibles) ; le ramassage nourriture du
+  panda exige `can_pick_up_loot`.
+- **Écarts restants documentés** : tirages aléatoires `canPickUpLoot` des
+  zombies/squelettes au `finalizeSpawn` (difficulté) non modélisés ;
+  `firstTick` de `LivingEntity.onEquipItem` non modélisé (le son
+  d'équipement est joué) ; les armor stands sont prioritaires sur les mobs
+  dans l'ordre de résolution de l'app.
+
+### Chats et ocelots : buts félins, animations et attaque (`Cat`/`Ocelot`)
+- **État chat** (`CatState`) : `IS_LYING`/`RELAX_STATE_ONE`, animations
+  `lieDownAmount`/`lieDownAmountTail`/`relaxStateOneAmount` (et `*O`),
+  `CatRelaxOnOwnerGoal` (`relax_goal_pos`, `onBedTicks`), états
+  `MoveToBlockGoal` pour `CatLieOnBedGoal` et `CatSitOnBlockGoal`, cadeau du
+  matin différé.
+- **Buts Vanilla** : `CatRelaxOnOwnerGoal` 3 (chat apprivoisé, non assis,
+  propriétaire endormi à ≤ 10 blocs sur un lit → se couche après 8 ticks,
+  cadeau `gameplay/cat_morning_gift` 1/700-style à 70 % au réveil avec
+  téléportation ±5/±2/±5), `CatLieOnBedGoal` 5, `CatSitOnBlockGoal` 7
+  (coffre fermé, fourneau allumé, pied de lit ; `inSittingPose` à l'arrivée),
+  `OcelotAttackGoal` 9 (chat) / 8 (ocelot) ; `CatAvoidEntityGoal` 4 (chat
+  sauvage), `CatTemptGoal` (chat non apprivoisé), `OcelotAvoidEntityGoal`
+  (ocelot non confiant). `CatSit`/`CatLie` implémentent
+  `MoveToBlockGoal` (recherche en spirale exacte, `tryTicks`, `maxStayTicks`,
+  recalcul, `nextStartTick` 40 pour le lit, 100+rand(100) sinon).
+- **Tick / rendu / audio** : `Cat.handleLieDown` (purr toutes les 5 unités,
+  incréments 0,15/0,08/0,1 et décroissances 0,22/0,13/0,13) et
+  `beg_for_food` toutes les 100 unités en tentation ; animations
+  `cat_lie_down_amount`/`tail`/`relax_state_one_amount` interpolées au
+  `partialTick` ; pose accroupie (tentation 0,6) / sprint (fuite < 7 blocs)
+  pour chat et ocelot ; `cat_ambient_sound` (purr/purreow/meow/stray) et
+  profil audio `ocelot`.
+- **Écarts documentés** : `CatRelaxOnOwnerGoal.spaceIsOccupied` n'est pas
+  évalué (l'état `isLying`/`relaxStateOne` des autres chats n'est pas dans
+  `EntityView`) ; `CatTemptGoal.selectedPlayer`/`canScare` non modélisés ;
+  `giveMorningGift` téléporte via une approche de `LivingEntity.randomTeleport`
+  (descente jusqu'au premier bloc porteur, collision/liquide vérifiés) et
+  l'item est lâché avec les métadonnées de pile du moteur ; le quirk Vanilla
+  de `CatLieOnBedGoal` (`verticalSearchStart = -2`, la boucle de
+  `MoveToBlockGoal` ne visite que les décalages ≤ -3 ou ≥ 2) est reproduit
+  fidèlement.
+
+### Panda : IA complète, interaction bambou/gâteau et rendu (`Panda.java`)
+- **État serveur** (`PandaState`) : compteurs synchronisés `unhappyCounter`,
+  `sneezeCounter`, `eatCounter`, drapeaux `DATA_ID_FLAGS`
+  (`SNEEZE`/`ROLL`/`SIT`/`ON_BACK`), `gotBamboo`/`didBite`, `rollCounter`/
+  `rollDelta`, animations `sitAmount`/`onBackAmount`/`rollAmount` (avec `*O`),
+  cooldowns de buts et contexte d'items.
+- **Tick** (`Mob::tick_panda`, après le mouvement comme `Panda.tick`) :
+  variante inquiète assise sous l'orage ou se relève hors repas ; compteur
+  `unhappy` (regard vers la cible, sons `entity.panda.cant_breed` à 29/14) ;
+  éternuement (`pre_sneeze`, `sneeze`, saut des pandas adultes ≤ 10 blocs
+  appliqué par l'app, butin `slime_ball` 1/700 si `doMobLoot`) ; roulade
+  (`handleRoll` : impulsion `0,27`, entretien de `rollDelta`, sauts à
+  7/15/23, fin > 32) ; assise (`xRot = 0`), animations, repas (1/80 pour
+  commencer, sons `entity.panda.eat` toutes les 5 unités, bambou/gâteau
+  avalé > 80/100).
+- **Buts Vanilla** : `PandaSitGoal` 7, `PandaLieOnBackGoal` 8 (paresseux),
+  `PandaSneezeGoal` 8 (bébé, faible 1/250 puis 1/3000), `PandaRollGoal` 12
+  (non interruptible) ajoutés au sélecteur des pandas ; `PandaMoveControl`
+  n'applique le déplacement que si `canPerformAction()` ; gardes ajoutées à
+  `PandaAttackGoal` (`MeleeAttack`), `PandaPanicGoal` (feu), `PandaAvoidGoal`
+  (`isWorried && canPerformAction`), `PandaLookAtPlayerGoal`,
+  `PandaBreedGoal` (bambou à ≤ (7,2,7) sinon plainte 32 +
+  `unhappyCooldown = tickCount + 600`), `PandaHurtByTargetGoal`
+  (`gotBamboo`/`didBite` relâchent la cible) ; morsure `entity.panda.bite`
+  et `didBite` ; blessure → assis.
+- **Interaction / ramassage** : `Panda.mobInteract` fidèle (effrayé → PASS,
+  sur le dos → se relève, bambou → bébé +10 % via `ageUp`, adulte libre →
+  love, sinon assis + mange + main remplacée et ancien item lâché) ;
+  `Panda.pickUpItem` (bambou/gâteau, main vide, `setGuaranteedDrop`,
+  métadonnées conservées) ; contexte `assign_panda_context` (items ≤ 6/8
+  blocs pour `PandaSitGoal` et sa navigation à 1,2).
+- **Rendu** : `render_visuals` alimente enfin `panda_sit_amount`,
+  `panda_lie_on_back_amount`, `panda_roll_amount`, `panda_unhappy_counter`,
+  `panda_sneezing`, `panda_sneeze_counter`, `panda_scared`,
+  `panda_roll_counter` (interpolation `partialTick` dans
+  `render_visuals_at`), `is_baby` ; `PandaRenderer.setupRotations` porté
+  dans `entity_layers_ext` (roulade par paliers avec `getAngle`, assise,
+  allongé sur le dos, tremblement effrayé + décalage bébé).
+- **Audio** : profil `panda` (`entity.panda.ambient`/`hurt`/`death`/`step`/
+  `bite`) et ambiance contextuelle `aggressive_ambient`/`worried_ambient`
+  dans `app::mobs`.
+- **Écarts documentés** : particules `ITEM` (repas) et `SNEEZE` non émises ;
+  `Panda.isFreezing` non modélisé côté mobs (le `PandaPanicGoal` ne réagit
+  qu'au feu) ; `Master`/`MobItemDrop` ne transportent pas les métadonnées de
+  l'item relâché ; le regard `PandaLookAtPlayerGoal.setTarget` est approché
+  par la cible joueur dynamique.
+
+### Géant : échelle de rendu 6,0 (`GiantMobRenderer`)
+- `EntityRenderers` enregistre `Giant` avec `GiantMobRenderer(context, 6,0F)`
+  (`GiantZombieModel` = modèle zombie) : `Mob::render_data` applique
+  désormais l'échelle 6,0 au rendu (hauteur visuelle ≈ 11,7 blocs) sans
+  toucher aux dimensions physiques du registre (3,6 × 12) ni au facteur
+  d'échelle utilisé par la physique.
+
+### Poisson-globe : gonflement, piqûre et modèles (`Pufferfish`, small/mid/big)
+- **État serveur** (`Pufferfish.java`) : `PufferfishState` (`puff_state` 0/1/2,
+  `inflate_counter`, `deflate_timer`) ; `PufferfishPuffGoal` priorité 1 dans le
+  sélecteur (`Goal::Pufferfish`, sans drapeau) sur `SCARY_MOB` à ≤ 2 blocs
+  (axolotl ou `MobType != WATER`, joueur compris) ; `start` pose
+  `inflateCounter = 1`, `deflateTimer = 0`, `stop` remet `inflateCounter = 0`.
+- **Tick** : montée 0→1 puis 1→2 quand `inflateCounter > 40`, descente 2→1
+  quand `deflateTimer > 60` puis 1→0 quand `> 100`, sons
+  `entity.puffer_fish.blow_up`/`blow_out` (volume 1,0, pitch
+  `(rand−rand)×0,2+1`).
+- **Dimensions** : `getDimensions` = base 0,7×0,7 × 0,5/0,7/1,0 selon l'état
+  (AABB, largeur/hauteur/yeux/cheminement).
+- **Piqûres** : `Pufferfish.touch` cible tous les mobs « effrayants » dans
+  l'AABB gonflée de 0,3 (`1 + état` dégâts, recul 0,4 `LivingEntity.hurt`,
+  Poison `60 × état` ticks ampli 0, son `entity.puffer_fish.sting`) via
+  `pending_puffer_attacks` ; `Player.touch` (AABB joueur gonflée 1,0/0,5/1,0)
+  inflige `1 + état` au joueur, Poison `60 × état` et l'événement son 9.
+- **Persistance / Java** : `PuffState` écrit et relu dans `write_goal_nbt`/
+  `apply_goal_nbt` (borné à `min(v, 2)`), donc `entities.json`, `player`/export
+  Java et coquilles de mobs.
+- **Rendu** : `PufferfishSmallModel` (6 boîtes, `texOffs(-3,0)` de `back_fin`
+  calé sur `[0,0]` comme le saumon — écart documenté) et
+  `PufferfishMidModel` (11 boîtes) ajoutés ; `entity_layers_ext` choisit
+  small/mid/big selon `EntityAnimationState::puffer_puff_state` (défaut 2 pour
+  compatibilité), animation `zRot = ∓0,2 ± 0,4·sin(age×0,2)` sur
+  `right_fin`/`left_fin` ou `right_blue_fin`/`left_blue_fin`, et bob
+  `translate(0, cos(age×0,05)×0,08, 0)` dans `render_data_at`.
+- **Écarts documentés** : le mode créatif du joueur n'étant pas porté par
+  `EntitySnapshot`, un joueur créatif compte comme effrayant pour le
+  `PufferfishPuffGoal` ; le Poison joueur est appliqué dès que le tick vise un
+  joueur ciblable/non invulnérable (même convention que l'araignée des
+  cavernes), sans attendre le retour de `PlayerHealth::apply_damage`.
+
+### Crocs d'évocateur : modèle et rendu (`EvokerFangsRenderer`/`EvokerFangsModel`)
+- **Géométrie Vanilla** : base 10×12×10 (`texOffs(0,0)`, pivot `(-5,24,-5)`)
+  et deux mâchoires 4×14×8 (`texOffs(40,0)`, pivots `(1,5,24,-4)` et
+  `(-1,5,24,4)` avec `yRot = π` initial), texture
+  `textures/entity/illager/evoker_fangs.png` (64×32) liée à l'atlas.
+- **Animation** : `getAnimationProgress(partial)` (`clientSideAttackStarted`
+  faux avant l'événement 4 → aucun rendu ; puis `1 − (lifeTicks−2−partial)/20`,
+  borné à 1), `setupAnim` (`f = 1 − min(2·limb,1)³`, `zRot = π ∓ f·0,35π`,
+  `y = 24 − (limb + sin(2,7·limb))·0,6·12`), et transformation renderer
+  `rotY(90 − yaw) · scale(−f1,−f1,f1) · translate(0,−0,626,0) · scale(0,5)`
+  avec `f1 = 2` réduit à `2·(1−f)/0,1` au-delà de `f = 0,9`.
+- **Données de rendu** : `ProjectileRenderData` expose `fang_started`
+  (`clientSideAttackStarted`) et `fang_life` (`lifeTicks`), alimentés par
+  `Projectile::render_data` ; `ProjectileKind::EvokerFangs` n'était jusqu'ici
+  dessiné par aucun renderer (projectile sans icône d'item).
+- Tests ciblés : 3 boîtes (72 sommets / 108 indices), texture demandée, aucun
+  rendu avant l'armement, courbes d'animation et réduction d'échelle.
+
+### Fiabilité des tests : registres redstone par thread
+- En configuration `#[cfg(test)]`, le registre de blocs redstone et les
+  accesseurs d'état sont désormais **thread-local** (réinstallables par test) :
+  les tests `redstone::tests` (registre factice) et les tests d'intégration
+  du monde (registre de production) ne se disputent plus le `OnceLock` global
+  lors de la suite complète. Comportement de production inchangé (`OnceLock`
+  global, premier appel gagne).
+
+### Chameau : monte joueur, contrôle, dash et inventaire
+- **Attributs** : `Camel.createAttributes` fixes (32 PV, vitesse 0,09, saut
+  0,42), `horse_tamed=true` (`Camel.isTamed()`), `is_horse_saddleable`,
+  stockage 0 (pas de coffre) et `max_health` sur l'attribut.
+- **Monte** : montable sans selle (`Camel.mobInteract`), contrôle seulement
+  sellé (`AbstractHorse.getControllingPassenger`) ; lacet/pitch caméra
+  (`getRiddenRotation`), entrée gelée et rotation conservée assis/en
+  transition (`refuseToMove`), `tickRidden` se lève à l'entrée avant,
+  vitesse `MOVEMENT_SPEED + 0,1` si sprint et dash prêt (`getRiddenSpeed`),
+  ancre de cavalier `getBodyAnchorAnimationYOffset` (debout/assis/transition
+  40/52 ticks) ; collision verticale montée corrigée (atterrissage sur le
+  dessus d'un bloc sans bloquer le déplacement horizontal).
+- **Dash** : `execute_camel_dash` (`Camel.executeRidersJump`) — impulsion
+  horizontale `22,2222 × échelle × vitesse`, verticale
+  `1,4285 × échelle × (saut + Jump Boost)`, cooldown 55, `dashing`, son
+  `entity.camel.dash` ; `Camel.tick` pendant la monte (horloge de pose,
+  décrément du cooldown, `entity.camel.dash_ready`, relevage instantané dans
+  l'eau).
+- **Interaction/inventaire** : accroupi sur chameau ou équidé apprivoisé
+  ouvre `HorseInventoryMenu` avant l'item (en app), armure refusée sur le
+  chameau (menu et shift-clic), 2 slots + inventaire joueur.
+- **Persistance** : `LastPoseTick` natif (`SavedMob::camel_last_pose_tick`)
+  et Java (`Camel.readAdditionalSaveData`/`addAdditionalSaveData`),
+  `Tame`/`SaddleItem`/`Attributes`/`LastPoseTick` relus et réécrits pour le
+  chameau ; `/ride` et les relations `vehicle`/`passengers` des commandes
+  reconnaissent le chameau.
+- **Écarts restants documentés** : second siège (deux passagers) non
+  représenté par `VehicleRef` ; `CamelMoveControl` 2 blocs de haut et
+  `onLeashDistance` non modélisés ; horloge de pose interne réinitialisée au
+  rechargement plutôt que `level.getGameTime()`.
+
+### Grenouilles, têtards et frai (`FrogspawnBlock`)
+- **Variante de grenouille** : `spawn::frog_variant_for_biome` /
+  `frog_variant_at_world` appliquent `Frog.finalizeSpawn` (tags
+  `spawns_cold_variant_frogs` / `spawns_warm_variant_frogs`, tags imbriqués
+  dépliés, tempéré sinon) au spawn naturel, à l'œuf de grenouille et à la
+  conversion d'un têtard ; rendu `EntityVariant::Frog` (textures
+  `temperate`/`cold`/`warm_frog.png`), sous-prédicat d'advancement `frog`,
+  persistance native `SavedMobVariants::frog` et import/export Java
+  (`variant`).
+- **Reproduction** : `Frog.spawnChildFromBreeding` marque la grenouille
+  initiatrice `IS_PREGNANT` (aucun bébé direct, advancement `BredAnimals`
+  avec `child: null`, XP/cooldown Vanilla) ; la ponte `LAY_SPAWN` pose le
+  bloc `frogspawn` et planifie son éclosion.
+- **Fraï** (`world/block/frogspawn.rs`) : support eau dessous / fluide vide
+  dans le bloc (`canSurvive`, `updateShape` voisin), `onPlace` planifié
+  3600..12000 ticks, `tick` qui détruit sans support ou éclot en 2..5
+  têtards (`Pending tadpoles` drainés par `App::spawn_pending_tadpoles`),
+  son `block.frogspawn.hatch` ; branchement `place_block`,
+  `block_neighbor_update` et `scheduled_tick`.
+- **Têtards** : `Tadpole.Age` (0..24000) avancé de +1/tick, conversion en
+  `Frog` avec variante du biome, santé pleine et son `entity.tadpole.grow_up`
+  (volume 0,15) ; nourrissage `slime_ball` (+10 % du temps restant, formule
+  entière Vanilla) ; persistance native et Java (`Age`).
+- **Froglight** : le coup de langue (`pending_mob_attack`) passe par
+  `Mob::hurt_from_frog` avec la variante de la grenouille → un magma cube tué
+  par la langue lâche le froglight correspondant.
+- **Écarts restants documentés** : `FrogspawnBlock.entityInside` d'un bloc
+  tombant non branché ; pas de `Bucketable` (seau de têtard) à
+  l'interaction joueur ; IA `TadpoleAi` (nage/temptation) couverte par l'IA
+  générique de poisson, pas par un Brain dédié ; PRNG xorshift du moteur au
+  lieu de `RandomSource`.
+
+### Entonnoirs : orientation, redstone, aspiration et wagonnet-entonnoir
+- **`HopperBlock.FACING`** : `HopperState.facing` (`down` par défaut ou
+  horizontale) est relu sur l'état de bloc à chaque tick ; la poussée va
+  uniquement vers `facing` (`getAttachedContainer`), sans repli latéral
+  contraire à Vanilla. Pose orientée sur `face cliquée opposée` (axe Y →
+  `down`), `enabled=true` par défaut (`resolve_placement`/`placement_state`).
+- **Redstone** : `Kind::Hopper` + `hopper_neighbor_update`
+  (`HopperBlock.checkPoweredState`) : `enabled = !hasNeighborSignal`,
+  notification des voisins à chaque changement ; le cooldown continue de
+  décroître hopper désactivé.
+- **Aspiration des items au sol** : sans conteneur au-dessus, le hopper
+  absorbe les `ItemEntity` dont l'AABB intersecte `Hopper.SUCK`
+  (bloc + partie haute, `(2,11,2)-(14,16,14)/16` ∪ `(0,16,0)-(16,32,16)/16`),
+  fusion `isSameItemSameTags` et métadonnées (`ItemMeta`) conservées ;
+  `tick_all_with_world_items` transmet `App.items`.
+- **Wagonnet-entonnoir (`MinecartHopper`)** : `Minecart.enabled` (+ `Enabled`
+  NBT natif/Java/import-export), rails activateurs alimentés/non alimentés
+  qui désactivent/réactivent, `hopper_minecart_suck` (conteneur de bloc
+  au-dessus, un exemplaire/tick avec métadonnées, sinon piles d'`ItemEntity`
+  de l'AABB gonflée de 0,25, 5 slots) câblé dans `App::tick_vehicles`, et
+  report des slots aspirés dans le menu ouvert.
+- **Écarts restants documentés** : un hopper de bloc n'aspire pas depuis les
+  conteneurs-entités (wagonnets) au-dessus ; le wagonnet-entonnoir ne résout
+  pas la moitié est d'un double coffre au-dessus ; `entityInside` d'un item
+  traversant un hopper déjà surmonté d'un conteneur reste approché.
+
+
+### Impacts de projectiles sur les blocs et grande dripleaf
+- **`Projectile.onHitBlock` complet** : `ProjectileBlockHit` porte désormais la
+  face, le point d'impact, la vitesse, l'espèce de projectile et `channeling` ;
+  il est publié par les flèches/lancés, les boules de feu (`Fireball`/
+  `SmallFireball`), le crachat de lama et le projectile de shulker, puis
+  dispatché par le nouveau module `world::projectile_hit` depuis
+  `app::mobs::update_projectiles`.
+- **Hooks `BlockBehaviour.onProjectileHit` Vanilla** :
+  - cloche (`BellBlock.isProperHit` : face horizontale, `localY ≤ 0.8124`,
+    axe selon `attachment`/`facing`, déclenche un tintement `pending_bells`) ;
+  - bougies et gâteaux à bougie (`AbstractCandleBlock` : projectile en feu →
+    `lit=true`, sans son) ;
+  - améthyste (`amethyst_block`, `budding_amethyst`, cristaux/bourgeons) :
+    `block.amethyst_block.hit` puis `.chime`, volume 1,0, pitch
+    `0,5 + rand × 1,2` ;
+  - fleur de chorus : destruction par un projectile du tag
+    `#minecraft:impact_projectiles` avec `mayInteract` ;
+  - pointe de dripstone : destruction par un trident à vitesse `> 0,6` ;
+  - paratonnerre : orage + trident Channeling + ciel visible → éclair au-dessus
+    du bloc et son `item.trident.thunder` (volume 5,0) ;
+  - bloc cible : mise à jour redstone exacte (`power` 1..15, décroissance 20
+    ticks pour une `AbstractArrow` sinon 8) et événement `target_hit`
+    (advancement `bullseye`) quand le joueur est propriétaire.
+- **Application (`app::mobs`)** : sons via `play_at_varied`, drops + son +
+  particules de casse des blocs détruits, ajout des éclairs déclenchés,
+  événement d'advancement `target_hit` et remaillage des chunks touchés.
+- **Grande dripleaf** (`world/block/big_dripleaf.rs`) : états `tilt`
+  `none`/`unstable`/`partial`/`full`, délais planifiés 10/10/100 ticks,
+  `entityInside` pour le joueur au sol au-dessus de `y + 0,6875`, remise à zéro
+  par signal voisin, impact de projectile direct en `full`, sons
+  `block.big_dripleaf.tilt_down`/`tilt_up` via `World::pending_block_sounds`,
+  placement et `performBonemeal` ; dispatch dans `block::scheduled_tick`,
+  `block::block_neighbor_update` et le scan d'AABB du joueur.
+- **Audio** : nouveaux `SoundEvent` `AmethystBlockHit`, `AmethystBlockChime`,
+  `BigDripleafTiltDown`, `BigDripleafTiltUp`, `TridentThunder` avec fichiers
+  `sounds.json` réels.
+- **Écarts restants documentés** : statistiques `Stats.TARGET_HIT` et
+  `Stats.BELL_RING` non incrémentées (pas de `StatsCounter` complet) ;
+  `GameEvent.BLOCK_CHANGE` des bascules de dripleaf non émis ; projectiles du
+  runtime de boss (`DragonFireball`/`WitherSkull`) sans `ProjectileBlockHit` ;
+  `FireworkRocket` sans explosion ne publie pas `block_hit` ; `entityInside`
+  de la grande dripleaf pour les mobs non câblé (joueur seulement).
+
+### Foudre : paratonnerre et désoxydation du cuivre
+- **`world/lightning_strike.rs`** : `LightningBolt.powerLightningRod` +
+  `clearCopperOnLightningStrike` — alimentation du paratonnerre via
+  `redstone::lightning_strike`, cible derrière le paratonnerre
+  (`facing.getOpposite()`), remise du cuivre à `getFirst`, puis marches
+  aléatoires `nextInt(3)+3` × `nextInt(8)+1` avec 10 tirages
+  `randomInCube(±1)` et régression `getPrevious` d'une étape par pas ;
+  événements de particules `levelEvent 3002`.
+- **Cuivre** : `previous_block`, `previous_state`, `first_block`,
+  `first_state` (`withPropertiesOf` conservé pour escaliers/dalles).
+- **Application (`app::mobs::tick_lightning`)** : au premier tick de chaque
+  éclair, déclenche le hook bloc, émet `GameEvent.LightningStrike`, demande le
+  remaillage et émet les particules `ElectricSpark` (axe 10..=19 pour un
+  paratonnerre, faces 3..=5 pour le cuivre nettoyé).
+- **Écarts documentés** : PRNG xorshift du moteur au lieu de
+  `LegacyRandomSource` ; redirection de la cible d'un éclair naturel vers un
+  paratonnerre POI (`ServerLevel.findLightningRod`) non portée.
+
+### Lamas : force (`Strength`), stockage `3 × force` et tapis dans le menu
+- **Modèle** : `Mob::llama_strength` (1..=5, tir `nextFloat() < 0,04 ? 5 : 3`
+  puis `1 + nextInt(base)` au spawn), `set_llama_strength` redimensionne le
+  stockage `3 × force`, `horse_storage_columns`/`horse_storage_slots`,
+  `Llama.isSaddleable()` faux ; héritage à la reproduction fidèle à l'ordre
+  RNG Vanilla (`1..=max(parents)`, +1 à 3 %, borné 5, puis robe).
+- **Menu `HorseInventoryMenu`** : `HorseState` porte `columns`/`is_llama`,
+  grille dynamique 3 × colonnes (lama 1..=5), extension de fond et slots
+  cliquables dimensionnés ; le slot armure accepte les tapis
+  (`ItemTags.WOOL_CARPETS`) avec icône `(36, 220)`, affichés/reportés sur
+  `LlamaDecor::Carpet` ; selle refusée sur un lama ; shift-clic et dispenser
+  respectent la force ; interaction main droite (tapis, coffre) et ouverture
+  du menu ajustées.
+- **Persistance et import/export Java** : `SavedMob.llama_strength` +
+  `horse_storage` dimensionné ; `Strength` et `Items` (slot 2..2+3×force,
+  seulement si `ChestedHorse`) relus/réécrits par `world/java_entity.rs`.
+
+### Projectiles enflammés & TNT : amorçage par projectile/pose et effets fidèles
+- **`Projectile.onHitBlock`** : impact bloc exposé (`ProjectileBlockHit` +
+  `take_block_hit`, `owner_kind` du mob tireur) et consommé par
+  `app::mobs::update_projectiles` ; `mayInteract` reproduit `Projectile`
+  (joueur → `GameMode`, mob → règle `mobGriefing`).
+- **TNT** : `TntBlock.onProjectileHit` câblé (flèche/trident en feu → amorce
+  fuse 80, propriétaire = tireur vivant, bloc retiré) et `TntBlock.onPlace`
+  câblé dans `place_block` (TNT posé sous signal → amorce immédiat, état
+  persisté air). Les effets `TntFx` (`entity.tnt.primed` à la position du TNT,
+  fumée `SMOKE` par tick) sont drainés par `app::frame` ; les doublons de son
+  du briquet et du distributeur sont retirés.
+- **Feu de camp** : `CampfireBlock.onProjectileHit` (projectile en feu rallume
+  un feu éteint non waterloggé, miroir block entity `light()`) et `updateShape`
+  (`signal_fire` recalculé quand le foin sous le feu change, branché dans
+  `block_neighbor_update`) portés ; `ThrownPotion.dowseFire` reconnaît aussi
+  les `candle_cake`.
+
+### Élevage — gènes de panda, chèvre hurlante et lapin par biome
+- **Panda** : `PandaGene` complet (7 gènes Vanilla `NORMAL`..`AGGRESSIVE`,
+  `id`/`name`/`by_id`/`by_name`, `get_random` pondéré `nextInt(16)`,
+  `variant_from_genes` avec récessifs Brown/Weak), `MainGene`/`HiddenGene`
+  tirés au spawn (`finalizeSpawn`), hérités à la reproduction
+  (`setGeneFromParents` : tirages parents + mutations 1/32), persistés en
+  sauvegarde native et import/export Java (`MainGene`/`HiddenGene`), attributs
+  (`Weak` → 10 PV, `Lazy` → vitesse 0,07) et texture de variante
+  (`PandaRenderer.TEXTURES`, `EntityVariant::Panda`).
+- **Chèvre hurlante** : héritage `Goat.getBreedOffspring` (`initMemories`
+  cooldowns long jump/ram, parent choisi puis 2 %), persistance native
+  (`goat_screaming`) et NBT import/export `IsScreamingGoat`.
+- **Lapin** : `rabbit_variant_for_biome` (`Rabbit.getRandomRabbitVariant`,
+  `nextInt(100)`, tags `spawns_white_rabbits`/`spawns_gold_rabbits`) appliqué
+  au spawn naturel par biome.
+- **Écarts restants documentés** : IA/comportement du panda (objectifs
+  sit/lie/sneeze/roll/avoid, bambou/gâteau, compteurs d'humeur et animations),
+  force/stockage du lama, tirage 1/20 de variante de lapin à la reproduction
+  (repli parent A, pas de biome dans `resolve_breeding`).
+
+### Animaux apprivoisés — `SitWhenOrderedToGoal`, `FollowOwnerGoal` et `BegGoal`
+- **Nouveaux buts Vanilla** : `SitWhenOrderedToGoal` (loup/chat/perroquet,
+  drapeaux `MOVE|JUMP`, refus dans l'eau/en l'air ou propriétaire proche et
+  attaqué), `FollowOwnerGoal` (paramètres par espèce : loup 1.0/10/2, chat
+  1.0/10/5, perroquet volant 1.0/5/1, regard vers le propriétaire,
+  téléportation à d² ≥ 144 dans `±3×±1×±3` hors carré `< 2` et hors feuilles
+  si non volant, `canTeleportTo` avec collision AABB) et `BegGoal` (loup
+  apprivoisé ou non, 8 blocs, `FOOD_WOLF` ou os si apprivoisé,
+  `lookTime = adjustedTickDelay(40 + nextInt(40))`, `isInterested`).
+- **Tables de buts** : `WOLF`, `CAT` et `PARROT` complétées avec les priorités
+  et l'ordre d'insertion Vanilla ; le gel global du sélecteur des animaux
+  assis est retiré (les buts de regard et le ciblage continuent, comme en
+  Vanilla).
+- **Pose assise fidèle** : `Mob::in_sitting_pose` (`isInSittingPose`) séparé
+  de `Sitting` (`orderedToSit`), porté par `SitWhenOrderedToGoal.start/stop`,
+  initialisé depuis NBT à l'import/sauvegarde et réellement transmis au rendu
+  (`EntityAnimationState::sitting`) ; `Wolf.hurt` annule l'ordre de s'asseoir
+  (`Wolf.java:287`) ; les interactions loup/chat/perroquet coupent navigation,
+  cible et saut au basculement assis.
+- **Écarts restants documentés** : `CatRelaxOnOwnerGoal`, `CatLieOnBedGoal`,
+  `CatSitOnBlockGoal`, `OcelotAttackGoal`, `LandOnOwnersShoulderGoal`,
+  `FollowMobGoal`, `NonTameRandomTargetGoal` et l'immunité d'attaque envers le
+  propriétaire ; le `setPathfindingMalus(WATER, 0)` de `FollowOwnerGoal` n'a
+  pas d'équivalent (pas de coût d'eau dans le pathfinding moteur).
+
+### Commandes Vanilla — 2e passe
+- **Nouvelles commandes** : `/tellraw` (composants JSON complets + placeholders
+  `selector`/`score`/`nbt`), `/item` (`replace`/`modify` block|entity, 44 slots
+  Vanilla, `from`, modificateurs `set_count`/`set_name`), `/damage` (44 types
+  de dégâts, `at`/`by`/`from`, armure/EPF/Résistance, totem, mort), `/ride`
+  (`mount`/`dismount` joueur/mobs/véhicules), `/schedule` (fonctions et tags
+  de data packs, `append|replace`/`clear`, file tickée, non persistée),
+  `/reload` (recharge des data packs, file conservée).
+- **`/execute`** : `summon <entity>` (fork sur le mob créé), `on owner`,
+  `if predicate <id>` (chargement des `predicates/*.json` des data packs,
+  contexte `COMMAND`), sélecteurs étendus (`@e` + options `type`, `limit`,
+  `sort`, `distance`, `name`, `gamemode`, `level`, `tag`) et relations
+  `owner`/`vehicle`/`passengers`/`controller`/`leasher` ; `/function #tag`.
+- **Data packs** : chargement `predicates/*.json`, `item_modifiers/*.json` et
+  tags de fonctions ; `DataPackInfo` complété ; évaluateurs de prédicats
+  exposés dans `advancements.rs`.
+
+### Piles sauvegardées avec `ItemMeta`/Damage + verrou `Lock`
+- **`SavedStack`** : champs `damage: Option<u16>` et `meta: Option<SavedItemMeta>`
+  (enchantements, nom, réparation, trim, unbreakable, NBT hex) avec
+  `serde(default)` rétrocompatibles ; priorité inline > `SavedBlockEntity.metas`
+  legacy (miroir cohérent à l'écriture) ; conversions migrées (block entities,
+  alambic, coffre de l'Ender, conteneurs) ; l'export Java écrit `Damage` dans
+  `tag` et conserve `ItemMeta`/NBT inconnus.
+- **`Lock`** : `LockCode` exposé (`BlockEntity::lock_code`, `lock_code_at`,
+  `can_unlock_at`) ; ouverture des coffres/tonneaux/hoppers/fourneaux/
+  distributeurs/balises/alambics/boîtes de shulker soumise à
+  `BaseContainerBlockEntity.canUnlock` (spectateur autorisé, nom d'item en
+  main requis sinon) ; persistance native (`extra.lock_key`) et export/import
+  Java du `Lock`.
+
+### Équipes & scoreboard — règles Vanilla + affichages `List`/`BelowName`
+- **Équipes** : `Team` gagne `friendly_fire`, `see_friendly_invisibles`,
+  `nametag_visibility`, `death_message_visibility` (16 couleurs `ChatFormatting`),
+  NBT Vanilla (`AllowFriendlyFire`, `SeeFriendlyInvisibles`,
+  `NameTagVisibility`, `DeathMessageVisibility`) + JSON rétrocompatible ;
+  règles pures `team_can_harm`/`is_invisible_to`/`name_tag_visible`/
+  `death_message_visible`.
+- **`/team modify`** : `color`, `friendlyFire`, `seeFriendlyInvisibles`,
+  `nametagVisibility`, `deathMessageVisibility` + messages/suggestions Vanilla.
+- **Application** : friendly fire bloqué joueur→mob allié, invisibilité des
+  alliés (`seeFriendlyInvisibles`), nametags (visibilité, préfixe/suffixe/
+  couleur, 3ᵉ personne & armor stands), messages de mort filtrés.
+- **HUD** : `DisplaySlot::List` complet (tri, préfixe/suffixe, score, cœurs,
+  ping, 20 lignes/colonne, header/footer, `Tab`+objectif list) et
+  `DisplaySlot::BelowName` (score rouge si négatif ou `♥ santé`), ligne Tab
+  et nametag monde.
+
+### Villageois — commerce fidèle + finitions de comportement
+- **Offres** : `EnchantedItemForEmeralds` et `EnchantedBookForEmeralds`
+  génèrent de vrais enchantements (tirage Vanilla, niveaux/prix, NBT
+  `Enchantments`/`StoredEnchantments`) ; `TippedArrowForItemsAndEmeralds`
+  teinte les flèches avec une potion brassable réelle ; `TreasureMapForEmeralds`
+  produit une carte au trésor avec cible (`find_nearest_explorer_structure`,
+  repérage Monster Room/Mansion, câblage à l'échange) ; application des
+  métadonnées au résultat d'échange (curseur, shift-clic, hotbar) et tooltip
+  marchand enrichi.
+- **IA / finitions** : `ReactToBell`/`SetHiddenState`/`HIDE`
+  (`HEARD_BELL_TIME`, `LocateHidingPlace`, activités `Hide`/`PreRaid`/`Raid`),
+  `CelebrateVillagersSurvivedRaid` avec feu d'artifice 1/200,
+  `TradeWithVillager`/`YieldJobSite` (passe inter-mobs `villager_social_tick`),
+  ramassage d'items (`WANTED_ITEMS`/`pick_up_item`), cloches (`hear_bells`,
+  `bell::ring_at`), particules `HAPPY_VILLAGER` (14) et `levelEvent 1505`.
+
+### Bossbars unifiées (`BossBarState`) + commande `/bossbar`
+- **Modèle runtime** (`world/bossbar.rs`, `World::custom_bossbars`) :
+  `CustomBossEvent` (id, nom, couleur 7 valeurs Vanilla, style
+  progress/notched_6/10/12/20, value/max bornés, visible, joueurs),
+  non persisté ; diffusion au joueur local via `states_for_player`.
+- **Commande `/bossbar`** : `add`, `remove`, `list`, `set <id>
+  name|color|style|value|max|visible|players`, `get <id>
+  value|max|visible|players`, messages Vanilla, suggestions Tab ;
+  `store result|success bossbar <id> value|max` dans `/execute`.
+- **HUD** : `draw_boss_bars` prend des `BossBarState` (couleur, overlay
+  notched, remplissage `floor(progress×183)`, nom centré, empilement à
+  y=12, coupure à hauteur/3) ; `app/frame.rs` construit les barres dragon
+  (rose/progress), wither (violet), raids (rouge/notched_10) et
+  personnalisées.
+
+### Jigsaw runtime + templates fidèles
+- **Templates** : `StructureTemplate.fillFromWorld` capture les entités
+  (`StructureEntityCapture`, AABB, joueurs exclus, `include_entities`),
+  block entities toujours capturés ; le LOAD repose les entités du template
+  dans le monde vivant (`LiveStructureWorld` → `spawn_pending_structure_entities`).
+- **`finalizeSpawn`** : chevaux (variante/marques), moutons (couleur Vanilla),
+  chats (10 robes), villageois (`assignProfessionWhenSpawned`) rejoués pour les
+  entités de templates/jigsaw.
+- **Jigsaw** : clic droit ouvre l'éditeur en créatif/op ; bouton Generate
+  exécute `JigsawPlacement.generateJigsaw` sur le monde vivant
+  (`world/gen/structure/runtime.rs::generate_jigsaw_in_world`, profondeur
+  `levels`, `keepJigsaws`, max 128, pièces/block entities/entités posées,
+  tampon drainé par l'app) ; `keep_jigsaws` conserve les blocs jigsaw.
+
+### Presets de monde `large_biomes` et `amplified`
+- `WorldPreset` (`Normal`, `Flat`, `LargeBiomes`, `Amplified`, `SingleBiomeSurface`)
+  mappé sur `saves::WORLD_TYPES` et propagé au générateur : `large_biomes`
+  utilise `noise_settings/large_biomes.json` + bruits `*_large`/densités
+  `overworld_large_biomes/*`, `amplified` utilise `noise_settings/amplified.json`
+  + `overworld_amplified/*` (même source de biomes `multi_noise:overworld`).
+  Nether/End inchangés ; caches de générateurs/biomes et pool asynchrone
+  invalidés par le preset.
+
+### Import/export Java — 2e passe (sans perte)
+- **Coffre piégé** : `trapped_chest` importé comme `ChestState` (inventaire,
+  `LootTable`, `metas`) et réexporté `minecraft:trapped_chest` ; paire
+  `chest`/`trapped_chest` distinguée (`find_partner`).
+- **Inventaires `InventoryCarrier`** : villageois (8 slots), Allay
+  (`Inventory` + `DuplicationCooldown`/`CanDuplicate`), Piglin (8 slots) relus
+  et réécrits à l'export ; `Pillager`/`WanderingTrader` préservés bruts.
+- **Véhicules** : `MinecartFurnace` (`PushX`/`PushZ`/`Fuel`) modélisé et
+  persisté ; `ItemMeta` + NBT brut par slot des bateaux/wagonnets conservés
+  (enchantements, nom, `Damage`, champs inconnus) ; `Passengers` préservé brut.
+- **Divers** : `JavaItemStack.damage` lit `tag.Damage` (1.20.1) avec repli ;
+  `Lock` décodé typé (`LockCode`) ; `AreaEffectCloud` conserve les effets
+  inconnus, `Owner`/`Potion`/`Age`/`ReapplicationDelay` bruts ; `Owner` des
+  projectiles et `TileEntityData`/`DropItem` de `falling_block` vérifiés.
+
+### Persistance native du joueur et de la progression
+- **Sidecars du monde natif** : `player.json` (dimension, position/rotation,
+  santé/absorption/invulnérabilité/feu/cooldowns/air-gel, faim avec `tickTimer`,
+  XP + `XpSeed`, effets actifs avec chaîne `hiddenEffect`, inventaire complet
+  41 slots + `ItemMeta` + slot sélectionné + curseur) et `progress.json`
+  (advancements horodatés, statistiques, livre de recettes et réglages),
+  rétrocompatibles (`serde(default)`, clés inconnues conservées). Les mondes
+  Java importés/exportés n'y touchent pas.
+- **Sauvegarde/chargement** : écriture dans `App::save_world`, restauration au
+  chargement (`finish_world_load`/`start_world`, y compris réouverture directe
+  dans le Nether/End), réinitialisation du livre de recettes au chargement,
+  valeurs par défaut si sidecar absent.
+
+### IA V3 — Brains restants (Allay, Axolotl, Camel, Frog, Goat, Sniffer)
+- **Allay** (`Mob::tick_allay` + `ai::assign_allay_context`) : vol
+  (`FlyingMoveControl`/`FlyingPathNavigation`), collecte d'items (`WANTED_ITEM`),
+  dépôt (`GoAndGiveItemsToTarget`), blocs de note/danse, duplication par cœur
+  (cooldown 6000) et interaction améthyste (`Allay.mobInteract`).
+- **Axolotl** (`Mob::tick_axolotl`) : nage, chasse (`AXOLOTL_HUNT_TARGETS`,
+  `MeleeAttack(20)` 2 dégâts + son), `PlayDead` 200 ticks (1/3 sur dégâts,
+  régénération), recherche d'eau hors de l'eau, tentation.
+- **Camel** (`Mob::tick_camel`) : panique avec lever instantané, `AnimalMakeLove`
+  1.0, s'asseoir/se lever (`minimalPoseTicks` 400, sons), dash/cooldown.
+- **Frog** (`Mob::tick_frog`) : `LongJumpToRandomPos`, langue (`ShootTongue`,
+  mange les petits slimes), ponte `frogspawn` sur l'eau, préférence nénuphar.
+- **Goat** (`Mob::tick_goat`) : charge (`Ram` 4+ blocs, dégâts/recul, sons),
+  panique, tentation, saut long, choix de cible de charge.
+- **Sniffer** (`Mob::tick_sniffer`) : `Sniff`/`Digging` (160 ticks, graines
+  trouvées, marquage du sol exploré, `dropSeed`), tentation/panique interrompent
+  le creusage.
+- Écarts documentés dans `tables.rs` (vibrations `GameEvent` des Allay, variantes
+  de température/regeneration/Froglight, contrôle de monture du Camel, œuf de
+  Sniffer, etc.). Tests ciblés par mob ajoutés.
+
+### Advancements Vanilla — 49 déclencheurs + prédicats étendus
+- **Prédicats** : `ItemPredicate` (compte, durabilité, enchantements,
+  `stored_enchantments`, potion, NBT), `EntityPredicate`/étendu (drapeaux,
+  distance, équipement, effets, véhicule/passager, cible, équipe, origine),
+  `LocationPredicate`, `DamageSourcePredicate` (coup fatal, direct, tags),
+  `BlockPredicate` (état + NBT), `ItemUsedOnLocation`, `PlayerPredicate`.
+- **Déclencheurs reconnus (49)** : ajout de `bred_animals`, `recipe_crafted`,
+  `tame_animal`, `player_generates_container_loot`, `item_used_on_block`,
+  `allay_drop_item_on_block`, `filled_bucket`, `player_interacted_with_entity`,
+  `fishing_rod_hooked`, `using_item`, `player_hurt_entity`, `killed_by_crossbow`,
+  `shot_crossbow`, `construct_beacon`, `item_durability_changed`, `target_hit`,
+  `used_totem`, `cured_zombie_villager`, `brewed_potion`, `channeled_lightning`,
+  `slept_in_bed`, `nether_travel`, `started_riding`, `bee_nest_destroyed`,
+  `levitation`, `lightning_strike`, `slide_down_block`,
+  `thrown_item_picked_up_by_player/entity`, `kill_mob_near_sculk_catalyst`,
+  `used_ender_eye`, `avoid_vibration`, `fall_from_height`, `summoned_entity`,
+  `ride_entity_in_lava`, etc.
+- **Instantanés étendus** : `PlayerLocatedFull`/`EntityKilledFull` branchés,
+  émission depuis `app/gameplay.rs`, `app/containers.rs`, `app/frame.rs`,
+  `entity/breeding.rs` (`TameAnimal`, `BredAnimals`, `PlayerInteractedWithEntity`)
+  et capture des triggers (`begin/end_advancement_capture`).
+
+## [0.1.1] - 2026-12-02
+
+### Fidélité 1.20.1 — gros lot de portages
+- **HUD/UI** : indicateur d'attaque, cœurs (secousse/absorption/régénération),
+  infobulles complètes, nom de l'item tenu, menu spectateur, ateliers
+  (meule, métier à tisser, table de cartographie), balise, écran des progrès.
+- **Caméra** : `bobView`/`bobHurt`, FOV, warp nausée/portail, sommeil dans un lit.
+- **Entités** : armure sur porte-armure, laisse, bateaux/wagonnets, montures
+  (cheval, inventaire, stats/élevage), cadres d'objet/tableaux, projectiles
+  (flèches, items, boules de feu, shulker, crâne du wither, canne à pêche),
+  blocs tombants, orbes d'XP, éclair, dragon de l'End (cristaux, respawn, œuf).
+- **Rendu** : reflet d'enchantement (main, armure, items), élytre/cape/cuir
+  teinté/têtes, cartes en main et décorations, motifs de bannière, piston en
+  mouvement, overlays feu/viseur/bloc-dans-la-tête, pluie/neige éclairées,
+  particules ambiantes et d'item, F3+B/G/2.
+- **Gameplay** : waterlogging, racines de mangrove, fossiles, bouclier,
+  balayage, totem, arbalète chargée, trident/riptide, bloc de structure,
+  cartes persistantes, bordure du monde.
+- **Commandes** : `/xp`, `/enchant`, `/title`, `/playsound`, `/execute`,
+  `/particle`, `/tag`, `/data get`, `/advancement`, `/loot`, `/place`,
+  `/setworldspawn`, `/spawnpoint`, `/difficulty`, `/forceload`,
+  `/worldborder`.
+- **Police** : mapping UV exact (glyphes nets) et glyphes pleine cellule 8 px.
+
+## [0.2.5] - 2026-12-21
+
+### Correctifs
+- **Logo du menu principal** : retour du logo personnalisé « Minecraft Rust
+  Edition » (`minecraft_rust_edition.png` fourni par le projet, déclinaison
+  1024×215 `packaging/minecraft_rust_logo.png` embarquée dans le binaire) sur
+  l'écran-titre et les crédits ; il s'affiche même sans aucun asset Mojang
+  (dossier `assets/` vide d'un `.deb`), avec repli sur le logo Vanilla +
+  sous-titre « RUST EDITION » si la texture est absente.
+- **Panorama du menu (fond gris)** : le JAR 1.20.1 contient des
+  `panorama_0..5.png` **placeholders 1×1** (< 512 o) qui étaient extraits en
+  premier et bloquaient l'écriture des vrais panoramas (~500 Ko) de l'index
+  d'assets (`dest_path.exists()` → `continue`) — le moteur étirait le pixel
+  1×1. Les vrais objets écrasent désormais les placeholders, tous les index
+  candidats existants sont essayés, les placeholders résiduels sont détectés
+  et supprimés avec un message explicite, et `load_face` ignore les images
+  factices (≤ 16×16) en logguant le chemin exact.
+
+### Portage 1.20.1 — vagues IA / blocs & block entities / import Java
+- **IA V2 (vol et mobs)** : `FlyingMoveControl`/`FlyingPathNavigation`,
+  objectifs `HoverRandomPos`, `AirAndWaterRandomPos`, `LandRandomPos`,
+  `WaterAvoidingRandomFlyingGoal`, `ParrotWanderGoal`, `BeeWanderGoal` ;
+  chauve-souris (repos/vol, `Bat.tick`), wither, phantom, slimes/magma cubes,
+  perroquet, abeille.
+- **Blocs & block entities** : `VineBlock.randomTick`/`copyRandomFaces`,
+  cultures/feu/pousses d'arbre (`growth.rs`, `crops.rs`, `sapling.rs`),
+  dispenser/TNT, bloc de structure (sauvegarde/chargement de templates NBT,
+  déclencheurs redstone), templates de structures (block entities hors
+  registre, command blocks, alambics…), `block_entity_from_nbt`/`to_nbt`.
+- **Import/export Java** : entités runtime non simulées (`FallingBlock`,
+  `XpOrb`, bateaux/wagonnets, cadres/tableaux, armor stands…), block
+  entities étendus (beacon, conteneurs, dispenser, structure block),
+  préservation des `ItemStack`/NBT inconnus dans `saves.rs` et lors des
+  allers-retours import/export (UUID stables, entités hors rayon chargé
+  conservées).
+
+## [0.2.4] - 2026-12-21
+
+### Correctifs
+- **Logo du menu principal** : retour du vrai logo Vanilla (`minecraft.png`,
+  texture extraite des assets) sur l'écran-titre et les crédits ; le bandeau
+  « Java Edition » (`edition.png`) est remplacé par un sous-titre discret
+  « RUST EDITION » en texte pixel art sous le logo.
+- **Panorama du menu** : extraction renforcée (tout `assets/indexes/*.json`
+  pris en dernier recours) et diagnostics explicites — chemin exact du fichier
+  manquant (`[PANORAMA] fichier manquant : ./assets/...`) et état de chaque
+  racine testée (`~/.minecraft`, dossier du launcher). Le launcher télécharge
+  désormais automatiquement le client 1.20.1 et les assets officiels (textures,
+  panorama, langues, sons) dans `~/.local/share/mcrs-launcher` au lancement
+  s'ils ne sont pas déjà exploitables (`launcher-core::engine::ensure_minecraft_assets`,
+  sans JRE/Java) ; le moteur n'affiche plus de fond gris sur un PC sans
+  `~/.minecraft` complet.
+
+### Launcher (`launcher-ui`)
+- **Interface façon Prism Launcher** : barre d'outils supérieure avec icônes
+  (Ajouter une instance, Importer, Dossier, Comptes, Réglages, Aide,
+  Lancer/Arrêter, Mise à jour), zone centrale en grille d'instances groupées
+  par catégorie (sélection au clic, lancement au double-clic, menu contextuel au
+  clic droit), panneau latéral droit avec résumé de l'instance sélectionnée
+  (icône, nom, version/loader, groupe, temps de jeu) et boutons d'action
+  verticaux (Lancer, Éditer, Ouvrir le dossier, Copier, Supprimer, Exporter,
+  Renommer), barre de statut inférieure (phase, progression, nombre
+  d'instances, sélection, version).
+- **Thème sombre cuivré** (orange/copper Rust, graphite/slate, coins arrondis)
+  à la place de l'ancien thème, toujours **moteur Rust uniquement** (zéro
+  Java/JRE au lancement).
+- **Temps de jeu** par instance (`play_seconds` persistant dans `instance.json`,
+  incrémenté pendant les sessions du moteur, remis à zéro à la duplication).
+
+## [0.2.3] - 2026-12-21
+
+### Correctifs
+- **Commande et entrée de menu uniques** : le `.deb` n'expose plus que
+  `/usr/bin/rustasium` (qui ouvre le launcher `launcher-ui`) et une seule
+  entrée de menu « Rustasium » (`Exec=rustasium`) ; plus de wrappers
+  `minecraft-rust`/`mcrs-launcher*`/`mcrs-java` dans `/usr/bin`, le moteur
+  `minecraft_rs` n'est plus exposé séparément.
+- **Le launcher lance exclusivement le moteur Rust** : `launcher-core::engine`
+  (`engine_executable`, `prepare_engine_data_dir`, `spawn_engine`) ; l'UI et
+  `launcher-cli run` lancent `minecraft_rs` (binaire voisin, dossier de données
+  `~/.local/share/minecraft-rust` amorcé depuis `/opt/minecraft-rust`), sans
+  JRE, sans manifeste Mojang ni compte Microsoft ; le lancement Java/LWJGL
+  n'est plus appelé par l'UI ni par la CLI.
+- **Logo du menu principal** : le logo Vanilla « Minecraft / Java Edition »
+  est remplacé par le texte pixel art doré **RUSTASIUM** + sous-titre
+  « 1.20.1 » (écran-titre, accueil, crédits) ; plus de texture « Minecraft
+  Rust Edition ».
+- **Panorama** : les index d'assets du launcher (`meta/versions/<v>.json` →
+  `assets/indexes/<id>.json`) sont désormais reconnus en plus de
+  `~/.minecraft` ; message explicite si le panorama reste introuvable.
+- **Console propre** : logs verbeux (`[GPU]`, `[WORLDGEN]`, `[LIGHT]`,
+  `[PRELOAD]`, `[JOUEUR]`/`[ENTITÉ]`/`[CIEL]`/`[NUAGES]`/`[MÉTÉO]`…, FPS
+  périodique, `assets : …`, `[RECETTES]`) coupés par défaut ; activables via
+  `--verbose`, `MC_VERBOSE=1` ou `RUST_LOG=debug` ; overlay F3 inchangé.
+
+## [0.2.2] - 2026-12-21
+
+### Correctifs
+- **Entrée de menu du launcher** : `rustasium-launcher.desktop`
+  (« Rustasium Launcher », `Exec=mcrs-launcher`) est désormais installée par le
+  `.deb` à côté de l'entrée « Rustasium » (le moteur, `minecraft-rust`).
+- **Assets du launcher** : le moteur cherche aussi le client JAR et les objets
+  d'assets (panorama du menu, langues, sons) dans le dossier de données du
+  launcher (`$MCRS_LAUNCHER_DIR` ou `$XDG_DATA_HOME/mcrs-launcher`, où
+  `mcrs-launcher-cli install` / le launcher téléchargent Minecraft 1.20.1),
+  après `~/.minecraft`.
+
+## [0.2.1] - 2026-12-21
+
+### Correctifs
+- **Binaires Linux portables** : `.cargo/config.toml` n'utilise plus
+  `target-cpu=native` (les runners CI produisaient des instructions AVX-512 →
+  `SIGILL` « Instruction non permise » sur les CPU sans AVX-512, ex. Ryzen
+  Zen 3) mais `target-cpu=x86-64-v3` (AVX2/FMA/BMI2, compatible Zen 3 et
+  x86_64 depuis ~2013), restreint à la cible Linux x86_64.
+- **Dépendances sans AVX-512** : `image` restreint à `png`/`jpeg`/`webp`
+  (sans les features par défaut `avif`/`exr`, qui tiraient `rav1e`/`pulp` et
+  du SIMD AVX-512 à dispatch runtime), `zip` à `deflate` uniquement (moteur)
+  et `deflate-zlib` pour le launcher (sans `zopfli`), `crc32fast` épinglé à
+  1.4.2 (1.5.x embarque `calculate_avx512`) ; `zlib1g` ajouté aux `Depends`
+  du `.deb` et `zlib1g-dev` aux workflows ; garde CI : le job Linux échoue si
+  `objdump -d` détecte un registre `zmm` dans un binaire produit.
+
+## [0.2.0] - 2026-12-21
+
+### Launcher
+- **Identité visuelle** : icône du projet (`icon.png`, 1024×1024) intégrée au
+  launcher — icône de fenêtre (`ViewportBuilder::with_icon`), logo dans la
+  barre latérale et la page À propos, accent cuivré assorti ; `packaging/`
+  fournit aussi une déclinaison 256 px et un `.ico` multi-tailles (16..256)
+  pour Windows (raccourci « Minecraft Rust.lnk »).
+- **Multi-instances façon Prism/MultiMC** : création, renommage, duplication,
+  suppression, groupes, notes, import Prism/MultiMC, `.minecraft` ou ZIP,
+  export ZIP portable (sans credentials) en CLI et dans l'interface.
+- **Loaders Java** : Fabric, Quilt, Forge et NeoForge (version stable ou
+  exacte), avec progression d'installation.
+- **Mods** : recherche Modrinth/CurseForge, versions compatibles, dépendances,
+  mises à jour suivies et gestion des mods, packs de ressources et shaders
+  locaux.
+- **Interface** : navigation par onglets cliquables (Ctrl+1…8), icônes
+  réelles PNG/JPEG/WebP, filtre par groupe, pages Mondes/Captures/Serveurs et
+  Options du jeu, sauvegardes, import/export d'instance, chaînes i18n
+  complètes et mise à jour automatique via `latest.json`.
+- **Import Prism complet** : `instances import <racine PrismLauncher>` (CLI et
+  dialogue UI) importe toutes les instances en une fois en conservant groupes
+  (`instgroups.json`), icônes WebP, `JavaPath`, modpacks gérés (`ManagedPack*`),
+  notes, arguments, mémoire et résolution (avec repli sur les valeurs globales
+  de `prismlauncher.cfg`), tout en excluant strictement comptes/tokens/logs.
+- **JRE locaux Prism** : découverte des runtimes (`release`, 8/17/21/25),
+  sélection par version majeure et utilisation du Java d'instance au
+  lancement (UI et CLI) et pour les installateurs Forge/NeoForge.
+- **Contenu local** : scan des mondes, sauvegardes ZIP/restauration sûre avec
+  préservation de l'ancien monde, suppression confirmée ; galerie de captures
+  avec suppression ; lecture/écriture `servers.dat` compatible NBT Vanilla en
+  préservant les champs inconnus ; éditeur `options.txt` préservant les lignes
+  inconnues et les options non éditées.
+- **Modpacks Modrinth `.mrpack`** : lecture/validation de `modrinth.index.json`,
+  vérification SHA-1/SHA-512, planification et installation/mise à jour
+  idempotente avec téléchargements atomiques et overrides client/serveur.
+- **Lancement** : CLI `run --instance` aligné sur le flux UI (loader
+  vérifié/installé, Java d'instance, compte Microsoft avec repli hors ligne
+  `--offline`, résolution des chemins commune), `install`/`verify --version`,
+  correctif `client.jar` des profils loader et golden aligné sur `0.1.3`.
+- **Paquet** : `launcher/scripts/package-launcher.sh` produit le ZIP release
+  (UI + CLI + scripts) et `latest.json` avec SHA-256 et taille vérifiés.
+- **Launcher — reproduction 1:1 de Prism Launcher** : coque de fenêtre
+  principale calquée sur Prism 12 (palette sombre exacte `#313131`/`#222222`/
+  `#96db59`, barre d'outils *Ajouter une instance… / Dossiers / Paramètres… /
+  Aide / Mettre à jour… / Miaou / Comptes*, grille `InstanceView` à tuiles
+  48 px groupées/repliables avec badges et menu contextuel complet, barre
+  d'outils d'instance verticale avec icône 80 px, nom cliquable et actions
+  *Lancer / Forcer la fermeture / Modifier / Changer de groupe / Dossier /
+  Exporter / Copier / Supprimer / Créer un raccourci*, barre d'actualités et
+  barre d'état à temps de jeu total) ; fenêtre d'édition séparée
+  `InstanceWindow` (`PageContainer` à catégories Journal, Version, Pack géré,
+  Mods, Packs de ressources/shaders, Notes, Mondes, Serveurs, Captures,
+  Options du jeu, Paramètres, Autres journaux et boutons Aide / Lancer /
+  Redémarrer / Forcer la fermeture / Fermer) ; fenêtre modale *Paramètres* à
+  neuf catégories (Comptes, Apparence, Langue, Java, Minecraft, Launcher,
+  Clés API, Proxy, Outils externes) avec OK/Annuler ; dialogue *Nouvelle
+  instance* façon Prism (icône, Nom, Groupe, Emplacement, pages Personnalisé
+  et Importer, OK/Annuler/Aide) ; dialogues groupe, icône, à propos et
+  confirmations ; raccourcis Prism Ctrl+N/I/K/G/D/Suppr/Ctrl+,/F5/Échap ;
+  tri par nom/dernier lancement/temps de jeu, temps de jeu et dernière
+  session persistés, `MCRS_LAUNCHER_DIR` transmis au moteur et panorama
+  d'abord téléchargé dans les assets ; tests workspace launcher verts.
+- **Launcher Rustasium dans la coque Prism** : logo Rustasium intégré
+  (icône de fenêtre, barre d'outils cliquable vers À propos, icône par défaut
+  des instances, dialogue Nouvelle instance et À propos) et palette cuivrée/
+  slate Rustasium (`#101216`, `#171a20`, `#1f242c`, `#2a313c`, accent
+  `#e0863c`/`#f29b50`, états succès/avertissement/erreur) appliquée à tous
+  les panneaux, menus, fenêtres et contrôles de la reproduction Prism 1:1.
+
+### Distribution / licence
+- **Les assets Mojang ne sont plus suivis par git** : `/assets/` est ajouté au
+  `.gitignore` et les 10 129 fichiers (textures, modèles, blockstates, langues,
+  textes, shaders, sons, polices, particules, atlas, `.mcassetsroot`) sont
+  retirés de l'index. Ils restent présents en local pour le développement et
+  sont récupérés par `scripts/fetch_assets.py` / `scripts/fetch_sounds.py`, ou
+  extraits d'une installation Minecraft 1.20.1 possédée (JAR + index d'assets).
+- **Aucune release ne redistribue d'assets Mojang** : l'exclusion
+  (`--no-mojang-assets`, `-NoMojangAssets` sous Windows) est désormais le
+  **défaut** de tous les scripts d'empaquetage. Les scripts créent et
+  vérifient un `assets/` vide (même si le dossier est absent du checkout), puis
+  le moteur extrait les ressources de l'installation de l'utilisateur au
+  premier lancement ou génère ses textures de secours.
+- `--with-mojang-assets` (`-WithMojangAssets` sous Windows) est l'opt-in
+  explicite réservé aux paquets de développement locaux ; `--no-mojang-assets`
+  reste accepté pour rendre les commandes de publication auto-documentées.
+- L'icône du projet `packaging/minecraft-rust.png` reste versionnée (fichier
+  original, hors assets Mojang).
+- **Réserve** : l'historique git contient encore les assets dans les anciens
+  commits ; une réécriture d'historique serait nécessaire pour les purger
+  complètement. Aucun nouveau commit ne les suit.
+
+### Paquets
+- **`.deb` durci** : `mcrs-java` embarqué à côté du launcher (l'import/export
+  Java fonctionne après installation), wrappers `/usr/bin/mcrs-launcher-cli`
+  et `/usr/bin/mcrs-java`, `strip --strip-unneeded` des binaires, permissions
+  0755/0644, `copyright` DEP-5 et `changelog.Debian.gz` générés,
+  `Installed-Size` hors `DEBIAN/`, `Depends: libasound2 | libasound2t64` +
+  `libgl1`/`libegl1`, `scripts/fetch_assets.py` embarqué, vérifications
+  d'absence d'assets Mojang et de modes dans `build_deb.sh` ; `package.sh`
+  embarque aussi `mcrs-java` dans le ZIP portable.
+- **Auto-update du launcher** : `update apply` refuse proprement, avant tout
+  téléchargement, un dossier binaire non inscriptible (paquet `.deb` sous
+  `/opt`).
+- Ajout d'un build **AppImage** Linux (`scripts/package/build_appimage.sh`) :
+  AppDir, `AppRun`, `.desktop`/icône, fusion des données dans
+  `$XDG_DATA_HOME`, `appimagetool` téléchargé au besoin.
+- Paquets `.deb`/Flatpak/AppImage : données Prismarine limitées aux dossiers
+  lus (`data/pc/1.20`, `vanilla`, `worldgen`, `loot_tables`, `advancements`) ;
+  le `.deb` passe d'environ 546 Mo à 161 Mo installés.
+- Wrappers Linux/macOS : fusion versionnée des assets/données dans
+  `$XDG_DATA_HOME` (ou Application Support), sans supprimer les mondes ;
+  marqueur `.mcrs-bundle-version`.
+- Flatpak : `--share=network`, icône alignée sur `Icon=`, wrapper `@VERSION@`.
+- CI : job de lint packaging, AppImage optionnelle (`continue-on-error`,
+  construite avec `--no-mojang-assets`) et release publiée si
+  Linux/Windows/macOS réussissent. Les jobs partent d'un checkout sans
+  `assets/`, clonent `minecraft_data_json/` et vérifient qu'aucun paquet Linux
+  ne contient de fichier sous `assets/`.
+
+### Gameplay
+- **Portages intermédiaires (4–15 décembre 2026)** :
+  - **Mobs/IA/monde** : Warden (états, colère, vibrations sonores, Darkness),
+    Enderman/Piglin, illagers (Evoker, Vex, Witch, Ravager, crocs), creeper
+    chargé, Phantom, abeille/ruche, golem de fer, pêche (tables, Luck/Lure,
+    butin), raids, échanges villageois, enchantement réel, prédicats de
+    progrès et `/execute in|on`, sculk shrieker/sensor, structure (NBT +
+    redstone), fluides (`getFlow`), bouclier 3D, cartes, cadres/bannières NBT.
+  - **Combat/objets** : effets de statut manquants et absorption, œil de
+    l'Ender (recherche de stronghold), perle de l'Ender, bouteille
+    d'expérience, fruit du chorus, cooldowns, flèches spectrales/trempées,
+    percement d'arbalète, combat mêlée (charge, critiques, durabilité),
+    enchantements d'arc, consommation (potions, miel, lait, ragoûts avec
+    contenants), Looting sur quantités/chances, dégâts environnementaux des
+    mobs, boules de feu des Blazes/Ghasts, briquet et charge de feu (TNT, feu
+    de camp, bougies, feu au sol), gâteau (bouchées, bougies, gâteau-bougie),
+    ragoût suspect (effets NBT des fleurs).
+  - **Corrections/rendu** : attaque au clic gauche, collision joueur-mobs,
+    riposte des mobs neutres, superflat natif sans décoration, particules de
+    casse teintées par biome, identité des items créatifs, support de pose et
+    orientation des blocs, aperçu joueur d'inventaire, limiteur de framerate,
+    sons d'ambiance, interpolation, main 1ʳᵉ personne, panorama et menus.
+- **Chaudrons** : bouteilles d'eau / vides et seaux d'eau, de lave et de neige
+  poudreuse (`CauldronInteraction` : niveaux 1-3, sons dédiés,
+  `GameEvent.FLUID_*`, potion d'eau `Potions.WATER`, contenant rendu via
+  `ItemUtils.createFilledResult` y compris en créatif).
+- **Composteurs** : dépôt d'objets compostables (montée garantie au niveau 0,
+  objet consommé même si le tirage échoue), maturation 7 → 8 en 20 ticks
+  (`block.composter.ready`), récolte du bone meal, sons et particules
+  `COMPOSTER`, alimentation par un hopper au-dessus (`InputContainer`).
+- **Seaux et bouteille dans le monde** : prélèvement et pose de sources d'eau
+  et de lave, neige poudreuse, waterlogging d'un bloc, évaporation de l'eau
+  dans le Nether, bouteille de verre remplie en potion d'eau sans assécher la
+  source (`BottleItem`, `BucketItem`).
+- **Interactions de blocs** : portillons au clic droit (`FenceGateBlock`),
+  blocs de note (cycle 25 notes, instrument recalculé à la pose et au clic,
+  sons/particules, tête posée au-dessus), cloches (coup « correct » selon
+  l'attache et la face), pots de fleurs (pose/retrait, azaléas), récolte des
+  buissons à baies et lianes lumineuses, ancres de réapparition (glowstone,
+  explosion hors du Nether, point de réapparition), répéteurs et comparateurs
+  (cycle délai/mode + sortie rafraîchie, son `block.comparator.click`) ;
+  câblage redstone du bloc de note, de la cloche et des diodes ; sons dédiés
+  (`sweet_berry_bush.pick_berries`, `cave_vines.pick_berries`,
+  `respawn_anchor.charge` / `set_spawn`).
+- **Dégâts de gel** (`LivingEntity.aiStep`) : 1,0 toutes les 40 ticks une fois
+  entièrement gelé (140 ticks dans la poudreuse), règle `freezeDamage`, armure
+  en cuir immunisée, réduction par l'armure et Protection (type de dégâts
+  `Freeze`).
+- **Réapparition** : `respawn_player` utilise enfin `spawn_pos` (lit, ancre du
+  Nether, `/setworldspawn`) au lieu d'une colonne fixe ; les lits et l'ancre
+  du Nether fixent ce point de réapparition.
+- **Nettoyage au chaudron** : laver une bannière de son dernier motif
+  (`BANNER`), décolorer une boîte de shulker colorée en `shulker_box` en
+  conservant son tag (`SHULKER_BOX`), retirer la teinte d'une pièce en cuir
+  (`DYED_ITEM`), un niveau d'eau consommé (`lower_level`), remise de la
+  bannière lavée en main / inventaire / au sol, comportement créatif.
+- **Distributeurs et goutteurs** : bouteille de verre (miel sur ruche pleine
+  avec abeilles libérées, potion d'eau sur source d'eau, ajout au conteneur ou
+  éjection), cisailles (3 rayons de miel + 1 de durabilité sur ruche pleine,
+  échec sans éjection sinon), rayon de miel (cirage des blocs de cuivre en
+  conservant leurs propriétés d'état, son `item.honeycomb.wax_on`), pierre
+  lumineuse (charge d'une ancre de réapparition 0..4, échec sans consommation
+  si pleine), seau de neige poudreuse (pose dans un air strict), briquet
+  (feu, allumage des feux de camp et bougies, TNT, durabilité −1), potions
+  jetables/persistantes (projectile `ThrownPotion`, contenu NBT conservé,
+  lingering), bouteille d'expérience (`ExperienceBottle`), potion d'eau sur
+  terre/terre grossière/terre racinaire → boue avec bouteille vide rendue ;
+  sons `block.dispenser.{dispense,fail,launch}` et sons dédiés ; les items
+  éjectés sont enfin ajoutés au monde et les abeilles des ruches vidées
+  sortent.
+- **Ruches et nids** : bouteille de verre sur miel niveau 5 → `honey_bottle`,
+  cisailles → 3 rayons de miel + 1 de durabilité (`shears` : 238 pts), son
+  `block.beehive.shear`, abeilles relâchées sauf feu de camp enfumé dessous
+  (`CampfireBlock.isSmokeyPos`), `honey_level` recopié dans l'état du bloc
+  (rendu + sortie analogique du comparateur) au fil du miel livré.
+- **Persistance des ruches et nids** : `BeehiveBlockEntity.saveAdditional` /
+  `load` (`Bees` avec `EntityData` sans UUID ni clés ignorées,
+  `TicksInHive`/`MinOccupationTicks`, `FlowerPos` en Y Java ± 64) en NBT
+  natif `"beehive"` de `block_entities.json` et en import/export Java (retrait
+  quand le bloc n'est plus une ruche, champs inconnus conservés) ; ruche posée
+  enregistrée à la pose, `/data get|merge|modify|remove block` lit/écrit son
+  NBT en conservant `honey_level` et PRNG ; nectar, âge, santé, fleur et
+  durées des occupants arrondis en aller-retour.
+- **Outils et interactions d'entités** : houe (`HoeItem.useOn` :
+  `grass_block`/`dirt`/`dirt_path` → `farmland`, `coarse_dirt` → `dirt`,
+  `rooted_dirt` → `dirt` + drop `hanging_roots`, son `item.hoe.till`), pelle
+  (les 6 blocs `FLATTENABLES` → `dirt_path`, feu de camp allumé prioritaire,
+  son `item.shovel.flatten`), hache (21 blocs écorçables → `stripped_*` avec
+  `axis`, dés-oxydation du cuivre, retrait de la cire des `waxed_*` en
+  conservant les propriétés, sons `item.axe.*`), cisailles sur têtes de
+  plantes grimpantes (`kelp`, `cave_vines`, `twisting_vines`,
+  `weeping_vines` → âge max, son `block.growing_plant.crop`), tonte manuelle
+  des moutons (laine `1..3` de la couleur, `sheared`, son
+  `entity.sheep.shear`, `GameEvent.Shear`, durabilité −1), traite des
+  vaches/mooshrooms (`milk_bucket`) et bol sur mooshroom (`mushroom_stew`) ;
+  durabilité −1 hors créatif, clics consommés.
+- **Générateurs et distributeurs** : `SpawnPotentials` pondérés (tirage au
+  délai et à la vague, persistance `block_entities.json` compatible avec les
+  anciennes sauvegardes, import/export NBT Java et structures) ; œufs de spawn
+  au distributeur (`<mob>_spawn_egg` → mob devant le bloc, son
+  `block.dispenser.dispense`, file dédiée distincte des abeilles de ruche,
+  repli en éjection pour les mobs inconnus) ; cisailles sur mouton au
+  distributeur (demande différée résolue par l'app : mouton tondu, laine
+  `1..3` de sa couleur, son, durabilité +1, échec sans usure sinon).
+- **Écran distributeur/goutteur** : `DispenserMenu` 3×3 + inventaire du joueur
+  (`dispenser.png`, titres `Dispenser`/`Dropper`), ouverture au clic droit sur
+  `dispenser`/`dropper`, aller-retour block entity et métadonnées par slot,
+  transferts hoppers, tirage unique de la `loot_table`, casse du bloc ouvert
+  sans résurrection.
+- **Bureau de lecture (`lectern`)** : pose et retrait de
+  `written_book`/`writable_book` (clic PASS/CONSUME, `split(1)`, son
+  `item.book.put`), écran de lecture (`book.png`, pages, boutons et clavier,
+  `Take Book`, fermeture Échap), changement de page avec `powered=true`
+  pendant 2 ticks et son `item.book.page_turn`, sortie analogique = page,
+  signaux redstone, drop du livre à la casse, persistance du block entity,
+  `ItemMeta` de livre (pages/titre/auteur NBT) et import/export Java.
+- **Dégâts environnementaux** : buisson à baies (`SweetBerryBushBlock`,
+  déplacement horizontal ≥ 0,003 et âge > 0 → 1,0 + exhaustion 0,1),
+  `cramming` (`maxEntityCramming`, 24 entités, tirage 1/4, 6,0 contournant
+  l'armure), étouffement `in_wall` (1,0 contournant l'armure, un coup toutes
+  les 10 ticks), `fly_into_wall` contourne désormais l'armure, extinction du
+  feu par pluie ou poudreuse, EPF appliqué même avec `BYPASSES_ARMOR` (hors
+  `BYPASSES_INVULNERABILITY`).
+- **Fumoirs et hauts-fourneaux** : variantes de fourneau (`smoker`,
+  `blast_furnace`) avec leurs recettes `smoking`/`blasting`, cuisson en
+  100 ticks (contre 200 au four) et carburant consommé deux fois moins vite,
+  clic droit et écrans dédiés (`smoker.png`, `blast_furnace.png`, titres
+  localisés), livre de recettes filtré, statistiques `interact_with_smoker`
+  et `interact_with_blast_furnace`, persistance du type dans le block entity
+  et import/export Java/structures, lumière `lit` (13), sons et particules
+  `animateTick`, tick ouvert/fermé, hoppers et goutteurs fonctionnels.
+- **Catalyseur sculk** : `SculkCatalystBlockEntity`/`SculkSpreader`, réaction
+  `ENTITY_DIE`, bloom sur 8 ticks, propagation et conversion en sculk,
+  sons/particules dédiés.
+- **Oxydation du cuivre** : paliers `WeatheringCopper` par random tick,
+  blocs cirés exclus, propriétés d'état conservées.
+- **Flèches** : percement, flèches trempées avec effets de potion et flèche
+  spectrale (`Glowing` 200 ticks).
+- **Améthyste, dripstone et propagule** : croissance du `budding_amethyst`,
+  stalactites/stalagmites (croissance, fusion, chute, remplissage des
+  chaudrons), `mangrove_propagule` et croissance/supports associés.
+- **Butin et drops** : conditions creeper/tortue/gardien/grand gardien/mouton,
+  division des slimes et règles de butin associées.
+- **Distributeurs étendus** : fusées de feu d'artifice, bateaux, armures,
+  golems de citrouille/fer, têtes de wither, tonte des champignons-vache et
+  des golems, comportements et items éjectés complétés.
+- **Reproduction et apprivoisement** : nourrissage, mode amour, bébés,
+  loups/chats/chevaux et persistance NBT associée.
+- **IA Brain** : Zoglin, Hoglin, PiglinBrute et Warden complets (riposte,
+  colère, diffusion, états et objectifs), avec correctif du suivi de
+  `disturbance` du Warden.
+- **Panneaux suspendus et traitement du texte** : panneaux suspendus plafond
+  et muraux, chaînage, waterlogging, cirage au miel, teinture, encre
+  lumineuse/noire et édition, avec rendu et import/export NBT.
+- **Worldgen** : fossiles (coal/diamond et Nether), jigsaw et gabarits
+  associés, feuilles avec propriété `distance`, `end gateway` (recherche de
+  sortie et téléportation).
+- **Boîtes de shulker et coffre de l'Ender** : 17 variantes, 27 slots, butin
+  de structure, drop du contenu via `BlockEntityTag`, interactions
+  hopper/distributeur, coffre de l'Ender par joueur, NBT et sons.
+- **Blocs suspects au pinceau** : `suspicious_sand`/`suspicious_gravel`,
+  brossage progressif (`dusted`, reset planifié), particules de poussière,
+  butin `archaeology/*`, processeurs de ruines océaniques et persistance
+  Java/native.
+- **Environnement et physique** : `makeStuckInBlock` (buissons à baies et
+  poudreuse), destruction de la poudreuse par les entités en feu, cramming
+  entre mobs, précipitations par biome (`RAIN`/`SNOW`/`NONE`) et
+  respiration/apnée liées.
+- **Crânes et têtes** : 7 types sol et muraux (`SkullBlock`/`WallSkullBlock`,
+  `StandingAndWallBlockItem`), rotation 16 segments, `SkullBlockEntity`
+  (`SkullOwner`, legacy `ExtraType`, `note_block_sound`), import/export Java
+  avec champs inconnus préservés, drop `PlayerHead` avec `SkullOwner` et son
+  `BlockEntityTag`, et apparition du Wither à la pose de la 3ᵉ tête
+  (motif complet). Écarts documentés : animation cliente dragon/piglin et
+  textures de skin des têtes de joueur.
+- **Juke-box** : `JukeboxBlockEntity` avec table des 16 disques 1.20.1
+  (durée, sortie comparateur, clé audio), minuterie de fin de morceau,
+  événements `JUKEBOX_PLAY`/`JUKEBOX_STOP_PLAY`, particules `NOTE`, sortie
+  analogique et signal 15 tant que le disque joue, arrêt du sink audio dédié,
+  transferts hopper (insertion/aspiration), persistance native, import/export
+  Java (`RecordItem` + compteurs), conservation des métadonnées du disque et
+  pose depuis un item portant `BlockEntityTag.RecordItem` (disque chargé sans
+  lecture, `has_record=true`, état sauvegardé).
+- **Cloche** : `BellBlockEntity` (balancement 50 ticks, résonance 5+40 ticks,
+  `Glowing` 60 ticks sur les raiders à moins de 48 blocs, particules
+  `ENTITY_EFFECT` colorées, son `block.bell.resonate`), attachements sol /
+  plafond / mur simple / double mur, support et `updateShape`, rendu BER
+  `BellRenderer` (angle `sin(f/π)/(4+f/3)` et axe) et import/export Java.
+- **Alambic** : état enregistré dès la pose, drops complets à la casse
+  (fioles, ingrédient, carburant), synchronisation des propriétés de bloc
+  `has_bottle_0..2` (y compris alambic ouvert) et sortie analogique du
+  comparateur sur les 5 slots.
+- **Table d'enchantement** : `EnchantmentTableBlockEntity` créé à la pose,
+  nom personnalisé repris de l'item (`setPlacedBy`) et affiché en titre du
+  menu, animation 20 Hz du livre (`bookAnimationTick` : ouverture/fermeture
+  à 3 blocs, orientation vers le joueur, battement des pages), bibliothèques
+  valides filtrées par support d'air, rendu BER interpolé complet
+  (`rot/oRot`, `flip/oFlip`, `open/oOpen`, phase `time`), persistance native,
+  import/export Java (`CustomName` + champs inconnus) et templates.
+- **Bloc jigsaw** : `JigsawBlockEntity` (`name`, `target`, `pool`,
+  `final_state`, `joint` rollable/aligned), pose orientée `ORIENTATION`
+  (12 valeurs `front_top`), BE créé à la pose et retiré à la casse,
+  persistance native et import/export Java avec champs inconnus préservés,
+  templates de structure ; écarts documentés : GUI d'édition et repli
+  `joint` dépendant de l'axe de la face avant.
+- **Commandes `/data`** : `get`, `merge`, `remove` et `modify`
+  (`set|merge|append|prepend|insert`) couvrent `block` et `storage` ;
+  `modify` accepte `value <nbt>`, `from <block|entity|storage> … [sourcePath]`
+  et `string <block|entity|storage> … [sourcePath] [start [end]]` (source lue
+  avant l'accès à la cible, texte brut des tags valeurs, sous-chaîne en unités
+  UTF-16 avec indices négatifs et erreurs Vanilla), et crée les cibles
+  manquantes de `merge`/`append`/`prepend`/`insert` par `getOrCreate`.
+  `block` lit et réécrit le block entity en NBT fidèle `saveWithFullMetadata` /
+  `BlockEntity.load` (conteneurs, fourneaux, panneaux, juke-box, bureau de
+  lecture, catalyseur sculk, blocs de commande via `World.command_blocks`,
+  jigsaw, tables, etc.) en conservant l'état de bloc et le type existant
+  lorsqu'on édite `id` ; le coffre double, sans NBT fidèle dans le registre,
+  reste en lecture seule. `entity` échoue comme en Vanilla pour le joueur
+  (`commands.data.entity.invalid`). `NbtPath` porte les clés simples/quotées,
+  index `[n]` (négatifs compris), `[]`, `[{…}]`, `clé{…}` et `{…}` racine
+  (motifs `NbtUtils.compareNbt`), avec `get` multi-valeurs, `set`/`merge`/
+  `append`/`prepend`/`insert`/`remove` multi-cibles et lecture des motifs
+  SNBT avec espaces ; écarts documentés : tableaux NBT non adressables par un
+  chemin et erreurs intermédiaires `arguments.nbtpath.nothing_found` rendues
+  par les messages de cible. Les erreurs de position
+  reprennent `argument.pos.outofworld` / `argument.pos.unloaded`, les messages
+  `commands.data.block.modified` et le reste brut des arguments `GreedyString`
+  est analysé comme SNBT.
+- **Blocs de commande** : état enregistré à la pose (`mode` impulse/chaîne/
+  répétition, `facing`, `conditional`, `auto` du bloc chaîne, nom
+  personnalisé), retiré à la casse ; `neighbor_changed` redstone avec
+  `powered`, front montant impulse, `conditionMet` (succès du bloc derrière)
+  et repeating actif si `powered`/Always Active ; sortie analogique
+  `successCount` pour le comparateur ; persistance native dans
+  `block_entities.json` et import/export Java (`CommandBlockEntity` +
+  `BaseCommandBlock`, champs inconnus et retraits) ; au tick, le registre est
+  resynchronisé sur l'état des blocs chargés (`facing`/`conditional`, variante
+  remplacée ou entrée retirée si le bloc disparaît) ; écart documenté : pas
+  d'écran d'édition.
+- **Têtes et blocs de note** : `NoteBlock.getCustomSoundId` lit
+  `note_block_sound` de la `SkullBlockEntity` au-dessus d'un bloc de note pour
+  l'instrument `custom_head` (`player_head`) et joue le son personnalisé
+  (source `RECORDS`, volume 3.0, pitch 1.0) ; une tête absente ou sans son
+  laisse le bloc silencieux, les instruments normaux restent inchangés.
+- **Minage et blocs infestés** : la règle `doTileDrops` conditionne les
+  drops de blocs (`spawn_drops_state`), les contenus de block entities et
+  l'XP de minage (états retirés même sans drop ; le disque du juke-box reste
+  lâché comme `popOutRecord`) ; XP sculk (capteur/hurleur/catalyseur 5),
+  générateur en deux tirages `15 + nextInt(15) + nextInt(15)`, Silk Touch
+  supprimant l'XP des minerais et blocs sculk (sauf générateur) ; les blocs
+  `infested_*` libèrent un silverfish à `(x+0.5, y, z+0.5)` sans Silk Touch
+  et avec `doTileDrops`, et le bloc hôte tombe avec soie (animation
+  d'apparition cliente non portée).
+- **Règles `doMobLoot` et `doEntityDrops`** : `doMobLoot` conditionne le
+  butin de table, le butin personnalisé (équipement Java, inventaire piglin,
+  bannière funeste), l'XP des mobs ainsi que l'XP et l'étoile du Nether du
+  Wither ; Bad Omen et l'œuf du dragon restent indépendants. `doEntityDrops`
+  conditionne les drops des cadres/tableaux (item retiré, destruction,
+  support perdu) et des blocs tombants (casse à l'atterrissage ou retrait par
+  âge/vide).
+- **Explosions et block entities** : les drops passent par `roll_block_drops`
+  et transportent un `ItemMeta` (fusion uniquement à métadonnées égales) ;
+  les contenus de conteneurs, alambic, feu de camp, bureau de lecture,
+  juke-box (disque avec son tag) et bibliothèque sculptée tombent en piles
+  séparées ; une boîte de shulker détruite conserve `BlockEntityTag.Items` et
+  son nom personnalisé ; bannières (motifs), têtes de joueur et table
+  d'enchantement (nom) recopient leur NBT avant l'oubli de l'état.
+- **Décroissance du butin d'explosion** : `survives_explosion` et
+  `explosion_decay` reçoivent `EXPLOSION_RADIUS` en `DESTROY_WITH_DECAY`
+  (chance `1/rayon` par condition et par élément de pile) ; règles
+  `blockExplosionDropDecay` (lits, ancres de réapparition, cristaux et
+  piliers de l'End), `mobExplosionDropDecay` (boules de feu, crânes du
+  Wither) et `tntExplosionDropDecay` (TNT amorcée, wagonnets de TNT,
+  synchronisée dans `World`).
+- **Drops d'explosion et `doTileDrops`** : les drops de table, contenus de
+  conteneurs et boîtes de shulker sont supprimés quand la règle est à faux ;
+  seuls le disque du juke-box (`popOutRecord`) et le livre du bureau
+  (`popBook`, entités d'item directes) restent lâchés.
+- **Chaudrons (`entityInside`)** : joueur en feu dans l'eau → extinction et
+  niveau d'eau −1 ; dans la neige poudreuse → extinction et conversion en
+  `water_cauldron` de même niveau ; chaudron de lave → 4,0 dégâts `lava` +
+  15 s de feu (sans `isInLava`, donc pas de réduction de chute) ; au-dessus
+  du contenu, aucun effet.
+- **Tiges de citrouille et melon** : `StemBlock.randomTick` complet (lumière
+  ≥ 9, vitesse de croissance `CropBlock.getGrowthSpeed`, âge 0..7) ; à l'âge
+  7, pose du fruit `pumpkin`/`melon` sur une case d'air horizontale (ordre
+  `Plane.HORIZONTAL` NORTH/EAST/SOUTH/WEST) au-dessus de `farmland` ou
+  `#minecraft:dirt`, et remplacement de la tige par `attached_*_stem` avec
+  `facing` vers le fruit ; le random tick des tiges passe par le chemin monde
+  (voisins), y compris le wrapper `tick_crops`.
+- **Blocs suspects qui tombent** : `BrushableBlock` (`suspicious_sand`,
+  `suspicious_gravel`) implémente `Fallable` ; `block_neighbor_update` et la
+  pose planifient le contrôle de chute à 2 ticks (`FallingBlockEntity.fall`
+  + `disableDrop`), la source passe à l'air et sa block entity est oubliée,
+  l'entité transporte l'état complet (`dusted` conservé) avec `cancel_drop` ;
+  à l'atterrissage le bloc se brise sans se poser ni lâcher d'item
+  (`onBrokenAfterFall` : son/particules de casse et
+  `GameEvent.BLOCK_DESTROY`), sur support plein il reste en place.
+- **Rendu des boîtes de shulker** : `ShulkerBoxRenderer` branché dans
+  `app/frame.rs` avec couleur des 17 variantes, `FACING` six directions
+  (`Direction.getRotation`), animation `progressOld`→`progress` interpolée
+  (`getProgress(partial)`), transition ouverture/fermeture rendue dans
+  `render/block_entity.rs` ; `canOpen` refuse l'ouverture si la zone balayée
+  par le couvercle (0→0.5 dans `facing`) heurte un bloc, sauf si la boîte est
+  déjà en mouvement ; `updateAnimation` signale les ticks `OPENING` (poussée
+  `moveCollidedEntities` : zone `[1+min, 1+max]` le long de `facing`, delta
+  `(taille + 0.01) × facing`, appliqué avec balayage de collision au joueur,
+  aux items, mobs, armor stands — marqueur ignoré —, orbes d'XP, projectiles,
+  blocs tombants, bateaux et wagonnets) et les arrivées `OPENED`/`CLOSED`
+  (`doNeighborUpdates` : hook de forme des 6 voisins). Écarts documentés :
+  cadres/tableaux et entités de boss non retirés par la poussée.
+- **Pistons collants** : `PistonStructureResolver` complet — chaînes de blocs
+  collants (`slime_block`/`honey_block` : slime↔slime, honey↔honey,
+  collant↔quelconque, slime↔honey non collants), propagation en ligne et
+  branchement (`addBlockLine`/`addBranchingBlocks`), limite de 12 blocs,
+  réordonnancement des collisions, traction de la structure collée entière à
+  la rétraction, terracotta vernie poussable uniquement dans son axe
+  (`PUSH_ONLY`), blocs à entité détruits (`DESTROY`) ; conflit de structure →
+  piston bloqué.
+- **Mélange des biomes et fluides (mesher)** : `ClientLevel.calculateBlockTint`
+  — grille `(2r+1)²` centrée sur la colonne, moyenne uniforme par canal, rayon
+  `0..=7` (défaut 2) piloté par `biomeBlendRadius` (`Opt::BiomeBlend`), cache
+  par colonne vidé au changement de rayon, sections remaillées ; rendu des
+  fluides `LiquidBlockRenderer.tesselate` — rotation UV du dessus selon
+  `getFlow`, courbure de surface (`getHeight`/`calculateAverageHeight`), dessus
+  muté `-0.001`, côtés rentrés `0.001` avec UV `[0,1/2]`, face arrière du
+  dessus, `water_overlay` devant verre/feuilles, occultation des faces par
+  voisin/forme (`Shapes.blockOccudes`) et auto-occultation des blocs
+  waterloggés.
+- **Effets cachés et métadonnées de troc** : `MobEffectInstance.update` /
+  `tick` / `setDetailsFrom` — chaîne `hiddenEffect` (amplificateur supérieur
+  plus court, mise à jour récursive, relais à l'expiration, ticks, drapeaux),
+  sérialisation NBT `HiddenEffect` + `FactorCalculationData` ;
+  `SuspiciousStewItem.saveMobEffect` (`Effects: [{EffectId, EffectDuration}]`)
+  sur les six ragoûts du fermier ; `DyeableLeatherItem.dyeArmor` (formule RGB,
+  ordre des tirages RNG, seules les pièces `DyeableArmorItem`) ; cartes au
+  trésor `filled_map.monument`/`mansion` avec `Decorations` et report dans
+  `MapItemSavedData` ; tags NBT des piles de troc dans `MerchantOffer`.
+- **Passerelles de l'End (`TheEndGatewayBlockEntity`)** : état par bloc
+  (`age`, `teleportCooldown`, `exitPortal`, `exactTeleport`) dans `World`,
+  tick (cooldown 100→40, palier 2400, âge réel pour le faisceau), sortie
+  exacte (`x+0.5, y, z+0.5`) ou différée
+  (`find_or_create_valid_teleport_pos`, île `end_island` avec graine
+  `BlockPos.asLong`, `knownExit(pos, false)`), perle de l'Ender → propriétaire
+  téléporté et perle retirée, choix aléatoire des entités du bloc, persistance
+  `block_entities.json` + NBT (`Age`/`ExitPortal`/`ExactTeleport`), config de la
+  feature `end_gateway_return` enregistrée dans le chunk ; docs obsolètes
+  `dimension.rs`/`README.md` corrigées (dragon, cristaux, œuf et yeux déjà
+  portés).
+- **Durabilité et vitesse de minage** : **Solidité**
+  (`DigDurabilityEnchantment.shouldIgnoreDurabilityDrop` : `1/(niveau+1)` par
+  point pour outils/armes, `0,6 + 0,4/(niveau+1)` pour les `ArmorItem`) et
+  `Unbreakable` dans `ItemStack::hurt_with`/`Inventory::damage_slot` ;
+  `hurt_armor` limité aux pièces d'armure ; **Haste / Conduit Power / Mining
+  Fatigue** dans `Inventory::held_destroy_speed` (`MobEffectUtil.hasDigSpeed`
+  et facteurs `DIG_SLOWDOWN`, avant l'eau et le hors-sol).
+- **Faim et sons de repas** : régénération de faim en Peaceful
+  (`FoodData.tick_peaceful` : +1 toutes les 10 ticks) ; sons de consommation
+  `LivingEntity.triggerItemUseEffects` (éclats tous les 4 ticks) et événement
+  miel exact `item.honey_bottle.drink` ; effets `FoodProperties.effects`
+  (`addEatEffect`, probabilité `chance`) et restes de conteneurs vérifiés
+  ligne à ligne contre Java.
+- **Projectiles de mobs : golem de neige et noyé** : `RangedAttackGoal`
+  générique (`Goal::RangedAttack`, `Mob::ranged_goal_tick` : `attackTime`
+  initial au lerp, cycle, `seeTime`, tir perdu sans LOS) ; golem de neige
+  (`RangedAttackGoal(1.25, 20, 10)` + ciblage `Enemy` à 16 blocs,
+  `snowball_from_mob` vitesse 1.6 / inaccuracy 12, 0 dégât + recul 0,4, 3,0
+  sur blaze, collision mob→mob) ; noyé (équipement de spawn trident/canne
+  10 %, nautile 3 % garanti, `trident_from_mob` 1.6 /
+  `14 − 4 × difficulté`, `DrownedTridentAttackGoal` conditionné au trident,
+  impact 8,0 fixes + `dealt_damage`, cohabitation avec la mêlée).
+- **Fidélité `EndDragonFight` / `EnderDragon`** : `findOrCreateDragon`
+  (dragon recréé après 1200 ticks sans dragon), `tryRespawn` par intersection
+  AABB (tous les cristaux par côté), `respawnDragon` convertit le podium en
+  `end_stone` (`ClearExitPortal`) avant `SpawnExitPortal(false)`,
+  `update_crystal_count` borné aux boîtes des piliers (cristaux du joueur
+  ignorés), `scan_state` fidèle (`DiscardDragon`, podium inactif), œuf à
+  `getHeightmapPos`, `check_walls` (`dragon_immune`/`dragon_transparent`,
+  `mobGriefing`), sources de dégâts filtrées (`is_sitting` = `BreathAttack`
+  seul), XP de mort fractionnée (10 × 8 % + 20 %), `EndCrystal.time`
+  aléatoire et feu sous le cristal, barre de boss dans un rayon de 192 blocs
+  quand le dragon est vivant.
+- **Distributeur / goutteur** : poudre d'os complète (`BoneMealItem.growCrop` :
+  cultures, tiges, baies, cacao, algues, pickles, kelp, lianes, cave vines,
+  herbes, fleurs, terre racinaire, pousses, bambou, pétales, propagule ;
+  `levelEvent 1505` + son, échec = pile conservée + `fail`), boîtes de shulker
+  (contenu `BlockEntityTag`, facing, son de pose), flèches tipped/spectral
+  (`apply_arrow_item`), seaux de mobs (6 items → spawn, sons
+  `item.bucket.empty_*`, seau vide rendu), seau de poudreuse et ramassage
+  (`levelEvent 2001`), eau/lave (sons, `gameEvent`), équipement de mobs (file
+  `take_dispenser_mob_armor`, `equip_sound`), noms personnalisés sur armor
+  stands et wagonnets, événements 2000/2001 mis en file, `BlockActivate`
+  quand vide.
+- **TNT** : allumage par casse joueur hors créatif si `unstable=true`
+  (`TntBlock.playerWillDestroy`, fuse 80, butin selon la table) ; propriétaire
+  `TntOwner { Player, Mob }` propagé depuis le briquet et hérité par les
+  explosions en chaîne (`death_killer`) ; `TNT_PRIMED` + fumée via
+  `take_pending_fx` (`wasExploded` silencieux) ; poussée par courants de
+  fluides dans l'ordre Java ; `wasExploded` fuse courte 10..29.
+- **Feu de camp** : `entityInside` (1,0 `campfire` / 2,0 `soul_campfire`,
+  Frost Walker, Fire Resistance, cadence 10 ticks), waterlogging (extinction,
+  `canLight`), extinction à la pelle (`ToolKind::Shovel`, items conservés,
+  `levelEvent 1009`, usure 1), `getStateForPlacement` complet (facing corrigé),
+  fumée `makeParticles` + 4 colonnes de cuisson, sons d'extinction par l'eau.
+- **Animations des modèles d'entités** : machine à états complète de l'axolotl
+  (`setupAnim` : mort simulée, nage, vol stationnaire aquatique, reptation au
+  sol, `rotLerp`, miroir des pattes, mémoire de rotations par entité) ;
+  `isAutoSpinAttack` (Riptide) câblé ; couche des yeux d'enderman ; liste
+  explicite des familles à `setupAnim` non neutre au repos ; nombreux
+  commentaires « non porté » obsolètes corrigés (warden, ravager, illager,
+  parrot, piglin, sniffer, polar bear, pufferfish, ghast, blaze, wither…).
+- **Import Java `EndCrystal` et `end_gateway`** : mapper `EndCrystal`
+  (`Pos`, `BeamTarget`, `ShowBottom`, UUID ; export symétrique préservant le
+  NBT inconnu) ; `load_java_dragon_fight` lit les entités
+  `minecraft:end_crystal` de `DIM1/entities` (repli sur les 10 piliers si
+  aucune) ; import/export Anvil des block entities `minecraft:end_gateway`
+  (`Age`/`ExitPortal`/`ExactTeleport`, bornes `isInSpawnableBounds`, retrait
+  du NBT quand le bloc change).
+- **Commandes** : `BlockInput`/`BlockPredicate` (`<bloc>[états]{nbt}`,
+  `#tag`, comparaison NBT) ; `/fill replace <filter>` (comptes exacts) ;
+  `/clone filtered <filter>` (`masked`/`replace`, `force`/`move`/`normal`,
+  `ERROR_OVERLAP`, block entities) ; `/teleport` rotation absolue/relative et
+  `facing <pos>`/`facing entity [feet|eyes]` ; `/execute if|unless
+  block|biome|loaded|dimension` et `store (result|success)
+  score|block|entity|storage`.
+- **Prédicats d'advancements** : `EntityPredicate` complet (`effects`,
+  `type_specific` : lightning, fishing hook, player, slime, variantes
+  cat/frog/axolotl/boat/fox/mooshroom/painting/rabbit/horse/llama/villager/
+  parrot/tropical_fish, `vehicle`, `passenger`, `targeted_entity`, `team`,
+  tags d'entités) ; `BlockPredicate.nbt` (NBT de block entity) ;
+  `FluidPredicate.tag` ; `ItemPredicate` (`potion`, `nbt`, `enchantments`,
+  `stored_enchantments`, cas vides) ; `DamageSourcePredicate` sur
+  `killing_blow` ; `EntityFlagsPredicate` ; déclencheur `EffectsChanged`.
+- **Block entities (coffres, têtes, panneaux, hurleur sculk)** :
+  `ChestLidController` exact (lissage 20 Hz, `getOpenness(partial)`, double
+  coffre fusionné, `trigger_event`/sons), coffre de l'Ender (couvercle dédié +
+  3 particules `PORTAL`), `SculkShriekerBlockEntity.tryRespond` → Darkness
+  260 ticks à 40 blocs (rafraîchi), panneaux : `clickEvent` `run_command`
+  exécuté au clic sur la face regardée avant `isWaxed`, édition des deux faces
+  (`front_text`/`back_text`), têtes : animation dragon/piglin sous redstone
+  (`getAnimation(partial)`).
+- **Structures et butin (P1)** : entités des templates
+  (`StructureTemplate.placeEntities` : position/rotation/mirroir, NBT
+  `entities`, `UUID` retiré ; villageois réels des villages instanciés via
+  `World::pending_structure_template_spawns`, l'heuristique reste en repli) ;
+  wagonnet de butin de mineshaft (`chest_minecart` + rail,
+  `LootTable`/`LootTableSeed` déballé à la première ouverture, import/export
+  Java et persistance native) ; Stray : flèche empoisonnée `slowness` ;
+  `Creeper.droppedSkulls` (une seule tête par creeper chargé).
+- **IA V0 — socle `Goal`/`GoalSelector` Vanilla** : `GoalFlags`
+  (`MOVE|LOOK|JUMP|TARGET`), `WrappedGoal` (préemption stricte par priorité,
+  `is_interruptable`), `GoalSelector` en ordre d'insertion avec verrouillage
+  par drapeaux et buts multiples simultanés, `adjustedTickDelay`
+  (`positiveCeilDiv(d,2)`), cadence `serverAiStep` 1 tick/2 (parité
+  `tick + entity_id`, `requiresUpdateEveryTick`), `update_control_flags`
+  tous les 5 ticks, suppression du `rescan_in` inventé ; 19 buts migrés avec
+  leurs flags et probabilités Vanilla (`Wander`/`Swim`
+  `reducedTickDelay`, `LookAtPlayer` 0,02/espèce, `EatBlock` 1/1000,
+  `Take`/`Leave`), `targetSelector` en place pour la suite.
+- **Gel, critiques, équipes et bouclier (gameplay)** : `LivingEntity.tryAddFrost`
+  (vitesse `1 − 0,5 × percentFrozen`, `removeFrost` hors sol), coups critiques
+  excluant `onClimbable`/`isPassenger` (`on_climbable_at` : `CLIMBABLE` +
+  trappe-échelle, poudreuse exclue), balayage excluant les alliés de la même
+  équipe scoreboard (`isAlliedTo`), bouclier cassé : son `entity.item.break` +
+  5 éclats `ITEM` (au lieu d'une casse de bloc), `triggerItemUseEffects(16)`
+  en fin de consommation, sons de lancer d'œuf/boule de neige, cramming des
+  passagers ; écarts `Team.CollisionRule`, `Stats.ITEM_USED`,
+  `BlockEntityTag.sherds` précisés.
+- **Audio, météo et debug F3** : `MusicManager`/`Musics` 1.20.1 sans fondu
+  (arrêt net, `replaceCurrentMusic`, bornes 20–600 / 12 000–24 000 /
+  End 6 000–24 000, premier morceau au 101ᵉ tick) ; `WeatherLevels`
+  (`oRainLevel`/`rainLevel`, `oThunderLevel`/`thunderLevel`,
+  `advanceWeatherCycle` ±0,01/tick, `getRainLevel(partial)` interpolés,
+  `LevelRenderer.ticks`) ; `tickRain` unifié (RNG `ticks × 312987231`,
+  particules et son `weather.rain`/`weather.rain.above` via `rainSoundTime`) ;
+  hitboxes excluant les entités invisibles, notes F3+Maj/pie chart.
+- **Projectiles : crachat de lama, flèches de shulker, faisceau du gardien** :
+  `LlamaSpit` (gravité 0,06, traînée 0,99, 0,25×0,25, discard eau/bloc plein,
+  1,0 dégât + recul 0,4, `llama_spit_from_mob` avec offset `yBodyRot`) ;
+  `ShulkerBullet` (0,3125, vol guidé par segments `target_delta`/`flightSteps`,
+  re-sélection, 4,0 dégâts + Lévitation 200, destructible, discard en
+  Peaceful) ; rendu `guardian_beam.rs` (`GuardianRenderer` : échelle
+  d'animation 80/60, couleur dynamique, UV défilantes, quads croisés) et
+  branchement `build_projectile_geometry_with_beams`.
+- **Dragon D9/D10 — phases distinctes** : 11 `DragonPhase` aux ids Vanilla
+  exacts (0..10) avec `begin`/`end`, `fly_speed`/`turn_speed`/`on_hurt` par
+  phase, graphe de vol à 24 nœuds + A* (`findPath`), phases `HoldingPattern`
+  (décisions cristaux/strafe/landing), `StrafePlayer` (boule de feu
+  `DragonFireball`), `LandingApproach`/`Landing`, `SittingScanning`
+  (`scanningTime` 25/100), `SittingAttacking` (rugissement 41 ticks),
+  `SittingFlaming` (`flameCount` ×4), `ChargingPlayer`, `Takeoff`,
+  `Hovering`, `Dying` ; `onHurt` par phase ; `BossBarState`
+  (`BossBarColor`/`Overlay`, 192 blocs, 20 ticks) ; `boss_phase_name`
+  étendu dans `app/mobs.rs`.
+- **IA V1 — `targetSelector`** : `TargetingConditions` (portée, visibilité,
+  alliances, LOS via `Sensing` en cache par tick), `EntityView`/`EntityId`
+  stable par tick, `TargetGoal` (`mustSee`, `unseenMemoryTicks` 60→30 et
+  300→150, `stop → setTarget(null)`), `NearestAttackableTargetGoal`
+  (`reducedTickDelay(10)=5`, AABB `inflate(range, 4, range)`),
+  `HurtByTargetGoal` (`alertOthers`, `universalAnger`, `toIgnoreDamage`),
+  `ResetUniversalAngerTargetGoal`, `OwnerHurtByTargetGoal`/
+  `OwnerHurtTargetGoal`, `DefendVillageTargetGoal`,
+  `NonTameRandomTargetGoal`, `AvoidEntityGoal` généralisé (joueur et mobs) ;
+  tables `targetSelector` pour ~39 mobs ; `MeleeAttack`, `RangedAttack`,
+  `Swell`, `Leap`, `SlimeJump` utilisent `AiState::target`.
+- **Superflat, biome unique et Reset Icon** : `CreateFlatWorldScreen`/
+  `PresetFlatWorldScreen` (`FlatLevelGeneratorSettings`/`FlatLayerInfo`,
+  format JSON Vanilla, presets, export/import `couches;biome`, bornage 384),
+  `CreateBuffetWorldScreen` (`single_biome.rs`), câblage `CreateWorldScreen`
+  (Customize, modales, molette, Échap), persistance `flat_settings`/
+  `single_biome` dans `WorldSave`, `World::set_flat_layers` + `AsyncGenerator`
+  (couches superflat transmises à `generate_chunk`), `Reset Icon` dans
+  `EditWorldScreen` (suppression de `icon.png`, bouton grisé après clic,
+  lecture seule pour les mondes Java). Écarts : biome unique persisté mais
+  `FixedBiomeSource` pas encore branché côté worldgen ; `Optimize World`
+  grisé (pas de DataFixerUpper).
+- **Options, touches, créatif, lectern et écrans bloc de commande / jigsaw** :
+  `Options` : `forceUnicodeFont`, `resourcePacks`/`incompatibleResourcePacks`,
+  `hideServerAddress`, `overrideWidth/Height`, `useNativeTransport`,
+  `tutorialStep`, `glDebugVerbosity`, `skipMultiplayerWarning`,
+  `skipRealms32bitWarning`, `joinedFirstServer`, `hideBundleTutorial`,
+  `syncChunkWrites`, `telemetryOptInExtra`, `onboardAccessibility` (ordre et
+  défauts Vanilla) ; touches : `scancode.<n>` distinct de
+  `key.keyboard.<n>` ; créatif : variantes générées (26 peintures placeables
+  + 4 OP, 16 niveaux de `light`) ; lectern : texte stylé (couleurs, gras,
+  italique, souligné, barré, `StringSplitter`), `clickEvent`
+  `change_page`/`run_command` ; écrans `CommandBlockEditScreen` et
+  `JigsawBlockEditScreen` (champs, boutons, validité, Generate).
+- **Villageois (métiers, IA et commerce)** : inventaire à 8 emplacements,
+  `WorkAtComposter` (pain 3 blé → 1 pain ≤ 36, compostage 20 ops, niveau 8
+  → bone meal, `levelEvent 1500`), `WorkAtPoi`/`useWorkstation`,
+  `HarvestFarmland` (récolte + replantation, `GameEvent.BLOCK_DESTROY`),
+  `UseBonemeal` (growCrops, cycle 40), commerce (réputation, remise Héros du
+  Village, `rewardTradeXp`, montée différée, potins, `ShowTradesToPlayer`,
+  `GiveGiftToHero`, `TradeWithVillager`), professions/POI
+  (`Profession::None`, `AssignProfessionFromJobSite`, `ResetProfession`,
+  `YieldJobSite`), mémoire de raid/pré-raid (cloche, célébration).
+- **Worldgen P2** : `updateShapeAtEdge`/`updateFromNeighbourShapes`/
+  `updateShape` (`shape_update.rs` : ordre des faces/directions, barrières,
+  murets, escaliers, coffres doubles, portes, plantes, multifaces, torches,
+  panneaux, cloches, feux de camp, etc.), appliqué aux templates non-jigsaw,
+  arbres et fossiles (templates jigsaw en `knownShape` comme Vanilla) ;
+  `findBiomeHorizontal` complet (8 paramètres, `findClosest`, réservoir)
+  utilisé par les anneaux de strongholds avec goldens Java ; RNG
+  `WorldgenRandom` verrouillé par golden ; `LootTableSeed` consommé pour les
+  conteneurs de templates ; sortie analogique du cadre de portail de l'End
+  (`end_portal_frame_analog_output`, 15 si œil) ; golden worldgen régénéré.
+- **Redstone (finitions P1)** : sortie analogique du cadre de portail de l'End
+  (`eye` → 15) ; plaques de pression (`BasePressurePlateBlock` : `TOUCH_AABB`,
+  comptage d'entités `entity_contacts`, `MOBS`/`EVERYTHING`, pondérées or
+  `ceil(min(15, n)/15 × 15)` / fer `ceil(min(150, n)/150 × 15)`, mise à jour
+  différée) ; fil de déclenchement (entités, AABB attaché/non attaché,
+  relâchement 10 ticks) ; comparateur : gâteau `(7 − bites) × 2`,
+  gâteau-bougie 14, ancre de réapparition `floor(charge/4 × 15)` ; capteur
+  sculk/lectern : sens du signal fort corrigé (vers le bas),
+  `CalibratedSculkSensor`.
+- **Statistiques, équipes et pots décorés** : `Stats.ITEM_USED`
+  (`minecraft:used` par item, colonne « Utilisé », câblé sur une trentaine de
+  sites : arc, composteur, bouclier, consommation, œufs/boules de neige,
+  briquet, seaux, outils, pose de blocs…) ; `Team.CollisionRule`
+  (`Always`/`Never`/`PushOtherTeams`/`PushOwnTeam`, NBT/JSON, poussée via
+  `collision_rule_allows_push`, commande `/team` complète) ;
+  `ItemMeta::sherds` (`BlockEntityTag.sherds`, drop et pose du pot décoré
+  préservant ses 4 décorations).
+- **Commandes, advancements et inventaire (finitions)** : `/execute positioned
+  as` et `rotated as`, `if|unless blocks` comparant aussi les block entities
+  (`saveWithoutMetadata`), `/clone from|to <dim>` (dimension chargée), `/data`
+  sur tableaux NBT (`[n]`, index négatif, `[]`, `set`/`remove`,
+  `append`/`prepend`/`insert`) ; advancements : `block_nbt` renseigné
+  (`location`, `stepping_on`, `placed_block`), `effects_changed` câblé
+  (`nether/all_potions`, `all_effects`) ; inventaire : `SWORD_EFFICIENT`
+  (vitesse 1,5 ; toile 15,0), `hurt_armor` avec `IS_FIRE` (netherite
+  ignifugée), `hurt_helmet` (`DAMAGES_HELMET` enclume/stalactite).
+- **Import/export Java et sauvegardes (finitions)** : block entities feu de
+  camp (`Items`/`CookingTimes`/`CookingTotalTimes`) et alambic (`BrewTime`,
+  `Fuel`, potions `Potion` ↔ `BrewedPotion`) ; entités `falling_block`,
+  `experience_orb`, `eye_of_ender`, `firework_rocket`, `evoker_fangs`,
+  `area_effect_cloud` (aller-retour NBT), `MinecartFurnace`
+  (`PushX`/`PushZ`/`Fuel`), `ActiveEffects.Id` en Int ; sauvegardes natives :
+  laisse, absorption, timers, effets NBT, équipement + chances de drop,
+  métadonnées d'`ArmorStand`, `custom_name` de wagonnet, `Gossips`/`Offers`
+  de villageois complets ; `mcrs-java info` : `hardcore`, difficulté,
+  `allow_commands`, `spawn`.
+- **Worldgen P2 (suite)** : `FixedBiomeSource` complet (`single_biome_surface`
+  branché au chargement : `BiomeSource::Fixed`, caches par source, features et
+  structures filtrées, anneaux de strongholds) ; block entities NBT des
+  templates matérialisées au worldgen (fourneaux, panneaux, générateurs,
+  crânes, bannières, boîtes de shulker, blocs suspects…), `pending_loot`
+  worldgen/local corrigé ; `bonus_chest` et `void_start_platform`, les 55
+  types de `configured_feature` parsés.
+- **Projectiles côté mobs et gardien** : lama (`RangedAttackGoal(1.25, 40, 20)`
+  priorité 3, `llama_spit_from_mob`, `did_spit`, ciblage des loups non
+  apprivoisés) ; shulker (`ShulkerAttack`/`ShulkerPeek`, ancrage,
+  téléportation, `shulker_bullet_from_mob`, clone sous 50 % PV, immunité aux
+  flèches fermé) ; gardien et ancien gardien (`GuardianAttack` 80/60 ticks,
+  dégâts magiques + mêlée 6/8, `GuardianAttackSelector`, malédiction Mining
+  Fatigue toutes les 1200 ticks, faisceau rendu via `build_guardian_beam_data`)
+  ; araignée des cavernes (Poison 7 s / 15 s) ; golem de neige (fonte par
+  biome, traînée de neige, `mobGriefing`) ; `DragonFireball` (physique
+  Vanilla 0.1/0.95, nuage `AreaEffectCloud`) ; file de sons avec
+  volume/pitch (`take_sound_events`).
+- **Block entities et blocs (finitions)** : distributeur : poudre d'os
+  complète (azalée, champignons, fungus, `moss_block`, `grass_block`,
+  nyliums, glow lichen via `MultifaceSpreader`, dripleaf, `pitcher_crop`) et
+  `growWaterPlant` avec coraux ; TNT : source indirecte (`explode_*_source`),
+  `on_projectile_hit`, `on_place`, `GameEvent.PRIME_FUSE`, `eye_height` /
+  `is_pickable` ; boîtes de shulker : `LockCode` (`Lock` NBT + persistance) ;
+  structures : coffre double capturé/restauré en deux compounds ; pousses :
+  variantes `_bees_005` (`has_flowers`) ; feu : `INCREASED_FIRE_BURNOUT`
+  (`k = -50`) et `isNearRain` ; chaudron : précipitations par biome
+  (pluie/neige).
+
+### À venir
+- Block entities non modélisées, structures et comportements de blocs encore
+  hors périmètre.
+- Stockage par sections et LOD 128 (génération asynchrone et mipmaps de
+  l'atlas dynamique déjà en place).
+- Effets et rendus encore partiels (invisibilité, glowing…).
+- Installeur Windows (NSIS/MSI), signature/notarisation macOS.
+- Chat/system messages bilingues (l'UI l'est déjà).
+
+## [0.1.0] — 2026-10-26
+
+### Import/export Java 1.20.1
+- Import Anvil en lecture seule (chunks `full`, blocs, lumière, entités,
+  block entities, playerdata, biomes, heightmaps, ticks).
+- Sauvegarde en place sous `./saves/` avec backup ZIP obligatoire,
+  `session.lock`, écritures atomiques ; export pour les mondes externes.
+- Import de dossiers **ou d'archives `.zip`** ; `level.dat_old` en repli.
+- `DataVersion 3465` strict ; refus des mondes moddés/datapacks non vanilla.
+- Préservation NBT inconnu, suppression des block entities cassées.
+
+### Entités et joueur
+- Mobs/items avec UUID stables, équipement droppé à la mort, passagers,
+  nouveaux mobs, positions/rotations/âge/santé aller-retour.
+- Inventaire complet (armure 100..103, off-hand 150), slot de hotbar, XP,
+  effets actifs.
+- Effets : vitesse/lenteur, saut, apnée, résistance au feu, poison/wither,
+  régénération.
+
+### Interface
+- Import/export Java, statistiques et advancements réels, barre d'XP, effets.
+- Bilingue **anglais/français** (Vanilla `en_us`/`fr_fr`), `/lang en_us|fr_fr`.
+- Thème/teintes de biomes Java dans le mesher.
+
+### Worldgen
+- Terrain noyau exact vs Java (0 mismatch sur stone/deepslate/bedrock/eau).
+- Features : chunk (0,0) décoré à **274/98304** divergences, dont **35** hors
+  artefacts de tick ; `tuff`/`granite`/`diorite`/`andesite` exacts.
+- Corrections `setDecorationSeed`, flux de placement par position et
+  `next_long` (moitiés 32 bits signées).
+
+### Performance
+- Budget de génération 16 chunks + 6 ms/frame, distance de rendu **1..128**,
+  fast-path quand le joueur ne bouge pas.
+- Tests : **2146 verts**, 0 échec, 5 ignorés (perf) ; `mc-anvil` 45 verts.
+
+### Paquets
+- ZIP portable Linux/macOS, `.deb`, Flatpak, AppImage, ZIP Windows, DMG macOS.
+- CI GitHub Actions : build multi-plateformes et release sur tag `v*`.
