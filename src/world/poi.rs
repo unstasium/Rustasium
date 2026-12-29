@@ -7,9 +7,13 @@
 //
 // Différences assumées avec Vanilla :
 //   - le monde est stocké dans une carte `Pos -> PoiRecord` à hachage rapide
-//     (`ChunkHasher`, style FxHash) et les recherches du plus proche
-//     parcourent tous les POI chargés (pas d'index spatial par section) ;
-//     suffisant pour les volumes actuels et facile à remplacer ;
+//     (`ChunkHasher`, style FxHash) et un index `(cx, cz) -> {Pos}` par chunk ;
+//     les recherches **bornées** (`nearest_within`/`nearest_free_within`,
+//     `AcquirePoi.SCAN_RANGE` = 48, marchand errant…) ne parcourent que les
+//     chunks du carré de rayon `⌊distance/16⌋ + 1` autour de l'origine
+//     (équivalent exact du balayage global filtré, tie-break `Pos` compris) ;
+//     les recherches **non bornées** (`nearest`/`nearest_free`) gardent le
+//     balayage global pour rester exactes sans index par type ;
 //   - les tickets sont de simples compteurs `u8` ; la sémantique Vanilla de
 //     « ticket » (claim par un villageois) est représentée par
 //     [`PoiManager::reserve`] / [`PoiManager::release`] ;
@@ -298,24 +302,28 @@ impl PoiManager {
         kind: PoiType,
         max_distance: f64,
     ) -> Option<&PoiRecord> {
-        if max_distance < 0.0 || max_distance.is_nan() {
-            return None;
-        }
-        let max_sq = max_distance * max_distance;
-        self.nearest(from, kind)
-            .filter(|r| (r.distance_sq(from) as f64) <= max_sq)
+        self.bounded_nearest(from, kind, max_distance, false)
     }
 
     /// POI `kind` le plus proche ayant encore un ticket libre.
     pub fn nearest_free(&self, from: Pos, kind: PoiType) -> Option<&PoiRecord> {
-        self.records
-            .values()
-            .filter(|r| r.kind == kind && r.has_free_ticket())
-            .min_by(|a, b| {
-                a.distance_sq(from)
-                    .cmp(&b.distance_sq(from))
-                    .then_with(|| a.pos.cmp(&b.pos))
-            })
+        let mut best: Option<&PoiRecord> = None;
+        let mut best_dist = i64::MAX;
+        for record in self.records.values() {
+            if record.kind != kind || !record.has_free_ticket() {
+                continue;
+            }
+            let dist = record.distance_sq(from);
+            let better = match best {
+                None => true,
+                Some(b) => dist < best_dist || (dist == best_dist && record.pos < b.pos),
+            };
+            if better {
+                best = Some(record);
+                best_dist = dist;
+            }
+        }
+        best
     }
 
     /// Comme [`PoiManager::nearest_free`], borné à `max_distance` blocs
@@ -326,12 +334,105 @@ impl PoiManager {
         kind: PoiType,
         max_distance: f64,
     ) -> Option<&PoiRecord> {
+        self.bounded_nearest(from, kind, max_distance, true)
+    }
+
+    /// Recherche bornée partagée (`nearest_within` / `nearest_free_within`) :
+    /// ne balaie que les chunks dont le carré englobe la sphère de rayon
+    /// `max_distance`, car un POI à distance euclidienne ≤ D a forcément
+    /// `|Δchunk| ≤ ⌊D/16⌋ + 1`. Résultat, ordre de tie-break (`distance²`
+    /// puis `Pos`) et bornes identiques au balayage global filtré.
+    fn bounded_nearest(
+        &self,
+        from: Pos,
+        kind: PoiType,
+        max_distance: f64,
+        free_only: bool,
+    ) -> Option<&PoiRecord> {
         if max_distance < 0.0 || max_distance.is_nan() {
             return None;
         }
         let max_sq = max_distance * max_distance;
-        self.nearest_free(from, kind)
-            .filter(|r| (r.distance_sq(from) as f64) <= max_sq)
+        // Très grand rayon (ou infini) : le carré de chunks dépasserait le
+        // monde ; on retombe sur le balayage global exact.
+        let radius_chunks = if max_distance.is_finite() && max_distance < 1.0e9 {
+            (max_distance / 16.0).floor() as i64 + 1
+        } else {
+            return self
+                .global_nearest(from, kind, free_only)
+                .filter(|r| (r.distance_sq(from) as f64) <= max_sq);
+        };
+        if radius_chunks > 4096 {
+            return self
+                .global_nearest(from, kind, free_only)
+                .filter(|r| (r.distance_sq(from) as f64) <= max_sq);
+        }
+        let radius = radius_chunks as i32;
+        let (fcx, fcz) = from.chunk();
+        let mut best: Option<&PoiRecord> = None;
+        let mut best_dist = i64::MAX;
+        for dx in -radius..=radius {
+            let Some(cx) = fcx.checked_add(dx) else {
+                continue;
+            };
+            for dz in -radius..=radius {
+                let Some(cz) = fcz.checked_add(dz) else {
+                    continue;
+                };
+                let Some(positions) = self.chunks.get(&(cx, cz)) else {
+                    continue;
+                };
+                for &pos in positions {
+                    let Some(record) = self.records.get(&pos) else {
+                        continue;
+                    };
+                    if record.kind != kind || (free_only && !record.has_free_ticket()) {
+                        continue;
+                    }
+                    let dist = record.distance_sq(from);
+                    if (dist as f64) > max_sq {
+                        continue;
+                    }
+                    let better = match best {
+                        None => true,
+                        Some(b) => {
+                            dist < best_dist || (dist == best_dist && record.pos < b.pos)
+                        }
+                    };
+                    if better {
+                        best = Some(record);
+                        best_dist = dist;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Balayage global exact (repli des recherches bornées à très grand rayon).
+    fn global_nearest(
+        &self,
+        from: Pos,
+        kind: PoiType,
+        free_only: bool,
+    ) -> Option<&PoiRecord> {
+        let mut best: Option<&PoiRecord> = None;
+        let mut best_dist = i64::MAX;
+        for record in self.records.values() {
+            if record.kind != kind || (free_only && !record.has_free_ticket()) {
+                continue;
+            }
+            let dist = record.distance_sq(from);
+            let better = match best {
+                None => true,
+                Some(b) => dist < best_dist || (dist == best_dist && record.pos < b.pos),
+            };
+            if better {
+                best = Some(record);
+                best_dist = dist;
+            }
+        }
+        best
     }
 
     /// Réserve une place (décrémente `free_tickets`).
@@ -689,6 +790,149 @@ mod tests {
         }
         println!(
             "POI 20k add/reserve/remove : SipHash {old:.2} ms → ChunkHasher {new:.2} ms (×{:.2})",
+            old / new.max(1e-9)
+        );
+        assert!(new < old);
+    }
+
+    /// Les recherches bornées par index de chunks donnent exactement le même
+    /// résultat que l'ancien balayage global filtré (y compris tie-break,
+    /// distances limites, POI hors rayon et tickets épuisés).
+    #[test]
+    fn recherches_bornees_equivalentes_au_balayage_global() {
+        let mut m = PoiManager::new();
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for i in 0..1200 {
+            let x = (next() % 400) as i32 - 200;
+            let y = 60 + (next() % 40) as i32;
+            let z = (next() % 400) as i32 - 200;
+            let kind = match (i * 7 + (next() as usize % 3)) % 4 {
+                0 => PoiType::Home,
+                1 => PoiType::JobSite,
+                2 => PoiType::Bed,
+                _ => PoiType::Bell,
+            };
+            let p = pos(x, y, z);
+            if m.contains(p) {
+                continue;
+            }
+            m.add(p, kind, kind.max_tickets()).unwrap();
+            if next() % 3 == 0 {
+                let _ = m.reserve(p);
+            }
+        }
+        // Quelques exemples construits pour les égalités et les bords de chunk.
+        m.add_default(pos(16, 64, 16), PoiType::Meeting).unwrap();
+        m.add_default(pos(31, 64, 31), PoiType::Meeting).unwrap();
+        m.add_default(pos(32, 64, 31), PoiType::Meeting).unwrap();
+        let queries = [
+            pos(0, 64, 0),
+            pos(15, 64, 15),
+            pos(16, 64, 16),
+            pos(-17, 64, 33),
+            pos(200, 64, -200),
+            pos(-200, 64, 200),
+        ];
+        let distances = [0.0, 0.5, 15.9, 16.0, 16.1, 31.9, 48.0, 49.5, 80.0, 200.0];
+        for &from in &queries {
+            for &kind in &PoiType::ALL {
+                for &d in &distances {
+                    let max_sq = d * d;
+                    let old = m
+                        .nearest(from, kind)
+                        .filter(|r| (r.distance_sq(from) as f64) <= max_sq);
+                    let new = m.nearest_within(from, kind, d);
+                    assert_eq!(old.map(|r| r.pos), new.map(|r| r.pos), "nearest {from:?} {kind:?} {d}");
+                    let old_free = m
+                        .nearest_free(from, kind)
+                        .filter(|r| (r.distance_sq(from) as f64) <= max_sq);
+                    let new_free = m.nearest_free_within(from, kind, d);
+                    assert_eq!(
+                        old_free.map(|r| r.pos),
+                        new_free.map(|r| r.pos),
+                        "nearest_free {from:?} {kind:?} {d}"
+                    );
+                }
+                // Très grand rayon : repli global, résultat identique.
+                assert_eq!(
+                    m.nearest(from, kind).map(|r| r.pos),
+                    m.nearest_within(from, kind, 1.0e12).map(|r| r.pos)
+                );
+            }
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 200 recherches `nearest_free_within`
+    /// (rayon 48, cas `AcquirePoi.SCAN_RANGE`) sur 20 000 POI répartis sur
+    /// 100×200 chunks : ancien balayage global contre index de chunks.
+    /// `cargo test --bin minecraft_rs --profile test bench_poi_recherche_bornee -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_poi_recherche_bornee() {
+        let mut m = PoiManager::new();
+        for i in 0..20_000u32 {
+            let cx = (i % 100) as i32;
+            let cz = (i / 100) as i32;
+            let x = cx * 16 + ((i * 7) % 16) as i32;
+            let y = 64 + (i % 7) as i32;
+            let z = cz * 16 + ((i * 11) % 16) as i32;
+            let kind = if i % 5 == 0 { PoiType::Home } else { PoiType::JobSite };
+            m.add(pos(x, y, z), kind, kind.max_tickets()).unwrap();
+            if i % 9 == 0 {
+                let _ = m.reserve(pos(x, y, z));
+            }
+        }
+        let queries: Vec<Pos> = (0..200)
+            .map(|i| {
+                pos(
+                    ((i * 37) % 1600) as i32 - 8,
+                    64 + (i % 5) as i32,
+                    ((i * 53) % 3200) as i32,
+                )
+            })
+            .collect();
+        let old_run = || {
+            let mut acc = 0usize;
+            for &q in &queries {
+                if let Some(r) = m
+                    .nearest_free(q, PoiType::JobSite)
+                    .filter(|r| (r.distance_sq(q) as f64) <= 48.0 * 48.0)
+                {
+                    acc += r.pos.x as usize + r.pos.y as usize + r.pos.z as usize;
+                }
+            }
+            acc
+        };
+        let new_run = || {
+            let mut acc = 0usize;
+            for &q in &queries {
+                if let Some(r) = m.nearest_free_within(q, PoiType::JobSite, 48.0) {
+                    acc += r.pos.x as usize + r.pos.y as usize + r.pos.z as usize;
+                }
+            }
+            acc
+        };
+        let a = old_run();
+        let b = new_run();
+        assert_eq!(a, b, "mêmes résultats");
+        let mut old = f64::MAX;
+        let mut new = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            std::hint::black_box(old_run());
+            old = old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            std::hint::black_box(new_run());
+            new = new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "POI 20k, 200 requêtes bornées (rayon 48) : balayage global {old:.3} ms → index chunks {new:.3} ms, gain ×{:.2}",
             old / new.max(1e-9)
         );
         assert!(new < old);

@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Moteur POI : recherche bornée par index de chunks (`PoiManager`)
+- **`world/poi.rs`** : `nearest_within` et `nearest_free_within` ne balaient
+  plus tous les POI chargés ; elles ne visitent que les chunks du carré de
+  rayon `⌊max_distance/16⌋ + 1` autour de l'origine (un POI à distance
+  euclidienne ≤ D est forcément dans ce carré), via l'index `chunks` déjà
+  maintenu par ajout/retrait/déchargement. Mêmes résultats, même tie-break
+  (`distance²` puis `Pos`), mêmes bornes ; repli sur le balayage global exact
+  pour les rayons infinis/démesurés. `nearest`/`nearest_free` non bornés
+  conservent le balayage global.
+- **Mesure reproductible** (`bench_poi_recherche_bornee`, `#[ignore]`,
+  20 000 POI sur 100×200 chunks, 200 requêtes rayon 48 = `AcquirePoi.SCAN_RANGE`,
+  meilleur de 3) : balayage global 8,507 ms → index de chunks 0,574 ms,
+  **gain ×14,81**.
+- **Tests** : `recherches_bornees_equivalentes_au_balayage_global` (1 200 POI
+  aléatoires + égalités/bords de chunk, 10 rayons, 6 origines, 10 types, avec
+  et sans tickets libres), tests `world::poi` existants verts.
+
 ### Gameplay : piles d'objets au sol — fusion des voisins, courant et flottement eau/lave
 - **`entity/mod.rs`** : port fidèle de `ItemEntity.mergeWithNeighbours` /
   `tryToMerge` / `areMergable` / `merge` (1.20.1) :
