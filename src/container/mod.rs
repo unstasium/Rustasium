@@ -5254,14 +5254,17 @@ mod tests {
         assert!(result.combined);
         assert_eq!(result.item.stack.damage, 0);
         assert_eq!(result.item.enchantment_level("sharpness"), 3);
-        assert_eq!(result.xp_cost, 3, "2 (enchantement) + 1 (pénalité)");
+        // Durabilité (+2) + sharpness 3 × poids 1 (+3) + pénalité 1 = 6.
+        assert_eq!(result.xp_cost, 6, "2 (durabilité) + 3 (enchantement) + 1");
 
         // Trop cher en survie (coût > 39), autorisé en créatif. Vanilla ajoute
-        // la valeur NBT `RepairCost` telle quelle : 40 suffit à dépasser 39.
+        // la valeur NBT `RepairCost` telle quelle : 40 + réparation = 41.
         let mut c = Container::new_anvil((0, 64, 0));
-        c.anvil
-            .set_left(anvil::AnvilItem::new(item("diamond_sword", 1)).with_repair_count(40));
-        c.set_anvil_name(Some("Trop cher".to_string()));
+        c.anvil.set_left(anvil::AnvilItem::new(ItemStack {
+            damage: 400,
+            ..item("diamond_sword", 1)
+        }).with_repair_count(40));
+        c.anvil.set_right_stack(item("diamond", 1));
         assert!(c.anvil.result().unwrap().xp_cost > anvil::MAX_SURVIVAL_COST);
         c.levels = 100;
         c.cursor = ItemStack::EMPTY;

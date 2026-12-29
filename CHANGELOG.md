@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Gameplay : enclume fidèle (`AnvilMenu.createResult` / `onTake`)
+- **`container/anvil.rs`** : réécriture de `compute` selon `AnvilMenu.java`
+  1.20.1 :
+  · application d'un **livre enchanté** sur tout item (compatibilité
+    `canEnchant` sauf créatif/livre, choix du niveau, plafond, coût de rareté
+    `/2` pour un livre, coût d'incompatibilité +1 par conflit, refus si aucun
+    enchantement n'est applicable) ;
+  · fusion des enchantements à coût exact `poids × nouveau niveau` (et
+    `i = 40` si pile > 1), durabilité combinée `+12 %` avec coût `+2` ;
+  · réparation avec matériau : boucle Vanilla consommant plusieurs
+    exemplaires (`repairItemCountCost`), couverture complète des outils
+    (`TieredItem`), armures (`ArmorMaterial`), élytre et bouclier ;
+  · renommage : retrait d'un nom personnalisé sur champ vide, refus au-delà
+    de 50 caractères, coût d'un renommage seul plafonné à 39 et pénalité
+    `RepairCost` non augmentée ; `AnvilState::take` vide la gauche et ne
+    consomme à droite que les matériaux utilisés, en préservant les autres
+    champs `ItemMeta` du résultat (`display_color`, carte, etc.).
+- **Tests** : `livre_enchanté_applique_ses_enchantements_avec_cout_divise`,
+  `livre_enchanté_incompatibilités_et_penalites`,
+  `renommage_seul_est_plafonne_a_39_et_vide_retire_le_nom`,
+  `take_laisse_les_materiaux_non_consumes_et_preserve_les_champs_meta` ;
+  mise à jour des coûts Vanilla (`combining_same_items…`,
+  `anvil_repair_rename_combine_and_cost`) ; suites `container::anvil::tests`
+  (13 verts), tests `anvil` (25 verts) et
+  `minecraft_data::item_meta::tests` (36 verts).
+
 ### Gameplay/NBT : livres enchantés `StoredEnchantments` fidèles
 - **`minecraft_data/item_meta.rs`** : `ItemMeta::from_nbt` lit désormais
   `StoredEnchantments` (livres enchantés) en plus d'`Enchantments`, avec la

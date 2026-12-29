@@ -1,27 +1,60 @@
 // container/anvil.rs - Logique pure de l'enclume.
 //
-// Portage simplifié de `AnvilMenu` (Minecraft Java 1.20.1) :
-//   · deux entrées (gauche = item de base, droite = second item/matériau) ;
-//   · réparation avec un matériau (25 % de durabilité max par matériau) ;
-//   · combinaison de deux items identiques (durabilités + 12 % du max) ;
-//   · fusion des enchantements (même enchantement : niveau + 1, plafonné) ;
-//   · renommage ;
-//   · pénalité de travaux antérieurs (`2^n − 1`) et coût en niveaux ;
+// Portage fidèle de `AnvilMenu.createResult` / `onTake` (Minecraft Java
+// 1.20.1) :
+//   · deux entrées (gauche = item de base, droite = second item, matériau ou
+//     livre enchanté) ;
+//   · réparation avec un matériau (`Item.isValidRepairItem` : outils par
+//     tier, armures par matériau, élytre, bouclier) : jusqu'à `maxDamage/4`
+//     par exemplaire, plusieurs exemplaires consommés ensemble, coût 1 par
+//     exemplaire (`repairItemCountCost` conservé à droite après la prise) ;
+//   · combinaison de deux items identiques endommageables (durabilités +
+//     12 % du max, coût +2 si les dégâts diminuent) ou application d'un
+//     livre enchanté (`StoredEnchantments`) sur tout item compatible ;
+//   · fusion des enchantements : même niveau → +1 plafonné, sinon max ;
+//     compatibilité avec le type d'item (`canEnchant`, ignorant en créatif et
+//     sur un livre), incompatibilités entre enchantements (+1 chacune), coût
+//     `poids de rareté × niveau` (1/2/4/8, divisé par 2 et au moins 1 pour un
+//     livre), `i = 40` si la pile de gauche > 1 ;
+//   · renommage : coût 1 si le nom change, retrait d'un nom personnalisé avec
+//     un champ vide (`resetHoverName`), 50 caractères max ; un renommage seul
+//     n'augmente pas `RepairCost` et son coût est plafonné à 39 ;
+//   · pénalité de travaux antérieurs (`RepairCost` stocké, +1) sur les deux
+//     entrées, `calculateIncreasedRepairCost` sauf renommage seul ;
 //   · blocage Vanilla « trop cher » au-delà de 39 niveaux (sauf créatif).
 //
 // L'`ItemStack` du moteur reste `Copy` : le nom, les enchantements, le
-// compteur de réparations, le trim et l'incassable sont conservés dans
-// [`AnvilItem::meta`] (`ItemMeta`), resynchronisé à chaque modification et
-// reporté sur la pile rendue. Aucune UI, aucun texte, aucune dépendance au
-// rendu.
+// compteur de réparations, le trim, l'incassable et tous les autres champs
+// de [`ItemMeta`] sont conservés dans [`AnvilItem::meta`], resynchronisé à
+// chaque modification et reporté sur la pile rendue. Aucune UI, aucun texte,
+// aucune dépendance au rendu.
+//
+// Écarts documentés :
+//   · `AnvilMenu.createResult` vide l'emplacement de résultat quand le coût
+//     dépasse 39 en survie ; ici `AnvilState` garde le résultat calculé (avec
+//     son `xp_cost`) et `can_take` refuse la prise, afin que l'écran puisse
+//     afficher le coût (rouge) comme `AnvilScreen.renderLabels` ;
+//   · `AnvilMenu.itemName == null` (champ jamais édité) : le modèle Rust
+//     utilise `name: None` pour « aucune modification » ; l'écran Vanilla
+//     initialise le champ au nom affiché de l'item, ce qui équivaut à
+//     `Some(nom_courant)` (sans coût). `Some("")`/blanc retire le nom ;
+//   · `SharedConstants.filterText` est approché par le filtrage des
+//     caractères de contrôle et la borne de 50 caractères ;
+//   · l'usure de l'enclume à la prise (`12 %` de chance de se dégrader/casser
+//     dans `onTake`, sons `block.anvil.use`/`damage`/`destroy`) reste à la
+//     charge de l'appelant (block entity / son), comme avant.
 
 use crate::inventory::ItemStack;
-use crate::minecraft_data::{enchantment, max_level, ArmorTrim, ItemMeta};
+use crate::minecraft_data::{
+    are_compatible, can_enchant, enchantment, max_level, ArmorTrim, ItemMeta,
+};
 
 use super::enchanting::EnchantmentInstance;
 
 /// Coût maximal autorisé en survie (Vanilla : « Too Expensive! » à 40).
 pub const MAX_SURVIVAL_COST: i32 = 39;
+/// `AnvilMenu.MAX_NAME_LENGTH` : longueur maximale du champ de renommage.
+pub const MAX_NAME_LENGTH: usize = 50;
 
 /// Un item d'enclume : pile + métadonnées absentes d'`ItemStack`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,20 +111,20 @@ impl AnvilItem {
         &self.meta
     }
 
-    /// Resynchronise `meta` depuis les champs historiques, en conservant les
-    /// champs NBT non modélisés (trim, incassable).
+    /// Resynchronise `meta` depuis les champs historiques en conservant tous
+    /// les autres champs NBT de l'item (trim, incassable, teinte, carte,
+    /// champs inconnus…) : l'enclume ne modifie que nom, enchantements,
+    /// dégâts et `RepairCost`.
     fn rebuild_meta(&mut self) {
-        let mut meta = ItemMeta {
-            custom_name: self.name.clone(),
-            damage: self.stack.damage as i32,
-            repair_cost: self.repair_count as i32,
-            trim: self.meta.trim.clone(),
-            unbreakable: self.meta.unbreakable,
-            ..ItemMeta::default()
-        };
-        for enchantment in &self.enchantments {
-            let _ = meta.add(&enchantment.id, enchantment.level);
-        }
+        let mut meta = self.meta.clone();
+        meta.custom_name = self.name.clone();
+        meta.damage = self.stack.damage as i32;
+        meta.repair_cost = self.repair_count as i32;
+        meta.enchantments = self
+            .enchantments
+            .iter()
+            .map(|e| crate::minecraft_data::EnchantmentInstance::new(&e.id, e.level))
+            .collect();
         self.meta = meta;
     }
 
@@ -149,9 +182,10 @@ impl AnvilItem {
 
     /// Niveau de l'enchantement `id`, `0` s'il est absent.
     pub fn enchantment_level(&self, id: &str) -> i32 {
+        let id = short_enchant(id);
         self.enchantments
             .iter()
-            .find(|e| e.id == id)
+            .find(|e| short_enchant(&e.id) == id)
             .map_or(0, |e| e.level)
     }
 }
@@ -167,6 +201,9 @@ pub struct AnvilResult {
     pub repaired: bool,
     /// Vrai si deux items ont été combinés.
     pub combined: bool,
+    /// `AnvilMenu.repairItemCountCost` : nombre de matériaux consommés dans
+    /// l'emplacement de droite (`0` = l'emplacement est vidé en entier).
+    pub repair_item_count: u32,
 }
 
 /// État complet d'une enclume.
@@ -225,7 +262,21 @@ impl AnvilState {
     }
 
     /// Change le texte de renommage et recalcule.
+    ///
+    /// `AnvilMenu.setItemName` → `validateName` : un nom de plus de
+    /// [`MAX_NAME_LENGTH`] caractères est refusé (l'ancien texte est
+    /// conservé), et les caractères de contrôle sont filtrés.
     pub fn set_name(&mut self, name: Option<String>) {
+        let name = name.map(|name| {
+            name.chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+        });
+        if let Some(name) = &name {
+            if name.chars().count() > MAX_NAME_LENGTH {
+                return;
+            }
+        }
         self.name = name;
         self.refresh();
     }
@@ -261,8 +312,10 @@ impl AnvilState {
         result.xp_cost <= MAX_SURVIVAL_COST && result.xp_cost <= levels
     }
 
-    /// Prend le résultat : débite `levels`, consomme un exemplaire à gauche et
-    /// à droite, puis recalcule.
+    /// Prend le résultat : débite `levels` (sauf créatif), vide l'emplacement
+    /// de gauche, consomme `repair_item_count` exemplaires de droite pour une
+    /// réparation avec matériau ou vide tout l'emplacement sinon
+    /// (`AnvilMenu.onTake`), puis recalcule.
     pub fn take(&mut self, levels: &mut i32) -> Option<AnvilResult> {
         if !self.can_take(*levels) {
             return None;
@@ -271,29 +324,23 @@ impl AnvilState {
         if !self.creative {
             *levels -= result.xp_cost;
         }
-        if let Some(left) = &mut self.left {
-            consume_one(&mut left.stack);
-        }
-        if let Some(right) = &mut self.right {
-            consume_one(&mut right.stack);
-        }
-        if self.left.as_ref().is_some_and(|i| i.is_empty()) {
-            self.left = None;
-        }
-        if self.right.as_ref().is_some_and(|i| i.is_empty()) {
+        // `AnvilMenu.onTake` : `inputSlots.setItem(0, ItemStack.EMPTY)`.
+        self.left = None;
+        if result.repair_item_count > 0 {
+            if let Some(right) = &mut self.right {
+                let consumed = result.repair_item_count.min(right.stack.count as u32);
+                if (right.stack.count as u32) > consumed {
+                    right.stack.count -= consumed as u8;
+                } else {
+                    self.right = None;
+                }
+            }
+        } else {
             self.right = None;
         }
         self.name = None;
         self.refresh();
         Some(result)
-    }
-}
-
-fn consume_one(stack: &mut ItemStack) {
-    if stack.count > 1 {
-        stack.count -= 1;
-    } else {
-        *stack = ItemStack::EMPTY;
     }
 }
 
@@ -312,33 +359,49 @@ fn compute(
 ) -> Option<AnvilResult> {
     let left = left.filter(|item| !item.is_empty())?;
     let right = right.filter(|item| !item.is_empty());
+    let left_name = item_name(left.stack)?;
+    let right_name = right.and_then(|r| item_name(r.stack));
+
+    // `AnvilMenu.createResult` : `j` = pénalités de travaux antérieurs,
+    // `i` = coût des opérations, `k` = coût du renommage seul (0 ou 1).
+    let mut j = prior_work_penalty(left.repair_count);
+    let mut i: i32 = 0;
+    let mut k: i32 = 0;
+    let mut repaired = false;
+    let mut combined_branch = false;
+    let mut repair_item_count: u32 = 0;
     let mut out = left.clone();
 
-    // Pénalité de travaux antérieurs des deux entrées.
-    let mut cost = prior_work_penalty(left.repair_count);
-    let mut repaired = false;
-    let mut combined = false;
-
     if let Some(right) = right {
-        cost += prior_work_penalty(right.repair_count);
+        j = j.saturating_add(prior_work_penalty(right.repair_count));
+        // `flag` : livre enchanté non vide (`StoredEnchantments` unifiés dans
+        // `enchantments` côté moteur).
+        let flag = right_name == Some("enchanted_book") && !right.enchantments.is_empty();
 
-        if is_repair_material(left.stack, right.stack) {
+        if left.stack.is_damageable() && is_repair_material(left.stack, right.stack) {
             let max = left.stack.max_damage() as u32;
-            if left.stack.damage > 0 && max > 0 {
-                let per_material = (max / 4).max(1);
-                let needed = left.stack.damage as u32;
-                let materials = (right.stack.count as u32)
-                    .min(needed.div_ceil(per_material))
-                    .max(1);
-                let repaired_amount = (materials * per_material).min(needed);
-                out.stack.damage = (needed - repaired_amount) as u16;
-                cost += materials as i32;
-                repaired = true;
-                combined = true;
+            let mut l2 = (left.stack.damage as u32).min(max / 4);
+            if l2 == 0 {
+                return None;
             }
-        } else if left.stack.same_kind(right.stack) {
-            combined = true;
-            if left.stack.is_damageable() {
+            let mut i3: u32 = 0;
+            while l2 > 0 && i3 < right.stack.count as u32 {
+                let damage = out.stack.damage as u32;
+                out.stack.damage = damage.saturating_sub(l2) as u16;
+                i += 1;
+                i3 += 1;
+                l2 = (out.stack.damage as u32).min(max / 4);
+            }
+            repair_item_count = i3;
+            repaired = true;
+        } else {
+            // `!flag && (!itemstack1.is(itemstack2.getItem()) ||
+            // !itemstack1.isDamageableItem())` → aucun résultat.
+            if !flag && (!left.stack.same_kind(right.stack) || !left.stack.is_damageable()) {
+                return None;
+            }
+            combined_branch = true;
+            if left.stack.is_damageable() && !flag {
                 let max = left.stack.max_damage() as u32;
                 if max > 0 {
                     let remain_left = max.saturating_sub(left.stack.damage as u32);
@@ -346,123 +409,196 @@ fn compute(
                     let bonus = max * 12 / 100;
                     let total = remain_left
                         .saturating_add(remain_right)
-                        .saturating_add(bonus)
-                        .min(max);
-                    out.stack.damage = (max - total) as u16;
-                }
-            }
-            // Fusion des enchantements de droite.
-            for enchantment in &right.enchantments {
-                let anvil_cost = enchantment_cost(&enchantment.id);
-                if let Some(existing) = out.enchantments.iter_mut().find(|e| e.id == enchantment.id)
-                {
-                    let max = max_level(&enchantment.id).max(1);
-                    let new_level = if existing.level == enchantment.level && existing.level < max {
-                        existing.level + 1
-                    } else {
-                        existing.level.max(enchantment.level)
-                    };
-                    if new_level != existing.level {
-                        existing.level = new_level;
-                        cost += anvil_cost * enchantment.level;
+                        .saturating_add(bonus);
+                    let l1 = max.saturating_sub(total);
+                    if l1 < left.stack.damage as u32 {
+                        out.stack.damage = l1 as u16;
+                        i += 2;
                     }
-                } else {
-                    out.enchantments.push(enchantment.clone());
-                    cost += anvil_cost * enchantment.level;
                 }
             }
-            // Le trim et l'incassable de droite sont repris (comme
-            // `ItemMeta.combine`).
-            if right.meta.trim.is_some() {
-                out.meta.trim = right.meta.trim.clone();
+
+            // Fusion des enchantements de droite (`EnchantmentHelper.
+            // getEnchantments(itemstack2)`), avec compatibilités, plafond de
+            // niveau et coût `rarityWeight × niveau` (÷2 livre enchanté).
+            let mut map: Vec<EnchantmentInstance> = left.enchantments.clone();
+            let mut flag2 = false;
+            let mut flag3 = false;
+            for inc in &right.enchantments {
+                let id = short_enchant(&inc.id).to_string();
+                let inc_level = inc.level.max(1);
+                let existing = map
+                    .iter()
+                    .find(|e| short_enchant(&e.id) == id)
+                    .map_or(0, |e| e.level);
+                let mut j2 = if existing == inc_level {
+                    inc_level + 1
+                } else {
+                    inc_level.max(existing)
+                };
+                // `enchantment.canEnchant(itemstack)` ; en créatif ou sur un
+                // livre enchanté la compatibilité d'item est ignorée.
+                let mut flag1 = can_enchant(left_name, &id);
+                if left_name == "enchanted_book" {
+                    flag1 = true;
+                }
+                for other in &map {
+                    if short_enchant(&other.id) != id
+                        && !are_compatible(&id, &other.id)
+                    {
+                        flag1 = false;
+                        i += 1;
+                    }
+                }
+                if !flag1 {
+                    flag3 = true;
+                } else {
+                    flag2 = true;
+                    let max = max_level(&id);
+                    if max > 0 && j2 > max {
+                        j2 = max;
+                    }
+                    if let Some(slot) = map.iter_mut().find(|e| short_enchant(&e.id) == id) {
+                        slot.level = j2;
+                    } else {
+                        map.push(EnchantmentInstance::new(&id, j2));
+                    }
+                    let mut k3 = enchantment(&id).map(|e| e.anvil_cost).unwrap_or(1).max(1);
+                    if flag {
+                        k3 = (k3 / 2).max(1);
+                    }
+                    i = i.saturating_add(k3.saturating_mul(j2));
+                    if left.stack.count > 1 {
+                        i = 40;
+                    }
+                }
             }
-            out.meta.unbreakable |= right.meta.unbreakable;
-            // Aucun changement réel (même item intact, mêmes enchantements).
-            if out.stack.damage == left.stack.damage && out.enchantments == left.enchantments {
-                combined = false;
+            if flag3 && !flag2 {
+                return None;
             }
-        } else {
-            // Items incompatibles : aucun résultat (Vanilla laisse le slot vide).
-            return None;
+            out.enchantments = map;
         }
     }
 
-    // Renommage.
-    if let Some(new_name) = rename {
-        let current = left.name.as_deref().unwrap_or("");
-        if new_name != current {
-            out.name = if new_name.is_empty() {
-                None
-            } else {
-                Some(new_name.to_string())
-            };
-            cost += 1;
+    // Renommage (`AnvilMenu.createResult`) : un nom non blanc différent du nom
+    // affiché est appliqué ; un champ vide retire un nom personnalisé existant
+    // (`resetHoverName`, coût 1). `rename = None` laisse le nom inchangé.
+    let current_name = left.name.as_deref().unwrap_or("");
+    match rename {
+        Some(new_name) if !new_name.trim().is_empty() => {
+            if new_name != current_name {
+                out.name = Some(new_name.to_string());
+                k = 1;
+                i += 1;
+            }
         }
+        Some(_) if left.name.is_some() => {
+            out.name = None;
+            k = 1;
+            i += 1;
+        }
+        _ => {}
     }
 
-    let changed = out.stack.damage != left.stack.damage
-        || out.name != left.name
-        || out.enchantments != left.enchantments
-        || out.meta.trim != left.meta.trim
-        || out.meta.unbreakable != left.meta.unbreakable
-        || combined;
-    if !changed {
+    if i <= 0 {
         return None;
     }
 
-    // `AnvilMenu.calculateIncreasedRepairCost(max(base gauche, base droite))`
-    // = `2 × base + 1` (uniquement quand le résultat change réellement).
-    out.repair_count = left
+    let base_cost = j.saturating_add(i);
+    // `if (k == i && k > 0 && this.cost.get() >= 40) this.cost.set(39)` :
+    // un renommage seul reste toujours possible.
+    let xp_cost = if k == i && k > 0 && base_cost >= 40 {
+        39
+    } else {
+        base_cost
+    };
+
+    // `calculateIncreasedRepairCost` sur la base max des deux entrées, sauf
+    // pour un renommage seul (`k == i`, `k > 0`) qui conserve la pénalité.
+    let base_repair = left
         .repair_count
-        .max(right.map_or(0, |r| r.repair_count))
-        .saturating_mul(2)
-        .saturating_add(1);
+        .max(right.map_or(0, |r| r.repair_count));
+    out.repair_count = if k != i || k == 0 {
+        base_repair.saturating_mul(2).saturating_add(1)
+    } else {
+        base_repair
+    };
     out.rebuild_meta();
     Some(AnvilResult {
         item: out,
-        xp_cost: cost.max(1),
+        xp_cost,
         repaired,
-        combined,
+        // `combined` signale une fusion de deux items (hors matériau).
+        combined: combined_branch && !repaired,
+        repair_item_count,
     })
 }
 
+fn short_enchant(id: &str) -> &str {
+    id.strip_prefix("minecraft:").unwrap_or(id)
+}
+
+/// `AnvilMenu` : poids de rareté (`Rarity` → 1, 2, 4, 8), identique au coût
+/// `anvil_cost` dérivé du poids du registre (`enchant.rs`).
 fn enchantment_cost(id: &str) -> i32 {
     enchantment(id).map_or(1, |e| e.anvil_cost.max(1))
 }
 
-/// Vrai si `material` répare `item` (règles `Item.isValidRepairItem`).
+/// Vrai si `material` répare `item` (`Item.isValidRepairItem`) :
+///   - `TieredItem` : `Tiers.X.getRepairIngredient()` ;
+///   - `ArmorItem` : `ArmorMaterials.X.getRepairIngredient()` ;
+///   - `ElytraItem` : `PHANTOM_MEMBRANE` ;
+///   - `ShieldItem` : `#minecraft:planks`.
 pub fn is_repair_material(item: ItemStack, material: ItemStack) -> bool {
-    if !item.is_damageable() {
+    if !item.is_damageable() || material.is_empty() {
         return false;
     }
     let (Some(item_name), Some(material_name)) = (item_name(item), item_name(material)) else {
         return false;
     };
+    let planks = material_name.ends_with("_planks");
     if item_name == "elytra" {
         return material_name == "phantom_membrane";
     }
     if item_name == "shield" {
-        return material_name.ends_with("_planks");
+        return planks;
     }
-    let material_group = item_name.split('_').next().unwrap_or(item_name);
-    match material_group {
-        "wooden" => material_name.ends_with("_planks"),
-        "stone" => {
-            matches!(
+    // Outils et épées (`TieredItem` : `<tier>_<type>`).
+    if crate::inventory::tool_info(item).is_some() {
+        let tier = item_name.split('_').next().unwrap_or(item_name);
+        return match tier {
+            "wooden" => planks,
+            "stone" => matches!(
                 material_name,
                 "cobblestone" | "cobbled_deepslate" | "blackstone"
-            )
-        }
-        "iron" => material_name == "iron_ingot",
-        "golden" => material_name == "gold_ingot",
-        "diamond" => material_name == "diamond",
-        "netherite" => material_name == "netherite_ingot",
-        "leather" => material_name == "leather",
-        "chainmail" => material_name == "iron_ingot",
-        // Prismarine nomme la écaille « scute » (Vanilla : `turtle_scute`).
-        "turtle" => matches!(material_name, "scute" | "turtle_scute"),
-        _ => false,
+            ),
+            "iron" => material_name == "iron_ingot",
+            "golden" => material_name == "gold_ingot",
+            "diamond" => material_name == "diamond",
+            "netherite" => material_name == "netherite_ingot",
+            _ => false,
+        };
     }
+    // Pièces d'armure (`ArmorItem` : `<material>_helmet|chestplate|…`).
+    if crate::inventory::armor_info(item).is_some() {
+        let material_prefix = item_name
+            .strip_suffix("_helmet")
+            .or_else(|| item_name.strip_suffix("_chestplate"))
+            .or_else(|| item_name.strip_suffix("_leggings"))
+            .or_else(|| item_name.strip_suffix("_boots"))
+            .unwrap_or("");
+        return match material_prefix {
+            "leather" => material_name == "leather",
+            "chainmail" | "iron" => material_name == "iron_ingot",
+            "golden" => material_name == "gold_ingot",
+            "diamond" => material_name == "diamond",
+            "netherite" => material_name == "netherite_ingot",
+            // Prismarine nomme l'écaille « scute » ; Java `turtle_scute`.
+            "turtle" => matches!(material_name, "scute" | "turtle_scute"),
+            _ => false,
+        };
+    }
+    false
 }
 
 fn item_name(stack: ItemStack) -> Option<&'static str> {
@@ -472,7 +608,8 @@ fn item_name(stack: ItemStack) -> Option<&'static str> {
     if stack.item {
         crate::minecraft_data::item_name_by_id(stack.id as u32)
     } else {
-        Some(crate::minecraft_data::block_name(stack.id))
+        let name = crate::minecraft_data::block_name(stack.id);
+        (!name.is_empty() && name != "?").then_some(name)
     }
 }
 
@@ -519,8 +656,8 @@ mod tests {
         let result = state.result().expect("renommage");
         assert_eq!(result.item.name.as_deref(), Some("Excalibur"));
         assert_eq!(result.xp_cost, 3, "1 + base 2");
-        // `calculateIncreasedRepairCost(2)` = 5.
-        assert_eq!(result.item.repair_count, 5);
+        // `k == i && k > 0` : un renommage seul n'augmente pas `RepairCost`.
+        assert_eq!(result.item.repair_count, 2);
         assert!(state.can_take(3));
         assert!(!state.can_take(2));
     }
@@ -593,7 +730,9 @@ mod tests {
         // 1461 + 1461 + 187 = 3109 borné à 1561 → damage 0.
         assert_eq!(result.item.stack.damage, 0);
         assert_eq!(result.item.enchantment_level("sharpness"), 3);
-        assert_eq!(result.xp_cost, 2, "2 × anvil_cost(sharpness) × niveau");
+        // Durabilité combinée : `i += 2` ; sharpness COMMON (poids 1) au
+        // niveau 3 : `i += 1 × 3` ; `j = 0` → 5 (`AnvilMenu.createResult`).
+        assert_eq!(result.xp_cost, 5);
         assert_eq!(
             result.item.repair_count, 1,
             "une opération d'enclume supplémentaire"
@@ -647,8 +786,9 @@ mod tests {
             return;
         }
         let mut state = AnvilState::new();
-        state.set_left(AnvilItem::new(item("diamond_sword", 1)).with_repair_count(40));
-        state.set_name(Some("Trop cher".to_string()));
+        // Réparation avec matériau : `j = 40`, `i = 1` → 41 (> 39).
+        state.set_left(AnvilItem::new(damaged("diamond_sword", 400)).with_repair_count(40));
+        state.set_right_stack(item("diamond", 1));
         assert!(state.result().is_some());
         assert!(state.result().unwrap().xp_cost > MAX_SURVIVAL_COST);
         assert!(!state.can_take(100));
@@ -659,6 +799,143 @@ mod tests {
         let mut levels = 0;
         assert!(state.take(&mut levels).is_some());
         assert_eq!(levels, 0);
+    }
+
+    #[test]
+    fn renommage_seul_est_plafonne_a_39_et_vide_retire_le_nom() {
+        if !data() {
+            return;
+        }
+        // `k == i` : un renommage seul au-dessus de 39 est ramené à 39.
+        let mut state = AnvilState::new();
+        state.set_left(AnvilItem::new(item("diamond_sword", 1)).with_repair_count(40));
+        state.set_name(Some("Encore possible".to_string()));
+        let result = state.result().expect("renommage plafonné");
+        assert_eq!(result.xp_cost, 39);
+
+        // Un champ vide (`Some("")`) retire un nom personnalisé au coût de 1.
+        let mut state = AnvilState::new();
+        state.set_left(AnvilItem::new(item("diamond_sword", 1)).with_name("Ancien"));
+        state.set_name(Some("   ".to_string()));
+        let result = state.result().expect("retrait du nom");
+        assert_eq!(result.item.name, None);
+        assert_eq!(result.xp_cost, 1);
+        // Un nom non blanc identique au nom courant ne coûte rien.
+        let mut state = AnvilState::new();
+        state.set_left(AnvilItem::new(item("diamond_sword", 1)).with_name("Ancien"));
+        state.set_name(Some("Ancien".to_string()));
+        assert!(state.result().is_none());
+        // Longueur > 50 refusée (`validateName`).
+        let mut state = AnvilState::new();
+        state.set_left(AnvilItem::new(item("diamond_sword", 1)));
+        let long = "a".repeat(MAX_NAME_LENGTH + 1);
+        state.set_name(Some(long));
+        assert_eq!(state.name, None);
+    }
+
+    #[test]
+    fn livre_enchanté_applique_ses_enchantements_avec_cout_divise() {
+        if !data() {
+            return;
+        }
+        let mut book = AnvilItem::new(item("enchanted_book", 1));
+        book = book.with_enchantment("sharpness", 2);
+        let mut state = AnvilState::new();
+        state.set_left_stack(item("diamond_sword", 1));
+        state.set_right(book);
+        let result = state.result().expect("livre appliqué à l'épée");
+        assert!(!result.repaired);
+        assert!(result.combined);
+        assert_eq!(result.item.enchantment_level("sharpness"), 2);
+        // COMMON 1, halved for book → max(1, 0) = 1 ; niveau 2 → coût 2.
+        assert_eq!(result.xp_cost, 2);
+
+        // Enchantement incompatible avec le type d'item → aucun résultat.
+        let mut book = AnvilItem::new(item("enchanted_book", 1));
+        book = book.with_enchantment("sharpness", 2);
+        let mut state = AnvilState::new();
+        state.set_left_stack(item("diamond_chestplate", 1));
+        state.set_right(book);
+        assert!(state.result().is_none(), "sharpness refuse sur plastron");
+
+        // Rareté rare (anvil_cost 4) : halved → 2 par niveau pour un livre.
+        let mut book = AnvilItem::new(item("enchanted_book", 1));
+        book = book.with_enchantment("mending", 1);
+        let mut state = AnvilState::new();
+        state.set_left_stack(item("diamond_chestplate", 1));
+        state.set_right(book);
+        let result = state.result().expect("mending livre");
+        assert_eq!(result.item.enchantment_level("mending"), 1);
+        // mending est rare (anvil_cost 4) : livre → 2 × niveau 1 = 2.
+        assert_eq!(result.xp_cost, 2);
+    }
+
+    #[test]
+    fn livre_enchanté_incompatibilités_et_penalites() {
+        if !data() {
+            return;
+        }
+        // Épée sharpness 1 + livre fire_aspect (incompatible ? non) et
+        // sharpness 1 + livre smite (incompatible avec sharpness).
+        let mut left = AnvilItem::new(item("diamond_sword", 1)).with_enchantment("sharpness", 1);
+        let mut book = AnvilItem::new(item("enchanted_book", 1)).with_enchantment("smite", 1);
+        left = left.with_enchantment("unbreaking", 1);
+        book = book.with_enchantment("unbreaking", 1);
+        let mut state = AnvilState::new();
+        state.set_left(left);
+        state.set_right(book);
+        let result = state.result().expect("smite refusé mais unbreaking passe");
+        assert_eq!(result.item.enchantment_level("sharpness"), 1);
+        assert_eq!(result.item.enchantment_level("smite"), 0);
+        assert_eq!(result.item.enchantment_level("unbreaking"), 2);
+        // incompatibilité smite/sharpness : +1 ; unbreaking livre (anvil_cost
+        // 2/2=1) × niveau 2 = 2 → total 3.
+        assert_eq!(result.xp_cost, 3);
+
+        // Un livre dont tous les enchantements sont incompatibles : vide.
+        let left = AnvilItem::new(item("diamond_sword", 1)).with_enchantment("sharpness", 1);
+        let book = AnvilItem::new(item("enchanted_book", 1)).with_enchantment("smite", 1);
+        let mut state = AnvilState::new();
+        state.set_left(left);
+        state.set_right(book);
+        assert!(state.result().is_none());
+    }
+
+    #[test]
+    fn take_laisse_les_materiaux_non_consumes_et_preserve_les_champs_meta() {
+        if !data() {
+            return;
+        }
+        // 400 dégâts → 2 diamants nécessaires sur une pile de 5 : il en reste 3.
+        let mut state = AnvilState::new();
+        let mut left = AnvilItem::new(damaged("diamond_sword", 400));
+        left.meta.display_color = Some(0x123456);
+        state.set_left(left);
+        state.set_right_stack(item("diamond", 5));
+        let result = state.result().expect("réparation").clone();
+        assert_eq!(result.repair_item_count, 2);
+        let mut levels = 10;
+        state.take(&mut levels).expect("prise");
+        assert_eq!(levels, 8);
+        assert!(state.left.is_none());
+        assert_eq!(state.right.as_ref().unwrap().stack.count, 3);
+        let out = result.item;
+        assert_eq!(
+            out.meta().display_color,
+            Some(0x123456),
+            "les champs ItemMeta hors nom/enchantements sont préservés"
+        );
+
+        // Après prise avec un livre : l'emplacement de droite est vidé.
+        let mut state = AnvilState::new();
+        state.set_left_stack(item("diamond_sword", 1));
+        let mut book = AnvilItem::new(item("enchanted_book", 1));
+        book = book.with_enchantment("sharpness", 1);
+        state.set_right(book);
+        let mut levels = 10;
+        let result = state.take(&mut levels).expect("livre");
+        assert!(state.right.is_none());
+        assert_eq!(result.repair_item_count, 0);
     }
 
     #[test]

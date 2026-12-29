@@ -69,7 +69,7 @@ pub use datapack::{
     PackError, PackIssue, PackMeta, PackSource, PACK_FORMAT_1_20_1,
 };
 pub use enchant::{
-    all_enchantments, can_enchant, enchantment, enchantment_power, get_max_cost, get_min_cost,
+    all_enchantments, are_compatible, can_enchant, enchantment, enchantment_power, get_max_cost, get_min_cost,
     max_level, min_cost, Enchantment, ENCHANTMENTS_PATH,
 };
 pub use food_effects::{clears_effects, food_effects, FoodEffect};
