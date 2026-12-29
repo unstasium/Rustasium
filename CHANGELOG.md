@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Gameplay/UI : interactions et montabilité des wagonnets fidèles
+- **`app/mobs.rs` / `app/gameplay.rs`** : `board_nearest_vehicle` ne monte plus
+  que les wagonnets `Rideable` (les wagonnets coffre/entonnoir/fourneau/TNT/
+  générateur/bloc de commande ne se montent pas, comme
+  `Minecart.interact`/`AbstractMinecart.interact` 1.20.1) ; nouveau
+  `interact_nearest_container_minecart` (`AbstractMinecartContainer.interact`/
+  `MinecartChest.interact`) qui ouvre directement `ChestMenu` (27 slots) ou
+  `HopperMenu` (5 slots) sans monter, avec `GameEvent.CONTAINER_OPEN` pour le
+  wagonnet-coffre ; nouveau `interact_nearest_command_block_minecart`
+  (`BaseCommandBlock.usedBy`, créatif/op) qui ouvre
+  `MinecartCommandBlockEditScreen` (sinon PASS).
+- **`app/containers.rs` / `ui/screens/command_block.rs`** :
+  `open_minecart_container` extrait du menu de monture, nouvel éditeur de
+  wagonnet (`open_minecart_editor` : `getPreviousY() = 150`, sans boutons de
+  mode/conditional/autoexec) dont `Done` applique commande + `TrackOutput` au
+  `BaseCommandBlock` du wagonnet (reset `successCount`, effacement de
+  `LastOutput` si décoché).
+- **Tests** : `minecart_interactions_menu_edition_et_montabilite_fideles`
+  (menu coffre/entonnoir via clic droit, pas de montée, éditeur créatif
+  seulement, types non montables) ; suites `app::mobs::tests` ciblées.
+
 ### Commandes : `/data entity` sur les mobs vivants
 - **`command/commands.rs`** : `data_entity_access` résout un sélecteur unique
   (`EntityArgument.getEntity` : joueur ou mob vivant) ; `mob_data_nbt` expose
@@ -18,7 +39,6 @@
   (lecture complète, `if data`, merge/modify/remove, source storage, refus
   joueur, sélecteur multiple, tellraw nbt mob) ; suites `data_` (46 verts) et
   `tellraw` (1 vert).
-
 
 ### Gameplay/audio : usure et sons d'enclume fidèles (`AnvilMenu.onTake` / `AnvilBlock.damage`)
 - **`container/anvil.rs`** : constantes/transitions Vanilla

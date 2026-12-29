@@ -140,59 +140,102 @@ impl App {
                 true
             }
             crate::world::vehicle::VehicleRef::Minecart(i) => {
-                let kind = match self.worlds.minecarts.get(i).map(|cart| cart.kind) {
-                    Some(crate::world::vehicle::MinecartKind::Chest) => ContainerKind::Chest,
-                    // `MinecartHopper` ouvre `HopperMenu` (5 slots, hopper.png).
-                    Some(crate::world::vehicle::MinecartKind::Hopper) => ContainerKind::Hopper,
-                    // `MinecartFurnace` n'a **aucun menu** en 1.20.1 : le
-                    // carburant s'ajoute par interaction, pas par un écran.
-                    _ => return false,
-                };
-                let player_luck = self.player_luck();
-                let (slots, unpacked_loot_table) = {
-                    let mut rng = self.rng;
-                    let Some(cart) = self.worlds.minecarts.get_mut(i) else {
-                        return false;
-                    };
-                    // `AbstractMinecartContainer.createMenu` →
-                    // `ContainerEntity.unpackChestVehicleLootTable` : la table
-                    // de butin du wagonnet de mineshaft est tirée à la première
-                    // ouverture.
-                    let loot_table = cart.loot_table.clone();
-                    let unpacked = cart.unpack_loot_with_luck(player_luck, &mut rng);
-                    self.rng = rng;
-                    (cart.inventory.clone(), if unpacked { loot_table } else { None })
-                };
-                if let Some(table) = unpacked_loot_table {
-                    self.advancement_container_loot(&table);
-                }
-                if self.container.is_some() {
-                    self.close_container();
-                }
-                let mut c = Container::new(kind);
-                match kind {
-                    ContainerKind::Chest => {
-                        c.chest = ChestState::single();
-                        for (dst, src) in c.chest.slots.iter_mut().zip(slots) {
-                            *dst = src;
-                        }
-                    }
-                    ContainerKind::Hopper => {
-                        for (dst, src) in c.hopper.slots.iter_mut().zip(slots) {
-                            *dst = src;
-                        }
-                    }
-                    _ => {}
-                }
-                c.minecart_entity = Some(i);
-                c.refresh();
-                self.install_container(c);
-                self.inventory.open = true;
-                self.game_state = GameState::Furnace;
-                self.release_mouse();
-                true
+                self.open_minecart_container(i)
             }
         }
+    }
+
+    /// Ouvre le conteneur d'un wagonnet (`MinecartChest` → `ChestMenu` 27 slots,
+    /// `MinecartHopper` → `HopperMenu` 5 slots) que le joueur soit monté
+    /// (`openMountedInventory`) ou non (`AbstractMinecartContainer.interact`).
+    /// Retourne `false` pour les autres types de wagonnets.
+    pub fn open_minecart_container(&mut self, i: usize) -> bool {
+        let kind = match self.worlds.minecarts.get(i).map(|cart| cart.kind) {
+            Some(crate::world::vehicle::MinecartKind::Chest) => ContainerKind::Chest,
+            // `MinecartHopper` ouvre `HopperMenu` (5 slots, hopper.png).
+            Some(crate::world::vehicle::MinecartKind::Hopper) => ContainerKind::Hopper,
+            // `MinecartFurnace` n'a **aucun menu** en 1.20.1 : le
+            // carburant s'ajoute par interaction, pas par un écran.
+            _ => return false,
+        };
+        let player_luck = self.player_luck();
+        let (slots, unpacked_loot_table) = {
+            let mut rng = self.rng;
+            let Some(cart) = self.worlds.minecarts.get_mut(i) else {
+                return false;
+            };
+            // `AbstractMinecartContainer.createMenu` →
+            // `ContainerEntity.unpackChestVehicleLootTable` : la table
+            // de butin du wagonnet de mineshaft est tirée à la première
+            // ouverture.
+            let loot_table = cart.loot_table.clone();
+            let unpacked = cart.unpack_loot_with_luck(player_luck, &mut rng);
+            self.rng = rng;
+            (cart.inventory.clone(), if unpacked { loot_table } else { None })
+        };
+        if let Some(table) = unpacked_loot_table {
+            self.advancement_container_loot(&table);
+        }
+        if self.container.is_some() {
+            self.close_container();
+        }
+        let mut c = Container::new(kind);
+        match kind {
+            ContainerKind::Chest => {
+                c.chest = ChestState::single();
+                for (dst, src) in c.chest.slots.iter_mut().zip(slots) {
+                    *dst = src;
+                }
+            }
+            ContainerKind::Hopper => {
+                for (dst, src) in c.hopper.slots.iter_mut().zip(slots) {
+                    *dst = src;
+                }
+            }
+            _ => {}
+        }
+        c.minecart_entity = Some(i);
+        c.refresh();
+        self.install_container(c);
+        self.inventory.open = true;
+        self.game_state = GameState::Furnace;
+        self.release_mouse();
+        true
+    }
+
+    /// Ouvre l'écran d'édition du wagonnet de bloc de commande
+    /// (`BaseCommandBlock.usedBy` → `MinecartCommandBlockEditScreen`) ; le
+    /// wagonnet reste dans `WorldsUi::minecarts` (index stable), l'écran porte
+    /// l'index pour appliquer commande/`TrackOutput` à `Done`.
+    pub fn open_minecart_command_block_editor(&mut self, index: usize) -> bool {
+        let Some(cart) = self.worlds.minecarts.get(index) else {
+            return false;
+        };
+        if cart.kind != crate::world::vehicle::MinecartKind::CommandBlock {
+            return false;
+        }
+        let Some(data) = cart.command_block.as_ref() else {
+            return false;
+        };
+        let edit = crate::world::command_block::CommandBlockEdit {
+            command: data.command.clone(),
+            track_output: data.track_output,
+            mode: data.mode,
+            conditional: data.conditional,
+            autoexec: data.is_always_active(),
+        };
+        let last_output = data.last_output.clone();
+        if self.container.is_some() {
+            self.close_container();
+        }
+        crate::ui::screens::command_block::open_minecart_editor(index, edit, last_output);
+        let mut c = Container::new(ContainerKind::Hopper);
+        c.refresh();
+        self.install_container(c);
+        self.inventory.open = true;
+        self.game_state = GameState::Furnace;
+        self.release_mouse();
+        true
     }
 
     /// Installe une fenêtre ouverte en lui transmettant le mode créatif du
@@ -825,13 +868,26 @@ impl App {
         event: crate::world::game_event::GameEvent,
         pos: Pos,
     ) {
+        self.emit_container_game_event_at(
+            event,
+            [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5],
+        );
+    }
+
+    /// Variante position monde arbitraire (wagonnet-coffre :
+    /// `MinecartChest.interact` → `this.gameEvent(GameEvent.CONTAINER_OPEN, player)`).
+    pub(crate) fn emit_container_game_event_at(
+        &mut self,
+        event: crate::world::game_event::GameEvent,
+        pos: [f64; 3],
+    ) {
         let Ok(mut world) = self.world.lock() else {
             return;
         };
         crate::world::game_event::emit(
             &mut world,
             event,
-            [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5],
+            pos,
             crate::world::game_event::GameEventContext::new(false, None),
         );
     }
@@ -2035,6 +2091,27 @@ impl App {
                     return;
                 };
                 let edit = editor.edit();
+                if let Some(index) = editor.minecart {
+                    // `MinecartCommandBlockEditScreen.populateAndSendPacket` →
+                    // `ServerboundSetCommandMinecartPacket` : seule la commande
+                    // et `TrackOutput` sont modifiables sur un wagonnet (pas de
+                    // mode/conditional/autoexec).
+                    if let Some(data) = self
+                        .worlds
+                        .minecarts
+                        .get_mut(index)
+                        .and_then(|cart| cart.command_block.as_mut())
+                    {
+                        data.command = edit.command;
+                        data.success_count = 0;
+                        data.track_output = edit.track_output;
+                        if !edit.track_output {
+                            data.last_output = None;
+                        }
+                    }
+                    self.close_container();
+                    return;
+                }
                 if let Ok(mut world) = self.world.lock() {
                     // `handleSetCommandBlock` : nouvelle variante de bloc si le
                     // mode change (`setBlock(..., 2)`), puis mise à jour du

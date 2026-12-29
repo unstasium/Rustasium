@@ -53,9 +53,11 @@
 //     en file dans `World::pending_commands` (`CommandSource::
 //     MinecartCommandBlock(id)`), et le retour met à jour `successCount`,
 //     `lastSuccess`, `executions` et `lastOutput` du wagonnet ;
-//   · Écarts documentés : l'écran d'édition du wagonnet de bloc de commande
-//     (`MinecartCommandBlock.interact` → `openMinecartCommandBlock`) n'est pas
-//     câblé côté UI ; `SpawnData`/les entités NBT personnalisées au-delà de
+//   · `MinecartCommandBlock.interact` → `BaseCommandBlock.usedBy` : clic droit
+//     en créatif/op ouvre `MinecartCommandBlockEditScreen` (`app::mobs::
+//     interact_nearest_command_block_minecart` →
+//     `App::open_minecart_command_block_editor`), commande + `TrackOutput`
+//     seulement ; `SpawnData`/les entités NBT personnalisées au-delà de
 //     l'id sont approchées par `MobKind` (comme les blocs `mob_spawner`) ; le
 //     wagonnet-générateur n'a pas la rotation cliente d'entité affichée du
 //     `SpawnerRenderer` (le bloc `spawner` de display est rendu par

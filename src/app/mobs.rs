@@ -8822,6 +8822,76 @@ impl App {
         true
     }
 
+    /// `AbstractMinecartContainer.interact` / `MinecartChest.interact` :
+    /// clic droit près d'un wagonnet de stockage ou à entonnoir (≤ 3 blocs)
+    /// ouvre directement son menu sans faire monter le joueur. Le
+    /// wagonnet-coffre émet `GameEvent.CONTAINER_OPEN`.
+    pub fn interact_nearest_container_minecart(&mut self) -> bool {
+        let Some(player) = self.player else {
+            return false;
+        };
+        let p = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let mut best: Option<(usize, f32)> = None;
+        for (i, cart) in self.worlds.minecarts.iter().enumerate() {
+            if !matches!(
+                cart.kind,
+                crate::world::vehicle::MinecartKind::Chest
+                    | crate::world::vehicle::MinecartKind::Hopper
+            ) {
+                continue;
+            }
+            let d2 = (cart.position - p).magnitude2();
+            if d2 <= 3.0 * 3.0 && best.map_or(true, |(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
+        let Some((index, _)) = best else {
+            return false;
+        };
+        let (kind, position) = {
+            let cart = &self.worlds.minecarts[index];
+            (cart.kind, cart.position)
+        };
+        if !self.open_minecart_container(index) {
+            return false;
+        }
+        if kind == crate::world::vehicle::MinecartKind::Chest {
+            self.emit_container_game_event_at(
+                crate::world::game_event::GameEvent::ContainerOpen,
+                [position.x as f64, position.y as f64, position.z as f64],
+            );
+        }
+        true
+    }
+
+    /// `MinecartCommandBlock.interact` → `BaseCommandBlock.usedBy` : clic
+    /// droit près d'un wagonnet de bloc de commande (≤ 3 blocs) ouvre
+    /// `MinecartCommandBlockEditScreen` si le joueur peut éditer les blocs de
+    /// game master (créatif/op), sinon PASS (`false`).
+    pub fn interact_nearest_command_block_minecart(&mut self) -> bool {
+        if !self.game_mode.is_creative_like() {
+            return false;
+        }
+        let Some(player) = self.player else {
+            return false;
+        };
+        let p = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let mut best: Option<(usize, f32)> = None;
+        for (i, cart) in self.worlds.minecarts.iter().enumerate() {
+            if cart.kind != crate::world::vehicle::MinecartKind::CommandBlock {
+                continue;
+            }
+            let d2 = (cart.position - p).magnitude2();
+            if d2 <= 3.0 * 3.0 && best.map_or(true, |(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
+        let Some((index, _)) = best else {
+            return false;
+        };
+        self.open_minecart_command_block_editor(index)
+    }
+
     pub fn board_nearest_vehicle(&mut self) -> bool {
         if self.player.is_some_and(|p| p.riding.is_some()) {
             return false;
@@ -8842,8 +8912,11 @@ impl App {
             }
         }
         for (i, minecart) in self.worlds.minecarts.iter().enumerate() {
+            // Seul `Minecart` (`Rideable`) se monte (`Minecart.interact`) :
+            // coffre/entonnoir ouvrent leur menu, fourneau/commande/TNT/spawner
+            // ne délèguent pas à `startRiding`.
             if minecart.passenger_count() >= 1
-                || minecart.kind == crate::world::vehicle::MinecartKind::Furnace
+                || minecart.kind != crate::world::vehicle::MinecartKind::Rideable
             {
                 continue;
             }
@@ -14195,6 +14268,98 @@ mod tests {
         app.player.as_mut().unwrap().position.x = p.x;
         assert!(!app.board_nearest_vehicle());
         assert!(app.player.unwrap().riding.is_none());
+    }
+
+    /// Clic droit sur les wagonnets : `MinecartChest`/`MinecartHopper` ouvrent
+    /// leur menu sans monter le joueur, `MinecartCommandBlock` ouvre l'écran
+    /// d'édition en créatif (`MinecartCommandBlockEditScreen` : commande +
+    /// `TrackOutput` seulement), et seuls les wagonnets `Rideable` se montent.
+    #[test]
+    fn minecart_interactions_menu_edition_et_montabilite_fideles() {
+        use crate::world::vehicle::{Minecart, MinecartKind, VehicleRef};
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let pos = Vector3::new(p.x + 1.5, p.y, p.z);
+
+        // `MinecartChest.interact` : menu 27 slots, pas de montée.
+        app.worlds.minecarts.push(Minecart::new(MinecartKind::Chest, pos));
+        app.worlds.minecarts[0].inventory[4] = ItemStack::new(1, 6);
+        assert!(app.interact_nearest_container_minecart());
+        assert_eq!(app.game_state, crate::GameState::Furnace);
+        {
+            let c = app.container.as_ref().expect("menu de wagonnet-coffre");
+            assert_eq!(c.kind, crate::container::ContainerKind::Chest);
+            assert_eq!(c.minecart_entity, Some(0));
+            assert_eq!(c.container_slots(), 27);
+            assert_eq!(
+                c.slot_stack(crate::container::SlotRef::Chest(4), &app.inventory).count,
+                6
+            );
+        }
+        assert!(app.player.as_ref().unwrap().riding.is_none());
+        // Le wagonnet-coffre ne se monte pas (`AbstractMinecartContainer.interact`).
+        assert!(!app.board_nearest_vehicle());
+        app.close_container();
+
+        // `interact_nearest_furnace_minecart` pour le fourneau (inchangé) ;
+        // `MinecartHopper` ouvre `HopperMenu` (5 slots).
+        app.worlds.minecarts[0] = Minecart::new(MinecartKind::Hopper, pos);
+        app.worlds.minecarts[0].inventory[1] = ItemStack::new(2, 3);
+        assert!(app.try_use_item(), "clic droit → conteneur entonnoir");
+        {
+            let c = app.container.as_ref().expect("menu d'entonnoir");
+            assert_eq!(c.kind, crate::container::ContainerKind::Hopper);
+            assert_eq!(c.container_slots(), 5);
+            assert_eq!(
+                c.slot_stack(crate::container::SlotRef::Hopper(1), &app.inventory).count,
+                3
+            );
+        }
+        assert!(app.player.as_ref().unwrap().riding.is_none());
+        app.close_container();
+
+        // Wagonnet de bloc de commande : PASS hors créatif, écran＋édition en créatif.
+        app.worlds.minecarts[0] = Minecart::new(MinecartKind::CommandBlock, pos);
+        app.game_mode = crate::command::types::GameMode::Survival;
+        assert!(!app.interact_nearest_command_block_minecart());
+        assert!(!crate::ui::screens::command_block::editor_open());
+        app.game_mode = crate::command::types::GameMode::Creative;
+        assert!(app.try_use_item());
+        assert!(crate::ui::screens::command_block::editor_open());
+        assert_eq!(
+            crate::ui::screens::command_block::with_editor(|e| e.minecart),
+            Some(Some(0))
+        );
+        // Les boutons de mode ne dévient pas la commande du wagonnet.
+        assert!(crate::ui::screens::command_block::text("say minecart"));
+        app.confirm_command_block_editor();
+        assert!(!crate::ui::screens::command_block::editor_open());
+        let data = app.worlds.minecarts[0]
+            .command_block
+            .as_ref()
+            .expect("BaseCommandBlock du wagonnet");
+        assert_eq!(data.command, "say minecart");
+        assert_eq!(data.success_count, 0);
+        app.close_container();
+
+        // Seuls les wagonnets `Rideable` se montent ; TNT/spawner/commande non.
+        for kind in [
+            MinecartKind::Tnt,
+            MinecartKind::Spawner,
+            MinecartKind::CommandBlock,
+            MinecartKind::Chest,
+            MinecartKind::Hopper,
+        ] {
+            app.worlds.minecarts[0] = Minecart::new(kind, pos);
+            assert!(!app.board_nearest_vehicle(), "{kind:?} non montable");
+            assert!(app.player.as_ref().unwrap().riding.is_none());
+        }
+        app.worlds.minecarts[0] = Minecart::new(MinecartKind::Rideable, pos);
+        assert!(app.board_nearest_vehicle());
+        assert_eq!(
+            app.player.as_ref().unwrap().riding,
+            Some(VehicleRef::Minecart(0))
+        );
     }
 
     /// `MinecartCommandBlock` : sur rail activateur alimenté, la commande

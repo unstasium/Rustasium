@@ -8723,8 +8723,18 @@ impl App {
         if self.interact_nearest_furnace_minecart() {
             return true;
         }
-        // Véhicules : un clic droit près d'un bateau/wagonnet libre fait monter
-        // le joueur (id local `0`), comme `Entity.interact` Vanilla.
+        // Wagonnet de bloc de commande : `BaseCommandBlock.usedBy` (créatif/op)
+        // ouvre l'écran d'édition, sinon PASS vers la suite des interactions.
+        if self.interact_nearest_command_block_minecart() {
+            return true;
+        }
+        // Wagonnets de stockage / entonnoir : clic droit ouvre leur menu
+        // (`AbstractMinecartContainer.interact`) sans monter.
+        if self.interact_nearest_container_minecart() {
+            return true;
+        }
+        // Véhicules : un clic droit près d'un bateau/wagonnet vide/cheval sellé
+        // libre fait monter le joueur (id local `0`), comme `Entity.interact`.
         if self.board_nearest_vehicle() {
             return true;
         }

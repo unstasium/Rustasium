@@ -45,7 +45,10 @@
 //     mobile/selection/suppression) ;
 //   · l'ouverture de l'écran depuis `CommandBlock.use` (clic droit en
 //     créatif/op) est câblée dans `app/gameplay.rs::use_block`
-//     (`open_command_block_editor_with_world`).
+//     (`open_command_block_editor_with_world`) ; `MinecartCommandBlock.interact`
+//     ouvre la variante `MinecartCommandBlockEditScreen` (`open_minecart_editor`,
+//     `getPreviousY() = 150`, sans boutons de mode, application à
+//     `WorldsUi::minecarts` à `Done`).
 
 use std::cell::RefCell;
 
@@ -69,6 +72,10 @@ pub const VANILLA_MODES: [CommandBlockMode; 3] = [
 #[derive(Debug, Clone)]
 pub struct CommandBlockEditor {
     pub pos: Pos,
+    /// `Some(index)` pour un wagonnet de bloc de commande
+    /// (`MinecartCommandBlockEditScreen`) : pas de boutons mode/conditional/
+    /// autoexec, `previousEdit` à y = 150, application à `WorldsUi::minecarts`.
+    pub minecart: Option<usize>,
     pub command: String,
     pub track_output: bool,
     pub mode: CommandBlockMode,
@@ -84,6 +91,7 @@ impl CommandBlockEditor {
     fn new(pos: Pos, edit: CommandBlockEdit, last_output: Option<String>) -> Self {
         let mut editor = Self {
             pos,
+            minecart: None,
             command: edit.command,
             track_output: edit.track_output,
             mode: edit.mode,
@@ -177,6 +185,16 @@ pub fn open_editor(pos: Pos, edit: CommandBlockEdit, last_output: Option<String>
     EDITOR.with(|slot| *slot.borrow_mut() = Some(CommandBlockEditor::new(pos, edit, last_output)));
 }
 
+/// Ouvre l'écran pour le wagonnet de bloc de commande `index`
+/// (`MinecartCommandBlock.interact` → `MinecartCommandBlockEditScreen`).
+pub fn open_minecart_editor(index: usize, edit: CommandBlockEdit, last_output: Option<String>) {
+    EDITOR.with(|slot| {
+        let mut editor = CommandBlockEditor::new((0, 0, 0), edit, last_output);
+        editor.minecart = Some(index);
+        *slot.borrow_mut() = Some(editor);
+    });
+}
+
 /// L'éditeur est-il ouvert ?
 pub fn editor_open() -> bool {
     EDITOR.with(|slot| slot.borrow().is_some())
@@ -227,24 +245,37 @@ pub struct CommandBlockLayout {
 /// `AbstractCommandBlockEditScreen.init/render` + `CommandBlockEditScreen.
 /// init` : positions exactes en unités GUI, multipliées par `scale`.
 pub fn layout(sw: f32, sh: f32, scale: f32, previous_visible: bool) -> CommandBlockLayout {
+    layout_for(false, sw, sh, scale, previous_visible)
+}
+
+/// Variante `MinecartCommandBlockEditScreen` (`minecart = true` :
+/// `getPreviousY()` = 150, pas de boutons de mode).
+pub fn layout_for(
+    minecart: bool,
+    sw: f32,
+    sh: f32,
+    scale: f32,
+    previous_visible: bool,
+) -> CommandBlockLayout {
     let w = sw / scale;
     let h = sh / scale;
     let cx = w / 2.0;
     let r = |x: f32, y: f32, ww: f32, hh: f32| [x * scale, y * scale, ww * scale, hh * scale];
     let p = |x: f32, y: f32| [x * scale, y * scale];
+    let previous_y = if minecart { 150.0 } else { 135.0 };
     // `int i = 75; if (!previousEdit.getValue().isEmpty()) i += 5*9 + 1 +
-    //  getPreviousY() - 135;` — `getPreviousY()` vaut 135 pour le bloc.
+    //  getPreviousY() - 135;`
     let mut i = 75.0f32;
     if previous_visible {
-        i += 5.0 * 9.0 + 1.0 + 135.0 - 135.0;
+        i += 5.0 * 9.0 + 1.0 + previous_y - 135.0;
     }
     CommandBlockLayout {
         title: p(cx, 20.0),
         command_label: p(cx - 150.0, 40.0),
         command_field: r(cx - 150.0, 50.0, 300.0, 20.0),
         previous_label: p(cx - 150.0, i + 4.0),
-        previous_field: r(cx - 150.0, 135.0, 276.0, 20.0),
-        output_button: r(cx + 150.0 - 20.0, 135.0, 20.0, 20.0),
+        previous_field: r(cx - 150.0, previous_y, 276.0, 20.0),
+        output_button: r(cx + 150.0 - 20.0, previous_y, 20.0, 20.0),
         done: r(cx - 4.0 - 150.0, h / 4.0 + 120.0 + 12.0, 150.0, 20.0),
         cancel: r(cx + 4.0, h / 4.0 + 120.0 + 12.0, 150.0, 20.0),
         mode_button: r(cx - 50.0 - 100.0 - 4.0, 165.0, 100.0, 20.0),
@@ -300,7 +331,13 @@ pub fn click_mod(
 ) -> CommandBlockAction {
     let hit = crate::ui::hit;
     with_editor_mut(|editor| {
-        let layout = layout(sw, sh, scale, editor.previous_visible());
+        let layout = layout_for(
+            editor.minecart.is_some(),
+            sw,
+            sh,
+            scale,
+            editor.previous_visible(),
+        );
         if hit(layout.done, mx, my) {
             return CommandBlockAction::Done;
         }
@@ -311,17 +348,19 @@ pub fn click_mod(
             editor.toggle_output();
             return CommandBlockAction::Consumed;
         }
-        if hit(layout.mode_button, mx, my) {
-            editor.cycle_mode(shift);
-            return CommandBlockAction::Consumed;
-        }
-        if hit(layout.conditional_button, mx, my) {
-            editor.toggle_conditional();
-            return CommandBlockAction::Consumed;
-        }
-        if hit(layout.autoexec_button, mx, my) {
-            editor.toggle_autoexec();
-            return CommandBlockAction::Consumed;
+        if editor.minecart.is_none() {
+            if hit(layout.mode_button, mx, my) {
+                editor.cycle_mode(shift);
+                return CommandBlockAction::Consumed;
+            }
+            if hit(layout.conditional_button, mx, my) {
+                editor.toggle_conditional();
+                return CommandBlockAction::Consumed;
+            }
+            if hit(layout.autoexec_button, mx, my) {
+                editor.toggle_autoexec();
+                return CommandBlockAction::Consumed;
+            }
         }
         // Clic dans le champ de commande : il reste le champ focalisé
         // (`setInitialFocus(commandEdit)` ; seul champ éditable).
@@ -378,13 +417,22 @@ pub fn draw(gui: &mut GuiRenderer, scale: f32, mouse: (f32, f32)) {
             editor.autoexec,
             editor.previous_output.clone(),
             editor.previous_visible(),
+            editor.minecart,
         )
     }) else {
         return;
     };
-    let (command, track_output, mode, conditional, autoexec, previous, previous_visible) =
-        snapshot;
-    let layout = layout(sw, sh, scale, previous_visible);
+    let (
+        command,
+        track_output,
+        mode,
+        conditional,
+        autoexec,
+        previous,
+        previous_visible,
+        minecart,
+    ) = snapshot;
+    let layout = layout_for(minecart.is_some(), sw, sh, scale, previous_visible);
 
     // Titre centré (`drawCenteredString(font, SET_COMMAND_LABEL, width/2, 20,
     // 16777215)`).
@@ -453,13 +501,15 @@ pub fn draw(gui: &mut GuiRenderer, scale: f32, mouse: (f32, f32)) {
         layout.output_button,
         output_label(track_output),
     );
-    draw_btn(gui, layout.mode_button, &mode_label(mode));
-    draw_btn(
-        gui,
-        layout.conditional_button,
-        &conditional_label(conditional),
-    );
-    draw_btn(gui, layout.autoexec_button, &autoexec_label(autoexec));
+    if minecart.is_none() {
+        draw_btn(gui, layout.mode_button, &mode_label(mode));
+        draw_btn(
+            gui,
+            layout.conditional_button,
+            &conditional_label(conditional),
+        );
+        draw_btn(gui, layout.autoexec_button, &autoexec_label(autoexec));
+    }
 }
 
 #[cfg(test)]
