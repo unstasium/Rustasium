@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur LOD : extraction asynchrone des colonnes de chunks chargés
+- **`world/lod_worker.rs`** : `LodJob` porte une source `LodJobSource`
+  (`Worldgen` ou `Loaded(Arc<Mutex<Chunk>>)`), les deux partageant la même
+  file priorisée et le même pool de workers ; `LodJobResult::loaded` distingue
+  le résultat. Un worker verrouille brièvement le chunk chargé et produit
+  `build_column_lod_for_dimension_seed` (même mesh que l'ancien calcul
+  synchrone). `World::build_lod_column` reste l'enveloppe synchrone.
+- **`render/lod_render.rs`** : le balayage des chunks chargés ne construit
+  plus les meshes sur le thread principal : il soumet des tâches
+  `Loaded` (priorité Chebyshev, plafond `DEFAULT_MAX_LOD_IN_FLIGHT`), suit
+  `pending_loaded`, annule/évince comme les tâches lointaines, valide
+  (chunk toujours chargé, révision et stride inchangés) puis téléverse au
+  budget `LOD_BUILDS_PER_FRAME` ; un résultat libère un créneau et relance
+  le balayage des candidats restants.
+- **Tests** :
+  `workers_produisent_le_meme_mesh_pour_un_chunk_charge` (worker vs
+  synchrone, `loaded == true`) ; suites `world::lod_worker` (7),
+  `render::lod_render` (8) et `world::lod::` (15) vertes.
+
+
 ### Correctif import Java : `CustomName` des wagonnets préservé
 - **`world/java_entity.rs`** : `minecart_entity_nbt` ne supprime plus
   `CustomName` sur les wagonnets non-`CommandBlock` : `CustomName` est un champ

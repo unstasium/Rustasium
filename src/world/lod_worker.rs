@@ -1,10 +1,11 @@
 // world/lod_worker.rs — Génération des colonnes LOD lointaines en arrière-plan.
 //
 // Le rendu LOD lointain (`render::lod_render`) échantillonnait le worldgen
-// (`build_worldgen_column_lod`) **sur le thread principal**, ce qui provoquait
-// des hoquets lors des déplacements rapides. Ce module déporte ce calcul sur
-// des workers std dédiés : le thread principal ne fait plus que soumettre des
-// tâches (clé, stride, révision, graine, dimension, priorité) et récupérer les
+// (`build_worldgen_column_lod`) et les chunks chargés (`build_column_lod_*`)
+// **sur le thread principal**, ce qui provoquait des hoquets lors des
+// déplacements rapides. Ce module déporte ces deux calculs sur des workers std
+// dédiés : le thread principal ne fait plus que soumettre des tâches (clé,
+// stride, révision, graine, dimension, priorité, source) et récupérer les
 // meshes prêts à téléverser.
 //
 // Chaque worker possède son cache worldgen thread-local
@@ -31,12 +32,19 @@
 //     tâche en cours s'arrête au prochain point de contrôle
 //     (`build_worldgen_column_lod_cancelled` /
 //     `column_base_heights_batched_cancelled`) et renvoie `None` ; son
-//     résultat reste filtré par `LodJobResult::matches` et `pending_distant`.
+//     résultat reste filtré par `LodJobResult::matches` et les tables
+//     `pending_distant` / `pending_loaded`.
+//
+// Deux sources de tâches (`LodJobSource`) partagent le même pool priorisé :
+//   · `Worldgen` : colonne lointaine sans chunk chargé, générée par le
+//     générateur thread-local du worker ;
+//   · `Loaded(Arc<Mutex<Chunk>>)` : colonne d'un chunk **chargé** au-delà de
+//     la zone pleine résolution ; le worker verrouille brièvement le chunk
+//     (même verrou que le mesher synchrone) et construit le même mesh
+//     `build_column_lod_for_dimension_seed` que l'ancien chemin synchrone.
+//     `World::build_lod_column` reste l'enveloppe synchrone équivalente.
 //
 // Écarts documentés (aucune invention) :
-//   · seules les colonnes **lointaines** (sans chunk chargé) sont déportées ;
-//     les colonnes de chunks chargés restent extraites sur le thread principal
-//     (`World::build_lod_column`), car elles nécessitent le verrou du chunk ;
 //   · le nombre de workers est fixe (`DEFAULT_LOD_WORKERS`) et ne s'adapte pas
 //     à la charge : le budget de constructions par frame et le plafond de
 //     tâches en vol bornent le travail ;
@@ -50,8 +58,11 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+use crate::world::chunk::Chunk;
 use crate::world::gen::dimension::Dimension;
-use crate::world::lod::{build_worldgen_column_lod_cancelled, LodMesh};
+use crate::world::lod::{
+    build_column_lod_for_dimension_seed, build_worldgen_column_lod_cancelled, LodMesh,
+};
 use crate::world::world::ChunkKey;
 
 /// Nombre de workers par défaut (reste modeste : le serveur a déjà les
@@ -61,8 +72,38 @@ pub const DEFAULT_LOD_WORKERS: usize = 2;
 /// Plafond par défaut de tâches simultanément en vol (soumises, non drainées).
 pub const DEFAULT_MAX_LOD_IN_FLIGHT: usize = 24;
 
-/// Tâche de génération d'une colonne LOD lointaine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Source du contenu d'une colonne LOD.
+#[derive(Clone)]
+pub enum LodJobSource {
+    /// Colonne lointaine sans chunk chargé : échantillonnage du worldgen.
+    Worldgen,
+    /// Colonne d'un chunk chargé : verrou court sur le chunk, puis extraction.
+    Loaded(Arc<Mutex<Chunk>>),
+}
+
+impl std::fmt::Debug for LodJobSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LodJobSource::Worldgen => f.write_str("Worldgen"),
+            LodJobSource::Loaded(_) => f.write_str("Loaded"),
+        }
+    }
+}
+
+impl PartialEq for LodJobSource {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (LodJobSource::Worldgen, LodJobSource::Worldgen) => true,
+            (LodJobSource::Loaded(a), LodJobSource::Loaded(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for LodJobSource {}
+
+/// Tâche de génération d'une colonne LOD (lointaine ou chargée).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LodJob {
     pub key: ChunkKey,
     pub stride: u8,
@@ -73,6 +114,8 @@ pub struct LodJob {
     /// Utilisée par le pool pour ordonner la file et évincer la pire tâche
     /// en attente ; n'affecte pas le calcul ni le résultat.
     pub priority: i64,
+    /// Origine des données de la colonne.
+    pub source: LodJobSource,
 }
 
 /// Résultat produit par un worker.
@@ -87,6 +130,8 @@ pub struct LodJobResult {
     pub revision: u64,
     pub seed: i64,
     pub dimension: Dimension,
+    /// Vrai si la colonne vient d'un chunk chargé (sinon du worldgen).
+    pub loaded: bool,
     pub mesh: Option<LodMesh>,
 }
 
@@ -111,7 +156,7 @@ impl LodJobResult {
 }
 
 /// Issue d'une soumission priorisée (`submit_prioritized`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubmitOutcome {
     /// Tâche acceptée dans la file.
     Accepted,
@@ -192,9 +237,14 @@ impl QueueState {
                 }
                 write += 1;
             } else {
-                out.push(self.jobs[read].job);
+                out.push(self.jobs[read].job.clone());
             }
         }
+        // Compactage en place : `swap` ramène les tâches conservées en tête
+        // sans déplacer les autres ; les tâches annulées sont clonées dans
+        // `out` (l'`Arc` d'un chunk chargé n'est qu'un incrément de compteur).
+        // (Le déplacement en place ci-dessus conserve l'ordre relatif de la
+        // file pour les ex æquo de priorité.)
         self.jobs.truncate(write);
     }
 
@@ -246,12 +296,13 @@ impl DistantLodWorkers {
                         loop {
                             if let Some(q) = guard.pop_next() {
                                 let cancel = Arc::new(AtomicBool::new(false));
+                                let job = q.job;
                                 guard.running.push(RunningJob {
                                     seq: q.seq,
-                                    job: q.job,
+                                    job: job.clone(),
                                     cancel: Arc::clone(&cancel),
                                 });
-                                break (q.seq, q.job, cancel);
+                                break (q.seq, job, cancel);
                             }
                             if guard.closed {
                                 return;
@@ -262,17 +313,36 @@ impl DistantLodWorkers {
                             };
                         }
                     };
+                    let loaded = matches!(&job.source, LodJobSource::Loaded(_));
                     let mesh = if cancel.load(Ordering::Relaxed) {
                         None
                     } else {
-                        build_worldgen_column_lod_cancelled(
-                            job.seed,
-                            job.dimension,
-                            job.key,
-                            job.stride,
-                            job.revision,
-                            &|| cancel.load(Ordering::Relaxed),
-                        )
+                        match &job.source {
+                            LodJobSource::Worldgen => build_worldgen_column_lod_cancelled(
+                                job.seed,
+                                job.dimension,
+                                job.key,
+                                job.stride,
+                                job.revision,
+                                &|| cancel.load(Ordering::Relaxed),
+                            ),
+                            LodJobSource::Loaded(chunk) => {
+                                if cancel.load(Ordering::Relaxed) {
+                                    None
+                                } else {
+                                    match chunk.lock() {
+                                        Ok(guard) => Some(build_column_lod_for_dimension_seed(
+                                            &guard,
+                                            job.stride,
+                                            job.revision,
+                                            job.dimension,
+                                            Some(job.seed),
+                                        )),
+                                        Err(_) => None,
+                                    }
+                                }
+                            }
+                        }
                     };
                     {
                         let (lock, _) = &*queue;
@@ -286,6 +356,7 @@ impl DistantLodWorkers {
                         revision: job.revision,
                         seed: job.seed,
                         dimension: job.dimension,
+                        loaded,
                         mesh,
                     };
                     if res_tx.send(result).is_err() {
@@ -573,6 +644,7 @@ mod tests {
             seed: 42,
             dimension: Dimension::Overworld,
             priority,
+            source: LodJobSource::Worldgen,
         }
     }
 
@@ -662,6 +734,7 @@ mod tests {
                 seed: 42,
                 dimension: Dimension::Overworld,
                 priority: 1,
+                source: LodJobSource::Worldgen,
             },
             LodJob {
                 key: (-2, 3),
@@ -670,6 +743,7 @@ mod tests {
                 seed: 42,
                 dimension: Dimension::Overworld,
                 priority: 5,
+                source: LodJobSource::Worldgen,
             },
             LodJob {
                 key: (0, 0),
@@ -678,10 +752,11 @@ mod tests {
                 seed: 7,
                 dimension: Dimension::Overworld,
                 priority: 0,
+                source: LodJobSource::Worldgen,
             },
         ];
-        for job in jobs {
-            assert!(pool.submit(job));
+        for job in &jobs {
+            assert!(pool.submit(job.clone()));
         }
         assert_eq!(pool.in_flight(), 3);
         let mut results = wait_for_results(&mut pool, jobs.len(), std::time::Duration::from_secs(60));
@@ -718,6 +793,51 @@ mod tests {
         }
     }
 
+    /// Une colonne de chunk **chargé** est extraite sur le worker à partir de
+    /// l'`Arc<Mutex<Chunk>>` fourni, avec le même mesh que le calcul synchrone
+    /// (`build_column_lod_for_dimension_seed`).
+    #[test]
+    fn workers_produisent_le_meme_mesh_pour_un_chunk_charge() {
+        data();
+        let mut chunk = crate::world::chunk::Chunk::new(3, -4);
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 0..96 {
+                    chunk.set_block(x, y, z, crate::world::chunk::BLOCK_STONE);
+                }
+            }
+        }
+        for x in 0..16 {
+            for z in 0..16 {
+                chunk.set_block(x, 96, z, crate::world::chunk::BLOCK_GRASS_BLOCK);
+            }
+        }
+        let chunk = Arc::new(Mutex::new(chunk));
+        let expected = build_column_lod_for_dimension_seed(
+            &chunk.lock().unwrap(),
+            4,
+            77,
+            Dimension::Overworld,
+            Some(42),
+        );
+        let mut pool = DistantLodWorkers::new(1);
+        let job = LodJob {
+            key: (3, -4),
+            stride: 4,
+            revision: 77,
+            seed: 42,
+            dimension: Dimension::Overworld,
+            priority: 0,
+            source: LodJobSource::Loaded(Arc::clone(&chunk)),
+        };
+        assert!(pool.submit(job));
+        let results = wait_for_results(&mut pool, 1, std::time::Duration::from_secs(30));
+        assert_eq!(results.len(), 1);
+        assert!(results[0].loaded, "résultat marqué chargé");
+        assert_eq!(results[0].mesh.as_ref(), Some(&expected));
+        assert_eq!(pool.in_flight(), 0);
+    }
+
     #[test]
     fn nether_lod_sous_le_toit_et_capacite_en_vol_bornee() {
         data();
@@ -729,8 +849,9 @@ mod tests {
             seed: 42,
             dimension: Dimension::Nether,
             priority: 0,
+            source: LodJobSource::Worldgen,
         };
-        assert!(pool.submit_if_capacity(job, 2));
+        assert!(pool.submit_if_capacity(job.clone(), 2));
         assert_eq!(pool.in_flight(), 1);
         let results = wait_for_results(&mut pool, 1, std::time::Duration::from_secs(60));
         assert_eq!(results.len(), 1);
@@ -839,6 +960,7 @@ mod tests {
             seed: 42,
             dimension: Dimension::Overworld,
             priority: 0,
+            source: LodJobSource::Worldgen,
         };
         assert!(pool.submit(job));
         // Attend que le worker ait commencé (tâche retirée de la file).
@@ -871,6 +993,7 @@ mod tests {
             seed: 42,
             dimension: Dimension::Overworld,
             priority: 0,
+            source: LodJobSource::Worldgen,
         };
         assert!(pool.submit(job));
         assert_eq!(pool.cancel_running(|_| true), 0);
@@ -916,6 +1039,7 @@ mod tests {
                 seed: 42,
                 dimension: Dimension::Overworld,
                 priority: 0,
+                source: LodJobSource::Worldgen,
             }));
         }
         let submit_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -948,6 +1072,7 @@ mod tests {
                 seed: 42,
                 dimension: Dimension::Overworld,
                 priority: i as i64,
+                source: LodJobSource::Worldgen,
             }));
         }
         // Aucun drain : `Drop` doit fermer la file puis joindre les threads

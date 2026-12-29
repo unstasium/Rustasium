@@ -32,9 +32,12 @@
 //   · le maillage LOD reste la coque de surface de `world::lod` (pas de
 //     grottes ni de teinte biome fine : palette de sol par biome pour les
 //     colonnes lointaines) ;
-//   · seules les colonnes **lointaines** sont déportées sur les workers ; les
-//     colonnes de chunks chargés sont extraites sur le thread principal
-//     (`World::build_lod_column`, verrou du chunk) ;
+//   · les colonnes **lointaines** (worldgen) et les colonnes de chunks
+//     **chargés** au-delà de la zone pleine résolution sont toutes deux
+//     construites sur les workers du pool partagé (source `LodJob::source`) ;
+//     le thread principal ne fait que soumettre, valider et téléverser les
+//     meshes prêts (le worker verrouille brièvement le chunk chargé, comme
+//     `World::build_lod_column`) ;
 //   · les tâches en file sont priorisées par distance de Chebyshev au centre
 //     (`distant_job_priority`), annulées/repriorisées quand le centre bouge et
 //     la pire tâche en file peut être évincée au profit d'une plus proche
@@ -53,7 +56,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::render::draw::{ArenaAlloc, ArenaAllocator, Frustum};
 use crate::world::lod::{LodMesh, LodSettings, LodStore, LodVertex};
 use crate::world::lod_worker::{
-    DistantLodWorkers, LodJob, LodJobResult, SubmitOutcome, DEFAULT_LOD_WORKERS,
+    DistantLodWorkers, LodJob, LodJobResult, LodJobSource, SubmitOutcome, DEFAULT_LOD_WORKERS,
     DEFAULT_MAX_LOD_IN_FLIGHT,
 };
 use crate::world::world::{ChunkKey, ChunkValueMap, World};
@@ -587,6 +590,8 @@ pub struct LodLayer {
     distant_workers: Option<DistantLodWorkers>,
     /// Tâches lointaines en vol : clé → `(stride, révision)`.
     pending_distant: ChunkValueMap<(u8, u64)>,
+    /// Tâches de colonnes chargées en vol : clé → `(stride, révision)`.
+    pending_loaded: ChunkValueMap<(u8, u64)>,
     /// Clés dont le mesh est prêt dans `store` et attend son téléversement.
     ready_distant: VecDeque<ChunkKey>,
     pub uploaded_columns: u64,
@@ -633,6 +638,7 @@ impl LodLayer {
             store: LodStore::default(),
             distant_workers: None,
             pending_distant: ChunkValueMap::default(),
+            pending_loaded: ChunkValueMap::default(),
             ready_distant: VecDeque::new(),
             uploaded_columns: 0,
             uploaded_bytes: 0,
@@ -764,6 +770,8 @@ impl LodLayer {
             self.arena = Some(LodArena::new(device));
         }
         let settings = effective_settings(self.settings, render_distance);
+        let seed = world.generator.seed();
+        let dimension = world.dimension;
         let center = (
             (camera_pos[0].floor() as i32).div_euclid(16),
             (camera_pos[2].floor() as i32).div_euclid(16),
@@ -853,32 +861,54 @@ impl LodLayer {
                 }
             }
             candidates.sort_unstable_by_key(|&(dist, key, _, _)| (dist, key));
-            let candidate_count = candidates.len();
-            let take = budget.min(candidate_count);
-            for &(_, key, stride, revision) in &candidates[..take] {
+            let mut remaining_candidates = false;
+            for &(_, key, stride, revision) in &candidates {
+                if self.pending_loaded.get(&key) == Some(&(stride, revision)) {
+                    continue; // déjà soumise au worker
+                }
                 if self.columns.len() >= MAX_LOD_COLUMNS && !self.columns.contains_key(&key) {
-                    self.loaded_scan_pending = true;
+                    remaining_candidates = true;
                     break;
                 }
-                let Some(mesh) = world.build_lod_column(key, stride, revision) else {
+                let Some(chunk) = world.chunks.get(&key).cloned() else {
                     continue;
                 };
-                let mut column = {
-                    let arena = self.arena.as_mut().expect("arène LOD initialisée");
-                    arena.upload(device, queue, key, mesh.revision, mesh.stride, &mesh)
+                let workers = self
+                    .distant_workers
+                    .get_or_insert_with(|| DistantLodWorkers::new(DEFAULT_LOD_WORKERS));
+                let job = LodJob {
+                    key,
+                    stride,
+                    revision,
+                    seed,
+                    dimension,
+                    priority: distant_job_priority(center, key),
+                    source: LodJobSource::Loaded(chunk),
                 };
-                column.distant = false;
-                if column.buffers.is_some() {
-                    self.uploaded_bytes += (mesh.vertices.len() * LOD_VERTEX_STRIDE
-                        + mesh.indices.len() * std::mem::size_of::<u32>())
-                        as u64;
-                    self.uploaded_columns += 1;
+                match workers.submit_prioritized(job, DEFAULT_MAX_LOD_IN_FLIGHT) {
+                    SubmitOutcome::Accepted => {
+                        self.pending_loaded.insert(key, (stride, revision));
+                    }
+                    SubmitOutcome::Replaced(old) => {
+                        match old.source {
+                            LodJobSource::Worldgen => {
+                                self.pending_distant.remove(&old.key);
+                            }
+                            LodJobSource::Loaded(_) => {
+                                self.pending_loaded.remove(&old.key);
+                            }
+                        }
+                        self.pending_loaded.insert(key, (stride, revision));
+                    }
+                    SubmitOutcome::Rejected => {
+                        // Pool saturé par des tâches en cours ou plus urgentes :
+                        // le candidat restera à soumettre après un drainage.
+                        remaining_candidates = true;
+                        break;
+                    }
                 }
-                self.insert_column(key, column);
-                self.order_dirty = true;
-                built += 1;
             }
-            if candidate_count > take {
+            if remaining_candidates {
                 self.loaded_scan_pending = true;
             }
             self.candidates_scratch = candidates;
@@ -887,8 +917,6 @@ impl LodLayer {
         // Colonnes lointaines : la génération worldgen est déportée sur les
         // workers (`world::lod_worker`) ; le thread principal ne fait que
         // soumettre les anneaux proches et téléverser les meshes prêts.
-        let seed = world.generator.seed();
-        let dimension = world.dimension;
         self.store.set_budget(settings.memory_budget_bytes);
         self.store.prune_outside(center, settings.max_radius);
         self.ready_distant
@@ -902,12 +930,23 @@ impl LodLayer {
         cancelled_jobs.clear();
         if let Some(workers) = self.distant_workers.as_mut() {
             let job_still_needed = |job: &LodJob| {
-                settings.enabled
-                    && job.seed == seed
-                    && job.dimension == dimension
-                    && job.revision == distant_revision(seed, dimension, job.stride)
-                    && settings.stride_for_key(center, job.key) == Some(job.stride)
-                    && !world.chunks.contains_key(&job.key)
+                if !settings.enabled
+                    || job.seed != seed
+                    || job.dimension != dimension
+                    || settings.stride_for_key(center, job.key) != Some(job.stride)
+                {
+                    return false;
+                }
+                match &job.source {
+                    LodJobSource::Worldgen => {
+                        job.revision == distant_revision(seed, dimension, job.stride)
+                            && !world.chunks.contains_key(&job.key)
+                    }
+                    LodJobSource::Loaded(_) => {
+                        world.chunks.contains_key(&job.key)
+                            && world.lod_column_revision(job.key) == job.revision
+                    }
+                }
             };
             workers.cancel_queued_into(job_still_needed, &mut cancelled_jobs);
             // Les tâches déjà calculées par un worker reçoivent le même
@@ -919,7 +958,14 @@ impl LodLayer {
             }
         }
         for job in cancelled_jobs.drain(..) {
-            self.pending_distant.remove(&job.key);
+            match job.source {
+                LodJobSource::Worldgen => {
+                    self.pending_distant.remove(&job.key);
+                }
+                LodJobSource::Loaded(_) => {
+                    self.pending_loaded.remove(&job.key);
+                }
+            }
         }
         self.cancelled_scratch = cancelled_jobs;
 
@@ -930,6 +976,56 @@ impl LodLayer {
             workers.drain_ready_into(DEFAULT_MAX_LOD_IN_FLIGHT, &mut drained);
         }
         for result in drained.drain(..) {
+            if result.loaded {
+                if self.pending_loaded.get(&result.key) == Some(&(result.stride, result.revision)) {
+                    self.pending_loaded.remove(&result.key);
+                }
+                // Une colonne vient d'être libérée côté pool : relancer le
+                // balayage des candidats chargés pour soumettre le suivant.
+                self.loaded_scan_pending = true;
+                if !settings.enabled {
+                    continue;
+                }
+                let Some(stride) = settings.stride_for_key(center, result.key) else {
+                    continue;
+                };
+                if stride != result.stride || result.seed != seed || result.dimension != dimension
+                {
+                    continue;
+                }
+                if !world.chunks.contains_key(&result.key) {
+                    continue; // chunk déchargé entre-temps
+                }
+                if world.lod_column_revision(result.key) != result.revision {
+                    continue; // chunk modifié entre-temps
+                }
+                if built >= budget {
+                    continue; // budget atteint : resoumis au prochain balayage
+                }
+                let Some(mesh) = result.mesh else {
+                    continue;
+                };
+                if self.columns.len() >= MAX_LOD_COLUMNS
+                    && !self.columns.contains_key(&result.key)
+                {
+                    continue;
+                }
+                let mut column = {
+                    let arena = self.arena.as_mut().expect("arène LOD initialisée");
+                    arena.upload(device, queue, result.key, result.revision, result.stride, &mesh)
+                };
+                column.distant = false;
+                if column.buffers.is_some() {
+                    self.uploaded_bytes += (mesh.vertices.len() * LOD_VERTEX_STRIDE
+                        + mesh.indices.len() * std::mem::size_of::<u32>())
+                        as u64;
+                    self.uploaded_columns += 1;
+                }
+                self.insert_column(result.key, column);
+                self.order_dirty = true;
+                built += 1;
+                continue;
+            }
             if self.pending_distant.get(&result.key) == Some(&(result.stride, result.revision)) {
                 self.pending_distant.remove(&result.key);
             }
@@ -1052,6 +1148,7 @@ impl LodLayer {
                         seed,
                         dimension,
                         priority: distant_job_priority(center, key),
+                        source: LodJobSource::Worldgen,
                     };
                     match workers.submit_prioritized(job, DEFAULT_MAX_LOD_IN_FLIGHT) {
                         SubmitOutcome::Accepted => {
