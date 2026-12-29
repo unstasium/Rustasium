@@ -131,10 +131,16 @@ use crate::world::vehicle::{
 /// (`AttributeModifier("Random spawn bonus", triangle(0, 0.11485),
 /// MULTIPLY_BASE)`, Mob.java:1031) n'est pas modélisé par les attributs de
 /// mob ; `Cat` ignore `CATS_SPAWN_AS_BLACK` (hutte de sorcière) et
-/// `FULL_MOON_SPAWNS` (`all_black` absent de `CatVariant`) ; `Llama`/
+/// `FULL_MOON_SPAWNS` (`all_black`) et `CATS_SPAWN_AS_BLACK` (hutte) sont
+/// désormais portés ; `Llama`/
 /// `AbstractHorse.randomizeAttributes` (attributs déjà tirés par `Mob::new`)
 /// et les tirages d'équipement des monstres ne sont pas rejoués.
-fn finalize_structure_mob(raw: &Tag, mob: &mut Mob, rng: &mut u32) {
+fn finalize_structure_mob(
+    raw: &Tag,
+    mob: &mut Mob,
+    rng: &mut u32,
+    in_swamp_hut: bool,
+) {
     use crate::render::entity::variants::{
         CatVariant, HorseColor, HorseMarking, SheepColor,
     };
@@ -167,8 +173,27 @@ fn finalize_structure_mob(raw: &Tag, mob: &mut Mob, rng: &mut u32) {
             mob.variants.sheep_color = Some(color);
         }
         MobKind::Cat => {
-            let idx = crate::entity::rand_int(rng, 10) as usize;
-            mob.variants.cat = Some(CatVariant::ALL[idx.min(9)]);
+            // `Cat.finalizeSpawn` : `CatVariantTags.DEFAULT_SPAWNS` (10 robes,
+            // `black` compris, hors `all_black`), puis `CATS_SPAWN_AS_BLACK`
+            // force `all_black` et `setPersistenceRequired()` en hutte.
+            const DEFAULT_CATS: [CatVariant; 10] = [
+                CatVariant::Tabby,
+                CatVariant::Black,
+                CatVariant::Red,
+                CatVariant::Siamese,
+                CatVariant::BritishShorthair,
+                CatVariant::Calico,
+                CatVariant::Persian,
+                CatVariant::Ragdoll,
+                CatVariant::White,
+                CatVariant::Jellie,
+            ];
+            let idx = crate::entity::rand_int(rng, DEFAULT_CATS.len() as u32) as usize;
+            mob.variants.cat = Some(DEFAULT_CATS[idx]);
+            if in_swamp_hut {
+                mob.variants.cat = Some(CatVariant::AllBlack);
+                mob.persistence_required = true;
+            }
         }
         _ => {}
     }
@@ -405,15 +430,16 @@ impl App {
                     );
                     let mut cat = Mob::new(MobKind::Cat, feet, &mut self.rng);
                     // `Cat.finalizeSpawn` : `FULL_MOON_SPAWNS` (all_black) si
-                    // `getMoonBrightness() > 0.9`, sinon `DEFAULT_SPAWNS` (9
-                    // robes hors noire) ; la hutte des marais force `all_black`
-                    // et `setPersistenceRequired()`.
+                    // `getMoonBrightness() > 0.9`, sinon `DEFAULT_SPAWNS` (10
+                    // robes, `black` compris, hors `all_black`) ; la hutte des
+                    // marais force `all_black` et `setPersistenceRequired()`.
                     let moon = crate::ui::hud::moon_brightness(self.world_time);
                     let variant = if moon > 0.9 {
-                        CatVariant::Black
+                        CatVariant::AllBlack
                     } else {
-                        const DEFAULT_CATS: [CatVariant; 9] = [
+                        const DEFAULT_CATS: [CatVariant; 10] = [
                             CatVariant::Tabby,
+                            CatVariant::Black,
                             CatVariant::Red,
                             CatVariant::Siamese,
                             CatVariant::BritishShorthair,
@@ -430,7 +456,7 @@ impl App {
                         DEFAULT_CATS[idx]
                     };
                     cat.variants.cat = Some(if c.in_swamp_hut {
-                        CatVariant::Black
+                        CatVariant::AllBlack
                     } else {
                         variant
                     });
@@ -2728,7 +2754,28 @@ impl App {
         // donnent un bébé (cooldown 60 s pour les parents).
         let babies_before = self.mobs.iter().filter(|m| m.baby).count();
         let mob_len_before = self.mobs.len();
-        breeding::resolve_breeding(&mut self.mobs, &mut rng);
+        {
+            // `Rabbit.getBreedOffspring` tire la variante du biome au bloc du
+            // parent initiateur (`getRandomRabbitVariant(level, blockPosition())`).
+            // Verrou monde non bloquant : en cas de contention, repli biome
+            // ordinaire (pas de neige/désert).
+            let world_arc = self.world.clone();
+            let world_guard = world_arc.try_lock().ok();
+            let mut biome_at = |pos: Vector3<f32>| -> &'static str {
+                world_guard
+                    .as_ref()
+                    .and_then(|w| {
+                        w.biome_id_at(
+                            pos.x.floor() as i32,
+                            pos.y.floor() as i32,
+                            pos.z.floor() as i32,
+                        )
+                    })
+                    .map(crate::world::gen::biome_key)
+                    .unwrap_or("")
+            };
+            breeding::resolve_breeding_with_biomes(&mut self.mobs, &mut rng, &mut biome_at);
+        }
         let babies_after = self.mobs.iter().filter(|m| m.baby).count();
         for _ in babies_before..babies_after {
             self.stat_animal_bred();
@@ -5485,12 +5532,27 @@ impl App {
     /// conservé. Retourne le nombre d'entités créées.
     pub fn spawn_pending_structure_entities(&mut self) -> usize {
         let world_arc = self.world.clone();
-        let (spawns, items, template_spawns) = match world_arc.lock() {
-            Ok(mut world) => (
-                world.drain_pending_structure_entity_spawns(),
-                world.drain_pending_structure_item_spawns(),
-                world.drain_pending_structure_template_spawns(),
-            ),
+        let (spawns, items, template_spawns, template_swamp_hut) = match world_arc.lock() {
+            Ok(mut world) => {
+                let template_spawns = world.drain_pending_structure_template_spawns();
+                let template_swamp_hut: Vec<bool> = template_spawns
+                    .iter()
+                    .map(|record| {
+                        crate::world::custom_spawners::is_in_swamp_hut(
+                            &world,
+                            record.pos.0.floor() as i32,
+                            record.pos.1.floor() as i32,
+                            record.pos.2.floor() as i32,
+                        )
+                    })
+                    .collect();
+                (
+                    world.drain_pending_structure_entity_spawns(),
+                    world.drain_pending_structure_item_spawns(),
+                    template_spawns,
+                    template_swamp_hut,
+                )
+            }
             Err(_) => return 0,
         };
         if spawns.is_empty() && items.is_empty() && template_spawns.is_empty() {
@@ -5569,7 +5631,7 @@ impl App {
         // villageois/animaux des villages, igloo, avant-poste, bastion ; et
         // wagonnets de butin des mineshafts (`MinecartChest`). Position exacte
         // et rotation déjà calculées côté worldgen (coordonnées monde moteur).
-        for record in template_spawns {
+        for (spawn_index, record) in template_spawns.into_iter().enumerate() {
             let position = Vector3::new(record.pos.0 as f32, record.pos.1 as f32, record.pos.2 as f32);
             let entity_id = record.id.strip_prefix("minecraft:").unwrap_or(&record.id);
             let raw = crate::world::block_entity::structure::gen_to_anvil(&record.nbt);
@@ -5694,7 +5756,11 @@ impl App {
             // est vrai (pièces jigsaw `SinglePoolElement`) : variantes
             // aléatoires `Horse`/`Sheep`/`Cat`, `Villager.assignProfessionWhenSpawned`.
             if record.finalize_spawn {
-                finalize_structure_mob(&raw, &mut mob, &mut rng);
+                let in_swamp_hut = template_swamp_hut
+                    .get(spawn_index)
+                    .copied()
+                    .unwrap_or(false);
+                finalize_structure_mob(&raw, &mut mob, &mut rng, in_swamp_hut);
             }
             if let Some(health) = raw.get("Health").and_then(tag_f32_value) {
                 mob.health = health.min(mob.max_health()).max(0.0);
@@ -17934,4 +18000,40 @@ mod tests {
         assert_eq!(frog.frog.as_ref().map(|f| f.variant), Some(FrogVariant::Warm));
     }
 
+
+
+    /// `Cat.finalizeSpawn` (templates jigsaw) : `DEFAULT_SPAWNS` (10 robes,
+    /// sans `all_black`) hors hutte, `CATS_SPAWN_AS_BLACK` force `all_black`
+    /// et `PersistenceRequired` dans une hutte de sorcière.
+    #[test]
+    fn chat_all_black_hutte_de_sorciere() {
+        use crate::render::entity::variants::CatVariant;
+        assert!(crate::minecraft_data::init(), "données requises");
+        let raw = Tag::Compound(vec![]);
+        let mut rng = 7u32;
+        let mut in_hut = Mob::new(
+            MobKind::Cat,
+            Vector3::new(0.5, 64.0, 0.5),
+            &mut rng,
+        );
+        in_hut.persistence_required = false;
+        finalize_structure_mob(&raw, &mut in_hut, &mut rng, true);
+        assert_eq!(in_hut.variants.cat, Some(CatVariant::AllBlack));
+        assert!(in_hut.persistence_required);
+        for seed in 1u32..=80 {
+            let mut rng = seed;
+            let mut cat = Mob::new(
+                MobKind::Cat,
+                Vector3::new(0.5, 64.0, 0.5),
+                &mut rng,
+            );
+            finalize_structure_mob(&raw, &mut cat, &mut rng, false);
+            assert!(cat.variants.cat.is_some());
+            assert_ne!(
+                cat.variants.cat,
+                Some(CatVariant::AllBlack),
+                "hors hutte : DEFAULT_SPAWNS n'inclut pas all_black"
+            );
+        }
+    }
 }

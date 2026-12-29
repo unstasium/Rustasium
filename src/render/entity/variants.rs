@@ -1,6 +1,6 @@
 // render/entity/variants.rs - Variantes de texture Vanilla 1.20.1.
 //
-// Une famille (`ModelKind`) ne suffit pas à choisir la texture : le chat a 10
+// Une famille (`ModelKind`) ne suffit pas à choisir la texture : le chat a 11
 // robes, le cheval 7 couleurs + 4 marques + 4 armures, le mouton 16 couleurs
 // (texture `sheep.png` teintée + couche `sheep_fur.png`), le perroquet 5
 // couleurs, le villageois une profession/un niveau, l'axolotl 5 couleurs, le
@@ -19,7 +19,7 @@ pub type Tint = [f32; 4];
 /// Couleur de teinte neutre (texture inchangée).
 pub const NO_TINT: Tint = [1.0, 1.0, 1.0, 1.0];
 
-/// Une robe de chat (`CatVariant` Vanilla, 10 valeurs).
+/// Une robe de chat (`CatVariant` Vanilla, 11 valeurs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CatVariant {
     #[default]
@@ -33,11 +33,14 @@ pub enum CatVariant {
     Ragdoll,
     White,
     Jellie,
+    /// `CatVariant.ALL_BLACK` : robe des huttes de sorcière (`CATS_SPAWN_AS_BLACK`)
+    /// et des pleines lunes (`FULL_MOON_SPAWNS`).
+    AllBlack,
 }
 
 impl CatVariant {
-    /// Les 10 robes du registre Vanilla (ordre des `CatVariant`).
-    pub const ALL: [CatVariant; 10] = [
+    /// Les 11 robes du registre Vanilla (ordre des `CatVariant`).
+    pub const ALL: [CatVariant; 11] = [
         CatVariant::Tabby,
         CatVariant::Black,
         CatVariant::Red,
@@ -48,6 +51,7 @@ impl CatVariant {
         CatVariant::Ragdoll,
         CatVariant::White,
         CatVariant::Jellie,
+        CatVariant::AllBlack,
     ];
 
     /// Nom de fichier (`CatVariant` : `textures/entity/cat/<nom>.png`).
@@ -63,6 +67,7 @@ impl CatVariant {
             CatVariant::Ragdoll => "ragdoll",
             CatVariant::White => "white",
             CatVariant::Jellie => "jellie",
+            CatVariant::AllBlack => "all_black",
         }
     }
 
@@ -79,6 +84,7 @@ impl CatVariant {
             CatVariant::Ragdoll => "minecraft/textures/entity/cat/ragdoll.png",
             CatVariant::White => "minecraft/textures/entity/cat/white.png",
             CatVariant::Jellie => "minecraft/textures/entity/cat/jellie.png",
+            CatVariant::AllBlack => "minecraft/textures/entity/cat/all_black.png",
         }
     }
 
@@ -1220,11 +1226,11 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    /// Les 10 chats, 5 perroquets, 5 axolotls, 8 lapins, 7 chevaux et 16
+    /// Les 11 chats, 5 perroquets, 5 axolotls, 8 lapins, 7 chevaux et 16
     /// moutons couvrent le registre Vanilla et leurs PNG existent.
     #[test]
     fn variantes_vanilla_completes() {
-        assert_eq!(CatVariant::ALL.len(), 10);
+        assert_eq!(CatVariant::ALL.len(), 11);
         assert_eq!(ParrotVariant::ALL.len(), 5);
         assert_eq!(AxolotlVariant::ALL.len(), 5);
         assert_eq!(RabbitVariant::ALL.len(), 8);

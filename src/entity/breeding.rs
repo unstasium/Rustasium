@@ -141,8 +141,9 @@
 //     (tapisserie via le slot armure du menu `HorseInventoryMenu`, cf.
 //     `container::HorseState`) ; la variante de lapin tirée
 //     du biome au spawn naturel est portée (`spawn::rabbit_variant_for_biome`)
-//     mais le tirage 1/20 de `Rabbit.getBreedOffspring` garde le repli
-//     parent A (pas de biome dans `resolve_breeding`) ; le panda est porté :
+//     et le tirage 1/20 de `Rabbit.getBreedOffspring` la consomme via
+//     `resolve_breeding_with_biomes` (repli biome ordinaire sans monde) ; le
+//     panda est porté :
 //     gènes hérités et rendus, état `PandaState` (compteurs `unhappy`/
 //     `sneeze`/`eat`, drapeaux, animations, `gotBamboo`/`didBite`), buts
 //     `PandaSitGoal`/`PandaLieOnBackGoal`/`PandaSneezeGoal`/`PandaRollGoal`,
@@ -151,6 +152,11 @@
 //     `Mob::tick_panda` vers `MobParticleKind::Item`/`Sneeze` ; `Math.random()`
 //     de la composante Y du `vec3` est approché par un flux local déterministe,
 //     gel du `PandaPanicGoal` non modélisé côté mobs) ;
+//   · axolotl : `Axolotl.usePlayerItem` remplace le seau de poisson tropical
+//     par un seau d'eau lors du nourrissage (adulte en love ou bébé) ;
+//   · hoglin : `Hoglin.mobInteract` pose `PersistenceRequired` dès qu'une
+//     interaction consomme l'action, et `Hoglin.getBreedOffspring` marque le
+//     petit persistant ;
 //   · seaux de mobs (`Bucketable.bucketMobPickup`) : capture, relâchement et
 //     `BucketTag` portés, y compris `Health`, `NoAI`, `Silent`, `NoGravity`,
 //     `Glowing`, `Invulnerable` et le nom personnalisé (`setHoverName` →
@@ -663,6 +669,19 @@ fn consume_for_interaction(
     }
 }
 
+/// `Axolotl.usePlayerItem` (Axolotl.java:431-438) : un seau de poisson
+/// tropical tenu pour nourrir un axolotl est remplacé par un seau d'eau,
+/// même en créatif (pas de simple décrément).
+fn replace_axolotl_bucket_with_water(stack: &mut ItemStack, out: &mut MobInteraction) {
+    let Some(water) = crate::minecraft_data::item_id_u16("water_bucket") else {
+        // Repli sans registre d'items : comportement générique.
+        consume_for_interaction(stack, false, out);
+        return;
+    };
+    *stack = ItemStack::new_item(water, 1);
+    out.consumed = true;
+}
+
 /// Résultat d'une interaction `mobInteract` Vanilla (1.20.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InteractResult {
@@ -811,18 +830,34 @@ fn animal_base_interact(
         return;
     }
     let age = mob.get_age();
+    let axolotl_bucket = mob.kind == MobKind::Axolotl
+        && stack_registry_name(stack) == Some("tropical_fish_bucket");
     if age == 0 && can_fall_in_love(mob) {
-        consume_for_interaction(stack, creative, out);
+        if axolotl_bucket {
+            replace_axolotl_bucket_with_water(stack, out);
+        } else {
+            consume_for_interaction(stack, creative, out);
+        }
         set_in_love(mob, Some(player_uuid));
         out.loved = true;
+        if mob.kind == MobKind::Hoglin {
+            mob.persistence_required = true;
+        }
         out.result = InteractResult::Success;
         return;
     }
     if mob.baby {
-        consume_for_interaction(stack, creative, out);
+        if axolotl_bucket {
+            replace_axolotl_bucket_with_water(stack, out);
+        } else {
+            consume_for_interaction(stack, creative, out);
+        }
         let seconds = speed_up_seconds_when_feeding(-age);
         mob.age_up(seconds, true);
         out.aged = true;
+        if mob.kind == MobKind::Hoglin {
+            mob.persistence_required = true;
+        }
         out.result = InteractResult::Success;
         return;
     }
@@ -1884,6 +1919,7 @@ fn inherit_offspring(
     a: &ParentInfo,
     b: &ParentInfo,
     rng: &mut u32,
+    rabbit_biome: &str,
 ) {
     use crate::render::entity::variants::{
         AxolotlVariant, CatVariant, FoxVariant, HorseColor, HorseMarking, LlamaColor, RabbitVariant,
@@ -1964,9 +2000,13 @@ fn inherit_offspring(
         MobKind::Rabbit => {
             let va = a.variants.rabbit.unwrap_or(RabbitVariant::Brown);
             let vb = b.variants.rabbit.unwrap_or(RabbitVariant::Brown);
-            // `Rabbit.getBreedOffspring` (Rabbit.java:312-333) : 1/20 tirage
-            // de variante aléatoire du biome (non modélisé → repli parent A),
-            // sinon `nextBoolean ? partenaire : parent`.
+            // `Rabbit.getBreedOffspring` (Rabbit.java:312-333) :
+            // `getRandomRabbitVariant(level, blockPosition())` est évalué
+            // **avant** `nextInt(20)` (consomme donc toujours `nextInt(100)`
+            // du biome) ; à 1/20 la variante du biome est gardée, sinon
+            // `nextBoolean ? partenaire : parent`.
+            let biome_variant =
+                crate::entity::spawn::rabbit_variant_for_biome(rabbit_biome, rng);
             let chosen = if crate::entity::rand_int(rng, 20) != 0 {
                 if crate::entity::rand_int(rng, 2) == 0 {
                     vb
@@ -1974,7 +2014,7 @@ fn inherit_offspring(
                     va
                 }
             } else {
-                va
+                biome_variant
             };
             baby.variants.rabbit = Some(chosen);
         }
@@ -2086,6 +2126,11 @@ fn inherit_offspring(
         }
         _ => {}
     }
+    // `Hoglin.getBreedOffspring` (Hoglin.java:280-287) : tout petit hoglin
+    // naît persistant (`setPersistenceRequired()`).
+    if baby.kind == MobKind::Hoglin {
+        baby.persistence_required = true;
+    }
 }
 
 /// Pré-calcule la position du partenaire de chaque adulte en love : le plus
@@ -2127,6 +2172,7 @@ pub fn assign_mates(mobs: &mut [Mob]) {
         }
         mobs[i].ai.mate_pos = best;
     }
+
 }
 
 /// Résout les naissances : apparie les adultes en love assez proches (un seul
@@ -2136,6 +2182,19 @@ pub fn assign_mates(mobs: &mut [Mob]) {
 /// et **ajoute les bébés** à la liste (échelle 0.5, croissance
 /// `baby_grow_ticks`). Retourne le nombre de bébés nés.
 pub fn resolve_breeding(mobs: &mut Vec<Mob>, rng: &mut u32) -> usize {
+    let mut biome_at = |_: Vector3<f32>| -> &'static str { "" };
+    resolve_breeding_with_biomes(mobs, rng, &mut biome_at)
+}
+
+/// Variante de [`resolve_breeding`] fournissant le biome au point du parent
+/// initiateur (pour `Rabbit.getRandomRabbitVariant`, consommé à chaque
+/// naissance de lapin). Le repli `""` correspond aux biomes ordinaires (ni
+/// neigeux ni désert).
+pub fn resolve_breeding_with_biomes(
+    mobs: &mut Vec<Mob>,
+    rng: &mut u32,
+    biome_at: &mut dyn FnMut(Vector3<f32>) -> &'static str,
+) -> usize {
     struct Pair {
         i: usize,
         j: usize,
@@ -2264,7 +2323,12 @@ pub fn resolve_breeding(mobs: &mut Vec<Mob>, rng: &mut u32) -> usize {
         }
         let mut baby = Mob::new_baby(pair.kind, pair.pos, rng);
         baby.baby_age = baby_grow_ticks(pair.kind);
-        inherit_offspring(&mut baby, &pair.a, &pair.b, rng);
+        let rabbit_biome = if pair.kind == MobKind::Rabbit {
+            biome_at(pair.xp_pos)
+        } else {
+            ""
+        };
+        inherit_offspring(&mut baby, &pair.a, &pair.b, rng, rabbit_biome);
         if pair.kind == MobKind::Fox {
             // `Fox.FoxBreedGoal.breed` (Fox.java:812-825) : le renardeau fait
             // confiance au joueur initiateur (`animal.getLoveCause()`), sinon
@@ -4008,5 +4072,125 @@ mod tests {
             .filter(|p| p.kind == crate::entity::mob::MobParticleKind::Heart)
             .count();
         assert_eq!(hearts0, 7, "finalizeSpawnChildFromBreeding → 7 cœurs");
+    }
+
+
+    /// `Axolotl.usePlayerItem` : un seau de poisson tropical tenu pour
+    /// nourrir un axolotl est remplacé par un seau d'eau (adulte comme bébé,
+    /// créatif compris), pas simplement décrémenté.
+    #[test]
+    fn axolotl_seau_poisson_tropical_devient_seau_d_eau() {
+        data();
+        let water_id = item("water_bucket");
+        let mut rng = 33u32;
+        for creative in [false, true] {
+            let mut axo = adult(MobKind::Axolotl, 4.5, 4.5, &mut rng);
+            let mut stack = stack_item("tropical_fish_bucket");
+            let out = interact_with_item(
+                &mut axo,
+                &mut stack,
+                [1, 2, 3, 4],
+                creative,
+            );
+            assert_eq!(out.result, InteractResult::Success);
+            assert!(out.loved, "axolotl adulte mis en love");
+            assert!(out.consumed);
+            assert_eq!(stack.id, water_id, "remplacé par un seau d'eau");
+            assert_eq!(stack.count, 1);
+            assert!(stack.item, "seau = item pur");
+            assert_eq!(water_id, crate::minecraft_data::item_id_u16("water_bucket").unwrap());
+        }
+        // Bébé : âge accéléré et seau remplacé aussi.
+        let mut baby = adult(MobKind::Axolotl, 4.5, 4.5, &mut rng);
+        baby.set_age(-2400);
+        let mut stack = stack_item("tropical_fish_bucket");
+        let out = interact_with_item(&mut baby, &mut stack, [1, 2, 3, 4], false);
+        assert!(out.aged);
+        assert_eq!(stack.id, water_id);
+        assert_eq!(stack.count, 1);
+    }
+
+    /// `Hoglin.mobInteract` et `Hoglin.getBreedOffspring` : un hoglin nourri
+    /// et tout petit hoglin naissent persistants (`PersistenceRequired`).
+    #[test]
+    fn hoglin_nourri_et_petit_deviennent_persistants() {
+        data();
+        let mut rng = 44u32;
+        let mut hog = adult(MobKind::Hoglin, 4.5, 4.5, &mut rng);
+        hog.persistence_required = false;
+        let mut food = stack_item("crimson_fungus");
+        let out = interact_with_item(&mut hog, &mut food, [1, 2, 3, 4], false);
+        assert!(out.loved && out.consumed);
+        assert!(hog.persistence_required, "hoglin nourri persistant");
+        // Interaction sans effet (main vide) ne pose pas la persistance.
+        let mut other = adult(MobKind::Hoglin, 4.5, 4.5, &mut rng);
+        other.in_love = LOVE_TICKS;
+        other.persistence_required = false;
+        let mut empty = ItemStack::EMPTY;
+        let out = interact_with_item(&mut other, &mut empty, [1, 2, 3, 4], false);
+        assert!(!out.changed());
+        assert!(!other.persistence_required);
+
+        let mut mobs = vec![
+            adult(MobKind::Hoglin, 4.5, 4.5, &mut rng),
+            adult(MobKind::Hoglin, 5.5, 4.5, &mut rng),
+        ];
+        for m in mobs.iter_mut() {
+            m.in_love = LOVE_TICKS;
+            m.breed_cooldown = 0;
+        }
+        assert_eq!(resolve_breeding(&mut mobs, &mut rng), 1);
+        assert!(mobs[2].persistence_required, "bébé hoglin persistant");
+    }
+
+    /// `Rabbit.getBreedOffspring` : le tirage 1/20 garde la variante du biome
+    /// du parent initiateur (`snowy_plains` → blanc/tacheté, `desert` → or) et
+    /// le tirage du biome (`nextInt(100)`) est toujours consommé.
+    #[test]
+    fn lapin_reproduction_variante_du_biome() {
+        use crate::render::entity::variants::RabbitVariant;
+        data();
+        for (biome_key, accept) in [
+            (
+                "minecraft:snowy_plains",
+                (|v: RabbitVariant| matches!(v, RabbitVariant::White | RabbitVariant::WhiteSplotched))
+                    as fn(RabbitVariant) -> bool,
+            ),
+            (
+                "minecraft:desert",
+                (|v: RabbitVariant| v == RabbitVariant::Gold) as fn(RabbitVariant) -> bool,
+            ),
+        ] {
+            let mut saw_biome = false;
+            for seed in 1u32..=400 {
+                let mut rng = seed.wrapping_mul(2654435761).max(1);
+                let mut a = adult(MobKind::Rabbit, 4.5, 4.5, &mut rng);
+                let mut b = adult(MobKind::Rabbit, 5.5, 4.5, &mut rng);
+                for m in [&mut a, &mut b] {
+                    m.variants.rabbit = Some(RabbitVariant::Black);
+                    m.in_love = LOVE_TICKS;
+                    m.breed_cooldown = 0;
+                }
+                let pos_a = a.position;
+                let mut mobs = vec![a, b];
+                let mut breed_rng = seed;
+                let mut queried_pos = None;
+                let mut biome_at = |pos: Vector3<f32>| -> &'static str {
+                    queried_pos = Some(pos);
+                    biome_key
+                };
+                assert_eq!(
+                    resolve_breeding_with_biomes(&mut mobs, &mut breed_rng, &mut biome_at),
+                    1
+                );
+                assert_eq!(queried_pos, Some(pos_a), "biome lu au bloc du parent A");
+                let variant = mobs[2].variants.rabbit.unwrap();
+                if accept(variant) {
+                    saw_biome = true;
+                    break;
+                }
+            }
+            assert!(saw_biome, "1/20 doit produire la variante du biome {biome_key}");
+        }
     }
 }

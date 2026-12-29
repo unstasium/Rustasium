@@ -3584,7 +3584,7 @@ impl MooshroomVariant {
 /// exposées ici : les données sont prêtes pour la couche suivante.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MobVariantData {
-    /// Robe de chat (`CatVariant`, 10 valeurs, NBT `variant`).
+    /// Robe de chat (`CatVariant`, 11 valeurs, NBT `variant`).
     pub cat: Option<CatVariant>,
     /// Collier de chat (`CollarColor`, `DyeColor` 0..15) — non représenté
     /// dans `EntityVariant` (la couche `cat_collar.png` existe côté rendu).
@@ -10267,6 +10267,78 @@ impl Mob {
         self.ticks_frozen >= crate::entity::breath::TICKS_REQUIRED_TO_FREEZE
     }
 
+    /// `Entity.isFreezing()` (`Entity.java:3231`) : dans la poudreuse cette
+    /// frame ou la précédente, et capable de geler.
+    pub fn is_freezing(&self) -> bool {
+        (self.in_powder_snow || self.was_in_powder_snow) && self.can_freeze()
+    }
+
+    /// Prédicat commun `PanicGoal.shouldPanic` / `AnimalPanic` :
+    /// `lastHurtByMob != null || isFreezing() || isOnFire()`.
+    fn should_animal_panic(&self) -> bool {
+        self.ai.panic_ticks > 0 || self.is_freezing() || self.is_on_fire()
+    }
+
+    /// `PanicGoal.lookForWater` (PanicGoal.java:210-215) : bloque d'eau le
+    /// plus proche selon `BlockPos.findClosestMatch(origin, 5, 1, ...)`
+    /// (rayon X/Z 5, Y ±1, ordre Manhattan exact de `withinManhattan`).
+    /// `wide` reproduit la variante `AnimalPanic` : `ceil(bbWidth) == 2`
+    /// exige les 4 cases de `BlockPos.squareOutSouthEast`.
+    fn find_water_pos(&self, world: &World, wide: bool) -> Option<[i32; 3]> {
+        let ox = self.position.x.floor() as i32;
+        let oy = self.position.y.floor() as i32;
+        let oz = self.position.z.floor() as i32;
+        if !block_collision_boxes_for_state(world.get_state_world(ox, oy, oz)).is_empty() {
+            return None;
+        }
+        const RX: i32 = 5;
+        const RY: i32 = 1;
+        const RZ: i32 = 5;
+        let is_water =
+            |x: i32, y: i32, z: i32| state_is_water(world.get_state_world(x, y, z));
+        let matches = |px: i32, py: i32, pz: i32| {
+            if wide {
+                is_water(px, py, pz)
+                    && is_water(px, py, pz + 1)
+                    && is_water(px + 1, py, pz)
+                    && is_water(px + 1, py, pz + 1)
+            } else {
+                is_water(px, py, pz)
+            }
+        };
+        for depth in 0..=(RX + RY + RZ) {
+            let max_x = RX.min(depth);
+            for x in -max_x..=max_x {
+                let max_y = RY.min(depth - x.abs());
+                for y in -max_y..=max_y {
+                    let z = depth - x.abs() - y.abs();
+                    if z > RZ {
+                        continue;
+                    }
+                    let (px, py) = (ox + x, oy + y);
+                    if matches(px, py, oz + z) {
+                        return Some([px, py, oz + z]);
+                    }
+                    if z != 0 && matches(px, py, oz - z) {
+                        return Some([px, py, oz - z]);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Cible de fuite `AnimalPanic.getPanicPos` : si le mob brûle et qu'un
+    /// bloc d'eau est trouvé, `Vec3.atBottomCenterOf` de ce bloc.
+    fn brain_panic_target(&self, world: &World) -> Option<Vector3<f32>> {
+        if !self.is_on_fire() {
+            return None;
+        }
+        let wide = self.width().ceil() == 2.0;
+        self.find_water_pos(world, wide)
+            .map(|[x, y, z]| Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5))
+    }
+
     /// `LivingEntity.aiStep` (l. 2555-2568), bloc « freezing » : gel dans la
     /// poudreuse, dégel hors poudreuse, `removeFrost`/`tryAddFrost`
     /// (`getBlockStateOnLegacy().isAir()` → pas de ralentissement), puis dégât
@@ -14774,7 +14846,7 @@ impl Mob {
         }
         // `AnimalPanic(2.5F)` (CORE, `AnimalPanic.java`) : déclenché par
         // `HURT_BY` (panic_ticks > 0), fuite `LandRandomPos(5, 4)` à ×2.5.
-        let panic_now = self.ai.panic_ticks > 0;
+        let panic_now = self.should_animal_panic();
         if panic_now && !st.panicking {
             st.panicking = true;
             self.ai.walk_target = None;
@@ -14790,14 +14862,19 @@ impl Mob {
             self.ai.active = Some(Goal::Panic);
             let need_new = self.ai.walk_target.is_none() || self.ai.walk_timeout <= 0;
             if need_new {
-                if let Some(t) = behaviors::land_random_pos(
-                    &*world,
-                    self.kind,
-                    self.position,
-                    &mut self.rng,
-                    5,
-                    4,
-                ) {
+                let target = self
+                    .brain_panic_target(&*world)
+                    .or_else(|| {
+                        behaviors::land_random_pos(
+                            &*world,
+                            self.kind,
+                            self.position,
+                            &mut self.rng,
+                            5,
+                            4,
+                        )
+                    });
+                if let Some(t) = target {
                     self.ai.walk_target = Some(t);
                     self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
                 }
@@ -15735,7 +15812,7 @@ impl Mob {
             return None;
         }
         // ── `AnimalPanic(2.0F)` (CORE) ─────────────────────────────────────
-        let panic_now = self.ai.panic_ticks > 0;
+        let panic_now = self.should_animal_panic();
         if panic_now && !st.panicking {
             st.panicking = true;
             self.ai.walk_target = None;
@@ -15751,14 +15828,19 @@ impl Mob {
         if st.panicking {
             self.ai.active = Some(Goal::Panic);
             if self.ai.walk_target.is_none() || self.ai.walk_timeout <= 0 {
-                if let Some(t) = behaviors::land_random_pos(
-                    &*world,
-                    self.kind,
-                    self.position,
-                    &mut self.rng,
-                    5,
-                    4,
-                ) {
+                let target = self
+                    .brain_panic_target(&*world)
+                    .or_else(|| {
+                        behaviors::land_random_pos(
+                            &*world,
+                            self.kind,
+                            self.position,
+                            &mut self.rng,
+                            5,
+                            4,
+                        )
+                    });
+                if let Some(t) = target {
                     self.ai.walk_target = Some(t);
                     self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
                 }
@@ -16498,7 +16580,7 @@ impl Mob {
         self.ai.jump = false;
         self.ai.active = None;
         // ── `AnimalPanic(2.0F)` (CORE) : resetSniffing au démarrage ─────────
-        let panic_now = self.ai.panic_ticks > 0;
+        let panic_now = self.should_animal_panic();
         if panic_now && !st.panicking {
             st.panicking = true;
             self.sniffer_reset(&mut st);
@@ -16515,14 +16597,19 @@ impl Mob {
         if st.panicking {
             self.ai.active = Some(Goal::Panic);
             if self.ai.walk_target.is_none() || self.ai.walk_timeout <= 0 {
-                if let Some(t) = behaviors::land_random_pos(
-                    &*world,
-                    self.kind,
-                    self.position,
-                    &mut self.rng,
-                    5,
-                    4,
-                ) {
+                let target = self
+                    .brain_panic_target(&*world)
+                    .or_else(|| {
+                        behaviors::land_random_pos(
+                            &*world,
+                            self.kind,
+                            self.position,
+                            &mut self.rng,
+                            5,
+                            4,
+                        )
+                    });
+                if let Some(t) = target {
                     self.ai.walk_target = Some(t);
                     self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
                 }
@@ -16991,7 +17078,7 @@ impl Mob {
         self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
         self.ai.jump = false;
         // ── `CamelPanic(4.0F)` (CORE) : `standUpInstantly` puis fuite ───────
-        let panic_now = self.ai.panic_ticks > 0;
+        let panic_now = self.should_animal_panic();
         if panic_now {
             if st.tempted {
                 st.tempted = false;
@@ -17000,14 +17087,19 @@ impl Mob {
             Self::camel_stand_up_instantly(&mut st);
             self.ai.active = Some(Goal::Panic);
             if self.ai.walk_target.is_none() || self.ai.walk_timeout <= 0 {
-                if let Some(t) = behaviors::land_random_pos(
-                    &*world,
-                    self.kind,
-                    self.position,
-                    &mut self.rng,
-                    5,
-                    4,
-                ) {
+                let target = self
+                    .brain_panic_target(&*world)
+                    .or_else(|| {
+                        behaviors::land_random_pos(
+                            &*world,
+                            self.kind,
+                            self.position,
+                            &mut self.rng,
+                            5,
+                            4,
+                        )
+                    });
+                if let Some(t) = target {
                     self.ai.walk_target = Some(t);
                     self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
                 }
@@ -17505,7 +17597,7 @@ impl Mob {
             return None;
         }
         // ── `AnimalPanic(2.0F)` (CORE) ─────────────────────────────────────
-        let panic_now = self.ai.panic_ticks > 0;
+        let panic_now = self.should_animal_panic();
         if panic_now {
             if st.tempted {
                 st.tempted = false;
@@ -17525,14 +17617,19 @@ impl Mob {
             }
             self.ai.active = Some(Goal::Panic);
             if self.ai.walk_target.is_none() || self.ai.walk_timeout <= 0 {
-                if let Some(t) = behaviors::land_random_pos(
-                    &*world,
-                    self.kind,
-                    self.position,
-                    &mut self.rng,
-                    5,
-                    4,
-                ) {
+                let target = self
+                    .brain_panic_target(&*world)
+                    .or_else(|| {
+                        behaviors::land_random_pos(
+                            &*world,
+                            self.kind,
+                            self.position,
+                            &mut self.rng,
+                            5,
+                            4,
+                        )
+                    });
+                if let Some(t) = target {
                     self.ai.walk_target = Some(t);
                     self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
                 }
@@ -26464,19 +26561,27 @@ impl Mob {
             }
             Goal::Panic => {
                 // `PanicGoal.canUse` (PanicGoal.java:47-66) : `shouldPanic`
-                // puis `findRandomPosition` (DefaultRandomPos.getPos 5,4).
-                // `Panda.PandaPanicGoal.shouldPanic` : gel ou feu uniquement
-                // (le gel n'est pas modélisé côté mobs, cf. écarts).
+                // (`lastHurtByMob || isFreezing() || isOnFire()`) puis
+                // `lookForWater` si feu, sinon `findRandomPosition` (5,4).
+                // `Panda.PandaPanicGoal.shouldPanic` : gel ou feu uniquement.
                 // `Fox.FoxPanicGoal.shouldPanic` : jamais en défense.
                 if self.kind == MobKind::Fox && self.fox_is_defending() {
                     return false;
                 }
-                if self.kind == MobKind::Panda {
-                    if self.fire_ticks <= 0 {
-                        return false;
-                    }
-                } else if self.ai.panic_ticks <= 0 {
+                let should_panic = if self.kind == MobKind::Panda {
+                    self.is_freezing() || self.is_on_fire()
+                } else {
+                    self.should_animal_panic()
+                };
+                if !should_panic {
                     return false;
+                }
+                if self.is_on_fire() {
+                    if let Some([x, y, z]) = self.find_water_pos(world, false) {
+                        self.ai.walk_target = Some(Vector3::new(x as f32, y as f32, z as f32));
+                        self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                        return true;
+                    }
                 }
                 let aquatic = self.is_aquatic();
                 let target = if self.has_flying_move_control() {
@@ -30616,8 +30721,8 @@ impl Mob {
 
     /// `PanicGoal` (PanicGoal.java:158-207) : fuit vers une position aléatoire
     /// à ≤ 5 blocs ±4 (jusqu'à 100 ticks après la blessure,
-    /// `LivingEntity.java:419`), vitesse × `ai::panic_speed` ; l'incendie et
-    /// la recherche d'eau (`lookForWater`, l. 210-215) ne sont pas modélisés.
+    /// `LivingEntity.java:419`), vitesse × `ai::panic_speed` ; en feu, la
+    /// cible est le bloc d'eau le plus proche (`lookForWater`, l. 210-215).
     fn run_panic(&mut self, world: &World) {
         let Some(target) = self.ai.walk_target else {
             return;
@@ -33595,7 +33700,7 @@ fn wrap_degrees_180(deg: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::entity::breeding;
-    use crate::world::chunk::{BLOCK_AIR, BLOCK_OAK_DOOR, BLOCK_STONE};
+    use crate::world::chunk::{BLOCK_AIR, BLOCK_OAK_DOOR, BLOCK_STONE, BLOCK_WATER};
 
     /// Sol de pierre à y=299 sur 32×32 (4 chunks), au-dessus du terrain généré.
     fn flat_world() -> World {
@@ -46737,4 +46842,76 @@ mod brain_v3_tests {
         );
     }
 
+
+
+    /// `PanicGoal` / `AnimalPanic` : le gel (`isFreezing`, poudreuse) et le
+    /// feu déclenchent la panique ; le Panda ne panique que par gel/feu ; un
+    /// mob en feu cible le bloc d'eau le plus proche (`lookForWater`).
+    #[test]
+    fn panique_gel_feu_et_recherche_d_eau() {
+        let mut world = flat_world();
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        assert!(!cow.should_animal_panic());
+        cow.in_powder_snow = true;
+        assert!(cow.is_freezing());
+        assert!(cow.should_animal_panic());
+        cow.in_powder_snow = false;
+        cow.was_in_powder_snow = true;
+        assert!(cow.is_freezing());
+        cow.was_in_powder_snow = false;
+        cow.fire_ticks = 40;
+        assert!(cow.should_animal_panic());
+
+        // Recherche d'eau : bloc d'eau à (13, 300, 16) → trouvé (Manhattan).
+        let water = crate::minecraft_data::id_by_name("water")
+            .map(crate::world::block::default_state)
+            .unwrap();
+        world.set_block_world(13, 300, 16, BLOCK_WATER);
+        assert!(state_is_water(water));
+        assert_eq!(cow.find_water_pos(&world, false), Some([13, 300, 16]));
+        // La largeur de la vache (0.9 → ceil 1) n'exige pas de carré 2×2.
+        assert_eq!(cow.find_water_pos(&world, true), None);
+
+        // But Panic : en feu, la cible pointe vers le bloc d'eau.
+        let mut burning = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        burning.ai.goal_selector.remove_all_goals(|g| *g != Goal::Panic);
+        burning.fire_ticks = 100;
+        world.ticks.advance();
+        burning.tick(&mut world, None);
+        assert_eq!(burning.ai.active, Some(Goal::Panic));
+        assert_eq!(
+            burning.ai.walk_target,
+            Some(Vector3::new(13.0, 300.0, 16.0))
+        );
+
+        // Panda : la blessure seule ne déclenche pas la panique ; le feu si.
+        let mut panda = spawn(MobKind::Panda, 8.5, 300.0, 8.5);
+        panda.ai.goal_selector.remove_all_goals(|g| *g != Goal::Panic);
+        panda.ai.panic_ticks = PANIC_TICKS;
+        world.ticks.advance();
+        panda.tick(&mut world, None);
+        assert_ne!(panda.ai.active, Some(Goal::Panic));
+        panda.fire_ticks = 100;
+        panda.ai.panic_ticks = 0;
+        for _ in 0..2 {
+            world.ticks.advance();
+            panda.tick(&mut world, None);
+            if panda.ai.active == Some(Goal::Panic) {
+                break;
+            }
+        }
+        assert_eq!(panda.ai.active, Some(Goal::Panic));
+
+        // Renard : jamais de panique en défense.
+        let mut fox = spawn(MobKind::Fox, 8.5, 300.0, 8.5);
+        fox.ai.goal_selector.remove_all_goals(|g| *g != Goal::Panic);
+        fox.fire_ticks = 100;
+        fox.fox_set_defending(true);
+        for _ in 0..2 {
+            world.ticks.advance();
+            fox.tick(&mut world, None);
+        }
+        assert_ne!(fox.ai.active, Some(Goal::Panic));
+    }
 }

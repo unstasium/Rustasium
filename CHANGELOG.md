@@ -1,5 +1,46 @@
 ## [Unreleased]
 
+### Gameplay entités : axolotl au seau, chat `all_black`, hoglin, lapin, panique
+- **`entity/breeding.rs`** :
+  - `Axolotl.usePlayerItem` : nourrir un axolotl (adulte en love ou bébé) avec
+    un `tropical_fish_bucket` remplace la pile tenue par un `water_bucket`
+    (quantité 1, créatif compris) au lieu de la décrémenter ;
+  - `Hoglin.mobInteract` / `Hoglin.getBreedOffspring` : un hoglin nourri et
+    tout petit hoglin naissent `PersistenceRequired` ;
+  - `Rabbit.getBreedOffspring` : le tirage de variante du biome
+    (`getRandomRabbitVariant`, `nextInt(100)`) est désormais consommé à chaque
+    naissance via `resolve_breeding_with_biomes`, et le 1/20 garde la variante
+    du biome du parent initiateur (au lieu du repli parent A) ;
+  - `interact_with_item` et `resolve_breeding` conservent leur signature
+    (repli biome ordinaire / appelant sans monde).
+- **`render/entity/variants.rs`** : ajout de `CatVariant::AllBlack` (11 robes,
+  `all_black.png`, NBT `minecraft:all_black`) ; `ALL` et sérialisation
+  Java/JSON suivent automatiquement.
+- **`app/mobs.rs`** :
+  - `CatSpawner` : `FULL_MOON_SPAWNS` = `all_black` (pleine lune > 0,9),
+    `DEFAULT_SPAWNS` = 10 robes (`black` inclus, hors `all_black`), hutte de
+    sorcière force `all_black` + persistance ;
+  - `finalize_structure_mob` (`Cat.finalizeSpawn` des templates jigsaw) :
+    10 robes par défaut, et `CATS_SPAWN_AS_BLACK` (`is_in_swamp_hut`) force
+    `all_black` + `setPersistenceRequired()` ;
+  - reproduction : le biome est lu au bloc du parent initiateur (verrou monde
+    non bloquant, repli biome ordinaire en cas de contention).
+- **`entity/mob.rs`** :
+  - `Mob::is_freezing` (`(isInPowderSnow || wasInPowderSnow) && canFreeze`) et
+    prédicat commun `should_animal_panic` (`lastHurtByMob || isFreezing ||
+    isOnFire`) ;
+  - `Goal::Panic` : `shouldPanic` étendu (gel + feu ; Panda gel/feu uniquement,
+    Fox jamais en défense) et `lookForWater` fidèle (recherche Manhattan
+    `BlockPos.findClosestMatch(origin, 5, 1, ...)`, carré 2×2 pour
+    `AnimalPanic` quand `ceil(bbWidth) == 2`, cible `atBottomCenterOf`) ;
+  - branches `AnimalPanic` des cerveaux (Allay, Goat, Sniffer, Camel, Frog) :
+    même prédicat gel/feu et fuite vers l'eau si en feu.
+- **Tests** : `axolotl_seau_poisson_tropical_devient_seau_d_eau`,
+  `hoglin_nourri_et_petit_deviennent_persistants`,
+  `lapin_reproduction_variante_du_biome`, `chat_all_black_hutte_de_sorciere`,
+  `panique_gel_feu_et_recherche_d_eau` ; suites `entity::breeding` (38),
+  `entity::mob` ciblées, `world::java_entity` (57) et variantes vertes.
+
 ### Moteur météo : invalidation localisée des colonnes de pluie/neige
 - **`world/world.rs`** : journal borné `edit_log` (`EDIT_LOG_CAPACITY = 4096`)
   des dernières éditions `(révision, x, z)` et
