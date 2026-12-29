@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Rendu block entities : `BrushableBlockRenderer` (item des blocs suspects)
+- **`render/block_entity.rs`** : nouveau `BlockEntityKind::Brushable`/
+  instance et `push_brushable` — l'item en attente dépasse du sable/gravier
+  dès `dusted > 0` selon `BrushableBlockRenderer.translations` (`(0.5, 0,
+  0.5)` décalé de `dusted/10 × 0.75` vers la face), puis `Ry(75°)`,
+  `Ry(11° + 90° si est/ouest)`, `S(0.5)` et `display.fixed` ; deux quads
+  recto/verso à l'icône d'atlas.
+- **`app/frame.rs`** : émission de la donnée `Brushable` depuis
+  `BlockEntity::Brushable` (propriété `dusted`, `hit_direction`), avec la
+  lumière du bloc voisin dans la direction brossée
+  (`getLightColor(..., pos.relative(direction))`) ; aucune géométrie si
+  `dusted == 0` ou item vide.
+- **Tests** : `brushable_dessine_l_item_selon_dusted_et_direction`,
+  `brushable_render_data_expose_item_dusted_et_direction` ; suites
+  `render::block_entity` (41 verts) et `app::frame` (15 verts).
+
 ### Moteur worldgen : résolution indexée des carvers et tags de biomes sans allocation
 - **`world/gen/carver.rs` / `world/gen/chunk_gen.rs`** : `CarverRegistry`
   stocke les carvers dans un `Vec` avec index `by_name` (`ChunkHasher`) ;

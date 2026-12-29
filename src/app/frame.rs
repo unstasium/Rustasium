@@ -541,7 +541,7 @@ fn build_block_entity_render_data_partial_into(
     out.clear();
     for (index, (pos, be)) in snapshot.iter().enumerate() {
         let (x, y, z) = *pos;
-        let (block, state, light) = match world {
+        let (block, state, mut light) = match world {
             Some(_) => {
                 let (id, st, li) = lookups[index];
                 (Some(id), st, li)
@@ -899,6 +899,31 @@ fn build_block_entity_render_data_partial_into(
                 let facing =
                     crate::world::block::property(state, "facing").unwrap_or("north");
                 (rb::BlockEntityKind::LecternBook, lectern_book_yaw(facing))
+            }
+            // Bloc suspect : `BrushableBlockRenderer` dessine l'item en
+            // attente qui dépasse du sable/gravier dès que `dusted > 0` ; la
+            // lumière est celle du bloc voisin dans la direction brossée
+            // (`getLightColor(..., pos.relative(direction))`).
+            wb::BlockEntity::Brushable(b) => {
+                let dusted = crate::world::block::property(state, "dusted")
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .unwrap_or_else(|| b.completion_state());
+                if dusted == 0 || b.item.is_empty() {
+                    continue;
+                }
+                let direction = b.hit_direction.unwrap_or(crate::world::chunk::Face::Up);
+                if let Some(w) = world {
+                    let (dx, dy, dz) = direction.normal();
+                    light = w.block_state_light_world(x + dx, y + dy, z + dz).2;
+                }
+                (
+                    rb::BlockEntityKind::Brushable {
+                        item: b.item,
+                        dusted,
+                        hit_direction: direction,
+                    },
+                    0.0,
+                )
             }
             // Hopper, fourneau, tonneau et distributeur n'ont pas de
             // `BlockEntityRenderer` propre dans cette passe (le bloc suffit) ;
@@ -5350,6 +5375,45 @@ mod tests {
     /// Panneau suspendu : genre `HangingSign` (plafond `attached`/mural
     /// `wall`), essence, couleur/glow distincts avant/arrière, lacet rotation
     /// ou facing.
+    #[test]
+    fn brushable_render_data_expose_item_dusted_et_direction() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::world::block_entity::brushable::BrushableState;
+        let mut state = BrushableState::new();
+        state.item = crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("beef").expect("beef"),
+            1,
+        );
+        state.brush_count = 4; // completion_state = 2
+        state.hit_direction = Some(crate::world::chunk::Face::East);
+        let pos = (5, 64, 7);
+        let data = build_block_entity_render_data(
+            &[(pos, BlockEntity::Brushable(state.clone()))],
+            None,
+        );
+        assert_eq!(data.len(), 1);
+        match &data[0].kind {
+            BlockEntityKind::Brushable {
+                item,
+                dusted,
+                hit_direction,
+            } => {
+                assert_eq!(item.id, state.item.id);
+                assert_eq!(*dusted, 2, "dusted depuis completion_state sans monde");
+                assert_eq!(*hit_direction, crate::world::chunk::Face::East);
+            }
+            other => panic!("brushable attendu, obtenu {other:?}"),
+        }
+        // Sans item : aucune donnée de rendu (comme `BrushableBlockRenderer`).
+        let mut empty = BrushableState::new();
+        empty.brush_count = 1;
+        assert!(build_block_entity_render_data(
+            &[(pos, BlockEntity::Brushable(empty))],
+            None,
+        )
+        .is_empty());
+    }
+
     #[test]
     fn block_entity_render_data_maps_hanging_sign() {
         let mut world = World::with_seed(3);

@@ -919,6 +919,14 @@ pub enum BlockEntityKind {
     /// Bureau de lecture (`LecternRenderer`) : livre `BookModel` posé sur le
     /// pupitre quand `has_book=true` (aucune géométrie si vide).
     LecternBook,
+    /// Bloc suspect (`BrushableBlockRenderer`) : l'item en attente dépasse du
+    /// sable/gravier après brossage (`dusted` = propriété 0..3, `hit_direction`
+    /// = face brossée). Aucune géométrie si `dusted == 0` ou item vide.
+    Brushable {
+        item: crate::inventory::ItemStack,
+        dusted: u8,
+        hit_direction: crate::world::chunk::Face,
+    },
 }
 
 /// Instance convertie depuis `BlockEntityRenderData` au moment du `prepare`.
@@ -1044,6 +1052,11 @@ pub enum BlockEntityInstanceKind {
         front: String,
     },
     LecternBook,
+    Brushable {
+        item: crate::inventory::ItemStack,
+        dusted: u8,
+        hit_direction: crate::world::chunk::Face,
+    },
 }
 
 /// Sommet d'une block entity : position **monde**, UV d'atlas et teinte.
@@ -1397,6 +1410,15 @@ pub fn block_entity_instances_with_camera_into(
                     front: front.clone(),
                 },
                 BlockEntityKind::LecternBook => BlockEntityInstanceKind::LecternBook,
+                BlockEntityKind::Brushable {
+                    item,
+                    dusted,
+                    hit_direction,
+                } => BlockEntityInstanceKind::Brushable {
+                    item: *item,
+                    dusted: *dusted,
+                    hit_direction: *hit_direction,
+                },
             },
         });
     }
@@ -1776,6 +1798,21 @@ fn block_entity_vertices_into(
         }
         BlockEntityInstanceKind::LecternBook => {
             push_lectern_book(&mut out, &mut idx, &world, uvs);
+        }
+        BlockEntityInstanceKind::Brushable {
+            item,
+            dusted,
+            hit_direction,
+        } => {
+            push_brushable(
+                &mut out,
+                &mut idx,
+                *item,
+                *dusted,
+                *hit_direction,
+                &world,
+                uvs,
+            );
         }
     }
     // Lightmap : lumière du bloc de la block entity sur tous ses sommets.
@@ -3757,6 +3794,86 @@ fn push_campfire(
             tint,
         );
     }
+}
+
+/// Bloc suspect (`BrushableBlockRenderer.render`, 1.20.1) : l'item en attente
+/// dépasse du bloc une fois le brossage commencé (`dusted > 0` et pile non
+/// vide). Pose Vanilla :
+/// `T(0, 0.5, 0) · T(translations(DIRECTION, dusted)) · Ry(75°) ·
+///  Ry((flag ? 90° : 0°) + 11°) · S(0.5) · display.fixed`, où
+/// `translations` décale le centre `(0.5, 0, 0.5)` de `dusted / 10 × 0.75`
+/// vers la face brossée (`EAST/WEST/UP/DOWN/NORTH/SOUTH`).
+fn push_brushable(
+    out: &mut Vec<BlockEntityVertex>,
+    idx: &mut Vec<u32>,
+    item: crate::inventory::ItemStack,
+    dusted: u8,
+    hit_direction: crate::world::chunk::Face,
+    world: &Matrix4<f32>,
+    uvs: &UvMap,
+) {
+    use crate::render::entity::equipment::stack_fixed_display_transform;
+    use crate::world::chunk::Face;
+    if dusted == 0 || item.is_empty() {
+        return;
+    }
+    let Some((key, tint)) = crate::render::item_atlas::stack_icon_candidates(item)
+        .into_iter()
+        .find(|(key, _)| uvs.contains_key(key))
+    else {
+        return;
+    };
+    let atlas = resolve_uv(uvs, &key);
+    // `BrushableBlockRenderer.translations` : centre par défaut, puis
+    // décalage croissant vers la face brossée.
+    let mut t = [0.5f32, 0.0, 0.5];
+    let f = (dusted as f32 / 10.0) * 0.75;
+    match hit_direction {
+        Face::East => t[0] = 0.73 + f,
+        Face::West => t[0] = 0.25 - f,
+        Face::Up => t[1] = 0.25 + f,
+        Face::Down => t[1] = -0.23 - f,
+        Face::North => t[2] = 0.25 - f,
+        Face::South => t[2] = 0.73 + f,
+    }
+    let sideways = matches!(hit_direction, Face::East | Face::West);
+    let yaw: f32 = 75.0 + if sideways { 90.0 } else { 0.0 } + 11.0;
+    let transform = *world
+        * Matrix4::from_translation(cgmath::vec3(0.0, 0.5, 0.0))
+        * Matrix4::from_translation(cgmath::vec3(t[0], t[1], t[2]))
+        * Matrix4::from_angle_y(Rad(yaw.to_radians()))
+        * Matrix4::from_scale(0.5)
+        * stack_fixed_display_transform(item).matrix(false);
+
+    let front_uvs = [
+        map_uv(atlas, 0.0, 1.0, 1.0, 1.0),
+        map_uv(atlas, 1.0, 1.0, 1.0, 1.0),
+        map_uv(atlas, 1.0, 0.0, 1.0, 1.0),
+        map_uv(atlas, 0.0, 0.0, 1.0, 1.0),
+    ];
+    let back_uvs = [
+        map_uv(atlas, 1.0, 1.0, 1.0, 1.0),
+        map_uv(atlas, 0.0, 1.0, 1.0, 1.0),
+        map_uv(atlas, 0.0, 0.0, 1.0, 1.0),
+        map_uv(atlas, 1.0, 0.0, 1.0, 1.0),
+    ];
+    let s = 0.5;
+    push_quad(
+        out,
+        idx,
+        [[-s, -s, 0.0], [s, -s, 0.0], [s, s, 0.0], [-s, s, 0.0]],
+        front_uvs,
+        &transform,
+        tint,
+    );
+    push_quad(
+        out,
+        idx,
+        [[s, s, 0.0], [-s, s, 0.0], [-s, -s, 0.0], [s, -s, 0.0]],
+        back_uvs,
+        &transform,
+        tint,
+    );
 }
 
 /// Générateur de monstres : `SpawnerRenderer` ne rend que l'entité affichée
@@ -6929,6 +7046,79 @@ mod tests {
                 .zip(v90.iter())
                 .any(|(a, b)| (a.position[0] - b.position[0]).abs() > 0.1),
             "la rotation facing doit déplacer l'item"
+        );
+    }
+
+    /// `BrushableBlockRenderer.render` : rien sans poussière ou sans item ;
+    /// sinon deux quads (recto/verso) décalés vers la face brossée par
+    /// `dusted / 10 × 0.75` (`translations`).
+    #[test]
+    fn brushable_dessine_l_item_selon_dusted_et_direction() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let item = crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("beef").expect("beef"),
+            1,
+        );
+        let mut uvs = uvs();
+        for (key, _) in crate::render::item_atlas::stack_icon_candidates(item) {
+            uvs.entry(key).or_insert(UvRect {
+                u_min: 0.1,
+                v_min: 0.1,
+                u_max: 0.2,
+                v_max: 0.2,
+            });
+        }
+        let render = |dusted: u8, hit_direction, item| {
+            let data = BlockEntityRenderData {
+                kind: BlockEntityKind::Brushable {
+                    item,
+                    dusted,
+                    hit_direction,
+                },
+                position: [0.0, 0.0, 0.0],
+                yaw: 0.0,
+                light: crate::world::chunk::light::FULL_SKY,
+            };
+            let instances = block_entity_instances(&[data], 0.0);
+            block_entity_vertices(&instances[0], &uvs, 0.0)
+        };
+        use crate::world::chunk::Face;
+        assert!(render(0, Face::North, item).0.is_empty(), "dusted=0 : rien");
+        assert!(
+            render(1, Face::North, crate::inventory::ItemStack::EMPTY)
+                .0
+                .is_empty(),
+            "item vide : rien"
+        );
+        let (v, i) = render(1, Face::North, item);
+        assert_eq!(v.len(), 8, "deux quads recto/verso");
+        assert_eq!(i.len(), 12);
+        let centroid = |verts: &[BlockEntityVertex]| {
+            let n = verts.len() as f32;
+            let sum = verts.iter().fold([0.0f32; 3], |acc, v| {
+                [
+                    acc[0] + v.position[0],
+                    acc[1] + v.position[1],
+                    acc[2] + v.position[2],
+                ]
+            });
+            [sum[0] / n, sum[1] / n, sum[2] / n]
+        };
+        let c1 = centroid(&v);
+        let (v3, _) = render(3, Face::North, item);
+        let c3 = centroid(&v3);
+        // `f = dusted/10 × 0.75` : 1 → 0.075, 3 → 0.225 vers -Z (north).
+        assert!(c3[2] < c1[2], "dusted plus grand s'éloigne vers la face : {c1:?} {c3:?}");
+        assert!((c1[2] - 0.175).abs() < 0.02, "centre north {c1:?}");
+        assert!((c1[0] - 0.5).abs() < 0.02 && (c1[1] - 0.5).abs() < 0.02, "{c1:?}");
+        // Sud : la translation est plus grande en Z et la rotation diffère.
+        let (vs, _) = render(1, Face::South, item);
+        let cs = centroid(&vs);
+        assert!(cs[2] > c1[2], "sud plus loin en Z : {c1:?} {cs:?}");
+        assert!(
+            v.iter()
+                .zip(vs.iter())
+                .any(|(a, b)| (a.position[2] - b.position[2]).abs() > 0.1)
         );
     }
 
