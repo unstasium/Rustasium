@@ -86,6 +86,17 @@ impl Hasher for StateHasher {
 
 /// Table `u16 → u8` (palette 8 bits) à hasher rapide.
 type PaletteIndex8 = HashMap<u16, u8, BuildHasherDefault<StateHasher>>;
+
+/// Taille du cache direct-mappé `état → index` du chemin `set_at` (8 bits).
+/// La palette ne fait qu'ajouter des entrées (index stables), donc une entrée
+/// valide reste valide jusqu'à la reconstruction complète de la palette.
+const PALETTE_CACHE_SLOTS: usize = 64;
+const PALETTE_CACHE_MASK: usize = PALETTE_CACHE_SLOTS - 1;
+
+#[inline]
+fn palette_cache_slot(state: u16) -> usize {
+    ((state as u32).wrapping_mul(0x9E37_79B1) >> 26) as usize & PALETTE_CACHE_MASK
+}
 /// Table `u16 → u16` (palette 16 bits) à hasher rapide.
 type PaletteIndex16 = HashMap<u16, u16, BuildHasherDefault<StateHasher>>;
 
@@ -323,6 +334,13 @@ pub struct Chunk {
     indices16: Option<Vec<u16>>,
     /// état -> index de palette (mode 16 bits)
     palette_index16: PaletteIndex16,
+    /// Cache direct-mappé `(état, index)` du chemin d'écriture 8 bits : évite
+    /// le hachage `palette_index` quand les écritures alternent entre quelques
+    /// états (worldgen, décoration, constructions). `palette_cache_valid` porte
+    /// un bit par slot (264 octets par chunk, ~0,27 % du stockage d'un chunk).
+    palette_cache_states: [u16; PALETTE_CACHE_SLOTS],
+    palette_cache_indices: [u16; PALETTE_CACHE_SLOTS],
+    palette_cache_valid: u64,
 
     /// **Lumière** par voxel, 1 octet par bloc : `skylight << 4 | blocklight`
     /// (deux nibbles comme Vanilla, cf. `world::light`). Indexé comme les
@@ -431,6 +449,9 @@ impl Chunk {
             indices: vec![0u8; VOXEL_COUNT],
             indices16: None,
             palette_index16: PaletteIndex16::default(),
+            palette_cache_states: [0; PALETTE_CACHE_SLOTS],
+            palette_cache_indices: [0; PALETTE_CACHE_SLOTS],
+            palette_cache_valid: 0,
             // Provisoire : plein ciel (un chunk non encore éclairé reste
             // lisible plutôt que noir) ; `light_init = false` force le
             // recalcul au premier `flush_light`.
@@ -577,6 +598,9 @@ impl Chunk {
                 indices,
                 indices16,
                 palette_index16,
+                palette_cache_states: [0; PALETTE_CACHE_SLOTS],
+                palette_cache_indices: [0; PALETTE_CACHE_SLOTS],
+                palette_cache_valid: 0,
                 section_non_air,
                 section_non_air_counts,
                 rt_section_known: [0; 2],
@@ -719,6 +743,7 @@ impl Chunk {
             self.palette_blocks = palette_blocks;
             self.palette_index = palette_index;
             self.palette_index16 = palette_index16;
+            self.palette_cache_valid = 0;
             self.indices = indices;
             self.indices16 = indices16;
             self.section_non_air = section_non_air;
@@ -861,6 +886,20 @@ impl Chunk {
         (x, y, z)
     }
 
+    /// État et bloc d'un index linéaire en une seule lecture d'index
+    /// (chemin de `set_state` : évite de relire `indices[i]` deux fois).
+    #[inline]
+    fn get_state_block_by_index(&self, i: usize) -> (u16, u16) {
+        if self.palette.len() == 1 {
+            return (self.palette[0], self.palette_blocks[0]);
+        }
+        let idx = match &self.indices16 {
+            Some(indices16) => indices16[i] as usize,
+            None => self.indices[i] as usize,
+        };
+        (self.palette[idx], self.palette_blocks[idx])
+    }
+
     /// Lecture d'un état de voxel par index linéaire (via la palette)
     #[inline]
     fn get_at(&self, i: usize) -> u16 {
@@ -885,8 +924,19 @@ impl Chunk {
             return block;
         }
 
+        let slot = palette_cache_slot(state);
+        if self.palette_cache_valid & (1u64 << slot) != 0
+            && self.palette_cache_states[slot] == state
+        {
+            let idx = self.palette_cache_indices[slot];
+            self.indices[i] = idx as u8;
+            return self.palette_blocks[idx as usize];
+        }
         if let Some(&idx) = self.palette_index.get(&state) {
             self.indices[i] = idx;
+            self.palette_cache_states[slot] = state;
+            self.palette_cache_indices[slot] = idx as u16;
+            self.palette_cache_valid |= 1u64 << slot;
             self.palette_blocks[idx as usize]
         } else if self.palette.len() <= u8::MAX as usize {
             // Nouvelle valeur : on l'ajoute à la palette (256 entrées max en 8 bits)
@@ -895,6 +945,9 @@ impl Chunk {
             self.palette.push(state);
             self.palette_blocks.push(block);
             self.palette_index.insert(state, idx);
+            self.palette_cache_states[slot] = state;
+            self.palette_cache_indices[slot] = idx as u16;
+            self.palette_cache_valid |= 1u64 << slot;
             self.indices[i] = idx;
             block
         } else {
@@ -934,6 +987,7 @@ impl Chunk {
         // Libère le stockage 8 bits devenu inutile
         self.indices = Vec::new();
         self.palette_index = PaletteIndex8::default();
+        self.palette_cache_valid = 0;
     }
 
     /// Obtient l'**état** à une position locale (avec bounds checking).
@@ -1092,9 +1146,8 @@ impl Chunk {
     pub fn set_state(&mut self, x: usize, y: usize, z: usize, state: u16) -> bool {
         if x < CHUNK_SIZE_X && y < CHUNK_SIZE_Y && z < CHUNK_SIZE_Z {
             let i = Self::index(x, y, z);
-            let old = self.get_at(i);
+            let (old, old_block) = self.get_state_block_by_index(i);
             if old != state {
-                let old_block = self.get_block_at(i);
                 let new_block = self.set_at(i, state);
                 if self.cauldron_cache.is_some()
                     && (crate::world::block::cauldron::is_cauldron(old_block)
@@ -2414,6 +2467,50 @@ mod tests {
         for sy in 0..(VOXEL_COUNT / 4096) {
             assert!(chunk.section_is_empty(sy));
         }
+    }
+
+
+    /// Le cache direct-mappé `état -> index` de `set_at` reste cohérent après
+    /// collisions (plus de 64 états écrits en boucle), bascule 8→16 bits et
+    /// reconstruction complète de la palette (`replace_states_from_slice`).
+    #[test]
+    fn cache_palette_direct_mappe_et_reconstruction() {
+        let mut chunk = Chunk::new(0, 0);
+        for round in 0..4u16 {
+            for i in 0..4096usize {
+                let x = i % 16;
+                let z = (i / 16) % 16;
+                let y = (i / 256) % 16;
+                let state = 10 + ((i as u16 + round * 17) % 90);
+                assert!(chunk.set_state(x, y, z, state));
+            }
+        }
+        for i in 0..4096usize {
+            let x = i % 16;
+            let z = (i / 16) % 16;
+            let y = (i / 256) % 16;
+            let state = 10 + ((i as u16 + 3 * 17) % 90);
+            assert_eq!(chunk.get_state(x, y, z), state);
+            assert_eq!(chunk.get_block(x, y, z), block_of_state(state));
+        }
+        // Reconstruction complète : la palette change, le cache doit repartir.
+        let states: Vec<u16> = (0..VOXEL_COUNT)
+            .map(|i| match i % 5 {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                _ => 4,
+            })
+            .collect();
+        chunk.replace_states_from_slice(&states);
+        for i in 0..VOXEL_COUNT {
+            assert_eq!(chunk.state_at_index(i), states[i]);
+        }
+        // Nouvelle écriture après reconstruction (état jamais vu par l'ancien cache).
+        assert!(chunk.set_state(3, 4, 5, 777));
+        assert_eq!(chunk.get_state(3, 4, 5), 777);
+        assert_eq!(chunk.get_block(3, 4, 5), block_of_state(777));
     }
 
 }

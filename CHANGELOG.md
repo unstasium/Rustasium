@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Moteur chunk : cache direct-mappé `état → index` de palette dans `set_at`
+- **`world/chunk.rs`** : cache direct-mappé de 64 entrées (états `u16`, index
+  `u16`, masque de validité `u64`, 264 octets par chunk) consulté avant le
+  hachage `palette_index` dans `set_at` (mode 8 bits) et mis à jour à
+  l'insertion d'un nouvel état ; invalidé à la reconstruction complète de la
+  palette (`from_states`, `replace_states_from_slice`, bascule 16 bits).
+  `set_state` lit désormais état **et** bloc via un seul index
+  (`get_state_block_by_index`) au lieu de relire `indices[i]` deux fois.
+- **Mesure reproductible** (`bench_palette_chunk`, `#[ignore]`, 204 800
+  `set_state` sur un chunk réel de 20 états) : 3,99 ms (19,5 ns/édition) →
+  3,27–3,31 ms (16,0–16,1 ns/édition), **gain ×1,22**.
+- **Tests** : `cache_palette_direct_mappe_et_reconstruction` (collisions,
+  bascule 16 bits, reconstruction complète) et 15 tests `world::chunk::tests`
+  verts ; le test `mesh_window_with_borders_identique_aux_sections_isolees` du
+  mesher reste sensible à une course de graine globale en parallèle (repasse
+  seul, inchangé).
+
 ### Gameplay : explosion d'un creeper chargé — une seule tête partagée (`Creeper.dropCustomDeathLoot`)
 - **`entity/drops.rs`** : nouveau compteur atomique `SharedCreeperSkulls`
   (`Arc`, équivalent partageable de `Creeper.droppedSkulls`) et champ
