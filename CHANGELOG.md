@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Gameplay : nom des wagonnets et métadonnées des contenus de véhicules lâchés
+- **`app/gameplay.rs`** : à la destruction d'un wagonnet par attaque
+  (`AbstractMinecart.destroy`), le nom personnalisé (`CustomName`) est recopié
+  dans `ItemMeta::custom_name` de l'item lâché (`setHoverName`). Les contenus
+  des bateaux-coffres et wagonnets-coffres/entonnoirs sont désormais lâchés
+  avec leurs `ItemMeta` (`Containers.dropContents` → pile complète avec tags),
+  au lieu de perdre enchantements/noms/durabilité.
+- **Tests** : `attaque_bateau_et_wagonnet_degats_drops_et_tnt` étendu (nom
+  conservé sur `chest_minecart`, métadonnées conservées sur les piles de
+  contenu de bateau-coffre et de wagonnet-coffre) — vert.
+
 ### Moteur chunk : cache direct-mappé `état → index` de palette dans `set_at`
 - **`world/chunk.rs`** : cache direct-mappé de 64 entrées (états `u16`, index
   `u16`, masque de validité `u64`, 264 octets par chunk) consulté avant le

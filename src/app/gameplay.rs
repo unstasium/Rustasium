@@ -13950,9 +13950,10 @@ impl App {
     ///     `entity.tnt.primed`) au lieu de lâcher l'item ; en créatif le
     ///     véhicule est simplement écarté (`discard`).
     ///
-    /// Écarts documentés : le nom personnalisé du wagonnet n'est pas recopié
-    /// sur l'item lâché (`setHoverName`), et les métadonnées d'items du
-    /// conteneur ne sont pas transmises par `spawn_drop_at`.
+    /// Fidélité : le nom personnalisé d'un wagonnet est recopié sur l'item
+    /// lâché (`AbstractMinecart.destroy` → `setHoverName`), et le contenu des
+    /// véhicules-coffres conserve ses métadonnées (`Containers.dropContents`
+    /// lâche la pile avec son tag complet).
     pub fn attack_vehicle_with_item(&mut self) -> bool {
         let Some(player) = self.player else {
             return false;
@@ -14051,7 +14052,7 @@ impl App {
         let mut hit = false;
         match target {
             Target::Boat(index, _) => {
-                let (destroyed, pos, drop_name, chest, inventory) = {
+                let (destroyed, pos, drop_name, chest, inventory, inventory_meta) = {
                     let boat = &mut self.worlds.boats[index];
                     let destroyed = boat.hurt(damage);
                     (
@@ -14061,6 +14062,11 @@ impl App {
                         boat.chest,
                         if boat.chest {
                             boat.inventory.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        if boat.chest {
+                            boat.inventory_meta.clone()
                         } else {
                             Vec::new()
                         },
@@ -14088,9 +14094,12 @@ impl App {
                         }
                     }
                     if chest {
-                        for stack in inventory {
+                        // `Containers.dropContents` : chaque pile est lâchée avec
+                        // son `ItemStack.save` complet (métadonnées conservées).
+                        for (i, stack) in inventory.into_iter().enumerate() {
                             if !stack.is_empty() {
-                                self.spawn_drop_at(stack, pos);
+                                let meta = inventory_meta.get(i).cloned().flatten();
+                                self.spawn_drop_at_with_meta(stack, meta, pos);
                             }
                         }
                     }
@@ -14098,7 +14107,17 @@ impl App {
                 }
             }
             Target::Minecart(index, _) => {
-                let (destroyed, kind, pos, fuse_none, speed_sqr, custom_name, inventory, rng_seed) = {
+                let (
+                    destroyed,
+                    kind,
+                    pos,
+                    fuse_none,
+                    speed_sqr,
+                    custom_name,
+                    inventory,
+                    inventory_meta,
+                    rng_seed,
+                ) = {
                     let cart = &mut self.worlds.minecarts[index];
                     let destroyed = cart.hurt(damage);
                     (
@@ -14109,6 +14128,7 @@ impl App {
                         cart.velocity.x * cart.velocity.x + cart.velocity.z * cart.velocity.z,
                         cart.custom_name.clone(),
                         cart.inventory.clone(),
+                        cart.inventory_meta.clone(),
                         cart.rng,
                     )
                 };
@@ -14165,7 +14185,15 @@ impl App {
                     let discard_without_drop = creative && custom_name.is_none();
                     if !discard_without_drop && entity_drops {
                         if let Some(id) = item_id(kind.drop_item_name()) {
-                            self.spawn_drop_at(ItemStack::new_item(id, 1), pos);
+                            // `AbstractMinecart.destroy` : `setHoverName` quand
+                            // le wagonnet porte un nom personnalisé.
+                            let meta = custom_name.filter(|n| !n.is_empty()).map(|name| {
+                                crate::minecraft_data::ItemMeta {
+                                    custom_name: Some(name),
+                                    ..Default::default()
+                                }
+                            });
+                            self.spawn_drop_at_with_meta(ItemStack::new_item(id, 1), meta, pos);
                         }
                     }
                     if matches!(
@@ -14173,9 +14201,10 @@ impl App {
                         crate::world::vehicle::MinecartKind::Chest
                             | crate::world::vehicle::MinecartKind::Hopper
                     ) {
-                        for stack in inventory {
+                        for (i, stack) in inventory.into_iter().enumerate() {
                             if !stack.is_empty() {
-                                self.spawn_drop_at(stack, pos);
+                                let meta = inventory_meta.get(i).cloned().flatten();
+                                self.spawn_drop_at_with_meta(stack, meta, pos);
                             }
                         }
                     }
@@ -27502,6 +27531,10 @@ mod tests {
         hold_item(&mut app, "diamond_sword", 1);
         let mut chest_boat = Boat::with_chest(BoatKind::Birch, front);
         chest_boat.inventory[0] = ItemStack::new_item(stone, 3);
+        chest_boat.inventory_meta[0] = Some(crate::minecraft_data::ItemMeta {
+            custom_name: Some("Coffre nommé".to_string()),
+            ..Default::default()
+        });
         app.worlds.boats.push(chest_boat);
         assert!(app.attack_vehicle_with_item());
         assert!(app.worlds.boats.is_empty());
@@ -27511,7 +27544,15 @@ mod tests {
             .map(|i| crate::minecraft_data::item_name_by_id(i.item_id as u32))
             .collect();
         assert!(names.contains(&Some("birch_chest_boat")), "{names:?}");
-        assert!(names.contains(&Some("stone")), "{names:?}");
+        assert_eq!(
+            app.items
+                .iter()
+                .find(|i| crate::minecraft_data::item_name_by_id(i.item_id as u32) == Some("stone"))
+                .and_then(|i| i.meta.as_ref())
+                .and_then(|m| m.custom_name.as_deref()),
+            Some("Coffre nommé"),
+            "métadonnées du contenu du bateau-coffre conservées"
+        );
         app.items.clear();
 
         // Wagonnet de TNT à l'arrêt : détruit → item `tnt_minecart`.
@@ -27536,9 +27577,15 @@ mod tests {
         assert!(app.items.is_empty(), "aucun item lâché");
         app.worlds.minecarts.clear();
 
-        // Wagonnet-coffre : drop `chest_minecart` + contenu.
+        // Wagonnet-coffre nommé : drop `chest_minecart` (nom conservé,
+        // `setHoverName`) + contenu avec ses métadonnées.
         let mut cart = Minecart::new(MinecartKind::Chest, front);
+        cart.custom_name = Some("Mine nommée".to_string());
         cart.inventory[0] = ItemStack::new_item(stone, 2);
+        cart.inventory_meta[0] = Some(crate::minecraft_data::ItemMeta {
+            custom_name: Some("Pile nommée".to_string()),
+            ..Default::default()
+        });
         app.worlds.minecarts.push(cart);
         assert!(app.attack_vehicle_with_item());
         assert!(app.worlds.minecarts.is_empty());
@@ -27549,6 +27596,24 @@ mod tests {
             .collect();
         assert!(names.contains(&Some("chest_minecart")), "{names:?}");
         assert!(names.contains(&Some("stone")), "{names:?}");
+        assert_eq!(
+            app.items
+                .iter()
+                .find(|i| crate::minecraft_data::item_name_by_id(i.item_id as u32) == Some("chest_minecart"))
+                .and_then(|i| i.meta.as_ref())
+                .and_then(|m| m.custom_name.as_deref()),
+            Some("Mine nommée"),
+            "nom personnalisé du wagonnet recopié sur l'item"
+        );
+        assert_eq!(
+            app.items
+                .iter()
+                .find(|i| crate::minecraft_data::item_name_by_id(i.item_id as u32) == Some("stone"))
+                .and_then(|i| i.meta.as_ref())
+                .and_then(|m| m.custom_name.as_deref()),
+            Some("Pile nommée"),
+            "métadonnées du contenu du wagonnet-coffre conservées"
+        );
         app.items.clear();
 
         // Créatif : destruction sans drop d'item ; le passager est éjecté.
