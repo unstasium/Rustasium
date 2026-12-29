@@ -616,6 +616,18 @@ impl World {
         }
     }
 
+    /// `MinecartCommandBlock.activateMinecart` : met en file la commande d'un
+    /// wagonnet de bloc de commande (`id` = `Minecart::command_block_id`),
+    /// exécutée hors verrou comme les commandes de blocs.
+    pub fn queue_minecart_command(&mut self, id: u64, command: String) {
+        self.push_pending_command(
+            CommandSource::MinecartCommandBlock(id),
+            command,
+            0,
+            0,
+        );
+    }
+
     /// Planifie un tick de **bloc** (Vanilla `LevelTicks<Block>`) à `pos` dans
     /// `delay` ticks, avec `priority` (dédupliqué par `(position, bloc)`).
     ///

@@ -4658,56 +4658,92 @@ impl App {
                 self.command_function_call = None;
                 self.command_function_depth = None;
             }
-            // Exécution : seules les commandes de bloc de commande peuvent
-            // publier leur retour (`commandBlockOutput`/`sendCommandFeedback`
-            // et `trackOutput` → `last_output`) ; les fonctions restent muettes.
+            // Exécution : seules les commandes de bloc de commande (bloc ou
+            // wagonnet) peuvent publier leur retour (`commandBlockOutput`/
+            // `sendCommandFeedback` et `trackOutput` → `last_output`) ; les
+            // fonctions restent muettes.
             let (count, lines) = crate::command::run_command_outcome(self, &pending.command);
             let success = count > 0;
             self.command_function_call = None;
             self.command_function_depth = None;
             executed += 1;
-            if let CommandSource::CommandBlock(pos) = pending.source {
-                let show_feedback = self.game_rules.get("sendCommandFeedback") != 0;
-                let block_output = self.game_rules.get("commandBlockOutput") != 0;
-                let (track_output, custom_name) = match self.world.lock() {
-                    Ok(mut world) => {
-                        world.report_command_result(pos, success);
-                        let data = world.command_blocks.get(&pos).cloned();
-                        match data {
-                            Some(d) => {
-                                if show_feedback && d.track_output {
-                                    let last = lines
-                                        .iter()
-                                        .map(|l| l.text.clone())
-                                        .collect::<Vec<_>>()
-                                        .pop();
-                                    let _ = world
-                                        .command_blocks
-                                        .set_last_output(pos, last);
+            let last_line = lines.iter().map(|l| l.text.clone()).next_back();
+            match pending.source {
+                CommandSource::CommandBlock(pos) => {
+                    let show_feedback = self.game_rules.get("sendCommandFeedback") != 0;
+                    let block_output = self.game_rules.get("commandBlockOutput") != 0;
+                    let (track_output, custom_name) = match self.world.lock() {
+                        Ok(mut world) => {
+                            world.report_command_result(pos, success);
+                            let data = world.command_blocks.get(&pos).cloned();
+                            match data {
+                                Some(d) => {
+                                    if show_feedback && d.track_output {
+                                        let _ = world
+                                            .command_blocks
+                                            .set_last_output(pos, last_line.clone());
+                                    }
+                                    (d.track_output, d.custom_name)
                                 }
-                                (d.track_output, d.custom_name)
+                                None => (false, None),
                             }
-                            None => (false, None),
+                        }
+                        Err(_) => (false, None),
+                    };
+                    let _ = track_output;
+                    // `CommandSourceStack.sendSuccess` → `broadcastToAdmins`
+                    // (`BaseCommandBlock.shouldInformAdmins` = `commandBlockOutput`,
+                    // `sendCommandFeedback` requis par `broadcastToAdmins`) :
+                    // dans ce moteur mono-joueur, le joueur local reçoit la ligne
+                    // `chat.type.admin` en gris italique.
+                    if block_output && show_feedback {
+                        let name = custom_name.unwrap_or_else(|| "@".to_string());
+                        for line in &lines {
+                            let text = format!("[{}: {}]", name, line.text);
+                            self.chat_messages.push(crate::chatscreen::ChatLine::colored(
+                                text,
+                                Some([170.0 / 255.0, 170.0 / 255.0, 170.0 / 255.0]),
+                            ));
                         }
                     }
-                    Err(_) => (false, None),
-                };
-                let _ = track_output;
-                // `CommandSourceStack.sendSuccess` → `broadcastToAdmins`
-                // (`BaseCommandBlock.shouldInformAdmins` = `commandBlockOutput`,
-                // `sendCommandFeedback` requis par `broadcastToAdmins`) :
-                // dans ce moteur mono-joueur, le joueur local reçoit la ligne
-                // `chat.type.admin` en gris italique.
-                if block_output && show_feedback {
-                    let name = custom_name.unwrap_or_else(|| "@".to_string());
-                    for line in &lines {
-                        let text = format!("[{}: {}]", name, line.text);
-                        self.chat_messages.push(crate::chatscreen::ChatLine::colored(
-                            text,
-                            Some([170.0 / 255.0, 170.0 / 255.0, 170.0 / 255.0]),
-                        ));
+                }
+                CommandSource::MinecartCommandBlock(id) => {
+                    let show_feedback = self.game_rules.get("sendCommandFeedback") != 0;
+                    let block_output = self.game_rules.get("commandBlockOutput") != 0;
+                    let mut custom_name = None;
+                    let mut inform = false;
+                    if let Some(cart) = self
+                        .worlds
+                        .minecarts
+                        .iter_mut()
+                        .find(|c| c.command_block_id == id)
+                    {
+                        if let Some(data) = cart.command_block.as_mut() {
+                            data.executions += 1;
+                            data.last_success = success;
+                            if success {
+                                data.success_count += 1;
+                            }
+                            if show_feedback && data.track_output {
+                                data.last_output = last_line.clone();
+                            }
+                            inform = data.track_output;
+                            custom_name = data.custom_name.clone();
+                        }
+                    }
+                    let _ = inform;
+                    if block_output && show_feedback {
+                        let name = custom_name.unwrap_or_else(|| "@".to_string());
+                        for line in &lines {
+                            let text = format!("[{}: {}]", name, line.text);
+                            self.chat_messages.push(crate::chatscreen::ChatLine::colored(
+                                text,
+                                Some([170.0 / 255.0, 170.0 / 255.0, 170.0 / 255.0]),
+                            ));
+                        }
                     }
                 }
+                CommandSource::Function => {}
             }
         }
         self.function_return_abort = None;

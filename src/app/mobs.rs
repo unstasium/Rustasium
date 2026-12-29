@@ -7724,6 +7724,11 @@ impl App {
         // Équidé sauvage monté : ruades (`RunAroundLikeCrazyGoal`).
         let mut untamed_eject: Option<(Vector3<f32>, Option<&'static str>)> = None;
         let mut untamed_tamed: Option<Vector3<f32>> = None;
+        let spawner_player = self
+            .player
+            .map(|p| [p.position.x as f64, p.position.y as f64, p.position.z as f64]);
+        let mut spawner_waves: Vec<(usize, crate::world::block_entity::SpawnWave)> = Vec::new();
+        let mut minecart_commands: Vec<(u64, String)> = Vec::new();
         if let Ok(mut world) = self.world.lock() {
             // Même règle que les mobs : une entité d'un chunk déchargé n'est
             // pas tickée (Vanilla `EntityTickList`). Sinon le bateau/wagonnet
@@ -7745,11 +7750,44 @@ impl App {
             // (`onMinecartPass`) : appliqués après le tick des wagonnets.
             let mut rail_passes: Vec<((i32, i32, i32), crate::redstone::MinecartKind)> =
                 Vec::new();
-            for minecart in &mut self.worlds.minecarts {
+            let game_time = world.ticks.now() as i64;
+            for cart_index in 0..self.worlds.minecarts.len() {
+                let minecart = &mut self.worlds.minecarts[cart_index];
                 if !loaded(minecart.position) {
                     continue;
                 }
                 events.extend(minecart.tick(&world));
+                // `MinecartCommandBlock.activateMinecart(..., powered=true)` :
+                // exécute la commande sur rail activateur alimenté (cooldown 4
+                // ticks, `BaseCommandBlock.performCommand`).
+                if minecart.kind == crate::world::vehicle::MinecartKind::CommandBlock
+                    && minecart.activator_powered
+                {
+                    if let Some(command) =
+                        minecart.try_activate_command_block(game_time)
+                    {
+                        minecart_commands.push((minecart.command_block_id, command));
+                    }
+                }
+                // `MinecartSpawner.tick` : `BaseSpawner.serverTick` sur la
+                // position bloc du wagonnet ; la vague est appliquée hors du
+                // verrou du monde (validation de collision).
+                if minecart.kind == crate::world::vehicle::MinecartKind::Spawner {
+                    if let Some(spawner) = minecart.spawner.as_mut() {
+                        let pos = (
+                            minecart.position.x.floor() as i32,
+                            minecart.position.y.floor() as i32,
+                            minecart.position.z.floor() as i32,
+                        );
+                        let wave = crate::world::block_entity::spawner::with_rng(|rng| {
+                            spawner.tick(pos, spawner_player, rng);
+                            spawner.take_pending_wave()
+                        });
+                        if let Some(wave) = wave {
+                            spawner_waves.push((cart_index, wave));
+                        }
+                    }
+                }
                 if let (Some(pos), Some(info)) = (minecart.rail_pos, minecart.rail) {
                     if matches!(
                         info.kind,
@@ -8060,6 +8098,31 @@ impl App {
                     }
                 }
                 None => {}
+            }
+        }
+        // Commandes des wagonnets de bloc de commande : mises en file sous un
+        // verrou court, hors de la boucle des wagonnets (le closure `loaded`
+        // emprunte le monde immuablement).
+        if !minecart_commands.is_empty() {
+            if let Ok(mut world) = self.world.lock() {
+                for (id, command) in minecart_commands {
+                    world.queue_minecart_command(id, command);
+                }
+            }
+        }
+        // Vagues des wagonnets-générateurs : même validation que les blocs
+        // (`spawn_wave_mobs`), puis `BaseSpawner.delay` si au moins un mob est
+        // né (`if (flag) this.delay(...)`).
+        for (cart_index, wave) in spawner_waves {
+            let spawned_any = self.spawn_wave_mobs(&wave);
+            if spawned_any {
+                if let Some(cart) = self.worlds.minecarts.get_mut(cart_index) {
+                    if let Some(spawner) = cart.spawner.as_mut() {
+                        crate::world::block_entity::spawner::with_rng(|rng| {
+                            spawner.delay(rng);
+                        });
+                    }
+                }
             }
         }
         if !redstone_dirty.is_empty() {
@@ -14010,6 +14073,142 @@ mod tests {
         app.player.as_mut().unwrap().position.x = p.x;
         assert!(!app.board_nearest_vehicle());
         assert!(app.player.unwrap().riding.is_none());
+    }
+
+    /// `MinecartCommandBlock` : sur rail activateur alimenté, la commande
+    /// part dans `World::pending_commands` après le cooldown de 4 ticks et le
+    /// retour met à jour `successCount`/`lastOutput` du wagonnet.
+    #[test]
+    fn minecart_command_block_execute_sur_rail_activateur() {
+        use crate::world::vehicle::{Minecart, MinecartKind};
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let (gx, gy, gz) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+        let rail = crate::minecraft_data::id_by_name("activator_rail").expect("activator_rail");
+        let rail_state = crate::world::block::state_with(
+            rail,
+            &[("shape", "east_west"), ("powered", "true")],
+        )
+        .unwrap_or_else(|| crate::world::block::default_state(rail));
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_block_world(gx, gy - 1, gz, BLOCK_STONE);
+            w.set_state_world(gx, gy, gz, rail_state);
+        }
+        let mut cart = Minecart::new(
+            MinecartKind::CommandBlock,
+            Vector3::new(gx as f32 + 0.5, gy as f32 + 0.0625, gz as f32 + 0.5),
+        );
+        cart.command_block.as_mut().unwrap().command = "say wagonnet".to_string();
+        let cart_id = cart.command_block_id;
+        app.worlds.minecarts.push(cart);
+
+        // Ticks 1 à 3 : cooldown de 4 ticks, aucune commande mise en file.
+        for _ in 0..3 {
+            app.tick_vehicles();
+        }
+        {
+            let mut w = app.world.lock().unwrap();
+            assert!(w.drain_pending_commands(8).is_empty(), "cooldown 4 ticks");
+        }
+        // Tick 4 : activation et mise en file.
+        app.tick_vehicles();
+        let batch = {
+            let mut w = app.world.lock().unwrap();
+            let batch = w.drain_pending_commands(8);
+            assert_eq!(batch.len(), 1, "une commande en attente");
+            assert_eq!(batch[0].command, "say wagonnet");
+            assert_eq!(
+                batch[0].source,
+                crate::world::command_block::CommandSource::MinecartCommandBlock(cart_id)
+            );
+            batch
+        };
+        let executed = app.execute_pending_batch(batch);
+        assert_eq!(executed, 1);
+        {
+            let cart = &app.worlds.minecarts[0];
+            let data = cart.command_block.as_ref().unwrap();
+            assert_eq!(data.executions, 1);
+            assert!(data.last_success);
+            assert_eq!(data.success_count, 1);
+            assert!(
+                data.last_output
+                    .as_deref()
+                    .is_some_and(|out| out.contains("wagonnet")),
+                "lastOutput de /say : {:?}",
+                data.last_output
+            );
+        }
+        // Tick 5 : toujours dans le cooldown.
+        app.tick_vehicles();
+        assert!(app.world.lock().unwrap().drain_pending_commands(8).is_empty());
+    }
+
+    /// `MinecartSpawner` : `BaseSpawner.serverTick` sur la position du
+    /// wagonnet, vague validée comme un spawner de bloc puis délai Vanilla si
+    /// au moins un mob est né ; gelé sans joueur à portée.
+    #[test]
+    fn minecart_spawner_genere_des_mobs_et_respecte_la_portee() {
+        use crate::entity::registry::MobKind;
+        use crate::world::vehicle::{Minecart, MinecartKind};
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let (gx, gy, gz) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+        let mut cart = Minecart::new(
+            MinecartKind::Spawner,
+            Vector3::new(gx as f32 + 2.5, gy as f32 + 0.0625, gz as f32 + 0.5),
+        );
+        {
+            let sp = cart.spawner.as_mut().unwrap();
+            sp.entity = Some(MobKind::Zombie);
+            sp.spawn_delay = 0;
+            sp.spawn_count = 4;
+            sp.min_spawn_delay = 200;
+            sp.max_spawn_delay = 800;
+        }
+        app.worlds.minecarts.push(cart);
+        let before = app.mobs.len();
+        app.tick_vehicles();
+        let spawned = app.mobs.len() - before;
+        assert!(spawned > 0, "le wagonnet générateur invoque des mobs");
+        assert!(
+            app.mobs[before..].iter().all(|m| m.kind == MobKind::Zombie),
+            "type du SpawnData"
+        );
+        let delay = app.worlds.minecarts[0]
+            .spawner
+            .as_ref()
+            .unwrap()
+            .spawn_delay;
+        assert!(
+            (200..800).contains(&delay),
+            "BaseSpawner.delay 200..800, obtenu {delay}"
+        );
+
+        // Hors portée (16 blocs) : délai gelé.
+        let mut far = Minecart::new(
+            MinecartKind::Spawner,
+            Vector3::new(gx as f32 + 30.5, gy as f32 + 0.0625, gz as f32 + 0.5),
+        );
+        {
+            let sp = far.spawner.as_mut().unwrap();
+            sp.entity = Some(MobKind::Zombie);
+            sp.spawn_delay = 5;
+        }
+        app.worlds.minecarts.push(far);
+        let count = app.mobs.len();
+        app.tick_vehicles();
+        assert_eq!(app.mobs.len(), count, "aucun mob hors portée");
+        assert_eq!(
+            app.worlds.minecarts[1]
+                .spawner
+                .as_ref()
+                .unwrap()
+                .spawn_delay,
+            5,
+            "délai gelé hors portée"
+        );
     }
 
     #[test]

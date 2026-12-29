@@ -1,5 +1,51 @@
 ## [Unreleased]
 
+### Gameplay / véhicules : wagonnets générateur et bloc de commande
+- **`world/vehicle.rs`** : portage de `MinecartSpawner` et
+  `MinecartCommandBlock` (Minecraft Java 1.20.1) :
+  - `Minecart::spawner` porte un `BaseSpawner` (`SpawnerState`) ; l'application
+    le ticke sur la position bloc du wagonnet (`BaseSpawner.serverTick`, même
+    validation `noCollision`/`maxNearbyEntities` et `delay()` 200..800 que les
+    spawners de bloc, portée joueur 16 blocs, gel hors portée) ;
+  - `Minecart::command_block` porte un `BaseCommandBlock`
+    (`CommandBlockData`) ; sur rail activateur alimenté,
+    `activateMinecart`/`performCommand` déclenche l'exécution après un
+    cooldown de 4 ticks (`tickCount - lastActivated >= 4`), refuse une
+    commande déjà exécutée au même tick (`lastExecution`), gère le cas
+    spécial `Searge` et remet `successCount` à 0 ;
+  - les commandes partent dans `World::pending_commands`
+    (`CommandSource::MinecartCommandBlock(id)`), sont exécutées hors verrou
+    comme celles des blocs de commande et le retour met à jour
+    `successCount`/`lastSuccess`/`executions`/`lastOutput` du wagonnet (retour
+    `chat.type.admin` et `commandBlockOutput`/`sendCommandFeedback` comme les
+    blocs).
+- **`world/block_entity/spawner.rs`** : helpers NBT `from_anvil_tag` /
+  `write_anvil_tag` partagés (`BaseSpawner.load`/`save` pour `mob_spawner` et
+  `MinecartSpawner` : `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`,
+  `MaxNearbyEntities`, `RequiredPlayerRange`, `SpawnRange`, `SpawnData`,
+  `SpawnPotentials`).
+- **`world/command_block.rs`** : helpers `write_base_command_nbt` /
+  `read_base_command_nbt` (`BaseCommandBlock.save`/`load`), réutilisés par les
+  blocs et le wagonnet de bloc de commande.
+- **Persistance et import/export Java** : `SavedMinecart` persiste l'état
+  `BaseSpawner` (`spawner`) et `BaseCommandBlock` (`command_block`) en JSON
+  natif rétrocompatible ; `minecart_from_java` / `minecart_entity_nbt`
+  importent et réexportent les mêmes champs NBT (`SpawnData`,
+  `SpawnPotentials`, `Command`, `SuccessCount`, `CustomName`, `TrackOutput`,
+  `LastOutput`, `UpdateLastExecution`, `LastExecution`), champs inconnus
+  préservés.
+- **Écarts documentés** : écran d'édition du wagonnet de bloc de commande non
+  câblé côté UI ; `SpawnData` personnalisé approché par `MobKind` ; rotation
+  cliente de l'entité affichée du `SpawnerRenderer` non portée pour le
+  wagonnet ; `onlyOpCanSetNbt` non vérifié.
+- **Tests** : `minecart_command_block_cooldown_et_activation`,
+  `minecart_spawner_et_command_block_initialises_par_type`,
+  `minecart_command_block_execute_sur_rail_activateur`,
+  `minecart_spawner_genere_des_mobs_et_respecte_la_portee`,
+  `saved_minecart_spawner_et_command_block_roundtrip`,
+  `wagonnet_spawner_et_command_block_nbt_aller_retour` ; suite `minecart`
+  (30 tests) verte.
+
 ### Moteur IA : navigation aquatique 3D (`WaterBoundPathNavigation` / `SwimNodeEvaluator`)
 - **`entity/pathfinding.rs`** : portage de `WaterBoundPathNavigation` et
   `SwimNodeEvaluator` (Minecraft Java 1.20.1) :

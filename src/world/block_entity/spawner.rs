@@ -389,6 +389,127 @@ pub fn load_data(data: &std::collections::HashMap<String, i64>) -> SpawnerState 
     }
 }
 
+/// `BaseSpawner.load` : décode un générateur depuis un compound NBT
+/// (`SpawnerBlockEntity` ou `MinecartSpawner` — même format `BaseSpawner`).
+/// Les types d'entité inconnus du moteur restent `None` sans fausser les
+/// poids des autres potentiels.
+pub fn from_anvil_tag(tag: &mc_anvil::nbt::Tag) -> SpawnerState {
+    use crate::entity::registry::MobKind;
+    let int = |key: &str, default: i32| -> i32 {
+        tag.get(key)
+            .and_then(|t| {
+                t.as_i32()
+                    .or_else(|| t.as_i16().map(i32::from))
+                    .or_else(|| t.as_i8().map(i32::from))
+                    .or_else(|| t.as_i64().and_then(|v| i32::try_from(v).ok()))
+            })
+            .unwrap_or(default)
+    };
+    let spawn_data_entity = |spawn_data: &mc_anvil::nbt::Tag| -> Option<MobKind> {
+        spawn_data
+            .get("entity")
+            .and_then(|e| e.get("id"))
+            .and_then(|id| id.as_str())
+            .and_then(MobKind::from_name)
+    };
+    let entity = tag.get("SpawnData").and_then(spawn_data_entity);
+    let potentials = tag
+        .get("SpawnPotentials")
+        .and_then(|t| t.as_list())
+        .map(|items| {
+            items
+                .iter()
+                .take(4096)
+                .filter_map(|item| {
+                    let data = item.get("data").or_else(|| item.get("Data"))?;
+                    let weight = item
+                        .get("weight")
+                        .or_else(|| item.get("Weight"))
+                        .and_then(|w| {
+                            w.as_i32()
+                                .or_else(|| w.as_i16().map(i32::from))
+                                .or_else(|| w.as_i8().map(i32::from))
+                        })
+                        .unwrap_or(1)
+                        .max(0);
+                    Some(SpawnPotential {
+                        entity: spawn_data_entity(data),
+                        weight,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    SpawnerState {
+        spawn_delay: int("Delay", DEFAULT_SPAWN_DELAY),
+        min_spawn_delay: int("MinSpawnDelay", DEFAULT_MIN_SPAWN_DELAY),
+        max_spawn_delay: int("MaxSpawnDelay", DEFAULT_MAX_SPAWN_DELAY),
+        spawn_count: int("SpawnCount", DEFAULT_SPAWN_COUNT),
+        max_nearby_entities: int("MaxNearbyEntities", DEFAULT_MAX_NEARBY_ENTITIES),
+        required_player_range: int("RequiredPlayerRange", DEFAULT_REQUIRED_PLAYER_RANGE),
+        spawn_range: int("SpawnRange", DEFAULT_SPAWN_RANGE),
+        entity,
+        potentials,
+        pending_wave: None,
+    }
+}
+
+/// `BaseSpawner.save` : encode l'état dans un compound NBT existant (bloc
+/// `mob_spawner` ou `MinecartSpawner`). `SpawnPotentials` est toujours écrit
+/// (liste vide autorisée), `SpawnData` seulement si une entité est définie.
+pub fn write_anvil_tag(tag: &mut mc_anvil::nbt::Tag, state: &SpawnerState) {
+    use mc_anvil::nbt::Tag;
+    let mob_id = |kind: MobKind| -> Tag {
+        Tag::String(format!("minecraft:{}", kind.path()))
+    };
+    if let Some(entity) = state.entity {
+        tag.set(
+            "SpawnData",
+            Tag::Compound(vec![(
+                "entity".to_string(),
+                Tag::Compound(vec![("id".to_string(), mob_id(entity))]),
+            )]),
+        );
+    } else {
+        tag.remove("SpawnData");
+    }
+    for (key, value) in [
+        ("Delay", state.spawn_delay),
+        ("MinSpawnDelay", state.min_spawn_delay),
+        ("MaxSpawnDelay", state.max_spawn_delay),
+        ("SpawnCount", state.spawn_count),
+        ("MaxNearbyEntities", state.max_nearby_entities),
+        ("RequiredPlayerRange", state.required_player_range),
+        ("SpawnRange", state.spawn_range),
+    ] {
+        tag.set(key, Tag::Short(value.clamp(i16::MIN as i32, i16::MAX as i32) as i16));
+    }
+    let items = state
+        .potentials
+        .iter()
+        .map(|p| {
+            let entity = match p.entity {
+                Some(kind) => Tag::Compound(vec![("id".to_string(), mob_id(kind))]),
+                None => Tag::Compound(Vec::new()),
+            };
+            Tag::Compound(vec![
+                ("weight".to_string(), Tag::Int(p.weight)),
+                (
+                    "data".to_string(),
+                    Tag::Compound(vec![("entity".to_string(), entity)]),
+                ),
+            ])
+        })
+        .collect();
+    tag.set(
+        "SpawnPotentials",
+        Tag::List {
+            elem_type: 10,
+            items,
+        },
+    );
+}
+
 // ───────────────────────── Contexte d'exécution (app) ────────────────────────
 
 fn player_pos() -> &'static Mutex<Option<[f64; 3]>> {

@@ -882,6 +882,46 @@ pub fn minecart_entity_nbt(
     } else {
         nbt.remove("Enabled");
     }
+    // `MinecartSpawner.addAdditionalSaveData` → `BaseSpawner.save` : mêmes
+    // clés `Delay`/`SpawnData`/`SpawnPotentials`… que le bloc `mob_spawner`.
+    if cart.kind == crate::world::vehicle::MinecartKind::Spawner {
+        let state = cart
+            .spawner
+            .clone()
+            .unwrap_or_default();
+        crate::world::block_entity::spawner::write_anvil_tag(&mut nbt, &state);
+    } else {
+        for key in [
+            "Delay",
+            "MinSpawnDelay",
+            "MaxSpawnDelay",
+            "SpawnCount",
+            "MaxNearbyEntities",
+            "RequiredPlayerRange",
+            "SpawnRange",
+            "SpawnData",
+            "SpawnPotentials",
+        ] {
+            nbt.remove(key);
+        }
+    }
+    // `MinecartCommandBlock.addAdditionalSaveData` → `BaseCommandBlock.save`.
+    if cart.kind == crate::world::vehicle::MinecartKind::CommandBlock {
+        let data = cart.command_block.clone().unwrap_or_default();
+        crate::world::command_block::write_base_command_nbt(&mut nbt, &data);
+    } else {
+        for key in [
+            "Command",
+            "SuccessCount",
+            "CustomName",
+            "TrackOutput",
+            "LastOutput",
+            "UpdateLastExecution",
+            "LastExecution",
+        ] {
+            nbt.remove(key);
+        }
+    }
     nbt
 }
 
@@ -1036,6 +1076,16 @@ pub fn minecart_from_java(
             .and_then(nbt_int)
             .unwrap_or(0)
             .clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    }
+    if kind == crate::world::vehicle::MinecartKind::Spawner {
+        cart.spawner = Some(crate::world::block_entity::spawner::from_anvil_tag(
+            &entity.raw,
+        ));
+    }
+    if kind == crate::world::vehicle::MinecartKind::CommandBlock {
+        let mut data = crate::world::command_block::read_base_command_nbt(&entity.raw);
+        data.mode = crate::world::command_block::CommandBlockMode::Impulse;
+        cart.command_block = Some(data);
     }
     Some(cart)
 }
@@ -6997,6 +7047,128 @@ mod tests {
             furnace_out.get("PushX"),
             Some(&Tag::Double(0.5)),
             "champ non modélisé préservé"
+        );
+    }
+
+    /// Wagonnets générateur et bloc de commande : NBT Java
+    /// (`BaseSpawner.save` / `BaseCommandBlock.save`) importé et réexporté,
+    /// champs inconnus préservés.
+    #[test]
+    fn wagonnet_spawner_et_command_block_nbt_aller_retour() {
+        assert!(data(), "données Prismarine requises");
+        use crate::entity::registry::MobKind;
+        let uuid = [5, 6, 7, 8];
+        let spawner_raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:spawner_minecart".into()),
+            ),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            (
+                "Pos".to_string(),
+                Tag::List {
+                    elem_type: 6,
+                    items: vec![Tag::Double(0.5), Tag::Double(0.0), Tag::Double(0.5)],
+                },
+            ),
+            ("Delay".to_string(), Tag::Short(111)),
+            ("MinSpawnDelay".to_string(), Tag::Short(200)),
+            ("MaxSpawnDelay".to_string(), Tag::Short(800)),
+            ("SpawnRange".to_string(), Tag::Short(4)),
+            ("CustomTag".to_string(), Tag::String("gardé".into())),
+            (
+                "SpawnData".to_string(),
+                Tag::Compound(vec![(
+                    "entity".to_string(),
+                    Tag::Compound(vec![(
+                        "id".to_string(),
+                        Tag::String("minecraft:zombie".into()),
+                    )]),
+                )]),
+            ),
+            (
+                "SpawnPotentials".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![
+                        (
+                            "data".to_string(),
+                            Tag::Compound(vec![(
+                                "entity".to_string(),
+                                Tag::Compound(vec![(
+                                    "id".to_string(),
+                                    Tag::String("minecraft:skeleton".into()),
+                                )]),
+                            )]),
+                        ),
+                        ("weight".to_string(), Tag::Int(3)),
+                    ])],
+                },
+            ),
+        ]);
+        let entity = crate::world::java::parse_entity(&spawner_raw).expect("spawner_minecart");
+        let mut cart = minecart_from_java(&entity).expect("wagonnet générateur");
+        let st = cart.spawner.as_ref().unwrap();
+        assert_eq!(st.spawn_delay, 111);
+        assert_eq!(st.entity, Some(MobKind::Zombie));
+        assert_eq!(st.potentials.len(), 1);
+        assert_eq!(st.potentials[0].entity, Some(MobKind::Skeleton));
+        assert_eq!(st.potentials[0].weight, 3);
+        cart.spawner.as_mut().unwrap().spawn_delay = 222;
+        let out = minecart_entity_nbt(Some(&spawner_raw), uuid, &cart);
+        assert_eq!(out.get("Delay"), Some(&Tag::Short(222)));
+        assert_eq!(
+            out.get("CustomTag").and_then(Tag::as_str),
+            Some("gardé"),
+            "champ inconnu conservé"
+        );
+        let re_entity = crate::world::java::parse_entity(&out).expect("réexport");
+        let re = minecart_from_java(&re_entity).unwrap();
+        assert_eq!(re.spawner.as_ref().unwrap().spawn_delay, 222);
+
+        let cmd_raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:command_block_minecart".into()),
+            ),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            (
+                "Pos".to_string(),
+                Tag::List {
+                    elem_type: 6,
+                    items: vec![Tag::Double(1.0), Tag::Double(0.0), Tag::Double(1.0)],
+                },
+            ),
+            ("Command".to_string(), Tag::String("say wagon".into())),
+            ("SuccessCount".to_string(), Tag::Int(4)),
+            (
+                "CustomName".to_string(),
+                Tag::String("{\"text\":\"Wagon\"}".into()),
+            ),
+            ("TrackOutput".to_string(), Tag::Byte(1)),
+            (
+                "LastOutput".to_string(),
+                Tag::String("{\"text\":\"wagon\"}".into()),
+            ),
+            ("UpdateLastExecution".to_string(), Tag::Byte(1)),
+            ("LastExecution".to_string(), Tag::Long(42)),
+        ]);
+        let cmd_entity = crate::world::java::parse_entity(&cmd_raw).expect("command_minecart");
+        let mut cmd_cart = minecart_from_java(&cmd_entity).expect("wagonnet commande");
+        let data = cmd_cart.command_block.as_ref().unwrap();
+        assert_eq!(data.command, "say wagon");
+        assert_eq!(data.success_count, 4);
+        assert_eq!(data.custom_name.as_deref(), Some("Wagon"));
+        assert_eq!(data.last_output.as_deref(), Some("wagon"));
+        assert_eq!(data.last_execution, 42);
+        assert!(data.track_output);
+        cmd_cart.command_block.as_mut().unwrap().success_count = 9;
+        let cmd_out = minecart_entity_nbt(Some(&cmd_raw), uuid, &cmd_cart);
+        assert_eq!(cmd_out.get("SuccessCount"), Some(&Tag::Int(9)));
+        assert_eq!(cmd_out.get("LastExecution"), Some(&Tag::Long(42)));
+        assert_eq!(
+            cmd_out.get("Command").and_then(Tag::as_str),
+            Some("say wagon")
         );
     }
 

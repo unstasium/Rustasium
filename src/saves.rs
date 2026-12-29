@@ -2759,8 +2759,28 @@ pub struct SavedMinecart {
     /// `MinecartHopper.enabled` (`Enabled`, défaut `true`).
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// `MinecartSpawner` : champs `BaseSpawner` (encodage `spawner::save_data`
+    /// dans `data` ; vide pour les autres wagonnets ou anciens fichiers).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub spawner: HashMap<String, i64>,
+    /// `MinecartCommandBlock` : champs `BaseCommandBlock`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_block: Option<SavedMinecartCommand>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// `BaseCommandBlock` d'un wagonnet de bloc de commande persisté.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct SavedMinecartCommand {
+    pub command: String,
+    pub success_count: i32,
+    pub track_output: bool,
+    pub last_output: Option<String>,
+    pub custom_name: Option<String>,
+    pub update_last_execution: bool,
+    pub last_execution: i64,
 }
 
 /// Partie de pêche active (aucune écriture si `fishing` est `null`).
@@ -5014,6 +5034,22 @@ impl SavedMinecart {
             fuel: cart.fuel,
             custom_name: cart.custom_name.clone(),
             enabled: cart.enabled,
+            spawner: {
+                let mut map = HashMap::new();
+                if let Some(state) = &cart.spawner {
+                    crate::world::block_entity::spawner::save_data(state, &mut map);
+                }
+                map
+            },
+            command_block: cart.command_block.as_ref().map(|data| SavedMinecartCommand {
+                command: data.command.clone(),
+                success_count: data.success_count,
+                track_output: data.track_output,
+                last_output: data.last_output.clone(),
+                custom_name: data.custom_name.clone(),
+                update_last_execution: data.update_last_execution,
+                last_execution: data.last_execution,
+            }),
             extra: HashMap::new(),
         }
     }
@@ -5065,6 +5101,23 @@ impl SavedMinecart {
         cart.fuel = self.fuel;
         cart.custom_name = self.custom_name.clone();
         cart.enabled = self.enabled;
+        if kind == MinecartKind::Spawner {
+            cart.spawner =
+                Some(crate::world::block_entity::spawner::load_data(&self.spawner));
+        }
+        if kind == MinecartKind::CommandBlock {
+            let mut data = crate::world::command_block::CommandBlockData::default();
+            if let Some(saved) = &self.command_block {
+                data.command = saved.command.clone();
+                data.success_count = saved.success_count;
+                data.track_output = saved.track_output;
+                data.last_output = saved.last_output.clone();
+                data.custom_name = saved.custom_name.clone();
+                data.update_last_execution = saved.update_last_execution;
+                data.last_execution = saved.last_execution;
+            }
+            cart.command_block = Some(data);
+        }
         Some(cart)
     }
 }
@@ -8179,6 +8232,86 @@ mod tests {
         assert_eq!(parsed, saved);
         let back = parsed.to_minecart().unwrap();
         assert_eq!(back.custom_name.as_deref(), Some("Express"));
+    }
+
+    /// Wagonnets générateur et bloc de commande : `BaseSpawner` et
+    /// `BaseCommandBlock` persistent en JSON natif (rétrocompatible : ancien
+    /// JSON sans ces champs relu avec les défauts Vanilla).
+    #[test]
+    fn saved_minecart_spawner_et_command_block_roundtrip() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::entity::registry::MobKind;
+        use crate::world::vehicle::{Minecart, MinecartKind};
+        let mut spawner = Minecart::new(
+            MinecartKind::Spawner,
+            cgmath::Vector3::new(1.0, 64.0, 2.0),
+        );
+        {
+            let st = spawner.spawner.as_mut().unwrap();
+            st.entity = Some(MobKind::Zombie);
+            st.spawn_delay = 321;
+            st.spawn_count = 3;
+            st.max_nearby_entities = 9;
+            st.set_potentials(vec![
+                crate::world::block_entity::spawner::SpawnPotential {
+                    entity: Some(MobKind::Skeleton),
+                    weight: 2,
+                },
+                crate::world::block_entity::spawner::SpawnPotential {
+                    entity: None,
+                    weight: 1,
+                },
+            ]);
+        }
+        let saved = SavedMinecart::from_minecart(&spawner);
+        assert!(!saved.spawner.is_empty());
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: SavedMinecart = serde_json::from_str(&json).unwrap();
+        let back = parsed.to_minecart().unwrap();
+        let st = back.spawner.as_ref().unwrap();
+        assert_eq!(st.entity, Some(MobKind::Zombie));
+        assert_eq!(st.spawn_delay, 321);
+        assert_eq!(st.spawn_count, 3);
+        assert_eq!(st.max_nearby_entities, 9);
+        assert_eq!(st.potentials.len(), 2);
+        assert_eq!(st.potentials[0].entity, Some(MobKind::Skeleton));
+        assert_eq!(st.potentials[0].weight, 2);
+        assert_eq!(st.potentials[1].entity, None);
+
+        // Ancien JSON sans état de générateur : générateur inerte par défaut.
+        let old: SavedMinecart = serde_json::from_str(
+            r#"{"kind":"spawner_minecart","position":{"x":0.0,"y":64.0,"z":0.0}}"#,
+        )
+        .unwrap();
+        let old_back = old.to_minecart().unwrap();
+        assert!(old_back.spawner.as_ref().unwrap().entity.is_none());
+
+        let mut cmd = Minecart::new(
+            MinecartKind::CommandBlock,
+            cgmath::Vector3::new(3.0, 64.0, 4.0),
+        );
+        {
+            let data = cmd.command_block.as_mut().unwrap();
+            data.command = "say persiste".into();
+            data.success_count = 2;
+            data.last_output = Some("ok".into());
+            data.custom_name = Some("W".into());
+            data.track_output = false;
+            data.update_last_execution = true;
+            data.last_execution = 777;
+        }
+        let saved_cmd = SavedMinecart::from_minecart(&cmd);
+        let json = serde_json::to_string(&saved_cmd).unwrap();
+        let parsed_cmd: SavedMinecart = serde_json::from_str(&json).unwrap();
+        let back_cmd = parsed_cmd.to_minecart().unwrap();
+        let data = back_cmd.command_block.as_ref().unwrap();
+        assert_eq!(data.command, "say persiste");
+        assert_eq!(data.success_count, 2);
+        assert_eq!(data.last_output.as_deref(), Some("ok"));
+        assert_eq!(data.custom_name.as_deref(), Some("W"));
+        assert!(!data.track_output);
+        assert_eq!(data.last_execution, 777);
+        assert_ne!(back_cmd.command_block_id, 0);
     }
 
     /// Villageois natif : `Gossips`, `Offers` complets (usages et tags

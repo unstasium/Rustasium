@@ -208,6 +208,9 @@ pub fn apply_block_state(data: &mut CommandBlockData, state: u16) {
 pub enum CommandSource {
     /// Commande d'un bloc de commande : le résultat alimente les chaînes.
     CommandBlock(Pos),
+    /// Commande d'un wagonnet de bloc de commande (`MinecartCommandBlock`) :
+    /// identifiant runtime du wagonnet (`Minecart::command_block_id`).
+    MinecartCommandBlock(u64),
     /// Ligne d'une fonction de data pack (`/function`).
     Function,
 }
@@ -656,32 +659,10 @@ fn tag_i64_field(tag: &Tag, key: &str) -> Option<i64> {
     }
 }
 
-/// `CommandBlockEntity.saveAdditional` + `BaseCommandBlock.save` :
-/// `saveWithFullMetadata` (id/x/y/z, `Command`, `SuccessCount`, `CustomName`,
-/// `TrackOutput`, `LastOutput`, `UpdateLastExecution`, `LastExecution`,
-/// `powered`, `conditionMet`, `auto`). Repart du compound d'origine si l'id
-/// correspond pour conserver les champs inconnus.
-pub fn to_anvil(
-    original: Option<&Tag>,
-    pos: Pos,
-    data: &CommandBlockData,
-) -> Tag {
-    let id = data.mode.java_id();
-    let same_id = original
-        .and_then(|t| t.get("id"))
-        .and_then(Tag::as_str)
-        == Some(id);
-    let mut tag = if same_id {
-        original
-            .cloned()
-            .unwrap_or_else(|| Tag::Compound(Vec::new()))
-    } else {
-        Tag::Compound(Vec::new())
-    };
-    tag.set("id", Tag::String(id.to_string()));
-    tag.set("x", Tag::Int(pos.0));
-    tag.set("y", Tag::Int(pos.1 - 64));
-    tag.set("z", Tag::Int(pos.2));
+/// `BaseCommandBlock.save` : écrit les champs communs (commande, résultat,
+/// nom, suivi de sortie, dernière exécution) dans un compound existant.
+/// Utilisé par les blocs de commande et `MinecartCommandBlock.addAdditionalSaveData`.
+pub fn write_base_command_nbt(tag: &mut Tag, data: &CommandBlockData) {
     tag.set("Command", Tag::String(data.command.clone()));
     tag.set("SuccessCount", Tag::Int(data.success_count));
     tag.set(
@@ -712,20 +693,11 @@ pub fn to_anvil(
     } else {
         tag.remove("LastExecution");
     }
-    tag.set("powered", Tag::Byte(data.powered as i8));
-    tag.set("conditionMet", Tag::Byte(data.condition_met as i8));
-    tag.set("auto", Tag::Byte(data.auto as i8));
-    tag
 }
 
-/// `CommandBlockEntity.load` + `BaseCommandBlock.load` depuis un compound
-/// Java. `facing`/`conditional` (blockstate) sont renseignés ensuite par
-/// `apply_block_state`.
-pub fn from_anvil(id: &str, tag: &Tag) -> Option<CommandBlockData> {
-    let mode = mode_for_java_id(id)?;
+/// `BaseCommandBlock.load` : relit les champs communs depuis un compound.
+pub fn read_base_command_nbt(tag: &Tag) -> CommandBlockData {
     let mut data = CommandBlockData {
-        mode,
-        facing: DIRECTION_NORTH,
         command: tag
             .get("Command")
             .and_then(Tag::as_str)
@@ -739,9 +711,6 @@ pub fn from_anvil(id: &str, tag: &Tag) -> Option<CommandBlockData> {
             .map(crate::minecraft_data::component_plain_text)
             .filter(|name| name != "@"),
         update_last_execution: tag_bool_field(tag, "UpdateLastExecution", true),
-        powered: tag_bool_field(tag, "powered", false),
-        condition_met: tag_bool_field(tag, "conditionMet", false),
-        auto: tag_bool_field(tag, "auto", false),
         ..Default::default()
     };
     if data.track_output {
@@ -753,6 +722,53 @@ pub fn from_anvil(id: &str, tag: &Tag) -> Option<CommandBlockData> {
     if data.update_last_execution {
         data.last_execution = tag_i64_field(tag, "LastExecution").unwrap_or(-1);
     }
+    data
+}
+
+/// `CommandBlockEntity.saveAdditional` + `BaseCommandBlock.save` :
+/// `saveWithFullMetadata` (id/x/y/z, `Command`, `SuccessCount`, `CustomName`,
+/// `TrackOutput`, `LastOutput`, `UpdateLastExecution`, `LastExecution`,
+/// `powered`, `conditionMet`, `auto`). Repart du compound d'origine si l'id
+/// correspond pour conserver les champs inconnus.
+pub fn to_anvil(
+    original: Option<&Tag>,
+    pos: Pos,
+    data: &CommandBlockData,
+) -> Tag {
+    let id = data.mode.java_id();
+    let same_id = original
+        .and_then(|t| t.get("id"))
+        .and_then(Tag::as_str)
+        == Some(id);
+    let mut tag = if same_id {
+        original
+            .cloned()
+            .unwrap_or_else(|| Tag::Compound(Vec::new()))
+    } else {
+        Tag::Compound(Vec::new())
+    };
+    tag.set("id", Tag::String(id.to_string()));
+    tag.set("x", Tag::Int(pos.0));
+    tag.set("y", Tag::Int(pos.1 - 64));
+    tag.set("z", Tag::Int(pos.2));
+    write_base_command_nbt(&mut tag, data);
+    tag.set("powered", Tag::Byte(data.powered as i8));
+    tag.set("conditionMet", Tag::Byte(data.condition_met as i8));
+    tag.set("auto", Tag::Byte(data.auto as i8));
+    tag
+}
+
+/// `CommandBlockEntity.load` + `BaseCommandBlock.load` depuis un compound
+/// Java. `facing`/`conditional` (blockstate) sont renseignés ensuite par
+/// `apply_block_state`.
+pub fn from_anvil(id: &str, tag: &Tag) -> Option<CommandBlockData> {
+    let mode = mode_for_java_id(id)?;
+    let mut data = read_base_command_nbt(tag);
+    data.mode = mode;
+    data.facing = DIRECTION_NORTH;
+    data.powered = tag_bool_field(tag, "powered", false);
+    data.condition_met = tag_bool_field(tag, "conditionMet", false);
+    data.auto = tag_bool_field(tag, "auto", false);
     Some(data)
 }
 

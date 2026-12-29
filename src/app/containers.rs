@@ -4420,6 +4420,15 @@ impl App {
     /// gonflée de `spawnRange` (`BaseSpawner.serverTick`) ; `complete_wave`
     /// reprend le délai si au moins un mob est né.
     fn apply_spawn_wave(&mut self, wave: block_entity::SpawnWave) {
+        let spawned_any = self.spawn_wave_mobs(&wave);
+        crate::world::block_entity::spawner::complete_wave(wave.pos, spawned_any);
+    }
+
+    /// Crée les mobs d'une vague de générateur (bloc ou wagonnet) sans
+    /// terminer le délai : retourne `true` si au moins un mob est né.
+    /// L'appelant relance le délai du générateur concerné (`complete_wave`
+    /// pour un bloc, `SpawnerState::delay` pour `MinecartSpawner`).
+    pub(crate) fn spawn_wave_mobs(&mut self, wave: &block_entity::SpawnWave) -> bool {
         let mut spawned_any = false;
         for p in &wave.attempts {
             let mob = Mob::new(wave.kind, Vector3::new(p[0], p[1], p[2]), &mut self.rng);
@@ -4432,7 +4441,7 @@ impl App {
             self.mobs.push(mob);
             spawned_any = true;
         }
-        crate::world::block_entity::spawner::complete_wave(wave.pos, spawned_any);
+        spawned_any
     }
 
     /// `Level.noCollision` pour l'AABB d'un mob : aucune forme de collision de

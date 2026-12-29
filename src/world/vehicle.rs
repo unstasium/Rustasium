@@ -41,6 +41,26 @@
 // [`Boat::paddle`] et les constantes `BOAT_PADDLE_*` restent un helper de
 // haut niveau (non utilisé par `Boat::tick`).
 //
+// Wagonnets spéciaux (1.20.1) :
+//   · `MinecartSpawner` : état `BaseSpawner` porté par `Minecart::spawner`
+//     (`SpawnerState`), tické par l'application sur la position bloc du
+//     wagonnet (`BaseSpawner.serverTick`, même validation de vague que les
+//     blocs) ; le délai reprend si au moins un mob est né ;
+//   · `MinecartCommandBlock` : `BaseCommandBlock` porté par
+//     `Minecart::command_block` (`CommandBlockData`) ; sur rail activateur
+//     alimenté, `activateMinecart` déclenche `performCommand` après un
+//     cooldown de 4 ticks (`tickCount - lastActivated >= 4`), met la commande
+//     en file dans `World::pending_commands` (`CommandSource::
+//     MinecartCommandBlock(id)`), et le retour met à jour `successCount`,
+//     `lastSuccess`, `executions` et `lastOutput` du wagonnet ;
+//   · Écarts documentés : l'écran d'édition du wagonnet de bloc de commande
+//     (`MinecartCommandBlock.interact` → `openMinecartCommandBlock`) n'est pas
+//     câblé côté UI ; `SpawnData`/les entités NBT personnalisées au-delà de
+//     l'id sont approchées par `MobKind` (comme les blocs `mob_spawner`) ; le
+//     wagonnet-générateur n'a pas la rotation cliente d'entité affichée du
+//     `SpawnerRenderer` (le bloc `spawner` de display est rendu par
+//     `render::entity::vehicle`) ; `onlyOpCanSetNbt` n'est pas vérifié.
+//
 // Dégâts des véhicules (`Boat.hurt` / `AbstractMinecart.hurt`) : `hurt_time`
 // (10 ticks), `hurt_dir` (inversé à chaque coup), `damage` (+= dégâts × 10,
 // décroît de 1/tick) ; destruction au-delà de 40 (ou en créatif pour un
@@ -1357,6 +1377,21 @@ pub struct Minecart {
     /// `AbstractMinecart.damage` (cumul des dégâts × 10, décroît de 1/tick ;
     /// destruction au-delà de 40).
     pub damage: f32,
+    /// `Entity.tickCount` (incrémenté à chaque tick physique ; cooldown
+    /// d'activation du wagonnet de bloc de commande).
+    pub tick_count: i32,
+    /// `MinecartCommandBlock.lastActivated` : dernier tick d'activation.
+    pub last_activated: i32,
+    /// Identifiant runtime du wagonnet de bloc de commande, pour router le
+    /// retour d'exécution (`CommandSource::MinecartCommandBlock`). Non
+    /// persisté : réattribué au chargement.
+    pub command_block_id: u64,
+    /// `MinecartCommandBlock.commandBlock` (`BaseCommandBlock`) pour un
+    /// wagonnet de bloc de commande ; `None` pour les autres types.
+    pub command_block: Option<crate::world::command_block::CommandBlockData>,
+    /// `MinecartSpawner.spawner` (`BaseSpawner`) pour un wagonnet de
+    /// générateur ; `None` pour les autres types.
+    pub spawner: Option<crate::world::block_entity::spawner::SpawnerState>,
 }
 
 impl Minecart {
@@ -1373,7 +1408,14 @@ impl Minecart {
 
     /// Constructeur avec graine explicite (tests de déterminisme).
     pub fn with_rng(kind: MinecartKind, position: Vector3<f32>, rng: u32) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_COMMAND_BLOCK_ID: AtomicU64 = AtomicU64::new(1);
         let size = kind.inventory_size();
+        let command_block_id = if kind == MinecartKind::CommandBlock {
+            NEXT_COMMAND_BLOCK_ID.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
         Self {
             kind,
             position,
@@ -1399,7 +1441,53 @@ impl Minecart {
             hurt_time: 0,
             hurt_dir: 1,
             damage: 0.0,
+            tick_count: 0,
+            last_activated: 0,
+            command_block_id,
+            command_block: (kind == MinecartKind::CommandBlock)
+                .then(crate::world::command_block::CommandBlockData::default),
+            spawner: (kind == MinecartKind::Spawner)
+                .then(crate::world::block_entity::spawner::SpawnerState::default),
         }
+    }
+
+    /// `MinecartCommandBlock.activateMinecart(..., powered=true)` +
+    /// `BaseCommandBlock.performCommand` : si le wagonnet de bloc de commande
+    /// est sur un rail activateur alimenté et que `tickCount - lastActivated
+    /// >= 4`, prépare l'exécution (`successCount = 0`, `lastExecution` mis à
+    /// jour) et renvoie la commande à exécuter (sans `/` initial). `None` si
+    /// le cooldown n'est pas écoulé, si la commande est vide, si elle a déjà
+    /// été exécutée au même tick (`game_time == lastExecution`), ou pour le
+    /// cas spécial `Searge` (qui remplit directement `lastOutput`).
+    pub fn try_activate_command_block(&mut self, game_time: i64) -> Option<String> {
+        if self.kind != MinecartKind::CommandBlock {
+            return None;
+        }
+        if self.tick_count.wrapping_sub(self.last_activated) < 4 {
+            return None;
+        }
+        let data = self.command_block.as_mut()?;
+        self.last_activated = self.tick_count;
+        if game_time == data.last_execution {
+            return None;
+        }
+        let command = data.command.trim().to_string();
+        if command.eq_ignore_ascii_case("Searge") {
+            data.last_output = Some("#itzlipofutzli".to_string());
+            data.success_count = 1;
+            return None;
+        }
+        data.success_count = 0;
+        data.last_output = None;
+        data.last_execution = if data.update_last_execution {
+            game_time
+        } else {
+            -1
+        };
+        if command.is_empty() {
+            return None;
+        }
+        Some(command.strip_prefix('/').unwrap_or(&command).to_string())
     }
 
     /// Vrai si le wagonnet-fourneau a du carburant (`MinecartFurnace.hasFuel`
@@ -1688,6 +1776,8 @@ impl Minecart {
         let from = self.position;
         let mut events = Vec::new();
 
+        // `Entity.baseTick`/`AbstractMinecart.tick` : `tickCount++`.
+        self.tick_count = self.tick_count.wrapping_add(1);
         // `AbstractMinecart.tick` (l.264-270).
         if self.hurt_time > 0 {
             self.hurt_time -= 1;
@@ -2651,6 +2741,77 @@ mod tests {
         let mut events = Vec::new();
         boat.tick_bubble_column(&world, &mut events);
         assert_eq!(boat.bubble_time, 0);
+    }
+
+
+    /// `MinecartCommandBlock.activateMinecart` : cooldown 4 ticks,
+    /// `successCount` remis à 0, `lastExecution` mis à jour, cas `Searge`.
+    #[test]
+    fn minecart_command_block_cooldown_et_activation() {
+        let world = empty_world();
+        let mut cart = Minecart::new(MinecartKind::CommandBlock, Vector3::new(0.5, 70.0, 0.5));
+        assert!(cart.command_block.is_some(), "état BaseCommandBlock créé");
+        cart.command_block.as_mut().unwrap().command = "/say bonjour".to_string();
+        cart.command_block.as_mut().unwrap().success_count = 7;
+
+        // `tickCount - lastActivated < 4` : aucune activation.
+        assert_eq!(cart.try_activate_command_block(100), None);
+        for _ in 0..4 {
+            cart.tick(&world);
+        }
+        assert!(cart.tick_count >= 4);
+        let cmd = cart.try_activate_command_block(100).expect("commande prête");
+        assert_eq!(cmd, "say bonjour", "slash initial retiré");
+        let data = cart.command_block.as_ref().unwrap();
+        assert_eq!(data.success_count, 0, "successCount remis à 0");
+        assert_eq!(data.last_execution, 100);
+        // Même tick : `performCommand` refuse.
+        cart.tick_count = 20;
+        assert_eq!(cart.try_activate_command_block(100), None);
+        // Tick suivant différent, cooldown écoulé : relance.
+        cart.tick_count = 24;
+        assert_eq!(
+            cart.try_activate_command_block(101).as_deref(),
+            Some("say bonjour")
+        );
+        // Commande vide : pas de commande, mais `lastExecution` avance.
+        cart.command_block.as_mut().unwrap().command = "  ".to_string();
+        cart.tick_count = 40;
+        assert_eq!(cart.try_activate_command_block(102), None);
+        assert_eq!(
+            cart.command_block.as_ref().unwrap().last_execution,
+            102
+        );
+        // Cas spécial Vanilla `Searge`.
+        cart.command_block.as_mut().unwrap().command = "searge".to_string();
+        cart.tick_count = 60;
+        assert_eq!(cart.try_activate_command_block(103), None);
+        let data = cart.command_block.as_ref().unwrap();
+        assert_eq!(data.last_output.as_deref(), Some("#itzlipofutzli"));
+        assert_eq!(data.success_count, 1);
+        // Autres types : jamais activés.
+        let mut other = Minecart::new(MinecartKind::Rideable, Vector3::new(0.5, 70.0, 0.5));
+        other.tick_count = 100;
+        assert_eq!(other.try_activate_command_block(200), None);
+        assert!(other.command_block.is_none());
+        assert!(other.spawner.is_none());
+    }
+
+    /// Les champs `spawner`/`command_block` sont initialisés selon le type.
+    #[test]
+    fn minecart_spawner_et_command_block_initialises_par_type() {
+        let spawner = Minecart::new(MinecartKind::Spawner, Vector3::new(0.0, 64.0, 0.0));
+        let state = spawner.spawner.as_ref().expect("état BaseSpawner");
+        assert_eq!(
+            state.spawn_delay,
+            crate::world::block_entity::spawner::DEFAULT_SPAWN_DELAY
+        );
+        assert!(state.entity.is_none(), "générateur neuf inerte");
+        assert!(spawner.command_block.is_none());
+        let cmd = Minecart::new(MinecartKind::CommandBlock, Vector3::new(0.0, 64.0, 0.0));
+        assert!(cmd.spawner.is_none());
+        assert!(cmd.command_block.is_some());
+        assert_ne!(cmd.command_block_id, 0);
     }
 
 }
