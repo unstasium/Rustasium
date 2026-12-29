@@ -290,7 +290,8 @@ impl App {
     }
 
     /// `ServerLevel.tickCustomSpawners` (Overworld uniquement) pour
-    /// `PhantomSpawner`, `PatrolSpawner` et `CatSpawner` : tickés seulement
+    /// `PhantomSpawner`, `PatrolSpawner`, `CatSpawner` et `VillageSiege` :
+    /// tickés seulement
     /// quand `doMobSpawning` est actif (comme `ServerChunkCache.tickChunks`).
     /// Les entités créées sont poussées dans `App::mobs` ; les `finalizeSpawn`
     /// spécifiques (bannière/cible de patrouille, robe et persistance du chat)
@@ -476,6 +477,59 @@ impl App {
                     self.mobs.push(cat);
                 }
             }
+        }
+
+        // ── VillageSiege ───────────────────────────────────────────────────
+        // `VillageSiege.tick` (Overworld, nuit uniquement) : tirage 1/10 au
+        // minuit exact, mise en place autour du joueur dans un village, puis
+        // 20 zombies un toutes les 2 ticks (`finalizeSpawn` EVENT).
+        let siege_env = spawn::SpawnEnv {
+            difficulty,
+            sky_darken,
+            thunder_level: self.weather_levels.thunder_level(),
+            day_time,
+        };
+        let siege_pos = {
+            let Ok(world) = self.world.lock() else {
+                return;
+            };
+            self.worlds.village_siege.tick(
+                &world,
+                cs::VillageSiegeInput {
+                    spawn_enemies: true,
+                    is_day,
+                    day_time,
+                    player_pos: Some(ppos),
+                    player_spectator: spectator,
+                    env: siege_env,
+                },
+                &mut self.rng,
+            )
+        };
+        if let Some(pos) = siege_pos {
+            let yaw = crate::entity::rand01(&mut self.rng) * 360.0;
+            let feet = Vector3::new(pos.0 as f32 + 0.5, pos.1 as f32, pos.2 as f32 + 0.5);
+            let mut zombie = Mob::new(MobKind::Zombie, feet, &mut self.rng);
+            zombie.yaw = yaw;
+            zombie.prev_yaw = yaw;
+            zombie.head_yaw = yaw;
+            zombie.prev_head_yaw = yaw;
+            zombie.prev_position = zombie.position;
+            let current_index = self.mobs.len();
+            let companions = {
+                let Ok(world) = self.world.lock() else {
+                    return;
+                };
+                spawn::finalize_event_zombie_spawn(
+                    &mut zombie,
+                    &world,
+                    siege_env,
+                    &mut self.rng,
+                    current_index,
+                )
+            };
+            self.mobs.push(zombie);
+            self.mobs.extend(companions);
         }
     }
 
@@ -10138,6 +10192,7 @@ impl App {
         self.worlds.patrol_spawner =
             crate::world::custom_spawners::PatrolSpawner::new();
         self.worlds.cat_spawner = crate::world::custom_spawners::CatSpawner::new();
+        self.worlds.village_siege = crate::world::custom_spawners::VillageSiege::new();
         self.worlds.fishing = data
             .fishing
             .as_ref()
@@ -11405,6 +11460,60 @@ mod tests {
             }
         }
         assert!(found, "une patrouille doit apparaître pour une graine");
+    }
+
+    /// `VillageSiege` câblé dans `tick_custom_spawners` : un siège en cours
+    /// (nuit, village autour du joueur) fait apparaître des zombies à la
+    /// surface, validés `finalizeSpawn` (casque/équipement éventuel).
+    #[test]
+    fn siege_village_spawner_custom_zombies() {
+        let mut app = flat_app();
+        app.game_rules.set("doMobSpawning", 1);
+        app.game_rules.set("doInsomnia", 0);
+        app.game_rules.set("doPatrolSpawning", 0);
+        let player = app.player.expect("joueur");
+        let h = player.position.y.floor() as i32 - 1;
+        {
+            let mut world = app.world.lock().expect("monde");
+            world.pois = crate::world::poi::PoiManager::new();
+            for px in (-40..=56).step_by(16) {
+                for pz in (-40..=56).step_by(16) {
+                    let pos = crate::world::gen::feature::Pos::new(px, h + 1, pz);
+                    let _ = world.pois.add_default(pos, crate::world::poi::PoiType::Meeting);
+                    let _ = world.pois.reserve(pos);
+                }
+            }
+        }
+        // Hors minuit exact : l'état forcé n'est pas retiré par le tirage 1/10.
+        app.world_time = 18_001;
+        app.worlds.phantom_spawner.next_tick = 100_000;
+        app.worlds.patrol_spawner.next_tick = 100_000;
+        app.worlds.cat_spawner.next_tick = 100_000;
+        app.worlds.village_siege =
+            crate::world::custom_spawners::VillageSiege::new();
+        app.worlds.village_siege.state =
+            crate::world::custom_spawners::VillageSiegeState::Tonight;
+        app.worlds.village_siege.has_setup_siege = true;
+        app.worlds.village_siege.zombies_to_spawn = 10;
+        app.worlds.village_siege.next_spawn_time = 0;
+        let px = player.position.x.floor() as i32;
+        let pz = player.position.z.floor() as i32;
+        app.worlds.village_siege.spawn_x = px;
+        app.worlds.village_siege.spawn_y = h + 1;
+        app.worlds.village_siege.spawn_z = pz;
+        for _ in 0..40 {
+            app.tick_custom_spawners(&player);
+            if app.mobs.iter().any(|m| m.kind == MobKind::Zombie) {
+                break;
+            }
+        }
+        let zombie = app
+            .mobs
+            .iter()
+            .find(|m| m.kind == MobKind::Zombie)
+            .expect("un zombie de siège doit apparaître");
+        assert_eq!(zombie.position.y.floor() as i32, h + 1);
+        assert!(app.worlds.village_siege.zombies_to_spawn < 10);
     }
 
     /// Les spawners personnalisés sont coupés par `doMobSpawning = false`

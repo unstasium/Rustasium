@@ -1,10 +1,11 @@
 // world/custom_spawners.rs — Spawners personnalisés Vanilla 1.20.1
-// (`PhantomSpawner`, `PatrolSpawner`, `CatSpawner`).
+// (`PhantomSpawner`, `PatrolSpawner`, `CatSpawner`, `VillageSiege`).
 //
 // Portage fidèle de :
 //   · `net/minecraft/world/level/levelgen/PhantomSpawner.java` ;
 //   · `net/minecraft/world/level/levelgen/PatrolSpawner.java` ;
-//   · `net/minecraft/world/entity/npc/CatSpawner.java`.
+//   · `net/minecraft/world/entity/npc/CatSpawner.java` ;
+//   · `net/minecraft/world/entity/ai/village/VillageSiege.java`.
 //
 // Ces trois `CustomSpawner` ne sont enregistrés que dans l'Overworld
 // (`MinecraftServer` : `PhantomSpawner`, `PatrolSpawner`, `CatSpawner`,
@@ -35,14 +36,23 @@
 //   · `PatrollingMonster.LongDistancePatrolGoal` (déplacement le long de la
 //     patrouille) n'est pas porté : les membres de patrouille conservent leurs
 //     buts ordinaires ; `patrol_target` est bien tiré (`findPatrolTarget`) ;
+//   · `VillageSiege` : `findRandomSpawnPos` utilise `can_spawn_at` (règles de
+//     placement et biome comprises, comme le moteur pour le spawn naturel) au
+//     lieu du seul `Monster.checkMonsterSpawnRules` Vanilla ; `WORLD_SURFACE`
+//     lit la colonne du chunk chargé (`world_surface_y`) et retombe sur
+//     `World::get_height` hors chunk ; l'app crée le zombie (`finalizeSpawn`
+//     `EVENT` via `spawn::finalize_event_zombie_spawn`, provenance de poule
+//     existante non recherchée) ; `hasSetupSiege`/`state` restent transitoires
+//     comme en Vanilla ;
 //   · `Pillager.enchantSpawnedWeapon` (arbalète Perforation 1) et
 //     `Mob.finalizeSpawn` `FOLLOW_RANGE` aléatoire ne sont pas rejoués une
 //     seconde fois (l'équipement/gaucher sont déjà tirés par `Mob::new`).
 
-use crate::entity::rand_int;
+use crate::entity::{rand01, rand_int};
 use crate::world::block::block_of_state;
-use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+use crate::world::chunk::{BLOCK_AIR, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
 use crate::world::poi::PoiType;
+use crate::entity::spawn::SpawnEnv;
 use crate::world::world::{ChunkKey, World};
 
 /// `PhantomSpawner` : délai initial/plage (`60 + randInt(60)` × 20 ticks).
@@ -434,6 +444,237 @@ impl CatSpawner {
         }
         None
     }
+}
+
+/// Tag de biome interdisant les sièges de zombies (`BiomeTags.WITHOUT_ZOMBIE_SIEGES`).
+pub const WITHOUT_ZOMBIE_SIEGES_TAG: &str = "without_zombie_sieges";
+/// `VillageSiege`: rayon du point d'apparition autour du joueur.
+pub const SIEGE_RADIUS: i32 = 32;
+/// `VillageSiege`: tentatives de position initiale (`for i < 10`).
+pub const SIEGE_SETUP_ATTEMPTS: usize = 10;
+/// `VillageSiege`: zombies par siège (`zombiesToSpawn = 20`).
+pub const SIEGE_ZOMBIES: i32 = 20;
+/// `VillageSiege`: intervalle entre deux tentatives (`nextSpawnTime = 2`).
+pub const SIEGE_SPAWN_INTERVAL: i32 = 2;
+/// `VillageSiege.findRandomSpawnPos`: tentatives par position (`for i < 10`).
+pub const SIEGE_SPAWN_ATTEMPTS: usize = 10;
+
+/// État interne de `VillageSiege.State` (1.20.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VillageSiegeState {
+    /// `SIEGE_CAN_ACTIVATE` (inutilisé en 1.20.1, conservé pour la parité).
+    CanActivate,
+    /// `SIEGE_TONIGHT` : siège tiré au minuit courant.
+    #[default]
+    Tonight,
+    /// `SIEGE_DONE` : aucun siège actif.
+    Done,
+}
+
+/// Entrées d'un tick de `VillageSiege.tick` pour le joueur local.
+#[derive(Clone, Copy, Debug)]
+pub struct VillageSiegeInput {
+    /// Paramètre `spawnEnemies` de `tick(level, spawnEnemies, spawnFriendlies)`.
+    pub spawn_enemies: bool,
+    /// `Level.isDay()` (faux la nuit).
+    pub is_day: bool,
+    /// `Level.getDayTime()` (le tirage de siège se fait quand
+    /// `getTimeOfDay(0.0F) == 0.5`, soit au minuit exact).
+    pub day_time: i64,
+    pub player_pos: Option<(i32, i32, i32)>,
+    pub player_spectator: bool,
+    /// Contexte `can_spawn_at` (difficulté, `skyDarken`, orage, heure).
+    pub env: SpawnEnv,
+}
+
+/// `VillageSiege` (1.20.1) : siège de zombies contre un village la nuit.
+///
+/// Chaque nuit à minuit (`getTimeOfDay == 0.5`), 10 % de chance d'armer un
+/// siège (`SIEGE_TONIGHT`) ; la mise en place cherche un joueur dans un
+/// village (POI de village occupé à ≤ 1 section) hors biome
+/// `#without_zombie_sieges`, tire 10 directions à 32 blocs et retient la
+/// première position d'apparition valide. Vingt zombies sont ensuite tentés
+/// un toutes les 2 ticks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VillageSiege {
+    pub has_setup_siege: bool,
+    pub state: VillageSiegeState,
+    pub zombies_to_spawn: i32,
+    pub next_spawn_time: i32,
+    pub spawn_x: i32,
+    pub spawn_y: i32,
+    pub spawn_z: i32,
+}
+
+impl Default for VillageSiege {
+    fn default() -> Self {
+        Self {
+            has_setup_siege: false,
+            state: VillageSiegeState::Done,
+            zombies_to_spawn: 0,
+            next_spawn_time: 0,
+            spawn_x: 0,
+            spawn_y: 0,
+            spawn_z: 0,
+        }
+    }
+}
+
+impl VillageSiege {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `VillageSiege.tick` : renvoie la position du zombie à créer ce tick
+    /// (au plus une par tick, comme le `trySpawn` Vanilla).
+    pub fn tick(
+        &mut self,
+        world: &World,
+        input: VillageSiegeInput,
+        rng: &mut u32,
+    ) -> Option<(i32, i32, i32)> {
+        if !input.is_day && input.spawn_enemies {
+            let f = crate::entity::spawn::dimension_time_of_day(input.day_time);
+            // `if ((double)f == 0.5D)`
+            if (f as f64) == 0.5 {
+                self.state = if rand_int(rng, 10) == 0 {
+                    VillageSiegeState::Tonight
+                } else {
+                    VillageSiegeState::Done
+                };
+            }
+            if self.state == VillageSiegeState::Done {
+                return None;
+            }
+            if !self.has_setup_siege {
+                if !self.try_to_setup_siege(world, input, rng) {
+                    return None;
+                }
+                self.has_setup_siege = true;
+            }
+            if self.next_spawn_time > 0 {
+                self.next_spawn_time -= 1;
+                return None;
+            }
+            self.next_spawn_time = SIEGE_SPAWN_INTERVAL;
+            if self.zombies_to_spawn > 0 {
+                let pos = self.find_random_spawn_pos(
+                    world,
+                    self.spawn_x,
+                    self.spawn_y,
+                    self.spawn_z,
+                    &input.env,
+                    rng,
+                );
+                self.zombies_to_spawn -= 1;
+                return pos;
+            } else {
+                self.state = VillageSiegeState::Done;
+            }
+            None
+        } else {
+            self.state = VillageSiegeState::Done;
+            self.has_setup_siege = false;
+            None
+        }
+    }
+
+    /// `VillageSiege.tryToSetupSiege`.
+    fn try_to_setup_siege(
+        &mut self,
+        world: &World,
+        input: VillageSiegeInput,
+        rng: &mut u32,
+    ) -> bool {
+        let Some((px, py, pz)) = input.player_pos else {
+            return false;
+        };
+        if input.player_spectator {
+            return false;
+        }
+        let ppos = crate::world::gen::feature::Pos::new(px, py, pz);
+        if !world.is_village_at(ppos) || biome_in_tag(world, WITHOUT_ZOMBIE_SIEGES_TAG, px, py, pz)
+        {
+            return false;
+        }
+        for _ in 0..SIEGE_SETUP_ATTEMPTS {
+            let f = rand01(rng) * std::f32::consts::TAU;
+            self.spawn_x = px + (f.cos() * SIEGE_RADIUS as f32).floor() as i32;
+            self.spawn_y = py;
+            self.spawn_z = pz + (f.sin() * SIEGE_RADIUS as f32).floor() as i32;
+            if self
+                .find_random_spawn_pos(
+                    world,
+                    self.spawn_x,
+                    self.spawn_y,
+                    self.spawn_z,
+                    &input.env,
+                    rng,
+                )
+                .is_some()
+            {
+                self.next_spawn_time = 0;
+                self.zombies_to_spawn = SIEGE_ZOMBIES;
+                break;
+            }
+        }
+        true
+    }
+
+    /// `VillageSiege.findRandomSpawnPos` : 10 essais dans ±8 autour de
+    /// `(x, y, z)`, hauteur `WORLD_SURFACE`, `isVillage` et règles de monstre.
+    fn find_random_spawn_pos(
+        &self,
+        world: &World,
+        x: i32,
+        y: i32,
+        z: i32,
+        env: &SpawnEnv,
+        rng: &mut u32,
+    ) -> Option<(i32, i32, i32)> {
+        let _ = y;
+        for _ in 0..SIEGE_SPAWN_ATTEMPTS {
+            let j = x + rand_int(rng, 16) as i32 - 8;
+            let k = z + rand_int(rng, 16) as i32 - 8;
+            let l = world_surface_y(world, j, k);
+            let pos = crate::world::gen::feature::Pos::new(j, l, k);
+            if world.is_village_at(pos)
+                && crate::entity::spawn::can_spawn_at(
+                    world,
+                    crate::entity::registry::MobKind::Zombie,
+                    j,
+                    l,
+                    k,
+                    *env,
+                    rng,
+                )
+            {
+                return Some((j, l, k));
+            }
+        }
+        None
+    }
+}
+
+/// `Level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z)` : premier Y libre
+/// au-dessus du plus haut bloc non-air de la colonne (eau comprise), en
+/// coordonnées locales moteur.
+pub fn world_surface_y(world: &World, x: i32, z: i32) -> i32 {
+    let cx = x.div_euclid(CHUNK_SIZE_X as i32);
+    let cz = z.div_euclid(CHUNK_SIZE_Z as i32);
+    if let Some(arc) = world.chunks.get(&(cx, cz)) {
+        if let Ok(chunk) = arc.lock() {
+            let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
+            let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+            for y in (0..CHUNK_SIZE_Y).rev() {
+                if chunk.get_block(lx, y, lz) != BLOCK_AIR {
+                    return y as i32 + 1;
+                }
+            }
+            return 0;
+        }
+    }
+    world.get_height(x as f32 + 0.5, z as f32 + 0.5) as i32 + 1
 }
 
 // ──────────────────────────── Aides monde ───────────────────────────────────
@@ -854,4 +1095,149 @@ mod tests {
             block_of_state(world.get_state_world(0, 150, 0))
         ));
     }
+    fn siege_world() -> (World, i32) {
+        let mut world = world_with_chunks(4);
+        let h = world.get_height(0.5, 0.5);
+        let stone = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("stone").unwrap(),
+        );
+        for x in -48..=48 {
+            for z in -48..=48 {
+                world.set_block_world(x, h, z, stone);
+                world.set_block_world(x, h + 1, z, BLOCK_AIR);
+                world.set_block_world(x, h + 2, z, BLOCK_AIR);
+            }
+        }
+        world.flush_light();
+        for px in (-48..=48).step_by(16) {
+            for pz in (-48..=48).step_by(16) {
+                let pos = crate::world::gen::feature::Pos::new(px, h + 1, pz);
+                let _ = world.pois.add_default(pos, PoiType::Meeting);
+                let _ = world.pois.reserve(pos);
+            }
+        }
+        (world, h)
+    }
+
+    #[test]
+    fn village_siege_gate_jour_nuit_et_minuit() {
+        let world = world_with_chunks(1);
+        let env = SpawnEnv {
+            difficulty: 2,
+            sky_darken: 11,
+            thunder_level: 0.0,
+            day_time: 18000,
+        };
+        let base = VillageSiegeInput {
+            spawn_enemies: true,
+            is_day: false,
+            day_time: 18001,
+            player_pos: None,
+            player_spectator: false,
+            env,
+        };
+        let mut s = VillageSiege::new();
+        let mut rng = 7u32;
+        // `spawnEnemies=false` remet à DONE sans tirage.
+        s.state = VillageSiegeState::Tonight;
+        s.has_setup_siege = true;
+        s.zombies_to_spawn = 5;
+        let before = rng;
+        assert!(s
+            .tick(&world, VillageSiegeInput { spawn_enemies: false, ..base }, &mut rng)
+            .is_none());
+        assert_eq!(s.state, VillageSiegeState::Done);
+        assert!(!s.has_setup_siege);
+        assert_eq!(rng, before, "aucun tirage hors nuit/règle");
+        // Jour : même remise à zéro.
+        s.state = VillageSiegeState::Tonight;
+        s.has_setup_siege = true;
+        assert!(s
+            .tick(&world, VillageSiegeInput { is_day: true, ..base }, &mut rng)
+            .is_none());
+        assert_eq!(s.state, VillageSiegeState::Done);
+        assert!(!s.has_setup_siege);
+        // Minuit exact (`getTimeOfDay == 0.5`) : 1/10 arme le siège. Sans
+        // joueur dans un village, la mise en place échoue (état Tonight gardé).
+        let mut saw_tonight = false;
+        let mut saw_done = false;
+        for seed in 1..500u32 {
+            let mut s = VillageSiege::new();
+            let mut r = seed.wrapping_mul(0x9E37_79B9);
+            let _ = s.tick(
+                &world,
+                VillageSiegeInput { day_time: 18000, ..base },
+                &mut r,
+            );
+            match s.state {
+                VillageSiegeState::Tonight => saw_tonight = true,
+                VillageSiegeState::Done => saw_done = true,
+                VillageSiegeState::CanActivate => {}
+            }
+            assert!(!s.has_setup_siege);
+            if saw_tonight && saw_done {
+                break;
+            }
+        }
+        assert!(saw_tonight && saw_done, "tirage 1/10 à minuit");
+    }
+
+    #[test]
+    fn village_siege_mise_en_place_puis_zombies_toutes_les_deux_ticks() {
+        let (world, h) = siege_world();
+        assert_eq!(world_surface_y(&world, 0, 0), h + 1);
+        let env = SpawnEnv {
+            difficulty: 2,
+            sky_darken: 11,
+            thunder_level: 0.0,
+            day_time: 18000,
+        };
+        let input = VillageSiegeInput {
+            spawn_enemies: true,
+            is_day: false,
+            day_time: 18000,
+            player_pos: Some((0, h + 1, 0)),
+            player_spectator: false,
+            env,
+        };
+        let mut found = None;
+        for seed in 1..5000u32 {
+            let mut s = VillageSiege::new();
+            let mut r = seed;
+            let first = s.tick(&world, input, &mut r);
+            if s.has_setup_siege && s.zombies_to_spawn > 0 {
+                found = Some((s, r, first));
+                break;
+            }
+        }
+        let (mut s, mut rng, first) = found.expect("un siège doit se mettre en place");
+        assert_eq!(s.state, VillageSiegeState::Tonight);
+        // Le premier tick a déjà tiré une tentative (zombies 20 → 19) ; sinon on
+        // avance tick par tick (horloge hors minuit exact pour ne pas retirer).
+        let mut spawned = first;
+        let mut attempts = 1;
+        for _ in 0..60 {
+            if spawned.is_some() {
+                break;
+            }
+            spawned = s.tick(&world, VillageSiegeInput { day_time: 18001, ..input }, &mut rng);
+            attempts += 1;
+        }
+        let pos = spawned.expect("au moins un zombie doit trouver une position");
+        assert!(world.is_village_at(crate::world::gen::feature::Pos::new(
+            pos.0, pos.1, pos.2
+        )));
+        assert_eq!(pos.1, h + 1, "hauteur WORLD_SURFACE au-dessus du sol");
+        assert!(s.zombies_to_spawn < 20);
+        // Une tentative toutes les 2 ticks : les ticks intermédiaires ne
+        // décrémentent pas `zombies_to_spawn`.
+        let before = s.zombies_to_spawn;
+        s.next_spawn_time = 1;
+        assert!(s
+            .tick(&world, VillageSiegeInput { day_time: 18001, ..input }, &mut rng)
+            .is_none());
+        assert_eq!(s.zombies_to_spawn, before);
+        assert_eq!(s.next_spawn_time, 0);
+    }
+
 }

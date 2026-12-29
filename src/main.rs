@@ -383,6 +383,8 @@ struct WorldsUi {
     pub patrol_spawner: crate::world::custom_spawners::PatrolSpawner,
     /// Spawner de chats de village/hutte (`CatSpawner` : minuterie).
     pub cat_spawner: crate::world::custom_spawners::CatSpawner,
+    /// Siège de zombies de village (`VillageSiege` : état transitoire).
+    pub village_siege: crate::world::custom_spawners::VillageSiege,
     /// Partie de pêche courante (canne lancée ou non).
     pub fishing: world::fishing::FishingState,
     /// Événements de pêche consommés (borné).

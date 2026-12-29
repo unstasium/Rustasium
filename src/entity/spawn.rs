@@ -3192,6 +3192,32 @@ fn spawn_category_for_position(
     spawned
 }
 
+/// `VillageSiege.trySpawn` → `Zombie.finalizeSpawn(..., MobSpawnType.EVENT,
+/// null, null)` : applique le `finalizeSpawn` de zombie (groupe de bébé 5 %,
+/// jockey, casse-portes, équipement, Halloween, attributs) et renvoie les
+/// compagnons éventuels (poule jockey). `current_index` est l'index où le
+/// zombie sera poussé dans `App::mobs` ; la poule, si créée, est à
+/// `current_index + 1` (le champ `mob.ai.riding` est déjà calé dessus).
+pub fn finalize_event_zombie_spawn(
+    mob: &mut Mob,
+    world: &World,
+    env: SpawnEnv,
+    rng: &mut u32,
+    current_index: usize,
+) -> Vec<Mob> {
+    let mut group = None;
+    let extras = finalize_natural_spawn(
+        mob,
+        world,
+        env,
+        &mut group,
+        rng,
+        None,
+        current_index,
+    );
+    extras.companions
+}
+
 /// Un cycle de spawn : pour chaque catégorie de `SPAWNING_CATEGORIES`,
 /// `SPAWN_ATTEMPTS_PER_CYCLE` sections autour du joueur (structure
 /// `spawnForChunk` → `spawnCategoryForChunk`). `daytime` = `world_time` dans

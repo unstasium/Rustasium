@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Gameplay/world : siège de village (`VillageSiege`) et zombies de siège
+- **`world/custom_spawners.rs`** : portage de `VillageSiege` (1.20.1) —
+  tirage 1/10 au minuit exact (`getTimeOfDay == 0.5`), mise en place autour
+  d'un joueur dans un village (`is_village_at`, hors biome
+  `#without_zombie_sieges`), 10 directions à 32 blocs, `WORLD_SURFACE`
+  (`world_surface_y` sur la colonne chargée) et 20 zombies tentés un toutes
+  les 2 ticks ; nouveau `VillageSiegeState`/`VillageSiegeInput`.
+- **`entity/spawn.rs`** : `finalize_event_zombie_spawn` réutilise
+  `finalize_natural_spawn` pour le `Zombie.finalizeSpawn(..., EVENT, ...)`
+  (bébé/jockey, casse-portes, équipement, Halloween, attributs) et renvoie
+  les compagnons éventuels (poule jockey).
+- **`app/mobs.rs` / `main.rs`** : `WorldsUi::village_siege` tické dans
+  `tick_custom_spawners` après `CatSpawner` (avant le marchand errant),
+  création du zombie à la position de siège avec lacet
+  `random.nextFloat() * 360°`.
+- **Tests** : `village_siege_gate_jour_nuit_et_minuit`,
+  `village_siege_mise_en_place_puis_zombies_toutes_les_deux_ticks`,
+  `siege_village_spawner_custom_zombies` ; suites `world::custom_spawners`
+  (7 verts) et `app::mobs` ciblée.
+
 ### Rendu block entities : `BrushableBlockRenderer` (item des blocs suspects)
 - **`render/block_entity.rs`** : nouveau `BlockEntityKind::Brushable`/
   instance et `push_brushable` — l'item en attente dépasse du sable/gravier
