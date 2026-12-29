@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Gameplay / IA : recherche d'items au sol du renard (`FoxSearchForItemsGoal`)
+- **`entity/ai/mod.rs` / `entity/ai/tables.rs`** : portage de
+  `Fox.FoxSearchForItemsGoal` (Fox.java:1141-1179, priorité 11 dans la table
+  `FOX`, drapeau MOVE, sans `requiresUpdateEveryTick`) :
+  - `Goal::FoxSearchForItems` : `canUse` main vide, sans cible ni dernier
+    attaquant, `Fox.canMove()`, tirage `nextInt(reducedTickDelay(10)) == 0`
+    (1/5) et item autorisé à ≤ 8 blocs ; `canContinueToUse` retombe sur
+    `canUse()` comme Vanilla (tirage rejoué au cleanup) ;
+  - `start`/`tick` naviguent vers le premier item autorisé à 1,2× vitesse ;
+  - `ai::assign_fox_context` (appelé par `app::mobs::update_mobs` avant les
+    ticks) fournit la position du premier `ItemEntity` sans délai de
+    ramassage et vivant dont l'AABB coupe celle du renard gonflée de 8 blocs.
+- **Écarts documentés** : la liste d'items est un instantané par tick capturé
+  avant la boucle des mobs (le tick d'un mob ne voit pas les items) ; le
+  ramassage au contact reste `app::mobs::fox_pickup_items` (`Mob.aiStep`).
+- **Tests** : `assign_fox_context_choisit_le_premier_item_autorise`,
+  `renard_cherche_et_rejoint_un_item_au_sol` ; filtre `renard` (16 tests) et
+  `fox` (6 tests) verts.
+
+
 ### Gameplay / bossbars : persistance des barres personnalisées et `CustomBossEvents` Java
 - **`world/bossbar.rs`** : portage de `CustomBossEvent.save`/`load` et
   `CustomBossEvents.save`/`load` :

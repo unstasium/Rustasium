@@ -285,10 +285,11 @@ const PANDA: &[GoalSpec] = &[
 /// `FoxStrollThroughVillageGoal` 9 (`StrollThroughVillageGoal`) est porté
 /// par `Goal::StrollThroughVillage` (intervalle 200 réduit, nuit, village,
 /// `LandRandomPos(15, 7)` scoré par `-sectionsToVillage`, `canFoxMove`).
-/// Non porté (documenté) : `FoxSearchForItemsGoal` 11 (la recherche d'items
-/// au sol vit côté app, `app::mobs::fox_pickup_items` : la cible d'item à 11
-/// et `FoxSearchForItemsGoal` restent hors sélecteur). Les sélecteurs de
-/// cible sont dans [`super::target_goals_for_fox`].
+/// `FoxSearchForItemsGoal` 11 est porté par `Goal::FoxSearchForItems`
+/// (position du premier item autorisé à ≤ 8 blocs fournie par
+/// `ai::assign_fox_context` avant les ticks). Le ramassage au contact reste
+/// `app::mobs::fox_pickup_items`. Les sélecteurs de cible sont dans
+/// [`super::target_goals_for_fox`].
 const FOX: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(0, Goal::ClimbOnTopOfPowderSnow),
@@ -306,6 +307,7 @@ const FOX: &[GoalSpec] = &[
     g(10, Goal::FoxEatBerries),
     g(10, Goal::Leap),
     g(11, Goal::Wander),
+    g(11, Goal::FoxSearchForItems),
     g(12, Goal::LookAtPlayer),
     g(13, Goal::FoxPerchAndSearch),
 ];

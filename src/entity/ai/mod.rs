@@ -604,6 +604,12 @@ pub enum Goal {
     /// observe pendant 2..4 directions (`adjustedTickDelay(80 + rand(20))`),
     /// MOVE|LOOK, rares conditions (`nextFloat() < 0.02`, aucun menaçant).
     FoxPerchAndSearch,
+    /// Vanilla `Fox.FoxSearchForItemsGoal` (Fox.java:1141-1179) : main vide,
+    /// sans cible ni dernier attaquant, `canMove()`, tirage
+    /// `nextInt(reducedTickDelay(10)) == 0` (1/5) et item autorisé
+    /// (`!hasPickUpDelay && isAlive`) à ≤ 8 blocs → marche vers le premier
+    /// item à 1,2× vitesse. Drapeau MOVE, sans `requiresUpdateEveryTick`.
+    FoxSearchForItems,
 }
 
 /// Drapeaux de contrôle, interruptibilité et `requiresUpdateEveryTick` de
@@ -695,6 +701,7 @@ impl GoalMeta for Goal {
             Goal::FoxSeekShelter => GoalFlags::MOVE,
             Goal::FoxEatBerries => GoalFlags::MOVE | GoalFlags::JUMP,
             Goal::FoxPerchAndSearch => GoalFlags::MOVE | GoalFlags::LOOK,
+            Goal::FoxSearchForItems => GoalFlags::MOVE,
         }
     }
 
@@ -2054,6 +2061,39 @@ pub fn assign_brain_contexts(mobs: &mut [Mob], world: &crate::world::world::Worl
 /// du panda gonflée de 6) et `nearby_food_8` (premier dans la boîte gonflée
 /// de 8, dans l'ordre de `getEntitiesOfClass`). Appelée par
 /// `app::mobs::update_mobs` avant les ticks.
+/// Contexte de `FoxSearchForItemsGoal` : position du premier `ItemEntity`
+/// autorisé (`!hasPickUpDelay && isAlive`, `Fox.ALLOWED_ITEMS`) dont l'AABB
+/// coupe celle du renard gonflée de 8 blocs, dans l'ordre de la liste ; `None`
+/// sinon. Appelée par `app::mobs::update_mobs` avant les ticks.
+pub fn assign_fox_context(mobs: &mut [Mob], items: &[crate::entity::ItemEntity]) {
+    for mob in mobs.iter_mut() {
+        if mob.kind != MobKind::Fox {
+            continue;
+        }
+        mob.ai.fox_search_item = None;
+        if items.is_empty() {
+            continue;
+        }
+        let aabb = mob.aabb();
+        for item in items {
+            if item.count == 0 || item.pickup_delay > 0 {
+                continue;
+            }
+            let ia = item.aabb();
+            if ia.min.x <= aabb.max.x + 8.0
+                && ia.max.x >= aabb.min.x - 8.0
+                && ia.min.y <= aabb.max.y + 8.0
+                && ia.max.y >= aabb.min.y - 8.0
+                && ia.min.z <= aabb.max.z + 8.0
+                && ia.max.z >= aabb.min.z - 8.0
+            {
+                mob.ai.fox_search_item = Some(item.position);
+                break;
+            }
+        }
+    }
+}
+
 pub fn assign_panda_context(mobs: &mut [Mob], items: &[crate::entity::ItemEntity]) {
     for mob in mobs.iter_mut() {
         if mob.kind != MobKind::Panda {
@@ -2593,6 +2633,29 @@ mod tests {
         assert!(priorities(MobKind::Zoglin).is_empty());
         assert!(priorities(MobKind::PiglinBrute).is_empty());
         assert_eq!(priorities(MobKind::Hoglin), vec![(0, Goal::Breed)]);
+    }
+
+    /// `assign_fox_context` : premier item autorisé (sans pickup delay) dans
+    /// l'AABB du renard gonflée de 8 blocs ; ignore les items en délai, hors
+    /// portée et les autres espèces.
+    #[test]
+    fn assign_fox_context_choisit_le_premier_item_autorise() {
+        let mut rng = 9u32;
+        let mut fox = Mob::new(MobKind::Fox, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        let cow = Mob::new(MobKind::Cow, Vector3::new(9.5, 300.0, 8.5), &mut rng);
+        let mut delayed = crate::entity::ItemEntity::spawn_item(1, 0, 1, 9, 300, 9, &mut rng);
+        delayed.pickup_delay = 10;
+        let far = crate::entity::ItemEntity::spawn_item(2, 0, 1, 30, 300, 8, &mut rng);
+        let mut near = crate::entity::ItemEntity::spawn_item(3, 0, 1, 12, 300, 8, &mut rng);
+        near.pickup_delay = 0;
+        let mut mobs = vec![fox, cow];
+        assign_fox_context(&mut mobs, &[delayed.clone(), far, near.clone()]);
+        assert_eq!(mobs[0].ai.fox_search_item, Some(near.position));
+        assert_eq!(mobs[1].ai.fox_search_item, None, "seul le renard");
+        // Plus aucun item dans la boîte (8 blocs) : None.
+        let far2 = crate::entity::ItemEntity::spawn_item(4, 0, 1, 40, 300, 8, &mut rng);
+        assign_fox_context(&mut mobs, &[delayed, far2]);
+        assert_eq!(mobs[0].ai.fox_search_item, None);
     }
 
     /// `assign_parents` : le bébé suit l'adulte de même espèce le plus proche

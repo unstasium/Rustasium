@@ -678,6 +678,8 @@ impl App {
         crate::entity::ai::assign_evoker_context(&mut mobs);
         // Panda : items bambou/gâteau proches (`PandaSitGoal`).
         crate::entity::ai::assign_panda_context(&mut mobs, &self.items);
+        // Renard : premier item autorisé à ≤ 8 blocs (`FoxSearchForItemsGoal`).
+        crate::entity::ai::assign_fox_context(&mut mobs, &self.items);
         // Golem de fer : `NearestAttackableTargetGoal<Mob>` (IronGolem.java:76-78)
         // — la cible monstre (Enemy hors creeper, ≤ 16 blocs, ±4 en Y) est
         // choisie avant les ticks, le tick d'un mob ne voyant pas les autres.

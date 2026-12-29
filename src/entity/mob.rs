@@ -3069,6 +3069,9 @@ pub struct AiState {
     /// Le joueur tient un os ce tick (alimenté par l'app) : `BegGoal` ne
     /// l'accepte que si le loup est apprivoisé (`playerHoldingInteresting`).
     pub player_holding_bone: bool,
+    /// Position du premier `ItemEntity` autorisé à ≤ 8 blocs du renard
+    /// (`Fox.FoxSearchForItemsGoal`) — remplie par `ai::assign_fox_context`.
+    pub fox_search_item: Option<Vector3<f32>>,
     /// `MeleeAttackGoal.lastCanUseCheck` (horloge de jeu : `age_ticks`,
     /// délai de 20 ticks entre deux `canUse` successifs).
     pub melee_last_can_use: i64,
@@ -3367,6 +3370,7 @@ impl AiState {
             beg_look_time: 0,
             wolf_interested: false,
             player_holding_bone: false,
+            fox_search_item: None,
             melee_last_can_use: i64::MIN,
             desired: Vector3::new(0.0, 0.0, 0.0),
             jump: false,
@@ -24657,6 +24661,25 @@ impl Mob {
             && !self.fox_is_crouching()
     }
 
+    /// `Fox.FoxSearchForItemsGoal.canUse` (Fox.java:1146-1161) : main vide,
+    /// sans cible ni dernier attaquant, `canMove()`, tirage 1/5
+    /// (`nextInt(reducedTickDelay(10))`) et item autorisé à ≤ 8 blocs.
+    fn fox_search_items_can_use(&mut self) -> bool {
+        if !self.equipment.main_hand.is_empty() {
+            return false;
+        }
+        if self.ai.target.is_some() || self.ai.last_hurt_by_mob.is_some() {
+            return false;
+        }
+        if !self.fox_can_move() {
+            return false;
+        }
+        if rand_int(&mut self.rng, ai::reduced_tick_delay(10).max(1) as u32) != 0 {
+            return false;
+        }
+        self.ai.fox_search_item.is_some() && self.equipment.main_hand.is_empty()
+    }
+
     /// `Fox.SeekShelterGoal.canUse` (Fox.java:1100-1127) : abri contre
     /// l'orage, ou de jour hors village (`isCloseToVillage` approximé par les
     /// POI de village à ±31 blocs). `setWantedPos` = `FleeSunGoal.getHidePos`.
@@ -27597,6 +27620,7 @@ impl Mob {
             Goal::FoxSeekShelter => self.fox_seek_shelter(world),
             Goal::FoxEatBerries => self.fox_eat_berries_can_use(world),
             Goal::FoxPerchAndSearch => self.fox_perch_can_use(view),
+            Goal::FoxSearchForItems => self.fox_search_items_can_use(),
         }
     }
 
@@ -28172,6 +28196,9 @@ impl Mob {
                 .fox_anim
                 .as_ref()
                 .is_some_and(|st| st.perch_looks_remaining > 0),
+            // `FoxSearchForItemsGoal` ne surcharge pas `canContinueToUse` :
+            // retombe sur `canUse()` (tirage rejoué au cleanup, Goal.java:9-11).
+            Goal::FoxSearchForItems => self.fox_search_items_can_use(),
         }
     }
 
@@ -28626,6 +28653,16 @@ impl Mob {
                 self.sitting = true;
                 self.in_sitting_pose = true;
                 self.ai.nav.stop();
+            }
+            Goal::FoxSearchForItems => {
+                // `Fox.FoxSearchForItemsGoal.start` (Fox.java:1172-1178) :
+                // `getNavigation().moveTo(list.get(0), 1.2D)`.
+                if let Some(target) = self.ai.fox_search_item {
+                    let speed = self.kind.speed() * 1.2;
+                    if !self.follow_target(world, target, speed) {
+                        self.steer_directly(target, speed);
+                    }
+                }
             }
             _ => {}
         }
@@ -29757,6 +29794,20 @@ impl Mob {
                     self.fox_anim = Some(st);
                     self.yaw = yaw_between(self.position, look);
                     self.head_yaw = self.yaw;
+                }
+                None
+            }
+            Goal::FoxSearchForItems => {
+                // `Fox.FoxSearchForItemsGoal.tick` (Fox.java:1163-1170) : si
+                // la main est vide et la liste non vide, marche vers le
+                // premier item à 1,2× vitesse.
+                if self.equipment.main_hand.is_empty() {
+                    if let Some(target) = self.ai.fox_search_item {
+                        let speed = self.kind.speed() * 1.2;
+                        if !self.follow_target(world, target, speed) {
+                            self.steer_directly(target, speed);
+                        }
+                    }
                 }
                 None
             }
@@ -44456,6 +44507,7 @@ mod brain_v3_tests {
             Goal::FoxSeekShelter,
             Goal::FoxEatBerries,
             Goal::FoxPerchAndSearch,
+            Goal::FoxSearchForItems,
         ] {
             assert!(has(goal), "but manquant : {goal:?}");
         }
@@ -44463,6 +44515,16 @@ mod brain_v3_tests {
             goals.iter().find(|g| g.goal == Goal::FoxFaceplant).unwrap().priority,
             1
         );
+        assert_eq!(
+            goals
+                .iter()
+                .find(|g| g.goal == Goal::FoxSearchForItems)
+                .unwrap()
+                .priority,
+            11
+        );
+        assert_eq!(Goal::FoxSearchForItems.flags(), GoalFlags::MOVE);
+        assert!(!Goal::FoxSearchForItems.requires_update_every_tick());
         assert_eq!(
             goals.iter().find(|g| g.goal == Goal::FoxStalkPrey).unwrap().priority,
             5
@@ -44659,6 +44721,73 @@ mod brain_v3_tests {
             fox.ai.desired,
             fox.yaw
         );
+    }
+
+    /// `Fox.FoxSearchForItemsGoal` : main vide, sans cible/dernier attaquant,
+    /// `canMove()`, tirage 1/5 (`nextInt(5) == 0`) et item autorisé à ≤ 8
+    /// blocs ; `start`/`tick` naviguent vers le premier item à 1,2× vitesse.
+    #[test]
+    fn renard_cherche_et_rejoint_un_item_au_sol() {
+        data();
+        let mut world = flat_world();
+        let view = EntityView::default();
+        let mut fox = spawn(MobKind::Fox, 8.5, 300.0, 8.5);
+        assert!(!fox.goal_can_use(
+            &world,
+            Goal::FoxSearchForItems,
+            false,
+            None,
+            false,
+            &view,
+            DEFAULT_DIFFICULTY,
+        ));
+        fox.ai.fox_search_item = Some(Vector3::new(14.5, 300.0, 8.5));
+        // Le tirage 1/5 finit par passer ; chaque essai consomme le RNG.
+        let mut ok = false;
+        for _ in 0..50 {
+            if fox.goal_can_use(
+                &world,
+                Goal::FoxSearchForItems,
+                false,
+                None,
+                false,
+                &view,
+                DEFAULT_DIFFICULTY,
+            ) {
+                ok = true;
+                break;
+            }
+        }
+        assert!(ok, "nextInt(5) == 0 finit par passer");
+        fox.goal_start(&mut world, Goal::FoxSearchForItems, None, false, &view);
+        fox.goal_tick(
+            &mut world,
+            Goal::FoxSearchForItems,
+            None,
+            false,
+            false,
+            DEFAULT_DIFFICULTY,
+            &view,
+        );
+        assert!(
+            fox.ai.desired.x > 0.05 || fox.ai.walk_target.is_some(),
+            "se dirige vers l'item (desired {:?}, walk {:?})",
+            fox.ai.desired,
+            fox.ai.walk_target
+        );
+        // Main occupée, cible présente ou endormi : le but refuse.
+        let mut held = spawn(MobKind::Fox, 8.5, 300.0, 8.5);
+        held.ai.fox_search_item = Some(Vector3::new(14.5, 300.0, 8.5));
+        held.equipment.main_hand.stack.count = 1;
+        assert!(!held.fox_search_items_can_use());
+        let mut targeted = spawn(MobKind::Fox, 8.5, 300.0, 8.5);
+        targeted.ai.fox_search_item = Some(Vector3::new(14.5, 300.0, 8.5));
+        targeted.ai.target = Some(EntityId::PLAYER);
+        assert!(!targeted.fox_search_items_can_use());
+        let mut asleep = spawn(MobKind::Fox, 8.5, 300.0, 8.5);
+        asleep.ai.fox_search_item = Some(Vector3::new(14.5, 300.0, 8.5));
+        asleep.sitting = true;
+        assert!(!asleep.fox_search_items_can_use());
     }
 
     #[test]
