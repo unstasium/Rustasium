@@ -7409,7 +7409,7 @@ impl App {
 
     /// Centre du village le plus proche du joueur (rayon 4 chunks), sinon
     /// centre déterministe du chunk courant (le raid reste local et reproductible).
-    fn village_center_near(&self, pos: Vector3<f32>) -> Pos {
+    pub(crate) fn village_center_near(&self, pos: Vector3<f32>) -> Pos {
         let cx = pos.x.floor() as i32 >> 4;
         let cz = pos.z.floor() as i32 >> 4;
         let mut best: Option<Pos> = None;
@@ -10351,7 +10351,7 @@ fn assign_raid_banner_contexts(
 
 /// `Raid.setLeader` / `PatrollingMonster.finalizeSpawn` : équipe la tête avec
 /// la bannière funeste (`WHITE_BANNER` + motifs) et `setDropChance(HEAD, 2.0)`.
-fn equip_ominous_banner(mob: &mut Mob) {
+pub(crate) fn equip_ominous_banner(mob: &mut Mob) {
     let Some(block_id) = crate::minecraft_data::id_by_name("white_banner") else {
         return;
     };

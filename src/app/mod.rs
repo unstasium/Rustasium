@@ -38,6 +38,12 @@ pub(crate) use gameplay::item_render_block;
 // le comportement des œufs de spawn du distributeur.
 pub(crate) use gameplay::spawn_egg_kind;
 
+/// Équipe un pillard de la bannière funeste (`Raid.setLeader`), pour
+/// `/raid spawnleader` (`RaidCommand.spawnLeader`).
+pub(crate) fn equip_ominous_banner_on_mob(mob: &mut crate::entity::mob::Mob) {
+    mobs::equip_ominous_banner(mob);
+}
+
 impl App {
     /// Construit l'etat initial de l'application.
     pub fn new() -> Self {
@@ -139,6 +145,7 @@ impl App {
             create_bonus: false,
             modified_blocks: std::collections::HashMap::new(),
             world_dir: None,
+            no_save: false,
             servers: Vec::new(),
             server_selected: None,
             server_entries: Vec::new(),

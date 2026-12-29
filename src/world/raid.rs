@@ -58,6 +58,16 @@
 //   dans le gestionnaire pendant la célébration (`Raid.tick`, barre visible),
 //   puis `stop()` le marque arrêté et `RaidManager::remove_finished` le retire.
 //
+// ## Santé des raiders et commande `/raid check`
+//
+// `Raid.total_health()` cumule les PV maximaux des raiders de chaque vague
+// (`Raid.totalHealth`) et `health_of_living_raiders()` somme ceux des raiders
+// encore vivants. Écart documenté : l'état pur du raid ne suit pas les dégâts
+// subis par les entités mobiles ; la santé rapportée correspond aux PV pleins
+// des raiders listés. `RaidManager::nearby_raid` reproduit
+// `Raids.getNearbyRaid` (raid actif le plus proche à moins de 96 blocs en 3D,
+// `< VALID_RAID_RADIUS_SQR`), en complément de `raid_at` (chunk exact).
+//
 // ## Aléa
 //
 // Vanilla utilise deux sources : `Raid.random` (composition) et
@@ -490,6 +500,10 @@ pub struct Raid {
     celebration_ticks: u32,
     /// Taille de la vague courante (cavaliers compris), pour la barre.
     wave_size: u32,
+    /// `Raid.totalHealth` : somme des PV maximaux des raiders apparus (les PV
+    /// courants des entités sont suivis côté application ; voir
+    /// [`Raid::health_of_living_raiders`]).
+    total_health: f32,
     /// Victoire/défaite déjà annoncée à l'application (transitoire : un raid
     /// terminé reste 600 ticks dans le gestionnaire, comme `Raid.tick` côté
     /// Vanilla, mais son événement n'est émis qu'une fois).
@@ -533,6 +547,7 @@ impl Raid {
             post_raid_ticks: 0,
             celebration_ticks: 0,
             wave_size: 0,
+            total_health: 0.0,
             finished_announced: false,
             composition_rng: RaidRng::new(seed),
             position_rng: RaidRng::new(seed ^ 0x5DEECE66D),
@@ -650,6 +665,54 @@ impl Raid {
     /// `Raid.getGroupsSpawned`.
     pub fn groups_spawned(&self) -> u32 {
         self.wave
+    }
+
+    /// `Raid.getBadOmenLevel`.
+    pub fn bad_omen_level(&self) -> u8 {
+        self.bad_omen_level
+    }
+
+    /// `Raid.getMaxBadOmenLevel` (constante Vanilla 5).
+    pub fn max_bad_omen_level(&self) -> u8 {
+        MAX_BAD_OMEN_LEVEL
+    }
+
+    /// `Raid.setBadOmenLevel` (la commande `/raid setomen` borne à
+    /// `max_bad_omen_level` avant l'appel).
+    pub fn set_bad_omen_level(&mut self, level: u8) {
+        self.bad_omen_level = level.min(MAX_BAD_OMEN_LEVEL);
+    }
+
+    /// `Raid.getTotalRaidersAlive` : raiders encore listés comme vivants.
+    pub fn total_raiders_alive(&self) -> usize {
+        self.spawned.len()
+    }
+
+    /// `Raid.getHealthOfLivingRaiders` : somme des PV **maximaux** des raiders
+    /// vivants. Écart documenté : les dégâts subis par les entités mobiles ne
+    /// sont pas suivis dans l'état pur du raid, la valeur est donc plafonnée
+    /// aux PV pleins (suffisante pour `/raid check` et la barre de progression
+    /// tant que les raiders sont intacts).
+    pub fn health_of_living_raiders(&self) -> f32 {
+        self.spawned
+            .iter()
+            .filter_map(|spawn| {
+                crate::entity::registry::MobKind::from_name(&spawn.kind)
+                    .map(|kind| kind.info().max_health)
+            })
+            .fold(0.0f32, |acc, hp| acc + hp)
+    }
+
+    /// `Raid.getTotalHealth` : PV maximaux cumulés des raiders apparus depuis
+    /// le début du raid. Après restauration (champ non persisté), retombe sur
+    /// les raiders vivants.
+    pub fn total_health(&self) -> f32 {
+        let alive = self.health_of_living_raiders();
+        if self.total_health > 0.0 {
+            self.total_health.max(alive)
+        } else {
+            alive
+        }
     }
 
     /// Vrai si la vague courante est terminée et attend la suivante.
@@ -847,6 +910,15 @@ impl Raid {
             }
         }
 
+        let wave_health: f32 = spawns
+            .iter()
+            .chain(passengers.iter())
+            .filter_map(|spawn| {
+                crate::entity::registry::MobKind::from_name(&spawn.kind)
+                    .map(|kind| kind.info().max_health)
+            })
+            .fold(0.0f32, |acc, hp| acc + hp);
+        self.total_health += wave_health;
         self.spawned.extend(spawns.iter().cloned());
         self.spawned.extend(passengers.iter().cloned());
         self.wave = wave_no;
@@ -1473,6 +1545,48 @@ impl RaidManager {
     /// Variante mutable de [`RaidManager::raid_at`].
     pub fn raid_at_mut(&mut self, pos: Pos) -> Option<&mut Raid> {
         self.raids.get_mut(&chunk_key(pos))
+    }
+
+    /// `Raids.getNearbyRaid(pos, 9216)` : raid actif le plus proche à moins de
+    /// 96 blocs (distance 3D au carré, `< VALID_RAID_RADIUS_SQR`), sinon `None`.
+    /// `RaidManager::raid_at` reste la recherche exacte par chunk.
+    pub fn nearby_raid(&self, pos: Pos) -> Option<&Raid> {
+        let mut best: Option<&Raid> = None;
+        let mut best_d2 = VALID_RAID_RADIUS_SQR as f64;
+        for raid in self.raids.values() {
+            if !raid.is_active() {
+                continue;
+            }
+            let c = raid.center;
+            let dx = (c.x - pos.x) as f64;
+            let dy = (c.y - pos.y) as f64;
+            let dz = (c.z - pos.z) as f64;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = Some(raid);
+            }
+        }
+        best
+    }
+
+    /// Variante mutable de [`RaidManager::nearby_raid`].
+    pub fn nearby_raid_mut(&mut self, pos: Pos) -> Option<&mut Raid> {
+        let key = self
+            .raids
+            .values()
+            .filter(|raid| raid.is_active())
+            .filter_map(|raid| {
+                let c = raid.center;
+                let dx = (c.x - pos.x) as f64;
+                let dy = (c.y - pos.y) as f64;
+                let dz = (c.z - pos.z) as f64;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                (d2 < VALID_RAID_RADIUS_SQR as f64).then_some((chunk_key(c), d2))
+            })
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(key, _)| key)?;
+        self.raids.get_mut(&key)
     }
 
     /// Démarre un raid en difficulté **Normale** (compatibilité).
@@ -2551,5 +2665,27 @@ impl Raid {
             passengers: Vec::new(),
             bonus_wave: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod raid_nearby_tests {
+    use super::*;
+
+    /// `Raids.getNearbyRaid` : raid actif le plus proche dans 96 blocs,
+    /// arrêté ignoré.
+    #[test]
+    fn raid_proche_dans_96_blocs() {
+        let mut manager = RaidManager::new();
+        manager
+            .begin_raid_with_difficulty(Pos::new(0, 64, 0), 2, Difficulty::Normal, 7)
+            .unwrap();
+        assert!(manager.nearby_raid(Pos::new(40, 64, 0)).is_some());
+        assert!(manager.nearby_raid(Pos::new(95, 64, 0)).is_some());
+        assert!(manager.nearby_raid(Pos::new(97, 64, 0)).is_none());
+        // La distance inclut Y (`BlockPos.distSqr`).
+        assert!(manager.nearby_raid(Pos::new(0, 160, 0)).is_none());
+        manager.nearby_raid_mut(Pos::new(0, 64, 0)).unwrap().stop();
+        assert!(manager.nearby_raid(Pos::new(0, 64, 0)).is_none());
     }
 }

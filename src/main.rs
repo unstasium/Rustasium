@@ -587,6 +587,9 @@ struct App {
     // les orientations (escaliers, dalles, portes…) survivent au rechargement.
     modified_blocks: std::collections::HashMap<(i32, i32, i32), u16>,
     world_dir: Option<String>,
+    /// `ServerLevel.noSave` (`/save-off` / `/save-on`) : sauvegarde
+    /// automatique désactivée ; `/save-all` force toujours l'écriture.
+    no_save: bool,
     // Multiplayer : liste de serveurs + édition
     servers: Vec<servers::ServerEntry>,
     server_selected: Option<usize>,

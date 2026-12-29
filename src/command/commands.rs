@@ -56,9 +56,42 @@
 //     l'entité ciblée, un seul joueur local)
 //   /return <valeur> (ReturnCommand) ; /debug start|stop|function
 //     (DebugCommand)
+//   /raid start|stop|check|sound|spawnleader|setomen|glow (RaidCommand)
+//   /save-all [flush], /save-off, /save-on (SaveAllCommand/SaveOn/SaveOff)
+//   /teammsg <message> | /tm (TeamMsgCommand)
 //
 // Commandes Vanilla 1.20.1 encore non portées : les commandes
-// d'administration serveur (/kick, /ban, /op…).
+// d'administration serveur (/kick, /ban, /op…) et les commandes de
+// diagnostic serveur (/jfr, /perf, /reset-chunks, /debug path…).
+//
+// ── `/raid` (RaidCommand) ───────────────────────────────────────────────────
+// `start <omenlvl>` crée le raid au centre du village le plus proche
+// (`RaidManager::nearby_raid` cherche l'actif à moins de 96 blocs, comme
+// `Raids.getNearbyRaid`), `stop` l'arrête, `setomen` fixe le niveau (≤ 5),
+// `glow` applique `Glowing` 1000 ticks amp. 1 aux raiders du raid,
+// `spawnleader` invoque un pillard capitaine à bannière funeste, `sound`
+// joue `event.raid.horn` pour le composant `local`, `check` affiche les deux
+// messages Vanilla. Écarts documentés : `health_of_living_raiders` utilise
+// les PV maximaux des raiders listés (les dégâts des entités ne sont pas
+// synchronisés dans l'état pur du raid) ; `start 0` est refusé (un raid à
+// niveau 0 ne démarre pas dans `Raid::begin`) ; le centre du village suit
+// `village_center_near` (approximation POI existante) ; les messages
+// d'échec passent par le retour d'erreur rouge du chat.
+//
+// ── `/save-all`, `/save-off`, `/save-on` ────────────────────────────────────
+// `save-all [flush]` affiche les deux messages Vanilla puis appelle
+// `App::save_world` en synchrone (`flush` sans effet, pas de file disque) ;
+// `save-off`/`save-on` basculent `App::no_save` (`ServerLevel.noSave`).
+// Écart documenté : le moteur n'a pas encore de sauvegarde automatique
+// périodique, `no_save` est donc l'état de référence pour une future
+// planification ; `/save-all` force toujours l'écriture comme Vanilla
+// (`saveAllChunks(..., force = true)`).
+//
+// ── `/teammsg` / `/tm` (TeamMsgCommand) ─────────────────────────────────────
+// `chat.type.team.sent` (`-> [équipe] <joueur> message`) si le joueur
+// appartient à une équipe du scoreboard, sinon `commands.teammsg.failed.noteam`.
+// Écart documenté : mono-joueur, seul le joueur local reçoit le message
+// (aucune destination distante).
 //
 // ── `/return` (ReturnCommand) ───────────────────────────────────────────────
 // `return <valeur>` : renvoie la valeur comme compteur d'exécution et, quand
@@ -965,6 +998,55 @@ fn build() -> CommandDispatcher {
     {
         let n = d.literal(root, "seed");
         d.executes(n, exec_seed);
+    }
+
+    // /save-all [flush], /save-off, /save-on (SaveAllCommand/SaveOn/SaveOff).
+    {
+        let n = d.literal(root, "save-all");
+        d.executes(n, exec_save_all);
+        let flush = d.literal(n, "flush");
+        d.executes(flush, exec_save_all);
+        let off = d.literal(root, "save-off");
+        d.executes(off, exec_save_off);
+        let on = d.literal(root, "save-on");
+        d.executes(on, exec_save_on);
+    }
+
+    // /raid start <omenlvl> | stop | check | sound <type> | spawnleader |
+    // setomen <level> | glow (RaidCommand).
+    {
+        let n = d.literal(root, "raid");
+        let start = d.literal(n, "start");
+        let omen = d.argument(
+            start,
+            "omenlvl",
+            ArgumentType::Integer {
+                min: Some(0),
+                max: None,
+            },
+        );
+        d.executes(omen, exec_raid_start);
+        let stop = d.literal(n, "stop");
+        d.executes(stop, exec_raid_stop);
+        let check = d.literal(n, "check");
+        d.executes(check, exec_raid_check);
+        let sound = d.literal(n, "sound");
+        let component = d.argument(sound, "type", ArgumentType::Component);
+        d.executes(component, exec_raid_sound);
+        let spawnleader = d.literal(n, "spawnleader");
+        d.executes(spawnleader, exec_raid_spawnleader);
+        let setomen = d.literal(n, "setomen");
+        let level = d.argument(
+            setomen,
+            "level",
+            ArgumentType::Integer {
+                min: Some(0),
+                max: None,
+            },
+        );
+        d.executes(level, exec_raid_setomen);
+        let glow = d.literal(n, "glow");
+        d.executes(glow, exec_raid_glow);
     }
 
     // /reload (ReloadCommand) : recharge les data packs du monde courant.
@@ -2198,6 +2280,13 @@ fn build() -> CommandDispatcher {
             let targets = d.argument(n, "targets", ArgumentType::Entity);
             let message = d.argument(targets, "message", ArgumentType::GreedyString);
             d.executes(message, exec_msg);
+        }
+
+        // /teammsg <message> et alias /tm (TeamMsgCommand).
+        for alias in ["teammsg", "tm"] {
+            let n = d.literal(root, alias);
+            let message = d.argument(n, "message", ArgumentType::GreedyString);
+            d.executes(message, exec_teammsg);
         }
     }
 
@@ -15773,6 +15862,285 @@ pub fn suggestions_for_input(input: &str) -> (usize, Vec<String>) {
     dispatcher().suggestions(input, &SuggestionCtx::default())
 }
 
+// ─────────────────────────── /save-all /save-off /save-on ──────────────────
+
+/// `/save-all [flush]` (`SaveAllCommand`) : sauvegarde immédiate du monde.
+/// `save_world` écrit de façon synchrone (pas de file disque asynchrone) :
+/// `flush` ne change donc rien au comportement, écart documenté.
+fn exec_save_all(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    success(
+        ctx,
+        msg(
+            "commands.save.saving",
+            "Saving the game (this may take a moment!)",
+        ),
+    );
+    app.save_world();
+    success(ctx, msg("commands.save.success", "Saved the game"));
+    Ok(1)
+}
+
+/// `/save-off` (`SaveOffCommand`) : `ServerLevel.noSave = true`.
+fn exec_save_off(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    if app.no_save {
+        return Err(simple(msg(
+            "commands.save.alreadyOff",
+            "Saving is already turned off",
+        )));
+    }
+    app.no_save = true;
+    success(
+        ctx,
+        msg(
+            "commands.save.disabled",
+            "Automatic saving is now disabled",
+        ),
+    );
+    Ok(1)
+}
+
+/// `/save-on` (`SaveOnCommand`) : `ServerLevel.noSave = false`.
+fn exec_save_on(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    if !app.no_save {
+        return Err(simple(msg(
+            "commands.save.alreadyOn",
+            "Saving is already turned on",
+        )));
+    }
+    app.no_save = false;
+    success(
+        ctx,
+        msg("commands.save.enabled", "Automatic saving is now enabled"),
+    );
+    Ok(1)
+}
+
+// ─────────────────────────── /raid (RaidCommand) ────────────────────────────
+
+/// Position du bloc du joueur local (`getPlayerOrException().blockPosition()`).
+fn raid_player_pos(app: &App, ctx: &Context) -> Result<crate::world::gen::feature::Pos, CommandSyntaxException> {
+    let (origin, _, _) = player_pose(app, ctx)?;
+    Ok(crate::world::gen::feature::Pos::new(
+        origin[0].floor() as i32,
+        origin[1].floor() as i32,
+        origin[2].floor() as i32,
+    ))
+}
+
+/// `/raid start <omenlvl>` (`RaidCommand.start`) : crée le raid du village
+/// local (`Raids.createOrExtendRaid`) puis fixe son niveau de Bad Omen.
+fn exec_raid_start(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    use crate::world::raid::Difficulty;
+    let pos = raid_player_pos(app, ctx)?;
+    // `Raids.createOrExtendRaid` : spectateur, `disableRaids` ou dimension
+    // sans raids → aucun raid créé.
+    let dimension = app
+        .world
+        .lock()
+        .ok()
+        .map(|world| world.dimension)
+        .unwrap_or(crate::world::gen::dimension::Dimension::Overworld);
+    let can_create = app.game_mode != crate::gamerules::GameMode::Spectator
+        && app.game_rules.get("disableRaids") == 0
+        && dimension == crate::world::gen::dimension::Dimension::Overworld;
+    if app.worlds.raids.nearby_raid(pos).is_some() {
+        return Err(simple("Raid already started close by"));
+    }
+    let omen_level = ctx.int("omenlvl").unwrap_or(0).max(0);
+    if !can_create || omen_level <= 0 || omen_level > 5 {
+        return Err(simple("Failed to create a raid in your local village"));
+    }
+    let player_vec = Vector3::new(pos.x as f32, pos.y as f32, pos.z as f32);
+    let center = app.village_center_near(player_vec);
+    let difficulty = Difficulty::from_u8(app.worlds.difficulty.min(3) as u8);
+    if difficulty == Difficulty::Peaceful {
+        return Err(simple("Failed to create a raid in your local village"));
+    }
+    let seed = if app.worlds.raid_seed != 0 {
+        app.worlds.raid_seed
+    } else {
+        let seed =
+            crate::entity::rand_int(&mut app.rng, u32::MAX - 1) as u64 + 1;
+        app.worlds.raid_seed = seed;
+        seed
+    };
+    let Some(total_waves) = app.worlds.raids.begin_raid_with_difficulty(
+        center,
+        omen_level as u8,
+        difficulty,
+        seed,
+    ) else {
+        return Err(simple("Failed to create a raid in your local village"));
+    };
+    app.worlds.raid_events.push(crate::RaidEvent::Started {
+        center: [center.x, center.y, center.z],
+        level: omen_level as u8,
+        total_waves,
+    });
+    crate::statistics::stats().add_raid_trigger();
+    success(ctx, "Created a raid in your local village".to_string());
+    Ok(1)
+}
+
+/// `/raid stop` (`RaidCommand.stop`) : arrête le raid actif couvrant le joueur.
+fn exec_raid_stop(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let pos = raid_player_pos(app, ctx)?;
+    let Some(raid) = app.worlds.raids.nearby_raid_mut(pos) else {
+        return Err(simple("No raid here"));
+    };
+    raid.stop();
+    success(ctx, "Stopped raid".to_string());
+    Ok(1)
+}
+
+/// `/raid check` (`RaidCommand.check`) : deux messages de succès, comme Java.
+fn exec_raid_check(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let pos = raid_player_pos(app, ctx)?;
+    let Some(raid) = app.worlds.raids.nearby_raid(pos) else {
+        return Err(simple("Found no started raids"));
+    };
+    let groups = raid.groups_spawned();
+    let omen = raid.bad_omen_level();
+    let total = raid.total_raiders_alive();
+    let health = raid.health_of_living_raiders();
+    let total_health = raid.total_health();
+    success(ctx, "Found a started raid!".to_string());
+    success(
+        ctx,
+        format!(
+            "Num groups spawned: {groups} Bad omen level: {omen} Num mobs: {total} Raid health: {health} / {total_health}"
+        ),
+    );
+    Ok(1)
+}
+
+/// `/raid sound <type>` (`RaidCommand.playSound`) : seul `local` déclenche
+/// `event.raid.horn` à `position + (5, 0, 0)`, volume 2, pitch 1.
+fn exec_raid_sound(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let raw = ctx.word("type").unwrap_or("").to_string();
+    let text = crate::command::components::to_plain_text(
+        &crate::command::components::from_json_str(&raw),
+    );
+    if text == "local" {
+        let (origin, _, _) = player_pose(app, ctx)?;
+        if let Some(audio) = app.audio.as_mut() {
+            audio.play_named(
+                "event.raid.horn",
+                crate::audio::SoundCategory::Neutral,
+                [
+                    origin[0] as f32 + 5.0,
+                    origin[1] as f32,
+                    origin[2] as f32,
+                ],
+                2.0,
+                1.0,
+            );
+        }
+    }
+    Ok(1)
+}
+
+/// `/raid spawnleader` (`RaidCommand.spawnLeader`) : pillard capitaine de
+/// patrouille équipé de la bannière funeste à la position de la source.
+fn exec_raid_spawnleader(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let (origin, _, _) = player_pose(app, ctx)?;
+    success(ctx, "Spawned a raid captain".to_string());
+    let mut mob = crate::entity::mob::Mob::new(
+        crate::entity::registry::MobKind::Pillager,
+        Vector3::new(origin[0] as f32, origin[1] as f32, origin[2] as f32),
+        &mut app.rng,
+    );
+    crate::app::equip_ominous_banner_on_mob(&mut mob);
+    app.mobs.push(mob);
+    Ok(1)
+}
+
+/// `/raid setomen <level>` (`RaidCommand.setBadOmenLevel`).
+fn exec_raid_setomen(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let pos = raid_player_pos(app, ctx)?;
+    let level = ctx.int("level").unwrap_or(0).max(0);
+    let Some(raid) = app.worlds.raids.nearby_raid_mut(pos) else {
+        return Err(simple("No raid found here"));
+    };
+    let max = raid.max_bad_omen_level();
+    if level > max as i32 {
+        return Err(simple(format!(
+            "Sorry, the max bad omen level you can set is {max}"
+        )));
+    }
+    let old = raid.bad_omen_level();
+    raid.set_bad_omen_level(level as u8);
+    success(
+        ctx,
+        format!("Changed village's bad omen level from {old} to {level}"),
+    );
+    Ok(1)
+}
+
+/// `/raid glow` (`RaidCommand.glow`) : `Glowing` 1000 ticks, amplificateur 1,
+/// sur tous les raiders du raid couvrant le joueur.
+fn exec_raid_glow(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let pos = raid_player_pos(app, ctx)?;
+    let Some(center) = app.worlds.raids.nearby_raid(pos).map(|raid| raid.center) else {
+        return Ok(1);
+    };
+    let center_arr = [center.x, center.y, center.z];
+    for mob in app.mobs.iter_mut() {
+        if mob.raid
+            && crate::entity::mob::is_raider_kind(mob.kind)
+            && mob.raid_center.map_or(true, |c| c == center_arr)
+        {
+            mob.add_effect(crate::entity::effect::ActiveEffect {
+                id: crate::entity::effect::GLOWING_EFFECT.to_string(),
+                amplifier: 1,
+                duration: 1000,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+            });
+        }
+    }
+    Ok(1)
+}
+
+// ─────────────────────────── /teammsg (TeamMsgCommand) ─────────────────────
+
+/// `/teammsg <message>` et alias `/tm` : message aux membres de l'équipe du
+/// joueur (`chat.type.team.sent`, mono-joueur : seul le joueur local reçoit).
+fn exec_teammsg(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let player = app.player_name.clone();
+    let display = {
+        let Ok(world) = app.world.lock() else {
+            return Err(simple("World unavailable"));
+        };
+        world
+            .scoreboard
+            .player_team(&player)
+            .map(|team| team.formatted_display_name())
+    };
+    let Some(team_display) = display else {
+        return Err(simple(msg(
+            "commands.teammsg.failed.noteam",
+            "You must be on a team to message your team",
+        )));
+    };
+    let raw = arg_str(ctx, "message").unwrap_or_default();
+    if raw.is_empty() {
+        return Err(simple("Message is empty"));
+    }
+    let content = resolve_message_selectors(app, ctx, &raw);
+    let source = command_source_display_name(app, ctx);
+    ctx.system(vec![TextSegment::new(
+        fmt_msg(
+            "chat.type.team.sent",
+            "-> %s <%s> %s",
+            &[team_display, source, content],
+        ),
+        None,
+    )]);
+    Ok(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -22418,5 +22786,179 @@ mod attribute_command_tests {
             None,
             "last_output effacé par begin_command et non réécrit"
         );
+    }
+    fn test_app() -> App {
+        assert!(crate::minecraft_data::init(), "minecraft_data_json absent");
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(8.5, 100.0, 8.5)));
+        if let Ok(mut world) = app.world.lock() {
+            world.get_or_create_chunk(0, 0);
+        }
+        app
+    }
+
+    fn text(lines: &[crate::chatscreen::ChatLine]) -> String {
+        plain(lines)
+    }
+
+    /// `/raid` : création, doublon à proximité, `setomen`, `check`, `glow`,
+    /// `sound local`, `stop`, restrictions spectateur/règles ; `spawnleader`.
+    #[test]
+    fn commande_raid_et_cycle_complet() {
+        let mut app = test_app();
+        app.worlds.difficulty = 2; // Normal
+        // `spawnleader` : pillard capitaine avec bannière funeste.
+        let lines = run_command(&mut app, "/raid spawnleader");
+        assert!(text(&lines).contains("Spawned a raid captain"));
+        assert_eq!(app.mobs.len(), 1);
+        let leader = &app.mobs[0];
+        assert_eq!(leader.kind, crate::entity::registry::MobKind::Pillager);
+        assert!(leader.patrol_leader);
+        assert!(leader.head_is_ominous_banner());
+
+        let lines = run_command(&mut app, "/raid start 3");
+        assert!(
+            text(&lines).contains("Created a raid in your local village"),
+            "{}",
+            text(&lines)
+        );
+        let center = app
+            .worlds
+            .raids
+            .raids()
+            .values()
+            .next()
+            .expect("raid créé")
+            .center;
+        assert_eq!(center.x, 8);
+        assert_eq!(center.z, 8);
+        let raid = app.worlds.raids.raid_at(center).unwrap();
+        assert_eq!(raid.bad_omen_level(), 3);
+        assert_eq!(raid.pre_raid_ticks(), crate::world::raid::PRE_RAID_TICKS);
+        assert!(app
+            .worlds
+            .raid_events
+            .iter()
+            .any(|e| matches!(e, crate::RaidEvent::Started { level: 3, .. })));
+
+        // Un raid actif dans 96 blocs bloque `start`.
+        let lines = run_command(&mut app, "/raid start 1");
+        assert!(text(&lines).contains("Raid already started close by"));
+
+        // `check` : deux lignes de succès (groupes, niveau, mobs, santé).
+        let lines = run_command(&mut app, "/raid check");
+        let out = text(&lines);
+        assert!(out.contains("Found a started raid!"), "{out}");
+        assert!(out.contains("Num groups spawned: 0 Bad omen level: 3"), "{out}");
+        assert!(out.contains("Num mobs: 0"), "{out}");
+        assert!(out.contains("Raid health: 0 / 0"), "{out}");
+
+        // Un raider associé au raid reçoit `Glowing` 1000 ticks amp. 1.
+        {
+            let mut mob = Mob::new(
+                MobKind::Pillager,
+                Vector3::new(8.0, 100.0, 8.0),
+                &mut app.rng,
+            );
+            mob.raid = true;
+            mob.raid_active = true;
+            mob.raid_center = Some([center.x, center.y, center.z]);
+            app.mobs.push(mob);
+        }
+        let lines = run_command(&mut app, "/raid glow");
+        assert!(lines.is_empty());
+        let glowing = app
+            .mobs
+            .iter()
+            .find(|m| m.raid)
+            .and_then(|m| m.effects.get(crate::entity::effect::GLOWING_EFFECT))
+            .expect("Glowing appliqué");
+        assert_eq!(glowing.amplifier, 1);
+        assert_eq!(glowing.duration, 1000);
+
+        // `setomen` : borne à 5, met à jour le niveau.
+        let lines = run_command(&mut app, "/raid setomen 5");
+        assert!(text(&lines).contains("Changed village's bad omen level from 3 to 5"));
+        assert_eq!(app.worlds.raids.raid_at(center).unwrap().bad_omen_level(), 5);
+        let lines = run_command(&mut app, "/raid setomen 6");
+        assert!(text(&lines).contains("Sorry, the max bad omen level you can set is 5"));
+        assert_eq!(app.worlds.raids.raid_at(center).unwrap().bad_omen_level(), 5);
+
+        // `sound local` : toujours 1, sans erreur même sans moteur audio.
+        let (count, _) = run_command_outcome(&mut app, "/raid sound \"local\"");
+        assert_eq!(count, 1);
+        let (count, _) = run_command_outcome(&mut app, "/raid sound \"other\"");
+        assert_eq!(count, 1);
+
+        // `stop` : arrête le raid ; un second `stop` échoue.
+        let lines = run_command(&mut app, "/raid stop");
+        assert!(text(&lines).contains("Stopped raid"));
+        assert!(app
+            .worlds
+            .raids
+            .raid_at(center)
+            .is_some_and(|r| r.is_stopped()));
+        let lines = run_command(&mut app, "/raid stop");
+        assert!(text(&lines).contains("No raid here"));
+        let lines = run_command(&mut app, "/raid check");
+        assert!(text(&lines).contains("Found no started raids"));
+        let lines = run_command(&mut app, "/raid setomen 2");
+        assert!(text(&lines).contains("No raid found here"));
+
+        // Spectateur et `disableRaids` : création refusée.
+        app.worlds.raids = Default::default();
+        run_command(&mut app, "/gamemode spectator");
+        let lines = run_command(&mut app, "/raid start 2");
+        assert!(text(&lines).contains("Failed to create a raid in your local village"));
+        run_command(&mut app, "/gamemode survival");
+        app.game_rules.set("disableRaids", 1);
+        let lines = run_command(&mut app, "/raid start 2");
+        assert!(text(&lines).contains("Failed to create a raid in your local village"));
+        app.game_rules.set("disableRaids", 0);
+        let lines = run_command(&mut app, "/raid start 0");
+        assert!(text(&lines).contains("Failed to create a raid in your local village"));
+    }
+
+    /// `/save-all [flush]`, `/save-off` / `/save-on` : messages Vanilla et
+    /// bascule de `noSave`.
+    #[test]
+    fn commandes_sauvegarde_save_all_off_on() {
+        let mut app = test_app();
+        assert!(!app.no_save);
+        let lines = run_command(&mut app, "/save-all");
+        let out = text(&lines);
+        assert!(out.contains("Saving the game (this may take a moment!)"), "{out}");
+        assert!(out.contains("Saved the game"), "{out}");
+        let (count, lines) = run_command_outcome(&mut app, "/save-all flush");
+        assert_eq!(count, 1);
+        assert!(text(&lines).contains("Saved the game"));
+        assert!(!app.no_save, "save-all ne modifie pas noSave");
+
+        let lines = run_command(&mut app, "/save-on");
+        assert!(text(&lines).contains("Saving is already turned on"));
+        let lines = run_command(&mut app, "/save-off");
+        assert!(text(&lines).contains("Automatic saving is now disabled"));
+        assert!(app.no_save);
+        let lines = run_command(&mut app, "/save-off");
+        assert!(text(&lines).contains("Saving is already turned off"));
+        let lines = run_command(&mut app, "/save-on");
+        assert!(text(&lines).contains("Automatic saving is now enabled"));
+        assert!(!app.no_save);
+    }
+
+    /// `/teammsg <message>` : erreur hors équipe, envoi `chat.type.team.sent`
+    /// en équipe ; alias `/tm`.
+    #[test]
+    fn commande_teammsg_et_alias_tm() {
+        let mut app = test_app();
+        let lines = run_command(&mut app, "/teammsg bonjour");
+        assert!(text(&lines).contains("You must be on a team to message your team"));
+        run_command(&mut app, "/team add blue");
+        run_command(&mut app, "/team join blue Player");
+        let lines = run_command(&mut app, "/teammsg bonjour l'equipe");
+        assert_eq!(text(&lines), "-> [blue] <Player> bonjour l'equipe");
+        let lines = run_command(&mut app, "/tm salut");
+        assert_eq!(text(&lines), "-> [blue] <Player> salut");
     }
 }

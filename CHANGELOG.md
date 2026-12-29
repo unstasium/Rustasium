@@ -1,5 +1,41 @@
 ## [Unreleased]
 
+### Commandes : `/raid`, `/save-all` / `/save-off` / `/save-on`, `/teammsg`
+- **`world/raid.rs`** :
+  - `RaidManager::nearby_raid` / `nearby_raid_mut` : `Raids.getNearbyRaid`
+    (raid actif le plus proche à moins de 96 blocs, distance 3D au carré
+    `< VALID_RAID_RADIUS_SQR`), en plus de la recherche exacte `raid_at` ;
+  - `Raid::bad_omen_level` / `set_bad_omen_level` / `max_bad_omen_level` /
+    `total_raiders_alive` / `health_of_living_raiders` / `total_health` ;
+    `total_health` cumule les PV maximaux des raiders à chaque vague.
+- **`command/commands.rs`** :
+  - `/raid start <omenlvl>|stop|check|sound <type>|spawnleader|setomen
+    <level>|glow` (`RaidCommand`) : vérifications Vanilla (spectateur,
+    `disableRaids`, dimension Overworld, raid déjà actif à moins de 96 blocs,
+    niveau maximal 5), messages exacts, `Glowing` 1000 ticks amp. 1 sur les
+    raiders du raid, pillard capitaine à bannière funeste invoqué par
+    `spawnleader`, `event.raid.horn` pour `sound "local"` ;
+  - `/save-all [flush]`, `/save-off`, `/save-on` (`SaveAllCommand` /
+    `SaveOffCommand` / `SaveOnCommand`) : messages Vanilla, sauvegarde
+    synchrone immédiate via `App::save_world`, bascule `App::no_save` ;
+  - `/teammsg <message>` et alias `/tm` (`TeamMsgCommand`) :
+    `chat.type.team.sent` si le joueur appartient à une équipe, sinon
+    `commands.teammsg.failed.noteam`.
+- **`main.rs` / `app/mod.rs` / `app/mobs.rs`** : champ `App::no_save`
+  (`ServerLevel.noSave`), accès `pub(crate)` à `village_center_near` et
+  `equip_ominous_banner` (réexport `equip_ominous_banner_on_mob`).
+- **Écarts documentés** : santé des raiders dans `/raid check` fondée sur les
+  PV maximaux des raiders listés (les dégâts des entités mobiles ne sont pas
+  synchronisés dans l'état pur du raid) ; `/raid start 0` refusé (un raid à
+  niveau 0 ne démarre pas) ; centre du village via `village_center_near`
+  (approximation POI existante) ; `/save-all flush` identique à `/save-all`
+  (écriture synchrone, pas de file disque) ; pas encore de sauvegarde
+  automatique périodique côté moteur (`no_save` conservé comme état de
+  référence) ; `/teammsg` mono-joueur (seul le joueur local reçoit).
+- **Tests** : `commande_raid_et_cycle_complet`,
+  `commandes_sauvegarde_save_all_off_on`, `commande_teammsg_et_alias_tm`,
+  `raid_proche_dans_96_blocs` ; filtre `command::commands` et `command` verts.
+
 ### Rendu : ornementations d'armure (`HumanoidArmorLayer.renderTrim`)
 - **`render/entity/equipment.rs`** : `TrimMaterial` (10 matériaux Vanilla) et
   `ArmorTrimSpec` (`ItemMeta.trim` → motif + matériau, 16 motifs de
