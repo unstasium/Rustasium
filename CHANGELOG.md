@@ -1,5 +1,41 @@
 ## [Unreleased]
 
+### Moteur IA : navigation aquatique 3D (`WaterBoundPathNavigation` / `SwimNodeEvaluator`)
+- **`entity/pathfinding.rs`** : portage de `WaterBoundPathNavigation` et
+  `SwimNodeEvaluator` (Minecraft Java 1.20.1) :
+  - `SwimAccess` classe chaque cellule dans la boîte d'entité
+    `floor(bb+1)` comme Java (`WATER` si fluide eau/waterloggé, `BREACH` pour
+    l'air sans fluide au-dessus d'eau, `BLOCKED` sinon) ;
+  - `find_swim_path` / `find_swim_path_with` / `find_swim_path_budget` : A*
+    aquatique avec `costMalus = max(0, malus)` + 8 si fluide vide
+    (`BREACH` = 4 + 8), 6 cardinaux dans l'ordre Java (`DOWN, UP, NORTH,
+    SOUTH, WEST, EAST`) puis 4 diagonales horizontales (`N+E, E+S, S+W, W+N`)
+    conditionnées aux deux cardinaux acceptés, heuristique euclidienne ×1,5,
+    `walkedDistance < 48`, budgets 256 puis 1024 (documentés) ;
+  - `PathNavigation` gagne `water_bound` / `allow_breaching` :
+    `canUpdatePath` = `allow_breaching` ou position dans un liquide,
+    `getStart` = `floor(pos.y + 0.5)`, suivi 3D avec
+    `maxDistanceToWaypoint` (`bbWidth > 0.75 ? bbWidth/2 : 0.75 - bbWidth/2`)
+    et `|dy| < 1`, sans saut, pas borné à la distance du nœud pour éviter le
+    dépassement ;
+  - **câblage** : poissons (cod, saumon, poisson tropical, poisson-globe),
+    têtard, calmars et poulpes luisants, dauphin (`allow_breaching`), gardien
+    et gardien ancien utilisent la navigation aquatique ; `ai/behaviors.rs`
+    valide les cibles de nage/fuite par `find_swim_path_budget` ;
+    `Mob::apply_physics` consomme la composante verticale du chemin en eau.
+  - **Écarts documentés** : tags d'eau via `fluid_of_state_or_waterlogged`,
+    `canMoveDirectly` (coupe de coin) non utilisé par le suivi moteur,
+    budgets fixes au lieu de `followRange × 16`, contrôles de déplacement
+    aquatiques spécifiques (`FishMoveControl`, `GuardianMoveControl`,
+    `SmoothSwimmingMoveControl`…) toujours approchés par la physique générique.
+- **Tests** : `swim_evaluateur_classe_eau_breach_et_bloc`,
+  `swim_chemin_3d_contourne_et_change_de_profondeur`,
+  `swim_voisins_ordre_et_diagonales_conditionnees`,
+  `path_navigation_water_bound_suit_le_chemin_3d` ; banc reproductible
+  ignoré `swim_pathfinding_bench` (**~0,55 ms/recherche** sur 120 requêtes ×
+  4 trajets, 1650 nœuds cumulés) ; suites `entity::pathfinding` (27 + 3
+  ignorés), `entity::mob::tests` (274), `entity::ai` (33 + 1 ignoré) vertes.
+
 ### Gameplay / butin : cartes d'exploration des coffres d'épave et ruines
 - **`minecraft_data/loot.rs`** : fonction `exploration_map`
   (`ExplorationMapFunction`) portée : transforme `minecraft:map` en

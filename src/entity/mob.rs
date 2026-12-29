@@ -29,9 +29,11 @@
 //     (impulsion 0.1 + `canReach`), `PhantomMoveControl` (approche 0.2),
 //     `VexMoveControl` (`noPhysics`, `noGravity`), `Bat.customServerAiStep`
 //     + `Bat.tick` (repos/vol) ; `FlyingPathNavigation` (ligne de vol libre
-//     ou chemin 3D `FlyNodeEvaluator`, `pathfinding.rs`) et
-//     `HoverRandomPos`/`AirAndWaterRandomPos`/`LandRandomPos` dans
-//     `ai::behaviors`.
+//     ou chemin 3D `FlyNodeEvaluator`, `pathfinding.rs`),
+//     `WaterBoundPathNavigation` (chemin 3D `SwimNodeEvaluator` pour
+//     poissons/calmars/dauphin/gardien/têtard, composante verticale consommée
+//     par `apply_physics`) et `HoverRandomPos`/`AirAndWaterRandomPos`/
+//     `LandRandomPos` dans `ai::behaviors`.
 //
 // IA (V0) : les buts de chaque espèce sont la table `entity::ai::goals_for`
 // (liste de `registerGoals()` 1.20.1, priorités Vanilla, buts non portables
@@ -3376,6 +3378,23 @@ impl AiState {
                 // `StriderPathNavigation` : accepte la lave et la considère
                 // comme une destination stable (`isStableDestination`).
                 nav.walk_on_lava = kind == MobKind::Strider;
+                // `WaterBoundPathNavigation` (poissons, calmars, dauphin,
+                // gardien, têtard) : A* 3D `SwimNodeEvaluator` ; le dauphin
+                // autorise la sortie de l'eau (`allowBreaching`).
+                nav.water_bound = matches!(
+                    kind,
+                    MobKind::Cod
+                        | MobKind::Salmon
+                        | MobKind::TropicalFish
+                        | MobKind::Pufferfish
+                        | MobKind::Tadpole
+                        | MobKind::Squid
+                        | MobKind::GlowSquid
+                        | MobKind::Dolphin
+                        | MobKind::Guardian
+                        | MobKind::ElderGuardian
+                );
+                nav.allow_breaching = kind == MobKind::Dolphin;
                 nav
             },
             panic_ticks: 0,
@@ -31685,6 +31704,12 @@ impl Mob {
         }
 
         if in_water {
+            // Nage 3D (`WaterBoundPathNavigation`) : la composante verticale
+            // du chemin (poissons, calmars, dauphin, gardien, têtard) pilote
+            // la vitesse verticale avant la gravité aquatique du tick.
+            if desired.y != 0.0 {
+                self.velocity.y = desired.y;
+            }
             self.velocity.y = (self.velocity.y - WATER_GRAVITY) * WATER_DRAG;
         } else if let Some(effect) = self.effects.get("minecraft:levitation") {
             // `LivingEntity.travel` : `d2 += (0,05 × (amp+1) − d2) × 0,2`

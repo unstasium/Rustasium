@@ -20,7 +20,9 @@
 
 use cgmath::{InnerSpace, Point3, Vector3};
 
-use crate::entity::pathfinding::{find_path_budget, Node, MAX_EXPLORED_NODES};
+use crate::entity::pathfinding::{
+    find_path_budget, find_swim_path_budget, Node, MAX_EXPLORED_NODES,
+};
 use crate::entity::registry::MobKind;
 use super::targeting::{TargetClass, TargetPredicate};
 use crate::entity::{rand01, rand_int};
@@ -173,16 +175,29 @@ pub fn pick_random_target_filtered(
         if !allow_water && below == BLOCK_WATER {
             continue;
         }
-        if find_path_budget(
-            world,
-            width,
-            height,
-            start,
-            Node::from_pos(target),
-            MAX_EXPLORED_NODES,
-        )
-        .is_some()
-        {
+        let reachable = if allow_water {
+            let swim_start = Node::new(start.x, (from.y + 0.5).floor() as i32, start.z);
+            find_swim_path_budget(
+                world,
+                width,
+                height,
+                swim_start,
+                Node::from_pos(target),
+                MAX_EXPLORED_NODES,
+            )
+            .is_some()
+        } else {
+            find_path_budget(
+                world,
+                width,
+                height,
+                start,
+                Node::from_pos(target),
+                MAX_EXPLORED_NODES,
+            )
+            .is_some()
+        };
+        if reachable {
             return Some(target);
         }
     }
@@ -231,16 +246,29 @@ pub fn pick_random_target_away(
         if !allow_water && below == BLOCK_WATER {
             continue;
         }
-        if find_path_budget(
-            world,
-            width,
-            height,
-            start,
-            Node::from_pos(target),
-            MAX_EXPLORED_NODES,
-        )
-        .is_some()
-        {
+        let reachable = if allow_water {
+            let swim_start = Node::new(start.x, (from.y + 0.5).floor() as i32, start.z);
+            find_swim_path_budget(
+                world,
+                width,
+                height,
+                swim_start,
+                Node::from_pos(target),
+                MAX_EXPLORED_NODES,
+            )
+            .is_some()
+        } else {
+            find_path_budget(
+                world,
+                width,
+                height,
+                start,
+                Node::from_pos(target),
+                MAX_EXPLORED_NODES,
+            )
+            .is_some()
+        };
+        if reachable {
             return Some(target);
         }
     }

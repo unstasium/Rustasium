@@ -69,6 +69,33 @@
 //     et le PRNG des candidats de départ du petit mob n'est pas utilisé
 //     (départ = case du mob, écart sans effet pour les mobs volants dont la
 //     taille ≤ 1 passe partout ailleurs).
+//   - `WaterBoundPathNavigation` / `SwimNodeEvaluator` : navigation aquatique
+//     (poissons, calmars, dauphin, gardien, têtard) portée dans
+//     `pathfinding::SwimAccess` / `find_swim_path` + les drapeaux
+//     `PathNavigation::water_bound` et `allow_breaching` (dauphin) :
+//     - classement `getBlockPathType` (boîte d'entité `floor(bb+1)` : eau
+//       (`FluidTags.WATER`, bloc waterloggé compris) → `WATER` ; air sans
+//       fluide au-dessus d'eau → `BREACH` ; tout le reste → `BLOCKED`) ;
+//     - `findAcceptedNode` : `WATER` accepté, `BREACH` seulement si
+//       `allow_breaching`, `costMalus = max(0, malus)` + 8 si le fluide de la
+//       cellule est vide (`BREACH` = 4 + 8 = 12) ;
+//     - `getNeighbors` : 6 cardinaux dans l'ordre Java (`DOWN, UP, NORTH,
+//       SOUTH, WEST, EAST`) puis 4 diagonales horizontales
+//       (`N+E, E+S, S+W, W+N`) conditionnées aux deux cardinaux acceptés ;
+//     - `PathFinder` : distance euclidienne, `g += dist + costMalus`,
+//       `h = dist × 1.5`, `walkedDistance < 48`, budget 256 (second essai
+//       1024), atteinte à `manhattan ≤ reach_range` ;
+//     - `WaterBoundPathNavigation` : `canUpdatePath` = `allow_breaching` ou
+//       dans un liquide, `getStart` = `floor(bb.minY + 0.5)`, suivi à
+//       `maxDistanceToWaypoint` avec `|dy| < 1`, destination stable =
+//       bloc non entièrement plein, pas de saut. Suivi 3D renvoyé par
+//       `PathNavigation::follow` (composante `y` consommée par la physique
+//       de nage, pas borné à la distance du nœud pour éviter le dépassement
+//       avec une vitesse instantanée). Écarts documentés : `getBlockPathType`
+//       lit les tags d'eau via `fluid_of_state_or_waterlogged` (pas de tags
+//       de blocs), `isStableDestination` teste la boîte de collision pleine,
+//       `canMoveDirectly` (coupe de coin) n'est pas utilisé par le suivi
+//       moteur, et les budgets sont fixes au lieu de `followRange × 16`.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -97,6 +124,15 @@ pub const MAX_FLY_EXPLORED_NODES_RETRY: usize = 2048;
 pub const FLY_MAX_PATH_DISTANCE: f32 = 48.0;
 /// Portée d'atteinte par défaut (`FlyingPathNavigation.moveTo` → `createPath(…, 1)`).
 pub const FLY_REACH_RANGE: i32 = 1;
+/// Budgets A* aquatique (`SwimNodeEvaluator` : `PathFinder` Vanilla
+/// `maxVisitedNodes = floor(followRange × 16)` = 256 ; second essai élargi
+/// documenté pour couvrir les contours).
+pub const MAX_SWIM_EXPLORED_NODES: usize = 256;
+pub const MAX_SWIM_EXPLORED_NODES_RETRY: usize = 1024;
+/// Distance euclidienne maximale parcourue par un chemin aquatique (blocs).
+pub const SWIM_MAX_PATH_DISTANCE: f32 = 48.0;
+/// Portée d'atteinte par défaut d'une cible aquatique (`createPath(…, 1)`).
+pub const SWIM_REACH_RANGE: i32 = 1;
 /// Second essai élargi quand le premier épuise son budget : couvre les détours
 /// réels (mur de 20 blocs ≈ 207 nœuds, couloir en U ≈ 214 — mesuré) tout en
 /// restant borné.
@@ -222,6 +258,30 @@ pub struct PathNavigation {
     /// `StriderPathNavigation` : la lave est un support valide (`isStableDestination`
     /// vrai pour la lave).
     pub walk_on_lava: bool,
+    /// `WaterBoundPathNavigation` : navigation 3D aquatique (poissons, calmars,
+    /// dauphin, gardien, têtard) via `SwimNodeEvaluator` (`find_swim_path`).
+    pub water_bound: bool,
+    /// `WaterBoundPathNavigation.allowBreaching` : le dauphin peut traverser
+    /// les cellules `BREACH` (air au-dessus de l'eau).
+    pub allow_breaching: bool,
+}
+
+/// Vrai si la position du mob (pieds ou mi-hauteur) baigne dans un liquide
+/// (eau ou lave) : `WaterBoundPathNavigation.canUpdatePath` =
+/// `allowBreaching || isInLiquid()`. Approximation de `Entity.isInLiquid` par
+/// les deux blocs couverts par le centre du mob.
+fn position_in_liquid(world: &World, pos: Vector3<f32>, height: f32) -> bool {
+    let bx = pos.x.floor() as i32;
+    let bz = pos.z.floor() as i32;
+    let y0 = pos.y.floor() as i32;
+    let y1 = (pos.y + height * 0.5).floor() as i32;
+    for y in [y0, y1] {
+        let state = world.get_state_world(bx, y, bz);
+        if fluid_of_state_or_waterlogged(state).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 impl PathNavigation {
@@ -250,14 +310,42 @@ impl PathNavigation {
         let stuck = self.stuck_ticks >= STUCK_LIMIT_TICKS;
         let needs_recalc = self.path.is_none() || stuck || goal_moved;
         if needs_recalc && self.recalc_cooldown <= 0 {
-            self.path = find_path_for(
-                world,
-                width,
-                height,
-                Node::from_pos(pos),
-                goal,
-                self.walk_on_lava,
-            );
+            if self.water_bound {
+                // `WaterBoundPathNavigation.createPath` : `canUpdatePath()` =
+                // `allowBreaching || isInLiquid()` ; `SwimNodeEvaluator.getStart`
+                // = `floor(bb.minY + 0.5)` (le mob peut être à cheval sur deux
+                // blocs en nageant).
+                let can_update =
+                    self.allow_breaching || position_in_liquid(world, pos, height);
+                let start = Node::new(
+                    pos.x.floor() as i32,
+                    (pos.y + 0.5).floor() as i32,
+                    pos.z.floor() as i32,
+                );
+                self.path = if can_update {
+                    find_swim_path_with(
+                        world,
+                        width,
+                        height,
+                        start,
+                        goal,
+                        SWIM_REACH_RANGE,
+                        self.allow_breaching,
+                        SWIM_MAX_PATH_DISTANCE,
+                    )
+                } else {
+                    None
+                };
+            } else {
+                self.path = find_path_for(
+                    world,
+                    width,
+                    height,
+                    Node::from_pos(pos),
+                    goal,
+                    self.walk_on_lava,
+                );
+            }
             self.last_goal = Some(goal);
             self.stuck_ticks = 0;
             self.recalc_cooldown = RECALC_COOLDOWN_TICKS;
@@ -289,7 +377,13 @@ impl PathNavigation {
     ) -> (Vector3<f32>, bool) {
         // Détection de blocage (indépendante du nœud visé).
         let moved = match self.last_pos {
-            Some(p) => (pos.x - p.x).abs() + (pos.z - p.z).abs(),
+            Some(p) => {
+                if self.water_bound {
+                    (pos - p).magnitude()
+                } else {
+                    (pos.x - p.x).abs() + (pos.z - p.z).abs()
+                }
+            }
             None => 0.0,
         };
         self.last_pos = Some(pos);
@@ -305,6 +399,54 @@ impl PathNavigation {
         }
 
         let zero = Vector3::new(0.0, 0.0, 0.0);
+        if self.water_bound {
+            // `PathNavigation.followThePath` (WaterBoundPathNavigation) :
+            // `maxDistanceToWaypoint = bbWidth > 0.75 ? bbWidth/2 : 0.75 -
+            // bbWidth/2` ; le nœud est atteint si `|dx|, |dz| < maxDist` et
+            // `|dy| < 1`. La destination est le bas du bloc (`Vec3.atBottom
+            // CenterOf`), donc le suivi est 3D (pas de saut).
+            let max_dist = if width > 0.75 {
+                width * 0.5
+            } else {
+                0.75 - width * 0.5
+            };
+            let node = loop {
+                let Some(path) = &mut self.path else {
+                    return (zero, false);
+                };
+                let Some(node) = path.current() else {
+                    return (zero, false);
+                };
+                let nx = node.x as f32 + 0.5;
+                let ny = node.y as f32;
+                let nz = node.z as f32 + 0.5;
+                if (pos.x - nx).abs() < max_dist
+                    && (pos.z - nz).abs() < max_dist
+                    && (pos.y - ny).abs() < 1.0
+                {
+                    path.advance();
+                    continue;
+                }
+                break node;
+            };
+            let target = Vector3::new(
+                node.x as f32 + 0.5,
+                node.y as f32,
+                node.z as f32 + 0.5,
+            );
+            let d = target - pos;
+            let desired = if d.magnitude2() > 1.0e-6 {
+                // Le déplacement moteur est appliqué directement (vitesse =
+                // pas par tick) : borner le pas à la distance du nœud évite
+                // de le dépasser et d'osciller autour avec une grande
+                // `speedModifier` (calmar fuyant ×3).
+                let dist = d.magnitude();
+                d.normalize() * speed.min(dist)
+            } else {
+                zero
+            };
+            return (desired, false);
+        }
         let arrive = width * 0.5 + ARRIVE_MARGIN;
         // Avance tant que le nœud visé est atteint.
         let node = loop {
@@ -1176,6 +1318,449 @@ fn fly_search(
     result
 }
 
+// ───────────────────── SwimNodeEvaluator (mobs aquatiques) ──────────────────
+//
+// Portage de `net.minecraft.world.level.pathfinder.SwimNodeEvaluator`
+// (Minecraft Java 1.20.1) pour `WaterBoundPathNavigation`.
+
+/// Évaluateur paresseux aquatique (`SwimNodeEvaluator`), avec caches par
+/// recherche des états de blocs et des types de cellules.
+struct SwimAccess<'a> {
+    world: &'a World,
+    entity_width: i32,
+    entity_height: i32,
+    entity_depth: i32,
+    allow_breaching: bool,
+    states: NodeMap<u16>,
+    types: NodeMap<BlockPathType>,
+}
+
+impl<'a> SwimAccess<'a> {
+    fn new(world: &'a World, width: f32, height: f32, allow_breaching: bool) -> Self {
+        Self {
+            world,
+            entity_width: (width + 1.0).floor().max(1.0) as i32,
+            entity_height: (height + 1.0).floor().max(1.0) as i32,
+            entity_depth: (width + 1.0).floor().max(1.0) as i32,
+            allow_breaching,
+            states: NodeMap::with_capacity(128),
+            types: NodeMap::with_capacity(128),
+        }
+    }
+
+    fn from_scratch(
+        world: &'a World,
+        width: f32,
+        height: f32,
+        allow_breaching: bool,
+        states: Vec<Option<(Node, u16)>>,
+        types: Vec<Option<(Node, BlockPathType)>>,
+    ) -> Self {
+        Self {
+            world,
+            entity_width: (width + 1.0).floor().max(1.0) as i32,
+            entity_height: (height + 1.0).floor().max(1.0) as i32,
+            entity_depth: (width + 1.0).floor().max(1.0) as i32,
+            allow_breaching,
+            states: NodeMap::from_scratch(states, 128),
+            types: NodeMap::from_scratch(types, 128),
+        }
+    }
+
+    fn into_scratch(
+        self,
+    ) -> (
+        Vec<Option<(Node, u16)>>,
+        Vec<Option<(Node, BlockPathType)>>,
+    ) {
+        (self.states.into_scratch(), self.types.into_scratch())
+    }
+
+    #[inline]
+    fn state(&mut self, x: i32, y: i32, z: i32) -> u16 {
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return 0;
+        }
+        let key = Node::new(x, y, z);
+        if let Some(s) = self.states.get(key) {
+            return s;
+        }
+        let s = self.world.get_state_world(x, y, z);
+        self.states.insert(key, s);
+        s
+    }
+
+    fn raw_fluid_is_water(state: u16) -> bool {
+        fluid_of_state_or_waterlogged(state) == Some(FluidKind::Water)
+    }
+
+    /// `SwimNodeEvaluator.getBlockPathType(BlockGetter, x, y, z, Mob)` :
+    /// boîte `entityWidth × entityHeight × entityDepth` ; dès qu'une cellule
+    /// n'est pas dans l'eau, renvoie `BREACH` si c'est de l'air sans fluide
+    /// au-dessus d'eau (et que l'appelant autorise la sortie de l'eau), sinon
+    /// `BLOCKED`. Toutes les cellules dans l'eau → `WATER`.
+    fn compute_block_path_type(&mut self, x: i32, y: i32, z: i32) -> BlockPathType {
+        let (ew, eh, ed) = (self.entity_width, self.entity_height, self.entity_depth);
+        for i in 0..ew {
+            for j in 0..eh {
+                for k in 0..ed {
+                    let cx = x + i;
+                    let cy = y + j;
+                    let cz = z + k;
+                    let state = self.state(cx, cy, cz);
+                    let fluid = fluid_of_state_or_waterlogged(state);
+                    if fluid.is_none() && is_air_state(state) {
+                        // `blockstate.isPathfindable(level, pos.below(), WATER)` :
+                        // pour un bloc d'air, le fluide sous la cellule est
+                        // testé (`BlockBehaviour.isPathfindable`).
+                        let below = self.state(cx, cy - 1, cz);
+                        if Self::raw_fluid_is_water(below) {
+                            return BlockPathType::Breach;
+                        }
+                    }
+                    if fluid != Some(FluidKind::Water) {
+                        return BlockPathType::Blocked;
+                    }
+                }
+            }
+        }
+        BlockPathType::Water
+    }
+
+    fn cached_block_type(&mut self, x: i32, y: i32, z: i32) -> BlockPathType {
+        let key = Node::new(x, y, z);
+        if let Some(t) = self.types.get(key) {
+            return t;
+        }
+        let t = self.compute_block_path_type(x, y, z);
+        self.types.insert(key, t);
+        t
+    }
+
+    /// `SwimNodeEvaluator.findAcceptedNode` : coût du nœud ou `None` si le
+    /// type n'est pas franchissable (`WATER`, ou `BREACH` si autorisé) ou si
+    /// le malus est négatif. Le fluide vide de la cellule (cas `BREACH` air)
+    /// ajoute 8 de malus, comme Java.
+    fn accepted(&mut self, x: i32, y: i32, z: i32) -> Option<f32> {
+        let ty = self.cached_block_type(x, y, z);
+        let allowed =
+            (self.allow_breaching && ty == BlockPathType::Breach) || ty == BlockPathType::Water;
+        if !allowed {
+            return None;
+        }
+        let f = ty.malus();
+        if f < 0.0 {
+            return None;
+        }
+        let mut cost = f.max(0.0);
+        let state = self.state(x, y, z);
+        if fluid_of_state_or_waterlogged(state).is_none() {
+            cost += 8.0;
+        }
+        Some(cost)
+    }
+}
+
+/// Les voisins de `SwimNodeEvaluator.getNeighbors` dans l'ordre Java exact :
+/// 6 cardinaux (`Direction.values()` = `DOWN, UP, NORTH, SOUTH, WEST, EAST`),
+/// puis 4 diagonales horizontales (`Plane.HORIZONTAL` = `NORTH, EAST, SOUTH,
+/// WEST`, chacune associée à sa direction `getClockWise`) dont les deux
+/// cardinaux doivent être acceptés.
+fn swim_neighbors_into(
+    access: &mut SwimAccess<'_>,
+    node: Node,
+    closed: &NodeMap<bool>,
+    out: &mut Vec<(Node, f32)>,
+) {
+    let (x, y, z) = (node.x, node.y, node.z);
+    // Ordre Java : DOWN, UP, NORTH (z-1), SOUTH (z+1), WEST (x-1), EAST (x+1).
+    const DIRS: [(i32, i32, i32); 6] = [
+        (0, -1, 0),
+        (0, 1, 0),
+        (0, 0, -1),
+        (0, 0, 1),
+        (-1, 0, 0),
+        (1, 0, 0),
+    ];
+    let mut card: [Option<f32>; 6] = [None; 6];
+    let mut card_pos: [Node; 6] = [Node::new(0, 0, 0); 6];
+    for (i, &(dx, dy, dz)) in DIRS.iter().enumerate() {
+        let p = Node::new(x + dx, y + dy, z + dz);
+        card_pos[i] = p;
+        card[i] = access.accepted(p.x, p.y, p.z);
+    }
+    out.clear();
+    for i in 0..6 {
+        if let Some(cost) = card[i] {
+            if !closed.get(card_pos[i]).unwrap_or(false) {
+                out.push((card_pos[i], cost));
+            }
+        }
+    }
+    // Diagonales : NORTH=2, SOUTH=3, WEST=4, EAST=5.
+    // getClockWise : NORTH→EAST, EAST→SOUTH, SOUTH→WEST, WEST→NORTH.
+    const DIAGONALS: [(usize, usize, i32, i32); 4] = [
+        (2, 5, 1, -1),  // NORTH + EAST
+        (5, 3, 1, 1),   // EAST + SOUTH
+        (3, 4, -1, 1),  // SOUTH + WEST
+        (4, 2, -1, -1), // WEST + NORTH
+    ];
+    for (a, b, dx, dz) in DIAGONALS {
+        let p = Node::new(x + dx, y, z + dz);
+        if card[a].is_some() && card[b].is_some() {
+            if let Some(cost) = access.accepted(p.x, p.y, p.z) {
+                if !closed.get(p).unwrap_or(false) {
+                    out.push((p, cost));
+                }
+            }
+        }
+    }
+}
+
+/// Recherche A* aquatique (`SwimNodeEvaluator` + `PathFinder`) : départ et
+/// cible sont des cases de la grille (pieds du mob nageur).
+pub fn find_swim_path(
+    world: &World,
+    width: f32,
+    height: f32,
+    start: Node,
+    goal: Node,
+    allow_breaching: bool,
+) -> Option<Path> {
+    find_swim_path_with(
+        world,
+        width,
+        height,
+        start,
+        goal,
+        SWIM_REACH_RANGE,
+        allow_breaching,
+        SWIM_MAX_PATH_DISTANCE,
+    )
+}
+
+/// Variante complète (portée d'atteinte, sortie de l'eau, distance max).
+#[allow(clippy::too_many_arguments)]
+pub fn find_swim_path_with(
+    world: &World,
+    width: f32,
+    height: f32,
+    start: Node,
+    goal: Node,
+    reach_range: i32,
+    allow_breaching: bool,
+    max_distance: f32,
+) -> Option<Path> {
+    let mut access = SwimAccess::new(world, width, height, allow_breaching);
+    if access.accepted(start.x, start.y, start.z).is_none() {
+        return None;
+    }
+    if start.manhattan(goal) <= reach_range {
+        return Some(Path::new(vec![goal]));
+    }
+    let res = SEARCH_SCRATCH.with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            let mut n = Vec::new();
+            return swim_search(
+                &mut access,
+                start,
+                goal,
+                reach_range,
+                max_distance,
+                MAX_SWIM_EXPLORED_NODES,
+                &mut a,
+                &mut b,
+                &mut n,
+            )
+            .or_else(|| {
+                swim_search(
+                    &mut access,
+                    start,
+                    goal,
+                    reach_range,
+                    max_distance,
+                    MAX_SWIM_EXPLORED_NODES_RETRY,
+                    &mut a,
+                    &mut b,
+                    &mut n,
+                )
+            });
+        };
+        let mut swim_infos = std::mem::take(&mut scratch.swim_infos);
+        let mut swim_closed = std::mem::take(&mut scratch.swim_closed);
+        let mut swim_neighbors = std::mem::take(&mut scratch.swim_neighbors);
+        let mut result = swim_search(
+            &mut access,
+            start,
+            goal,
+            reach_range,
+            max_distance,
+            MAX_SWIM_EXPLORED_NODES,
+            &mut swim_infos,
+            &mut swim_closed,
+            &mut swim_neighbors,
+        );
+        if result.is_none() {
+            result = swim_search(
+                &mut access,
+                start,
+                goal,
+                reach_range,
+                max_distance,
+                MAX_SWIM_EXPLORED_NODES_RETRY,
+                &mut swim_infos,
+                &mut swim_closed,
+                &mut swim_neighbors,
+            );
+        }
+        scratch.swim_infos = swim_infos;
+        scratch.swim_closed = swim_closed;
+        scratch.swim_neighbors = swim_neighbors;
+        result
+    });
+    res
+}
+
+/// `find_swim_path` limité à un budget de nœuds développés (vérification de
+/// cibles atteignables par `pick_random_target` côté `ai::behaviors`).
+pub fn find_swim_path_budget(
+    world: &World,
+    width: f32,
+    height: f32,
+    start: Node,
+    goal: Node,
+    budget: usize,
+) -> Option<Path> {
+    find_swim_path_budget_with(world, width, height, start, goal, budget, false)
+}
+
+fn find_swim_path_budget_with(
+    world: &World,
+    width: f32,
+    height: f32,
+    start: Node,
+    goal: Node,
+    budget: usize,
+    allow_breaching: bool,
+) -> Option<Path> {
+    let mut access = SwimAccess::new(world, width, height, allow_breaching);
+    if access.accepted(start.x, start.y, start.z).is_none() {
+        return None;
+    }
+    let mut infos = Vec::new();
+    let mut closed = Vec::new();
+    let mut neighbors = Vec::new();
+    swim_search(
+        &mut access,
+        start,
+        goal,
+        SWIM_REACH_RANGE,
+        SWIM_MAX_PATH_DISTANCE,
+        budget,
+        &mut infos,
+        &mut closed,
+        &mut neighbors,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swim_search(
+    access: &mut SwimAccess<'_>,
+    start: Node,
+    goal: Node,
+    reach_range: i32,
+    max_distance: f32,
+    budget: usize,
+    infos_scratch: &mut Vec<Option<(Node, FlyNodeInfo)>>,
+    closed_scratch: &mut Vec<Option<(Node, bool)>>,
+    neighbors_scratch: &mut Vec<(Node, f32)>,
+) -> Option<Path> {
+    let mut infos: NodeMap<FlyNodeInfo> =
+        NodeMap::from_scratch(std::mem::take(infos_scratch), 128);
+    let mut closed: NodeMap<bool> = NodeMap::from_scratch(std::mem::take(closed_scratch), 128);
+    infos.insert(
+        start,
+        FlyNodeInfo {
+            g: 0.0,
+            walked: 0.0,
+            parent: None,
+        },
+    );
+    let mut open: BinaryHeap<OpenEntry> = BinaryHeap::new();
+    open.push(OpenEntry {
+        f: euclid(start, goal),
+        node: start,
+    });
+    let mut explored = 0usize;
+    let result = loop {
+        let Some(OpenEntry { node, .. }) = open.pop() else {
+            break None;
+        };
+        if closed.get(node).unwrap_or(false) {
+            continue;
+        }
+        let Some(info) = infos.get(node) else {
+            continue;
+        };
+        closed.insert(node, true);
+        if node.manhattan(goal) <= reach_range {
+            let mut nodes = Vec::new();
+            let mut cur = node;
+            while let Some(i) = infos.get(cur) {
+                nodes.push(cur);
+                match i.parent {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+            nodes.reverse();
+            if nodes.first().copied() == Some(start) {
+                nodes.remove(0);
+            }
+            if nodes.is_empty() {
+                nodes.push(start);
+            }
+            if nodes.len() > MAX_PATH_NODES {
+                nodes.truncate(MAX_PATH_NODES);
+            }
+            break Some(Path::new(nodes));
+        }
+        explored += 1;
+        if explored > budget {
+            break None;
+        }
+        swim_neighbors_into(access, node, &closed, neighbors_scratch);
+        for &(next, cost_malus) in neighbors_scratch.iter() {
+            let dist = euclid(node, next);
+            let walked = info.walked + dist;
+            if walked >= max_distance {
+                continue;
+            }
+            let ng = info.g + dist + cost_malus;
+            let old_g = infos.get(next).map_or(f32::INFINITY, |i| i.g);
+            if ng + 1.0e-4 < old_g {
+                infos.insert(
+                    next,
+                    FlyNodeInfo {
+                        g: ng,
+                        walked,
+                        parent: Some(node),
+                    },
+                );
+                open.push(OpenEntry {
+                    f: ng + euclid(next, goal) * HEURISTIC_WEIGHT,
+                    node: next,
+                });
+            }
+        }
+    };
+    *infos_scratch = infos.into_scratch();
+    *closed_scratch = closed.into_scratch();
+    result
+}
+
 /// `FlyingPathNavigation` (`FlyingPathNavigation.java`) : navigation des mobs
 /// volants (perroquet, abeille, allay, wither, phantom…).
 ///
@@ -1815,6 +2400,9 @@ struct SearchScratch {
     fly_infos: Vec<Option<(Node, FlyNodeInfo)>>,
     fly_closed: Vec<Option<(Node, bool)>>,
     fly_neighbors: Vec<(Node, f32)>,
+    swim_infos: Vec<Option<(Node, FlyNodeInfo)>>,
+    swim_closed: Vec<Option<(Node, bool)>>,
+    swim_neighbors: Vec<(Node, f32)>,
 }
 
 thread_local! {
@@ -2018,7 +2606,9 @@ fn reconstruct(infos: &NodeMap<NodeInfo>, mut cur: Node, start: Node) -> Vec<Nod
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::chunk::{BLOCK_AIR, BLOCK_LAVA, BLOCK_OAK_STAIRS, BLOCK_STONE};
+    use crate::world::chunk::{
+        BLOCK_AIR, BLOCK_LAVA, BLOCK_OAK_STAIRS, BLOCK_STONE, BLOCK_WATER,
+    };
 
     const W: f32 = 0.6;
     const H: f32 = 1.95;
@@ -2918,4 +3508,210 @@ mod tests {
         );
     }
 
+
+    /// Dimensions d'un petit nageur (largeur/hauteur < 1 bloc : une seule
+    /// cellule verticale dans la boîte d'entité `floor(bb+1)`).
+    const SWIM_W: f32 = 0.6;
+    const SWIM_H: f32 = 0.6;
+
+    /// Bassin d'eau : sol de pierre à y=299, eau sur `y in 300..=303`,
+    /// `x, z in 2..=18` (dans les chunks 0..=1 chargés par `flat_world`).
+    fn swim_world() -> World {
+        let mut world = flat_world();
+        for x in 2..=18 {
+            for z in 2..=18 {
+                for y in 300..=303 {
+                    world.set_block_world(x, y, z, BLOCK_WATER);
+                }
+            }
+        }
+        world
+    }
+
+    /// `SwimNodeEvaluator.getBlockPathType` : eau → WATER, air au-dessus
+    /// d'eau → BREACH, bloc solide ou air sans eau dessous → BLOCKED ; un
+    /// nageur normal ne peut ni partir ni arriver dans une cellule BREACH,
+    /// le dauphin (`allow_breaching`) l'accepte avec le malus 4 + 8.
+    #[test]
+    fn swim_evaluateur_classe_eau_breach_et_bloc() {
+        let mut world = flat_world();
+        for y in 300..=301 {
+            world.set_block_world(5, y, 5, BLOCK_WATER);
+            world.set_block_world(6, y, 5, BLOCK_WATER);
+        }
+        // Air au-dessus de l'eau à (5,302,5) ; air au-dessus d'air à (7,302,5).
+        let mut access = SwimAccess::new(&world, SWIM_W, SWIM_H, false);
+        assert_eq!(access.cached_block_type(5, 300, 5), BlockPathType::Water);
+        let t_air_over_water = access.cached_block_type(5, 302, 5);
+        assert_eq!(t_air_over_water, BlockPathType::Breach);
+        let t_air_over_air = access.cached_block_type(7, 302, 5);
+        assert_eq!(t_air_over_air, BlockPathType::Blocked);
+        let t_stone = access.cached_block_type(5, 299, 5);
+        assert_eq!(t_stone, BlockPathType::Blocked);
+
+        // Coût accepté : WATER = 8 (fluide non vide), BREACH = 4 + 8 = 12.
+        assert_eq!(access.accepted(5, 300, 5), Some(8.0));
+        assert_eq!(access.accepted(5, 302, 5), None, "BREACH refusé sans allow_breaching");
+        let mut access_dolphin = SwimAccess::new(&world, SWIM_W, SWIM_H, true);
+        assert_eq!(access_dolphin.accepted(5, 302, 5), Some(12.0));
+
+        // Chemin en surface : un poisson bloqué dans l'air au-dessus de l'eau
+        // n'a pas de départ valide ; le dauphin y parvient.
+        let start_breach = Node::new(5, 302, 5);
+        let goal_water = Node::new(5, 301, 5);
+        assert!(
+            find_swim_path(&world, SWIM_W, SWIM_H, start_breach, goal_water, false).is_none(),
+            "pas de chemin depuis l'air sans allow_breaching"
+        );
+        let dolphin_path = find_swim_path(&world, SWIM_W, SWIM_H, start_breach, goal_water, true)
+            .expect("le dauphin peut sortir de l'eau");
+        assert!(dolphin_path.last().is_some_and(|n| n.manhattan(goal_water) <= 1));
+    }
+
+    /// A* aquatique 3D : les nœuds restent dans l'eau, contournent un mur
+    /// plein et changent de profondeur (montée/descente).
+    #[test]
+    fn swim_chemin_3d_contourne_et_change_de_profondeur() {
+        let mut world = swim_world();
+        // Mur de x=10 sur z 2..=10, de y=300 à 303 : passage par z>=11.
+        for y in 300..=303 {
+            for z in 2..=10 {
+                world.set_block_world(10, y, z, BLOCK_STONE);
+            }
+        }
+        let start = Node::new(5, 300, 5);
+        let goal = Node::new(15, 300, 5);
+        let path = find_swim_path(&world, SWIM_W, SWIM_H, start, goal, false)
+            .expect("chemin aquatique autour du mur");
+        assert!(
+            path.last().is_some_and(|n| n.manhattan(goal) <= SWIM_REACH_RANGE),
+            "arrivée à portée du but : {:?}",
+            path.last()
+        );
+        assert!(path.nodes.iter().any(|n| n.z >= 11), "contournement par z : {:?}", path.nodes);
+        for n in &path.nodes {
+            let state = world.get_state_world(n.x, n.y, n.z);
+            assert_eq!(
+                crate::world::block::block_of_state(state),
+                BLOCK_WATER,
+                "nœud hors de l'eau : {:?}",
+                n
+            );
+        }
+
+        // Montée de 300 à 303 dans la colonne d'eau (x=5,z=5).
+        let deep_goal = Node::new(5, 303, 5);
+        let up = find_swim_path(&world, SWIM_W, SWIM_H, start, deep_goal, false)
+            .expect("nage verticale");
+        assert!(up.last().is_some_and(|n| n.manhattan(deep_goal) <= SWIM_REACH_RANGE));
+        assert!(up.nodes.iter().any(|n| n.y > 300), "le chemin monte : {:?}", up.nodes);
+        let down = find_swim_path(&world, SWIM_W, SWIM_H, deep_goal, start, false)
+            .expect("descente");
+        assert!(down.last().is_some_and(|n| n.manhattan(start) <= SWIM_REACH_RANGE));
+    }
+
+    /// `SwimNodeEvaluator.getNeighbors` : 6 cardinaux dans l'ordre Java puis
+    /// diagonales conditionnées aux DEUX cardinaux acceptés.
+    #[test]
+    fn swim_voisins_ordre_et_diagonales_conditionnees() {
+        let mut world = flat_world();
+        let start = Node::new(5, 300, 5);
+        let diag = Node::new(6, 300, 4);
+        // Seuls le départ et la diagonale sont dans l'eau : les cardinaux
+        // NORTH (5,300,4) et EAST (6,300,5) sont de l'air → diagonale refusée.
+        world.set_block_world(5, 300, 5, BLOCK_WATER);
+        world.set_block_world(6, 300, 4, BLOCK_WATER);
+        let mut access = SwimAccess::new(&world, SWIM_W, SWIM_H, false);
+        let closed = NodeMap::with_capacity(16);
+        let mut out = Vec::new();
+        swim_neighbors_into(&mut access, start, &closed, &mut out);
+        assert!(out.is_empty(), "diagonale refusée si les cardinaux manquent : {out:?}");
+
+        // Ajout des deux cardinaux : NORTH puis EAST (ordre Java) et la
+        // diagonale N+E en dernier.
+        world.set_block_world(5, 300, 4, BLOCK_WATER);
+        world.set_block_world(6, 300, 5, BLOCK_WATER);
+        let mut access = SwimAccess::new(&world, SWIM_W, SWIM_H, false);
+        swim_neighbors_into(&mut access, start, &closed, &mut out);
+        let coords: Vec<(i32, i32, i32)> = out.iter().map(|(n, _)| (n.x, n.y, n.z)).collect();
+        assert_eq!(coords, vec![(5, 300, 4), (6, 300, 5), (6, 300, 4)]);
+        assert!(out.iter().any(|(n, _)| *n == diag));
+    }
+
+    /// `PathNavigation` en mode `WaterBoundPathNavigation` : chemin 3D suivi
+    /// (composante `y` non nulle vers le haut), pas de saut, et pas de chemin
+    /// hors liquide sans `allow_breaching`.
+    #[test]
+    fn path_navigation_water_bound_suit_le_chemin_3d() {
+        let world = swim_world();
+        let mut nav = PathNavigation::new();
+        nav.water_bound = true;
+        let pos = Vector3::new(5.5, 300.0, 5.5);
+        let goal = Node::new(5, 302, 5);
+        assert!(nav.ensure_path(&world, SWIM_W, SWIM_H, pos, goal), "chemin vertical");
+        let (desired, jump) = nav.follow(pos, false, 0.5, W);
+        assert!(!jump, "pas de saut en nage");
+        assert!(desired.y > 0.0, "composante verticale de nage : {desired:?}");
+
+        // Hors liquide : `canUpdatePath` faux → aucun chemin.
+        let mut nav_air = PathNavigation::new();
+        nav_air.water_bound = true;
+        let air_pos = Vector3::new(5.5, 305.0, 5.5);
+        assert!(!nav_air.ensure_path(&world, SWIM_W, SWIM_H, air_pos, goal));
+
+        // Le dauphin (`allow_breaching`) peut viser l'air au-dessus de l'eau.
+        let mut nav_dolphin = PathNavigation::new();
+        nav_dolphin.water_bound = true;
+        nav_dolphin.allow_breaching = true;
+        let surface = Vector3::new(5.5, 303.0, 5.5);
+        let air_goal = Node::new(5, 304, 5);
+        assert!(
+            nav_dolphin.ensure_path(&world, SWIM_W, SWIM_H, surface, air_goal),
+            "sortie de l'eau autorisée pour le dauphin"
+        );
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`, comme `fly_pathfinding_bench`) :
+    /// coût d'un A* aquatique 3D (`find_swim_path`) sur un bassin avec mur et
+    /// changement de profondeur.
+    /// `cargo test --bin minecraft_rs --profile test swim_pathfinding_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn swim_pathfinding_bench() {
+        use std::time::Instant;
+        let mut world = swim_world();
+        for y in 300..=302 {
+            for z in 2..=10 {
+                world.set_block_world(10, y, z, BLOCK_STONE);
+            }
+        }
+        let queries = [
+            (Node::new(4, 300, 4), Node::new(16, 300, 4)),
+            (Node::new(4, 303, 4), Node::new(16, 300, 12)),
+            (Node::new(5, 300, 3), Node::new(15, 301, 15)),
+            (Node::new(15, 302, 8), Node::new(4, 300, 15)),
+        ];
+        for &(a, b) in &queries {
+            find_swim_path(&world, SWIM_W, SWIM_H, a, b, false)
+                .expect("chemin aquatique du banc");
+        }
+        let rounds = 30usize;
+        let start_t = Instant::now();
+        let mut nodes = 0usize;
+        for _ in 0..rounds {
+            for &(a, b) in &queries {
+                if let Some(p) = find_swim_path(&world, SWIM_W, SWIM_H, a, b, false) {
+                    nodes += p.nodes.len();
+                }
+            }
+        }
+        let elapsed = start_t.elapsed();
+        let total = rounds * queries.len();
+        println!(
+            "[swim_pathfinding_bench] {total} recherches 3D : {:.3} ms/recherche ({:.2} ms total), {} nœuds",
+            elapsed.as_secs_f64() * 1000.0 / total as f64,
+            elapsed.as_secs_f64() * 1000.0,
+            nodes
+        );
+    }
 }

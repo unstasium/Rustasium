@@ -539,7 +539,8 @@ const BLAZE: &[GoalSpec] = &[
 /// `LookAtPlayerGoal<Guardian>` 8 (portée 12, probabilité 0.01, filtre
 /// `Guardian.class` via `Goal::LookAtMob`) sont portés ; sélecteur de cible
 /// `T_GUARDIAN` (`GuardianAttackSelector` Player|Squid|Axolotl à `d² > 9`).
-/// Reste non portée la nage 3D (`WaterBoundPathNavigation`).
+/// La navigation aquatique 3D (`WaterBoundPathNavigation` /
+/// `SwimNodeEvaluator`) est portée par `pathfinding::find_swim_path`.
 const GUARDIAN: &[GoalSpec] = &[
     g(4, Goal::GuardianAttack),
     g(5, Goal::MoveTowardsRestriction),
