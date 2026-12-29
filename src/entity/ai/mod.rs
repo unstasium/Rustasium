@@ -2117,6 +2117,49 @@ pub fn assign_brain_contexts(mobs: &mut [Mob], world: &crate::world::world::Worl
 /// autorisé (`!hasPickUpDelay && isAlive`, `Fox.ALLOWED_ITEMS`) dont l'AABB
 /// coupe celle du renard gonflée de 8 blocs, dans l'ordre de la liste ; `None`
 /// sinon. Appelée par `app::mobs::update_mobs` avant les ticks.
+/// Contexte du dauphin avant les ticks : `PlayWithItemsGoal` (premier
+/// `ItemEntity` de `ALLOWED_ITEMS` — en vie, sans délai de ramassage,
+/// `isInWater` — dont l'AABB coupe celle du dauphin gonflée de 8 blocs) et
+/// `FollowBoatGoal` (contexte bateau du joueur conduisant, voir
+/// `DolphinBoatContext`). Appelée par `app::mobs::update_mobs` après le
+/// ramassage `Mob.aiStep` et avant la boucle des ticks.
+pub fn assign_dolphin_context(
+    mobs: &mut [Mob],
+    items: &[crate::entity::ItemEntity],
+    boat: Option<crate::entity::mob::DolphinBoatContext>,
+) {
+    for mob in mobs.iter_mut() {
+        if mob.kind != MobKind::Dolphin {
+            continue;
+        }
+        let aabb = mob.aabb();
+        let Some(st) = mob.dolphin.as_mut() else {
+            continue;
+        };
+        st.play_item = None;
+        st.boat_context = boat;
+        if items.is_empty() {
+            continue;
+        }
+        for item in items {
+            if item.count == 0 || item.pickup_delay > 0 || !item.touching_water {
+                continue;
+            }
+            let ia = item.aabb();
+            if ia.min.x <= aabb.max.x + 8.0
+                && ia.max.x >= aabb.min.x - 8.0
+                && ia.min.y <= aabb.max.y + 8.0
+                && ia.max.y >= aabb.min.y - 8.0
+                && ia.min.z <= aabb.max.z + 8.0
+                && ia.max.z >= aabb.min.z - 8.0
+            {
+                st.play_item = Some(item.position);
+                break;
+            }
+        }
+    }
+}
+
 pub fn assign_fox_context(mobs: &mut [Mob], items: &[crate::entity::ItemEntity]) {
     for mob in mobs.iter_mut() {
         if mob.kind != MobKind::Fox {
@@ -2723,6 +2766,52 @@ mod tests {
         let far2 = crate::entity::ItemEntity::spawn_item(4, 0, 1, 40, 300, 8, &mut rng);
         assign_fox_context(&mut mobs, &[delayed, far2]);
         assert_eq!(mobs[0].ai.fox_search_item, None);
+    }
+
+    /// `assign_dolphin_context` : `PlayWithItemsGoal` ne retient qu'un item
+    /// vivant, sans délai de ramassage et dans l'eau (`ALLOWED_ITEMS`) dans
+    /// l'AABB gonflée de 8 blocs ; le contexte bateau n'est posé que sur le
+    /// dauphin.
+    #[test]
+    fn assign_dolphin_context_filtre_items_eau_et_bateau() {
+        let mut rng = 21u32;
+        let dolphin = Mob::new(MobKind::Dolphin, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        let cow = Mob::new(MobKind::Cow, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        let mut delayed =
+            crate::entity::ItemEntity::spawn_item(1, 0, 1, 9, 300, 9, &mut rng);
+        delayed.pickup_delay = 10;
+        delayed.touching_water = true;
+        let mut dry = crate::entity::ItemEntity::spawn_item(2, 0, 1, 10, 300, 9, &mut rng);
+        dry.pickup_delay = 0;
+        dry.touching_water = false;
+        let mut far = crate::entity::ItemEntity::spawn_item(3, 0, 1, 30, 300, 9, &mut rng);
+        far.pickup_delay = 0;
+        far.touching_water = true;
+        let mut near = crate::entity::ItemEntity::spawn_item(4, 0, 1, 12, 300, 8, &mut rng);
+        near.pickup_delay = 0;
+        near.touching_water = true;
+
+        let ctx = crate::entity::mob::DolphinBoatContext {
+            boat_position: Vector3::new(10.0, 300.0, 8.0),
+            player_position: Vector3::new(10.0, 300.0, 8.0),
+            player_yaw: 0.0,
+        };
+        let mut mobs = vec![dolphin, cow];
+        assign_dolphin_context(
+            &mut mobs,
+            &[delayed.clone(), dry, far, near.clone()],
+            Some(ctx),
+        );
+        let st = mobs[0].dolphin.as_ref().unwrap();
+        assert_eq!(st.play_item, Some(near.position));
+        assert_eq!(st.boat_context, Some(ctx));
+        let cow_st = mobs[1].dolphin.as_ref();
+        assert!(cow_st.is_none(), "le bœuf n'a pas d'état dauphin");
+        // Plus aucun item valide : `play_item` reste None mais le bateau suit.
+        assign_dolphin_context(&mut mobs, &[delayed], None);
+        let st = mobs[0].dolphin.as_ref().unwrap();
+        assert_eq!(st.play_item, None);
+        assert_eq!(st.boat_context, None);
     }
 
     /// `assign_parents` : le bébé suit l'adulte de même espèce le plus proche

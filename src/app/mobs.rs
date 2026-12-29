@@ -823,6 +823,35 @@ impl App {
         let do_mob_loot = self.game_rules.get("doMobLoot") != 0;
         // Règle `universalAnger` (`ResetUniversalAngerTargetGoal`/`HurtByTargetGoal`).
         let universal_anger = self.game_rules.get("universalAnger") != 0;
+        // `Mob.aiStep` looting → `Dolphin.pickUpItem` (main principale vide,
+        // pile entière en main, `setGuaranteedDrop`), puis contexte
+        // `PlayWithItemsGoal` / `FollowBoatGoal` avant les ticks.
+        Self::dolphin_pickup_items(&mut mobs, &mut self.items, mob_griefing);
+        let dolphin_boat = if player.last_input.left
+            || player.last_input.right
+            || player.last_input.forward
+            || player.last_input.backward
+        {
+            match player.riding {
+                Some(VehicleRef::Boat(i)) => self.worlds.boats.get(i).and_then(|boat| {
+                    (boat.passengers[0]
+                        == Some(crate::world::vehicle::PLAYER_PASSENGER_ID))
+                    .then(|| crate::entity::mob::DolphinBoatContext {
+                        boat_position: boat.position,
+                        player_position: Vector3::new(
+                            player.position.x,
+                            player.position.y,
+                            player.position.z,
+                        ),
+                        player_yaw: player.camera.yaw,
+                    })
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        crate::entity::ai::assign_dolphin_context(&mut mobs, &self.items, dolphin_boat);
         // Effets (sons/particules) à jouer après la boucle : `renderer` et
         // `audio` sont empruntés hors du verrou du monde.
         let mut mob_sounds: Vec<(&'static str, Vector3<f32>, f32, f32)> = Vec::new();
@@ -1600,6 +1629,9 @@ impl App {
                     entity.position = drop.position;
                     entity.prev_position = drop.position;
                     entity.meta = drop.meta;
+                    if drop.pickup_delay > 0 {
+                        entity.pickup_delay = drop.pickup_delay;
+                    }
                     if drop.velocity.magnitude2() > 1.0e-8 {
                         entity.velocity = drop.velocity;
                     }
@@ -4752,6 +4784,55 @@ impl App {
         }
         items.retain(|item| item.count > 0);
         self.items = items;
+    }
+
+    /// `Dolphin.pickUpItem` (Dolphin.java:213-224) : via `Mob.aiStep`
+    /// (`mobGriefing`, `canPickUpLoot`, vivant), main principale vide et
+    /// `canHoldItem` (toujours vrai chez le dauphin) → la pile entière de
+    /// l'`ItemEntity` dans l'AABB gonflée de `(1, 0, 1)` passe en main avec
+    /// `setGuaranteedDrop(MAINHAND)` (chance 2,0) et l'entité est retirée.
+    fn dolphin_pickup_items(mobs: &mut [Mob], items: &mut Vec<ItemEntity>, mob_griefing: bool) {
+        if !mob_griefing || items.is_empty() {
+            return;
+        }
+        for mob in mobs.iter_mut() {
+            if mob.kind != MobKind::Dolphin
+                || mob.is_dead()
+                || !mob.can_pick_up_loot
+                || !mob.equipment.main_hand.is_empty()
+            {
+                continue;
+            }
+            let aabb = mob.aabb();
+            for item in items.iter_mut() {
+                if item.count == 0 || item.pickup_delay > 0 {
+                    continue;
+                }
+                let ia = item.aabb();
+                if ia.min.x > aabb.max.x + 1.0
+                    || ia.max.x < aabb.min.x - 1.0
+                    || ia.min.z > aabb.max.z + 1.0
+                    || ia.max.z < aabb.min.z - 1.0
+                    || ia.min.y > aabb.max.y
+                    || ia.max.y < aabb.min.y
+                {
+                    continue;
+                }
+                let stack =
+                    crate::inventory::pickup_stack(item.item_id, item.block_id, item.count);
+                if stack.is_empty() {
+                    continue;
+                }
+                mob.equipment.main_hand.stack = stack;
+                mob.equipment.main_hand.meta = item.meta.clone();
+                mob.equipment.main_hand.raw = None;
+                mob.equipment.main_hand.drop_chance = 2.0;
+                mob.equipment.hand_drop_chances[0] = 2.0;
+                item.count = 0;
+                break;
+            }
+        }
+        items.retain(|item| item.count > 0);
     }
 
     /// `Panda.pickUpItem` (Panda.java:508-519) : main principale vide et
@@ -12208,6 +12289,102 @@ mod tests {
             .get(crate::entity::effect::DOLPHINS_GRACE_EFFECT)
             .expect("Dolphins Grace ajoutée par le dauphin");
         assert_eq!(grace.duration, crate::entity::mob::DOLPHIN_GRACE_DURATION);
+    }
+
+    /// `Dolphin.pickUpItem` + `PlayWithItemsGoal` : un item à portée de
+    /// ramassage (`(1, 0, 1)`) est pris en main principale (pile entière,
+    /// butin garanti) puis relâché au même tick par le but 8 avec
+    /// `pickupDelay = 40` et une impulsion de lancer.
+    #[test]
+    fn app_dauphin_ramasse_puis_relache_item() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = flat_app();
+        app.mob_spawn_cooldown = i32::MAX;
+        let py = app.player.as_ref().unwrap().position.y;
+        let bx = 14;
+        let bz = 12;
+        {
+            let mut world = app.world.lock().unwrap();
+            for dx in 0..2 {
+                for dz in 0..2 {
+                    for dy in 0..2 {
+                        world.set_block_world(
+                            bx + dx,
+                            py as i32 + dy,
+                            bz + dz,
+                            crate::world::chunk::BLOCK_WATER,
+                        );
+                    }
+                }
+            }
+        }
+        let cod = crate::minecraft_data::item_id_u16("cod").expect("cod");
+        let mut rng = 5u32;
+        let mut item = crate::entity::ItemEntity::spawn_item(
+            cod,
+            crate::app::gameplay::item_render_block("cod"),
+            2,
+            bx,
+            py as i32,
+            bz,
+            &mut rng,
+        );
+        item.pickup_delay = 0;
+        item.touching_water = true;
+        app.items.push(item);
+        let mut dolphin =
+            Mob::new(MobKind::Dolphin, Vector3::new(14.5, py, 12.5), &mut rng);
+        dolphin.persistence_required = true;
+        app.mobs.push(dolphin);
+        app.update_mobs();
+
+        assert_eq!(app.items.len(), 1, "pile relâchée au sol");
+        let dropped = &app.items[0];
+        assert_eq!(dropped.item_id, cod);
+        assert_eq!(dropped.count, 2);
+        assert_eq!(dropped.pickup_delay, 40, "setPickUpDelay(40)");
+        assert!(dropped.velocity.magnitude2() > 0.0, "impulsion de lancer");
+        assert!(app.mobs[0].equipment.main_hand.is_empty());
+        let st = app.mobs[0].dolphin.as_ref().unwrap();
+        assert!(st.play_active);
+        assert_eq!(st.play_item, None, "l'item pris n'est plus au sol");
+    }
+
+    /// `Dolphin.FollowBoatGoal` : le joueur conduit un bateau avec une entrée
+    /// non nulle et un bateau est à ≤ 5 blocs → objectif actif ; entrée
+    /// relâchée → objectif arrêté.
+    #[test]
+    fn app_dauphin_suit_le_bateau_du_joueur() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = flat_app();
+        app.mob_spawn_cooldown = i32::MAX;
+        let p0 = app.player.as_ref().unwrap().position;
+        app.worlds.boats.push(crate::world::vehicle::Boat::new(
+            crate::world::vehicle::BoatKind::Oak,
+            Vector3::new(p0.x + 2.0, p0.y, p0.z),
+        ));
+        assert!(app.worlds.boats[0].add_passenger(0));
+        let mut rng = 7u32;
+        let mut dolphin =
+            Mob::new(MobKind::Dolphin, Vector3::new(p0.x + 3.5, p0.y, p0.z), &mut rng);
+        dolphin.persistence_required = true;
+        app.mobs.push(dolphin);
+        {
+            let p = app.player.as_mut().unwrap();
+            p.riding = Some(VehicleRef::Boat(0));
+            p.last_input.forward = true;
+        }
+        app.update_mobs();
+        let st = app.mobs[0].dolphin.as_ref().unwrap();
+        assert!(st.follow_boat_active, "bateau à ≤ 5 blocs + entrée");
+        assert!(st.boat_context.is_some());
+
+        app.player.as_mut().unwrap().last_input.forward = false;
+        app.update_mobs();
+        assert!(
+            !app.mobs[0].dolphin.as_ref().unwrap().follow_boat_active,
+            "entrée relâchée : FollowBoatGoal s'arrête"
+        );
     }
 
     /// **Butin (P5b)** : un mob tué laisse ses drops dès la mort, puis son

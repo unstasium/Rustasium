@@ -131,6 +131,10 @@ pub struct ItemEntity {
     /// `ItemEntity.health` (défaut 5, `Short` en NBT) : une explosion
     /// (`ItemEntity.hurt`) le réduit et détruit la pile à ≤ 0.
     pub health: i32,
+    /// `Entity.wasTouchingWater` (`isInWater()`) tel que mis à jour par
+    /// `updateInWaterStateAndDoWaterCurrentPushing` au tick précédent :
+    /// utilisé par `Dolphin.ALLOWED_ITEMS` (`PlayWithItemsGoal`).
+    pub touching_water: bool,
 }
 
 /// `ItemEntity` : vie initiale (Vanilla `private int health = 5`).
@@ -218,6 +222,7 @@ impl ItemEntity {
             tick_count: 0,
             merge_check: false,
             health: ITEM_DEFAULT_HEALTH,
+            touching_water: false,
         }
     }
 
@@ -304,6 +309,9 @@ impl ItemEntity {
             false,
         );
 
+        // `Entity.updateInWaterStateAndDoWaterCurrentPushing` : `wasTouchingWater`
+        // (booléen `touching` de `updateFluidHeightAndDoFluidPushing`).
+        self.touching_water = water.touching;
         // `ItemEntity.tick` (l. 109-117) : nage/dérive dans l'eau ou la lave,
         // sinon gravité. Le seuil est `fluidHeight > getEyeHeight() - 0.11111111`.
         if water.height > FLUID_EYE_THRESHOLD as f64 {

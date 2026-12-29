@@ -634,9 +634,10 @@ const SQUID: &[GoalSpec] = &[g(0, Goal::Swim), g(1, Goal::Avoid)];
 /// `DolphinSwimWithPlayerGoal`, `DolphinJumpGoal`) sont portés par le tick
 /// dédié du dauphin (`Mob::dolphin_pre_tick`/`dolphin_post_tick`, hors
 /// sélecteur comme les autres machines d'espèce) ; `MeleeAttackGoal` 6 est
-/// dans la table. `PlayWithItemsGoal` 8 et `FollowBoatGoal` 8 restent hors
-/// périmètre (items/bateaux non exposés au tick du mob), `AvoidEntityGoal
-/// <Guardian>` 9 n'est pas porté (pas de spécification d'évitement aquatique).
+/// dans la table. `PlayWithItemsGoal` 8 et `FollowBoatGoal` 8 sont portés par
+/// le tick dédié du dauphin avec contexte app (`assign_dolphin_context` :
+/// items `ItemEntity` et bateau du joueur local), `AvoidEntityGoal<Guardian>`
+/// 9 n'est pas porté (pas de spécification d'évitement aquatique).
 /// `HurtByTargetGoal(this, Guardian.class)` reste dans `T_DOLPHIN`.
 const DOLPHIN: &[GoalSpec] = &[
     g(4, Goal::Swim),

@@ -1,5 +1,45 @@
 ## [Unreleased]
 
+### Gameplay/IA : dauphin — `PlayWithItemsGoal` et `FollowBoatGoal`
+- **`entity/mob.rs`** (`Dolphin.java:146-163,459-504`, `FollowBoatGoal.java`) :
+  `PlayWithItemsGoal` (priorité 8) est porté : `canUse` =
+  `cooldown <= tickCount` et (item `ALLOWED_ITEMS` à ≤ 8 blocs ou objet en
+  main), `start` navigue vers le premier item à la vitesse 1,2 et joue
+  `entity.dolphin.play`, `tick` relâche l'objet en main (`ItemEntity` à
+  `eyeY − 0,3`, délai de ramassage **40**, impulsion `0,3` le long du regard
+  + `0,02 × nextFloat`), `stop` avec objet en main relâche et pose
+  `cooldown = tickCount + nextInt(100)`. `FollowBoatGoal` (priorité 8) est
+  porté : quand le joueur conduit un bateau avec une entrée non nulle, le
+  dauphin navigue vers l'arrière du joueur (`blockPosition - direction`,
+  `y − 1`, vitesse 1,0), passe à 10 blocs devant lui à moins de 4 blocs et
+  revient au bateau au-delà de 12 blocs, avec `timeToRecalcPath`
+  `adjustedTickDelay(10)` = 5 ticks ; arrêt dès que l'entrée ou le bateau
+  disparaît.
+- **`entity/mob.rs` / `entity/ai/mod.rs` / `app/mobs.rs`** :
+  `Dolphin.pickUpItem` est câblé dans `update_mobs` (via l'équivalent
+  `Mob.aiStep` looting : `mobGriefing`, `canPickUpLoot`, vivant, main
+  principale vide, AABB gonflée `(1, 0, 1)`, pile entière en main avec
+  `setGuaranteedDrop` chance 2,0) ; `assign_dolphin_context` prépare le
+  premier item autorisé (`!pickupDelay`, `touchingWater`, rayon 8) et le
+  contexte bateau du joueur local (`DolphinBoatContext`, passager `0`
+  conducteur). `ItemEntity.touching_water` suit
+  `Entity.wasTouchingWater` (`updateInWaterStateAndDoWaterCurrentPushing` des
+  tick d'items) ; `MobItemDrop.pickup_delay` porte le délai explicite des
+  relâchements (40 pour le dauphin).
+- **Fidélité** : `DolphinSwimToTreasureGoal` tire désormais l'événement 38
+  (`HAPPY_VILLAGER`) sur `nextInt(adjustedTickDelay(80))` = `nextInt(40)` et
+  non 80 (`Goal.adjustedTickDelay` = `reducedTickDelay` = `ceil(d/2)` quand
+  `requiresUpdateEveryTick` est faux).
+- **Écarts documentés** : l'impulsion directe `mob.moveRelative(0,015, …)` de
+  `FollowBoatGoal.tick` n'est pas cumulée avec la nage du tick (la vélocité
+  moteur est remplacée par la navigation) ; le `thrower` de l'item relâché
+  n'est pas modélisé dans `ItemEntity`.
+- **Tests** : `direction_mouvement_depuis_lacet_et_buts_du_dauphin`,
+  `assign_dolphin_context_filtre_items_eau_et_bateau`,
+  `app_dauphin_ramasse_puis_relache_item`,
+  `app_dauphin_suit_le_bateau_du_joueur`, `dauphin` (13 tests) et
+  `entity::mob::` (350), `app::mobs::` (125), `entity::ai::` (37) verts.
+
 ### Moteur mesher : plage verticale serrée par fenêtre et lecture directe de palette dans la grille
 - **`world/mesher/mod.rs`** : `non_empty_section_span` borne la grille
   `MeshGrid` et l'extraction des 6 faces aux seules sections non vides d'une

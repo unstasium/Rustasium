@@ -1391,6 +1391,7 @@ fn interact_allay(
                     position: mob.position,
                     velocity: Vector3::new(0.0, 0.2, 0.0),
                     meta: allay_meta,
+                    pickup_delay: 0,
                 });
             }
         }
@@ -1525,6 +1526,7 @@ fn interact_panda(
             ),
             velocity: Vector3::new(0.0, 0.2, 0.0),
             meta: None,
+            pickup_delay: 0,
         });
     }
     let new_stack = if stack.item {
@@ -2339,6 +2341,7 @@ pub fn resolve_breeding_with_biomes(
                     position: pair.xp_pos,
                     velocity: Vector3::new(0.0, 0.0, 0.0),
                     meta: None,
+                    pickup_delay: 0,
                 });
             }
             let pitch = (crate::entity::rand01(rng) - crate::entity::rand01(rng)) * 0.2 + 0.5;

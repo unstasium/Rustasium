@@ -1869,6 +1869,21 @@ pub struct MobItemDrop {
     pub velocity: Vector3<f32>,
     /// Métadonnées de la pile (corne de chèvre : `instrument`), `None` sinon.
     pub meta: Option<ItemMeta>,
+    /// `ItemEntity.setPickUpDelay(n)` explicite (`Dolphin.PlayWithItemsGoal.drop`
+    /// = 40) ; `0` conserve le délai par défaut de `spawn_item`.
+    pub pickup_delay: i32,
+}
+
+/// Contexte `FollowBoatGoal` du dauphin, préparé par l'app avant les ticks
+/// (le tick d'un mob ne voit ni le joueur ni les bateaux). Présent seulement
+/// si le joueur local conduit un bateau avec une entrée de déplacement non
+/// nulle (`|xxa| > 0 || |zza| > 0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DolphinBoatContext {
+    pub boat_position: Vector3<f32>,
+    pub player_position: Vector3<f32>,
+    /// Lacet du joueur (convention moteur : 0 = +X, 90 = +Z).
+    pub player_yaw: f32,
 }
 
 // ── Brain Allay (1.20.1) ────────────────────────────────────────────────────
@@ -4380,13 +4395,20 @@ pub const DOLPHIN_TREASURE_ARRIVE: f64 = 4.0;
 
 /// État serveur du dauphin (`Dolphin.java`, 1.20.1) : `DATA_MOISTNESS_LEVEL`,
 /// `DATA_GOT_FISH`, `DATA_TREASURE_POS`, apnée `airSupply`, objectifs
-/// `DolphinJumpGoal`/`DolphinSwimToTreasureGoal`/`DolphinSwimWithPlayerGoal`
-/// et `PlayWithItemsGoal.cooldown`.
+/// `DolphinJumpGoal`/`DolphinSwimToTreasureGoal`/`DolphinSwimWithPlayerGoal`,
+/// `PlayWithItemsGoal` (cooldown, item visé, relâchement) et `FollowBoatGoal`
+/// (contexte bateau du joueur local préparé par l'app).
 ///
 /// Écarts documentés :
-///   · `PlayWithItemsGoal` (jouer avec les items à ≤ 8 blocs) et
-///     `FollowBoatGoal` ne sont pas portés (le tick du mob ne voit ni les
-///     `ItemEntity` ni les bateaux) ; seul `play_cooldown` est conservé ;
+///   · `PlayWithItemsGoal` et `FollowBoatGoal` reçoivent leurs entrées par
+///     contexte (`assign_dolphin_context` : items `ItemEntity` et bateau du
+///     joueur, que le tick d'un mob ne voit pas) ; l'impulsion directe
+///     `mob.moveRelative(0.015, …)` de `FollowBoatGoal.tick` n'est pas ajoutée
+///     en plus de la nage du tick (le `travel` moteur remplace la vélocité
+///     depuis la navigation, éviter un double déplacement) ; le `thrower` de
+///     l'item relâché n'est pas modélisé dans `ItemEntity` ;
+///   · `Dolphin.pickUpItem` est câblé dans `app::mobs::update_mobs`
+///     (main principale vide, pile entière, `setGuaranteedDrop`) ;
 ///   · les dégâts `dry_out` passent par `DamageKind::Generic` (pas de canal
 ///     dédié dans le moteur) et sont infligés chaque tick à humidité ≤ 0
 ///     comme Vanilla ;
@@ -4422,6 +4444,19 @@ pub struct DolphinState {
     pub breached: bool,
     /// `PlayWithItemsGoal.cooldown` : tick minimal avant nouvelle recherche.
     pub play_cooldown: i32,
+    /// `PlayWithItemsGoal` en cours d'exécution (`WrappedGoal.isRunning`).
+    pub play_active: bool,
+    /// Premier item autorisé du rayon 8 blocs (`ALLOWED_ITEMS` : en vie, sans
+    /// délai de ramassage, dans l'eau), rempli par `assign_dolphin_context`.
+    pub play_item: Option<Vector3<f32>>,
+    /// `FollowBoatGoal` en cours (`following != null`).
+    pub follow_boat_active: bool,
+    /// `FollowBoatGoal.currentGoal == GO_IN_BOAT_DIRECTION`.
+    pub boat_in_direction: bool,
+    /// `FollowBoatGoal.timeToRecalcPath` (recalcul toutes les 5 ticks).
+    pub boat_recalc_path: i32,
+    /// Contexte bateau du tick courant (`None` = pas de joueur conduisant).
+    pub boat_context: Option<DolphinBoatContext>,
     /// Demande d'application de Dolphins Grace au joueur ce tick (consommé
     /// par l'app, qui détient `worlds.effects`).
     pub pending_player_grace: bool,
@@ -4440,6 +4475,12 @@ impl DolphinState {
             jumping: false,
             breached: false,
             play_cooldown: 0,
+            play_active: false,
+            play_item: None,
+            follow_boat_active: false,
+            boat_in_direction: false,
+            boat_recalc_path: 0,
+            boat_context: None,
             pending_player_grace: false,
         }
     }
@@ -4448,6 +4489,21 @@ impl DolphinState {
 impl Default for DolphinState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// `Entity.getDirection()` / `getMotionDirection()` (`Direction.fromYRot`)
+/// pour un lacet en convention moteur (0 = +X, 90 = +Z) : Java `yRot` vaut
+/// `yaw − 90`, puis `from2DDataValue(floor(yRot / 90 + 0.5) & 3)` donne
+/// `0 = +Z (sud)`, `1 = −X (ouest)`, `2 = −Z (nord)`, `3 = +X (est)`.
+pub fn motion_direction_from_yaw(yaw: f32) -> (i32, i32) {
+    let java_yaw = yaw - 90.0;
+    let idx = ((java_yaw / 90.0 + 0.5).floor() as i32) & 3;
+    match idx {
+        0 => (0, 1),
+        1 => (-1, 0),
+        2 => (0, -1),
+        _ => (1, 0),
     }
 }
 
@@ -12636,6 +12692,7 @@ impl Mob {
                             position: self.position,
                             velocity: Vector3::new(0.0, 0.2, 0.0),
                             meta: None,
+                            pickup_delay: 0,
                         });
                     }
                 }
@@ -15425,6 +15482,7 @@ impl Mob {
                             position: pos,
                             velocity,
                             meta: popped_meta,
+                            pickup_delay: 0,
                         });
                         st.pickup_cooldown = ALLAY_PICKUP_COOLDOWN;
                         if self.age_ticks % 7 == 0
@@ -16493,6 +16551,7 @@ impl Mob {
                                 position: self.position,
                                 velocity,
                                 meta: Some(meta),
+                                pickup_delay: 0,
                             });
                         }
                         self.pending_sounds.push(if st.screaming {
@@ -16993,6 +17052,7 @@ impl Mob {
                 position: pos,
                 velocity,
                 meta: None,
+                pickup_delay: 0,
             });
         }
         self.pending_sounds.push("entity.sniffer.drop_seed");
@@ -25243,6 +25303,7 @@ impl Mob {
                         position: pos,
                         velocity: Vector3::new(0.0, 0.0, 0.0),
                         meta: None,
+                        pickup_delay: 0,
                     });
                 }
             }
@@ -25260,6 +25321,7 @@ impl Mob {
                     position: pos,
                     velocity: Vector3::new(0.0, 0.0, 0.0),
                     meta: None,
+                    pickup_delay: 0,
                 });
             }
             let pitch = 0.8 + rand01(&mut self.rng) * 0.4;
@@ -25953,8 +26015,10 @@ impl Mob {
                         }
                     }
                     // `level.random.nextInt(adjustedTickDelay(80)) == 0` :
-                    // événement 38 (particules HAPPY_VILLAGER autour du dauphin).
-                    if rand_int(&mut self.rng, 80) == 0 {
+                    // `requiresUpdateEveryTick` faux → `reducedTickDelay(80)`
+                    // = `ceil(80/2)` = 40 ; événement 38 (particules
+                    // HAPPY_VILLAGER autour du dauphin).
+                    if rand_int(&mut self.rng, 40) == 0 {
                         self.spawn_particle_event(MobParticleKind::HappyVillager, 7, 0.2);
                     }
                 }
@@ -26087,7 +26151,173 @@ impl Mob {
             }
         }
 
+        // Priorité 8 : `PlayWithItemsGoal` puis `FollowBoatGoal`
+        // (`registerGoals` ajoute PlayWithItems avant FollowBoat ; aucun des
+        // deux ne pose de drapeau, ils tickent après les buts de navigation
+        // supérieurs et peuvent donc réorienter la navigation du tick).
+        self.dolphin_play_with_items_goal(world, &mut st);
+        self.dolphin_follow_boat_goal(world, &mut st);
+
         self.dolphin = Some(st);
+    }
+
+    /// `Dolphin.PlayWithItemsGoal` (priorité 8, `Dolphin.java:459-504`) :
+    /// `canUse` = `cooldown <= tickCount` et (item autorisé à ≤ 8 blocs ou
+    /// objet en main) ; `start` navigue vers le premier item (vitesse 1,2) et
+    /// joue `entity.dolphin.play` ; `tick` relâche l'objet en main (ou
+    /// continue de nager vers l'item) ; `stop` relâche l'objet en main et pose
+    /// `cooldown = tickCount + nextInt(100)` s'il y en avait un.
+    fn dolphin_play_with_items_goal(&mut self, world: &mut World, st: &mut DolphinState) {
+        let holding = !self.equipment.main_hand.is_empty();
+        let can_use =
+            st.play_cooldown <= self.age_ticks && (st.play_item.is_some() || holding);
+        if st.play_active && !can_use {
+            st.play_active = false;
+            if !self.equipment.main_hand.is_empty() {
+                let stack = std::mem::replace(
+                    &mut self.equipment.main_hand.stack,
+                    ItemStack::EMPTY,
+                );
+                let meta = self.equipment.main_hand.meta.take();
+                self.equipment.main_hand.raw = None;
+                self.dolphin_drop_held_item(stack, meta);
+                st.play_cooldown =
+                    self.age_ticks + rand_int(&mut self.rng, 100) as i32;
+            }
+        }
+        if !st.play_active && can_use {
+            st.play_active = true;
+            if let Some(pos) = st.play_item {
+                let speed = self.movement_speed() * 1.2;
+                if !self.follow_target(world, pos, speed) {
+                    self.steer_directly(pos, speed);
+                }
+                self.push_sound_event("entity.dolphin.play", 1.0, 1.0);
+            }
+            st.play_cooldown = 0;
+        }
+        if st.play_active {
+            if !self.equipment.main_hand.is_empty() {
+                let stack = std::mem::replace(
+                    &mut self.equipment.main_hand.stack,
+                    ItemStack::EMPTY,
+                );
+                let meta = self.equipment.main_hand.meta.take();
+                self.equipment.main_hand.raw = None;
+                self.dolphin_drop_held_item(stack, meta);
+            } else if let Some(pos) = st.play_item {
+                let speed = self.movement_speed() * 1.2;
+                if !self.follow_target(world, pos, speed) {
+                    self.steer_directly(pos, speed);
+                }
+            }
+        }
+    }
+
+    /// `PlayWithItemsGoal.drop` : `ItemEntity` à `eyeY − 0,3`, délai de
+    /// ramassage 40 et impulsion `0,3` le long du regard + dispersion
+    /// `0,02 × nextFloat()` (deux tirages `nextFloat` dans l'ordre Java).
+    fn dolphin_drop_held_item(&mut self, stack: ItemStack, meta: Option<ItemMeta>) {
+        if stack.is_empty() {
+            return;
+        }
+        let pos = Vector3::new(
+            self.position.x,
+            self.eye_position().y - 0.3,
+            self.position.z,
+        );
+        let f1 = rand01(&mut self.rng) * std::f32::consts::TAU;
+        let f2 = 0.02 * rand01(&mut self.rng);
+        let yaw = self.yaw.to_radians();
+        let pitch = self.head_pitch.to_radians();
+        let (ys, yc) = yaw.sin_cos();
+        let (ps, pc) = pitch.sin_cos();
+        let velocity = Vector3::new(
+            0.3 * yc * pc + f1.cos() * f2,
+            0.3 * ps * 1.5,
+            0.3 * ys * pc + f1.sin() * f2,
+        );
+        self.ai.pending_item_drops.push(MobItemDrop {
+            stack,
+            position: pos,
+            velocity,
+            meta,
+            pickup_delay: 40,
+        });
+    }
+
+    /// AABB d'un bateau à `boat_pos` (`BOAT_WIDTH × BOAT_HEIGHT`) contre
+    /// l'AABB du mob gonflée de 5 blocs (`getEntitiesOfClass(..., inflate(5))`).
+    fn dolphin_boat_in_range(&self, boat_pos: Vector3<f32>) -> bool {
+        let a = self.aabb();
+        let hw = crate::world::vehicle::BOAT_WIDTH * 0.5;
+        let min_x = boat_pos.x - hw;
+        let max_x = boat_pos.x + hw;
+        let min_z = boat_pos.z - hw;
+        let max_z = boat_pos.z + hw;
+        let min_y = boat_pos.y;
+        let max_y = boat_pos.y + crate::world::vehicle::BOAT_HEIGHT;
+        min_x <= a.max.x + 5.0
+            && max_x >= a.min.x - 5.0
+            && min_y <= a.max.y + 5.0
+            && max_y >= a.min.y - 5.0
+            && min_z <= a.max.z + 5.0
+            && max_z >= a.min.z - 5.0
+    }
+
+    /// `Dolphin.FollowBoatGoal` (priorité 8, `FollowBoatGoal.java`) : tant
+    /// que le joueur conduit un bateau avec une entrée non nulle, le dauphin
+    /// navigue vers l'arrière du joueur (`blockPosition().relative(
+    /// getDirection().getOpposite()).below()`, vitesse 1,0), puis, à moins de
+    /// 4 blocs, vers 10 blocs dans la direction du regard du joueur ; il
+    /// revient à la première étape au-delà de 12 blocs. `timeToRecalcPath`
+    /// suit `adjustedTickDelay(10)` = 5 ticks.
+    fn dolphin_follow_boat_goal(&mut self, world: &mut World, st: &mut DolphinState) {
+        let Some(ctx) = st.boat_context else {
+            st.follow_boat_active = false;
+            return;
+        };
+        if !st.follow_boat_active {
+            if !self.dolphin_boat_in_range(ctx.boat_position) {
+                return;
+            }
+            st.follow_boat_active = true;
+            st.boat_recalc_path = 0;
+            st.boat_in_direction = false;
+        }
+        st.boat_recalc_path -= 1;
+        if st.boat_recalc_path > 0 {
+            return;
+        }
+        st.boat_recalc_path = 5;
+        let px = ctx.player_position.x.floor() as i32;
+        let py = ctx.player_position.y.floor() as i32;
+        let pz = ctx.player_position.z.floor() as i32;
+        let dist = (self.position - ctx.player_position).magnitude();
+        if !st.boat_in_direction {
+            let (dx, dz) = motion_direction_from_yaw(ctx.player_yaw);
+            let target = Vector3::new((px - dx) as f32, (py - 1) as f32, (pz - dz) as f32);
+            let speed = self.movement_speed();
+            if !self.follow_target(world, target, speed) {
+                self.steer_directly(target, speed);
+            }
+            if dist < 4.0 {
+                st.boat_recalc_path = 0;
+                st.boat_in_direction = true;
+            }
+        } else {
+            let (dx, dz) = motion_direction_from_yaw(ctx.player_yaw);
+            let target =
+                Vector3::new((px + dx * 10) as f32, (py - 1) as f32, (pz + dz * 10) as f32);
+            let speed = self.movement_speed();
+            if !self.follow_target(world, target, speed) {
+                self.steer_directly(target, speed);
+            }
+            if dist > 12.0 {
+                st.boat_recalc_path = 0;
+                st.boat_in_direction = false;
+            }
+        }
     }
 
     /// `Dolphin.tick` (après `super.tick`) : humidité, dégâts `dry_out`,
@@ -27181,6 +27411,7 @@ impl Mob {
                     position: pos,
                     velocity: Vector3::new(0.0, 0.0, 0.0),
                     meta: None,
+                    pickup_delay: 0,
                 });
             }
         }
@@ -30406,6 +30637,7 @@ impl Mob {
                         ),
                         velocity: Vector3::new(0.0, 0.2, 0.0),
                         meta: None,
+                        pickup_delay: 0,
                     });
                     self.panda_clear_main_hand();
                     let extra = if self.panda_is_lazy() {
@@ -45807,6 +46039,131 @@ mod brain_v3_tests {
                 .contains(&"entity.dolphin.jump"),
             "son entity.dolphin.jump au franchissement"
         );
+    }
+
+    #[test]
+    fn direction_mouvement_depuis_lacet_et_buts_du_dauphin() {
+        data();
+        // `Direction.fromYRot` : lacet moteur 0 = +X (est), 90 = +Z (sud).
+        assert_eq!(motion_direction_from_yaw(0.0), (1, 0));
+        assert_eq!(motion_direction_from_yaw(44.9), (1, 0));
+        assert_eq!(motion_direction_from_yaw(45.0), (0, 1));
+        assert_eq!(motion_direction_from_yaw(90.0), (0, 1));
+        assert_eq!(motion_direction_from_yaw(180.0), (-1, 0));
+        assert_eq!(motion_direction_from_yaw(270.0), (0, -1));
+        assert_eq!(motion_direction_from_yaw(-90.0), (0, -1));
+
+        let mut world = water_world();
+        let mut dolphin = spawn(MobKind::Dolphin, 8.5, 300.0, 8.5);
+        // `PlayWithItemsGoal` : item autorisé à ≤ 8 blocs → start navigue et
+        // joue `entity.dolphin.play`.
+        let mut st = dolphin.dolphin.take().unwrap();
+        let item_pos = Vector3::new(12.5, 300.0, 8.5);
+        st.play_item = Some(item_pos);
+        st.play_cooldown = 0;
+        dolphin.dolphin_play_with_items_goal(&mut world, &mut st);
+        assert!(st.play_active);
+        assert!(
+            dolphin.take_pending_sounds().contains(&"entity.dolphin.play"),
+            "son de jeu au démarrage"
+        );
+        assert!(dolphin.ai.desired.x > 0.0 || dolphin.ai.nav.last_goal.is_some());
+
+        // Objet en main + aucun item au sol : start (silencieux) puis tick
+        // relâche la pile entière avec délai de ramassage 40.
+        let cod = crate::minecraft_data::item_id_u16("cod").expect("cod");
+        dolphin.equipment.main_hand.stack = ItemStack::new_item(cod, 2);
+        dolphin.equipment.main_hand.meta = None;
+        dolphin.equipment.main_hand.raw = None;
+        let mut st2 = DolphinState::new();
+        dolphin.dolphin_play_with_items_goal(&mut world, &mut st2);
+        assert!(dolphin.equipment.main_hand.is_empty());
+        assert!(st2.play_active, "tick exécuté puis la pile est relâchée");
+        let drops = dolphin.take_pending_item_drops();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].stack.count, 2);
+        assert_eq!(drops[0].pickup_delay, 40);
+        assert!(drops[0].velocity.magnitude2() > 0.0);
+        assert!(
+            (drops[0].position.y - (dolphin.eye_position().y - 0.3)).abs() < 1e-5
+        );
+        // Tick suivant sans item ni objet en main : stop sans cooldown.
+        dolphin.dolphin_play_with_items_goal(&mut world, &mut st2);
+        assert!(!st2.play_active);
+        assert_eq!(st2.play_cooldown, 0);
+
+        // Stop avec objet en main (cooldown actif) : relâche et pose
+        // `tickCount + nextInt(100)`.
+        let mut st3 = DolphinState::new();
+        st3.play_active = true;
+        st3.play_cooldown = dolphin.age_ticks + 50;
+        dolphin.equipment.main_hand.stack = ItemStack::new_item(cod, 1);
+        dolphin.dolphin_play_with_items_goal(&mut world, &mut st3);
+        assert!(!st3.play_active);
+        assert_eq!(dolphin.take_pending_item_drops().len(), 1);
+        assert!(
+            st3.play_cooldown >= dolphin.age_ticks
+                && st3.play_cooldown < dolphin.age_ticks + 100,
+            "cooldown {} dans [tick, tick+100)",
+            st3.play_cooldown
+        );
+
+        // `FollowBoatGoal` : démarré si le bateau est à ≤ 5 blocs, navigue
+        // vers l'arrière du joueur puis vers 10 blocs dans sa direction.
+        let mut st = DolphinState::new();
+        st.boat_context = Some(DolphinBoatContext {
+            boat_position: Vector3::new(12.5, 300.0, 8.5),
+            player_position: Vector3::new(12.5, 300.0, 8.5),
+            player_yaw: 0.0,
+        });
+        dolphin.dolphin_follow_boat_goal(&mut world, &mut st);
+        assert!(st.follow_boat_active);
+        assert!(!st.boat_in_direction);
+        assert_eq!(st.boat_recalc_path, 5);
+        assert!(dolphin.ai.desired.x > 0.0 || dolphin.ai.nav.last_goal.is_some());
+
+        // Joueur à moins de 4 blocs : passe en GO_IN_BOAT_DIRECTION avec
+        // recalcul immédiat au tick suivant.
+        st.boat_recalc_path = 1;
+        st.boat_context = Some(DolphinBoatContext {
+            boat_position: Vector3::new(10.0, 300.0, 8.5),
+            player_position: Vector3::new(10.0, 300.0, 8.5),
+            player_yaw: 0.0,
+        });
+        dolphin.dolphin_follow_boat_goal(&mut world, &mut st);
+        assert!(st.boat_in_direction);
+        assert_eq!(st.boat_recalc_path, 0);
+        dolphin.dolphin_follow_boat_goal(&mut world, &mut st);
+        assert_eq!(st.boat_recalc_path, 5);
+        // Cible 10 blocs devant le joueur (+X) : cap et vitesse vers +X
+        // (chemin d'eau si trouvé, sinon `steer_directly`).
+        assert!(
+            dolphin.ai.desired.x > 0.0
+                || dolphin
+                    .ai
+                    .nav
+                    .last_goal
+                    .is_some_and(|g| (g.x, g.y, g.z) == (20, 299, 8)),
+            "navigation vers (20, 299, 8) : desired={:?}, last={:?}",
+            dolphin.ai.desired,
+            dolphin.ai.nav.last_goal
+        );
+
+        // Bateau hors de portée au démarrage : aucun objectif.
+        let mut far = spawn(MobKind::Dolphin, 8.5, 300.0, 8.5);
+        let mut st_far = far.dolphin.take().unwrap();
+        st_far.boat_context = Some(DolphinBoatContext {
+            boat_position: Vector3::new(30.0, 300.0, 8.5),
+            player_position: Vector3::new(30.0, 300.0, 8.5),
+            player_yaw: 0.0,
+        });
+        far.dolphin_follow_boat_goal(&mut world, &mut st_far);
+        assert!(!st_far.follow_boat_active);
+
+        // Contexte absent : le bateau n'est plus conduit → arrêt.
+        st.boat_context = None;
+        dolphin.dolphin_follow_boat_goal(&mut world, &mut st);
+        assert!(!st.follow_boat_active);
     }
 
     #[test]
