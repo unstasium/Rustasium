@@ -143,8 +143,9 @@
 //     `trident_from_mob_at`/`crossbow_arrow_from_mob_at`, crachat de lama
 //     `llama_spit_from_mob_at`, projectile de shulker guidé par
 //     `shulker_target_uid`, boules de neige `snowball_from_mob_at`) ;
-//     restent hors périmètre : cibles conditionnelles de Fox/Rabbit tueur,
-//     `ShulkerDefenseAttackGoal` (équipes, jamais ciblé) ;
+//     restent hors périmètre : `ShulkerDefenseAttackGoal` (équipes, jamais
+//     ciblé) ; les cibles conditionnelles du lapin tueur (`setVariant(EVIL)`)
+//     sont portées par `goals_for_rabbit`/`target_goals_for_rabbit` ;
 //     `VindicatorJohnnyAttackGoal` est porté via `NearestSpec::johnny_only`
 //     (`Mob::is_johnny`, nom « Johnny ») et la sorcière via
 //     `TargetGoalKind::HealableRaider` (`NearestHealableRaiderTargetGoal`,
@@ -221,6 +222,16 @@ pub fn target_goals_for(kind: MobKind) -> &'static [TargetGoalSpec] {
 /// Table `targetSelector` du renard selon sa variante (`Fox.setTargetGoals`).
 pub fn target_goals_for_fox(snow: bool) -> &'static [TargetGoalSpec] {
     tables::target_goals_for_fox(snow)
+}
+
+/// `goals_for` d'un lapin selon sa variante (`Rabbit.setVariant(EVIL)`).
+pub fn goals_for_rabbit(killer: bool) -> &'static [GoalSpec] {
+    tables::goals_for_rabbit(killer)
+}
+
+/// `target_goals_for` d'un lapin selon sa variante (`Rabbit.setVariant(EVIL)`).
+pub fn target_goals_for_rabbit(killer: bool) -> &'static [TargetGoalSpec] {
+    tables::target_goals_for_rabbit(killer)
 }
 
 /// Applique les alertes inter-mobs émises par le `targetSelector` pendant la
@@ -2299,7 +2310,7 @@ pub fn assign_allay_context(
             }
             let count = item.count.min(u8::MAX as u32) as u8;
             let stack = crate::inventory::ItemStack::new_item(item.item_id, count);
-            if !mobs[i].allay_wants_to_pickup(&stack) {
+            if !mobs[i].allay_wants_to_pickup_with_meta(&stack, item.meta.as_ref()) {
                 continue;
             }
             if d.magnitude() >= crate::entity::mob::ALLAY_WANTED_ITEM_RANGE {

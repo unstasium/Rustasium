@@ -2506,6 +2506,7 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
         MobKind::Rabbit => {
             if let Some(id) = raw.get("RabbitType").and_then(nbt_int) {
                 v.rabbit = rabbit_by_id(id);
+                mob.rabbit_refresh_variant_goals();
             }
         }
         MobKind::Dolphin => {

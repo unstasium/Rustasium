@@ -191,6 +191,22 @@ const RABBIT: &[GoalSpec] = &[
     g(11, Goal::LookAtPlayer),
 ];
 
+/// Lapin tueur (`Rabbit.setVariant(EVIL)`, Rabbit.java:345-347) : les buts de
+/// `registerGoals()` plus `EvilRabbitAttackGoal` 4 (`MeleeAttackGoal` vitesse
+/// 1.4, portée `4.0 + largeur cible`), ajouté après les buts existants
+/// (même priorité 4 que `Avoid`, inséré après lui).
+const RABBIT_KILLER: &[GoalSpec] = &[
+    g(1, Goal::Float),
+    g(1, Goal::ClimbOnTopOfPowderSnow),
+    g(1, Goal::Panic),
+    g(2, Goal::Breed),
+    g(3, Goal::Tempt),
+    g(4, Goal::Avoid),
+    g(6, Goal::Wander),
+    g(11, Goal::LookAtPlayer),
+    g(4, Goal::MeleeAttack),
+];
+
 /// Turtle.java:179-194. `TurtleLayEggGoal` 1, `TurtleGoToWaterGoal` 3,
 /// `TurtleGoHomeGoal` 4 et `TurtleTravelGoal` 7 portés (état `TurtleState`).
 const TURTLE: &[GoalSpec] = &[
@@ -1869,7 +1885,19 @@ pub fn target_goals_for_fox(snow: bool) -> &'static [TargetGoalSpec] {
 }
 
 /// Rabbit.java:348-350 : buts ajoutés uniquement pour la variante tueuse
-/// (`setVariant(EVIL)`) : non câblés.
+/// (`setVariant(EVIL)`), dans l'ordre d'insertion Vanilla :
+///   1 `HurtByTargetGoal.setAlertOthers()` ;
+///   2 `NearestAttackableTargetGoal<Player>(true)` (mustSee) ;
+///   2 `NearestAttackableTargetGoal<Wolf>(true)` (mustSee).
+const T_RABBIT_KILLER: &[TargetGoalSpec] = &[
+    tg(1, TargetGoalKind::HurtBy(hurt_alert())),
+    tg(2, TargetGoalKind::Nearest(nearest_player(true))),
+    tg(2, TargetGoalKind::Nearest(
+        NearestSpec::new(TargetClass::Wolf).must_see(true),
+    )),
+];
+
+/// Rabbit.java:348-350 : aucun but de ciblage hors variante tueuse.
 const T_RABBIT: &[TargetGoalSpec] = &[];
 
 /// Bee.java:176-178 :
@@ -1899,6 +1927,26 @@ const T_BEE: &[TargetGoalSpec] = &[
 /// Aucun but de ciblage (Brain, boss à tick dédié, passifs, Wither, Bat et
 /// Phantom dont les scans/ciblages sont portés par `tick_phantom`/`tick_bat`).
 const T_EMPTY: &[TargetGoalSpec] = &[];
+
+/// `goals_for` d'un lapin selon sa variante (`setVariant(EVIL)` ajoute
+/// `EvilRabbitAttackGoal` 4).
+pub fn goals_for_rabbit(killer: bool) -> &'static [GoalSpec] {
+    if killer {
+        RABBIT_KILLER
+    } else {
+        RABBIT
+    }
+}
+
+/// `target_goals_for` d'un lapin selon sa variante (`setVariant(EVIL)` ajoute
+/// riposte + cibles joueur/loup).
+pub fn target_goals_for_rabbit(killer: bool) -> &'static [TargetGoalSpec] {
+    if killer {
+        T_RABBIT_KILLER
+    } else {
+        T_RABBIT
+    }
+}
 
 /// Table `targetSelector` du mob en ordre d'insertion Vanilla.
 pub fn target_goals_for(kind: MobKind) -> &'static [TargetGoalSpec] {

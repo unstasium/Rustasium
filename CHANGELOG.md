@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### Gameplay : lapin tueur (buts, ciblage, portée, dégâts), butin d'Allay et bureau posé rempli
+- **`entity/ai/tables.rs` / `entity/ai/mod.rs` / `entity/mob.rs`** : le lapin
+  tueur (`Rabbit.setVariant(EVIL)`, `RabbitType: 99`) reçoit désormais
+  `EvilRabbitAttackGoal` 4 (`Goal::MeleeAttack` inséré après `Avoid` 4), ses
+  buts de ciblage Vanilla (riposte avec alerte 1, joueur 2 mustSee, loup 2
+  mustSee), sa portée d'attaque `4.0 + largeur cible` et des dégâts fixes
+  (`8.0` tueur, `3.0` lapin normal, `Rabbit.doHurtTarget`) au lieu du tirage
+  générique 2–3. Les sélecteurs sont reconstruits au spawn naturel, à l'import
+  NBT, à la naissance, au chargement de sauvegarde et à l'apparition initiale
+  (`rabbit_refresh_variant_goals`).
+- **`entity/mob.rs` / `entity/breeding.rs` / `entity/ai/mod.rs` / `app/mobs.rs`** :
+  `Allay.dropEquipment` : à la mort (avec `doMobLoot`), l'inventaire collecté
+  et la main principale tombent au sol avec leurs métadonnées (pages, potion,
+  nom…), sauf malédiction de disparition ; `AllayState::inventory_meta` suit
+  les métadonnées de la pile collectée et les restitue au dépôt. L'égalité
+  d'objets de l'Allay applique `allayConsidersItemEqual`/`hasNonMatchingPotion`
+  (une potion de la main n'accepte qu'une potion identique).
+- **`minecraft_data/item_meta.rs` / `app/gameplay.rs`** :
+  `BlockEntityTag.Book` est analysé/écrit dans `ItemMeta::block_entity_book`.
+  En créatif, poser un bureau de lecture portant ce tag le pose déjà rempli
+  (`has_book=true`, page 0, livre et métadonnées chargés dans `LecternState`),
+  comme `LecternBlock.getStateForPlacement` + `BlockEntity.load`.
+- **Tests** : `lapin_tueur_buts_cibles_degats_et_portee`,
+  `allay_butin_mort_et_egalite_de_potions`,
+  `livre_de_bureau_block_entity_tag_aller_retour`,
+  `bureau_de_lecture_pose_depuis_item_avec_book` + tests existants allay,
+  bureau de lecture et IA verts.
+
 ### Moteur LOD distant : anneaux comblés à chaque déplacement et éviction GPU des colonnes lointaines
 - **`render/lod_render.rs`** : le balayage des anneaux lointains repart
   désormais du premier anneau (`near_radius + 1`) à **tout** changement de

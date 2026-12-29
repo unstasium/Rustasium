@@ -277,6 +277,7 @@ fn remove_non_curses(
         book_resolved: base_meta.book_resolved,
         block_entity_items: base_meta.block_entity_items.clone(),
         block_entity_record: base_meta.block_entity_record.clone(),
+        block_entity_book: base_meta.block_entity_book.clone(),
         skull_owner_nbt: base_meta.skull_owner_nbt.clone(),
         note_block_sound: base_meta.note_block_sound.clone(),
         sherds: base_meta.sherds.clone(),

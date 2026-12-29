@@ -745,6 +745,11 @@ pub struct ItemMeta {
     /// `Slot`) : disque chargé dans l'item, relu par
     /// `JukeboxBlock.setPlacedBy` / `JukeboxBlockEntity.load` à la pose.
     pub block_entity_record: Option<BlockEntityItem>,
+    /// `BlockEntityTag.Book` d'un bureau de lecture (`LecternBlockEntity.save`
+    /// écrit `Book` = pile complète `{id, Count, tag}`) : relu à la pose par
+    /// `LecternBlock.getStateForPlacement` (has_book) et
+    /// `BlockItem.updateCustomBlockEntityTag` → `LecternBlockEntity.load`.
+    pub block_entity_book: Option<BlockEntityItem>,
     /// `SkullOwner` d'une tête de joueur, en NBT hexadécimal (compound
     /// `GameProfile` à la racine de l'item, lu par
     /// `PlayerHeadBlock.setPlacedBy`). `None` = pas de profil.
@@ -836,6 +841,7 @@ impl ItemMeta {
             && !self.book_resolved
             && self.block_entity_items.is_empty()
             && self.block_entity_record.is_none()
+            && self.block_entity_book.is_none()
             && self.skull_owner_nbt.is_none()
             && self.note_block_sound.is_none()
             && self.sherds.is_none()
@@ -1520,6 +1526,9 @@ impl ItemMeta {
         let has_record_field = existing_bet
             .as_ref()
             .is_some_and(|v| v.iter().any(|(k, _)| k == "RecordItem"));
+        let has_book_field = existing_bet
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|(k, _)| k == "Book"));
         let has_note_sound_field = existing_bet
             .as_ref()
             .is_some_and(|v| v.iter().any(|(k, _)| k == "note_block_sound"));
@@ -1532,24 +1541,28 @@ impl ItemMeta {
         let has_banner = !self.patterns.is_empty() || self.shield_base.is_some();
         let has_container_items = !self.block_entity_items.is_empty();
         let has_record = self.block_entity_record.is_some();
+        let has_book = self.block_entity_book.is_some();
         let has_note_sound = self.note_block_sound.is_some();
         let has_sherds = self.sherds.is_some();
         let has_lock = self.lock.is_some();
         let banner_removed = !has_banner && (has_patterns_field || has_base_field);
         let items_removed = !has_container_items && has_items_field;
         let record_removed = !has_record && has_record_field;
+        let book_removed = !has_book && has_book_field;
         let note_sound_removed = !has_note_sound && has_note_sound_field;
         let sherds_removed = !has_sherds && has_sherds_field;
         let lock_removed = !has_lock && has_lock_field;
         if has_banner
             || has_container_items
             || has_record
+            || has_book
             || has_note_sound
             || has_sherds
             || has_lock
             || banner_removed
             || items_removed
             || record_removed
+            || book_removed
             || note_sound_removed
             || sherds_removed
             || lock_removed
@@ -1711,6 +1724,34 @@ impl ItemMeta {
             // `DecoratedPotBlockEntity.Decorations.save` : liste de 4 chaînes
             // (`back`, `left`, `right`, `front`) toujours écrite quand le champ
             // est porté par la pile (loot `copy_nbt` du pot décoré).
+            if has_book {
+                if let Some(item) = &self.block_entity_book {
+                    let mut c = Tag::Compound(Vec::new());
+                    c.set("id", Tag::String(item.id.clone()));
+                    c.set("Count", Tag::Byte(item.count.min(127) as i8));
+                    if item.damage != 0 {
+                        c.set("Damage", Tag::Int(item.damage));
+                    }
+                    let mut nested = item
+                        .raw_tag
+                        .as_deref()
+                        .and_then(hex_to_tag)
+                        .unwrap_or(Tag::Compound(Vec::new()));
+                    if !matches!(&nested, Tag::Compound(_)) {
+                        nested = Tag::Compound(Vec::new());
+                    }
+                    if let Some(meta) = &item.meta {
+                        let short = item.id.strip_prefix("minecraft:").unwrap_or(&item.id);
+                        meta.write_to_nbt_for_item(&mut nested, short);
+                    }
+                    if matches!(&nested, Tag::Compound(v) if !v.is_empty()) {
+                        c.set("tag", nested);
+                    }
+                    bet.set("Book", c);
+                }
+            } else if book_removed {
+                bet.remove("Book");
+            }
             if has_sherds {
                 if let Some(sherds) = &self.sherds {
                     let items = sherds
@@ -2268,6 +2309,52 @@ impl ItemMeta {
                         meta: nested_meta.map(Box::new),
                         raw_tag,
                     });
+                }
+            }
+            // `BlockEntityTag.Book` : livre rangé dans un bureau de lecture
+            // (`LecternBlockEntity.saveAdditional` : `ItemStack.save`).
+            if let Some(book) = bet
+                .iter()
+                .find(|(k, _)| k == "Book")
+                .map(|(_, v)| v)
+                .and_then(Tag::as_compound)
+            {
+                let id = book
+                    .iter()
+                    .find(|(k, _)| k == "id")
+                    .and_then(|(_, v)| v.as_str())
+                    .filter(|id| !id.is_empty());
+                if let Some(id) = id {
+                    let count = book
+                        .iter()
+                        .find(|(k, _)| k == "Count")
+                        .and_then(|(_, v)| tag_i32(v))
+                        .unwrap_or(1)
+                        .clamp(0, 127) as u8;
+                    if count > 0 {
+                        let damage = book
+                            .iter()
+                            .find(|(k, _)| k == "Damage")
+                            .and_then(|(_, v)| tag_i32(v))
+                            .unwrap_or(0);
+                        let nested = book.iter().find(|(k, _)| k == "tag").map(|(_, v)| v);
+                        let nested_meta = nested
+                            .map(|tag| ItemMeta::from_nbt(tag))
+                            .filter(|m| !m.is_empty());
+                        let raw_tag = nested.map(tag_to_hex);
+                        meta.block_entity_book = Some(BlockEntityItem {
+                            slot: 0,
+                            id: with_namespace(id),
+                            count,
+                            damage: if damage != 0 {
+                                damage
+                            } else {
+                                nested_meta.as_ref().map_or(0, |m| m.damage)
+                            },
+                            meta: nested_meta.map(Box::new),
+                            raw_tag,
+                        });
+                    }
                 }
             }
             // `BlockEntityTag.RecordItem` : disque chargé dans un juke-box
@@ -4057,4 +4144,55 @@ mod tests {
         let cleared = meta.to_nbt_preserving(&tag);
         assert!(cleared.get("DebugProperty").is_none());
     }
+    #[test]
+    fn livre_de_bureau_block_entity_tag_aller_retour() {
+        let book_meta = ItemMeta {
+            book_pages: vec!["{\"text\":\"Bonjour\"}".to_string()],
+            book_title: Some("Journal".to_string()),
+            book_author: Some("Alex".to_string()),
+            book_resolved: true,
+            ..ItemMeta::default()
+        };
+        let meta = ItemMeta {
+            block_entity_book: Some(BlockEntityItem {
+                slot: 0,
+                id: "minecraft:written_book".to_string(),
+                count: 1,
+                damage: 0,
+                meta: Some(Box::new(book_meta)),
+                raw_tag: None,
+            }),
+            ..ItemMeta::default()
+        };
+        assert!(!meta.is_empty());
+        let nbt = meta.to_nbt();
+        let book = nbt
+            .get("BlockEntityTag")
+            .and_then(Tag::as_compound)
+            .and_then(|bet| bet.iter().find(|(k, _)| k == "Book").map(|(_, v)| v))
+            .and_then(Tag::as_compound)
+            .expect("BlockEntityTag.Book");
+        assert_eq!(
+            book.iter().find(|(k, _)| k == "id").and_then(|(_, v)| v.as_str()),
+            Some("minecraft:written_book")
+        );
+        let back = ItemMeta::from_nbt(&nbt);
+        let parsed = back.block_entity_book.as_ref().unwrap();
+        assert_eq!(parsed.id, "minecraft:written_book");
+        assert_eq!(parsed.count, 1);
+        assert_eq!(parsed.meta.as_ref().unwrap().book_pages, vec!["{\"text\":\"Bonjour\"}"]);
+        assert_eq!(
+            parsed.meta.as_ref().unwrap().book_title.as_deref(),
+            Some("Journal")
+        );
+        assert_eq!(parsed.meta.as_ref().unwrap().book_author.as_deref(), Some("Alex"));
+        assert!(parsed.meta.as_ref().unwrap().book_resolved);
+        // Un livre retiré efface la clé Book.
+        let cleared = ItemMeta::default().to_nbt_preserving(&nbt);
+        assert!(cleared
+            .get("BlockEntityTag")
+            .and_then(Tag::as_compound)
+            .is_none_or(|bet| bet.iter().all(|(k, _)| k != "Book")));
+    }
+
 }

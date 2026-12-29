@@ -1879,6 +1879,9 @@ pub struct MobItemDrop {
 pub struct AllayState {
     /// `Allay.inventory` (`SimpleContainer(1)`) : pile collectée à déposer.
     pub inventory: Option<ItemStack>,
+    /// Métadonnées de la pile de l'inventaire (`Potion`, nom, enchantements…)
+    /// conservées avec elle (comparaison `allayConsidersItemEqual`, dépôt/butin).
+    pub inventory_meta: Option<ItemMeta>,
     /// `MemoryModuleType.LIKED_PLAYER` : le joueur local a donné un item
     /// (mono-joueur : booléen, validé à ≤ 64 blocs dans `getLikedPlayer`).
     pub liked_player: bool,
@@ -1927,6 +1930,7 @@ impl Default for AllayState {
     fn default() -> Self {
         Self {
             inventory: None,
+            inventory_meta: None,
             liked_player: false,
             liked_noteblock_pos: None,
             liked_noteblock_cooldown: 0,
@@ -5871,16 +5875,49 @@ pub fn stack_max_size(stack: &ItemStack) -> u32 {
     64
 }
 
-/// `AllayAi` : vraie si l'Allay peut ajouter la pile à son `SimpleContainer(1)`.
+/// `Allay.allayConsidersItemEqual` (Allay.java:409-417) :
+/// `ItemStack.isSameItem(a, b)` et pas de `Potion` divergente
+/// (`hasNonMatchingPotion` : si `a` porte `Potion`, `b` doit porter la même).
+pub fn allay_considers_item_equal(
+    a: &ItemStack,
+    a_meta: Option<&ItemMeta>,
+    b: &ItemStack,
+    b_meta: Option<&ItemMeta>,
+) -> bool {
+    if !stacks_same_item(a, b) {
+        return false;
+    }
+    let pa = a_meta.and_then(|m| m.potion.as_deref());
+    match pa {
+        None => true,
+        Some(x) => b_meta.and_then(|m| m.potion.as_deref()) == Some(x),
+    }
+}
+
+/// `AllayAi` : vraie si l'Allay peut ajouter la pile à son `SimpleContainer(1)`
+/// (comparaison des potions comprise, sans métadonnées pour la pile testée).
 pub fn allay_inventory_can_add(state: &AllayState, stack: &ItemStack) -> bool {
+    allay_inventory_can_add_with_meta(state, stack, None)
+}
+
+/// Variante avec les métadonnées de la pile candidate (`Potion`).
+pub fn allay_inventory_can_add_with_meta(
+    state: &AllayState,
+    stack: &ItemStack,
+    stack_meta: Option<&ItemMeta>,
+) -> bool {
     if stack.is_empty() || stack.count == 0 {
         return false;
     }
     match &state.inventory {
         None => true,
         Some(inv) => {
-            stacks_same_item(inv, stack)
-                && (inv.count as u32) < stack_max_size(inv)
+            allay_considers_item_equal(
+                inv,
+                state.inventory_meta.as_ref(),
+                stack,
+                stack_meta,
+            ) && (inv.count as u32) < stack_max_size(inv)
         }
     }
 }
@@ -15018,6 +15055,15 @@ impl Mob {
     /// `Allay.wantsToPickUp` (Allay.java:325-328) : main non vide, `mobGriefing`,
     /// l'inventaire peut accepter la pile et `allayConsidersItemEqual`.
     pub fn allay_wants_to_pickup(&self, stack: &ItemStack) -> bool {
+        self.allay_wants_to_pickup_with_meta(stack, None)
+    }
+
+    /// Variante avec les métadonnées de la pile au sol (`Potion`).
+    pub fn allay_wants_to_pickup_with_meta(
+        &self,
+        stack: &ItemStack,
+        stack_meta: Option<&ItemMeta>,
+    ) -> bool {
         if self.kind != MobKind::Allay || stack.is_empty() || stack.count == 0 {
             return false;
         }
@@ -15028,12 +15074,17 @@ impl Mob {
         if main.is_empty() {
             return false;
         }
-        if !stacks_same_item(&main, stack) {
+        if !allay_considers_item_equal(
+            &main,
+            self.equipment.main_hand.meta.as_ref(),
+            stack,
+            stack_meta,
+        ) {
             return false;
         }
         self.allay
             .as_ref()
-            .is_some_and(|st| allay_inventory_can_add(st, stack))
+            .is_some_and(|st| allay_inventory_can_add_with_meta(st, stack, stack_meta))
     }
 
     /// `Allay.canPickUpLoot` (Allay.java:255-257) + `ITEM_PICKUP_COOLDOWN_TICKS` :
@@ -15051,7 +15102,16 @@ impl Mob {
     /// l'inventaire (1 slot) dans la limite de `stack_max_size` ; retourne vrai
     /// si au moins un item a été pris (`stack.count` décrémenté).
     pub fn allay_pick_up_item(&mut self, stack: &mut ItemStack) -> bool {
-        if !self.allay_wants_to_pickup(stack) {
+        self.allay_pick_up_item_with_meta(stack, None)
+    }
+
+    /// Variante avec métadonnées de la pile ramassée (`Potion`, nom…).
+    pub fn allay_pick_up_item_with_meta(
+        &mut self,
+        stack: &mut ItemStack,
+        stack_meta: Option<&ItemMeta>,
+    ) -> bool {
+        if !self.allay_wants_to_pickup_with_meta(stack, stack_meta) {
             return false;
         }
         let max = stack_max_size(stack);
@@ -15061,7 +15121,12 @@ impl Mob {
         let room = match &st.inventory {
             None => max,
             Some(inv) => {
-                if stacks_same_item(inv, stack) {
+                if allay_considers_item_equal(
+                    inv,
+                    st.inventory_meta.as_ref(),
+                    stack,
+                    stack_meta,
+                ) {
                     max.saturating_sub(inv.count as u32)
                 } else {
                     0
@@ -15078,11 +15143,39 @@ impl Mob {
                     count: take,
                     ..*stack
                 });
+                st.inventory_meta = stack_meta.cloned();
             }
             Some(inv) => inv.count = inv.count.saturating_add(take),
         }
         stack.count -= take;
         true
+    }
+
+    /// `Allay.dropEquipment` (Allay.java:330-338) : vide l'inventaire et lâche
+    /// la main principale (sauf malédiction de disparition), avec métadonnées.
+    pub fn take_allay_death_drops(&mut self) -> Vec<(ItemStack, Option<ItemMeta>)> {
+        if self.kind != MobKind::Allay {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(st) = self.allay.as_mut() {
+            if let Some(inv) = st.inventory.take() {
+                if !inv.is_empty() {
+                    out.push((inv, st.inventory_meta.take()));
+                }
+            }
+            st.inventory_meta = None;
+        }
+        let hand = std::mem::replace(&mut self.equipment.main_hand.stack, ItemStack::EMPTY);
+        let meta = self.equipment.main_hand.meta.take();
+        if !hand.is_empty()
+            && !meta
+                .as_ref()
+                .is_some_and(|m| m.level("vanishing_curse") > 0)
+        {
+            out.push((hand, meta));
+        }
+        out
     }
 
     /// `AllayAi.hearNoteblock` (AllayAi.java:75-86) : mémorise le bloc de note
@@ -15305,8 +15398,10 @@ impl Mob {
                             inv.count -= 1;
                         }
                     }
+                    let popped_meta = st.inventory_meta.clone();
                     if st.inventory.as_ref().is_some_and(|i| i.count == 0) {
                         st.inventory = None;
+                        st.inventory_meta = None;
                     }
                     if let Some(one) = popped {
                         let mut dir = throw_target - self.position;
@@ -15329,7 +15424,7 @@ impl Mob {
                             stack: one,
                             position: pos,
                             velocity,
-                            meta: None,
+                            meta: popped_meta,
                         });
                         st.pickup_cooldown = ALLAY_PICKUP_COOLDOWN;
                         if self.age_ticks % 7 == 0
@@ -24903,6 +24998,45 @@ impl Mob {
         self.ai.target = None;
     }
 
+    /// `Rabbit.setVariant` (Rabbit.java:345-350) : la variante tueuse ajoute
+    /// `EvilRabbitAttackGoal` 4 et le ciblage (riposte avec alerte, joueur et
+    /// loup avec ligne de vue). Appelé quand la variante est fixée (spawn,
+    /// import NBT, naissance, chargement de sauvegarde).
+    pub fn rabbit_refresh_variant_goals(&mut self) {
+        if self.kind != MobKind::Rabbit {
+            return;
+        }
+        let killer = self.variants.rabbit == Some(RabbitVariant::Killer);
+        self.ai.goal_selector = crate::entity::ai::GoalSelector::from_iter(
+            ai::goals_for_rabbit(killer)
+                .iter()
+                .map(|spec| (spec.priority, spec.goal)),
+        );
+        self.ai.target_selector = crate::entity::ai::GoalSelector::from_iter(
+            ai::target_goals_for_rabbit(killer)
+                .iter()
+                .map(|spec| (spec.priority, ai::TargetGoal::new(spec.kind))),
+        );
+        self.ai.target = None;
+        self.ai.active = None;
+    }
+
+    /// `Rabbit` : dégâts fixes de `doHurtTarget` (pas de tirage 2..3 générique
+    /// ni d'attribut) — 8.0 pour le lapin tueur, 3.0 sinon.
+    fn rabbit_melee_damage(&self) -> f32 {
+        if self.variants.rabbit == Some(RabbitVariant::Killer) {
+            8.0
+        } else {
+            3.0
+        }
+    }
+
+    /// `Rabbit.EvilRabbitAttackGoal.getAttackReachSqr` : portée d'attaque du
+    /// lapin tueur = `4.0 + largeur de la cible` (et non `(2×largeur)² + w`).
+    fn is_killer_rabbit(&self) -> bool {
+        self.kind == MobKind::Rabbit && self.variants.rabbit == Some(RabbitVariant::Killer)
+    }
+
     /// `FoxBehaviorGoal.hasShelter()` : position au sommet de l'AABB sans
     /// ciel visible et `walk_target_value >= 0` (toujours vrai pour un
     /// renard, non monstre) — donc `!sky_visible_at`.
@@ -31243,7 +31377,11 @@ impl Mob {
             self.polar_bear_melee_update(delta.magnitude2(), target.width);
         }
         let range = self.width() * 2.0;
-        let reach_sq = range * range + target.width;
+        let reach_sq = if self.is_killer_rabbit() {
+            4.0 + target.width
+        } else {
+            range * range + target.width
+        };
         if delta.magnitude2() <= reach_sq {
             self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
             self.ai.jump = false;
@@ -31295,6 +31433,8 @@ impl Mob {
                     RAVAGER_ATTACK_DAMAGE
                 } else if self.kind == MobKind::Piglin {
                     5.0
+                } else if self.kind == MobKind::Rabbit {
+                    self.rabbit_melee_damage()
                 } else {
                     ATTACK_DAMAGE_MIN
                         + rand01(&mut self.rng) * (ATTACK_DAMAGE_MAX - ATTACK_DAMAGE_MIN)
@@ -31557,7 +31697,14 @@ impl Mob {
         {
             self.enderman_teleport_tick(world, p, target);
         }
-        if self.within_attack_reach(p) {
+        let in_reach = if self.is_killer_rabbit() {
+            // `EvilRabbitAttackGoal.getAttackReachSqr` = 4.0 + largeur cible.
+            let target = Vector3::new(p.position.x, p.position.y, p.position.z);
+            (target - self.position).magnitude2() <= 4.0 + crate::physics::PLAYER_WIDTH
+        } else {
+            self.within_attack_reach(p)
+        };
+        if in_reach {
             // `MeleeAttackGoal.canPerformAttack` : `hasLineOfSight(target)` —
             // pas de coup à travers une porte ou un mur.
             let pe = p.eye_position();
@@ -31621,6 +31768,8 @@ impl Mob {
                     } else if self.kind == MobKind::Piglin {
                         // `Piglin.ATTACK_DAMAGE` = 5 (Piglin.java:66).
                         5.0
+                    } else if self.kind == MobKind::Rabbit {
+                        self.rabbit_melee_damage()
                     } else {
                         ATTACK_DAMAGE_MIN
                             + rand01(&mut self.rng) * (ATTACK_DAMAGE_MAX - ATTACK_DAMAGE_MIN)
@@ -48966,6 +49115,121 @@ mod brain_v3_tests {
         assert!(victim.hurt_from_mob(1.0, MobKind::Zombie));
         assert!(!victim.last_attacker_charged_creeper);
         assert!(victim.last_attacker_creeper_skulls.is_none());
+    }
+
+    #[test]
+    fn lapin_tueur_buts_cibles_degats_et_portee() {
+        let spawn = |kind: MobKind, x: f32, y: f32, z: f32| {
+            let mut rng = 0x1234_5678u32;
+            Mob::new(kind, Vector3::new(x, y, z), &mut rng)
+        };
+        let mut rabbit = spawn(MobKind::Rabbit, 8.5, 300.0, 8.5);
+        rabbit.variants.rabbit = Some(RabbitVariant::Killer);
+        rabbit.rabbit_refresh_variant_goals();
+        assert!(rabbit.ai.has_goal(Goal::MeleeAttack));
+        assert_eq!(rabbit.rabbit_melee_damage(), 8.0);
+        let goal_priorities: Vec<(i32, Goal)> = rabbit
+            .ai
+            .goal_selector
+            .available
+            .iter()
+            .map(|w| (w.get_priority(), *w.get_goal()))
+            .collect();
+        assert!(goal_priorities.contains(&(4, Goal::MeleeAttack)));
+        assert!(goal_priorities.contains(&(4, Goal::Avoid)));
+        // MeleeAttack inséré après Avoid à priorité égale.
+        let avoid = goal_priorities.iter().position(|g| *g == (4, Goal::Avoid));
+        let melee = goal_priorities
+            .iter()
+            .position(|g| *g == (4, Goal::MeleeAttack));
+        assert!(avoid.is_some() && melee.is_some() && avoid < melee);
+        let target_priorities: Vec<i32> = rabbit
+            .ai
+            .target_selector
+            .available
+            .iter()
+            .map(|w| w.get_priority())
+            .collect();
+        assert_eq!(target_priorities, vec![1, 2, 2]);
+
+        // Lapin normal : pas de MeleeAttack, dégâts 3.0, pas de cibles.
+        let mut normal = spawn(MobKind::Rabbit, 8.5, 300.0, 8.5);
+        normal.variants.rabbit = Some(RabbitVariant::Brown);
+        normal.rabbit_refresh_variant_goals();
+        assert!(!normal.ai.has_goal(Goal::MeleeAttack));
+        assert_eq!(normal.rabbit_melee_damage(), 3.0);
+        assert!(normal.ai.target_selector.available.is_empty());
+
+        // Import NBT `RabbitType: 99` met à jour les sélecteurs.
+        let nbt = crate::world::java_entity::mob_entity_nbt(None, [1, 2, 3, 4], &normal);
+        let mut imported = spawn(MobKind::Rabbit, 8.5, 300.0, 8.5);
+        let raw = {
+            let mut c = nbt.clone();
+            if let mc_anvil::nbt::Tag::Compound(ref mut v) = c {
+                v.retain(|(k, _)| k != "RabbitType");
+                v.push((
+                    "RabbitType".to_string(),
+                    mc_anvil::nbt::Tag::Int(99),
+                ));
+            }
+            c
+        };
+        crate::world::java_entity::apply_variant_nbt(&raw, &mut imported);
+        assert_eq!(imported.variants.rabbit, Some(RabbitVariant::Killer));
+        assert!(imported.ai.has_goal(Goal::MeleeAttack));
+    }
+
+    #[test]
+    fn allay_butin_mort_et_egalite_de_potions() {
+        assert!(crate::minecraft_data::init(), "minecraft_data_json absent");
+        let spawn = |kind: MobKind, x: f32, y: f32, z: f32| {
+            let mut rng = 0x1234_5678u32;
+            Mob::new(kind, Vector3::new(x, y, z), &mut rng)
+        };
+        let item_id = |name: &str| {
+            crate::minecraft_data::item_id_u16(name)
+                .unwrap_or_else(|| panic!("item {name}"))
+        };
+        let feather = item_id("feather");
+        let mut allay = spawn(MobKind::Allay, 8.5, 300.0, 8.5);
+        allay.equipment.main_hand.stack = ItemStack::new_item(feather, 1);
+        let mut st = allay.allay.take().unwrap();
+        st.inventory = Some(ItemStack::new_item(feather, 3));
+        allay.allay = Some(st);
+        let drops = allay.take_allay_death_drops();
+        assert_eq!(drops.len(), 2);
+        assert_eq!(drops[0].0.count, 3);
+        assert_eq!(drops[1].0.id, feather);
+        assert!(allay.equipment.main_hand.stack.is_empty());
+        assert!(allay.allay.as_ref().unwrap().inventory.is_none());
+
+        // `hasNonMatchingPotion` : même objet mais Potion différente refusée.
+        let potion = item_id("potion");
+        let mut a = spawn(MobKind::Allay, 8.5, 300.0, 8.5);
+        a.equipment.main_hand.stack = ItemStack::new_item(potion, 1);
+        a.equipment.main_hand.meta = Some(crate::minecraft_data::ItemMeta {
+            potion: Some("swiftness".to_string()),
+            ..Default::default()
+        });
+        let stack = ItemStack::new_item(potion, 1);
+        let mut meta_healing = crate::minecraft_data::ItemMeta {
+            potion: Some("healing".to_string()),
+            ..Default::default()
+        };
+        assert!(!a.allay_wants_to_pickup_with_meta(&stack, Some(&meta_healing)));
+        // Sans tag Potion en face, une potion de la main n'est pas égale.
+        assert!(!a.allay_wants_to_pickup(&stack));
+        meta_healing.potion = Some("swiftness".to_string());
+        assert!(a.allay_wants_to_pickup_with_meta(&stack, Some(&meta_healing)));
+        let mut to_pick = stack;
+        assert!(a.allay_pick_up_item_with_meta(&mut to_pick, Some(&meta_healing)));
+        assert_eq!(
+            a.allay.as_ref().unwrap().inventory_meta.as_ref().and_then(|m| m.potion.as_deref()),
+            Some("swiftness")
+        );
+        // Un seconde pile de potion différente ne peut plus entrer.
+        meta_healing.potion = Some("healing".to_string());
+        assert!(!a.allay_wants_to_pickup_with_meta(&stack, Some(&meta_healing)));
     }
 
 }

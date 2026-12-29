@@ -35,10 +35,12 @@
 //   · `ItemMeta` ne distingue pas une clé `pages` absente d'une liste vide
 //     (un `written_book` sans clé `pages` est donc traité comme un livre à
 //      0 page plutôt que comme un tag invalide) ;
-//   · `LecternBlock.getStateForPlacement` peut poser un bureau déjà rempli
-//     quand l'item porte `BlockEntityTag.Book` (pick-block créatif) :
-//     `ItemMeta` n'analyse pas ce sous-tag, la pose crée donc toujours un
-//     bureau vide (`has_book=false`) ; le livre se pose au clic droit suivant ;
+//   · `LecternBlock.getStateForPlacement` + `BlockItem.updateCustomBlockEntityTag`
+//     posent un bureau déjà rempli quand l'item porte `BlockEntityTag.Book`
+//     (pick-block créatif) : `ItemMeta::block_entity_book` analyse/écrit ce
+//     sous-tag et `App::place_block` charge le livre (pile + métadonnées) dans
+//     le `LecternState` avec `has_book=true` ; hors créatif, le livre n'est
+//     pas chargé (comme `canUseGameMasterBlocks` / `onlyOpCanSetNbt`) ;
 //   · une explosion détruit le bureau sans lâcher le livre (comportement
 //     commun aux blocs à entité du moteur ; seule la casse/minage passe par
 //     `drop_at`) ;

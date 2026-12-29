@@ -2969,6 +2969,7 @@ fn finalize_natural_spawn(
             g.baby_chance = 1.0;
             g.variant = Some(NaturalGroupVariant::Rabbit(variant));
             mob.variants.rabbit = Some(variant);
+            mob.rabbit_refresh_variant_goals();
         }
         MobKind::Fox => {
             // `Fox.finalizeSpawn` : variante du groupe ou du biome ; bébé dès

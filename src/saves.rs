@@ -4485,6 +4485,7 @@ impl SavedMob {
         mob.raid = self.raid;
         mob.variants = self.variants.to_variants();
         mob.fox_refresh_target_selector();
+        mob.rabbit_refresh_variant_goals();
         if let Some(variant) = self
             .variants
             .frog

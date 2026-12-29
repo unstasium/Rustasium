@@ -2652,6 +2652,40 @@ impl App {
                     );
                     self.items.push(entity);
                 }
+                // `Allay.dropEquipment` (Allay.java:330-338) : l'inventaire
+                // collecté et la main principale tombent avec leurs métadonnées
+                // (sauf malédiction de disparition) uniquement avec `doMobLoot`.
+                for (stack, meta) in self.mobs[i].take_allay_death_drops() {
+                    if !mob_loot || stack.is_empty() || stack.count == 0 {
+                        continue;
+                    }
+                    let name = if stack.item {
+                        crate::minecraft_data::item_name_by_id(stack.id as u32).unwrap_or("air")
+                    } else {
+                        crate::minecraft_data::block_name(stack.id)
+                    };
+                    let item_id = if stack.item {
+                        stack.id
+                    } else {
+                        crate::minecraft_data::item_id_u16(name).unwrap_or(stack.id)
+                    };
+                    let block_id = if stack.item {
+                        crate::app::gameplay::item_render_block(name)
+                    } else {
+                        stack.id
+                    };
+                    let mut entity = ItemEntity::spawn_item(
+                        item_id,
+                        block_id,
+                        stack.count as u32,
+                        mob.position.x.floor() as i32,
+                        mob.position.y.floor() as i32,
+                        mob.position.z.floor() as i32,
+                        &mut rng,
+                    );
+                    entity.meta = meta;
+                    self.items.push(entity);
+                }
                 // Bannière funeste du chef (`Raid.setLeader` /
                 // `PatrollingMonster.finalizeSpawn`) : `setDropChance(HEAD, 2)`
                 // ⇒ toujours lâchée à la mort si `doMobLoot` ; l'item est une
@@ -4711,7 +4745,7 @@ impl App {
                 }
                 let count = item.count.min(u8::MAX as u32) as u8;
                 let mut stack = ItemStack::new_item(item.item_id, count);
-                if mob.allay_pick_up_item(&mut stack) {
+                if mob.allay_pick_up_item_with_meta(&mut stack, item.meta.as_ref()) {
                     item.count = item.count.saturating_sub((count - stack.count) as u32);
                 }
             }
@@ -5635,6 +5669,7 @@ impl App {
             }
             if let Some(v) = s.rabbit_variant {
                 mob.variants.rabbit = Some(v);
+                mob.rabbit_refresh_variant_goals();
             }
             if let Some(v) = s.fox_variant {
                 mob.variants.fox = Some(v);

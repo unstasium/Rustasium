@@ -15023,6 +15023,31 @@ impl App {
                 .command_blocks
                 .register((place_x, place_y, place_z), data);
         }
+        // `LecternBlock.getStateForPlacement` (LecternBlock.java:71-84) +
+        // `BlockItem.updateCustomBlockEntityTag` → `LecternBlockEntity.load` :
+        // en créatif (`canUseGameMasterBlocks`), un bureau portant
+        // `BlockEntityTag.Book` est posé déjà rempli (`has_book=true`) et son
+        // livre (pile + métadonnées) est chargé dans le block entity.
+        let lectern_book = if crate::world::block_entity::lectern::is_block(placement.block_id)
+            && self.game_mode.is_creative_like()
+        {
+            let book = self
+                .inventory
+                .held_meta()
+                .and_then(|meta| meta.block_entity_book.clone())
+                .filter(|book| book.count > 0);
+            if book.is_some() {
+                if let Some(state) = crate::world::block::state_with_over(
+                    placement.state,
+                    &[("has_book", "true")],
+                ) {
+                    placement.state = state;
+                }
+            }
+            book
+        } else {
+            None
+        };
         let old_placed_block = world.get_block_world(place_x, place_y, place_z);
         world.set_state_world(place_x, place_y, place_z, placement.state);
         // `TntBlock.onPlace` : un TNT posé sur une case déjà sous signal
@@ -15106,6 +15131,22 @@ impl App {
         // **tické** (fourneau qui cuit, hopper qui transfère) sans devoir être
         // ouvert d'abord.
         self.register_placed_block_entity(place_x, place_y, place_z, placement.state);
+        if let Some(book) = lectern_book {
+            use crate::world::block_entity::{BlockEntity, LecternState};
+            let short = book.id.strip_prefix("minecraft:").unwrap_or(&book.id);
+            let stack = if let Some(item_id) = crate::minecraft_data::item_id_u16(short) {
+                ItemStack::new_item(item_id, book.count.max(1))
+            } else if let Some(block_id) = crate::minecraft_data::id_by_name(short) {
+                ItemStack::new(block_id, book.count.max(1))
+            } else {
+                ItemStack::EMPTY
+            };
+            let mut state = LecternState::new();
+            if !stack.is_empty() {
+                state.set_book(stack, book.meta.as_deref().cloned());
+            }
+            crate::world::block_entity::store((place_x, place_y, place_z), BlockEntity::Lectern(state));
+        }
         // `BlockItem.updateCustomBlockEntityTag` → `BlockEntity.load` : le
         // `BlockEntityTag.Lock` de la pile posée pose le cadenas
         // (`BaseContainerBlockEntity.lockKey` / `BeaconBlockEntity.lockKey`)
@@ -34317,6 +34358,82 @@ mod tests {
             BLOCK_STONE
         );
         let _ = default_state;
+    }
+
+    /// `LecternBlock.getStateForPlacement` + `BlockItem.updateCustomBlockEntityTag` :
+    /// en créatif, poser un bureau portant `BlockEntityTag.Book` le pose déjà
+    /// rempli (`has_book=true`, page 0) avec le livre et ses métadonnées
+    /// (pages/titre) ; en survie, le livre n'est pas chargé.
+    #[test]
+    fn bureau_de_lecture_pose_depuis_item_avec_book() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        crate::world::block_entity::clear_registry();
+        use crate::minecraft_data::{BlockEntityItem, ItemMeta};
+        use crate::world::block_entity::{BlockEntity, LecternState};
+
+        let mut app = App::new();
+        app.audio = None;
+        app.game_mode = gamerules::GameMode::Creative;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 65.0, 0.5)));
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(4, 90, 4, BLOCK_STONE);
+        }
+        let hit = flat_hit((4, 90, 4), Face::Up);
+        let target = (4, 91, 4);
+        let book_meta = ItemMeta {
+            book_pages: vec!["{\"text\":\"Page une\"}".to_string()],
+            book_title: Some("Carnet".to_string()),
+            book_author: Some("Steve".to_string()),
+            ..ItemMeta::default()
+        };
+        let mut meta = ItemMeta::default();
+        meta.block_entity_book = Some(BlockEntityItem {
+            slot: 0,
+            id: "minecraft:written_book".to_string(),
+            count: 1,
+            damage: 0,
+            meta: Some(Box::new(book_meta.clone())),
+            raw_tag: None,
+        });
+        hold_clean(&mut app, "lectern", 1);
+        let slot = app.inventory.selected_slot();
+        app.inventory.set_meta(slot, Some(meta));
+        let player = app.player.clone().unwrap();
+        {
+            let world_arc = app.world.clone();
+            let mut w = world_arc.lock().unwrap();
+            assert!(app.place_block(&mut w, &hit, &player));
+            let state = w.get_state_world(target.0, target.1, target.2);
+            assert_eq!(
+                crate::minecraft_data::block_name(
+                    crate::world::block::block_of_state(state)
+                ),
+                "lectern"
+            );
+            assert_eq!(property(state, "has_book"), Some("true"));
+        }
+        match crate::world::block_entity::get(target) {
+            Some(BlockEntity::Lectern(l)) => {
+                assert!(l.has_book());
+                assert_eq!(l.page, 0);
+                assert_eq!(l.book.count, 1);
+                assert_eq!(l.meta, Some(book_meta));
+                assert_eq!(l.display_pages(), vec!["Page une"]);
+            }
+            other => panic!("lectern attendu, obtenu {other:?}"),
+        }
+        assert_eq!(
+            app.modified_blocks
+                .get(&target)
+                .copied()
+                .and_then(|s| property(s, "has_book")),
+            Some("true"),
+            "état modifié sauvegardé avec has_book"
+        );
+        crate::world::block_entity::clear_registry();
     }
 
 }

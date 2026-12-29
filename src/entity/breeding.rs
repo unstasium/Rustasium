@@ -1380,13 +1380,17 @@ fn interact_allay(
     if !main_empty && held_empty {
         let main = mob.equipment.main_hand.stack;
         mob.equipment.main_hand.stack = ItemStack::EMPTY;
+        let allay_meta = mob
+            .allay
+            .as_mut()
+            .and_then(|st| st.inventory_meta.take());
         if let Some(inv) = mob.allay.as_mut().and_then(|st| st.inventory.take()) {
             if !inv.is_empty() {
                 mob.ai.pending_item_drops.push(crate::entity::mob::MobItemDrop {
                     stack: inv,
                     position: mob.position,
                     velocity: Vector3::new(0.0, 0.2, 0.0),
-                    meta: None,
+                    meta: allay_meta,
                 });
             }
         }
@@ -2056,6 +2060,7 @@ fn inherit_offspring(
                 biome_variant
             };
             baby.variants.rabbit = Some(chosen);
+            baby.rabbit_refresh_variant_goals();
         }
         MobKind::Panda => {
             // `Panda.setGeneFromParents` (Panda.java:596-620) : tirage des
