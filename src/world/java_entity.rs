@@ -2508,6 +2508,22 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
                 v.rabbit = rabbit_by_id(id);
             }
         }
+        MobKind::Dolphin => {
+            // `Dolphin.addAdditionalSaveData` : `TreasurePosX/Y/Z`, `GotFish`,
+            // `Moistness` (2400 par défaut capturé par `DolphinState::new`).
+            if let Some(st) = mob.dolphin.as_mut() {
+                let tx = raw.get("TreasurePosX").and_then(nbt_int).unwrap_or(0);
+                let ty = raw.get("TreasurePosY").and_then(nbt_int).unwrap_or(0);
+                let tz = raw.get("TreasurePosZ").and_then(nbt_int).unwrap_or(0);
+                st.treasure_pos = [tx, ty, tz];
+                if let Some(got) = raw.get("GotFish").and_then(nbt_bool) {
+                    st.got_fish = got;
+                }
+                if let Some(m) = raw.get("Moistness").and_then(nbt_int) {
+                    st.moistness_level = m;
+                }
+            }
+        }
         MobKind::Llama | MobKind::TraderLlama => {
             if let Some(id) = raw.get("Variant").and_then(nbt_int) {
                 v.llama_color = llama_color_by_id(id);
@@ -2812,6 +2828,28 @@ fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
             if fill_defaults || v.rabbit.is_some() {
                 let id = rabbit_id(v.rabbit.unwrap_or_default());
                 nbt.set("RabbitType", Tag::Int(id));
+            }
+        }
+        MobKind::Dolphin => {
+            if fill_defaults || mob.dolphin.is_some() {
+                let (tx, ty, tz, got, moist) = mob
+                    .dolphin
+                    .as_ref()
+                    .map(|st| {
+                        (
+                            st.treasure_pos[0],
+                            st.treasure_pos[1],
+                            st.treasure_pos[2],
+                            st.got_fish,
+                            st.moistness_level,
+                        )
+                    })
+                    .unwrap_or((0, 0, 0, false, crate::entity::mob::DOLPHIN_TOTAL_MOISTNESS));
+                nbt.set("TreasurePosX", Tag::Int(tx));
+                nbt.set("TreasurePosY", Tag::Int(ty));
+                nbt.set("TreasurePosZ", Tag::Int(tz));
+                nbt.set("GotFish", Tag::Byte(got as i8));
+                nbt.set("Moistness", Tag::Int(moist));
             }
         }
         MobKind::Shulker => {
@@ -8408,6 +8446,36 @@ mod tests {
         assert_eq!(out.get("Age").and_then(Tag::as_i32), Some(12345));
     }
 
+
+    /// `Dolphin` : `TreasurePosX/Y/Z`, `GotFish` et `Moistness` lus/écrits en
+    /// NBT Java (`Dolphin.addAdditionalSaveData`).
+    #[test]
+    fn dauphin_moistness_gotfish_et_tresor_java_roundtrip() {
+        data();
+        let mut dolphin = mob_of(MobKind::Dolphin);
+        apply_variant_nbt(
+            &compound(&[
+                ("TreasurePosX", Tag::Int(120)),
+                ("TreasurePosY", Tag::Int(63)),
+                ("TreasurePosZ", Tag::Int(-45)),
+                ("GotFish", Tag::Byte(1)),
+                ("Moistness", Tag::Int(1234)),
+            ]),
+            &mut dolphin,
+        );
+        {
+            let st = dolphin.dolphin.as_ref().unwrap();
+            assert_eq!(st.treasure_pos, [120, 63, -45]);
+            assert!(st.got_fish);
+            assert_eq!(st.moistness_level, 1234);
+        }
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &dolphin);
+        assert_eq!(out.get("TreasurePosX").and_then(Tag::as_i32), Some(120));
+        assert_eq!(out.get("TreasurePosY").and_then(Tag::as_i32), Some(63));
+        assert_eq!(out.get("TreasurePosZ").and_then(Tag::as_i32), Some(-45));
+        assert_eq!(out.get("GotFish").and_then(nbt_bool), Some(true));
+        assert_eq!(out.get("Moistness").and_then(Tag::as_i32), Some(1234));
+    }
 
     /// `FromBucket` (AbstractFish/Axolotl/Tadpole) et `HuntingCooldown` de
     /// l'axolotl sont relus et réécrits en NBT Java.

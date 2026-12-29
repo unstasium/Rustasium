@@ -1257,6 +1257,19 @@ impl App {
                         }
                     }
                 }
+                // `Dolphin.DolphinSwimWithPlayerGoal` (Dolphin.java:409) :
+                // `player.addEffect(new MobEffectInstance(DOLPHINS_GRACE, 100), this)`
+                // au départ puis 1 tick sur 6 pendant la nage.
+                if mob.take_pending_player_dolphins_grace() {
+                    self.worlds.effects.add(crate::entity::effect::ActiveEffect {
+                        id: crate::entity::effect::DOLPHINS_GRACE_EFFECT.to_string(),
+                        amplifier: 0,
+                        duration: crate::entity::mob::DOLPHIN_GRACE_DURATION,
+                        ambient: false,
+                        show_particles: true,
+                        show_icon: true,
+                    });
+                }
                 // `Shulker.hitByShulkerBullet` (Shulker.java:417-431) : le clone
                 // naît à l'ancienne position avec un état neuf et la même
                 // variante (`shulker.setVariant(this.getVariant())`), attach
@@ -2336,6 +2349,13 @@ impl App {
                     }
                     MobParticleKind::SonicBoom => {
                         particles.spawn_sonic_boom(p.position);
+                    }
+                    MobParticleKind::HappyVillager => {
+                        particles.spawn_with_velocity(
+                            ParticleKind::HappyVillager,
+                            p.position,
+                            p.velocity,
+                        );
                     }
                     MobParticleKind::BlockBreak => {
                         // `levelEvent(2001)` : état de bloc stocké dans `color`.
@@ -12090,6 +12110,47 @@ mod tests {
             }
         }
         assert!(total >= 2.0, "le zombie doit infliger des dégâts : {total}");
+    }
+
+    /// `DolphinSwimWithPlayerGoal` → `App` ajoute `DOLPHINS_GRACE` (100 ticks)
+    /// aux effets du joueur quand un dauphin nage avec lui.
+    #[test]
+    fn app_dauphin_accorde_dolphins_grace() {
+        let mut app = flat_app();
+        app.mob_spawn_cooldown = i32::MAX;
+        let h = app.player.as_ref().unwrap().position.y;
+        let dpos = Vector3::new(12.5, h, 8.5);
+        {
+            let mut world = app.world.lock().unwrap();
+            for dx in 0..3 {
+                for dy in 0..2 {
+                    world.set_block_world(
+                        dpos.x.floor() as i32 + dx,
+                        h as i32 + dy,
+                        8,
+                        crate::world::chunk::BLOCK_WATER,
+                    );
+                }
+            }
+        }
+        let mut rng = 99u32;
+        let mut dolphin = Mob::new(MobKind::Dolphin, dpos, &mut rng);
+        dolphin.persistence_required = true;
+        app.mobs.push(dolphin);
+        {
+            let p = app.player.as_mut().unwrap();
+            p.swimming = true;
+            p.position = cgmath::Point3::new(10.5, h, 8.5);
+            p.prev_position = p.position;
+        }
+        app.worlds.effects.clear();
+        app.update_mobs();
+        let grace = app
+            .worlds
+            .effects
+            .get(crate::entity::effect::DOLPHINS_GRACE_EFFECT)
+            .expect("Dolphins Grace ajoutée par le dauphin");
+        assert_eq!(grace.duration, crate::entity::mob::DOLPHIN_GRACE_DURATION);
     }
 
     /// **Butin (P5b)** : un mob tué laisse ses drops dès la mort, puis son

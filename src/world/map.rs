@@ -1700,6 +1700,20 @@ fn find_nearest_mapped_structure(
     seed: i64,
     dimension: crate::world::gen::dimension::Dimension,
 ) -> Option<(i32, i32, i32)> {
+    find_nearest_mapped_structure_radius(names, origin, seed, dimension, 100)
+}
+
+/// Variante de [`find_nearest_mapped_structure`] avec rayon de recherche en
+/// chunks configurable (`ChunkGenerator.findNearestMapStructure(..., radius,
+/// ...)` : 100 pour les cartes au trésor, 50 pour le dauphin, 100 pour
+/// l'œil de l'Ender).
+pub(crate) fn find_nearest_mapped_structure_radius(
+    names: &[&str],
+    origin: (i32, i32, i32),
+    seed: i64,
+    dimension: crate::world::gen::dimension::Dimension,
+    max_radius: i32,
+) -> Option<(i32, i32, i32)> {
     crate::world::gen::with_world_gen_dim(seed, dimension, |gen| {
         let target_structures: Vec<usize> = names
             .iter()
@@ -1734,7 +1748,7 @@ fn find_nearest_mapped_structure(
             dx * dx + dy * dy + dz * dz
         };
         let mut best: Option<((i32, i32, i32), i64)> = None;
-        for radius in 0..=100i32 {
+        for radius in 0..=max_radius.max(0) {
             let mut found_this_radius = false;
             for &set_index in &sets {
                 let placement = &gen.structures.sets[set_index].placement;

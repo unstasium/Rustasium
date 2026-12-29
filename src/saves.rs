@@ -2415,6 +2415,15 @@ pub struct SavedTropicalFish {
     pub pattern_color: String,
 }
 
+/// État du dauphin persisté (`Dolphin.addAdditionalSaveData`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedDolphin {
+    pub moistness: i32,
+    pub got_fish: bool,
+    pub treasure_pos: [i32; 3],
+}
+
 /// État villageois persisté (métier, niveau, XP, réservations POI).
 ///
 /// Les `offers` ne sont pas écrites : elles sont **déterministes** à partir de
@@ -2594,6 +2603,9 @@ pub struct SavedMob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shulker: Option<SavedShulker>,
     pub turtle: Option<SavedTurtle>,
+    /// `Dolphin` : `Moistness`, `GotFish`, `TreasurePosX/Y/Z`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dolphin: Option<SavedDolphin>,
     pub villager: Option<SavedVillager>,
     // ── Cheval (`AbstractHorse` / `AbstractChestedHorse`) ────────────────
     /// Attributs de base du cheval (`Attributes.MOVEMENT_SPEED`,
@@ -4309,6 +4321,11 @@ impl SavedMob {
                 home_pos: st.home_pos,
                 travel_pos: st.travel_pos,
             }),
+            dolphin: mob.dolphin.as_ref().map(|d| SavedDolphin {
+                moistness: d.moistness_level,
+                got_fish: d.got_fish,
+                treasure_pos: d.treasure_pos,
+            }),
             villager: mob.villager.as_ref().map(SavedVillager::from_state),
             horse_movement_speed: mob.horse_movement_speed,
             horse_jump_strength: mob.horse_jump_strength,
@@ -4455,6 +4472,13 @@ impl SavedMob {
         }
         if let (Some(tick), Some(camel)) = (self.camel_last_pose_tick, mob.camel.as_mut()) {
             camel.last_pose_change_tick = tick;
+        }
+        if let Some(saved) = self.dolphin.as_ref() {
+            if let Some(st) = mob.dolphin.as_mut() {
+                st.moistness_level = saved.moistness;
+                st.got_fish = saved.got_fish;
+                st.treasure_pos = saved.treasure_pos;
+            }
         }
         if let Some(saved) = self.shulker.as_ref() {
             if let Some(st) = mob.shulker.as_mut() {
@@ -8872,6 +8896,35 @@ mod tests {
         assert_eq!(back.tadpole_age, 9_000);
     }
 
+
+    /// `Dolphin` : humidité, `GotFish` et position du trésor persistent dans
+    /// `SavedMob` (JSON natif) et reviennent au rechargement.
+    #[test]
+    fn dauphin_etat_roundtrip_natif() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut rng = 37u32;
+        let mut dolphin = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Dolphin,
+            cgmath::Vector3::new(1.0, 64.0, 2.0),
+            &mut rng,
+        );
+        {
+            let st = dolphin.dolphin.as_mut().unwrap();
+            st.moistness_level = 777;
+            st.got_fish = true;
+            st.treasure_pos = [10, 55, -20];
+        }
+        let saved = SavedMob::from_mob(&dolphin);
+        let d = saved.dolphin.as_ref().expect("état du dauphin");
+        assert_eq!(d.moistness, 777);
+        assert!(d.got_fish);
+        assert_eq!(d.treasure_pos, [10, 55, -20]);
+        let back = saved.to_mob(&mut rng).expect("dauphin relu");
+        let st = back.dolphin.as_ref().unwrap();
+        assert_eq!(st.moistness_level, 777);
+        assert!(st.got_fish);
+        assert_eq!(st.treasure_pos, [10, 55, -20]);
+    }
 
     /// `FromBucket` persiste dans `SavedMob` (poissons/axolotl/têtard).
     #[test]

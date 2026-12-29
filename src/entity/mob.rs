@@ -2708,6 +2708,8 @@ pub enum MobParticleKind {
     /// `ParticleTypes.SONIC_BOOM` (`SonicBoomParticle`), onde de choc du
     /// Warden le long du rayon (`SonicBoom.tick`).
     SonicBoom,
+    /// `ParticleTypes.HAPPY_VILLAGER` (`Dolphin.handleEntityEvent(38)`).
+    HappyVillager,
 }
 
 /// Une particule différée du tick (position + éventuelle couleur RGB).
@@ -4350,6 +4352,101 @@ pub struct HorseAnimState {
     pub allow_stand_sliding: bool,
 }
 
+// ── Dauphin (`Dolphin.java`, 1.20.1) ────────────────────────────────────────
+/// `Dolphin.TOTAL_AIR_SUPPLY` = 4800 (apnée du dauphin).
+pub const DOLPHIN_TOTAL_AIR_SUPPLY: i32 = 4800;
+/// `Dolphin.TOTAL_MOISTNESS_LEVEL` = 2400 (humidité maximale hors eau).
+pub const DOLPHIN_TOTAL_MOISTNESS: i32 = 2400;
+/// `DolphinSwimWithPlayerGoal` : portée de ciblage du joueur (10 blocs) et
+/// rayon d'arrêt (2,5 blocs, `distanceToSqr < 6.25`).
+pub const DOLPHIN_SWIM_WITH_PLAYER_RANGE: f32 = 10.0;
+pub const DOLPHIN_SWIM_WITH_PLAYER_STOP_SQ: f32 = 6.25;
+/// Durée appliquée à `MobEffects.DOLPHINS_GRACE` (100 ticks).
+pub const DOLPHIN_GRACE_DURATION: i32 = 100;
+/// `Dolphin.DolphinJumpGoal` : intervalle `reducedTickDelay(10)` = 5,
+/// étapes horizontales vérifiées `{0, 1, 4, 5, 6, 7}`, impulsion `0,6`/`0,7`.
+pub const DOLPHIN_JUMP_INTERVAL: i32 = 5;
+pub const DOLPHIN_JUMP_STEPS: [i32; 6] = [0, 1, 4, 5, 6, 7];
+/// `DolphinSwimToTreasureGoal` : vitesse 1,3 ; portée de recherche 50 chunks.
+pub const DOLPHIN_TREASURE_SPEED: f32 = 1.3;
+pub const DOLPHIN_TREASURE_SEARCH_CHUNKS: i32 = 50;
+/// `DolphinSwimToTreasureGoal` : `closeToNextPos` < 12 blocs, arrivée < 4.
+pub const DOLPHIN_TREASURE_CLOSE: f64 = 12.0;
+pub const DOLPHIN_TREASURE_ARRIVE: f64 = 4.0;
+
+/// État serveur du dauphin (`Dolphin.java`, 1.20.1) : `DATA_MOISTNESS_LEVEL`,
+/// `DATA_GOT_FISH`, `DATA_TREASURE_POS`, apnée `airSupply`, objectifs
+/// `DolphinJumpGoal`/`DolphinSwimToTreasureGoal`/`DolphinSwimWithPlayerGoal`
+/// et `PlayWithItemsGoal.cooldown`.
+///
+/// Écarts documentés :
+///   · `PlayWithItemsGoal` (jouer avec les items à ≤ 8 blocs) et
+///     `FollowBoatGoal` ne sont pas portés (le tick du mob ne voit ni les
+///     `ItemEntity` ni les bateaux) ; seul `play_cooldown` est conservé ;
+///   · les dégâts `dry_out` passent par `DamageKind::Generic` (pas de canal
+///     dédié dans le moteur) et sont infligés chaque tick à humidité ≤ 0
+///     comme Vanilla ;
+///   · `DolphinSwimToTreasureGoal` : la structure est localisée via
+///     `find_nearest_mapped_structure_radius` (`shipwreck`,
+///     `ocean_ruin_cold`, `ocean_ruin_warm`, rayon 50 chunks) ; l'événement
+///     38 est rendu par 7 particules `HAPPY_VILLAGER` ;
+///   · `Dolphin.travel` en eau utilise la physique aquatique commune
+///     (l'accélération `moveRelative` + `scale(0.9)`/`-0.005` du dauphin est
+///     approchée) ; le saut `DolphinJumpGoal` applique l'impulsion avant la
+///     gravité aquatique du tick ;
+///   · `DolphinSwimWithPlayerGoal` : `player.addEffect(DOLPHINS_GRACE, 100)`
+///     est relayé à l'app par `pending_player_grace` (l'effet vit dans
+///     `App::worlds.effects`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DolphinState {
+    /// `DATA_MOISTNESS_LEVEL` (2400 en eau/pluie, décroît de 1/tick sinon ;
+    /// à 0 → 1 dégât `dry_out` par tick).
+    pub moistness_level: i32,
+    /// `DATA_GOT_FISH` (nourri avec un poisson : nage vers un trésor).
+    pub got_fish: bool,
+    /// `DATA_TREASURE_POS` (structure `#dolphin_located` la plus proche).
+    pub treasure_pos: [i32; 3],
+    /// `airSupply` (4800 : décroît dans l'eau, remis à plein hors de l'eau).
+    pub air_supply: i32,
+    /// `DolphinSwimToTreasureGoal.stuck` et suivi de l'objectif actif.
+    pub treasure_active: bool,
+    pub treasure_stuck: bool,
+    /// `DolphinSwimWithPlayerGoal` actif (application de Dolphins Grace).
+    pub swim_with_player: bool,
+    /// `DolphinJumpGoal` : saut en cours et franchissement de la surface.
+    pub jumping: bool,
+    pub breached: bool,
+    /// `PlayWithItemsGoal.cooldown` : tick minimal avant nouvelle recherche.
+    pub play_cooldown: i32,
+    /// Demande d'application de Dolphins Grace au joueur ce tick (consommé
+    /// par l'app, qui détient `worlds.effects`).
+    pub pending_player_grace: bool,
+}
+
+impl DolphinState {
+    pub fn new() -> Self {
+        Self {
+            moistness_level: DOLPHIN_TOTAL_MOISTNESS,
+            got_fish: false,
+            treasure_pos: [0, 0, 0],
+            air_supply: DOLPHIN_TOTAL_AIR_SUPPLY,
+            treasure_active: false,
+            treasure_stuck: false,
+            swim_with_player: false,
+            jumping: false,
+            breached: false,
+            play_cooldown: 0,
+            pending_player_grace: false,
+        }
+    }
+}
+
+impl Default for DolphinState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// État d'animation du calmar (`Squid.java` 1.20.1) : `tentacleMovement`,
 /// `tentacleAngle`, `oldTentacleAngle`, `tentacleSpeed`, `speed`,
 /// `rotateSpeed`.
@@ -4859,6 +4956,8 @@ pub struct Mob {
     pub squid: Option<SquidState>,
     /// État de la tortue (`None` hors tortue).
     pub turtle: Option<TurtleState>,
+    /// État du dauphin (`None` hors dauphin).
+    pub dolphin: Option<DolphinState>,
     /// État d'animation du renard (`None` hors renard).
     pub fox_anim: Option<FoxAnimState>,
     /// `Fox.DATA_TRUSTED_ID_0` / `DATA_TRUSTED_ID_1` (Fox.java:84-85, NBT
@@ -8058,6 +8157,7 @@ impl Mob {
                 .then(HorseAnimState::default),
             squid,
             turtle: (kind == MobKind::Turtle).then(TurtleState::default),
+            dolphin: (kind == MobKind::Dolphin).then(DolphinState::new),
             fox_anim: (kind == MobKind::Fox).then(FoxAnimState::default),
             fox_trusted: [None, None],
             rabbit_anim: (kind == MobKind::Rabbit).then(RabbitAnimState::default),
@@ -12267,6 +12367,12 @@ impl Mob {
         {
             damage = None;
         }
+        // Dauphin : objectifs prioritaires hors sélecteur générique
+        // (BreathAir/TryFindWater/SwimToTreasure/SwimWithPlayer/DolphinJump)
+        // appliqués avant la physique.
+        if self.kind == MobKind::Dolphin {
+            self.dolphin_pre_tick(world, player, in_water);
+        }
         // `Shulker.getDeltaMovement()` vaut `Vec3.ZERO` et `setDeltaMovement`
         // est un no-op (Shulker.java:281-287) : pas de physique/gravité, la
         // position reste au centre du bloc de rattachement.
@@ -12342,6 +12448,9 @@ impl Mob {
         }
         if self.kind == MobKind::Rabbit {
             self.tick_rabbit_anim();
+        }
+        if self.kind == MobKind::Dolphin {
+            self.dolphin_post_tick(world, in_water);
         }
         if self.kind == MobKind::PolarBear {
             self.tick_polar_bear();
@@ -25386,6 +25495,478 @@ impl Mob {
         if moving && st.jump_delay_ticks == 0 && !st.jumping {
             self.rabbit_start_jumping();
         }
+    }
+
+    // ── Dauphin (`Dolphin.java`, 1.20.1) ────────────────────────────────────
+
+    /// Cardinal horizontal le plus proche du lacet (`Entity.getMotionDirection`
+    /// réduit au plan horizontal : yaw 0 = +X, 90 = +Z, 180 = −X, 270 = −Z).
+    fn dolphin_motion_dir(&self) -> (i32, i32) {
+        let a = self.yaw.rem_euclid(360.0);
+        if !(45.0..315.0).contains(&a) {
+            (1, 0)
+        } else if a < 135.0 {
+            (0, 1)
+        } else if a < 225.0 {
+            (-1, 0)
+        } else {
+            (0, -1)
+        }
+    }
+
+    /// `Dolphin.DolphinJumpGoal.waterIsClear` : eau et bloc sans collision
+    /// (`blocksMotion` faux) au décalage demandé.
+    fn dolphin_jump_water_clear(
+        world: &World,
+        base: [i32; 3],
+        dx: i32,
+        dz: i32,
+        step: i32,
+    ) -> bool {
+        let state = world.get_state_world(base[0] + dx * step, base[1], base[2] + dz * step);
+        crate::world::fluid::fluid_of_state_or_waterlogged(state)
+            == Some(crate::world::fluid::FluidKind::Water)
+            && crate::physics::collision::block_collision_boxes_for_state(state).is_empty()
+    }
+
+    /// `Dolphin.DolphinJumpGoal.surfaceIsClear` : air aux deux blocs au-dessus.
+    fn dolphin_jump_surface_clear(
+        world: &World,
+        base: [i32; 3],
+        dx: i32,
+        dz: i32,
+        step: i32,
+    ) -> bool {
+        let x = base[0] + dx * step;
+        let z = base[2] + dz * step;
+        crate::world::block::is_air_state(world.get_state_world(x, base[1] + 1, z))
+            && crate::world::block::is_air_state(world.get_state_world(x, base[1] + 2, z))
+    }
+
+    /// `BreathAirGoal.givesAir` : bloc non liquide (ou colonne à bulles) et
+    /// franchissable en LAND (aucune boîte de collision).
+    fn dolphin_gives_air(world: &World, bp: [i32; 3]) -> bool {
+        let state = world.get_state_world(bp[0], bp[1], bp[2]);
+        let no_liquid =
+            crate::world::fluid::fluid_of_state_or_waterlogged(state).is_none();
+        let bubble = crate::world::block::bubble_column::is_bubble_column_state(state);
+        (no_liquid || bubble)
+            && crate::physics::collision::block_collision_boxes_for_state(state).is_empty()
+    }
+
+    /// `BreathAirGoal.canUse` + `findAirPosition` : sous 140 d'apnée, cherche
+    /// une poche d'air dans `x ±1`, `y .. y+8`, `z ±1` (repli `y + 8`) et s'y
+    /// dirige à la vitesse 1,0. Retourne vrai si l'objectif a agi ce tick.
+    fn dolphin_breath_air(&mut self, world: &World) -> bool {
+        let air = self.dolphin.as_ref().map_or(DOLPHIN_TOTAL_AIR_SUPPLY, |d| d.air_supply);
+        if air >= 140 {
+            return false;
+        }
+        let x = self.position.x.floor() as i32;
+        let y = self.position.y.floor() as i32;
+        let z = self.position.z.floor() as i32;
+        let mut found = None;
+        'search: for bx in (x - 1)..=(x + 1) {
+            for by in y..=(y + 8) {
+                for bz in (z - 1)..=(z + 1) {
+                    if Self::dolphin_gives_air(world, [bx, by, bz]) {
+                        found = Some([bx, by, bz]);
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let bp = found.unwrap_or([x, y + 8, z]);
+        let target = Vector3::new(bp[0] as f32 + 0.5, (bp[1] + 1) as f32, bp[2] as f32 + 0.5);
+        let speed = self.movement_speed();
+        if !self.follow_target(world, target, speed) {
+            self.steer_directly(target, speed);
+        }
+        true
+    }
+
+    /// `TryFindWaterGoal.canUse` + `start` : au sol hors de l'eau, cherche un
+    /// bloc d'eau dans `x ±2`, `y −2 ..= y`, `z ±2` et s'y dirige (vitesse 1,0).
+    fn dolphin_try_find_water(&mut self, world: &World, in_water: bool) -> bool {
+        if !self.on_ground || in_water {
+            return false;
+        }
+        let x = self.position.x.floor() as i32;
+        let y = self.position.y.floor() as i32;
+        let z = self.position.z.floor() as i32;
+        let mut found = None;
+        'search: for bx in (x - 2)..=(x + 2) {
+            for by in (y - 2)..=y {
+                for bz in (z - 2)..=(z + 2) {
+                    let state = world.get_state_world(bx, by, bz);
+                    if crate::world::fluid::fluid_of_state_or_waterlogged(state)
+                        == Some(crate::world::fluid::FluidKind::Water)
+                    {
+                        found = Some([bx, by, bz]);
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let Some(bp) = found else {
+            return false;
+        };
+        let target = Vector3::new(bp[0] as f32 + 0.5, bp[1] as f32, bp[2] as f32 + 0.5);
+        let speed = self.movement_speed();
+        if !self.follow_target(world, target, speed) {
+            self.steer_directly(target, speed);
+        }
+        true
+    }
+
+    /// Position du trésor le plus proche du tag `#minecraft:dolphin_located`
+    /// (1.20.1 : `shipwreck`, `ocean_ruin_cold`, `ocean_ruin_warm`), rayon 50
+    /// chunks (`DolphinSwimToTreasureGoal.start` → `findNearestMapStructure`).
+    fn dolphin_find_treasure(&self, world: &World) -> Option<[i32; 3]> {
+        if world.custom_dimension
+            || world.dimension != crate::world::gen::dimension::Dimension::Overworld
+        {
+            return None;
+        }
+        let origin = (
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        );
+        crate::world::map::find_nearest_mapped_structure_radius(
+            &["shipwreck", "ocean_ruin_cold", "ocean_ruin_warm"],
+            origin,
+            world.generator.seed(),
+            world.dimension,
+            DOLPHIN_TREASURE_SEARCH_CHUNKS,
+        )
+        .map(|(x, y, z)| [x, y, z])
+    }
+
+    /// `DolphinSwimToTreasureGoal` + `DolphinSwimWithPlayerGoal` +
+    /// `DolphinJumpGoal` (buts prioritaires hors sélecteur générique, le
+    /// sélecteur ne portant que Swim/RandomLookAround/LookAtPlayer).
+    fn dolphin_pre_tick(
+        &mut self,
+        world: &mut World,
+        player: Option<&PlayerPhysics>,
+        in_water: bool,
+    ) {
+        let Some(mut st) = self.dolphin.take() else {
+            return;
+        };
+        st.pending_player_grace = false;
+        // `LivingEntity.baseTick` : `decreaseAirSupply` (yeux dans l'eau) /
+        // `increaseAirSupply` (Dolphin → 4800). `handleAirSupply` est vide
+        // pour le dauphin (pas de noyade), seule la jauge sert à BreathAir.
+        if in_water {
+            st.air_supply = (st.air_supply - 1).max(0);
+        } else {
+            st.air_supply = DOLPHIN_TOTAL_AIR_SUPPLY;
+        }
+        if self.no_ai {
+            st.air_supply = DOLPHIN_TOTAL_AIR_SUPPLY;
+            self.dolphin = Some(st);
+            return;
+        }
+
+        // Priorité 0 : BreathAirGoal (sous 140) puis TryFindWaterGoal.
+        if st.air_supply < 140 {
+            self.dolphin = Some(st);
+            let _ = self.dolphin_breath_air(world);
+            return;
+        }
+        let breath_or_water = self.dolphin_try_find_water(world, in_water);
+
+        // Priorité 1 : DolphinSwimToTreasureGoal.
+        if !st.treasure_active && st.got_fish && st.air_supply >= 100 {
+            st.treasure_active = true;
+            st.treasure_stuck = false;
+            self.ai.nav.stop();
+            st.play_cooldown = st.play_cooldown;
+            if let Some(pos) = self.dolphin_find_treasure(world) {
+                st.treasure_pos = pos;
+                // `broadcastEntityEvent(38)` : 7 particules HAPPY_VILLAGER.
+                self.spawn_particle_event(MobParticleKind::HappyVillager, 7, 0.2);
+            } else {
+                st.treasure_stuck = true;
+            }
+        }
+        if st.treasure_active {
+            let tp = st.treasure_pos;
+            let dx = tp[0] as f64 + 0.5 - self.position.x as f64;
+            let dy = 0.5 - (self.position.y - self.position.y.floor()) as f64;
+            let dz = tp[2] as f64 + 0.5 - self.position.z as f64;
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let continue_goal = dist >= DOLPHIN_TREASURE_ARRIVE
+                && !st.treasure_stuck
+                && st.air_supply >= 100;
+            if !continue_goal {
+                // `stop` : `setGotFish(false)` si arrivé ou bloqué.
+                if dist < DOLPHIN_TREASURE_ARRIVE || st.treasure_stuck {
+                    st.got_fish = false;
+                }
+                st.treasure_active = false;
+                st.treasure_stuck = false;
+                self.ai.nav.stop();
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            } else {
+                let nav_done = self
+                    .ai
+                    .nav
+                    .path
+                    .as_ref()
+                    .map_or(true, |p| p.is_done());
+                let close_next = self.ai.nav.last_goal.is_some_and(|n| {
+                    let c = n.center();
+                    let ddx = c.x - self.position.x;
+                    let ddy = c.y - self.position.y;
+                    let ddz = c.z - self.position.z;
+                    (ddx as f64).powi(2)
+                        + (ddy as f64).powi(2)
+                        + (ddz as f64).powi(2)
+                        < DOLPHIN_TREASURE_CLOSE * DOLPHIN_TREASURE_CLOSE
+                });
+                if close_next || nav_done {
+                    let center = Vector3::new(
+                        tp[0] as f32 + 0.5,
+                        tp[1] as f32,
+                        tp[2] as f32 + 0.5,
+                    );
+                    let mut rng = self.rng;
+                    let mut cand = crate::entity::ai::behaviors::default_random_pos_towards_scored(
+                        world,
+                        self.position,
+                        &mut rng,
+                        16,
+                        1,
+                        center,
+                        std::f32::consts::FRAC_PI_8,
+                        true,
+                        |_, _| 0.0,
+                    );
+                    if cand.is_none() {
+                        cand = crate::entity::ai::behaviors::default_random_pos_towards_scored(
+                            world,
+                            self.position,
+                            &mut rng,
+                            8,
+                            4,
+                            center,
+                            std::f32::consts::FRAC_PI_2,
+                            true,
+                            |_, _| 0.0,
+                        );
+                    }
+                    let water_and_passable = |p: Vector3<f32>| {
+                        let bx = p.x.floor() as i32;
+                        let by = p.y.floor() as i32;
+                        let bz = p.z.floor() as i32;
+                        let state = world.get_state_world(bx, by, bz);
+                        crate::world::fluid::fluid_of_state_or_waterlogged(state)
+                            == Some(crate::world::fluid::FluidKind::Water)
+                            && crate::physics::collision::block_collision_boxes_for_state(state)
+                                .is_empty()
+                    };
+                    if let Some(p) = cand {
+                        if !water_and_passable(p) {
+                            cand = crate::entity::ai::behaviors::default_random_pos_towards_scored(
+                                world,
+                                self.position,
+                                &mut rng,
+                                8,
+                                5,
+                                center,
+                                std::f32::consts::FRAC_PI_2,
+                                true,
+                                |_, _| 0.0,
+                            );
+                        }
+                    }
+                    self.rng = rng;
+                    match cand {
+                        Some(p) => {
+                            let speed = self.movement_speed() * DOLPHIN_TREASURE_SPEED;
+                            if !self.follow_target(world, p, speed) {
+                                self.steer_directly(p, speed);
+                            }
+                        }
+                        None => {
+                            st.treasure_stuck = true;
+                        }
+                    }
+                    // `level.random.nextInt(adjustedTickDelay(80)) == 0` :
+                    // événement 38 (particules HAPPY_VILLAGER autour du dauphin).
+                    if rand_int(&mut self.rng, 80) == 0 {
+                        self.spawn_particle_event(MobParticleKind::HappyVillager, 7, 0.2);
+                    }
+                }
+            }
+        }
+
+        // Priorité 2 : DolphinSwimWithPlayerGoal.
+        if !st.treasure_active {
+            let ppos = player.map(|p| Vector3::new(p.position.x, p.position.y, p.position.z));
+            let player_swimming = player.is_some_and(|p| p.swimming);
+            let dist2 = ppos
+                .map(|p| (p - self.position).magnitude2())
+                .unwrap_or(f32::INFINITY);
+            if st.swim_with_player {
+                let keep = player_swimming && dist2 < 256.0;
+                if !keep {
+                    st.swim_with_player = false;
+                    self.ai.nav.stop();
+                } else if let Some(pp) = ppos {
+                    if dist2 < DOLPHIN_SWIM_WITH_PLAYER_STOP_SQ {
+                        self.ai.nav.stop();
+                        self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                    } else {
+                        let speed = self.movement_speed() * 4.0;
+                        if !self.follow_target(world, pp, speed) {
+                            self.steer_directly(pp, speed);
+                        }
+                    }
+                    if player_swimming && rand_int(&mut self.rng, 6) == 0 {
+                        st.pending_player_grace = true;
+                    }
+                }
+            } else {
+                let can_use = player_swimming
+                    && dist2 <= DOLPHIN_SWIM_WITH_PLAYER_RANGE * DOLPHIN_SWIM_WITH_PLAYER_RANGE
+                    && self.ai.target != Some(EntityId::PLAYER);
+                if can_use {
+                    st.swim_with_player = true;
+                    st.pending_player_grace = true;
+                    if let Some(pp) = ppos {
+                        if dist2 < DOLPHIN_SWIM_WITH_PLAYER_STOP_SQ {
+                            self.ai.nav.stop();
+                            self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                        } else {
+                            let speed = self.movement_speed() * 4.0;
+                            if !self.follow_target(world, pp, speed) {
+                                self.steer_directly(pp, speed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Priorité 5 : DolphinJumpGoal (MOVE|JUMP, non interruptible).
+        let jump_blocked = st.treasure_active
+            || st.swim_with_player
+            || st.air_supply < 140
+            || breath_or_water;
+        if st.jumping {
+            let vy = self.velocity.y;
+            let keep = (!(vy * vy < 0.03)
+                || self.head_pitch == 0.0
+                || self.head_pitch.abs() >= 10.0
+                || !in_water)
+                && !self.on_ground;
+            if !keep {
+                st.jumping = false;
+                self.head_pitch = 0.0;
+            } else {
+                let was_breached = st.breached;
+                if !was_breached {
+                    let bx = self.position.x.floor() as i32;
+                    let by = self.position.y.floor() as i32;
+                    let bz = self.position.z.floor() as i32;
+                    let state = world.get_state_world(bx, by, bz);
+                    st.breached = crate::world::fluid::fluid_of_state_or_waterlogged(state)
+                        == Some(crate::world::fluid::FluidKind::Water);
+                }
+                if st.breached && !was_breached {
+                    self.pending_sound_events.push(MobSoundEvent {
+                        name: "entity.dolphin.jump",
+                        volume: 1.0,
+                        pitch: 1.0,
+                    });
+                }
+                let v = self.velocity;
+                if v.y * v.y < 0.03 && self.head_pitch != 0.0 {
+                    // `Mth.rotLerp(0.2F, xRot, 0)` (angle normalisé).
+                    let mut delta = (0.0 - self.head_pitch) % 360.0;
+                    if delta >= 180.0 {
+                        delta -= 360.0;
+                    }
+                    if delta < -180.0 {
+                        delta += 360.0;
+                    }
+                    self.head_pitch += delta * 0.2;
+                } else if v.magnitude2() > 1.0e-10 {
+                    let horiz = (v.x * v.x + v.z * v.z).sqrt();
+                    self.head_pitch =
+                        (-v.y).atan2(horiz).to_degrees();
+                }
+            }
+        } else if !jump_blocked
+            && rand_int(&mut self.rng, DOLPHIN_JUMP_INTERVAL as u32) == 0
+        {
+            let (dx, dz) = self.dolphin_motion_dir();
+            let base = [
+                self.position.x.floor() as i32,
+                self.position.y.floor() as i32,
+                self.position.z.floor() as i32,
+            ];
+            let mut clear = true;
+            for step in DOLPHIN_JUMP_STEPS {
+                if !Self::dolphin_jump_water_clear(world, base, dx, dz, step)
+                    || !Self::dolphin_jump_surface_clear(world, base, dx, dz, step)
+                {
+                    clear = false;
+                    break;
+                }
+            }
+            if clear {
+                self.velocity.x += dx as f32 * 0.6;
+                self.velocity.y += 0.7;
+                self.velocity.z += dz as f32 * 0.6;
+                self.ai.nav.stop();
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                st.jumping = true;
+                st.breached = false;
+            }
+        }
+
+        self.dolphin = Some(st);
+    }
+
+    /// `Dolphin.tick` (après `super.tick`) : humidité, dégâts `dry_out`,
+    /// saut de plage (`yd = 0,5`, dérive ±0,2, lacet aléatoire).
+    fn dolphin_post_tick(&mut self, world: &World, in_water: bool) {
+        let Some(mut st) = self.dolphin.take() else {
+            return;
+        };
+        if in_water || self.is_in_rain(world) {
+            st.moistness_level = DOLPHIN_TOTAL_MOISTNESS;
+        } else {
+            st.moistness_level -= 1;
+            if st.moistness_level <= 0 {
+                // `hurt(damageSources().dryOut(), 1.0F)` : le canal `dry_out`
+                // n'a pas de `DamageKind` dédié (écart documenté), dégâts
+                // génériques appliqués chaque tick tant qu'à sec.
+                self.hurt_kind(1.0, DamageKind::Generic);
+            }
+            if self.on_ground {
+                let rx = rand01(&mut self.rng) * 2.0 - 1.0;
+                let rz = rand01(&mut self.rng) * 2.0 - 1.0;
+                self.velocity.x += rx * 0.2;
+                self.velocity.y += 0.5;
+                self.velocity.z += rz * 0.2;
+                self.yaw = rand01(&mut self.rng) * 360.0;
+                self.on_ground = false;
+            }
+        }
+        self.dolphin = Some(st);
+    }
+
+    /// Demande de Dolphins Grace pour le joueur ce tick (consommée par l'app).
+    pub fn take_pending_player_dolphins_grace(&mut self) -> bool {
+        self.dolphin
+            .as_mut()
+            .is_some_and(|st| std::mem::take(&mut st.pending_player_grace))
     }
 
     /// `PolarBear.tick` : interpolation de `clientSideStandAnimation`
@@ -44903,6 +45484,157 @@ mod brain_v3_tests {
         assert!(!st.crouching && !st.interested);
         // Accroupi hors intérêt : chunk à 0 directement.
         assert_eq!(fox.fox_anim.as_ref().unwrap().crouch_amount, 0.0);
+    }
+
+    /// `Dolphin.tick` : humidité 2400 en eau/pluie, −1 hors eau, dégâts
+    /// `dry_out` à 0, saut de plage (`yd = 0,5`, `on_ground = false`, lacet
+    /// aléatoire). `DolphinState` par défaut : 2400, apnée 4800.
+    #[test]
+    fn dauphin_humidite_secheresse_et_saut_de_plage() {
+        data();
+        let mut world = flat_world();
+        let mut dolphin = spawn(MobKind::Dolphin, 8.5, 300.0, 8.5);
+        assert_eq!(
+            dolphin.dolphin.as_ref().unwrap().moistness_level,
+            DOLPHIN_TOTAL_MOISTNESS
+        );
+        assert_eq!(
+            dolphin.dolphin.as_ref().unwrap().air_supply,
+            DOLPHIN_TOTAL_AIR_SUPPLY
+        );
+        // Hors eau : −1 humidité ; au sol → impulsion +0,5 et décollement.
+        dolphin.dolphin.as_mut().unwrap().moistness_level = 5;
+        dolphin.on_ground = true;
+        dolphin.velocity = Vector3::new(0.0, 0.0, 0.0);
+        dolphin.tick(&mut world, None);
+        assert_eq!(dolphin.dolphin.as_ref().unwrap().moistness_level, 4);
+        assert!(!dolphin.on_ground, "saut de plage : onGround remis à faux");
+        assert!(dolphin.velocity.y > 0.3, "impulsion verticale +0,5 : {}", dolphin.velocity.y);
+
+        // Dans l'eau : humidité restaurée à 2400.
+        let mut water = water_world();
+        let mut wet = spawn(MobKind::Dolphin, 8.5, 300.0, 8.5);
+        wet.dolphin.as_mut().unwrap().moistness_level = 1;
+        wet.tick(&mut water, None);
+        assert_eq!(
+            wet.dolphin.as_ref().unwrap().moistness_level,
+            DOLPHIN_TOTAL_MOISTNESS
+        );
+
+        // À sec (humidité ≤ 0, en l'air) : `dry_out` 1,0 PV par tick.
+        let mut dry = spawn(MobKind::Dolphin, 8.5, 305.0, 8.5);
+        dry.dolphin.as_mut().unwrap().moistness_level = 0;
+        dry.on_ground = false;
+        let hp = dry.health;
+        dry.tick(&mut world, None);
+        assert!(
+            dry.health <= hp - 0.99,
+            "dégâts dry_out attendus : {hp} → {}",
+            dry.health
+        );
+        assert!(dry.dolphin.as_ref().unwrap().moistness_level < 0);
+    }
+
+    /// `DolphinSwimWithPlayerGoal` : nage du joueur à ≤ 10 blocs → grace
+    /// demandée (`DOLPHINS_GRACE` 100 ticks), arrêt à < 2,5 blocs ; arrêt
+    /// quand le joueur ne nage plus.
+    #[test]
+    fn dauphin_nage_avec_le_joueur_et_grace() {
+        data();
+        let mut world = water_world();
+        let mut dolphin = spawn(MobKind::Dolphin, 8.5, 300.0, 8.5);
+        let mut player = player_at(8.5, 300.0, 15.5);
+        player.swimming = true;
+        // Le joueur à 7 blocs : ciblé, grace demandée au start.
+        dolphin.tick(&mut world, Some(&player));
+        assert!(dolphin.dolphin.as_ref().unwrap().swim_with_player);
+        assert!(
+            dolphin.take_pending_player_dolphins_grace(),
+            "grace accordée au démarrage"
+        );
+        // Joueur hors de portée (> 16 blocs) : l'objectif s'arrête.
+        player.position = cgmath::Point3::new(8.5, 300.0, 40.5);
+        dolphin.tick(&mut world, Some(&player));
+        assert!(!dolphin.dolphin.as_ref().unwrap().swim_with_player);
+        // Joueur immobile (ne nage plus) : pas de nouveau ciblage.
+        player.position = cgmath::Point3::new(8.5, 300.0, 12.5);
+        player.swimming = false;
+        dolphin.tick(&mut world, Some(&player));
+        assert!(!dolphin.dolphin.as_ref().unwrap().swim_with_player);
+        assert!(!dolphin.take_pending_player_dolphins_grace());
+    }
+
+    /// `Dolphin.mobInteract` : un poisson (`cod`…) est consommé, joue
+    /// `entity.dolphin.eat` et pose `GotFish = true` ; un item non-poisson est
+    /// ignoré (`Pass`).
+    #[test]
+    fn dauphin_mange_un_poisson_et_got_fish() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut dolphin = spawn(MobKind::Dolphin, 8.5, 300.0, 8.5);
+        let cod = crate::minecraft_data::item_id_u16("cod").expect("cod");
+        let mut stack = ItemStack::new_item(cod, 2);
+        let out = crate::entity::breeding::interact_with_item_ctx(
+            &mut dolphin,
+            &mut stack,
+            [1, 2, 3, 4],
+            false,
+            false,
+        );
+        assert!(out.result.consumes_action());
+        assert!(out.consumed);
+        assert_eq!(stack.count, 1);
+        assert_eq!(out.sound.unwrap().name, "entity.dolphin.eat");
+        assert!(dolphin.dolphin.as_ref().unwrap().got_fish);
+
+        // Item non-poisson : aucun effet.
+        let mut other = spawn(MobKind::Dolphin, 8.5, 300.0, 8.5);
+        let stone = crate::minecraft_data::item_id_u16("stone").unwrap_or(1);
+        let mut stack2 = ItemStack::new_item(stone, 1);
+        let out2 = crate::entity::breeding::interact_with_item_ctx(
+            &mut other,
+            &mut stack2,
+            [1, 2, 3, 4],
+            false,
+            false,
+        );
+        assert!(!out2.result.consumes_action());
+        assert!(!other.dolphin.as_ref().unwrap().got_fish);
+    }
+
+    /// `Dolphin.DolphinJumpGoal` : en eau dégagée (étapes `{0,1,4,5,6,7}` eau
+    /// + air au-dessus), tirage `nextInt(5) == 0` → impulsion
+    /// `(±0,6 ; +0,7 ; ±0,6)` le long de `getMotionDirection`, puis
+    /// `canContinueToUse` et son `entity.dolphin.jump` au franchissement.
+    #[test]
+    fn dauphin_saute_hors_de_l_eau() {
+        data();
+        let mut world = water_world();
+        let mut dolphin = spawn(MobKind::Dolphin, 8.5, 301.0, 8.5);
+        dolphin.yaw = 0.0; // +X
+        let mut jumped = false;
+        for _ in 0..80 {
+            dolphin.tick(&mut world, None);
+            if dolphin.dolphin.as_ref().unwrap().jumping {
+                jumped = true;
+                assert!(dolphin.velocity.y > 0.3, "impulsion y ~0,7 : {}", dolphin.velocity.y);
+                assert!(dolphin.velocity.x > 0.0, "impulsion +X : {}", dolphin.velocity.x);
+                break;
+            }
+            // Recentre pour rester dans l'eau dégagée.
+            dolphin.position = Vector3::new(8.5, 301.0, 8.5);
+            dolphin.velocity = Vector3::new(0.0, 0.0, 0.0);
+        }
+        assert!(jumped, "DolphinJumpGoal doit démarrer en eau dégagée");
+        // Tick suivant : encore en l'air/eau → objectif actif, `breached`
+        // déclenche le son.
+        dolphin.pending_sound_events.clear();
+        dolphin.tick(&mut world, None);
+        assert!(
+            dolphin
+                .take_pending_sounds()
+                .contains(&"entity.dolphin.jump"),
+            "son entity.dolphin.jump au franchissement"
+        );
     }
 
     #[test]

@@ -1290,6 +1290,44 @@ fn interact_horse_like(
 /// main de l'Allay (`LIKED_PLAYER`, son `entity.allay.item_given` volume 2) ;
 /// main pleine + clic main vide → rend l'item au joueur, vide l'inventaire
 /// (items lâchés via `pending_item_drops`), son `entity.allay.item_taken`.
+/// `Dolphin.mobInteract` (Dolphin.java:270-286) : un poisson
+/// (`#minecraft:fishes` : morue, saumon, poisson tropical, poisson-globe et
+/// leurs versions cuites) donné au dauphin joue `entity.dolphin.eat`, pose
+/// `GotFish = true` et consomme 1 item hors créatif.
+fn interact_dolphin(
+    mob: &mut Mob,
+    stack: &mut ItemStack,
+    name: Option<&str>,
+    creative: bool,
+    out: &mut MobInteraction,
+) {
+    const DOLPHIN_FISHES: [&str; 6] = [
+        "cod",
+        "salmon",
+        "tropical_fish",
+        "pufferfish",
+        "cooked_cod",
+        "cooked_salmon",
+    ];
+    let Some(name) = name else { return };
+    if !DOLPHIN_FISHES.contains(&name) {
+        return;
+    }
+    if stack.is_empty() {
+        return;
+    }
+    if let Some(st) = mob.dolphin.as_mut() {
+        st.got_fish = true;
+    }
+    consume_for_interaction(stack, creative, out);
+    out.result = InteractResult::Success;
+    out.sound = Some(MobSoundCue {
+        name: "entity.dolphin.eat",
+        volume: 1.0,
+        pitch: 1.0,
+    });
+}
+
 fn interact_allay(
     mob: &mut Mob,
     stack: &mut ItemStack,
@@ -1657,6 +1695,7 @@ pub fn interact_with_item_ctx(
         MobKind::Panda => interact_panda(mob, stack, name, player_uuid, creative, &mut out),
         MobKind::Tadpole => interact_tadpole(mob, stack, name, creative, &mut out),
         MobKind::Allay => interact_allay(mob, stack, name, creative, &mut out),
+        MobKind::Dolphin => interact_dolphin(mob, stack, name, creative, &mut out),
         _ => {
             if interact_sheep_dye(mob, stack, name, &mut out) {
                 // `DyeItem.interactLivingEntity` retourne SUCCESS.

@@ -613,14 +613,20 @@ const WANDERING_TRADER: &[GoalSpec] = &[
 /// vitesse ×3, portée 8) ; le jet à 3.0 blocs/tick n'est pas modélisé.
 const SQUID: &[GoalSpec] = &[g(0, Goal::Swim), g(1, Goal::Avoid)];
 
-/// Dolphin.java:146-163. Non portables : BreathAirGoal 0, TryFindWaterGoal 0,
-/// DolphinSwimToTreasureGoal 1, DolphinSwimWithPlayerGoal 2, DolphinJump 5,
-/// MeleeAttackGoal 6 (poissons), PlayWithItemsGoal 8, FollowBoatGoal 8,
-/// AvoidEntityGoal<Guardian> 9.
+/// Dolphin.java:146-163. Les objectifs prioritaires 0/1/2/5
+/// (`BreathAirGoal`, `TryFindWaterGoal`, `DolphinSwimToTreasureGoal`,
+/// `DolphinSwimWithPlayerGoal`, `DolphinJumpGoal`) sont portés par le tick
+/// dédié du dauphin (`Mob::dolphin_pre_tick`/`dolphin_post_tick`, hors
+/// sélecteur comme les autres machines d'espèce) ; `MeleeAttackGoal` 6 est
+/// dans la table. `PlayWithItemsGoal` 8 et `FollowBoatGoal` 8 restent hors
+/// périmètre (items/bateaux non exposés au tick du mob), `AvoidEntityGoal
+/// <Guardian>` 9 n'est pas porté (pas de spécification d'évitement aquatique).
+/// `HurtByTargetGoal(this, Guardian.class)` reste dans `T_DOLPHIN`.
 const DOLPHIN: &[GoalSpec] = &[
     g(4, Goal::Swim),
     g(4, Goal::RandomLookAround),
     g(5, Goal::LookAtPlayer),
+    g(6, Goal::MeleeAttack),
 ];
 
 /// AbstractFish.java:85-90 (Cod, Salmon, TropicalFish, Tadpole).
