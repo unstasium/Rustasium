@@ -346,6 +346,7 @@ pub const ALWAYS_FOIL_ITEMS: &[&str] = &[
     "experience_bottle",    // ExperienceBottleItem.isFoil → true
     "end_crystal",          // EndCrystalItem.isFoil → true
     "enchanted_golden_apple", // EnchantedGoldenAppleItem.isFoil → true
+    "debug_stick",          // DebugStickItem.isFoil → true
 ];
 
 /// Normalise `minecraft:foo` → `foo`.

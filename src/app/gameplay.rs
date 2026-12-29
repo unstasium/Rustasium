@@ -12998,6 +12998,24 @@ impl App {
             }
         }
 
+        // `DebugStickItem.canAttackBlock` : un clic gauche avec la baguette de
+        // débogage sélectionne la propriété suivante/précédente (action
+        // barre) et empêche toujours la casse du bloc (même sans permission).
+        if attack_just
+            && self.game_mode.can_interact()
+            && self.holding_debug_stick()
+        {
+            if let Some((bx, by, bz)) = self.targeted_block {
+                let world_arc = self.world.clone();
+                if let Ok(mut world) = world_arc.lock() {
+                    let backward = self.player.map(|p| p.sneaking).unwrap_or(false);
+                    self.debug_stick_interaction(&mut world, (bx, by, bz), false, backward);
+                }
+                self.mining_target = None;
+                self.mining_progress = 0.0;
+                return;
+            }
+        }
         // Aventure/spectateur : aucune casse possible (aucune progression).
         if !self.game_mode.can_break() {
             self.mining_target = None;
@@ -15724,6 +15742,119 @@ impl App {
         }
     }
 
+    /// Vrai si la baguette de débogage (`Items.DEBUG_STICK`) est tenue en
+    /// main principale.
+    fn holding_debug_stick(&self) -> bool {
+        let stack = self.inventory.selected_stack();
+        stack.item
+            && !stack.is_empty()
+            && crate::minecraft_data::item_name_by_id(stack.id as u32) == Some("debug_stick")
+    }
+
+    /// Message d'action bar de la baguette de débogage (`Player.sendSystemMessage(..., true)`).
+    fn debug_stick_message(&mut self, key: &str, fallback: &str, first: &str, second: &str) {
+        let template = crate::minecraft_data::lang(key);
+        let template = if template.is_empty() {
+            fallback.to_string()
+        } else {
+            template.to_string()
+        };
+        let text = template
+            .replacen("%s", first, 1)
+            .replacen("%s", second, 1);
+        self.title_display.set_actionbar(vec![
+            crate::command::components::TextSegment::plain(text),
+        ]);
+    }
+
+    /// `DebugStickItem.handleInteraction` (1.20.1).
+    ///
+    /// `cycle = true` : clic droit (`useOn`) → fait tourner la valeur de la
+    /// propriété sélectionnée (`cycleState`), écrit l'état avec les drapeaux
+    /// 18 (clients seuls, sans notification de voisinage : équivalent de
+    /// `World::set_state_world_no_update`). `cycle = false` : clic gauche
+    /// (`canAttackBlock`) → sélectionne la propriété suivante/précédente dans
+    /// `DebugProperty`, sans modifier le bloc.
+    ///
+    /// Permission : `Player.canUseGameMasterBlocks()` exige `instabuild` et la
+    /// permission 2 ; le moteur solo n'a pas de niveau de permission, le
+    /// créatif tient lieu de capacité game master (même règle que les blocs de
+    /// commande/jigsaw de ce module).
+    fn debug_stick_interaction(
+        &mut self,
+        world: &mut World,
+        pos: (i32, i32, i32),
+        cycle: bool,
+        backward: bool,
+    ) -> bool {
+        use crate::world::block::{block_of_state, block_properties, property, relative_block_property, cycle_state_property};
+        if !self.game_mode.is_creative_like() {
+            return false;
+        }
+        let (bx, by, bz) = pos;
+        let state = world.get_state_world(bx, by, bz);
+        let block = block_of_state(state);
+        let name = crate::minecraft_data::block_name(block);
+        let key = format!("minecraft:{name}");
+        let props = block_properties(block);
+        if props.is_empty() {
+            self.debug_stick_message(
+                "item.minecraft.debug_stick.empty",
+                "%s has no properties",
+                &key,
+                "",
+            );
+            return false;
+        }
+        if cycle {
+            let selected = self
+                .inventory
+                .held_meta()
+                .and_then(|m| m.debug_property(&key))
+                .map(str::to_string);
+            let prop = match selected {
+                Some(p) if props.iter().any(|d| d.name == p) => p,
+                _ => props[0].name.clone(),
+            };
+            let Some((new_state, new_value)) = cycle_state_property(state, &prop, backward) else {
+                return false;
+            };
+            if !world.set_state_world_no_update(bx, by, bz, new_state) {
+                return false;
+            }
+            self.request_remesh(bx, bz);
+            self.debug_stick_message(
+                "item.minecraft.debug_stick.update",
+                "\"%s\" to %s",
+                &prop,
+                &new_value,
+            );
+            true
+        } else {
+            let selected = self
+                .inventory
+                .held_meta()
+                .and_then(|m| m.debug_property(&key))
+                .map(str::to_string);
+            let Some(new_prop) = relative_block_property(block, selected.as_deref(), backward)
+            else {
+                return false;
+            };
+            let value = property(state, new_prop).unwrap_or("");
+            let slot = self.inventory.selected_slot();
+            let mut meta = self.inventory.held_meta().cloned().unwrap_or_default();
+            meta.set_debug_property(&key, new_prop);
+            self.inventory.set_meta(slot, Some(meta));
+            self.debug_stick_message(
+                "item.minecraft.debug_stick.select",
+                "selected \"%s\" (%s)",
+                new_prop,
+                value,
+            );
+            true
+        }
+    }
+
     /// Renvoie `true` si le clic est consommé (aucune pose de bloc).
     /// `powered` reste ignoré (pas de redstone) : un bloc alimenté ne se
     /// comporte pas différemment.
@@ -16320,6 +16451,12 @@ impl App {
             // `ItemStack.useOn` après le `use` du bloc (PASS) : houe, pelle,
             // hache et cisailles sur plante grimpante.
             return true;
+        } else if self.holding_debug_stick() {
+            // `DebugStickItem.useOn` (après le PASS du bloc) : cycle de la
+            // propriété sélectionnée, en arrière si accroupi
+            // (`isSecondaryUseActive`).
+            let backward = self.player.map(|p| p.sneaking).unwrap_or(false);
+            return self.debug_stick_interaction(world, (bx, by, bz), true, backward);
         } else {
             return false;
         }
@@ -33835,6 +33972,123 @@ mod tests {
             drop.meta.as_ref().and_then(|m| m.painting_variant.as_deref()),
             Some("pool")
         );
+    }
+
+    /// Baguette de débogage (`DebugStickItem`) : clic gauche sélectionne la
+    /// propriété (NBT `DebugProperty`), clic droit fait tourner sa valeur
+    /// (avant si accroupi), clic gauche n'endommage pas le bloc, créatif requis
+    /// (`canUseGameMasterBlocks`), bloc sans propriétés → message `empty`.
+    #[test]
+    fn baguette_de_debogage_selection_cycle_et_messages_vanilla() {
+        data();
+        use crate::world::block::{block_of_state, default_state, property};
+        use crate::world::chunk::{BLOCK_AIR, BLOCK_STONE};
+        let mut app = App::new();
+        app.audio = None;
+        app.game_mode = gamerules::GameMode::Creative;
+        app.player = Some(PlayerPhysics::new(Point3::new(2.5, 100.0, 3.5)));
+        let stairs = crate::minecraft_data::id_by_name("oak_stairs").unwrap();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(2, 100, 2, stairs);
+            w.set_block_world(3, 100, 2, BLOCK_STONE);
+            w.set_state_world(2, 101, 2, crate::world::block::default_state(BLOCK_AIR));
+        }
+        hold_clean(&mut app, "debug_stick", 1);
+        let slot = app.inventory.selected_slot();
+        let hit = hit_at((2, 100, 2), Face::Up, Point3::new(2.5, 101.0, 2.5));
+        let state = |app: &App| {
+            app.world.lock().unwrap().get_state_world(2, 100, 2)
+        };
+
+        // Clic droit sans `DebugProperty` : première propriété (`facing`),
+        // valeur suivante dans l'ordre Vanilla (north → south).
+        assert!(call_use_block(&mut app, &hit));
+        let s1 = state(&app);
+        assert_eq!(property(s1, "facing"), Some("south"));
+        assert_eq!(property(s1, "half"), Some("bottom"));
+        let ab = app.title_display.actionbar.as_ref().expect("action bar");
+        assert!(ab[0].text.contains("facing"), "message update : {}", ab[0].text);
+        assert!(ab[0].text.contains("south"), "message update : {}", ab[0].text);
+        assert!(
+            app.inventory.held_meta().and_then(|m| m.debug_property("oak_stairs")).is_none(),
+            "le cycle ne modifie pas DebugProperty"
+        );
+
+        // Accroupi : cycle inverse (south → north).
+        app.player.as_mut().unwrap().sneaking = true;
+        assert!(call_use_block(&mut app, &hit));
+        assert_eq!(property(state(&app), "facing"), Some("north"));
+        app.player.as_mut().unwrap().sneaking = false;
+
+        // Clic gauche : sélectionne `facing` (clair), sans modifier le bloc.
+        app.targeted_block = Some((2, 100, 2));
+        let before = state(&app);
+        app.update_mining_input(1.0 / 60.0, true);
+        assert_eq!(state(&app), before, "clic gauche ne change pas le bloc");
+        assert_eq!(
+            app.inventory.held_meta().and_then(|m| m.debug_property("oak_stairs")),
+            Some("facing")
+        );
+        let ab = app.title_display.actionbar.as_ref().expect("action bar");
+        assert!(ab[0].text.contains("facing"), "message select : {}", ab[0].text);
+        assert!(ab[0].text.contains("north"), "message select : {}", ab[0].text);
+
+        // Clic gauche suivant : `half` ; accroupi : précédent → `facing`.
+        app.update_mining_input(1.0 / 60.0, true);
+        assert_eq!(
+            app.inventory.held_meta().and_then(|m| m.debug_property("oak_stairs")),
+            Some("half")
+        );
+        app.player.as_mut().unwrap().sneaking = true;
+        app.update_mining_input(1.0 / 60.0, true);
+        assert_eq!(
+            app.inventory.held_meta().and_then(|m| m.debug_property("oak_stairs")),
+            Some("facing")
+        );
+        app.player.as_mut().unwrap().sneaking = false;
+        // Sélection suivante : `facing` → `half`.
+        app.update_mining_input(1.0 / 60.0, true);
+        assert_eq!(
+            app.inventory.held_meta().and_then(|m| m.debug_property("oak_stairs")),
+            Some("half")
+        );
+
+        // Clic droit avec `DebugProperty` : utilise la propriété sélectionnée
+        // (`half`, ordre top/bottom → bottom -> top).
+        assert!(call_use_block(&mut app, &hit));
+        assert_eq!(property(state(&app), "half"), Some("top"));
+        assert_eq!(property(state(&app), "facing"), Some("north"));
+        // Clic gauche suivant sélectionne `shape` (après `half`).
+        app.update_mining_input(1.0 / 60.0, true);
+        assert_eq!(
+            app.inventory.held_meta().and_then(|m| m.debug_property("oak_stairs")),
+            Some("shape")
+        );
+
+        // Survie : `canUseGameMasterBlocks` faux → aucun effet ni message.
+        app.inventory.set_meta(slot, None);
+        app.game_mode = gamerules::GameMode::Survival;
+        let blocked = state(&app);
+        assert!(!call_use_block(&mut app, &hit));
+        assert_eq!(state(&app), blocked);
+        app.update_mining_input(1.0 / 60.0, true);
+        assert_eq!(state(&app), blocked, "la baguette bloque aussi la casse");
+        assert!(app.inventory.held_meta().and_then(|m| m.debug_property("oak_stairs")).is_none());
+
+        // Bloc sans propriété (`stone`) en créatif : message `empty`, PASS.
+        app.game_mode = gamerules::GameMode::Creative;
+        hold_clean(&mut app, "debug_stick", 1);
+        let stone_hit = hit_at((3, 100, 2), Face::Up, Point3::new(3.5, 101.0, 2.5));
+        assert!(!call_use_block(&mut app, &stone_hit));
+        let ab = app.title_display.actionbar.as_ref().expect("action bar");
+        assert!(ab[0].text.contains("minecraft:stone"), "message empty : {}", ab[0].text);
+        assert_eq!(
+            block_of_state(app.world.lock().unwrap().get_state_world(3, 100, 2)),
+            BLOCK_STONE
+        );
+        let _ = default_state;
     }
 
 }

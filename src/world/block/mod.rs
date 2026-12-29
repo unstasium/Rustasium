@@ -90,8 +90,9 @@ use crate::world::tick::{chunk_key_of, Pos, TickPriority};
 use crate::world::world::{ChunkKey, World};
 
 pub use registry::{
-    block_of_state, default_state, install, is_air_state, is_door, is_installed, is_wooden_door,
-    property, state_count, state_name, state_properties, state_with, state_with_over,
+    block_of_state, block_properties, cycle_state_property, default_state, install, is_air_state,
+    is_door, is_installed, is_wooden_door, property, relative_block_property, state_count,
+    state_name, state_properties, state_with, state_with_over,
 };
 pub use state::{BlockStatesDef, PropertyKind, StatePropertyDef};
 

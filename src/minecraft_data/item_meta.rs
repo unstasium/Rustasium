@@ -791,6 +791,10 @@ pub struct ItemMeta {
     /// niveau 0..=14 (le niveau 15 par défaut n'écrit pas de tag, comme
     /// Vanilla). `None` = niveau par défaut du bloc (`15`).
     pub block_state_level: Option<u8>,
+    /// `DebugProperty` d'une baguette de débogage (`DebugStickItem`) :
+    /// couples `(identifiant de bloc avec namespace, propriété sélectionnée)`,
+    /// dans l'ordre d'insertion du compound NBT.
+    pub debug_properties: Vec<(String, String)>,
 }
 
 impl Eq for ItemMeta {}
@@ -843,6 +847,31 @@ impl ItemMeta {
             && self.lodestone_tracked.is_none()
             && self.painting_variant.is_none()
             && self.block_state_level.filter(|level| *level < 15).is_none()
+            && self.debug_properties.is_empty()
+    }
+
+    /// Propriété sélectionnée d'une baguette de débogage pour `block_key`
+    /// (nom court ou `minecraft:<nom>`, comme la clé `BuiltInRegistries.BLOCK`).
+    pub fn debug_property(&self, block_key: &str) -> Option<&str> {
+        let key = with_namespace(block_key);
+        self.debug_properties
+            .iter()
+            .find(|(b, _)| *b == key)
+            .map(|(_, p)| p.as_str())
+    }
+
+    /// Écrit la propriété sélectionnée de la baguette de débogage pour
+    /// `block_key` (`compoundtag.putString(s, s2)` dans
+    /// `DebugStickItem.handleInteraction`) ; la première entrée correspondante
+    /// est mise à jour, sinon une entrée est ajoutée en fin de liste.
+    pub fn set_debug_property(&mut self, block_key: &str, property_name: &str) {
+        let key = with_namespace(block_key);
+        if let Some((_, prop)) = self.debug_properties.iter_mut().find(|(b, _)| *b == key) {
+            *prop = property_name.to_string();
+        } else {
+            self.debug_properties
+                .push((key, property_name.to_string()));
+        }
     }
 
     /// `CompassItem.isLodestoneCompass` : `LodestoneDimension` ou
@@ -1786,6 +1815,23 @@ impl ItemMeta {
             state.set("level", Tag::String(level.to_string()));
             tag.set("BlockStateTag", state);
         }
+
+        // `DebugStickItem` : `DebugProperty` (compound bloc → propriété).
+        if self.debug_properties.is_empty() {
+            tag.remove("DebugProperty");
+        } else {
+            let entries = self
+                .debug_properties
+                .iter()
+                .map(|(block, prop)| {
+                    (
+                        with_namespace(block),
+                        Tag::String(prop.clone()),
+                    )
+                })
+                .collect();
+            tag.set("DebugProperty", Tag::Compound(entries));
+        }
     }
 
     /// Variante de [`ItemMeta::to_nbt`] qui part d'un compound existant et
@@ -2056,6 +2102,15 @@ impl ItemMeta {
                     .or_else(|| tag_i32(value).and_then(|v| u8::try_from(v).ok()))
             })
             .filter(|level| *level < 15);
+        if let Some(Tag::Compound(entries)) = tag.get("DebugProperty") {
+            for (block, value) in entries {
+                if let Some(prop) = value.as_str() {
+                    if !prop.is_empty() {
+                        meta.set_debug_property(block, prop);
+                    }
+                }
+            }
+        }
 
         // Livres : `pages` (`getList("pages", 8)`) ; les entrées non-texte
         // retombent sur une chaîne vide comme `ListTag.getString`.
@@ -3962,5 +4017,44 @@ mod tests {
         let cleared = empty.to_nbt_preserving(&book_tag);
         assert!(cleared.get("StoredEnchantments").is_none());
         assert!(cleared.get("Enchantments").is_none());
+    }
+
+    #[test]
+    fn debug_property_baguette_ecrite_lue_et_preservee() {
+        let mut meta = ItemMeta::new();
+        meta.set_debug_property("oak_stairs", "facing");
+        // Même clé (avec ou sans namespace) : mise à jour sans doublon.
+        meta.set_debug_property("minecraft:oak_stairs", "half");
+        assert_eq!(meta.debug_property("oak_stairs"), Some("half"));
+        assert_eq!(meta.debug_property("minecraft:oak_stairs"), Some("half"));
+        assert_eq!(meta.debug_properties.len(), 1);
+        meta.set_debug_property("minecraft:rail", "shape");
+
+        let tag = meta.to_nbt();
+        let debug = tag
+            .get("DebugProperty")
+            .and_then(Tag::as_compound)
+            .expect("DebugProperty compound");
+        assert_eq!(
+            debug
+                .iter()
+                .find(|(k, _)| k == "minecraft:oak_stairs")
+                .and_then(|(_, v)| v.as_str()),
+            Some("half")
+        );
+        assert_eq!(
+            debug
+                .iter()
+                .find(|(k, _)| k == "minecraft:rail")
+                .and_then(|(_, v)| v.as_str()),
+            Some("shape")
+        );
+        let back = ItemMeta::from_nbt(&tag);
+        assert_eq!(back, meta);
+
+        meta.debug_properties.clear();
+        assert!(meta.is_empty());
+        let cleared = meta.to_nbt_preserving(&tag);
+        assert!(cleared.get("DebugProperty").is_none());
     }
 }

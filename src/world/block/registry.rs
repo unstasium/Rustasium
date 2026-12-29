@@ -10,7 +10,7 @@
 // traité comme un ID de bloc et aucune fonction ne panique.
 use std::sync::OnceLock;
 
-use super::state::BlockStatesDef;
+use super::state::{BlockStatesDef, StatePropertyDef};
 
 /// Sentinelle « pas d'état » : les trous éventuels de la table retombent sur
 /// l'identité (état inconnu → traité comme bloc).
@@ -158,6 +158,81 @@ pub fn state_with(block_id: u16, props: &[(&str, &str)]) -> Option<u16> {
         indices[i] = def.properties[i].index_of(value)?;
     }
     Some(def.encode(&indices))
+}
+
+/// Définitions des propriétés d'un bloc, dans l'ordre de `blocks.json`
+/// (même ordre que les valeurs possibles de `Property.getPossibleValues` en
+/// 1.20.1 : `true`/`false`, énumérations et entiers croissants). Vide si le
+/// bloc est inconnu ou sans propriété.
+pub fn block_properties(block_id: u16) -> &'static [StatePropertyDef] {
+    REGISTRY
+        .get()
+        .and_then(|r| r.blocks_by_id.get(block_id as usize))
+        .and_then(|def| def.as_ref())
+        .map(|def| def.properties.as_slice())
+        .unwrap_or(&[])
+}
+
+/// `Util.findNextInIterable`/`findPreviousInIterable` sur les propriétés d'un
+/// bloc (`DebugStickItem.handleInteraction`, clic gauche) : `current` est la
+/// propriété sélectionnée dans le NBT `DebugProperty` (`None` si inconnue).
+/// Suivant d'une propriété inconnue → première ; précédent d'une propriété
+/// inconnue → dernière (comportement exact de `findPreviousInIterable`).
+pub fn relative_block_property(
+    block_id: u16,
+    current: Option<&str>,
+    backward: bool,
+) -> Option<&'static str> {
+    let props = block_properties(block_id);
+    if props.is_empty() {
+        return None;
+    }
+    let index = current.and_then(|name| props.iter().position(|p| p.name == name));
+    let next = match (index, backward) {
+        (None, false) => 0,
+        (None, true) => props.len() - 1,
+        (Some(i), false) => (i + 1) % props.len(),
+        (Some(i), true) => (i + props.len() - 1) % props.len(),
+    };
+    Some(props[next].name.as_str())
+}
+
+/// `BlockState.cycle` (`DebugStickItem.cycleState`) : fait tourner la
+/// propriété `name` de `state` vers la valeur suivante/précédente dans l'ordre
+/// de ses valeurs possibles. Renvoie `(nouvel état, nouvelle valeur textuelle)`.
+pub fn cycle_state_property(state: u16, name: &str, backward: bool) -> Option<(u16, String)> {
+    let block = block_of_state(state);
+    let reg = REGISTRY.get()?;
+    let def = reg.blocks_by_id.get(block as usize)?.as_ref()?;
+    let prop_index = def.properties.iter().position(|p| p.name == name)?;
+    let prop_count = def.properties.len();
+    if prop_count == 0 || prop_count > 16 {
+        // Repli hors borne (aucun bloc Vanilla n'a plus de 16 propriétés, mais
+        // on reste tolérant comme `state_with_over`).
+        let current = property(state, name)?;
+        let props = &def.properties[prop_index];
+        let n = props.num_values.max(1) as usize;
+        let mut idx = props.index_of(current)?;
+        idx = if backward { (idx + n - 1) % n } else { (idx + 1) % n };
+        let value = props.value_of(idx);
+        let next = state_with_over(state, &[(name, value.as_str())])?;
+        return Some((next, value));
+    }
+    let mut indices = [0usize; 16];
+    let clamped = state.clamp(def.min_state, def.max_state);
+    let mut data = (clamped - def.min_state) as u32;
+    for i in (0..prop_count).rev() {
+        let n = def.properties[i].num_values.max(1) as u32;
+        indices[i] = (data % n) as usize;
+        data /= n;
+    }
+    let prop = &def.properties[prop_index];
+    let n = prop.num_values.max(1) as usize;
+    let current = indices[prop_index].min(n - 1);
+    let next = if backward { (current + n - 1) % n } else { (current + 1) % n };
+    indices[prop_index] = next;
+    let new_state = def.encode(&indices[..prop_count]);
+    Some((new_state, prop.value_of(next)))
 }
 
 /// Valeur textuelle d'une propriété d'un état (`None` si absente).

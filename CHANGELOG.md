@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+### Gameplay/rendu : baguette de débogage (`DebugStickItem`)
+- **`world/block/registry.rs`** : nouveaux helpers fidèles `block_properties`,
+  `relative_block_property` (`Util.findNextInIterable`/`findPreviousInIterable`,
+  sélection de la première propriété suivante ou de la dernière précédente
+  quand aucune n'est choisie) et `cycle_state_property` (`BlockState.cycle` :
+  rotation de la valeur dans l'ordre `blocks.json`/`getPossibleValues`, booléen
+  `true`/`false`, énumérations et entiers croissants).
+- **`minecraft_data/item_meta.rs`** : `DebugProperty` (compound bloc →
+  propriété) porté par `ItemMeta::debug_properties` et
+  `debug_property`/`set_debug_property`, sérialisé/relu sans perte et préservé
+  par la meule ; `is_empty`/`to_nbt_preserving` cohérents.
+- **`app/gameplay.rs`** : `DebugStickItem.handleInteraction` porté —
+  clic gauche (`canAttackBlock`) sélectionne la propriété suivante/précédente
+  dans l'action bar (`item.minecraft.debug_stick.select`) et bloque toujours la
+  casse du bloc ; clic droit (`useOn`, après PASS du bloc) fait tourner la
+  propriété sélectionnée ou la première (`item.minecraft.debug_stick.update`),
+  en arrière si accroupi, écrit l'état sans notification de voisinage (drapeaux
+  18) et remaillle ; bloc sans propriétés → message `empty` ; capacité game
+  master approchée par le créatif (échelle solo sans niveau de permission,
+  même règle que les blocs de commande/jigsaw).
+- **`render/entity/glint.rs`** : `debug_stick` ajouté aux items toujours
+  refletés (`DebugStickItem.isFoil` = vrai).
+- **Tests** : `debug_property_baguette_ecrite_lue_et_preservee` (NBT,
+  normalisation de clé, retrait) et
+  `baguette_de_debogage_selection_cycle_et_messages_vanilla` (cycle avant/arrière,
+  sélection clic gauche, bloc non cassé, refus en survie, message `empty`) ;
+  suites `item_meta::tests` (37 verts), `block::registry::tests` (7 verts),
+  `render::entity::glint::tests` (6 verts).
+
 ### Gameplay/UI : interactions et montabilité des wagonnets fidèles
 - **`app/mobs.rs` / `app/gameplay.rs`** : `board_nearest_vehicle` ne monte plus
   que les wagonnets `Rideable` (les wagonnets coffre/entonnoir/fourneau/TNT/
