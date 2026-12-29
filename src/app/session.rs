@@ -516,6 +516,17 @@ impl App {
             }
         }
         statistics::load_world_saved(native_progress.and_then(|progress| progress.statistics.as_ref()));
+        // Barres de boss personnalisées (`level.json` natif ou
+        // `Data.CustomBossEvents` Java) : restaurées avant l'installation du
+        // monde ; les UUID Java sont remappés sur le joueur local.
+        {
+            let local_uuid = java_player.as_ref().and_then(|p| p.uuid);
+            let mut bars = crate::world::bossbar::CustomBossBars::new();
+            for saved_bar in &save.custom_bossbars {
+                bars.insert_restored(saved_bar.to_custom(local_uuid, &self.player_name));
+            }
+            world.custom_bossbars = bars;
+        }
         let world_arc = Arc::new(Mutex::new(world));
         let mesher = AsyncMesher::new(world_arc.clone());
         let decorator = crate::world::world::AsyncDecorator::new(world_arc.clone());
@@ -784,6 +795,19 @@ impl App {
             return false;
         }
         let mut to_world = loaded.world;
+        // Barres de boss personnalisées : état du monde (non propre à la
+        // dimension) restauré depuis la sauvegarde en cours.
+        {
+            let local_uuid = self
+                .java_player_source
+                .as_ref()
+                .and_then(|p| p.uuid);
+            let mut bars = crate::world::bossbar::CustomBossBars::new();
+            for saved_bar in &loaded.save.custom_bossbars {
+                bars.insert_restored(saved_bar.to_custom(local_uuid, &self.player_name));
+            }
+            to_world.custom_bossbars = bars;
+        }
 
         // 4. Portail d'arrivée : le plus proche, sinon créé
         // (`ServerPlayer.getExitPortal`). Sortie de l'End : le joueur
@@ -1192,6 +1216,22 @@ impl App {
                 save.spawn = Some(spawn);
                 changed = true;
             }
+            // Barres de boss personnalisées (`CustomBossEvents.save`) : état
+            // runtime sérialisé en JSON natif.
+            let bossbars: Vec<saves::SavedBossBar> = self
+                .world
+                .lock()
+                .map(|w| {
+                    w.custom_bossbars
+                        .iter()
+                        .map(saves::SavedBossBar::from_custom)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if save.custom_bossbars != bossbars {
+                save.custom_bossbars = bossbars;
+                changed = true;
+            }
             if changed {
                 let _ = saves::write(&save);
             }
@@ -1203,6 +1243,7 @@ impl App {
                 entry.weather = save.weather;
                 entry.weather_time = save.weather_time;
                 entry.spawn = save.spawn;
+                entry.custom_bossbars = save.custom_bossbars.clone();
             }
         }
         // État joueur et progression (`player.json` / `progress.json`) : monde
@@ -3056,6 +3097,58 @@ mod tests {
         assert_eq!(legacy.weather, 0);
         assert_eq!(legacy.weather_time, -1);
         assert!(legacy.spawn.is_none());
+        cleanup(&dir);
+    }
+
+    /// Barres de boss personnalisées : `save_world` les écrit dans
+    /// `level.json` et le chargement les restaure (style, valeurs, drapeaux,
+    /// destinataires) ; un monde Java les lit/écrit dans `CustomBossEvents`.
+    #[test]
+    fn save_world_persiste_les_bossbars_personnalisees() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut save = saves::WorldSave {
+            name: "SaveBoss".into(),
+            seed: 19,
+            world_type: saves::WORLD_TYPE_FLAT,
+            ..saves::WorldSave::default()
+        };
+        let dir = temp_world("saveboss", &mut save);
+        let mut app = test_app();
+        app.world_dir = Some(dir.clone());
+        app.world = Arc::new(Mutex::new(World::with_seed(19)));
+        {
+            let mut world = app.world.lock().unwrap();
+            assert!(world.custom_bossbars.create("demo:bar", "Monstre"));
+            let bar = world.custom_bossbars.get_mut("demo:bar").unwrap();
+            bar.set_value(7);
+            bar.set_max(10);
+            bar.set_color(crate::entity::boss::BossBarColor::Red);
+            bar.set_overlay(crate::entity::boss::BossBarOverlay::Notched6);
+            bar.set_darken_screen(true);
+            bar.add_player(&app.player_name);
+        }
+        app.save_world();
+        let raw = std::fs::read_to_string(saves::world_path(&dir).join("level.json")).unwrap();
+        let saved: saves::WorldSave = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved.custom_bossbars.len(), 1);
+        assert_eq!(saved.custom_bossbars[0].id, "demo:bar");
+        assert_eq!(saved.custom_bossbars[0].color, "red");
+        assert_eq!(saved.custom_bossbars[0].overlay, "notched_6");
+        assert_eq!(saved.custom_bossbars[0].value, 7);
+
+        let mut app2 = test_app();
+        app2.finish_world_load(load_world_blocking(saved, 1));
+        let world = app2.world.lock().unwrap();
+        let bar = world
+            .custom_bossbars
+            .get("demo:bar")
+            .expect("barre restaurée");
+        assert_eq!(bar.name, "Monstre");
+        assert_eq!(bar.value, 7);
+        assert_eq!(bar.max, 10);
+        assert!(bar.darken_screen);
+        assert!(bar.is_shown_to(&app2.player_name));
+        drop(world);
         cleanup(&dir);
     }
 

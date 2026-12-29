@@ -145,6 +145,83 @@ pub enum WorldFormat {
     Java,
 }
 
+/// Barre de boss personnalisée persistée (`CustomBossEvent.save`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedBossBar {
+    pub id: String,
+    pub name: String,
+    /// `BossBarColor.getName` (`white` par défaut).
+    pub color: String,
+    /// `BossBarOverlay.getName` (`progress` par défaut).
+    pub overlay: String,
+    pub value: i32,
+    pub max: i32,
+    pub visible: bool,
+    /// Destinataires : pseudos (JSON natif) ou UUID texte canoniques (import
+    /// Java, remappés sur le joueur local au chargement).
+    pub players: Vec<String>,
+    pub darken_screen: bool,
+    pub play_boss_music: bool,
+    pub create_world_fog: bool,
+}
+
+impl SavedBossBar {
+    /// Capture depuis le registre runtime (`CustomBossBar`).
+    pub fn from_custom(bar: &crate::world::bossbar::CustomBossBar) -> Self {
+        Self {
+            id: bar.id.clone(),
+            name: bar.name.clone(),
+            color: bar.color.name().to_string(),
+            overlay: bar.overlay.name().to_string(),
+            value: bar.value,
+            max: bar.max,
+            visible: bar.visible,
+            players: bar.player_names(),
+            darken_screen: bar.darken_screen,
+            play_boss_music: bar.play_boss_music,
+            create_world_fog: bar.create_world_fog,
+        }
+    }
+
+    /// Reconstruit une `CustomBossBar` ; `local_uuid`/`player_name` remappent
+    /// l'UUID Java du joueur local vers son pseudo (les UUID distants sont
+    /// ignorés, écart documenté). Les noms qui ne sont pas des UUID (sauvegarde
+    /// native) sont conservés tels quels.
+    pub fn to_custom(&self, local_uuid: Option<[i32; 4]>, player_name: &str) -> crate::world::bossbar::CustomBossBar {
+        use crate::entity::boss::{BossBarColor, BossBarOverlay};
+        use crate::world::bossbar::{parse_uuid_string, CustomBossBar};
+        let mut bar = CustomBossBar::new(self.id.clone(), self.name.clone());
+        bar.color = BossBarColor::by_name(&self.color);
+        bar.overlay = BossBarOverlay::by_name(&self.overlay);
+        bar.max = self.max;
+        bar.set_value(self.value);
+        bar.visible = self.visible;
+        bar.darken_screen = self.darken_screen;
+        bar.play_boss_music = self.play_boss_music;
+        bar.create_world_fog = self.create_world_fog;
+        for player in &self.players {
+            if let Some(uuid) = parse_uuid_string(player) {
+                if Some(uuid) == local_uuid {
+                    bar.players.insert(player_name.to_string());
+                }
+            } else {
+                bar.players.insert(player.clone());
+            }
+        }
+        bar
+    }
+}
+
+/// Relit `Data.CustomBossEvents` (`CustomBossEvents.load`) en barres
+/// persistées.
+pub fn saved_bossbars_from_nbt(tag: &Tag) -> Vec<SavedBossBar> {
+    crate::world::bossbar::CustomBossBars::from_anvil_tag(tag)
+        .iter()
+        .map(SavedBossBar::from_custom)
+        .collect()
+}
+
 /// Un monde sauvegardé (`level.json` ou `level.dat`).
 ///
 /// Les champs ajoutés après coup ont des **défauts Vanilla** (`serde(default)`),
@@ -218,6 +295,11 @@ pub struct WorldSave {
     /// spawn calculé à la génération.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn: Option<[f32; 3]>,
+    /// Barres de boss personnalisées (`CustomBossEvents` de `level.dat`,
+    /// persistées en JSON natif ; `skip_serializing_if` vide garde les anciens
+    /// `level.json` inchangés).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_bossbars: Vec<SavedBossBar>,
     /// Format d'origine (défaut `Native` : anciens `level.json` lisibles).
     #[serde(default)]
     pub format: WorldFormat,
@@ -269,6 +351,7 @@ impl Default for WorldSave {
             weather: 0,
             weather_time: -1,
             spawn: None,
+            custom_bossbars: Vec::new(),
             format: WorldFormat::Native,
             data_version: 0,
             path: PathBuf::new(),
@@ -646,6 +729,10 @@ fn parse_java_save(path: &Path, dir: &str) -> Option<WorldSave> {
         weather,
         weather_time,
         spawn,
+        custom_bossbars: data
+            .get("CustomBossEvents")
+            .map(saved_bossbars_from_nbt)
+            .unwrap_or_default(),
         format: WorldFormat::Java,
         data_version,
         path: path.to_path_buf(),
@@ -907,6 +994,7 @@ pub fn create_from(c: &WorldCreation) -> Option<WorldSave> {
         weather: 0,
         weather_time: -1,
         spawn: None,
+        custom_bossbars: Vec::new(),
         format: WorldFormat::Native,
         data_version: 0,
         path,
@@ -8215,6 +8303,47 @@ mod tests {
         let old_back = old.to_minecart().unwrap();
         assert_eq!(old_back.push_x, 0.0);
         assert_eq!(old_back.fuel, 0);
+    }
+
+    /// Barres de boss personnalisées : JSON `level.json` rétrocompatible et
+    /// restructuration avec remappage de l'UUID Java du joueur local.
+    #[test]
+    fn saved_bossbars_json_et_remap_uuid_local() {
+        use crate::world::bossbar::CustomBossBar;
+        use crate::world::bossbar::parse_uuid_string;
+        let mut bar = CustomBossBar::new("demo:bar", "Monstre");
+        bar.set_value(3);
+        bar.set_max(10);
+        bar.set_darken_screen(true);
+        bar.add_player("Player");
+        let saved = SavedBossBar::from_custom(&bar);
+        let mut save = WorldSave::default();
+        save.custom_bossbars = vec![saved.clone()];
+        let json = serde_json::to_string(&save).unwrap();
+        let parsed: WorldSave = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.custom_bossbars, vec![saved.clone()]);
+        // Ancien JSON sans champ : liste vide.
+        let old: WorldSave =
+            serde_json::from_str(r#"{"name":"Old","seed":1,"game_mode":0}"#).unwrap();
+        assert!(old.custom_bossbars.is_empty());
+
+        let local_uuid = [1, 2, 3, 4];
+        let uuid_text = crate::world::bossbar::uuid_to_string(local_uuid);
+        let mut java_saved = saved.clone();
+        java_saved.players = vec![uuid_text.clone(), "00000000-0000-0000-0000-000000000000".into()];
+        let back = java_saved.to_custom(Some(local_uuid), "Player");
+        assert!(back.players.contains("Player"), "UUID local remappé");
+        assert_eq!(back.players.len(), 1, "UUID distant ignoré");
+        assert_eq!(back.value, 3);
+        assert_eq!(back.max, 10);
+        assert!(back.darken_screen);
+        // UUID non local : aucun destinataire.
+        let other = java_saved.to_custom(Some([9, 9, 9, 9]), "Player");
+        assert!(other.players.is_empty());
+        // Noms natifs conservés.
+        let native = saved.to_custom(None, "Player");
+        assert!(native.players.contains("Player"));
+        let _ = parse_uuid_string(&uuid_text);
     }
 
     /// Wagonnet natif : `CustomName` persisté.

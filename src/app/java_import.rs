@@ -1594,6 +1594,20 @@ impl App {
                     self.spawn_pos.z.floor() as i32,
                 )
             });
+        // `Data.CustomBossEvents` (`CustomBossEvents.save`) : barres
+        // personnalisées du monde ; le joueur local est converti en UUID Java
+        // quand sa source playerdata en fournit un.
+        let local_uuid = self.java_player_source.as_ref().and_then(|p| p.uuid);
+        let local_name = self.player_name.clone();
+        let custom_boss_events = self.world.lock().ok().map(|world| {
+            world.custom_bossbars.write_anvil_tag(|player| {
+                if player == local_name {
+                    local_uuid
+                } else {
+                    crate::world::bossbar::parse_uuid_string(player)
+                }
+            })
+        });
         mc_anvil::level_edit::LevelEdit {
             // L'horloge moteur ne distingue pas temps de jeu et heure du jour.
             time: Some(self.world_time),
@@ -1614,6 +1628,7 @@ impl App {
                     .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
                     .unwrap_or(0),
             ),
+            custom_boss_events,
         }
     }
 
@@ -9414,6 +9429,63 @@ mod tests {
         );
         block_entity::forget(engine_pos);
         crate::container::clear_all_block_entity_meta();
+    }
+
+
+    /// `java_level_edit` exporte les barres de boss personnalisées dans
+    /// `Data.CustomBossEvents` ; le UUID Java du joueur local est mappé pour
+    /// ses destinataires, sans inventer d'UUID pour les pseudos inconnus.
+    #[test]
+    fn java_level_edit_exporte_les_custom_boss_events() {
+        let mut app = App::new();
+        app.audio = None;
+        app.player_name = "Steve".into();
+        let uuid = [10, 20, 30, 40];
+        app.java_player_source = Some(crate::world::java_player::JavaPlayerState {
+            uuid: Some(uuid),
+            pos: cgmath::Point3::new(0.0, 64.0, 0.0),
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 20.0,
+            food: 20,
+            selected_slot: 0,
+            saturation: 5.0,
+            exhaustion: 0.0,
+            xp_level: 0,
+            xp_progress: 0.0,
+            xp_total: 0,
+            inventory: Vec::new(),
+            ender_items: Vec::new(),
+            effects: Vec::new(),
+            raw: Tag::Compound(Vec::new()),
+        });
+        {
+            let mut world = app.world.lock().unwrap();
+            assert!(world.custom_bossbars.create("demo:bar", "Monstre"));
+            let bar = world.custom_bossbars.get_mut("demo:bar").unwrap();
+            bar.set_value(5);
+            bar.set_max(20);
+            bar.add_player("Steve");
+            bar.add_player("Alex");
+        }
+        let edit = app.java_level_edit();
+        let tag = edit.custom_boss_events.as_ref().expect("CustomBossEvents");
+        let entry = tag.get("demo:bar").expect("barre exportée");
+        assert_eq!(entry.get("Max"), Some(&Tag::Int(20)));
+        assert_eq!(entry.get("Value"), Some(&Tag::Int(5)));
+        let players = entry.get("Players").and_then(Tag::as_list).unwrap();
+        assert_eq!(players, &[Tag::IntArray(uuid.to_vec())], "Alex sans UUID ignoré");
+        // Application au level.dat via `patch_level`.
+        let mut root = Tag::Compound(vec![(
+            "Data".to_string(),
+            Tag::Compound(vec![("DataVersion".to_string(), Tag::Int(3465))]),
+        )]);
+        assert!(mc_anvil::level_edit::patch_level(&mut root, &edit));
+        assert!(root
+            .get("Data")
+            .and_then(|d| d.get("CustomBossEvents"))
+            .and_then(|t| t.get("demo:bar"))
+            .is_some());
     }
 
 }

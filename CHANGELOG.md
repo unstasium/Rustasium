@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Gameplay / bossbars : persistance des barres personnalisées et `CustomBossEvents` Java
+- **`world/bossbar.rs`** : portage de `CustomBossEvent.save`/`load` et
+  `CustomBossEvents.save`/`load` :
+  - `CustomBossBar` porte les drapeaux Vanilla `darken_screen`,
+    `play_boss_music` et `create_world_fog` (défauts `false`, exposés dans
+    `BossBarState`/HUD) ;
+  - `CustomBossBars::write_anvil_tag` / `from_anvil_tag` sérialisent et relisent
+    le compound `Data.CustomBossEvents` (`Name`, `Visible`, `Value`, `Max`,
+    `Color`, `Overlay`, `DarkenScreen`, `PlayBossMusic`, `CreateWorldFog`,
+    `Players` en UUID `IntArray`) ; helpers `uuid_to_string` /
+    `parse_uuid_string` (format canonique `8-4-4-4-12`).
+- **Persistance** :
+  - `level.json` natif : nouveau champ rétrocompatible `custom_bossbars`
+    (`SavedBossBar`, absent = liste vide) ; `App::save_world` capture l'état du
+    `World` et `finish_world_load`/`finish_portal_load` le restaurent (les
+    portails inter-dimensions conservent les barres) ;
+  - monde Java : `saves::parse_java_save` lit `Data.CustomBossEvents` (affiché
+    et restauré au chargement) ; le chargement remappe l'UUID Java du joueur
+    local vers son pseudo et ignore les UUID distants (écart documenté) ;
+  - export Java : `java_level_edit` écrit `Data.CustomBossEvents` via
+    `bossbar::write_anvil_tag` (UUID du joueur local depuis
+    `java_player_source`, UUID déjà présents conservés) ; `mc-anvil` gagne le
+    champ `LevelEdit::custom_boss_events` (`patch_level` écrit le compound).
+- **Écarts documentés** : destinataires limités au joueur local (pas de liste
+  de joueurs distants) ; les pseudos sans UUID Java connu ne sont pas exportés
+  dans `Players` ; aucune commande `/bossbar` pour les drapeaux
+  `DarkenScreen`/`PlayBossMusic`/`CreateWorldFog` (non exposés par Vanilla).
+- **Tests** : `persistance_nbt_custom_boss_events_et_uuid`,
+  `saved_bossbars_json_et_remap_uuid_local`,
+  `save_world_persiste_les_bossbars_personnalisees`,
+  `java_level_edit_exporte_les_custom_boss_events` ; `mc-anvil` (44 + 9 + 1)
+  et filtres `bossbar` (10) verts.
+
 ### Gameplay / véhicules : wagonnets générateur et bloc de commande
 - **`world/vehicle.rs`** : portage de `MinecartSpawner` et
   `MinecartCommandBlock` (Minecraft Java 1.20.1) :

@@ -47,6 +47,9 @@ pub struct LevelEdit {
     pub game_rules: BTreeMap<String, String>,
     /// `Data.LastPlayed` (millisecondes epoch).
     pub last_played: Option<i64>,
+    /// `Data.CustomBossEvents` : compound brut `{ "<id>": { ... } }` écrit tel
+    /// quel (l'application construit le format `CustomBossEvents.save`).
+    pub custom_boss_events: Option<Tag>,
 }
 
 /// Applique `edit` à la racine d'un `level.dat` (compound contenant `Data`).
@@ -95,6 +98,9 @@ pub fn patch_level(root: &mut Tag, edit: &LevelEdit) -> bool {
     }
     if let Some(last_played) = edit.last_played {
         data.set("LastPlayed", Tag::Long(last_played));
+    }
+    if let Some(events) = &edit.custom_boss_events {
+        data.set("CustomBossEvents", events.clone());
     }
 
     // Fusion des règles : on conserve celles déjà présentes et on ne remplace
@@ -213,6 +219,7 @@ mod tests {
             spawn: Some((10, 70, -20)),
             game_rules,
             last_played: Some(1_700_000_000_000),
+            ..LevelEdit::default()
         };
 
         assert!(patch_level(&mut root, &edit));
