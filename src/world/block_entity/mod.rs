@@ -702,6 +702,38 @@ impl BlockEntity {
         }
     }
 
+    /// Vide tous les slots et retourne les piles avec leurs métadonnées
+    /// latérales (`container::take_block_entity_meta(pos)`), pour la casse et
+    /// les explosions (`Block.popResource` conserve le NBT des piles).
+    pub fn drain_with_meta(&mut self, pos: Pos) -> Vec<(ItemStack, Option<ItemMeta>)> {
+        let mut metas = crate::container::take_block_entity_meta(pos).unwrap_or_default();
+        match self {
+            BlockEntity::Chest(c) => {
+                let n = c.slot_count();
+                drain_slots_with_meta(&mut c.slots[..n], &mut metas)
+            }
+            BlockEntity::Hopper(h) => drain_slots_with_meta(&mut h.slots, &mut metas),
+            BlockEntity::Furnace(f) => drain_slots_with_meta(&mut f.slots, &mut metas),
+            BlockEntity::Barrel(b) => drain_slots_with_meta(&mut b.slots, &mut metas),
+            BlockEntity::Dispenser(d) => drain_slots_with_meta(&mut d.slots, &mut metas),
+            BlockEntity::ShulkerBox(s) => drain_slots_with_meta(&mut s.slots, &mut metas),
+            BlockEntity::ChiseledBookShelf(s) => drain_slots_with_meta(&mut s.slots, &mut metas),
+            BlockEntity::Campfire(c) => c.drain().into_iter().map(|s| (s, None)).collect(),
+            BlockEntity::Lectern(l) => {
+                let meta = l.meta.take();
+                if l.book.is_empty() {
+                    l.clear();
+                    Vec::new()
+                } else {
+                    let book = std::mem::replace(&mut l.book, ItemStack::EMPTY);
+                    l.page = 0;
+                    vec![(book, meta)]
+                }
+            }
+            _ => self.drain().into_iter().map(|s| (s, None)).collect(),
+        }
+    }
+
     /// Sérialise l'état (`block_entities.json`).
     pub fn to_saved(&self, pos: Pos) -> SavedBlockEntity {
         let mut data: HashMap<String, i64> = HashMap::new();
@@ -1254,6 +1286,23 @@ fn apply_saved_slots(slots: &mut [ItemStack], saved: &[Option<SavedStack>]) {
             _ => ItemStack::EMPTY,
         };
     }
+}
+
+/// Vide une tranche de slots en associant chaque pile à ses métadonnées
+/// latérales (`metas` de même longueur, vidée au passage).
+fn drain_slots_with_meta(
+    slots: &mut [ItemStack],
+    metas: &mut Vec<Option<ItemMeta>>,
+) -> Vec<(ItemStack, Option<ItemMeta>)> {
+    let mut out = Vec::new();
+    for (i, slot) in slots.iter_mut().enumerate() {
+        if !slot.is_empty() {
+            let meta = metas.get_mut(i).and_then(|m| m.take());
+            out.push((*slot, meta));
+            *slot = ItemStack::EMPTY;
+        }
+    }
+    out
 }
 
 /// Vide une tranche de slots et retourne les piles non vides.
@@ -2615,7 +2664,7 @@ pub fn store_chest(pos: Pos, partner: Option<Pos>, state: ChestState) {
 /// Vanilla : chaque `ChestBlockEntity` porte ses propres 27 slots ; casser une
 /// moitié laisse l'autre intacte. Le moteur stocke l'état fusionné de 54 slots
 /// à la clé canonique, d'où cette séparation explicite ici.
-fn drop_chest_pair(pos: Pos, partner: Pos, rng: &mut u32) -> Option<Vec<ItemStack>> {
+fn drop_chest_pair(pos: Pos, partner: Pos, rng: &mut u32) -> Option<Vec<(ItemStack, Option<ItemMeta>)>> {
     let canonical = chest::canonical_pos(pos, Some(partner));
     let mut found: Vec<(Pos, ChestState)> = Vec::new();
     if let Ok(mut map) = registry().lock() {
@@ -2641,13 +2690,14 @@ fn drop_chest_pair(pos: Pos, partner: Pos, rng: &mut u32) -> Option<Vec<ItemStac
     } else {
         (CHEST_SLOTS, 0)
     };
+    let metas = combine_chest_meta(canonical, &found);
     let mut dropped = Vec::new();
-    for slot in &combined.slots[drop_start..drop_start + CHEST_SLOTS] {
+    for i in 0..CHEST_SLOTS {
+        let slot = &combined.slots[drop_start + i];
         if !slot.is_empty() {
-            dropped.push(*slot);
+            dropped.push((*slot, metas[drop_start + i].clone()));
         }
     }
-    let metas = combine_chest_meta(canonical, &found);
     for (key, _) in &found {
         clear_item_meta(*key);
     }
@@ -2681,6 +2731,19 @@ fn drop_chest_pair(pos: Pos, partner: Pos, rng: &mut u32) -> Option<Vec<ItemStac
 /// `ChestBlock.playerDestroy` → `unpackLootTable`. Un **tonneau** de structure
 /// (même carte d'attente) suit le même chemin.
 pub fn drop_at(pos: Pos, partner: Option<Pos>, rng: &mut u32) -> Vec<ItemStack> {
+    drop_at_with_meta(pos, partner, rng)
+        .into_iter()
+        .map(|(stack, _)| stack)
+        .collect()
+}
+
+/// Variante de [`drop_at`] conservant les métadonnées NBT de chaque pile
+/// (`ItemMeta` : enchantements, noms, potions, ragoût, instrument…).
+pub fn drop_at_with_meta(
+    pos: Pos,
+    partner: Option<Pos>,
+    rng: &mut u32,
+) -> Vec<(ItemStack, Option<ItemMeta>)> {
     // Le bloc cassé perd son verrou (une moitié survivante de double coffre
     // garde le sien, libéré par son propre `pos`).
     clear_lock_code(pos);
@@ -2689,7 +2752,7 @@ pub fn drop_at(pos: Pos, partner: Option<Pos>, rng: &mut u32) -> Vec<ItemStack> 
     // dans les branches coffre ci-dessous.
     let mut brewing_drops = Vec::new();
     if let Some(mut state) = crate::container::brewing::take_state(pos) {
-        brewing_drops = state.drain_with_meta().into_iter().map(|(s, _)| s).collect();
+        brewing_drops = state.drain_with_meta();
     }
     if let Some(partner) = partner {
         if let Some(dropped) = drop_chest_pair(pos, partner, rng) {
@@ -2701,46 +2764,51 @@ pub fn drop_at(pos: Pos, partner: Option<Pos>, rng: &mut u32) -> Vec<ItemStack> 
         clear_item_meta(partner);
         let mut state = ChestState::single();
         state.loot_table = take_pending_loot(pos, Some(partner));
-        state.unpack_loot(rng);
-        return state.drain();
+        state.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
+        let mut metas = crate::container::take_block_entity_meta(pos).unwrap_or_default();
+        let mut dropped = drain_slots_with_meta(&mut state.slots, &mut metas);
+        crate::container::clear_block_entity_meta(pos);
+        dropped.append(&mut brewing_drops);
+        return dropped;
     }
     let removed = registry().lock().ok().and_then(|mut map| map.remove(pos));
     if let Some(mut be) = removed {
-        {
-            clear_item_meta(pos);
-            if let BlockEntity::Chest(c) = &mut be {
-                if c.loot_table.is_none() {
-                    c.loot_table = take_pending_loot(pos, None);
-                }
-                c.unpack_loot(rng);
+        // Les métadonnées existantes restent dans la table latérale : la
+        // table de butin éventuelle les complète via `unpack_loot_..._at`,
+        // puis `drain_with_meta` les associe aux piles.
+        if let BlockEntity::Chest(c) = &mut be {
+            if c.loot_table.is_none() {
+                c.loot_table = take_pending_loot(pos, None);
             }
-            if let BlockEntity::Barrel(b) = &mut be {
-                if b.loot_table.is_none() {
-                    b.loot_table = take_pending_loot(pos, None);
-                }
-                b.unpack_loot(rng);
-            }
-            if let BlockEntity::Dispenser(d) = &mut be {
-                // Consomme toujours l'attente de structure pour éviter qu'une
-                // table déjà portée par l'état ne laisse un doublon réutilisable.
-                let pending = take_pending_loot(pos, None);
-                if d.loot_table.is_none() {
-                    d.loot_table = pending;
-                }
-                d.unpack_loot(rng);
-            }
-            if let BlockEntity::ShulkerBox(s) = &mut be {
-                if s.loot_table.is_none() {
-                    s.loot_table = take_pending_loot(pos, None);
-                }
-                s.unpack_loot(rng);
-            }
-            // `be.drain()` inclut les items cuits en attente d'un feu de camp
-            // (`CampfireState::drain`).
-            let mut dropped = be.drain();
-            dropped.append(&mut brewing_drops);
-            return dropped;
+            c.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
         }
+        if let BlockEntity::Barrel(b) = &mut be {
+            if b.loot_table.is_none() {
+                b.loot_table = take_pending_loot(pos, None);
+            }
+            b.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
+        }
+        if let BlockEntity::Dispenser(d) = &mut be {
+            // Consomme toujours l'attente de structure pour éviter qu'une
+            // table déjà portée par l'état ne laisse un doublon réutilisable.
+            let pending = take_pending_loot(pos, None);
+            if d.loot_table.is_none() {
+                d.loot_table = pending;
+            }
+            d.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
+        }
+        if let BlockEntity::ShulkerBox(s) = &mut be {
+            if s.loot_table.is_none() {
+                s.loot_table = take_pending_loot(pos, None);
+            }
+            s.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
+        }
+        // `drain_with_meta` inclut les items cuits en attente d'un feu de camp
+        // (`CampfireState.drain`).
+        let mut dropped = be.drain_with_meta(pos);
+        clear_item_meta(pos);
+        dropped.append(&mut brewing_drops);
+        return dropped;
     }
     // Coffre (ou tonneau) de structure **jamais ouvert** (aucun état au
     // registre) : la table en attente est tirée maintenant, puis le contenu est
@@ -2749,8 +2817,10 @@ pub fn drop_at(pos: Pos, partner: Option<Pos>, rng: &mut u32) -> Vec<ItemStack> 
     clear_item_meta(pos);
     let mut state = ChestState::single();
     state.loot_table = take_pending_loot(pos, None);
-    state.unpack_loot(rng);
-    let mut dropped = state.drain();
+    state.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
+    let mut metas = crate::container::take_block_entity_meta(pos).unwrap_or_default();
+    let mut dropped = drain_slots_with_meta(&mut state.slots, &mut metas);
+    crate::container::clear_block_entity_meta(pos);
     dropped.append(&mut brewing_drops);
     dropped
 }
@@ -3363,6 +3433,64 @@ mod tests {
         assert_eq!(back.slots, snapshot.slots);
         assert!(!back.unpack_loot(&mut rng), "aucun second tirage");
         forget(pos);
+    }
+
+    /// Les métadonnées de butin (`set_name`, potions, enchantements…) sont
+    /// écrites dans la table latérale du coffre à l'ouverture et rendues avec
+    /// les piles à la casse (`drop_at_with_meta`) ; les métadonnées déjà
+    /// présentes d'un coffre normal survivent aussi à la casse.
+    #[test]
+    fn butin_et_casse_conservent_les_metadonnees_des_piles() {
+        data();
+        let pos = (912, 64, 912);
+        let index =
+            crate::minecraft_data::loot::index_of("chests/shipwreck_map").expect("table");
+        let mut state = ChestState::single();
+        state.loot_table = Some(index);
+        let mut rng = 0x5A5Au32;
+        assert!(state.unpack_loot_with_luck_at(Some(pos), 0.0, &mut rng));
+        let metas = crate::container::block_entity_meta_at(pos).expect("métas de butin");
+        assert_eq!(metas.len(), state.slots.len());
+        let slot = (0..state.slots.len())
+            .find(|&i| metas.get(i).and_then(|m| m.as_ref()).is_some())
+            .expect("une pile à métadonnées");
+        let expected = metas[slot]
+            .as_ref()
+            .and_then(|m| m.custom_name.clone())
+            .expect("nom de la carte");
+        assert!(!expected.is_empty());
+        store_chest(pos, None, state);
+        let drops = drop_at_with_meta(pos, None, &mut rng);
+        assert!(!drops.is_empty());
+        assert!(
+            drops.iter().any(|(_, meta)| meta
+                .as_ref()
+                .and_then(|m| m.custom_name.as_deref())
+                == Some(expected.as_str())),
+            "nom conservé dans le drop"
+        );
+        forget(pos);
+        clear_item_meta(pos);
+
+        // Coffre ordinaire : une pile nommée garde son nom à la casse.
+        let pos2 = (913, 64, 912);
+        let mut chest = ChestState::single();
+        chest.slots[0] = ItemStack::new(BLOCK_STONE, 3);
+        let mut metas = vec![None; chest.slots.len()];
+        metas[0] = Some(ItemMeta {
+            custom_name: Some("Caillou".to_string()),
+            ..Default::default()
+        });
+        crate::container::store_block_entity_meta(pos2, metas);
+        store_chest(pos2, None, chest);
+        let drops = drop_at_with_meta(pos2, None, &mut rng);
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].0, ItemStack::new(BLOCK_STONE, 3));
+        assert_eq!(
+            drops[0].1.as_ref().and_then(|m| m.custom_name.as_deref()),
+            Some("Caillou")
+        );
+        forget(pos2);
     }
 
     /// Coffre de structure **jamais ouvert** puis cassé : `drop_at` tire la

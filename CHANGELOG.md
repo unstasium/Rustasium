@@ -1,5 +1,43 @@
 ## [Unreleased]
 
+### Gameplay / butin : fonctions Vanilla complètes et métadonnées des conteneurs
+- **`minecraft_data/loot.rs`** :
+  - conditions portées par les **fonctions** (`LootItemConditionalFunction`,
+    `conditions` du JSON) évaluées avant exécution : `set_count` de bougie
+    selon `candles`, verrue du Nether à maturité (`age == 3`), `furnace_smelt`
+    conditionné par `entity_properties flags.is_on_fire` (nouveau contexte
+    `LootContext::with_entity_on_fire`, permissif si absent) ;
+  - nouvelles fonctions : `limit_count` (`IntRange` min/max/plafond, melon ≤ 9
+    et glowstone ≤ 4 même avec Fortune III), `set_name` (composant texte résolu
+    dans la langue active), `furnace_smelt` (recette `smelting` 1.20.1,
+    `copyWithCount`), `set_stew_effect` (effet tiré + durée × 20 sauf instantané),
+    `set_instrument` (`#minecraft:regular_goat_horns`/`screaming_goat_horns`/
+    `goat_horns`) ;
+  - nouvelle fonction publique `fill_slots_drops` : répartit `LootDrop` dans les
+    slots en conservant `ItemMeta` (pas de fusion d'une pile à métadonnées).
+  - **Écarts documentés** : `set_nbt`, `copy_name`, `copy_nbt`, `copy_state`,
+    `set_contents`, `exploration_map`, `set_attributes`, `set_banner_pattern`,
+    `set_enchantments`, `set_lore`, `set_container_loot_table` restent ignorés.
+- **Conteneurs** (`world/block_entity/{chest,barrel,shulker_box,dispenser}.rs`,
+  `world/block_entity/{mod,explosion}.rs`, `app/containers.rs`) :
+  - `unpack_loot_with_luck_at(Some(pos), …)` tire les tables avec
+    `with_meta_functions()` et écrit les `ItemMeta` (enchantements, nom,
+    potion, ragoût, instrument, fumage…) dans la table latérale du block
+    entity ; utilisé par l'ouverture des coffres (clé canonique), tonneaux,
+    boîtes de shulker, distributeurs/goutteurs, explosions, casse et
+    `take_shulker_box_drop_meta` ;
+  - `BlockEntity::drain_with_meta` / `drop_at_with_meta` : la casse et les
+    explosions conservent les métadonnées NBT des piles de tous les conteneurs
+    (y compris les fioles d'alambic et le livre d'un bureau de lecture) ; les
+    slots masqués d'un coffre simple ne tombent toujours pas ; `drop_at` reste
+    le wrapper historique `Vec<ItemStack>`.
+- **Tests** : 6 nouveaux tests `minecraft_data::loot::tests` (conditions de
+  fonction bougie/verrue, `limit_count`, `set_name`, `set_stew_effect`,
+  `set_instrument`, `furnace_smelt`), test
+  `world::block_entity::tests::butin_et_casse_conservent_les_metadonnees_des_piles` ;
+  suites `loot` (21), `app::containers::tests` (102), `world::block_entity::`
+  (350 + 5 ignorés) et `cargo check` verts.
+
 ### Moteur pathfinding : `FlyNodeEvaluator` 3D et `FlyingPathNavigation` complète
 - **`entity/pathfinding.rs`** : portage de `FlyNodeEvaluator`, `BlockPathTypes`
   et du `PathFinder` volant (Minecraft 1.20.1) :

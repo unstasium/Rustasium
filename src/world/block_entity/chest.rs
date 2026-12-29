@@ -32,6 +32,7 @@
 //     (moitié gauche silencieuse).
 
 use crate::inventory::ItemStack;
+use super::Pos;
 
 /// `ChestLidController` (1.20.1) : lissage du couvercle entre l'état fermé
 /// (`0.0`) et ouvert (`1.0`), à raison de `0.1F` par tick, avec conservation de
@@ -343,15 +344,32 @@ impl ChestState {
     /// Variante avec la chance du joueur (`RandomizableContainerBlockEntity.
     /// unpackLootTable` : `withLuck(player.getLuck())`).
     pub fn unpack_loot_with_luck(&mut self, luck: f32, rng: &mut u32) -> bool {
+        self.unpack_loot_with_luck_at(None, luck, rng)
+    }
+
+    /// Variante avec position du block entity : les métadonnées produites par
+    /// la table de butin (`ItemMeta` : enchantements, nom, potion, ragoût,
+    /// instrument, fumage…) sont écrites dans la table latérale `pos`.
+    pub fn unpack_loot_with_luck_at(
+        &mut self,
+        pos: Option<Pos>,
+        luck: f32,
+        rng: &mut u32,
+    ) -> bool {
         let Some(index) = self.loot_table.take() else {
             return false;
         };
         if !self.is_empty() {
             return false;
         }
-        let ctx = crate::minecraft_data::loot::LootContext::bare().with_luck(luck);
-        let stacks = crate::minecraft_data::loot::roll_index(index, &ctx, rng);
-        self.fill(stacks);
+        let ctx = crate::minecraft_data::loot::LootContext::bare()
+            .with_luck(luck)
+            .with_meta_functions();
+        let drops = crate::minecraft_data::loot::roll_drops_index(index, &ctx, rng);
+        let metas = crate::minecraft_data::loot::fill_slots_drops(&mut self.slots, drops);
+        if let Some(pos) = pos {
+            crate::container::store_block_entity_meta(pos, metas);
+        }
         true
     }
 

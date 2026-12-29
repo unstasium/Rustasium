@@ -21,11 +21,15 @@
 //   `block_state_property` (état du bloc cassé), `location_check` (bloc
 //   voisin à `offsetX/Y/Z`), `match_tool`, `table_bonus` (sans
 //   enchantement : `chances[0]`), `inverted`, `any_of`/`all_of`,
-//   `entity_properties`/`damage_source_properties`/inconnues → **permissives**
+//   `entity_properties` (prédicats `fishing_hook.in_open_water` et
+//   `flags.is_on_fire`), `damage_source_properties`/inconnues → **permissives**
 //   (`true`, documentées) ;
 // - **functions** : `set_count` (`count` scalaire/uniforme/binomial, `add`),
-//   `looting_enchant` (`count` continu × niveau, `limit`), `apply_bonus`,
-//   `set_damage`, `enchant_randomly`, `enchant_with_levels`, `set_potion`.
+//   `looting_enchant` (`count` continu × niveau, `limit`), `limit_count`
+//   (`IntRange`), `apply_bonus`, `set_damage`, `set_name`,
+//   `enchant_randomly`, `enchant_with_levels`, `set_potion`,
+//   `furnace_smelt` (`SmeltItemFunction`), `set_stew_effect`,
+//   `set_instrument`.
 //
 // ## Approximations documentées
 //
@@ -41,22 +45,34 @@
 //   `LootPool.addRandomItems` (`bonus_rolls` vaut `0.0` dans toutes les tables
 //   Vanilla 1.20.1 livrées, le terme est donc nul sauf datapack) ;
 // - `table_bonus` utilise le niveau de Fortune de l'outil (`chances[level]`) ;
-// - `entity_properties` : seul le prédicat `fishing_hook.in_open_water` est
-//   évalué (`LootContext::open_water`) ; les autres prédicats d'entité sont
-//   **permissifs** (`true`, documenté) ;
+// - `entity_properties` : seuls les prédicats `fishing_hook.in_open_water`
+//   (`LootContext::open_water`) et `flags.is_on_fire`
+//   (`LootContext::entity_on_fire`) sont évalués ; les autres prédicats
+//   d'entité sont **permissifs** (`true`, documenté) ;
 // - **`quality`** : poids effectif `max(floor(weight + quality × luck), 0)`,
 //   comme `LootPoolSingletonContainer.EntryBase.getWeight` ; `luck` vient de
 //   [`LootContext::luck`] (0 par défaut → aucune régression) ;
-// - fonctions modélisées : `set_count`, `looting_enchant`, `apply_bonus`,
-//   `set_damage`, `enchant_randomly`, `enchant_with_levels`, `set_potion` (ces
-//   quatre dernières ne s'appliquent que si le contexte active
-//   [`LootContext::meta_functions`]) et `explosion_decay` (quand
-//   `explosion_radius` est fourni) ;
-// - fonctions non modélisées (`set_nbt`, `set_name`,
-//   `furnace_smelt`, `limit_count`, `copy_*`,
-//   `set_stew_effect`, `exploration_map`, `set_contents`) : **ignorées**
-//   (l'item reste tel quel) ; les drops d'explosion reconstituent `copy_name`/
-//   `copy_nbt`/`set_contents` depuis les états de block entities ;
+// - fonctions modélisées : `set_count`, `looting_enchant`, `limit_count`,
+//   `apply_bonus`, `explosion_decay` (quand `explosion_radius` est fourni) ;
+//   les fonctions à métadonnées (`set_damage`, `set_name`, `enchant_randomly`,
+//   `enchant_with_levels`, `set_potion`, `furnace_smelt`, `set_stew_effect`,
+//   `set_instrument`) ne s'appliquent que si le contexte active
+//   [`LootContext::meta_functions`] ;
+// - `set_name` résout le composant texte en chaîne lisible (`Component.getString`
+//   dans la langue active) au moment du tirage : les styles/événements et la
+//   résolution client ne sont pas conservés ;
+// - `set_stew_effect` : un effet tiré au hasard dans la liste (ordre JSON),
+//   durée `NumberProvider.getInt` × 20 sauf effet instantané, écrit dans
+//   `ItemMeta::stew_effects` (premier effet du ragoût) ;
+// - `set_instrument` : `#minecraft:regular_goat_horns`/`screaming_goat_horns`/
+//   `goat_horns` (les autres tags instrument sont vides) ;
+// - `furnace_smelt` : recette `smelting` 1.20.1 via
+//   `minecraft_data::recipes::smelting_result` (pile inconnue conservée) ;
+// - fonctions non modélisées (`set_nbt`, `copy_name`, `copy_nbt`, `copy_state`,
+//   `set_contents`, `exploration_map`, `fill_player_head`, `set_attributes`,
+//   `set_banner_pattern`, `set_enchantments`, `set_lore`, `set_container_loot_table`) :
+//   **ignorées** (l'item reste tel quel) ; les drops d'explosion reconstituent
+//   `copy_name`/`copy_nbt`/`set_contents` depuis les états de block entities ;
 // - `location_check` sans accès au voisin (contexte « nu ») : condition
 //   **permissive** (`true`).
 //
@@ -246,6 +262,9 @@ pub struct LootContext<'a> {
     pub tool: HeldTool<'a>,
     pub luck: f32,
     pub open_water: Option<bool>,
+    /// `EntityFlagsPredicate.isOnFire` évalué par `entity_properties` ;
+    /// `None` = entité inconnue (condition permissive).
+    pub entity_on_fire: Option<bool>,
     pub meta_functions: bool,
     pub looting: i32,
     /// `LootContextParams.EXPLOSION_RADIUS` : présent pour
@@ -268,6 +287,7 @@ impl<'a> LootContext<'a> {
             tool: HeldTool::NONE,
             luck: 0.0,
             open_water: None,
+            entity_on_fire: None,
             meta_functions: false,
             looting: 0,
             explosion_radius: None,
@@ -283,6 +303,7 @@ impl<'a> LootContext<'a> {
             tool: HeldTool::NONE,
             luck: 0.0,
             open_water: None,
+            entity_on_fire: None,
             meta_functions: false,
             looting: 0,
             explosion_radius: None,
@@ -297,6 +318,7 @@ impl<'a> LootContext<'a> {
             tool,
             luck: 0.0,
             open_water: None,
+            entity_on_fire: None,
             meta_functions: false,
             looting: 0,
             explosion_radius: None,
@@ -315,6 +337,7 @@ impl<'a> LootContext<'a> {
             tool,
             luck: 0.0,
             open_water: None,
+            entity_on_fire: None,
             meta_functions: false,
             looting: 0,
             explosion_radius: None,
@@ -330,6 +353,12 @@ impl<'a> LootContext<'a> {
     /// Prédicat `fishing_hook.in_open_water`.
     pub fn with_open_water(mut self, open_water: bool) -> Self {
         self.open_water = Some(open_water);
+        self
+    }
+
+    /// Prédicat `entity_properties` `flags.is_on_fire` (`Entity.isOnFire`).
+    pub fn with_entity_on_fire(mut self, on_fire: bool) -> Self {
+        self.entity_on_fire = Some(on_fire);
         self
     }
 
@@ -486,9 +515,24 @@ impl CountFn {
     }
 }
 
-/// Fonction appliquée à une pile (`LootItemFunction`).
+/// Fonction appliquée à une pile (`LootItemConditionalFunction`) : conditions
+/// évaluées avant l'exécution (`conditions` du JSON), dans l'ordre des
+/// fonctions de l'entrée.
 #[derive(Debug, Clone, PartialEq)]
-enum Function {
+struct Function {
+    kind: FunctionKind,
+    conditions: Vec<Condition>,
+}
+
+impl Function {
+    fn new(kind: FunctionKind, conditions: Vec<Condition>) -> Self {
+        Self { kind, conditions }
+    }
+}
+
+/// Corps d'une fonction de butin (`LootItemFunction`).
+#[derive(Debug, Clone, PartialEq)]
+enum FunctionKind {
     /// `set_count` : remplace la quantité (`add`) ou l'ajoute.
     SetCount { count: CountFn, add: bool },
     /// `apply_bonus` : multiplicateur de Fortune (`EnchantmentHelper`).
@@ -509,6 +553,21 @@ enum Function {
     EnchantWithLevels { levels: CountFn, treasure: bool },
     /// `set_potion` (`SetPotionFunction`) : identifiant court (`water`).
     SetPotion { id: String },
+    /// `limit_count` (`LimitCount` + `IntRange`) : borne la quantité.
+    LimitCount {
+        min: Option<CountFn>,
+        max: Option<CountFn>,
+    },
+    /// `set_name` (`SetNameFunction`) : nom personnalisé (texte résolu).
+    SetName { name: String },
+    /// `furnace_smelt` (`SmeltItemFunction`).
+    FurnaceSmelt,
+    /// `set_stew_effect` (`SetStewEffectFunction`) : liste ordonnée
+    /// `(effect_id, durée NumberProvider en secondes)`.
+    SetStewEffect { effects: Vec<(i32, CountFn)> },
+    /// `set_instrument` (`SetInstrumentFunction`) : identifiant de tag
+    /// d'instruments (sans `#`).
+    SetInstrument { options: String },
     /// `explosion_decay` (`ApplyExplosionDecay`) : chaque élément de la pile
     /// survit avec `1 / rayon` quand `explosion_radius` est fourni.
     ExplosionDecay,
@@ -554,6 +613,8 @@ enum Condition {
     },
     /// `entity_properties` → `type_specific.fishing_hook.in_open_water`.
     FishingOpenWater(bool),
+    /// `entity_properties` → `flags.is_on_fire`.
+    EntityOnFire(bool),
     Inverted(Box<Condition>),
     AnyOf(Vec<Condition>),
     AllOf(Vec<Condition>),
@@ -822,6 +883,72 @@ pub fn roll_with(table: &str, ctx: &LootContext<'_>, rng: &mut u32) -> Vec<ItemS
         .collect()
 }
 
+/// Répartit des drops (piles + métadonnées) dans les slots d'un conteneur
+/// (`LootTable.fill` simplifié) et retourne la table latérale des métadonnées
+/// par slot (même longueur que `slots`).
+///
+/// Une pile **avec métadonnées** n'est jamais fusionnée dans une pile
+/// existante (Vanilla exige `isSameItemSameTags`) : elle occupe la première
+/// case vide (découpée en piles de `MAX_STACK`, métadonnées recopiées). Une
+/// pile sans métadonnées garde la fusion historique sur les piles nues de même
+/// type, puis remplit les cases vides.
+pub fn fill_slots_drops(
+    slots: &mut [ItemStack],
+    drops: Vec<LootDrop>,
+) -> Vec<Option<ItemMeta>> {
+    let n = slots.len();
+    let mut metas: Vec<Option<ItemMeta>> = vec![None; n];
+    for drop in drops {
+        if drop.stack.is_empty() {
+            continue;
+        }
+        let stack = drop.stack;
+        if drop.meta.is_some() {
+            let meta = drop.meta;
+            let mut remaining = stack.count as u32;
+            while remaining > 0 {
+                let Some(slot) = (0..n).find(|&i| slots[i].is_empty()) else {
+                    break;
+                };
+                let moved = remaining.min(crate::inventory::MAX_STACK as u32);
+                let mut piece = stack;
+                piece.count = moved as u8;
+                slots[slot] = piece;
+                metas[slot] = meta.clone();
+                remaining -= moved;
+            }
+            continue;
+        }
+        let mut remaining = stack.count as u32;
+        for i in 0..n {
+            if remaining == 0 {
+                break;
+            }
+            if metas[i].is_some() {
+                continue;
+            }
+            let slot = &mut slots[i];
+            if slot.same_kind(stack) && slot.count < crate::inventory::MAX_STACK {
+                let space = (crate::inventory::MAX_STACK - slot.count) as u32;
+                let moved = remaining.min(space);
+                slot.count += moved as u8;
+                remaining -= moved;
+            }
+        }
+        let mut stack = stack;
+        while remaining > 0 {
+            let Some(slot) = (0..n).find(|&i| slots[i].is_empty()) else {
+                break;
+            };
+            let moved = remaining.min(crate::inventory::MAX_STACK as u32);
+            stack.count = moved as u8;
+            slots[slot] = stack;
+            remaining -= moved;
+        }
+    }
+    metas
+}
+
 /// Tirage d'une table par index stable (`loot_table` persistant d'un coffre).
 pub fn roll_index(index: u16, ctx: &LootContext<'_>, rng: &mut u32) -> Vec<ItemStack> {
     roll_drops_index(index, ctx, rng)
@@ -1002,12 +1129,26 @@ fn eval_entry_body(entry: &Entry, ctx: &LootContext<'_>, rng: &mut u32, out: &mu
 fn count_from_functions(functions: &[Function], ctx: &LootContext<'_>, rng: &mut u32) -> i32 {
     let mut count = 1i32;
     for f in functions {
-        match f {
-            Function::SetCount { count: c, add } => {
+        // Seules les fonctions de quantité sont traitées ici ; leurs
+        // conditions sont évaluées une fois, avant leur exécution.
+        if !matches!(
+            f.kind,
+            FunctionKind::SetCount { .. }
+                | FunctionKind::LootingEnchant { .. }
+                | FunctionKind::ApplyBonus { .. }
+                | FunctionKind::LimitCount { .. }
+        ) {
+            continue;
+        }
+        if !conditions_pass(&f.conditions, ctx, rng) {
+            continue;
+        }
+        match &f.kind {
+            FunctionKind::SetCount { count: c, add } => {
                 let v = c.sample(rng);
                 count = if *add { count + v } else { v };
             }
-            Function::LootingEnchant { count: c, limit } => {
+            FunctionKind::LootingEnchant { count: c, limit } => {
                 let level = ctx.looting.max(0);
                 if level == 0 {
                     continue;
@@ -1018,7 +1159,7 @@ fn count_from_functions(functions: &[Function], ctx: &LootContext<'_>, rng: &mut
                     count = *limit;
                 }
             }
-            Function::ApplyBonus {
+            FunctionKind::ApplyBonus {
                 enchantment,
                 formula,
                 bonus_multiplier,
@@ -1029,6 +1170,18 @@ fn count_from_functions(functions: &[Function], ctx: &LootContext<'_>, rng: &mut
                 }
                 count = bonus_count(*formula, count, level, *bonus_multiplier, rng);
             }
+            // `LimitCount.run` : `IntRange.clamp` — `min.getInt` puis
+            // `max.getInt` (ordre d'évaluation de `Mth.clamp`).
+            FunctionKind::LimitCount { min, max } => match (min, max) {
+                (None, None) => {}
+                (Some(lo), None) => count = count.max(lo.sample(rng)),
+                (None, Some(hi)) => count = count.min(hi.sample(rng)),
+                (Some(lo), Some(hi)) => {
+                    let lo = lo.sample(rng);
+                    let hi = hi.sample(rng);
+                    count = count.clamp(lo.min(hi), lo.max(hi));
+                }
+            },
             _ => {}
         }
     }
@@ -1128,11 +1281,83 @@ fn apply_item_functions(
     rng: &mut u32,
 ) {
     for f in functions {
-        match f {
-            Function::SetCount { .. }
-            | Function::ApplyBonus { .. }
-            | Function::LootingEnchant { .. } => {}
-            Function::SetDamage { damage, add } => {
+        if matches!(
+            f.kind,
+            FunctionKind::SetCount { .. }
+                | FunctionKind::ApplyBonus { .. }
+                | FunctionKind::LootingEnchant { .. }
+                | FunctionKind::LimitCount { .. }
+        ) {
+            continue;
+        }
+        if !conditions_pass(&f.conditions, ctx, rng) {
+            continue;
+        }
+        match &f.kind {
+            FunctionKind::SetCount { .. }
+            | FunctionKind::ApplyBonus { .. }
+            | FunctionKind::LootingEnchant { .. }
+            | FunctionKind::LimitCount { .. } => {}
+            FunctionKind::SetName { name } => {
+                if ctx.meta_functions && !name.is_empty() {
+                    ensure_meta(drop).custom_name = Some(name.clone());
+                }
+            }
+            FunctionKind::FurnaceSmelt => {
+                if !ctx.meta_functions || drop.stack.is_empty() {
+                    continue;
+                }
+                // `SmeltItemFunction.run` : résultat copié avec le même compte
+                // (`copyWithCount`), aucun autre tag hérité.
+                if let Some((out, _)) =
+                    crate::minecraft_data::recipes::smelting_result(drop.stack)
+                {
+                    if !out.is_empty() {
+                        let count = drop.stack.count;
+                        drop.stack = out;
+                        drop.stack.count = count;
+                        drop.meta = None;
+                    }
+                }
+            }
+            FunctionKind::SetStewEffect { effects } => {
+                if !ctx.meta_functions
+                    || effects.is_empty()
+                    || stack_item_name(drop.stack) != "suspicious_stew"
+                {
+                    continue;
+                }
+                let index = next_int(rng, effects.len() as i32) as usize;
+                let (effect_id, duration) = &effects[index.min(effects.len() - 1)];
+                let mut ticks = duration.sample(rng);
+                if !crate::minecraft_data::mob_effect_is_instant(*effect_id) {
+                    ticks = ticks.saturating_mul(20);
+                }
+                let meta = ensure_meta(drop);
+                meta.stew_effects.clear();
+                meta.stew_effects.push(crate::minecraft_data::StewEffect {
+                    effect_id: *effect_id,
+                    duration: ticks,
+                });
+            }
+            FunctionKind::SetInstrument { options } => {
+                if !ctx.meta_functions {
+                    continue;
+                }
+                let list: &[&str] = match options.as_str() {
+                    "regular_goat_horns" => &crate::world::instrument::REGULAR_GOAT_HORNS,
+                    "screaming_goat_horns" => &crate::world::instrument::SCREAMING_GOAT_HORNS,
+                    "goat_horns" => &crate::world::instrument::GOAT_HORNS,
+                    _ => &[],
+                };
+                if list.is_empty() {
+                    continue;
+                }
+                let index = next_int(rng, list.len() as i32) as usize;
+                let id = list[index.min(list.len() - 1)];
+                ensure_meta(drop).instrument = Some(format!("minecraft:{id}"));
+            }
+            FunctionKind::SetDamage { damage, add } => {
                 if !ctx.meta_functions || !drop.stack.is_damageable() {
                     continue;
                 }
@@ -1152,18 +1377,18 @@ fn apply_item_functions(
                 drop.stack.damage = (lost * max).floor().max(0.0) as u16;
                 ensure_meta(drop).damage = drop.stack.damage as i32;
             }
-            Function::EnchantRandomly { enchantments } => {
+            FunctionKind::EnchantRandomly { enchantments } => {
                 if ctx.meta_functions {
                     enchant_randomly(drop, enchantments, rng);
                 }
             }
-            Function::EnchantWithLevels { levels, treasure } => {
+            FunctionKind::EnchantWithLevels { levels, treasure } => {
                 if ctx.meta_functions {
                     let level = levels.sample(rng);
                     enchant_with_levels(drop, level, *treasure, rng);
                 }
             }
-            Function::ExplosionDecay => {
+            FunctionKind::ExplosionDecay => {
                 if let Some(radius) = ctx.explosion_radius {
                     let chance = 1.0 / radius;
                     let count = drop.stack.count as i32;
@@ -1176,7 +1401,7 @@ fn apply_item_functions(
                     drop.stack.count = kept.clamp(0, crate::inventory::MAX_STACK as i32) as u8;
                 }
             }
-            Function::SetPotion { id } => {
+            FunctionKind::SetPotion { id } => {
                 if ctx.meta_functions && !id.is_empty() {
                     ensure_meta(drop).potion = Some(id.clone());
                 }
@@ -1410,6 +1635,9 @@ impl Condition {
             Condition::FishingOpenWater(expected) => {
                 ctx.open_water.map_or(true, |actual| actual == *expected)
             }
+            Condition::EntityOnFire(expected) => {
+                ctx.entity_on_fire.map_or(true, |actual| actual == *expected)
+            }
             Condition::BlockState { block, properties } => {
                 let Some(state) = ctx.state else {
                     return false;
@@ -1565,9 +1793,15 @@ fn parse_entry(json: &Value) -> Option<Entry> {
 }
 
 fn parse_function(json: &Value) -> Option<Function> {
+    let conditions = parse_conditions(json.get("conditions"));
+    let kind = parse_function_kind(json)?;
+    Some(Function::new(kind, conditions))
+}
+
+fn parse_function_kind(json: &Value) -> Option<FunctionKind> {
     let ty = json.get("function").and_then(|v| v.as_str()).unwrap_or("");
     match ty.strip_prefix("minecraft:").unwrap_or(ty) {
-        "set_count" => Some(Function::SetCount {
+        "set_count" => Some(FunctionKind::SetCount {
             count: json
                 .get("count")
                 .map(parse_count)
@@ -1586,7 +1820,7 @@ fn parse_function(json: &Value) -> Option<Function> {
                 // Formule inconnue : ne modifie pas la quantité.
                 _ => return None,
             };
-            Some(Function::ApplyBonus {
+            Some(FunctionKind::ApplyBonus {
                 enchantment: normalize(
                     json.get("enchantment")
                         .and_then(|v| v.as_str())
@@ -1600,21 +1834,21 @@ fn parse_function(json: &Value) -> Option<Function> {
                     .unwrap_or(1) as i32,
             })
         }
-        "looting_enchant" => Some(Function::LootingEnchant {
+        "looting_enchant" => Some(FunctionKind::LootingEnchant {
             count: json
                 .get("count")
                 .map(parse_count)
                 .unwrap_or(CountFn::Fixed(1.0)),
             limit: json.get("limit").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
         }),
-        "set_damage" => Some(Function::SetDamage {
+        "set_damage" => Some(FunctionKind::SetDamage {
             damage: json
                 .get("damage")
                 .map(parse_count)
                 .unwrap_or(CountFn::Fixed(0.0)),
             add: json.get("add").and_then(|v| v.as_bool()).unwrap_or(false),
         }),
-        "enchant_randomly" => Some(Function::EnchantRandomly {
+        "enchant_randomly" => Some(FunctionKind::EnchantRandomly {
             enchantments: json
                 .get("enchantments")
                 .and_then(|v| v.as_array())
@@ -1626,20 +1860,86 @@ fn parse_function(json: &Value) -> Option<Function> {
                 })
                 .unwrap_or_default(),
         }),
-        "enchant_with_levels" => Some(Function::EnchantWithLevels {
+        "enchant_with_levels" => Some(FunctionKind::EnchantWithLevels {
             levels: json
                 .get("levels")
                 .map(parse_count)
                 .unwrap_or(CountFn::Fixed(1.0)),
             treasure: json.get("treasure").and_then(|v| v.as_bool()).unwrap_or(false),
         }),
-        "set_potion" => Some(Function::SetPotion {
+        "set_potion" => Some(FunctionKind::SetPotion {
             id: normalize(json.get("id").and_then(|v| v.as_str()).unwrap_or("")),
         }),
-        "explosion_decay" => Some(Function::ExplosionDecay),
-        // `set_nbt`, `set_name`… : ignorées (documenté en tête).
+        "limit_count" => {
+            let limit = json.get("limit");
+            let provider = |key: &str| -> Option<CountFn> {
+                limit.and_then(|l| l.get(key)).map(parse_count)
+            };
+            // `IntRange.exact` : un scalaire direct vaut min = max.
+            if let Some(Value::Number(n)) = limit {
+                let v = CountFn::Fixed(n.as_f64().unwrap_or(0.0) as f32);
+                return Some(FunctionKind::LimitCount {
+                    min: Some(v),
+                    max: Some(v),
+                });
+            }
+            Some(FunctionKind::LimitCount {
+                min: provider("min"),
+                max: provider("max"),
+            })
+        }
+        "set_name" => {
+            let name = json
+                .get("name")
+                .map(component_text)
+                .unwrap_or_default();
+            Some(FunctionKind::SetName { name })
+        }
+        "furnace_smelt" => Some(FunctionKind::FurnaceSmelt),
+        "set_stew_effect" => {
+            let mut effects = Vec::new();
+            if let Some(list) = json.get("effects").and_then(|v| v.as_array()) {
+                for entry in list {
+                    let Some(name) = entry.get("type").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let short = normalize(name);
+                    let Some(effect_id) = crate::minecraft_data::mob_effect_id(&short) else {
+                        continue;
+                    };
+                    let duration = entry
+                        .get("duration")
+                        .map(parse_count)
+                        .unwrap_or(CountFn::Fixed(1.0));
+                    effects.push((effect_id, duration));
+                }
+            }
+            Some(FunctionKind::SetStewEffect { effects })
+        }
+        "set_instrument" => {
+            let options = json
+                .get("options")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim_start_matches('#');
+            Some(FunctionKind::SetInstrument {
+                options: normalize(options),
+            })
+        }
+        "explosion_decay" => Some(FunctionKind::ExplosionDecay),
+        // `set_nbt`, `copy_*`, `set_contents`, `exploration_map`… : ignorées
+        // (documenté en tête).
         _ => None,
     }
+}
+
+/// Texte lisible d'un composant JSON (`Component.getString`) : styles ignorés,
+/// `translate` résolu dans la langue active, `extra`/tableaux concaténés.
+fn component_text(value: &Value) -> String {
+    crate::command::components::from_json(value)
+        .into_iter()
+        .map(|segment| segment.text)
+        .collect()
 }
 
 /// `rolls` / `count` : scalaire ou `{type: uniform|binomial, …}`.
@@ -1692,12 +1992,22 @@ fn parse_condition(json: &Value) -> Condition {
         },
         "survives_explosion" => Condition::SurvivesExplosion,
         "killed_by_player" => Condition::KilledByPlayer,
-        // Seul le prédicat de pêche est modélisé ; les autres prédicats
-        // d'entité restent permissifs (tables d'entités non utilisées en jeu).
-        "entity_properties" => json
-            .pointer("/predicate/type_specific/in_open_water")
-            .and_then(|v| v.as_bool())
-            .map_or(Condition::Always, Condition::FishingOpenWater),
+        // Prédicats `entity_properties` modélisés : pêche en eau libre et
+        // entité en feu (`flags.is_on_fire`) ; les autres restent permissifs.
+        "entity_properties" => {
+            if let Some(expected) = json
+                .pointer("/predicate/type_specific/in_open_water")
+                .and_then(|v| v.as_bool())
+            {
+                Condition::FishingOpenWater(expected)
+            } else if let Some(expected) =
+                json.pointer("/predicate/flags/is_on_fire").and_then(|v| v.as_bool())
+            {
+                Condition::EntityOnFire(expected)
+            } else {
+                Condition::Always
+            }
+        }
         "block_state_property" => Condition::BlockState {
             block: normalize(json.get("block").and_then(|v| v.as_str()).unwrap_or("")),
             properties: parse_properties(json.get("properties")),
@@ -2353,5 +2663,216 @@ mod tests {
             (moyenne - 0.5).abs() < 0.08,
             "explosion_decay dalle double : {moyenne:.3} (attendu ≈ 0,5)"
         );
+    }
+
+
+    /// Conditions portées par une **fonction** (`LootItemConditionalFunction`) :
+    /// `set_count` de bougie ne s'applique que pour l'état correspondant, le
+    /// verrue du Nether ne tombe qu'à maturité (`age == 3`).
+    #[test]
+    fn conditions_de_fonction_bougie_et_verrue_du_nether() {
+        data();
+        let candle = crate::minecraft_data::id_by_name("lime_candle").unwrap();
+        for (candles, attendu) in [(1u8, 1u8), (2, 2), (3, 3), (4, 4)] {
+            let state = crate::world::block::state_with(
+                candle,
+                &[("candles", &candles.to_string())],
+            )
+            .unwrap();
+            let ctx = LootContext::with_state(state);
+            let mut rng = 7u32;
+            let drops = roll_block("lime_candle", &ctx, &mut rng);
+            assert_eq!(drops.len(), 1);
+            assert_eq!(drops[0].count, attendu, "bougie candles={candles}");
+        }
+
+        let wart = crate::minecraft_data::id_by_name("nether_wart").unwrap();
+        let tool = HeldTool::new("diamond_hoe", true);
+        for (age, mature) in [(0u8, false), (2, false), (3, true)] {
+            let state =
+                crate::world::block::state_with(wart, &[("age", &age.to_string())]).unwrap();
+            let ctx = LootContext::with_state_tool(state, tool);
+            let mut rng = 11u32;
+            let drops = roll_block("nether_wart", &ctx, &mut rng);
+            assert_eq!(drops.len(), 1);
+            if mature {
+                assert!((2..=4).contains(&drops[0].count), "mûre : {}", drops[0].count);
+            } else {
+                // `set_count` conditionnel non appliqué : compte par défaut 1.
+                assert_eq!(drops[0].count, 1, "verrue age={age}");
+            }
+        }
+    }
+
+    /// `limit_count` (`IntRange`) plafonne le butin des blocs Vanilla :
+    /// melon (max 9) et glowstone (max 4) même avec Fortune III.
+    #[test]
+    fn limit_count_plafonne_melon_et_glowstone() {
+        data();
+        let fortune = HeldTool {
+            item: Some("diamond_pickaxe"),
+            correct_for_drops: true,
+            enchantments: &[("fortune", 3)],
+            shears: false,
+        };
+        let mut rng = 0x5EED_u32;
+        let mut max_melon = 0u8;
+        for _ in 0..400 {
+            let state = crate::world::block::default_state(
+                crate::minecraft_data::id_by_name("melon").unwrap(),
+            );
+            let ctx = LootContext::with_state_tool(state, HeldTool::NONE);
+            for drop in roll_block("melon", &ctx, &mut rng) {
+                assert!(drop.count <= 9, "melon Fortune : {}", drop.count);
+                max_melon = max_melon.max(drop.count);
+            }
+        }
+        assert!(max_melon > 3, "le plafond doit être atteint ({max_melon})");
+
+        let mut max_glow = 0u8;
+        for _ in 0..400 {
+            let state = crate::world::block::default_state(
+                crate::minecraft_data::id_by_name("glowstone").unwrap(),
+            );
+            let ctx = LootContext::with_state_tool(state, fortune);
+            for drop in roll_block("glowstone", &ctx, &mut rng) {
+                assert!(drop.count <= 4, "glowstone Fortune : {}", drop.count);
+                max_glow = max_glow.max(drop.count);
+            }
+        }
+        assert!(max_glow <= 4);
+    }
+
+    /// `set_name` résout `{"translate":"filled_map.buried_treasure"}` en nom
+    /// lisible (`Component.getString` dans la langue active).
+    #[test]
+    fn set_name_resout_la_traduction_de_la_carte() {
+        data();
+        let ctx = LootContext::bare().with_meta_functions();
+        let mut rng = 3u32;
+        let drops = roll_drops("chests/shipwreck_map", &ctx, &mut rng);
+        let map = drops
+            .iter()
+            .find(|d| stack_name(&d.stack) == "map")
+            .expect("carte de l'épave");
+        let expected = crate::minecraft_data::lang("filled_map.buried_treasure");
+        let expected = if expected.is_empty() {
+            "filled_map.buried_treasure"
+        } else {
+            expected
+        };
+        assert_eq!(
+            map.meta.as_ref().and_then(|m| m.custom_name.as_deref()),
+            Some(expected)
+        );
+    }
+
+    /// `set_stew_effect` : ragoût suspect d'archéologie avec un effet tiré et
+    /// une durée `secondes × 20` (tous ces effets sont non instantanés).
+    #[test]
+    fn set_stew_effect_ragoût_suspect_effet_et_duree() {
+        data();
+        let ctx = LootContext::bare().with_meta_functions();
+        let mut rng = 0xA11CE_u32;
+        let allowed: Vec<i32> = [
+            "night_vision",
+            "jump_boost",
+            "weakness",
+            "blindness",
+            "poison",
+            "saturation",
+        ]
+        .iter()
+        .filter_map(|name| crate::minecraft_data::mob_effect_id(name))
+        .collect();
+        let mut found = None;
+        for _ in 0..200 {
+            for drop in roll_drops("archaeology/desert_well", &ctx, &mut rng) {
+                if stack_name(&drop.stack) == "suspicious_stew" {
+                    let meta = drop.meta.as_ref().expect("métadonnées du ragoût");
+                    assert_eq!(meta.stew_effects.len(), 1);
+                    let effect = &meta.stew_effects[0];
+                    assert!(allowed.contains(&effect.effect_id), "effet {}", effect.effect_id);
+                    assert!(
+                        (100..=400).contains(&effect.duration),
+                        "durée en ticks {}",
+                        effect.duration
+                    );
+                    found = Some(effect.effect_id);
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        assert!(found.is_some(), "ragoût suspect tiré");
+    }
+
+    /// `set_instrument` : tirage uniforme dans `#minecraft:regular_goat_horns`
+    /// (4 instruments), `minecraft:` écrit dans `ItemMeta.instrument`.
+    #[test]
+    fn set_instrument_corne_parmi_les_reguliers() {
+        data();
+        let table = parse_table(&serde_json::json!({
+            "pools": [{
+                "rolls": 1.0,
+                "entries": [{
+                    "type": "minecraft:item",
+                    "name": "minecraft:goat_horn",
+                    "functions": [{
+                        "function": "minecraft:set_instrument",
+                        "options": "#minecraft:regular_goat_horns"
+                    }]
+                }]
+            }]
+        }));
+        let ctx = LootContext::bare().with_meta_functions();
+        let mut rng = 42u32;
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..40 {
+            let mut out = Vec::new();
+            generate_table(&table, &ctx, &mut rng, &mut out);
+            let meta = out[0].meta.as_ref().expect("instrument");
+            let id = meta.instrument.as_ref().expect("tag instrument");
+            let short = id.strip_prefix("minecraft:").unwrap_or(id);
+            assert!(
+                crate::world::instrument::REGULAR_GOAT_HORNS.contains(&short),
+                "{id}"
+            );
+            seen.insert(short.to_string());
+        }
+        assert!(seen.len() >= 3, "les 4 instruments réguliers sont tirés : {seen:?}");
+    }
+
+    /// `furnace_smelt` + condition `entity_properties flags.is_on_fire` :
+    /// vache en feu → steak cuit, vache non en feu → bœuf cru, espèce tuée.
+    #[test]
+    fn furnace_smelt_conditionne_par_entite_en_feu() {
+        data();
+        let ctx_off = LootContext::bare()
+            .with_meta_functions()
+            .with_entity_on_fire(false);
+        let ctx_on = LootContext::bare()
+            .with_meta_functions()
+            .with_entity_on_fire(true);
+        let mut rng = 0xC0FFEE_u32;
+        let mut raw = 0u32;
+        let mut cooked = 0u32;
+        for _ in 0..200 {
+            for drop in roll_drops("entities/cow", &ctx_off, &mut rng) {
+                if stack_name(&drop.stack) == "beef" {
+                    raw += 1;
+                }
+                assert_ne!(stack_name(&drop.stack), "cooked_beef");
+            }
+            for drop in roll_drops("entities/cow", &ctx_on, &mut rng) {
+                if stack_name(&drop.stack) == "cooked_beef" {
+                    cooked += 1;
+                }
+                assert_ne!(stack_name(&drop.stack), "beef");
+            }
+        }
+        assert!(raw > 0, "bœuf cru sans feu");
+        assert!(cooked > 0, "steak cuit en feu");
     }
 }

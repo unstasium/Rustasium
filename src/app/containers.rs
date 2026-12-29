@@ -906,7 +906,7 @@ impl App {
             .map(str::to_string);
         let player_luck = self.player_luck();
         let mut rng = self.rng;
-        let unpacked = state.unpack_loot_with_luck(player_luck, &mut rng);
+        let unpacked = state.unpack_loot_with_luck_at(Some(key), player_luck, &mut rng);
         self.rng = rng;
         if unpacked {
             if let Some(table) = loot_table {
@@ -1030,7 +1030,7 @@ impl App {
             .map(str::to_string);
         let player_luck = self.player_luck();
         let mut rng = self.rng;
-        let unpacked = state.unpack_loot_with_luck(player_luck, &mut rng);
+        let unpacked = state.unpack_loot_with_luck_at(Some(pos), player_luck, &mut rng);
         self.rng = rng;
         if unpacked {
             if let Some(table) = loot_table {
@@ -1118,7 +1118,7 @@ impl App {
             .map(str::to_string);
         let player_luck = self.player_luck();
         let mut rng = self.rng;
-        let unpacked = state.unpack_loot_with_luck(player_luck, &mut rng);
+        let unpacked = state.unpack_loot_with_luck_at(Some(pos), player_luck, &mut rng);
         self.rng = rng;
         if unpacked {
             if let Some(table) = loot_table {
@@ -1259,7 +1259,7 @@ impl App {
             .map(str::to_string);
         let player_luck = self.player_luck();
         let mut rng = self.rng;
-        let unpacked = state.unpack_loot_with_luck(player_luck, &mut rng);
+        let unpacked = state.unpack_loot_with_luck_at(Some(pos), player_luck, &mut rng);
         self.rng = rng;
         if unpacked {
             if let Some(table) = loot_table {
@@ -4517,7 +4517,7 @@ impl App {
             state.loot_table = block_entity::take_pending_chest_loot(pos);
         }
         let mut rng = self.rng;
-        state.unpack_loot(&mut rng);
+        state.unpack_loot_with_luck_at(Some(pos), 0.0, &mut rng);
         self.rng = rng;
         let metas = crate::container::block_entity_meta_at(pos)
             .unwrap_or_else(|| vec![None; SHULKER_BOX_SLOTS]);
@@ -4581,7 +4581,7 @@ impl App {
         // Livre d'un bureau : ses métadonnées vivent dans `LecternState` et
         // `drop_at` ne rend que des piles ; on les capture avant le retrait.
         let lectern_meta = match block_entity::get(pos) {
-            Some(BlockEntity::Lectern(l)) => Some(l.meta),
+            Some(BlockEntity::Lectern(l)) => l.meta.clone(),
             _ => None,
         };
         // Si la fenêtre ouverte porte le coffre cassé (explosion, commande,
@@ -4641,10 +4641,11 @@ impl App {
                 c.dispenser_pos = None;
             }
         }
-        let stacks = block_entity::drop_at(pos, partner, &mut self.rng);
-        for stack in stacks {
-            if let Some(meta) = &lectern_meta {
-                self.drop_block_entity_stack_with_meta(pos, stack, meta.clone());
+        let drops = block_entity::drop_at_with_meta(pos, partner, &mut self.rng);
+        for (stack, meta) in drops {
+            let meta = meta.or_else(|| lectern_meta.clone());
+            if meta.is_some() {
+                self.drop_block_entity_stack_with_meta(pos, stack, meta);
             } else {
                 self.drop_block_entity_stack(pos, stack);
             }

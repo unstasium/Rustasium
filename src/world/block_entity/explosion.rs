@@ -648,7 +648,7 @@ fn collect_block_entity_drops(
                 if state.loot_table.is_none() {
                     state.loot_table = super::take_pending_chest_loot(pos);
                 }
-                state.unpack_loot(rng);
+                state.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
                 let metas = crate::container::block_entity_meta_at(pos)
                     .unwrap_or_else(|| vec![None; super::SHULKER_BOX_SLOTS]);
                 let meta = super::shulker_box::item_meta_from_state(
