@@ -9568,9 +9568,10 @@ impl App {
             mob.apply_bucket_tag(tag);
         }
         // `EntityType.spawn(level, itemstack, …)` → `appendCustomNameConfig` :
-        // le nom du seau (`display.Name`) est réappliqué au mob relâché.
+        // le nom du seau (`display.Name`) est réappliqué au mob relâché via
+        // `setCustomName` (règle `Johnny` du vindicator comprise).
         if let Some(name) = held_meta.as_ref().and_then(|m| m.custom_name.clone()) {
-            mob.custom_name = Some(name);
+            mob.set_custom_name(Some(name));
         }
         self.mobs.push(mob);
         if let Some((pos, evaporated)) = sound {
@@ -10586,7 +10587,46 @@ impl App {
     /// Le mob rejoint `self.mobs` (même chemin que les mobs de village /
     /// autoplay) et l'ambiance est jouée à sa position. Aucune particule
     /// dédiée n'est portée (le rendu ne les expose pas sur ce chemin).
+    ///
+    /// Fidélité 1.20.1 :
+    ///   · clic sur un bloc `spawner` : `SpawnerBlockEntity.setEntityId`
+    ///     remplace l'entité générée (`spawner::set_entity`), émet
+    ///     `GameEvent.BLOCK_CHANGE` et consomme l'œuf sans faire apparaître de
+    ///     mob (`SpawnEggItem.useOnBlock`, branche `blockstate.is(Blocks.SPAWNER)`) ;
+    ///   · `EntityType.appendCustomNameConfig` : le nom personnalisé de l'œuf
+    ///     (`display.Name`) est appliqué au mob après `finalizeSpawn`
+    ///     (`Mob::set_custom_name`, donc règle `Johnny` du vindicator) ;
+    ///   · écart documenté : `SpawnEggItem.getType(tag)` (surtype via
+    ///     `EntityTag.id`) et `updateCustomEntityTag(EntityTag)` ne sont pas
+    ///     modélisés (`ItemMeta` ne conserve pas l'`EntityTag` brut d'un œuf).
     fn use_spawn_egg(&mut self, kind: crate::entity::registry::MobKind) -> bool {
+        let held_meta = self.inventory.held_meta().cloned();
+        // Branche `blockstate.is(Blocks.SPAWNER)` : remplace l'entité du
+        // spawner visé, sans spawn de mob.
+        if let Some(block) = self.targeted_block {
+            let mut spawner_state = None;
+            if let Ok(mut world) = self.world.lock() {
+                let state = world.get_state_world(block.0, block.1, block.2);
+                let block_id = crate::world::block::block_of_state(state);
+                if crate::world::block_entity::spawner::is_spawner_block(block_id) {
+                    crate::world::block_entity::spawner::set_entity(block, kind);
+                    let sneaking = self.player.map(|p| p.sneaking).unwrap_or(false);
+                    crate::world::game_event::emit(
+                        &mut world,
+                        crate::world::game_event::GameEvent::BlockChange,
+                        [block.0 as f64 + 0.5, block.1 as f64 + 0.5, block.2 as f64 + 0.5],
+                        crate::world::game_event::GameEventContext::new(sneaking, Some(state)),
+                    );
+                    spawner_state = Some(state);
+                }
+            }
+            if spawner_state.is_some() {
+                // `SpawnEggItem.useOnBlock` : `itemstack.shrink(1)` dans cette
+                // branche (pas de test `instabuild`), aucun `ITEM_USED`.
+                self.inventory.consume_held();
+                return true;
+            }
+        }
         let Some(position) = self.spawn_egg_position() else {
             return false;
         };
@@ -10600,6 +10640,11 @@ impl App {
                     st.variant = crate::entity::spawn::frog_variant_at_world(&world, position);
                 }
             }
+        }
+        // `EntityType.spawn(level, itemstack, …)` → `appendCustomNameConfig` :
+        // nom personnalisé de l'œuf appliqué après `finalizeSpawn` (`setCustomName`).
+        if let Some(name) = held_meta.as_ref().and_then(|m| m.custom_name.clone()) {
+            mob.set_custom_name(Some(name));
         }
         // Le mob fait face au joueur (comme `EntityType.spawn` à la position
         // du regard) ; `Mob::new` a déjà tiré un yaw aléatoire.
@@ -28027,6 +28072,69 @@ mod tests {
         );
         assert_eq!(spawn_egg_kind("dragon_spawn_egg"), None);
         assert_eq!(spawn_egg_kind("stick"), None);
+    }
+
+    /// Œuf de spawn nommé (`display.Name`) → `appendCustomNameConfig` ;
+    /// œuf cliqué sur un bloc `spawner` → `SpawnerBlockEntity.setEntityId`
+    /// (aucun mob créé, 1 œuf consommé, entité du spawner remplacée).
+    #[test]
+    fn oeuf_de_spawn_nom_et_spawner() {
+        use crate::minecraft_data::ItemMeta;
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 100.0, 0.5)));
+        app.targeted_block = Some((0, 99, 2));
+        app.targeted_face = Some(Face::Up);
+        let egg = hold_item(&mut app, "zombie_spawn_egg", 1);
+        let mut meta = ItemMeta::default();
+        meta.custom_name = Some("Nommé".to_string());
+        app.inventory.set_meta(0, Some(meta));
+        assert!(app.try_use_item(), "œuf nommé utilisé");
+        assert_eq!(app.mobs.len(), 1);
+        assert_eq!(app.mobs[0].custom_name.as_deref(), Some("Nommé"));
+        assert_eq!(app.inventory.selected_stack().count, 0);
+
+        // Vindicator nommé « Johnny » via œuf : règle `setCustomName`.
+        let vind = crate::minecraft_data::item_id_by_name("vindicator_spawn_egg")
+            .expect("vindicator_spawn_egg") as u16;
+        app.inventory.slots[0] = ItemStack::new_item(vind, 1);
+        let mut johnny = ItemMeta::default();
+        johnny.custom_name = Some("Johnny".to_string());
+        app.inventory.set_meta(0, Some(johnny));
+        assert!(app.try_use_item());
+        let last = app.mobs.last().expect("vindicator");
+        assert_eq!(last.kind, crate::entity::registry::MobKind::Vindicator);
+        assert!(last.is_johnny, "vindicator Johnny via œuf");
+
+        // Spawner cible : l'œuf change l'entité du spawner sans spawn de mob.
+        let spawner_id = crate::world::block_entity::spawner::spawner_block_id().unwrap();
+        let pos = (1000, 99, 1000);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(62, 62);
+            w.set_state_world(
+                pos.0,
+                pos.1,
+                pos.2,
+                crate::world::block::default_state(spawner_id),
+            );
+        }
+        crate::world::block_entity::forget(pos);
+        app.targeted_block = Some(pos);
+        app.inventory.slots[0] = ItemStack::new_item(egg, 1);
+        app.inventory.set_meta(0, None);
+        let before_mobs = app.mobs.len();
+        assert!(app.try_use_item(), "œuf sur spawner");
+        assert_eq!(app.mobs.len(), before_mobs, "aucun mob créé");
+        assert_eq!(app.inventory.selected_stack().count, 0, "œuf consommé");
+        match crate::world::block_entity::get(pos) {
+            Some(crate::world::block_entity::BlockEntity::Spawner(s)) => {
+                assert_eq!(s.entity, Some(crate::entity::registry::MobKind::Zombie));
+            }
+            _ => panic!("block entity spawner attendu"),
+        }
+        crate::world::block_entity::forget(pos);
     }
 
     /// État d'un cadre de portail de l'End pour les tests de câblage.

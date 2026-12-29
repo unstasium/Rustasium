@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Gameplay : œufs de spawn nommés et interaction avec les générateurs
+- **`app/gameplay.rs`** : `use_spawn_egg` reproduit `SpawnEggItem.useOnBlock`
+  sur deux points manquants :
+  · clic sur un bloc `spawner` : `SpawnerBlockEntity.setEntityId` remplace
+    l'entité générée via `spawner::set_entity` (entité du block entity
+    persistée), émet `GameEvent.BLOCK_CHANGE` et consomme l'œuf sans créer de
+    mob (branche Vanilla sans test `instabuild`) ;
+  · `EntityType.appendCustomNameConfig` : le nom personnalisé de l'œuf
+    (`display.Name`, `ItemMeta::custom_name`) est appliqué au mob après
+    `finalizeSpawn` via `Mob::set_custom_name` (règle `Johnny` du vindicator
+    comprise). Le relâchement d'un seau de mob utilise aussi
+    `Mob::set_custom_name` plutôt qu'une écriture directe du champ.
+- **Écart documenté** dans l'en-tête de `use_spawn_egg` : `getType(tag)` /
+  `EntityTag.id` (surtype d'œuf) et `updateCustomEntityTag(EntityTag)` ne
+  sont pas modélisés (`ItemMeta` ne conserve pas l'`EntityTag` brut d'un œuf).
+- **Tests** : `oeuf_de_spawn_nom_et_spawner` (nom personnalisé, `Johnny`,
+  remplacement d'entité de spawner, consommation, aucun mob créé) ; suites
+  `oeuf_de_spawn*` (2 verts), `world::block_entity::spawner::` (11 verts) et
+  `seau_de_mob*` (2 verts).
+
 ### Moteur rendu : tables de textures, glyphes et caches d'items à hachage rapide
 - **`render/atlas_dynamic.rs`** : nouveaux alias `FastStringMap<V>`, `UvMap`
   et `AtlasEntryMap` (`HashMap` à `ChunkHasher`, style FxHash) ; les entrées de
