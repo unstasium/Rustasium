@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Gameplay/NBT : livres enchantés `StoredEnchantments` fidèles
+- **`minecraft_data/item_meta.rs`** : `ItemMeta::from_nbt` lit désormais
+  `StoredEnchantments` (livres enchantés) en plus d'`Enchantments`, avec la
+  même liste unifiée côté moteur ; un livre importé de Java conserve donc ses
+  enchantements (affichage, enchantements, enclume).
+  `write_to_nbt` conserve la clé `StoredEnchantments` déjà présente dans le
+  tag (livre importé) au lieu de la réécrire en `Enchantments`, et vide les
+  deux clés quand la liste est vidée. Nouvelle API
+  `write_to_nbt_for_item`/`to_nbt_for_item` (`EnchantedBookItem` →
+  `StoredEnchantments`, autres items → `Enchantments`), utilisée par
+  l'export Java (`app::java_import::write_item_meta`), les piles de troc
+  (`trades::item_stack_to_nbt_with_meta`) et les `BlockEntityTag.Items` /
+  `RecordItem` imbriqués (`..`).
+- **Tests** : `livre_enchanté_stored_enchantments_lu_ecrit_et_preserve`
+  (lecture, conservation de la clé, forçage par type d'item, effacement) ;
+  `write_item_meta_livre_enchanté_stored_enchantments` (export Java livre vs
+  épée) ; suite `minecraft_data::item_meta::tests` (36 verts) et
+  `minecraft_data::trades::tests` (24 verts).
+
 ### Gameplay hurleurs sculk : `WardenSpawnTracker` par joueur et commande dédiée
 - **`world/block_entity/sculk_shrieker.rs`** : le tracker d'avertissement
   (`ticks_since_last_warning`, `warning_level`, `cooldown_ticks`, cooldown

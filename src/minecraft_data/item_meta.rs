@@ -1097,17 +1097,50 @@ impl ItemMeta {
         tag
     }
 
+    /// Variante de [`ItemMeta::to_nbt`] pour un item dont le nom court est
+    /// connu : un livre enchanté sérialise ses enchantements dans
+    /// `StoredEnchantments` (`EnchantedBookItem`), les autres items dans
+    /// `Enchantments`.
+    pub fn to_nbt_for_item(&self, item_name: &str) -> Tag {
+        let mut tag = Tag::Compound(Vec::new());
+        self.write_to_nbt_for_item(&mut tag, item_name);
+        tag
+    }
+
     /// Écrit les champs connus **dans** `tag`, en conservant tous les champs
     /// inconnus déjà présents (y compris les sous-champs inconnus de `display`
     /// et `Trim`). Les champs connus devenus vides sont retirés.
+    ///
+    /// Le choix `Enchantments` / `StoredEnchantments` suit la clé déjà
+    /// présente dans `tag` (un livre importé reste un livre) ; sinon
+    /// `Enchantments`. Voir [`ItemMeta::write_to_nbt_for_item`] quand le type
+    /// d'item est connu.
     pub fn write_to_nbt(&self, tag: &mut Tag) {
+        let stored = tag.get("StoredEnchantments").is_some()
+            && tag.get("Enchantments").is_none();
+        self.write_to_nbt_inner(tag, stored);
+    }
+
+    /// Écrit les champs connus dans `tag` en imposant la clé d'enchantement
+    /// (`StoredEnchantments` pour un livre enchanté, `Enchantments` sinon),
+    /// comme `ItemStack.save` via `EnchantedBookItem`.
+    pub fn write_to_nbt_for_item(&self, tag: &mut Tag, item_name: &str) {
+        let stored = normalize(item_name) == "enchanted_book";
+        self.write_to_nbt_inner(tag, stored);
+    }
+
+    fn write_to_nbt_inner(&self, tag: &mut Tag, stored: bool) {
         if !matches!(tag, Tag::Compound(_)) {
             *tag = Tag::Compound(Vec::new());
         }
 
+        let key = if stored { "StoredEnchantments" } else { "Enchantments" };
+        let other = if stored { "Enchantments" } else { "StoredEnchantments" };
         if self.enchantments.is_empty() {
             tag.remove("Enchantments");
+            tag.remove("StoredEnchantments");
         } else {
+            tag.remove(other);
             let items = self
                 .enchantments
                 .iter()
@@ -1123,7 +1156,7 @@ impl ItemMeta {
                 })
                 .collect();
             tag.set(
-                "Enchantments",
+                key,
                 Tag::List {
                     elem_type: 10, // compound
                     items,
@@ -1559,7 +1592,8 @@ impl ItemMeta {
                             nested = Tag::Compound(Vec::new());
                         }
                         if let Some(meta) = &item.meta {
-                            meta.write_to_nbt(&mut nested);
+                            let short = item.id.strip_prefix("minecraft:").unwrap_or(&item.id);
+                            meta.write_to_nbt_for_item(&mut nested, short);
                         }
                         if matches!(&nested, Tag::Compound(v) if !v.is_empty()) {
                             c.set("tag", nested);
@@ -1597,7 +1631,8 @@ impl ItemMeta {
                         nested = Tag::Compound(Vec::new());
                     }
                     if let Some(meta) = &item.meta {
-                        meta.write_to_nbt(&mut nested);
+                        let short = item.id.strip_prefix("minecraft:").unwrap_or(&item.id);
+                        meta.write_to_nbt_for_item(&mut nested, short);
                     }
                     if matches!(&nested, Tag::Compound(v) if !v.is_empty()) {
                         c.set("tag", nested);
@@ -1772,7 +1807,13 @@ impl ItemMeta {
             return meta;
         }
 
-        if let Some(Tag::List { items, .. }) = tag.get("Enchantments") {
+        // `Enchantments` (items) et `StoredEnchantments` (livres enchantés)
+        // alimentent la même liste unifiée ; un livre importé de Java conserve
+        // ainsi ses enchantements côté moteur.
+        for key in ["Enchantments", "StoredEnchantments"] {
+            let Some(Tag::List { items, .. }) = tag.get(key) else {
+                continue;
+            };
             for item in items {
                 let Some(c) = item.as_compound() else {
                     continue;
@@ -3884,4 +3925,42 @@ mod tests {
         assert_eq!(parsed15.block_state_level, None);
     }
 
+    #[test]
+    fn livre_enchanté_stored_enchantments_lu_ecrit_et_preserve() {
+        let mut book_tag = Tag::Compound(Vec::new());
+        book_tag.set(
+            "StoredEnchantments",
+            Tag::List {
+                elem_type: 10,
+                items: vec![Tag::Compound(vec![
+                    ("id".to_string(), Tag::String("minecraft:sharpness".into())),
+                    ("lvl".to_string(), Tag::Short(2)),
+                ])],
+            },
+        );
+        let meta = ItemMeta::from_nbt(&book_tag);
+        assert_eq!(meta.level("sharpness"), 2);
+        // `write_to_nbt` conserve la clé `StoredEnchantments` d'origine.
+        let kept = meta.to_nbt_preserving(&book_tag);
+        assert!(kept.get("StoredEnchantments").is_some());
+        assert!(kept.get("Enchantments").is_none());
+        assert_eq!(
+            ItemMeta::from_nbt(&kept).level("sharpness"),
+            2,
+            "aller-retour livre"
+        );
+        // `write_to_nbt_for_item` force la clé selon le type d'item.
+        let as_item = meta.to_nbt_for_item("diamond_sword");
+        assert!(as_item.get("Enchantments").is_some());
+        assert!(as_item.get("StoredEnchantments").is_none());
+        let as_book = meta.to_nbt_for_item("enchanted_book");
+        assert!(as_book.get("StoredEnchantments").is_some());
+        assert!(as_book.get("Enchantments").is_none());
+        // Vider les enchantements retire les deux clés.
+        let mut empty = meta.clone();
+        empty.enchantments.clear();
+        let cleared = empty.to_nbt_preserving(&book_tag);
+        assert!(cleared.get("StoredEnchantments").is_none());
+        assert!(cleared.get("Enchantments").is_none());
+    }
 }

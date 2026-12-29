@@ -68,7 +68,12 @@ fn write_item_meta(item_tag: &mut Tag, meta: &ItemMeta) {
         Some(Tag::Compound(_)) => item_tag.get("tag").cloned().unwrap_or(Tag::End),
         _ => Tag::Compound(Vec::new()),
     };
-    meta.write_to_nbt(&mut tag);
+    let short_id = item_tag
+        .get("id")
+        .and_then(Tag::as_str)
+        .map(|id| id.strip_prefix("minecraft:").unwrap_or(id))
+        .unwrap_or("");
+    meta.write_to_nbt_for_item(&mut tag, short_id);
     if matches!(&tag, Tag::Compound(v) if v.is_empty()) {
         item_tag.remove("tag");
     } else {
@@ -9676,4 +9681,37 @@ mod tests {
         block_entity::clear_registry();
     }
 
+    /// Un livre enchanté exporté vers Java écrit `StoredEnchantments` (et non
+    /// `Enchantments`), relu ensuite par `ItemMeta::from_nbt`.
+    #[test]
+    fn write_item_meta_livre_enchanté_stored_enchantments() {
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        assert!(meta.add("sharpness", 3));
+        let mut book = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:enchanted_book".into()),
+            ),
+            ("Count".to_string(), Tag::Byte(1)),
+        ]);
+        write_item_meta(&mut book, &meta);
+        let tag = book.get("tag").and_then(|t| t.as_compound()).expect("tag");
+        assert!(tag.iter().any(|(k, _)| k == "StoredEnchantments"));
+        assert!(!tag.iter().any(|(k, _)| k == "Enchantments"));
+        let parsed = crate::minecraft_data::ItemMeta::from_nbt(book.get("tag").unwrap());
+        assert_eq!(parsed.level("sharpness"), 3);
+
+        // Un item ordinaire écrit `Enchantments`.
+        let mut sword = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:diamond_sword".into()),
+            ),
+            ("Count".to_string(), Tag::Byte(1)),
+        ]);
+        write_item_meta(&mut sword, &meta);
+        let tag = sword.get("tag").and_then(|t| t.as_compound()).expect("tag");
+        assert!(tag.iter().any(|(k, _)| k == "Enchantments"));
+        assert!(!tag.iter().any(|(k, _)| k == "StoredEnchantments"));
+    }
 }

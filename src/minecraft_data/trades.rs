@@ -947,7 +947,11 @@ pub fn item_stack_to_nbt_with_meta(
             Some(Tag::Compound(entries)) => Tag::Compound(entries.clone()),
             _ => Tag::Compound(Vec::new()),
         };
-        meta.write_to_nbt(&mut item_tag);
+        let short = item_java_name(stack)
+            .map(|id| id.strip_prefix("minecraft:").unwrap_or(&id).to_string())
+            .unwrap_or_default();
+        // `AnvilMenu`/livres : un livre enchanté écrit `StoredEnchantments`.
+        meta.write_to_nbt_for_item(&mut item_tag, &short);
         if matches!(&item_tag, Tag::Compound(v) if v.is_empty()) {
             out.remove("tag");
         } else {
