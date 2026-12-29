@@ -40,9 +40,10 @@
 //     `Some(nom_courant)` (sans coût). `Some("")`/blanc retire le nom ;
 //   · `SharedConstants.filterText` est approché par le filtrage des
 //     caractères de contrôle et la borne de 50 caractères ;
-//   · l'usure de l'enclume à la prise (`12 %` de chance de se dégrader/casser
-//     dans `onTake`, sons `block.anvil.use`/`damage`/`destroy`) reste à la
-//     charge de l'appelant (block entity / son), comme avant.
+//   · les sons de niveau 1031 (`block.anvil.land`, chute d'enclume) restent à
+//     câbler sur l'atterrissage des `FallingBlock` ; l'usure de l'enclume à la
+//     prise (`12 %`, `AnvilBlock.damage`) et les sons 1029/1030 sont câblés
+//     dans `app::containers::finish_container_action`.
 
 use crate::inventory::ItemStack;
 use crate::minecraft_data::{
@@ -55,6 +56,43 @@ use super::enchanting::EnchantmentInstance;
 pub const MAX_SURVIVAL_COST: i32 = 39;
 /// `AnvilMenu.MAX_NAME_LENGTH` : longueur maximale du champ de renommage.
 pub const MAX_NAME_LENGTH: usize = 50;
+/// `AnvilMenu.onTake` : probabilité d'usure de l'enclume en survie (`0.12F`).
+pub const ANVIL_DEGRADE_CHANCE: f32 = 0.12;
+
+/// Résultat de `AnvilBlock.damage(state)` pour la casse par usage
+/// (`AnvilMenu.onTake`) ou par chute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnvilDamage {
+    /// Le bloc n'est pas une enclume (`AnvilBlock.damage` renvoie `null`).
+    NotAnvil,
+    /// `anvil` → `chipped_anvil` (même `facing`).
+    Chipped,
+    /// `chipped_anvil` → `damaged_anvil` (même `facing`).
+    Damaged,
+    /// `damaged_anvil` → détruit (`removeBlock` + `levelEvent 1029`).
+    Broken,
+}
+
+/// Nom du bloc suivant après usure, ou `None` pour destruction.
+impl AnvilDamage {
+    pub fn next_block(self) -> Option<&'static str> {
+        match self {
+            AnvilDamage::Chipped => Some("chipped_anvil"),
+            AnvilDamage::Damaged => Some("damaged_anvil"),
+            AnvilDamage::NotAnvil | AnvilDamage::Broken => None,
+        }
+    }
+}
+
+/// `AnvilBlock.damage(BlockState)` : transition d'usure selon le nom du bloc.
+pub fn damage_anvil(block_name: &str) -> AnvilDamage {
+    match block_name {
+        "anvil" => AnvilDamage::Chipped,
+        "chipped_anvil" => AnvilDamage::Damaged,
+        "damaged_anvil" => AnvilDamage::Broken,
+        _ => AnvilDamage::NotAnvil,
+    }
+}
 
 /// Un item d'enclume : pile + métadonnées absentes d'`ItemStack`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -633,6 +671,16 @@ mod tests {
             damage,
             ..item(name, 1)
         }
+    }
+
+    #[test]
+    fn usure_de_l_enclume_et_transitions_vanilla() {
+        assert_eq!(damage_anvil("anvil"), AnvilDamage::Chipped);
+        assert_eq!(damage_anvil("chipped_anvil"), AnvilDamage::Damaged);
+        assert_eq!(damage_anvil("damaged_anvil"), AnvilDamage::Broken);
+        assert_eq!(damage_anvil("stone"), AnvilDamage::NotAnvil);
+        assert_eq!(AnvilDamage::Chipped.next_block(), Some("chipped_anvil"));
+        assert_eq!(AnvilDamage::Broken.next_block(), None);
     }
 
     #[test]

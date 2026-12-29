@@ -187,6 +187,12 @@ pub enum SoundEvent {
     ShulkerBoxClose,
     /// Utilisation d'une table d'enchantement (`block.enchantment_table.use`).
     EnchantmentTableUse,
+    /// Utilisation d'une enclume (`block.anvil.use`, `levelEvent 1030`).
+    AnvilUse,
+    /// Destruction d'une enclume (`block.anvil.destroy`, `levelEvent 1029`).
+    AnvilDestroy,
+    /// Atterrissage d'une enclume (`block.anvil.land`, `levelEvent 1031`).
+    AnvilLand,
     /// Retrait du résultat d'un métier à tisser (`ui.loom.take_result`).
     UiLoomTakeResult,
     /// Retrait du résultat d'un tailleur de pierre
@@ -2017,6 +2023,42 @@ impl SoundEvent {
                 true,
                 false,
                 Synth::block(Material::Stone, Action::Ui),
+            )
+            .with_pitch_range(0.9, 1.0),
+            // `LevelRenderer` 1029/1030/1031 : `block.anvil.use` /
+            // `destroy` volume 1.0, `land` volume 0.3 ; pitch `rand × 0.1 +
+            // 0.9` (sources `sounds.json` : `random/anvil_*`).
+            SoundEvent::AnvilUse => sound(
+                SoundName("block.anvil.use", ""),
+                &["random/anvil_use"],
+                SoundCategory::Blocks,
+                1.0,
+                0.95,
+                true,
+                false,
+                Synth::block(Material::Metal, Action::Place),
+            )
+            .with_pitch_range(0.9, 1.0),
+            SoundEvent::AnvilDestroy => sound(
+                SoundName("block.anvil.destroy", ""),
+                &["random/anvil_break"],
+                SoundCategory::Blocks,
+                1.0,
+                0.95,
+                true,
+                false,
+                Synth::block(Material::Metal, Action::Break),
+            )
+            .with_pitch_range(0.9, 1.0),
+            SoundEvent::AnvilLand => sound(
+                SoundName("block.anvil.land", ""),
+                &["random/anvil_land"],
+                SoundCategory::Blocks,
+                0.3,
+                0.95,
+                true,
+                false,
+                Synth::block(Material::Metal, Action::Step),
             )
             .with_pitch_range(0.9, 1.0),
             // `LoomMenu.onTake` : `level.playSound(..., BLOCKS, 1.0, 1.0)`,
@@ -4469,6 +4511,9 @@ mod tests {
             SoundEvent::ShulkerBoxOpen,
             SoundEvent::ShulkerBoxClose,
             SoundEvent::EnchantmentTableUse,
+            SoundEvent::AnvilUse,
+            SoundEvent::AnvilDestroy,
+            SoundEvent::AnvilLand,
             SoundEvent::UiLoomTakeResult,
             SoundEvent::UiStonecutterTakeResult,
             SoundEvent::UiCartographyTableTakeResult,

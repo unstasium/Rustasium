@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Gameplay/audio : usure et sons d'enclume fidèles (`AnvilMenu.onTake` / `AnvilBlock.damage`)
+- **`container/anvil.rs`** : constantes/transitions Vanilla
+  `ANVIL_DEGRADE_CHANCE` (0,12), `AnvilDamage` et `damage_anvil`
+  (`anvil` → `chipped_anvil` → `damaged_anvil` → détruit, `NotAnvil` sinon).
+- **`app/containers.rs`** : à la prise effective d'un résultat d'enclume
+  (`finish_container_action`), hors créatif, tirage de 12 % ; en cas d'usure
+  le bloc est remplacé en conservant `facing` ou détruit en air (puis
+  remaillage demandé), et le son de niveau 1030 (`block.anvil.use`) ou 1029
+  (`block.anvil.destroy`) est joué au centre du bloc, comme
+  `LevelRenderer` 1.20.1.
+- **`audio/footsteps.rs`** : nouveaux `SoundEvent::AnvilUse`,
+  `SoundEvent::AnvilDestroy` et `SoundEvent::AnvilLand` (réservé au futur
+  câblage de la chute ; volume 1,0 / 1,0 / 0,3, pitch 0,9..1,0, fichiers
+  `random/anvil_use`, `random/anvil_break`, `random/anvil_land`).
+- **Tests** : `usure_de_l_enclume_et_transitions_vanilla`,
+  `enclume_s_use_et_se_detruit_a_la_prise_hors_creatif` (usure en chaîne avec
+  `facing` conservé, destruction, absence d'usure en créatif) ; suites
+  `container::anvil::tests` (14 verts), `audio::footsteps::tests` (29 verts)
+  et `audio::` (87 verts).
+
 ### Gameplay : enclume fidèle (`AnvilMenu.createResult` / `onTake`)
 - **`container/anvil.rs`** : réécriture de `compute` selon `AnvilMenu.java`
   1.20.1 :

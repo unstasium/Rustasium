@@ -5642,6 +5642,9 @@ impl App {
         // Sons des stations (sélection de recette/motif, retrait du résultat,
         // utilisation de la table d'enchantement).
         self.play_container_action_sounds(before, slot);
+        // Enclume : `AnvilMenu.onTake` → usure 12 % (`AnvilBlock.damage`) et
+        // sons de niveau 1029/1030.
+        self.apply_anvil_take_effects(before, slot);
         // `villager_trade` / `enchanted_item` : uniquement si l'action a
         // réellement consommé une offre ou retiré le résultat.
         self.apply_container_advancements(before, slot);
@@ -5722,6 +5725,87 @@ impl App {
             if let Some((ev, pos)) = block_event {
                 a.play_at(ev, pos);
             }
+        }
+    }
+
+    /// `AnvilMenu.onTake` : à la prise effective d'un résultat (curseur ou
+    /// inventaire modifié), hors créatif, 12 % de chance de dégrader
+    /// l'enclume (`anvil` → `chipped_anvil` → `damaged_anvil` → air) en
+    /// conservant `facing` ; joue `block.anvil.use` (`levelEvent 1030`) ou
+    /// `block.anvil.destroy` (`levelEvent 1029`) au centre du bloc.
+    fn apply_anvil_take_effects(
+        &mut self,
+        before: &ContainerAdvancementSnapshot,
+        slot: Option<SlotRef>,
+    ) {
+        if slot != Some(SlotRef::AnvilResult) {
+            return;
+        }
+        let Some(c) = self.container.as_ref() else {
+            return;
+        };
+        if c.kind != ContainerKind::Anvil {
+            return;
+        }
+        let moved = c.cursor != before.cursor
+            || before.inventory.as_slice() != self.inventory.slots;
+        if before.anvil_result.is_none() || !moved {
+            return;
+        }
+        let Some(pos) = c.anvil_pos else { return };
+        let creative = c.anvil.creative;
+        let degrade = !creative
+            && crate::entity::rand01(&mut self.rng)
+                < crate::container::anvil::ANVIL_DEGRADE_CHANCE;
+        let mut event = crate::audio::SoundEvent::AnvilUse;
+        let mut remesh = None;
+        if degrade {
+            let mut broke = false;
+            let mut changed = false;
+            if let Ok(mut world) = self.world.lock() {
+                let state = world.get_state_world(pos.0, pos.1, pos.2);
+                let block = crate::world::block::block_of_state(state);
+                let name = crate::minecraft_data::block_name(block);
+                let damage = crate::container::anvil::damage_anvil(name);
+                match damage {
+                    crate::container::anvil::AnvilDamage::Chipped
+                    | crate::container::anvil::AnvilDamage::Damaged => {
+                        let next_name = damage.next_block().unwrap_or(name);
+                        if let Some(target) = crate::minecraft_data::id_by_name(next_name) {
+                            let facing =
+                                crate::world::block::property(state, "facing").unwrap_or("north");
+                            let next_state =
+                                crate::world::block::state_with(target, &[("facing", facing)])
+                                    .unwrap_or_else(|| crate::world::block::default_state(target));
+                            world.set_state_world(pos.0, pos.1, pos.2, next_state);
+                            changed = true;
+                        }
+                    }
+                    crate::container::anvil::AnvilDamage::Broken => {
+                        world.set_state_world(
+                            pos.0,
+                            pos.1,
+                            pos.2,
+                            crate::world::chunk::BLOCK_AIR,
+                        );
+                        changed = true;
+                        broke = true;
+                    }
+                    crate::container::anvil::AnvilDamage::NotAnvil => {}
+                }
+            }
+            if broke {
+                event = crate::audio::SoundEvent::AnvilDestroy;
+            }
+            if changed {
+                remesh = Some((pos.0, pos.2));
+            }
+        }
+        if let Some((x, z)) = remesh {
+            self.request_remesh(x, z);
+        }
+        if let Some(a) = &mut self.audio {
+            a.play_at(event, Self::block_center(pos));
         }
     }
 
@@ -12814,4 +12898,106 @@ mod tests {
         );
     }
 
+    fn setup_anvil_world(app: &mut App, pos: Pos, block: &str, facing: &str) {
+        let id = crate::minecraft_data::id_by_name(block).expect("bloc anvil");
+        let state = crate::world::block::state_with(id, &[("facing", facing)]).expect("état anvil");
+        if let Ok(mut world) = app.world.lock() {
+            world.get_or_create_chunk(pos.0.div_euclid(16), pos.2.div_euclid(16));
+            world.set_state_world(pos.0, pos.1, pos.2, state);
+        }
+    }
+
+    fn prep_anvil_result(app: &mut App, pos: Pos, creative: bool) {
+        app.open_anvil(pos);
+        let c = app.container.as_mut().unwrap();
+        c.set_station_creative(creative);
+        c.levels = 100;
+        c.anvil.set_left(
+            crate::container::anvil::AnvilItem::new(ItemStack {
+                damage: 400,
+                ..ItemStack::new_item(
+                    crate::minecraft_data::item_id_by_name("diamond_sword").unwrap() as u16,
+                    1,
+                )
+            }),
+        );
+        c.anvil.set_right_stack(ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("diamond").unwrap() as u16,
+            1,
+        ));
+        assert!(c.anvil.result().is_some(), "résultat d'enclume présent");
+    }
+
+    /// `AnvilMenu.onTake` : 12 % de dégradation hors créatif, en conservant
+    /// `facing`, jusqu'à la destruction ; aucun dégât en créatif.
+    #[test]
+    fn enclume_s_use_et_se_detruit_a_la_prise_hors_creatif() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        for s in app.inventory.slots.iter_mut() {
+            *s = ItemStack::EMPTY;
+        }
+        let pos: Pos = (1020, 64, 1020);
+        // Graine dont le premier `rand01` est < 0,12.
+        let mut seed = 1u32;
+        loop {
+            let mut probe = seed;
+            if crate::entity::rand01(&mut probe) < crate::container::anvil::ANVIL_DEGRADE_CHANCE {
+                break;
+            }
+            seed = seed.wrapping_add(1);
+        }
+        setup_anvil_world(&mut app, pos, "anvil", "east");
+        prep_anvil_result(&mut app, pos, false);
+        app.rng = seed;
+        let (x, y) = slot_center(&mut app, SlotRef::AnvilResult);
+        app.on_container_click_full(x, y, false, false);
+        let state = app.world.lock().unwrap().get_state_world(pos.0, pos.1, pos.2);
+        assert_eq!(
+            crate::minecraft_data::block_name(crate::world::block::block_of_state(state)),
+            "chipped_anvil",
+            "anvil → chipped_anvil"
+        );
+        assert_eq!(crate::world::block::property(state, "facing"), Some("east"));
+
+        // chipped_anvil → damaged_anvil.
+        app.inventory.slots.iter_mut().for_each(|s| *s = ItemStack::EMPTY);
+        setup_anvil_world(&mut app, pos, "chipped_anvil", "south");
+        prep_anvil_result(&mut app, pos, false);
+        app.rng = seed;
+        app.on_container_click_full(x, y, false, false);
+        let state = app.world.lock().unwrap().get_state_world(pos.0, pos.1, pos.2);
+        assert_eq!(
+            crate::minecraft_data::block_name(crate::world::block::block_of_state(state)),
+            "damaged_anvil"
+        );
+        assert_eq!(crate::world::block::property(state, "facing"), Some("south"));
+
+        // damaged_anvil → détruit (air), le résultat reste pris.
+        app.inventory.slots.iter_mut().for_each(|s| *s = ItemStack::EMPTY);
+        setup_anvil_world(&mut app, pos, "damaged_anvil", "north");
+        prep_anvil_result(&mut app, pos, false);
+        app.rng = seed;
+        app.on_container_click_full(x, y, false, false);
+        let state = app.world.lock().unwrap().get_state_world(pos.0, pos.1, pos.2);
+        assert_eq!(
+            crate::minecraft_data::block_name(crate::world::block::block_of_state(state)),
+            "air",
+            "damaged_anvil détruite après usage"
+        );
+        assert!(!app.container.as_ref().unwrap().cursor.is_empty());
+
+        // Créatif : même graine, aucune dégradation.
+        app.inventory.slots.iter_mut().for_each(|s| *s = ItemStack::EMPTY);
+        setup_anvil_world(&mut app, pos, "anvil", "west");
+        prep_anvil_result(&mut app, pos, true);
+        app.rng = seed;
+        app.on_container_click_full(x, y, false, false);
+        let state = app.world.lock().unwrap().get_state_world(pos.0, pos.1, pos.2);
+        assert_eq!(
+            crate::minecraft_data::block_name(crate::world::block::block_of_state(state)),
+            "anvil",
+            "créatif : pas d'usure"
+        );
+    }
 }
