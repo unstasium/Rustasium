@@ -113,9 +113,10 @@ pub enum RandomTickKind {
     World,
 }
 
-/// Dispatch du random tick d'un état : cultures (locales), puis blocs à
-/// comportement monde (feu, feuilles, glace/neige, farmland, herbe, pousses).
-pub fn random_tick_dispatch(state: u16) -> RandomTickKind {
+/// Implémentation historique du dispatch (chaîne de prédicats) : sert à
+/// construire la table dense des états et de repli tant que les données
+/// d'états ne sont pas installées.
+fn random_tick_dispatch_slow(state: u16) -> RandomTickKind {
     let block = block_of_state(state);
     // Les tiges ont un random tick **monde** (fruit sur une case voisine).
     if crops::is_stem_block(block) {
@@ -144,6 +145,31 @@ pub fn random_tick_dispatch(state: u16) -> RandomTickKind {
         return RandomTickKind::World;
     }
     RandomTickKind::None
+}
+
+/// Table dense `état → RandomTickKind` (un octet par état) : `random_tick_pass`
+/// appelle ce dispatch pour chaque position tirée (des centaines de milliers
+/// par seconde en jeu) ; la chaîne de ~18 prédicats (`OnceLock` + comparaisons
+/// de blocs) est remplacée par une lecture indexée. Construite une fois depuis
+/// [`random_tick_dispatch_slow`], donc strictement identique.
+static RANDOM_TICK_TABLE: std::sync::OnceLock<Box<[RandomTickKind]>> =
+    std::sync::OnceLock::new();
+
+/// Dispatch du random tick d'un état : cultures (locales), puis blocs à
+/// comportement monde (feu, feuilles, glace/neige, farmland, herbe, pousses).
+#[inline]
+pub fn random_tick_dispatch(state: u16) -> RandomTickKind {
+    if is_installed() {
+        let table = RANDOM_TICK_TABLE.get_or_init(|| {
+            (0..state_count())
+                .map(|s| random_tick_dispatch_slow(s as u16))
+                .collect()
+        });
+        if let Some(&kind) = table.get(state as usize) {
+            return kind;
+        }
+    }
+    random_tick_dispatch_slow(state)
 }
 
 /// Random tick d'un **état** (compatibilité) : `Some(nouvel état)` pour les
@@ -253,54 +279,123 @@ pub fn random_tick_world(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<Chun
 /// (`FireBlock.tick`, ré-armé à chaque tick), le bureau de lecture et le
 /// reset des blocs suspects (`BrushableBlock.tick` → `checkReset`). Renvoie
 /// les chunks dont un état a changé.
-pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScheduledKind {
+    None,
+    Fire,
+    Composter,
+    Lectern,
+    SculkCatalyst,
+    PointedDripstone,
+    Cauldron,
+    Brushable,
+    BigDripleaf,
+    GrowthSupport,
+    Frogspawn,
+    SnifferEgg,
+    Scaffolding,
+    FrostedIce,
+    Environment,
+    CaveVines,
+    Chorus,
+    Coral,
+    BubbleColumn,
+}
+
+fn scheduled_kind_slow(block: u16) -> ScheduledKind {
     if fire::is_fire(block) {
-        fire::tick(world, pos)
+        ScheduledKind::Fire
     } else if composter::is_composter(block) {
-        composter::scheduled_tick(world, pos)
+        ScheduledKind::Composter
     } else if lectern::is_lectern(block) {
-        lectern::scheduled_tick(world, pos)
+        ScheduledKind::Lectern
     } else if crate::world::block_entity::sculk_catalyst::is_catalyst_block(block) {
         // `SculkCatalystBlock.tick` : `bloom=true` → `bloom=false` après 8 ticks.
-        crate::world::block_entity::sculk_catalyst::scheduled_tick(world, pos)
+        ScheduledKind::SculkCatalyst
     } else if dripstone::is_pointed_dripstone(block) {
-        dripstone::scheduled_tick(world, pos)
+        ScheduledKind::PointedDripstone
     } else if cauldron::is_cauldron(block) {
-        cauldron::scheduled_tick(world, pos)
+        ScheduledKind::Cauldron
     } else if crate::world::block_entity::brushable::is_brushable_block(block) {
-        crate::world::block_entity::brushable::scheduled_tick(world, pos)
+        ScheduledKind::Brushable
     } else if big_dripleaf::is_big_dripleaf(block)
         || big_dripleaf::is_big_dripleaf_stem(block)
     {
-        big_dripleaf::scheduled_tick(world, pos)
+        ScheduledKind::BigDripleaf
     } else if growth::has_support_tick(block) {
-        growth::scheduled_tick(world, pos)
+        ScheduledKind::GrowthSupport
     } else if frogspawn::is_frogspawn_block(block) {
-        frogspawn::scheduled_tick(world, pos)
+        ScheduledKind::Frogspawn
     } else if sniffer_egg::is_sniffer_egg_block(block) {
-        sniffer_egg::scheduled_tick(world, pos)
+        ScheduledKind::SnifferEgg
     } else if scaffolding::is_scaffolding(block) {
-        scaffolding::scheduled_tick(world, pos)
+        ScheduledKind::Scaffolding
     } else if frosted_ice::is_frosted_ice(block) {
-        frosted_ice::scheduled_tick(world, pos)
+        ScheduledKind::FrostedIce
     } else if matches!(
         crate::minecraft_data::block_name(block),
         "farmland" | "dirt_path"
     ) {
-        environment::scheduled_tick(world, pos, block)
+        ScheduledKind::Environment
     } else if growth::is_cave_vines(block) {
-        growth::cave_vines_scheduled_tick(world, pos)
+        ScheduledKind::CaveVines
     } else if chorus::is_chorus_flower(block) || chorus::is_chorus_plant(block) {
-        chorus::scheduled_tick(world, pos)
+        ScheduledKind::Chorus
     } else if coral::is_coral_block(block) {
-        coral::scheduled_tick(world, pos)
+        ScheduledKind::Coral
     } else if bubble_column::is_bubble_column_block(block)
         || bubble_column::is_soul_sand_block(block)
         || bubble_column::is_magma_block(block)
     {
-        bubble_column::scheduled_tick(world, pos, block)
+        ScheduledKind::BubbleColumn
     } else {
-        Vec::new()
+        ScheduledKind::None
+    }
+}
+
+static SCHEDULED_TABLE: std::sync::OnceLock<Box<[ScheduledKind]>> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn scheduled_kind(block: u16) -> ScheduledKind {
+    if is_installed() {
+        let table = SCHEDULED_TABLE.get_or_init(|| {
+            (0..crate::minecraft_data::block_count())
+                .map(|b| scheduled_kind_slow(b as u16))
+                .collect()
+        });
+        if let Some(&kind) = table.get(block as usize) {
+            return kind;
+        }
+    }
+    scheduled_kind_slow(block)
+}
+
+pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> {
+    match scheduled_kind(block) {
+        ScheduledKind::None => Vec::new(),
+        ScheduledKind::Fire => fire::tick(world, pos),
+        ScheduledKind::Composter => composter::scheduled_tick(world, pos),
+        ScheduledKind::Lectern => lectern::scheduled_tick(world, pos),
+        ScheduledKind::SculkCatalyst => {
+            crate::world::block_entity::sculk_catalyst::scheduled_tick(world, pos)
+        }
+        ScheduledKind::PointedDripstone => dripstone::scheduled_tick(world, pos),
+        ScheduledKind::Cauldron => cauldron::scheduled_tick(world, pos),
+        ScheduledKind::Brushable => {
+            crate::world::block_entity::brushable::scheduled_tick(world, pos)
+        }
+        ScheduledKind::BigDripleaf => big_dripleaf::scheduled_tick(world, pos),
+        ScheduledKind::GrowthSupport => growth::scheduled_tick(world, pos),
+        ScheduledKind::Frogspawn => frogspawn::scheduled_tick(world, pos),
+        ScheduledKind::SnifferEgg => sniffer_egg::scheduled_tick(world, pos),
+        ScheduledKind::Scaffolding => scaffolding::scheduled_tick(world, pos),
+        ScheduledKind::FrostedIce => frosted_ice::scheduled_tick(world, pos),
+        ScheduledKind::Environment => environment::scheduled_tick(world, pos, block),
+        ScheduledKind::CaveVines => growth::cave_vines_scheduled_tick(world, pos),
+        ScheduledKind::Chorus => chorus::scheduled_tick(world, pos),
+        ScheduledKind::Coral => coral::scheduled_tick(world, pos),
+        ScheduledKind::BubbleColumn => bubble_column::scheduled_tick(world, pos, block),
     }
 }
 
@@ -324,18 +419,39 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
 ///   - `wet_sponge` : `WetSpongeBlock.onPlace` → séchage en `sponge` en
 ///     dimension ultra-chaude (Nether), `levelEvent(2009)` et son
 ///     `block.fire.extinguish`.
-pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
-    if !is_installed() {
-        return Vec::new();
-    }
-    let state = world.get_state_world(pos.0, pos.1, pos.2);
-    let block = block_of_state(state);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NeighborKind {
+    None,
+    Dripstone,
+    Amethyst,
+    Sapling,
+    Crops,
+    Bell,
+    Campfire,
+    Brushable,
+    BigDripleaf,
+    CaveVines,
+    GrowthSupport,
+    Mushroom,
+    Pitcher,
+    Chorus,
+    Coral,
+    ConcretePowder,
+    Frogspawn,
+    Scaffolding,
+    Sponge,
+    WetSponge,
+    Environment,
+    BubbleColumn,
+}
+
+fn neighbor_kind_slow(block: u16) -> NeighborKind {
     if dripstone::is_pointed_dripstone(block) {
-        dripstone::neighbor_update(world, pos)
+        NeighborKind::Dripstone
     } else if amethyst::is_amethyst_cluster(block) {
-        amethyst::neighbor_update(world, pos)
+        NeighborKind::Amethyst
     } else if sapling::is_sapling(block) {
-        sapling::neighbor_update(world, pos)
+        NeighborKind::Sapling
     } else if crops::crop_of(block).is_some()
         || crops::is_stem_block(block)
         || matches!(
@@ -343,55 +459,109 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
             "attached_pumpkin_stem" | "attached_melon_stem"
         )
     {
-        crops::neighbor_update(world, pos)
+        NeighborKind::Crops
     } else if crate::world::block_entity::bell::is_bell_block(block) {
-        crate::world::block_entity::bell::neighbor_update(world, pos)
+        NeighborKind::Bell
     } else if crate::world::block_entity::campfire::is_campfire_block(block) {
-        crate::world::block_entity::campfire::neighbor_update(world, pos)
+        NeighborKind::Campfire
     } else if crate::world::block_entity::brushable::is_brushable_block(block) {
-        // `BrushableBlock.updateShape` : `scheduleTick(pos, this, 2)` ; la
-        // chute est ensuite exécutée par la file des blocs tombants
-        // (`FallingBlockEntity.fall` + `disableDrop`).
-        crate::entity::falling_block::schedule_fall_check(pos.0, pos.1, pos.2, 2);
-        Vec::new()
+        NeighborKind::Brushable
     } else if big_dripleaf::is_big_dripleaf(block)
         || big_dripleaf::is_big_dripleaf_stem(block)
     {
-        big_dripleaf::neighbor_update(world, pos)
+        NeighborKind::BigDripleaf
     } else if growth::is_cave_vines(block) {
-        growth::cave_vines_neighbor_update(world, pos)
+        NeighborKind::CaveVines
     } else if growth::has_support_tick(block) {
-        growth::neighbor_update(world, pos)
+        NeighborKind::GrowthSupport
     } else if mushroom::is_mushroom_block(block) {
-        mushroom::neighbor_update(world, pos)
+        NeighborKind::Mushroom
     } else if pitcher::is_pitcher_crop(block) {
-        pitcher::neighbor_update(world, pos)
+        NeighborKind::Pitcher
     } else if chorus::is_chorus_flower(block) || chorus::is_chorus_plant(block) {
-        chorus::neighbor_update(world, pos)
+        NeighborKind::Chorus
     } else if coral::is_coral_block(block) {
-        coral::neighbor_update(world, pos)
+        NeighborKind::Coral
     } else if concrete_powder::is_concrete_powder(block) {
-        concrete_powder::neighbor_update(world, pos)
+        NeighborKind::ConcretePowder
     } else if frogspawn::is_frogspawn_block(block) {
-        frogspawn::neighbor_update(world, pos)
+        NeighborKind::Frogspawn
     } else if scaffolding::is_scaffolding(block) {
-        scaffolding::neighbor_update(world, pos)
+        NeighborKind::Scaffolding
     } else if sponge::is_sponge_block(block) {
-        sponge::neighbor_update(world, pos)
+        NeighborKind::Sponge
     } else if sponge::is_wet_sponge_block(block) {
-        sponge::wet_neighbor_update(world, pos)
+        NeighborKind::WetSponge
     } else if matches!(
         crate::minecraft_data::block_name(block),
         "farmland" | "dirt_path"
     ) {
-        environment::neighbor_update(world, pos)
+        NeighborKind::Environment
     } else if bubble_column::is_bubble_column_block(block)
         || bubble_column::is_soul_sand_block(block)
         || bubble_column::is_magma_block(block)
     {
-        bubble_column::neighbor_update(world, pos)
+        NeighborKind::BubbleColumn
     } else {
-        Vec::new()
+        NeighborKind::None
+    }
+}
+
+static NEIGHBOR_TABLE: std::sync::OnceLock<Box<[NeighborKind]>> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn neighbor_kind(block: u16) -> NeighborKind {
+    if is_installed() {
+        let table = NEIGHBOR_TABLE.get_or_init(|| {
+            (0..crate::minecraft_data::block_count())
+                .map(|b| neighbor_kind_slow(b as u16))
+                .collect()
+        });
+        if let Some(&kind) = table.get(block as usize) {
+            return kind;
+        }
+    }
+    neighbor_kind_slow(block)
+}
+
+pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    if !is_installed() {
+        return Vec::new();
+    }
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    let block = block_of_state(state);
+    match neighbor_kind(block) {
+        NeighborKind::None => Vec::new(),
+        NeighborKind::Dripstone => dripstone::neighbor_update(world, pos),
+        NeighborKind::Amethyst => amethyst::neighbor_update(world, pos),
+        NeighborKind::Sapling => sapling::neighbor_update(world, pos),
+        NeighborKind::Crops => crops::neighbor_update(world, pos),
+        NeighborKind::Bell => crate::world::block_entity::bell::neighbor_update(world, pos),
+        NeighborKind::Campfire => {
+            crate::world::block_entity::campfire::neighbor_update(world, pos)
+        }
+        NeighborKind::Brushable => {
+            // `BrushableBlock.updateShape` : `scheduleTick(pos, this, 2)` ; la
+            // chute est ensuite exécutée par la file des blocs tombants
+            // (`FallingBlockEntity.fall` + `disableDrop`).
+            crate::entity::falling_block::schedule_fall_check(pos.0, pos.1, pos.2, 2);
+            Vec::new()
+        }
+        NeighborKind::BigDripleaf => big_dripleaf::neighbor_update(world, pos),
+        NeighborKind::CaveVines => growth::cave_vines_neighbor_update(world, pos),
+        NeighborKind::GrowthSupport => growth::neighbor_update(world, pos),
+        NeighborKind::Mushroom => mushroom::neighbor_update(world, pos),
+        NeighborKind::Pitcher => pitcher::neighbor_update(world, pos),
+        NeighborKind::Chorus => chorus::neighbor_update(world, pos),
+        NeighborKind::Coral => coral::neighbor_update(world, pos),
+        NeighborKind::ConcretePowder => concrete_powder::neighbor_update(world, pos),
+        NeighborKind::Frogspawn => frogspawn::neighbor_update(world, pos),
+        NeighborKind::Scaffolding => scaffolding::neighbor_update(world, pos),
+        NeighborKind::Sponge => sponge::neighbor_update(world, pos),
+        NeighborKind::WetSponge => sponge::wet_neighbor_update(world, pos),
+        NeighborKind::Environment => environment::neighbor_update(world, pos),
+        NeighborKind::BubbleColumn => bubble_column::neighbor_update(world, pos),
     }
 }
 
@@ -918,6 +1088,97 @@ mod tests {
                 .iter()
                 .any(|(p, st)| *p == (8, 300, 8) && *st == torch),
             "butin de la torche"
+        );
+    }
+
+    /// Les tables denses de dispatch (`random tick`, tick planifié, voisinage)
+    /// donnent exactement le même résultat que les chaînes de prédicats pour
+    /// tous les états/blocs installés (et pour un état/bloc inconnu).
+    #[test]
+    fn dispatch_dense_equivaut_aux_predicats_pour_tous_les_etats_et_blocs() {
+        data();
+        let states = state_count() as u32;
+        assert!(states > 20_000, "registre d'états installé");
+        for state in 0..states as u16 {
+            assert_eq!(
+                random_tick_dispatch(state),
+                random_tick_dispatch_slow(state),
+                "random tick état {state}"
+            );
+        }
+        assert_eq!(
+            random_tick_dispatch(u16::MAX),
+            random_tick_dispatch_slow(u16::MAX)
+        );
+        let blocks = crate::minecraft_data::block_count() as u32;
+        assert!(blocks > 500);
+        for block in 0..blocks as u16 {
+            assert_eq!(
+                scheduled_kind(block),
+                scheduled_kind_slow(block),
+                "tick planifié bloc {block}"
+            );
+            assert_eq!(
+                neighbor_kind(block),
+                neighbor_kind_slow(block),
+                "voisinage bloc {block}"
+            );
+        }
+        assert_eq!(scheduled_kind(u16::MAX), scheduled_kind_slow(u16::MAX));
+        assert_eq!(neighbor_kind(u16::MAX), neighbor_kind_slow(u16::MAX));
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 200 000 appels de
+    /// `random_tick_dispatch` sur un mélange réaliste d'états (air majoritaire,
+    /// pierre, herbe, feuilles, blé, bûche, torche, eau), ancienne chaîne de
+    /// prédicats vs table dense.
+    /// `cargo test --bin minecraft_rs --profile test bench_dispatch_blocs_dense -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_dispatch_blocs_dense() {
+        data();
+        let id = |name: &str| crate::minecraft_data::id_by_name(name).unwrap();
+        let states: Vec<u16> = vec![
+            default_state(0),
+            default_state(0),
+            default_state(0),
+            default_state(BLOCK_STONE),
+            default_state(id("grass_block")),
+            default_state(BLOCK_OAK_LEAVES),
+            state_with(BLOCK_WHEAT, &[("age", "3")]).unwrap(),
+            default_state(id("oak_log")),
+            default_state(id("torch")),
+            default_state(id("water")),
+        ];
+        let kind_code = |k: RandomTickKind| match k {
+            RandomTickKind::None => 0u64,
+            RandomTickKind::InPlace(v) => 1 + v as u64,
+            RandomTickKind::Crop => 2,
+            RandomTickKind::World => 3,
+        };
+        let n = 200_000usize;
+        let mut acc_slow = 0u64;
+        let mut acc_fast = 0u64;
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let k = random_tick_dispatch_slow(states[i % states.len()]);
+                acc_slow += kind_code(k) + 1;
+            }
+            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let k = random_tick_dispatch(states[i % states.len()]);
+                acc_fast += kind_code(k) + 1;
+            }
+            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(acc_slow, acc_fast);
+        println!(
+            "[BLOCK-DISPATCH] {n} appels : prédicats {best_slow:.3} ms → table dense {best_fast:.3} ms (×{:.2})",
+            best_slow / best_fast.max(1e-9)
         );
     }
 

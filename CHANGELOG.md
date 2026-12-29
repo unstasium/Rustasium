@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur ticks de blocs : dispatch dense des random ticks, ticks planifiés et mises à jour de voisinage
+- **`world/block/mod.rs`** : trois tables denses construites une seule fois depuis
+  les chaînes de prédicats existantes (`random_tick_dispatch_slow`,
+  `scheduled_kind_slow`, `neighbor_kind_slow`), indexées par état
+  (`RANDOM_TICK_TABLE`) ou par bloc (`SCHEDULED_TABLE`, `NEIGHBOR_TABLE`).
+  `random_tick_dispatch`, `scheduled_tick` et `block_neighbor_update` font une
+  lecture O(1) au lieu de parcourir ~18 prédicats (`OnceLock` + noms de blocs)
+  par position tirée / notification ; repli exact sur la chaîne historique tant
+  que les données ne sont pas installées ou hors table.
+- **Mesure reproductible** (`bench_dispatch_blocs_dense`, `#[ignore]`,
+  200 000 appels sur un mélange réaliste air/pierre/herbe/feuilles/blé/bûche/
+  torche/eau, meilleur de 5) : prédicats 10,37 ms → table dense 0,35 ms,
+  **gain ×29,9**.
+- **Tests** : `dispatch_dense_equivaut_aux_predicats_pour_tous_les_etats_et_blocs`
+  (égalité sur tous les états > 20 000 pour le random tick et sur tous les blocs
+  pour ticks planifiés/voisinage, plus états/blocs inconnus), 249 tests
+  `world::block::` et 24 tests `world::tick::` verts.
+
 ### Moteur worldgen : gradients de bruit pré-convertis en `f64`
 - **`world/gen/noise.rs`** : table `GRADIENT_F64` (constante calculée à la
   compilation depuis `SimplexNoise.GRADIENT`, valeurs `{−1, 0, 1}` exactes)
