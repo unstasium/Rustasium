@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Gameplay : piles d'objets au sol — fusion des voisins, courant et flottement eau/lave
+- **`entity/mod.rs`** : port fidèle de `ItemEntity.mergeWithNeighbours` /
+  `tryToMerge` / `areMergable` / `merge` (1.20.1) :
+  · `tick_count` (`Entity.tickCount`, non persisté comme Vanilla) et
+    `merge_check` programmé à `tickCount % (déplacement de bloc ? 2 : 40) == 0`
+    quand la pile est fusionnable (`pickupDelay != 32767`, âge `< 6000`,
+    compte `< maxStackSize`) ;
+  · `merge_with_neighbours` : AABB gonflée `(0,5 ; 0 ; 0,5)`, même id d'item,
+    même `ItemMeta` (équivalent `hasTag`/`tag.equals`), total ≤ taille de pile
+    (`item_max_stack`), fusion dans la plus grosse pile (à égalité la seconde
+    absorbe la première), `pickupDelay = max`, `age = min`, pile vidée retirée ;
+  · `tick` : `Entity.updateInWaterStateAndDoFluidPushing`
+    (`physics::fluid::do_fluid_pushing`, courants 0,014/0,00233, 0,007 Nether)
+    puis `setUnderwaterMovement` (`×0,99`, `+0,0005` si `vy < 0,06`) ou
+    `setUnderLavaMovement` (`×0,95`) sous le seuil
+    `fluidHeight > eyeHeight - 0,11111111`, sinon gravité `-0,04`.
+- **`app/gameplay.rs`** : `update_items` tique toutes les piles puis appelle
+  `ItemEntity::merge_with_neighbours` avant le ramassage joueur (ordre Vanilla :
+  entités avant `playerTouch`).
+- Écarts documentés : `thrower`/`target` (UUID) non modélisés, donc `target`
+  n'est pas comparé à la fusion ; `noPhysics`/`moveTowardsClosestSpace`,
+  `health`/`hurt`/explosions hors périmètre.
+- **Tests** : `item_entity_fusion_neighbors_fidele_vanilla`,
+  `item_entity_programme_la_fusion_tous_les_40_ticks`,
+  `item_entity_flotte_et_derive_dans_l_eau_et_la_lave`,
+  `update_items_fusionne_les_piles_voisines` verts (254 tests `item` verts).
+
 ### Gameplay/IA : dauphin (`Dolphin.java`) — humidité, apnée, saut, nage avec le joueur, trésor et poisson
 - **`entity/mob.rs`** : nouvel état `DolphinState` (`Moistness` 2400,
   `GotFish`, `TreasurePosX/Y/Z`, `airSupply` 4800, saut, nage avec le joueur,

@@ -15,15 +15,32 @@
 //     (`FoodData.java`) + table des aliments (`Foods.java`).
 //
 // Portage fidèle de `net.minecraft.world.entity.item.ItemEntity` (Minecraft Java 1.20.1) :
-//   - gravité -0.04 / tick, drag Y 0.98, friction horizontale au sol = friction_bloc * 0.98,
+//   - gravité -0.04 / tick, poussée des courants d'eau/lave
+//     (`Entity.updateInWaterStateAndDoFluidPushing` via
+//     `physics::fluid::do_fluid_pushing`), nage/dérive de l'eau (`×0,99`,
+//     `+0,0005` vertical si `vy < 0,06`, condition
+//     `fluidHeight > eyeHeight - 0,11111111`) et de la lave (`×0,95`),
+//     drag Y 0.98, friction horizontale au sol = friction_bloc * 0.98,
 //     rebond amorti (deltaY * -0.5) au contact du sol ;
 //   - `pickupDelay` par défaut de 10 ticks (0.5 s), décrémenté à chaque tick ;
 //   - durée de vie 6000 ticks (5 min) ;
 //   - hitbox 0.25 x 0.25 (EntityType.ITEM) ;
 //   - apparition : `Block.popResource` (position bloc + 0.5 ± 0.25, y - hauteur/2,
 //     vélocité aléatoire ~ ±0.1 en X/Z, +0.2 en Y) ;
+//   - **fusion des piles voisines** (`ItemEntity.tick` :
+//     `tickCount % (flag ? 2 : 40) == 0` quand la position a changé de bloc,
+//     sinon 40 → `mergeWithNeighbours` / `tryToMerge` / `areMergable` / `merge`) :
+//     même id d'item, même méta, total ≤ `maxStackSize`, fusion dans la pile qui
+//     a le plus gros compte (à égalité la seconde absorbe la première),
+//     `pickupDelay = max`, `age = min`, la pile vidée est retirée ;
 //   - ramassage : `ItemEntity.playerTouch` lorsque l'AABB du joueur, gonflée (1.0, 0.5, 1.0),
 //     intersecte celle de l'item et que `pickupDelay == 0`.
+//
+// Écarts documentés : `thrower`/`target` (UUID d'expéditeur et de cible de
+// fusion) ne sont pas modélisés — `tryToMerge` ne compare donc pas `target` ;
+// `noPhysics`/`moveTowardsClosestSpace` (entité coincée dans un bloc) et le
+// compteur `tickCount` persisté (Vanilla ne le sauvegarde pas non plus) restent
+// hors périmètre ; `health`/`hurt`/explosions ne sont pas portés ici.
 
 use crate::minecraft_data::ItemMeta;
 use crate::physics::{self, Aabb, EPSILON};
@@ -105,7 +122,27 @@ pub struct ItemEntity {
     /// Métadonnées Java de la pile (`tag` de l'`ItemStack`), préservées à
     /// l'import et réécrites à l'export (`ItemMeta::write_to_nbt`).
     pub meta: Option<ItemMeta>,
+    /// `Entity.tickCount` (non persisté en Vanilla) : cadence la fusion
+    /// (`ItemEntity.tick` l. 137-143).
+    pub tick_count: i32,
+    /// Fusion à tester après le tick courant (`tickCount % i == 0` et pile
+    /// fusionnable) — consommé par [`ItemEntity::merge_with_neighbours`].
+    pub merge_check: bool,
 }
+
+/// Marge horizontale de recherche de voisins de fusion
+/// (`ItemEntity.mergeWithNeighbours` : `getBoundingBox().inflate(0.5D, 0.0D, 0.5D)`).
+pub const MERGE_INFLATE: f32 = 0.5;
+/// Période de fusion quand la pile n'a pas changé de bloc (`tickCount % 40`).
+pub const MERGE_INTERVAL_IDLE: i32 = 40;
+/// Période de fusion quand la pile a changé de bloc (`tickCount % 2`).
+pub const MERGE_INTERVAL_MOVING: i32 = 2;
+/// `ItemEntity.getEyeHeight() - 0.11111111F` pour la hauteur d'entité 0.25
+/// (`0.25 × 0.85 - 0.11111111`, seuil d'immersion eau/lave).
+pub const FLUID_EYE_THRESHOLD: f32 = ITEM_HEIGHT * 0.85 - 0.111_111_11;
+/// Durée de vie/sentinelles : valeurs Java de `age`/`pickupDelay`.
+pub const INFINITE_LIFETIME: i32 = -32768;
+pub const INFINITE_PICKUP_DELAY: i32 = 32767;
 
 /// UUID Java (version 4) déterministe depuis le PRNG de l'entité.
 pub(crate) fn new_java_uuid(rng: &mut u32) -> [i32; 4] {
@@ -172,6 +209,8 @@ impl ItemEntity {
             // Tout item peut être exporté dans un monde Java : UUID stable.
             java_uuid: Some(new_java_uuid(rng)),
             meta: None,
+            tick_count: 0,
+            merge_check: false,
         }
     }
 
@@ -191,17 +230,74 @@ impl ItemEntity {
         }
     }
 
+    /// `ItemEntity.isMergable` (l. 193-196) : de nouveau fusionnable.
+    pub fn is_mergable(&self) -> bool {
+        let max_stack = crate::minecraft_data::item_max_stack(self.item_id) as u32;
+        self.count > 0
+            && self.pickup_delay != INFINITE_PICKUP_DELAY
+            && self.age != INFINITE_LIFETIME
+            && self.age < LIFETIME
+            && self.count < max_stack
+    }
+
+    /// `ItemEntity.areMergable(stackA, stackB)` (l. 213-224) : même item,
+    /// total ≤ taille de pile maximale, métadonnées identiques (`None` des
+    /// deux côtés ou `Some` égaux, équivalent de `hasTag`/`tag.equals`).
+    pub fn are_mergable(a: &Self, b: &Self) -> bool {
+        if a.item_id != b.item_id {
+            return false;
+        }
+        let max_stack = crate::minecraft_data::item_max_stack(a.item_id) as u32;
+        if a.count + b.count > max_stack {
+            return false;
+        }
+        a.meta == b.meta
+    }
+
     /// Un tick de physique (1/20 s) — traduction de `ItemEntity.tick()` (partie serveur).
     pub fn tick(&mut self, world: &World) {
-        if self.pickup_delay > 0 && self.pickup_delay != 32767 {
+        // `Entity.tick` : `tickCount++` en tête de tick (avant le décompte du
+        // délai de ramassage et la fusion).
+        self.tick_count = self.tick_count.wrapping_add(1);
+        if self.pickup_delay > 0 && self.pickup_delay != INFINITE_PICKUP_DELAY {
             self.pickup_delay -= 1;
         }
         // `ItemEntity.tick` (l. 105-107) : `xo/yo/zo = getX/Y/Z()` au début du
         // tick, après `super.tick()` et le compte à rebours de ramassage.
         self.prev_position = self.position;
 
-        // Gravité (l'eau/lave n'est pas traitée finement ici).
-        self.velocity.y -= GRAVITY;
+        // `Entity.updateInWaterStateAndDoFluidPushing` (Entity.baseTick) :
+        // poussée des courants d'eau/lave avant le déplacement.
+        let ultra_warm =
+            world.dimension == crate::world::gen::dimension::Dimension::Nether;
+        let aabb = self.aabb();
+        let (water, lava) = physics::fluid::do_fluid_pushing(
+            world,
+            &aabb,
+            &mut self.velocity,
+            ultra_warm,
+            false,
+        );
+
+        // `ItemEntity.tick` (l. 109-117) : nage/dérive dans l'eau ou la lave,
+        // sinon gravité. Le seuil est `fluidHeight > getEyeHeight() - 0.11111111`.
+        if water.height > FLUID_EYE_THRESHOLD as f64 {
+            // `setUnderwaterMovement` : ×0.99, +0.0005 vertical si vy < 0.06.
+            self.velocity.x *= 0.99;
+            if self.velocity.y < 0.06 {
+                self.velocity.y += 0.0005;
+            }
+            self.velocity.z *= 0.99;
+        } else if lava.height > FLUID_EYE_THRESHOLD as f64 {
+            // `setUnderLavaMovement` : ×0.95, +0.0005 vertical si vy < 0.06.
+            self.velocity.x *= 0.95;
+            if self.velocity.y < 0.06 {
+                self.velocity.y += 0.0005;
+            }
+            self.velocity.z *= 0.95;
+        } else {
+            self.velocity.y -= GRAVITY;
+        }
 
         // Déplacement + résolution de collision axe par axe (Y → X → Z).
         let (_dy, _dx, _dz, on_ground) = self.move_and_collide(world);
@@ -250,8 +346,87 @@ impl ItemEntity {
             self.velocity.y *= -0.5; // rebond amorti
         }
 
-        if self.age != -32768 {
+        // `ItemEntity.tick` (l. 137-143) : fusion programmée quand le compte
+        // de ticks atteint la période (2 si la pile a changé de bloc, sinon
+        // 40) et que la pile est fusionnable. La fusion elle-même a lieu dans
+        // [`ItemEntity::merge_with_neighbours`] avec les autres piles.
+        let moved_block = self.prev_position.x.floor() != self.position.x.floor()
+            || self.prev_position.y.floor() != self.position.y.floor()
+            || self.prev_position.z.floor() != self.position.z.floor();
+        let interval = if moved_block {
+            MERGE_INTERVAL_MOVING
+        } else {
+            MERGE_INTERVAL_IDLE
+        };
+        if self.tick_count % interval == 0 && self.is_mergable() {
+            self.merge_check = true;
+        }
+
+        if self.age != INFINITE_LIFETIME {
             self.age += 1;
+        }
+    }
+
+    /// `ItemEntity.mergeWithNeighbours` (l. 182-191) : fusionne les piles
+    /// marquées `merge_check` avec leurs voisines (AABB gonflée de 0,5 en X/Z,
+    /// pas en Y) selon `tryToMerge`/`merge` (l. 203-245). Les piles vidées ont
+    /// `count == 0` et doivent être retirées par l'appelant.
+    pub fn merge_with_neighbours(items: &mut [Self]) {
+        let n = items.len();
+        for i in 0..n {
+            if items[i].count == 0 || !items[i].merge_check {
+                continue;
+            }
+            items[i].merge_check = false;
+            if !items[i].is_mergable() {
+                continue;
+            }
+            let bb = items[i].aabb();
+            let min_x = bb.min.x - MERGE_INFLATE;
+            let max_x = bb.max.x + MERGE_INFLATE;
+            let min_z = bb.min.z - MERGE_INFLATE;
+            let max_z = bb.max.z + MERGE_INFLATE;
+            for j in 0..n {
+                if j == i || items[j].count == 0 || !items[j].is_mergable() {
+                    continue;
+                }
+                let other = items[j].aabb();
+                if other.max.x < min_x
+                    || other.min.x > max_x
+                    || other.max.z < min_z
+                    || other.min.z > max_z
+                    || other.max.y < bb.min.y
+                    || other.min.y > bb.max.y
+                {
+                    continue;
+                }
+                if !Self::are_mergable(&items[i], &items[j]) {
+                    continue;
+                }
+                // `tryToMerge` : la pile au plus gros compte absorbe l'autre
+                // (à égalité, `itemstack1.getCount() < itemstack.getCount()`
+                // est faux → `other` absorbe `self`).
+                let (primary, secondary) = if items[j].count < items[i].count {
+                    (i, j)
+                } else {
+                    (j, i)
+                };
+                let max_stack = crate::minecraft_data::item_max_stack(
+                    items[primary].item_id,
+                ) as u32;
+                let moved = max_stack
+                    .min(crate::inventory::MAX_STACK as u32)
+                    .saturating_sub(items[primary].count)
+                    .min(items[secondary].count);
+                items[primary].count += moved;
+                items[secondary].count -= moved;
+                items[primary].pickup_delay =
+                    items[primary].pickup_delay.max(items[secondary].pickup_delay);
+                items[primary].age = items[primary].age.min(items[secondary].age);
+                if items[i].count == 0 {
+                    break;
+                }
+            }
         }
     }
 
@@ -458,4 +633,175 @@ mod tests {
         );
     }
 
+
+    /// `ItemEntity.mergeWithNeighbours`/`tryToMerge`/`merge` : même item et
+    /// même méta, fusion dans la plus grosse pile, plafond de pile respecté,
+    /// `pickupDelay = max` et `age = min`, pile vidée à `count == 0`.
+    #[test]
+    fn item_entity_fusion_neighbors_fidele_vanilla() {
+        assert!(crate::minecraft_data::init());
+        let stone = crate::minecraft_data::id_by_name("stone")
+            .and_then(crate::minecraft_data::item_for_block)
+            .expect("item stone");
+        let mut rng = 17u32;
+        let mut a = ItemEntity::spawn_item(stone, stone, 30, 0, 100, 0, &mut rng);
+        let mut b = ItemEntity::spawn_item(stone, stone, 20, 0, 100, 0, &mut rng);
+        a.position = Vector3::new(0.5, 100.0, 0.5);
+        b.position = Vector3::new(0.75, 100.0, 0.5);
+        a.prev_position = a.position;
+        b.prev_position = b.position;
+        a.pickup_delay = 5;
+        b.pickup_delay = 12;
+        a.age = 40;
+        b.age = 7;
+        a.merge_check = true;
+        b.merge_check = true;
+        let mut items = vec![a, b];
+        ItemEntity::merge_with_neighbours(&mut items);
+        assert_eq!(items[0].count, 50);
+        assert_eq!(items[1].count, 0);
+        assert_eq!(items[0].pickup_delay, 12);
+        assert_eq!(items[0].age, 7);
+
+        // À égalité de compte, la seconde pile absorbe la première
+        // (`itemstack1.getCount() < itemstack.getCount()` est faux).
+        let mut c = ItemEntity::spawn_item(stone, stone, 20, 0, 100, 0, &mut rng);
+        let mut d = ItemEntity::spawn_item(stone, stone, 20, 0, 100, 0, &mut rng);
+        c.position = Vector3::new(0.5, 100.0, 0.5);
+        d.position = Vector3::new(0.6, 100.0, 0.5);
+        c.merge_check = true;
+        d.merge_check = true;
+        let mut items = vec![c, d];
+        ItemEntity::merge_with_neighbours(&mut items);
+        assert_eq!(items[0].count, 0);
+        assert_eq!(items[1].count, 40);
+
+        // Au-delà de la marge 0,5 ou de la taille de pile : pas de fusion.
+        let mut e = ItemEntity::spawn_item(stone, stone, 40, 0, 100, 0, &mut rng);
+        let mut f = ItemEntity::spawn_item(stone, stone, 40, 0, 100, 0, &mut rng);
+        e.position = Vector3::new(0.5, 100.0, 0.5);
+        f.position = Vector3::new(0.6, 100.0, 0.5);
+        e.merge_check = true;
+        f.merge_check = true;
+        assert!(ItemEntity::are_mergable(&e, &f) == false);
+        let mut items = vec![e, f];
+        ItemEntity::merge_with_neighbours(&mut items);
+        assert_eq!(items.iter().map(|i| i.count).sum::<u32>(), 80);
+
+        // Métadonnées différentes : jamais fusionnées.
+        let mut g = ItemEntity::spawn_item(stone, stone, 2, 0, 100, 0, &mut rng);
+        let mut h = ItemEntity::spawn_item(stone, stone, 2, 0, 100, 0, &mut rng);
+        g.position = Vector3::new(0.5, 100.0, 0.5);
+        h.position = Vector3::new(0.55, 100.0, 0.5);
+        g.meta = Some(crate::minecraft_data::ItemMeta {
+            custom_name: Some("A".into()),
+            ..Default::default()
+        });
+        h.meta = Some(crate::minecraft_data::ItemMeta {
+            custom_name: Some("B".into()),
+            ..Default::default()
+        });
+        g.merge_check = true;
+        h.merge_check = true;
+        let mut items = vec![g, h];
+        ItemEntity::merge_with_neighbours(&mut items);
+        assert_eq!(items[0].count, 2);
+        assert_eq!(items[1].count, 2);
+
+        // Hors de la marge horizontale (0,5) : pas de fusion.
+        let mut i1 = ItemEntity::spawn_item(stone, stone, 2, 0, 100, 0, &mut rng);
+        let mut i2 = ItemEntity::spawn_item(stone, stone, 2, 0, 100, 0, &mut rng);
+        i1.position = Vector3::new(0.0, 100.0, 0.0);
+        i2.position = Vector3::new(2.0, 100.0, 0.0);
+        i1.merge_check = true;
+        i2.merge_check = true;
+        let mut items = vec![i1, i2];
+        ItemEntity::merge_with_neighbours(&mut items);
+        assert_eq!(items[0].count, 2);
+        assert_eq!(items[1].count, 2);
+    }
+
+    /// `ItemEntity.tick` : `tickCount` avance, la fusion est demandée à
+    /// `tickCount % 40 == 0` à l'arrêt (pile fusionnable uniquement).
+    #[test]
+    fn item_entity_programme_la_fusion_tous_les_40_ticks() {
+        use crate::world::chunk::{BLOCK_STONE, Chunk};
+        use std::sync::{Arc, Mutex};
+        assert!(crate::minecraft_data::init());
+        let stone = crate::minecraft_data::id_by_name("stone")
+            .and_then(crate::minecraft_data::item_for_block)
+            .expect("item stone");
+        let mut world = World::with_seed(5);
+        world
+            .chunks
+            .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+        world.set_block_world(0, 99, 0, BLOCK_STONE);
+        let mut rng = 3u32;
+        let mut it = ItemEntity::spawn_item(stone, stone, 10, 0, 100, 0, &mut rng);
+        it.position = Vector3::new(0.5, 100.0, 0.5);
+        it.prev_position = it.position;
+        it.velocity = Vector3::new(0.0, 0.0, 0.0);
+        it.tick_count = 39;
+        it.tick(&world);
+        assert_eq!(it.tick_count, 40);
+        assert!(it.merge_check, "fusion demandée au 40e tick à l'arrêt");
+        it.merge_check = false;
+        it.tick_count = 41;
+        it.tick(&world);
+        assert!(!it.merge_check, "rien avant le prochain multiple de 40");
+
+        // Pile déjà pleine (64) : jamais fusionnable.
+        let mut full = ItemEntity::spawn_item(stone, stone, 64, 0, 100, 0, &mut rng);
+        full.position = it.position;
+        full.prev_position = full.position;
+        full.velocity = Vector3::new(0.0, 0.0, 0.0);
+        full.tick_count = 39;
+        full.tick(&world);
+        assert!(!full.is_mergable());
+        assert!(!full.merge_check);
+    }
+
+    /// Eau/lave (`setUnderwaterMovement`/`setUnderLavaMovement`) : une pile
+    /// immergée ne subit plus la gravité et dérive vers le haut (`+0,0005`
+    /// tant que `vy < 0,06`).
+    #[test]
+    fn item_entity_flotte_et_derive_dans_l_eau_et_la_lave() {
+        use crate::world::chunk::Chunk;
+        use crate::world::fluid::{fluid_source_state, FluidKind};
+        use std::sync::{Arc, Mutex};
+        let mut setup = |kind: FluidKind| {
+            let mut world = World::with_seed(5);
+            world
+                .chunks
+                .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+            let state = fluid_source_state(kind);
+            for y in 100..=104 {
+                for x in 0..3 {
+                    for z in 0..3 {
+                        world.set_state_world_no_update(x, y, z, state);
+                    }
+                }
+            }
+            world
+        };
+        for kind in [FluidKind::Water, FluidKind::Lava] {
+            let world = setup(kind);
+            let mut rng = 21u32;
+            let mut it = ItemEntity::spawn(1, 1, 0, 100, 0, &mut rng);
+            it.position = Vector3::new(1.5, 101.0, 1.5);
+            it.prev_position = it.position;
+            it.velocity = Vector3::new(0.0, 0.0, 0.0);
+            it.pickup_delay = INFINITE_PICKUP_DELAY;
+            let y0 = it.position.y;
+            for _ in 0..10 {
+                it.tick(&world);
+            }
+            assert!(
+                it.velocity.y > 0.0 && it.position.y >= y0,
+                "{kind:?}: la pile immergée ne coule pas ({y0} → {}, vy {})",
+                it.position.y,
+                it.velocity.y
+            );
+        }
+    }
 }

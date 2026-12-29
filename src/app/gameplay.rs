@@ -2750,9 +2750,17 @@ impl App {
                 if world.get_chunk(cx, cz).is_some() {
                     it.tick(&world);
                 }
-                if it.expired() {
+                if it.expired() || it.count == 0 {
                     continue;
                 }
+                kept.push(it);
+            }
+            // `ItemEntity.mergeWithNeighbours` : fusion des piles voisines,
+            // après le tick de toutes les piles et avant le ramassage joueur
+            // (Vanilla : entités tickées avant le `playerTouch` du joueur).
+            ItemEntity::merge_with_neighbours(&mut kept);
+            kept.retain(|it| it.count > 0);
+            for it in kept.iter_mut() {
                 if can_pick_up && it.pickup_delay == 0 && pickup_box.intersects(&it.aabb()) {
                     // Pile d'**item** (charbon, diamant, graines…) et non de bloc :
                     // l'inventaire garde la vraie identité de l'item ramassé.
@@ -2768,12 +2776,9 @@ impl App {
                         pickup_sounds.push([it.position.x, it.position.y, it.position.z]);
                     }
                     it.count = left_count;
-                    if it.count == 0 {
-                        continue;
-                    }
                 }
-                kept.push(it);
             }
+            kept.retain(|it| it.count > 0);
             items = kept;
         }
 
@@ -20194,6 +20199,34 @@ mod tests {
         app.update_items();
         assert_eq!(app.items.len(), 1, "l'item reste au sol");
         assert_eq!(count_coal(&app), before, "aucun ramassage en spectateur");
+    }
+
+    /// `update_items` : après le tick des piles, `ItemEntity.mergeWithNeighbours`
+    /// fusionne deux piles identiques proches avant le ramassage joueur.
+    #[test]
+    fn update_items_fusionne_les_piles_voisines() {
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(8.5, 300.0, 8.5)));
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+        }
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let stone_item = crate::minecraft_data::item_for_block(stone).unwrap_or(stone);
+        let mut rng = 13u32;
+        let mut a = ItemEntity::spawn_item(stone_item, stone, 30, 5, 80, 5, &mut rng);
+        let mut b = ItemEntity::spawn_item(stone_item, stone, 20, 5, 80, 5, &mut rng);
+        a.position = Vector3::new(5.5, 80.0, 5.5);
+        b.position = Vector3::new(5.7, 80.0, 5.5);
+        a.merge_check = true;
+        b.merge_check = true;
+        app.items.push(a);
+        app.items.push(b);
+        app.update_items();
+        assert_eq!(app.items.len(), 1, "les deux piles voisines ont fusionné");
+        assert_eq!(app.items[0].count, 50);
     }
 
     /// **Vol créatif** : double-tap saut → bascule, maintien du saut = montée,
