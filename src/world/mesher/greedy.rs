@@ -985,6 +985,11 @@ impl MeshCtx<'_> {
 /// lumière). La grille est construite **une seule fois** par fenêtre (18 × H+2
 /// × 18 cases) : état, bloc, lumière colorée (`getLightColor`, émissions
 /// comprises) et opacité AO sont ensuite lus par simple index linéaire.
+///
+/// Le remplissage du chemin intérieur (x/z 0..16) lit directement les vues
+/// brutes du chunk (`palette_states`/`palette_blocks`/`indices`/`light`) et des
+/// drapeaux par entrée de palette (émission `FULL_BRIGHT`, occultation AO)
+/// calculés une fois par fenêtre ; seuls les bords x/z passent par `MeshCtx`.
 pub(super) struct MeshGrid {
     scan_start: usize,
     states: Vec<u16>,
@@ -1049,44 +1054,120 @@ impl MeshGrid {
         light.resize(n, FULL_SKY);
         opaque.clear();
         opaque.resize(n, 0);
+
+        // Vues brutes du chunk : le chemin intérieur (16×16 par étage) lit la
+        // palette sans refaire les tests de bornes ni choisir 8/16 bits par
+        // voxel. Mêmes valeurs que `state_block_light_in_bounds` + émission.
+        let chunk = ctx.chunk;
+        let pal_states = chunk.palette_states();
+        let pal_blocks = chunk.palette_blocks();
+        let light_slice = chunk.light_slice();
+        let uniform = pal_states.len() == 1;
+        let indices8 = chunk.palette_indices8();
+        let indices16 = chunk.palette_indices16();
+        let emissive = |st: u16, li: u8| -> u8 {
+            if st != 0 && state_light_emission(st) > 0 {
+                FULL_BRIGHT
+            } else {
+                li
+            }
+        };
+        // Drapeaux par entrée de palette : bit 0 = émission (`FULL_BRIGHT`),
+        // bit 1 = occulte. Calculés une fois par fenêtre (quelques dizaines
+        // d'entrées) au lieu d'un `state_light_emission` + `is_occluding` par
+        // voxel intérieur. Palette 8 bits : ≤ 256 entrées, pile suffit.
+        let mut pal_flags = [0u8; 256];
+        let mut pal_flags_dyn: Vec<u8> = Vec::new();
+        let flags: &[u8] = if pal_states.len() <= 256 {
+            for (p, (&st, &bl)) in pal_states.iter().zip(pal_blocks.iter()).enumerate() {
+                pal_flags[p] = (u8::from(st != 0 && state_light_emission(st) > 0))
+                    | (u8::from(crate::world::chunk::is_occluding(bl)) << 1);
+            }
+            &pal_flags[..pal_states.len()]
+        } else {
+            pal_flags_dyn.extend(pal_states.iter().zip(pal_blocks.iter()).map(|(&st, &bl)| {
+                (u8::from(st != 0 && state_light_emission(st) > 0))
+                    | (u8::from(crate::world::chunk::is_occluding(bl)) << 1)
+            }));
+            &pal_flags_dyn
+        };
+
         for gy in 0..rows {
             let y = scan_start as i32 - 1 + gy as i32;
             if y < 0 || y >= CHUNK_SIZE_Y as i32 {
                 continue;
             }
+            let y = y as usize;
             for gz in 0..GRID_DIM_Z {
                 let z = gz as i32 - 1;
+                let row = (gy * GRID_DIM_Z + gz) * GRID_DIM_X;
                 let z_in = z >= 0 && z < CHUNK_SIZE_Z as i32;
-                for gx in 0..GRID_DIM_X {
+                if !z_in {
+                    for gx in 0..GRID_DIM_X {
+                        let x = gx as i32 - 1;
+                        let idx = row + gx;
+                        let bl = ctx.block(x, y as i32, z);
+                        let st = ctx.state(x, y as i32, z);
+                        let lc = emissive(st, ctx.light(x, y as i32, z));
+                        states[idx] = st;
+                        blocks[idx] = bl;
+                        light[idx] = lc;
+                        opaque[idx] = u8::from(crate::world::chunk::is_occluding(bl));
+                    }
+                    continue;
+                }
+                let zu = z as usize;
+                // Bords x = -1 et x = 16 (voisins / snapshots de bordures).
+                for gx in [0usize, GRID_DIM_X - 1] {
                     let x = gx as i32 - 1;
-                    let idx = (gy * GRID_DIM_Z + gz) * GRID_DIM_X + gx;
-                    let (state, block, lc) =
-                        if x >= 0 && x < CHUNK_SIZE_X as i32 && z_in {
-                            let (st, bl, li) = ctx.chunk.state_block_light_in_bounds(
-                                x as usize,
-                                y as usize,
-                                z as usize,
-                            );
-                            let lc = if st != 0 && state_light_emission(st) > 0 {
-                                FULL_BRIGHT
-                            } else {
-                                li
-                            };
-                            (st, bl, lc)
-                        } else {
-                            let bl = ctx.block(x, y, z);
-                            let st = ctx.state(x, y, z);
-                            let lc = if st != 0 && state_light_emission(st) > 0 {
-                                FULL_BRIGHT
-                            } else {
-                                ctx.light(x, y, z)
-                            };
-                            (st, bl, lc)
-                        };
-                    states[idx] = state;
-                    blocks[idx] = block;
+                    let idx = row + gx;
+                    let bl = ctx.block(x, y as i32, z);
+                    let st = ctx.state(x, y as i32, z);
+                    let lc = emissive(st, ctx.light(x, y as i32, z));
+                    states[idx] = st;
+                    blocks[idx] = bl;
                     light[idx] = lc;
-                    opaque[idx] = u8::from(crate::world::chunk::is_occluding(block));
+                    opaque[idx] = u8::from(crate::world::chunk::is_occluding(bl));
+                }
+                // Intérieur x = 0..16 : lecture directe de la palette + lumière.
+                let base = (y * CHUNK_SIZE_X + zu) * CHUNK_SIZE_X;
+                if uniform {
+                    let st = pal_states[0];
+                    let bl = pal_blocks[0];
+                    let fl = flags[0];
+                    let full = fl & 1 != 0;
+                    let op = fl >> 1;
+                    for gx in 1..GRID_DIM_X - 1 {
+                        let i = base + gx - 1;
+                        let lc = if full { FULL_BRIGHT } else { light_slice[i] };
+                        let idx = row + gx;
+                        states[idx] = st;
+                        blocks[idx] = bl;
+                        light[idx] = lc;
+                        opaque[idx] = op;
+                    }
+                } else if let Some(indices16) = indices16 {
+                    for gx in 1..GRID_DIM_X - 1 {
+                        let i = base + gx - 1;
+                        let p = indices16[i] as usize;
+                        let fl = flags[p];
+                        let idx = row + gx;
+                        states[idx] = pal_states[p];
+                        blocks[idx] = pal_blocks[p];
+                        light[idx] = if fl & 1 != 0 { FULL_BRIGHT } else { light_slice[i] };
+                        opaque[idx] = fl >> 1;
+                    }
+                } else {
+                    for gx in 1..GRID_DIM_X - 1 {
+                        let i = base + gx - 1;
+                        let p = indices8[i] as usize;
+                        let fl = flags[p];
+                        let idx = row + gx;
+                        states[idx] = pal_states[p];
+                        blocks[idx] = pal_blocks[p];
+                        light[idx] = if fl & 1 != 0 { FULL_BRIGHT } else { light_slice[i] };
+                        opaque[idx] = fl >> 1;
+                    }
                 }
             }
         }

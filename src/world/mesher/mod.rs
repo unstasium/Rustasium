@@ -36,6 +36,35 @@ fn section_scan_range(sy: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// Borne verticale **serrée** des sections non vides dans `first_sy..first_sy+count`.
+///
+/// Un run vertical fusionné ne peut pas traverser une section entièrement vide
+/// (la grille y est partout de l'air, donc aucun masque de face). Restreindre
+/// le balayage à cette plage ne change donc pas les quads émis, mais évite de
+/// construire la grille 18 × 66 × 18 et d'extraire les 6 faces sur les
+/// sections vides d'une fenêtre partiellement occupée (typiquement 1–2
+/// sections de terrain sur les 4 d'une fenêtre de run). Renvoie `(start_sy,
+/// end_sy_exclusif)`, ou `None` si toute la plage est vide. La grille
+/// `MeshGrid` et l'extraction des 6 faces ne couvrent alors que cette plage,
+/// sans changer les quads émis.
+fn non_empty_section_span(
+    chunk: &Chunk,
+    first_sy: usize,
+    count: usize,
+) -> Option<(usize, usize)> {
+    let mut first = None;
+    let mut last = 0usize;
+    for sy in first_sy..(first_sy + count).min(CHUNK_SIZE_Y / SECTION_SIZE) {
+        if !chunk.section_is_empty(sy) {
+            if first.is_none() {
+                first = Some(sy);
+            }
+            last = sy;
+        }
+    }
+    first.map(|f| (f, last + 1))
+}
+
 /// Graine du monde courante pour les teintes de biome (`u64::MAX` = pas de
 /// monde : le maillage garde alors les teintes du registre).
 ///
@@ -352,8 +381,13 @@ impl GreedyMesher {
         count: usize,
         tints: &ChunkBiomeTints,
     ) -> Vec<(u8, Option<GreedyMesh>)> {
-        let scan_start = sy_first * SECTION_SIZE;
-        let scan_end = ((sy_first + count) * SECTION_SIZE).min(CHUNK_SIZE_Y);
+        let Some((span_first, span_end)) = non_empty_section_span(chunk, sy_first, count) else {
+            return (0..count)
+                .map(|i| ((sy_first + i) as u8, None))
+                .collect();
+        };
+        let scan_start = span_first * SECTION_SIZE;
+        let scan_end = (span_end * SECTION_SIZE).min(CHUNK_SIZE_Y);
         let mut bufs: Vec<Option<MeshBuffers>> = (0..count)
             .map(|i| {
                 if chunk.section_is_empty(sy_first + i) {
@@ -534,9 +568,27 @@ impl GreedyMesher {
         emit_start: usize,
         emit_end: usize,
     ) -> GreedyMesh {
+        let origin = [
+            chunk.chunk_x as f32 * CHUNK_SIZE_X as f32,
+            emit_start as f32,
+            chunk.chunk_z as f32 * CHUNK_SIZE_Z as f32,
+        ];
+        let first_sy = scan_start / SECTION_SIZE;
+        let last_sy_excl = (scan_end + SECTION_SIZE - 1) / SECTION_SIZE;
+        let Some((span_first, span_end)) =
+            non_empty_section_span(chunk, first_sy, last_sy_excl - first_sy)
+        else {
+            return MeshBuffers::new(origin).finish();
+        };
         let tints = ChunkBiomeTints::new(chunk, seed.map(|s| s as i64));
         Self::mesh_range_with_tints(
-            chunk, nb, scan_start, scan_end, emit_start, emit_end, &tints,
+            chunk,
+            nb,
+            span_first * SECTION_SIZE,
+            (span_end * SECTION_SIZE).min(scan_end),
+            emit_start,
+            emit_end,
+            &tints,
         )
     }
 
@@ -557,6 +609,11 @@ impl GreedyMesher {
         ];
         let ctx = MeshCtx { chunk, nb, origin };
         let mut buffers = MeshBuffers::new(origin);
+        // La grille ne couvre que `scan_start..scan_end` (plage serrée des
+        // sections non vides) : la plage d'émission effective est bornée par
+        // cette grille (les sections hors plage sont vides, rien à émettre).
+        let emit_start = y_start.max(scan_start);
+        let emit_end = y_end.min(scan_end);
 
         // Les quads temporaires sont repris au scratch du thread puis rendus à
         // la fin de la boucle : leur capacité est conservée d'un chunk à l'autre.
@@ -564,14 +621,16 @@ impl GreedyMesher {
         let grid = greedy::MeshGrid::build(&ctx, scan_start, scan_end);
         for &face in &Face::ALL {
             Self::extract_quads(
-                &grid, face, &tints, &mut quads, scan_start, scan_end, y_start, y_end,
+                &grid, face, &tints, &mut quads, scan_start, scan_end, emit_start, emit_end,
             );
             for quad in &quads {
                 buffers.push_greedy_quad(chunk, face, quad);
             }
         }
         greedy::return_quads_scratch(quads);
-        Self::emit_section_extras(&ctx, &grid, tints, y_start, y_end, &mut buffers);
+        if emit_start < emit_end {
+            Self::emit_section_extras(&ctx, &grid, tints, emit_start, emit_end, &mut buffers);
+        }
         buffers.finish()
     }
 }
@@ -1201,6 +1260,41 @@ mod tests {
             "bench mesh_window_vs_sections : 16 colonnes — sections isolées {best_single:?}, fenêtres groupées {best_window:?}, gain ×{:.2}",
             best_single.as_secs_f64() / best_window.as_secs_f64().max(1e-9)
         );
+    }
+
+    /// La plage serrée des sections non vides (`non_empty_section_span`) ne
+    /// perd aucune face aux extrêmes du monde (y=0 et y=383) : la fenêtre
+    /// produit exactement les mêmes meshes que les sections isolées.
+    #[test]
+    fn fenetre_serree_garde_les_faces_extremes() {
+        data();
+        let mut chunk = crate::world::chunk::Chunk::new(0, 0);
+        // Sol et plafond isolés dans des fenêtres différentes (sections 0 et 23).
+        chunk.set_block(5, 0, 7, crate::world::chunk::BLOCK_STONE);
+        chunk.set_block(8, 383, 2, crate::world::chunk::BLOCK_STONE);
+        let nb = NeighborBorders::default();
+        let mut vus = std::collections::HashSet::new();
+        for first in (0..CHUNK_SIZE_Y / SECTION_SIZE).step_by(RUN_SECTIONS) {
+            let window = GreedyMesher::mesh_window_with_borders(&chunk, &nb, first);
+            for (sy, a) in window {
+                let b = GreedyMesher::mesh_section_with_borders(&chunk, &nb, sy);
+                assert_eq!(a.opaque_vertices, b.opaque_vertices, "sommets section {sy}");
+                assert_eq!(a.opaque_indices, b.opaque_indices, "indices section {sy}");
+                assert_eq!(a.cutout_vertices, b.cutout_vertices, "cutout section {sy}");
+                assert_eq!(a.transparent_vertices, b.transparent_vertices, "eau section {sy}");
+                if a.quad_count > 0 {
+                    vus.insert(sy);
+                }
+            }
+        }
+        assert!(vus.contains(&0), "section basse (y=0) maillée");
+        assert!(vus.contains(&23), "section haute (y=383) maillée");
+        // Colonne entière : la plage serrée (section 23 seule pour un bloc
+        // isolé en haut) émet bien son cube complet (6 quads).
+        let mut top_chunk = crate::world::chunk::Chunk::new(2, 2);
+        top_chunk.set_block(1, 383, 1, crate::world::chunk::BLOCK_STONE);
+        let mesh = GreedyMesher::mesh_chunk_with_seed(&top_chunk, &nb, None);
+        assert_eq!(mesh.quad_count, 6, "cube isolé au sommet du monde");
     }
 
     /// Une section vide ne construit pas la grille de sa fenêtre : mesh vide

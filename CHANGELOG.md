@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Moteur mesher : plage verticale serrée par fenêtre et lecture directe de palette dans la grille
+- **`world/mesher/mod.rs`** : `non_empty_section_span` borne la grille
+  `MeshGrid` et l'extraction des 6 faces aux seules sections non vides d'une
+  fenêtre de runs (un run vertical ne peut pas traverser une section vide, donc
+  les quads émis sont identiques). Les sections vides en tête/fin de fenêtre ne
+  sont plus scannées (grille 18 × H × 18 et 6 faces réduites). L'émission est
+  bornée à la plage de la grille (corrige aussi un accès hors borne latent
+  quand `y_start`/`y_end` dépassaient la plage scannée).
+- **`world/mesher/greedy.rs` / `world/chunk.rs`** : le remplissage intérieur de
+  `MeshGrid` (x/z 0..16) lit directement les vues de palette/lumière du chunk
+  (`palette_indices8`/`palette_indices16`/`palette_blocks`/`light_slice`) et
+  des drapeaux par entrée de palette (émission `FULL_BRIGHT`, occultation AO)
+  calculés une fois par fenêtre, au lieu de refaire bornes, choix 8/16 bits et
+  `state_light_emission`/`is_occluding` par voxel ; seuls les bords passent par
+  `MeshCtx`.
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, 16 colonnes
+  générées, meilleur de 3 passes) : 41,04 ms avant → 37,97–38,09 ms après
+  (2,38–2,40 ms/colonne), même nombre de quads (84 717), **gain ≈ 7,4–7,8 %**.
+- **Tests** : nouveau `fenetre_serree_garde_les_faces_extremes` (blocs isolés à
+  y=0 et y=383, égalité fenêtre/sections isolées, cube complet au sommet) ;
+  les 86 tests `world::mesher::` verts (10 ignorés).
+
 ### Moteur physique et teintes de biome : tampon de grille réutilisé, zéro ciblé et cache thread-local
 - **`physics/mod.rs`, `physics/collision.rs`, `physics/fluid.rs`** : les
   grilles d'états `[u16; 1024]`/`[u16; 2048]` zéro-initialisées sur la pile à

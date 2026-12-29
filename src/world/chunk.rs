@@ -1506,6 +1506,25 @@ impl Chunk {
         &self.palette
     }
 
+    /// Bloc de chaque entrée de palette (miroir de `palette_states`, chemin
+    /// chaud du mesher qui lit état + bloc sans repasser par la palette).
+    #[inline]
+    pub(crate) fn palette_blocks(&self) -> &[u16] {
+        &self.palette_blocks
+    }
+
+    /// Indices de palette 8 bits (octet par voxel, mode courant).
+    #[inline]
+    pub(crate) fn palette_indices8(&self) -> &[u8] {
+        &self.indices
+    }
+
+    /// Indices de palette 16 bits quand la palette a débordé 256 entrées.
+    #[inline]
+    pub(crate) fn palette_indices16(&self) -> Option<&[u16]> {
+        self.indices16.as_deref()
+    }
+
     /// Index de palette d'un voxel par index linéaire (chemin rapide du moteur
     /// de lumière : les propriétés sont précalculées par palette).
     #[inline]
