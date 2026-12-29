@@ -1254,9 +1254,10 @@ fn item_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], item: &crate::entity::Item
     let mut nbt = raw.cloned().unwrap_or_else(|| Tag::Compound(vec![]));
     nbt.set("id", Tag::String("minecraft:item".to_string()));
     nbt.set("UUID", Tag::IntArray(uuid.to_vec()));
-    if nbt.get("Health").is_none() {
-        nbt.set("Health", Tag::Short(5));
-    }
+    nbt.set(
+        "Health",
+        Tag::Short(item.health.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+    );
     let y = item.position.y - 64.0;
     nbt.set(
         "Pos",

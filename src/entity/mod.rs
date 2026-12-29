@@ -128,7 +128,13 @@ pub struct ItemEntity {
     /// Fusion à tester après le tick courant (`tickCount % i == 0` et pile
     /// fusionnable) — consommé par [`ItemEntity::merge_with_neighbours`].
     pub merge_check: bool,
+    /// `ItemEntity.health` (défaut 5, `Short` en NBT) : une explosion
+    /// (`ItemEntity.hurt`) le réduit et détruit la pile à ≤ 0.
+    pub health: i32,
 }
+
+/// `ItemEntity` : vie initiale (Vanilla `private int health = 5`).
+pub const ITEM_DEFAULT_HEALTH: i32 = 5;
 
 /// Marge horizontale de recherche de voisins de fusion
 /// (`ItemEntity.mergeWithNeighbours` : `getBoundingBox().inflate(0.5D, 0.0D, 0.5D)`).
@@ -211,6 +217,7 @@ impl ItemEntity {
             meta: None,
             tick_count: 0,
             merge_check: false,
+            health: ITEM_DEFAULT_HEALTH,
         }
     }
 
@@ -228,6 +235,24 @@ impl ItemEntity {
                 self.position.z + ITEM_WIDTH / 2.0,
             ),
         }
+    }
+
+    /// `ItemEntity.hurt(DamageSource.explosion, montant)` (l. 253-272) :
+    /// l'étoile du Nether est immunisée contre les explosions, les autres piles
+    /// perdent `(int)(health - damage)` (troncature Java) et sont retirées par
+    /// l'appelant quand `health <= 0` (`discard`). Retourne `true` si la pile a
+    /// été affectée.
+    pub fn hurt_by_explosion(&mut self, damage: f32) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        if crate::minecraft_data::item_name_by_id(self.item_id as u32)
+            == Some("nether_star")
+        {
+            return false;
+        }
+        self.health = (self.health as f32 - damage) as i32;
+        true
     }
 
     /// `ItemEntity.isMergable` (l. 193-196) : de nouveau fusionnable.
@@ -803,5 +828,30 @@ mod tests {
                 it.velocity.y
             );
         }
+    }
+
+    /// `ItemEntity.hurt` : la vie par défaut est 5, une explosion la réduit
+    /// par troncature `(int)(health - damage)` et l'étoile du Nether y est
+    /// immunisée (`Items.NETHER_STAR` + `DamageTypeTags.IS_EXPLOSION`).
+    #[test]
+    fn item_entity_health_explosion_et_immunite_nether_star() {
+        assert!(crate::minecraft_data::init());
+        let stone = crate::minecraft_data::id_by_name("stone")
+            .and_then(crate::minecraft_data::item_for_block)
+            .expect("item stone");
+        let star = crate::minecraft_data::item_id_by_name("nether_star")
+            .and_then(|id| u16::try_from(id).ok())
+            .expect("nether_star");
+        let mut rng = 41u32;
+        let mut it = ItemEntity::spawn_item(stone, stone, 1, 0, 100, 0, &mut rng);
+        assert_eq!(it.health, ITEM_DEFAULT_HEALTH);
+        assert!(it.hurt_by_explosion(2.0));
+        assert_eq!(it.health, 3);
+        assert!(it.hurt_by_explosion(4.0));
+        assert!(it.health <= 0, "destruction de la pile à vie ≤ 0");
+
+        let mut star_item = ItemEntity::spawn_item(star, 0, 1, 0, 100, 0, &mut rng);
+        assert!(!star_item.hurt_by_explosion(99.0));
+        assert_eq!(star_item.health, ITEM_DEFAULT_HEALTH);
     }
 }

@@ -94,6 +94,8 @@ pub enum DamageTarget {
     Player,
     /// Index dans `App::mobs` (ordre publié par `set_targets`).
     Mob(usize),
+    /// Index dans `App::items` (piles au sol, ordre publié par `set_targets`).
+    Item(usize),
 }
 
 /// Entité ciblable publiée par l'app (`LivingEntity` : position, hauteur des

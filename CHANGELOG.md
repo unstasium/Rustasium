@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Gameplay : piles d'objets — vie `Health` et explosion fidèles (`ItemEntity.hurt`)
+- **`entity/mod.rs`** : champ `ItemEntity.health` (défaut `5`, `ITEM_DEFAULT_HEALTH`),
+  `hurt_by_explosion` (`ItemEntity.hurt` l. 253-272) : l'étoile du Nether est
+  immunisée contre les explosions, les autres piles perdent
+  `(int)(health - damage)` (troncature Java) et sont détruites à `health ≤ 0`
+  (`discard` → `count = 0`), avec recul `velocity += knockback` appliqué dans
+  tous les cas comme `Explosion.explode`.
+- **`world/block_entity/explosion.rs`** : nouvelle cible `DamageTarget::Item(usize)`.
+- **`app/frame.rs` / `app/mobs.rs`** : les piles de `self.items` sont publiées
+  comme cibles d'explosion (`eye_height = 0,25 × 0,85`, AABB de l'entité) ;
+  les dégâts/recul sont appliqués après l'explosion (TNT, lit, creeper) et
+  les piles détruites retirées après application des index publiés.
+- **Persistance** : `SavedItemEntity.health` (`entities.json`, défaut 5 pour
+  les anciens fichiers), export Java `ItemEntity` `Health` Short réécrit
+  depuis `item.health` (`world/java_entity.rs` + `app/java_import.rs`),
+  import Java relit `Health` dans `spawn_java_entities`.
+- Écarts documentés : `GameEvent.ENTITY_DAMAGE` de l'item et `Item.onDestroyed`
+  (effets propres à un item moddé) ne sont pas émis ; seuls les dégâts
+  d'explosion sont câblés (pas d'attaque directe d'un item).
+- **Tests** : `item_entity_health_explosion_et_immunite_nether_star`,
+  `item_entity_health_reecrit_en_short`,
+  `entities_round_trip_villager_item_boat_boss` (santé 3 conservée),
+  32 tests `explosion` et `cargo check --profile test` verts.
+
 ### Moteur POI : recherche bornée par index de chunks (`PoiManager`)
 - **`world/poi.rs`** : `nearest_within` et `nearest_free_within` ne balaient
   plus tous les POI chargés ; elles ne visitent que les chunks du carré de

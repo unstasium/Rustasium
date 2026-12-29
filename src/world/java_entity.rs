@@ -480,8 +480,8 @@ fn entity_base(raw: Option<&Tag>, id: &str, uuid: [i32; 4]) -> Tag {
 
 /// NBT complet d'une entité item ; `raw` (NBT d'origine importé) est cloné puis
 /// seuls `Pos`/`Motion`/`Age`/`PickupDelay`/`OnGround`/`Rotation`/`Item` sont
-/// réécrits (`ItemEntity.java:276-291`). `Health` est conservé s'il existe,
-/// sinon initialisé à `5` (valeur Vanilla par défaut, stockée en Short).
+/// réécrits (`ItemEntity.java:276-291`). `Health` est réécrit depuis
+/// `ItemEntity::health` (Short, défaut 5).
 pub fn item_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], item: &ItemEntity) -> Tag {
     let mut nbt = entity_base(raw, "minecraft:item", uuid);
     nbt.set(
@@ -502,11 +502,11 @@ pub fn item_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], item: &ItemEntity) -> 
     );
     nbt.set("OnGround", Tag::Byte(item.on_ground as i8));
     nbt.set("Rotation", rotation_tag(item.yaw, 0.0));
-    // `ItemEntity` porte un champ `health` (Short, défaut 5) ; le moteur ne le
-    // simule pas, on préserve celui du NBT d'origine.
-    if nbt.get("Health").is_none() {
-        nbt.set("Health", Tag::Short(5));
-    }
+    // `ItemEntity.addAdditionalSaveData` : `Health` = putShort.
+    nbt.set(
+        "Health",
+        Tag::Short(item.health.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+    );
     // `raw["Item"]` est le compound `ItemStack` d'origine (cf. `item_stack_nbt`).
     let raw_item = raw.and_then(|t| t.get("Item"));
     let mut stack = item_stack_nbt(item.item_id, item.block_id, item.count, raw_item);
@@ -4867,6 +4867,17 @@ mod tests {
         assert!(matches!(nbt.get("Age"), Some(Tag::Short(_))));
         assert!(matches!(nbt.get("PickupDelay"), Some(Tag::Short(_))));
         assert!(matches!(nbt.get("Health"), Some(Tag::Short(5))));
+    }
+
+    /// `ItemEntity.health` est réécrit dans `Health` (Short) à l'export Java.
+    #[test]
+    fn item_entity_health_reecrit_en_short() {
+        assert!(data(), "données Prismarine requises");
+        let mut rng = 0xBEEFu32;
+        let mut item = ItemEntity::spawn_item(1, 1, 3, 10, 70, 10, &mut rng);
+        item.health = 3;
+        let nbt = item_entity_nbt(None, uuid_from_parts(1, 2, 3, 4), &item);
+        assert_eq!(nbt.get("Health"), Some(&Tag::Short(3)));
     }
 
     /// 5. `mob_entity_nbt` : équipement/`CustomName` byte-identiques, mais

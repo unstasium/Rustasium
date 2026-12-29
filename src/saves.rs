@@ -2700,7 +2700,11 @@ pub struct SavedMob {
 }
 
 /// Une entité item persistée (pile + métadonnées complètes).
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+fn default_item_health() -> i32 {
+    crate::entity::ITEM_DEFAULT_HEALTH
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct SavedItemEntity {
     pub item_id: u16,
@@ -2711,12 +2715,36 @@ pub struct SavedItemEntity {
     pub on_ground: bool,
     pub age: i32,
     pub pickup_delay: i32,
+    /// `ItemEntity.health` (`Health` Short, défaut 5).
+    #[serde(default = "default_item_health")]
+    pub health: i32,
     pub bob_offs: f32,
     pub yaw: f32,
     pub java_uuid: Option<[i32; 4]>,
     pub meta: Option<SavedItemMeta>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl Default for SavedItemEntity {
+    fn default() -> Self {
+        Self {
+            item_id: 0,
+            block_id: 0,
+            count: 0,
+            position: SavedVec3::default(),
+            velocity: SavedVec3::default(),
+            on_ground: false,
+            age: 0,
+            pickup_delay: 0,
+            health: default_item_health(),
+            bob_offs: 0.0,
+            yaw: 0.0,
+            java_uuid: None,
+            meta: None,
+            extra: HashMap::new(),
+        }
+    }
 }
 
 /// Pile d'inventaire de véhicule persistée (durabilité incluse).
@@ -4623,6 +4651,7 @@ impl SavedItemEntity {
             on_ground: item.on_ground,
             age: item.age,
             pickup_delay: item.pickup_delay,
+            health: item.health,
             bob_offs: item.bob_offs,
             yaw: item.yaw,
             java_uuid: item.java_uuid,
@@ -4648,6 +4677,7 @@ impl SavedItemEntity {
         item.on_ground = self.on_ground;
         item.age = self.age;
         item.pickup_delay = self.pickup_delay;
+        item.health = self.health;
         item.bob_offs = self.bob_offs;
         item.yaw = self.yaw;
         item.java_uuid = self.java_uuid;
@@ -7124,6 +7154,7 @@ mod tests {
         meta.unbreakable = true;
         item.meta = Some(meta.clone());
         item.pickup_delay = 5;
+        item.health = 3;
 
         let mut boat = Boat::with_chest(BoatKind::Bamboo, cgmath::Vector3::new(1.0, 62.0, 5.0));
         boat.passengers[0] = Some(9);
@@ -7204,6 +7235,7 @@ mod tests {
         assert_eq!(restored_meta.custom_name.as_deref(), Some("Épée test"));
         assert_eq!(restored_meta.damage, 7);
         assert!(restored_meta.unbreakable);
+        assert_eq!(restored_item.health, 3, "santé de pile conservée");
 
         // Villageois : profession, niveau, XP et POI.
         let restored_villager = back.mobs[0].to_mob(&mut rng).expect("mob relu");

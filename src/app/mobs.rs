@@ -2953,13 +2953,24 @@ impl App {
         // compacté avant le retour de `update_mobs`).
         if !creeper_explosions.is_empty() {
             use crate::world::block_entity::explosion::{DamageTarget, ExplosionTarget};
-            let mut targets = Vec::with_capacity(self.mobs.len() + 1);
+            let mut targets =
+                Vec::with_capacity(self.mobs.len() + self.items.len() + 1);
             for (i, m) in self.mobs.iter().enumerate() {
                 let aabb = m.aabb();
                 targets.push(ExplosionTarget {
                     target: DamageTarget::Mob(i),
                     position: [m.position.x, m.position.y, m.position.z],
                     eye_height: m.eye_position().y - m.position.y,
+                    aabb_min: [aabb.min.x, aabb.min.y, aabb.min.z],
+                    aabb_max: [aabb.max.x, aabb.max.y, aabb.max.z],
+                });
+            }
+            for (i, it) in self.items.iter().enumerate() {
+                let aabb = it.aabb();
+                targets.push(ExplosionTarget {
+                    target: DamageTarget::Item(i),
+                    position: [it.position.x, it.position.y, it.position.z],
+                    eye_height: crate::entity::ITEM_HEIGHT * 0.85,
                     aabb_min: [aabb.min.x, aabb.min.y, aabb.min.z],
                     aabb_max: [aabb.max.x, aabb.max.y, aabb.max.z],
                 });
@@ -5997,6 +6008,12 @@ impl App {
                     .and_then(|t| t.as_i16())
                     .map(i32::from)
                     .unwrap_or(10);
+                item.health = entity
+                    .raw
+                    .get("Health")
+                    .and_then(|t| t.as_i16())
+                    .map(i32::from)
+                    .unwrap_or(crate::entity::ITEM_DEFAULT_HEALTH);
                 item.on_ground = entity
                     .raw
                     .get("OnGround")

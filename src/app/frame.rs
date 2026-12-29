@@ -1657,13 +1657,24 @@ impl App {
                     use crate::world::block_entity::explosion::{
                         DamageTarget, ExplosionTarget,
                     };
-                    let mut targets = Vec::with_capacity(self.mobs.len() + 1);
+                    let mut targets =
+                        Vec::with_capacity(self.mobs.len() + self.items.len() + 1);
                     for (i, m) in self.mobs.iter().enumerate() {
                         let aabb = m.aabb();
                         targets.push(ExplosionTarget {
                             target: DamageTarget::Mob(i),
                             position: [m.position.x, m.position.y, m.position.z],
                             eye_height: m.eye_position().y - m.position.y,
+                            aabb_min: [aabb.min.x, aabb.min.y, aabb.min.z],
+                            aabb_max: [aabb.max.x, aabb.max.y, aabb.max.z],
+                        });
+                    }
+                    for (i, it) in self.items.iter().enumerate() {
+                        let aabb = it.aabb();
+                        targets.push(ExplosionTarget {
+                            target: DamageTarget::Item(i),
+                            position: [it.position.x, it.position.y, it.position.z],
+                            eye_height: crate::entity::ITEM_HEIGHT * 0.85,
                             aabb_min: [aabb.min.x, aabb.min.y, aabb.min.z],
                             aabb_max: [aabb.max.x, aabb.max.y, aabb.max.z],
                         });
@@ -2486,8 +2497,19 @@ impl App {
                                 m.velocity += kb * factor;
                             }
                         }
+                        crate::world::block_entity::explosion::DamageTarget::Item(i) => {
+                            if let Some(it) = self.items.get_mut(i) {
+                                if it.hurt_by_explosion(dmg.damage) && it.health <= 0 {
+                                    it.count = 0;
+                                }
+                                it.velocity += kb;
+                            }
+                        }
                     }
                 }
+                // Les piles détruites par une explosion (`ItemEntity.hurt` →
+                // `discard`) sont retirées après application des index publiés.
+                self.items.retain(|it| it.count > 0);
                 let tile_drops = self.game_rules.get("doTileDrops") != 0;
                 for drop in
                     crate::world::block_entity::explosion::take_explosion_drops()
