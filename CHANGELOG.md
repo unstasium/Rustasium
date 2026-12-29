@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur ticks : files de planification et de voisins à hachage rapide
+- **`world/tick.rs`** : `TickScheduler::pending` (`(Pos, TickKind)`) et
+  `NeighborQueue::queued` (`Pos`) passent du SipHash par défaut à
+  `ChunkHasher` (style FxHash, déjà utilisé par les cartes de chunks) via
+  `BuildHasherDefault`. Ces ensembles sont touchés à chaque tick planifié et
+  à chaque neighbour update (`schedule`/`take_due_where_into`/
+  `pop_due_where`, `push`/`pop`).
+- **`world/world.rs`** : `ChunkHasher` implémente aussi `write_u16`,
+  `write_i64`, `write_u64`, `write_isize` (les hachages existants de
+  `ChunkKey`/`SectionKey` sont inchangés) pour hacher sans repli octet par
+  octet les discriminants et entiers 64 bits des nouvelles clés.
+- **Mesures reproductibles** (`#[ignore]`, machine de référence) :
+  - `bench_take_due_where_into` (service de 128 ticks planifiés par round,
+    20 000 rounds) : **129,71 ms → 91,93 ms** (×1,41) pour le service avec
+    tampon réutilisé ;
+  - nouveau `bench_neighbor_queue_hachage_rapide` (push 128 / pop 80 par
+    round, 80 000 rounds) : SipHash **317,71 ms → 133,17 ms** (×2,39).
+- **Tests** : suite `world::tick::tests` (22 verts, 4 mesures ignorées) et
+  compilation `--profile test` verte.
+
 ### Moteur persistance : autosave périodique et indicateur HUD fidèles
 - **`app/mod.rs`**, **`main.rs`**, **`app/frame.rs`** : compteur serveur
   `App::autosave_ticks` (`MinecraftServer.tickCount`) et

@@ -46,13 +46,24 @@
 // fluide qui s'écoule planifie son successeur sans décalage d'un tick).
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet, VecDeque};
+use std::hash::BuildHasherDefault;
 
 use crate::entity::rand_int;
 use crate::world::block::{block_of_state, is_installed};
 use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
 use crate::world::command_block::CommandSource;
 use crate::world::fluid::FluidKind;
-use crate::world::world::{ChunkKey, World};
+use crate::world::world::{ChunkHasher, ChunkKey, World};
+
+/// Ensemble de `(position, nature)` de ticks planifiés à hachage rapide
+/// (`ChunkHasher`, style FxHash) : `schedule` insère et
+/// `take_due_where_into`/`pop_due_where` retirent à chaque tick servi.
+type PendingTickSet =
+    HashSet<(Pos, TickKind), BuildHasherDefault<ChunkHasher>>;
+
+/// Ensemble de positions de neighbor updates à hachage rapide : `push` insère
+/// et `pop` retire à chaque position drainée par [`World::tick`].
+type NeighborPosSet = HashSet<Pos, BuildHasherDefault<ChunkHasher>>;
 
 /// Position monde (coordonnées blocs).
 pub type Pos = (i32, i32, i32);
@@ -193,7 +204,7 @@ pub struct TickScheduler {
     /// Ticks en attente (tas min par échéance/priorité/insertion).
     queue: BinaryHeap<Reverse<ScheduledTick>>,
     /// `(position, kind)` déjà planifiés tant que le tick est en attente.
-    pending: HashSet<(Pos, TickKind)>,
+    pending: PendingTickSet,
     /// Horloge du monde : un pas par tick de monde.
     now: u64,
     /// Compteur monotone d'ordre d'insertion (`subTickOrder`).
@@ -330,7 +341,7 @@ impl TickScheduler {
 #[derive(Default)]
 pub struct NeighborQueue {
     queue: VecDeque<Pos>,
-    queued: HashSet<Pos>,
+    queued: NeighborPosSet,
     /// Notifications traitées depuis la création du monde (diagnostic/tests).
     pub processed: u64,
 }
@@ -2211,6 +2222,85 @@ mod tests {
             "take_due_where : allouant {:.2} ms → tampon réutilisé {:.2} ms (×{:.2})",
             old,
             new,
+            old / new.max(1e-9)
+        );
+        assert!(new < old);
+    }
+
+    /// Mesure reproductible (ignorée) : file de neighbor updates sur un motif
+    /// `push 128 positions / pop 80` (dédup + retrait), ancien `HashSet<Pos>`
+    /// SipHash contre `NeighborQueue` à `ChunkHasher`. `cargo test ... -- --ignored`.
+    #[test]
+    #[ignore]
+    fn bench_neighbor_queue_hachage_rapide() {
+        #[derive(Default)]
+        struct OldNeighborQueue {
+            queue: VecDeque<Pos>,
+            queued: HashSet<Pos>,
+        }
+        impl OldNeighborQueue {
+            fn push(&mut self, pos: Pos) -> bool {
+                if !self.queued.insert(pos) {
+                    return false;
+                }
+                self.queue.push_back(pos);
+                true
+            }
+            fn pop(&mut self) -> Option<Pos> {
+                let pos = self.queue.pop_front()?;
+                self.queued.remove(&pos);
+                Some(pos)
+            }
+        }
+        const ROUNDS: usize = 80_000;
+        let run_old = || -> usize {
+            let mut q = OldNeighborQueue::default();
+            let mut acc = 0usize;
+            for round in 0..ROUNDS {
+                for i in 0..128i32 {
+                    if q.push((i, 64, (round as i32) % 32)) {
+                        acc = acc.wrapping_add(1);
+                    }
+                }
+                for _ in 0..80 {
+                    if let Some(p) = q.pop() {
+                        acc = acc.wrapping_add(p.0 as usize);
+                    }
+                }
+            }
+            std::hint::black_box(acc)
+        };
+        let run_new = || -> usize {
+            let mut q = NeighborQueue::default();
+            let mut acc = 0usize;
+            for round in 0..ROUNDS {
+                for i in 0..128i32 {
+                    if q.push((i, 64, (round as i32) % 32)) {
+                        acc = acc.wrapping_add(1);
+                    }
+                }
+                for _ in 0..80 {
+                    if let Some(p) = q.pop() {
+                        acc = acc.wrapping_add(p.0 as usize);
+                    }
+                }
+            }
+            std::hint::black_box(acc)
+        };
+        let _ = (run_old(), run_new());
+        let mut old = f64::MAX;
+        let mut new = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let a = run_old();
+            old = old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = run_new();
+            new = new.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box((a, b));
+        }
+        println!(
+            "neighbor queue : SipHash {old:.2} ms → ChunkHasher {new:.2} ms (×{:.2})",
             old / new.max(1e-9)
         );
         assert!(new < old);
