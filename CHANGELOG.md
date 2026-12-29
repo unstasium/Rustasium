@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+### Moteur mesher : cache thread-local des couches d'atlas
+- **`world/mesher/greedy.rs`** : `register_atlas_layer` remplace son cache
+  « dernière entrée » par un cache thread-local direct-mapped de 64 entrées
+  (mélange multiplicatif 32 bits) : les faces alternées d'un même bloc
+  (dessus/côtés/dessous) ne verrouillent plus la table globale ni ne la
+  hachinent à chaque quad ; la table globale `AtlasLayerRegistry::map` passe
+  en `ChunkHasher`.
+- **Mesure reproductible** (`#[ignore]`) : `bench_register_atlas_layer_cache_tls`
+  (200 000 appels cyclés sur 16 combinaisons bloc/face pré-enregistrées) :
+  **verrou + table 4,24 ms → cache TLS 1,17 ms (×3,62)**.
+- **Tests** : suite `world::mesher::greedy::tests` (16 verts, 1 mesure ignorée).
+
 ### Gameplay rendu : couleurs `DyeColor` exactes, mouton `jeb_` et entités `Dinnerbone`/`Grumm`
 - **`render/entity/variants.rs`** : `SheepColor::rgb` reprend les constantes
   exactes `DyeColor.getTextureDiffuseColors` 1.20.1 (colliers chat/loup,

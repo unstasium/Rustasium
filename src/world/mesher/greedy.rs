@@ -8,6 +8,7 @@ use crate::world::chunk::{
 use crate::world::world::NeighborBorders;
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -100,9 +101,15 @@ impl AtlasLayer {
     }
 }
 
+/// Clé canonique `(block_id, rect UV)` d'une couche d'atlas.
+type AtlasKey = (u16, [u32; 4]);
+/// Table globale à hachage rapide (`ChunkHasher`) : les clés sont de simples
+/// entiers, aucun usage cryptographique.
+type AtlasKeyMap = HashMap<AtlasKey, u16, BuildHasherDefault<crate::world::world::ChunkHasher>>;
+
 #[derive(Default)]
 struct AtlasLayerRegistry {
-    map: HashMap<(u16, [u32; 4]), u16>,
+    map: AtlasKeyMap,
     layers: Vec<AtlasLayer>,
 }
 
@@ -124,22 +131,41 @@ fn atlas_key(uv_min: [f32; 2], uv_max: [f32; 2]) -> [u32; 4] {
     ]
 }
 
+/// Taille du cache thread-local direct-mapped de [`register_atlas_layer`].
+const ATLAS_TLS_SLOTS: usize = 64;
+
+/// Indice de slot direct-mapped pour `(block_id, key)` (mélange multiplicatif
+/// 32 bits, masqué par `ATLAS_TLS_SLOTS - 1`).
+#[inline]
+fn atlas_tls_slot(block_id: u16, key: &[u32; 4]) -> usize {
+    let mut h = (block_id as u32).wrapping_mul(0x9E37_79B1);
+    for &word in key {
+        h ^= word;
+        h = h.wrapping_mul(0x85EB_CA6B).rotate_left(13);
+    }
+    ((h ^ (h >> 16)) as usize) & (ATLAS_TLS_SLOTS - 1)
+}
+
 /// Enregistre (ou retrouve) la couche d'atlas `(block_id, rect)`.
 ///
-/// Les appels arrivent par quatre (un quad) : un cache thread-local évite de
-/// verrouiller la table pour les trois sommets suivants.
+/// Les appels arrivent par quatre (un quad) et alternent entre les faces
+/// (dessus/côtés/dessous) d'un même bloc : un cache thread-local direct-mapped
+/// de 64 entrées sert les combinaisons déjà vues sans verrouiller la table
+/// globale ni hacher. Un raté verrouille `AtlasLayerRegistry` (table
+/// `ChunkHasher`), crée la couche si besoin puis mémorise le résultat.
 pub fn register_atlas_layer(
     block_id: u16,
     uv_min: [f32; 2],
     uv_max: [f32; 2],
 ) -> u16 {
     let key = atlas_key(uv_min, uv_max);
+    let slot = atlas_tls_slot(block_id, &key);
     thread_local! {
-        static LAST: std::cell::Cell<Option<(u16, [u32; 4], u16)>> =
-            const { std::cell::Cell::new(None) };
+        static CACHE: std::cell::RefCell<[Option<(AtlasKey, u16)>; ATLAS_TLS_SLOTS]> =
+            const { std::cell::RefCell::new([None; ATLAS_TLS_SLOTS]) };
     }
-    if let Some((b, k, layer)) = LAST.with(|c| c.get()) {
-        if b == block_id && k == key {
+    if let Some((cached_key, layer)) = CACHE.with(|c| c.borrow()[slot]) {
+        if cached_key == (block_id, key) {
             return layer;
         }
     }
@@ -157,7 +183,8 @@ pub fn register_atlas_layer(
         ATLAS_LAYER_GENERATION.fetch_add(1, Ordering::Relaxed);
         layer
     };
-    LAST.with(|c| c.set(Some((block_id, key, layer))));
+    drop(reg);
+    CACHE.with(|c| c.borrow_mut()[slot] = Some(((block_id, key), layer)));
     layer
 }
 
@@ -2478,4 +2505,54 @@ mod tests {
             }
         }
     }
+    /// Mesure reproductible (ignorée) : `register_atlas_layer` sur 16 combinaisons
+    /// `(bloc, face)` cyclées (cas réel d'un mesher qui alterne dessus/côtés/
+    /// dessous) : ancien chemin verrou + `HashMap` SipHash à chaque appel contre
+    /// cache thread-local direct-mapped 64 + table `ChunkHasher`.
+    #[test]
+    #[ignore = "benchmark long"]
+    fn bench_register_atlas_layer_cache_tls() {
+        use std::hint::black_box;
+        let combos: Vec<(u16, [f32; 2], [f32; 2])> = (0..16u16)
+            .map(|i| {
+                let u = i as f32 * 0.01;
+                (i + 1, [u, u], [u + 0.25, u + 0.25])
+            })
+            .collect();
+        for &(b, min, max) in &combos {
+            register_atlas_layer(b, min, max);
+        }
+        let iterations = 200_000usize;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let mut sink = 0u64;
+            for i in 0..iterations {
+                let (b, min, max) = combos[i % combos.len()];
+                let key = atlas_key(min, max);
+                let reg = atlas_registry().lock().unwrap_or_else(|e| e.into_inner());
+                let layer = *reg.map.get(&(b, key)).expect("couche pré-enregistrée");
+                sink += layer as u64;
+            }
+            black_box(sink);
+            best_old = best_old.min(t.elapsed().as_secs_f64());
+
+            let t = std::time::Instant::now();
+            let mut sink = 0u64;
+            for i in 0..iterations {
+                let (b, min, max) = combos[i % combos.len()];
+                sink += register_atlas_layer(b, min, max) as u64;
+            }
+            black_box(sink);
+            best_new = best_new.min(t.elapsed().as_secs_f64());
+        }
+        println!(
+            "[bench atlas layer TLS] {iterations} appels cyclés : verrou+table {:.3} ms → cache TLS {:.3} ms (×{:.2})",
+            best_old * 1000.0,
+            best_new * 1000.0,
+            best_old / best_new.max(1e-9)
+        );
+    }
 }
+
