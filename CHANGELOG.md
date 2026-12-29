@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur rendu/mesher : caches de variantes/modèles et lots d'entités sans hachage SipHash
+- **`world/mesher/models.rs`** : `VARIANTS` (clé `(bloc, état)`), `MODELS`
+  (nom de modèle) et le cache worker `THREAD_VARIANTS` passent en tables à
+  `ChunkHasher` (`VariantMap`/`ModelMap`), consultées pour chaque bloc non
+  cubique maillé et chaque variante d'état résolue.
+- **`render/entity/mod.rs`** : les index `lookup_opaque`/`lookup_atlas` de
+  `EntityBatchScratch` (chemin `String` par couche, à chaque frame) passent en
+  `FastStringMap` ; `batch_entity_layers` regroupe les couches par texture
+  avec une recherche linéaire sur les lots uniques (1 à 4 par entité) au lieu
+  d'un `HashMap` SipHash avec deux clones de `String` par couche.
+- **Mesures reproductibles** (`#[ignore]`) :
+  · `bench_cache_variantes_hachage_rapide` (200 000 recherches sur 64 clés) :
+    **SipHash 2,29 ms → ChunkHasher 0,77 ms (×2,96)** ;
+  · `bench_groupement_couches_entites` (300 couches / 12 textures) :
+    **SipHash 0,070 ms → linéaire 0,049 ms (×1,45)**.
+- **Tests** : `caches_modeles_hachage_rapide_equivalents`,
+  `groupement_couches_entites_ordre_et_contenu` ; suites
+  `world::mesher::models::` (25 verts, 3 ignorés) et
+  `render::entity::tests` (27 verts, 2 ignorés).
+
 ### Moteur worldgen/features : caches de biomes, feuillages et templates à hachage rapide
 - **`world/gen/feature/mod.rs`** : `WorldGenRegion::biome_cache` (clé
   `(qx, qy, qz)`, relue à chaque `BiomeFilter` et à chaque pose de feature)

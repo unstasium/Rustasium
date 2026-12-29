@@ -21,8 +21,15 @@ use crate::render::atlas_dynamic::UvRect;
 use crate::world::block::{block_of_state, state_properties};
 use crate::world::block_model::{self, ResolvedModel};
 use crate::world::chunk::{is_cross, is_cutout, Face, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+use crate::world::world::ChunkHasher;
+
+/// Cache des variantes par `(bloc, état)` à hachage rapide (`ChunkHasher`).
+type VariantMap<V> = HashMap<(u16, u16), V, BuildHasherDefault<ChunkHasher>>;
+/// Cache des modèles résolus par nom à hachage rapide (`ChunkHasher`).
+type ModelMap<V> = HashMap<String, V, BuildHasherDefault<ChunkHasher>>;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -382,9 +389,9 @@ pub struct StateVariant {
     pub uvlock: bool,
 }
 
-static VARIANTS: OnceLock<Mutex<HashMap<(u16, u16), Arc<Vec<Arc<VariantEntry>>>>>> =
+static VARIANTS: OnceLock<Mutex<VariantMap<Arc<Vec<Arc<VariantEntry>>>>>> =
     OnceLock::new();
-static MODELS: OnceLock<Mutex<HashMap<String, Option<Arc<ResolvedModel>>>>> = OnceLock::new();
+static MODELS: OnceLock<Mutex<ModelMap<Option<Arc<ResolvedModel>>>>> = OnceLock::new();
 /// Cache dense `bloc -> variantes tournées ?` : `0` = inconnu, `1` = non,
 /// `2` = oui. Évite le verrou `Mutex<HashMap>` par quad à état non par défaut.
 static ROTATED_BLOCKS: OnceLock<Vec<std::sync::atomic::AtomicU8>> = OnceLock::new();
@@ -401,7 +408,7 @@ fn read_blockstate(name: &str) -> Option<RawBlockstate> {
 
 /// Modèle résolu d'un nom (`block/oak_stairs`), mémoïsé.
 fn load_model_cached(name: &str) -> Option<Arc<ResolvedModel>> {
-    let cache = MODELS.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = MODELS.get_or_init(|| Mutex::new(ModelMap::default()));
     if let Ok(map) = cache.lock() {
         if let Some(entry) = map.get(name) {
             return entry.clone();
@@ -600,8 +607,8 @@ fn variant_entries(block_id: u16, state: u16) -> Arc<Vec<Arc<VariantEntry>>> {
             Option<((u16, u16), Arc<Vec<Arc<VariantEntry>>>)>,
         > = const { std::cell::RefCell::new(None) };
         static THREAD_VARIANTS: std::cell::RefCell<
-            HashMap<(u16, u16), Arc<Vec<Arc<VariantEntry>>>>,
-        > = std::cell::RefCell::new(HashMap::new());
+            VariantMap<Arc<Vec<Arc<VariantEntry>>>>,
+        > = std::cell::RefCell::new(VariantMap::default());
     }
     if let Some(entries) = LAST_VARIANT.with(|cell| {
         cell.borrow()
@@ -616,7 +623,7 @@ fn variant_entries(block_id: u16, state: u16) -> Arc<Vec<Arc<VariantEntry>>> {
         LAST_VARIANT.with(|cell| cell.borrow_mut().replace((key, entry.clone())));
         return entry;
     }
-    let cache = VARIANTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = VARIANTS.get_or_init(|| Mutex::new(VariantMap::default()));
     if let Ok(map) = cache.lock() {
         if let Some(entry) = map.get(&key) {
             let entry = entry.clone();
@@ -2054,7 +2061,7 @@ mod tests {
                         let mut acc = 0usize;
                         for _ in 0..iterations {
                             for &(b, st) in states {
-                                let cache = VARIANTS.get_or_init(|| Mutex::new(HashMap::new()));
+                                let cache = VARIANTS.get_or_init(|| Mutex::new(VariantMap::default()));
                                 let entry =
                                     cache.lock().unwrap().get(&(b, st)).cloned().unwrap();
                                 acc += entry.len();
@@ -2178,4 +2185,65 @@ mod tests {
         );
     }
 
+
+    /// Les tables de caches de variantes et de modèles à `ChunkHasher`
+    /// donnent les mêmes résultats que les `HashMap` SipHash par défaut.
+    #[test]
+    fn caches_modeles_hachage_rapide_equivalents() {
+        use std::collections::HashMap;
+        let mut old_v: HashMap<(u16, u16), usize> = HashMap::new();
+        let mut new_v: VariantMap<usize> = VariantMap::default();
+        for i in 0..128u16 {
+            let key = (i % 37, i.wrapping_mul(97));
+            old_v.insert(key, i as usize);
+            new_v.insert(key, i as usize);
+        }
+        let mut old_m: HashMap<String, usize> = HashMap::new();
+        let mut new_m: ModelMap<usize> = ModelMap::default();
+        for i in 0..128u16 {
+            let name = format!("block/model_{}", i % 37);
+            old_m.insert(name.clone(), i as usize);
+            new_m.insert(name, i as usize);
+        }
+        for i in 0..128u16 {
+            let key = (i % 37, i.wrapping_mul(97));
+            assert_eq!(old_v.get(&key), new_v.get(&key));
+            let name = format!("block/model_{}", i % 37);
+            assert_eq!(old_m.get(&name), new_m.get(&name));
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 200 000 recherches dans la
+    /// table des variantes `(bloc, état)` sur 64 clés : `HashMap` SipHash par
+    /// défaut contre `ChunkHasher` (`VariantMap`).
+    /// `cargo test ... bench_cache_variantes_hachage_rapide -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_cache_variantes_hachage_rapide() {
+        use std::collections::HashMap;
+        use std::time::Instant;
+        let keys: Vec<(u16, u16)> = (0..64u16).map(|i| (i % 12, 1000 + i * 7)).collect();
+        let old: HashMap<(u16, u16), usize> = keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+        let new: VariantMap<usize> = keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+        const N: usize = 200_000;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            for i in 0..N {
+                std::hint::black_box(old.get(&keys[i & 63]));
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = Instant::now();
+            for i in 0..N {
+                std::hint::black_box(new.get(&keys[i & 63]));
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "[bench cache variantes] {N} recherches : SipHash {best_old:.3} ms → ChunkHasher {best_new:.3} ms (×{:.2})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
+    }
 }

@@ -41,6 +41,8 @@ pub mod vehicle;
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::render::atlas_dynamic::FastStringMap;
+
 pub use animation::{
     AxolotlRotationValues, EntityAnimationState, HumanoidArmPose, IllagerArmPose, PiglinArmPose,
     WardenRenderPose,
@@ -1090,25 +1092,30 @@ pub struct EntityTextureBatch {
 pub fn batch_entity_layers(
     layers: Vec<EntityLayer>,
 ) -> (Vec<EntityVertex>, Vec<u32>, Vec<EntityTextureBatch>) {
-    use std::collections::HashMap;
-
+    // Regroupement sans allocation par couche : les lots uniques sont peu
+    // nombreux (une entité = 1..4 textures), une recherche linéaire sur les
+    // clés déjà vues évite un `HashMap` + deux clones de `String` par couche.
     let mut order: Vec<(String, bool)> = Vec::new();
-    let mut grouped: HashMap<(String, bool), Vec<EntityLayer>> = HashMap::new();
+    let mut groups: Vec<Vec<EntityLayer>> = Vec::new();
     for layer in layers {
-        let key = (layer.texture_path.clone(), layer.item_atlas);
-        if !grouped.contains_key(&key) {
-            order.push(key.clone());
-        }
-        grouped.entry(key).or_default().push(layer);
+        let found = order.iter().position(|(path, atlas)| {
+            *atlas == layer.item_atlas && path == &layer.texture_path
+        });
+        let index = match found {
+            Some(index) => index,
+            None => {
+                order.push((layer.texture_path.clone(), layer.item_atlas));
+                groups.push(Vec::new());
+                groups.len() - 1
+            }
+        };
+        groups[index].push(layer);
     }
 
     let mut vertices: Vec<EntityVertex> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut batches: Vec<EntityTextureBatch> = Vec::with_capacity(order.len());
-    for key in order {
-        let Some(group) = grouped.remove(&key) else {
-            continue;
-        };
+    for (key, group) in order.into_iter().zip(groups) {
         let first_vertex = vertices.len() as u32;
         let first_index = indices.len() as u32;
         for layer in group {
@@ -1150,8 +1157,8 @@ pub struct EntityBatchScratch {
     slab_v: Vec<EntityVertex>,
     slab_i: Vec<u32>,
     keys: Vec<(String, bool)>,
-    lookup_opaque: std::collections::HashMap<String, usize>,
-    lookup_atlas: std::collections::HashMap<String, usize>,
+    lookup_opaque: FastStringMap<usize>,
+    lookup_atlas: FastStringMap<usize>,
     by_key: Vec<Vec<LayerMeta>>,
     base_v: Vec<EntityVertex>,
     base_i: Vec<u32>,
@@ -2742,5 +2749,127 @@ mod tests {
             );
         }
     }
-}
 
+    fn couche_test(texture: &str, atlas: bool, seed: u32) -> EntityLayer {
+        EntityLayer {
+            texture_path: texture.to_string(),
+            tint: [1.0, 1.0, 1.0, 1.0],
+            vertices: vec![
+                EntityVertex {
+                    position: [seed as f32, 0.0, 0.0],
+                    uv: [0.0, 0.0],
+                    tint: [1.0, 1.0, 1.0, 1.0],
+                    light: [0.0, 0.0],
+                },
+                EntityVertex {
+                    position: [seed as f32 + 1.0, 1.0, 0.0],
+                    uv: [1.0, 1.0],
+                    tint: [1.0, 1.0, 1.0, 1.0],
+                    light: [0.0, 0.0],
+                },
+            ],
+            indices: vec![0, 1, 0],
+            item_atlas: atlas,
+        }
+    }
+
+    /// Le regroupement par texture conserve l'ordre de première apparition et
+    /// la concaténation exacte des sommets/indices de chaque lot, y compris
+    /// quand deux clés de même chemin diffèrent par `item_atlas`.
+    #[test]
+    fn groupement_couches_entites_ordre_et_contenu() {
+        let layers = vec![
+            couche_test("a.png", false, 1),
+            couche_test("b.png", false, 2),
+            couche_test("a.png", false, 3),
+            couche_test("a.png", true, 4),
+            couche_test("b.png", false, 5),
+        ];
+        let (vertices, indices, batches) = batch_entity_layers(layers);
+        let paths: Vec<(&str, bool, u32)> = batches
+            .iter()
+            .map(|b| (b.texture_path.as_str(), b.item_atlas, b.vertex_count))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![("a.png", false, 4), ("b.png", false, 4), ("a.png", true, 2)]
+        );
+        assert_eq!(vertices.len(), 10);
+        assert_eq!(indices.len(), 15);
+        assert_eq!(batches.iter().map(|b| b.index_count).sum::<u32>(), 15);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : regroupement de 300 couches
+    /// (12 textures distinctes, 100 itérations) : ancien `HashMap` SipHash
+    /// avec clone de clé par couche contre regroupement linéaire actuel.
+    /// `cargo test ... bench_groupement_couches_entites -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_groupement_couches_entites() {
+        use std::collections::HashMap;
+        use std::time::Instant;
+        let names: Vec<String> = (0..12).map(|i| format!("minecraft/textures/entity/e{i}.png")).collect();
+        let layers: Vec<EntityLayer> = (0..300u32)
+            .map(|i| couche_test(&names[(i % 12) as usize], i % 7 == 0, i))
+            .collect();
+        let iterations = 100usize;
+        let old = || {
+            let mut order: Vec<(String, bool)> = Vec::new();
+            let mut grouped: HashMap<(String, bool), Vec<EntityLayer>> = HashMap::new();
+            for layer in layers.iter().cloned() {
+                let key = (layer.texture_path.clone(), layer.item_atlas);
+                if !grouped.contains_key(&key) {
+                    order.push(key.clone());
+                }
+                grouped.entry(key).or_default().push(layer);
+            }
+            let mut vertices: Vec<EntityVertex> = Vec::new();
+            let mut indices: Vec<u32> = Vec::new();
+            let mut batches: Vec<EntityTextureBatch> = Vec::with_capacity(order.len());
+            for key in order {
+                let Some(group) = grouped.remove(&key) else { continue };
+                let first_vertex = vertices.len() as u32;
+                let first_index = indices.len() as u32;
+                for layer in group {
+                    let base = vertices.len() as u32;
+                    vertices.extend(layer.vertices);
+                    indices.extend(layer.indices.into_iter().map(|i| i + base));
+                }
+                batches.push(EntityTextureBatch {
+                    texture_path: key.0,
+                    item_atlas: key.1,
+                    first_vertex,
+                    vertex_count: vertices.len() as u32 - first_vertex,
+                    first_index,
+                    index_count: indices.len() as u32 - first_index,
+                });
+            }
+            (vertices, indices, batches)
+        };
+        let (ov, oi, ob) = old();
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            for _ in 0..iterations {
+                let r = old();
+                assert_eq!(r.0.len(), ov.len());
+                std::hint::black_box(r);
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0 / iterations as f64);
+            let t = Instant::now();
+            for _ in 0..iterations {
+                let r = batch_entity_layers(layers.clone());
+                assert_eq!(r.0.len(), ov.len());
+                assert_eq!(r.1.len(), oi.len());
+                assert_eq!(r.2.len(), ob.len());
+                std::hint::black_box(r);
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0 / iterations as f64);
+        }
+        eprintln!(
+            "[bench groupement couches] 300 couches/12 textures : HashMap SipHash {best_old:.3} ms → linéaire {best_new:.3} ms (×{:.2})",
+            best_old / best_new.max(1e-9)
+        );
+    }
+}
