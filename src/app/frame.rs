@@ -2489,7 +2489,14 @@ impl App {
                         }
                         crate::world::block_entity::explosion::DamageTarget::Mob(i) => {
                             if let Some(m) = self.mobs.get_mut(i) {
-                                m.hurt_from_explosion(dmg.damage, dmg.source);
+                                if let Some(skulls) = dmg.creeper_skulls.clone() {
+                                    m.hurt_from_charged_creeper_explosion(
+                                        dmg.damage,
+                                        skulls,
+                                    );
+                                } else {
+                                    m.hurt_from_explosion(dmg.damage, dmg.source);
+                                }
                                 let blast = m.equipment_max_enchant_level("blast_protection");
                                 let factor = crate::entity::enchant_effects::explosion_knockback_after_dampener(
                                     1.0, blast,

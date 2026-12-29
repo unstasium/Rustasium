@@ -39,14 +39,13 @@
 //     (`entities/stray.json`, pool 2 `killed_by_player`) : porté par
 //     [`DropStack::potion`] (identifiant court de registre, ex. `slowness`) ;
 //   - `Creeper.droppedSkulls` : compteur volatil (non sauvegardé, comme
-//     Vanilla) porté par [`CreeperSkullDrops`] et partagé via la `Cell` de
-//     [`MobDeathContext::charged_creeper_skulls`] : un creeper chargé
+//     Vanilla) porté par [`CreeperSkullDrops`] (tests/API `Cell`) et par
+//     [`SharedCreeperSkulls`] (compteur atomique partagé `Arc`, câblé par
+//     `app::mobs` pour l'explosion d'un creeper chargé) via
+//     [`MobDeathContext::charged_creeper_skulls`] /
+//     [`MobDeathContext::shared_creeper_skulls`] : un creeper chargé
 //     (`canDropMobsSkull() = isPowered() && droppedSkulls < 1`) ne lâche
 //     qu'une seule tête de creeper, puis `increaseDroppedSkulls()` ;
-//     écart résiduel d'intégration : `app::mobs` ne branche pas encore de
-//     cellule persistante par creeper tueur (`last_attacker_charged_creeper`
-//     est un booléen), le compteur reste à disposition des appelants via
-//     `MobDeathContext::with_charged_creeper_skulls` ;
 //   - écarts restants documentés : les balises de dégâts autres que
 //     `is_lightning` ne sont pas utilisées par les tables d'entités 1.20.1
 //     (`is_fire`/`is_projectile`/`is_explosion` exposés dans
@@ -149,6 +148,57 @@ impl CreeperSkullDrops {
     /// `Creeper.increaseDroppedSkulls()` (`++droppedSkulls`).
     pub fn increase_dropped_skulls(&mut self) {
         self.dropped_skulls = self.dropped_skulls.saturating_add(1);
+    }
+}
+
+/// Variante **partagée entre threads** de `CreeperSkullDrops` pour le creeper
+/// chargé qui explose : tous les dégâts d'une même explosion référencent le
+/// même compteur (`Arc<SharedCreeperSkulls>`), si bien qu'une seule tête de
+/// creeper tombe pour l'ensemble des victimes (`Creeper.droppedSkulls`).
+#[derive(Debug, Default)]
+pub struct SharedCreeperSkulls {
+    dropped_skulls: std::sync::atomic::AtomicU8,
+}
+
+impl PartialEq for SharedCreeperSkulls {
+    fn eq(&self, other: &Self) -> bool {
+        self.dropped_skulls() == other.dropped_skulls()
+    }
+}
+
+impl SharedCreeperSkulls {
+    pub const fn new() -> Self {
+        Self {
+            dropped_skulls: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    pub fn dropped_skulls(&self) -> u8 {
+        self.dropped_skulls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `Creeper.canDropMobsSkull()` (`isPowered() && droppedSkulls < 1`).
+    pub fn can_drop_mobs_skull(&self) -> bool {
+        self.dropped_skulls() < 1
+    }
+
+    /// `Creeper.increaseDroppedSkulls()` (`++droppedSkulls`).
+    pub fn increase_dropped_skulls(&self) {
+        self.dropped_skulls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Revendique l'unique tête (`canDropMobsSkull` + `increaseDroppedSkulls`
+    /// atomiques) : vrai une seule fois par creeper chargé.
+    pub fn try_claim_skull(&self) -> bool {
+        self.dropped_skulls
+            .compare_exchange(
+                0,
+                1,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
     }
 }
 
@@ -306,6 +356,9 @@ pub struct MobDeathContext<'a> {
     /// partagé par `Cell` entre ses différentes mises à mort. `None` = compteur
     /// non branché (le premier crâne est accordé, comme un compteur à zéro).
     pub charged_creeper_skulls: Option<&'a std::cell::Cell<CreeperSkullDrops>>,
+    /// Compteur `droppedSkulls` partagé du creeper chargé tueur (explosion
+    /// câblée par `app::mobs`) : prioritaire sur `charged_creeper_skulls`.
+    pub shared_creeper_skulls: Option<&'a SharedCreeperSkulls>,
 }
 
 impl<'a> Default for MobDeathContext<'a> {
@@ -323,6 +376,7 @@ impl<'a> Default for MobDeathContext<'a> {
             sheep_sheared: false,
             on_fire: false,
             charged_creeper_skulls: None,
+            shared_creeper_skulls: None,
         }
     }
 }
@@ -378,6 +432,15 @@ impl<'a> MobDeathContext<'a> {
         skulls: &'a std::cell::Cell<CreeperSkullDrops>,
     ) -> Self {
         self.charged_creeper_skulls = Some(skulls);
+        self
+    }
+
+    /// Creeper chargé tueur avec compteur partagé (`Arc<SharedCreeperSkulls>`).
+    pub fn with_shared_creeper_skulls(
+        mut self,
+        skulls: &'a SharedCreeperSkulls,
+    ) -> Self {
+        self.shared_creeper_skulls = Some(skulls);
         self
     }
 
@@ -1755,18 +1818,22 @@ pub fn roll_mob_drops_with_context(
     // tueur `canDropMobsSkull()` (`isPowered() && droppedSkulls < 1`), puis
     // `increaseDroppedSkulls()`.
     if kind == MobKind::Creeper && matches!(ctx.killer, Some(DeathKiller::ChargedCreeper)) {
-        let can_drop = match ctx.charged_creeper_skulls {
-            Some(cell) => {
-                let mut skulls = cell.get();
-                if skulls.can_drop_mobs_skull() {
-                    skulls.increase_dropped_skulls();
-                    cell.set(skulls);
-                    true
-                } else {
-                    false
+        let can_drop = if let Some(shared) = ctx.shared_creeper_skulls {
+            shared.try_claim_skull()
+        } else {
+            match ctx.charged_creeper_skulls {
+                Some(cell) => {
+                    let mut skulls = cell.get();
+                    if skulls.can_drop_mobs_skull() {
+                        skulls.increase_dropped_skulls();
+                        cell.set(skulls);
+                        true
+                    } else {
+                        false
+                    }
                 }
+                None => true,
             }
-            None => true,
         };
         if can_drop {
             push_fixed(&mut out, "creeper_head", 1, ctx);
@@ -3141,4 +3208,33 @@ mod tests {
             }
         }
     }
+
+    /// Compteur `droppedSkulls` partagé (`Arc<SharedCreeperSkulls>`) : plusieurs
+    /// creepers tués par la même explosion de creeper chargé ne lâchent qu'une
+    /// seule tête (`Creeper.dropCustomDeathLoot`).
+    #[test]
+    fn creeper_charge_partage_une_seule_tete() {
+        data();
+        let head = item_id("creeper_head").unwrap();
+        let shared = std::sync::Arc::new(SharedCreeperSkulls::new());
+        let mut rng = 0xC2E3_0001u32;
+        let ctx = MobDeathContext::charged_creeper_killer()
+            .with_shared_creeper_skulls(shared.as_ref());
+        let mut heads = 0u32;
+        for _ in 0..8 {
+            for d in roll_mob_drops_with_context(MobKind::Creeper, 0, &ctx, &mut rng) {
+                if d.item_id == head {
+                    heads += 1;
+                }
+            }
+        }
+        assert_eq!(heads, 1, "une seule tête par creeper chargé");
+        assert_eq!(shared.dropped_skulls(), 1);
+        assert!(!shared.can_drop_mobs_skull());
+        // Un autre creeper chargé garde son propre compteur.
+        let other = SharedCreeperSkulls::new();
+        assert!(other.try_claim_skull());
+        assert!(!other.try_claim_skull());
+    }
+
 }

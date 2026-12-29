@@ -125,7 +125,7 @@ pub struct ExplosionParticle {
 
 /// Dégâts d'explosion à appliquer par l'app (drainés par
 /// [`take_pending_entity_damage`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EntityDamage {
     pub target: DamageTarget,
     /// Dégâts (`entity.hurt`) — 0 possible (recul seul, Vanilla).
@@ -137,6 +137,12 @@ pub struct EntityDamage {
     /// du projectile ou mob explosif). `None` = source sans entité
     /// (`DamageTypes.EXPLOSION` pur).
     pub source: Option<super::tnt::TntOwner>,
+    /// Compteur `Creeper.droppedSkulls` partagé quand l'explosion provient
+    /// d'un creeper **chargé** (`Creeper.explodeCreeper` → `Explosion` source
+    /// vivante) : toutes les victimes d'une même explosion voient le même
+    /// compteur, une seule tête de creeper tombe. `None` sinon.
+    pub creeper_skulls:
+        Option<std::sync::Arc<crate::entity::drops::SharedCreeperSkulls>>,
 }
 
 /// Une pile lâchée par l'explosion (`Block.popResource` côté app) : position
@@ -236,7 +242,7 @@ pub fn clear_pending_explosion_particles() {
 /// [`explode_with_source`] / [`explode_with_decay_source`] /
 /// [`explode_keep_blocks_source`].
 pub fn explode(world: &mut World, center: [f64; 3], radius: f32) -> ExplosionOutcome {
-    explode_impl(world, center, radius, true, false, None, false)
+    explode_impl(world, center, radius, true, false, None, false, None)
 }
 
 /// Variante avec `Explosion.BlockInteraction.DESTROY_WITH_DECAY` (`decay =
@@ -249,13 +255,13 @@ pub fn explode_with_decay(
     radius: f32,
     decay: bool,
 ) -> ExplosionOutcome {
-    explode_impl(world, center, radius, true, decay, None, false)
+    explode_impl(world, center, radius, true, decay, None, false, None)
 }
 
 /// Variante `mobGriefing = false` (`Explosion.BlockInteraction.KEEP`) : mêmes
 /// dégâts aux entités et particules, **aucun bloc détruit** ni butin.
 pub fn explode_keep_blocks(world: &mut World, center: [f64; 3], radius: f32) -> ExplosionOutcome {
-    explode_impl(world, center, radius, false, false, None, false)
+    explode_impl(world, center, radius, false, false, None, false, None)
 }
 
 /// [`explode`] avec la source vive de l'explosion (`Explosion.source`) :
@@ -269,7 +275,7 @@ pub fn explode_with_source(
     radius: f32,
     source: Option<super::tnt::TntOwner>,
 ) -> ExplosionOutcome {
-    explode_impl(world, center, radius, true, false, source, false)
+    explode_impl(world, center, radius, true, false, source, false, None)
 }
 
 /// [`explode_with_decay`] avec la source vive (`getIndirectSourceEntity`).
@@ -280,7 +286,7 @@ pub fn explode_with_decay_source(
     decay: bool,
     source: Option<super::tnt::TntOwner>,
 ) -> ExplosionOutcome {
-    explode_impl(world, center, radius, true, decay, source, false)
+    explode_impl(world, center, radius, true, decay, source, false, None)
 }
 
 /// [`explode_keep_blocks`] avec la source vive (`getIndirectSourceEntity`).
@@ -290,7 +296,7 @@ pub fn explode_keep_blocks_source(
     radius: f32,
     source: Option<super::tnt::TntOwner>,
 ) -> ExplosionOutcome {
-    explode_impl(world, center, radius, false, false, source, false)
+    explode_impl(world, center, radius, false, false, source, false, None)
 }
 
 /// [`explode_with_decay_source`] pour un **crâne du Wither** (`WitherSkull`).
@@ -319,6 +325,32 @@ pub fn explode_wither_skull(
         decay,
         source,
         dangerous,
+        None,
+    )
+}
+
+/// [`explode_with_decay_source`] / [`explode_keep_blocks_source`] pour
+/// l'explosion d'un **creeper** : `creeper_skulls` est le compteur
+/// `droppedSkulls` partagé du creeper chargé (`None` creeper non chargé),
+/// propagé dans chaque [`EntityDamage`] (voir [`EntityDamage::creeper_skulls`]).
+pub fn explode_creeper(
+    world: &mut World,
+    center: [f64; 3],
+    radius: f32,
+    destroy_blocks: bool,
+    decay: bool,
+    source: Option<super::tnt::TntOwner>,
+    creeper_skulls: Option<std::sync::Arc<crate::entity::drops::SharedCreeperSkulls>>,
+) -> ExplosionOutcome {
+    explode_impl(
+        world,
+        center,
+        radius,
+        destroy_blocks,
+        decay,
+        source,
+        false,
+        creeper_skulls,
     )
 }
 
@@ -330,6 +362,7 @@ fn explode_impl(
     decay: bool,
     source: Option<super::tnt::TntOwner>,
     dangerous_wither_skull: bool,
+    creeper_skulls: Option<std::sync::Arc<crate::entity::drops::SharedCreeperSkulls>>,
 ) -> ExplosionOutcome {
     // `Explosion.explode` (l.124) : `level.gameEvent(source, EXPLODE, centre)`
     // avant de collecter les blocs (fréquence 15, capteurs sculk / Warden).
@@ -357,9 +390,12 @@ fn explode_impl(
     // voit donc les blocs encore en place.
     let targets = TARGETS.with(|slot| slot.borrow().clone());
     for target in &targets {
-        if let Some(damage) =
+        if let Some(mut damage) =
             damage_for_target_with_source(world, center, radius, target, source)
         {
+            if matches!(target.target, DamageTarget::Mob(_)) {
+                damage.creeper_skulls = creeper_skulls.clone();
+            }
             PENDING_DAMAGE.with(|slot| slot.borrow_mut().push(damage));
         }
     }
@@ -984,6 +1020,7 @@ pub fn damage_for_target_with_source(
         damage,
         knockback: [(nx * d10) as f32, (ny * d10) as f32, (nz * d10) as f32],
         source,
+        creeper_skulls: None,
     })
 }
 
@@ -1570,4 +1607,49 @@ mod tests {
         );
         clear_explosion_drops();
     }
+
+    /// `explode_creeper` propage le compteur partagé vers les cibles **mobs**
+    /// uniquement (jamais au joueur), et le conserve à travers la file de
+    /// dégâts.
+    #[test]
+    fn explosion_creeper_partage_le_compteur_aux_mobs() {
+        data();
+        let _guard = test_lock();
+        clear_targets();
+        clear_pending_entity_damage();
+        clear_explosion_drops();
+        let mut world = flat_world(9);
+        let center = [8.5, 300.5, 8.5];
+        let mut mob_target = player_target([9.5, 300.0, 8.5]);
+        mob_target.target = DamageTarget::Mob(0);
+        set_targets(vec![mob_target, player_target([10.0, 300.0, 8.5])]);
+        let skulls = Arc::new(crate::entity::drops::SharedCreeperSkulls::new());
+        explode_creeper(
+            &mut world,
+            center,
+            4.0,
+            false,
+            false,
+            Some(tnt::TntOwner::Mob(
+                crate::entity::registry::MobKind::Creeper,
+            )),
+            Some(skulls.clone()),
+        );
+        let damage = take_pending_entity_damage();
+        assert_eq!(damage.len(), 2);
+        let mob_dmg = damage
+            .iter()
+            .find(|d| matches!(d.target, DamageTarget::Mob(0)))
+            .expect("cible mob");
+        assert_eq!(mob_dmg.creeper_skulls.as_deref(), Some(skulls.as_ref()));
+        let player_dmg = damage
+            .iter()
+            .find(|d| matches!(d.target, DamageTarget::Player))
+            .expect("cible joueur");
+        assert!(player_dmg.creeper_skulls.is_none());
+        clear_targets();
+        clear_pending_entity_damage();
+        clear_explosion_drops();
+    }
+
 }

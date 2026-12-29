@@ -4909,6 +4909,11 @@ pub struct Mob {
     pub last_frog_variant: Option<crate::entity::drops::FrogVariant>,
     /// Le dernier attaquant était un creeper chargé (`Creeper.isPowered()`).
     pub last_attacker_charged_creeper: bool,
+    /// Compteur `droppedSkulls` partagé du creeper chargé qui a causé les
+    /// derniers dégâts d'explosion (`Arc<SharedCreeperSkulls>`), pour que
+    /// `Creeper.dropCustomDeathLoot` ne lâche qu'une tête par creeper chargé.
+    pub last_attacker_creeper_skulls:
+        Option<std::sync::Arc<crate::entity::drops::SharedCreeperSkulls>>,
     /// Variantes Vanilla (robe, couleurs, décor…) — `Default` = aucune
     /// information, le rendu garde la texture de famille.
     pub variants: MobVariantData,
@@ -8124,6 +8129,7 @@ impl Mob {
             last_attacker_kind: None,
             last_frog_variant: None,
             last_attacker_charged_creeper: false,
+            last_attacker_creeper_skulls: None,
             variants: MobVariantData::default(),
             equipment: EquippedItems::default(),
             warden: if kind == MobKind::Warden {
@@ -11095,6 +11101,7 @@ impl Mob {
         self.last_attacker_kind = attacker;
         self.last_frog_variant = frog_variant;
         self.last_attacker_charged_creeper = charged_creeper;
+        self.last_attacker_creeper_skulls = None;
         if let (Some(before), Some(_)) = (golem_crack_before, self.iron_golem) {
             if iron_golem_crackiness(self.health, self.max_health()) != before {
                 self.pending_sounds.push("entity.iron_golem.damage");
@@ -11270,9 +11277,10 @@ impl Mob {
     /// `DamageTypes.PLAYER_EXPLOSION` (crédit `killed_by_player`, `LastHurtByPlayer`,
     /// riposte), une créature `MOB_EXPLOSION` (`killer`), sinon `EXPLOSION`
     /// sans entité (dégâts environnementaux). Écart documenté : le propriétaire
-    /// d'un TNT est un [`TntOwner`] sans instance vivante ; un creeper chargé
-    /// explosant reste `TntOwner::Mob(Creeper)` (pas de drapeau « chargé »
-    /// dans le propriétaire, donc pas de tête de creeper par explosion).
+    /// d'un TNT est un [`TntOwner`] sans instance vivante ; l'explosion d'un
+    /// creeper chargé passe par `hurt_from_charged_creeper_explosion` qui pose
+    /// `last_attacker_charged_creeper` et le compteur `droppedSkulls` partagé
+    /// (`Creeper.dropCustomDeathLoot`).
     pub fn hurt_from_explosion(
         &mut self,
         amount: f32,
@@ -11321,6 +11329,21 @@ impl Mob {
             None,
             true,
         )
+    }
+
+    /// Dégâts d'explosion d'un creeper chargé avec son compteur
+    /// `droppedSkulls` partagé : équivaut à `hurt_from_charged_creeper` mais
+    /// conserve le compteur pour le butin (`Creeper.dropCustomDeathLoot`).
+    pub fn hurt_from_charged_creeper_explosion(
+        &mut self,
+        amount: f32,
+        skulls: std::sync::Arc<crate::entity::drops::SharedCreeperSkulls>,
+    ) -> bool {
+        let applied = self.hurt_from_charged_creeper(amount);
+        if applied {
+            self.last_attacker_creeper_skulls = Some(skulls);
+        }
+        applied
     }
 
     /// Dégâts d'un projectile (flèche, trident, boule de neige) : l'enderman
@@ -48921,4 +48944,28 @@ mod brain_v3_tests {
         sheep.variants.sheep_sheared = Some(true);
         assert!(sheep.render_visuals().sheep_fur_tint.is_none());
     }
+
+    /// Explosion d'un creeper chargé : le drapeau `last_attacker_charged_creeper`
+    /// et le compteur partagé sont posés pour le butin, puis effacés par un
+    /// coup non chargé.
+    #[test]
+    fn blessure_explosion_creeper_charge_transmet_compteur() {
+        use crate::entity::drops::SharedCreeperSkulls;
+        let mut victim = Mob::new(MobKind::Creeper, cgmath::Vector3::new(0.0, 80.0, 0.0), &mut 7);
+        let skulls = std::sync::Arc::new(SharedCreeperSkulls::new());
+        assert!(victim.hurt_from_charged_creeper_explosion(1.0, skulls.clone()));
+        assert!(victim.last_attacker_charged_creeper);
+        assert!(victim.last_attacker_creeper_skulls.is_some());
+        assert_eq!(
+            victim.last_attacker_creeper_skulls.as_deref(),
+            Some(skulls.as_ref())
+        );
+        // Un coup ultérieur sans creeper chargé efface le compteur partagé
+        // (fenêtre d'invulnérabilité remise à zéro pour accepter le coup).
+        victim.invulnerable_time = 0;
+        assert!(victim.hurt_from_mob(1.0, MobKind::Zombie));
+        assert!(!victim.last_attacker_charged_creeper);
+        assert!(victim.last_attacker_creeper_skulls.is_none());
+    }
+
 }

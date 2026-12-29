@@ -2042,11 +2042,15 @@ impl App {
         let mut creeper_explosions: Vec<(
             crate::entity::mob::CreeperExplosionRequest,
             Vec<crate::entity::effect::ActiveEffect>,
+            bool,
         )> = Vec::new();
         for mob in &mut self.mobs {
             if let Some(request) = mob.take_pending_creeper_explosion() {
                 let effects: Vec<_> = mob.effects.iter().cloned().collect();
-                creeper_explosions.push((request, effects));
+                // `Creeper.isPowered()` : un creeper chargé lâche une tête
+                // (`Creeper.dropCustomDeathLoot`), compteur `droppedSkulls`
+                // volatil partagé par toute l'explosion.
+                creeper_explosions.push((request, effects, mob.is_powered()));
             }
         }
         // `Shulker.onPeekAmountChange` (Shulker.java:237-244) : à l'ouverture
@@ -2739,6 +2743,7 @@ impl App {
                         // le compteur `CreeperSkullDrops` est porté par le
                         // contexte (`Cell`), ici sans partage inter-morts.
                         charged_creeper_skulls: None,
+                        shared_creeper_skulls: mob.last_attacker_creeper_skulls.as_deref(),
                     };
                     for d in drops::roll_mob_drops_with_context(
                         mob.kind,
@@ -2994,7 +2999,7 @@ impl App {
             let mob_decay = self.game_rules.get("mobExplosionDropDecay") != 0;
             let mut cloud_rng = self.rng;
             if let Ok(mut world) = self.world.lock() {
-                for (request, effects) in creeper_explosions {
+                for (request, effects, powered) in creeper_explosions {
                     let center = [
                         request.position.x as f64,
                         request.position.y as f64,
@@ -3003,22 +3008,22 @@ impl App {
                     let source = Some(crate::world::block_entity::tnt::TntOwner::Mob(
                         MobKind::Creeper,
                     ));
-                    if mob_griefing {
-                        crate::world::block_entity::explosion::explode_with_decay_source(
-                            &mut world,
-                            center,
-                            request.radius,
-                            mob_decay,
-                            source,
-                        );
+                    let creeper_skulls = if powered {
+                        Some(std::sync::Arc::new(
+                            crate::entity::drops::SharedCreeperSkulls::new(),
+                        ))
                     } else {
-                        crate::world::block_entity::explosion::explode_keep_blocks_source(
-                            &mut world,
-                            center,
-                            request.radius,
-                            source,
-                        );
-                    }
+                        None
+                    };
+                    crate::world::block_entity::explosion::explode_creeper(
+                        &mut world,
+                        center,
+                        request.radius,
+                        mob_griefing,
+                        mob_decay,
+                        source,
+                        creeper_skulls,
+                    );
                     if !effects.is_empty() {
                         // `Creeper.spawnLingeringCloud` (Creeper.java:236-252).
                         let seed = crate::entity::rand_int(&mut cloud_rng, u32::MAX - 1) + 1;

@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Gameplay : explosion d'un creeper chargé — une seule tête partagée (`Creeper.dropCustomDeathLoot`)
+- **`entity/drops.rs`** : nouveau compteur atomique `SharedCreeperSkulls`
+  (`Arc`, équivalent partageable de `Creeper.droppedSkulls`) et champ
+  `MobDeathContext::shared_creeper_skulls` ; `try_claim_skull` vérifie
+  `isPowered() && droppedSkulls < 1` et incrémente atomiquement, si bien que
+  plusieurs creepers tués par la même explosion ne lâchent qu'une tête.
+- **`world/block_entity/explosion.rs`** : `EntityDamage::creeper_skulls`
+  (propagé aux seules cibles `Mob`) et `explode_creeper(...)` qui transmet le
+  compteur partagé de l'explosion ; les explosions TNT/mob existantes gardent
+  `None`.
+- **`entity/mob.rs`** : `last_attacker_creeper_skulls` (volatile, effacé au
+  prochain coup) et `hurt_from_charged_creeper_explosion`, qui pose
+  `last_attacker_charged_creeper = true` + le compteur partagé.
+- **`app/mobs.rs` / `app/frame.rs`** : chaque `CreeperExplosionRequest` porte
+  `is_powered()` ; un creeper chargé crée un `SharedCreeperSkulls` par
+  explosion, transmis via `explode_creeper` puis appliqué aux dégâts mobs, et
+  lu par le contexte de butin (`shared_creeper_skulls`). Corrige l'écart où
+  l'explosion ne distinguait pas un creeper chargé et ne lâchait aucune tête.
+- **Tests** : `creeper_charge_partage_une_seule_tete`,
+  `blessure_explosion_creeper_charge_transmet_compteur`,
+  `explosion_creeper_partage_le_compteur_aux_mobs` + 21 tests
+  `entity::drops`, 12 `explosion` et le test d'intégration
+  `butin_creeper_contexte_tueur_et_explosion` verts.
+
 ### Moteur registre d'états : `state_with` sans allocation de vecteur
 - **`world/block/registry.rs`** : `state_with` copie les indices par défaut dans
   un tableau `[usize; 16]` sur la pile (les blocs Vanilla ont au plus 7
