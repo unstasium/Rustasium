@@ -83,58 +83,59 @@ pub fn update_fluid_height_and_do_fluid_pushing(
     let gnz = nz + 2;
     let cells = gnx.saturating_mul(gny).saturating_mul(gnz);
     const FLUID_GRID_MAX_CELLS: usize = 2048;
-    let mut grid = [0u16; FLUID_GRID_MAX_CELLS];
     let use_grid = cells <= FLUID_GRID_MAX_CELLS && nx > 0 && ny > 0 && nz > 0;
-    if use_grid {
-        world.fill_states_box(
-            [gx0, gy0, gz0],
-            [gx1, gy1, gz1],
-            &mut grid[..cells],
-        );
-    }
-    let state_at = |x: i32, y: i32, z: i32| -> u16 {
-        if use_grid && x >= gx0 && x <= gx1 && y >= gy0 && y <= gy1 && z >= gz0 && z <= gz1
-        {
-            let idx = ((x - gx0) as usize * gny + (y - gy0) as usize) * gnz
-                + (z - gz0) as usize;
-            grid[idx]
-        } else {
-            world.get_state_world(x, y, z)
-        }
-    };
-
-    let mut d0 = 0.0f64;
-    let mut touching = false;
-    let mut flow = [0.0f64; 3];
-    let mut count = 0i32;
     let min_y_aabb = aabb.min.y as f64;
-
-    for x in min_x..max_x {
-        for y in min_y..max_y {
-            for z in min_z..max_z {
-                let state = state_at(x, y, z);
-                if fluid_of_state_or_waterlogged(state) != Some(kind) {
-                    continue;
+    let compute = |grid: Option<&[u16]>| -> (f64, bool, [f64; 3], i32) {
+        let state_at = |x: i32, y: i32, z: i32| -> u16 {
+            if let Some(grid) = grid {
+                if x >= gx0 && x <= gx1 && y >= gy0 && y <= gy1 && z >= gz0 && z <= gz1 {
+                    let idx = ((x - gx0) as usize * gny + (y - gy0) as usize) * gnz
+                        + (z - gz0) as usize;
+                    return grid[idx];
                 }
-                // `(float)i2 + fluidstate.getHeight(...)`.
-                let d1 = y as f64 + fluid_height(&state_at, (x, y, z), kind) as f64;
-                if d1 < min_y_aabb {
-                    continue;
+            }
+            world.get_state_world(x, y, z)
+        };
+        let mut d0 = 0.0f64;
+        let mut touching = false;
+        let mut flow = [0.0f64; 3];
+        let mut count = 0i32;
+        for x in min_x..max_x {
+            for y in min_y..max_y {
+                for z in min_z..max_z {
+                    let state = state_at(x, y, z);
+                    if fluid_of_state_or_waterlogged(state) != Some(kind) {
+                        continue;
+                    }
+                    // `(float)i2 + fluidstate.getHeight(...)`.
+                    let d1 = y as f64 + fluid_height(&state_at, (x, y, z), kind) as f64;
+                    if d1 < min_y_aabb {
+                        continue;
+                    }
+                    touching = true;
+                    d0 = (d1 - min_y_aabb).max(d0);
+                    // `flag` = `isPushedByFluid()` : vrai pour `Entity`.
+                    let mut current = get_flow(&state_at, (x, y, z), kind, state);
+                    if d0 < 0.4 {
+                        current = [current[0] * d0, current[1] * d0, current[2] * d0];
+                    }
+                    flow[0] += current[0];
+                    flow[1] += current[1];
+                    flow[2] += current[2];
+                    count += 1;
                 }
-                touching = true;
-                d0 = (d1 - min_y_aabb).max(d0);
-                // `flag` = `isPushedByFluid()` : vrai pour `Entity`.
-                let mut current = get_flow(&state_at, (x, y, z), kind, state);
-                if d0 < 0.4 {
-                    current = [current[0] * d0, current[1] * d0, current[2] * d0];
-                }
-                flow[0] += current[0];
-                flow[1] += current[1];
-                flow[2] += current[2];
-                count += 1;
             }
         }
-    }
+        (d0, touching, flow, count)
+    };
+    let (mut d0, mut touching, mut flow, mut count) = if use_grid {
+        crate::physics::with_state_scratch(cells, |grid| {
+            world.fill_states_box([gx0, gy0, gz0], [gx1, gy1, gz1], grid);
+            compute(Some(grid))
+        })
+    } else {
+        compute(None)
+    };
 
     let len = (flow[0] * flow[0] + flow[1] * flow[1] + flow[2] * flow[2]).sqrt();
     if len > 0.0 {

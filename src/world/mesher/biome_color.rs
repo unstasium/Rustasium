@@ -76,9 +76,7 @@ pub fn biome_blend_radius() -> i32 {
 pub fn set_biome_blend_radius(radius: i32) {
     let radius = radius.clamp(0, MAX_BIOME_BLEND_RADIUS);
     if BIOME_BLEND_RADIUS_SETTING.swap(radius, Ordering::Relaxed) != radius {
-        if let Ok(mut cache) = native_column_cache().lock() {
-            cache.clear();
-        }
+        clear_native_column_cache();
     }
 }
 
@@ -97,13 +95,64 @@ type NativeColumnMap = HashMap<
     std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>,
 >;
 
-fn native_column_cache() -> &'static Mutex<NativeColumnMap> {
-    static CACHE: OnceLock<Mutex<NativeColumnMap>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(NativeColumnMap::default()))
-}
+/// Cache **par thread** des colonnes natives (comme `BlockTintCache` /
+/// `ThreadLocal` de `ClientLevel.calculateBlockTint` côté Vanilla) : le
+/// maillage parallèle (rayon) n'a plus de verrou global `Mutex` par colonne
+/// (6 144 verrous par chunk). Une génération atomique invalide tous les caches
+/// de thread sans les parcourir lors d'un changement de `biomeBlendRadius`.
 const NATIVE_COLUMN_CACHE_MAX: usize = 131_072;
+static NATIVE_COLUMN_CACHE_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+struct NativeColumnCache {
+    generation: u64,
+    map: NativeColumnMap,
+}
+
+thread_local! {
+    static NATIVE_COLUMN_CACHE: std::cell::RefCell<NativeColumnCache> =
+        const {
+            std::cell::RefCell::new(NativeColumnCache {
+                generation: 0,
+                map: HashMap::with_hasher(
+                    std::hash::BuildHasherDefault::<crate::world::world::ChunkHasher>::new(),
+                ),
+            })
+        };
+}
+
+fn clear_native_column_cache() {
+    NATIVE_COLUMN_CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+fn native_column_cache_get(key: &NativeColumnKey) -> Option<ColumnTint> {
+    let generation = NATIVE_COLUMN_CACHE_GENERATION.load(Ordering::Relaxed);
+    NATIVE_COLUMN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.generation != generation {
+            cache.map.clear();
+            cache.generation = generation;
+        }
+        cache.map.get(key).copied()
+    })
+}
+
+fn native_column_cache_insert(key: NativeColumnKey, tint: ColumnTint) {
+    let generation = NATIVE_COLUMN_CACHE_GENERATION.load(Ordering::Relaxed);
+    NATIVE_COLUMN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.generation != generation {
+            cache.map.clear();
+            cache.generation = generation;
+        }
+        if cache.map.len() >= NATIVE_COLUMN_CACHE_MAX {
+            cache.map.clear();
+        }
+        cache.map.insert(key, tint);
+    });
+}
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use crate::world::chunk::{Chunk, Face, BLOCK_AIR, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
 use crate::world::gen::biome::{self, Biome};
@@ -447,10 +496,8 @@ impl<'a> ChunkBiomeTints<'a> {
             None
         };
         if let Some(key) = native_key {
-            if let Ok(cache) = native_column_cache().lock() {
-                if let Some(tint) = cache.get(&key) {
-                    return Some(*tint);
-                }
+            if let Some(tint) = native_column_cache_get(&key) {
+                return Some(tint);
             }
         }
 
@@ -539,12 +586,7 @@ impl<'a> ChunkBiomeTints<'a> {
             biome: biome.key,
         };
         if let Some(key) = native_key {
-            if let Ok(mut cache) = native_column_cache().lock() {
-                if cache.len() >= NATIVE_COLUMN_CACHE_MAX {
-                    cache.clear();
-                }
-                cache.insert(key, tint);
-            }
+            native_column_cache_insert(key, tint);
         }
         Some(tint)
     }
@@ -1049,9 +1091,7 @@ mod tests {
     fn bench_teintes_froides_16_chunks() {
         use std::time::Instant;
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
-        if let Ok(mut cache) = native_column_cache().lock() {
-            cache.clear();
-        }
+        clear_native_column_cache();
         // 16 colonnes préparées avec une surface à y=100, coordonnées fraîches.
         let mut chunks = Vec::new();
         for cz in 0..4 {

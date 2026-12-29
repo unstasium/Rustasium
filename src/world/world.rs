@@ -3672,9 +3672,24 @@ impl World {
         if out.len() < nx * ny * nz {
             return;
         }
-        out[..nx * ny * nz].fill(0);
+        // Zéro initial remplacé par un zéro ciblé : seules les cellules hors
+        // monde (y hors 0..384), des chunks absents ou non verrouillables sont
+        // mises à l'air ; les cellules d'un chunk chargé sont toutes écrites
+        // ci-dessous (évite un `fill(0)` complet du volume avant écrasement).
         let y0 = min[1].max(0);
         let y1 = max[1].min(CHUNK_SIZE_Y as i32 - 1);
+        // Bandes Y hors du monde : toujours de l'air.
+        if min[1] < 0 || max[1] >= CHUNK_SIZE_Y as i32 {
+            for x in 0..nx {
+                for y in 0..ny {
+                    let wy = min[1] + y as i32;
+                    if wy < 0 || wy >= CHUNK_SIZE_Y as i32 {
+                        let base = (x * ny + y) * nz;
+                        out[base..base + nz].fill(0);
+                    }
+                }
+            }
+        }
         if y0 > y1 {
             return;
         }
@@ -3685,18 +3700,37 @@ impl World {
         for cx in cx0..=cx1 {
             let x_start = (cx * CHUNK_SIZE_X as i32).max(min[0]);
             let x_end = ((cx + 1) * CHUNK_SIZE_X as i32 - 1).min(max[0]);
+            let out_x0 = (x_start - min[0]) as usize;
+            let out_x1 = (x_end - min[0]) as usize;
             for cz in cz0..=cz1 {
-                let Some(chunk_arc) = self.chunks.get(&(cx, cz)) else {
-                    continue;
-                };
-                let Ok(chunk) = chunk_arc.lock() else {
-                    continue;
-                };
                 let z_start = (cz * CHUNK_SIZE_Z as i32).max(min[2]);
                 let z_end = ((cz + 1) * CHUNK_SIZE_Z as i32 - 1).min(max[2]);
-                let lz_start = (z_start - cz * CHUNK_SIZE_Z as i32) as usize;
-                let z_count = (z_end - z_start + 1) as usize;
                 let out_z0 = (z_start - min[2]) as usize;
+                let z_count = (z_end - z_start + 1) as usize;
+                let chunk_arc = match self.chunks.get(&(cx, cz)) {
+                    Some(arc) => arc,
+                    None => {
+                        // Chunk absent : tout le rectangle (ses z propres) est
+                        // de l'air.
+                        for x in out_x0..=out_x1 {
+                            for y in 0..ny {
+                                let base = (x * ny + y) * nz + out_z0;
+                                out[base..base + z_count].fill(0);
+                            }
+                        }
+                        continue;
+                    }
+                };
+                let Ok(chunk) = chunk_arc.lock() else {
+                    for x in out_x0..=out_x1 {
+                        for y in 0..ny {
+                            let base = (x * ny + y) * nz + out_z0;
+                            out[base..base + z_count].fill(0);
+                        }
+                    }
+                    continue;
+                };
+                let lz_start = (z_start - cz * CHUNK_SIZE_Z as i32) as usize;
                 for x in x_start..=x_end {
                     let lx = (x - cx * CHUNK_SIZE_X as i32) as usize;
                     let out_x = (x - min[0]) as usize;

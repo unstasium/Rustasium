@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Moteur physique et teintes de biome : tampon de grille réutilisé, zéro ciblé et cache thread-local
+- **`physics/mod.rs`, `physics/collision.rs`, `physics/fluid.rs`** : les
+  grilles d'états `[u16; 1024]`/`[u16; 2048]` zéro-initialisées sur la pile à
+  chaque balayage/fluide sont remplacées par un tampon `thread_local` réutilisé
+  (`with_state_scratch`, repli `Vec` en cas de ré-entrance). Les points
+  d'appel (`check_aabb_collision`, `sweep_axis_ctx`, `sweep_movement_ctx`,
+  `update_fluid_height_and_do_fluid_pushing`) passent le tampon au lieu de
+  l'allouer/remettre à zéro.
+- **`world/world.rs`** : `fill_states_box` ne fait plus de `fill(0)` complet
+  du volume avant de l'écraser ; seules les cellules hors monde (y hors
+  0..384), des chunks absents ou non verrouillables sont mises à l'air (zéro
+  ciblé par rectangle de chunk). Équivalence vérifiée par
+  `fill_states_box_equivaut_get_state_world` et les 101 tests `physics::`.
+- **Mesure reproductible** (`bench_collision_marche_et_obstacles`, `#[ignore]`,
+  200 000 `resolve_collision`) : 278,68 ms avant → 272,88–276,33 ms après
+  (checksum identique 1 287 151,9 ; gain modeste ~1–2 %, le coût dominant
+  restant les verrous de chunks et `state_at_index_in_bounds`).
+- **`world/mesher/biome_color.rs`** : cache des colonnes natives (graine, x, z,
+  y, rayon) passé d'un `Mutex<HashMap>` global à un cache **par thread**
+  (comme `BlockTintCache`/`ThreadLocal` de `ClientLevel.calculateBlockTint`),
+  invalidé par génération atomique au changement de `biomeBlendRadius`
+  (`clear_native_column_cache`). Supprime les 6 144 verrous par chunk pendant le
+  maillage parallèle (rayon).
+- **Mesure reproductible** (`bench_teintes_froides_16_chunks`, `#[ignore]`,
+  16 chunks / 4 096 colonnes) : 46,30 ms avant → 38,63–44,77 ms après
+  (meilleur : 38,63 ms, ~2,41 ms/chunk, gain ×1,20 hors contention ; la
+  contention multi-workers disparaît avec le cache par thread).
+- **Tests** : les 12 tests `world::mesher::biome_color` et les 101 tests
+  `physics::` verts.
+
 ### Gameplay : lapin tueur (buts, ciblage, portée, dégâts), butin d'Allay et bureau posé rempli
 - **`entity/ai/tables.rs` / `entity/ai/mod.rs` / `entity/mob.rs`** : le lapin
   tueur (`Rabbit.setVariant(EVIL)`, `RabbitType: 99`) reçoit désormais

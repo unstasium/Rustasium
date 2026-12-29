@@ -478,52 +478,58 @@ fn check_aabb_collision(world: &World, aabb: &Aabb) -> bool {
     let ny = (max_y - min_y + 1) as usize;
     let nz = (max_z - min_z + 1) as usize;
     let cells = nx.saturating_mul(ny).saturating_mul(nz);
-    let mut grid = [0u16; SWEEP_GRID_MAX_CELLS];
-    let use_grid = cells <= SWEEP_GRID_MAX_CELLS;
-    if use_grid {
-        world.fill_states_box([min_x, min_y, min_z], [max_x, max_y, max_z], &mut grid[..cells]);
-    }
     let grid_index = |x: i32, y: i32, z: i32| -> usize {
         ((x - min_x) as usize * ny + (y - min_y) as usize) * nz + (z - min_z) as usize
     };
 
-    for x in min_x..=max_x {
-        for y in min_y..=max_y {
-            for z in min_z..=max_z {
-                let boxes = if use_grid {
-                    let state = grid[grid_index(x, y, z)];
-                    boxes_for_state_ctx(state, y, None, |dx, dy, dz| {
-                        let qx = x + dx;
-                        let qy = y + dy;
-                        let qz = z + dz;
-                        if qx >= min_x
-                            && qx <= max_x
-                            && qy >= min_y
-                            && qy <= max_y
-                            && qz >= min_z
-                            && qz <= max_z
-                        {
-                            grid[grid_index(qx, qy, qz)]
-                        } else {
-                            world.get_state_world(qx, qy, qz)
-                        }
-                    })
-                } else {
-                    block_collision_boxes_for_state_at(world, x, y, z)
-                };
-                for b in boxes {
-                    let block_aabb = Aabb {
-                        min: Point3::new(x as f32 + b[0], y as f32 + b[1], z as f32 + b[2]),
-                        max: Point3::new(x as f32 + b[3], y as f32 + b[4], z as f32 + b[5]),
+    let run_with = |grid: Option<&[u16]>| -> bool {
+        for x in min_x..=max_x {
+            for y in min_y..=max_y {
+                for z in min_z..=max_z {
+                    let boxes = if let Some(grid) = grid {
+                        let state = grid[grid_index(x, y, z)];
+                        boxes_for_state_ctx(state, y, None, |dx, dy, dz| {
+                            let qx = x + dx;
+                            let qy = y + dy;
+                            let qz = z + dz;
+                            if qx >= min_x
+                                && qx <= max_x
+                                && qy >= min_y
+                                && qy <= max_y
+                                && qz >= min_z
+                                && qz <= max_z
+                            {
+                                grid[grid_index(qx, qy, qz)]
+                            } else {
+                                world.get_state_world(qx, qy, qz)
+                            }
+                        })
+                    } else {
+                        block_collision_boxes_for_state_at(world, x, y, z)
                     };
-                    if aabb.intersects(&block_aabb) {
-                        return true;
+                    for b in boxes {
+                        let block_aabb = Aabb {
+                            min: Point3::new(x as f32 + b[0], y as f32 + b[1], z as f32 + b[2]),
+                            max: Point3::new(x as f32 + b[3], y as f32 + b[4], z as f32 + b[5]),
+                        };
+                        if aabb.intersects(&block_aabb) {
+                            return true;
+                        }
                     }
                 }
             }
         }
+        false
+    };
+
+    if cells <= SWEEP_GRID_MAX_CELLS {
+        crate::physics::with_state_scratch(cells, |grid| {
+            world.fill_states_box([min_x, min_y, min_z], [max_x, max_y, max_z], grid);
+            run_with(Some(grid))
+        })
+    } else {
+        run_with(None)
     }
-    false
 }
 
 /// `Shapes.EPSILON` (1e-7) : marge de `VoxelShape.collideX` et
@@ -692,18 +698,19 @@ pub fn sweep_axis_ctx(
     let ny = (max_b[1] - min_b[1] + 1) as usize;
     let nz = (max_b[2] - min_b[2] + 1) as usize;
     let cells = nx.saturating_mul(ny).saturating_mul(nz);
-    let mut grid = [0u16; SWEEP_GRID_MAX_CELLS];
     if cells <= SWEEP_GRID_MAX_CELLS {
-        world.fill_states_box(min_b, max_b, &mut grid[..cells]);
-        let sg = SweepGrid {
-            min: min_b,
-            max: max_b,
-            ny,
-            nz,
-            world,
-            cells: &grid[..cells],
-        };
-        sweep_axis_with_states(world, aabb, delta, axis, ctx, Some(&sg))
+        crate::physics::with_state_scratch(cells, |grid| {
+            world.fill_states_box(min_b, max_b, grid);
+            let sg = SweepGrid {
+                min: min_b,
+                max: max_b,
+                ny,
+                nz,
+                world,
+                cells: grid,
+            };
+            sweep_axis_with_states(world, aabb, delta, axis, ctx, Some(&sg))
+        })
     } else {
         sweep_axis_with_states(world, aabb, delta, axis, ctx, None)
     }
@@ -817,63 +824,70 @@ pub(crate) fn sweep_movement_ctx(
     // Une **seule** grille d'états pré-lue pour les trois axes (au lieu d'un
     // verrou de chunk par axe) : les boîtes successives restent dans l'AABB
     // élargie par `delta`. Au-delà du plafond de pile, repli par axe.
-    let (min_b, max_b, cells) = sweep_union_bounds(aabb, delta);
-    let mut grid = [0u16; SWEEP_GRID_MAX_CELLS];
-    let use_shared = cells <= SWEEP_GRID_MAX_CELLS;
-    if use_shared {
-        world.fill_states_box(min_b, max_b, &mut grid[..cells]);
+    fn run_axes(
+        world: &World,
+        aabb: &Aabb,
+        delta: Vector3<f32>,
+        ctx: Option<&EntityCollisionContext>,
+        shared: Option<&SweepGrid<'_>>,
+    ) -> Vector3<f32> {
+        let sweep = |box_now: &Aabb, d: f32, axis: usize| {
+            if let Some(g) = shared {
+                sweep_axis_with_states(world, box_now, d, axis, ctx, Some(g))
+            } else {
+                sweep_axis_ctx(world, box_now, d, axis, ctx)
+            }
+        };
+        let mut box_now = *aabb;
+
+        // Y
+        let dy = if delta.y != 0.0 {
+            sweep(&box_now, delta.y, 1)
+        } else {
+            0.0
+        };
+        box_now = box_now.offset(Vector3::new(0.0, dy, 0.0));
+
+        // Axe horizontal dominant d'abord.
+        let x_first = delta.x.abs() >= delta.z.abs();
+        let mut dx = 0.0;
+        let mut dz = 0.0;
+        if !x_first && delta.z != 0.0 {
+            dz = sweep(&box_now, delta.z, 2);
+            box_now = box_now.offset(Vector3::new(0.0, 0.0, dz));
+        }
+        if delta.x != 0.0 {
+            dx = sweep(&box_now, delta.x, 0);
+            if x_first {
+                box_now = box_now.offset(Vector3::new(dx, 0.0, 0.0));
+            }
+        }
+        if x_first && delta.z != 0.0 {
+            dz = sweep(&box_now, delta.z, 2);
+        }
+
+        Vector3::new(dx, dy, dz)
     }
-    let shared = if use_shared {
-        let ny = (max_b[1] - min_b[1] + 1) as usize;
-        let nz = (max_b[2] - min_b[2] + 1) as usize;
-        Some(SweepGrid {
-            min: min_b,
-            max: max_b,
-            ny,
-            nz,
-            world,
-            cells: &grid[..cells],
+
+    let (min_b, max_b, cells) = sweep_union_bounds(aabb, delta);
+    if cells <= SWEEP_GRID_MAX_CELLS {
+        crate::physics::with_state_scratch(cells, |grid| {
+            world.fill_states_box(min_b, max_b, grid);
+            let ny = (max_b[1] - min_b[1] + 1) as usize;
+            let nz = (max_b[2] - min_b[2] + 1) as usize;
+            let shared = SweepGrid {
+                min: min_b,
+                max: max_b,
+                ny,
+                nz,
+                world,
+                cells: grid,
+            };
+            run_axes(world, aabb, delta, ctx, Some(&shared))
         })
     } else {
-        None
-    };
-    let sweep = |box_now: &Aabb, d: f32, axis: usize| {
-        if let Some(g) = shared.as_ref() {
-            sweep_axis_with_states(world, box_now, d, axis, ctx, Some(g))
-        } else {
-            sweep_axis_ctx(world, box_now, d, axis, ctx)
-        }
-    };
-
-    let mut box_now = *aabb;
-
-    // Y
-    let dy = if delta.y != 0.0 {
-        sweep(&box_now, delta.y, 1)
-    } else {
-        0.0
-    };
-    box_now = box_now.offset(Vector3::new(0.0, dy, 0.0));
-
-    // Axe horizontal dominant d'abord.
-    let x_first = delta.x.abs() >= delta.z.abs();
-    let mut dx = 0.0;
-    let mut dz = 0.0;
-    if !x_first && delta.z != 0.0 {
-        dz = sweep(&box_now, delta.z, 2);
-        box_now = box_now.offset(Vector3::new(0.0, 0.0, dz));
+        run_axes(world, aabb, delta, ctx, None)
     }
-    if delta.x != 0.0 {
-        dx = sweep(&box_now, delta.x, 0);
-        if x_first {
-            box_now = box_now.offset(Vector3::new(dx, 0.0, 0.0));
-        }
-    }
-    if x_first && delta.z != 0.0 {
-        dz = sweep(&box_now, delta.z, 2);
-    }
-
-    Vector3::new(dx, dy, dz)
 }
 
 /// Résout les collisions d'un tick : balayage Y + axe horizontal dominant, puis

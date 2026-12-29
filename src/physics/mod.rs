@@ -19,6 +19,33 @@ pub const PLAYER_EYE_HEIGHT_CROUCHING: f32 = 1.27;
 /// `Player.getStandingEyeHeight(Pose.SWIMMING/FALL_FLYING)`.
 pub const PLAYER_EYE_HEIGHT_SWIMMING: f32 = 0.4;
 
+/// Tampon par thread réutilisé pour les grilles d'états de collision/fluides
+/// (`World::fill_states_box`). Évite de zéro-initialiser 2–4 Kio sur la pile à
+/// chaque balayage ; `World::fill_states_box` réécrit entièrement les
+/// `cells` premières entrées. Repli sur un `Vec` si le tampon est déjà
+/// emprunté (réentrance).
+pub(crate) fn with_state_scratch<R>(
+    cells: usize,
+    f: impl FnOnce(&mut [u16]) -> R,
+) -> R {
+    use std::cell::RefCell;
+    thread_local! {
+        static STATE_SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    }
+    STATE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            if buf.len() < cells {
+                buf.resize(cells, 0);
+            }
+            f(&mut buf[..cells])
+        }
+        Err(_) => {
+            let mut buf = vec![0u16; cells];
+            f(&mut buf)
+        }
+    })
+}
+
 /// Epsilon anti-arrondi flottant pour les contacts de surface
 pub const EPSILON: f32 = 0.0001;
 /// Hauteur de marche franchissable sans sauter (dalles, escaliers)
