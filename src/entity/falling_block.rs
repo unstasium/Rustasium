@@ -38,6 +38,12 @@
 // [`landing_target_is_replaceable`] expose le tag `BlockTags.REPLACEABLE`
 // (via `world::gen::tags::is_replaceable`).
 //
+// Enclumes (`BlockTags.ANVIL`) : `AnvilBlock.falling` pose
+// `setHurtsEntities(2.0, 40)` au départ de la chute (`start_fall`), l'impact
+// s'use selon `0.05 + ceil(fallDistance − 1) × 0.05` en conservant `facing`
+// (`anvil_degrades_on_impact`/`apply_anvil_damage`) et `damaged_anvil` passe
+// `cancelDrop` (détruite sans item) ; l'app joue `levelEvent` 1031/1029.
+//
 // Blocs suspects : `BrushableBlock` implémente `Fallable` et
 // `BrushableBlock.tick` appelle `FallingBlockEntity.fall` puis
 // `disableDrop()` (`cancelDrop = true`). [`can_fall`]/[`start_fall`] les
@@ -65,6 +71,10 @@ pub const VOID_CHECK_AGE: i32 = 100;
 /// Dimensions `EntityType.FALLING_BLOCK` (0.98 × 0.98).
 pub const FALLING_BLOCK_WIDTH: f32 = 0.98;
 pub const FALLING_BLOCK_HEIGHT: f32 = 0.98;
+/// `AnvilBlock.falling` : `setHurtsEntities(2.0F, 40)`.
+pub const ANVIL_FALL_DAMAGE_PER_DISTANCE: f32 = 2.0;
+/// `AnvilBlock.falling` : `setHurtsEntities(2.0F, 40)`.
+pub const ANVIL_FALL_DAMAGE_MAX: i32 = 40;
 
 /// Résultat d'un tick de bloc tombant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +186,52 @@ impl FallingBlock {
         self.hurts_entities = true;
         self.fall_damage_per_distance = fall_damage_per_distance;
         self.fall_damage_max = fall_damage_max;
+    }
+
+    /// `FallingBlockEntity.causeFallDamage` (branche `BlockTags.ANVIL`) :
+    /// `i = ceil(fallDistance − 1)` ; condition
+    /// `random.nextFloat() < 0.05 + i × 0.05` (seulement si `f > 0.0F`).
+    /// Le tirage est fourni par l'appelant (`roll` dans `[0, 1)`) pour rester
+    /// déterministe et sur le PRNG de jeu.
+    pub fn anvil_degrades_on_impact(&self, damage: f32, roll: f32) -> bool {
+        if damage <= 0.0 || !is_anvil_block(self.block_id) {
+            return false;
+        }
+        let i = (self.fall_distance - 1.0).ceil() as i32;
+        i >= 0 && roll < 0.05 + i as f32 * 0.05
+    }
+
+    /// `AnvilBlock.damage(blockState)` appliqué à l'état du bloc tombant
+    /// (`FallingBlockEntity.causeFallDamage`). `anvil` → `chipped_anvil` →
+    /// `damaged_anvil` (même `facing`) ; sur `damaged_anvil`, `cancelDrop`
+    /// passe à vrai (l'enclume est détruite à l'atterrissage, sans item) et
+    /// `block_state` reste l'état courant, comme Vanilla. Renvoie vrai si une
+    /// transition a eu lieu (y compris la destruction).
+    pub fn apply_anvil_damage(&mut self) -> bool {
+        use crate::container::anvil::{damage_anvil, AnvilDamage};
+        if self.cancel_drop {
+            return false;
+        }
+        let name = crate::minecraft_data::block_name(self.block_id);
+        let next_name = match damage_anvil(name) {
+            AnvilDamage::Chipped => "chipped_anvil",
+            AnvilDamage::Damaged => "damaged_anvil",
+            AnvilDamage::Broken => {
+                self.cancel_drop = true;
+                return true;
+            }
+            AnvilDamage::NotAnvil => return false,
+        };
+        let Some(target) = crate::minecraft_data::id_by_name(next_name) else {
+            return false;
+        };
+        let facing =
+            crate::world::block::property(self.block_state, "facing").unwrap_or("north");
+        let next_state = crate::world::block::state_with(target, &[("facing", facing)])
+            .unwrap_or_else(|| crate::world::block::default_state(target));
+        self.block_id = target;
+        self.block_state = next_state;
+        true
     }
 
     /// `FallingBlockEntity.causeFallDamage` : `i = ceil(fallDistance − 1)` ;
@@ -386,6 +442,16 @@ pub fn is_falling_block(block_id: u16) -> bool {
     ) || name.ends_with("_concrete_powder")
 }
 
+/// `BlockTags.ANVIL` (`anvil`, `chipped_anvil`, `damaged_anvil`) : enclume
+/// blessante à la chute (`AnvilBlock.falling` → `setHurtsEntities(2, 40)`),
+/// usure à l'impact et sons `levelEvent 1031`/`1029`.
+pub fn is_anvil_block(block_id: u16) -> bool {
+    matches!(
+        crate::minecraft_data::block_name(block_id),
+        "anvil" | "chipped_anvil" | "damaged_anvil"
+    )
+}
+
 /// Le bloc tombe-t-il par la planification générique (`FallingBlock` ou
 /// `BrushableBlock`/`Fallable`) ?
 pub fn is_fallable(block_id: u16) -> bool {
@@ -437,6 +503,10 @@ pub fn start_fall(world: &mut World, x: i32, y: i32, z: i32) -> Option<FallingBl
     entity.block_id = block_id;
     if brushable {
         entity.disable_drop();
+    }
+    // `AnvilBlock.falling(FallingBlockEntity)` : `setHurtsEntities(2.0F, 40)`.
+    if is_anvil_block(block_id) {
+        entity.set_hurts_entities(ANVIL_FALL_DAMAGE_PER_DISTANCE, ANVIL_FALL_DAMAGE_MAX);
     }
     Some(entity)
 }
@@ -807,6 +877,52 @@ mod tests {
 
     /// `schedule_fall_check` déduplique par position (délai minimal) et
     /// `take_due_fall_checks` sert après le délai Vanilla (2 ticks).
+    /// `AnvilBlock.falling` : une enclume qui tombe blesse (`2.0`, max 40),
+    /// s'use à l'impact selon `0.05 + i × 0.05` en conservant `facing`, et
+    /// `damaged_anvil` → destruction (`cancelDrop`, état inchangé comme Vanilla).
+    #[test]
+    fn anvil_falling_hurts_degrades_keeps_facing_and_breaks_cancel_drop() {
+        data();
+        let mut world = flat_world();
+        let anvil = minecraft_data::id_by_name("anvil").unwrap();
+        let chipped = minecraft_data::id_by_name("chipped_anvil").unwrap();
+        let damaged = minecraft_data::id_by_name("damaged_anvil").unwrap();
+        let state = crate::world::block::state_with(anvil, &[("facing", "east")]).unwrap();
+        world.set_state_world(4, 302, 6, state);
+        let mut entity = start_fall(&mut world, 4, 302, 6).expect("l'enclume tombe");
+        assert!(is_anvil_block(anvil));
+        assert!(!is_anvil_block(BLOCK_SAND));
+        assert!(entity.hurts_entities, "AnvilBlock.falling : setHurtsEntities");
+        assert_eq!(entity.fall_damage_per_distance, ANVIL_FALL_DAMAGE_PER_DISTANCE);
+        assert_eq!(entity.fall_damage_max, ANVIL_FALL_DAMAGE_MAX);
+
+        // `i = ceil(fallDistance - 1)` : fallDistance 2 → i = 1 → seuil 0,10.
+        entity.fall_distance = 2.0;
+        assert!(!entity.anvil_degrades_on_impact(0.0, 0.0), "dégâts nuls");
+        assert!(entity.anvil_degrades_on_impact(2.0, 0.099));
+        assert!(!entity.anvil_degrades_on_impact(2.0, 0.10));
+        let sand = FallingBlock::from_block(BLOCK_SAND, 4, 303, 6);
+        assert!(!sand.anvil_degrades_on_impact(2.0, 0.0), "pas une enclume");
+
+        assert!(entity.apply_anvil_damage());
+        assert_eq!(entity.block_id, chipped);
+        assert_eq!(
+            crate::world::block::property(entity.block_state, "facing"),
+            Some("east")
+        );
+        assert!(entity.apply_anvil_damage());
+        assert_eq!(entity.block_id, damaged);
+        assert_eq!(
+            crate::world::block::property(entity.block_state, "facing"),
+            Some("east")
+        );
+        assert!(!entity.cancel_drop);
+        assert!(entity.apply_anvil_damage());
+        assert!(entity.cancel_drop, "damaged_anvil → null → cancelDrop");
+        assert_eq!(entity.block_id, damaged, "blockState reste l'état courant");
+        assert!(!entity.apply_anvil_damage(), "déjà détruite");
+    }
+
     #[test]
     fn fall_checks_are_deduplicated_and_delayed() {
         clear_falling_blocks();

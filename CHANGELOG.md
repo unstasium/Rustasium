@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Gameplay/audio : chute d'enclume fidèle (`AnvilBlock.falling`/`onLand`/`onBrokenAfterFall`)
+- **`entity/falling_block.rs`** : les enclumes (`anvil`/`chipped_anvil`/
+  `damaged_anvil`, `is_anvil_block`) reçoivent `setHurtsEntities(2.0F, 40)`
+  au départ de la chute (`AnvilBlock.falling`, comme Vanilla), blessent donc
+  les entités de leur AABB à l'atterrissage ; nouveaux
+  `anvil_degrades_on_impact` (`0.05 + i × 0.05` avec `i = ceil(fallDistance −
+  1)`) et `apply_anvil_damage` (`AnvilBlock.damage` : `anvil` →
+  `chipped_anvil` → `damaged_anvil` en conservant `facing`, puis
+  `cancel_drop` sur `damaged_anvil` sans modifier `block_state`).
+- **`app/gameplay.rs`** : `update_falling_blocks` consomme le PRNG de jeu
+  pour l'usure à l'impact (tirage seulement si dégâts > 0, comme le
+  court-circuit Java), distingue l'anclume détruite (`AnvilBlock.damage` →
+  `cancelDrop`) des blocs suspects et joue `levelEvent 1031`
+  (`SoundEvent::AnvilLand`, volume 0,3) à la pose ou `levelEvent 1029`
+  (`SoundEvent::AnvilDestroy`, volume 1,0) à la casse/destruction.
+- **Tests** : `anvil_falling_hurts_degrades_keeps_facing_and_breaks_cancel_drop`
+  et `anvil_falling_hurts_entities_and_degraded_breaks_without_drop` (dégâts
+  joueur/mob, pose sans usure, destruction d'une `damaged_anvil` sans item) ;
+  suites `entity::falling_block` (13 verts) et ciblée `app::gameplay`
+  (1 vert).
+
 ### Moteur block entities : tables globales de tick/rendu à hachage rapide
 - **`world/block_entity/{skull,beehive,spawner,ender_chest,pending_loot}.rs`** :
   les cartes globales indexées par position (`animations` des têtes de

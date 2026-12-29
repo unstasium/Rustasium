@@ -2981,6 +2981,9 @@ impl App {
         // `DAMAGES_HELMET`) à appliquer après libération du verrou du monde
         // (joueur + mobs).
         let mut impacts: Vec<(crate::physics::Aabb, f32, bool)> = Vec::new();
+        // `AnvilBlock.onLand`/`onBrokenAfterFall` : `levelEvent 1031`/`1029`
+        // (`block.anvil.land` volume 0.3, `block.anvil.destroy` volume 1.0).
+        let mut anvil_sounds: Vec<(crate::audio::SoundEvent, [f32; 3])> = Vec::new();
         // Chunks dont un frai de grenouille a été détruit par un bloc tombant
         // (`FrogspawnBlock.entityInside(LEVEL, pos, FALLING_BLOCK)`).
         let mut frogspawn_dirty: Vec<crate::world::world::ChunkKey> = Vec::new();
@@ -3027,17 +3030,52 @@ impl App {
                         y,
                         z,
                     } => {
+                        // `FallingBlockEntity.causeFallDamage` : blessent les
+                        // entités de l'AABB à l'atterrissage (`fallingBlock` par
+                        // défaut, `falling_anvil`/`falling_stalactite` pour les
+                        // blocs `AnvilBlock`/`PointedDripstoneBlock`, tag
+                        // `DAMAGES_HELMET`).
+                        let damage = entity.impact_damage();
+                        if damage > 0.0 {
+                            let name = crate::minecraft_data::block_name(entity.block_id);
+                            let damages_helmet = matches!(
+                                name,
+                                "anvil" | "chipped_anvil" | "damaged_anvil" | "pointed_dripstone"
+                            );
+                            impacts.push((entity.aabb(), damage, damages_helmet));
+                        }
+                        // `AnvilBlock` : usure à l'impact (`f > 0` et
+                        // `random < 0.05 + i × 0.05`) ; `damaged_anvil` détruite
+                        // met `cancelDrop = true` (pas de pose, pas d'item).
+                        if damage > 0.0 && falling_block::is_anvil_block(entity.block_id) {
+                            let mut rng = self.rng;
+                            let roll = crate::entity::rand01(&mut rng);
+                            self.rng = rng;
+                            if entity.anvil_degrades_on_impact(damage, roll) {
+                                entity.apply_anvil_damage();
+                            }
+                        }
                         if entity.cancel_drop {
                             // `FallingBlockEntity.tick` branche `cancelDrop`
-                            // (`BrushableBlock` : `disableDrop()`) : discard +
-                            // `onBrokenAfterFall`, ni pose ni item ; centre de
-                            // l'AABB pour `levelEvent 2001` et le game event.
+                            // (`BrushableBlock` : `disableDrop()`, ou enclume
+                            // détruite par `AnvilBlock.damage` → `cancelDrop`),
+                            // discard + `onBrokenAfterFall`, ni pose ni item.
                             let aabb = entity.aabb();
                             let center = [
                                 (aabb.min.x + aabb.max.x) * 0.5,
                                 (aabb.min.y + aabb.max.y) * 0.5,
                                 (aabb.min.z + aabb.max.z) * 0.5,
                             ];
+                            if falling_block::is_anvil_block(entity.block_id) {
+                                // `AnvilBlock.onBrokenAfterFall` :
+                                // `levelEvent(1029)` → `block.anvil.destroy`,
+                                // sans particules ni `GameEvent` ici.
+                                anvil_sounds.push((
+                                    crate::audio::SoundEvent::AnvilDestroy,
+                                    center,
+                                ));
+                                continue;
+                            }
                             crate::world::game_event::emit(
                                 &mut world,
                                 crate::world::game_event::GameEvent::BlockDestroy,
@@ -3050,18 +3088,6 @@ impl App {
                             fall_breaks.push((block_id, center));
                             continue;
                         }
-        // `FallingBlockEntity.causeFallDamage` : blessent les entités de l'AABB à
-        // l'atterrissage (`fallingBlock` par défaut, `falling_anvil`/`falling_stalactite`
-        // pour les blocs `AnvilBlock`/`PointedDripstoneBlock`, tag `DAMAGES_HELMET`).
-        let damage = entity.impact_damage();
-        if damage > 0.0 {
-            let name = crate::minecraft_data::block_name(entity.block_id);
-            let damages_helmet = matches!(
-                name,
-                "anvil" | "chipped_anvil" | "damaged_anvil" | "pointed_dripstone"
-            );
-            impacts.push((entity.aabb(), damage, damages_helmet));
-        }
                         let landing_state = entity.block_state;
                         let old_state = world.get_state_world(x, y, z);
                         let is_concrete_powder =
@@ -3131,6 +3157,14 @@ impl App {
                                 world.set_state_world(x, y, z, place_state);
                                 // Persistance : l'état posé est un bloc modifié.
                                 self.modified_blocks.insert((x, y, z), place_state);
+                                // `AnvilBlock.onLand` : `levelEvent(1031)` →
+                                // `block.anvil.land` (volume 0.3, pitch 0,9..1,0).
+                                if falling_block::is_anvil_block(block_id) {
+                                    anvil_sounds.push((
+                                        crate::audio::SoundEvent::AnvilLand,
+                                        [x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5],
+                                    ));
+                                }
                                 // `ScaffoldingBlock.onPlace` (posé par
                                 // `FallingBlockEntity`) : tick de stabilité.
                                 crate::world::block::scaffolding::on_place(
@@ -3144,12 +3178,19 @@ impl App {
                                 self.request_remesh(x, z);
                             }
                             FallingBlockLanding::Break => {
-                                if entity_drops
-                                    && crate::world::block::dripstone::is_pointed_dripstone(
-                                        block_to_drop,
-                                    )
-                                {
-                                    dripstone_land.push((x, y, z));
+                                if crate::world::block::dripstone::is_pointed_dripstone(
+                                    block_to_drop,
+                                ) {
+                                    if entity_drops {
+                                        dripstone_land.push((x, y, z));
+                                    }
+                                } else if falling_block::is_anvil_block(block_to_drop) {
+                                    // `AnvilBlock.onBrokenAfterFall` :
+                                    // `levelEvent(1029)`.
+                                    anvil_sounds.push((
+                                        crate::audio::SoundEvent::AnvilDestroy,
+                                        [x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5],
+                                    ));
                                 }
                                 broken.push((block_to_drop, x, y, z))
                             }
@@ -3177,6 +3218,13 @@ impl App {
                     2.0,
                     pitch,
                 );
+            }
+        }
+
+        // `AnvilBlock.onLand`/`onBrokenAfterFall` (`levelEvent 1031`/`1029`).
+        for (event, pos) in anvil_sounds {
+            if let Some(a) = &mut self.audio {
+                a.play_at(event, pos);
             }
         }
 
@@ -28722,6 +28770,88 @@ mod tests {
             app.items.iter().any(|it| it.block_id == drip),
             "item pointed_dripstone au sol"
         );
+        crate::entity::falling_block::clear_falling_blocks();
+    }
+
+    /// **Enclume qui tombe** (`FallingBlockEntity.causeFallDamage`) : une
+    /// enclume lâchée de 2 blocs blesse le joueur et un mob de l'AABB
+    /// (`AnvilBlock.falling` : `setHurtsEntities(2, 40)`), puis se pose en
+    /// gardant son état ; une `damaged_anvil` lâchée de haut se détruit à
+    /// l'impact (`AnvilBlock.damage` → `cancelDrop`) sans poser ni lâcher
+    /// d'item.
+    #[test]
+    fn anvil_falling_hurts_entities_and_degraded_breaks_without_drop() {
+        data();
+        crate::entity::falling_block::clear_falling_blocks();
+        let mut app = App::new();
+        app.audio = None;
+        falling_world(&mut app);
+        app.player = Some(PlayerPhysics::new(Point3::new(4.5, 300.0, 6.5)));
+        let mut rng = 0x51A1_AC71u32;
+        let cow = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Cow,
+            Vector3::new(4.5, 300.0, 6.5),
+            &mut rng,
+        );
+        let cow_health_before = cow.health;
+        app.mobs.push(cow);
+        let anvil = crate::minecraft_data::id_by_name("anvil").unwrap();
+        // Premier tirage `rand01(0x12345678)` ≈ 0,53 > seuil (~0,15) : pas d'usure.
+        app.rng = 0x1234_5678;
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_block_world(4, 302, 6, anvil);
+        }
+        crate::entity::falling_block::schedule_fall_check(4, 302, 6, 2);
+        for _ in 0..120 {
+            app.update_falling_blocks();
+        }
+        assert!(
+            app.player_health.health < 20.0,
+            "le joueur est blessé par l'enclume : {}",
+            app.player_health.health
+        );
+        assert!(
+            app.mobs[0].health < cow_health_before,
+            "le mob est blessé par l'enclume : {}",
+            app.mobs[0].health
+        );
+        {
+            let w = app.world.lock().unwrap();
+            assert_eq!(
+                crate::minecraft_data::block_name(w.get_block_world(4, 300, 6)),
+                "anvil",
+                "l'enclume s'est posée sans s'user"
+            );
+        }
+        assert_eq!(crate::entity::falling_block::falling_block_count(), 0);
+        assert!(app.items.is_empty(), "aucun item : l'enclume s'est posée");
+
+        // `damaged_anvil` de haute chute : seuil > 1 → destruction garantie.
+        app.mobs.clear();
+        app.player = None;
+        let damaged = crate::minecraft_data::id_by_name("damaged_anvil").unwrap();
+        let state = crate::world::block::state_with(damaged, &[("facing", "west")]).unwrap();
+        let mut entity =
+            crate::entity::falling_block::FallingBlock::from_state_block(state, 8, 303, 6);
+        entity.fall_distance = 25.0;
+        entity.set_hurts_entities(
+            crate::entity::falling_block::ANVIL_FALL_DAMAGE_PER_DISTANCE,
+            crate::entity::falling_block::ANVIL_FALL_DAMAGE_MAX,
+        );
+        crate::entity::falling_block::spawn_falling_block(entity);
+        for _ in 0..120 {
+            app.update_falling_blocks();
+        }
+        {
+            let w = app.world.lock().unwrap();
+            assert_eq!(w.get_block_world(8, 300, 6), BLOCK_AIR, "enclume détruite");
+        }
+        assert!(
+            app.items.is_empty(),
+            "cancelDrop : ni pose ni item pour l'enclume détruite"
+        );
+        assert_eq!(crate::entity::falling_block::falling_block_count(), 0);
         crate::entity::falling_block::clear_falling_blocks();
     }
 

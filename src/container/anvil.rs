@@ -40,10 +40,12 @@
 //     `Some(nom_courant)` (sans coût). `Some("")`/blanc retire le nom ;
 //   · `SharedConstants.filterText` est approché par le filtrage des
 //     caractères de contrôle et la borne de 50 caractères ;
-//   · les sons de niveau 1031 (`block.anvil.land`, chute d'enclume) restent à
-//     câbler sur l'atterrissage des `FallingBlock` ; l'usure de l'enclume à la
-//     prise (`12 %`, `AnvilBlock.damage`) et les sons 1029/1030 sont câblés
-//     dans `app::containers::finish_container_action`.
+//   · l'usure de l'enclume à la prise (`12 %`, `AnvilBlock.damage`) et les
+//     sons 1029/1030 sont câblés dans
+//     `app::containers::finish_container_action` ; la chute d'enclume
+//     (`AnvilBlock.falling`/`onLand`/`onBrokenAfterFall`) est câblée dans
+//     `entity::falling_block` et `app::gameplay::update_falling_blocks`
+//     (blessures `setHurtsEntities(2, 40)`, usure à l'impact, sons 1031/1029).
 
 use crate::inventory::ItemStack;
 use crate::minecraft_data::{
