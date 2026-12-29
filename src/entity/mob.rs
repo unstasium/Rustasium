@@ -5034,6 +5034,13 @@ pub struct Mob {
     /// (`Entity.move` → `checkFallDamage` puis `stepOn`), drainé par
     /// `app::mobs::update_mobs` (le monde n'est pas modifiable dans `move`).
     pub pending_turtle_egg_breaks: Vec<TurtleEggBreakRequest>,
+    /// État `MoveToBlockGoal` de `Zombie.ZombieAttackTurtleEggGoal`
+    /// (`RemoveBlockGoal`, Zombie.java:513-527) : recherche (portée 24,
+    /// verticale 3, vitesse 1.0), compte à rebours et cible.
+    pub remove_turtle_egg: MoveToBlockState,
+    /// `RemoveBlockGoal.ticksSinceReachedGoal` : nombre de ticks passés à
+    /// l'arrivée sur l'œuf (saut, sons tous les 6 ticks, destruction à 60).
+    pub remove_turtle_egg_ticks: i32,
 }
 
 /// Origine d'une demande d'écrasement d'œufs de tortue par un mob
@@ -6272,15 +6279,40 @@ pub fn cramming_passenger_flags(
     flags
 }
 
+/// Stockage des cases de [`MobSpatialGrid`] : grille dense compacte (CSR
+/// `offsets` + `entries`, aucune allocation par case ni hachage) quand
+/// l'emprise des mobs est raisonnable, sinon table creuse à hachage rapide
+/// (`ChunkHasher`) pour les essaims très étalés.
+#[derive(Debug)]
+enum MobCellStorage {
+    Dense {
+        origin: (i32, i32, i32),
+        dims: (usize, usize, usize),
+        offsets: Vec<u32>,
+        entries: Vec<u32>,
+    },
+    Sparse(HashMap<(i32, i32, i32), Vec<u32>, std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>>),
+}
+
+/// Plafond de cases de la grille dense (`256 Kio` d'offsets au plus ; au-delà
+/// on garde la table creuse à hachage rapide).
+const MOB_GRID_MAX_DENSE_CELLS: i64 = 65_536;
+
 /// Grille spatiale uniforme des `Mob` (AABB par case de 8 blocs) pour les
 /// requêtes de voisinage par AABB (`pushEntities`/cramming). Construite une
 /// fois par tick en O(n), elle donne le **même ensemble** de candidats que le
 /// balayage complet (les AABB qui s'intersectent partagent au moins une case)
-/// sans changer l'ordre des résultats : le comptage et les tirages RNG
-/// restent identiques.
+/// sans changer les compteurs ni les tirages RNG.
+///
+/// Optimisation moteur : quand l'emprise en cases est bornée (cas courant
+/// d'un essaim autour du joueur), les cellules sont stockées dans une grille
+/// **dense** en CSR (`offsets[case]..offsets[case+1]` → `entries`), sans
+/// hachage ni `Vec` par case. Sinon repli sur une table creuse à hachage
+/// rapide (`ChunkHasher`, ex-SipHash), et balayage complet pour un AABB
+/// pathologique.
 #[derive(Debug)]
 pub struct MobSpatialGrid {
-    cells: HashMap<(i32, i32, i32), Vec<u32>>,
+    cells: MobCellStorage,
     aabbs: Vec<Aabb>,
     seen: Vec<u32>,
     query_id: u32,
@@ -6307,8 +6339,6 @@ impl MobSpatialGrid {
     /// Construit la grille depuis les AABB courantes des mobs.
     pub fn build(mobs: &[Mob]) -> Self {
         let aabbs: Vec<Aabb> = mobs.iter().map(|m| m.aabb()).collect();
-        let mut cells: HashMap<(i32, i32, i32), Vec<u32>> =
-            HashMap::with_capacity(mobs.len().min(1024));
         let mut bounds = Vec::with_capacity(mobs.len());
         let mut fallback = false;
         for aabb in &aabbs {
@@ -6335,19 +6365,104 @@ impl MobSpatialGrid {
             }
             bounds.push(b);
         }
-        if !fallback {
-            for (i, (x0, x1, y0, y1, z0, z1)) in bounds.into_iter().enumerate() {
-                for x in x0..=x1 {
-                    for y in y0..=y1 {
-                        for z in z0..=z1 {
-                            cells.entry((x, y, z)).or_default().push(i as u32);
+        let cells = if fallback {
+            MobCellStorage::Sparse(HashMap::default())
+        } else if bounds.is_empty() {
+            MobCellStorage::Dense {
+                origin: (0, 0, 0),
+                dims: (0, 0, 0),
+                offsets: vec![0],
+                entries: Vec::new(),
+            }
+        } else {
+            // Emprise globale de l'essaim (en cases).
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut min_z = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            let mut max_z = i32::MIN;
+            for &(x0, x1, y0, y1, z0, z1) in &bounds {
+                min_x = min_x.min(x0);
+                min_y = min_y.min(y0);
+                min_z = min_z.min(z0);
+                max_x = max_x.max(x1);
+                max_y = max_y.max(y1);
+                max_z = max_z.max(z1);
+            }
+            let dx = i64::from(max_x) - i64::from(min_x) + 1;
+            let dy = i64::from(max_y) - i64::from(min_y) + 1;
+            let dz = i64::from(max_z) - i64::from(min_z) + 1;
+            let total = dx
+                .saturating_mul(dy)
+                .saturating_mul(dz);
+            if total <= MOB_GRID_MAX_DENSE_CELLS {
+                let dims = (dx as usize, dy as usize, dz as usize);
+                let total = dims.0 * dims.1 * dims.2;
+                let cell_index = |x: i32, y: i32, z: i32| -> usize {
+                    let ix = (x - min_x) as usize;
+                    let iy = (y - min_y) as usize;
+                    let iz = (z - min_z) as usize;
+                    (ix * dims.1 + iy) * dims.2 + iz
+                };
+                // Première passe : compteurs par case → offsets préfixes.
+                let mut offsets = vec![0u32; total + 1];
+                if !bounds.is_empty() {
+                    for &(x0, x1, y0, y1, z0, z1) in &bounds {
+                        for x in x0..=x1 {
+                            for y in y0..=y1 {
+                                for z in z0..=z1 {
+                                    offsets[cell_index(x, y, z) + 1] += 1;
+                                }
+                            }
                         }
                     }
                 }
+                for i in 1..=total {
+                    offsets[i] += offsets[i - 1];
+                }
+                // Seconde passe : entrées compactes (indices de mobs triés).
+                let mut entries = vec![0u32; offsets[total] as usize];
+                let mut cursor = offsets[..total].to_vec();
+                for (i, &(x0, x1, y0, y1, z0, z1)) in bounds.iter().enumerate() {
+                    for x in x0..=x1 {
+                        for y in y0..=y1 {
+                            for z in z0..=z1 {
+                                let cell = cell_index(x, y, z);
+                                let pos = cursor[cell] as usize;
+                                entries[pos] = i as u32;
+                                cursor[cell] += 1;
+                            }
+                        }
+                    }
+                }
+                MobCellStorage::Dense {
+                    origin: (min_x, min_y, min_z),
+                    dims,
+                    offsets,
+                    entries,
+                }
+            } else {
+                let mut cells: HashMap<
+                    (i32, i32, i32),
+                    Vec<u32>,
+                    std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>,
+                > = HashMap::with_capacity_and_hasher(
+                    mobs.len().min(1024),
+                    Default::default(),
+                );
+                for (i, &(x0, x1, y0, y1, z0, z1)) in bounds.iter().enumerate() {
+                    for x in x0..=x1 {
+                        for y in y0..=y1 {
+                            for z in z0..=z1 {
+                                cells.entry((x, y, z)).or_default().push(i as u32);
+                            }
+                        }
+                    }
+                }
+                MobCellStorage::Sparse(cells)
             }
-        } else {
-            cells.clear();
-        }
+        };
         let n = aabbs.len();
         Self {
             cells,
@@ -6377,20 +6492,61 @@ impl MobSpatialGrid {
         }
         let q = self.query_id;
         let (x0, x1, y0, y1, z0, z1) = Self::cell_bounds(aabb);
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                for z in z0..=z1 {
-                    let Some(list) = self.cells.get(&(x, y, z)) else {
-                        continue;
-                    };
-                    for &raw in list {
-                        let idx = raw as usize;
-                        if self.seen[idx] == q {
-                            continue;
+        let mut visit = |raw: u32, seen: &mut [u32], aabbs: &[Aabb], f: &mut dyn FnMut(usize)| {
+            let idx = raw as usize;
+            if seen[idx] == q {
+                return;
+            }
+            seen[idx] = q;
+            if aabbs[idx].intersects(aabb) {
+                f(idx);
+            }
+        };
+        match &self.cells {
+            MobCellStorage::Dense {
+                origin,
+                dims,
+                offsets,
+                entries,
+            } => {
+                let ox = i64::from(origin.0);
+                let oy = i64::from(origin.1);
+                let oz = i64::from(origin.2);
+                let qx0 = i64::from(x0).max(ox);
+                let qx1 = i64::from(x1).min(ox + dims.0 as i64 - 1);
+                let qy0 = i64::from(y0).max(oy);
+                let qy1 = i64::from(y1).min(oy + dims.1 as i64 - 1);
+                let qz0 = i64::from(z0).max(oz);
+                let qz1 = i64::from(z1).min(oz + dims.2 as i64 - 1);
+                if qx0 > qx1 || qy0 > qy1 || qz0 > qz1 {
+                    return;
+                }
+                for x in qx0..=qx1 {
+                    let ix = (x - ox) as usize;
+                    for y in qy0..=qy1 {
+                        let iy = (y - oy) as usize;
+                        for z in qz0..=qz1 {
+                            let iz = (z - oz) as usize;
+                            let cell = (ix * dims.1 + iy) * dims.2 + iz;
+                            let start = offsets[cell] as usize;
+                            let end = offsets[cell + 1] as usize;
+                            for &raw in &entries[start..end] {
+                                visit(raw, &mut self.seen, &self.aabbs, &mut f);
+                            }
                         }
-                        self.seen[idx] = q;
-                        if self.aabbs[idx].intersects(aabb) {
-                            f(idx);
+                    }
+                }
+            }
+            MobCellStorage::Sparse(cells) => {
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        for z in z0..=z1 {
+                            let Some(list) = cells.get(&(x, y, z)) else {
+                                continue;
+                            };
+                            for &raw in list {
+                                visit(raw, &mut self.seen, &self.aabbs, &mut f);
+                            }
                         }
                     }
                 }
@@ -7992,6 +8148,8 @@ impl Mob {
             pending_powder_snow_breaks: Vec::new(),
             pending_ravager_destroy: Vec::new(),
             pending_turtle_egg_breaks: Vec::new(),
+            remove_turtle_egg: MoveToBlockState::default(),
+            remove_turtle_egg_ticks: 0,
         };
         mob.ai.target_rng = seed.wrapping_mul(0x9E37_79B9).max(1);
         // `Shulker` naît fermé (`DATA_PEEK_ID = 0`) : le modificateur d'armure
@@ -25420,6 +25578,212 @@ impl Mob {
         self.strider = Some(st);
     }
 
+    /// `RemoveBlockGoal.isValidTarget` pour `ZombieAttackTurtleEggGoal` :
+    /// bloc `turtle_egg` surmonté de deux blocs d'air (`LevelReader.isAir`).
+    fn remove_turtle_egg_valid(&self, world: &World, bp: [i32; 3]) -> bool {
+        let state = world.get_state_world(bp[0], bp[1], bp[2]);
+        crate::world::block::turtle_egg::is_turtle_egg_state(state)
+            && crate::world::block::is_air_state(world.get_state_world(bp[0], bp[1] + 1, bp[2]))
+            && crate::world::block::is_air_state(world.get_state_world(bp[0], bp[1] + 2, bp[2]))
+    }
+
+    /// `MoveToBlockGoal.findNearestBlock` pour `RemoveBlockGoal`
+    /// (`searchRange = 24`, `verticalSearchRange = 3`, `verticalSearchStart = 0`).
+    fn remove_turtle_egg_find(&self, world: &World) -> Option<[i32; 3]> {
+        let origin = [
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        ];
+        for k in Self::move_to_block_alt_sequence(0, 3) {
+            for l in 0..24 {
+                for dx in Self::move_to_block_alt_sequence(0, l) {
+                    let dz_start = if dx < l && dx > -l { l } else { 0 };
+                    for dz in Self::move_to_block_alt_sequence(dz_start, l) {
+                        let bp = [origin[0] + dx, origin[1] + k - 1, origin[2] + dz];
+                        if self.remove_turtle_egg_valid(world, bp) {
+                            return Some(bp);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// `RemoveBlockGoal.canUse` : `mobGriefing` requis (court-circuit avant
+    /// le délai), délai `nextStartTick`, puis `findNearestBlock` avec
+    /// `nextStartTick = reducedTickDelay(20)` en cas de succès ou
+    /// `nextStartTick(mob)` (= `reducedTickDelay(200 + rand(200))`) sinon.
+    fn remove_turtle_egg_can_use(&mut self, world: &World) -> bool {
+        if !self.mob_griefing {
+            return false;
+        }
+        if self.remove_turtle_egg.next_start_tick > 0 {
+            self.remove_turtle_egg.next_start_tick -= 1;
+            return false;
+        }
+        if let Some(pos) = self.remove_turtle_egg_find(world) {
+            self.remove_turtle_egg.next_start_tick = ai::reduced_tick_delay(20);
+            self.remove_turtle_egg.block_pos = Some(pos);
+            return true;
+        }
+        let delay = 200 + rand_int(&mut self.rng, 200) as i32;
+        self.remove_turtle_egg.next_start_tick = ai::reduced_tick_delay(delay);
+        false
+    }
+
+    /// `MoveToBlockGoal.canContinueToUse` : bornes `tryTicks` et cible
+    /// toujours valide (`isValidTarget`).
+    fn remove_turtle_egg_can_continue(&self, world: &World) -> bool {
+        let mbs = &self.remove_turtle_egg;
+        mbs.try_ticks >= -mbs.max_stay_ticks
+            && mbs.try_ticks <= 1200
+            && mbs
+                .block_pos
+                .is_some_and(|bp| self.remove_turtle_egg_valid(world, bp))
+    }
+
+    /// `MoveToBlockGoal.start` + `RemoveBlockGoal.start` : navigation vers
+    /// `blockPos.above()`, `tryTicks = 0`, `maxStayTicks` tiré au hasard,
+    /// `ticksSinceReachedGoal = 0`.
+    fn remove_turtle_egg_start(&mut self, world: &mut World) {
+        if let Some(bp) = self.remove_turtle_egg.block_pos {
+            let target = Vector3::new(bp[0] as f32 + 0.5, bp[1] as f32 + 1.0, bp[2] as f32 + 0.5);
+            let speed = self.movement_speed();
+            if !self.follow_target(world, target, speed) {
+                self.steer_directly(target, speed);
+            }
+        }
+        self.remove_turtle_egg.try_ticks = 0;
+        let inner = rand_int(&mut self.rng, 1200) as i32;
+        self.remove_turtle_egg.max_stay_ticks =
+            rand_int(&mut self.rng, (inner + 1200) as u32) as i32 + 1200;
+        self.remove_turtle_egg_ticks = 0;
+    }
+
+    /// `RemoveBlockGoal.getPosWithBlock` : bloc courant du mob puis dessous,
+    /// ouest, est, nord, sud, dessous-deux, premier `turtle_egg`.
+    fn remove_block_pos_with_egg(&self, world: &World, pos: [i32; 3]) -> Option<[i32; 3]> {
+        let candidates = [
+            [pos[0], pos[1], pos[2]],
+            [pos[0], pos[1] - 1, pos[2]],
+            [pos[0] - 1, pos[1], pos[2]],
+            [pos[0] + 1, pos[1], pos[2]],
+            [pos[0], pos[1], pos[2] - 1],
+            [pos[0], pos[1], pos[2] + 1],
+            [pos[0], pos[1] - 2, pos[2]],
+        ];
+        candidates.into_iter().find(|bp| {
+            crate::world::block::turtle_egg::is_turtle_egg_state(
+                world.get_state_world(bp[0], bp[1], bp[2]),
+            )
+        })
+    }
+
+    /// `RemoveBlockGoal.tick` + `ZombieAttackTurtleEggGoal` :
+    /// `MoveToBlockGoal.tick` (cible `blockPos.above()`, distance acceptée
+    /// `1.14`, `tryTicks` ±1), puis saut `yd = ±0.3`, particules ITEM
+    /// (`egg`, 3, dispersion 0.08, vitesse 0.15), son
+    /// `entity.zombie.destroy_egg` tous les 6 ticks (0.5, pitch
+    /// `0.9 + rand·0.2`) et, au-delà de 60 ticks, retrait du bloc,
+    /// 20 `POOF` et `entity.turtle.egg_break` (0.7, pitch `0.9 + rand·0.2`).
+    fn remove_turtle_egg_tick(&mut self, world: &mut World, accepted_distance: f64) {
+        let Some(bp) = self.remove_turtle_egg.block_pos else {
+            return;
+        };
+        let target = Vector3::new(
+            bp[0] as f32 + 0.5,
+            bp[1] as f32 + 1.5,
+            bp[2] as f32 + 0.5,
+        );
+        let reached = ((self.position - target).magnitude2() as f64)
+            < accepted_distance * accepted_distance;
+        if !reached {
+            self.remove_turtle_egg.reached_target = false;
+            self.remove_turtle_egg.try_ticks += 1;
+            let dest = Vector3::new(bp[0] as f32 + 0.5, bp[1] as f32 + 1.0, bp[2] as f32 + 0.5);
+            let speed = self.movement_speed();
+            if !self.follow_target(world, dest, speed) {
+                self.steer_directly(dest, speed);
+            }
+        } else {
+            self.remove_turtle_egg.reached_target = true;
+            self.remove_turtle_egg.try_ticks -= 1;
+            self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+        }
+        let mob_pos = [
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        ];
+        let Some(egg) = self.remove_block_pos_with_egg(world, mob_pos) else {
+            return;
+        };
+        if !reached {
+            return;
+        }
+        let ticks = self.remove_turtle_egg_ticks;
+        if ticks > 0 {
+            // `setDeltaMovement(vec3.x, 0.3D, vec3.z)`.
+            self.velocity.y = 0.3;
+            let egg_item = crate::minecraft_data::item_id_by_name("egg").unwrap_or(0) as u32;
+            let cx = egg[0] as f32 + 0.5;
+            let cy = egg[1] as f32 + 0.7;
+            let cz = egg[2] as f32 + 0.5;
+            for _ in 0..3 {
+                let px = cx + crate::entity::next_gaussian(&mut self.rng) * 0.08;
+                let py = cy + crate::entity::next_gaussian(&mut self.rng) * 0.08;
+                let pz = cz + crate::entity::next_gaussian(&mut self.rng) * 0.08;
+                let vx = crate::entity::next_gaussian(&mut self.rng) * 0.15;
+                let vy = crate::entity::next_gaussian(&mut self.rng) * 0.15;
+                let vz = crate::entity::next_gaussian(&mut self.rng) * 0.15;
+                self.pending_particles.push(MobParticle {
+                    kind: MobParticleKind::Item,
+                    position: Vector3::new(px, py, pz),
+                    color: egg_item,
+                    velocity: Vector3::new(vx, vy, vz),
+                });
+            }
+        }
+        if ticks % 2 == 0 {
+            self.velocity.y = -0.3;
+            if ticks % 6 == 0 {
+                let pitch = 0.9 + rand01(&mut self.rng) * 0.2;
+                world
+                    .pending_block_sounds
+                    .push(((bp[0], bp[1], bp[2]), "entity.zombie.destroy_egg", 0.5, pitch));
+            }
+        }
+        if ticks > 60 {
+            let air = crate::world::block::default_state(crate::world::chunk::BLOCK_AIR);
+            world.set_state_world(egg[0], egg[1], egg[2], air);
+            for _ in 0..20 {
+                let sx = crate::entity::next_gaussian(&mut self.rng) * 0.02;
+                let sy = crate::entity::next_gaussian(&mut self.rng) * 0.02;
+                let sz = crate::entity::next_gaussian(&mut self.rng) * 0.02;
+                let vx = crate::entity::next_gaussian(&mut self.rng) * 0.15;
+                let vy = crate::entity::next_gaussian(&mut self.rng) * 0.15;
+                let vz = crate::entity::next_gaussian(&mut self.rng) * 0.15;
+                self.pending_particles.push(MobParticle {
+                    kind: MobParticleKind::Poof,
+                    position: Vector3::new(
+                        egg[0] as f32 + 0.5 + sx,
+                        egg[1] as f32 + sy,
+                        egg[2] as f32 + 0.5 + sz,
+                    ),
+                    color: 0,
+                    velocity: Vector3::new(vx, vy, vz),
+                });
+            }
+            let pitch = 0.9 + rand01(&mut world.random_tick_rng) * 0.2;
+            world
+                .pending_block_sounds
+                .push(((egg[0], egg[1], egg[2]), "entity.turtle.egg_break", 0.7, pitch));
+        }
+        self.remove_turtle_egg_ticks = ticks + 1;
+    }
+
     fn turtle_mbs<'a>(st: &'a TurtleState, goal: Goal) -> &'a MoveToBlockState {
         if goal == Goal::TurtleLayEgg {
             &st.lay_egg
@@ -27791,6 +28155,7 @@ impl Mob {
             Goal::FoxEatBerries => self.fox_eat_berries_can_use(world),
             Goal::FoxPerchAndSearch => self.fox_perch_can_use(view),
             Goal::FoxSearchForItems => self.fox_search_items_can_use(),
+            Goal::RemoveTurtleEgg => self.remove_turtle_egg_can_use(world),
         }
     }
 
@@ -28369,6 +28734,7 @@ impl Mob {
             // `FoxSearchForItemsGoal` ne surcharge pas `canContinueToUse` :
             // retombe sur `canUse()` (tirage rejoué au cleanup, Goal.java:9-11).
             Goal::FoxSearchForItems => self.fox_search_items_can_use(),
+            Goal::RemoveTurtleEgg => self.remove_turtle_egg_can_continue(world),
         }
     }
 
@@ -28685,6 +29051,7 @@ impl Mob {
                 self.ai.nav.stop();
             }
             Goal::StriderGoToLava => self.strider_move_to_block_start(),
+            Goal::RemoveTurtleEgg => self.remove_turtle_egg_start(world),
             // `SilverfishMergeWithStoneGoal.start` (l. 154-169) : si
             // `doMerge`, remplace le bloc hôte visé par son état infesté,
             // `spawnAnim()` (particule cliente hors périmètre) et `discard()`;
@@ -29167,6 +29534,13 @@ impl Mob {
             }
             Goal::StriderGoToLava => {
                 self.ai.nav.stop();
+            }
+            Goal::RemoveTurtleEgg => {
+                // `RemoveBlockGoal.stop` : `super.stop()` (Goal.stop vide) puis
+                // `fallDistance = 1.0F` ; le moteur arrête aussi la navigation.
+                self.fall_distance = 1.0;
+                self.ai.nav.stop();
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
             }
             Goal::FoxFaceplant => {
                 // `Fox.FaceplantGoal.stop` : `setFaceplanted(false)`.
@@ -29874,6 +30248,11 @@ impl Mob {
             }
             Goal::StriderGoToLava => {
                 self.strider_move_to_block_tick(world);
+                None
+            }
+            Goal::RemoveTurtleEgg => {
+                // `ZombieAttackTurtleEggGoal.acceptedDistance()` = 1.14.
+                self.remove_turtle_egg_tick(world, 1.14);
                 None
             }
             Goal::SilverfishWakeFriends => {
@@ -44282,6 +44661,221 @@ mod brain_v3_tests {
         stone_world.set_block_world(8, 299, 8, BLOCK_AIR);
         pierre.turtle_ai_step_particles(&stone_world);
         assert!(pierre.pending_particles.is_empty());
+    }
+
+    /// Grille spatiale : repli table creuse à hachage rapide quand l'emprise
+    /// dépasse le plafond dense (deux mobs très éloignés) ; candidats exacts.
+    #[test]
+    fn grille_spatiale_mobs_espaces_et_query_hors_borne() {
+        data();
+        let mut rng = 7u32;
+        let a = Mob::new(MobKind::Cow, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        let b = Mob::new(MobKind::Cow, Vector3::new(1_000_000.5, 300.0, 8.5), &mut rng);
+        let mut empty = MobSpatialGrid::build(&[]);
+        let mut none = false;
+        empty.for_each_candidate(&a.aabb(), |_| none = true);
+        assert!(!none, "grille vide : aucun candidat");
+        let mobs = vec![a, b];
+        let mut grid = MobSpatialGrid::build(&mobs);
+        let mut got = Vec::new();
+        let qa = mobs[0].aabb();
+        grid.for_each_candidate(&qa, |j| got.push(j));
+        assert_eq!(got, vec![0], "seul le mob voisin est candidat");
+        let mut got_b = Vec::new();
+        let qb = mobs[1].aabb();
+        grid.for_each_candidate(&qb, |j| got_b.push(j));
+        assert_eq!(got_b, vec![1]);
+        // Requête loin de tout : aucune case.
+        let far = crate::physics::Aabb::new(cgmath::Point3::new(-500.0, 300.0, -500.0), 0.6, 1.95);
+        let mut any = false;
+        grid.for_each_candidate(&far, |_| any = true);
+        assert!(!any);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : construction + 512 requêtes
+    /// de la grille spatiale des mobs (essaim dense de 512 vaches), ancienne
+    /// table creuse SipHash (`HashMap<Vec>`) contre grille dense CSR.
+    #[test]
+    #[ignore]
+    fn bench_mob_spatial_grid_dense_vs_hash() {
+        data();
+        let mut rng = 0xA5A5_1234u32;
+        let mobs: Vec<Mob> = (0..512)
+            .map(|i| {
+                let x = ((i % 32) as f32 - 16.0) * 0.9 + 8.5;
+                let z = ((i / 32) as f32 - 8.0) * 0.9 + 8.5;
+                Mob::new(MobKind::Cow, Vector3::new(x, 300.0, z), &mut rng)
+            })
+            .collect();
+        let queries: Vec<Aabb> = mobs.iter().map(|m| m.aabb()).collect();
+        let iters = 20usize;
+        let cell = MobSpatialGrid::CELL_SIZE;
+        let bounds = |a: &Aabb| -> (i32, i32, i32, i32, i32, i32) {
+            let inv = 1.0 / cell;
+            (
+                (a.min.x * inv).floor() as i32,
+                (a.max.x * inv).floor() as i32,
+                (a.min.y * inv).floor() as i32,
+                (a.max.y * inv).floor() as i32,
+                (a.min.z * inv).floor() as i32,
+                (a.max.z * inv).floor() as i32,
+            )
+        };
+        // Ancien chemin : HashMap SipHash + Vec<u32> par case.
+        let t0 = std::time::Instant::now();
+        let mut old_sum = 0usize;
+        for _ in 0..iters {
+            let mut cells: std::collections::HashMap<(i32, i32, i32), Vec<u32>> =
+                std::collections::HashMap::with_capacity(512);
+            for (i, m) in mobs.iter().enumerate() {
+                let (x0, x1, y0, y1, z0, z1) = bounds(&m.aabb());
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        for z in z0..=z1 {
+                            cells.entry((x, y, z)).or_default().push(i as u32);
+                        }
+                    }
+                }
+            }
+            let mut seen = vec![0u32; mobs.len()];
+            for (qi, q) in queries.iter().enumerate() {
+                let tag = (qi + 1) as u32;
+                let (x0, x1, y0, y1, z0, z1) = bounds(q);
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        for z in z0..=z1 {
+                            if let Some(list) = cells.get(&(x, y, z)) {
+                                for &raw in list {
+                                    let idx = raw as usize;
+                                    if seen[idx] == tag {
+                                        continue;
+                                    }
+                                    seen[idx] = tag;
+                                    if mobs[idx].aabb().intersects(q) {
+                                        old_sum += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let old = t0.elapsed();
+
+        // Nouveau chemin : `MobSpatialGrid::build` dense CSR + `for_each_candidate`.
+        let t1 = std::time::Instant::now();
+        let mut new_sum = 0usize;
+        for _ in 0..iters {
+            let mut grid = MobSpatialGrid::build(&mobs);
+            for q in &queries {
+                grid.for_each_candidate(q, |j| {
+                    if mobs[j].aabb().intersects(q) {
+                        new_sum += 1;
+                    }
+                });
+            }
+        }
+        let new = t1.elapsed();
+        assert_eq!(old_sum, new_sum, "mêmes candidats");
+        eprintln!(
+            "[MOB-GRID] 512 mobs × {iters} ticks : SipHash+Vec {:?} ({:.2} ms/tick), dense CSR {:?} ({:.2} ms/tick), gain ×{:.2}, candidats={new_sum}",
+            old,
+            old.as_secs_f64() * 1000.0 / iters as f64,
+            new,
+            new.as_secs_f64() * 1000.0 / iters as f64,
+            old.as_secs_f64() / new.as_secs_f64().max(1e-9),
+        );
+    }
+
+    /// `Zombie.ZombieAttackTurtleEggGoal` (`RemoveBlockGoal`) : sous
+    /// `mobGriefing`, le zombie cherche l'œuf de tortue (portée 24, verticale
+    /// 3, deux blocs d'air au-dessus), marche jusqu'à lui, saute, joue
+    /// `entity.zombie.destroy_egg` tous les 6 ticks et le détruit après
+    /// 60 ticks avec `POOF` et `entity.turtle.egg_break`.
+    #[test]
+    fn zombie_attaque_et_detruit_les_oeufs_de_tortue() {
+        data();
+        let sand = block("sand");
+        let stone = block("stone");
+        let egg_id = block("turtle_egg");
+        let mut world = world_with_floor(sand);
+        let egg = crate::world::block::turtle_egg::state_with_eggs(2, 0).unwrap();
+        world.set_state_world(10, 300, 8, egg);
+        // Œuf non valide : bloc au-dessus non vide (`above().isAir()` faux).
+        world.set_state_world(12, 300, 8, egg);
+        world.set_state_world(12, 301, 8, stone);
+
+        let mut zombie = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
+        assert!(
+            crate::entity::ai::goals_for(MobKind::Zombie)
+                .iter()
+                .any(|s| s.priority == 4 && s.goal == Goal::RemoveTurtleEgg),
+            "Zombie : ZombieAttackTurtleEggGoal priorité 4"
+        );
+        assert!(!zombie.remove_turtle_egg_valid(&world, [12, 300, 8]));
+        assert!(zombie.remove_turtle_egg_valid(&world, [10, 300, 8]));
+
+        // `mobGriefing=false` : refus sans décrémenter `nextStartTick`.
+        zombie.mob_griefing = false;
+        zombie.remove_turtle_egg.next_start_tick = 5;
+        assert!(!zombie.remove_turtle_egg_can_use(&world));
+        assert_eq!(zombie.remove_turtle_egg.next_start_tick, 5);
+
+        // `mobGriefing=true` : trouve l'œuf valide (pas celui obstrué).
+        zombie.mob_griefing = true;
+        zombie.remove_turtle_egg.next_start_tick = 0;
+        assert!(zombie.remove_turtle_egg_can_use(&world));
+        assert_eq!(zombie.remove_turtle_egg.block_pos, Some([10, 300, 8]));
+        assert_eq!(zombie.remove_turtle_egg.next_start_tick, 10);
+
+        // À portée (`acceptedDistance = 1.14` autour de `blockPos.above()`).
+        zombie.position = Vector3::new(10.5, 300.6, 8.5);
+        zombie.remove_turtle_egg_start(&mut world);
+        assert_eq!(zombie.remove_turtle_egg_ticks, 0);
+        assert!(zombie.remove_turtle_egg.max_stay_ticks >= 1200);
+        world.pending_block_sounds.clear();
+
+        let mut saw_destroy_sound = false;
+        let mut saw_break_sound = false;
+        for _ in 0..62 {
+            zombie.remove_turtle_egg_tick(&mut world, 1.14);
+            if world
+                .pending_block_sounds
+                .iter()
+                .any(|(_, n, v, _)| *n == "entity.zombie.destroy_egg" && (*v - 0.5).abs() < 1e-6)
+            {
+                saw_destroy_sound = true;
+                world.pending_block_sounds.clear();
+            }
+            if world
+                .pending_block_sounds
+                .iter()
+                .any(|(_, n, v, _)| *n == "entity.turtle.egg_break" && (*v - 0.7).abs() < 1e-6)
+            {
+                saw_break_sound = true;
+            }
+        }
+        assert!(saw_destroy_sound, "son zombie.destroy_egg tous les 6 ticks");
+        assert!(saw_break_sound, "son turtle.egg_break à la destruction");
+        assert_eq!(
+            world.get_state_world(10, 300, 8),
+            crate::world::block::default_state(BLOCK_AIR),
+            "l'œuf est retiré par removeBlock"
+        );
+        let items = zombie
+            .pending_particles
+            .iter()
+            .filter(|p| p.kind == MobParticleKind::Item)
+            .count();
+        let poofs = zombie
+            .pending_particles
+            .iter()
+            .filter(|p| p.kind == MobParticleKind::Poof)
+            .count();
+        assert_eq!(items, 61 * 3, "3 particules ITEM par tick après l'arrivée");
+        assert_eq!(poofs, 20, "20 POOF à la destruction");
+        assert!(!zombie.remove_turtle_egg_can_continue(&world));
     }
 
     /// Tortue : buts Vanilla (`TurtleLayEgg`, `GoToWater`, `GoHome`, `Travel`),

@@ -1,4 +1,43 @@
-## [Unreleased]
+
+### Gameplay/IA : zombies attaquent et détruisent les œufs de tortue (`ZombieAttackTurtleEggGoal`)
+- **`entity/ai/mod.rs` · `tables.rs`** : nouveau but `Goal::RemoveTurtleEgg`
+  (drapeaux `MOVE|JUMP`, `requiresUpdateEveryTick`), priorité 4 dans les
+  tables zombies (`Zombie`, `Husk`, `ZombieVillager`, `Drowned` et
+  `ZombifiedPiglin`, qui héritent tous de `Zombie.registerGoals`).
+- **`entity/mob.rs`** : portage fidèle de `RemoveBlockGoal` /
+  `ZombieAttackTurtleEggGoal` (1.20.1) — garde `mobGriefing`, délai
+  `reducedTickDelay(20)` après recherche, recherche `MoveToBlockGoal`
+  (portée 24, verticale 3, `findNearestBlock` en spirale), validation
+  `turtle_egg` avec deux blocs d'air au-dessus, suivi de cible et distance
+  acceptée 1,14, saut `yd = ±0,3`, 3 particules `ITEM` (`egg`, dispersion
+  0,08, vitesse 0,15) par tick, son `entity.zombie.destroy_egg` (0,5, pitch
+  `0,9 + rand·0,2`) tous les 6 ticks, retrait du bloc après 60 ticks avec
+  20 `POOF` et son `entity.turtle.egg_break` (0,7, même pitch), puis
+  `fallDistance = 1,0` à l'arrêt. Écarts documentés : le PRNG visuel est
+  celui du mob (les particules sont générées côté client dans Vanilla) et
+  les sons passent par `World::pending_block_sounds` (position du bloc).
+- **Tests** : `zombie_attaque_et_detruit_les_oeufs_de_tortue`,
+  `priorites_vanilla_par_mob` (priorité 4 des cinq espèces héritières),
+  `flags_et_requires_every_tick_vanilla` ; suites `entity::mob::tests`
+  (279 verts), `entity::ai` (34 verts).
+
+### Moteur IA/perf : grille spatiale des mobs dense CSR (au lieu de `HashMap` + `Vec` par case)
+- **`entity/mob.rs`** : `MobSpatialGrid` stocke les cases dans une grille
+  **dense** compacte en CSR (`offsets` préfixes + `entries` compactes, sans
+  hachage ni allocation par case) quand l'emprise de l'essaim reste sous
+  65 536 cases ; repli sur une table creuse à hachage rapide `ChunkHasher`
+  (ex-SipHash) au-delà, et balayage complet pour les AABB pathologiques ou
+  non finies. Ensemble de candidats et compteurs rigoureusement identiques
+  (tri des indices conservé dans les cellules, déduplication `seen`
+  inchangée). Grille vide gérée sans allocation massive.
+- **Mesure reproductible** (`bench_mob_spatial_grid_dense_vs_hash`,
+  `#[ignore]`, 512 vaches × 20 ticks, 512 requêtes par tick) :
+  SipHash + `Vec` 12,83 ms (0,64 ms/tick) → dense CSR 2,90 ms (0,14 ms/tick),
+  **gain ×4,43**, `candidats=18000` identiques.
+- **Tests** : `grille_spatiale_mobs_espaces_et_query_hors_borne`
+  (repli creux, grille vide, requête hors bornes),
+  `grille_cramming_identique_au_balayage_complet` (app) et benchmark
+  ignoré ci-dessus verts.
 
 ### Gameplay/world : siège de village (`VillageSiege`) et zombies de siège
 - **`world/custom_spawners.rs`** : portage de `VillageSiege` (1.20.1) —

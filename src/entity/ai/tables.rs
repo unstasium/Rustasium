@@ -664,12 +664,15 @@ const WITHER_SKELETON: &[GoalSpec] = &[
 /// `BreakDoorGoal` (hard) est porté par `MeleeAttack` (casse de la porte qui
 /// bloque le chemin). `MoveThroughVillageGoal` 6 est porté par
 /// `Goal::MoveThroughVillage` (vitesse 1.0, nuit seulement, distance 4,
-/// POI de village occupés non visités). Non portable : ZombieAttackTurtleEggGoal
-/// 4. `MeleeAttack` du ZombifiedPiglin n'agit qu'en colère (neutre, gate
+/// POI de village occupés non visités) et `Goal::RemoveTurtleEgg`
+/// (`ZombieAttackTurtleEggGoal` 4, `RemoveBlockGoal` 1.0/24/3).
+/// `MeleeAttack` du ZombifiedPiglin n'agit qu'en colère (neutre, gate
 /// moteur) ; ZombifiedPiglin surcharge `addBehaviourGoals` sans
-/// MoveThroughVillageGoal → table dédiée `ZOMBIFIED_PIGLIN`.
+/// MoveThroughVillageGoal → table dédiée `ZOMBIFIED_PIGLIN` (il conserve le
+/// but 4 hérité de `Zombie.registerGoals`).
 const ZOMBIE: &[GoalSpec] = &[
     g(2, Goal::MeleeAttack),
+    g(4, Goal::RemoveTurtleEgg),
     g(6, Goal::MoveThroughVillage),
     g(7, Goal::Wander),
     g(8, Goal::LookAtPlayer),
@@ -677,9 +680,12 @@ const ZOMBIE: &[GoalSpec] = &[
 ];
 
 /// ZombifiedPiglin.java:71-78 (`addBehaviourGoals` : `ZombieAttackGoal` 2,
-/// `WaterAvoidingRandomStrollGoal` 7 ; ni TurtleEgg ni MoveThroughVillage).
+/// `WaterAvoidingRandomStrollGoal` 7 ; pas de MoveThroughVillage ; le but
+/// `ZombieAttackTurtleEggGoal` 4 et les regards 8 viennent de
+/// `Zombie.registerGoals`, hérité).
 const ZOMBIFIED_PIGLIN: &[GoalSpec] = &[
     g(2, Goal::MeleeAttack),
+    g(4, Goal::RemoveTurtleEgg),
     g(7, Goal::Wander),
     g(8, Goal::LookAtPlayer),
     g(8, Goal::RandomLookAround),
@@ -705,6 +711,7 @@ const ZOMBIFIED_PIGLIN: &[GoalSpec] = &[
 const DROWNED: &[GoalSpec] = &[
     g(2, Goal::RangedAttack),
     g(2, Goal::MeleeAttack),
+    g(4, Goal::RemoveTurtleEgg),
     g(7, Goal::Wander),
     g(8, Goal::LookAtPlayer),
     g(8, Goal::RandomLookAround),

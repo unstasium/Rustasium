@@ -610,6 +610,16 @@ pub enum Goal {
     /// (`!hasPickUpDelay && isAlive`) à ≤ 8 blocs → marche vers le premier
     /// item à 1,2× vitesse. Drapeau MOVE, sans `requiresUpdateEveryTick`.
     FoxSearchForItems,
+    /// Vanilla `Zombie.ZombieAttackTurtleEggGoal` (`Zombie.java:513-527`),
+    /// sous-classe de `RemoveBlockGoal` (elle-même `MoveToBlockGoal` 1.0,
+    /// portée 24, verticale 3, distance acceptée 1,14) : sous `mobGriefing`,
+    /// les zombies (Zombie, Husk, ZombieVillager, Drowned, ZombifiedPiglin)
+    /// cherchent un œuf de tortue surmonté de deux blocs d'air, marchent
+    /// jusqu'à lui, sautent (`yd = ±0,3`) et le détruisent après 60 ticks
+    /// avec les sons `entity.zombie.destroy_egg` (0,5) et
+    /// `entity.turtle.egg_break` (0,7) et les particules ITEM/POOF.
+    /// Drapeaux MOVE|JUMP, `requiresUpdateEveryTick` (MoveToBlockGoal).
+    RemoveTurtleEgg,
 }
 
 /// Drapeaux de contrôle, interruptibilité et `requiresUpdateEveryTick` de
@@ -702,6 +712,8 @@ impl GoalMeta for Goal {
             Goal::FoxEatBerries => GoalFlags::MOVE | GoalFlags::JUMP,
             Goal::FoxPerchAndSearch => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::FoxSearchForItems => GoalFlags::MOVE,
+            // `MoveToBlockGoal` constructeur : MOVE|JUMP.
+            Goal::RemoveTurtleEgg => GoalFlags::MOVE | GoalFlags::JUMP,
         }
     }
 
@@ -737,6 +749,7 @@ impl GoalMeta for Goal {
                 | Goal::RandomStand
                 // `MoveToBlockGoal.requiresUpdateEveryTick()` = true.
                 | Goal::FoxEatBerries
+                | Goal::RemoveTurtleEgg
         )
     }
 }
@@ -2424,6 +2437,7 @@ mod tests {
             (Goal::ObtainRaidLeaderBanner, GoalFlags::MOVE, false),
             (Goal::RaiderCelebration, GoalFlags::MOVE, false),
             (Goal::Beg, GoalFlags::LOOK, false),
+            (Goal::RemoveTurtleEgg, GoalFlags::MOVE | GoalFlags::JUMP, true),
         ];
         for (goal, flags, every_tick) in cases {
             assert_eq!(goal.flags(), *flags, "flags de {goal:?}");
@@ -2477,12 +2491,14 @@ mod tests {
                 (7, Goal::RandomLookAround),
             ]
         );
-        // Zombie.java:96-112 (ZombieAttackGoal 2, MoveThroughVillage 6,
-        // WaterAvoidingRandomStroll 7) ; ZombifiedPiglin n'a pas le but 6.
+        // Zombie.java:96-112 (ZombieAttackTurtleEggGoal 4, ZombieAttackGoal 2,
+        // MoveThroughVillage 6, WaterAvoidingRandomStroll 7) ;
+        // ZombifiedPiglin hérite du but 4 mais n'a pas le but 6.
         assert_eq!(
             priorities(MobKind::Zombie),
             vec![
                 (2, Goal::MeleeAttack),
+                (4, Goal::RemoveTurtleEgg),
                 (6, Goal::MoveThroughVillage),
                 (7, Goal::Wander),
                 (8, Goal::LookAtPlayer),
@@ -2497,6 +2513,16 @@ mod tests {
         assert!(
             !priorities(MobKind::ZombifiedPiglin).contains(&(6, Goal::MoveThroughVillage))
         );
+        assert!(
+            priorities(MobKind::ZombifiedPiglin).contains(&(4, Goal::RemoveTurtleEgg)),
+            "ZombifiedPiglin hérite de Zombie.registerGoals (but 4)"
+        );
+        assert!(
+            priorities(MobKind::Drowned).contains(&(4, Goal::RemoveTurtleEgg)),
+            "Drowned hérite de Zombie.registerGoals (but 4)"
+        );
+        assert_eq!(Goal::RemoveTurtleEgg.flags(), GoalFlags::MOVE | GoalFlags::JUMP);
+        assert!(Goal::RemoveTurtleEgg.requires_update_every_tick());
         // Fox.java:176 : FoxStrollThroughVillageGoal 9.
         assert!(priorities(MobKind::Fox).contains(&(9, Goal::StrollThroughVillage)));
         // Creeper.java:58-71 : SwellGoal priorité 2, MeleeAttackGoal priorité 4.
