@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Moteur : grille de bits dense du `DiscreteVoxelShape`, hachage rapide POI/BFS
+- **`world/gen/shape_update.rs`** : `DiscreteVoxelShape` remplace son
+  `HashSet<(i32, i32, i32)>` par une grille de bits dense (`Vec<u64>`,
+  index local `(x·sy + y)·sz + z`) — `is_full` est un test de bit O(1) sans
+  hachage, utilisé pour chaque voxel/face de `for_all_faces`
+  (`StructureTemplate.updateShapeAtEdge` / `updateFromNeighbourShapes`).
+  Benchmark reproductible `bench_discrete_voxel_shape` : 16³ creux ×200
+  `HashSet` 58,97 ms → bitset dense 6,48 ms (×9,10), même nombre de faces.
+- **`world/poi.rs`** : `PoiManager` passe ses cartes `records`/`chunks` et son
+  ensemble de positions par chunk à `ChunkHasher` (`BuildHasherDefault`) ;
+  benchmark `bench_poi_hachage_rapide` : 20 000 POI
+  add/reserve/remove 4,10 ms → 2,08 ms (×1,97).
+- **`world/block/sponge.rs`** et **`world/block/leaves.rs`** : ensembles
+  `visited` des parcours en largeur passés à `PosSet` (`ChunkHasher`) ;
+  **`world/block/portal.rs`** : suppression du `HashSet` `seen` inutile dans
+  `find_closest_portal` (les clés `(tcx+dcx, tcz+dcz)` sont uniques).
+- **Tests** : suites `world::poi::tests` (9 verts), `world::gen::shape_update::tests`
+  (8 verts), `world::block::sponge::tests` (9 verts), `world::block::leaves::tests`
+  (8 verts), `world::block::portal::tests` (17 verts) et benchmarks ignorés
+  ci-dessus verts.
+
 ### Gameplay/audio : chute d'enclume fidèle (`AnvilBlock.falling`/`onLand`/`onBrokenAfterFall`)
 - **`entity/falling_block.rs`** : les enclumes (`anvil`/`chipped_anvil`/
   `damaged_anvil`, `is_anvil_block`) reçoivent `setHurtsEntities(2.0F, 40)`

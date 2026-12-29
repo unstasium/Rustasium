@@ -638,13 +638,12 @@ pub fn find_closest_portal(
     let (tx, ty, tz) = target;
     let tcx = tx.div_euclid(CHUNK_SIZE_X as i32);
     let tcz = tz.div_euclid(CHUNK_SIZE_Z as i32);
-    let mut seen: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+    // Chaque `(dcx, dcz)` produit une clé unique : aucun ensemble `seen`
+    // n'est nécessaire (l'ancien `HashSet` allouait et hachait à chaque
+    // recherche de portail pour des doublons impossibles).
     for dcx in -chunk_radius..=chunk_radius {
         for dcz in -chunk_radius..=chunk_radius {
             let key = (tcx + dcx, tcz + dcz);
-            if !seen.insert(key) {
-                continue;
-            }
             let Some(arc) = world.get_chunk(key.0, key.1) else {
                 continue;
             };

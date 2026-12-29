@@ -6,9 +6,10 @@
 // (places disponibles dans un POI) et le déchargement par chunk.
 //
 // Différences assumées avec Vanilla :
-//   - le monde est stocké dans un `HashMap<Pos, PoiRecord>` et les recherches
-//     du plus proche parcourent tous les POI chargés (pas d'index spatial par
-//     section) ; suffisant pour les volumes actuels et facile à remplacer ;
+//   - le monde est stocké dans une carte `Pos -> PoiRecord` à hachage rapide
+//     (`ChunkHasher`, style FxHash) et les recherches du plus proche
+//     parcourent tous les POI chargés (pas d'index spatial par section) ;
+//     suffisant pour les volumes actuels et facile à remplacer ;
 //   - les tickets sont de simples compteurs `u8` ; la sémantique Vanilla de
 //     « ticket » (claim par un villageois) est représentée par
 //     [`PoiManager::reserve`] / [`PoiManager::release`] ;
@@ -17,8 +18,19 @@
 // Les coordonnées utilisent [`Pos`], le type de position de bloc du générateur.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 
 use crate::world::gen::feature::Pos;
+use crate::world::world::ChunkHasher;
+
+/// Carte position → valeur à hachage déterministe rapide (`ChunkHasher`,
+/// style FxHash) : le registre des POI est consulté à chaque acquisition de
+/// villageois et à chaque changement de bloc voisin d'un POI.
+type PoiMap<V> = HashMap<Pos, V, BuildHasherDefault<ChunkHasher>>;
+/// Ensemble de positions à hachage rapide (index par chunk).
+type PoiPosSet = HashSet<Pos, BuildHasherDefault<ChunkHasher>>;
+/// Index `(cx, cz)` → positions du chunk (même hachage rapide).
+type PoiChunkMap<V> = HashMap<(i32, i32), V, BuildHasherDefault<ChunkHasher>>;
 
 /// Altitude minimale d'un bloc dans le monde Overworld (incluse).
 pub const WORLD_MIN_Y: i32 = -64;
@@ -186,9 +198,9 @@ pub fn is_valid_position(pos: Pos) -> bool {
 /// Registre des POI chargés, indexé par position et par chunk.
 #[derive(Debug, Default, Clone)]
 pub struct PoiManager {
-    records: HashMap<Pos, PoiRecord>,
+    records: PoiMap<PoiRecord>,
     /// Positions par chunk `(cx, cz)` pour un déchargement en O(1) par chunk.
-    chunks: HashMap<(i32, i32), HashSet<Pos>>,
+    chunks: PoiChunkMap<PoiPosSet>,
 }
 
 impl PoiManager {
@@ -609,5 +621,76 @@ mod tests {
         assert_eq!(PoiType::JobSite.max_tickets(), 1);
         assert_eq!(PoiType::Beehive.max_tickets(), 3);
         assert_eq!(PoiType::ALL.len(), 10);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : `add` + `get` + `reserve` +
+    /// `remove` sur 20 000 POI, ancienne table SipHash contre `PoiManager`
+    /// à hachage rapide (`ChunkHasher`).
+    /// `cargo test --bin minecraft_rs --profile test bench_poi_hachage_rapide -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_poi_hachage_rapide() {
+        const N: i32 = 20_000;
+        let positions: Vec<Pos> = (0..N)
+            .map(|i| Pos::new(i % 100 * 7, 64 + (i % 20), i / 100 * 3 - 200))
+            .collect();
+        let slow_run = || -> usize {
+            let mut m: HashMap<Pos, PoiRecord> = HashMap::new();
+            let mut chunks: HashMap<(i32, i32), HashSet<Pos>> = HashMap::new();
+            for &p in &positions {
+                m.insert(p, PoiRecord::new(p, PoiType::JobSite, 1));
+                chunks.entry(p.chunk()).or_default().insert(p);
+            }
+            let mut acc = 0usize;
+            for &p in &positions {
+                if let Some(r) = m.get_mut(&p) {
+                    r.free_tickets = r.free_tickets.saturating_sub(1);
+                    acc += r.free_tickets as usize;
+                }
+            }
+            for &p in positions.iter().step_by(2) {
+                chunks.get_mut(&p.chunk()).map(|s| s.remove(&p));
+                if m.remove(&p).is_some() {
+                    acc += 1;
+                }
+            }
+            std::hint::black_box(acc)
+        };
+        let fast_run = || -> usize {
+            let mut pm = PoiManager::new();
+            for &p in &positions {
+                pm.add(p, PoiType::JobSite, 1).unwrap();
+            }
+            let mut acc = 0usize;
+            for &p in &positions {
+                let _ = pm.reserve(p);
+                if let Some(r) = pm.get(p) {
+                    acc += r.free_tickets as usize;
+                }
+            }
+            for &p in positions.iter().step_by(2) {
+                if pm.remove(p).is_some() {
+                    acc += 1;
+                }
+            }
+            std::hint::black_box(acc)
+        };
+        let _ = (slow_run(), fast_run());
+        let mut old = f64::MAX;
+        let mut new = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let a = slow_run();
+            old = old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = fast_run();
+            new = new.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box((a, b));
+        }
+        println!(
+            "POI 20k add/reserve/remove : SipHash {old:.2} ms → ChunkHasher {new:.2} ms (×{:.2})",
+            old / new.max(1e-9)
+        );
+        assert!(new < old);
     }
 }

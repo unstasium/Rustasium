@@ -15,13 +15,13 @@
 // identique : minimum du chemin par les feuilles jusqu'à une bûche). Les drops
 // de ressources ne sont pas modélisés (le moteur n'a pas de ramassage de
 // feuilles) ; `waterlogged` est conservé tel quel.
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 use crate::world::block::{block_of_state, edit_world, property, state_with_over};
 use crate::world::chunk::BLOCK_AIR;
 use crate::world::tick::Pos;
-use crate::world::world::{ChunkKey, World};
+use crate::world::world::{ChunkKey, PosSet, World};
 
 /// `LeavesBlock.DECAY_DISTANCE` : distance maximale (décomposition à 7).
 pub const DECAY_DISTANCE: u32 = 7;
@@ -94,7 +94,7 @@ pub fn is_log(block: u16) -> bool {
 /// chemin. Un parcours depuis `pos` trouve le minimum des chemins, comme la
 /// propagation de proche en proche de Vanilla.
 pub fn distance_from_logs(world: &World, pos: Pos) -> u32 {
-    let mut visited: HashSet<Pos> = HashSet::new();
+    let mut visited: PosSet = PosSet::default();
     let mut queue: VecDeque<(Pos, u32)> = VecDeque::new();
     visited.insert(pos);
     queue.push_back((pos, 0));

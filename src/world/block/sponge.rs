@@ -45,7 +45,7 @@
 //     pour l'eau, donc silencieux) ; `2009` est ajouté comme
 //     `DispenserLevelEvent::WetSpongeDry`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use crate::entity::rand01;
 use crate::minecraft_data::{block_name, id_by_name};
@@ -56,7 +56,7 @@ use crate::world::chunk::BLOCK_AIR;
 use crate::world::fluid::{fluid_of_state_or_waterlogged, is_liquid_state, FluidKind};
 use crate::world::gen::dimension::Dimension;
 use crate::world::tick::{chunk_key_of, Pos};
-use crate::world::world::{ChunkKey, World};
+use crate::world::world::{ChunkKey, PosSet, World};
 
 /// Profondeur maximale du parcours (`SpongeBlock.MAX_DEPTH`).
 pub const MAX_DEPTH: i32 = 6;
@@ -127,7 +127,7 @@ fn block_state(name: &str) -> Option<u16> {
 /// (`count > 1`). Les chunks modifiés sont ajoutés à `dirty`.
 fn remove_water_breadth_first_search(world: &mut World, pos: Pos, dirty: &mut Vec<ChunkKey>) -> bool {
     let mut queue: VecDeque<(Pos, i32)> = VecDeque::new();
-    let mut visited: HashSet<Pos> = HashSet::new();
+    let mut visited: PosSet = PosSet::default();
     queue.push_back((pos, 0));
     let mut count = 0i32;
 

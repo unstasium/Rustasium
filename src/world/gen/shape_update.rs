@@ -54,7 +54,6 @@
 //! moteur de lumière dans la région de génération) et utilise
 //! `is_solid_render` approché par collision pleine + `transparent == false`.
 
-use std::collections::HashSet;
 
 use super::block_predicate::Dir;
 use super::blocks::BLOCK_AIR;
@@ -191,7 +190,11 @@ fn offset(pos: (i32, i32, i32), dir: Dir) -> (i32, i32, i32) {
 pub struct DiscreteVoxelShape {
     origin: (i32, i32, i32),
     size: (i32, i32, i32),
-    filled: HashSet<(i32, i32, i32)>,
+    /// Grille locale dense de bits (1 bit par voxel) : `is_full` est appelé
+    /// pour chaque face et chaque voxel lors de `for_all_faces` ; un
+    /// `HashSet` hachait un triplet à chaque test (remplacé par un test de
+    /// bit O(1) sans hachage).
+    filled: Vec<u64>,
 }
 
 impl DiscreteVoxelShape {
@@ -212,10 +215,17 @@ impl DiscreteVoxelShape {
             all.push(p);
         }
         let size = (max.0 - min.0 + 1, max.1 - min.1 + 1, max.2 - min.2 + 1);
-        let filled = all
-            .into_iter()
-            .map(|(x, y, z)| (x - min.0, y - min.1, z - min.2))
-            .collect();
+        let cells = (size.0 as usize)
+            .saturating_mul(size.1 as usize)
+            .saturating_mul(size.2 as usize);
+        let mut filled = vec![0u64; cells.div_ceil(64)];
+        for (x, y, z) in all {
+            let lx = (x - min.0) as usize;
+            let ly = (y - min.1) as usize;
+            let lz = (z - min.2) as usize;
+            let index = (lx * size.1 as usize + ly) * size.2 as usize + lz;
+            filled[index >> 6] |= 1u64 << (index & 63);
+        }
         Some(Self {
             origin: min,
             size,
@@ -227,14 +237,14 @@ impl DiscreteVoxelShape {
         self.origin
     }
 
+    #[inline]
     fn is_full(&self, x: i32, y: i32, z: i32) -> bool {
-        x >= 0
-            && y >= 0
-            && z >= 0
-            && x < self.size.0
-            && y < self.size.1
-            && z < self.size.2
-            && self.filled.contains(&(x, y, z))
+        if x < 0 || y < 0 || z < 0 || x >= self.size.0 || y >= self.size.1 || z >= self.size.2 {
+            return false;
+        }
+        let index = (x as usize * self.size.1 as usize + y as usize) * self.size.2 as usize
+            + z as usize;
+        (self.filled[index >> 6] >> (index & 63)) & 1 != 0
     }
 
     /// `DiscreteVoxelShape.forAllFaces` : trois passes `AxisCycle`
@@ -1958,5 +1968,111 @@ mod tests {
             BLOCK_AIR,
             "support perdu → air"
         );
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : construction + `for_all_faces`
+    /// d'un volume 16×16×16 creux, ancien `HashSet` contre grille de bits
+    /// dense.
+    /// `cargo test --bin minecraft_rs --profile test bench_discrete_voxel_shape -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_discrete_voxel_shape() {
+        use std::collections::HashSet;
+        let positions: Vec<(i32, i32, i32)> = {
+            let mut v = Vec::new();
+            for x in 0..16 {
+                for y in 0..16 {
+                    for z in 0..16 {
+                        if x == 0 || x == 15 || y == 0 || y == 15 || z == 0 || z == 15 {
+                            v.push((x, y, z));
+                        }
+                    }
+                }
+            }
+            v
+        };
+        struct Legacy {
+            origin: (i32, i32, i32),
+            size: (i32, i32, i32),
+            filled: HashSet<(i32, i32, i32)>,
+        }
+        impl Legacy {
+            fn from_positions(positions: &[(i32, i32, i32)]) -> Self {
+                let mut min = positions[0];
+                let mut max = positions[0];
+                for &p in positions {
+                    min = (min.0.min(p.0), min.1.min(p.1), min.2.min(p.2));
+                    max = (max.0.max(p.0), max.1.max(p.1), max.2.max(p.2));
+                }
+                let size = (max.0 - min.0 + 1, max.1 - min.1 + 1, max.2 - min.2 + 1);
+                let filled = positions
+                    .iter()
+                    .map(|(x, y, z)| (x - min.0, y - min.1, z - min.2))
+                    .collect();
+                Self { origin: min, size, filled }
+            }
+            fn is_full(&self, x: i32, y: i32, z: i32) -> bool {
+                x >= 0 && y >= 0 && z >= 0
+                    && x < self.size.0 && y < self.size.1 && z < self.size.2
+                    && self.filled.contains(&(x, y, z))
+            }
+            fn face_count(&self) -> usize {
+                let mut n = 0usize;
+                for cycle in [AxisCycle::None, AxisCycle::Forward, AxisCycle::Backward] {
+                    let ac = cycle.inverse();
+                    let dir_axis = ac.cycle_axis(2);
+                    let sizes = [self.size.0, self.size.1, self.size.2];
+                    let i = sizes[ac.cycle_axis(0)];
+                    let j = sizes[ac.cycle_axis(1)];
+                    let k = sizes[dir_axis];
+                    for l in 0..i {
+                        for i1 in 0..j {
+                            let mut flag = false;
+                            for j1 in 0..=k {
+                                let flag1 = j1 != k
+                                    && self.is_full(
+                                        ac.cycle(l, i1, j1, 0),
+                                        ac.cycle(l, i1, j1, 1),
+                                        ac.cycle(l, i1, j1, 2),
+                                    );
+                                if flag1 != flag {
+                                    n += 1;
+                                }
+                                flag = flag1;
+                            }
+                        }
+                    }
+                }
+                n
+            }
+        }
+        let legacy_count = {
+            let t = std::time::Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..200 {
+                let s = Legacy::from_positions(&positions);
+                acc += s.face_count();
+                std::hint::black_box(s.origin);
+            }
+            (t.elapsed().as_secs_f64() * 1000.0, acc)
+        };
+        let dense_count = {
+            let t = std::time::Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..200 {
+                let s = DiscreteVoxelShape::from_positions(positions.iter().copied()).unwrap();
+                s.for_all_faces(|_, _, _, _| acc += 1);
+                std::hint::black_box(s.origin);
+            }
+            (t.elapsed().as_secs_f64() * 1000.0, acc)
+        };
+        assert_eq!(legacy_count.1, dense_count.1, "même nombre de faces");
+        println!(
+            "DiscreteVoxelShape 16³ creux ×200 : HashSet {:.2} ms → bitset dense {:.2} ms (×{:.2})",
+            legacy_count.0,
+            dense_count.0,
+            legacy_count.0 / dense_count.0.max(1e-9)
+        );
+        assert!(dense_count.0 < legacy_count.0);
     }
 }
