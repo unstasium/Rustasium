@@ -28,7 +28,9 @@
   (meilleur : 38,63 ms, ~2,41 ms/chunk, gain ×1,20 hors contention ; la
   contention multi-workers disparaît avec le cache par thread).
 - **Tests** : les 12 tests `world::mesher::biome_color` et les 101 tests
-  `physics::` verts.
+  `physics::` verts ; `app::gameplay::tests::cramming_seuil_24_et_regle_zero`
+  place désormais ses sept `App` de scénario sur le tas (`Box`) pour rester sous
+  la pile par défaut du thread de test (il débordait auparavant).
 
 ### Gameplay : lapin tueur (buts, ciblage, portée, dégâts), butin d'Allay et bureau posé rempli
 - **`entity/ai/tables.rs` / `entity/ai/mod.rs` / `entity/mob.rs`** : le lapin

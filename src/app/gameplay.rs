@@ -26330,8 +26330,11 @@ mod tests {
     /// cadavres (`!is_alive`) et entités hors AABB sont ignorés.
     #[test]
     fn cramming_seuil_24_et_regle_zero() {
+        // `App` est volumineux : plusieurs scénarios vivent sur le tas (Box)
+        // pour que la pile du thread de test ne déborde pas (7 App sur pile
+        // dépassaient la pile par défaut).
         // 23 mobs vivants sécants : sous le seuil (list.size() <= i - 1).
-        let mut below = env_app(300.0);
+        let mut below = Box::new(env_app(300.0));
         below.rng = 0; // xorshift(0) = 0 → `nextInt(4)` = 0 garanti
         spawn_cramming_zombies(&mut below, 23);
         for _ in 0..60 {
@@ -26345,7 +26348,7 @@ mod tests {
 
         // 24 mobs : le seuil Vanilla `list.size() > i - 1` est atteint ;
         // avec un tirage 0, 6,0 dégâts immédiats, armure ignorée et intacte.
-        let mut at = env_app(300.0);
+        let mut at = Box::new(env_app(300.0));
         hold_item(&mut at, "diamond_chestplate", 1);
         assert!(at.inventory.equip_held_armor());
         assert_eq!(at.inventory.armor_points(), 8);
@@ -26363,14 +26366,14 @@ mod tests {
         );
 
         // 25 mobs : toujours au-dessus du seuil.
-        let mut above = env_app(300.0);
+        let mut above = Box::new(env_app(300.0));
         above.rng = 0;
         spawn_cramming_zombies(&mut above, 25);
         above.update_environment();
         assert_eq!(above.player_health.health, 14.0, "25 entités : 6,0 dégâts");
 
         // 24 entités dont 1 passager : `j = 23` non-passagers → aucun dégât.
-        let mut riders = env_app(300.0);
+        let mut riders = Box::new(env_app(300.0));
         riders.rng = 0;
         spawn_cramming_zombies(&mut riders, 24);
         riders.mobs[0].ai.riding = Some(1);
@@ -26385,7 +26388,7 @@ mod tests {
 
         // 25 entités dont 1 passager : `list.size() = 25`, `j = 24 > 23` →
         // dégâts (le passager reste dans le total mais pas dans `j`).
-        let mut riders25 = env_app(300.0);
+        let mut riders25 = Box::new(env_app(300.0));
         riders25.rng = 0;
         spawn_cramming_zombies(&mut riders25, 25);
         riders25.mobs[0].ai.riding = Some(1);
@@ -26396,7 +26399,7 @@ mod tests {
         );
 
         // 24 entités dont 1 cadavre (`!is_alive`) : 23 entités poussables.
-        let mut dead = env_app(300.0);
+        let mut dead = Box::new(env_app(300.0));
         dead.rng = 0;
         spawn_cramming_zombies(&mut dead, 24);
         dead.mobs[0].health = 0.0;
@@ -26410,7 +26413,7 @@ mod tests {
         );
 
         // `maxEntityCramming = 0` désactive entièrement les dégâts.
-        let mut disabled = env_app(300.0);
+        let mut disabled = Box::new(env_app(300.0));
         disabled.rng = 0;
         disabled.game_rules.set("maxEntityCramming", 0);
         spawn_cramming_zombies(&mut disabled, 30);
