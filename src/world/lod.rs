@@ -334,7 +334,7 @@ fn shade(rgb: [u8; 3], factor: f32) -> [u8; 3] {
 }
 
 /// Couleur RVB `MapColor` d'un état (repli gris neutre si non coloré).
-fn state_rgb(state: u16) -> [u8; 3] {
+fn state_rgb_slow(state: u16) -> [u8; 3] {
     let argb = calculate_rgb_color(map_color_of_state(state), Brightness::Normal);
     if argb & 0x00FF_FFFF == 0 {
         return [128, 128, 128];
@@ -344,6 +344,31 @@ fn state_rgb(state: u16) -> [u8; 3] {
         ((argb >> 8) & 0xFF) as u8,
         ((argb >> 16) & 0xFF) as u8,
     ]
+}
+
+/// Table dense `état → couleur RVB` (3 octets par état, ~72 Kio pour les
+/// ~24 000 états 1.20.1). Le maillage LOD échantillonne une couleur par cellule
+/// (et `distant_surface_cell` par colonne lointaine) ; sans cache, chaque appel
+/// refaisait `block_of_state` + `map_color_of_state` (`OnceLock` + recherche de
+/// propriété `axis`/`part` pour journaux/lits) + `calculate_rgb_color`. Table
+/// construite une fois depuis [`state_rgb_slow`], donc bit à bit identique.
+static STATE_RGB_TABLE: std::sync::OnceLock<Box<[[u8; 3]]>> =
+    std::sync::OnceLock::new();
+
+/// Couleur RVB `MapColor` d'un état (repli gris neutre si non coloré).
+#[inline]
+fn state_rgb(state: u16) -> [u8; 3] {
+    if crate::world::block::is_installed() {
+        let table = STATE_RGB_TABLE.get_or_init(|| {
+            (0..crate::world::block::state_count())
+                .map(|s| state_rgb_slow(s as u16))
+                .collect()
+        });
+        if let Some(&rgb) = table.get(state as usize) {
+            return rgb;
+        }
+    }
+    state_rgb_slow(state)
 }
 
 /// Classe spéciale de surface LOD (blocs non opaques mais visibles de loin).
@@ -2232,5 +2257,75 @@ mod tests {
             );
             assert!(quads > 0);
         }
+    }
+
+    /// La table dense `state → RGB` (LOD) est bit à bit identique au calcul
+    /// direct pour tous les états installés (journaux selon l'axe, lits selon
+    /// `part`, blocs colorés, air).
+    #[test]
+    fn table_rgb_lod_identique_au_calcul_direct() {
+        data();
+        for state in 0..crate::world::block::state_count() as u16 {
+            assert_eq!(
+                state_rgb(state),
+                state_rgb_slow(state),
+                "couleur LOD de l'état {state}"
+            );
+        }
+        assert_eq!(state_rgb(u16::MAX), state_rgb_slow(u16::MAX));
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 100 000 résolutions
+    /// `state_rgb` sur un mélange d'états (air, pierre, herbe, sable, neige,
+    /// journaux orientés, lits tête/pied) — calcul direct vs table dense.
+    /// `cargo test --bin minecraft_rs --profile test bench_lod_state_rgb -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_lod_state_rgb() {
+        data();
+        let id = |name: &str| crate::minecraft_data::id_by_name(name).unwrap();
+        let mut states: Vec<u16> = vec![
+            0,
+            default_state(BLOCK_STONE),
+            default_state(BLOCK_GRASS_BLOCK),
+            default_state(BLOCK_SAND),
+            default_state(BLOCK_SNOW_BLOCK),
+            crate::world::block::state_with(id("oak_log"), &[("axis", "x")]).unwrap(),
+            crate::world::block::state_with(id("oak_log"), &[("axis", "y")]).unwrap(),
+            crate::world::block::state_with(id("white_bed"), &[("part", "head")]).unwrap(),
+            crate::world::block::state_with(id("white_bed"), &[("part", "foot")]).unwrap(),
+        ];
+        // Complète avec des états répartis sur tout le registre.
+        for i in 0..55u16 {
+            states.push((i * 437) % crate::world::block::state_count() as u16);
+        }
+        let n = 100_000usize;
+        let mut acc_slow = [0u64; 3];
+        let mut acc_fast = [0u64; 3];
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let rgb = state_rgb_slow(states[i % states.len()]);
+                acc_slow[0] += rgb[0] as u64;
+                acc_slow[1] += rgb[1] as u64;
+                acc_slow[2] += rgb[2] as u64;
+            }
+            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let rgb = state_rgb(states[i % states.len()]);
+                acc_fast[0] += rgb[0] as u64;
+                acc_fast[1] += rgb[1] as u64;
+                acc_fast[2] += rgb[2] as u64;
+            }
+            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(acc_slow, acc_fast);
+        println!(
+            "[LOD-RGB] {n} résolutions : direct {best_slow:.3} ms → table dense {best_fast:.3} ms (×{:.2})",
+            best_slow / best_fast.max(1e-9)
+        );
     }
 }

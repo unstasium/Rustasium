@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur LOD : table dense `état → couleur RVB` pour le maillage lointain
+- **`world/lod.rs`** : `state_rgb` lit désormais une table dense
+  `STATE_RGB_TABLE` (~72 Kio pour les ~24 000 états, construite une fois depuis
+  le calcul historique `state_rgb_slow` : `block_of_state` +
+  `map_color_of_state` + `calculate_rgb_color`). Le maillage LOD échantillonne
+  une couleur par cellule (`sample_cell` / `tinted_surface_rgb`) et par colonne
+  lointaine (`distant_surface_cell`) : plus de recherche de propriété
+  `axis`/`part` ni de `OnceLock` par cellule. Repli sur le calcul direct tant
+  que les données ne sont pas installées ou hors table.
+- **Mesure reproductible** (`bench_lod_state_rgb`, `#[ignore]`, 100 000
+  résolutions sur 64 états mêlant air/pierre/herbe/sable/neige/journaux
+  orientés/lits tête-pied, meilleur de 5) : calcul direct 0,675 ms → table
+  dense 0,235 ms, **gain ×2,87**. Les benches `bench_lod_colonne_*` restent
+  stables (relief et allocations dominants).
+- **Tests** : `table_rgb_lod_identique_au_calcul_direct` (égalité bit à bit
+  sur tous les états installés + état inconnu) et 16 tests `world::lod::tests`
+  verts.
+
 ### Moteur ticks de blocs : dispatch dense des random ticks, ticks planifiés et mises à jour de voisinage
 - **`world/block/mod.rs`** : trois tables denses construites une seule fois depuis
   les chaînes de prédicats existantes (`random_tick_dispatch_slow`,
