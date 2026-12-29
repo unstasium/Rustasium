@@ -119,6 +119,11 @@ pub struct EntitySnapshot {
     /// `Attributes.KNOCKBACK_RESISTANCE` effectif (`LivingEntity.knockback` :
     /// `force *= 1 − résistance`), attribut + armure netherite.
     pub knockback_resistance: f32,
+    /// `PatrollingMonster.canJoinPatrol()` : raider (`Pillager`, `Vindicator`,
+    /// `Evoker`, `Illusioner`, `Witch`, `Ravager`) hors raid actif
+    /// (`Raider.canJoinPatrol` = `!hasActiveRaid`). Utilisé par
+    /// `LongDistancePatrolGoal.findPatrolCompanions`.
+    pub can_join_patrol: bool,
 }
 
 impl EntitySnapshot {
@@ -208,6 +213,7 @@ pub fn snapshot_mob(mob: &crate::entity::mob::Mob, index: Option<usize>, world: 
         caravan_head: mob.ai.caravan_head,
         has_caravan_tail: false,
         knockback_resistance: mob.knockback_resistance(),
+        can_join_patrol: crate::entity::mob::is_raider_kind(mob.kind) && !mob.raid_active,
     }
 }
 
@@ -240,6 +246,7 @@ pub fn snapshot_player(player: &PlayerPhysics) -> EntitySnapshot {
         caravan_head: None,
         has_caravan_tail: false,
         knockback_resistance: player.knockback_resistance,
+        can_join_patrol: false,
     }
 }
 
@@ -577,6 +584,7 @@ mod tests {
             caravan_head: None,
             has_caravan_tail: false,
             knockback_resistance: 0.0,
+            can_join_patrol: false,
         }
     }
 

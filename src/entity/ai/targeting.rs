@@ -1054,6 +1054,7 @@ mod tests {
             caravan_head: None,
             has_caravan_tail: false,
             knockback_resistance: 0.0,
+            can_join_patrol: false,
         }
     }
 

@@ -154,7 +154,9 @@
 //     et `StrollThroughVillageGoal` / `FoxStrollThroughVillageGoal`
 //     (`Goal::StrollThroughVillage`) sont portés ; les raids sont portés par
 //     `Goal::PathfindToRaid` (`PathfindToRaidGoal`, recrutement relayé par
-//     l'app) et `Goal::RaiderMoveThroughVillage`
+//     l'app), `Goal::LongDistancePatrol`
+//     (`PatrollingMonster.LongDistancePatrolGoal`, cibles de compagnons
+//     relayées par l'app) et `Goal::RaiderMoveThroughVillage`
 //     (`Raider.RaiderMoveThroughVillageGoal`) ; restent absents
 //     `GolemRandomStrollInVillageGoal` exact, perroquet
 //     (`LandOnOwnersShoulderGoal`), lit,
@@ -494,6 +496,19 @@ pub enum Goal {
     /// saute (`nextInt(adjustedTickDelay(50))` = 1/25) s'il n'est pas
     /// passager. Drapeau MOVE.
     RaiderCelebration,
+    /// Vanilla `PatrollingMonster.LongDistancePatrolGoal`
+    /// (`PatrollingMonster.java:133-206`, priorité 4 de tous les
+    /// `PatrollingMonster` : pillager, vindicator, evoker, illusioner, witch,
+    /// ravager ; vitesses 0,7 et 0,595 pour le chef). Patrouille en cours, sans
+    /// cible ni monture, cible de patrouille définie et cooldown écoulé
+    /// (`gameTime >= cooldownUntil`) : quand la navigation est terminée, sans
+    /// compagnon (`canJoinPatrol`, AABB gonflée 16) → `patrolling = false` ;
+    /// chef à ≤ 10 blocs de sa cible → `findPatrolTarget()` (nouveau point
+    /// ±500) ; sinon vise un point tourné à 90° × 0,4 vers la cible puis 10
+    /// blocs plus loin, sur la hauteur `MOTION_BLOCKING_NO_LEAVES` ; le chef
+    /// recopie ce point à ses compagnons ; échec de navigation → point
+    /// aléatoire ±8 sur la hauteur et cooldown 200 ticks. Drapeau MOVE.
+    LongDistancePatrol,
     /// Vanilla `MoveTowardsTargetGoal` (`MoveTowardsTargetGoal.java`,
     /// golem de fer priorité 2, vitesse 0.9, portée 32) : cible vivante à
     /// ≤ 32 blocs, choisit `DefaultRandomPos.getPosTowards(16, 7,
@@ -674,6 +689,7 @@ impl GoalMeta for Goal {
             Goal::MoveThroughVillage
             | Goal::StrollThroughVillage
             | Goal::PathfindToRaid
+            | Goal::LongDistancePatrol
             | Goal::RaiderMoveThroughVillage
             | Goal::ObtainRaidLeaderBanner
             | Goal::RaiderCelebration
@@ -2430,6 +2446,7 @@ mod tests {
             (Goal::MoveThroughVillage, GoalFlags::MOVE, false),
             (Goal::StrollThroughVillage, GoalFlags::MOVE, false),
             (Goal::PathfindToRaid, GoalFlags::MOVE, false),
+            (Goal::LongDistancePatrol, GoalFlags::MOVE, false),
             (Goal::RaiderMoveThroughVillage, GoalFlags::MOVE, false),
             (Goal::MoveTowardsTarget, GoalFlags::MOVE, false),
             (Goal::MoveBackToVillage, GoalFlags::MOVE, false),
@@ -2711,5 +2728,36 @@ mod tests {
         )];
         assign_parents(&mut alone);
         assert_eq!(alone[0].ai.parent_pos, None);
+    }
+
+    /// `PatrollingMonster.LongDistancePatrolGoal` : priorité 4 héritée par
+    /// tous les raiders (pillager, vindicator, evoker, illusioner, witch,
+    /// ravager), drapeau MOVE seul, pas de `requiresUpdateEveryTick`.
+    #[test]
+    fn patrouille_longue_distance_priorite_et_drapeaux() {
+        for kind in [
+            MobKind::Pillager,
+            MobKind::Vindicator,
+            MobKind::Evoker,
+            MobKind::Illusioner,
+            MobKind::Witch,
+            MobKind::Ravager,
+        ] {
+            let ps = priorities(kind);
+            let idx = ps
+                .iter()
+                .position(|&(p, g)| p == 4 && g == Goal::LongDistancePatrol)
+                .unwrap_or_else(|| panic!("{kind:?} sans LongDistancePatrol 4 : {ps:?}"));
+            // `PatrollingMonster.registerGoals` (super) ajoute le but avant
+            // `Raider.RaiderMoveThroughVillageGoal` de même priorité 4.
+            let v_idx = ps
+                .iter()
+                .position(|&(p, g)| p == 4 && g == Goal::RaiderMoveThroughVillage)
+                .expect("RaiderMoveThroughVillage 4");
+            assert!(idx < v_idx, "{kind:?} : LongDistancePatrol avant RaiderMove");
+        }
+        assert_eq!(Goal::LongDistancePatrol.flags(), GoalFlags::MOVE);
+        assert!(!Goal::LongDistancePatrol.requires_update_every_tick());
+        assert!(Goal::LongDistancePatrol.is_interruptable());
     }
 }

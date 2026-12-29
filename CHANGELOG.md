@@ -1,3 +1,28 @@
+## [Unreleased]
+
+### Gameplay/IA : patrouille longue distance des raiders (`PatrollingMonster.LongDistancePatrolGoal`)
+- **`entity/ai/mod.rs` · `tables.rs`** : nouveau but `Goal::LongDistancePatrol`
+  (drapeau `MOVE`, pas de `requiresUpdateEveryTick`), priorité 4 de
+  `PatrollingMonster.registerGoals` ajoutée aux six raiders (pillager,
+  vindicator, evoker, illusionniste, sorcière, ravageur) avant
+  `RaiderMoveThroughVillage`.
+- **`entity/mob.rs`** : portage fidèle du but 1.20.1 — conditions `canUse`
+  (`patrolling`, sans cible ni monture, `patrol_target` défini, cooldown
+  `gameTime < cooldownUntil` écoulé), quand la navigation est terminée :
+  compagnons `canJoinPatrol` dans l'AABB gonflée de 16 (`EntitySnapshot::
+  can_join_patrol`, raider hors raid actif) ; sans compagnon
+  `patrolling = false` ; chef à ≤ 10 blocs du centre → `findPatrolTarget()`
+  (`±500`, deux `nextInt(1000)` X puis Z) ; sinon point tourné à 90° × 0,4
+  puis 10 blocs plus loin sur la hauteur `MOTION_BLOCKING_NO_LEAVES` ;
+  vitesses 0,7 (membre) et 0,595 (chef) ; échec de navigation → point
+  aléatoire ±8 et cooldown 200 ticks ; le chef transmet le point à ses
+  compagnons (`pending_patrol_target` appliqué par `app::mobs` après la
+  boucle). NBT `PatrolTarget`/`PatrolLeader`/`Patrolling` persistés pour les
+  raiders. Écart documenté : `isVehicle` approximé par `ravager_rider`.
+- **Tests** : `patrouille_longue_distance_priorite_et_drapeaux`,
+  `patrouille_longue_distance_but_et_compagnons`, `patrouille_nbt_aller_retour`,
+  `longue_patrouille_chef_recopie_la_cible_aux_compagnons`.
+
 
 ### Gameplay/IA : zombies attaquent et détruisent les œufs de tortue (`ZombieAttackTurtleEggGoal`)
 - **`entity/ai/mod.rs` · `tables.rs`** : nouveau but `Goal::RemoveTurtleEgg`

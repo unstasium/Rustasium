@@ -397,6 +397,7 @@ const WITCH: &[GoalSpec] = &[
     g(3, Goal::PathfindToRaid),
     g(3, Goal::LookAtPlayer),
     g(3, Goal::RandomLookAround),
+    g(4, Goal::LongDistancePatrol),
     g(4, Goal::RaiderMoveThroughVillage),
     g(5, Goal::RaiderCelebration),
 ];
@@ -415,6 +416,7 @@ const RAVAGER: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(1, Goal::ObtainRaidLeaderBanner),
     g(3, Goal::PathfindToRaid),
+    g(4, Goal::LongDistancePatrol),
     g(4, Goal::RaiderMoveThroughVillage),
     g(4, Goal::MeleeAttack),
     g(5, Goal::RaiderCelebration),
@@ -436,6 +438,7 @@ const VINDICATOR: &[GoalSpec] = &[
     g(1, Goal::ObtainRaidLeaderBanner),
     g(3, Goal::PathfindToRaid),
     g(3, Goal::HoldGroundAttack),
+    g(4, Goal::LongDistancePatrol),
     g(4, Goal::RaiderMoveThroughVillage),
     g(4, Goal::MeleeAttack),
     g(5, Goal::RaiderCelebration),
@@ -449,13 +452,15 @@ const VINDICATOR: &[GoalSpec] = &[
 /// `Mob::crossbow_attack_tick` (armement 25, pause 20..39, tir 1.6) ;
 /// `PathfindToRaid` 3 et `RaiderMoveThroughVillage` 4 (base `Raider`).
 /// `LookAtPlayerGoal<Mob>` 10 (portée 15, probabilité 0.02) est porté par
-/// `Goal::LookAtMob`. Les buts de base `Raider` `ObtainRaidLeaderBanner` 1 et
-/// `RaiderCelebration` 5 sont portés.
+/// `Goal::LookAtMob`. Les buts de base `PatrollingMonster`/`Raider`
+/// `LongDistancePatrol` 4, `ObtainRaidLeaderBanner` 1 et `RaiderCelebration`
+/// 5 sont portés.
 const PILLAGER: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(1, Goal::ObtainRaidLeaderBanner),
     g(2, Goal::HoldGroundAttack),
     g(3, Goal::PathfindToRaid),
+    g(4, Goal::LongDistancePatrol),
     g(4, Goal::RaiderMoveThroughVillage),
     g(5, Goal::RaiderCelebration),
     g(8, Goal::Wander),
@@ -475,6 +480,7 @@ const EVOKER: &[GoalSpec] = &[
     g(1, Goal::ObtainRaidLeaderBanner),
     g(2, Goal::Avoid),
     g(3, Goal::PathfindToRaid),
+    g(4, Goal::LongDistancePatrol),
     g(4, Goal::RaiderMoveThroughVillage),
     g(5, Goal::RaiderCelebration),
     g(8, Goal::Wander),
@@ -494,6 +500,7 @@ const ILLUSIONER: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(1, Goal::ObtainRaidLeaderBanner),
     g(3, Goal::PathfindToRaid),
+    g(4, Goal::LongDistancePatrol),
     g(4, Goal::RaiderMoveThroughVillage),
     g(5, Goal::RaiderCelebration),
     g(8, Goal::Wander),

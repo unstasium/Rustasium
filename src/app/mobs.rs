@@ -922,6 +922,12 @@ impl App {
                 .map(|r| [r.center.x, r.center.y, r.center.z])
                 .collect();
             let mut raid_recruit_requests: Vec<(Vector3<f32>, [i32; 3])> = Vec::new();
+            // `LongDistancePatrolGoal` : cibles recopiées par un chef de
+            // patrouille à ses compagnons (appliquées après la boucle).
+            let mut patrol_target_requests: Vec<(
+                Vec<crate::entity::ai::EntityId>,
+                [i32; 3],
+            )> = Vec::new();
             // `Parrot.aiStep` : `partyParrot` si un juke-box en lecture est à
             // moins de 3,46 blocs du centre (`JukeboxBlockEntity.isRecordPlaying`).
             let playing_jukeboxes = playing_jukeboxes(&world);
@@ -1416,6 +1422,9 @@ impl App {
                         raid_recruit_requests.push((mob.position, center));
                     }
                 }
+                if let Some((companions, target)) = mob.take_pending_patrol_target() {
+                    patrol_target_requests.push((companions, target));
+                }
                 // Sons du tick avec volume/pitch Vanilla (`entity.evoker.*`,
                 // `entity.vex.charge`, `entity.witch.throw`, `entity.ravager.*`,
                 // `entity.llama.spit`, `entity.shulker.*`, `entity.guardian.attack`).
@@ -1754,6 +1763,21 @@ impl App {
             // `alertOthers`, `ResetUniversalAngerTargetGoal`) : appliquées
             // après la boucle (le tick d'un mob ne voit pas les autres).
             crate::entity::ai::apply_target_alerts(&mut mobs);
+            // `LongDistancePatrolGoal` : le chef recopie son nouveau point de
+            // patrouille aux compagnons (`PatrollingMonster.setPatrolTarget`,
+            // qui remet `patrolling = true`).
+            for (companions, target) in patrol_target_requests {
+                for id in companions {
+                    if let Some(m) = mobs
+                        .iter_mut()
+                        .find(|m| crate::entity::ai::EntityId::mob(m.uid) == id)
+                    {
+                        if !m.is_dead() && !m.discarded {
+                            m.set_patrol_target(target);
+                        }
+                    }
+                }
+            }
             // `TradeWithVillager` / `YieldJobSite` : passe inter-villageois
             // (le tick d'un mob ne voit pas les autres, même limite que les
             // alertes ci-dessus).
@@ -11460,6 +11484,48 @@ mod tests {
             }
         }
         assert!(found, "une patrouille doit apparaître pour une graine");
+    }
+
+    /// `LongDistancePatrolGoal` câblé dans `update_mobs` : un chef de
+    /// patrouille sans cible recopie son point de patrouille à ses compagnons
+    /// (`PatrollingMonster.setPatrolTarget`, qui remet `patrolling = true`).
+    #[test]
+    fn longue_patrouille_chef_recopie_la_cible_aux_compagnons() {
+        let mut app = flat_app();
+        app.game_rules.set("doMobSpawning", 0);
+        let player = app.player.expect("joueur");
+        let base_y = player.position.y;
+        let mut rng = 0x51A7_0F0Du32;
+        let mut leader = Mob::new(
+            MobKind::Pillager,
+            Vector3::new(player.position.x, base_y, player.position.z),
+            &mut rng,
+        );
+        let follower_pos = Vector3::new(player.position.x + 2.0, base_y, player.position.z);
+        let mut follower = Mob::new(MobKind::Pillager, follower_pos, &mut rng);
+        let target = [40, base_y as i32, 40];
+        leader.set_patrol_leader(true);
+        leader.set_patrol_target(target);
+        assert!(!follower.patrolling && follower.patrol_target.is_none());
+        app.mobs.push(leader);
+        app.mobs.push(follower);
+        // Quelques ticks : sélection du but par GoalSelector puis application
+        // de la cible en fin de boucle (`take_pending_patrol_target`).
+        for _ in 0..4 {
+            app.update_mobs();
+            if app.mobs[1].patrol_target == Some(target) {
+                break;
+            }
+        }
+        let got = app.mobs[1]
+            .patrol_target
+            .expect("le compagnon reçoit le point calculé par le chef");
+        // Le chef vise `BlockPos.containing(vec33)` (rotation 90° × 0,4 puis
+        // 10 blocs plus loin, hauteur MOTION_BLOCKING_NO_LEAVES), pas la cible
+        // brute `[40, y, 40]`.
+        assert_ne!(got, target);
+        assert_eq!(got[1], base_y as i32);
+        assert!(app.mobs[1].patrolling);
     }
 
     /// `VillageSiege` câblé dans `tick_custom_spawners` : un siège en cours

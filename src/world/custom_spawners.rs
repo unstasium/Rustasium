@@ -34,8 +34,9 @@
 //     dans le `PoiManager` chargé (pas de chargement paresseux de sections) et
 //     les chats proches sont comptés par l'appelant dans `App::mobs` ;
 //   · `PatrollingMonster.LongDistancePatrolGoal` (déplacement le long de la
-//     patrouille) n'est pas porté : les membres de patrouille conservent leurs
-//     buts ordinaires ; `patrol_target` est bien tiré (`findPatrolTarget`) ;
+//     patrouille) est porté par `Goal::LongDistancePatrol` (`entity/mob.rs`) ;
+//     `isVehicle` est approximé par `ravager_rider` (les patrouilleurs ne
+//     portent pas de passager dans le moteur) ;
 //   · `VillageSiege` : `findRandomSpawnPos` utilise `can_spawn_at` (règles de
 //     placement et biome comprises, comme le moteur pour le spawn naturel) au
 //     lieu du seul `Monster.checkMonsterSpawnRules` Vanilla ; `WORLD_SURFACE`

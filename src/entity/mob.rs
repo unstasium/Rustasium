@@ -4783,6 +4783,14 @@ pub struct Mob {
     pub patrolling: bool,
     /// `PatrollingMonster.patrolTarget` (`BlockPos` moteur) du chef/patrouille.
     pub patrol_target: Option<[i32; 3]>,
+    /// `PatrollingMonster.LongDistancePatrolGoal.cooldownUntil` : tick de jeu
+    /// (`Level.getGameTime`) avant lequel le but ne peut pas reprendre
+    /// (échec de navigation → `gameTime + 200`).
+    pub patrol_cooldown_until: i64,
+    /// `LongDistancePatrolGoal.tick` (chef) : compagnons recrutés et point
+    /// cible à recopier (`setPatrolTarget`), appliqué par l'app après la
+    /// boucle des ticks (le tick d'un mob ne modifie pas les autres).
+    pub pending_patrol_target: Option<(Vec<EntityId>, [i32; 3])>,
     /// Le dernier coup porté à ce mob vient du joueur (`Raider.die` exige
     /// `DamageSource.getEntity() instanceof Player` pour appliquer Bad Omen).
     /// Miroir de `LivingEntity.lastHurtByPlayer != null`, borné par
@@ -8009,6 +8017,8 @@ impl Mob {
             patrol_leader: false,
             patrolling: false,
             patrol_target: None,
+            patrol_cooldown_until: -1,
+            pending_patrol_target: None,
             hurt_by_player: false,
             hurt_by_player_time: 0,
             last_damage_kind: DamageKind::Generic,
@@ -11366,6 +11376,53 @@ impl Mob {
         self.patrol_leader = leader;
         // `PatrollingMonster.setPatrolLeader` : `patrolling = true` toujours.
         self.patrolling = true;
+    }
+
+    /// `PatrollingMonster.setPatrolTarget` : fixe la cible et `patrolling = true`.
+    pub fn set_patrol_target(&mut self, target: [i32; 3]) {
+        self.patrol_target = Some(target);
+        self.patrolling = true;
+    }
+
+    /// `PatrollingMonster.findPatrolTarget` : `blockPosition().offset(-500 +
+    /// nextInt(1000), 0, -500 + nextInt(1000))`, puis `patrolling = true`.
+    pub fn find_patrol_target(&mut self) {
+        let bx = self.position.x.floor() as i32;
+        let by = self.position.y.floor() as i32;
+        let bz = self.position.z.floor() as i32;
+        let dx = -500 + rand_int(&mut self.rng, 1000) as i32;
+        let dz = -500 + rand_int(&mut self.rng, 1000) as i32;
+        self.patrol_target = Some([bx + dx, by, bz + dz]);
+        self.patrolling = true;
+    }
+
+    /// `LongDistancePatrolGoal.tick` (chef) : compagnons à qui recopier le
+    /// nouveau point de patrouille (consommé par l'app après la boucle).
+    pub fn take_pending_patrol_target(&mut self) -> Option<(Vec<EntityId>, [i32; 3])> {
+        self.pending_patrol_target.take()
+    }
+
+    /// `LongDistancePatrolGoal.findPatrolCompanions` : `PatrollingMonster`
+    /// voisins (`canJoinPatrol`, AABB gonflée de 16, hors soi).
+    fn find_patrol_companions(&self, view: &EntityView) -> Vec<EntityId> {
+        let a = self.aabb();
+        let search = Aabb {
+            min: Point3::new(a.min.x - 16.0, a.min.y - 16.0, a.min.z - 16.0),
+            max: Point3::new(a.max.x + 16.0, a.max.y + 16.0, a.max.z + 16.0),
+        };
+        let self_id = EntityId::mob(self.uid);
+        let mut out = Vec::new();
+        view.for_each_in_aabb(&search, |other| {
+            if other.id != self_id
+                && other.alive
+                && other.can_join_patrol
+                && super::ai::entity_view::aabb_intersects(&search, &other.aabb())
+            {
+                out.push(other.id);
+            }
+            true
+        });
+        out
     }
 
     /// `Raider.pickUpItem` : demande de ramassage de la bannière funeste
@@ -21220,6 +21277,17 @@ impl Mob {
                 nbt.remove("CannotBeHunted");
             }
         }
+        // `PatrollingMonster.addAdditionalSaveData` : `PatrolTarget` seulement
+        // s'il existe, `PatrolLeader` et `Patrolling` toujours.
+        if is_raider_kind(self.kind) {
+            if let Some([x, y, z]) = self.patrol_target {
+                nbt.set("PatrolTarget", block_pos_tag((x, y, z)));
+            } else {
+                nbt.remove("PatrolTarget");
+            }
+            nbt.set("PatrolLeader", Tag::Byte(self.patrol_leader as i8));
+            nbt.set("Patrolling", Tag::Byte(self.patrolling as i8));
+        }
         // `Vindicator.addAdditionalSaveData` (Vindicator.java:116-122).
         if self.is_johnny {
             nbt.set("Johnny", Tag::Byte(1));
@@ -21277,6 +21345,23 @@ impl Mob {
         }
         if let Some(v) = raw.get("PersistenceRequired").and_then(|t| t.as_i8()) {
             self.persistence_required = v != 0;
+        }
+        // `PatrollingMonster.readAdditionalSaveData` : `PatrolTarget`
+        // (NbtUtils.readBlockPos) si présent, puis `PatrolLeader`/`Patrolling`.
+        if is_raider_kind(self.kind) {
+            if let Some((x, y, z)) = read_block_pos_tag(raw.get("PatrolTarget")) {
+                self.patrol_target = Some([x, y, z]);
+            }
+            self.patrol_leader = raw
+                .get("PatrolLeader")
+                .and_then(|t| t.as_i8())
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            self.patrolling = raw
+                .get("Patrolling")
+                .and_then(|t| t.as_i8())
+                .map(|v| v != 0)
+                .unwrap_or(false);
         }
         // `Vindicator.readAdditionalSaveData` (Vindicator.java:136-142) :
         // `if (tag.contains("Johnny", 99)) isJohnny = tag.getBoolean("Johnny")`.
@@ -26806,6 +26891,89 @@ impl Mob {
         rand_int(&mut self.rng, ai::reduced_tick_delay(interval).max(1) as u32) == 0
     }
 
+    /// `PatrollingMonster.LongDistancePatrolGoal.canUse` : patrouille en
+    /// cours, sans cible, sans monture (`isVehicle` approximé par
+    /// `ravager_rider`), cible de patrouille définie et cooldown écoulé.
+    fn long_distance_patrol_can_use(&self, game_time: i64) -> bool {
+        self.patrolling
+            && self.ai.target.is_none()
+            && self.ai.ravager_rider.is_none()
+            && self.patrol_target.is_some()
+            && game_time >= self.patrol_cooldown_until
+    }
+
+    /// `PatrollingMonster.LongDistancePatrolGoal.tick` (1.20.1) :
+    /// `navigation.isDone()` → compagnons / nouveau point (chef à ≤ 10) /
+    /// point tourné à 90° × 0,4 puis 10 blocs plus loin sur la hauteur
+    /// `MOTION_BLOCKING_NO_LEAVES` ; échec → point aléatoire ±8 et cooldown
+    /// 200 ticks.
+    fn long_distance_patrol_tick(
+        &mut self,
+        world: &mut World,
+        view: &EntityView,
+    ) -> Option<f32> {
+        let leader = self.patrol_leader;
+        let speed_mod = if leader { 0.595 } else { 0.7 };
+        let speed = self.movement_speed() * speed_mod;
+        if !self.nav_is_done() {
+            self.step_existing_nav(speed);
+            return None;
+        }
+        let Some(patrol_target) = self.patrol_target else {
+            return None;
+        };
+        let companions = self.find_patrol_companions(view);
+        if self.patrolling && companions.is_empty() {
+            // `setPatrolling(false)` : plus personne avec qui patrouiller.
+            self.patrolling = false;
+            return None;
+        }
+        if leader && Self::closer_to_block_center_than(patrol_target, self.position, 10.0) {
+            self.find_patrol_target();
+            return None;
+        }
+        // Vec3 vec3 = Vec3.atBottomCenterOf(patrolTarget) ;
+        // Vec3 vec31 = position ; vec32 = vec31 − vec3 ;
+        // vec3 = vec32.yRot(90°).scale(0.4) + vec3 ;
+        // vec33 = normalize(vec3 − vec31) × 10 + vec31.
+        let target = Vector3::new(
+            patrol_target[0] as f32,
+            patrol_target[1] as f32,
+            patrol_target[2] as f32,
+        );
+        let cur = self.position;
+        let delta = cur - target;
+        // `Vec3.yRot(90°)` : f = cos = 0, f1 = sin = 1 → (z, y, −x).
+        let rotated = Vector3::new(delta.z, delta.y, -delta.x) * 0.4;
+        let around = target + rotated;
+        let to_target = around - cur;
+        let dir = if to_target.magnitude2() > 1.0e-12 {
+            to_target.normalize()
+        } else {
+            Vector3::new(0.0, 0.0, 0.0)
+        };
+        let far = cur + dir * 10.0;
+        let bx = far.x.floor() as i32;
+        let bz = far.z.floor() as i32;
+        let by = Self::heightmap_motion_blocking_no_leaves(world, bx, bz);
+        let pos = Vector3::new(bx as f32, by as f32, bz as f32);
+        if !self.follow_target(world, pos, speed) {
+            // `moveRandomly()` : offset ±8 sur la hauteur, vitesse 0,7.
+            let dx = -8 + rand_int(&mut self.rng, 16) as i32;
+            let dz = -8 + rand_int(&mut self.rng, 16) as i32;
+            let rx = cur.x.floor() as i32 + dx;
+            let rz = cur.z.floor() as i32 + dz;
+            let ry = Self::heightmap_motion_blocking_no_leaves(world, rx, rz);
+            let rand_pos = Vector3::new(rx as f32, ry as f32, rz as f32);
+            let rand_speed = self.movement_speed() * 0.7;
+            let _ = self.follow_target(world, rand_pos, rand_speed);
+            self.patrol_cooldown_until = (world.ticks.now() as i64).saturating_add(200);
+        } else if leader && !companions.is_empty() {
+            self.pending_patrol_target = Some((companions, [bx, by, bz]));
+        }
+        None
+    }
+
     /// `Raider.ObtainRaidLeaderBannerGoal.canUse` (Raider.java:347-356) :
     /// le raid est actif et non terminé, le raider peut être chef, sa tête ne
     /// porte pas déjà la bannière, aucun chef vivant n'existe dans ce raid et
@@ -27588,6 +27756,9 @@ impl Mob {
                     && self.ai.last_hurt_by_mob != Some(EntityId::PLAYER)
             }
             Goal::ObtainRaidLeaderBanner => self.obtain_banner_can_use(world),
+            Goal::LongDistancePatrol => {
+                self.long_distance_patrol_can_use(world.ticks.now() as i64)
+            }
             Goal::RaiderCelebration => {
                 // `Raider.RaiderCelebration.canUse` (Raider.java:377-380) :
                 // vivant, sans cible, raid en défaite (`isLoss`).
@@ -28448,6 +28619,11 @@ impl Mob {
                     && self.ai.last_hurt_by_mob != Some(EntityId::PLAYER)
             }
             Goal::ObtainRaidLeaderBanner => self.obtain_banner_can_use(world),
+            // `LongDistancePatrolGoal` ne surcharge pas `canContinueToUse` :
+            // `Goal.canContinueToUse` retombe sur `canUse()`.
+            Goal::LongDistancePatrol => {
+                self.long_distance_patrol_can_use(world.ticks.now() as i64)
+            }
             Goal::RaiderCelebration => {
                 self.is_alive() && self.ai.target.is_none() && self.raid_loss
             }
@@ -28898,6 +29074,7 @@ impl Mob {
                 }
             }
             Goal::ObtainRaidLeaderBanner => {}
+            Goal::LongDistancePatrol => {}
             Goal::RaiderCelebration => {
                 // `Raider.RaiderCelebration.start` : `setCelebrating(true)`.
                 self.celebrating = true;
@@ -29362,6 +29539,7 @@ impl Mob {
                 self.ai.hold_ground_look = None;
             }
             Goal::ObtainRaidLeaderBanner => {}
+            Goal::LongDistancePatrol => {}
             Goal::RaiderCelebration => {
                 // `Raider.RaiderCelebration.stop` : `setCelebrating(false)`.
                 self.celebrating = false;
@@ -29970,6 +30148,10 @@ impl Mob {
                 } else {
                     self.ai.hold_ground_look = None;
                 }
+                None
+            }
+            Goal::LongDistancePatrol => {
+                self.long_distance_patrol_tick(world, view);
                 None
             }
             Goal::ObtainRaidLeaderBanner => {
@@ -47098,6 +47280,178 @@ mod brain_v3_tests {
         assert!(!p.patrolling);
         p.set_patrol_leader(true);
         assert!(p.patrol_leader && p.patrolling);
+    }
+
+    /// `LongDistancePatrolGoal` : conditions `canUse` (patrouille, sans cible
+    /// ni monture, cible définie, cooldown écoulé), chef qui recopie un point
+    /// tourné à 90° sur la hauteur à ses compagnons, chef à ≤ 10 blocs qui
+    /// tire un nouveau point ±500, et patrouilleur seul qui arrête de patrouiller.
+    #[test]
+    fn patrouille_longue_distance_but_et_compagnons() {
+        let mut world = flat_world();
+        let mut leader = spawn(MobKind::Pillager, 8.5, 300.0, 8.5);
+        leader.set_patrol_leader(true);
+        leader.set_patrol_target([20, 300, 8]);
+        let view_one = EntityView::single_mob(&leader, None, Some(&world), 2);
+        assert!(leader.goal_can_use(
+            &world,
+            Goal::LongDistancePatrol,
+            false,
+            None,
+            false,
+            &view_one,
+            2
+        ));
+        leader.patrol_cooldown_until = (world.ticks.now() as i64) + 200;
+        assert!(!leader.goal_can_use(
+            &world,
+            Goal::LongDistancePatrol,
+            false,
+            None,
+            false,
+            &view_one,
+            2
+        ));
+        leader.patrol_cooldown_until = -1;
+        leader.ai.target = Some(EntityId::PLAYER);
+        assert!(!leader.goal_can_use(
+            &world,
+            Goal::LongDistancePatrol,
+            false,
+            None,
+            false,
+            &view_one,
+            2
+        ));
+        leader.ai.target = None;
+        leader.patrol_target = None;
+        assert!(!leader.goal_can_use(
+            &world,
+            Goal::LongDistancePatrol,
+            false,
+            None,
+            false,
+            &view_one,
+            2
+        ));
+        leader.set_patrol_target([20, 300, 8]);
+
+        // Compagnon pillard à 2 blocs : le chef planifie un chemin et lui
+        // transmet le point (BlockPos.containing(vec33) sur la hauteur).
+        let follower = spawn(MobKind::Pillager, 10.5, 300.0, 8.5);
+        let mobs = vec![leader.clone(), follower.clone()];
+        let view = EntityView::capture(&mobs, None, Some(&world), 2);
+        leader.goal_tick(
+            &mut world,
+            Goal::LongDistancePatrol,
+            None,
+            false,
+            false,
+            2,
+            &view,
+        );
+        let (companions, target) = leader
+            .take_pending_patrol_target()
+            .expect("le chef recopie sa cible");
+        assert_eq!(companions, vec![EntityId::mob(follower.uid)]);
+        assert!(leader.ai.nav.path.is_some(), "navigation planifiée");
+        // Point visé : rotation 90° × 0.4 puis 10 blocs plus loin, hauteur
+        // MOTION_BLOCKING_NO_LEAVES = 300 sur le sol plat.
+        assert_eq!(target[1], 300);
+        assert!(target[0] > 14 && target[2] > 8, "cible calculée : {target:?}");
+
+        // Chef à moins de 10 blocs de sa cible : `findPatrolTarget` (±500),
+        // avec un compagnon présent (sinon `list.isEmpty()` arrête la patrouille).
+        let mut near = spawn(MobKind::Pillager, 8.5, 300.0, 8.5);
+        near.set_patrol_leader(true);
+        near.set_patrol_target([9, 300, 8]);
+        let near_friend = spawn(MobKind::Pillager, 10.5, 300.0, 8.5);
+        let near_mobs = vec![near.clone(), near_friend];
+        let view_near = EntityView::capture(&near_mobs, None, Some(&world), 2);
+        let old_target = near.patrol_target;
+        let mut expected_rng = near.rng;
+        let _ = rand_int(&mut expected_rng, 1000);
+        let _ = rand_int(&mut expected_rng, 1000);
+        near.goal_tick(
+            &mut world,
+            Goal::LongDistancePatrol,
+            None,
+            false,
+            false,
+            2,
+            &view_near,
+        );
+        assert_ne!(near.patrol_target, old_target);
+        let [x, y, z] = near.patrol_target.unwrap();
+        assert_eq!(y, 300);
+        assert!((x - 8).abs() <= 500 && (z - 8).abs() <= 500);
+        assert_eq!(near.rng, expected_rng, "deux nextInt(1000) X puis Z");
+
+        // Seul, sans compagnon : `setPatrolling(false)`.
+        let mut alone = spawn(MobKind::Vindicator, 8.5, 300.0, 8.5);
+        alone.set_patrol_target([20, 300, 8]);
+        let view_alone = EntityView::single_mob(&alone, None, Some(&world), 2);
+        alone.goal_tick(
+            &mut world,
+            Goal::LongDistancePatrol,
+            None,
+            false,
+            false,
+            2,
+            &view_alone,
+        );
+        assert!(!alone.patrolling, "plus aucun compagnon → patrouille finie");
+    }
+
+    /// `PatrollingMonster` NBT : `PatrolTarget` (si présent), `PatrolLeader`
+    /// et `Patrolling` (toujours) persistés pour les raiders, ignorés ailleurs.
+    #[test]
+    fn patrouille_nbt_aller_retour() {
+        let mut rng = 5u32;
+        let mut p = Mob::new(MobKind::Pillager, Vector3::new(0.5, 300.0, 0.5), &mut rng);
+        p.set_patrol_leader(true);
+        p.patrol_target = Some([123, 64, -45]);
+        let mut nbt = Tag::Compound(vec![]);
+        p.write_goal_nbt(&mut nbt);
+        assert_eq!(nbt.get("PatrolLeader").and_then(Tag::as_i8), Some(1));
+        assert_eq!(nbt.get("Patrolling").and_then(Tag::as_i8), Some(1));
+        assert!(nbt.get("PatrolTarget").is_some());
+
+        let mut loaded =
+            Mob::new(MobKind::Pillager, Vector3::new(0.5, 300.0, 0.5), &mut rng);
+        loaded.apply_goal_nbt(&nbt);
+        assert!(loaded.patrol_leader && loaded.patrolling);
+        assert_eq!(loaded.patrol_target, Some([123, 64, -45]));
+
+        // Sans PatrolTarget : `None` ; leader/patrolling à false.
+        let mut cleared = loaded.clone();
+        cleared.patrol_target = None;
+        cleared.patrol_leader = false;
+        cleared.patrolling = false;
+        let mut nbt2 = Tag::Compound(vec![]);
+        cleared.write_goal_nbt(&mut nbt2);
+        assert!(nbt2.get("PatrolTarget").is_none());
+        let mut reloaded =
+            Mob::new(MobKind::Vindicator, Vector3::new(0.5, 300.0, 0.5), &mut rng);
+        reloaded.apply_goal_nbt(&nbt2);
+        assert!(!reloaded.patrol_leader && !reloaded.patrolling);
+        assert_eq!(reloaded.patrol_target, None);
+
+        // Le booléen `Patrolling` seul rétabli, `PatrolTarget` absent.
+        let mut nbt3 = Tag::Compound(vec![("Patrolling".to_string(), Tag::Byte(1))]);
+        reloaded.apply_goal_nbt(&nbt3);
+        assert!(reloaded.patrolling && !reloaded.patrol_leader);
+        assert_eq!(reloaded.patrol_target, None);
+        nbt3.set("PatrolTarget", block_pos_tag((7, 70, -3)));
+        reloaded.apply_goal_nbt(&nbt3);
+        assert_eq!(reloaded.patrol_target, Some([7, 70, -3]));
+
+        // Non-raider : aucun de ces champs n'est écrit.
+        let mut zombie = Mob::new(MobKind::Zombie, Vector3::new(0.5, 300.0, 0.5), &mut rng);
+        zombie.patrolling = true;
+        let mut znbt = Tag::Compound(vec![]);
+        zombie.write_goal_nbt(&mut znbt);
+        assert!(znbt.get("Patrolling").is_none());
     }
 
     #[test]
