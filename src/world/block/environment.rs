@@ -59,7 +59,7 @@
 // de la poudreuse), consommés par `Entity.move` ; règle de destruction de la
 // poudreuse par une entité en feu (`mobGriefing` ou joueur, `mayInteract`).
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::hash::Hasher;
 use std::sync::OnceLock;
 
 use cgmath::Vector3;
@@ -78,6 +78,62 @@ use crate::world::world::{ChunkKey, World};
 
 // ─────────────────────────── État d'environnement ────────────────────────────
 
+/// Capacité (puissance de 2) du cache direct-mappé de précipitation : une
+/// entrée par slot, remplacée en cas de collision (pas de chaînage, aucune
+/// allocation ni vidage périodique).
+const PRECIPITATION_CACHE_CAPACITY: usize = 4096;
+
+/// Clé du cache : `(graine, dimension, x, y Vanilla, z)`.
+type PrecipitationCacheKey = (i64, u8, i32, i32, i32);
+
+#[derive(Clone, Copy)]
+struct PrecipitationCacheEntry {
+    key: PrecipitationCacheKey,
+    value: Precipitation,
+    valid: bool,
+}
+
+const EMPTY_PRECIPITATION_ENTRY: PrecipitationCacheEntry = PrecipitationCacheEntry {
+    key: (0, 0, 0, 0, 0),
+    value: Precipitation::None,
+    valid: false,
+};
+
+/// Index de slot : `ChunkHasher` (style FxHash) sur la clé à 5 champs, puis
+/// masque ; remplace le `HashMap` SipHash par défaut.
+#[inline]
+fn precipitation_cache_slot(key: PrecipitationCacheKey) -> usize {
+    let mut h = crate::world::world::ChunkHasher::default();
+    h.write_i64(key.0);
+    h.write_u8(key.1);
+    h.write_i32(key.2);
+    h.write_i32(key.3);
+    h.write_i32(key.4);
+    (h.finish() as usize) & (PRECIPITATION_CACHE_CAPACITY - 1)
+}
+
+#[inline]
+fn precipitation_cache_get(key: PrecipitationCacheKey) -> Option<Precipitation> {
+    PRECIPITATION_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        let entry = cache[precipitation_cache_slot(key)];
+        (entry.valid && entry.key == key).then_some(entry.value)
+    })
+}
+
+#[inline]
+fn precipitation_cache_put(key: PrecipitationCacheKey, value: Precipitation) {
+    PRECIPITATION_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let slot = precipitation_cache_slot(key);
+        cache[slot] = PrecipitationCacheEntry {
+            key,
+            value,
+            valid: true,
+        };
+    });
+}
+
 thread_local! {
     /// Jour (15) / nuit (4) pour la lumière du ciel approchée.
     static DAYTIME: Cell<bool> = const { Cell::new(true) };
@@ -86,10 +142,11 @@ thread_local! {
     static TIME_OF_DAY: Cell<f32> = const { Cell::new(0.0) };
     /// Pluie : état de `Level.isRaining()` (poussé par l'app).
     static RAINING: Cell<bool> = const { Cell::new(false) };
-    /// Cache de `Biome.getPrecipitationAt` par `(graine, dimension, x, y
-    /// Vanilla, z)` — les biomes ne changent jamais ; borné et vidé au-delà.
-    static PRECIPITATION_CACHE: RefCell<HashMap<(i64, u8, i32, i32, i32), Precipitation>> =
-        RefCell::new(HashMap::new());
+    /// Cache direct-mappé de `Biome.getPrecipitationAt` par `(graine,
+    /// dimension, x, y Vanilla, z)` — les biomes ne changent jamais ;
+    /// `PRECIPITATION_CACHE_CAPACITY` slots fixes, remplacement direct.
+    static PRECIPITATION_CACHE: RefCell<Vec<PrecipitationCacheEntry>> =
+        RefCell::new(vec![EMPTY_PRECIPITATION_ENTRY; PRECIPITATION_CACHE_CAPACITY]);
 }
 
 /// Règle l'heure (jour/nuit) de la simulation d'environnement.
@@ -185,7 +242,7 @@ pub fn precipitation_at(world: &World, pos: Pos) -> Option<Precipitation> {
     let seed = world.generator.seed();
     let dim_key = dimension_cache_key(world.dimension);
     let key = (seed, dim_key, pos.0, vanilla_y, pos.2);
-    if let Some(p) = PRECIPITATION_CACHE.with(|c| c.borrow().get(&key).copied()) {
+    if let Some(p) = precipitation_cache_get(key) {
         return Some(p);
     }
     let value = crate::world::gen::with_world_gen_dim(seed, world.dimension, |g| {
@@ -194,13 +251,7 @@ pub fn precipitation_at(world: &World, pos: Pos) -> Option<Precipitation> {
             .map(|b| b.get_precipitation_at(pos.0, vanilla_y, pos.2))
     })
     .flatten()?;
-    PRECIPITATION_CACHE.with(|c| {
-        let mut cache = c.borrow_mut();
-        if cache.len() >= 8192 {
-            cache.clear();
-        }
-        cache.insert(key, value);
-    });
+    precipitation_cache_put(key, value);
     Some(value)
 }
 
@@ -1404,6 +1455,85 @@ mod tests {
         assert_eq!(
             is_raining_at_with(&world, pos, true),
             sky_open(&world, pos) && precip == Precipitation::Rain
+        );
+    }
+
+    /// Cache direct-mappé de précipitation : les collisions de slot
+    /// n'altèrent jamais la valeur (recalcul worldgen à la clé différente),
+    /// et les lectures répétées dès la 2e touche sont en cache.
+    #[test]
+    fn cache_precipitation_direct_mappe_sans_faux_positif() {
+        data();
+        let world = World::with_seed(77);
+        // Plus de clés que la capacité du cache : force des collisions.
+        let mut first = Vec::new();
+        for i in 0..(PRECIPITATION_CACHE_CAPACITY as i32 + 512) {
+            let pos = (i * 4, 64, (i % 37) * 4);
+            let value = precipitation_at(&world, pos).expect("worldgen");
+            first.push((pos, value));
+        }
+        for (pos, value) in &first {
+            assert_eq!(
+                precipitation_at(&world, *pos),
+                Some(*value),
+                "valeur stable malgré les collisions à {pos:?}"
+            );
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : recherche de cache de
+    /// précipitation sur 200 000 clés chaudes — ancien `HashMap` SipHash
+    /// (clé 5 champs) contre cache direct-mappé `ChunkHasher` sans
+    /// allocation. `cargo test ... bench_precipitation_cache_direct_mappe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark long"]
+    fn bench_precipitation_cache_direct_mappe() {
+        use std::collections::HashMap;
+        use std::time::Instant;
+        let keys: Vec<PrecipitationCacheKey> = (0..2_048usize)
+            .map(|i| {
+                let x = (i % 64) as i32 * 4;
+                let z = (i / 64) as i32 * 4;
+                (42i64, 0u8, x, 64i32, z)
+            })
+            .collect();
+        let mut old: HashMap<PrecipitationCacheKey, Precipitation> = HashMap::new();
+        for &key in &keys {
+            old.insert(key, Precipitation::Rain);
+            precipitation_cache_put(key, Precipitation::Rain);
+        }
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        let rounds = 50usize;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..rounds {
+                for key in &keys {
+                    if old.get(key).is_some() {
+                        acc += 1;
+                    }
+                }
+            }
+            std::hint::black_box(acc);
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
+            let t = Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..rounds {
+                for &key in &keys {
+                    if precipitation_cache_get(key).is_some() {
+                        acc += 1;
+                    }
+                }
+            }
+            std::hint::black_box(acc);
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
+        }
+        println!(
+            "cache précipitation (2048 clés) : HashMap SipHash {:.4} ms/passe → direct-mappé ChunkHasher {:.4} ms/passe (×{:.2})",
+            best_old,
+            best_new,
+            best_old / best_new.max(1e-9)
         );
     }
 

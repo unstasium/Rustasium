@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur météo : cache de précipitation direct-mappé (`environment::precipitation_at`)
+- **`world/block/environment.rs`** : remplacement du `HashMap` SipHash
+  (clé 5 champs `(graine, dimension, x, y Vanilla, z)`, vidé à 8192 entrées)
+  par un cache **direct-mappé** de 4096 slots sans allocation, indexé par
+  `ChunkHasher` (recherche/écriture en `RefCell<Vec<Entry>>` réutilisée).
+  Mêmes résultats (aucun faux positif : test sur 4608 clés > capacité avec
+  collisions et relecture stable), aucune dépendance au vidage périodique.
+- **Mesure reproductible** (`bench_precipitation_cache_direct_mappe`,
+  `#[ignore]`, 2048 clés chaudes, 50 passes, meilleur de 3) :
+  `HashMap` SipHash 0,0419 ms/passe → direct-mappé 0,0118 ms/passe,
+  **gain ×3,54**.
+- **Tests** : `cache_precipitation_direct_mappe_sans_faux_positif`,
+  `precipitations_par_biome_pluie_neige_sec`,
+  `precipitation_et_glace_restreints_aux_chunks_ticking`,
+  `render::weather::tests::precipitation_par_biome` verts.
+
 ### Gameplay/IA : patrouille longue distance des raiders (`PatrollingMonster.LongDistancePatrolGoal`)
 - **`entity/ai/mod.rs` · `tables.rs`** : nouveau but `Goal::LongDistancePatrol`
   (drapeau `MOVE`, pas de `requiresUpdateEveryTick`), priorité 4 de
