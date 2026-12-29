@@ -8,6 +8,7 @@
 //! preset de biomes, carvers, features et structures de ses biomes.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +32,7 @@ use super::rng::{obfuscate_seed, PositionalFactory, RngLike};
 use super::router::{NoiseFactory, NoiseRouter, NoiseSettings, DEFAULT_DATA_ROOT};
 use super::surface::{build_surface, SurfaceRule, SurfaceSystem};
 use crate::world::block::{block_of_state, default_state, is_air_state};
+use crate::world::world::ChunkHasher;
 use crate::world::chunk::{Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
 
 /// `VerticalAnchor` (résolution du y absolu).
@@ -634,7 +636,9 @@ pub struct OverworldGenerator {
     pub ore_random: PositionalFactory,
     /// Fabriques des gradients verticaux, mémoïsées par `random_name`
     /// (`RandomState.getOrCreateRandomFactory`).
-    pub gradient_randoms: std::cell::RefCell<std::collections::HashMap<String, PositionalFactory>>,
+    pub gradient_randoms: std::cell::RefCell<
+        std::collections::HashMap<String, PositionalFactory, BuildHasherDefault<ChunkHasher>>,
+    >,
     pub default_block: u16,
     pub default_fluid: u16,
     /// `SurfaceSystem` (P2c) : matériaux de surface + bruits dédiés.
@@ -655,13 +659,18 @@ pub struct OverworldGenerator {
     pub structures: super::structure::StructureRegistry,
     /// Cache des starts (`Structure.generate` par `(set, chunk)`).
     pub structure_cache: std::cell::RefCell<
-        std::collections::HashMap<(usize, i32, i32), Option<Rc<super::structure::StructureStart>>>,
+        std::collections::HashMap<
+            (usize, i32, i32),
+            Option<Rc<super::structure::StructureStart>>,
+            BuildHasherDefault<ChunkHasher>,
+        >,
     >,
     /// Cache des templates NBT (`StructureTemplateManager`).
     pub templates: std::cell::RefCell<
         std::collections::HashMap<
             String,
             Option<Rc<super::structure::template::StructureTemplate>>,
+            BuildHasherDefault<ChunkHasher>,
         >,
     >,
 }
@@ -672,9 +681,10 @@ pub struct OverworldGenerator {
 /// `gen::world_gen_rc_dim`) : le drapeau doit donc être lisible **avant** le
 /// chargement du registre, y compris depuis les threads de génération. Une
 /// valeur absente vaut `true` (comportement historique).
-fn structure_flags() -> &'static Mutex<HashMap<(u8, i64), bool>> {
-    static FLAGS: OnceLock<Mutex<HashMap<(u8, i64), bool>>> = OnceLock::new();
-    FLAGS.get_or_init(|| Mutex::new(HashMap::new()))
+fn structure_flags() -> &'static Mutex<HashMap<(u8, i64), bool, BuildHasherDefault<ChunkHasher>>> {
+    static FLAGS: OnceLock<Mutex<HashMap<(u8, i64), bool, BuildHasherDefault<ChunkHasher>>>> =
+        OnceLock::new();
+    FLAGS.get_or_init(|| Mutex::new(HashMap::default()))
 }
 
 fn dimension_flag_key(dimension: Dimension) -> u8 {
@@ -708,9 +718,10 @@ pub fn generate_structures_enabled(seed: i64, dimension: Dimension) -> bool {
 /// rendu, audio, règles de surface) ne reçoivent que la graine et la
 /// dimension ; le cache de générateurs (`gen::world_gen_rc_dim`) inclut ce
 /// biome dans sa clé. `None` (défaut) = `MultiNoiseBiomeSource`.
-fn fixed_biomes() -> &'static Mutex<HashMap<(u8, i64), BiomeId>> {
-    static BIOMES: OnceLock<Mutex<HashMap<(u8, i64), BiomeId>>> = OnceLock::new();
-    BIOMES.get_or_init(|| Mutex::new(HashMap::new()))
+fn fixed_biomes() -> &'static Mutex<HashMap<(u8, i64), BiomeId, BuildHasherDefault<ChunkHasher>>> {
+    static BIOMES: OnceLock<Mutex<HashMap<(u8, i64), BiomeId, BuildHasherDefault<ChunkHasher>>>> =
+        OnceLock::new();
+    BIOMES.get_or_init(|| Mutex::new(HashMap::default()))
 }
 
 /// Définit (ou efface avec `None`) le biome fixe (`FixedBiomeSource`) du
@@ -742,9 +753,11 @@ pub fn fixed_biome_for(seed: i64, dimension: Dimension) -> Option<BiomeId> {
 /// `generate_structures`/`fixed_biome`, pour que les appelants cross-module
 /// qui ne reçoivent que graine + dimension — workers asynchrones, décoration,
 /// spawn, rendu — résolvent le même générateur). `Normal` par défaut.
-fn world_presets() -> &'static Mutex<HashMap<(u8, i64), WorldPreset>> {
-    static PRESETS: OnceLock<Mutex<HashMap<(u8, i64), WorldPreset>>> = OnceLock::new();
-    PRESETS.get_or_init(|| Mutex::new(HashMap::new()))
+fn world_presets() -> &'static Mutex<HashMap<(u8, i64), WorldPreset, BuildHasherDefault<ChunkHasher>>> {
+    static PRESETS: OnceLock<
+        Mutex<HashMap<(u8, i64), WorldPreset, BuildHasherDefault<ChunkHasher>>>,
+    > = OnceLock::new();
+    PRESETS.get_or_init(|| Mutex::new(HashMap::default()))
 }
 
 /// Définit le preset de monde du monde `(dimension, graine)` pour les
@@ -970,7 +983,7 @@ impl OverworldGenerator {
             random,
             aquifer_random,
             ore_random,
-            gradient_randoms: std::cell::RefCell::new(std::collections::HashMap::new()),
+            gradient_randoms: std::cell::RefCell::new(std::collections::HashMap::default()),
             default_block,
             default_fluid,
             surface,
@@ -981,8 +994,8 @@ impl OverworldGenerator {
             carver_lists,
             features,
             structures,
-            structure_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
-            templates: std::cell::RefCell::new(std::collections::HashMap::new()),
+            structure_cache: std::cell::RefCell::new(std::collections::HashMap::default()),
+            templates: std::cell::RefCell::new(std::collections::HashMap::default()),
         })
     }
 

@@ -2181,7 +2181,11 @@ impl Biome {
 /// Registre des biomes chargés depuis `worldgen/biome/*.json`.
 pub struct BiomeRegistry {
     biomes: Vec<Biome>,
-    by_key: HashMap<&'static str, BiomeId>,
+    by_key: HashMap<
+        &'static str,
+        BiomeId,
+        std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>,
+    >,
 }
 
 impl BiomeRegistry {
@@ -2197,7 +2201,7 @@ impl BiomeRegistry {
             return Err(format!("aucun biome dans {}", dir.display()));
         }
         let mut biomes = Vec::with_capacity(files.len());
-        let mut by_key = HashMap::new();
+        let mut by_key = HashMap::default();
         for path in files {
             let stem = path
                 .file_stem()

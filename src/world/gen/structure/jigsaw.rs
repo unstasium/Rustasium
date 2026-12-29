@@ -278,25 +278,41 @@ impl TemplatePool {
 
 /// Registre des `template_pool` (+ résolution des `processor_list`).
 pub struct TemplatePoolRegistry {
-    pools: HashMap<String, Rc<TemplatePool>>,
+    pools: HashMap<
+        String,
+        Rc<TemplatePool>,
+        std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>,
+    >,
     /// Types d'éléments/processeurs inconnus (datapack) rencontrés
     /// (diagnostic ; tous les types Vanilla 1.20.1 sont portés).
     pub unsupported: Vec<String>,
     /// Cache des blocs `jigsaw` d'un template par (pointeur, rotation) — liste
     /// **non mélangée** : le mélange consomme l'aléa à chaque appel.
-    template_jigsaws: RefCell<HashMap<(usize, u8), Rc<Vec<JigsawBlockInfo>>>>,
+    template_jigsaws: RefCell<
+        HashMap<
+            (usize, u8),
+            Rc<Vec<JigsawBlockInfo>>,
+            std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>,
+        >,
+    >,
     /// Cache des boîtes d'éléments (position ZERO) par (pointeur, rotation).
-    element_boxes: RefCell<HashMap<(usize, u8), Option<BoundingBox>>>,
+    element_boxes: RefCell<
+        HashMap<
+            (usize, u8),
+            Option<BoundingBox>,
+            std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>,
+        >,
+    >,
 }
 
 impl TemplatePoolRegistry {
     /// Registre vide (`generate_structures: false`) : aucun pool jigsaw.
     pub fn empty() -> Self {
         Self {
-            pools: HashMap::new(),
+            pools: HashMap::default(),
             unsupported: Vec::new(),
-            template_jigsaws: RefCell::new(HashMap::new()),
-            element_boxes: RefCell::new(HashMap::new()),
+            template_jigsaws: RefCell::new(HashMap::default()),
+            element_boxes: RefCell::new(HashMap::default()),
         }
     }
 
@@ -313,7 +329,7 @@ impl TemplatePoolRegistry {
             .filter(|p| p.extension().map(|e| e == "json").unwrap_or(false))
             .collect();
         files.sort();
-        let mut pools = HashMap::new();
+        let mut pools = HashMap::default();
         for path in files {
             let short = path
                 .strip_prefix(&dir)
@@ -333,8 +349,8 @@ impl TemplatePoolRegistry {
         Ok(Self {
             pools,
             unsupported,
-            template_jigsaws: RefCell::new(HashMap::new()),
-            element_boxes: RefCell::new(HashMap::new()),
+            template_jigsaws: RefCell::new(HashMap::default()),
+            element_boxes: RefCell::new(HashMap::default()),
         })
     }
 

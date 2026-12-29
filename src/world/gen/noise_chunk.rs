@@ -533,7 +533,9 @@ impl DfVisitor for ChunkWrapVisitor {
 /// `initial_density_without_jaggedness > 0.390625`), mémoïsé par colonne quart.
 pub struct PreliminarySurface {
     initial_density: DfRef,
-    cache: RefCell<HashMap<(i32, i32), i32>>,
+    cache: RefCell<
+        HashMap<(i32, i32), i32, std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>>,
+    >,
     min_y: i32,
     height: i32,
     cell_height: i32,
@@ -543,7 +545,7 @@ impl PreliminarySurface {
     pub fn new(initial_density: DfRef, min_y: i32, height: i32, cell_height: i32) -> Self {
         Self {
             initial_density,
-            cache: RefCell::new(HashMap::new()),
+            cache: RefCell::new(HashMap::default()),
             min_y,
             height,
             cell_height,

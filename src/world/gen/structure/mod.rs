@@ -267,7 +267,13 @@ pub struct StructureRegistry {
     /// demande. La clé booléenne distingue les positions **brutes** (sans
     /// recherche de biome) des positions **raffinées** (`findBiomeHorizontal`,
     /// utilisées par le manager) : les deux caches ne se contaminent pas.
-    pub rings: RefCell<HashMap<(usize, bool), Vec<(i32, i32)>>>,
+    pub rings: RefCell<
+        HashMap<
+            (usize, bool),
+            Vec<(i32, i32)>,
+            std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>,
+        >,
+    >,
     /// Graine du monde (rings).
     pub seed: i64,
     /// Pools jigsaw (`worldgen/template_pool/**`), chargés une fois.
@@ -286,7 +292,7 @@ impl StructureRegistry {
             biome_tags: BiomeTags {
                 map: HashMap::new(),
             },
-            rings: RefCell::new(HashMap::new()),
+            rings: RefCell::new(HashMap::default()),
             seed,
             pools: jigsaw::TemplatePoolRegistry::empty(),
         }
@@ -435,7 +441,7 @@ impl StructureRegistry {
             by_short,
             set_by_short,
             biome_tags,
-            rings: RefCell::new(HashMap::new()),
+            rings: RefCell::new(HashMap::default()),
             seed,
             pools,
         })

@@ -51,6 +51,7 @@ mod tests_single_biome;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 use biome::BiomeId;
@@ -65,7 +66,9 @@ type WorldGenKey = (u8, i64, WorldPreset, Option<BiomeId>);
 type WorldGenSlot = Option<Rc<OverworldGenerator>>;
 
 thread_local! {
-    static WORLDGEN: RefCell<HashMap<WorldGenKey, WorldGenSlot>> = RefCell::new(HashMap::new());
+    static WORLDGEN: RefCell<
+        HashMap<WorldGenKey, WorldGenSlot, BuildHasherDefault<crate::world::world::ChunkHasher>>,
+    > = RefCell::new(HashMap::default());
     /// Cache à une entrée du dernier générateur résolu : `biome_at_fiddled` et
     /// les teintes de biome du mesher demandent le même générateur des milliers
     /// de fois par colonne. Évite le hachage de la table à chaque appel.

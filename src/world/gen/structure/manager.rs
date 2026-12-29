@@ -45,7 +45,13 @@ pub struct ChunkStructureWorld<'a> {
     /// Cache des hauteurs `getBaseHeight` hors du chunk : `isInterior`
     /// (mineshaft, décorations) appelle `getHeight` des centaines de fois par
     /// pièce ; sans cache chaque appel crée un `NoiseChunk` complet (~0,5 ms).
-    height_cache: RefCell<HashMap<(HeightmapKind, i32, i32), i32>>,
+    height_cache: RefCell<
+        HashMap<
+            (HeightmapKind, i32, i32),
+            i32,
+            std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>,
+        >,
+    >,
     /// Heightmaps du chunk courant (primées avant les écritures de structures,
     /// comme la région Vanilla à `FEATURES`) : les colonnes du chunk sont
     /// lues directement, sans rejouer le bruit.
@@ -60,7 +66,7 @@ impl<'a> ChunkStructureWorld<'a> {
             gen,
             min_y: gen.settings.min_y,
             max_y: gen.settings.min_y + gen.settings.height,
-            height_cache: RefCell::new(HashMap::new()),
+            height_cache: RefCell::new(HashMap::default()),
             heights,
         }
     }
@@ -837,5 +843,51 @@ mod tests {
             .find(|v| v.start_chunk == info.start_chunk)
             .expect("vue relue");
         assert_eq!(again, info);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 200 000 recherches dans le
+    /// cache de hauteurs des structures (`(HeightmapKind, x, z)`), SipHash
+    /// contre `ChunkHasher`.
+    #[test]
+    #[ignore]
+    fn bench_structure_height_cache_hachage() {
+        use std::hash::BuildHasherDefault;
+        use std::time::Instant;
+        use crate::world::world::ChunkHasher;
+        type Key = (HeightmapKind, i32, i32);
+        let keys: Vec<Key> = (0..64)
+            .map(|i| {
+                (
+                    HeightmapKind::MotionBlocking,
+                    (i % 8) * 11 - 40,
+                    (i / 8) * 13 - 50,
+                )
+            })
+            .collect();
+        let old: HashMap<Key, i32> = keys.iter().enumerate().map(|(i, &k)| (k, i as i32)).collect();
+        let new: HashMap<Key, i32, BuildHasherDefault<ChunkHasher>> =
+            keys.iter().enumerate().map(|(i, &k)| (k, i as i32)).collect();
+        const N: usize = 200_000;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            for i in 0..N {
+                let v = old.get(&keys[i & 63]).copied();
+                std::hint::black_box(v);
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = Instant::now();
+            for i in 0..N {
+                let v = new.get(&keys[i & 63]).copied();
+                std::hint::black_box(v);
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "[bench structure height cache] {N} recherches : SipHash {best_old:.3} ms → ChunkHasher {best_new:.3} ms (×{:.2})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
     }
 }

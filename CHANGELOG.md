@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Moteur worldgen/structures : caches chauds des générateurs et structures à hachage rapide
+- **`world/gen/chunk_gen.rs`** : `structure_flags`, `fixed_biomes`,
+  `world_presets`, `gradient_randoms`, le cache des starts
+  (`structure_cache`) et celui des templates NBT (`templates`) passent de
+  SipHash par défaut à `ChunkHasher` (`BuildHasherDefault`) ; leurs clés
+  (dimension/graine, `(set, chunk)`, nom de règle/template) sont consultées à
+  chaque génération de chunk et de structure.
+- **`world/gen/mod.rs`** : cache thread-local `WORLDGEN` des générateurs
+  (`WorldGenKey` → `Rc<OverworldGenerator>`) en `ChunkHasher`.
+- **`world/gen/noise_chunk.rs`** : cache `PreliminarySurface`
+  (`(x, z)` quart → hauteur préliminaire) en `ChunkHasher`.
+- **`world/gen/structure/manager.rs`** : cache des hauteurs de structures
+  (`(HeightmapKind, x, z)`, consulté des centaines de fois par pièce pour les
+  mineshafts et décorations) en `ChunkHasher`.
+- **`world/gen/structure/mod.rs`**, **`world/gen/structure/jigsaw.rs`**,
+  **`world/gen/biome.rs`** : caches des rings de stronghold, pools/templates/
+  boîtes jigsaw et index des biomes par clé en `ChunkHasher`.
+- **Mesure reproductible** (`#[ignore]`) :
+  `bench_structure_height_cache_hachage` (200 000 recherches sur 64 clés) :
+  **SipHash 3,23 ms → ChunkHasher 0,89 ms (×3,65)**.
+- **Tests** : `village_start_expose_centre_et_villageois`,
+  `cell_cache_indexing_matches_java`,
+  `interpolator_corners_match_raw_router_bit_for_bit`,
+  `fixed_biome_source_matches_vanilla_overrides`, suites
+  `world::gen::structure::jigsaw::tests` (2 verts) et
+  `world::gen::tests_presets::` (4 verts).
+
 ### Moteur worldgen/météo : caches de colonnes de biomes, précipitations et hauteurs à hachage rapide
 - **`world/gen/chunk_gen.rs`** : la table partagée `biome_column_cache`
   (clé `(Dimension, graine, WorldPreset, source, quart_x, quart_z)`), relue
