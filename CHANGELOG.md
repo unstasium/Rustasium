@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Commandes : `/data entity` sur les mobs vivants
+- **`command/commands.rs`** : `data_entity_access` résout un sélecteur unique
+  (`EntityArgument.getEntity` : joueur ou mob vivant) ; `mob_data_nbt` expose
+  le NBT `Entity.saveWithoutId` d'un mob (réutilise `mob_entity_nbt`/
+  `new_mob_nbt` et complète `Fire`, `Air`, `PortalCooldown`, `Invulnerable`,
+  `NoGravity`, `ActiveEffects`). `/data get entity`, `/data merge|modify|remove
+  entity` et `/execute if data entity` fonctionnent sur les mobs ;
+  `apply_mob_data_nbt` (`EntityDataAccessor.setData`) relit les champs communs,
+  variantes/équipement/attributs/effets, position/rotation/motion, santé et
+  restaure l'UUID d'origine ; le NBT brut Java du mob est mis à jour pour
+  préserver les champs inconnus. Le joueur reste en lecture seule
+  (`commands.data.entity.invalid`).
+- **`/execute store … entity`** et **`/tellraw` `nbt` `entity`** acceptent
+  désormais les mobs (même sérialiseur).
+- **Tests** : `data_entity_mob_get_merge_modify_remove_et_joueur_refuse`
+  (lecture complète, `if data`, merge/modify/remove, source storage, refus
+  joueur, sélecteur multiple, tellraw nbt mob) ; suites `data_` (46 verts) et
+  `tellraw` (1 vert).
+
+
 ### Gameplay/audio : usure et sons d'enclume fidèles (`AnvilMenu.onTake` / `AnvilBlock.damage`)
 - **`container/anvil.rs`** : constantes/transitions Vanilla
   `ANVIL_DEGRADE_CHANCE` (0,12), `AnvilDamage` et `damage_anvil`

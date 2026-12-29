@@ -238,8 +238,9 @@
 // `selector` (noms verts, séparateur gris « , » ou `separator`), `score`
 // (`name`/`objective`, `*` = joueur cible, valeur vide si absent), `nbt`
 // (`block`/`entity`/`storage`, chemin `NbtPath`, `interpret`, `separator`).
-// Écarts : `nbt` `entity` ne résout que le joueur local (pas de NBT de mob
-// exposé) ; les `clickEvent`/`hoverEvent` sont conservés dans `TextSegment`
+// `nbt` `entity` résout le joueur local et les mobs vivants
+// (`mob_data_nbt` : `Entity.saveWithoutId`, même sérialiseur que `/data get
+// entity`) ; les `clickEvent`/`hoverEvent` sont conservés dans `TextSegment`
 // mais le chat n'affiche que texte/couleurs/styles.
 //
 // ── `/item` (ItemCommands) ──────────────────────────────────────────────────
@@ -365,11 +366,12 @@
 // de commande compris depuis `World.command_blocks`) et écriture via
 // `structure::block_entity_from_nbt` / `CommandBlockEntity.load`. Le coffre
 // double, sans NBT fidèle dans ce registre, reste en lecture seule.
-// `merge`/`remove`/`modify` sont portés pour `block` et `storage` ; `modify`
-// accepte `value <nbt>`, `from <block|entity|storage> … [sourcePath]` et
-// `string <block|entity|storage> … [sourcePath] [start [end]]` (sous-chaîne
-// Java en unités UTF-16). `entity` cible échoue comme Vanilla pour le joueur
-// (`EntityDataAccessor.setData` refuse `Player`). `NbtPath` porte clés
+// `merge`/`remove`/`modify` sont portés pour `block`, `entity` (mobs vivants :
+// `EntityDataAccessor.setData` → `Entity.load` puis restauration de l'UUID ;
+// un joueur échoue toujours avec `commands.data.entity.invalid`) et `storage` ;
+// `modify` accepte `value <nbt>`, `from <block|entity|storage> … [sourcePath]`
+// et `string <block|entity|storage> … [sourcePath] [start [end]]` (sous-chaîne
+// Java en unités UTF-16). `NbtPath` porte clés
 // simples/quotées, index `[n]` (négatifs compris), `[]`, `[{…}]`, `clé{…}`,
 // `{…}` racine et les motifs `NbtUtils.compareNbt` ; `modify` agit sur toutes
 // les cibles (`set`, `merge`, `append`/`prepend`/`insert` multi-cibles) et les
@@ -1927,11 +1929,12 @@ fn build() -> CommandDispatcher {
 
     // /data get|merge|remove|modify … (DataCommands).
     //
-    // `get` et les écritures couvrent `block|entity|storage` ; `entity`
-    // échoue avec `commands.data.entity.invalid`, comme Vanilla pour le
-    // joueur (`EntityDataAccessor.setData` refuse `Player`). `block` lit et
-    // recharge le block entity (`block_entity_to_nbt`/`block_entity_from_nbt`
-    // ou `CommandBlockEntity.load`) ; seul le coffre double reste en lecture
+    // `get`, `merge`, `remove` et `modify` couvrent `block|entity|storage` ;
+    // `entity` lit et réécrit les mobs vivants (`EntityDataAccessor.setData`
+    // -> `Entity.load` puis restauration de l'UUID), mais refuse toujours le
+    // joueur (`commands.data.entity.invalid`). `block` lit et recharge le
+    // block entity (`block_entity_to_nbt`/`block_entity_from_nbt` ou
+    // `CommandBlockEntity.load`) ; seul le coffre double reste en lecture
     // seule (pas de NBT fidèle) — écart documenté.
     {
         let n = d.literal(root, "data");
@@ -1980,7 +1983,7 @@ fn build() -> CommandDispatcher {
             let nbt = d.argument(target, "nbt", ArgumentType::GreedyString);
             match kind {
                 DataTargetKind::Block => d.executes(nbt, exec_data_merge_block),
-                DataTargetKind::Entity => d.executes(nbt, exec_data_entity_invalid),
+                DataTargetKind::Entity => d.executes(nbt, exec_data_merge_entity),
                 DataTargetKind::Storage => d.executes(nbt, exec_data_merge),
             }
         }
@@ -2003,7 +2006,7 @@ fn build() -> CommandDispatcher {
             let path = d.argument(target, "path", ArgumentType::NbtPath);
             match kind {
                 DataTargetKind::Block => d.executes(path, exec_data_remove_block),
-                DataTargetKind::Entity => d.executes(path, exec_data_entity_invalid),
+                DataTargetKind::Entity => d.executes(path, exec_data_remove_entity),
                 DataTargetKind::Storage => d.executes(path, exec_data_remove),
             }
         }
@@ -5658,13 +5661,7 @@ fn data_access_as(
         }
         DataTargetKind::Entity => {
             let raw = arg_entity(ctx, name).unwrap_or_default();
-            if !is_self(app, ctx, &raw) {
-                return Err(simple(msg(
-                    "argument.entity.notfound.player",
-                    "No player was found",
-                )));
-            }
-            Ok((DataView::Entity(app.player_name.clone()), player_nbt(app)))
+            data_entity_access(app, ctx, &raw)
         }
         DataTargetKind::Storage => {
             let id = arg_str(ctx, name).unwrap_or_default();
@@ -5676,6 +5673,272 @@ fn data_access_as(
             Ok((DataView::Storage(id), tag))
         }
     }
+}
+
+/// UUID stable pour le NBT d'un mob natif (sans UUID Java) : dérivé de `uid`,
+/// d'`entity_id` et de l'espèce, afin que `/data get entity` reste stable
+/// entre deux lectures (seul le NBT Java persisté porte un vrai `UUID`).
+fn mob_data_uuid(mob: &Mob) -> [i32; 4] {
+    mob.java_uuid.unwrap_or([
+        0x4d43_5253, // "MCRS"
+        mob.uid as i32,
+        mob.entity_id,
+        mob.kind as i32,
+    ])
+}
+
+/// NBT `Entity.saveWithoutId` d'un mob vivant, pour `/data entity` et
+/// `nbt` des composants (`NbtPredicate.getEntityTagToCompare`). Réutilise le
+/// sérialiseur d'export Java (`mob_entity_nbt`) et complète les clés communes
+/// qu'il n'écrit pas encore : `Fire`, `Air`, `PortalCooldown`, `Invulnerable`
+/// (faux si absent), `NoGravity` et `ActiveEffects` issus de l'état runtime.
+fn mob_data_nbt(app: &App, index: usize) -> Option<NbtTag> {
+    let mob = app.mobs.get(index)?;
+    let uuid = mob_data_uuid(mob);
+    let raw = mob
+        .java_uuid
+        .and_then(|u| app.java_entity_raw.get(&u));
+    let mut tag = match raw {
+        Some(raw) => crate::world::java_entity::mob_entity_nbt(Some(raw), uuid, mob),
+        None => crate::world::java_entity::new_mob_nbt(uuid, mob),
+    };
+    tag.set(
+        "Fire",
+        NbtTag::Short(mob.fire_ticks.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+    );
+    // Écart documenté : la réserve d'air des mobs n'est pas simulée par le
+    // moteur ; `Entity.airSupply` par défaut vaut 300.
+    tag.set("Air", NbtTag::Short(crate::entity::breath::MAX_AIR_SUPPLY as i16));
+    tag.set("PortalCooldown", NbtTag::Int(0));
+    if tag.get("Invulnerable").is_none() {
+        tag.set("Invulnerable", NbtTag::Byte(0));
+    }
+    if mob.no_gravity {
+        tag.set("NoGravity", NbtTag::Byte(1));
+    } else {
+        tag.remove("NoGravity");
+    }
+    if mob.effects.iter().next().is_some() {
+        tag.set("ActiveEffects", mob.effects.to_nbt());
+    } else {
+        tag.remove("ActiveEffects");
+    }
+    Some(tag)
+}
+
+/// `Entity.getDisplayName().getString()` pour un mob (nom personnalisé sinon
+/// description localisée de l'espèce).
+fn mob_display_name(mob: &Mob) -> String {
+    mob.custom_name
+        .clone()
+        .unwrap_or_else(|| mob.kind.display_name())
+}
+
+/// Accès `/data get|source entity <cible>` : joueur local (lecture seule) ou
+/// mob vivant (résolu par `EntityArgument.getEntity`, donc sélecteur unique
+/// obligatoire). Les bateaux/wagonnets ne sont pas portés par
+/// `EntityDataAccessor` ici (`commands.data.entity.invalid`).
+fn data_entity_access(
+    app: &App,
+    ctx: &Context,
+    raw: &str,
+) -> Result<(DataView, NbtTag), CommandSyntaxException> {
+    let entity = super::dispatcher::resolve_command_entity(app, ctx, raw)?;
+    match entity {
+        super::dispatcher::CommandEntity::Player => {
+            Ok((DataView::Entity(app.player_name.clone()), player_nbt(app)))
+        }
+        super::dispatcher::CommandEntity::Mob(index) => {
+            let Some(mob) = app.mobs.get(index) else {
+                return Err(simple(msg(
+                    "argument.entity.notfound.entity",
+                    "No entity was found",
+                )));
+            };
+            let tag = mob_data_nbt(app, index).ok_or_else(|| {
+                simple(msg("argument.entity.notfound.entity", "No entity was found"))
+            })?;
+            Ok((DataView::Entity(mob_display_name(mob)), tag))
+        }
+        super::dispatcher::CommandEntity::Boat(_)
+        | super::dispatcher::CommandEntity::Minecart(_) => Err(simple(msg(
+            "commands.data.entity.invalid",
+            "Unable to modify player data",
+        ))),
+    }
+}
+
+fn mob_data_int(tag: &NbtTag) -> Option<i64> {
+    nbt_numeric_i64(tag)
+}
+
+fn mob_data_bool(tag: &NbtTag) -> Option<bool> {
+    match tag {
+        NbtTag::Byte(v) => Some(*v != 0),
+        NbtTag::Short(v) => Some(*v != 0),
+        NbtTag::Int(v) => Some(*v != 0),
+        NbtTag::Long(v) => Some(*v != 0),
+        _ => None,
+    }
+}
+
+/// `EntityDataAccessor.setData` sur un mob : `Entity.load` (relecture complète
+/// des champs communs, variantes, équipement, attributs et effets) puis
+/// `setUUID` restaure l'UUID d'origine. Les champs `Pos`/`Motion`/`Rotation`
+/// suivent la convention NBT Vanilla (`Y` monde = `Y` moteur − 64, yaw Java =
+/// yaw moteur − 90°).
+fn apply_mob_data_nbt(root: &NbtTag, mob: &mut Mob) {
+    use crate::entity::attributes::AttributeMap;
+    use crate::entity::effect::ActiveEffects;
+    // Champs communs à valeur par défaut quand la clé est absente
+    // (`Entity.readAdditionalSaveData`/`LivingEntity.readAdditionalSaveData`).
+    mob.set_custom_name(
+        root.get("CustomName")
+            .and_then(|t| t.as_str())
+            .map(crate::minecraft_data::component_plain_text),
+    );
+    mob.custom_name_visible = root
+        .get("CustomNameVisible")
+        .and_then(mob_data_bool)
+        .unwrap_or(false);
+    mob.silent = root.get("Silent").and_then(mob_data_bool).unwrap_or(false);
+    mob.left_handed = root
+        .get("LeftHanded")
+        .and_then(mob_data_bool)
+        .unwrap_or(false);
+    mob.no_ai = root.get("NoAI").and_then(mob_data_bool).unwrap_or(false);
+    mob.glowing = root.get("Glowing").and_then(mob_data_bool).unwrap_or(false);
+    mob.invulnerable = root
+        .get("Invulnerable")
+        .and_then(mob_data_bool)
+        .unwrap_or(false);
+    mob.no_gravity = root
+        .get("NoGravity")
+        .and_then(mob_data_bool)
+        .unwrap_or(false);
+    mob.on_ground = root.get("OnGround").and_then(mob_data_bool).unwrap_or(false);
+    mob.fire_ticks = root
+        .get("Fire")
+        .and_then(mob_data_int)
+        .unwrap_or(0)
+        .clamp(0, i32::MAX as i64) as i32;
+    if let Some(distance) = root.get("FallDistance").and_then(nbt_number) {
+        mob.fall_distance = (distance as f32).max(0.0);
+    }
+    mob.ticks_frozen = root
+        .get("TicksFrozen")
+        .and_then(mob_data_int)
+        .unwrap_or(0)
+        .clamp(0, crate::entity::breath::TICKS_REQUIRED_TO_FREEZE as i64)
+        as i32;
+    // `AttributeMap.load` remplace la carte ; `apply_variant_nbt` recharge
+    // les attributs filtrés depuis la liste `Attributes`.
+    mob.attributes = AttributeMap::new();
+    mob.effects = root
+        .get("ActiveEffects")
+        .map(ActiveEffects::from_nbt)
+        .unwrap_or_default();
+    crate::world::java_entity::apply_variant_nbt(root, mob);
+    // Position (`Pos` en coordonnées Vanilla : Y moteur = Y Java + 64).
+    if let Some(list) = root.get("Pos").and_then(|t| t.as_list()) {
+        if list.len() >= 3 {
+            if let (Some(x), Some(y), Some(z)) = (
+                list.get(0).and_then(nbt_number),
+                list.get(1).and_then(nbt_number),
+                list.get(2).and_then(nbt_number),
+            ) {
+                let p = Vector3::new(x as f32, y as f32 + 64.0, z as f32);
+                mob.position = p;
+                mob.prev_position = p;
+            }
+        }
+    }
+    if let Some(list) = root.get("Motion").and_then(|t| t.as_list()) {
+        if list.len() >= 3 {
+            if let (Some(x), Some(y), Some(z)) = (
+                list.get(0).and_then(nbt_number),
+                list.get(1).and_then(nbt_number),
+                list.get(2).and_then(nbt_number),
+            ) {
+                mob.velocity = Vector3::new(x as f32, y as f32, z as f32);
+            }
+        }
+    }
+    if let Some(list) = root.get("Rotation").and_then(|t| t.as_list()) {
+        if list.len() >= 2 {
+            if let (Some(java_yaw), Some(pitch)) = (
+                list.get(0).and_then(nbt_number),
+                list.get(1).and_then(nbt_number),
+            ) {
+                let yaw =
+                    crate::world::java_entity::java_yaw_to_engine(java_yaw as f32);
+                mob.yaw = yaw;
+                mob.prev_yaw = yaw;
+                mob.head_yaw = yaw;
+                mob.prev_head_yaw = yaw;
+                mob.head_pitch = pitch as f32;
+                mob.prev_head_pitch = pitch as f32;
+            }
+        }
+    }
+    if let Some(health) = root.get("Health").and_then(nbt_number) {
+        let max = mob.max_health();
+        mob.health = (health as f32).clamp(0.0, max);
+    }
+}
+
+/// `EntityDataAccessor.setData` : refuse le joueur (`commands.data.entity.invalid`)
+/// et réécrit un mob vivant (y compris son NBT brut Java pour préserver les
+/// champs inconnus d'un monde importé).
+fn write_entity_nbt(
+    app: &mut App,
+    ctx: &Context,
+    raw: &str,
+    root: &NbtTag,
+) -> Result<String, CommandSyntaxException> {
+    let entity = super::dispatcher::resolve_command_entity(app, ctx, raw)?;
+    match entity {
+        super::dispatcher::CommandEntity::Player
+        | super::dispatcher::CommandEntity::Boat(_)
+        | super::dispatcher::CommandEntity::Minecart(_) => Err(simple(msg(
+            "commands.data.entity.invalid",
+            "Unable to modify player data",
+        ))),
+        super::dispatcher::CommandEntity::Mob(index) => {
+            let Some(mob) = app.mobs.get_mut(index) else {
+                return Err(simple(msg(
+                    "argument.entity.notfound.entity",
+                    "No entity was found",
+                )));
+            };
+            // `setUUID` restaure l'UUID d'origine après `Entity.load`.
+            let mut normalized = root.clone();
+            if let Some(uuid) = mob.java_uuid {
+                normalized.set("UUID", NbtTag::IntArray(uuid.to_vec()));
+            }
+            normalized.set("id", NbtTag::String(mob.kind.name().to_string()));
+            apply_mob_data_nbt(&normalized, mob);
+            let display = mob_display_name(mob);
+            let uuid = mob.java_uuid;
+            if let Some(uuid) = uuid {
+                if app.java_entity_raw.contains_key(&uuid) {
+                    app.java_entity_raw.insert(uuid, normalized);
+                }
+            }
+            Ok(display)
+        }
+    }
+}
+
+fn data_modified_entity_message(ctx: &mut Context, name: &str) {
+    success(
+        ctx,
+        fmt_msg(
+            "commands.data.entity.modified",
+            "Modified entity data of %s",
+            &[name.to_string()],
+        ),
+    );
 }
 
 fn data_print_message(view: &DataView, tag: &NbtTag) -> String {
@@ -6932,6 +7195,47 @@ fn exec_data_remove_block(
     Ok(removed)
 }
 
+/// `/data merge entity <target> <nbt>` : fusion dans le NBT complet du mob puis
+/// `EntityDataAccessor.setData`.
+fn exec_data_merge_entity(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let target = arg_entity(ctx, "target").unwrap_or_default();
+    let (_, root) = data_entity_access(app, ctx, &target)?;
+    let source = parse_snbt_compound(&arg_str(ctx, "nbt").unwrap_or_default())?;
+    let mut merged = root.clone();
+    if !nbt_merge_compound(&mut merged, &source) || merged == root {
+        return Err(simple(msg(
+            "commands.data.merge.failed",
+            "Nothing changed. The specified properties already have these values",
+        )));
+    }
+    let name = write_entity_nbt(app, ctx, &target, &merged)?;
+    data_modified_entity_message(ctx, &name);
+    Ok(1)
+}
+
+/// `/data remove entity <target> <path>`.
+fn exec_data_remove_entity(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let target = arg_entity(ctx, "target").unwrap_or_default();
+    let (_, mut root) = data_entity_access(app, ctx, &target)?;
+    let path = parse_nbt_path(&arg_str(ctx, "path").unwrap_or_default())?;
+    let removed = nbt_remove_path(&mut root, &path);
+    if removed == 0 {
+        return Err(simple(msg(
+            "commands.data.merge.failed",
+            "Nothing changed. The specified properties already have these values",
+        )));
+    }
+    let name = write_entity_nbt(app, ctx, &target, &root)?;
+    data_modified_entity_message(ctx, &name);
+    Ok(removed)
+}
+
 /// `EntityDataAccessor.setData` : toute écriture sur un joueur est refusée.
 fn exec_data_entity_invalid(_app: &mut App, _ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
     Err(simple(msg(
@@ -7049,7 +7353,18 @@ fn data_modify_values(
         return Err(simple("Invalid data target"));
     };
     if kind == DataTargetKind::Entity {
-        return exec_data_entity_invalid_dummy();
+        let target = arg_entity(ctx, "target").unwrap_or_default();
+        let (_, mut root) = data_entity_access(app, ctx, &target)?;
+        let changed = apply_data_modify(&mut root, path, values, op)?;
+        if changed == 0 {
+            return Err(simple(msg(
+                "commands.data.merge.failed",
+                "Nothing changed. The specified properties already have these values",
+            )));
+        }
+        let name = write_entity_nbt(app, ctx, &target, &root)?;
+        data_modified_entity_message(ctx, &name);
+        return Ok(changed);
     }
     if kind == DataTargetKind::Block {
         let (view, mut root) = block_data_access(app, ctx, "targetPos")?;
@@ -7224,12 +7539,11 @@ pub(super) fn store_nbt_value(
             write_block_nbt(app, p, &root)?;
             Ok(())
         }
-        DataTargetRef::Entity(_) => {
-            // `EntityDataAccessor.setData` refuse `Player`.
-            Err(simple(msg(
-                "commands.data.entity.invalid",
-                "Unable to modify player data",
-            )))
+        DataTargetRef::Entity(raw) => {
+            let (_, mut root) = data_entity_access(app, ctx, raw)?;
+            apply_data_modify(&mut root, &segments, &[value.clone()], DataModifyOp::Set)?;
+            let _ = write_entity_nbt(app, ctx, raw, &root)?;
+            Ok(())
         }
         DataTargetRef::Storage(id) => {
             let mut root = data_storage_get(id);
@@ -7259,10 +7573,10 @@ pub fn nbt_condition_count(
             }
         }
         DataTargetRef::Entity(raw) => {
-            if !is_self(app, ctx, raw) {
+            let Ok((_, tag)) = data_entity_access(app, ctx, raw) else {
                 return Some(0);
-            }
-            (player_nbt(app), DataView::Entity(app.player_name.clone()))
+            };
+            (tag, DataView::Entity(raw.clone()))
         }
         DataTargetRef::Storage(id) => {
             let tag = data_storage()
@@ -13744,8 +14058,15 @@ fn resolve_nbt_json_parts(
         let entities = super::dispatcher::select_entities(app, source, source_pos, raw)
             .unwrap_or_default();
         for entity in entities {
-            if matches!(entity, super::dispatcher::CommandEntity::Player) {
-                roots.push(player_nbt(app));
+            match entity {
+                super::dispatcher::CommandEntity::Player => roots.push(player_nbt(app)),
+                super::dispatcher::CommandEntity::Mob(index) => {
+                    if let Some(tag) = mob_data_nbt(app, index) {
+                        roots.push(tag);
+                    }
+                }
+                super::dispatcher::CommandEntity::Boat(_)
+                | super::dispatcher::CommandEntity::Minecart(_) => {}
             }
         }
     } else if let Some(raw) = obj.get("block").and_then(Value::as_str) {
@@ -19336,6 +19657,107 @@ mod tests {
         // Sans renderer (tests), aucune particule visible (message Vanilla).
         let lines = run_command(&mut app, "/particle minecraft:flame 0 0 0 0 0 0 1");
         assert_eq!(text(&lines), "The particle was not visible for anybody");
+    }
+
+    /// `/data entity` sur un mob vivant : lecture du NBT `saveWithoutId`
+    /// (mob ajouté par `/summon`), `if data`, `merge`/`modify`/`remove`
+    /// (`EntityDataAccessor.setData`), refus du joueur conservé.
+    #[test]
+    fn data_entity_mob_get_merge_modify_remove_et_joueur_refuse() {
+        let mut app = test_app();
+        let lines = run_command(
+            &mut app,
+            "/summon minecraft:zombie 10 100 8.5 {CustomName:'{\"text\":\"Zed\"}',Health:12.0f}",
+        );
+        assert!(text(&lines).contains("Summoned new Zombie"), "{}", text(&lines));
+        assert_eq!(app.mobs.len(), 1);
+
+        // Lecture complète : toutes les clés communes d'`Entity.saveWithoutId`.
+        let lines = run_command(&mut app, "/data get entity @e[type=zombie,limit=1]");
+        let out = text(&lines);
+        assert!(
+            out.contains("Zed has the following entity data:")
+                && out.contains("id: \"minecraft:zombie\"")
+                && out.contains("Health: 12.0f")
+                && out.contains("Pos: [10.5d, 36.0d, 8.5d]")
+                && out.contains("Fire: 0s")
+                && out.contains("Air: 300s")
+                && out.contains("Invulnerable: 0b")
+                && out.contains("UUID: [I;"),
+            "{out}"
+        );
+
+        let lines = run_command(&mut app, "/data get entity @e[type=zombie,limit=1] Health");
+        assert_eq!(
+            text(&lines),
+            "Zed has the following entity data: 12.0f"
+        );
+        let lines = run_command(&mut app, "/execute if data entity @e[type=zombie,limit=1] Health");
+        assert_eq!(text(&lines), "Test passed, count: 1");
+        let lines = run_command(&mut app, "/execute if data entity @e[type=zombie,limit=1] Absent");
+        assert_eq!(text(&lines), "Test failed");
+
+        // `merge` : nom, NoAI, santé, position Vanilla (Y 36 -> moteur 100).
+        let lines = run_command(
+            &mut app,
+            "/data merge entity @e[type=zombie,limit=1] {NoAI:1b,Health:7.5f,CustomName:'{\"text\":\"Bob\"}'}",
+        );
+        assert_eq!(text(&lines), "Modified entity data of Bob");
+        assert_eq!(app.mobs[0].custom_name.as_deref(), Some("Bob"));
+        assert!(app.mobs[0].no_ai);
+        assert_eq!(app.mobs[0].health, 7.5);
+        assert_eq!(app.mobs[0].position.y, 100.0);
+
+        // `modify` : chemin imbriqué (Pos[1]) et valeur numérique.
+        let lines = run_command(
+            &mut app,
+            "/data modify entity @e[type=zombie,limit=1] Pos[1] set value 50.0d",
+        );
+        assert_eq!(text(&lines), "Modified entity data of Bob");
+        assert_eq!(app.mobs[0].position.y, 114.0);
+        assert_eq!(app.mobs[0].prev_position.y, 114.0);
+
+        // `modify` depuis une source storage et `remove`.
+        run_command(&mut app, "/data merge storage test:src {NoAI:0b}");
+        let lines = run_command(
+            &mut app,
+            "/data modify entity @e[type=zombie,limit=1] NoAI set from storage test:src NoAI",
+        );
+        assert_eq!(text(&lines), "Modified entity data of Bob");
+        assert!(!app.mobs[0].no_ai);
+        let lines = run_command(
+            &mut app,
+            "/data remove entity @e[type=zombie,limit=1] CustomName",
+        );
+        assert_eq!(text(&lines), "Modified entity data of Zombie");
+        assert!(app.mobs[0].custom_name.is_none());
+
+        // Le joueur reste en lecture seule (`EntityDataAccessor.setData`).
+        let lines = run_command(&mut app, "/data merge entity @s {Health:1.0f}");
+        assert_eq!(text(&lines), "Unable to modify player data");
+        let lines = run_command(&mut app, "/data modify entity @s Health set value 1.0f");
+        assert_eq!(text(&lines), "Unable to modify player data");
+
+        // Sélecteur multiple : `EntityArgument.getEntity` exige une entité.
+        run_command(&mut app, "/summon minecraft:zombie 12 100 8.5");
+        let lines = run_command(&mut app, "/data get entity @e[type=zombie]");
+        assert!(
+            text(&lines).contains("Only one entity is allowed"),
+            "{}",
+            text(&lines)
+        );
+
+        // `/tellraw` `nbt` `entity` lit désormais le NBT d'un mob.
+        let lines = run_command(
+            &mut app,
+            "/data merge entity @e[type=zombie,limit=1] {CustomName:'{\"text\":\"Bob\"}'}",
+        );
+        assert_eq!(text(&lines), "Modified entity data of Bob");
+        let lines = run_command(
+            &mut app,
+            "/tellraw @s {\"nbt\":\"CustomName\",\"entity\":\"@e[type=zombie,limit=1]\"}",
+        );
+        assert!(text(&lines).contains("Bob"), "{:?}", text(&lines));
     }
 
     // ── /data ────────────────────────────────────────────────────────────────
