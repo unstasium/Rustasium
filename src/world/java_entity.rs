@@ -910,10 +910,12 @@ pub fn minecart_entity_nbt(
         let data = cart.command_block.clone().unwrap_or_default();
         crate::world::command_block::write_base_command_nbt(&mut nbt, &data);
     } else {
+        // `CustomName` est un champ commun d'`Entity` (`Entity.saveWithoutId`),
+        // pas une donnée de `BaseCommandBlock` : il est conservé sur tous les
+        // wagonnets.
         for key in [
             "Command",
             "SuccessCount",
-            "CustomName",
             "TrackOutput",
             "LastOutput",
             "UpdateLastExecution",

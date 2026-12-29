@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Correctif import Java : `CustomName` des wagonnets préservé
+- **`world/java_entity.rs`** : `minecart_entity_nbt` ne supprime plus
+  `CustomName` sur les wagonnets non-`CommandBlock` : `CustomName` est un champ
+  commun d'`Entity` (`Entity.saveWithoutId`), pas une donnée de
+  `BaseCommandBlock` ; seules les clés propres au bloc de commande
+  (`Command`, `SuccessCount`, `TrackOutput`, `LastOutput`,
+  `UpdateLastExecution`, `LastExecution`) sont retirées.
+- **Tests** : `vehicule_importe_preserve_sans_retrait` repasse (le test
+  `replace_states_from_slice_equivaut_a_from_states`, flaky en parrallèle,
+  repasse seul).
+
 ### Commandes : `/raid`, `/save-all` / `/save-off` / `/save-on`, `/teammsg`
 - **`world/raid.rs`** :
   - `RaidManager::nearby_raid` / `nearby_raid_mut` : `Raids.getNearbyRaid`
