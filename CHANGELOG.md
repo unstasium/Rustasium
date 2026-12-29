@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Moteur teintes : cache des colonnes natives à hachage rapide et surcharges vides
+- **`world/mesher/biome_color.rs`** : le cache global des colonnes natives
+  (`seed, wx, wz, y, radius`) passe de SipHash par défaut à `ChunkHasher`
+  (`NativeColumnMap`) ; il est relu pour chaque section maillée (24 × 256
+  colonnes par chunk chargé).
+- **`world/chunk.rs`** : `biome_override_local` retourne immédiatement `None`
+  quand le chunk n'a aucune surcharge `/fillbiome` (cas courant), sans hacher
+  une table vide.
+- **Mesure reproductible** (`#[ignore]`) : `bench_native_column_cache_hachage`
+  (2 000 clés puis 200 000 recherches) : **SipHash 5,37 ms → ChunkHasher
+  1,87 ms (×2,87)**.
+- **Tests** : suite `world::mesher::biome_color::tests` (12 verts, 2 mesures
+  ignorées) et `world::chunk::tests` (14 verts, 1 mesure ignorée).
+
 ### Moteur mesher : cache thread-local des couches d'atlas
 - **`world/mesher/greedy.rs`** : `register_atlas_layer` remplace son cache
   « dernière entrée » par un cache thread-local direct-mapped de 64 entrées

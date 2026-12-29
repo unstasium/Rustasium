@@ -729,7 +729,9 @@ impl Chunk {
     /// `0..4`, `qy` dans `0..96`).
     #[inline]
     pub fn biome_override_local(&self, qx: usize, qy: usize, qz: usize) -> Option<BiomeId> {
-        if qx >= 4 || qz >= 4 || qy >= CHUNK_SIZE_Y / 4 {
+        // Cas courant (aucun `/fillbiome` sur ce chunk) : éviter le hachage
+        // d'une table vide à chaque interrogation de biome.
+        if self.biome_overrides.is_empty() || qx >= 4 || qz >= 4 || qy >= CHUNK_SIZE_Y / 4 {
             return None;
         }
         self.biome_overrides

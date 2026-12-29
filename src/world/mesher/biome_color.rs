@@ -88,9 +88,18 @@ pub fn set_biome_blend_radius(radius: i32) {
 /// premier meshing plusieurs dizaines de secondes.
 type NativeColumnKey = (i64, i32, i32, i32, i32);
 
-fn native_column_cache() -> &'static Mutex<HashMap<NativeColumnKey, ColumnTint>> {
-    static CACHE: OnceLock<Mutex<HashMap<NativeColumnKey, ColumnTint>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Table du cache de colonnes natives à hachage rapide (`ChunkHasher`) : la
+/// clé entière `(graine, x, z, y, rayon)` est relue pour chaque section
+/// maillée (24 fois par chunk, 256 colonnes), soit 6 144 recherches par chunk.
+type NativeColumnMap = HashMap<
+    NativeColumnKey,
+    ColumnTint,
+    std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>,
+>;
+
+fn native_column_cache() -> &'static Mutex<NativeColumnMap> {
+    static CACHE: OnceLock<Mutex<NativeColumnMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(NativeColumnMap::default()))
 }
 const NATIVE_COLUMN_CACHE_MAX: usize = 131_072;
 use std::collections::HashMap;
@@ -1090,4 +1099,57 @@ mod tests {
             .map(|s| s.to_vec())
             .unwrap_or_default()
     }
+    /// Mesure reproductible (ignorée) : 2 000 clés de colonnes natives (graine,
+    /// x, z, y, rayon) puis 200 000 recherches `get` : SipHash par défaut contre
+    /// `ChunkHasher` (`NativeColumnMap`).
+    #[test]
+    #[ignore = "benchmark long"]
+    fn bench_native_column_cache_hachage() {
+        let keys: Vec<NativeColumnKey> = (0..2000i32)
+            .map(|i| (42i64, i * 16, -(i % 37) * 16, 64 + (i % 80), 2 + (i % 3)))
+            .collect();
+        let tint = ColumnTint {
+            grass: Some([0.3, 0.7, 0.2]),
+            foliage: Some([0.2, 0.6, 0.1]),
+            water: [0.1, 0.3, 0.8],
+            biome: "minecraft:plains",
+        };
+        let iterations = 200_000usize;
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        for _ in 0..3 {
+            let mut slow: HashMap<NativeColumnKey, ColumnTint> = HashMap::new();
+            for k in &keys {
+                slow.insert(*k, tint);
+            }
+            let t = std::time::Instant::now();
+            let mut acc = 0.0f32;
+            for i in 0..iterations {
+                let v = slow.get(&keys[i % keys.len()]).expect("clé");
+                acc += v.water[0];
+            }
+            std::hint::black_box(acc);
+            best_slow = best_slow.min(t.elapsed().as_secs_f64());
+
+            let mut fast: NativeColumnMap = NativeColumnMap::default();
+            for k in &keys {
+                fast.insert(*k, tint);
+            }
+            let t = std::time::Instant::now();
+            let mut acc = 0.0f32;
+            for i in 0..iterations {
+                let v = fast.get(&keys[i % keys.len()]).expect("clé");
+                acc += v.water[0];
+            }
+            std::hint::black_box(acc);
+            best_fast = best_fast.min(t.elapsed().as_secs_f64());
+        }
+        println!(
+            "[bench native column cache] {iterations} recherches : SipHash {:.2} ms → ChunkHasher {:.2} ms (×{:.2})",
+            best_slow * 1000.0,
+            best_fast * 1000.0,
+            best_slow / best_fast.max(1e-9)
+        );
+    }
 }
+
