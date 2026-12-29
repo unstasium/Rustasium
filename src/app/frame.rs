@@ -5063,7 +5063,7 @@ fn player_preview_equipment(
     inv: &crate::inventory::Inventory,
 ) -> crate::render::entity::EntityEquipment {
     use crate::render::entity::equipment::{
-        ArmorMaterial, ArmorPiece, ArmorSlot, EntityEquipment, HeldItem,
+        ArmorPiece, ArmorSlot, EntityEquipment, HeldItem,
     };
 
     let mut equipment = EntityEquipment::default();
@@ -5075,24 +5075,8 @@ fn player_preview_equipment(
         let Some(info) = crate::inventory::armor_info(stack) else {
             continue;
         };
-        let Some(name) = crate::minecraft_data::item_name_by_id(stack.id as u32) else {
-            continue;
-        };
-        let material = if name.starts_with("leather") {
-            ArmorMaterial::Leather
-        } else if name.starts_with("chainmail") {
-            ArmorMaterial::Chainmail
-        } else if name.starts_with("iron") {
-            ArmorMaterial::Iron
-        } else if name.starts_with("golden") || name.starts_with("gold") {
-            ArmorMaterial::Gold
-        } else if name.starts_with("diamond") {
-            ArmorMaterial::Diamond
-        } else if name.starts_with("netherite") {
-            ArmorMaterial::Netherite
-        } else if name.starts_with("turtle") {
-            ArmorMaterial::Turtle
-        } else {
+        let meta = inv.meta(crate::inventory::Inventory::armor_slot(index));
+        let Some(armor) = ArmorPiece::from_stack_with_meta(stack, meta) else {
             continue;
         };
         let slot = match info.slot {
@@ -5101,10 +5085,6 @@ fn player_preview_equipment(
             2 => ArmorSlot::Chestplate,
             _ => ArmorSlot::Helmet,
         };
-        let meta = inv.meta(crate::inventory::Inventory::armor_slot(index));
-        let foil = crate::render::entity::glint::is_foil(Some(name), meta);
-        let mut armor = ArmorPiece::new(material, slot).with_foil(foil);
-        armor.color = meta.and_then(|meta| meta.display_color);
         let piece = Some(armor);
         match slot {
             ArmorSlot::Boots => equipment.boots = piece,

@@ -8,7 +8,16 @@
 //   - `ItemInHandLayer` : l'item est attaché au pivot du bras (`right_arm` /
 //     `left_arm`), orienté dans l'espace du modèle puis du monde ;
 //   - `HorseArmorLayer`, `LlamaDecorLayer`, `SheepFurLayer` : couches de
-//     variantes, exposées par `variants.rs`.
+//     variantes, exposées par `variants.rs` ;
+//   - `HumanoidArmorLayer.renderTrim` : ornementation `Trim` de `ItemMeta`
+//     (16 motifs, 10 palettes `TrimMaterials`, suffixes `*_darker` sur les
+//     armures du même matériau) rendue en couche supplémentaire sur la même
+//     géométrie que la pièce (`ArmorTrimSpec::texture_path`). La texture est
+//     composée par `texture.rs` (`PalettedPermutations`) depuis le masque du
+//     motif et la palette `color_palettes`. Écart documenté : les armatures
+//     (armor stands) ne conservent pas `ItemMeta` par pièce dans leur état
+//     d'équipement, donc seules les entités et l'aperçu joueur affichent
+//     l'ornementation.
 //
 // Les fonctions de ce module sont **pures** (pas de GPU) : elles produisent
 // des sommets monde et les clés de texture que l'app devra lier. L'interface
@@ -180,6 +189,138 @@ impl ArmorMaterial {
     }
 }
 
+/// Matériau d'ornementation d'armure (`TrimMaterials`, 1.20.1) : les 10
+/// entrées Vanilla et leur palette `trims/color_palettes/<asset>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrimMaterial {
+    Quartz,
+    Iron,
+    Netherite,
+    Redstone,
+    Copper,
+    Gold,
+    Emerald,
+    Diamond,
+    Lapis,
+    Amethyst,
+}
+
+impl TrimMaterial {
+    pub const ALL: [TrimMaterial; 10] = [
+        TrimMaterial::Quartz,
+        TrimMaterial::Iron,
+        TrimMaterial::Netherite,
+        TrimMaterial::Redstone,
+        TrimMaterial::Copper,
+        TrimMaterial::Gold,
+        TrimMaterial::Emerald,
+        TrimMaterial::Diamond,
+        TrimMaterial::Lapis,
+        TrimMaterial::Amethyst,
+    ];
+
+    /// `TrimMaterial.asset_name` (`minecraft:` toléré dans le NBT).
+    pub fn from_id(id: &str) -> Option<Self> {
+        let id = id.strip_prefix("minecraft:").unwrap_or(id);
+        Some(match id {
+            "quartz" => TrimMaterial::Quartz,
+            "iron" => TrimMaterial::Iron,
+            "netherite" => TrimMaterial::Netherite,
+            "redstone" => TrimMaterial::Redstone,
+            "copper" => TrimMaterial::Copper,
+            "gold" => TrimMaterial::Gold,
+            "emerald" => TrimMaterial::Emerald,
+            "diamond" => TrimMaterial::Diamond,
+            "lapis" => TrimMaterial::Lapis,
+            "amethyst" => TrimMaterial::Amethyst,
+            _ => return None,
+        })
+    }
+
+    pub const fn asset_name(self) -> &'static str {
+        match self {
+            TrimMaterial::Quartz => "quartz",
+            TrimMaterial::Iron => "iron",
+            TrimMaterial::Netherite => "netherite",
+            TrimMaterial::Redstone => "redstone",
+            TrimMaterial::Copper => "copper",
+            TrimMaterial::Gold => "gold",
+            TrimMaterial::Emerald => "emerald",
+            TrimMaterial::Diamond => "diamond",
+            TrimMaterial::Lapis => "lapis",
+            TrimMaterial::Amethyst => "amethyst",
+        }
+    }
+
+    /// `ArmorTrim.getColorPaletteSuffix` : `overrideArmorMaterials` de
+    /// `TrimMaterials` (fer sur armure en fer → `iron_darker`, etc.).
+    pub const fn color_palette_suffix(self, armor: ArmorMaterial) -> &'static str {
+        match (self, armor) {
+            (TrimMaterial::Iron, ArmorMaterial::Iron) => "iron_darker",
+            (TrimMaterial::Netherite, ArmorMaterial::Netherite) => "netherite_darker",
+            (TrimMaterial::Gold, ArmorMaterial::Gold) => "gold_darker",
+            (TrimMaterial::Diamond, ArmorMaterial::Diamond) => "diamond_darker",
+            _ => self.asset_name(),
+        }
+    }
+
+    /// Chemin de la palette cible sous `assets/minecraft/textures/`.
+    pub fn palette_path(self) -> String {
+        format!(
+            "minecraft/textures/trims/color_palettes/{}.png",
+            self.asset_name()
+        )
+    }
+}
+
+/// Chemins d'assets des 16 motifs (`TrimPatterns`, 1.20.1).
+pub const TRIM_PATTERN_ASSETS: [&str; 16] = [
+    "sentry", "dune", "coast", "wild", "ward", "eye", "vex", "tide", "snout", "rib",
+    "spire", "wayfinder", "shaper", "silence", "raiser", "host",
+];
+
+/// Ornementation résolue d'une pièce d'armure (motif + matériau de palette).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ArmorTrimSpec {
+    /// Nom court du motif (`coast`, `sentry`…), présent dans
+    /// [`TRIM_PATTERN_ASSETS`].
+    pub pattern: &'static str,
+    pub material: TrimMaterial,
+}
+
+impl ArmorTrimSpec {
+    /// Résout `ItemMeta::trim` (`minecraft:coast`, `minecraft:gold`).
+    /// `None` si le motif ou le matériau n'est pas Vanilla.
+    pub fn from_ids(pattern: &str, material: &str) -> Option<Self> {
+        let pattern = pattern.strip_prefix("minecraft:").unwrap_or(pattern);
+        let pattern = TRIM_PATTERN_ASSETS
+            .iter()
+            .copied()
+            .find(|p| *p == pattern)?;
+        let material = TrimMaterial::from_id(material)?;
+        Some(Self { pattern, material })
+    }
+
+    /// Chemin de la texture d'ornementation synthétique (`PalettedPermutations`
+    /// de `armor_trims.json`) : `trims/models/armor/<pattern>[_leggings]_<suffix>.png`.
+    /// Le chargeur de textures d'entités compose cette image depuis le masque
+    /// du motif et la palette du matériau.
+    pub fn texture_path(self, slot: ArmorSlot, armor: ArmorMaterial) -> String {
+        let suffix = self.material.color_palette_suffix(armor);
+        if slot == ArmorSlot::Leggings {
+            format!(
+                "minecraft/textures/trims/models/armor/{}_leggings_{}.png",
+                self.pattern, suffix
+            )
+        } else {
+            format!(
+                "minecraft/textures/trims/models/armor/{}_{}.png",
+                self.pattern, suffix
+            )
+        }
+    }
+}
+
 /// Une pièce d'armure portée.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ArmorPiece {
@@ -188,9 +329,12 @@ pub struct ArmorPiece {
     /// `ItemStack.hasFoil()` : la pièce reçoit `RenderType.armorEntityGlint`
     /// (`HumanoidArmorLayer.renderGlint`).
     pub foil: bool,
-    /// `display.color` de la pile (`DyeableLeatherItem.TAG_COLOR`). `None`
+    /// `display.color` de la pile (`DyeableArmorItem.TAG_COLOR`). `None`
     /// retombe sur `DEFAULT_LEATHER_COLOR` pour le cuir ; ignoré ailleurs.
     pub color: Option<i32>,
+    /// `ArmorTrim.getTrim` : ornementation peinte sur le modèle d'armure
+    /// (`HumanoidArmorLayer.renderTrim`) après la couche de base.
+    pub trim: Option<ArmorTrimSpec>,
 }
 
 impl ArmorPiece {
@@ -200,7 +344,14 @@ impl ArmorPiece {
             slot,
             foil: false,
             color: None,
+            trim: None,
         }
+    }
+
+    /// Marque la pièce avec une ornementation (`ItemMeta.trim`).
+    pub const fn with_trim(mut self, trim: Option<ArmorTrimSpec>) -> Self {
+        self.trim = trim;
+        self
     }
 
     /// `HumanoidArmorLayer.renderArmorPiece` : teinte de la pièce.
@@ -243,6 +394,9 @@ impl ArmorPiece {
         let name = crate::minecraft_data::item_name_by_id(stack.id as u32);
         piece = piece.with_foil(crate::render::entity::glint::is_foil(name, meta));
         piece.color = meta.and_then(|meta| meta.display_color);
+        piece.trim = meta
+            .and_then(|meta| meta.trim.as_ref())
+            .and_then(|trim| ArmorTrimSpec::from_ids(&trim.pattern, &trim.material));
         Some(piece)
     }
 }
@@ -589,6 +743,7 @@ impl EntityEquipment {
                 overlay_path: piece.material.overlay_path(piece.slot.texture_layer()),
                 foil: piece.foil,
                 tint: piece.tint(),
+                trim: piece.trim,
             })
             .collect()
     }
@@ -606,6 +761,16 @@ pub struct ArmorLayer {
     pub foil: bool,
     /// Teinte ARGB exacte de la couche (cuir `display.color`, blanc sinon).
     pub tint: [f32; 4],
+    /// Ornementation portée par la pièce (`HumanoidArmorLayer.renderTrim`).
+    pub trim: Option<ArmorTrimSpec>,
+}
+
+impl ArmorLayer {
+    /// Chemin de texture d'ornementation (couche supplémentaire rendue juste
+    /// après la pièce de base, avant le reflet).
+    pub fn trim_texture_path(&self) -> Option<String> {
+        self.trim.map(|trim| trim.texture_path(self.slot, self.material))
+    }
 }
 
 /// Géométrie d'une couche (sommets monde + indices).
@@ -1134,14 +1299,27 @@ pub fn armor_layers(data: &EntityRenderData, equipment: &EntityEquipment) -> Vec
             }
             let (vertices, indices) =
                 model::model_vertices_ext(&model, [64, 32], world, &pose);
-            Some(EntityLayer {
+            let base = EntityLayer {
                 texture_path: layer.texture_path.to_string(),
                 tint: layer.tint,
                 vertices,
                 indices,
                 item_atlas: false,
-            })
+            };
+            let mut out = Vec::with_capacity(2);
+            if let Some(trim_path) = layer.trim_texture_path() {
+                out.push(EntityLayer {
+                    texture_path: trim_path,
+                    tint: [1.0; 4],
+                    vertices: base.vertices.clone(),
+                    indices: base.indices.clone(),
+                    item_atlas: false,
+                });
+            }
+            out.insert(0, base);
+            Some(out)
         })
+        .flatten()
         .collect()
 }
 
@@ -1964,5 +2142,72 @@ mod tests {
             plain_layers[1].texture_path,
             "minecraft/textures/entity/shield_base_nopattern.png"
         );
+    }
+    /// Ornementation : résolution Vanilla, suffixe `*_darker` sur armure du
+    /// même matériau, couche de trim émise après la pièce (mêmes sommets,
+    /// teinte blanche) et propagation depuis `ItemMeta.trim`.
+    #[test]
+    fn ornementation_armure_couche_et_palette() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let spec = ArmorTrimSpec::from_ids("minecraft:coast", "minecraft:gold").unwrap();
+        assert_eq!(spec.pattern, "coast");
+        assert_eq!(spec.material, TrimMaterial::Gold);
+        assert!(ArmorTrimSpec::from_ids("minecraft:inconnu", "gold").is_none());
+        assert!(ArmorTrimSpec::from_ids("coast", "inconnu").is_none());
+        // `TrimMaterials` : or sur armure en or → palette gold_darker.
+        assert_eq!(spec.material.color_palette_suffix(ArmorMaterial::Gold), "gold_darker");
+        assert_eq!(spec.material.color_palette_suffix(ArmorMaterial::Iron), "gold");
+        assert_eq!(
+            spec.texture_path(ArmorSlot::Chestplate, ArmorMaterial::Iron),
+            "minecraft/textures/trims/models/armor/coast_gold.png"
+        );
+        assert_eq!(
+            spec.texture_path(ArmorSlot::Leggings, ArmorMaterial::Gold),
+            "minecraft/textures/trims/models/armor/coast_leggings_gold_darker.png"
+        );
+        // Palette de chaque matériau présente dans le corpus local.
+        for material in TrimMaterial::ALL {
+            let path = std::path::Path::new("./assets").join(material.palette_path());
+            if std::path::Path::new("./assets/minecraft").is_dir() {
+                assert!(path.is_file(), "palette manquante : {}", path.display());
+            }
+        }
+        // `ArmorPiece::from_stack_with_meta` lit `ItemMeta.trim`.
+        let chest = ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("diamond_chestplate").unwrap() as u16,
+            1,
+        );
+        let meta = ItemMeta {
+            trim: Some(crate::minecraft_data::ArmorTrim {
+                pattern: "minecraft:coast".to_string(),
+                material: "minecraft:gold".to_string(),
+            }),
+            ..ItemMeta::default()
+        };
+        let piece = ArmorPiece::from_stack_with_meta(chest, Some(&meta)).unwrap();
+        assert_eq!(piece.trim, Some(spec));
+        let eq = EntityEquipment {
+            chestplate: Some(piece),
+            ..EntityEquipment::default()
+        };
+        let layers = eq.armor_layers();
+        assert_eq!(layers.len(), 1);
+        assert_eq!(
+            layers[0].trim_texture_path().as_deref(),
+            Some("minecraft/textures/trims/models/armor/coast_gold.png")
+        );
+        let rendered = equipment_layers(&data(ModelKind::Zombie), &eq);
+        assert_eq!(rendered.len(), 2, "base + ornementation");
+        assert_eq!(
+            rendered[0].texture_path,
+            "minecraft/textures/models/armor/diamond_layer_1.png"
+        );
+        assert_eq!(
+            rendered[1].texture_path,
+            "minecraft/textures/trims/models/armor/coast_gold.png"
+        );
+        assert_eq!(rendered[1].tint, [1.0; 4]);
+        assert_eq!(rendered[1].vertices, rendered[0].vertices);
+        assert_eq!(rendered[1].indices, rendered[0].indices);
     }
 }

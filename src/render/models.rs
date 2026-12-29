@@ -1440,14 +1440,27 @@ fn player_armor_layers(
             }
             let (vertices, indices) =
                 crate::render::entity::model::model_vertices_ext(&model, [64, 32], world, &pose);
-            Some(crate::render::entity::EntityLayer {
+            let base = crate::render::entity::EntityLayer {
                 texture_path: layer.texture_path.to_string(),
                 tint: layer.tint,
                 vertices,
                 indices,
                 item_atlas: false,
-            })
+            };
+            let mut out = Vec::with_capacity(2);
+            if let Some(trim_path) = layer.trim_texture_path() {
+                out.push(crate::render::entity::EntityLayer {
+                    texture_path: trim_path,
+                    tint: [1.0; 4],
+                    vertices: base.vertices.clone(),
+                    indices: base.indices.clone(),
+                    item_atlas: false,
+                });
+            }
+            out.insert(0, base);
+            Some(out)
         })
+        .flatten()
         .collect()
 }
 

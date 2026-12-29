@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Rendu : ornementations d'armure (`HumanoidArmorLayer.renderTrim`)
+- **`render/entity/equipment.rs`** : `TrimMaterial` (10 matériaux Vanilla) et
+  `ArmorTrimSpec` (`ItemMeta.trim` → motif + matériau, 16 motifs de
+  `TrimPatterns`), suffixes de palette `*_darker` sur armure du même matériau
+  (`ArmorTrim.getColorPaletteSuffix`), chemin de texture synthétique
+  `trims/models/armor/<motif>[_leggings]_<palette>.png` ; `ArmorPiece` porte
+  `trim`, `ArmorPiece::from_stack_with_meta` lit `ItemMeta.trim` et
+  `ArmorLayer::trim_texture_path` expose la couche supplémentaire (même
+  géométrie que la pièce, teinte blanche) émise après la base par les couches
+  d'équipement des entités et du joueur (`render/models.rs`).
+- **`render/entity/texture.rs`** : portage de `PalettedPermutations`
+  (`apply_palette_permutation` : permutation RGB + multiplication d'alpha,
+  pixels transparents inchangés) et composition à la demande des textures
+  d'ornementation depuis `trims/models/armor/*` et `color_palettes/*` ;
+  `parse_trim_texture_path` reconnaît les chemins synthétiques ; repli
+  transparent si masque/palette absents.
+- **`app/frame.rs`** : l'aperçu du joueur passe par
+  `ArmorPiece::from_stack_with_meta`, propageant teinte, reflet et
+  ornementation depuis la métadonnée de pile.
+- **Écarts documentés** : les armor stands ne conservent pas `ItemMeta` par
+  pièce dans leur équipement (pas d'ornementation rendue sur les stands) ;
+  les icônes 2D d'inventaire n'ajoutent pas l'overlay de trim.
+- **Tests** : `ornementation_armure_couche_et_palette`,
+  `permutation_palette_ornementation`, `chemins_textures_ornementation` ;
+  suites `render::entity::equipment` (17) et `render::entity::texture` (4)
+  vertes.
+
 ### Moteur rendu / particules : arrêt sur collision fidèle et flocons de poudreuse
 - **`render/particles.rs`** :
   - `Particle` porte `on_ground` et `stopped_by_collision` : `particle_move`
