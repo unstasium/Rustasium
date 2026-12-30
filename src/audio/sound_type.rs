@@ -121,12 +121,35 @@ impl SoundType {
     }
 }
 
+/// Table dense `id de bloc → SoundType` (construite une seule fois après
+/// chargement des données Prismarine) : évite de rejouer le matching de
+/// chaînes de [`for_name`] à chaque son de bloc (pas, casse, pose, coup).
+static SOUND_TYPE_TABLE: std::sync::OnceLock<Box<[SoundType]>> = std::sync::OnceLock::new();
+
 /// Type de son Vanilla d'un **bloc** (`id` du registre `blocks.json`).
 ///
 /// Repli : si les données Prismarine ne sont pas chargées (`block_name` →
 /// `"unknown"`) ou si le nom est inconnu, `STONE` est renvoyé.
 pub fn for_block(id: u16) -> SoundType {
-    for_name(crate::minecraft_data::block_name(id))
+    if let Some(table) = SOUND_TYPE_TABLE.get() {
+        return table
+            .get(id as usize)
+            .copied()
+            .unwrap_or_else(|| for_name(crate::minecraft_data::block_name(id)));
+    }
+    let count = crate::minecraft_data::block_count();
+    if count == 0 || crate::minecraft_data::block_name(0) == "unknown" {
+        return for_name(crate::minecraft_data::block_name(id));
+    }
+    let table = SOUND_TYPE_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|b| for_name(crate::minecraft_data::block_name(b as u16)))
+            .collect()
+    });
+    table
+        .get(id as usize)
+        .copied()
+        .unwrap_or_else(|| for_name(crate::minecraft_data::block_name(id)))
 }
 
 /// Type de son Vanilla d'un **nom de bloc** (`"oak_planks"`, `"dirt"`…).
@@ -3163,5 +3186,62 @@ mod couverture {
         assert!(amethyst.contains(&"block/amethyst/step12"));
         assert!(!amethyst.contains(&"block/amethyst/step13"));
         assert!(amethyst.contains(&"block/amethyst/step14"));
+    }
+
+    /// Mesure reproductible de la table dense `id → SoundType` :
+    /// `cargo test --bin minecraft_rs --profile test bench_sound_type_for_block -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_sound_type_for_block() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let names = [
+            "stone", "dirt", "grass_block", "oak_planks", "glass", "deepslate", "sand",
+            "oak_leaves", "white_wool", "iron_block", "copper_ore", "torch", "oak_log",
+            "gravel", "water", "tnt",
+        ];
+        let ids: Vec<u16> = names
+            .iter()
+            .map(|n| crate::minecraft_data::id_by_name(n).unwrap())
+            .collect();
+        // Équivalence stricte : table paresseuse == matching par nom.
+        for &id in &ids {
+            assert_eq!(
+                for_block(id),
+                for_name(crate::minecraft_data::block_name(id)),
+                "id {id}"
+            );
+        }
+        // Préchauffe la table.
+        let _ = std::hint::black_box(for_block(ids[0]));
+        let rounds = 200_000usize;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let mut acc = 0usize;
+            for i in 0..rounds {
+                let id = ids[i % ids.len()];
+                acc += for_name(crate::minecraft_data::block_name(id)).name.len();
+            }
+            std::hint::black_box(acc);
+            best_old = best_old.min(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = std::time::Instant::now();
+            let mut acc = 0usize;
+            for i in 0..rounds {
+                let id = ids[i % ids.len()];
+                acc += for_block(id).name.len();
+            }
+            std::hint::black_box(acc);
+            best_new = best_new.min(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "[bench_sound_type_for_block] {rounds} lookups : matching de chaînes {:.3} ms ({:.1} ns/appel) → table dense {:.3} ms ({:.1} ns/appel), gain ×{:.1}",
+            best_old,
+            best_old * 1.0e6 / rounds as f64,
+            best_new,
+            best_new * 1.0e6 / rounds as f64,
+            best_old / best_new.max(1.0e-9)
+        );
     }
 }
