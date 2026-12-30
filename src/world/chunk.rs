@@ -527,6 +527,9 @@ impl Chunk {
             let mut indices16: Option<Vec<u16>> = None;
             let mut section_non_air = 0u32;
             let mut section_non_air_counts = [0u16; 32];
+            // Même définition que `replace_states_from_slice` : toute propriété
+            // de lumière (filtre/émission) non aérienne rend la lumière périmée.
+            let mut light_stale = false;
             for (sy, count) in section_non_air_counts
                 .iter_mut()
                 .enumerate()
@@ -543,6 +546,12 @@ impl Chunk {
                     } else {
                         let idx = palette.len() as u16;
                         palette.push(state);
+                        if !light_stale
+                            && state != BLOCK_AIR
+                            && light::light_props_differ(BLOCK_AIR, state)
+                        {
+                            light_stale = true;
+                        }
                         let block = crate::world::block::block_of_state(state);
                         palette_blocks.push(block);
                         entry = gen_tag | idx as u32;
@@ -609,7 +618,7 @@ impl Chunk {
                 rt_palette_found: 0,
                 light: vec![0u8; VOXEL_COUNT].into_boxed_slice(),
                 light_init: false,
-                light_stale: false,
+                light_stale,
                 chunk_x,
                 chunk_z,
                 inhabited_time: 0,
@@ -2450,6 +2459,10 @@ mod tests {
     /// basculement 16 bits au-delà de 256 états distincts).
     #[test]
     fn replace_states_from_slice_equivaut_a_from_states() {
+        // Données chargées : le drapeau `light_stale` dépend des propriétés
+        // de lumière des états (filtre/émission), il doit être identique quelle
+        // que soit l'initialisation globale de la suite parallèle.
+        let _ = crate::minecraft_data::init();
         let mut states = vec![0u16; VOXEL_COUNT];
         for (i, slot) in states.iter_mut().enumerate() {
             if i % 7 == 0 {

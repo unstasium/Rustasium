@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+### Correctif stabilité : `Chunk::from_states` calcule `light_stale`
+- **`world/chunk.rs`** : `Chunk::from_states` laissait `light_stale = false`
+  alors que `replace_states_from_slice` (référence du test d'équivalence
+  `replace_states_from_slice_equivaut_a_from_states`) marque la lumière périmée
+  dès qu'un état non aérien change filtre/émission (`light_props_differ(0,
+  state)`). Le comportement dépendait donc de l'ordre d'initialisation des
+  données dans la suite parallèle (échec reproductible en suite complète,
+  succès isolé). `from_states` calcule désormais le même drapeau sur les états
+  uniques de la palette (coût nul hors création de palette).
+
 ### Rendu/entités : silhouette lumineuse `Glowing` (effet, drapeau NBT et couleur d'équipe)
 - **`render/entity/variants.rs`** : `EntityVisualData::glowing: Option<[f32; 3]>`
   porte `Entity.isCurrentlyGlowing()` et `Entity.getTeamColor()` (blanc
