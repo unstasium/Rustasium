@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Moteur worldgen : dispatch dense de `can_survive` (gain ×1,3)
+- **`world/gen/block_predicate.rs`** : `can_survive` (appelé pour chaque
+  position candidate des features via `would_survive`, arbres, bambou, vigne,
+  champignons…) refaisait `block_name` puis une longue chaîne de comparaisons
+  de noms à chaque appel. La classification par nom est résolue une seule fois
+  par bloc dans une table dense `bloc → SurviveKind` (`SURVIVE_KIND_TABLE`,
+  repli par nom hors registre) ; le chemin chaud n'a plus qu'un match
+  d'énumération, la logique de chaque règle restant inchangée (tags de sols,
+  cactus, canne, bambou, racines du Nether, feux).
+- **Tests** : `table_survie_egale_calcul_par_nom` vérifie l'égalité stricte de
+  la table avec la classification par nom sur **tous** les blocs du registre ;
+  les tests `world::gen::block_predicate` et les 29 tests
+  `world::gen::tests_features` restent verts.
+- **Mesure reproductible** (`bench_can_survive_dense`, 2 000 000 appels sur
+  douze plantes sol/Nether, meilleur de 5 passes) : dispatch par nom
+  58,515 ms → table dense 46,245 ms, **gain ×1,3**.
+
 ### Moteur worldgen : tags de blocs sans verrou ni allocation, table dense `remplaçable`
 - **`world/gen/tags.rs`** : `is_in_tag` (appelé par les prédicats de placement,
   la survie des blocs, les arbres, les carvers, les features et les structures)

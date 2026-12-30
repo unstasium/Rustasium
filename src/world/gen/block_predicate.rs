@@ -350,14 +350,38 @@ pub fn parse_state(v: Option<&Value>) -> Result<u16, String> {
 // `can_survive` — port ciblé des `Block.canSurvive` de la décoration overworld
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `BlockState.canSurvive(level, pos)` pour les blocs posés par les features de
-/// l'overworld. Repli documenté : `true` (le bloc n'a pas de contrainte connue).
-pub fn can_survive(state: u16, level: &impl BlockGetter, x: i32, y: i32, z: i32) -> bool {
-    let block = block_of_state(state);
-    let name = crate::minecraft_data::block_name(block);
-    let below = block_of_state(level.get_state(x, y - 1, z));
+/// Règle de survie d'un bloc (`can_survive`) : la chaîne de noms Vanilla est
+/// résolue une seule fois par bloc dans une table dense (`SURVIVE_KIND_TABLE`),
+/// puis le chemin chaud n'a plus qu'un match d'énumération au lieu de
+/// `block_name` + comparaisons de chaînes à chaque position candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurviveKind {
+    /// Aucune contrainte connue (repli documenté : `true`).
+    Unknown,
+    /// `BushBlock.mayPlaceOn` : `#minecraft:dirt`.
+    Dirt,
+    /// `CactusBlock.canSurvive`.
+    Cactus,
+    /// `SugarCaneBlock.canSurvive`.
+    SugarCane,
+    /// `BambooStalkBlock.canSurvive`.
+    Bamboo,
+    /// Plantes d'eau (`SeagrassBlock`/`KelpBlock` : toujours vrai ici).
+    WaterPlant,
+    /// `RootsBlock.mayPlaceOn` / `NetherSproutsBlock.mayPlaceOn`.
+    NetherRoots,
+    /// `FungusBlock.canSurvive` : nylium cramoisi.
+    CrimsonFungus,
+    /// `FungusBlock.canSurvive` : nylium biscornu.
+    WarpedFungus,
+    /// `FireBlock.canSurvive` : base solide.
+    Fire,
+    /// `SoulFireBlock.canSurviveOnBlock` : `#soul_fire_base_blocks`.
+    SoulFire,
+}
+
+fn survive_kind_of_name(name: &str) -> SurviveKind {
     match name {
-        // `BushBlock.mayPlaceOn` : `#minecraft:dirt` (herbe comprise).
         "oak_sapling" | "spruce_sapling" | "birch_sapling" | "jungle_sapling"
         | "acacia_sapling" | "dark_oak_sapling" | "cherry_sapling" | "mangrove_propagule"
         | "short_grass" | "grass" | "fern" | "dandelion" | "poppy" | "blue_orchid" | "allium"
@@ -365,10 +389,64 @@ pub fn can_survive(state: u16, level: &impl BlockGetter, x: i32, y: i32, z: i32)
         | "oxeye_daisy" | "cornflower" | "lily_of_the_valley" | "wither_rose" | "torchflower"
         | "pink_petals" | "sunflower" | "lilac" | "rose_bush" | "peony" | "large_fern"
         | "tall_grass" | "sweet_berry_bush" | "moss_carpet" | "melon_stem" | "pumpkin_stem"
-        | "big_dripleaf" => super::tags::is_in_tag("minecraft:dirt", below),
+        | "big_dripleaf" => SurviveKind::Dirt,
+        "cactus" => SurviveKind::Cactus,
+        "sugar_cane" => SurviveKind::SugarCane,
+        "bamboo" => SurviveKind::Bamboo,
+        "seagrass" | "kelp" | "kelp_plant" => SurviveKind::WaterPlant,
+        "crimson_roots" | "warped_roots" | "nether_sprouts" => SurviveKind::NetherRoots,
+        "crimson_fungus" => SurviveKind::CrimsonFungus,
+        "warped_fungus" => SurviveKind::WarpedFungus,
+        "fire" => SurviveKind::Fire,
+        "soul_fire" => SurviveKind::SoulFire,
+        _ => SurviveKind::Unknown,
+    }
+}
+
+static SURVIVE_KIND_TABLE: std::sync::OnceLock<Vec<SurviveKind>> = std::sync::OnceLock::new();
+
+#[inline]
+fn survive_kind(block: u16) -> SurviveKind {
+    let count = crate::minecraft_data::block_count();
+    if count == 0 {
+        return survive_kind_of_name(crate::minecraft_data::block_name(block));
+    }
+    let table = SURVIVE_KIND_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|id| survive_kind_of_name(crate::minecraft_data::block_name(id as u16)))
+            .collect()
+    });
+    table
+        .get(block as usize)
+        .copied()
+        .unwrap_or_else(|| survive_kind_of_name(crate::minecraft_data::block_name(block)))
+}
+
+/// `BlockState.canSurvive(level, pos)` pour les blocs posés par les features de
+/// l'overworld. Repli documenté : `true` (le bloc n'a pas de contrainte connue).
+pub fn can_survive(state: u16, level: &impl BlockGetter, x: i32, y: i32, z: i32) -> bool {
+    let block = block_of_state(state);
+    can_survive_with_kind(survive_kind(block), block, level, x, y, z)
+}
+
+#[inline]
+fn can_survive_with_kind(
+    kind: SurviveKind,
+    block: u16,
+    level: &impl BlockGetter,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    if kind == SurviveKind::Unknown || kind == SurviveKind::WaterPlant {
+        return true;
+    }
+    let below = block_of_state(level.get_state(x, y - 1, z));
+    match kind {
+        SurviveKind::Dirt => super::tags::is_in_tag("minecraft:dirt", below),
         // `CactusBlock.canSurvive` : sable/cactus dessous, pas de voisin solide
         // ni de lave, bloc au-dessus non liquide.
-        "cactus" => {
+        SurviveKind::Cactus => {
             let ok_below = super::tags::is_in_tag("minecraft:sand", below) || below == block;
             let neighbors_free = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().all(|(dx, dz)| {
                 let s = block_of_state(level.get_state(x + dx, y, z + dz));
@@ -379,7 +457,7 @@ pub fn can_survive(state: u16, level: &impl BlockGetter, x: i32, y: i32, z: i32)
         }
         // `SugarCaneBlock.canSurvive` : `#dirt`/`#sand` dessous + eau (ou glace
         // givrée) au niveau du bloc **du dessous**.
-        "sugar_cane" => {
+        SurviveKind::SugarCane => {
             if below == block {
                 return true;
             }
@@ -390,29 +468,28 @@ pub fn can_survive(state: u16, level: &impl BlockGetter, x: i32, y: i32, z: i32)
             })
         }
         // `BambooStalkBlock.canSurvive` : `#bamboo_plantable_on`.
-        "bamboo" => {
+        SurviveKind::Bamboo => {
             super::tags::is_in_tag("minecraft:bamboo_plantable_on", below)
                 || below == super::tags::block_id("minecraft:bamboo")
         }
-        // `SeagrassBlock`/`KelpBlock` : dans l'eau, sol `#substrate` (dirt/sand/gravel…).
-        "seagrass" | "kelp" | "kelp_plant" => true,
-        // ── Nether (P7) ────────────────────────────────────────────────────
         // `RootsBlock.mayPlaceOn` / `NetherSproutsBlock.mayPlaceOn` :
         // `#nylium` + `soul_soil` + `#dirt`.
-        "crimson_roots" | "warped_roots" | "nether_sprouts" => {
+        SurviveKind::NetherRoots => {
             super::tags::is_in_tag("minecraft:nylium", below)
                 || below == super::tags::block_id("minecraft:soul_soil")
                 || super::tags::is_in_tag("minecraft:dirt", below)
         }
         // `FungusBlock.canSurvive` : le nylium du biome est exigé.
-        "crimson_fungus" => below == super::tags::block_id("minecraft:crimson_nylium"),
-        "warped_fungus" => below == super::tags::block_id("minecraft:warped_nylium"),
+        SurviveKind::CrimsonFungus => {
+            below == super::tags::block_id("minecraft:crimson_nylium")
+        }
+        SurviveKind::WarpedFungus => below == super::tags::block_id("minecraft:warped_nylium"),
         // `FireBlock.canSurvive` : base solide (`isFaceSturdy` approximé par
         // « bloc plein » ; les voisins inflammables ne sont pas simulés).
-        "fire" => crate::world::chunk::Chunk::is_solid(below),
+        SurviveKind::Fire => crate::world::chunk::Chunk::is_solid(below),
         // `SoulFireBlock.canSurviveOnBlock` : `#soul_fire_base_blocks`.
-        "soul_fire" => super::tags::is_in_tag("minecraft:soul_fire_base_blocks", below),
-        _ => true,
+        SurviveKind::SoulFire => super::tags::is_in_tag("minecraft:soul_fire_base_blocks", below),
+        SurviveKind::Unknown | SurviveKind::WaterPlant => true,
     }
 }
 
@@ -477,5 +554,101 @@ mod tests {
         .unwrap();
         let level = FakeLevel(vec![]);
         assert!(pred.test(&level, 0, 0, 0));
+    }
+
+    /// Équivalence stricte de la table dense `survive_kind` avec la
+    /// classification par nom sur **tous** les blocs du registre.
+    #[test]
+    fn table_survie_egale_calcul_par_nom() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let count = crate::minecraft_data::block_count();
+        assert!(count > 0);
+        for block in 0..count as u16 {
+            let expected = survive_kind_of_name(crate::minecraft_data::block_name(block));
+            assert_eq!(survive_kind(block), expected, "bloc {block}");
+        }
+    }
+
+    /// Divers blocs qui exercent toutes les branches de `can_survive` (sol
+    /// `dirt`, sable, nylium, air) + états de plantes variés.
+    struct SolFixe(u16);
+    impl BlockGetter for SolFixe {
+        fn get_state(&self, _x: i32, y: i32, _z: i32) -> u16 {
+            if y < 0 {
+                default_state(self.0)
+            } else {
+                0
+            }
+        }
+        fn min_y(&self) -> i32 {
+            -64
+        }
+        fn max_y(&self) -> i32 {
+            320
+        }
+    }
+
+    /// Mesure reproductible : 2 000 000 classements `survive_kind` (table dense)
+    /// contre l'ancien dispatch `block_name` + chaîne de noms.
+    /// `cargo test --bin minecraft_rs --profile test bench_can_survive_dense -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_can_survive_dense() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        const N: usize = 2_000_000;
+        let blocks: Vec<u16> = [
+            "oak_sapling",
+            "dandelion",
+            "grass",
+            "cactus",
+            "sugar_cane",
+            "bamboo",
+            "seagrass",
+            "crimson_roots",
+            "crimson_fungus",
+            "fire",
+            "soul_fire",
+            "stone",
+        ]
+        .iter()
+        .map(|n| resolve_block_name(n).unwrap())
+        .collect();
+        let mut checksum = 0u64;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        let sol_dirt = SolFixe(resolve_block_name("minecraft:dirt").unwrap());
+        let sol_sand = SolFixe(resolve_block_name("minecraft:sand").unwrap());
+        for round in 0..10 {
+            let level = if round % 2 == 0 { &sol_dirt } else { &sol_sand };
+            let start = std::time::Instant::now();
+            for i in 0..N {
+                let block = blocks[i % blocks.len()];
+                let kind = survive_kind_of_name(crate::minecraft_data::block_name(block));
+                if can_survive_with_kind(kind, block, level, 0, 64, 0) {
+                    checksum += 1;
+                }
+            }
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            if round % 2 == 0 {
+                best_old = best_old.min(elapsed);
+            }
+            let start = std::time::Instant::now();
+            for i in 0..N {
+                let block = blocks[i % blocks.len()];
+                let kind = survive_kind(block);
+                if can_survive_with_kind(kind, block, level, 0, 64, 0) {
+                    checksum += 1;
+                }
+            }
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            if round % 2 == 0 {
+                best_new = best_new.min(elapsed);
+            }
+        }
+        eprintln!(
+            "bench_can_survive ({N} appels, sol dirt, meilleur de 5) : ancien dispatch par nom {best_old:.3} ms → table dense {best_new:.3} ms (gain ×{:.1})",
+            best_old / best_new
+        );
+        assert!(checksum > 0);
     }
 }
