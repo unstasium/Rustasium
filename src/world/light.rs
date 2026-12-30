@@ -711,16 +711,28 @@ impl<'w> LightGrid<'w> {
                     if level <= 1 {
                         continue;
                     }
+                    // Coordonnées locales du chunk `key` une seule fois par
+                    // cellule : les 6 voisins intérieurs se déduisent par
+                    // ±1 sans refaire `chunk_key_of` / `local_coords` par
+                    // voisin (la taille 16 est une puissance de deux, seuls
+                    // les tests de bordure restent).
+                    let (lx0, lz0) = local_coords(x, z);
                     for (dx, dy, dz) in DIRS {
-                        let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                        let ny = y + dy;
                         if ny < 0 || ny >= CHUNK_SIZE_Y as i32 {
                             continue;
                         }
-                        if chunk_key_of(nx, nz) != key {
-                            boundary.push((nx, ny, nz, level));
+                        let nlx = lx0 as i32 + dx;
+                        let nlz = lz0 as i32 + dz;
+                        if nlx < 0
+                            || nlx >= CHUNK_SIZE_X as i32
+                            || nlz < 0
+                            || nlz >= CHUNK_SIZE_Z as i32
+                        {
+                            boundary.push((x + dx, ny, z + dz, level));
                             continue;
                         }
-                        let (lx, lz) = local_coords(nx, nz);
+                        let (lx, lz) = (nlx as usize, nlz as usize);
                         let ly = ny as usize;
                         let filter = state_light_filter(chunk.get_state(lx, ly, lz));
                         let new = level.saturating_sub(filter.max(1));
@@ -744,7 +756,7 @@ impl<'w> LightGrid<'w> {
                         }
                         wrote_chunk = true;
                         if new > 1 {
-                            local.push_back((nx, ny, nz, new));
+                            local.push_back((x + dx, ny, z + dz, new));
                         }
                     }
                 }
@@ -903,16 +915,23 @@ impl<'w> LightGrid<'w> {
                 };
                 local.push_back((sx, sy, sz, slevel));
                 while let Some((x, y, z, level)) = local.pop_front() {
+                    let (lx0, lz0) = local_coords(x, z);
                     for (dx, dy, dz) in DIRS {
-                        let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                        let ny = y + dy;
                         if ny < 0 || ny >= CHUNK_SIZE_Y as i32 {
                             continue;
                         }
-                        if chunk_key_of(nx, nz) != key {
-                            boundary.push((nx, ny, nz, level));
+                        let nlx = lx0 as i32 + dx;
+                        let nlz = lz0 as i32 + dz;
+                        if nlx < 0
+                            || nlx >= CHUNK_SIZE_X as i32
+                            || nlz < 0
+                            || nlz >= CHUNK_SIZE_Z as i32
+                        {
+                            boundary.push((x + dx, ny, z + dz, level));
                             continue;
                         }
-                        let (lx, lz) = local_coords(nx, nz);
+                        let (lx, lz) = (nlx as usize, nlz as usize);
                         let ly = ny as usize;
                         let cur = chunk.get_light(lx, ly, lz);
                         let nl = match layer {
@@ -941,12 +960,12 @@ impl<'w> LightGrid<'w> {
                             }
                             wrote_chunk = true;
                             if emitted > 0 {
-                                increases.push((nx, ny, nz, emitted));
+                                increases.push((x + dx, ny, z + dz, emitted));
                             }
-                            local.push_back((nx, ny, nz, nl));
+                            local.push_back((x + dx, ny, z + dz, nl));
                         } else if nl > 0 {
                             // Voisin resté plus clair : graine d'augmentation.
-                            increases.push((nx, ny, nz, nl));
+                            increases.push((x + dx, ny, z + dz, nl));
                         }
                     }
                 }

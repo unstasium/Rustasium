@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Moteur lumière incrémentale : voisins intérieurs sans division par cellule
+- **`world/light.rs`** (`LightGrid::increase` / `LightGrid::decrease`) : dans
+  le lot BFS par chunk, les coordonnées locales de la cellule sont lues une
+  fois (`local_coords`) et chaque voisin intérieur se déduit par `±1` ; seuls
+  les voisins sortant du chunk (`nlx`/`nlz` hors `0..16`) passent encore par
+  la bordure différée. Élimine `chunk_key_of` + `local_coords` par voisin
+  (12 appels de division/modulo par cellule) tout en conservant l'invariant
+  « un seul verrou de chunk à la fois » et le même point fixe maximal.
+- **Mesure reproductible** (`bench_incremental_torch_toggle`, 500
+  allers-retours torche, meilleur de 5 passes, 3 exécutions) : 74,06 ms avant
+  → 70,65–70,74 ms après (0,148 → 0,141 ms/allers-retours, **gain ≈ 4,6 %**) ;
+  `bench_incremental_sky_edit` inchangé (~20,2–20,4 ms, la colonne de ciel
+  passe déjà par un verrou unique par chunk).
+- **Tests** : 19 tests `world::chunk::light::` verts (3 mesures ignorées) ;
+  pose/casse incrémentale, bordures inter-chunks et recyclage des tampons
+  inchangés.
+
 ### Gameplay/IA : dauphin — `PlayWithItemsGoal` et `FollowBoatGoal`
 - **`entity/mob.rs`** (`Dolphin.java:146-163,459-504`, `FollowBoatGoal.java`) :
   `PlayWithItemsGoal` (priorité 8) est porté : `canUse` =
