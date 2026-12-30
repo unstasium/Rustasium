@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Moteur audio : table dense `id de bloc → SoundType` (gain ×45)
+- **`audio/sound_type.rs`** : `for_block` mémoïse le résultat du matching de
+  motifs de chaînes dans `SOUND_TYPE_TABLE` (`OnceLock<Box<[SoundType]>>`
+  indexée par id de bloc, construite une seule fois après chargement des
+  données Prismarine, avec repli sur `for_name(block_name(id))` avant
+  chargement ou hors registre). Même résultat pour tous les blocs (vérifié sur
+  les 16 blocs du banc et les tests existants du registre complet).
+- **Mesure reproductible** (`bench_sound_type_for_block`, 200 000 lookups
+  cyclés sur 16 blocs, meilleur de 5 passes) : 48,733 ms (243,7 ns/appel) →
+  1,077 ms (5,4 ns/appel), **gain ×45,2**.
+
 ### Gameplay/redstone : sortie analogique des cadres d'objet lue par les comparateurs
 - **`redstone/mod.rs`** : nouveau `RedstoneWorld::item_frame_analog_output(pos,
   facing)` (défaut `None`) et `redstone::neighbor_changed(world, ticks, pos,
