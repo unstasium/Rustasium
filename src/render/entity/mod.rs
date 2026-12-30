@@ -31,6 +31,7 @@ pub mod decoration;
 pub mod equipment;
 pub mod glint;
 pub mod guardian_beam;
+pub mod held;
 pub mod leash;
 pub mod model;
 pub mod models;
@@ -1077,6 +1078,26 @@ fn visit_entity_layers_scratch<F>(
         &visuals.equipment,
         &visuals.animation,
     ) {
+        apply_visual_transforms(
+            &mut layer.vertices,
+            d,
+            visuals,
+            prepared.panda_transform.as_ref(),
+        );
+        emit(
+            &layer.texture_path,
+            layer.tint,
+            layer.item_atlas,
+            layer.emissive,
+            &layer.vertices,
+            &layer.indices,
+        );
+    }
+
+    // Couches d'objets portés spécifiques (renard, panda, sorcière,
+    // villageois/marchand, dauphin), après l'équipement comme les `RenderLayer`
+    // Vanilla.
+    for mut layer in held::special_held_layers(d, visuals) {
         apply_visual_transforms(
             &mut layer.vertices,
             d,

@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Rendu entités : objets tenus fidèles (`ItemInHandLayer`) et couches portées (renard, panda, sorcière, villageois, dauphin)
+- **`render/entity/equipment.rs`** : `ItemInHandLayer` des mobs et des
+  armor stands utilise désormais la pose **étendue** du bras (`setupAnim`),
+  `translateToHand` + rotations de main (`item_in_hand_transform`), le display
+  `thirdperson_righthand`/`lefthand` du modèle JSON (`item_hand_transforms`) et
+  la géométrie `item/generated` 3D à deux faces (8 sommets, 24 indices) comme
+  le joueur, au lieu d'un quad plat sans transformation d'objet. Bébés :
+  `if (model.young) { translate(0, 0.75, 0); scale(0.5) }` exact ; `layer_world_transform`
+  / `layer_part_transform` séparent la pile de pose des couches de l'échelle
+  globale 0.5 normalisée du moteur. `item_model_display_transform` gère le
+  contexte `ground` (`ItemDisplayTransform::GENERATED_GROUND`).
+- **`render/entity/held.rs`** (nouveau), **`render/entity/mod.rs`** : portage
+  des couches d'objets portés hors main : `FoxHeldItemLayer` (tête posée,
+  `getHeadRollAngle`, lacet/tangage, variantes endormie et bébé),
+  `PandaHoldsItemLayer` (panda assis non effrayé, oscillation du repas),
+  `WitchItemLayer` sur `CrossedArmsItemLayer` (potion devant le nez posé,
+  autre objet croisé sur les bras), `CrossedArmsItemLayer` des villageois et
+  marchands errants, `DolphinCarryingItemLayer` (décalage selon `getXRot`).
+  Gauchers : la main principale d'origine est relue dans `off_hand` après
+  l'échange de `Mob::render_visuals`. Écarts documentés : blocs tenus rendus
+  par l'icône plate de l'atlas ; dauphin bébé à l'échelle 1 du renderer Java.
+- **`render/entity/armor_stand.rs`** : objet tenu en `item/generated` 3D +
+  display `thirdperson_*` (mêmes transformations que le joueur et les mobs),
+  reflet inchangé.
+- **`entity/mob.rs`** : `EntityAnimationState::sitting` alimenté pour le panda
+  (`PandaState::is_sitting`).
+- **Tests** : `render::entity::held::tests` (7 : renard/endormi/bébé, panda
+  assis/effrayé/repas, sorcière potion/objet croisé, villageois/marchand/gaucher,
+  dauphin tangage, familles sans couche),
+  `objet_tenu_modele_3d_et_bebe` (géométrie 3D, échelle bébé, pose d'arc du
+  squelette), tests existants `render::entity::` mis à jour (441 passés) et
+  suite `render::` (883 passés, 18 ignorés) verte.
+
 ### Gameplay/rendu : flèches et dards d'abeille plantés (`ArrowLayer`/`BeeStingerLayer`)
 - **`entity/health.rs`**, **`entity/mob.rs`** : compteurs Vanilla
   `arrow_count`/`remove_arrow_time` et `stinger_count`/`remove_stinger_time`

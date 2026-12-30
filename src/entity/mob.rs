@@ -35935,6 +35935,7 @@ impl Mob {
         }
         if self.kind == MobKind::Panda {
             if let Some(st) = self.panda.as_ref() {
+                animation.sitting = st.is_sitting();
                 animation.panda_sit_amount = st.sit_amount;
                 animation.panda_lie_on_back_amount = st.on_back_amount;
                 animation.panda_roll_amount = st.roll_amount;

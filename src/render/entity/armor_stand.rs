@@ -345,46 +345,30 @@ fn held_arm_transform(data: &ArmorStandRenderData, hand: EquipmentHand) -> Optio
     )
 }
 
-/// Quad plat d'un objet tenu (`ItemInHandLayer`), attaché au bras posé.
+/// Objet tenu d'un stand (`ItemInHandLayer` + `ItemRenderer`) : attache au
+/// bras posé (`translateToHand`), rotations de main, puis display
+/// `thirdperson_righthand`/`left` du modèle JSON et géométrie
+/// `item/generated` 3D centrée (même chemin que le joueur et les mobs).
 fn held_flat_layer(
     data: &ArmorStandRenderData,
     hand: EquipmentHand,
     item: HeldItem,
 ) -> Option<EntityLayer> {
-    let key = item.icon_key()?;
+    let (key, tint) = item.icon()?;
     let arm = held_arm_transform(data, hand)?;
-    let transform = crate::render::entity::equipment::item_in_hand_transform(arm, hand);
-    let half = 0.18_f32;
-    let length = 0.42_f32;
-    let corners = [
-        [-half, 0.0, 0.0],
-        [half, 0.0, 0.0],
-        [half, length, 0.0],
-        [-half, length, 0.0],
-    ];
-    let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-    let mut vertices = Vec::with_capacity(4);
-    for (corner, uv) in corners.iter().zip(uvs) {
-        let p = transform.transform_point(Point3::new(corner[0], corner[1], corner[2]));
-        vertices.push(EntityVertex {
-            position: [p.x, p.y, p.z],
-            uv,
-            tint: [1.0; 4],
-            light: [0.0, 15.0],
-        });
-    }
-    Some(EntityLayer {
-        texture_path: key,
-        tint: [1.0; 4],
-        vertices,
-        indices: vec![0, 1, 2, 0, 2, 3],
-        item_atlas: true,
-        emissive: false,
-    })
+    let left = hand == EquipmentHand::Off;
+    let transforms = crate::render::entity::equipment::item_hand_transforms(item.item_id);
+    let display = if left { transforms.left } else { transforms.right };
+    let transform = crate::render::entity::equipment::item_in_hand_transform(arm, hand)
+        * display.matrix(left);
+    Some(crate::render::entity::equipment::generated_item_layer(
+        transform, key, tint,
+    ))
 }
 
 /// Couches d'un objet tenu : modèle 3D `ShieldModel` (poignée + plaque +
-/// motifs) pour un bouclier, sinon quad d'atlas. Le bouclier n'est jamais
+/// motifs) pour un bouclier, sinon modèle `item/generated` 3D (icône d'atlas
+/// sur deux faces). Le bouclier n'est jamais
 /// bloquant sur un armor stand (`ArmPose.BLOCK` absent de son état) : display
 /// `item/shield` (troisième personne), comme les mobs.
 fn held_layers(
@@ -474,7 +458,7 @@ pub fn glint_mesh_with_layer(
 }
 
 /// Reflet des objets tenus d'un stand (`ItemInHandLayer`, `scale = 8.0`).
-/// Réutilise les sommets du quad tenu ou, pour un bouclier, de la poignée,
+/// Réutilise les sommets du modèle tenu ou, pour un bouclier, de la poignée,
 /// de la plaque et de chaque motif (`BlockEntityWithoutLevelRenderer` passe
 /// `hasFoil()` à chaque passe).
 pub fn glint_item_mesh(
@@ -806,6 +790,8 @@ mod tests {
         d.equipment.main_hand.foil = true;
         let items = glint_item_mesh(&d, 1);
         assert!(!items.vertices.is_empty());
+        assert_eq!(items.vertices.len(), 8, "objet tenu : modèle 3D deux faces");
+        assert!(l.iter().any(|layer| layer.item_atlas && layer.vertices.len() == 8));
     }
 
     /// Bouclier tenu par un stand : `ShieldModel` 3D (poignée + plaque),

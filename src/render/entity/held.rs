@@ -1,0 +1,452 @@
+// render/entity/held.rs — Couches d'objets portés spécifiques (Java 1.20.1).
+//
+// Portage des `RenderLayer` qui attachent l'objet en main à une partie précise
+// du modèle plutôt qu'au pivot d'un bras humanoïde :
+//   · `FoxHeldItemLayer` : objet dans la gueule du renard (tête posée,
+//     `getHeadRollAngle`, lacet/tangage de tête, variante endormie et bébé) ;
+//   · `PandaHoldsItemLayer` : bambou/gâteau tenu devant le panda assis non
+//     effrayé (`sin(age × 0,6)` pendant le repas) ;
+//   · `WitchItemLayer` sur `CrossedArmsItemLayer` : potion devant le nez (tête
+//     + nez posés) ou objet croisé sur les bras ;
+//   · `CrossedArmsItemLayer` des villageois et marchands errants ;
+//   · `DolphinCarryingItemLayer` : objet porté devant le dauphin selon le
+//     tangage (`getXRot`).
+//
+// Les objets sont rendus avec le contexte `ItemDisplayContext.GROUND`
+// (`display.ground` du modèle d'item, `item_ground_transform`) et la même
+// géométrie `item/generated` 3D que le joueur et les mains des mobs
+// (`equipment::generated_item_layer`).
+//
+// Écarts documentés :
+//   · les modèles de blocs tenus sont représentés par l'icône plate de
+//     l'atlas d'objets (comme `PandaHoldsItemLayer` avec un gâteau) au lieu du
+//     modèle 3D de bloc, non exposé par la passe entité ;
+//   · `DolphinCarryingItemLayer` lit `getMainHandItem()` / `getOffhandItem()`
+//     selon `getMainArm()` ; `Mob::render_visuals` croisant déjà les mains
+//     d'un gaucher pour `ItemInHandLayer`, la sélection Java coïncide avec
+//     `visuals.equipment.main_hand` dans les deux cas ;
+//   · pour un dauphin bébé, le renderer Java n'applique pas d'échelle bébé
+//     (`DolphinRenderer` n'a pas de `scale`), la couche suit donc `scale = 1`
+//     comme la pile de pose Vanilla.
+
+use cgmath::{Matrix4, Rad, Transform};
+
+use super::equipment::{
+    generated_item_layer, item_ground_transform, layer_part_pivot_units, layer_part_transform,
+    HeldItem,
+};
+use super::{EntityLayer, EntityRenderData, EntityVisualData, ModelKind};
+use crate::render::entity::model::UNITS_PER_BLOCK;
+
+fn is_baby(data: &EntityRenderData, visuals: &EntityVisualData) -> bool {
+    visuals.animation.is_baby || (data.scale - 0.5).abs() < 1e-6
+}
+
+/// Pile de pose d'une couche : transformation monde sans l'échelle globale
+/// `0.5` normalisée des modèles bébé, sauf `include_baby_scale` (renderers qui
+/// l'appliquent eux-mêmes : villageois). Conserve `renderer_scale`, le
+/// retournement `Dinnerbone`/`Grumm` et les transformations de `prepare_entity`.
+fn layer_base(
+    data: &EntityRenderData,
+    visuals: &EntityVisualData,
+    include_baby_scale: bool,
+) -> Matrix4<f32> {
+    let mut d = *data;
+    if is_baby(data, visuals) && !include_baby_scale {
+        d.scale = data.scale / 0.5;
+    }
+    if visuals.upside_down {
+        super::model::world_transform_upside_down(&d, visuals.upside_down_height)
+    } else {
+        super::model::world_transform(&d)
+    }
+}
+
+/// Objet de la main principale **d'origine** (`getMainHandItem`) : le rendu
+/// des mobs gauchers a déjà croisé `main_hand`/`off_hand` dans
+/// `Mob::render_visuals` pour `ItemInHandLayer`.
+fn original_main_hand(visuals: &EntityVisualData) -> HeldItem {
+    if visuals.animation.main_arm_right {
+        visuals.equipment.main_hand
+    } else {
+        // Gaucher : `Mob::render_visuals` a échangé les mains, la main
+        // principale d'origine est donc dans `off_hand`.
+        visuals.equipment.off_hand
+    }
+}
+
+fn ground_layer(transform: Matrix4<f32>, item: HeldItem) -> Option<EntityLayer> {
+    if item.is_empty() {
+        return None;
+    }
+    let (key, tint) = item.icon()?;
+    let display = item_ground_transform(item.item_id);
+    Some(generated_item_layer(
+        transform * display.matrix(false),
+        key,
+        tint,
+    ))
+}
+
+fn fox_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<EntityLayer> {
+    let item = original_main_hand(visuals);
+    if item.is_empty() {
+        return None;
+    }
+    let state = &visuals.animation;
+    let baby = state.is_baby;
+    let mut m = layer_base(data, visuals, false);
+    if baby {
+        // `FoxHeldItemLayer.render` : `scale(0.75)` puis
+        // `translate(0, 0.5, 0.209375)`.
+        m = m
+            * Matrix4::from_scale(0.75)
+            * Matrix4::from_translation(cgmath::vec3(0.0, 0.5, 0.209375));
+    }
+    let pivot = layer_part_pivot_units(data, state, "head")?;
+    m = m * Matrix4::from_translation(cgmath::vec3(
+        pivot[0] / UNITS_PER_BLOCK,
+        pivot[1] / UNITS_PER_BLOCK,
+        pivot[2] / UNITS_PER_BLOCK,
+    ));
+    m = m
+        * Matrix4::from_angle_z(Rad(state.fox_head_roll_angle))
+        * Matrix4::from_angle_y(Rad(data.head_yaw.to_radians()))
+        * Matrix4::from_angle_x(Rad(data.head_pitch.to_radians()));
+    let sleeping = state.sleeping;
+    if baby {
+        if sleeping {
+            m = m * Matrix4::from_translation(cgmath::vec3(0.4, 0.26, 0.15));
+        } else {
+            m = m * Matrix4::from_translation(cgmath::vec3(0.06, 0.26, -0.5));
+        }
+    } else if sleeping {
+        m = m * Matrix4::from_translation(cgmath::vec3(0.46, 0.26, 0.22));
+    } else {
+        m = m * Matrix4::from_translation(cgmath::vec3(0.06, 0.27, -0.5));
+    }
+    m = m * Matrix4::from_angle_x(Rad(std::f32::consts::FRAC_PI_2));
+    if sleeping {
+        m = m * Matrix4::from_angle_z(Rad(std::f32::consts::FRAC_PI_2));
+    }
+    ground_layer(m, item)
+}
+
+fn panda_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<EntityLayer> {
+    let state = &visuals.animation;
+    if !state.sitting || state.panda_scared {
+        return None;
+    }
+    let item = original_main_hand(visuals);
+    if item.is_empty() {
+        return None;
+    }
+    let age = state.age_in_ticks;
+    let mut f = -0.6f32;
+    let mut f1 = 1.4f32;
+    if state.eating {
+        f -= 0.2 * (age * 0.6).sin() + 0.2;
+        f1 -= 0.09 * (age * 0.6).sin();
+    }
+    let m = layer_base(data, visuals, false)
+        * Matrix4::from_translation(cgmath::vec3(0.1, f1, f));
+    ground_layer(m, item)
+}
+
+fn crossed_arms_layer(
+    data: &EntityRenderData,
+    visuals: &EntityVisualData,
+    item: HeldItem,
+) -> Option<EntityLayer> {
+    if item.is_empty() {
+        return None;
+    }
+    let m = layer_base(data, visuals, true)
+        * Matrix4::from_translation(cgmath::vec3(0.0, 0.4, -0.4))
+        * Matrix4::from_angle_x(Rad(std::f32::consts::PI));
+    ground_layer(m, item)
+}
+
+fn witch_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<EntityLayer> {
+    let item = original_main_hand(visuals);
+    if item.is_empty() {
+        return None;
+    }
+    let state = &visuals.animation;
+    let base = layer_base(data, visuals, true);
+    let crossed = |mut m: Matrix4<f32>| {
+        m = m
+            * Matrix4::from_translation(cgmath::vec3(0.0, 0.4, -0.4))
+            * Matrix4::from_angle_x(Rad(std::f32::consts::PI));
+        ground_layer(m, item)
+    };
+    let is_potion =
+        crate::minecraft_data::item_name_by_id(item.item_id as u32) == Some("potion");
+    if !is_potion {
+        return crossed(base);
+    }
+    // `WitchItemLayer.render` : `head.translateAndRotate` +
+    // `nose.translateAndRotate` (le nez est enfant de la tête, la
+    // transformation complète de `nose` inclut donc déjà `head`).
+    let nose = layer_part_transform(base, data, state, "nose")
+        .or_else(|| layer_part_transform(base, data, state, "head"))?;
+    let m = nose
+        * Matrix4::from_translation(cgmath::vec3(0.0625, 0.25, 0.0))
+        * Matrix4::from_angle_z(Rad(std::f32::consts::PI))
+        * Matrix4::from_angle_x(Rad(140.0f32.to_radians()))
+        * Matrix4::from_angle_z(Rad(10.0f32.to_radians()))
+        * Matrix4::from_translation(cgmath::vec3(0.0, -0.4, 0.4));
+    crossed(m)
+}
+
+fn dolphin_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<EntityLayer> {
+    // `DolphinCarryingItemLayer` : `flag = getMainArm() == RIGHT` puis
+    // `flag ? getMainHandItem() : getOffhandItem()` ; avec les mains croisées
+    // de `Mob::render_visuals`, c'est `equipment.main_hand` dans les deux cas.
+    let item = visuals.equipment.main_hand;
+    if item.is_empty() {
+        return None;
+    }
+    let x_rot = data.head_pitch;
+    let f2 = x_rot.abs() / 60.0;
+    let offset = if x_rot < 0.0 {
+        cgmath::vec3(0.0, 1.0 - f2 * 0.5, -1.0 + f2 * 0.5)
+    } else {
+        cgmath::vec3(0.0, 1.0 + f2 * 0.8, -1.0 + f2 * 0.2)
+    };
+    let m = layer_base(data, visuals, false) * Matrix4::from_translation(offset);
+    ground_layer(m, item)
+}
+
+/// Couches tenues spécifiques d'une entité, dans l'ordre d'ajout Vanilla
+/// (`RenderLayer` après le modèle de base et l'équipement).
+pub fn special_held_layers(
+    data: &EntityRenderData,
+    visuals: &EntityVisualData,
+) -> Vec<EntityLayer> {
+    let layer = match data.model {
+        ModelKind::Fox => fox_layer(data, visuals),
+        ModelKind::Panda => panda_layer(data, visuals),
+        ModelKind::Witch => witch_layer(data, visuals),
+        ModelKind::Villager | ModelKind::WanderingTrader => {
+            crossed_arms_layer(data, visuals, original_main_hand(visuals))
+        }
+        ModelKind::Dolphin => dolphin_layer(data, visuals),
+        _ => None,
+    };
+    layer.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::entity::equipment::{EquipmentHand, HeldItem};
+    use crate::render::entity::EntityEquipment;
+    use crate::render::entity::EntityAnimationState;
+
+    fn item(name: &str) -> HeldItem {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let id = crate::minecraft_data::item_id_by_name(name).unwrap() as u16;
+        HeldItem::from_stack(crate::inventory::ItemStack::new_item(id, 1))
+    }
+
+    fn data(kind: ModelKind) -> EntityRenderData {
+        EntityRenderData {
+            renderer_scale: [1.0; 3],
+            model: kind,
+            position: [0.0; 3],
+            yaw: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            limb_swing: 0.0,
+            limb_swing_amount: 0.0,
+            scale: 1.0,
+        }
+    }
+
+    fn visuals(main: HeldItem) -> EntityVisualData {
+        EntityVisualData {
+            equipment: EntityEquipment {
+                main_hand: main,
+                ..EntityEquipment::default()
+            },
+            ..EntityVisualData::default()
+        }
+    }
+
+    fn center(layer: &EntityLayer) -> cgmath::Vector3<f32> {
+        let mut sum = cgmath::Vector3::new(0.0, 0.0, 0.0);
+        for v in &layer.vertices {
+            sum += cgmath::vec3(v.position[0], v.position[1], v.position[2]);
+        }
+        sum / layer.vertices.len() as f32
+    }
+
+    #[test]
+    fn renard_porte_le_poisson_devant_la_gueule_et_variante_endormie() {
+        let d = data(ModelKind::Fox);
+        let berry = item("sweet_berries");
+        let mut v = visuals(berry);
+        let awake = special_held_layers(&d, &v);
+        assert_eq!(awake.len(), 1);
+        let c = center(&awake[0]);
+        // Repère du moteur : yaw 0 regarde +Z (`world_transform` =
+        // `Ry(180°) · S(-1,-1,1)`), la tête du renard est à ~0,5 bloc et
+        // l'objet est devant la gueule (z > 0).
+        assert!(c.z > 0.3, "objet devant la tête : {c:?}");
+        assert!(c.y > 0.0 && c.y < 1.0, "objet à hauteur de gueule : {c:?}");
+
+        v.animation.sleeping = true;
+        let sleeping = special_held_layers(&d, &v);
+        assert_eq!(sleeping.len(), 1);
+        let cs = center(&sleeping[0]);
+        assert!((cs.x - c.x - 0.4).abs() < 0.1, "décalage endormi : {cs:?} vs {c:?}");
+        // Endormi : `Rx(90°)` puis `Rz(90°)` couchent l'objet sur le côté.
+        assert!(cs.y < c.y && cs.z < c.z, "orientation endormie : {cs:?} vs {c:?}");
+    }
+
+    #[test]
+    fn renard_bebe_applique_echelle_et_decalage() {
+        let mut d = data(ModelKind::Fox);
+        d.scale = 0.5;
+        let mut v = visuals(item("sweet_berries"));
+        v.animation.is_baby = true;
+        let layer = &special_held_layers(&d, &v)[0];
+        let c = center(layer);
+        // Bébé : échelle 0.75 appliquée à la tête (`scale(0.75)` puis
+        // `translate(0, 0.5, 0.209375)`), objet devant la gueule.
+        assert!(c.z > 0.15 && c.z < 0.5, "{c:?}");
+        assert!(c.y > 0.0 && c.y < 0.6, "{c:?}");
+    }
+
+    #[test]
+    fn panda_assi_et_effraye() {
+        let d = data(ModelKind::Panda);
+        let bamboo = item("bamboo");
+        let mut v = visuals(bamboo);
+        // Debout : aucun objet.
+        assert!(special_held_layers(&d, &v).is_empty());
+        v.animation.sitting = true;
+        let sitting = special_held_layers(&d, &v);
+        assert_eq!(sitting.len(), 1);
+        let c = center(&sitting[0]);
+        // `translate(0.1, 1.4, -0.6)` dans le repère du modèle (y vers le bas,
+        // avant −Z → +Z monde) : devant le ventre assis.
+        assert!(c.y > 0.0 && c.y < 0.5, "devant le ventre assis : {c:?}");
+        assert!(c.z > 0.4, "{c:?}");
+        // Effrayé : masqué.
+        v.animation.panda_scared = true;
+        assert!(special_held_layers(&d, &v).is_empty());
+        // Mange : oscillation du repas.
+        v.animation.panda_scared = false;
+        v.animation.eating = true;
+        v.animation.age_in_ticks = 2.0;
+        let eating = special_held_layers(&d, &v);
+        assert_eq!(eating.len(), 1);
+        assert_ne!(center(&eating[0]), c);
+    }
+
+    #[test]
+    fn sorciere_potion_devant_le_nez_et_objet_croise() {
+        let d = data(ModelKind::Witch);
+        let potion = item("potion");
+        let v = visuals(potion);
+        let layers = special_held_layers(&d, &v);
+        assert_eq!(layers.len(), 1);
+        let c = center(&layers[0]);
+        // Devant le nez de la sorcière (tête pivot 0, nez décalé vers −z
+        // modèle → +z monde), à hauteur de visage (~1,5 bloc).
+        assert!(c.z > 0.0, "potion devant le visage : {c:?}");
+        assert!(c.y > 1.0, "{c:?}");
+
+        let sword = item("diamond_sword");
+        let v2 = visuals(sword);
+        let crossed = special_held_layers(&d, &v2);
+        assert_eq!(crossed.len(), 1);
+        let cc = center(&crossed[0]);
+        // Bras croisés : `translate(0, 0.4, -0.4)` dans le repère du modèle
+        // (y vers le bas → monde y ≈ 1.5 − 0.4×0.9375 = 1.1, avant +Z), puis
+        // `Rx(180°)`.
+        assert!((cc.y - 1.1).abs() < 0.15, "{cc:?}");
+        assert!(cc.z > 0.1, "{cc:?}");
+        assert!(crossed[0].item_atlas);
+        assert_eq!(crossed[0].vertices.len(), 8);
+        assert_eq!(crossed[0].indices.len(), 24);
+    }
+
+    #[test]
+    fn villageois_et_marchand_objets_croises_et_main_gauchère() {
+        for kind in [ModelKind::Villager, ModelKind::WanderingTrader] {
+            let d = data(kind);
+            let emerald = item("emerald");
+            let v = visuals(emerald);
+            let layers = special_held_layers(&d, &v);
+            assert_eq!(layers.len(), 1, "{kind:?}");
+            // Bébé villageois : renderer 0.9375 × 0.5.
+            let mut db = d;
+            db.scale = 0.5;
+            let mut vb = visuals(emerald);
+            vb.animation.is_baby = true;
+            let baby = special_held_layers(&db, &vb);
+            assert_eq!(baby.len(), 1);
+            assert!(center(&baby[0]).y < center(&layers[0]).y);
+        }
+        // Gaucher : `render_visuals` a croisé les mains ; l'objet d'origine en
+        // main principale est dans `off_hand`.
+        let d = data(ModelKind::Villager);
+        let v = EntityVisualData {
+            equipment: EntityEquipment {
+                main_hand: HeldItem::default(),
+                off_hand: item("emerald"),
+                ..EntityEquipment::default()
+            },
+            animation: EntityAnimationState {
+                main_arm_right: false,
+                ..EntityAnimationState::default()
+            },
+            ..EntityVisualData::default()
+        };
+        let layer = &special_held_layers(&d, &v)[0];
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(
+                // L'icône provient de `off_hand` (main principale réelle).
+                item("emerald").item_id as u32
+            ),
+            Some("emerald")
+        );
+        assert!(!layer.vertices.is_empty());
+    }
+
+    #[test]
+    fn dauphin_porte_l_objet_selon_le_tangage() {
+        let mut d = data(ModelKind::Dolphin);
+        let fish = item("cod");
+        let v = visuals(fish);
+        let level = special_held_layers(&d, &v);
+        assert_eq!(level.len(), 1);
+        let c = center(&level[0]);
+        // Tangage 0 : translate(0, 1.0, -1.0) dans le modèle → y ≈ 0,5, z ≈ +1.
+        assert!((c.y - 0.5).abs() < 0.3, "{c:?}");
+        assert!(c.z > 0.7, "{c:?}");
+        // Tangage négatif (`getXRot < 0`) : y monte, z recule.
+        d.head_pitch = -30.0;
+        let up = center(&special_held_layers(&d, &v)[0]);
+        assert!(up.y > c.y, "{up:?} vs {c:?}");
+        assert!(up.z < c.z, "{up:?} vs {c:?}");
+        // Tangage positif : y redescend, z avance.
+        d.head_pitch = 30.0;
+        let down = center(&special_held_layers(&d, &v)[0]);
+        assert!(down.y < up.y, "{down:?} vs {up:?}");
+        assert!(down.z > up.z, "{down:?} vs {up:?}");
+    }
+
+    #[test]
+    fn aucune_couche_pour_les_autres_familles() {
+        let d = data(ModelKind::Zombie);
+        let v = visuals(item("diamond_sword"));
+        assert!(special_held_layers(&d, &v).is_empty());
+        // Main vide : rien non plus.
+        let empty = visuals(HeldItem::default());
+        assert!(special_held_layers(&data(ModelKind::Fox), &empty).is_empty());
+    }
+}

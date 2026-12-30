@@ -5,8 +5,12 @@
 //   - `HumanoidArmorLayer` : `armor/<matériau>_layer_1.png` (casque, plastron,
 //     bottes) et `_layer_2.png` (jambières), modèle humanoïde gonflé de 1.0 /
 //     0.5 ;
-//   - `ItemInHandLayer` : l'item est attaché au pivot du bras (`right_arm` /
-//     `left_arm`), orienté dans l'espace du modèle puis du monde ;
+//   - `ItemInHandLayer` : l'item est attaché au pivot du bras posé
+//     (`right_arm`/`left_arm`, pose étendue `setupAnim`), transformé par
+//     `translateToHand` + rotations de main (`item_in_hand_transform`), le
+//     display `thirdperson_*` du modèle JSON et la géométrie
+//     `item/generated` 3D (deux faces), comme le joueur ; les bébés suivent
+//     `if (model.young) { translate(0, 0.75, 0); scale(0.5) }` ;
 //   - `HorseArmorLayer`, `LlamaDecorLayer`, `SheepFurLayer` : couches de
 //     variantes, exposées par `variants.rs` ;
 //   - `HumanoidArmorLayer.renderTrim` : ornementation `Trim` de `ItemMeta`
@@ -892,6 +896,16 @@ impl ItemDisplayTransform {
         scale: [0.55; 3],
     };
 
+    /// `item/generated` → `display.ground` (translation `[0, 2, 0]` en
+    /// 1/16, échelle 0.5) : contexte `ItemDisplayContext.GROUND` utilisé par
+    /// `FoxHeldItemLayer`, `PandaHoldsItemLayer`, `WitchItemLayer`/
+    /// `CrossedArmsItemLayer` et `DolphinCarryingItemLayer`.
+    pub const GENERATED_GROUND: Self = Self {
+        rotation: [0.0; 3],
+        translation: [0.0, 2.0 / 16.0, 0.0],
+        scale: [0.5; 3],
+    };
+
     /// Matrice `ItemTransform.apply(leftHand)` : `T · Rxyz · S` ; pour la main
     /// gauche, `y`/`z` de rotation et `x` de translation sont niés.
     pub fn matrix(&self, left: bool) -> Mat4 {
@@ -1089,6 +1103,7 @@ fn display_context_id(context: &str) -> u8 {
         "thirdperson" => 0,
         "firstperson" => 1,
         "fixed" => 2,
+        "ground" => 3,
         _ => 255,
     }
 }
@@ -1169,6 +1184,7 @@ fn load_item_model_display_transform(
         "thirdperson" => ("thirdperson_righthand", "thirdperson_lefthand"),
         "firstperson" => ("firstperson_righthand", "firstperson_lefthand"),
         "fixed" => ("fixed", "fixed"),
+        "ground" => ("ground", "ground"),
         _ => return None,
     };
     let mut current = model.to_string();
@@ -1496,24 +1512,218 @@ pub fn armor_glint_mesh(
     mesh
 }
 
+/// Facteur d'échelle de base de la pile de pose d'une couche (`RenderLayer`)
+/// Java : `LivingEntityRenderer.render` applique `scale(renderer_scale)` puis
+/// `translate(0, -1.501, 0)`, sans l'échelle globale `0.5` que le moteur
+/// normalise dans `EntityRenderData::scale` pour les modèles bébé.
+///
+/// `include_baby_scale` conserve cette échelle globale pour les renderers qui
+/// l'appliquent eux-mêmes (`VillagerRenderer`, `WanderingTraderRenderer` :
+/// `0.9375 × 0.5`) ; sinon un bébé (`scale == 0.5`) est ramené à `1.0` et la
+/// couche applique ses propres transformations (`ItemInHandLayer` bébé, ou
+/// `FoxHeldItemLayer`).
+pub fn layer_world_transform(
+    data: &EntityRenderData,
+    animation: &super::EntityAnimationState,
+    include_baby_scale: bool,
+) -> Mat4 {
+    let baby = animation.is_baby || (data.scale - 0.5).abs() < 1e-6;
+    let mut d = *data;
+    if baby && !include_baby_scale {
+        d.scale = data.scale / 0.5;
+    }
+    model::world_transform(&d)
+}
+
+/// Transformation d'une partie de modèle dans le repère d'une **couche**
+/// (`RenderLayer`) : pivot + rotation animés uniquement (`ModelPart.
+/// translateAndRotate`), sans l'échelle/décalage de groupe bébé
+/// (`AgeableListModel.renderToBuffer`) qui n'est pas porté par `PoseStack` au
+/// moment où Vanilla appelle les `RenderLayer`.
+pub fn layer_part_transform(
+    base: Mat4,
+    data: &EntityRenderData,
+    animation: &super::EntityAnimationState,
+    part_name: &str,
+) -> Option<Mat4> {
+    let template = super::models::template(data.model);
+    let pose = super::animation::pose_ext(data, animation);
+    find_part_layer_transform(template, base, &pose, part_name, "")
+}
+
+fn find_part_layer_transform(
+    part: &ModelPart,
+    parent: Mat4,
+    pose: &dyn Fn(&str, [f32; 3]) -> super::model::PartPose,
+    target: &str,
+    name: &str,
+) -> Option<Mat4> {
+    let base = part.rotation.map(f32::to_radians);
+    let p = pose(name, base);
+    let local = Matrix4::from_translation(cgmath::vec3(
+        (part.origin[0] + p.offset[0]) / UNITS_PER_BLOCK,
+        (part.origin[1] + p.offset[1]) / UNITS_PER_BLOCK,
+        (part.origin[2] + p.offset[2]) / UNITS_PER_BLOCK,
+    )) * Matrix4::from_angle_z(cgmath::Rad(p.rotation[2]))
+        * Matrix4::from_angle_y(cgmath::Rad(p.rotation[1]))
+        * Matrix4::from_angle_x(cgmath::Rad(p.rotation[0]));
+    let transform = parent * local;
+    if name == target {
+        return Some(transform);
+    }
+    for (child_name, child) in &part.children {
+        if let Some(found) =
+            find_part_layer_transform(child, transform, pose, target, child_name)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Pivot d'une partie en unités modèle, sans rotation (`head.x/y/z` de
+/// `FoxHeldItemLayer`) : somme des pivots le long du chemin racine → partie.
+pub fn layer_part_pivot_units(
+    data: &EntityRenderData,
+    animation: &super::EntityAnimationState,
+    part_name: &str,
+) -> Option<[f32; 3]> {
+    let template = super::models::template(data.model);
+    let pose = super::animation::pose_ext(data, animation);
+    fn walk(
+        part: &ModelPart,
+        pose: &dyn Fn(&str, [f32; 3]) -> super::model::PartPose,
+        target: &str,
+        name: &str,
+    ) -> Option<[f32; 3]> {
+        let base = part.rotation.map(f32::to_radians);
+        let p = pose(name, base);
+        let origin = [
+            part.origin[0] + p.offset[0],
+            part.origin[1] + p.offset[1],
+            part.origin[2] + p.offset[2],
+        ];
+        if name == target {
+            return Some(origin);
+        }
+        for (child_name, child) in &part.children {
+            if let Some(found) = walk(child, pose, target, child_name) {
+                return Some([
+                    origin[0] + found[0],
+                    origin[1] + found[1],
+                    origin[2] + found[2],
+                ]);
+            }
+        }
+        None
+    }
+    walk(&template, &pose, part_name, "")
+}
+
+/// Modèle `item/generated` 3D centré (`-0.5..0.5`, épaisseur 1/16) dans le
+/// repère de la main, texture d'atlas GUI (`item_atlas`). Même géométrie que
+/// `render/models.rs::generated_item_layer` (le joueur) : deux faces opposées
+/// pour rester visible des deux côtés.
+pub(crate) fn generated_item_layer(
+    transform: Mat4,
+    key: String,
+    tint: [f32; 4],
+) -> EntityLayer {
+    use cgmath::Transform;
+    let thickness = 1.0 / 32.0;
+    let corners = [
+        [-0.5_f32, -0.5],
+        [0.5, -0.5],
+        [0.5, 0.5],
+        [-0.5, 0.5],
+    ];
+    let uvs = [[0.0_f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    let mut vertices = Vec::with_capacity(16);
+    let mut indices = Vec::with_capacity(24);
+    for z in [-thickness, thickness] {
+        let start = vertices.len() as u32;
+        for (corner, uv) in corners.iter().zip(uvs) {
+            let p = transform.transform_point(Point3::new(corner[0], corner[1], z));
+            vertices.push(EntityVertex {
+                position: [p.x, p.y, p.z],
+                uv,
+                tint,
+                light: [0.0, 15.0],
+            });
+        }
+        indices.extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
+        indices.extend_from_slice(&[start, start + 2, start + 1, start, start + 3, start + 2]);
+    }
+    EntityLayer {
+        texture_path: key,
+        tint,
+        vertices,
+        indices,
+        item_atlas: true,
+        emissive: false,
+    }
+}
+
+/// `display.ground` d'un modèle d'item (`ItemDisplayContext.GROUND`,
+/// utilisé par les couches d'objets portés hors main : renard, panda,
+/// sorcière, villageois, dauphin). Repli `item/generated` puis constante
+/// `GENERATED_GROUND` si les assets ne sont pas disponibles.
+pub fn item_ground_transform(item_id: u16) -> ItemDisplayTransform {
+    crate::minecraft_data::item_name_by_id(item_id as u32)
+        .and_then(|name| {
+            item_model_display_transform(&format!("item/{name}"), "ground", false)
+        })
+        .or_else(|| item_model_display_transform("item/generated", "ground", false))
+        .unwrap_or(ItemDisplayTransform::GENERATED_GROUND)
+}
+
+/// Couche d'un objet tenu dans une main d'entité (`ItemInHandLayer`),
+/// transformée par la pose **étendue** du bras (`setupAnim`) et le display
+/// `thirdperson_*` du modèle d'item, exactement comme le joueur.
+pub fn held_item_layer_with_animation(
+    data: &EntityRenderData,
+    animation: &super::EntityAnimationState,
+    hand: EquipmentHand,
+    item: HeldItem,
+) -> Option<EntityLayer> {
+    if crate::minecraft_data::item_name_by_id(item.item_id as u32) == Some("shield") {
+        return None;
+    }
+    let (key, tint) = item.icon()?;
+    let mut base = layer_world_transform(data, animation, false);
+    let baby = animation.is_baby || (data.scale - 0.5).abs() < 1e-6;
+    if baby {
+        // `ItemInHandLayer.render` : `if (model.young) { translate(0, 0.75, 0);
+        // scale(0.5) }` avant `translateToHand` (= `S(0.5)·T(0, 1.5)` du groupe
+        // corps `AgeableListModel`).
+        base = base
+            * Matrix4::from_translation(cgmath::vec3(0.0, 0.75, 0.0))
+            * Matrix4::from_scale(0.5);
+    }
+    let arm = layer_part_transform(base, data, animation, hand.part_name())?;
+    let left = hand == EquipmentHand::Off;
+    let transforms = item_hand_transforms(item.item_id);
+    let display = if left { transforms.left } else { transforms.right };
+    let transform = item_in_hand_transform(arm, hand) * display.matrix(left);
+    Some(generated_item_layer(transform, key, tint))
+}
+
 /// Reflet des objets tenus en 3ᵉ personne (`ItemInHandLayer` :
 /// `ItemRenderer.getFoilBufferDirect` → `RenderType.glintDirect`, texture
-/// `enchanted_glint_item.png`, échelle 8.0). Même quad monde que
-/// [`held_item_layer`], pour chaque main `foil`.
+/// `enchanted_glint_item.png`, échelle 8.0), pour chaque main `foil`.
 pub fn held_items_glint_mesh(
     data: &EntityRenderData,
     equipment: &EntityEquipment,
     layer: u32,
 ) -> crate::render::entity::glint::GlintMesh {
+    let animation = super::EntityAnimationState::default();
     let mut mesh = crate::render::entity::glint::GlintMesh::default();
     for (hand, item) in equipment.held_items() {
         if !item.foil {
             continue;
         }
         if crate::minecraft_data::item_name_by_id(item.item_id as u32) == Some("shield") {
-            // `BlockEntityWithoutLevelRenderer` passe `stack.hasFoil()` à
-            // `getFoilBufferDirect` pour la poignée, la plaque et les motifs.
-            for layer_item in held_shield_layers(data, hand, item) {
+            for layer_item in held_shield_layers_animated(data, &animation, hand, item) {
                 mesh.append(&crate::render::entity::glint::mesh_from_entity_vertices(
                     &layer_item.vertices,
                     &layer_item.indices,
@@ -1523,7 +1733,9 @@ pub fn held_items_glint_mesh(
             }
             continue;
         }
-        if let Some(layer_item) = held_item_layer(data, hand, item) {
+        if let Some(layer_item) =
+            held_item_layer_with_animation(data, &animation, hand, item)
+        {
             mesh.append(&crate::render::entity::glint::mesh_from_entity_vertices(
                 &layer_item.vertices,
                 &layer_item.indices,
@@ -1535,76 +1747,36 @@ pub fn held_items_glint_mesh(
     mesh
 }
 
-/// Quad plat d'un objet tenu, dans l'espace monde, attaché au bras.
-///
-/// La texture est l'icône d'atlas GUI (`item_atlas`), comme le modèle
-/// `item/generated` Vanilla. `None` si la main est vide ou le modèle n'a pas de
-/// bras.
+/// Objet tenu par un bras (`ItemInHandLayer`), état d'animation par défaut.
+/// `None` si la main est vide, sans icône ou si le modèle n'a pas de bras.
 pub fn held_item_layer(
     data: &EntityRenderData,
     hand: EquipmentHand,
     item: HeldItem,
 ) -> Option<EntityLayer> {
-    // Le bouclier est un modèle 3D (`ShieldModel`), rendu par
-    // [`held_shield_layers`] ; aucun quad plat.
-    if crate::minecraft_data::item_name_by_id(item.item_id as u32) == Some("shield") {
-        return None;
-    }
-    let (key, tint) = item.icon()?;
-    let transform = hand_world_transform(data, hand)?;
-    Some(held_flat_layer(transform, key, tint, 0.0))
+    held_item_layer_with_animation(data, &super::EntityAnimationState::default(), hand, item)
 }
 
-/// Quad plat (icône d'atlas) dans le plan de la main, décalé de `z` le long de
-/// la normale locale. Utilisé pour la plaque et les motifs d'un bouclier.
-fn held_flat_layer(transform: Matrix4<f32>, key: String, tint: [f32; 4], z: f32) -> EntityLayer {
-    let half = 0.18_f32;
-    let length = 0.42_f32;
-    // Quad dans le plan de la main (x, y), face vers −z du modèle.
-    let corners = [
-        [-half, 0.0, z],
-        [half, 0.0, z],
-        [half, length, z],
-        [-half, length, z],
-    ];
-    let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-    let mut vertices = Vec::with_capacity(4);
-    for (corner, uv) in corners.iter().zip(uvs) {
-        let p = transform.transform_point(Point3::new(corner[0], corner[1], corner[2]));
-        vertices.push(EntityVertex {
-            position: [p.x, p.y, p.z],
-            uv,
-            tint,
-            light: [0.0, 15.0],
-        });
-    }
-    let indices = vec![0, 1, 2, 0, 2, 3];
-    EntityLayer {
-        texture_path: key,
-        tint,
-        vertices,
-        indices,
-        item_atlas: true,
-        emissive: false,
-    }
-}
-
-/// Couches 3D d'un bouclier tenu en 3ᵉ personne.
-///
-/// Remplace l'ancien empilement de quads plats et l'offset anti-z-fighting
-/// `0.002` (valeur de portage) : la poignée et la plaque sont les cubes exacts
-/// de `ShieldModel`, et chaque motif est une passe de `BannerRenderer.
-/// renderPatterns` sur **la même plaque**. `ArmPose.BLOCK` n'existe pas dans
-/// l'état d'équipement des mobs : le display non bloquant est utilisé.
-fn held_shield_layers(
+/// Couches 3D d'un bouclier tenu en 3ᵉ personne (`ItemInHandLayer` +
+/// `ShieldModel`). `ArmPose.BLOCK` n'existe pas dans l'état d'équipement des
+/// mobs : le display non bloquant est utilisé.
+fn held_shield_layers_animated(
     data: &EntityRenderData,
+    animation: &super::EntityAnimationState,
     hand: EquipmentHand,
     item: HeldItem,
 ) -> Vec<EntityLayer> {
     if crate::minecraft_data::item_name_by_id(item.item_id as u32) != Some("shield") {
         return Vec::new();
     }
-    let Some(arm) = part_world_transform(data, hand.part_name()) else {
+    let mut base = layer_world_transform(data, animation, false);
+    let baby = animation.is_baby || (data.scale - 0.5).abs() < 1e-6;
+    if baby {
+        base = base
+            * Matrix4::from_translation(cgmath::vec3(0.0, 0.75, 0.0))
+            * Matrix4::from_scale(0.5);
+    }
+    let Some(arm) = layer_part_transform(base, data, animation, hand.part_name()) else {
         return Vec::new();
     };
     let transform = shield_item_transform(arm, hand, false);
@@ -1621,7 +1793,8 @@ pub fn equipment_layers(data: &EntityRenderData, equipment: &EntityEquipment) ->
 }
 
 /// Variante de [`equipment_layers`] qui anime l'élytre (`isFallFlying`,
-/// `getDeltaMovement`) via l'état d'animation de l'entité.
+/// `getDeltaMovement`) et les bras (`ItemInHandLayer` : poses `setupAnim`)
+/// via l'état d'animation de l'entité.
 pub fn equipment_layers_with_animation(
     data: &EntityRenderData,
     equipment: &EntityEquipment,
@@ -1642,10 +1815,12 @@ pub fn equipment_layers_with_animation(
         }
     }
     for (hand, item) in equipment.held_items() {
-        if let Some(layer) = held_item_layer(data, hand, item) {
+        if let Some(layer) =
+            held_item_layer_with_animation(data, animation, hand, item)
+        {
             layers.push(layer);
         }
-        layers.extend(held_shield_layers(data, hand, item));
+        layers.extend(held_shield_layers_animated(data, animation, hand, item));
     }
     layers
 }
@@ -1722,6 +1897,76 @@ mod tests {
             eq.piece(ArmorSlot::Helmet).unwrap().texture_path(),
             "minecraft/textures/models/armor/diamond_layer_1.png"
         );
+    }
+
+    /// `ItemInHandLayer` : objet tenu 3D (deux faces, 8 sommets) attaché au
+    /// bras posé ; un bébé reçoit `translate(0, 0.75, 0); scale(0.5)`.
+    #[test]
+    fn objet_tenu_modele_3d_et_bebe() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let sword = crate::minecraft_data::item_id_by_name("diamond_sword").unwrap() as u16;
+        let eq = EntityEquipment {
+            main_hand: HeldItem { item_id: sword, foil: false, ..HeldItem::default() },
+            ..EntityEquipment::default()
+        };
+        let adult = equipment_layers(&data(ModelKind::Zombie), &eq);
+        assert_eq!(adult.len(), 1);
+        assert_eq!(adult[0].vertices.len(), 8);
+        assert_eq!(adult[0].indices.len(), 24);
+        assert!(adult[0].item_atlas);
+
+        let mut baby = data(ModelKind::Zombie);
+        baby.scale = 0.5;
+        let state = crate::render::entity::animation::EntityAnimationState {
+            is_baby: true,
+            ..Default::default()
+        };
+        let rendered = equipment_layers_with_animation(&baby, &eq, &state);
+        assert_eq!(rendered.len(), 1);
+        // La main bébé est plus basse et plus proche du corps (échelle 0.5 +
+        // décalage `T(0, 0.75)`).
+        let avg_y = |layer: &EntityLayer| {
+            layer
+                .vertices
+                .iter()
+                .map(|v| v.position[1])
+                .sum::<f32>()
+                / layer.vertices.len() as f32
+        };
+        assert!(avg_y(&rendered[0]) < avg_y(&adult[0]));
+
+        // Une pose de bras (`setupAnim`) déplace l'objet tenu : un squelette
+        // qui vise (bras levés) n'a pas le même centre que bras baissés.
+        let bow = crate::minecraft_data::item_id_by_name("bow").unwrap() as u16;
+        let eq_bow = EntityEquipment {
+            main_hand: HeldItem { item_id: bow, foil: false, ..HeldItem::default() },
+            ..EntityEquipment::default()
+        };
+        let rest = equipment_layers(&data(ModelKind::Skeleton), &eq_bow);
+        let charging = crate::render::entity::animation::EntityAnimationState {
+            aggressive: true,
+            using_item: true,
+            main_hand_bow: true,
+            use_item_ticks: 10.0,
+            use_item_duration: 20.0,
+            ..Default::default()
+        };
+        let drawn = equipment_layers_with_animation(
+            &data(ModelKind::Skeleton),
+            &eq_bow,
+            &charging,
+        );
+        assert_eq!(rest.len(), 1);
+        assert_eq!(drawn.len(), 1);
+        let c = |layer: &EntityLayer| {
+            let mut s = cgmath::Vector3::new(0.0, 0.0, 0.0);
+            for v in &layer.vertices {
+                s += cgmath::vec3(v.position[0], v.position[1], v.position[2]);
+            }
+            s / layer.vertices.len() as f32
+        };
+        let delta = c(&rest[0]) - c(&drawn[0]);
+        assert!(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z > 0.0025);
     }
 
     /// `ItemInHandLayer` + `ItemRenderer` : l'attachement main droite applique
@@ -1950,8 +2195,10 @@ mod tests {
                 .all(|&i| (i as usize) < layer.vertices.len()));
         }
         assert!(layers[2].item_atlas);
-        assert_eq!(layers[2].vertices.len(), 4);
-        assert_eq!(layers[2].indices, vec![0, 1, 2, 0, 2, 3]);
+        // Modèle `item/generated` 3D : deux faces (avant/arrière), 8 sommets
+        // et 12 indices.
+        assert_eq!(layers[2].vertices.len(), 8);
+        assert_eq!(layers[2].indices.len(), 24);
         assert!(equipment_layers(&data(ModelKind::Cow), &eq).is_empty());
     }
 
@@ -2047,8 +2294,8 @@ mod tests {
         };
         assert!(held_items_glint_mesh(&data(ModelKind::Zombie), &plain, 11).is_empty());
         let mesh = held_items_glint_mesh(&data(ModelKind::Zombie), &glow, 11);
-        assert_eq!(mesh.vertices.len(), 4);
-        assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert_eq!(mesh.vertices.len(), 8);
+        assert_eq!(mesh.indices.len(), 24);
         assert!(mesh.vertices.iter().all(|v| v.layer == 11));
         assert!(mesh
             .vertices
