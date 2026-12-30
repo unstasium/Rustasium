@@ -855,6 +855,9 @@ impl App {
         // Effets (sons/particules) à jouer après la boucle : `renderer` et
         // `audio` sont empruntés hors du verrou du monde.
         let mut mob_sounds: Vec<(&'static str, Vector3<f32>, f32, f32)> = Vec::new();
+        // `PhantomSweepAttackGoal` → `Cat.hiss()` : zones des phantoms ayant
+        // balayé un chat vivant à ≤ 16 blocs pendant ce tick.
+        let mut cat_hiss_areas: Vec<crate::physics::collision::Aabb> = Vec::new();
         let mut mob_portals: Vec<Vector3<f32>> = Vec::new();
         // Invocations d'Evoker (Vex) créées après la boucle : `mobs` est emprunté.
         let mut summoned_mobs: Vec<Mob> = Vec::new();
@@ -1477,6 +1480,24 @@ impl App {
                         sound.volume,
                         sound.pitch,
                     ));
+                }
+                if mob.phantom.as_ref().is_some_and(|p| p.cat_hiss_requested) {
+                    if let Some(p) = mob.phantom.as_mut() {
+                        p.cat_hiss_requested = false;
+                    }
+                    let a = mob.aabb();
+                    cat_hiss_areas.push(crate::physics::collision::Aabb {
+                        min: cgmath::Point3::new(
+                            a.min.x - 16.0,
+                            a.min.y - 16.0,
+                            a.min.z - 16.0,
+                        ),
+                        max: cgmath::Point3::new(
+                            a.max.x + 16.0,
+                            a.max.y + 16.0,
+                            a.max.z + 16.0,
+                        ),
+                    });
                 }
                 // `LivingEntity.playBlockFallSound` : son de chute du bloc
                 // sous les pieds (volume ×0,5 / pitch ×0,75, `SoundSource.BLOCKS`).
@@ -2285,6 +2306,27 @@ impl App {
                     1.0,
                     1.0,
                 ));
+            }
+        }
+        // `PhantomSweepAttackGoal` → `Cat.hiss()` sur chaque chat vivant dans
+        // la zone du phantom (volume 1.0, pitch 1.0 : `Cat` n'override ni
+        // `getSoundVolume` ni `getVoicePitch`).
+        for area in &cat_hiss_areas {
+            for cat in &self.mobs {
+                if cat.kind == MobKind::Cat
+                    && !cat.is_dead()
+                    && crate::physics::collision::Aabb::intersects(
+                        area,
+                        &cat.aabb(),
+                    )
+                {
+                    mob_sounds.push((
+                        "entity.cat.hiss",
+                        Vector3::new(cat.position.x, cat.position.y + 0.5, cat.position.z),
+                        1.0,
+                        1.0,
+                    ));
+                }
             }
         }
         // Sons/particules différés (emprunts du renderer/audio hors verrou).

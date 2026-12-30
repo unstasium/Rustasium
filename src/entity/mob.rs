@@ -787,6 +787,10 @@ pub struct PhantomState {
     /// (Phantom.java:426-427).
     pub cat_search_tick: i32,
     pub scared_of_cat: bool,
+    /// Demande de sifflement des chats effrayés (`Cat.hiss`) émise par le
+    /// dernier balayage `PhantomSweepAttackGoal.canContinueToUse` ; consommée
+    /// par l'app pour jouer le son au centre des chats concernés.
+    pub cat_hiss_requested: bool,
     /// `PhantomMoveControl.speed` (Phantom.java:367) : 0.1 → 1.8.
     pub speed: f32,
     /// Ticks de feu restants (`Entity.remainingFireTicks`) : le Phantom brûle
@@ -815,6 +819,7 @@ impl PhantomState {
             clockwise: 1.0,
             cat_search_tick: 0,
             scared_of_cat: false,
+            cat_hiss_requested: false,
             speed: 0.1,
             fire_ticks: 0,
             pending_sounds: Vec::new(),
@@ -12203,7 +12208,7 @@ impl Mob {
         // `deltaMovement += (voulu - deltaMovement) × 0.2`, puis
         // `FlyingMob.travel` (friction 0.91, sans gravité).
         if self.kind == MobKind::Phantom {
-            let damage = self.tick_phantom(world, player);
+            let damage = self.tick_phantom(world, player, view);
             self.apply_flying_mob_travel(world, in_water);
             self.update_head(player);
             return damage;
@@ -13729,11 +13734,17 @@ impl Mob {
     /// l. 245-283), vol en cercle (`PhantomCircleAroundAnchorGoal`, l. 296-355),
     /// attaque en piqué (`PhantomSweepAttackGoal`, l. 424-490) et combustion au
     /// soleil (`Phantom.aiStep`, l. 130-136).
-    fn tick_phantom(&mut self, world: &World, player: Option<&PlayerPhysics>) -> Option<f32> {
+    fn tick_phantom(
+        &mut self,
+        world: &World,
+        player: Option<&PlayerPhysics>,
+        view: Option<&EntityView>,
+    ) -> Option<f32> {
         let Some(mut st) = self.phantom.take() else {
             return None;
         };
         let mut damage = None;
+        st.cat_hiss_requested = false;
 
         // `Phantom.tick` (l. 111-128) : battement d'ailes toutes les
         // `TICKS_PER_FLAP` = 25 ticks, volume 0.95.
@@ -13812,27 +13823,68 @@ impl Mob {
                         }
                     }
                     PhantomPhase::Swoop => {
-                        // `PhantomSweepAttackGoal.tick` (Phantom.java:474-489).
-                        st.move_target =
-                            Vector3::new(p.position.x, p.position.y + 0.5, p.position.z);
-                        let a = self.aabb();
-                        let b = p.aabb();
-                        let intersects = a.min.x - 0.2 < b.max.x
-                            && a.max.x + 0.2 > b.min.x
-                            && a.min.y - 0.2 < b.max.y
-                            && a.max.y + 0.2 > b.min.y
-                            && a.min.z - 0.2 < b.max.z
-                            && a.max.z + 0.2 > b.min.z;
-                        if intersects {
-                            damage = Some(st.attack_damage());
+                        // `PhantomSweepAttackGoal.canContinueToUse` (l. 446-469) :
+                        // balayage des chats vivants dans l'AABB gonflée de 16
+                        // tous les 20 ticks ; un chat proche fait fuir le
+                        // phantom (`cat.hiss()` puis `isScaredOfCat = true`).
+                        if self.age_ticks > st.cat_search_tick {
+                            st.cat_search_tick = self.age_ticks + PHANTOM_CAT_SEARCH_TICKS;
+                            let area = self.aabb();
+                            let inflated = crate::physics::collision::Aabb {
+                                min: Point3::new(
+                                    area.min.x - 16.0,
+                                    area.min.y - 16.0,
+                                    area.min.z - 16.0,
+                                ),
+                                max: Point3::new(
+                                    area.max.x + 16.0,
+                                    area.max.y + 16.0,
+                                    area.max.z + 16.0,
+                                ),
+                            };
+                            let has_cat = view.is_some_and(|v| {
+                                v.entities().iter().any(|e| {
+                                    e.kind == Some(MobKind::Cat)
+                                        && e.alive
+                                        && super::ai::entity_view::aabb_intersects(
+                                            &inflated,
+                                            &e.aabb(),
+                                        )
+                                })
+                            });
+                            st.scared_of_cat = has_cat;
+                            if has_cat {
+                                st.cat_hiss_requested = true;
+                            }
+                        }
+                        if st.scared_of_cat {
+                            // `PhantomSweepAttackGoal.stop` (l. 472-475) :
+                            // cible oubliée et retour au cercle.
+                            st.has_target = false;
                             st.phase = PhantomPhase::Circle;
-                            // `levelEvent(1039)` = `entity.phantom.bite`
-                            // (Phantom.java:481-483).
-                            st.pending_sounds.push(("entity.phantom.bite", 1.0));
-                        } else if self.hurt_time > 0 || self.horizontal_collision {
-                            // `PhantomSweepAttackGoal.tick` (l. 485-487) :
-                            // `horizontalCollision || hurtTime > 0` → CIRCLE.
-                            st.phase = PhantomPhase::Circle;
+                        } else {
+                            // `PhantomSweepAttackGoal.tick` (Phantom.java:474-489).
+                            st.move_target =
+                                Vector3::new(p.position.x, p.position.y + 0.5, p.position.z);
+                            let a = self.aabb();
+                            let b = p.aabb();
+                            let intersects = a.min.x - 0.2 < b.max.x
+                                && a.max.x + 0.2 > b.min.x
+                                && a.min.y - 0.2 < b.max.y
+                                && a.max.y + 0.2 > b.min.y
+                                && a.min.z - 0.2 < b.max.z
+                                && a.max.z + 0.2 > b.min.z;
+                            if intersects {
+                                damage = Some(st.attack_damage());
+                                st.phase = PhantomPhase::Circle;
+                                // `levelEvent(1039)` = `entity.phantom.bite`
+                                // (Phantom.java:481-483).
+                                st.pending_sounds.push(("entity.phantom.bite", 1.0));
+                            } else if self.hurt_time > 0 || self.horizontal_collision {
+                                // `PhantomSweepAttackGoal.tick` (l. 485-487) :
+                                // `horizontalCollision || hurtTime > 0` → CIRCLE.
+                                st.phase = PhantomPhase::Circle;
+                            }
                         }
                     }
                 }
@@ -39833,11 +39885,11 @@ mod tests {
         phantom.phantom = Some(st);
         let player = player_at(8.5, 300.0, 20.5);
         // Scan acquiert la cible (≤ 64 blocs) et démarre la stratégie.
-        phantom.tick_phantom(&world, Some(&player));
+        phantom.tick_phantom(&world, Some(&player), None);
         assert_eq!(phantom.phantom_phase(), Some(PhantomPhase::Circle));
         // 5 ticks de `PhantomAttackStrategyGoal.tick` → SWOOP.
         for _ in 0..PHANTOM_FIRST_SWEEP_TICKS {
-            phantom.tick_phantom(&world, Some(&player));
+            phantom.tick_phantom(&world, Some(&player), None);
         }
         assert_eq!(phantom.phantom_phase(), Some(PhantomPhase::Swoop));
         assert_eq!(phantom.phantom_size(), 0);
@@ -39861,6 +39913,65 @@ mod tests {
         loaded.apply_goal_nbt(&nbt);
         assert_eq!(loaded.phantom_size(), 64);
         let _ = &mut world;
+    }
+
+    /// `PhantomSweepAttackGoal.canContinueToUse` (Phantom.java:446-469) :
+    /// un chat vivant à ≤ 16 blocs du corps (AABB gonflée de 16) fait fuir le
+    /// phantom (`scared_of_cat`, cible oubliée, retour au cercle, demande de
+    /// `Cat.hiss`) ; un chat lointain ou mort ne l'effraie pas.
+    #[test]
+    fn phantom_fuit_les_chats_proches_et_demande_le_sifflement() {
+        let mut world = flat_world();
+        let player = player_at(8.5, 300.0, 20.5);
+        let make_phantom = || {
+            let mut phantom = spawn(MobKind::Phantom, 8.5, 300.0, 8.5);
+            let mut st = phantom.phantom.take().unwrap();
+            st.scan_ticks = 10;
+            st.has_target = true;
+            st.phase = PhantomPhase::Swoop;
+            st.cat_search_tick = -1;
+            phantom.phantom = Some(st);
+            phantom
+        };
+        // Chat proche (2 blocs) : effrayé, cible abandonnée, son demandé.
+        let mut mobs = vec![
+            make_phantom(),
+            spawn(MobKind::Cat, 10.5, 300.0, 8.5),
+        ];
+        let view = view_capture(&mobs, Some(&player), &world);
+        assert_eq!(mobs[0].tick_phantom(&world, Some(&player), Some(&view)), None);
+        let st = mobs[0].phantom.as_ref().unwrap();
+        assert!(st.scared_of_cat, "chat proche → effrayé");
+        assert!(st.cat_hiss_requested, "Cat.hiss demandé");
+        assert!(!st.has_target, "cible oubliée par PhantomSweepAttackGoal.stop");
+        assert_eq!(st.phase, PhantomPhase::Circle);
+        // Le tick suivant (même balayage, sans nouvelle recherche) reste
+        // effrayé et ne réattaque pas ; la demande de son est consommée.
+        let view = view_capture(&mobs, Some(&player), &world);
+        assert_eq!(mobs[0].tick_phantom(&world, Some(&player), Some(&view)), None);
+        assert!(!mobs[0].phantom.as_ref().unwrap().cat_hiss_requested);
+
+        // Chat lointain (> 16 blocs autour de l'AABB du phantom) : aucune peur.
+        let mut mobs = vec![
+            make_phantom(),
+            spawn(MobKind::Cat, 30.5, 300.0, 8.5),
+        ];
+        let view = view_capture(&mobs, Some(&player), &world);
+        assert_eq!(mobs[0].tick_phantom(&world, Some(&player), Some(&view)), None);
+        let st = mobs[0].phantom.as_ref().unwrap();
+        assert!(!st.scared_of_cat);
+        assert!(!st.cat_hiss_requested);
+        assert!(st.has_target);
+
+        // Chat mort à 2 blocs : ignoré (`ENTITY_STILL_ALIVE`).
+        let mut dead_cat = spawn(MobKind::Cat, 10.5, 300.0, 8.5);
+        dead_cat.health = 0.0;
+        let mut mobs = vec![make_phantom(), dead_cat];
+        let view = view_capture(&mobs, Some(&player), &world);
+        assert_eq!(mobs[0].tick_phantom(&world, Some(&player), Some(&view)), None);
+        let st = mobs[0].phantom.as_ref().unwrap();
+        assert!(!st.scared_of_cat);
+        assert!(!st.cat_hiss_requested);
     }
 
     /// `Bee` : nectar/NBT, entrée dans une ruche à ≤ 2 blocs

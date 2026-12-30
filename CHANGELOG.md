@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Gameplay/IA : les phantoms fuient les chats proches (`PhantomSweepAttackGoal`)
+- **`entity/mob.rs`** : `Mob::tick_phantom` exécute désormais le balayage
+  `PhantomSweepAttackGoal.canContinueToUse` (Phantom.java:446-469) toutes les
+  `PHANTOM_CAT_SEARCH_TICKS` (20 ticks) en phase `Swoop` : tout chat vivant
+  dont l'AABB intersecte celle du phantom gonflée de 16 blocs déclenche
+  `scared_of_cat` (`Cat.hiss` demandé via `PhantomState::cat_hiss_requested`),
+  la cible est oubliée et la phase revient à `Circle`
+  (`PhantomSweepAttackGoal.stop`) ; un chat mort ou hors de 16 blocs n'a
+  aucun effet. `tick_phantom` reçoit la vue d'entités (`EntityView`) depuis
+  `tick_ctx`. Écart documenté restant : le tri par Y de
+  `PhantomAttackPlayerTargetGoal` est sans objet avec un seul joueur local
+  non spectateur, et le filtre créatif/spectateur n'est pas porté ici.
+- **`app/mobs.rs`** : les phantoms demandant un sifflement jouent
+  `entity.cat.hiss` (volume 1.0, pitch 1.0) à la position de chaque chat
+  vivant dans la zone gonflée de 16 blocs (`Cat.hiss()`), via la file
+  `mob_sounds` existante.
+- **Tests** : nouveau
+  `entity::mob::tests::phantom_fuit_les_chats_proches_et_demande_le_sifflement`
+  (chat proche, balayage suivant sans nouvelle peur, chat lointain, chat
+  mort) ; 9 tests `phantom` et 125 tests `app::mobs::tests` verts.
+
 ### Moteur lumière : file BFS du recalcul de chunk empaquetée dans des u32 contigus
 - **`world/light.rs`** (`FocusGrid::increase`) : la file de diffusion du recalcul
   complet de chunk stocke désormais chaque cellule dans un `u32` (niveau 4 bits,
