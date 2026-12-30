@@ -6314,6 +6314,14 @@ impl App {
                     .and_then(|t| t.as_i16())
                     .map(i32::from)
                     .unwrap_or(crate::entity::ITEM_DEFAULT_HEALTH);
+                // `Entity.readAdditionalSaveData` : `Fire` (Short) → ticks
+                // restants ; absent = `-1` (pas en feu).
+                item.remaining_fire_ticks = entity
+                    .raw
+                    .get("Fire")
+                    .and_then(|t| t.as_i16().map(i32::from).or_else(|| t.as_i32()))
+                    .map(|f| if f > 0 { f } else { -1 })
+                    .unwrap_or(-1);
                 item.on_ground = entity
                     .raw
                     .get("OnGround")

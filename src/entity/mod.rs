@@ -34,13 +34,23 @@
 //     a le plus gros compte (à égalité la seconde absorbe la première),
 //     `pickupDelay = max`, `age = min`, la pile vidée est retirée ;
 //   - ramassage : `ItemEntity.playerTouch` lorsque l'AABB du joueur, gonflée (1.0, 0.5, 1.0),
-//     intersecte celle de l'item et que `pickupDelay == 0`.
+//     intersecte celle de l'item et que `pickupDelay == 0` ;
+//   - **dégâts** : `Entity.remainingFireTicks` (`Fire` NBT, défaut -1) —
+//     brûlure `1,0` `in_fire` toutes les 20 ticks hors lave, `clearFire` dans
+//     l'eau, `lavaHurt` (`4,0` + 15 s de feu), `BaseFireBlock.entityInside`
+//     (`+1` tick / 8 s au passage par 0, `1,0`/`2,0` `in_fire`), `CactusBlock.
+//     entityInside` (`1,0` `cactus`) et immunité au feu des objets
+//     `ancient_debris`/`netherite_*` (`Item.isFireResistant`) ;
+//     `ItemEntity.hurt` (`health` 5, troncature, `discard` à ≤ 0) ;
+//   - explosions : `hurt_by_explosion` (étoile du Nether immunisée), appliqué
+//     par l'app.
 //
 // Écarts documentés : `thrower`/`target` (UUID d'expéditeur et de cible de
 // fusion) ne sont pas modélisés — `tryToMerge` ne compare donc pas `target` ;
 // `noPhysics`/`moveTowardsClosestSpace` (entité coincée dans un bloc) et le
 // compteur `tickCount` persisté (Vanilla ne le sauvegarde pas non plus) restent
-// hors périmètre ; `health`/`hurt`/explosions ne sont pas portés ici.
+// hors périmètre ; les sons `entity.generic.burn` de `lavaHurt` ne sont pas
+// émis par ce module (aucune file de sons sur `ItemEntity`).
 
 use crate::minecraft_data::ItemMeta;
 use crate::physics::{self, Aabb, EPSILON};
@@ -136,6 +146,11 @@ pub struct ItemEntity {
     /// `updateInWaterStateAndDoWaterCurrentPushing` au tick précédent :
     /// utilisé par `Dolphin.ALLOWED_ITEMS` (`PlayWithItemsGoal`).
     pub touching_water: bool,
+    /// `Entity.remainingFireTicks` (défaut `-getFireImmuneTicks()` = `-1` :
+    /// une valeur positive signifie « en feu »). Mis à jour par le tick
+    /// (`Entity.baseTick` + `BaseFireBlock.entityInside` + `lavaHurt`) ; brûle
+    /// la pile au rythme de `ItemEntity.hurt`.
+    pub remaining_fire_ticks: i32,
 }
 
 /// `ItemEntity` : vie initiale (Vanilla `private int health = 5`).
@@ -224,7 +239,126 @@ impl ItemEntity {
             merge_check: false,
             health: ITEM_DEFAULT_HEALTH,
             touching_water: false,
+            remaining_fire_ticks: -1,
         }
+    }
+
+    /// `ItemEntity.fireImmune()` (`Item.isFireResistant()` + `Entity.fireImmune`)
+    /// : blocs/objets du Nether résistants au feu (`ancient_debris`,
+    /// `netherite_*`, cf. `Items.java` 1.20.1) ne brûlent jamais.
+    pub fn is_fire_immune(&self) -> bool {
+        crate::minecraft_data::item_name_by_id(self.item_id as u32)
+            .is_some_and(|n| n == "ancient_debris" || n.starts_with("netherite_"))
+    }
+
+    /// `Entity.isOnFire()`.
+    pub fn is_on_fire(&self) -> bool {
+        self.remaining_fire_ticks > 0
+    }
+
+    /// `Entity.setSecondsOnFire` : `remainingFireTicks` ne peut que monter
+    /// (`if (remainingFireTicks < i) remainingFireTicks = i`).
+    pub fn set_seconds_on_fire(&mut self, seconds: i32) {
+        let ticks = seconds * 20;
+        if self.remaining_fire_ticks < ticks {
+            self.remaining_fire_ticks = ticks;
+        }
+    }
+
+    /// `Entity.clearFire()` : le feu s'arrête (`remainingFireTicks = -1` pour
+    /// une entité non immunisée, comme après le `move` Vanilla).
+    pub fn clear_fire(&mut self) {
+        self.remaining_fire_ticks = -1;
+    }
+
+    /// `ItemEntity.hurt(sourceNonExplosion, damage)` : troncature
+    /// `(int)(health - damage)` et destruction de la pile (`discard` ≈
+    /// `count = 0`) dès que `health <= 0`. L'étoile du Nether n'est immunisée
+    /// que contre les explosions (`hurt_by_explosion`).
+    fn hurt_item(&mut self, damage: f32) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        self.health = (self.health as f32 - damage) as i32;
+        if self.health <= 0 {
+            self.count = 0;
+        }
+        true
+    }
+
+    /// `Entity.baseTick` : décrément/brûlure de `remainingFireTicks` puis
+    /// `lavaHurt()` (`4,0` dégâts + 15 s de feu, immunisé au feu).
+    fn tick_fire_and_lava(&mut self, water_touching: bool, in_lava: bool) {
+        // `updateInWaterStateAndDoWaterCurrentPushing` : `clearFire()` quand
+        // l'entité touche l'eau.
+        if water_touching {
+            self.clear_fire();
+        }
+        if self.remaining_fire_ticks > 0 {
+            if self.is_fire_immune() {
+                self.remaining_fire_ticks -= 4;
+                if self.remaining_fire_ticks < 0 {
+                    self.remaining_fire_ticks = -1;
+                }
+            } else {
+                if self.remaining_fire_ticks % 20 == 0 && !in_lava {
+                    self.hurt_item(1.0);
+                }
+                self.remaining_fire_ticks -= 1;
+            }
+        }
+        if in_lava && !self.is_fire_immune() {
+            self.set_seconds_on_fire(15);
+            self.hurt_item(4.0);
+        }
+    }
+
+    /// `Entity.checkInsideBlocks` pour une pile d'objets : blocs de feu
+    /// (`BaseFireBlock.entityInside` : `remainingFireTicks += 1`, 8 s au
+    /// passage par 0, dégâts `1,0` / `2,0` `in_fire`) et cactus (1,0 dégât
+    /// `cactus`). Renvoie vrai si une cellule touchée est du feu, du feu des
+    /// âmes ou de la lave (garde le compteur de feu > 0 côté Vanilla).
+    fn entity_inside_blocks(&mut self, world: &World) -> bool {
+        let aabb = self.aabb();
+        let x0 = (aabb.min.x as f64 + 1.0e-7).floor() as i32;
+        let y0 = (aabb.min.y as f64 + 1.0e-7).floor() as i32;
+        let z0 = (aabb.min.z as f64 + 1.0e-7).floor() as i32;
+        let x1 = (aabb.max.x as f64 - 1.0e-7).floor() as i32;
+        let y1 = (aabb.max.y as f64 - 1.0e-7).floor() as i32;
+        let z1 = (aabb.max.z as f64 - 1.0e-7).floor() as i32;
+        let mut hot = false;
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                for z in z0..=z1 {
+                    let block = world.get_block_world(x, y, z);
+                    if block == 0 {
+                        continue;
+                    }
+                    let name = crate::minecraft_data::block_name(block);
+                    match name {
+                        "fire" | "soul_fire" => {
+                            hot = true;
+                            if !self.is_fire_immune() {
+                                self.remaining_fire_ticks += 1;
+                                if self.remaining_fire_ticks == 0 {
+                                    self.set_seconds_on_fire(8);
+                                }
+                            }
+                            let damage = if name == "soul_fire" { 2.0 } else { 1.0 };
+                            if !self.is_fire_immune() {
+                                self.hurt_item(damage);
+                            }
+                        }
+                        "cactus" => {
+                            self.hurt_item(1.0);
+                        }
+                        "lava" => hot = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        hot
     }
 
     /// AABB de l'entité à sa position courante.
@@ -313,6 +447,11 @@ impl ItemEntity {
         // `Entity.updateInWaterStateAndDoWaterCurrentPushing` : `wasTouchingWater`
         // (booléen `touching` de `updateFluidHeightAndDoFluidPushing`).
         self.touching_water = water.touching;
+        // `Entity.baseTick` : `clearFire()` dans l'eau, brûlure (1 dégât
+        // `in_fire` toutes les 20 ticks) et `lavaHurt()` (4,0 dégâts + 15 s
+        // de feu, immunisé au feu).
+        let in_lava = lava.height > 0.0 || lava.touching;
+        self.tick_fire_and_lava(water.touching, in_lava);
         // `ItemEntity.tick` (l. 109-117) : nage/dérive dans l'eau ou la lave,
         // sinon gravité. Le seuil est `fluidHeight > getEyeHeight() - 0.11111111`.
         if water.height > FLUID_EYE_THRESHOLD as f64 {
@@ -336,6 +475,13 @@ impl ItemEntity {
         // Déplacement + résolution de collision axe par axe (Y → X → Z).
         let (_dy, _dx, _dz, on_ground) = self.move_and_collide(world);
         self.on_ground = on_ground;
+        // `Entity.move` → `tryCheckInsideBlocks` : feu (`BaseFireBlock`) et
+        // cactus (`CactusBlock.entityInside`). Sans feu/lave sous l'AABB et
+        // hors feu, `remainingFireTicks` revient à `-1` (`getFireImmuneTicks`).
+        let hot = self.entity_inside_blocks(world);
+        if !hot && self.remaining_fire_ticks <= 0 {
+            self.remaining_fire_ticks = -1;
+        }
 
         // `Entity.checkInsideBlocks` → `BubbleColumnBlock.entityInside` : les
         // piles d'objets montent (soul sand) ou descendent (magma) dans une
@@ -862,5 +1008,125 @@ mod tests {
         let mut star_item = ItemEntity::spawn_item(star, 0, 1, 0, 100, 0, &mut rng);
         assert!(!star_item.hurt_by_explosion(99.0));
         assert_eq!(star_item.health, ITEM_DEFAULT_HEALTH);
+    }
+
+    fn item_test_world(block: u16) -> World {
+        use crate::world::chunk::Chunk;
+        use std::sync::{Arc, Mutex};
+        let mut world = World::with_seed(9);
+        world
+            .chunks
+            .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        for x in 0..4 {
+            for z in 0..4 {
+                world.set_block_world(x, 99, z, stone);
+                world.set_block_world(x, 100, z, 0);
+            }
+        }
+        if block != 0 {
+            world.set_block_world(1, 100, 1, block);
+        }
+        world
+    }
+
+    /// `CactusBlock.entityInside` : 1,0 dégât `cactus` par tick (pas de
+    /// fenêtre d'invulnérabilité sur `ItemEntity`) → pile de vie 5 détruite en
+    /// 5 ticks (`health <= 0`, `count = 0`).
+    #[test]
+    fn item_brûle_et_est_détruit_par_fire_lave_et_cactus() {
+        assert!(crate::minecraft_data::init());
+        let stone_item = crate::minecraft_data::id_by_name("stone")
+            .and_then(crate::minecraft_data::item_for_block)
+            .expect("item stone");
+        let cactus = crate::minecraft_data::id_by_name("cactus").unwrap();
+        let fire = crate::minecraft_data::id_by_name("fire").unwrap();
+        let mut rng = 77u32;
+        let spawn_at = |rng: &mut u32| {
+            let mut it = ItemEntity::spawn_item(stone_item, stone_item, 1, 0, 100, 0, rng);
+            it.position = Vector3::new(1.5, 100.0, 1.5);
+            it.prev_position = it.position;
+            it.velocity = Vector3::new(0.0, 0.0, 0.0);
+            it.pickup_delay = INFINITE_PICKUP_DELAY;
+            it
+        };
+        // Cactus : 1 dégât par tick, détruit au 5e tick.
+        let world = item_test_world(cactus);
+        let mut it = spawn_at(&mut rng);
+        it.tick(&world);
+        assert_eq!(it.health, 4, "1 dégât cactus au premier tick");
+        for _ in 0..3 {
+            it.tick(&world);
+        }
+        assert_eq!(it.health, 1, "4 ticks de cactus : 5 → 1");
+        assert!(it.count > 0);
+        it.tick(&world);
+        assert!(it.health <= 0 && it.count == 0, "détruit au 5e tick");
+
+        // Feu : `BaseFireBlock` (1,0/tick) + 8 s au passage par 0 → détruit.
+        let world = item_test_world(fire);
+        let mut it = spawn_at(&mut rng);
+        it.tick(&world);
+        assert_eq!(it.health, 4, "feu : -1 PV au premier tick");
+        assert!(it.remaining_fire_ticks > 0, "en feu");
+        for _ in 0..4 {
+            it.tick(&world);
+        }
+        assert!(it.health <= 0 && it.count == 0, "détruit par le feu");
+
+        // Lave : `lavaHurt` 4,0 + feu 15 s → détruit au 2e tick.
+        let lava = crate::world::fluid::fluid_source_state(
+            crate::world::fluid::FluidKind::Lava,
+        );
+        let mut world = item_test_world(0);
+        world.set_state_world_no_update(1, 100, 1, lava);
+        let mut it = spawn_at(&mut rng);
+        it.tick(&world);
+        assert_eq!(it.health, 1, "lavaHurt 4,0");
+        assert!(it.remaining_fire_ticks >= 300);
+        it.tick(&world);
+        assert!(it.health <= 0 && it.count == 0);
+
+        // Eau : éteint le feu.
+        let water = crate::world::fluid::fluid_source_state(
+            crate::world::fluid::FluidKind::Water,
+        );
+        let mut world = item_test_world(0);
+        world.set_state_world_no_update(1, 100, 1, water);
+        let mut it = spawn_at(&mut rng);
+        it.set_seconds_on_fire(5);
+        it.tick(&world);
+        assert!(!it.is_on_fire(), "l'eau éteint la pile");
+        assert_eq!(it.health, ITEM_DEFAULT_HEALTH);
+    }
+
+    /// `Item.isFireResistant` : `ancient_debris` et `netherite_*` survivent au
+    /// feu et à la lave (`lavaHurt`/`BaseFireBlock` ignorent les immunisés).
+    #[test]
+    fn item_resistant_au_feu_survit_lave_et_fire() {
+        assert!(crate::minecraft_data::init());
+        let debris = crate::minecraft_data::item_id_by_name("ancient_debris")
+            .and_then(|id| u16::try_from(id).ok())
+            .expect("ancient_debris");
+        let ingot = crate::minecraft_data::item_id_by_name("netherite_ingot")
+            .and_then(|id| u16::try_from(id).ok())
+            .expect("netherite_ingot");
+        let fire = crate::minecraft_data::id_by_name("fire").unwrap();
+        let world = item_test_world(fire);
+        let mut rng = 91u32;
+        for item in [debris, ingot] {
+            let mut it = ItemEntity::spawn_item(item, 0, 1, 0, 100, 0, &mut rng);
+            it.position = Vector3::new(1.5, 100.0, 1.5);
+            it.prev_position = it.position;
+            it.velocity = Vector3::new(0.0, 0.0, 0.0);
+            it.pickup_delay = INFINITE_PICKUP_DELAY;
+            assert!(it.is_fire_immune());
+            for _ in 0..10 {
+                it.tick(&world);
+            }
+            assert_eq!(it.health, ITEM_DEFAULT_HEALTH, "immunisé au feu");
+            assert!(it.count > 0);
+            assert!(!it.is_on_fire());
+        }
     }
 }

@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Objets au sol : feu, lave, cactus et résistance au feu (`ItemEntity.hurt`)
+- **`entity/mod.rs`** : `ItemEntity.remaining_fire_ticks` (`Entity.Fire` NBT,
+  défaut -1) et `Entity.baseTick` : `clearFire` dans l'eau, brûlure `1,0`
+  `in_fire` toutes les 20 ticks hors lave, `lavaHurt` (`4,0` + 15 s de feu) ;
+  `Entity.move` → `checkInsideBlocks` : `BaseFireBlock.entityInside`
+  (`+1` tick, 8 s au passage par 0, `1,0` pour `fire` / `2,0` pour
+  `soul_fire`) et `CactusBlock.entityInside` (`1,0` `cactus`) appliqués via
+  `ItemEntity.hurt` (troncature `(int)(health − damage)`, destruction
+  `count = 0` à ≤ 0, pas de fenêtre d'invulnérabilité) ; immunité au feu des
+  objets `ancient_debris` / `netherite_*` (`Item.isFireResistant`,
+  `ItemEntity.fireImmune`, `Entity.isInvulnerableTo` pour le feu).
+- **`world/java_entity.rs` + `app/mobs.rs`** : `Fire` (Short, écrit seulement
+  si > 0 comme `Entity.addAdditionalSaveData`) exporté et relu à l'import.
+- **`entity/mod.rs`** : en-tête mis à jour (écart « health/hurt/explosions ne
+  sont pas portés » retiré ; son `entity.generic.burn` de `lavaHurt` reste
+  documenté comme non émis).
+- **Tests** : `item_brûle_et_est_détruit_par_fire_lave_et_cactus` (cactus
+  5 ticks, feu, lave 2 ticks, eau qui éteint) et
+  `item_resistant_au_feu_survit_lave_et_fire` ; les 8 tests
+  `item_entity`/`item_entity_nbt` et les 192 tests `item_` restent verts.
+
 ### `/particle` : options de type `block`/`dust`/`dust_color_transition`/`item` fidèles
 - **`command/types.rs`** : `ArgValue::Particle` porte désormais `ParticleArg`
   (`ParticleArgument` : nom nu ou option du type). Le parseur consomme, dans

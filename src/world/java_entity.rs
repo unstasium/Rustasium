@@ -507,6 +507,15 @@ pub fn item_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], item: &ItemEntity) -> 
         "Health",
         Tag::Short(item.health.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
     );
+    // `Entity.addAdditionalSaveData` : `Fire` = putShort seulement si > 0.
+    if item.remaining_fire_ticks > 0 {
+        nbt.set(
+            "Fire",
+            Tag::Short(item.remaining_fire_ticks.clamp(0, i16::MAX as i32) as i16),
+        );
+    } else {
+        nbt.remove("Fire");
+    }
     // `raw["Item"]` est le compound `ItemStack` d'origine (cf. `item_stack_nbt`).
     let raw_item = raw.and_then(|t| t.get("Item"));
     let mut stack = item_stack_nbt(item.item_id, item.block_id, item.count, raw_item);
