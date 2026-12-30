@@ -2377,7 +2377,7 @@ impl App {
                 // avant la lecture des sons pour permettre le remplacement
                 // `block.dispenser.fail` → `block.dispenser.dispense`.
                 self.resolve_dispenser_armor(dispenser_armor, &mut dispenser_sounds);
-                self.resolve_dispenser_mob_equip(dispenser_mob_equip);
+                self.resolve_dispenser_mob_equip(dispenser_mob_equip, &mut dispenser_sounds);
                 // Cisailles distribuées : la demande de tonte est résolue ici
                 // (les mobs vivent dans `App::mobs`) ; un succès corrige le son
                 // d'échec en `block.dispenser.dispense` avant lecture audio.

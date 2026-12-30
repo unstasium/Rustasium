@@ -15,6 +15,22 @@
   25,137 ms → 3,139 ms (**×8,01**). Les 29 tests `particles_ambient` restent
   verts.
 
+### Gameplay/distributeur : selle sur toute entité `Saddleable` + sons
+- **`app/containers.rs`** : `resolve_dispenser_mob_equip` (branche `Saddle`)
+  suit `DispenseItemBehavior.bootStrap` 1.20.1 : recherche parmi les mobs
+  devant le distributeur celui qui vérifie `Saddleable.isSaddleable() &&
+  !isSaddled()` (cochon/strider adulte vivant, chameau, équidé apprivoisé
+  adulte) via `Mob::is_saddleable`/`is_saddled`, puis appelle
+  `Mob::equip_saddle` (au lieu de limiter aux seuls équidés apprivoisés et
+  d'écrire directement `horse_saddled`). Le son d'équipement renvoyé par
+  `equip_saddle` (`entity.pig.saddle` / `entity.strider.saddle`, volume 0,5,
+  pitch 1,0, à la position de l'entité devant) est ajouté aux sons du
+  distributeur ; un bébé non sellable reste refusé et la selle est éjectée.
+- **`app/frame.rs`** : la file de sons `dispenser_sounds` est transmise à
+  `resolve_dispenser_mob_equip`.
+- **Tests** : `dispenser_saddle_pig_strider_camel_et_son` (cochon, strider,
+  chameau + sons, cochon bébé refusé/éjecté) et les 60 tests `dispenser_`
+  verts.
 
 ### Moteur rendu/météo et éclairs : heightmap par sections vides et tables denses
 - **`world/chunk.rs`** : nouvelle `Chunk::highest_state_y_where(x, z, pred)` qui

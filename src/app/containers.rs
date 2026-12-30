@@ -4396,7 +4396,13 @@ impl App {
 
     /// Résout les demandes d'équipement de monture (selle, armure de cheval,
     /// tapis de lama, coffre) sur `App::mobs` dans l'AABB du bloc devant.
-    /// `Saddle` : `AbstractHorse.isAlive && !isBaby && isTamed && !isSaddled` ;
+    /// `Saddle` : toute entité `Saddleable` de Vanilla
+    /// (`Saddleable.isSaddleable() && !isSaddled()` : cochon/strider adulte
+    /// vivant, équidé apprivoisé adulte, chameau) via
+    /// `Mob::is_saddleable`/`is_saddled`/`equip_saddle` ; le son d'équipement
+    /// (`entity.pig.saddle`/`entity.strider.saddle`, volume 0,5, pitch 1,0)
+    /// est ajouté à `sounds` quand `equip_saddle` en renvoie un (les équidés
+    /// le jouent côté tick, leur `equip_saddle` renvoie `None`).
     /// `HorseArmor` : cheval apprivoisé sans armure ; `Carpet` : lama apprivoisé
     /// sans tapis ; `Chest` : âne/mule/lama apprivoisé sans coffre. Succès =
     /// consommation d'un exemplaire ; échec = consommation + éjection par
@@ -4405,6 +4411,7 @@ impl App {
     pub(crate) fn resolve_dispenser_mob_equip(
         &mut self,
         requests: Vec<crate::world::block_entity::dispenser::DispenserMobEquipRequest>,
+        sounds: &mut Vec<((i32, i32, i32), &'static str, f32, f32)>,
     ) {
         use crate::entity::registry::MobKind;
         use crate::render::entity::variants::LlamaDecor;
@@ -4423,19 +4430,28 @@ impl App {
             };
             let success = match req.action {
                 DispenserMobEquip::Saddle => {
-                    if let Some(mob) = self.mobs.iter_mut().find(|mob| {
-                        !mob.discarded
-                            && mob.is_alive()
-                            && !mob.baby
-                            && mob.horse_tamed
-                            && crate::entity::mob::is_horse_like(mob.kind)
-                            && !mob.horse_saddled
-                            && in_front(mob)
-                    }) {
-                        mob.horse_saddled = true;
-                        true
-                    } else {
-                        false
+                    // `DispenseItemBehavior.bootStrap` (SADDLE) :
+                    // `getEntitiesOfClass(LivingEntity.class, new AABB(front))`
+                    // filtré par `Saddleable.isSaddleable() && !isSaddled()`,
+                    // premier résultat équipé (`equipSaddle(BLOCKS)`).
+                    let saddle_sound = self
+                        .mobs
+                        .iter_mut()
+                        .find(|mob| {
+                            !mob.discarded
+                                && mob.is_saddleable()
+                                && !mob.is_saddled()
+                                && in_front(mob)
+                        })
+                        .map(|mob| mob.equip_saddle());
+                    match saddle_sound {
+                        Some(sound) => {
+                            if let Some(sound) = sound {
+                                sounds.push((front, sound, 0.5, 1.0));
+                            }
+                            true
+                        }
+                        None => false,
                     }
                 }
                 DispenserMobEquip::HorseArmor(armor) => {
@@ -12038,7 +12054,7 @@ mod tests {
             )
         };
         assert_eq!(requests.len(), 1);
-        app.resolve_dispenser_mob_equip(requests);
+        app.resolve_dispenser_mob_equip(requests, &mut sounds);
         assert!(app.mobs[0].horse_saddled, "selle équipée");
         assert!(sounds
             .iter()
@@ -12058,7 +12074,7 @@ mod tests {
                 world.take_dispenser_sounds(),
             )
         };
-        app.resolve_dispenser_mob_equip(requests);
+        app.resolve_dispenser_mob_equip(requests, &mut sounds);
         assert_eq!(app.mobs[0].variants.horse_armor, Some(HorseArmor::Gold));
         assert!(app.items.is_empty());
 
@@ -12079,7 +12095,7 @@ mod tests {
                 world.take_dispenser_sounds(),
             )
         };
-        app.resolve_dispenser_mob_equip(requests);
+        app.resolve_dispenser_mob_equip(requests, &mut sounds);
         assert_eq!(
             app.mobs[0].variants.llama_decor,
             Some(LlamaDecor::Carpet(SheepColor::Red))
@@ -12103,7 +12119,7 @@ mod tests {
                 world.take_dispenser_sounds(),
             )
         };
-        app.resolve_dispenser_mob_equip(requests);
+        app.resolve_dispenser_mob_equip(requests, &mut sounds);
         assert!(app.mobs[0].horse_chest, "coffre équipé");
         assert_eq!(
             app.mobs[0].horse_storage.len(),
@@ -12128,7 +12144,7 @@ mod tests {
                 world.take_dispenser_sounds(),
             )
         };
-        app.resolve_dispenser_mob_equip(requests);
+        app.resolve_dispenser_mob_equip(requests, &mut sounds);
         assert!(!app.mobs[0].horse_saddled, "cheval non apprivoisé");
         assert_eq!(app.items.len(), 1, "selle éjectée");
         assert_eq!(
@@ -12142,6 +12158,92 @@ mod tests {
             Some(BlockEntity::Dispenser(d)) => assert!(d.is_empty()),
             other => panic!("distributeur attendu, obtenu {other:?}"),
         }
+        block_entity::forget(pos);
+    }
+
+    /// Selle distribuée sur toute entité `Saddleable` Vanilla : cochon,
+    /// strider, chameau (et son `equipSaddle`), avec le son d'équipement
+    /// `entity.pig.saddle`/`entity.strider.saddle` (volume 0,5, pitch 1,0) ;
+    /// un bébé non sellable est refusé et la selle est éjectée.
+    #[test]
+    fn dispenser_saddle_pig_strider_camel_et_son() {
+        use crate::entity::registry::MobKind;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        let pos: Pos = (441, 300, 421);
+        let front = (441, 300, 422);
+        let front_center =
+            cgmath::Vector3::new(front.0 as f32 + 0.5, front.1 as f32, front.2 as f32 + 0.5);
+        for (kind, expected_sound, expected_attr) in [
+            (MobKind::Pig, Some("entity.pig.saddle"), "pig"),
+            (MobKind::Strider, Some("entity.strider.saddle"), "strider"),
+            (MobKind::Camel, None, "camel"),
+        ] {
+            app.mobs.clear();
+            app.items.clear();
+            let mut rng = app.rng;
+            let mob = Mob::new(kind, front_center, &mut rng);
+            app.rng = rng;
+            app.mobs.push(mob);
+            dispenser_store(pos, "south", "saddle");
+            dispenser_try_dispense(&app, pos, "south");
+            let (requests, mut sounds) = {
+                let mut world = app.world.lock().expect("monde");
+                (
+                    world.take_dispenser_mob_equip(),
+                    world.take_dispenser_sounds(),
+                )
+            };
+            assert_eq!(requests.len(), 1, "{expected_attr}");
+            app.resolve_dispenser_mob_equip(requests, &mut sounds);
+            assert!(app.mobs[0].is_saddled(), "{expected_attr} : selle équipée");
+            assert!(app.items.is_empty(), "{expected_attr} : selle consommée");
+            match expected_sound {
+                Some(sound) => {
+                    assert!(
+                        sounds
+                            .iter()
+                            .any(|(p, n, v, pi)| *p == front
+                                && *n == sound
+                                && (*v - 0.5).abs() < 1e-6
+                                && (*pi - 1.0).abs() < 1e-6),
+                        "{expected_attr} : son {sound} attendu, obtenu {sounds:?}"
+                    );
+                }
+                None => assert!(
+                    !sounds.iter().any(|(_, n, _, _)| n.contains(".saddle")),
+                    "chameau : aucun son immédiat ({sounds:?})"
+                ),
+            }
+            assert!(sounds
+                .iter()
+                .any(|(p, n, _, _)| *p == pos && *n == "block.dispenser.dispense"));
+        }
+
+        // Cochon bébé : non sellable (isAlive && !isBaby), selle éjectée.
+        app.mobs.clear();
+        app.items.clear();
+        let mut rng = app.rng;
+        let mut piglet = Mob::new(MobKind::Pig, front_center, &mut rng);
+        app.rng = rng;
+        piglet.baby = true;
+        app.mobs.push(piglet);
+        dispenser_store(pos, "south", "saddle");
+        dispenser_try_dispense(&app, pos, "south");
+        let (requests, mut sounds) = {
+            let mut world = app.world.lock().expect("monde");
+            (
+                world.take_dispenser_mob_equip(),
+                world.take_dispenser_sounds(),
+            )
+        };
+        app.resolve_dispenser_mob_equip(requests, &mut sounds);
+        assert!(!app.mobs[0].is_saddled());
+        assert_eq!(app.items.len(), 1, "selle éjectée");
+        assert_eq!(
+            app.items[0].item_id,
+            crate::minecraft_data::item_id_u16("saddle").unwrap()
+        );
         block_entity::forget(pos);
     }
 

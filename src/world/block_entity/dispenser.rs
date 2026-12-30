@@ -212,10 +212,14 @@
 //     ne sont pas modélisés (`can_pick_up_loot` vrai pour pilleur, piglins,
 //     villageois, renard, dauphin et panda adulte) ; `firstTick` de
 //     `LivingEntity.onEquipItem` non modélisé (le son d'équipement est joué) ;
-//   · **sellage des animaux non-équidés** (cochon, strider, chameau) :
-//     `horse_saddled` n'existe pas pour ces espèces (son `entity.pig.saddle`
-//     absent) ; harnais de cheval/lama : inexistant en 1.20.1 (ajouté plus
-//     tard) ;
+//   · **sellage** : la branche `SADDLE` accepte toute entité `Saddleable`
+//     (`isSaddleable() && !isSaddled()`) dans le bloc devant — cochon,
+//     strider, chameau et équidés apprivoisés — via
+//     `Mob::is_saddleable`/`is_saddled`/`equip_saddle` ; les sons
+//     `entity.pig.saddle`/`entity.strider.saddle` (volume 0,5, pitch 1,0)
+//     sont émis par l'app (`resolve_dispenser_mob_equip`), les équidés
+//     gardant leur son différé côté tick ; harnais de cheval/lama :
+//     inexistant en 1.20.1 (ajouté plus tard) ;
 //   · **noms personnalisés** : `ArmorStand::custom_name` et
 //     `Minecart::custom_name` sont persistés (`saves.rs`), lus/écrits en NBT
 //     Java (`armor_stand_nbt`/`armor_stand_from_java`) et affichés au HUD
