@@ -1032,6 +1032,20 @@ impl MeshGrid {
     /// light_color/should_render_face` pour toutes les cellules, bordures et
     /// hors-bornes compris).
     pub(super) fn build(ctx: &MeshCtx, scan_start: usize, scan_end: usize) -> Self {
+        Self::build_impl(ctx, scan_start, scan_end, false)
+    }
+
+    /// Variante paramétrée pour la mesure avant/après : `prezero = true`
+    /// réplique l'ancien `clear() + resize(n, default)` qui zéro-init les
+    /// quatre tampons (128 Kio écrits puis réécrits) ; `false` réserve la
+    /// capacité sans initialiser, remplit explicitement les seules lignes Y
+    /// hors monde (au plus 2) puis écrit chaque cellule valide.
+    pub(super) fn build_impl(
+        ctx: &MeshCtx,
+        scan_start: usize,
+        scan_end: usize,
+        prezero: bool,
+    ) -> Self {
         use crate::world::chunk::light::{state_light_emission, FULL_BRIGHT, FULL_SKY};
         let height = scan_end.saturating_sub(scan_start);
         let rows = height + 2;
@@ -1043,14 +1057,57 @@ impl MeshGrid {
             mut light,
             mut opaque,
         } = std::mem::take(&mut arrays);
-        states.clear();
-        states.resize(n, 0);
-        blocks.clear();
-        blocks.resize(n, 0);
-        light.clear();
-        light.resize(n, FULL_SKY);
-        opaque.clear();
-        opaque.resize(n, 0);
+        if prezero {
+            states.clear();
+            states.resize(n, 0);
+            blocks.clear();
+            blocks.resize(n, 0);
+            light.clear();
+            light.resize(n, FULL_SKY);
+            opaque.clear();
+            opaque.resize(n, 0);
+        } else {
+            // Sûreté : chaque cellule est écrite par la boucle ci-dessous ou
+            // par le remplissage des lignes hors bornes avant tout accès.
+            // Types `Copy` sans `Drop`, et aucune lecture avant écriture.
+            states.clear();
+            blocks.clear();
+            light.clear();
+            opaque.clear();
+            if states.capacity() < n {
+                states.reserve(n - states.len());
+            }
+            if blocks.capacity() < n {
+                blocks.reserve(n - blocks.len());
+            }
+            if light.capacity() < n {
+                light.reserve(n - light.len());
+            }
+            if opaque.capacity() < n {
+                opaque.reserve(n - opaque.len());
+            }
+            unsafe {
+                states.set_len(n);
+                blocks.set_len(n);
+                light.set_len(n);
+                opaque.set_len(n);
+            }
+        }
+        // Lignes Y hors du monde (`y = -1` en bas si `scan_start == 0`, `y =
+        // 384` en haut si `scan_end == 384`) : valeurs de bord par défaut.
+        for gy in 0..rows {
+            let y = scan_start as i32 - 1 + gy as i32;
+            if y >= 0 && y < CHUNK_SIZE_Y as i32 {
+                continue;
+            }
+            let row = gy * GRID_DIM_X * GRID_DIM_Z;
+            for i in row..row + GRID_DIM_X * GRID_DIM_Z {
+                states[i] = 0;
+                blocks[i] = 0;
+                light[i] = FULL_SKY;
+                opaque[i] = 0;
+            }
+        }
 
         // Vues brutes du chunk : le chemin intérieur (16×16 par étage) lit la
         // palette sans refaire les tests de bornes ni choisir 8/16 bits par
@@ -2695,5 +2752,79 @@ mod tests {
             best_old / best_new.max(1e-9)
         );
     }
-}
 
+    /// `MeshGrid::build_impl` sans zéro-init (chemin de production) produit
+    /// exactement la même grille que le zéro-init, lignes `y = -1` et `y = 384`
+    /// comprises.
+    #[test]
+    fn meshgrid_sans_zero_init_egal_zero_init() {
+        init_test_registry();
+        let chunk = slab(128);
+        let nb = NeighborBorders::default();
+        let ctx = MeshCtx {
+            chunk: &chunk,
+            nb: &nb,
+            origin: [0.0; 3],
+        };
+        for (start, end) in [(0usize, 16usize), (16, 64), (64, 128), (320, 384)] {
+            let a = MeshGrid::build_impl(&ctx, start, end, true);
+            let b = MeshGrid::build_impl(&ctx, start, end, false);
+            assert_eq!(a.states, b.states, "states {start}..{end}");
+            assert_eq!(a.blocks, b.blocks, "blocks {start}..{end}");
+            assert_eq!(a.light, b.light, "light {start}..{end}");
+            assert_eq!(a.opaque, b.opaque, "opaque {start}..{end}");
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : avant/après de l'initialisation
+    /// de `MeshGrid` (zéro-init des 4 tableaux vs réserve sans zéro + lignes
+    /// hors monde seules), sur les 6 fenêtres d'un chunk réel. Vérifie aussi
+    /// que les deux grilles sont identiques cellule pour cellule.
+    /// Lancer avec `cargo test --bin minecraft_rs --profile test bench_meshgrid_sans_zero_init -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_meshgrid_sans_zero_init() {
+        use std::time::Instant;
+        init_test_registry();
+        let chunk = slab(128);
+        let nb = NeighborBorders::default();
+        let ctx = MeshCtx {
+            chunk: &chunk,
+            nb: &nb,
+            origin: [0.0; 3],
+        };
+        for (start, end) in [(0usize, 64usize), (320, 384)] {
+            let a = MeshGrid::build_impl(&ctx, start, end, true);
+            let b = MeshGrid::build_impl(&ctx, start, end, false);
+            assert_eq!(a.states, b.states);
+            assert_eq!(a.blocks, b.blocks);
+            assert_eq!(a.light, b.light);
+            assert_eq!(a.opaque, b.opaque);
+        }
+        let windows: Vec<(usize, usize)> = (0..6).map(|w| (w * 64, (w + 1) * 64)).collect();
+        let mut best_old = std::time::Duration::MAX;
+        let mut best_new = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            for _ in 0..20 {
+                for &(start, end) in &windows {
+                    let g = MeshGrid::build_impl(&ctx, start, end, true);
+                    std::hint::black_box((g.states.len(), g.light.len()));
+                }
+            }
+            best_old = best_old.min(t.elapsed());
+            let t = Instant::now();
+            for _ in 0..20 {
+                for &(start, end) in &windows {
+                    let g = MeshGrid::build_impl(&ctx, start, end, false);
+                    std::hint::black_box((g.states.len(), g.light.len()));
+                }
+            }
+            best_new = best_new.min(t.elapsed());
+        }
+        eprintln!(
+            "[MEASURE] MeshGrid 6 fenêtres ×20 : zéro-init {best_old:?}, réserve sans zéro {best_new:?}, gain ×{:.3}",
+            best_old.as_secs_f64() / best_new.as_secs_f64().max(1e-9)
+        );
+    }
+}

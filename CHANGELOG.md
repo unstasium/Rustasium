@@ -1,3 +1,17 @@
+### Moteur mesher : `MeshGrid` sans zéro-initialisation (gain ×1,17)
+- **`world/mesher/greedy.rs`** : `MeshGrid::build` n'initialise plus les quatre
+  tableaux denses (`states`, `blocks`, `light`, `opaque`, ~128 Kio par fenêtre
+  de 4 sections) avant de les réécrire intégralement : capacité réutilisée
+  (`set_len` après `reserve`, types `Copy` sans `Drop`), seules les lignes Y
+  hors monde (`y = -1` / `y = 384`, au plus deux) sont remplies avec les
+  valeurs de bord Vanilla. `build_impl(prezero)` conserve l'ancien chemin pour
+  la mesure.
+- **Mesure reproductible** (`bench_meshgrid_sans_zero_init`, 6 fenêtres ×20) :
+  12,01 ms → 10,24 ms, **gain ×1,17** sur la construction de grille.
+- **Tests** : `meshgrid_sans_zero_init_egal_zero_init` (égalité cellule par
+  cellule avec/sans zéro-init, bornes `y = -1` et `y = 384` comprises) ;
+  suite `world::mesher::` (88 passés, 13 ignorés) verte.
+
 ## [Unreleased]
 
 ### Rendu entités : `CustomHeadLayer` complet (têtes dragon/piglin, objets sur la tête)
