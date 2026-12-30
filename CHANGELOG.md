@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur blocs : tables denses `état → air` et `bloc → porte` (gain ×1,71)
+- **`world/block/registry.rs`** : `is_air_state` (appelé par le mesher, le
+  pathfinding, les ticks d'entités, la physique et les projectiles) refaisait
+  à chaque appel `block_of_state` + `block_name` + `matches!("air" |
+  "cave_air" | "void_air")` ; une table dense d'un octet par état
+  (`STATE_FLAGS`, construite une fois après chargement du registre, repli
+  direct avant installation) distingue l'air par une lecture indexée.
+- **`world/block/registry.rs`** : `is_door` et `is_wooden_door` (pathfinding,
+  IA, redstone) lisaient `block_name` + `ends_with("_door")` et une
+  comparaison de chaîne à chaque appel ; une table dense par bloc
+  (`BLOCK_FLAGS`, drapeaux porte / porte en bois) remplace ces comparaisons,
+  avec repli direct hors registre.
+- **Tests** : `tables_denses_air_et_portes_egales_au_calcul_direct` compare
+  `is_air_state`, `is_door` et `is_wooden_door` au calcul direct sur **tous**
+  les états et **tous** les blocs du registre Prismarine ; les 253 tests
+  `world::block::` et 28 tests `entity::pathfinding` restent verts.
+- **Mesure reproductible** (`bench_is_air_dense`, 1 000 000 classements sur
+  24 états courants, meilleur de 5 passes) : 3,381 ms → 1,980 ms, **gain
+  ×1,71**.
+
 ### Moteur environnement : table dense d'entrave par état et solidité legacy sans allocation
 - **`world/block/environment.rs`** : `stuck_multiplier_for_state` (appelé par
   `Entity.checkInsideBlocks` pour chaque cellule de l'AABB du joueur et des

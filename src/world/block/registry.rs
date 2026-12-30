@@ -93,9 +93,14 @@ pub fn state_count() -> usize {
 /// Vrai si le bloc est une **porte** (`DoorBlock` 1.20.1) : toutes les
 /// essences de bois et le fer. Le nom Prismarine se termine par `_door` ;
 /// repli sur `BLOCK_OAK_DOOR` quand les données ne sont pas chargées (tests).
+///
+/// Chemin chaud (pathfinding, IA, redstone) : lit le drapeau précalculé par
+/// bloc dans [`BLOCK_FLAGS`] au lieu de appeler `block_name` + suffixe.
 pub fn is_door(block: u16) -> bool {
-    block == crate::world::chunk::BLOCK_OAK_DOOR
-        || crate::minecraft_data::block_name(block).ends_with("_door")
+    if let Some(&flags) = block_flags().and_then(|t| t.get(block as usize)) {
+        return flags & FLAG_DOOR != 0;
+    }
+    is_door_direct(block)
 }
 
 /// Vrai si le bloc est une porte **en bois** (`BlockTags.WOODEN_DOORS`) :
@@ -103,7 +108,52 @@ pub fn is_door(block: u16) -> bool {
 /// un villageois/vindicator (`OpenDoorGoal`). Les portes en fer, qui exigent
 /// un signal de redstone, sont exclues.
 pub fn is_wooden_door(block: u16) -> bool {
-    is_door(block) && crate::minecraft_data::block_name(block) != "iron_door"
+    if let Some(&flags) = block_flags().and_then(|t| t.get(block as usize)) {
+        return flags & FLAG_WOODEN_DOOR != 0;
+    }
+    is_wooden_door_direct(block)
+}
+
+/// Drapeau dense par **bloc** : porte, porte en bois. Construit une fois après
+/// chargement des données Prismarine ; repli direct hors registre.
+const FLAG_DOOR: u8 = 1 << 0;
+const FLAG_WOODEN_DOOR: u8 = 1 << 1;
+
+static BLOCK_FLAGS: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn is_door_direct(block: u16) -> bool {
+    block == crate::world::chunk::BLOCK_OAK_DOOR
+        || crate::minecraft_data::block_name(block).ends_with("_door")
+}
+
+fn is_wooden_door_direct(block: u16) -> bool {
+    is_door_direct(block) && crate::minecraft_data::block_name(block) != "iron_door"
+}
+
+#[inline]
+fn block_flags() -> Option<&'static [u8]> {
+    if let Some(table) = BLOCK_FLAGS.get() {
+        return Some(table.as_slice());
+    }
+    let count = crate::minecraft_data::block_count();
+    if count == 0 {
+        return None;
+    }
+    let table = BLOCK_FLAGS.get_or_init(|| {
+        (0..count as u16)
+            .map(|block| {
+                let mut flags = 0u8;
+                if is_door_direct(block) {
+                    flags |= FLAG_DOOR;
+                }
+                if is_wooden_door_direct(block) {
+                    flags |= FLAG_WOODEN_DOOR;
+                }
+                flags
+            })
+            .collect()
+    });
+    (table.len() == count).then_some(table.as_slice())
 }
 
 /// Bloc auquel appartient un état.
@@ -344,7 +394,22 @@ pub fn state_name(state: u16) -> String {
 }
 
 /// Vrai si l'état est de l'air (`air`, `cave_air`, `void_air`).
+///
+/// Chemin chaud (mesher, pathfinding, ticks d'entités, physique) : table
+/// dense `état → drapeau` construite une fois ; repli direct hors registre.
 pub fn is_air_state(state: u16) -> bool {
+    if let Some(&flags) = state_flags().and_then(|t| t.get(state as usize)) {
+        return flags & FLAG_AIR != 0;
+    }
+    is_air_state_direct(state)
+}
+
+/// Drapeaux d'état : air (+ porte/porte en bois, dérivés du bloc).
+const FLAG_AIR: u8 = 1 << 0;
+
+static STATE_FLAGS: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn is_air_state_direct(state: u16) -> bool {
     // État d'air historique (`BLOCK_AIR` = 0, état par défaut 0) : cas le plus
     // fréquent des balayages de surface, sans passer par le registre.
     if state == 0 {
@@ -356,6 +421,23 @@ pub fn is_air_state(state: u16) -> bool {
             crate::minecraft_data::block_name(block),
             "air" | "cave_air" | "void_air"
         )
+}
+
+#[inline]
+fn state_flags() -> Option<&'static [u8]> {
+    if let Some(table) = STATE_FLAGS.get() {
+        return Some(table.as_slice());
+    }
+    let count = state_count();
+    if count == 0 {
+        return None;
+    }
+    let table = STATE_FLAGS.get_or_init(|| {
+        (0..count as u16)
+            .map(|state| if is_air_state_direct(state) { FLAG_AIR } else { 0 })
+            .collect()
+    });
+    (table.len() == count).then_some(table.as_slice())
 }
 
 #[cfg(test)]
@@ -552,6 +634,77 @@ mod tests {
         assert_eq!(property(beyond, "facing"), None);
         // Un bloc inconnu garde son ID.
         assert_eq!(default_state(9999), 9999);
+    }
+
+    /// Tables denses `is_air_state` / `is_door` / `is_wooden_door` égales au
+    /// calcul direct sur **tous** les états et **tous** les blocs.
+    #[test]
+    fn tables_denses_air_et_portes_egales_au_calcul_direct() {
+        data();
+        for state in 0..state_count() as u16 {
+            assert_eq!(
+                is_air_state(state),
+                is_air_state_direct(state),
+                "is_air_state état {state}"
+            );
+        }
+        for block in 0..crate::minecraft_data::block_count() as u16 {
+            assert_eq!(is_door(block), is_door_direct(block), "is_door bloc {block}");
+            assert_eq!(
+                is_wooden_door(block),
+                is_wooden_door_direct(block),
+                "is_wooden_door bloc {block}"
+            );
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 1 000 000 classements
+    /// `is_air_state` sur des états courants (air, pierre, eau, herbe,
+    /// feuilles, terre…) — nom + `matches!` vs table dense octet.
+    /// `cargo test --bin minecraft_rs --profile test bench_is_air_dense -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_is_air_dense() {
+        data();
+        let noms = [
+            "air", "stone", "water", "grass_block", "oak_leaves", "dirt", "oak_log",
+            "deepslate", "sand", "gravel", "lava", "cave_air", "bedrock", "oak_planks",
+            "glass", "oak_stairs", "oak_door", "iron_door", "torch", "short_grass", "iron_ore",
+            "coal_ore", "diamond_ore", "oak_slab", "spruce_leaves",
+        ];
+        let etats: Vec<u16> = noms
+            .iter()
+            .filter_map(|n| crate::minecraft_data::id_by_name(n))
+            .map(default_state)
+            .collect();
+        let n = 1_000_000usize;
+        let mut acc_slow = 0u64;
+        let mut acc_fast = 0u64;
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        let total = etats.len();
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                if is_air_state_direct(etats[(i * 7919) % total]) {
+                    acc_slow += 1;
+                }
+            }
+            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                if is_air_state(etats[(i * 7919) % total]) {
+                    acc_fast += 1;
+                }
+            }
+            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(acc_slow, acc_fast);
+        println!(
+            "[IS-AIR-DENSE] {n} classements ({} états) : direct {best_slow:.3} ms → dense {best_fast:.3} ms (×{:.2})",
+            etats.len(),
+            best_slow / best_fast.max(1e-9)
+        );
     }
 
     /// Référence historique de `state_with` (clone du vecteur d'indices) pour
