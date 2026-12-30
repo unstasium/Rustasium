@@ -757,7 +757,7 @@ fn gui_flat_lights() -> ([f32; 3], [f32; 3]) {
 }
 
 /// Rotation d'élément du modèle (axe X/Y/Z, rescale Vanilla).
-fn apply_model_rotation(
+pub(crate) fn apply_model_rotation(
     p: [f32; 3],
     rot: &crate::world::block_model::ModelRotation,
 ) -> [f32; 3] {

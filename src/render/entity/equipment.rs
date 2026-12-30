@@ -1680,6 +1680,16 @@ pub(crate) fn block_item_layers(
     light: [f32; 2],
 ) -> Option<Vec<EntityLayer>> {
     let faces = crate::render::item_atlas::block_item_faces(block_id)?;
+    faces_to_layers(faces, transform, light)
+}
+
+/// Transforme des faces de modèle de bloc (`0..1`, centrées par
+/// `translate(-0.5)`) en couches `item_atlas` groupées par texture.
+pub(crate) fn faces_to_layers(
+    faces: Vec<crate::render::item_atlas::BlockItemFace>,
+    transform: Mat4,
+    light: [f32; 2],
+) -> Option<Vec<EntityLayer>> {
     let mut layers: Vec<EntityLayer> = Vec::new();
     for face in faces {
         let mut corners = [[0.0f32; 3]; 4];
@@ -1724,6 +1734,93 @@ pub(crate) fn block_item_layers(
         None
     } else {
         Some(layers)
+    }
+}
+
+/// Couches 3D du **modèle de blockstate** d'un état (`BlockRenderDispatcher.
+/// renderSingleBlock` : `SnowGolemHeadLayer`, `IronGolemFlowerLayer`), une
+/// couche par texture (`item_atlas`), avec `translate(-0.5)` comme
+/// `block_item_layers`.
+///
+/// Les faces proviennent du modèle résolu par `world::mesher::state_variant`
+/// (rotation d'élément `ModelRotation` et rotation UV `BlockFaceUV`
+/// comprises). `None` si l'état/modèle est absent ou tourné par la variante
+/// (rotation `x`/`y` non nulle, non utilisée par les couches appelantes).
+pub(crate) fn block_state_layers(
+    block_id: u16,
+    state: u16,
+    transform: Mat4,
+    light: [f32; 2],
+) -> Option<Vec<EntityLayer>> {
+    let variant = crate::world::mesher::state_variant(block_id, state)?;
+    if variant.rot_x != 0.0 || variant.rot_y != 0.0 {
+        return None;
+    }
+    let mut faces = Vec::new();
+    for b in &variant.model.boxes {
+        for face in &b.faces {
+            use crate::world::chunk::Face;
+            let dir = match face.dir {
+                0 => Face::North,
+                1 => Face::South,
+                2 => Face::West,
+                3 => Face::East,
+                4 => Face::Down,
+                _ => Face::Up,
+            };
+            let mut corners = block_box_face_corners(b.from, b.to, dir);
+            if let Some(rot) = &b.rotation {
+                for c in corners.iter_mut() {
+                    *c = crate::render::item_atlas::apply_model_rotation(*c, rot);
+                }
+            }
+            let corners = corners.map(|c| {
+                [c[0] / 16.0, c[1] / 16.0, c[2] / 16.0]
+            });
+            let [u1, v1, u2, v2] = face.uv;
+            let base_uv = [
+                [u1 / 16.0, v2 / 16.0],
+                [u2 / 16.0, v2 / 16.0],
+                [u2 / 16.0, v1 / 16.0],
+                [u1 / 16.0, v1 / 16.0],
+            ];
+            let r = (face.rotation & 3) as usize;
+            let uv = [
+                base_uv[r % 4],
+                base_uv[(1 + r) % 4],
+                base_uv[(2 + r) % 4],
+                base_uv[(3 + r) % 4],
+            ];
+            let tint_idx = match dir {
+                Face::Up => 0,
+                Face::Down => 2,
+                _ => 1,
+            };
+            let tint = crate::registry::tint(block_id, tint_idx);
+            faces.push(crate::render::item_atlas::BlockItemFace {
+                texture: face.texture.clone(),
+                corners,
+                uv,
+                tint,
+            });
+        }
+    }
+    faces_to_layers(faces, transform, light)
+}
+
+/// Coins CCW d'une face de boîte `from`/`to` (unités 0..16), même ordre que le
+/// mesher de blocs.
+fn block_box_face_corners(from: [f32; 3], to: [f32; 3], face: crate::world::chunk::Face) -> [[f32; 3]; 4] {
+    use crate::world::chunk::Face;
+    let (fx, fy, fz) = (from[0], from[1], from[2]);
+    let (tx, ty, tz) = (to[0], to[1], to[2]);
+    match face {
+        Face::Up => [[fx, ty, tz], [tx, ty, tz], [tx, ty, fz], [fx, ty, fz]],
+        Face::Down => [[fx, fy, fz], [tx, fy, fz], [tx, fy, tz], [fx, fy, tz]],
+        Face::North => [[tx, fy, fz], [fx, fy, fz], [fx, ty, fz], [tx, ty, fz]],
+        Face::South => [[fx, fy, tz], [tx, fy, tz], [tx, ty, tz], [fx, ty, tz]],
+        Face::West => [[fx, fy, fz], [fx, fy, tz], [fx, ty, tz], [fx, ty, fz]],
+        Face::East => [[tx, fy, tz], [tx, fy, fz], [tx, ty, fz], [tx, ty, tz]],
     }
 }
 

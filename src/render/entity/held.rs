@@ -10,7 +10,12 @@
 //     + nez posés) ou objet croisé sur les bras ;
 //   · `CrossedArmsItemLayer` des villageois et marchands errants ;
 //   · `DolphinCarryingItemLayer` : objet porté devant le dauphin selon le
-//     tangage (`getXRot`).
+//     tangage (`getXRot`) ;
+//   · `SnowGolemHeadLayer` : citrouille sculptée (`BlockRenderDispatcher.
+//     renderSingleBlock` / `ItemDisplayContext.HEAD`) attachée à `head`,
+//     masquée quand le golem est tondu (`Mob.variants.snow_golem_pumpkin`) ;
+//   · `IronGolemFlowerLayer` : coquelicot dans `right_arm` pendant
+//     `offerFlowerTick > 0` (`renderSingleBlock`).
 //
 // Les objets sont rendus avec le contexte `ItemDisplayContext.GROUND`
 // (`display.ground` du modèle d'item, `item_ground_transform`) et la même
@@ -29,7 +34,12 @@
 //     `visuals.equipment.main_hand` dans les deux cas ;
 //   · pour un dauphin bébé, le renderer Java n'applique pas d'échelle bébé
 //     (`DolphinRenderer` n'a pas de `scale`), la couche suit donc `scale = 1`
-//     comme la pile de pose Vanilla.
+//     comme la pile de pose Vanilla ;
+//   · les blocs des golems passent par `block_state_layers` (modèle de
+//     blockstate résolu, `ModelRotation` et `BlockFaceUV` compris) ; une
+//     variante de blockstate tournée (`x`/`y` non nuls) n'est pas prise en
+//     charge par ce helper, les états par défaut de `carved_pumpkin` et
+//     `poppy` étant sans rotation.
 
 use cgmath::{Matrix4, Rad, Transform};
 
@@ -231,6 +241,55 @@ fn dolphin_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Vec<Ent
     ground_layers(m, item)
 }
 
+/// `SnowGolemHeadLayer` : citrouille sculptée sur la tête du golem de neige
+/// (`SnowGolem.hasPumpkin()`), rendue comme bloc (`renderSingleBlock` avec le
+/// contexte `ItemDisplayContext.HEAD` : `T(0, -0.34375, 0) · Ry(180°) ·
+/// S(0.625, -0.625, -0.625)` après la pose de `head`).
+fn snow_golem_head_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Vec<EntityLayer> {
+    if visuals.snow_golem_pumpkin_removed {
+        return Vec::new();
+    }
+    let Some(block_id) = crate::minecraft_data::id_by_name("carved_pumpkin") else {
+        return Vec::new();
+    };
+    let base = layer_base(data, visuals, false);
+    let Some(head) = layer_part_transform(base, data, &visuals.animation, "head") else {
+        return Vec::new();
+    };
+    let m = head
+        * Matrix4::from_translation(cgmath::vec3(0.0, -0.34375, 0.0))
+        * Matrix4::from_angle_y(Rad(std::f32::consts::PI))
+        * Matrix4::from_nonuniform_scale(0.625, -0.625, -0.625);
+    let state = crate::world::block::default_state(block_id);
+    super::equipment::block_state_layers(block_id, state, m, [0.0, 15.0]).unwrap_or_default()
+}
+
+/// `IronGolemFlowerLayer` : coquelicot dans la main droite tendue pendant
+/// `offerFlowerTick > 0` (`T(-1.1875, 1.0625, -0.9375) · T(0.5, 0.5, 0.5) ·
+/// S(0.5) · Rx(-90°)` après la pose de `rightArm`, puis `renderSingleBlock`).
+fn iron_golem_flower_layer(
+    data: &EntityRenderData,
+    visuals: &EntityVisualData,
+) -> Vec<EntityLayer> {
+    if visuals.animation.iron_golem_offer_flower_tick <= 0.0 {
+        return Vec::new();
+    }
+    let Some(block_id) = crate::minecraft_data::id_by_name("poppy") else {
+        return Vec::new();
+    };
+    let base = layer_base(data, visuals, false);
+    let Some(arm) = layer_part_transform(base, data, &visuals.animation, "right_arm") else {
+        return Vec::new();
+    };
+    let m = arm
+        * Matrix4::from_translation(cgmath::vec3(-1.1875, 1.0625, -0.9375))
+        * Matrix4::from_translation(cgmath::vec3(0.5, 0.5, 0.5))
+        * Matrix4::from_scale(0.5)
+        * Matrix4::from_angle_x(Rad(-std::f32::consts::FRAC_PI_2));
+    let state = crate::world::block::default_state(block_id);
+    super::equipment::block_state_layers(block_id, state, m, [0.0, 15.0]).unwrap_or_default()
+}
+
 /// Couches tenues spécifiques d'une entité, dans l'ordre d'ajout Vanilla
 /// (`RenderLayer` après le modèle de base et l'équipement).
 pub fn special_held_layers(
@@ -245,6 +304,8 @@ pub fn special_held_layers(
             crossed_arms_layer(data, visuals, original_main_hand(visuals))
         }
         ModelKind::Dolphin => dolphin_layer(data, visuals),
+        ModelKind::SnowGolem => snow_golem_head_layer(data, visuals),
+        ModelKind::IronGolem => iron_golem_flower_layer(data, visuals),
         _ => Vec::new(),
     }
 }
@@ -460,6 +521,50 @@ mod tests {
         // Main vide : rien non plus.
         let empty = visuals(HeldItem::default());
         assert!(special_held_layers(&data(ModelKind::Fox), &empty).is_empty());
+    }
+
+    /// `SnowGolemHeadLayer` : citrouille sculptée sur la tête, masquée après
+    /// tonte (`snow_golem_pumpkin_removed`) ; `IronGolemFlowerLayer` :
+    /// coquelicot dans la main droite seulement si `offerFlowerTick > 0`.
+    #[test]
+    fn golem_de_neige_citrouille_et_golem_de_fer_fleur() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let snow = data(ModelKind::SnowGolem);
+        let layers = special_held_layers(&snow, &EntityVisualData::default());
+        assert_eq!(layers.len(), 3, "trois textures de la citrouille");
+        let paths: std::collections::BTreeSet<&str> =
+            layers.iter().map(|l| l.texture_path.as_str()).collect();
+        assert!(paths.contains("minecraft_textures_block_carved_pumpkin"));
+        assert!(paths.contains("minecraft_textures_block_pumpkin_side"));
+        assert!(paths.contains("minecraft_textures_block_pumpkin_top"));
+        assert!(layers.iter().all(|l| l.item_atlas && !l.vertices.is_empty()));
+        for layer in &layers {
+            let c = center(layer);
+            assert!(c.y > 0.5 && c.y < 3.0, "citrouille sur la tête : {c:?}");
+            assert!(c.x.abs() < 1.0 && c.z.abs() < 1.0, "{c:?}");
+        }
+        let mut gone = EntityVisualData::default();
+        gone.snow_golem_pumpkin_removed = true;
+        assert!(special_held_layers(&snow, &gone).is_empty());
+
+        let iron = data(ModelKind::IronGolem);
+        assert!(special_held_layers(&iron, &EntityVisualData::default()).is_empty());
+        let mut offer = EntityVisualData::default();
+        offer.animation.iron_golem_offer_flower_tick = 12.0;
+        let flower = special_held_layers(&iron, &offer);
+        assert_eq!(flower.len(), 1);
+        assert!(flower[0].item_atlas);
+        assert_eq!(flower[0].texture_path, "minecraft_textures_block_poppy");
+        assert_eq!(flower[0].vertices.len(), 16, "2 boîtes croisées × 2 faces");
+        assert_eq!(flower[0].indices.len(), 24);
+        // Le coquelicot suit le bras droit (position proche du golem, pas à
+        // l'origine lorsqu'il est placé ailleurs).
+        let moved = EntityRenderData {
+            position: [10.0, 0.0, 0.0],
+            ..data(ModelKind::IronGolem)
+        };
+        let m = center(&special_held_layers(&moved, &offer)[0]);
+        assert!((m.x - 10.0).abs() < 2.0, "fleur attachée au golem : {m:?}");
     }
 
     /// Un `BlockItem` porté hors main (panda assis) rend son modèle de bloc 3D

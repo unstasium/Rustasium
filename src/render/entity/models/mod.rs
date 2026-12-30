@@ -522,6 +522,20 @@ pub fn sheep_fur_tex_size() -> [u32; 2] {
     sheep::fur_tex_size()
 }
 
+/// Modèle de la couche d'habits du stray (`StrayClothingLayer`,
+/// `LayerDefinitions.STRAY_OUTER_LAYER` : `HumanoidModel.createMesh(new
+/// CubeDeformation(0.25F), 0.0F)`, texture `stray_overlay.png` 64×32).
+pub fn stray_outer_template() -> &'static ModelPart {
+    static OUTER: OnceLock<ModelPart> = OnceLock::new();
+    OUTER.get_or_init(|| humanoid::create_mesh(0.25, 0.0))
+}
+
+/// Taille de texture de la couche d'habits du stray (`LayerDefinitions`
+/// `LayerDefinition.create(..., 64, 32)`).
+pub fn stray_outer_tex_size() -> [u32; 2] {
+    [64, 32]
+}
+
 /// Modèle de la couche armure de cheval
 /// (`LayerDefinitions.HORSE_ARMOR` : `HorseModel.createBodyMesh(0.1)`).
 pub fn horse_armor_template() -> &'static ModelPart {

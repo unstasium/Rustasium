@@ -977,16 +977,35 @@ fn visit_entity_layers_scratch<F>(
         }
     }
 
-    // `EnderEyesLayer` (`EndermanRenderer.java:27-29`) : seconde passe avec la
-    // texture `enderman_eyes.png` (RenderType.eyes émissif en Vanilla ; pas de
-    // shader émissif dédié ici, la couche est dessinée avec la géométrie de
-    // base et sa texture).
+    // `EyesLayer` (`EndermanRenderer`, `PhantomRenderer`, `SpiderRenderer` /
+    // `CaveSpiderRenderer`) : seconde passe `RenderType.eyes` émissive avec la
+    // géométrie de base et la texture d'yeux.
     if d.model == ModelKind::Enderman {
         emit(
             "minecraft/textures/entity/enderman/enderman_eyes.png",
             variants::NO_TINT,
             false,
+            true,
+            base_v,
+            base_i,
+        );
+    }
+    if d.model == ModelKind::Phantom {
+        emit(
+            "minecraft/textures/entity/phantom_eyes.png",
+            variants::NO_TINT,
             false,
+            true,
+            base_v,
+            base_i,
+        );
+    }
+    if matches!(d.model, ModelKind::Spider | ModelKind::CaveSpider) {
+        emit(
+            "minecraft/textures/entity/spider_eyes.png",
+            variants::NO_TINT,
+            false,
+            true,
             base_v,
             base_i,
         );
@@ -1137,6 +1156,37 @@ fn visit_entity_layers_scratch<F>(
         );
         emit(
             "minecraft/textures/entity/zombie/drowned_outer_layer.png",
+            variants::NO_TINT,
+            false,
+            false,
+            temp_v,
+            temp_i,
+        );
+    }
+
+    // `StrayClothingLayer` (`StrayRenderer.java:16`) : couche d'habits
+    // (`stray_overlay.png`) sur `HumanoidModel.createMesh(CubeDeformation(
+    // 0.25), 0)`, texture 64×32, ajoutée après l'armure/les objets tenus ;
+    // la pose reste celle du squelette (`SkeletonModel.setupAnim`).
+    if d.model == ModelKind::Stray {
+        temp_v.clear();
+        temp_i.clear();
+        model::render_posed_extended_indices(
+            models::stray_outer_template(),
+            models::stray_outer_tex_size(),
+            prepared.transform,
+            &pose,
+            temp_v,
+            temp_i,
+        );
+        apply_visual_transforms(
+            temp_v,
+            d,
+            visuals,
+            prepared.panda_transform.as_ref(),
+        );
+        emit(
+            "minecraft/textures/entity/skeleton/stray_overlay.png",
             variants::NO_TINT,
             false,
             false,
@@ -2189,23 +2239,53 @@ mod tests {
             let d = data(kind);
             let (old_v, old_i) = entity_vertices(&d);
             let (v, i, batches) = entity_layer_batches(&[d], &[EntityVisualData::default()]);
-            if kind == ModelKind::Enderman {
-                let layers = entity_layers_ext(&d, &EntityVisualData::default());
-                assert_eq!(layers.len(), 2, "Enderman : base + yeux");
-                assert_eq!(layers[0].texture_path, kind.texture_path());
-                assert_eq!(
-                    layers[1].texture_path,
-                    "minecraft/textures/entity/enderman/enderman_eyes.png"
-                );
-                for layer in &layers {
-                    assert_eq!(layer.vertices, old_v, "Enderman : sommets de base");
-                    assert_eq!(layer.indices, old_i, "Enderman : indices de base");
+            if let Some(eyes) = match kind {
+                ModelKind::Enderman => Some("minecraft/textures/entity/enderman/enderman_eyes.png"),
+                ModelKind::Phantom => Some("minecraft/textures/entity/phantom_eyes.png"),
+                ModelKind::Spider | ModelKind::CaveSpider => {
+                    Some("minecraft/textures/entity/spider_eyes.png")
                 }
-                assert_eq!(batches.len(), 2, "Enderman : deux plages");
+                _ => None,
+            } {
+                let layers = entity_layers_ext(&d, &EntityVisualData::default());
+                assert_eq!(layers.len(), 2, "{kind:?} : base + yeux");
+                assert_eq!(layers[0].texture_path, kind.texture_path());
+                assert_eq!(layers[1].texture_path, eyes);
+                assert!(layers[1].emissive, "EyesLayer émissif");
+                for layer in &layers {
+                    assert_eq!(layer.vertices, old_v, "{kind:?} : sommets de base");
+                    assert_eq!(layer.indices, old_i, "{kind:?} : indices de base");
+                }
+                assert_eq!(batches.len(), 2, "{kind:?} : deux plages");
                 assert_eq!(batches[0].index_count as usize, old_i.len());
                 assert_eq!(batches[1].index_count as usize, old_i.len());
                 assert_eq!(v.len(), old_v.len() * 2);
                 assert_eq!(i.len(), old_i.len() * 2);
+                continue;
+            }
+            if kind == ModelKind::Stray {
+                let layers = entity_layers_ext(&d, &EntityVisualData::default());
+                assert_eq!(layers.len(), 2, "Stray : base + habits");
+                assert_eq!(
+                    layers[1].texture_path,
+                    "minecraft/textures/entity/skeleton/stray_overlay.png"
+                );
+                assert_eq!(layers[1].indices.len(), old_i.len(), "7 cubes");
+                assert_ne!(
+                    layers[1].vertices, old_v,
+                    "habit : HumanoidModel gonflé 0.25"
+                );
+                assert_eq!(batches.len(), 2, "Stray : deux plages");
+                continue;
+            }
+            if kind == ModelKind::SnowGolem {
+                let layers = entity_layers_ext(&d, &EntityVisualData::default());
+                assert_eq!(layers.len(), 4, "golem de neige : base + 3 textures de citrouille");
+                assert_eq!(layers[0].texture_path, kind.texture_path());
+                let paths: Vec<&str> = batches.iter().map(|b| b.texture_path.as_str()).collect();
+                assert!(paths.contains(&"minecraft_textures_block_carved_pumpkin"));
+                assert!(paths.contains(&"minecraft_textures_block_pumpkin_side"));
+                assert!(paths.contains(&"minecraft_textures_block_pumpkin_top"));
                 continue;
             }
             if kind == ModelKind::Drowned {
@@ -2233,6 +2313,35 @@ mod tests {
             assert_eq!(batches[0].texture_path, kind.texture_path());
             assert_eq!(batches[0].index_count as usize, old_i.len());
         }
+    }
+
+    /// Couches de rendu manquantes : `PhantomEyesLayer`/`SpiderEyesLayer`
+    /// émissives (`RenderType.eyes`) et `StrayClothingLayer`
+    /// (`stray_overlay.png` sur `HumanoidModel` gonflé 0.25).
+    #[test]
+    fn couches_yeux_emissives_et_habits_stray() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        for (kind, eyes) in [
+            (ModelKind::Phantom, "minecraft/textures/entity/phantom_eyes.png"),
+            (ModelKind::Spider, "minecraft/textures/entity/spider_eyes.png"),
+            (ModelKind::CaveSpider, "minecraft/textures/entity/spider_eyes.png"),
+            (ModelKind::Enderman, "minecraft/textures/entity/enderman/enderman_eyes.png"),
+        ] {
+            let layers = entity_layers_ext(&data(kind), &EntityVisualData::default());
+            assert_eq!(layers.len(), 2, "{kind:?}");
+            assert_eq!(layers[1].texture_path, eyes);
+            assert!(layers[1].emissive);
+            assert!(!layers[0].emissive);
+        }
+        let stray = entity_layers_ext(&data(ModelKind::Stray), &EntityVisualData::default());
+        assert_eq!(stray.len(), 2);
+        assert_eq!(
+            stray[1].texture_path,
+            "minecraft/textures/entity/skeleton/stray_overlay.png"
+        );
+        assert!(!stray[1].emissive);
+        assert_ne!(stray[1].vertices, stray[0].vertices);
+        assert_eq!(stray[1].indices.len(), stray[0].indices.len());
     }
 
     /// Une variante dont la texture n'existe pas reste une simple chaîne de

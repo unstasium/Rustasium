@@ -36214,6 +36214,7 @@ impl Mob {
         });
         let upside_down_height = if upside_down { self.height() } else { 0.0 };
         let sheep_fur_tint = self.sheep_rainbow_tint(0.0);
+        let snow_golem_pumpkin_removed = v.snow_golem_pumpkin == Some(false);
         let glowing = self
             .is_currently_glowing()
             .then_some([1.0f32, 1.0, 1.0]);
@@ -36226,6 +36227,7 @@ impl Mob {
             upside_down,
             upside_down_height,
             sheep_fur_tint,
+            snow_golem_pumpkin_removed,
             glowing,
         }
     }

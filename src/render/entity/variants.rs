@@ -1232,6 +1232,10 @@ pub struct EntityVisualData {
     /// Teinte de toison dynamique (`SheepFurLayer`, mouton `jeb_`) : remplace
     /// la teinte statique de `sheep_fur.png` quand `Some`.
     pub sheep_fur_tint: Option<Tint>,
+    /// Golem de neige : citrouille retirée aux cisailles
+    /// (`SnowGolem.setPumpkin(false)` / `Mob.variants.snow_golem_pumpkin`).
+    /// `false` = citrouille présente, couche `SnowGolemHeadLayer` rendue.
+    pub snow_golem_pumpkin_removed: bool,
     /// `Entity.isCurrentlyGlowing()` (`LivingEntity` : effet `Glowing` ou
     /// `hasGlowingTag`) et couleur `Entity.getTeamColor()` (blanc par défaut,
     /// couleur de l'équipe scoreboard sinon). `Some(rgb)` déclenche la passe

@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### Rendu entités : couches Vanilla manquantes (yeux émissifs, habits du stray, blocs des golems, Riptide)
+- **`render/entity/mod.rs`** : couches `PhantomEyesLayer` (`phantom_eyes.png`) et
+  `SpiderEyesLayer` (`spider_eyes.png`, araignée et araignée venimeuse), et
+  `EnderEyesLayer` passée en passe **émissive** (`RenderType.eyes` /
+  `entityTranslucentEmissive`) ; `StrayClothingLayer` (`stray_overlay.png`)
+  rendue sur `HumanoidModel.createMesh(CubeDeformation(0.25), 0)` (64×32,
+  même pose de squelette, après l'équipement comme dans `StrayRenderer`).
+- **`render/entity/equipment.rs`**, **`render/entity/held.rs`** :
+  `block_state_layers` résout le modèle de blockstate (`world::mesher::
+  state_variant`, `ModelRotation` et rotation UV `BlockFaceUV`), regroupé par
+  texture via `faces_to_layers` ; `SnowGolemHeadLayer` attache la citrouille
+  sculptée à `head` (`T(0, −0.34375, 0) · Ry(180°) · S(0.625, −0.625,
+  −0.625)`), masquée quand `snow_golem_pumpkin_removed` est vrai ;
+  `IronGolemFlowerLayer` place le coquelicot dans `right_arm` pendant
+  `iron_golem_offer_flower_tick > 0` (`T(−1.1875, 1.0625, −0.9375) ·
+  T(0.5, 0.5, 0.5) · S(0.5) · Rx(−90°)`).
+- **`render/entity/variants.rs`**, **`entity/mob.rs`** :
+  `EntityVisualData::snow_golem_pumpkin_removed` alimenté par
+  `Mob.variants.snow_golem_pumpkin == Some(false)` (tonte aux cisailles).
+- **`render/models.rs`** : `SpinAttackEffectLayer` du joueur 3ᵉ personne
+  (Riptide) : trois boîtes `16×32×16` (`trident_riptide.png`, 64×64) avec
+  `Ry(ageInTicks × −(45 + 5·i)°) · S(0.75·i) · T(0, −0.2 + 0.6·i, 0)`.
+  Écart documenté : `Deadmau5EarsLayer` (skin `deadmau5`) non portée faute de
+  texture de skin locale ; le roulis `IronGolemRenderer.setupRotations` dépend
+  du nombre de cycles de marche complet (perdu par la phase 0..1 gelée du
+  rendu) et reste non porté.
+- **Tests** : `couches_yeux_emissives_et_habits_stray`,
+  `golem_de_neige_citrouille_et_golem_de_fer_fleur`,
+  `couche_attaque_tournoyante_riptide` ; suites `render::entity::` (445) et
+  `render::` (889 passés, 18 ignorés) vertes.
+
 ### Rendu entités : modèles 3D des blocs tenus en main (`BlockItem`/`ItemInHandLayer`)
 - **`render/item_atlas.rs`** : nouveau `block_item_faces` (privé au crate) qui
   expose les faces du modèle d'item 3D d'un `BlockItem` (`item/<nom>` +

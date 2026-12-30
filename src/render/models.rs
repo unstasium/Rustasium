@@ -1227,6 +1227,56 @@ pub fn player_preview_layers(
     layers
 }
 
+/// `SpinAttackEffectLayer` (`PlayerRenderer`) : trois boîtes `box`
+/// (16×32×16, `trident_riptide.png`, texture 64×64) tournant autour du joueur
+/// pendant `isAutoSpinAttack()` (Riptide). Pour `i = 0..3` :
+/// `Ry(ageInTicks × -(45 + 5·i)°) · S(0,75·i) · T(0, -0,2 + 0,6·i, 0)`.
+fn player_spin_attack_layers(data: &PlayerRenderData) -> Vec<crate::render::entity::EntityLayer> {
+    if data.first_person || !data.auto_spin_attack {
+        return Vec::new();
+    }
+    use crate::render::entity::model::{render_posed_extended_indices, ModelPart, PartPose};
+    static SPIN_BOX: OnceLock<ModelPart> = OnceLock::new();
+    let model = SPIN_BOX.get_or_init(|| {
+        ModelPart::new([0.0, 0.0, 0.0]).child(
+            "box",
+            ModelPart::new([0.0, 0.0, 0.0]).add_box(
+                [0, 0],
+                [-8.0, -16.0, -8.0],
+                [16.0, 32.0, 16.0],
+            ),
+        )
+    });
+    let world = player_world_transform(data);
+    let mut vertices = Vec::with_capacity(3 * 24);
+    let mut indices = Vec::with_capacity(3 * 36);
+    for i in 0..3 {
+        let f = data.age_in_ticks * -(45.0 + i as f32 * 5.0);
+        let scale = 0.75 * i as f32;
+        let y = -0.2 + 0.6 * i as f32;
+        let transform = world
+            * cgmath::Matrix4::from_angle_y(cgmath::Rad(f.to_radians()))
+            * cgmath::Matrix4::from_scale(scale)
+            * cgmath::Matrix4::from_translation(cgmath::vec3(0.0, y, 0.0));
+        render_posed_extended_indices(
+            model,
+            [64, 64],
+            transform,
+            &|_, _| PartPose::IDENTITY,
+            &mut vertices,
+            &mut indices,
+        );
+    }
+    vec![crate::render::entity::EntityLayer {
+        texture_path: "minecraft/textures/entity/trident_riptide.png".to_string(),
+        tint: crate::render::entity::variants::NO_TINT,
+        vertices,
+        indices,
+        item_atlas: false,
+        emissive: false,
+    }]
+}
+
 /// Couches `ArrowLayer` et `BeeStingerLayer` du joueur 3ᵉ personne
 /// (`StuckInBodyLayer.render`) : sélection déterministe d'une partie/cube du
 /// `PlayerModel` (graine d'entité 0, cf. `render::entity::stuck`), puis
@@ -1322,8 +1372,9 @@ fn player_extra_layers_impl(
         layers.extend(player_item_layers(data, hand, stack, light));
         layers.extend(player_shield_layers(data, hand, item, light));
     }
-    // `PlayerRenderer` : `ArrowLayer` puis `BeeStingerLayer` (flèches et
-    // dards plantés). Vanilla ne pose ces couches que sur `PlayerRenderer`.
+    // `SpinAttackEffectLayer` (Riptide), puis `PlayerRenderer` : `ArrowLayer`
+    // et `BeeStingerLayer` (flèches et dards plantés).
+    layers.extend(player_spin_attack_layers(data));
     layers.extend(player_stuck_layers(data));
     // Lightmap unique par entité, appliquée à toutes les couches.
     let block = crate::world::chunk::light::block_light_of(light) as f32;
@@ -4631,6 +4682,45 @@ mod items_into_tests {
             best_old / best_new.max(1e-9)
         );
         assert!(best_new < best_old);
+    }
+
+    #[test]
+    fn couche_attaque_tournoyante_riptide() {
+        let data = PlayerRenderData {
+            auto_spin_attack: true,
+            age_in_ticks: 2.0,
+            ..PlayerRenderData::default()
+        };
+        let layers = player_extra_layers(
+            &data,
+            &crate::render::entity::EntityEquipment::default(),
+            0xF0,
+        );
+        assert_eq!(layers.len(), 1);
+        let spin = &layers[0];
+        assert_eq!(spin.texture_path, "minecraft/textures/entity/trident_riptide.png");
+        assert_eq!(spin.vertices.len(), 72, "3 boîtes × 24 sommets");
+        assert_eq!(spin.indices.len(), 108);
+        assert!(spin.vertices.iter().all(|v| v.light == [0.0, 15.0]));
+        // Sans Riptide : aucune boîte.
+        let idle = player_extra_layers(
+            &PlayerRenderData::default(),
+            &crate::render::entity::EntityEquipment::default(),
+            0xF0,
+        );
+        assert!(idle.is_empty());
+        // L'angle tourne avec l'âge (`Ry(age × -45°)` pour i = 0, mais
+        // l'échelle nulle replie la boîte : la rotation se lit sur i = 1).
+        let moving = PlayerRenderData {
+            age_in_ticks: 3.0,
+            ..data
+        };
+        let moved = player_extra_layers(
+            &moving,
+            &crate::render::entity::EntityEquipment::default(),
+            0xF0,
+        );
+        assert_ne!(spin.vertices[24].position, moved[0].vertices[24].position);
     }
 
     #[test]
