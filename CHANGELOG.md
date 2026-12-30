@@ -1,5 +1,39 @@
 ## [Unreleased]
 
+### Rendu entités : modèles 3D des blocs tenus en main (`BlockItem`/`ItemInHandLayer`)
+- **`render/item_atlas.rs`** : nouveau `block_item_faces` (privé au crate) qui
+  expose les faces du modèle d'item 3D d'un `BlockItem` (`item/<nom>` +
+  chaîne `parent` `block/<nom>`, ou repli `block_model(block_id)`), avec coins
+  `0..1` modèle, UV locales du sprite `BlockFaceUV` (rotation 90°/180°/270°
+  comprise), clé de texture d'atlas et teinte `BlockColors` (`tintindex`).
+  Les modèles plats `builtin/generated` (torche…) et d'entité
+  `builtin/entity` (coffre, lit, bannière…) renvoient `None` (repli icône
+  plate existant).
+- **`render/entity/equipment.rs`** : `block_item_layers` construit une couche
+  `EntityLayer` **par texture** (cube de pierre : 1 ; herbe : 4 textures
+  terre/côté/dessus/surcouche), avec le `translate(-0.5)` d'`ItemRenderer`,
+  les triangles CCW du `FaceBakery` et la lumière `[block, sky]` ; utilisé par
+  `ItemInHandLayer` des mobs (`held_item_layers_with_animation`, reflet
+  compris), l'aperçu du joueur, les objets portés au sol des couches spéciales
+  (`FoxHeldItemLayer`, `PandaHoldsItemLayer`, sorcière/villageois au contexte
+  `ground`) et les armor stands. `HeldItem::from_stack` d'un bloc reste
+  résolu par `item_block_item_of`.
+- **`render/models.rs`**, **`render/entity/armor_stand.rs`**,
+  **`render/entity/held.rs`** : `player_item_layers`/`player_held_item_layers`
+  et `held_flat_layers` remplacent le refus de rendre les blocs tenus ; un
+  `BlockItem` est désormais visible en 3ᵉ personne et dans l'aperçu
+  d'inventaire avec son vrai modèle 3D (plusieurs couches possibles).
+  Écart documenté : les modèles `builtin/entity` (coffre, lit…) gardent
+  l'icône plate ; pas de rendu des couches translucides de blocs tenus
+  (verre teinté, glace) au-delà de la passe `entityCutout`.
+- **Tests** : `block_item_faces_cube_multi_textures_et_exclusions` (cube,
+  herbe multi-textures, exclusions torche/coffre),
+  `objet_bloc_tendu_modele_3d_et_textures_multiples` (mob pierre/herbe/torche),
+  `panda_assis_porte_un_bloc_en_modele_3d` (couche `ground`),
+  `objet_tenu_troisieme_personne_visible` étendu au cube 3D (24 sommets,
+  36 indices) et au repli torche/coffre ; suites `render::models::` (47),
+  `render::entity::` (443) et `render::item_atlas::` vertes.
+
 ### Rendu entités : objets tenus fidèles (`ItemInHandLayer`) et couches portées (renard, panda, sorcière, villageois, dauphin)
 - **`render/entity/equipment.rs`** : `ItemInHandLayer` des mobs et des
   armor stands utilise désormais la pose **étendue** du bras (`setupAnim`),

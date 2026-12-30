@@ -20,6 +20,9 @@
 // le rendu d'un slot.
 //
 // Les piles de **bloc** passent avant tout par une clé synthétique
+// `block_item_faces` expose aussi les faces (textures/UV/teinte) du modèle
+// 3D d'un `BlockItem` pour le rendu en main (`render/entity/equipment.rs`).
+//
 // `block_model_icon:<id>` : `GuiRenderer::draw_region` la reconnaît et rend le
 // modèle d'item du bloc (`item/<nom>.json`, chaîne `parent`) avec la
 // transformation `display.gui` exacte de `ItemRenderer.render` :
@@ -208,6 +211,9 @@ struct IconModelFace {
 struct IconModel {
     display: GuiDisplay,
     faces: Vec<IconModelFace>,
+    /// Modèle `builtin/entity` (coffre, lit, bannière…) : géométrie rendue par
+    /// un `BlockEntityRenderer` côté Vanilla, pas par le modèle d'item.
+    builtin_entity: bool,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -551,7 +557,11 @@ fn load_icon_model(block_id: u16) -> Option<IconModel> {
     if faces.is_empty() {
         return None;
     }
-    Some(IconModel { display, faces })
+    Some(IconModel {
+        display,
+        faces,
+        builtin_entity: terminal == "builtin/entity",
+    })
 }
 
 fn model_rotation(rot: &IconRawRotation) -> crate::world::block_model::ModelRotation {
@@ -897,6 +907,63 @@ fn face_uv(
 /// [`block_model_icon_quads`] (le cube plein passe par le modèle d'item).
 pub fn block_icon_quads(block_id: u16, rect: [f32; 4]) -> Vec<BlockIconQuad> {
     block_model_icon_quads(block_id, rect)
+}
+
+/// Une face du modèle 3D d'un `BlockItem` tenu en main (côté entité).
+///
+/// Coordonnées de coin dans l'espace modèle du bloc `0..1` (Y haut, X/Z
+/// centrés sur `0.5`), UV locales `0..1` dans la texture du sprite (comme
+/// `ItemRenderer` sur `RenderType.entityCutout`) et teinte de biome éventuelle
+/// (`BlockColors`, `tintindex`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockItemFace {
+    /// Clé d'atlas dynamique de la texture (`minecraft_textures_block_stone`).
+    pub texture: String,
+    pub corners: [[f32; 3]; 4],
+    pub uv: [[f32; 2]; 4],
+    pub tint: [f32; 3],
+}
+
+/// Faces du modèle d'item 3D d'un bloc (`ItemRenderer.getModel` / `item/<nom>`
+/// + `block/<nom>`), pour le rendu en main (`ItemInHandLayer`) et au sol.
+///
+/// `None` pour un modèle plat (`builtin/generated`, ex. torche), une entité
+/// (`builtin/entity`, ex. coffre), un bloc inconnu ou sans géométrie.
+pub(crate) fn block_item_faces(block_id: u16) -> Option<Vec<BlockItemFace>> {
+    if crate::minecraft_data::block_count() == 0 {
+        return None;
+    }
+    let model = icon_model(block_id)?;
+    if model.builtin_entity || model.faces.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(model.faces.len());
+    for face in &model.faces {
+        let [u1, v1, u2, v2] = face.uv;
+        let base = [[u1, v1], [u1, v2], [u2, v2], [u2, v1]];
+        let rot = face.uv_rotation as usize;
+        let mut uv = [[0.0f32; 2]; 4];
+        for (i, slot) in uv.iter_mut().enumerate() {
+            let p = base[(i + rot) % 4];
+            *slot = [p[0] / 16.0, p[1] / 16.0];
+        }
+        let tint = if face.tint_index >= 0 {
+            crate::registry::tint(block_id, face.tint_index.clamp(0, 2) as usize)
+        } else {
+            [1.0; 3]
+        };
+        out.push(BlockItemFace {
+            texture: face.texture.clone(),
+            corners: face.corners,
+            uv,
+            tint,
+        });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// Teinte `ItemColors` de la texture d'icône réellement dessinée pour un item
@@ -2397,5 +2464,45 @@ mod tests {
         );
         assert!(best_new_icon < best_old_icon);
         assert!(best_new_layers < best_old_layers);
+    }
+
+    /// Faces du modèle 3D des `BlockItem` : cube plein (une texture, 6 faces),
+    /// herbe (textures multiples + surcouche teintée), modèle plat
+    /// (`builtin/generated`) et entité (`builtin/entity`) exclus.
+    #[test]
+    fn block_item_faces_cube_multi_textures_et_exclusions() {
+        data();
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let stone_faces = block_item_faces(stone).expect("pierre : cube 3D");
+        assert_eq!(stone_faces.len(), 6);
+        for face in &stone_faces {
+            assert_eq!(face.texture, "minecraft_textures_block_stone");
+            assert_eq!(face.tint, [1.0; 3]);
+            for uv in face.uv {
+                assert!(uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0);
+            }
+            assert_eq!(face.corners.len(), 4);
+        }
+        // `grass_block` : 6 faces de base + 4 faces de surcouche herbe.
+        let grass = crate::minecraft_data::id_by_name("grass_block").unwrap();
+        let grass_faces = block_item_faces(grass).expect("herbe : modèle 3D");
+        assert_eq!(grass_faces.len(), 10);
+        let textures: std::collections::BTreeSet<&str> =
+            grass_faces.iter().map(|f| f.texture.as_str()).collect();
+        assert!(textures.contains("minecraft_textures_block_grass_block_top"));
+        assert!(textures.contains("minecraft_textures_block_grass_block_side_overlay"));
+        assert!(textures.contains("minecraft_textures_block_dirt"));
+        // Haut et surcouche portent `tintindex: 0` (teinte biome) ; la terre
+        // (`tintindex` absent) reste blanche même sans registre de rendu.
+        let dirt = grass_faces
+            .iter()
+            .find(|f| f.texture == "minecraft_textures_block_dirt")
+            .unwrap();
+        assert_eq!(dirt.tint, [1.0; 3]);
+        // Modèle plat et modèle d'entité : pas de géométrie de bloc.
+        let torch = crate::minecraft_data::id_by_name("torch").unwrap();
+        assert!(block_item_faces(torch).is_none(), "torche : icône plate");
+        let chest = crate::minecraft_data::id_by_name("chest").unwrap();
+        assert!(block_item_faces(chest).is_none(), "coffre : builtin/entity");
     }
 }

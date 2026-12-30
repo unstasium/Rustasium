@@ -347,23 +347,37 @@ fn held_arm_transform(data: &ArmorStandRenderData, hand: EquipmentHand) -> Optio
 
 /// Objet tenu d'un stand (`ItemInHandLayer` + `ItemRenderer`) : attache au
 /// bras posé (`translateToHand`), rotations de main, puis display
-/// `thirdperson_righthand`/`left` du modèle JSON et géométrie
+/// `thirdperson_righthand`/`left` du modèle JSON. Un `BlockItem` rend son
+/// modèle 3D (une couche par texture) ; les autres objets gardent la géométrie
 /// `item/generated` 3D centrée (même chemin que le joueur et les mobs).
-fn held_flat_layer(
+fn held_flat_layers(
     data: &ArmorStandRenderData,
     hand: EquipmentHand,
     item: HeldItem,
-) -> Option<EntityLayer> {
-    let (key, tint) = item.icon()?;
-    let arm = held_arm_transform(data, hand)?;
+) -> Vec<EntityLayer> {
+    let Some(arm) = held_arm_transform(data, hand) else {
+        return Vec::new();
+    };
     let left = hand == EquipmentHand::Off;
     let transforms = crate::render::entity::equipment::item_hand_transforms(item.item_id);
     let display = if left { transforms.left } else { transforms.right };
     let transform = crate::render::entity::equipment::item_in_hand_transform(arm, hand)
         * display.matrix(left);
-    Some(crate::render::entity::equipment::generated_item_layer(
+    if let Some(block_id) = crate::minecraft_data::item_block_item_of(item.item_id) {
+        if let Some(layers) = crate::render::entity::equipment::block_item_layers(
+            block_id,
+            transform,
+            [0.0, 15.0],
+        ) {
+            return layers;
+        }
+    }
+    let Some((key, tint)) = item.icon() else {
+        return Vec::new();
+    };
+    vec![crate::render::entity::equipment::generated_item_layer(
         transform, key, tint,
-    ))
+    )]
 }
 
 /// Couches d'un objet tenu : modèle 3D `ShieldModel` (poignée + plaque +
@@ -384,7 +398,7 @@ fn held_layers(
             crate::render::entity::equipment::shield_item_transform(arm, hand, false);
         return crate::render::entity::models::shield::layers(transform, item.shield.as_ref());
     }
-    held_flat_layer(data, hand, item).into_iter().collect()
+    held_flat_layers(data, hand, item)
 }
 
 fn armor_layers(data: &ArmorStandRenderData, piece: ArmorPiece) -> Vec<EntityLayer> {

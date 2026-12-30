@@ -18,9 +18,11 @@
 // (`equipment::generated_item_layer`).
 //
 // Écarts documentés :
-//   · les modèles de blocs tenus sont représentés par l'icône plate de
-//     l'atlas d'objets (comme `PandaHoldsItemLayer` avec un gâteau) au lieu du
-//     modèle 3D de bloc, non exposé par la passe entité ;
+//   · un `BlockItem` dont le modèle d'item est 3D (`item/<nom>` avec éléments
+//     ou repli modèle de bloc) est rendu par [`super::equipment::block_item_layers`]
+//     (une couche par texture, contexte `GROUND`) ; seuls les modèles plats
+//     (`builtin/generated`, ex. torche) ou d'entité (`builtin/entity`, ex.
+//     coffre) gardent l'icône plate de l'atlas d'objets ;
 //   · `DolphinCarryingItemLayer` lit `getMainHandItem()` / `getOffhandItem()`
 //     selon `getMainArm()` ; `Mob::render_visuals` croisant déjà les mains
 //     d'un gaucher pour `ItemInHandLayer`, la sélection Java coïncide avec
@@ -75,23 +77,29 @@ fn original_main_hand(visuals: &EntityVisualData) -> HeldItem {
     }
 }
 
-fn ground_layer(transform: Matrix4<f32>, item: HeldItem) -> Option<EntityLayer> {
+fn ground_layers(transform: Matrix4<f32>, item: HeldItem) -> Vec<EntityLayer> {
     if item.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let (key, tint) = item.icon()?;
     let display = item_ground_transform(item.item_id);
-    Some(generated_item_layer(
-        transform * display.matrix(false),
-        key,
-        tint,
-    ))
+    let full = transform * display.matrix(false);
+    if let Some(block_id) = crate::minecraft_data::item_block_item_of(item.item_id) {
+        if let Some(layers) =
+            super::equipment::block_item_layers(block_id, full, [0.0, 15.0])
+        {
+            return layers;
+        }
+    }
+    let Some((key, tint)) = item.icon() else {
+        return Vec::new();
+    };
+    vec![generated_item_layer(full, key, tint)]
 }
 
-fn fox_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<EntityLayer> {
+fn fox_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Vec<EntityLayer> {
     let item = original_main_hand(visuals);
     if item.is_empty() {
-        return None;
+        return Vec::new();
     }
     let state = &visuals.animation;
     let baby = state.is_baby;
@@ -103,7 +111,9 @@ fn fox_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<Enti
             * Matrix4::from_scale(0.75)
             * Matrix4::from_translation(cgmath::vec3(0.0, 0.5, 0.209375));
     }
-    let pivot = layer_part_pivot_units(data, state, "head")?;
+    let Some(pivot) = layer_part_pivot_units(data, state, "head") else {
+        return Vec::new();
+    };
     m = m * Matrix4::from_translation(cgmath::vec3(
         pivot[0] / UNITS_PER_BLOCK,
         pivot[1] / UNITS_PER_BLOCK,
@@ -129,17 +139,17 @@ fn fox_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<Enti
     if sleeping {
         m = m * Matrix4::from_angle_z(Rad(std::f32::consts::FRAC_PI_2));
     }
-    ground_layer(m, item)
+    ground_layers(m, item)
 }
 
-fn panda_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<EntityLayer> {
+fn panda_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Vec<EntityLayer> {
     let state = &visuals.animation;
     if !state.sitting || state.panda_scared {
-        return None;
+        return Vec::new();
     }
     let item = original_main_hand(visuals);
     if item.is_empty() {
-        return None;
+        return Vec::new();
     }
     let age = state.age_in_ticks;
     let mut f = -0.6f32;
@@ -150,27 +160,27 @@ fn panda_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<En
     }
     let m = layer_base(data, visuals, false)
         * Matrix4::from_translation(cgmath::vec3(0.1, f1, f));
-    ground_layer(m, item)
+    ground_layers(m, item)
 }
 
 fn crossed_arms_layer(
     data: &EntityRenderData,
     visuals: &EntityVisualData,
     item: HeldItem,
-) -> Option<EntityLayer> {
+) -> Vec<EntityLayer> {
     if item.is_empty() {
-        return None;
+        return Vec::new();
     }
     let m = layer_base(data, visuals, true)
         * Matrix4::from_translation(cgmath::vec3(0.0, 0.4, -0.4))
         * Matrix4::from_angle_x(Rad(std::f32::consts::PI));
-    ground_layer(m, item)
+    ground_layers(m, item)
 }
 
-fn witch_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<EntityLayer> {
+fn witch_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Vec<EntityLayer> {
     let item = original_main_hand(visuals);
     if item.is_empty() {
-        return None;
+        return Vec::new();
     }
     let state = &visuals.animation;
     let base = layer_base(data, visuals, true);
@@ -178,7 +188,7 @@ fn witch_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<En
         m = m
             * Matrix4::from_translation(cgmath::vec3(0.0, 0.4, -0.4))
             * Matrix4::from_angle_x(Rad(std::f32::consts::PI));
-        ground_layer(m, item)
+        ground_layers(m, item)
     };
     let is_potion =
         crate::minecraft_data::item_name_by_id(item.item_id as u32) == Some("potion");
@@ -188,8 +198,11 @@ fn witch_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<En
     // `WitchItemLayer.render` : `head.translateAndRotate` +
     // `nose.translateAndRotate` (le nez est enfant de la tête, la
     // transformation complète de `nose` inclut donc déjà `head`).
-    let nose = layer_part_transform(base, data, state, "nose")
-        .or_else(|| layer_part_transform(base, data, state, "head"))?;
+    let Some(nose) = layer_part_transform(base, data, state, "nose")
+        .or_else(|| layer_part_transform(base, data, state, "head"))
+    else {
+        return Vec::new();
+    };
     let m = nose
         * Matrix4::from_translation(cgmath::vec3(0.0625, 0.25, 0.0))
         * Matrix4::from_angle_z(Rad(std::f32::consts::PI))
@@ -199,13 +212,13 @@ fn witch_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<En
     crossed(m)
 }
 
-fn dolphin_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<EntityLayer> {
+fn dolphin_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Vec<EntityLayer> {
     // `DolphinCarryingItemLayer` : `flag = getMainArm() == RIGHT` puis
     // `flag ? getMainHandItem() : getOffhandItem()` ; avec les mains croisées
     // de `Mob::render_visuals`, c'est `equipment.main_hand` dans les deux cas.
     let item = visuals.equipment.main_hand;
     if item.is_empty() {
-        return None;
+        return Vec::new();
     }
     let x_rot = data.head_pitch;
     let f2 = x_rot.abs() / 60.0;
@@ -215,7 +228,7 @@ fn dolphin_layer(data: &EntityRenderData, visuals: &EntityVisualData) -> Option<
         cgmath::vec3(0.0, 1.0 + f2 * 0.8, -1.0 + f2 * 0.2)
     };
     let m = layer_base(data, visuals, false) * Matrix4::from_translation(offset);
-    ground_layer(m, item)
+    ground_layers(m, item)
 }
 
 /// Couches tenues spécifiques d'une entité, dans l'ordre d'ajout Vanilla
@@ -224,7 +237,7 @@ pub fn special_held_layers(
     data: &EntityRenderData,
     visuals: &EntityVisualData,
 ) -> Vec<EntityLayer> {
-    let layer = match data.model {
+    match data.model {
         ModelKind::Fox => fox_layer(data, visuals),
         ModelKind::Panda => panda_layer(data, visuals),
         ModelKind::Witch => witch_layer(data, visuals),
@@ -232,9 +245,8 @@ pub fn special_held_layers(
             crossed_arms_layer(data, visuals, original_main_hand(visuals))
         }
         ModelKind::Dolphin => dolphin_layer(data, visuals),
-        _ => None,
-    };
-    layer.into_iter().collect()
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -448,5 +460,26 @@ mod tests {
         // Main vide : rien non plus.
         let empty = visuals(HeldItem::default());
         assert!(special_held_layers(&data(ModelKind::Fox), &empty).is_empty());
+    }
+
+    /// Un `BlockItem` porté hors main (panda assis) rend son modèle de bloc 3D
+    /// (icône d'atlas remplacée par les textures du bloc, 24 sommets).
+    #[test]
+    fn panda_assis_porte_un_bloc_en_modele_3d() {
+        let d = data(ModelKind::Panda);
+        let mut v = visuals(item("stone"));
+        v.animation.sitting = true;
+        let layers = special_held_layers(&d, &v);
+        assert_eq!(layers.len(), 1);
+        assert!(layers[0].item_atlas);
+        assert_eq!(layers[0].texture_path, "minecraft_textures_block_stone");
+        assert_eq!(layers[0].vertices.len(), 24);
+        assert_eq!(layers[0].indices.len(), 36);
+        // L'icône plate reste le repli pour un modèle plat (`builtin/generated`).
+        let mut v2 = visuals(item("torch"));
+        v2.animation.sitting = true;
+        let torch = special_held_layers(&d, &v2);
+        assert_eq!(torch.len(), 1);
+        assert_eq!(torch[0].vertices.len(), 8);
     }
 }

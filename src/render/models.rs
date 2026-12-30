@@ -983,36 +983,48 @@ fn generated_item_layer_thickness(
     }
 }
 
-/// Couche de l'objet tenu dans une main du joueur, `None` si la main est vide
-/// ou si la pile est un **bloc** (le modèle 3D `BlockItem` n'est pas rendu par
-/// la passe joueur ; aucune approximation plate n'est émise).
-fn player_item_layer(
+/// Couches de l'objet tenu dans une main du joueur : modèle de bloc 3D pour un
+/// `BlockItem` (une couche par texture, `item/<nom>` + `block/<nom>`), ou
+/// géométrie `item/generated` à deux faces pour un item plat. Vide si la main
+/// est vide, pour un bouclier (couche dédiée) ou sans icône.
+fn player_item_layers(
     data: &PlayerRenderData,
     hand: crate::render::entity::equipment::EquipmentHand,
     stack: crate::inventory::ItemStack,
     light: u8,
-) -> Option<crate::render::entity::EntityLayer> {
+) -> Vec<crate::render::entity::EntityLayer> {
     use crate::render::entity::equipment::HeldItem;
     if stack.is_empty() {
-        return None;
+        return Vec::new();
     }
     let item = HeldItem::from_stack(stack);
-    if item.is_empty() || crate::minecraft_data::item_block_item_of(item.item_id).is_some() {
-        return None;
+    if item.is_empty() {
+        return Vec::new();
     }
     // `ItemRenderer.getModel` force `trident_in_hand#inventory` : en main le
     // trident est un modèle 3D (`TridentModel`), pas l'icône plate.
     if crate::minecraft_data::item_name_by_id(item.item_id as u32) == Some("trident") {
-        return Some(player_trident_layer(data, hand, light));
+        return vec![player_trident_layer(data, hand, light)];
     }
     // Le bouclier est un modèle 3D (`ShieldModel`) rendu par
-    // [`player_shield_layers`] ; aucun quad plat.
+    // [`player_shield_layers`] ; aucune couche plate ici.
     if crate::minecraft_data::item_name_by_id(item.item_id as u32) == Some("shield") {
-        return None;
+        return Vec::new();
     }
-    let (key, tint) = item.icon()?;
     let transform = player_item_transform(data, hand, item.item_id);
-    Some(generated_item_layer(transform, key, light, tint))
+    if let Some(block_id) = crate::minecraft_data::item_block_item_of(item.item_id) {
+        let block = crate::world::chunk::light::block_light_of(light) as f32;
+        let sky = crate::world::chunk::light::sky_light_of(light) as f32;
+        if let Some(layers) =
+            crate::render::entity::equipment::block_item_layers(block_id, transform, [block, sky])
+        {
+            return layers;
+        }
+    }
+    let Some((key, tint)) = item.icon() else {
+        return Vec::new();
+    };
+    vec![generated_item_layer(transform, key, light, tint)]
 }
 
 /// Transformation monde du `ShieldModel` d'un joueur :
@@ -1049,15 +1061,34 @@ fn player_shield_layers(
     super::entity::models::shield::layers(transform, item.shield.as_ref())
 }
 
-/// Couche de l'objet tenu en **3ᵉ personne** (main principale), attachée au
-/// vrai `PlayerModel` et à sa pose (`HumanoidModel.setupAnim`) avec le display
-/// `THIRD_PERSON_RIGHT_HAND` du modèle d'item.
+/// Première couche de l'objet tenu en **3ᵉ personne** (main principale),
+/// attachée au vrai `PlayerModel` et à sa pose (`HumanoidModel.setupAnim`)
+/// avec le display `THIRD_PERSON_RIGHT_HAND` du modèle d'item. Un `BlockItem`
+/// rend son modèle de bloc 3D (`player_held_item_layers` pour toutes les
+/// couches).
 pub fn player_held_item_layer(
     data: &PlayerRenderData,
     stack: crate::inventory::ItemStack,
     light: u8,
 ) -> Option<crate::render::entity::EntityLayer> {
-    player_item_layer(
+    player_item_layers(
+        data,
+        crate::render::entity::equipment::EquipmentHand::Main,
+        stack,
+        light,
+    )
+    .into_iter()
+    .next()
+}
+
+/// Variante multi-couches de [`player_held_item_layer`] (un `BlockItem` peut
+/// avoir plusieurs textures : herbe, bois, etc.).
+pub fn player_held_item_layers(
+    data: &PlayerRenderData,
+    stack: crate::inventory::ItemStack,
+    light: u8,
+) -> Vec<crate::render::entity::EntityLayer> {
+    player_item_layers(
         data,
         crate::render::entity::equipment::EquipmentHand::Main,
         stack,
@@ -1180,14 +1211,12 @@ pub fn player_preview_layers(
             continue;
         }
         let stack = crate::inventory::ItemStack::new_item(item.item_id, 1);
-        if let Some(layer) = player_item_layer(
+        layers.extend(player_item_layers(
             data,
             hand,
             stack,
             crate::world::chunk::light::FULL_SKY,
-        ) {
-            layers.push(layer);
-        }
+        ));
         layers.extend(player_shield_layers(
             data,
             hand,
@@ -1290,9 +1319,7 @@ fn player_extra_layers_impl(
             continue;
         }
         let stack = crate::inventory::ItemStack::new_item(item.item_id, 1);
-        if let Some(layer) = player_item_layer(data, hand, stack, light) {
-            layers.push(layer);
-        }
+        layers.extend(player_item_layers(data, hand, stack, light));
         layers.extend(player_shield_layers(data, hand, item, light));
     }
     // `PlayerRenderer` : `ArrowLayer` puis `BeeStingerLayer` (flèches et
@@ -1566,7 +1593,7 @@ pub fn player_glint_mesh(
             continue;
         }
         let stack = crate::inventory::ItemStack::new_item(item.item_id, 1);
-        if let Some(layer) = player_item_layer(
+        for layer in player_item_layers(
             data,
             hand,
             stack,
@@ -2842,8 +2869,8 @@ mod tests {
             assert!((v.position[1] - d.position[1]).abs() < 2.5);
             assert!((v.position[2] - d.position[2]).abs() < 2.0);
         }
-        // Une pile de bloc n'est pas rendue par cette passe (pas de modèle 3D
-        // de `BlockItem` ici, et aucune géométrie plate inventée).
+        // Une pile de bloc (`BlockItem`) rend désormais son modèle 3D :
+        // `stone` = cube plein, une texture, 6 faces (4 sommets/face).
         let stone = crate::minecraft_data::id_by_name("stone").unwrap();
         let block = crate::inventory::ItemStack {
             id: stone,
@@ -2851,7 +2878,48 @@ mod tests {
             item: false,
             ..Default::default()
         };
-        assert!(player_held_item_layer(&d, block, crate::world::chunk::light::FULL_SKY).is_none());
+        let layers = player_held_item_layers(&d, block, crate::world::chunk::light::FULL_SKY);
+        assert_eq!(layers.len(), 1, "pierre : une seule texture");
+        let layer = &layers[0];
+        assert!(layer.item_atlas);
+        assert_eq!(layer.texture_path, "minecraft_textures_block_stone");
+        assert_eq!(layer.vertices.len(), 24, "6 faces × 4 sommets");
+        assert_eq!(layer.indices.len(), 36, "6 faces × 2 triangles");
+        for v in &layer.vertices {
+            assert!(
+                (v.position[0] - d.position[0]).abs() < 2.0
+                    && (v.position[1] - d.position[1]).abs() < 2.5
+                    && (v.position[2] - d.position[2]).abs() < 2.0,
+                "sommet hors du bras : {:?}",
+                v.position
+            );
+            assert!((0.0..=1.0).contains(&v.uv[0]) && (0.0..=1.0).contains(&v.uv[1]));
+        }
+        assert!(player_held_item_layer(&d, block, crate::world::chunk::light::FULL_SKY).is_some());
+        // Modèle plat (`builtin/generated`, torche) : repli icône plate.
+        let torch = crate::minecraft_data::item_id_by_name("torch").unwrap() as u16;
+        let torch_stack = crate::inventory::ItemStack {
+            id: torch,
+            count: 1,
+            item: true,
+            ..Default::default()
+        };
+        let torch_layers =
+            player_held_item_layers(&d, torch_stack, crate::world::chunk::light::FULL_SKY);
+        assert_eq!(torch_layers.len(), 1);
+        assert_eq!(torch_layers[0].vertices.len(), 8, "icône plate deux faces");
+        // Modèle `builtin/entity` (coffre) : aucune géométrie de bloc inventée.
+        let chest = crate::minecraft_data::id_by_name("chest").unwrap();
+        let chest_stack = crate::inventory::ItemStack {
+            id: chest,
+            count: 1,
+            item: false,
+            ..Default::default()
+        };
+        let chest_layers =
+            player_held_item_layers(&d, chest_stack, crate::world::chunk::light::FULL_SKY);
+        // Repli icône plate de l'item coffre (une icône existe dans l'atlas).
+        assert!(chest_layers.iter().all(|l| l.vertices.len() == 8));
     }
 
     /// Enveloppe (min, max) d'un axe des sommets.

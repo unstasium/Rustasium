@@ -9,7 +9,9 @@
 //     (`right_arm`/`left_arm`, pose étendue `setupAnim`), transformé par
 //     `translateToHand` + rotations de main (`item_in_hand_transform`), le
 //     display `thirdperson_*` du modèle JSON et la géométrie
-//     `item/generated` 3D (deux faces), comme le joueur ; les bébés suivent
+//     `item/generated` 3D (deux faces), comme le joueur ; un `BlockItem`
+//     utilise son modèle de bloc 3D (`block_item_layers`, une couche par
+//     texture) ; les bébés suivent
 //     `if (model.young) { translate(0, 0.75, 0); scale(0.5) }` ;
 //   - `HorseArmorLayer`, `LlamaDecorLayer`, `SheepFurLayer` : couches de
 //     variantes, exposées par `variants.rs` ;
@@ -1664,6 +1666,67 @@ pub(crate) fn generated_item_layer(
     }
 }
 
+/// Couches 3D du modèle d'item d'un **bloc** tenu en main (`BlockItem` :
+/// `ItemRenderer.getModel` → `item/<nom>` + `block/<nom>`), une couche par
+/// texture (cube de pierre : une ; herbe/bois : plusieurs). `transform` est la
+/// matrice de main déjà multipliée par le `display` JSON (`thirdperson_*` /
+/// `ground`) ; les coins modèle `0..1` reçoivent le `translate(-0.5)` de
+/// `ItemRenderer.render` avant transformation.
+///
+/// `light` = `[block_light, sky_light]` 0..15 (comme `EntityVertex`).
+pub(crate) fn block_item_layers(
+    block_id: u16,
+    transform: Mat4,
+    light: [f32; 2],
+) -> Option<Vec<EntityLayer>> {
+    let faces = crate::render::item_atlas::block_item_faces(block_id)?;
+    let mut layers: Vec<EntityLayer> = Vec::new();
+    for face in faces {
+        let mut corners = [[0.0f32; 3]; 4];
+        for (k, corner) in face.corners.iter().enumerate() {
+            let p = transform.transform_point(Point3::new(
+                corner[0] - 0.5,
+                corner[1] - 0.5,
+                corner[2] - 0.5,
+            ));
+            corners[k] = [p.x, p.y, p.z];
+        }
+        let index = match layers.iter().position(|l| l.texture_path == face.texture) {
+            Some(index) => index,
+            None => {
+                layers.push(EntityLayer {
+                    texture_path: face.texture.clone(),
+                    tint: [1.0, 1.0, 1.0, 1.0],
+                    vertices: Vec::new(),
+                    indices: Vec::new(),
+                    item_atlas: true,
+                    emissive: false,
+                });
+                layers.len() - 1
+            }
+        };
+        let layer = &mut layers[index];
+        let base = layer.vertices.len() as u32;
+        let tint = [face.tint[0], face.tint[1], face.tint[2], 1.0];
+        for k in 0..4 {
+            layer.vertices.push(EntityVertex {
+                position: corners[k],
+                uv: face.uv[k],
+                tint,
+                light,
+            });
+        }
+        layer
+            .indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    if layers.is_empty() {
+        None
+    } else {
+        Some(layers)
+    }
+}
+
 /// `display.ground` d'un modèle d'item (`ItemDisplayContext.GROUND`,
 /// utilisé par les couches d'objets portés hors main : renard, panda,
 /// sorcière, villageois, dauphin). Repli `item/generated` puis constante
@@ -1677,19 +1740,21 @@ pub fn item_ground_transform(item_id: u16) -> ItemDisplayTransform {
         .unwrap_or(ItemDisplayTransform::GENERATED_GROUND)
 }
 
-/// Couche d'un objet tenu dans une main d'entité (`ItemInHandLayer`),
-/// transformée par la pose **étendue** du bras (`setupAnim`) et le display
+/// Couches d'un objet tenu dans une main d'entité (`ItemInHandLayer`),
+/// transformées par la pose **étendue** du bras (`setupAnim`) et le display
 /// `thirdperson_*` du modèle d'item, exactement comme le joueur.
-pub fn held_item_layer_with_animation(
+///
+/// Un `BlockItem` rend son modèle de bloc 3D (une couche par texture) ; un
+/// autre objet garde la géométrie `item/generated` à deux faces.
+pub fn held_item_layers_with_animation(
     data: &EntityRenderData,
     animation: &super::EntityAnimationState,
     hand: EquipmentHand,
     item: HeldItem,
-) -> Option<EntityLayer> {
+) -> Vec<EntityLayer> {
     if crate::minecraft_data::item_name_by_id(item.item_id as u32) == Some("shield") {
-        return None;
+        return Vec::new();
     }
-    let (key, tint) = item.icon()?;
     let mut base = layer_world_transform(data, animation, false);
     let baby = animation.is_baby || (data.scale - 0.5).abs() < 1e-6;
     if baby {
@@ -1700,12 +1765,35 @@ pub fn held_item_layer_with_animation(
             * Matrix4::from_translation(cgmath::vec3(0.0, 0.75, 0.0))
             * Matrix4::from_scale(0.5);
     }
-    let arm = layer_part_transform(base, data, animation, hand.part_name())?;
+    let Some(arm) = layer_part_transform(base, data, animation, hand.part_name()) else {
+        return Vec::new();
+    };
     let left = hand == EquipmentHand::Off;
     let transforms = item_hand_transforms(item.item_id);
     let display = if left { transforms.left } else { transforms.right };
     let transform = item_in_hand_transform(arm, hand) * display.matrix(left);
-    Some(generated_item_layer(transform, key, tint))
+    if let Some(block_id) = crate::minecraft_data::item_block_item_of(item.item_id) {
+        if let Some(layers) = block_item_layers(block_id, transform, [0.0, 15.0]) {
+            return layers;
+        }
+    }
+    let Some((key, tint)) = item.icon() else {
+        return Vec::new();
+    };
+    vec![generated_item_layer(transform, key, tint)]
+}
+
+/// Première couche d'un objet tenu (`held_item_layers_with_animation`), pour
+/// les appelants historiques qui ne rendent qu'une couche.
+pub fn held_item_layer_with_animation(
+    data: &EntityRenderData,
+    animation: &super::EntityAnimationState,
+    hand: EquipmentHand,
+    item: HeldItem,
+) -> Option<EntityLayer> {
+    held_item_layers_with_animation(data, animation, hand, item)
+        .into_iter()
+        .next()
 }
 
 /// Reflet des objets tenus en 3ᵉ personne (`ItemInHandLayer` :
@@ -1733,9 +1821,7 @@ pub fn held_items_glint_mesh(
             }
             continue;
         }
-        if let Some(layer_item) =
-            held_item_layer_with_animation(data, &animation, hand, item)
-        {
+        for layer_item in held_item_layers_with_animation(data, &animation, hand, item) {
             mesh.append(&crate::render::entity::glint::mesh_from_entity_vertices(
                 &layer_item.vertices,
                 &layer_item.indices,
@@ -1815,11 +1901,7 @@ pub fn equipment_layers_with_animation(
         }
     }
     for (hand, item) in equipment.held_items() {
-        if let Some(layer) =
-            held_item_layer_with_animation(data, animation, hand, item)
-        {
-            layers.push(layer);
-        }
+        layers.extend(held_item_layers_with_animation(data, animation, hand, item));
         layers.extend(held_shield_layers_animated(data, animation, hand, item));
     }
     layers
@@ -2175,10 +2257,12 @@ mod tests {
     /// 24 sommets par cube et des indices valides.
     #[test]
     fn couches_armures_humanoides() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let sword = crate::minecraft_data::item_id_by_name("diamond_sword").unwrap() as u16;
         let eq = EntityEquipment {
             helmet: Some(ArmorPiece::new(ArmorMaterial::Gold, ArmorSlot::Helmet)),
             chestplate: Some(ArmorPiece::new(ArmorMaterial::Iron, ArmorSlot::Chestplate)),
-            main_hand: HeldItem { item_id: 1, foil: false, ..HeldItem::default() },
+            main_hand: HeldItem { item_id: sword, foil: false, ..HeldItem::default() },
             ..EntityEquipment::default()
         };
         assert!(supports_armor(ModelKind::Zombie));
@@ -2200,6 +2284,58 @@ mod tests {
         assert_eq!(layers[2].vertices.len(), 8);
         assert_eq!(layers[2].indices.len(), 24);
         assert!(equipment_layers(&data(ModelKind::Cow), &eq).is_empty());
+    }
+
+    /// `ItemInHandLayer` d'un mob avec un `BlockItem` : modèle de bloc 3D
+    /// (`block_item_layers`), une couche par texture (herbe : 4 couches) et
+    /// 24 sommets / 36 indices par cube de pierre.
+    #[test]
+    fn objet_bloc_tendu_modele_3d_et_textures_multiples() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let stone_item = crate::minecraft_data::item_id_by_name("stone").unwrap() as u16;
+        let grass_item = crate::minecraft_data::item_id_by_name("grass_block").unwrap() as u16;
+        let eq = EntityEquipment {
+            main_hand: HeldItem::from_stack(ItemStack::new_item(stone_item, 1)),
+            ..EntityEquipment::default()
+        };
+        let layers = equipment_layers(&data(ModelKind::Zombie), &eq);
+        assert_eq!(layers.len(), 1);
+        assert!(layers[0].item_atlas);
+        assert_eq!(layers[0].texture_path, "minecraft_textures_block_stone");
+        assert_eq!(layers[0].vertices.len(), 24);
+        assert_eq!(layers[0].indices.len(), 36);
+        assert!(layers[0]
+            .indices
+            .iter()
+            .all(|&i| (i as usize) < layers[0].vertices.len()));
+
+        let eq_grass = EntityEquipment {
+            main_hand: HeldItem::from_stack(ItemStack::new_item(grass_item, 1)),
+            ..EntityEquipment::default()
+        };
+        let grass_layers = equipment_layers(&data(ModelKind::Zombie), &eq_grass);
+        assert_eq!(grass_layers.len(), 4, "terre, côté, dessus, surcouche");
+        assert_eq!(
+            grass_layers.iter().map(|l| l.vertices.len()).sum::<usize>(),
+            40,
+            "10 faces × 4 sommets"
+        );
+        assert_eq!(
+            grass_layers.iter().map(|l| l.indices.len()).sum::<usize>(),
+            60,
+            "10 faces × 6 indices"
+        );
+        assert!(grass_layers.iter().all(|l| l.item_atlas));
+        // Le modèle plat (torche) reste l'icône à deux faces.
+        let torch_item = crate::minecraft_data::item_id_by_name("torch").unwrap() as u16;
+        let eq_torch = EntityEquipment {
+            main_hand: HeldItem::from_stack(ItemStack::new_item(torch_item, 1)),
+            ..EntityEquipment::default()
+        };
+        let torch_layers = equipment_layers(&data(ModelKind::Zombie), &eq_torch);
+        assert_eq!(torch_layers.len(), 1);
+        assert_eq!(torch_layers[0].vertices.len(), 8);
+        assert_eq!(torch_layers[0].indices.len(), 24);
     }
 
     /// `HumanoidArmorLayer` : le cuir est teinté par `display.color`
