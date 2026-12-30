@@ -90,7 +90,8 @@
 //     `charge`) + `PotentialCalculator` de `NaturalSpawner.SpawnState` :
 //     charges initiales des mobs existants non persistants, test
 //     `énergie <= budget` avant chaque apparition, ajout de la charge après ;
-//     `LocalMobCapCalculator` (plafond local par chunk) reste non porté ;
+//     `LocalMobCapCalculator` (plafond local par chunk) est porté par
+//     [`LocalMobCapCalculator`] et intégré à [`SpawnState`] ;
 //   - **règles d'espèce fidèles** : `Slime.checkSlimeSpawnRules` (marais et
 //     mangrove la nuit entre y 50 et 70 avec `moonBrightness` et lumière ≤
 //     `nextInt(8)` ; chunks slime `seedSlimeChunk(graine, x, z,

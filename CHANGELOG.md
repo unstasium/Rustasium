@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur worldgen : balayage des PoI de village borné aux sections non vides et table dense de blocs (gain ×3,7)
+- **`world/world.rs`** : `village_poi_type_for_block` lit une table dense
+  `bloc → Option<PoiType>` (`VILLAGE_POI_TABLE`) au lieu de comparer les noms
+  de blocs (`_bed`, correspondances de chaînes) à chaque cellule ; nouveau
+  `scan_village_pois_in_chunk` qui restreint le balayage à l'union x/z des
+  boîtes des starts visibles et saute les sections d'air, en conservant
+  l'ordre exact `ly → lx → lz` du balayage complet. `register_village_chunk`
+  l'utilise.
+- **`entity/villager.rs`** : `validate_pois` résout le type de PoI uniquement
+  par identifiant de bloc (`village_poi_type_for_block`).
+- **En-têtes rafraîchis** : `entity/spawn.rs` (`LocalMobCapCalculator` porté et
+  intégré à `SpawnState`) et `entity/ai/mod.rs` (transport de blocs enderman
+  `TakeBlock`/`LeaveBlock` porté par `entity/mob.rs`).
+- **Tests** : `scan_poi_village_equivaut_au_balayage_complet` (égalité exacte,
+  ordre compris, sur tous les chunks d'un village) ; les tests de villages
+  existants restent verts.
+- **Mesure reproductible** : `bench_scan_poi_village` (20 balayages d'un chunk
+  de village contenant 4 PoI) 8,50 ms → 2,27 ms (**×3,7**).
+
 ### Moteur mesher : offsets de plantes et UV de faces tournées en tables denses (gain ×1,25 à ×9,3)
 - **`world/block_model.rs`** : `plant_offset_for_id` lit une table dense
   `bloc → (OffsetType, maxHorizontal, maxVertical)` construite une fois

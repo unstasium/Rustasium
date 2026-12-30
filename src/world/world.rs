@@ -433,6 +433,105 @@ pub(crate) fn village_poi_type(name: &str) -> Option<PoiType> {
     }
 }
 
+/// Table dense `bloc -> PoiType` construite une fois : l'enregistrement des
+/// PoI de village balaie des dizaines de milliers de cellules par chunk et
+/// comparait jusqu'ici le nom du bloc (suffixes `_bed`, matchs de chaînes) à
+/// chaque cellule non-air.
+static VILLAGE_POI_TABLE: std::sync::OnceLock<Vec<Option<PoiType>>> =
+    std::sync::OnceLock::new();
+
+/// `village_poi_type` par identifiant de bloc (table dense, sans nom ni
+/// comparaison de chaînes). Repli sur le calcul par nom avant chargement des
+/// données.
+#[inline]
+pub(crate) fn village_poi_type_for_block(block: u16) -> Option<PoiType> {
+    let count = crate::minecraft_data::block_count();
+    if count == 0 {
+        return village_poi_type(crate::minecraft_data::block_name(block));
+    }
+    let table = VILLAGE_POI_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|id| village_poi_type(crate::minecraft_data::block_name(id as u16)))
+            .collect()
+    });
+    if let Some(&kind) = table.get(block as usize) {
+        return kind;
+    }
+    village_poi_type(crate::minecraft_data::block_name(block))
+}
+
+/// Balaie un chunk pour ses PoI de village, restreint à l'union x/z des starts
+/// et aux sections non vides du chunk (même ordre de résultat que le balayage
+/// complet `ly → lx → lz`, mais sans lire les sections d'air ni refaire la
+/// correspondance de chaînes par cellule).
+fn scan_village_pois_in_chunk(
+    chunk: &Chunk,
+    key: ChunkKey,
+    starts: &[VillageStartInfo],
+) -> Vec<(Pos, PoiType)> {
+    let min_x = key.0 * CHUNK_SIZE_X as i32;
+    let min_z = key.1 * CHUNK_SIZE_Z as i32;
+    let max_x = min_x + CHUNK_SIZE_X as i32 - 1;
+    let max_z = min_z + CHUNK_SIZE_Z as i32 - 1;
+    let mut ux0 = i32::MAX;
+    let mut ux1 = i32::MIN;
+    let mut uz0 = i32::MAX;
+    let mut uz1 = i32::MIN;
+    for v in starts {
+        let x0 = v.bounds.min_x.max(min_x);
+        let x1 = v.bounds.max_x.min(max_x);
+        let z0 = v.bounds.min_z.max(min_z);
+        let z1 = v.bounds.max_z.min(max_z);
+        if x0 <= x1 && z0 <= z1 {
+            ux0 = ux0.min(x0);
+            ux1 = ux1.max(x1);
+            uz0 = uz0.min(z0);
+            uz1 = uz1.max(z1);
+        }
+    }
+    let mut found = Vec::new();
+    if ux0 > ux1 || uz0 > uz1 {
+        return found;
+    }
+    let lx0 = (ux0 - min_x) as usize;
+    let lx1 = (ux1 - min_x) as usize;
+    let lz0 = (uz0 - min_z) as usize;
+    let lz1 = (uz1 - min_z) as usize;
+    let sections = CHUNK_SIZE_Y / 16;
+    for sy in 0..sections {
+        if chunk.section_is_empty(sy) {
+            continue;
+        }
+        let ly_start = sy * 16;
+        let ly_end = (ly_start + 16).min(CHUNK_SIZE_Y);
+        for ly in ly_start..ly_end {
+            for lx in lx0..=lx1 {
+                for lz in lz0..=lz1 {
+                    let state = chunk.get_state(lx, ly, lz);
+                    if state == 0 {
+                        continue;
+                    }
+                    let block = crate::world::block::block_of_state(state);
+                    let Some(kind) = village_poi_type_for_block(block) else {
+                        continue;
+                    };
+                    let x = min_x + lx as i32;
+                    let z = min_z + lz as i32;
+                    if starts.iter().any(|v| {
+                        x >= v.bounds.min_x
+                            && x <= v.bounds.max_x
+                            && z >= v.bounds.min_z
+                            && z <= v.bounds.max_z
+                    }) {
+                        found.push((Pos::new(x, ly as i32, z), kind));
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
 /// 8-voisinage horizontal d'un chunk (4 bords + 4 coins).
 const NEIGHBOR_OFFSETS_8: [(i32, i32); 8] = [
     (-1, 0),
@@ -2226,37 +2325,10 @@ impl World {
         };
         // Scan des blocs **réellement posés** dans ce chunk, restreint aux
         // boîtes des villages visibles (pas de POI hors village).
-        let mut found: Vec<(Pos, PoiType)> = Vec::new();
-        if let Ok(chunk) = arc.lock() {
-            let min_x = key.0 * CHUNK_SIZE_X as i32;
-            let min_z = key.1 * CHUNK_SIZE_Z as i32;
-            for ly in 0..CHUNK_SIZE_Y {
-                for lx in 0..CHUNK_SIZE_X {
-                    for lz in 0..CHUNK_SIZE_Z {
-                        let state = chunk.get_state(lx, ly, lz);
-                        if state == 0 {
-                            continue;
-                        }
-                        let name = crate::world::chunk::block_name(
-                            crate::world::block::block_of_state(state),
-                        );
-                        let Some(kind) = village_poi_type(name) else {
-                            continue;
-                        };
-                        let x = min_x + lx as i32;
-                        let z = min_z + lz as i32;
-                        if starts.iter().any(|v| {
-                            x >= v.bounds.min_x
-                                && x <= v.bounds.max_x
-                                && z >= v.bounds.min_z
-                                && z <= v.bounds.max_z
-                        }) {
-                            found.push((Pos::new(x, ly as i32, z), kind));
-                        }
-                    }
-                }
-            }
-        }
+        let found = match arc.lock() {
+            Ok(chunk) => scan_village_pois_in_chunk(&chunk, key, &starts),
+            Err(_) => Vec::new(),
+        };
         for (pos, kind) in found {
             // `AlreadyExists` (double scan) est sans effet.
             let _ = self.pois.add_default(pos, kind);
@@ -7393,6 +7465,162 @@ mod tests {
         let (pois_b, pending_b) = setup();
         assert_eq!(pois_a, pois_b, "mêmes POI");
         assert_eq!(pending_a, pending_b, "mêmes spawns en attente");
+    }
+
+    /// Le balayage optimisé des PoI de village (sections non vides + table
+    /// dense de blocs + bornes x/z des starts) rend exactement le même résultat,
+    /// dans le même ordre, que le balayage complet historique.
+    #[test]
+    fn scan_poi_village_equivaut_au_balayage_complet() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let village = test_village_start(42);
+        let mut world = World::with_seed(42);
+        generate_village_chunks(&mut world, &village);
+        let b = village.bounds;
+        let mut chunks_checked = 0usize;
+        let mut total = 0usize;
+        for cx in b.min_x.div_euclid(16)..=b.max_x.div_euclid(16) {
+            for cz in b.min_z.div_euclid(16)..=b.max_z.div_euclid(16) {
+                let key = (cx, cz);
+                let Some(arc) = world.chunks.get(&key).cloned() else {
+                    continue;
+                };
+                let starts = world.village_starts_for_chunk(cx, cz);
+                if starts.is_empty() {
+                    continue;
+                }
+                let chunk = arc.lock().unwrap();
+                let min_x = cx * 16;
+                let min_z = cz * 16;
+                let mut old = Vec::new();
+                for ly in 0..CHUNK_SIZE_Y {
+                    for lx in 0..CHUNK_SIZE_X {
+                        for lz in 0..CHUNK_SIZE_Z {
+                            let state = chunk.get_state(lx, ly, lz);
+                            if state == 0 {
+                                continue;
+                            }
+                            let name = crate::world::chunk::block_name(
+                                crate::world::block::block_of_state(state),
+                            );
+                            let Some(kind) = village_poi_type(name) else {
+                                continue;
+                            };
+                            let x = min_x + lx as i32;
+                            let z = min_z + lz as i32;
+                            if starts.iter().any(|v| {
+                                x >= v.bounds.min_x
+                                    && x <= v.bounds.max_x
+                                    && z >= v.bounds.min_z
+                                    && z <= v.bounds.max_z
+                            }) {
+                                old.push((Pos::new(x, ly as i32, z), kind));
+                            }
+                        }
+                    }
+                }
+                let new = scan_village_pois_in_chunk(&chunk, key, &starts);
+                assert_eq!(new, old, "chunk {key:?}");
+                chunks_checked += 1;
+                total += new.len();
+            }
+        }
+        assert!(chunks_checked > 0, "au moins un chunk de village balayé");
+        assert!(total > 0, "des PoI de village attendus");
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : balayage des PoI d'un chunk de
+    /// village — ancien balayage 16×384×16 (nom de bloc + correspondance de
+    /// chaînes par cellule) contre balayage à sections non vides + table dense.
+    /// `cargo test --bin minecraft_rs --profile test bench_scan_poi_village -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_scan_poi_village() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let village = test_village_start(42);
+        let mut world = World::with_seed(42);
+        generate_village_chunks(&mut world, &village);
+        // Choisit le chunk du village qui contient le plus de PoI (plus
+        // représentatif que le seul chunk de départ, souvent sans PoI).
+        let b = village.bounds;
+        let mut key = village.start_chunk;
+        let mut best_count = 0usize;
+        for cx in b.min_x.div_euclid(16)..=b.max_x.div_euclid(16) {
+            for cz in b.min_z.div_euclid(16)..=b.max_z.div_euclid(16) {
+                let Some(arc) = world.chunks.get(&(cx, cz)).cloned() else {
+                    continue;
+                };
+                let starts = world.village_starts_for_chunk(cx, cz);
+                if starts.is_empty() {
+                    continue;
+                }
+                let chunk = arc.lock().unwrap();
+                let n = scan_village_pois_in_chunk(&chunk, (cx, cz), &starts).len();
+                if n > best_count {
+                    best_count = n;
+                    key = (cx, cz);
+                }
+            }
+        }
+        let starts = world.village_starts_for_chunk(key.0, key.1);
+        let arc = world.chunks.get(&key).expect("chunk village").clone();
+        let chunk = arc.lock().unwrap();
+        let min_x = key.0 * 16;
+        let min_z = key.1 * 16;
+        let old_scan = || -> Vec<(Pos, PoiType)> {
+            let mut found = Vec::new();
+            for ly in 0..CHUNK_SIZE_Y {
+                for lx in 0..CHUNK_SIZE_X {
+                    for lz in 0..CHUNK_SIZE_Z {
+                        let state = chunk.get_state(lx, ly, lz);
+                        if state == 0 {
+                            continue;
+                        }
+                        let name = crate::world::chunk::block_name(
+                            crate::world::block::block_of_state(state),
+                        );
+                        let Some(kind) = village_poi_type(name) else {
+                            continue;
+                        };
+                        let x = min_x + lx as i32;
+                        let z = min_z + lz as i32;
+                        if starts.iter().any(|v| {
+                            x >= v.bounds.min_x
+                                && x <= v.bounds.max_x
+                                && z >= v.bounds.min_z
+                                && z <= v.bounds.max_z
+                        }) {
+                            found.push((Pos::new(x, ly as i32, z), kind));
+                        }
+                    }
+                }
+            }
+            found
+        };
+        let a = old_scan();
+        let b = scan_village_pois_in_chunk(&chunk, key, &starts);
+        assert_eq!(a, b);
+        let iterations = 20usize;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for _ in 0..iterations {
+                std::hint::black_box(old_scan());
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for _ in 0..iterations {
+                std::hint::black_box(scan_village_pois_in_chunk(&chunk, key, &starts));
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "[SCAN-POI] {iterations} balayages de chunk village : complet {best_old:.2} ms → optimisé {best_new:.2} ms (×{:.1}, {} PoI)",
+            best_old / best_new.max(1e-9),
+            b.len()
+        );
+        assert!(best_new < best_old);
     }
 
     /// **Batch lumière/dirty** : après `decorate_all`, tout chunk dont les blocs

@@ -2747,10 +2747,10 @@ fn validate_pois(state: &mut VillagerState, world: &mut World, from: Vector3<f32
                     clear_job = true;
                 }
             }
-            let name =
-                crate::minecraft_data::block_name(world.get_block_world(job.x, job.y, job.z));
+            let block = world.get_block_world(job.x, job.y, job.z);
             if world.pois.get(job).is_some()
-                && crate::world::world::village_poi_type(name) != Some(PoiType::JobSite)
+                && crate::world::world::village_poi_type_for_block(block)
+                    != Some(PoiType::JobSite)
             {
                 clear_job = true;
             }
@@ -2772,10 +2772,10 @@ fn validate_pois(state: &mut VillagerState, world: &mut World, from: Vector3<f32
                     clear_potential = true;
                 }
             }
-            let name =
-                crate::minecraft_data::block_name(world.get_block_world(job.x, job.y, job.z));
+            let block = world.get_block_world(job.x, job.y, job.z);
             if world.pois.get(job).is_some()
-                && crate::world::world::village_poi_type(name) != Some(PoiType::JobSite)
+                && crate::world::world::village_poi_type_for_block(block)
+                    != Some(PoiType::JobSite)
             {
                 clear_potential = true;
             }
@@ -2791,11 +2791,10 @@ fn validate_pois(state: &mut VillagerState, world: &mut World, from: Vector3<f32
     let mut clear_meeting = false;
     if let Some(meeting) = state.meeting {
         if pos_dist_sq(from_block, meeting) <= POI_VALIDATE_RANGE * POI_VALIDATE_RANGE {
-            let name = crate::minecraft_data::block_name(
-                world.get_block_world(meeting.x, meeting.y, meeting.z),
-            );
+            let block = world.get_block_world(meeting.x, meeting.y, meeting.z);
             if world.pois.get(meeting).is_some()
-                && crate::world::world::village_poi_type(name) != Some(PoiType::Meeting)
+                && crate::world::world::village_poi_type_for_block(block)
+                    != Some(PoiType::Meeting)
             {
                 clear_meeting = true;
             }

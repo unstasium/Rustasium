@@ -163,7 +163,8 @@
 //     restent absents perroquet (`LandOnOwnersShoulderGoal`, porté côté
 //     `entity::shoulder`/app), lit,
 //     commerce générique, jardinage,
-//     œufs de tortue, pillage de blocs (enderman) ;
+//     œufs de tortue ; le transport de blocs de l'enderman
+//     (`TakeBlock`/`LeaveBlock`) est porté par `entity/mob.rs` ;
 //     la caravane de lamas est portée par
 //     `Goal::LlamaFollowCaravan` ; `RestrictSunGoal`/`FleeSunGoal` (squelette) et
 //     `StriderGoToLavaGoal`/`StriderPathNavigation` (lave) sont portés ;
