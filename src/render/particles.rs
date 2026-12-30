@@ -3797,6 +3797,32 @@ fn rgb_to_rgba(rgb: u32) -> [f32; 4] {
 /// · `BrushableBlock` (sable/gravier suspects) : `BlockColors` par défaut,
 ///   soit `-1` (`0xFFFFFF`).
 pub fn falling_dust_color(block_id: u16) -> u32 {
+    if let Some(table) = FALLING_DUST_COLOR_TABLE.get() {
+        if let Some(&color) = table.get(block_id as usize) {
+            return color;
+        }
+    }
+    let count = crate::minecraft_data::block_count();
+    if count == 0 {
+        return falling_dust_color_direct(block_id);
+    }
+    let table = FALLING_DUST_COLOR_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|b| falling_dust_color_direct(b as u16))
+            .collect::<Box<[u32]>>()
+    });
+    table
+        .get(block_id as usize)
+        .copied()
+        .unwrap_or_else(|| falling_dust_color_direct(block_id))
+}
+
+/// Table dense `bloc → couleur de poussière tombante` : `spawn_falling_dust`
+/// et `tick` appellent `falling_dust_color` pour chaque particule ; le nom de
+/// bloc + le `MapColor` par défaut étaient recalculés à chaque appel.
+static FALLING_DUST_COLOR_TABLE: std::sync::OnceLock<Box<[u32]>> = std::sync::OnceLock::new();
+
+fn falling_dust_color_direct(block_id: u16) -> u32 {
     let name = crate::minecraft_data::block_name(block_id);
     match name {
         "sand" => 14_406_560,
@@ -3820,6 +3846,35 @@ pub fn falling_dust_color(block_id: u16) -> u32 {
 /// issue d'un hash FNV-1a du nom et de l'id. Le résultat ne dépend que de
 /// `block_id` (et du registre chargé), jamais du RNG ni de l'ordre des appels.
 pub fn block_break_color(block_id: u16) -> [f32; 4] {
+    if let Some(table) = BLOCK_BREAK_COLOR_TABLE.get() {
+        if let Some(&color) = table.get(block_id as usize) {
+            return color;
+        }
+    }
+    let count = crate::minecraft_data::block_count();
+    if count == 0 {
+        return block_break_color_direct(block_id);
+    }
+    let table = BLOCK_BREAK_COLOR_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|b| block_break_color_direct(b as u16))
+            .collect::<Box<[[f32; 4]]>>()
+    });
+    table
+        .get(block_id as usize)
+        .copied()
+        .unwrap_or_else(|| block_break_color_direct(block_id))
+}
+
+/// Table dense `bloc → couleur de casse` : chaque particule `BlockBreak` /
+/// `BlockDust` (casse de bloc, explosion, `/particle block`) appelait
+/// `block_break_color` avec une recherche de nom et jusqu'à ~50 tests
+/// `contains` de mot-clé. La table est construite une fois depuis
+/// [`block_break_color_direct`] (équivalence exhaustive testée).
+static BLOCK_BREAK_COLOR_TABLE: std::sync::OnceLock<Box<[[f32; 4]]>> =
+    std::sync::OnceLock::new();
+
+fn block_break_color_direct(block_id: u16) -> [f32; 4] {
     let name = crate::minecraft_data::block_name(block_id);
     let name = if name == "unknown" { "" } else { name };
     block_break_color_for_name(name, block_id)
@@ -5303,6 +5358,83 @@ mod tests {
         let p = &ps.particles[0];
         assert!((p.velocity.y + (0.04 + 0.04 * DEFAULT_FRICTION) * DEFAULT_FRICTION).abs() < 1e-6);
         assert!((p.position.y - (10.0 - 0.04 - (0.04 + 0.04 * DEFAULT_FRICTION))).abs() < 1e-6);
+    }
+
+    /// Tables denses `bloc → couleur` : équivalence exhaustive avec le calcul
+    /// direct sur tout le registre Prismarine et repli hors registre.
+    #[test]
+    fn tables_couleurs_particules_equivalentes() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let count = crate::minecraft_data::block_count();
+        assert!(count > 1000);
+        for b in 0..count as u32 {
+            let id = b as u16;
+            assert_eq!(block_break_color(id), block_break_color_direct(id), "break {id}");
+            assert_eq!(
+                falling_dust_color(id),
+                falling_dust_color_direct(id),
+                "dust {id}"
+            );
+        }
+        for id in [u16::MAX, count as u16, count as u16 + 17] {
+            assert_eq!(block_break_color(id), block_break_color_direct(id));
+            assert_eq!(falling_dust_color(id), falling_dust_color_direct(id));
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : couleurs de particules de
+    /// casse/poussière — calcul direct (nom + ~50 mots-clés) contre tables
+    /// denses. `cargo test --bin minecraft_rs --profile test bench_couleurs_particules_denses -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_couleurs_particules_denses() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let names = [
+            "stone", "dirt", "grass_block", "sand", "red_sand", "gravel", "oak_log",
+            "oak_planks", "oak_leaves", "deepslate", "netherrack", "red_concrete_powder",
+            "iron_anvil", "suspicious_sand",
+        ];
+        let ids: Vec<u16> = names
+            .iter()
+            .filter_map(|n| crate::minecraft_data::id_by_name(n))
+            .collect();
+        assert!(ids.len() >= 10, "ids de test présents : {ids:?}");
+        let iterations = 200_000usize;
+        let run = |f: &dyn Fn(u16) -> [f32; 4]| -> f64 {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                for i in 0..iterations {
+                    let id = ids[i % ids.len()];
+                    std::hint::black_box(f(id));
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            best
+        };
+        let run_dust = |f: &dyn Fn(u16) -> u32| -> f64 {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                for i in 0..iterations {
+                    let id = ids[i % ids.len()];
+                    std::hint::black_box(f(id));
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            best
+        };
+        let break_old = run(&block_break_color_direct);
+        let break_new = run(&block_break_color);
+        let dust_old = run_dust(&falling_dust_color_direct);
+        let dust_new = run_dust(&falling_dust_color);
+        println!(
+            "[PARTICULES-COULEURS] {iterations} appels : casse {break_old:.2} ms → {break_new:.2} ms (×{:.1}) ; poussière {dust_old:.2} ms → {dust_new:.2} ms (×{:.1})",
+            break_old / break_new.max(1e-9),
+            dust_old / dust_new.max(1e-9)
+        );
+        assert!(break_new < break_old);
+        assert!(dust_new < dust_old);
     }
 
     #[test]

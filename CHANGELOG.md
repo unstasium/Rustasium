@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Moteur rendu/particules : tables denses des couleurs de casse et de poussière
+- **`render/particles.rs`** : `block_break_color` (appelée pour chaque
+  particule `BlockBreak`/`BlockDust` d'une casse de bloc, d'une explosion ou de
+  `/particle block` : recherche de nom + jusqu'à ~50 tests `contains` de
+  mots-clés) et `falling_dust_color` (nom + `MapColor` par défaut par
+  particule) lisent désormais des tables denses par id de bloc
+  (`BLOCK_BREAK_COLOR_TABLE`, `FALLING_DUST_COLOR_TABLE`), construites une
+  fois, avec repli direct inchangé hors registre ou données non chargées.
+- **Tests** : `tables_couleurs_particules_equivalentes` (équivalence
+  exhaustive sur tous les blocs + ids hors registre) ;
+  `bench_couleurs_particules_denses` (`#[ignore]`, 200 000 appels, meilleur de
+  5 passes) : casse **32,30 ms → 0,33 ms (×97,6)**, poussière
+  **1,06 ms → 0,33 ms (×3,2)**. Les 54 tests `render::particles::tests`
+  restent verts.
+
 ### Gameplay/rendu : armor stands — `ItemMeta` conservée, ornementations et reflet
 - **`entity/armor_stand.rs`** : `swap_equipped_item` / `set_equipped_item`
   échangent des `EquippedItem` complets au lieu de simples `ItemStack` :
