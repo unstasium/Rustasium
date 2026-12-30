@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Gameplay commandes : block entity par défaut à la pose (`/setblock`, `/fill`, `/clone`)
+- **`command/commands.rs`** : `BlockInput.place` crée désormais le block
+  entity **par défaut** du bloc dès que l'état change
+  (`Level.setBlock` → `EntityBlock.newBlockEntity`) avant de charger le NBT
+  (`BlockEntity.load`), pour `/setblock`, `/fill` et `/clone`. Les blocs de
+  commande posés par commande enregistrent leur état dans
+  `World::command_blocks` (mode/orientation/conditionnel de l'état posé) et
+  acceptent `Command` en NBT ; un bloc de commande cloné sans état sérialisé
+  est recréé par défaut.
+- **`app/containers.rs`** : `App::register_placed_block_entity` complète les
+  types manquants (coffre/coffre piégé, tonneau, boîte de shulker colorée,
+  bannière, bibliothèque sculptée, pot décoré) — coffres vides, bannières sans
+  motif, pots en briques, etc. dès la pose, comme Vanilla.
+- **`world/block_entity/spawner.rs`** : en-tête mis à jour (`/setblock …
+  spawner{SpawnData:…}` alimente le générateur ; sans NBT il reste inerte
+  comme Vanilla).
+- **Tests** : nouveau test `setblock_fill_clone_creent_les_block_entities_par_defaut`
+  (coffre, fourneau, spawner NBT, bloc de commande NBT + orientation, bannière,
+  bibliothèque, pot, boîte de shulker, `/fill … barrel`, `/clone` avec items
+  et clone d'un bloc sans block entity source) ; suites
+  `command::commands::tests` (116), `app::containers::tests` (106) et
+  `world::block_entity::` (357) vertes.
+
 ### Moteur blocs : classification dense des états traversés (`Entity.checkInsideBlocks`)
 - **`world/block/environment.rs`** : nouvelle table dense `état → drapeaux`
   (`inside_state_flags`, `INSIDE_WATER/BUBBLE_COLUMN/LAVA/FIRE/CACTUS/

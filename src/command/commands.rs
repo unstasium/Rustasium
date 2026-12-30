@@ -327,9 +327,10 @@
 //     appliqué à la pose : l'état est posé tel quel ;
 //   · `Clearable.tryClear` devient un retrait du block entity (`take`) avant
 //     chaque pose ;
-//   · `BlockInput.tag` recrée le block entity depuis le NBT (Vanilla charge le
-//     NBT dans le block entity neuf du bloc) ; sans NBT, la pose ne crée
-//     **pas** le block entity du bloc ;
+//   · `BlockInput.place` crée le block entity **par défaut** dès que l'état
+//     change (`Level.setBlock` → `EntityBlock.newBlockEntity`, y compris pour
+//     `/fill` et `/clone`), puis `BlockEntity.load` fusionne le NBT de
+//     l'entrée (`BlockInput.tag`) dans ce block entity neuf ;
 //   · les blocs copiés par `/clone` reprennent leur NBT de block entity
 //     (`saveWithFullMetadata`/`load`), les `x/y/z/id` de la source sont
 //     neutralisés par la recréation ;
@@ -8870,6 +8871,18 @@ fn block_entity_kind_of(
         .find(|k| k.matches_block(block_id))
 }
 
+/// `Level.setBlock` → `EntityBlock.newBlockEntity` : crée le block entity
+/// **par défaut** d'un bloc dont l'état vient d'être posé (block entities du
+/// registre global + bloc de commande dans `World::command_blocks`).
+fn register_default_block_entity(app: &mut App, pos: [i32; 3], state: u16) {
+    if let Some(data) = crate::world::command_block::data_for_state(state) {
+        if let Ok(mut world) = app.world.lock() {
+            world.command_blocks.register((pos[0], pos[1], pos[2]), data);
+        }
+    }
+    app.register_placed_block_entity(pos[0], pos[1], pos[2], state);
+}
+
 /// `BlockInput.place` : `BlockEntity.load(tag)` après la pose — fusionne le
 /// NBT dans le block entity de `pos`, ou le crée depuis le type du bloc.
 ///
@@ -8994,6 +9007,9 @@ fn exec_setblock(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxE
             "Could not set the block",
         )));
     }
+    // `Level.setBlock` → `EntityBlock.newBlockEntity` : le block entity par
+    // défaut du bloc existe dès que l'état change (avant `BlockEntity.load`).
+    register_default_block_entity(app, p, placed_state);
     // `BlockInput.tag` : `BlockEntity.load` après la pose.
     if let Some(nbt) = &input.nbt {
         load_block_nbt(app, p, input.block, nbt);
@@ -9177,6 +9193,9 @@ fn exec_fill(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExcep
     }
     for (x, y, z, old_id, old_state) in destroy_drops {
         app.spawn_drops_state(old_id, old_state, None, x, y, z);
+    }
+    for &(pos, state) in &modified {
+        register_default_block_entity(app, [pos.0, pos.1, pos.2], state);
     }
     for (pos, block_id, nbt) in nbt_jobs {
         load_block_nbt(app, pos, block_id, &nbt);
@@ -9514,6 +9533,7 @@ fn exec_clone(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExce
         .unwrap_or(u16::MAX);
     let mut updated: Vec<((i32, i32, i32), u16)> = Vec::new();
     let mut nbt_jobs: Vec<([i32; 3], u16, NbtTag)> = Vec::new();
+    let mut default_jobs: Vec<([i32; 3], u16)> = Vec::new();
     let mut count = 0usize;
     {
         let world_arc = app.world.clone();
@@ -9588,8 +9608,16 @@ fn exec_clone(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExce
             }
             if let Some(nbt) = be {
                 nbt_jobs.push(([dst.0, dst.1, dst.2], crate::world::block::block_of_state(*state), nbt.clone()));
+            } else if !crate::world::block::is_air_state(*state) {
+                // `cloneBlock` recopie le block entity de la source ; une
+                // source sans état sérialisé (bloc neuf/jamais ouvert) garde
+                // le block entity par défaut de `newBlockEntity`.
+                default_jobs.push(([dst.0, dst.1, dst.2], *state));
             }
         }
+    }
+    for (pos, state) in default_jobs {
+        register_default_block_entity(app, pos, state);
     }
     for (pos, block_id, nbt) in nbt_jobs {
         // `BlockEntity.load(tag)` sur les blocs copiés.
@@ -18493,6 +18521,140 @@ mod tests {
         );
         assert_eq!(text(&lines), "Test failed");
         crate::world::block_entity::clear_registry();
+    }
+
+    /// `BlockInput.place` : `/setblock`, `/fill` et `/clone` créent le block
+    /// entity par défaut du bloc dès que l'état change (`newBlockEntity`),
+    /// avant de charger un éventuel NBT ; `/clone` sans état sérialisé recrée
+    /// aussi le block entity par défaut.
+    #[test]
+    fn setblock_fill_clone_creent_les_block_entities_par_defaut() {
+        use crate::world::block_entity::{self, BlockEntity};
+        let _guard = block_entity::test_lock();
+        block_entity::clear_registry();
+        let mut app = test_app();
+
+        // `/setblock … chest` sans NBT : coffre vide présent au registre.
+        assert_eq!(
+            text(&run_command(&mut app, "/setblock 0 152 0 chest")),
+            "Changed the block at 0, 152, 0"
+        );
+        assert!(matches!(
+            block_entity::get((0, 152, 0)),
+            Some(BlockEntity::Chest(_))
+        ));
+        // Fourneau par défaut, prêt à cuire au tick suivant.
+        run_command(&mut app, "/setblock 1 152 0 furnace");
+        assert!(matches!(
+            block_entity::get((1, 152, 0)),
+            Some(BlockEntity::Furnace(_))
+        ));
+        // Spawner : état par défaut puis `BlockEntity.load` fusionne le NBT.
+        assert_eq!(
+            text(&run_command(
+                &mut app,
+                "/setblock 2 152 0 spawner{SpawnData:{entity:{id:\"minecraft:zombie\"}},Delay:100}"
+            )),
+            "Changed the block at 2, 152, 0"
+        );
+        match block_entity::get((2, 152, 0)) {
+            Some(BlockEntity::Spawner(s)) => {
+                assert_eq!(s.entity, Some(crate::entity::registry::MobKind::Zombie));
+                assert_eq!(s.spawn_delay, 100);
+            }
+            other => panic!("spawner attendu, obtenu {other:?}"),
+        }
+        // Bloc de commande : NBT `Command` chargé dans `World.command_blocks`.
+        assert_eq!(
+            text(&run_command(
+                &mut app,
+                "/setblock 3 152 0 command_block[facing=east]{Command:\"say hi\"}"
+            )),
+            "Changed the block at 3, 152, 0"
+        );
+        {
+            let world = app.world.lock().unwrap();
+            let data = world
+                .command_blocks
+                .get(&(3, 152, 0))
+                .expect("block entity de bloc de commande");
+            assert_eq!(data.command, "say hi");
+            assert_eq!(
+                data.facing,
+                crate::world::command_block::DIRECTION_EAST,
+                "orientation reprise de l'état posé"
+            );
+        }
+        // Bannière, bibliothèque sculptée, pot décoré, boîte de shulker.
+        run_command(&mut app, "/setblock 4 152 0 white_banner");
+        assert!(matches!(
+            block_entity::get((4, 152, 0)),
+            Some(BlockEntity::Banner(_))
+        ));
+        run_command(&mut app, "/setblock 5 152 0 chiseled_bookshelf");
+        assert!(matches!(
+            block_entity::get((5, 152, 0)),
+            Some(BlockEntity::ChiseledBookShelf(_))
+        ));
+        run_command(&mut app, "/setblock 6 152 0 decorated_pot");
+        assert!(matches!(
+            block_entity::get((6, 152, 0)),
+            Some(BlockEntity::DecoratedPot(_))
+        ));
+        run_command(&mut app, "/setblock 7 152 0 white_shulker_box");
+        assert!(matches!(
+            block_entity::get((7, 152, 0)),
+            Some(BlockEntity::ShulkerBox(_))
+        ));
+
+        // `/fill … barrel` : un block entity par bloc réellement changé.
+        assert_eq!(
+            text(&run_command(&mut app, "/fill 0 153 0 2 153 0 barrel")),
+            "Successfully filled 3 block(s)"
+        );
+        for x in 0..=2 {
+            assert!(
+                matches!(
+                    block_entity::get((x, 153, 0)),
+                    Some(BlockEntity::Barrel(_))
+                ),
+                "tonneau par défaut en x={x}"
+            );
+        }
+
+        // `/clone` : le NBT du coffre source (Items) est chargé dans la copie.
+        run_command(
+            &mut app,
+            "/setblock 8 152 0 chest{Items:[{Slot:0b,id:\"minecraft:stone\",Count:2b}]}",
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/clone 8 152 0 8 152 0 9 152 0")),
+            "Successfully cloned 1 block(s)"
+        );
+        match block_entity::get((9, 152, 0)) {
+            Some(BlockEntity::Chest(c)) => {
+                let slot = c.slots[0];
+                assert_eq!(slot.count, 2);
+                assert_eq!(
+                    crate::minecraft_data::item_name_by_id(slot.id as u32),
+                    Some("stone")
+                );
+            }
+            other => panic!("coffre cloné attendu, obtenu {other:?}"),
+        }
+        // Source volontairement sans block entity : la copie reçoit le block
+        // entity par défaut du type (comme `newBlockEntity` de Vanilla).
+        run_command(&mut app, "/setblock 10 152 0 barrel");
+        block_entity::take((10, 152, 0));
+        assert_eq!(
+            text(&run_command(&mut app, "/clone 10 152 0 10 152 0 11 152 0")),
+            "Successfully cloned 1 block(s)"
+        );
+        assert!(matches!(
+            block_entity::get((11, 152, 0)),
+            Some(BlockEntity::Barrel(_))
+        ));
+        block_entity::clear_registry();
     }
 
     /// `/fill replace <filter>` : prédicat de bloc (`BlockPredicateArgument`) —

@@ -52,9 +52,11 @@
 //   (`structures/nether_fortress.rs`) ;
 // - mineshaft, couloir « araignée » → `cave_spider`
 //   (`structures/mineshaft.rs`).
-// **Ni `/setblock` ni le NBT ne portent d'entité** (`commands.rs` n'écrit
-// qu'un id de bloc) : un spawner posé à la main naît sans entité et reste
-// inerte. Le rendu client (`SpawnerRenderer`) est porté : l'entité affichée
+// Sans NBT, un spawner posé à la main naît sans entité et reste inerte
+// (Vanilla : `SpawnData` vide) ; `/setblock … spawner{SpawnData:{entity:{id:…},
+// …}}` crée le block entity par défaut puis charge le NBT (`BlockInput.place`
+// → `BlockEntity.load`) et l'alimente via `set_entity`/`SpawnPotentials`. Le
+// rendu client (`SpawnerRenderer`) est porté : l'entité affichée
 // tourne au-dessus du bloc (`BaseSpawner.clientTick` : `oSpin`/`spin`,
 // `getOrCreateDisplayEntity`) et deux particules `SMOKE` + `FLAME` sont
 // émises par tick client à une position aléatoire du bloc quand le joueur

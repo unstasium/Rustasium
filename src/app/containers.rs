@@ -5027,12 +5027,12 @@ impl App {
     }
 
     /// Enregistre un block entity **par défaut** pour un bloc posé (fourneau,
-    /// hopper, générateur, feu de camp, panneau) : le tick des block entities
-    /// ne parcourt que le registre, un bloc posé mais jamais ouvert resterait
-    /// sinon inerte (ni cuisson ni transfert ni spawn). Le coffre n'a pas
-    /// besoin d'être enregistré à la pose (son état est créé à la première
-    /// ouverture, et le butin de structure est différé) ; le tonneau non plus
-    /// (aucun `serverTick`, état créé à l'ouverture).
+    /// hopper, générateur, feu de camp, panneau, coffre, tonneau, boîte de
+    /// shulker, bannière, bibliothèque sculptée, pot décoré…) :
+    /// `EntityBlock.newBlockEntity` existe dès la pose Vanilla. Le tick des
+    /// block entities ne parcourt que le registre, un bloc posé mais jamais
+    /// ouvert resterait sinon inerte (ni cuisson ni transfert ni spawn), et
+    /// `/data get block` ou un hopper voisin verraient un conteneur absent.
     pub fn register_placed_block_entity(&mut self, x: i32, y: i32, z: i32, state: u16) {
         let id = crate::world::block::block_of_state(state);
         if let Some(kind) = crate::container::furnace::block_kind(id) {
@@ -5200,6 +5200,65 @@ impl App {
                 (x, y, z),
                 crate::world::block_entity::BlockEntity::Brushable(
                     crate::world::block_entity::BrushableState::new(),
+                ),
+            );
+        } else if crate::world::block_entity::chiseled_bookshelf::is_block(id) {
+            // `ChiseledBookShelfBlock.newBlockEntity` : six slots vides et
+            // `last_interacted_slot = -1` dès la pose (comparateur/hopper).
+            crate::world::block_entity::store(
+                (x, y, z),
+                crate::world::block_entity::BlockEntity::ChiseledBookShelf(
+                    crate::world::block_entity::ChiseledBookShelfState::new(),
+                ),
+            );
+        } else if crate::world::block_entity::decorated_pot::is_block(id) {
+            // `DecoratedPotBlock.newBlockEntity` : pot en briques par défaut.
+            crate::world::block_entity::store(
+                (x, y, z),
+                crate::world::block_entity::BlockEntity::DecoratedPot(
+                    crate::world::block_entity::PotDecorations::bricks(),
+                ),
+            );
+        } else if crate::world::block_entity::banner::is_banner_block(id) {
+            // `BannerBlock.newBlockEntity` : bannière sans motif, couleur de
+            // base lue sur l'état de bloc.
+            if let Some(base_color) =
+                crate::world::block_entity::banner::base_color_of_block(id)
+            {
+                crate::world::block_entity::store(
+                    (x, y, z),
+                    crate::world::block_entity::BlockEntity::Banner(
+                        crate::world::block_entity::BannerState::new(base_color),
+                    ),
+                );
+            }
+        } else if matches!(
+            crate::minecraft_data::block_name(id),
+            "chest" | "trapped_chest"
+        ) {
+            // `ChestBlock.newBlockEntity` : coffre simple vide (la fusion en
+            // double coffre est résolue par `ChestBlock.updateShape`).
+            crate::world::block_entity::store(
+                (x, y, z),
+                crate::world::block_entity::BlockEntity::Chest(
+                    crate::world::block_entity::ChestState::single(),
+                ),
+            );
+        } else if crate::minecraft_data::block_name(id) == "barrel" {
+            // `BarrelBlock.newBlockEntity` : 27 slots vides dès la pose.
+            crate::world::block_entity::store(
+                (x, y, z),
+                crate::world::block_entity::BlockEntity::Barrel(
+                    crate::world::block_entity::BarrelState::single(),
+                ),
+            );
+        } else if crate::minecraft_data::block_name(id).ends_with("shulker_box") {
+            // `ShulkerBoxBlock.newBlockEntity` : boîte vide (couleur portée par
+            // l'état de bloc et le rendu, pas par l'état du block entity).
+            crate::world::block_entity::store(
+                (x, y, z),
+                crate::world::block_entity::BlockEntity::ShulkerBox(
+                    crate::world::block_entity::ShulkerBoxState::new(),
                 ),
             );
         }
