@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+
+### Moteur blocs : `state_with_over` par delta d'index dense (gain ×1,35)
+- **`world/block/registry.rs`** : `state_with_over` décodait toutes les
+  propriétés de l'état puis cherchait chaque nom/valeur par comparaisons de
+  chaînes sur les `Vec<String>` du registre. Les 81 noms de propriétés et 125
+  valeurs textuelles des données 1.20.1 sont internés dans des tables
+  d'hachage FNV-1a bon marché ; une table dense construite une fois associe
+  `(bloc, nom) → index de propriété`, `(bloc, propriété, valeur) → index
+  Prismarine` et les poids d'encodage. L'état dérivé est calculé par
+  `état += (nouvel_index − ancien_index) × poids` sans décoder/encoder les
+  autres propriétés ; nom inconnu, valeur exotique (ex. `"01"`), bloc ou état
+  hors registre retombent sur le balayage historique au résultat identique.
+- **Tests** : `tables_denses_state_with_et_over_equivalentes` (tous les blocs,
+  toutes les propriétés et valeurs, états par défaut/max/milieu, combinaisons,
+  propriété répétée, noms/valeurs invalides, valeur numérique exotique, bloc
+  inconnu et état hors bornes : égalité stricte avec la référence) ;
+  `bench_state_props_dense` (`#[ignore]`, 300 000 appels sur escaliers,
+  bûches, eau, cultures, clôtures, murs) : décodage+chaînes 8,096 ms → delta
+  dense 5,981 ms (**×1,35**).
+
+
 ### Gameplay/entités : apnée, noyade, asphyxie aquatique et étouffement des mobs
 - **`entity/registry.rs`** : `MobKind::can_breathe_underwater`,
   `MobKind::max_air_supply` (300 ; 6000 axolotl ; 4800 dauphin) et

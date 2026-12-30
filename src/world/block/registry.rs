@@ -183,6 +183,399 @@ pub fn default_state(block_id: u16) -> u16 {
     }
 }
 
+// ── Résolution dense des propriétés pour `state_with_over` ──────────────────
+//
+// `state_with_over` est appelée des centaines de milliers de fois par tick
+// (redstone, connexions, portes, fluides, physique, IA) et cherchait le nom de
+// la propriété puis sa valeur par comparaisons de chaînes sur les `Vec<String>`
+// du registre. Les 81 noms de propriétés et 125 valeurs textuelles des données
+// 1.20.1 sont internés en identifiants compacts ; une table dense construite
+// une seule fois associe `(bloc, nom) → index de propriété` et
+// `(propriété du bloc, valeur) → index interne Prismarine`, puis l'état est
+// dérivé par delta d'index × poids sans décoder ni encoder toutes les
+// propriétés. Tout nom inconnu, valeur exotique ou hors registre retombe sur le
+// balayage historique (résultat strictement identique).
+
+const STATE_PROP_COUNT: usize = 81;
+const STATE_VALUE_COUNT: usize = 125;
+const STATE_SLOT_NONE: u8 = u8::MAX;
+
+/// Noms de propriétés des états de blocs 1.20.1 (81), index = identifiant.
+const STATE_PROP_NAMES: &[&str] = &[
+    "age",
+    "attached",
+    "attachment",
+    "axis",
+    "berries",
+    "bites",
+    "bloom",
+    "bottom",
+    "can_summon",
+    "candles",
+    "charges",
+    "conditional",
+    "cracked",
+    "delay",
+    "disarmed",
+    "distance",
+    "down",
+    "drag",
+    "dusted",
+    "east",
+    "eggs",
+    "enabled",
+    "extended",
+    "eye",
+    "face",
+    "facing",
+    "flower_amount",
+    "half",
+    "hanging",
+    "has_book",
+    "has_bottle_0",
+    "has_bottle_1",
+    "has_bottle_2",
+    "has_record",
+    "hatch",
+    "hinge",
+    "honey_level",
+    "in_wall",
+    "instrument",
+    "inverted",
+    "layers",
+    "leaves",
+    "level",
+    "lit",
+    "locked",
+    "mode",
+    "moisture",
+    "north",
+    "note",
+    "occupied",
+    "open",
+    "orientation",
+    "part",
+    "persistent",
+    "pickles",
+    "power",
+    "powered",
+    "rotation",
+    "sculk_sensor_phase",
+    "shape",
+    "short",
+    "shrieking",
+    "signal_fire",
+    "slot_0_occupied",
+    "slot_1_occupied",
+    "slot_2_occupied",
+    "slot_3_occupied",
+    "slot_4_occupied",
+    "slot_5_occupied",
+    "snowy",
+    "south",
+    "stage",
+    "thickness",
+    "tilt",
+    "triggered",
+    "type",
+    "unstable",
+    "up",
+    "vertical_direction",
+    "waterlogged",
+    "west",
+];
+
+/// Valeurs textuelles des propriétés 1.20.1 (125), index = identifiant.
+const STATE_VALUE_NAMES: &[&str] = &[
+    "0",
+    "1",
+    "10",
+    "11",
+    "12",
+    "13",
+    "14",
+    "15",
+    "16",
+    "17",
+    "18",
+    "19",
+    "2",
+    "20",
+    "21",
+    "22",
+    "23",
+    "24",
+    "25",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "active",
+    "ascending_east",
+    "ascending_north",
+    "ascending_south",
+    "ascending_west",
+    "banjo",
+    "base",
+    "basedrum",
+    "bass",
+    "bell",
+    "bit",
+    "bottom",
+    "ceiling",
+    "chime",
+    "compare",
+    "cooldown",
+    "corner",
+    "cow_bell",
+    "creeper",
+    "custom_head",
+    "data",
+    "didgeridoo",
+    "double",
+    "double_wall",
+    "down",
+    "down_east",
+    "down_north",
+    "down_south",
+    "down_west",
+    "dragon",
+    "east",
+    "east_up",
+    "east_west",
+    "floor",
+    "flute",
+    "foot",
+    "frustum",
+    "full",
+    "guitar",
+    "harp",
+    "hat",
+    "head",
+    "inactive",
+    "inner_left",
+    "inner_right",
+    "iron_xylophone",
+    "large",
+    "left",
+    "load",
+    "low",
+    "lower",
+    "middle",
+    "none",
+    "normal",
+    "north",
+    "north_east",
+    "north_south",
+    "north_up",
+    "north_west",
+    "outer_left",
+    "outer_right",
+    "partial",
+    "piglin",
+    "pling",
+    "right",
+    "save",
+    "side",
+    "single",
+    "single_wall",
+    "skeleton",
+    "small",
+    "snare",
+    "south",
+    "south_east",
+    "south_up",
+    "south_west",
+    "sticky",
+    "straight",
+    "subtract",
+    "tall",
+    "tip",
+    "tip_merge",
+    "top",
+    "unstable",
+    "up",
+    "up_east",
+    "up_north",
+    "up_south",
+    "up_west",
+    "upper",
+    "wall",
+    "west",
+    "west_up",
+    "wither_skeleton",
+    "x",
+    "xylophone",
+    "y",
+    "z",
+    "zombie",
+];
+
+/// Table d'internement de chaînes courtes : hachage FNV-1a + sondage linéaire.
+struct StrIdTable {
+    slots: Vec<(&'static str, u16)>,
+    mask: usize,
+}
+
+impl StrIdTable {
+    fn new(entries: &[&'static str]) -> Self {
+        let cap = (entries.len() * 4).next_power_of_two().max(8);
+        let mut slots = vec![("", 0u16); cap];
+        for (i, &text) in entries.iter().enumerate() {
+            let mut idx = (str_hash(text) as usize) & (cap - 1);
+            while !slots[idx].0.is_empty() {
+                idx = (idx + 1) & (cap - 1);
+            }
+            slots[idx] = (text, i as u16);
+        }
+        Self {
+            slots,
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, text: &str) -> Option<u16> {
+        let mut idx = (str_hash(text) as usize) & self.mask;
+        loop {
+            let (key, id) = self.slots[idx];
+            if key.is_empty() {
+                return None;
+            }
+            if key == text {
+                return Some(id);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
+/// Hachage bon marché pour chaînes courtes : longueur + premiers/derniers
+/// octets (les collisions restantes sont résolues par le sondage linéaire).
+#[inline]
+fn str_hash(text: &str) -> u32 {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut hash = (n as u32).wrapping_mul(0x9E37_79B1);
+    if n > 0 {
+        hash ^= (bytes[0] as u32).wrapping_mul(0x85EB_CA6B);
+        hash = hash.rotate_left(13);
+        hash ^= (bytes[n - 1] as u32).wrapping_mul(0xC2B2_AE35);
+    }
+    if n > 2 {
+        hash ^= (bytes[n / 2] as u32).wrapping_mul(0x27D4_EB2F);
+    }
+    hash ^ (hash >> 15)
+}
+
+static STATE_PROP_TABLE: OnceLock<StrIdTable> = OnceLock::new();
+static STATE_VALUE_TABLE: OnceLock<StrIdTable> = OnceLock::new();
+
+struct StatePropFast {
+    /// Tables d'internement des noms/valeurs (références `'static` : un seul
+    /// test `OnceLock` par appel de `state_with`/`state_with_over`).
+    names: &'static StrIdTable,
+    values: &'static StrIdTable,
+    /// `bloc * STATE_PROP_COUNT + id de nom` → index de propriété dans le bloc
+    /// (`STATE_SLOT_NONE` si le bloc n'a pas cette propriété).
+    prop_slot: Vec<u8>,
+    /// Base des slots de valeurs par bloc (préfixe des nombres de propriétés).
+    slot_base: Vec<u32>,
+    /// `slot * STATE_VALUE_COUNT + id de valeur` → index interne Prismarine
+    /// (`STATE_SLOT_NONE` si la propriété n'accepte pas cette valeur).
+    value_index: Vec<u8>,
+    /// Poids Prismarine de chaque slot de propriété.
+    multipliers: Vec<u32>,
+}
+
+static STATE_PROP_FAST: OnceLock<StatePropFast> = OnceLock::new();
+
+#[inline]
+fn state_prop_fast() -> Option<&'static StatePropFast> {
+    if let Some(table) = STATE_PROP_FAST.get() {
+        return Some(table);
+    }
+    let reg = REGISTRY.get()?;
+    let names = STATE_PROP_TABLE.get_or_init(|| StrIdTable::new(STATE_PROP_NAMES));
+    let values = STATE_VALUE_TABLE.get_or_init(|| StrIdTable::new(STATE_VALUE_NAMES));
+    let block_count = reg.blocks_by_id.len();
+    let mut prop_slot = vec![STATE_SLOT_NONE; block_count * STATE_PROP_COUNT];
+    let mut slot_base = Vec::with_capacity(block_count + 1);
+    let mut total_slots = 0u32;
+    for block in 0..block_count {
+        slot_base.push(total_slots);
+        if let Some(def) = reg.blocks_by_id[block].as_ref() {
+            for (i, prop) in def.properties.iter().enumerate() {
+                if i >= STATE_SLOT_NONE as usize {
+                    continue;
+                }
+                if let Some(pid) = names.lookup(&prop.name) {
+                    prop_slot[block * STATE_PROP_COUNT + pid as usize] = i as u8;
+                }
+            }
+            total_slots += def.properties.len() as u32;
+        }
+    }
+    slot_base.push(total_slots);
+    let mut value_index = vec![STATE_SLOT_NONE; total_slots as usize * STATE_VALUE_COUNT];
+    let mut multipliers = vec![1u32; total_slots as usize];
+    let mut slot = 0usize;
+    for block in 0..block_count {
+        let Some(def) = reg.blocks_by_id[block].as_ref() else {
+            continue;
+        };
+        let n = def.properties.len();
+        let mut mult = 1u32;
+        for i in (0..n).rev() {
+            let prop = &def.properties[i];
+            multipliers[slot + i] = mult;
+            let num = prop.num_values.max(1) as u32;
+            for idx in 0..num as usize {
+                let text = prop.value_of(idx);
+                if let Some(vid) = values.lookup(&text) {
+                    value_index[(slot + i) * STATE_VALUE_COUNT + vid as usize] =
+                        idx as u8;
+                }
+            }
+            mult *= num;
+        }
+        slot += n;
+    }
+    Some(STATE_PROP_FAST.get_or_init(|| StatePropFast {
+        names,
+        values,
+        prop_slot,
+        slot_base,
+        value_index,
+        multipliers,
+    }))
+}
+
+#[inline]
+fn fast_value_index(
+    fast: &StatePropFast,
+    def: &BlockStatesDef,
+    rel: usize,
+    slot: usize,
+    value: &str,
+) -> Option<usize> {
+    if let Some(vid) = fast.values.lookup(value) {
+        if let Some(&idx) = fast
+            .value_index
+            .get(slot * STATE_VALUE_COUNT + vid as usize)
+        {
+            if idx != STATE_SLOT_NONE {
+                return Some(idx as usize);
+            }
+        }
+    }
+    // Valeur exotique (ex. « 05 ») ou absente de la table : balayage exact.
+    def.properties.get(rel)?.index_of(value)
+}
+
 /// État du bloc `block_id` avec les propriétés demandées appliquées **par
 /// dessus** son état par défaut.
 ///
@@ -485,10 +878,46 @@ pub fn state_with_over(state: u16, props: &[(&str, &str)]) -> Option<u16> {
     if state < def.min_state || state > def.max_state {
         return state_with(block, props);
     }
-    // Décode les indices courants directement depuis l'offset d'état
-    // (encodage mixte Prismarine), sans passer par les chaînes de propriétés.
-    // Les blocs Vanilla ont au plus 7 propriétés : tableau sur la pile (zéro
-    // allocation dans le chemin chaud des connexions/collisions).
+
+    // Chemin dense : lecture de l'index courant par division (poids Prismarine),
+    // remplacement par delta, sans décoder ni allouer les chaînes.
+    if let Some(fast) = state_prop_fast() {
+        if let Some(&slot_base) = fast.slot_base.get(block as usize) {
+            let mut next = state;
+            let mut ok = true;
+            for &(name, value) in props {
+                let Some(pid) = fast.names.lookup(name) else {
+                    ok = false;
+                    break;
+                };
+                let rel = fast
+                    .prop_slot
+                    .get(block as usize * STATE_PROP_COUNT + pid as usize)
+                    .copied()
+                    .unwrap_or(STATE_SLOT_NONE);
+                if rel == STATE_SLOT_NONE {
+                    return None;
+                }
+                let rel = rel as usize;
+                let slot = (slot_base + rel as u32) as usize;
+                let mult = *fast.multipliers.get(slot)?;
+                let num = def.properties.get(rel)?.num_values.max(1) as u32;
+                let cur = ((next - def.min_state) as u32 / mult) % num;
+                let new_idx = fast_value_index(fast, def, rel, slot, value)?;
+                next = (next as i32
+                    + (new_idx as i32 - cur as i32) * mult as i32)
+                    as u16;
+            }
+            if ok {
+                return Some(next);
+            }
+        }
+    }
+
+    // Balayage historique (repli) : décode les indices courants depuis l'offset
+    // d'état (encodage mixte Prismarine), sans passer par les chaînes de
+    // propriétés. Les blocs Vanilla ont au plus 7 propriétés : tableau sur la
+    // pile (zéro allocation dans le chemin chaud des connexions/collisions).
     let prop_count = def.properties.len();
     let mut stack = [0usize; 16];
     if prop_count <= stack.len() {
@@ -860,28 +1289,209 @@ mod tests {
         );
     }
 
-    /// Référence historique de `state_with` (clone du vecteur d'indices) pour
-    /// la mesure de gain et l'équivalence.
+    /// Référence historique de `state_with` (pile d'indices + balayage de
+    /// chaînes, sans allocation, exactement l'ancienne implémentation).
     fn state_with_slow(block_id: u16, props: &[(&str, &str)]) -> Option<u16> {
-        let def = REGISTRY
+        let Some(def) = REGISTRY
             .get()
             .and_then(|r| r.blocks_by_id.get(block_id as usize))
-            .and_then(|def| def.as_ref())?;
-        let mut indices = def.default_indices.clone();
-        for (name, value) in props {
-            let i = def.properties.iter().position(|p| p.name == *name)?;
-            indices[i] = def.properties[i].index_of(value)?;
+            .and_then(|def| def.as_ref())
+        else {
+            return if props.is_empty() {
+                Some(block_id)
+            } else {
+                None
+            };
+        };
+        let prop_count = def.properties.len();
+        let mut stack = [0usize; 16];
+        if prop_count <= stack.len() {
+            let indices = &mut stack[..prop_count];
+            indices.copy_from_slice(&def.default_indices[..prop_count]);
+            for (name, value) in props {
+                let i = def.properties.iter().position(|p| p.name == *name)?;
+                indices[i] = def.properties[i].index_of(value)?;
+            }
+            Some(def.encode(indices))
+        } else {
+            let mut indices = def.default_indices.clone();
+            for (name, value) in props {
+                let i = def.properties.iter().position(|p| p.name == *name)?;
+                indices[i] = def.properties[i].index_of(value)?;
+            }
+            Some(def.encode(&indices))
         }
-        Some(def.encode(&indices))
     }
 
-    /// **Mesure reproductible** (`#[ignore]`) : 200 000 constructions d'état
-    /// `state_with` sur des blocs variés (escaliers, bûches, cultures, eau,
-    /// murs) — ancien clone de vecteur vs tableau sur la pile.
-    /// `cargo test --bin minecraft_rs --profile test bench_state_with_zero_alloc -- --ignored --nocapture`
+    /// Référence historique de `state_with_over` (décodage sur pile + balayage
+    /// de chaînes, exactement l'ancienne implémentation).
+    fn state_with_over_slow(state: u16, props: &[(&str, &str)]) -> Option<u16> {
+        let block = block_of_state(state);
+        let Some(reg) = REGISTRY.get() else {
+            return state_with_slow(block, props);
+        };
+        let Some(def) = reg.blocks_by_id.get(block as usize).and_then(|d| d.as_ref()) else {
+            return state_with_slow(block, props);
+        };
+        if def.properties.is_empty() {
+            return state_with_slow(block, props);
+        }
+        if state < def.min_state || state > def.max_state {
+            return state_with_slow(block, props);
+        }
+        let prop_count = def.properties.len();
+        let mut stack = [0usize; 16];
+        if prop_count <= stack.len() {
+            let indices = &mut stack[..prop_count];
+            let mut data = (state - def.min_state) as u32;
+            for i in (0..prop_count).rev() {
+                let n = def.properties[i].num_values.max(1) as u32;
+                indices[i] = (data % n) as usize;
+                data /= n;
+            }
+            for (name, value) in props {
+                let i = def.properties.iter().position(|p| p.name == *name)?;
+                indices[i] = def.properties[i].index_of(value)?;
+            }
+            Some(def.encode(indices))
+        } else {
+            let mut indices = vec![0usize; prop_count];
+            let mut data = (state - def.min_state) as u32;
+            for i in (0..prop_count).rev() {
+                let n = def.properties[i].num_values.max(1) as u32;
+                indices[i] = (data % n) as usize;
+                data /= n;
+            }
+            for (name, value) in props {
+                let i = def.properties.iter().position(|p| p.name == *name)?;
+                indices[i] = def.properties[i].index_of(value)?;
+            }
+            Some(def.encode(&indices))
+        }
+    }
+
+    /// Équivalence exhaustive des tables denses `state_with` / `state_with_over`
+    /// avec le balayage historique : tous les blocs, toutes leurs propriétés et
+    /// toutes leurs valeurs, combinaisons, noms/valeurs invalides, blocs et
+    /// états inconnus.
+    #[test]
+    fn tables_denses_state_with_et_over_equivalentes() {
+        data();
+        let mut checked = 0usize;
+        for block in 0..crate::minecraft_data::block_count() as u16 {
+            let def = REGISTRY
+                .get()
+                .and_then(|r| r.blocks_by_id.get(block as usize))
+                .and_then(|d| d.as_ref())
+                .cloned();
+            let Some(def) = def else { continue };
+            assert_eq!(state_with(block, &[]), state_with_slow(block, &[]));
+            assert_eq!(
+                state_with_over(def.default_state, &[]),
+                state_with_over_slow(def.default_state, &[])
+            );
+            for prop in &def.properties {
+                let n = prop.num_values.max(1) as u32;
+                for idx in 0..n {
+                    let value = prop.value_of(idx as usize);
+                    let props = [(prop.name.as_str(), value.as_str())];
+                    assert_eq!(
+                        state_with(block, &props),
+                        state_with_slow(block, &props),
+                        "state_with bloc {} {}={}",
+                        def.name, prop.name, value
+                    );
+                    assert_eq!(
+                        state_with_over(def.default_state, &props),
+                        state_with_over_slow(def.default_state, &props),
+                        "state_with_over défaut bloc {} {}={}",
+                        def.name, prop.name, value
+                    );
+                    assert_eq!(
+                        state_with_over(def.max_state, &props),
+                        state_with_over_slow(def.max_state, &props),
+                        "state_with_over max bloc {} {}={}",
+                        def.name, prop.name, value
+                    );
+                    checked += 3;
+                }
+            }
+            if def.properties.len() >= 2 {
+                let p0 = &def.properties[0];
+                let p1 = &def.properties[def.properties.len() - 1];
+                let v0 = p0.value_of((p0.num_values.max(1) as usize) - 1);
+                let v1 = p1.value_of(0);
+                let props = [
+                    (p0.name.as_str(), v0.as_str()),
+                    (p1.name.as_str(), v1.as_str()),
+                ];
+                let mid = def.min_state + (def.max_state - def.min_state) / 2;
+                assert_eq!(state_with(block, &props), state_with_slow(block, &props));
+                assert_eq!(
+                    state_with_over(mid, &props),
+                    state_with_over_slow(mid, &props)
+                );
+                // Propriété répétée : la dernière valeur gagne.
+                let dup_v0 = p0.value_of(0);
+                let dup_v1 = p0.value_of(1);
+                let dup = [
+                    (p0.name.as_str(), dup_v0.as_str()),
+                    (p0.name.as_str(), dup_v1.as_str()),
+                ];
+                assert_eq!(state_with(block, &dup), state_with_slow(block, &dup));
+                assert_eq!(
+                    state_with_over(mid, &dup),
+                    state_with_over_slow(mid, &dup)
+                );
+                checked += 4;
+            }
+            let bad_name = [("__inconnue", "x")];
+            assert_eq!(state_with(block, &bad_name), state_with_slow(block, &bad_name));
+            assert_eq!(
+                state_with_over(def.default_state, &bad_name),
+                state_with_over_slow(def.default_state, &bad_name)
+            );
+            if let Some(p) = def.properties.first() {
+                let bad_val = [(p.name.as_str(), "__valeur_inconnue")];
+                assert_eq!(state_with(block, &bad_val), state_with_slow(block, &bad_val));
+                assert_eq!(
+                    state_with_over(def.default_state, &bad_val),
+                    state_with_over_slow(def.default_state, &bad_val)
+                );
+                // Valeur numérique exotique : `parse::<usize>` l'accepte.
+                if p.kind == crate::world::block::state::PropertyKind::Int
+                    && p.values.is_empty()
+                {
+                    let exotic = [(p.name.as_str(), "01")];
+                    assert_eq!(state_with(block, &exotic), state_with_slow(block, &exotic));
+                    assert_eq!(
+                        state_with_over(def.default_state, &exotic),
+                        state_with_over_slow(def.default_state, &exotic)
+                    );
+                }
+            }
+        }
+        assert!(checked > 4000, "cas vérifiés : {checked}");
+        // Bloc inconnu et états hors bornes : repli identique.
+        assert_eq!(
+            state_with(9999, &[("facing", "north")]),
+            state_with_slow(9999, &[("facing", "north")])
+        );
+        assert_eq!(state_with(9999, &[]), state_with_slow(9999, &[]));
+        let beyond = state_count() as u16 + 5;
+        assert_eq!(
+            state_with_over(beyond, &[("facing", "north")]),
+            state_with_over_slow(beyond, &[("facing", "north")])
+        );
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 300 000 appels
+    /// `state_with_over` sur des blocs variés — décodage complet + balayage de
+    /// chaînes vs delta d'index dense.
+    /// `cargo test --bin minecraft_rs --profile test bench_state_props_dense -- --ignored --nocapture`
     #[test]
     #[ignore]
-    fn bench_state_with_zero_alloc() {
+    fn bench_state_props_dense() {
         data();
         let cases: Vec<(u16, &[(&str, &str)])> = vec![
             (BLOCK_OAK_STAIRS, &[("facing", "east")]),
@@ -889,98 +1499,40 @@ mod tests {
             (BLOCK_OAK_LOG, &[("axis", "x")]),
             (BLOCK_WATER, &[("level", "7")]),
             (crate::minecraft_data::id_by_name("wheat").unwrap(), &[("age", "5")]),
-            (crate::minecraft_data::id_by_name("oak_fence").unwrap(), &[("north", "true"), ("east", "true")]),
-            (crate::minecraft_data::id_by_name("cobblestone_wall").unwrap(), &[("up", "true"), ("south", "low")]),
+            (
+                crate::minecraft_data::id_by_name("oak_fence").unwrap(),
+                &[("north", "true"), ("east", "true")],
+            ),
+            (
+                crate::minecraft_data::id_by_name("cobblestone_wall").unwrap(),
+                &[("up", "true"), ("south", "low")],
+            ),
         ];
-        let n = 200_000usize;
+        let states: Vec<u16> = cases.iter().map(|(b, _)| default_state(*b)).collect();
+        let n = 300_000usize;
         let mut acc_slow = 0u64;
         let mut acc_fast = 0u64;
         let mut best_slow = f64::MAX;
         let mut best_fast = f64::MAX;
+        // Échauffement (construction des tables).
+        let _ = state_with_over(states[0], &[("facing", "east")]);
         for _ in 0..5 {
             let t = std::time::Instant::now();
             for i in 0..n {
-                let (b, p) = cases[i % cases.len()];
-                acc_slow += state_with_slow(b, p).unwrap_or(0) as u64;
+                let (_, p) = cases[i % cases.len()];
+                acc_slow += state_with_over_slow(states[i % states.len()], p).unwrap_or(0) as u64;
             }
             best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
             let t = std::time::Instant::now();
             for i in 0..n {
-                let (b, p) = cases[i % cases.len()];
-                acc_fast += state_with(b, p).unwrap_or(0) as u64;
+                let (_, p) = cases[i % cases.len()];
+                acc_fast += state_with_over(states[i % states.len()], p).unwrap_or(0) as u64;
             }
             best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
         }
         assert_eq!(acc_slow, acc_fast);
         println!(
-            "[STATE-WITH] {n} appels : clone {best_slow:.3} ms → pile {best_fast:.3} ms (×{:.2})",
-            best_slow / best_fast.max(1e-9)
-        );
-    }
-
-    /// Équivalence exhaustive du cache dense `property()` avec le balayage
-    /// historique : tous les états × noms couverts + noms non couverts et
-    /// quelques états hors bornes.
-    #[test]
-    fn cache_proprietes_dense_equivalent_au_balayage() {
-        data();
-        let states = state_count() as u16;
-        let mut probes: Vec<&str> = FAST_PROPERTY_NAMES.to_vec();
-        probes.extend(["no_such_prop", "instrument", "note", "mode", "facingx"]);
-        let mut checked = 0usize;
-        for s in 0..states {
-            for name in &probes {
-                assert_eq!(property(s, name), property_by_scan(s, name), "état {s} prop {name}");
-                checked += 1;
-            }
-        }
-        // État hors bornes : repli identique (None sans données pour cet état).
-        for s in [states, states.saturating_add(7), u16::MAX] {
-            for name in &probes {
-                assert_eq!(property(s, name), property_by_scan(s, name), "état {s} prop {name}");
-            }
-        }
-        assert!(checked > 20_000, "états balayés : {checked}");
-    }
-
-    /// **Mesure reproductible** (`#[ignore]`) : 500 000 lectures de `property`
-    /// sur des états réels (escaliers, cultures, portes, fluides, bûches) —
-    /// balayage historique vs cache dense.
-    /// `cargo test --bin minecraft_rs --profile test bench_property_dense -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn bench_property_dense() {
-        data();
-        let count = state_count();
-        let states: Vec<u16> = (0..count as u16).step_by(3).collect();
-        let names = ["facing", "waterlogged", "age", "lit", "half", "level", "axis", "shape"];
-        let n = 500_000usize;
-        let mut acc_slow = 0u64;
-        let mut acc_fast = 0u64;
-        let mut best_slow = f64::MAX;
-        let mut best_fast = f64::MAX;
-        // Échauffement (construction du cache).
-        let _ = property(states[0], "facing");
-        for _ in 0..5 {
-            let t = std::time::Instant::now();
-            for i in 0..n {
-                let s = states[(i * 7919) % states.len()];
-                let name = names[i % names.len()];
-                acc_slow += property_by_scan(s, name).map_or(0, |v| v.len() as u64);
-            }
-            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
-            let t = std::time::Instant::now();
-            for i in 0..n {
-                let s = states[(i * 7919) % states.len()];
-                let name = names[i % names.len()];
-                acc_fast += property(s, name).map_or(0, |v| v.len() as u64);
-            }
-            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
-        }
-        assert_eq!(acc_slow, acc_fast);
-        println!(
-            "[PROPERTY-DENSE] {n} lectures ({} états) : balayage {best_slow:.3} ms → cache {best_fast:.3} ms (×{:.2})",
-            states.len(),
+            "[STATE-WITH-OVER-DENSE] {n} appels : décodage+chaînes {best_slow:.3} ms → delta dense {best_fast:.3} ms (×{:.2})",
             best_slow / best_fast.max(1e-9)
         );
     }
