@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Moteur physique joueur : tables denses de pas, grimpe, âme et poudreuse (gain ×8,2)
+- **`physics/player.rs`** : les quatre classifications de pas/bruit
+  (`step_state_climbable`, `step_state_inside`, `step_state_combination`,
+  `step_state_crystal`) et `Entity.onClimbable` refaisaient `block_name` +
+  `matches!`/`ends_with` à chaque bloc traversé ou saut. Elles lisent
+  maintenant des tables denses construites une fois (`état → drapeaux 4 bits`,
+  `bloc → grimpe`), avec repli direct hors registre ; le bloc d'âme
+  (`soul_sand`/`soul_soil`) passe par `is_soul_speed_block` (table dense
+  existante) et la poudreuse par l'ID `BLOCK_POWDER_SNOW`.
+- **Tests** : `tables_denses_pas_et_grimpe_equivalentes` (tous les états ×
+  4 familles + tous les blocs, égalité stricte avec le balayage par nom) ;
+  `bench_step_dense` (500 000 itérations, 5 passes) : noms 24,538 ms → tables
+  2,998 ms (**×8,19**).
+
 ### Moteur blocs : cache dense `property()` état × propriété (gain ×1,69)
 - **`world/block/registry.rs`** : `property(state, name)` consultait à chaque
   appel le `Vec<(String, String)>` de l'état avec des comparaisons de chaînes

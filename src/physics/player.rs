@@ -548,7 +548,7 @@ impl StepTrigger {
 }
 
 /// `Entity.isStateClimbable` pour le joueur : tag `#climbable` + poudreuse.
-fn step_state_climbable(state: u16) -> bool {
+fn step_state_climbable_direct(state: u16) -> bool {
     if state == 0 {
         return false;
     }
@@ -570,7 +570,7 @@ fn step_state_climbable(state: u16) -> bool {
 }
 
 /// `BlockTags.INSIDE_STEP_SOUND_BLOCKS` (1.20.1).
-fn step_state_inside(state: u16) -> bool {
+fn step_state_inside_direct(state: u16) -> bool {
     if state == 0 {
         return false;
     }
@@ -589,7 +589,7 @@ fn step_state_inside(state: u16) -> bool {
 
 /// `BlockTags.COMBINATION_STEP_SOUND_BLOCKS` (1.20.1) : `#wool_carpets` +
 /// `moss_carpet`, `snow`, `nether_sprouts`, `warped_roots`, `crimson_roots`.
-fn step_state_combination(state: u16) -> bool {
+fn step_state_combination_direct(state: u16) -> bool {
     if state == 0 {
         return false;
     }
@@ -603,7 +603,7 @@ fn step_state_combination(state: u16) -> bool {
 }
 
 /// `BlockTags.CRYSTAL_SOUND_BLOCKS` (1.20.1).
-fn step_state_crystal(state: u16) -> bool {
+fn step_state_crystal_direct(state: u16) -> bool {
     if state == 0 {
         return false;
     }
@@ -611,6 +611,128 @@ fn step_state_crystal(state: u16) -> bool {
         crate::minecraft_data::block_name(crate::world::block::block_of_state(state)),
         "amethyst_block" | "budding_amethyst"
     )
+}
+
+/// Drapeaux de pas/climbabilité précalculés par état (`step_state_*` : 4
+/// classifications `block_name` + `matches!` par appel dans le tick de
+/// déplacement du joueur, appelées à chaque bloc traversé).
+const STEP_FLAG_CLIMBABLE: u8 = 1 << 0;
+const STEP_FLAG_INSIDE: u8 = 1 << 1;
+const STEP_FLAG_COMBINATION: u8 = 1 << 2;
+const STEP_FLAG_CRYSTAL: u8 = 1 << 3;
+
+static STEP_STATE_FLAGS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+#[inline]
+fn step_state_flags(state: u16) -> u8 {
+    if let Some(table) = STEP_STATE_FLAGS.get() {
+        if let Some(&flags) = table.get(state as usize) {
+            return flags;
+        }
+    }
+    let count = crate::world::block::state_count();
+    if count == 0 {
+        let mut flags = 0u8;
+        if step_state_climbable_direct(state) {
+            flags |= STEP_FLAG_CLIMBABLE;
+        }
+        if step_state_inside_direct(state) {
+            flags |= STEP_FLAG_INSIDE;
+        }
+        if step_state_combination_direct(state) {
+            flags |= STEP_FLAG_COMBINATION;
+        }
+        if step_state_crystal_direct(state) {
+            flags |= STEP_FLAG_CRYSTAL;
+        }
+        return flags;
+    }
+    let table = STEP_STATE_FLAGS.get_or_init(|| {
+        (0..count as u16)
+            .map(|s| {
+                let mut flags = 0u8;
+                if step_state_climbable_direct(s) {
+                    flags |= STEP_FLAG_CLIMBABLE;
+                }
+                if step_state_inside_direct(s) {
+                    flags |= STEP_FLAG_INSIDE;
+                }
+                if step_state_combination_direct(s) {
+                    flags |= STEP_FLAG_COMBINATION;
+                }
+                if step_state_crystal_direct(s) {
+                    flags |= STEP_FLAG_CRYSTAL;
+                }
+                flags
+            })
+            .collect()
+    });
+    let mut flags = 0u8;
+    if step_state_climbable_direct(state) {
+        flags |= STEP_FLAG_CLIMBABLE;
+    }
+    if step_state_inside_direct(state) {
+        flags |= STEP_FLAG_INSIDE;
+    }
+    if step_state_combination_direct(state) {
+        flags |= STEP_FLAG_COMBINATION;
+    }
+    if step_state_crystal_direct(state) {
+        flags |= STEP_FLAG_CRYSTAL;
+    }
+    flags
+}
+
+#[inline]
+fn step_state_climbable(state: u16) -> bool {
+    step_state_flags(state) & STEP_FLAG_CLIMBABLE != 0
+}
+
+#[inline]
+fn step_state_inside(state: u16) -> bool {
+    step_state_flags(state) & STEP_FLAG_INSIDE != 0
+}
+
+#[inline]
+fn step_state_combination(state: u16) -> bool {
+    step_state_flags(state) & STEP_FLAG_COMBINATION != 0
+}
+
+#[inline]
+fn step_state_crystal(state: u16) -> bool {
+    step_state_flags(state) & STEP_FLAG_CRYSTAL != 0
+}
+
+/// Table dense `bloc → bool` : `Entity.onClimbable()` (échelle, lianes,
+/// échafaudage). `on_climbable` est consulté à chaque saut du joueur ; sans
+/// table il refaisait `block_name` + `ends_with`/`contains` par appel.
+static BLOCK_CLIMBABLE: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
+
+fn block_climbable_direct(block: u16) -> bool {
+    let name = crate::minecraft_data::block_name(block);
+    name.ends_with("ladder")
+        || name.contains("vines")
+        || name == "vine"
+        || name == "scaffolding"
+}
+
+#[inline]
+fn block_climbable(block: u16) -> bool {
+    if let Some(table) = BLOCK_CLIMBABLE.get() {
+        if let Some(&v) = table.get(block as usize) {
+            return v;
+        }
+    }
+    let count = crate::minecraft_data::block_count();
+    if count == 0 {
+        return block_climbable_direct(block);
+    }
+    let table = BLOCK_CLIMBABLE.get_or_init(|| {
+        (0..count as u16)
+            .map(block_climbable_direct)
+            .collect()
+    });
+    table.get(block as usize).copied().unwrap_or_else(|| block_climbable_direct(block))
 }
 
 /// État physique du joueur
@@ -1596,15 +1718,11 @@ impl PlayerPhysics {
     /// `Entity.onClimbable()` pour le joueur : échelle, lianes, échafaudage
     /// aux pieds (même liste que `app::gameplay::update_environment`).
     fn on_climbable(&self, world: &World) -> bool {
-        let name = crate::minecraft_data::block_name(world.get_block_world(
+        block_climbable(world.get_block_world(
             self.position.x.floor() as i32,
             self.position.y.floor() as i32,
             self.position.z.floor() as i32,
-        ));
-        name.ends_with("ladder")
-            || name.contains("vines")
-            || name == "vine"
-            || name == "scaffolding"
+        ))
     }
 
     /// `Player.tryToStartFallFlying` (l.1494-1503) : hors sol, pas déjà en
@@ -1825,8 +1943,7 @@ impl PlayerPhysics {
                 self.position.y,
                 self.position.z,
             );
-            let below_name = crate::minecraft_data::block_name(below);
-            if below_name == "soul_sand" || below_name == "soul_soil" {
+            if crate::world::block::is_soul_speed_block(below) {
                 let bx = self.position.x.floor() as i32;
                 let by = (self.position.y - 0.2_f32).floor() as i32;
                 let bz = self.position.z.floor() as i32;
@@ -2037,13 +2154,11 @@ impl PlayerPhysics {
             if !in_water
                 && (blocked_x || blocked_z || input.jump)
                 && self.wear_leather_boots
-                && crate::minecraft_data::block_name(
-                    crate::world::block::block_of_state(world.get_state_world(
-                        self.position.x.floor() as i32,
-                        self.position.y.floor() as i32,
-                        self.position.z.floor() as i32,
-                    )),
-                ) == "powder_snow"
+                && crate::world::block::block_of_state(world.get_state_world(
+                    self.position.x.floor() as i32,
+                    self.position.y.floor() as i32,
+                    self.position.z.floor() as i32,
+                )) == crate::world::gen::blocks::BLOCK_POWDER_SNOW
             {
                 self.velocity.y = 0.2;
             }
@@ -4790,6 +4905,79 @@ mod tests {
         );
         assert!((intensities[0] - 0.07).abs() < 1e-4);
         assert!(p.crystal_sound_intensity >= intensities[0]);
+    }
+
+    #[test]
+    fn tables_denses_pas_et_grimpe_equivalentes() {
+        assert!(crate::minecraft_data::init());
+        let states = crate::world::block::state_count() as u16;
+        let mut counts = [0usize; 4];
+        for s in 0..states {
+            assert_eq!(step_state_climbable(s), step_state_climbable_direct(s), "état {s}");
+            assert_eq!(step_state_inside(s), step_state_inside_direct(s), "état {s}");
+            assert_eq!(step_state_combination(s), step_state_combination_direct(s), "état {s}");
+            assert_eq!(step_state_crystal(s), step_state_crystal_direct(s), "état {s}");
+            counts[0] += step_state_climbable(s) as usize;
+            counts[1] += step_state_inside(s) as usize;
+            counts[2] += step_state_combination(s) as usize;
+            counts[3] += step_state_crystal(s) as usize;
+        }
+        assert!(counts.iter().all(|&c| c > 0), "familles vides : {counts:?}");
+        let blocks = crate::minecraft_data::block_count() as u16;
+        for b in 0..blocks {
+            assert_eq!(block_climbable(b), block_climbable_direct(b), "bloc {b}");
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 2 000 000 d'appels aux quatre
+    /// classifications de pas + `block_climbable` — balayage de noms historique
+    /// vs tables denses.
+    /// `cargo test --bin minecraft_rs --profile test bench_step_dense -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_step_dense() {
+        assert!(crate::minecraft_data::init());
+        let states: Vec<u16> = (0..crate::world::block::state_count() as u16)
+            .step_by(3)
+            .collect();
+        let blocks: Vec<u16> = (0..crate::minecraft_data::block_count() as u16).collect();
+        let n = 500_000usize;
+        let mut acc_slow = 0u64;
+        let mut acc_fast = 0u64;
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        // Échauffement.
+        let _ = step_state_flags(0);
+        let _ = block_climbable(0);
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let s = states[(i * 7919) % states.len()];
+                acc_slow += (step_state_climbable_direct(s)
+                    || step_state_inside_direct(s)
+                    || step_state_combination_direct(s)
+                    || step_state_crystal_direct(s)) as u64;
+                let b = blocks[(i * 2099) % blocks.len()];
+                acc_slow += block_climbable_direct(b) as u64;
+            }
+            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let s = states[(i * 7919) % states.len()];
+                acc_fast += (step_state_climbable(s)
+                    || step_state_inside(s)
+                    || step_state_combination(s)
+                    || step_state_crystal(s)) as u64;
+                let b = blocks[(i * 2099) % blocks.len()];
+                acc_fast += block_climbable(b) as u64;
+            }
+            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(acc_slow, acc_fast);
+        println!(
+            "[STEP-DENSE] {n} itérations : noms {best_slow:.3} ms → tables {best_fast:.3} ms (×{:.2})",
+            best_slow / best_fast.max(1e-9)
+        );
     }
 
 }
