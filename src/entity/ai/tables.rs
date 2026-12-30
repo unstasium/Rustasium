@@ -177,9 +177,10 @@ const OCELOT: &[GoalSpec] = &[
     g(11, Goal::LookAtPlayer),
 ];
 
-/// Rabbit.java:93-105. `ClimbOnTopOfPowderSnowGoal` 1 est porté.
-/// Non portables : RabbitAvoidEntityGoal<Wolf/Monster> 4 (inter-entités),
-/// RaidGardenGoal 5.
+/// Rabbit.java:93-105. `ClimbOnTopOfPowderSnowGoal` 1 est porté et
+/// `RaidGardenGoal` 5 est porté par `Goal::RaidGarden` (MoveToBlockGoal
+/// 0.7/16, cultures `carrots` mûres).
+/// Non portables : RabbitAvoidEntityGoal<Wolf/Monster> 4 (inter-entités).
 const RABBIT: &[GoalSpec] = &[
     g(1, Goal::Float),
     g(1, Goal::ClimbOnTopOfPowderSnow),
@@ -187,6 +188,7 @@ const RABBIT: &[GoalSpec] = &[
     g(2, Goal::Breed),
     g(3, Goal::Tempt),
     g(4, Goal::Avoid),
+    g(5, Goal::RaidGarden),
     g(6, Goal::Wander),
     g(11, Goal::LookAtPlayer),
 ];
@@ -202,6 +204,7 @@ const RABBIT_KILLER: &[GoalSpec] = &[
     g(2, Goal::Breed),
     g(3, Goal::Tempt),
     g(4, Goal::Avoid),
+    g(5, Goal::RaidGarden),
     g(6, Goal::Wander),
     g(11, Goal::LookAtPlayer),
     g(4, Goal::MeleeAttack),

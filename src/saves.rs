@@ -2660,6 +2660,10 @@ pub struct SavedMob {
     /// spawn par le spawner, décrémenté hors commerce.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub despawn_delay: i32,
+    /// Lapin : `Rabbit.moreCarrotTicks` (NBT Java `MoreCarrotTicks`),
+    /// délai avant de vouloir à nouveau manger des carottes.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub more_carrot_ticks: i32,
     /// `WanderingTrader.wanderTarget` (NBT Java `WanderTarget`) : cible de
     /// `WanderToPositionGoal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4388,6 +4392,7 @@ impl SavedMob {
             ticks_frozen: mob.ticks_frozen,
             fall_distance: mob.fall_distance,
             despawn_delay: mob.despawn_delay,
+            more_carrot_ticks: mob.more_carrot_ticks,
             wander_target: mob.ai.wander_target,
             active_effects_nbt: {
                 let tag = mob.effects.to_nbt();
@@ -4572,6 +4577,7 @@ impl SavedMob {
             .clamp(0, crate::entity::breath::TICKS_REQUIRED_TO_FREEZE);
         mob.fall_distance = self.fall_distance.max(0.0);
         mob.despawn_delay = self.despawn_delay;
+        mob.more_carrot_ticks = self.more_carrot_ticks.max(0);
         mob.ai.wander_target = self.wander_target;
         if let Some(tag) = self
             .active_effects_nbt
@@ -9188,4 +9194,31 @@ mod tests {
         let closed_restored = closed_saved.to_mob(&mut rng).unwrap();
         assert_eq!(closed_restored.armor_defense(), (20.0, 0.0));
     }
+    /// Lapin : `MoreCarrotTicks` (délai avant de vouloir des carottes) est
+    /// conservé dans `SavedMob` (JSON natif), avec défaut 0 pour les anciens
+    /// fichiers.
+    #[test]
+    fn lapin_more_carrot_ticks_roundtrip_natif() {
+        let mut rng = 41u32;
+        let mut rabbit = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Rabbit,
+            cgmath::Vector3::new(2.0, 64.0, 3.0),
+            &mut rng,
+        );
+        rabbit.more_carrot_ticks = 40;
+        let saved = SavedMob::from_mob(&rabbit);
+        assert_eq!(saved.more_carrot_ticks, 40);
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: SavedMob = serde_json::from_str(&json).unwrap();
+        let restored = parsed.to_mob(&mut rng).expect("lapin relu");
+        assert_eq!(restored.more_carrot_ticks, 40);
+        let legacy: SavedMob = serde_json::from_str(&{
+            let mut value: serde_json::Value = serde_json::to_value(&saved).unwrap();
+            value.as_object_mut().unwrap().remove("more_carrot_ticks");
+            value.to_string()
+        })
+        .unwrap();
+        assert_eq!(legacy.more_carrot_ticks, 0);
+    }
+
 }

@@ -5252,6 +5252,20 @@ pub struct Mob {
     /// `RemoveBlockGoal.ticksSinceReachedGoal` : nombre de ticks passés à
     /// l'arrivée sur l'œuf (saut, sons tous les 6 ticks, destruction à 60).
     pub remove_turtle_egg_ticks: i32,
+    /// `Rabbit.RaidGardenGoal` (`MoveToBlockGoal` 0.7 / portée 16 / verticale
+    /// 1, `Rabbit.java:515-580`) : recherche, cible et compte à rebours.
+    pub raid_garden: MoveToBlockState,
+    /// `Rabbit.RaidGardenGoal.canRaid` : cible carotte mûre acquise.
+    pub raid_garden_can_raid: bool,
+    /// `Rabbit.RaidGardenGoal.wantsToRaid` : `moreCarrotTicks <= 0` au
+    /// moment de la recherche.
+    pub raid_garden_wants_to_raid: bool,
+    /// Cible du `LookControl.setLookAt(blockPos.above, 10, maxHeadXRot)` posée
+    /// par `RaidGardenGoal.tick` (lue par `update_head`).
+    pub raid_garden_look: Option<Vector3<f32>>,
+    /// `Rabbit.moreCarrotTicks` (NBT `MoreCarrotTicks`) : délai avant de
+    /// vouloir à nouveau des carottes (`Rabbit.customServerAiStep`).
+    pub more_carrot_ticks: i32,
 }
 
 /// Origine d'une demande d'écrasement d'œufs de tortue par un mob
@@ -8402,6 +8416,11 @@ impl Mob {
             pending_turtle_egg_breaks: Vec::new(),
             remove_turtle_egg: MoveToBlockState::default(),
             remove_turtle_egg_ticks: 0,
+            raid_garden: MoveToBlockState::default(),
+            raid_garden_can_raid: false,
+            raid_garden_wants_to_raid: false,
+            raid_garden_look: None,
+            more_carrot_ticks: 0,
         };
         mob.ai.target_rng = seed.wrapping_mul(0x9E37_79B9).max(1);
         // `Shulker` naît fermé (`DATA_PEEK_ID = 0`) : le modificateur d'armure
@@ -25886,6 +25905,12 @@ impl Mob {
     /// décide du saut (délai après atterrissage : 10 ticks ici, la vitesse
     /// de navigation Vanilla n'étant pas exposée par le sélecteur moteur).
     fn tick_rabbit_hop_control(&mut self, in_water: bool) {
+        // `Rabbit.customServerAiStep` (Rabbit.java:177-182) :
+        // `if (moreCarrotTicks > 0) { moreCarrotTicks -= random.nextInt(3); ... }`.
+        if self.more_carrot_ticks > 0 {
+            let r = crate::entity::rand_int(&mut self.rng, 3) as i32;
+            self.more_carrot_ticks = (self.more_carrot_ticks - r).max(0);
+        }
         if !self.on_ground || in_water {
             if !self.on_ground {
                 if let Some(st) = self.rabbit_anim.as_mut() {
@@ -26825,6 +26850,195 @@ impl Mob {
             }
         }
         self.strider = Some(st);
+    }
+
+    /// `Rabbit.RaidGardenGoal.isValidTarget` (`Rabbit.java:569-580`) : bloc
+    /// `farmland`, lapin voulant plus de nourriture (`moreCarrotTicks <= 0`)
+    /// et cible pas encore acquise (`!canRaid`), surmonté d'une culture
+    /// `carrots` à l'âge maximal (`age=7`). Pose `canRaid = true`.
+    ///
+    /// Écart fidèle au bytecode 1.20.1 : comme `canRaid` est vrai après le
+    /// premier succès, `MoveToBlockGoal.canContinueToUse` réévalue
+    /// `isValidTarget` qui retourne alors `false` et arrête le but au tick
+    /// suivant s'il n'est pas déjà à portée ; seule une carotte déjà atteinte
+    /// est mangée (même comportement que la source décompilée).
+    fn raid_garden_valid(&mut self, world: &World, bp: [i32; 3]) -> bool {
+        let base = world.get_state_world(bp[0], bp[1], bp[2]);
+        let base_block = crate::world::block::block_of_state(base);
+        if crate::minecraft_data::block_name(base_block) == "farmland"
+            && self.raid_garden_wants_to_raid
+            && !self.raid_garden_can_raid
+        {
+            let above = world.get_state_world(bp[0], bp[1] + 1, bp[2]);
+            let above_block = crate::world::block::block_of_state(above);
+            if crate::minecraft_data::block_name(above_block) == "carrots"
+                && crate::world::block::property(above, "age") == Some("7")
+            {
+                self.raid_garden_can_raid = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `MoveToBlockGoal.findNearestBlock` pour `RaidGardenGoal` : portée 16,
+    /// verticale 1 (`verticalSearchStart = 0`), ordre exact des boucles
+    /// (`k`, `l`, `dx`, `dz`) et restriction du mob.
+    fn raid_garden_find(&mut self, world: &World) -> Option<[i32; 3]> {
+        let origin = [
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        ];
+        for k in Self::move_to_block_alt_sequence(0, 1) {
+            for l in 0..16 {
+                for dx in Self::move_to_block_alt_sequence(0, l) {
+                    let dz_start = if dx < l && dx > -l { l } else { 0 };
+                    for dz in Self::move_to_block_alt_sequence(dz_start, l) {
+                        let bp = [origin[0] + dx, origin[1] + k - 1, origin[2] + dz];
+                        if self.is_within_restriction(bp) && self.raid_garden_valid(world, bp) {
+                            return Some(bp);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// `Rabbit.RaidGardenGoal.canUse` : au début d'un cycle
+    /// (`nextStartTick <= 0`), exige `mobGriefing`, remet `canRaid = false` et
+    /// `wantsToRaid = moreCarrotTicks <= 0` ; puis `MoveToBlockGoal.canUse`
+    /// (décompte, délai `reducedTickDelay(200 + rand(200))`, recherche).
+    fn raid_garden_can_use(&mut self, world: &World) -> bool {
+        if self.raid_garden.next_start_tick <= 0 {
+            if !self.mob_griefing {
+                return false;
+            }
+            self.raid_garden_can_raid = false;
+            self.raid_garden_wants_to_raid = self.more_carrot_ticks <= 0;
+        }
+        if self.raid_garden.next_start_tick > 0 {
+            self.raid_garden.next_start_tick -= 1;
+            return false;
+        }
+        let delay = 200 + crate::entity::rand_int(&mut self.rng, 200) as i32;
+        self.raid_garden.next_start_tick = ai::reduced_tick_delay(delay);
+        if let Some(bp) = self.raid_garden_find(world) {
+            self.raid_garden.block_pos = Some(bp);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `Rabbit.RaidGardenGoal.canContinueToUse` : `canRaid` puis
+    /// `MoveToBlockGoal.canContinueToUse` (`tryTicks` borné et
+    /// `isValidTarget` sur la cible courante).
+    fn raid_garden_can_continue(&mut self, world: &World) -> bool {
+        if !self.raid_garden_can_raid {
+            return false;
+        }
+        let mbs = &self.raid_garden;
+        if !(mbs.try_ticks >= -mbs.max_stay_ticks && mbs.try_ticks <= 1200) {
+            return false;
+        }
+        let Some(bp) = mbs.block_pos else {
+            return false;
+        };
+        self.raid_garden_valid(world, bp)
+    }
+
+    /// `MoveToBlockGoal.start` : navigation vers `blockPos.above()` à
+    /// `speedModifier = 0.7`, remise à zéro de `tryTicks`, tirage de
+    /// `maxStayTicks = rand(rand(1200) + 1200) + 1200`.
+    fn raid_garden_start(&mut self, world: &mut World) {
+        if let Some(bp) = self.raid_garden.block_pos {
+            let target = Vector3::new(
+                bp[0] as f32 + 0.5,
+                bp[1] as f32 + 1.0,
+                bp[2] as f32 + 0.5,
+            );
+            let speed = self.movement_speed() * 0.7;
+            if !self.follow_target(world, target, speed) {
+                self.steer_directly(target, speed);
+            }
+        }
+        self.raid_garden.try_ticks = 0;
+        let inner = crate::entity::rand_int(&mut self.rng, 1200) as i32;
+        self.raid_garden.max_stay_ticks =
+            crate::entity::rand_int(&mut self.rng, (inner + 1200) as u32) as i32 + 1200;
+    }
+
+    /// `Rabbit.RaidGardenGoal.tick` : `MoveToBlockGoal.tick` (cible
+    /// `blockPos.above()`, distance acceptée 1.0 stricte, recalcul toutes les
+    /// 40 déplacements), regard vers la carotte, et à l'arrivée : carotte à
+    /// l'âge 0 retirée (air ; le `destroyBlock` Vanilla qui suit est un no-op
+    /// car le bloc est déjà de l'air), sinon âge −1 + `levelEvent(2001)`
+    /// (`MobParticleKind::BlockBreak` de l'ancien état), `moreCarrotTicks=40`,
+    /// `canRaid=false`, `nextStartTick=10`.
+    fn raid_garden_tick(&mut self, world: &mut World) {
+        let Some(bp) = self.raid_garden.block_pos else {
+            return;
+        };
+        let target = Vector3::new(
+            bp[0] as f32 + 0.5,
+            bp[1] as f32 + 1.0,
+            bp[2] as f32 + 0.5,
+        );
+        // `BlockPos.closerToCenterThan(mob.position(), 1.0)` : distance² < 1.
+        let reached = (self.position - target).magnitude2() < 1.0;
+        if !reached {
+            self.raid_garden.reached_target = false;
+            self.raid_garden.try_ticks += 1;
+            if self.raid_garden.try_ticks % 40 == 0 {
+                let speed = self.movement_speed() * 0.7;
+                if !self.follow_target(world, target, speed) {
+                    self.steer_directly(target, speed);
+                }
+            }
+        } else {
+            self.raid_garden.reached_target = true;
+            self.raid_garden.try_ticks -= 1;
+        }
+        // `LookControl.setLookAt(blockPos.above(), 10, maxHeadXRot)`.
+        self.raid_garden_look = Some(target);
+        if !reached {
+            return;
+        }
+        let cp = [bp[0], bp[1] + 1, bp[2]];
+        let state = world.get_state_world(cp[0], cp[1], cp[2]);
+        let block = crate::world::block::block_of_state(state);
+        if self.raid_garden_can_raid
+            && crate::minecraft_data::block_name(block) == "carrots"
+        {
+            let age = crate::world::block::property(state, "age")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0);
+            if age == 0 {
+                let air = crate::world::block::default_state(crate::world::chunk::BLOCK_AIR);
+                world.set_state_world(cp[0], cp[1], cp[2], air);
+            } else {
+                if let Some(new_state) =
+                    crate::world::block::state_with_over(state, &[("age", &(age - 1).to_string())])
+                {
+                    world.set_state_world(cp[0], cp[1], cp[2], new_state);
+                }
+                self.pending_particles.push(MobParticle {
+                    kind: MobParticleKind::BlockBreak,
+                    position: Vector3::new(
+                        cp[0] as f32 + 0.5,
+                        cp[1] as f32 + 0.5,
+                        cp[2] as f32 + 0.5,
+                    ),
+                    color: state as u32,
+                    velocity: Vector3::new(0.0, 0.0, 0.0),
+                });
+            }
+            self.more_carrot_ticks = 40;
+        }
+        self.raid_garden_can_raid = false;
+        self.raid_garden.next_start_tick = 10;
     }
 
     /// `RemoveBlockGoal.isValidTarget` pour `ZombieAttackTurtleEggGoal` :
@@ -29512,6 +29726,7 @@ impl Mob {
             Goal::FoxPerchAndSearch => self.fox_perch_can_use(view),
             Goal::FoxSearchForItems => self.fox_search_items_can_use(),
             Goal::RemoveTurtleEgg => self.remove_turtle_egg_can_use(world),
+            Goal::RaidGarden => self.raid_garden_can_use(world),
         }
     }
 
@@ -30096,6 +30311,7 @@ impl Mob {
             // retombe sur `canUse()` (tirage rejoué au cleanup, Goal.java:9-11).
             Goal::FoxSearchForItems => self.fox_search_items_can_use(),
             Goal::RemoveTurtleEgg => self.remove_turtle_egg_can_continue(world),
+            Goal::RaidGarden => self.raid_garden_can_continue(world),
         }
     }
 
@@ -30414,6 +30630,7 @@ impl Mob {
             }
             Goal::StriderGoToLava => self.strider_move_to_block_start(),
             Goal::RemoveTurtleEgg => self.remove_turtle_egg_start(world),
+            Goal::RaidGarden => self.raid_garden_start(world),
             // `SilverfishMergeWithStoneGoal.start` (l. 154-169) : si
             // `doMerge`, remplace le bloc hôte visé par son état infesté,
             // `spawnAnim()` (particule cliente hors périmètre) et `discard()`;
@@ -30905,6 +31122,13 @@ impl Mob {
                 self.fall_distance = 1.0;
                 self.ai.nav.stop();
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
+            Goal::RaidGarden => {
+                // `MoveToBlockGoal` n'override pas `stop` (Goal.stop vide) ;
+                // le moteur arrête la navigation et efface le regard visé.
+                self.ai.nav.stop();
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                self.raid_garden_look = None;
             }
             Goal::FoxFaceplant => {
                 // `Fox.FaceplantGoal.stop` : `setFaceplanted(false)`.
@@ -31621,6 +31845,10 @@ impl Mob {
             Goal::RemoveTurtleEgg => {
                 // `ZombieAttackTurtleEggGoal.acceptedDistance()` = 1.14.
                 self.remove_turtle_egg_tick(world, 1.14);
+                None
+            }
+            Goal::RaidGarden => {
+                self.raid_garden_tick(world);
                 None
             }
             Goal::SilverfishWakeFriends => {
@@ -34500,6 +34728,14 @@ impl Mob {
         {
             // `FollowMobGoal.tick` : `lookControl.setLookAt(followingMob, 10,
             // maxHeadXRot)`.
+            let eye = self.eye_position();
+            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+        } else if let Some(target_eye) = self
+            .raid_garden_look
+            .filter(|_| self.ai.goal_is_active(Goal::RaidGarden))
+        {
+            // `Rabbit.RaidGardenGoal.tick` :
+            // `getLookControl().setLookAt(blockPos.above(), 10, maxHeadXRot)`.
             let eye = self.eye_position();
             (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
         } else if let Some(target_eye) = self
@@ -46867,6 +47103,94 @@ mod brain_v3_tests {
             new.as_secs_f64() * 1000.0 / iters as f64,
             old.as_secs_f64() / new.as_secs_f64().max(1e-9),
         );
+    }
+
+    /// `Rabbit.RaidGardenGoal` : cible = `farmland` surmonté de `carrots`
+    /// `age=7`, `mobGriefing` requis, quirk fidèle 1.20.1 (canContinue faux
+    /// après acquisition), consommation à portée (âge −1 + particule
+    /// `levelEvent 2001`, âge 0 → air sans butin), `moreCarrotTicks = 40`,
+    /// `nextStartTick = 10`, et décrément de `moreCarrotTicks`.
+    #[test]
+    fn lapin_raid_garden_mange_les_carottes() {
+        data();
+        let farmland = crate::minecraft_data::id_by_name("farmland").expect("farmland");
+        let carrots = crate::minecraft_data::id_by_name("carrots").expect("carrots");
+        let mut world = flat_world();
+        world.set_block_world(8, 300, 8, crate::world::block::default_state(farmland));
+        let max_carrot =
+            crate::world::block::state_with(carrots, &[("age", "7")]).expect("carrots age 7");
+        world.set_block_world(8, 301, 8, max_carrot);
+
+        let mut rabbit = spawn(MobKind::Rabbit, 8.5, 301.0, 8.5);
+        assert!(crate::entity::ai::goals_for(MobKind::Rabbit)
+            .iter()
+            .any(|s| s.goal == Goal::RaidGarden));
+        rabbit.more_carrot_ticks = 0;
+        rabbit.raid_garden.next_start_tick = 0;
+        assert!(rabbit.raid_garden_can_use(&world));
+        assert!(rabbit.raid_garden_can_raid);
+        assert!(rabbit.raid_garden_wants_to_raid);
+        assert_eq!(rabbit.raid_garden.block_pos, Some([8, 300, 8]));
+        assert!(rabbit.raid_garden.next_start_tick > 0);
+        // Quirk 1.20.1 : `isValidTarget` exige `!canRaid`, donc le cleanup
+        // `canContinueToUse` suivant retourne faux.
+        assert!(!rabbit.raid_garden_can_continue(&world));
+
+        // Tick à portée : la carotte perd un âge, `moreCarrotTicks = 40`,
+        // `nextStartTick = 10`, particule `BlockBreak` de l'ancien état.
+        rabbit.raid_garden_can_raid = true;
+        rabbit.raid_garden_tick(&mut world);
+        assert_eq!(
+            crate::world::block::property(world.get_state_world(8, 301, 8), "age"),
+            Some("6")
+        );
+        assert_eq!(rabbit.more_carrot_ticks, 40);
+        assert_eq!(rabbit.raid_garden.next_start_tick, 10);
+        assert!(!rabbit.raid_garden_can_raid);
+        assert_eq!(rabbit.pending_particles.len(), 1);
+        assert_eq!(rabbit.pending_particles[0].kind, MobParticleKind::BlockBreak);
+        assert_eq!(rabbit.pending_particles[0].color as u16, max_carrot);
+
+        // Âge 0 : le bloc devient de l'air (le `destroyBlock` qui suit est un
+        // no-op Vanilla car le bloc est déjà de l'air), pas de particule.
+        let zero = crate::world::block::state_with(carrots, &[("age", "0")]).expect("age 0");
+        world.set_block_world(8, 301, 8, zero);
+        rabbit.pending_particles.clear();
+        rabbit.more_carrot_ticks = 0;
+        rabbit.raid_garden.block_pos = Some([8, 300, 8]);
+        rabbit.raid_garden_can_raid = true;
+        rabbit.raid_garden_tick(&mut world);
+        assert_eq!(
+            crate::world::block::block_of_state(world.get_state_world(8, 301, 8)),
+            crate::world::chunk::BLOCK_AIR
+        );
+        assert_eq!(rabbit.more_carrot_ticks, 40);
+        assert!(rabbit.pending_particles.is_empty());
+
+        // Culture non mûre : aucune cible.
+        world.set_block_world(8, 301, 8, zero);
+        rabbit.more_carrot_ticks = 0;
+        rabbit.raid_garden.next_start_tick = 0;
+        rabbit.raid_garden.block_pos = None;
+        assert!(!rabbit.raid_garden_can_use(&world));
+        assert!(!rabbit.raid_garden_can_raid);
+        assert!(rabbit.raid_garden.block_pos.is_none());
+
+        // `mobGriefing` faux : refus avant tout décompte / tirage.
+        world.set_block_world(8, 301, 8, max_carrot);
+        rabbit.mob_griefing = false;
+        rabbit.raid_garden.next_start_tick = 0;
+        assert!(!rabbit.raid_garden_can_use(&world));
+        assert_eq!(rabbit.raid_garden.next_start_tick, 0);
+        rabbit.mob_griefing = true;
+
+        // Décrément de `moreCarrotTicks` (`random.nextInt(3)` par tick).
+        rabbit.more_carrot_ticks = 40;
+        for _ in 0..200 {
+            rabbit.tick_rabbit_hop_control(true);
+        }
+        assert_eq!(rabbit.more_carrot_ticks, 0);
+        let _ = (max_carrot, zero);
     }
 
     /// `Zombie.ZombieAttackTurtleEggGoal` (`RemoveBlockGoal`) : sous

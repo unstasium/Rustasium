@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Gameplay/IA : lapin — `RaidGardenGoal`, `moreCarrotTicks` et persistance
+- **`entity/ai/mod.rs` + `entity/ai/tables.rs`** : nouveau but `Goal::RaidGarden`
+  (`Rabbit.RaidGardenGoal`, `MoveToBlockGoal` 0.7 / portée 16 / verticale 1,
+  drapeaux MOVE|JUMP, `requiresUpdateEveryTick`), ajouté en priorité 5 aux
+  tables `RABBIT` et `RABBIT_KILLER`.
+- **`entity/mob.rs`** : port fidèle de `RaidGardenGoal` : recherche d'une
+  parcelle `farmland` surmontée de `carrots` `age=7` dans l'ordre exact des
+  boucles `MoveToBlockGoal.findNearestBlock` (restriction du mob comprise),
+  `mobGriefing` exigé au début de chaque cycle, `nextStartTick =
+  reducedTickDelay(200 + rand(200))`, `maxStayTicks = rand(rand(1200) + 1200)
+  + 1200`, regard `LookControl.setLookAt(blockPos.above(), 10)`. À portée
+  (`closerToCenterThan` 1.0 stricte) : âge −1 + `levelEvent(2001)`
+  (`MobParticleKind::BlockBreak` de l'ancien état) ou bloc retiré à l'âge 0,
+  `moreCarrotTicks = 40`, `canRaid = false`, `nextStartTick = 10`.
+  `Rabbit.customServerAiStep` décrémente `moreCarrotTicks` de `rand(3)` par
+  tick (clampé à 0). Écart fidèle au bytecode 1.20.1 documenté :
+  `isValidTarget` exige `!canRaid`, donc `canContinueToUse` retourne faux au
+  tick suivant si le lapin n'était pas déjà à portée.
+- **`entity/mob.rs` (champs)** : `raid_garden`, `raid_garden_can_raid`,
+  `raid_garden_wants_to_raid`, `raid_garden_look`, `more_carrot_ticks`.
+- **Persistance** : `more_carrot_ticks` dans `SavedMob` (`entities.json`,
+  défaut 0) et dans le NBT Java du lapin (`MoreCarrotTicks`, lecture
+  `apply_variant_nbt`, écriture `mob_entity_nbt`).
+- **Tests** : `lapin_raid_garden_mange_les_carottes` (cible max-age,
+  quirk canContinue, consommation âge 7→6 + particule, âge 0 → air, culture
+  non mûre, `mobGriefing=false`, décrément), `variantes_numeriques_et_templates`
+  (aller-retour `MoreCarrotTicks`), `lapin_more_carrot_ticks_roundtrip_natif`
+  (JSON natif + ancien fichier sans champ), et 37 tests `entity::ai::`,
+  10 tests `lapin` restent verts.
+
 ### Moteur POI : `sectionsToVillage` borné par l'index de chunks (gain ×11,3)
 - **`world/poi.rs`** : `PoiManager::min_village_section_distance` porte le
   calcul de `Level.sectionsToVillage` (distance de Manhattan en sections au POI

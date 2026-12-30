@@ -2517,6 +2517,10 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
                 v.rabbit = rabbit_by_id(id);
                 mob.rabbit_refresh_variant_goals();
             }
+            // `Rabbit.readAdditionalSaveData` : `MoreCarrotTicks`.
+            if let Some(ticks) = raw.get("MoreCarrotTicks").and_then(nbt_int) {
+                mob.more_carrot_ticks = ticks.max(0);
+            }
         }
         MobKind::Dolphin => {
             // `Dolphin.addAdditionalSaveData` : `TreasurePosX/Y/Z`, `GotFish`,
@@ -2838,6 +2842,9 @@ fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
             if fill_defaults || v.rabbit.is_some() {
                 let id = rabbit_id(v.rabbit.unwrap_or_default());
                 nbt.set("RabbitType", Tag::Int(id));
+            }
+            if fill_defaults || mob.more_carrot_ticks != 0 {
+                nbt.set("MoreCarrotTicks", Tag::Int(mob.more_carrot_ticks));
             }
         }
         MobKind::Dolphin => {
@@ -6346,10 +6353,15 @@ mod tests {
         assert_eq!(out.get("Variant").and_then(Tag::as_i32), Some(packed));
 
         let mut rabbit = mob_of(MobKind::Rabbit);
-        apply_variant_nbt(&compound(&[("RabbitType", Tag::Int(99))]), &mut rabbit);
+        apply_variant_nbt(
+            &compound(&[("RabbitType", Tag::Int(99)), ("MoreCarrotTicks", Tag::Int(40))]),
+            &mut rabbit,
+        );
         assert_eq!(rabbit.variants.rabbit, Some(RabbitVariant::Killer));
+        assert_eq!(rabbit.more_carrot_ticks, 40);
         let out = mob_entity_nbt(None, [1, 2, 3, 4], &rabbit);
         assert_eq!(out.get("RabbitType").and_then(Tag::as_i32), Some(99));
+        assert_eq!(out.get("MoreCarrotTicks").and_then(Tag::as_i32), Some(40));
 
         let mut fox = mob_of(MobKind::Fox);
         apply_variant_nbt(

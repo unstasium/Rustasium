@@ -658,6 +658,18 @@ pub enum Goal {
     /// `entity.turtle.egg_break` (0,7) et les particules ITEM/POOF.
     /// Drapeaux MOVE|JUMP, `requiresUpdateEveryTick` (MoveToBlockGoal).
     RemoveTurtleEgg,
+    /// Vanilla `Rabbit.RaidGardenGoal` (`Rabbit.java:515-580`, sous-classe de
+    /// `MoveToBlockGoal` 0.7, portée 16, verticale 1, vitesse 0.7) : sous
+    /// `mobGriefing`, un lapin qui veut plus de carottes
+    /// (`moreCarrotTicks <= 0`) cherche une parcelle de `farmland` surmontée
+    /// d'une culture `carrots` mûre (`age=7`), s'y rend, puis mange la
+    /// carotte (âge −1 avec `levelEvent 2001`, ou retrait + butin à l'âge 0)
+    /// et pose `moreCarrotTicks = 40`. Drapeaux MOVE|JUMP,
+    /// `requiresUpdateEveryTick`. Écart fidèle au bytecode 1.20.1 documenté
+    /// dans `mob.rs` : `isValidTarget` efface la cible dès `canRaid=true`,
+    /// donc le but s'arrête au tick suivant s'il n'est pas déjà à portée
+    /// (comportement exact de la source décompilée).
+    RaidGarden,
 }
 
 /// Drapeaux de contrôle, interruptibilité et `requiresUpdateEveryTick` de
@@ -753,7 +765,9 @@ impl GoalMeta for Goal {
             Goal::FoxPerchAndSearch => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::FoxSearchForItems => GoalFlags::MOVE,
             // `MoveToBlockGoal` constructeur : MOVE|JUMP.
-            Goal::RemoveTurtleEgg => GoalFlags::MOVE | GoalFlags::JUMP,
+            Goal::RemoveTurtleEgg | Goal::RaidGarden => {
+                GoalFlags::MOVE | GoalFlags::JUMP
+            }
         }
     }
 
@@ -790,6 +804,7 @@ impl GoalMeta for Goal {
                 // `MoveToBlockGoal.requiresUpdateEveryTick()` = true.
                 | Goal::FoxEatBerries
                 | Goal::RemoveTurtleEgg
+                | Goal::RaidGarden
         )
     }
 }
@@ -2523,6 +2538,7 @@ mod tests {
             (Goal::RaiderCelebration, GoalFlags::MOVE, false),
             (Goal::Beg, GoalFlags::LOOK, false),
             (Goal::RemoveTurtleEgg, GoalFlags::MOVE | GoalFlags::JUMP, true),
+            (Goal::RaidGarden, GoalFlags::MOVE | GoalFlags::JUMP, true),
         ];
         for (goal, flags, every_tick) in cases {
             assert_eq!(goal.flags(), *flags, "flags de {goal:?}");
@@ -2608,6 +2624,10 @@ mod tests {
         );
         assert_eq!(Goal::RemoveTurtleEgg.flags(), GoalFlags::MOVE | GoalFlags::JUMP);
         assert!(Goal::RemoveTurtleEgg.requires_update_every_tick());
+        // Rabbit.java:93-105 : RaidGardenGoal 5 (MoveToBlockGoal 0.7/16).
+        assert!(priorities(MobKind::Rabbit).contains(&(5, Goal::RaidGarden)));
+        assert_eq!(Goal::RaidGarden.flags(), GoalFlags::MOVE | GoalFlags::JUMP);
+        assert!(Goal::RaidGarden.requires_update_every_tick());
         // Fox.java:176 : FoxStrollThroughVillageGoal 9.
         assert!(priorities(MobKind::Fox).contains(&(9, Goal::StrollThroughVillage)));
         // Creeper.java:58-71 : SwellGoal priorité 2, MeleeAttackGoal priorité 4.
