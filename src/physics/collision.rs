@@ -1197,6 +1197,102 @@ impl PendingEntityPush {
     }
 }
 
+/// `BlockBehaviour.BlockStateBase.isSuffocating` (1.20.1), utilisé par
+/// `Entity.isInWall` : défaut `blocksMotion() && isCollisionShapeFullBlock()`
+/// (forme de collision exactement `[0,0,0,1,1,1]`), avec les surcharges
+/// explicites de `Blocks.java` (`Blocks::never` pour feuilles, verre, verre
+/// teinté, racines de palétuvier, piston en mouvement ; `Blocks::always` pour
+/// farmland, dirt_path, mud, soul_sand ; piston/base non étendu et boîtes de
+/// shulker fermées).
+///
+/// `isViewBlocking` et `isSuffocating` partagent les mêmes surcharges dans
+/// `Blocks.java` ; la neige `LAYERS >= 8` est un cube plein de collision
+/// (donc `isSuffocating` vrai) comme `isViewBlocking`.
+pub fn is_suffocating(state: u16) -> bool {
+    let block = crate::world::block::block_of_state(state);
+    let name = crate::minecraft_data::block_name(block);
+    match name {
+        // `Blocks::never` / `blocksMotion()` faux (`COBWEB`, `BAMBOO_SAPLING`).
+        "mangrove_roots" | "glass" | "moving_piston" | "tinted_glass" | "cobweb"
+        | "bamboo_sapling" => false,
+        // `leaves()` / `stainedGlass()` : toutes les feuilles et verres teintés.
+        _ if name.ends_with("_leaves") || name.ends_with("_glass") => false,
+        // `Blocks::always`.
+        "farmland" | "dirt_path" | "mud" | "soul_sand" => true,
+        // `pistonBase` : `!EXTENDED`.
+        "piston" | "sticky_piston" => {
+            crate::world::block::property(state, "extended") != Some("true")
+        }
+        // Fluides (`noCollission`, forme vide) : jamais suffoquants.
+        _ if block == crate::world::chunk::BLOCK_WATER
+            || crate::world::block::fire::is_lava(block) =>
+        {
+            false
+        }
+        // Défaut : `blocksMotion() && isCollisionShapeFullBlock()`. La forme
+        // de collision est lue par état (neige : `layers >= 8` cube plein).
+        _ => {
+            let boxes = crate::physics::collision::block_collision_boxes_for_state(state);
+            boxes.len() == 1 && boxes[0] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        }
+    }
+}
+
+/// `Entity.isInWall` (l.1805-1817) : sans `noPhysics`, boîte de
+/// `0,8 × largeur` sur `1e-6` de haut centrée sur les yeux ; vraie si un état
+/// non-air `isSuffocating` a une forme de collision qui intersecte cette
+/// boîte (`BlockPos.betweenClosedStream(AABB)` floor inclusif).
+///
+/// `LivingEntity.isInWall` (l.3181) ajoute `!isSleeping()` : la vérification
+/// du sommeil/spectateur reste à l'appelant.
+pub fn is_in_wall_eye(
+    world: &crate::world::world::World,
+    eye: cgmath::Point3<f32>,
+    width: f32,
+) -> bool {
+    let half = width * 0.8 / 2.0;
+    let aabb = crate::physics::collision::Aabb {
+        min: cgmath::Point3::new(eye.x - half, eye.y - 0.5e-6, eye.z - half),
+        max: cgmath::Point3::new(eye.x + half, eye.y + 0.5e-6, eye.z + half),
+    };
+    let x0 = aabb.min.x.floor() as i32;
+    let y0 = aabb.min.y.floor() as i32;
+    let z0 = aabb.min.z.floor() as i32;
+    let x1 = aabb.max.x.floor() as i32;
+    let y1 = aabb.max.y.floor() as i32;
+    let z1 = aabb.max.z.floor() as i32;
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let state = world.get_state_world(x, y, z);
+                if crate::world::block::is_air_state(state) || !is_suffocating(state) {
+                    continue;
+                }
+                for b in crate::physics::collision::block_collision_boxes_for_state_at(
+                    world, x, y, z,
+                ) {
+                    let min_x = x as f32 + b[0];
+                    let min_y = y as f32 + b[1];
+                    let min_z = z as f32 + b[2];
+                    let max_x = x as f32 + b[3];
+                    let max_y = y as f32 + b[4];
+                    let max_z = z as f32 + b[5];
+                    if aabb.min.x < max_x
+                        && aabb.max.x > min_x
+                        && aabb.min.y < max_y
+                        && aabb.max.y > min_y
+                        && aabb.min.z < max_z
+                        && aabb.max.z > min_z
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

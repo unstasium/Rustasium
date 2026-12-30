@@ -70,9 +70,11 @@
 // sont portés par `LivingEntity.onChangedBlock` pour **Frost Walker**
 // (`apply_frost_walker`) et **Soul Speed** (modificateur transitoire
 // `soul_speed_boost` et `getBlockSpeedFactor` à 1,0 sur les blocs d'âmes) ;
-// **Depth Strider** et **Respiration** ne sont pas appliqués aux mobs (leur
-// déplacement aquatique ne lit pas `getWaterSlowDown` et les mobs n'ont pas
-// de réserve d'air générique, seuls Axolotl/Dauphin en portent une) ;
+// **Depth Strider** n'est pas appliqué aux mobs (leur déplacement aquatique
+// simplifié ne lit pas `getWaterSlowDown`) ; l'air, la noyade générique
+// (`Mob::air_supply`, 300/6000 axolotl/4800 dauphin), l'asphyxie hors de
+// l'eau des `WaterAnimal` et **Respiration** (casque) sont portés par
+// `Mob::tick_air_supply` ;
 // `Mob::entity_id` (pas de compteur global
 // d'IDs, 0 par défaut) ; `update_control_flags` ne connaît que le cavalier de
 // Ravager (pas de passager `Mob`/bateau générique) ; `Float` applique le
@@ -2007,8 +2009,6 @@ pub struct AxolotlState {
     pub tempted: bool,
     /// Dernier `isInWaterOrBubble` connu (le `hurt` n'a pas le monde).
     pub in_water_last: bool,
-    /// `Axolotl.airSupply` (base 6000, −1/tick hors eau/pluie, −2 PV à 0).
-    pub air_supply: i32,
     /// Activité courante : 0 IDLE, 1 FIGHT, 2 PLAY_DEAD.
     pub activity: u8,
     /// `TryFindWater` : prochain tick de recherche autorisé (cooldown 40).
@@ -2028,7 +2028,6 @@ impl Default for AxolotlState {
             tempt_cooldown: 0,
             tempted: false,
             in_water_last: false,
-            air_supply: 6000,
             activity: 0,
             try_find_water_next: 0,
         }
@@ -4408,7 +4407,8 @@ pub const DOLPHIN_TREASURE_CLOSE: f64 = 12.0;
 pub const DOLPHIN_TREASURE_ARRIVE: f64 = 4.0;
 
 /// État serveur du dauphin (`Dolphin.java`, 1.20.1) : `DATA_MOISTNESS_LEVEL`,
-/// `DATA_GOT_FISH`, `DATA_TREASURE_POS`, apnée `airSupply`, objectifs
+/// `DATA_GOT_FISH`, `DATA_TREASURE_POS`, objectifs (l'apnée `airSupply` vit
+/// dans `Mob::air_supply`, max 4800) :
 /// `DolphinJumpGoal`/`DolphinSwimToTreasureGoal`/`DolphinSwimWithPlayerGoal`,
 /// `PlayWithItemsGoal` (cooldown, item visé, relâchement) et `FollowBoatGoal`
 /// (contexte bateau du joueur local préparé par l'app).
@@ -4446,8 +4446,6 @@ pub struct DolphinState {
     pub got_fish: bool,
     /// `DATA_TREASURE_POS` (structure `#dolphin_located` la plus proche).
     pub treasure_pos: [i32; 3],
-    /// `airSupply` (4800 : décroît dans l'eau, remis à plein hors de l'eau).
-    pub air_supply: i32,
     /// `DolphinSwimToTreasureGoal.stuck` et suivi de l'objectif actif.
     pub treasure_active: bool,
     pub treasure_stuck: bool,
@@ -4482,7 +4480,6 @@ impl DolphinState {
             moistness_level: DOLPHIN_TOTAL_MOISTNESS,
             got_fish: false,
             treasure_pos: [0, 0, 0],
-            air_supply: DOLPHIN_TOTAL_AIR_SUPPLY,
             treasure_active: false,
             treasure_stuck: false,
             swim_with_player: false,
@@ -4740,6 +4737,14 @@ pub struct Mob {
     /// (`LivingEntity.aiStep`). Le ralentissement `−0,05 × percentFrozen` est
     /// appliqué à `MOVEMENT_SPEED` par [`Mob::movement_speed`].
     pub ticks_frozen: i32,
+    /// `Entity.DATA_AIR_SUPPLY_ID` (`getAirSupply`/`setAirSupply`, NBT `Air`).
+    /// Défaut `getMaxAirSupply()` : 300, 6000 pour l'axolotl
+    /// (`Axolotl.java:176-178`), 4800 pour le dauphin (`Dolphin.java:180-182`).
+    /// Décrémenté quand les yeux sont dans l'eau (hors créatures aquatiques et
+    /// mort-vivants, avec garde Respiration), +4/tick hors de l'eau (le
+    /// dauphin revient d'un coup au maximum), noyade à `-20` (remis à 0,
+    /// 2 dégâts `drown`, `LivingEntity.baseTick` l.354-378).
+    pub air_supply: i32,
     /// Modificateur de vitesse transitoire du gel
     /// (`LivingEntity.tryAddFrost` : `-0,05 × percentFrozen` en `ADDITION`
     /// sur `MOVEMENT_SPEED`), recalculé à chaque `aiStep` par
@@ -8195,6 +8200,7 @@ impl Mob {
             death_loot_dropped: false,
             fire_ticks: 0,
             ticks_frozen: 0,
+            air_supply: kind.max_air_supply(),
             frost_speed_modifier: 0.0,
             last_block_pos: None,
             soul_speed_boost: 0.0,
@@ -12021,6 +12027,104 @@ impl Mob {
         }
     }
 
+    /// Air, apnée et noyade (`LivingEntity.baseTick` l.354-378 ;
+    /// `WaterAnimal.baseTick`/`handleAirSupply` WaterAnimal.java:43-60 ;
+    /// `Axolotl.handleAirSupply` Axolotl.java:158-169 ;
+    /// `Dolphin.canBreatheUnderwater`/`increaseAirSupply`/`tick`
+    /// Dolphin.java:89-94,180-185,225-232).
+    ///
+    /// Écarts documentés : la colonne de bulles aux yeux est testée sur l'état
+    /// du bloc (comme le reste du moteur) ; `isInWaterRainOrBubble` de
+    /// l'axolotl utilise le drapeau `world_raining` + `in_water` (pieds ou
+    /// mi-hauteur) ; la baisse d'air pour respiration ne consomme le PRNG du
+    /// mob que quand un casque enchanté Respiration est porté (Vanilla :
+    /// `this.random.nextInt(i + 1)`).
+    fn tick_air_supply(&mut self, world: &World, in_water: bool) {
+        // `LivingEntity.baseTick` (l.342-343) : `isInWall()` (boîte des yeux
+        // `0,8 × largeur` × `isSuffocating`) → `hurt(inWall, 1.0F)` chaque
+        // tick ; la cadence d'un coup / 10 ticks vient de l'invulnérabilité.
+        // `Entity.isInWall` exempte `noPhysics` : le Vex, qui a `noPhysics`
+        // vrai pendant `super.tick()` (Vex.java:78-81), ne suffoque pas.
+        if self.kind != MobKind::Vex {
+            let eye = self.eye_position();
+            if crate::physics::collision::is_in_wall_eye(
+                world,
+                cgmath::Point3::new(eye.x, eye.y, eye.z),
+                self.width(),
+            ) {
+                self.hurt_kind(1.0, DamageKind::Water);
+            }
+        }
+
+        let air_before = self.air_supply;
+        let max_air = self.kind.max_air_supply();
+        let ex = self.position.x.floor() as i32;
+        let ez = self.position.z.floor() as i32;
+        let eye_y = self.position.y + self.height() * 0.85;
+        let eye_state = world.get_state_world(ex, eye_y.floor() as i32, ez);
+        let bubble_at_eye =
+            crate::world::block::bubble_column::is_bubble_column_state(eye_state);
+        let eye_in_water = !bubble_at_eye && state_is_water(eye_state);
+        let water_breathing = self.has_effect("minecraft:water_breathing")
+            || self.has_effect("minecraft:conduit_power");
+
+        // `LivingEntity.baseTick` : baisse / remontée de l'air.
+        if eye_in_water {
+            if !self.kind.can_breathe_underwater() && !water_breathing {
+                let respiration = self
+                    .equipment
+                    .head
+                    .meta
+                    .as_ref()
+                    .map_or(0, |meta| meta.level("respiration"));
+                if respiration <= 0
+                    || rand_int(&mut self.rng, (respiration + 1) as u32) == 0
+                {
+                    self.air_supply -= 1;
+                }
+                if self.air_supply == -20 {
+                    self.air_supply = 0;
+                    self.hurt_kind(2.0, DamageKind::Water);
+                }
+            }
+        } else if self.air_supply < max_air {
+            if self.kind == MobKind::Dolphin {
+                // `Dolphin.increaseAirSupply` → `getMaxAirSupply()`.
+                self.air_supply = max_air;
+            } else {
+                self.air_supply = (self.air_supply + 4).min(max_air);
+            }
+        }
+
+        // Surcharges `handleAirSupply` (calculées sur l'air d'avant `super`).
+        if self.kind == MobKind::Axolotl {
+            if self.is_alive() && !(in_water || self.world_raining) {
+                self.air_supply = air_before - 1;
+                if self.air_supply == -20 {
+                    self.air_supply = 0;
+                    self.hurt_kind(AXOLOTL_DRY_OUT_DAMAGE, DamageKind::Generic);
+                }
+            } else {
+                self.air_supply = AXOLOTL_MAX_AIR_SUPPLY;
+            }
+        } else if self.kind.is_water_animal() {
+            // `WaterAnimal.handleAirSupply` : hors de l'eau, -1/tick puis
+            // 2 dégâts `drown` à -20 ; dans l'eau, air remis à 300.
+            if self.is_alive() && !in_water {
+                self.air_supply = air_before - 1;
+                if self.air_supply == -20 {
+                    self.air_supply = 0;
+                    self.hurt_kind(2.0, DamageKind::Water);
+                }
+            } else {
+                self.air_supply = 300;
+            }
+        } else if self.kind == MobKind::Dolphin && self.no_ai {
+            // `Dolphin.tick` : `if (isNoAi()) setAirSupply(getMaxAirSupply())`.
+            self.air_supply = DOLPHIN_TOTAL_AIR_SUPPLY;
+        }
+    }
+
     /// Variante de [`Mob::tick_ctx`] avec un snapshot d'entités du tick
     /// (`EntityView`, construit par `app::mobs::update_mobs`) : le
     /// `targetSelector` y lit les autres mobs et le joueur. Sans snapshot
@@ -12109,6 +12213,13 @@ impl Mob {
         // `/item`, distributeur) bénéficient donc des mêmes enchantements que
         // le joueur.
         self.on_changed_block(world);
+        // `LivingEntity.baseTick` (l.354-378) : air/noyade (yeux dans l'eau,
+        // Respiration, Water Breathing/Conduit Power) et surcharges
+        // `WaterAnimal.handleAirSupply` / `Axolotl.handleAirSupply` /
+        // `Dolphin.increaseAirSupply`. Le test `in_water` (pieds/mi-hauteur)
+        // sert aussi plus bas à l'IA et à la physique.
+        let in_water = self.in_water(world);
+        self.tick_air_supply(world, in_water);
         // `Monster.aiStep` → `updateNoActionTime` + `Mob.serverAiStep` :
         // compteur de désépawn (avant la physique/les buts ce tick).
         self.tick_no_action_time(world, view);
@@ -12174,7 +12285,6 @@ impl Mob {
         // `LivingEntity.aiStep` (LivingEntity.java:2579-2581) : un mob
         // `isSensitiveToWater` subit 1 dégât d'eau par tick. Enderman :
         // goutte/eau ; Strider : `isInWaterRainOrBubble` (eau ou pluie).
-        let in_water = self.in_water(world);
         self.in_water_flag = in_water;
         self.guardian_client_tick(in_water);
         if self.kind == MobKind::Enderman && in_water {
@@ -15847,16 +15957,6 @@ impl Mob {
             return None;
         };
         st.in_water_last = in_water;
-        // `Axolotl.handleAirSupply` (Axolotl.java:158-169).
-        if self.is_alive() && !(in_water || self.world_raining) {
-            st.air_supply -= 1;
-            if st.air_supply == -20 {
-                st.air_supply = 0;
-                self.hurt_kind(AXOLOTL_DRY_OUT_DAMAGE, DamageKind::Generic);
-            }
-        } else {
-            st.air_supply = AXOLOTL_MAX_AIR_SUPPLY;
-        }
         if st.hunting_cooldown > 0 {
             st.hunting_cooldown -= 1;
         }
@@ -25998,7 +26098,7 @@ impl Mob {
     /// une poche d'air dans `x ±1`, `y .. y+8`, `z ±1` (repli `y + 8`) et s'y
     /// dirige à la vitesse 1,0. Retourne vrai si l'objectif a agi ce tick.
     fn dolphin_breath_air(&mut self, world: &World) -> bool {
-        let air = self.dolphin.as_ref().map_or(DOLPHIN_TOTAL_AIR_SUPPLY, |d| d.air_supply);
+        let air = self.air_supply;
         if air >= 140 {
             return false;
         }
@@ -26096,22 +26196,16 @@ impl Mob {
             return;
         };
         st.pending_player_grace = false;
-        // `LivingEntity.baseTick` : `decreaseAirSupply` (yeux dans l'eau) /
-        // `increaseAirSupply` (Dolphin → 4800). `handleAirSupply` est vide
-        // pour le dauphin (pas de noyade), seule la jauge sert à BreathAir.
-        if in_water {
-            st.air_supply = (st.air_supply - 1).max(0);
-        } else {
-            st.air_supply = DOLPHIN_TOTAL_AIR_SUPPLY;
-        }
+        // L'apnée du dauphin (baseTick/increaseAirSupply, noyade à -20) est
+        // avancée par `Mob::tick_air_supply` avant ce tick ; la jauge
+        // `air_supply` sert aussi à BreathAirGoal / au trésor.
         if self.no_ai {
-            st.air_supply = DOLPHIN_TOTAL_AIR_SUPPLY;
             self.dolphin = Some(st);
             return;
         }
 
         // Priorité 0 : BreathAirGoal (sous 140) puis TryFindWaterGoal.
-        if st.air_supply < 140 {
+        if self.air_supply < 140 {
             self.dolphin = Some(st);
             let _ = self.dolphin_breath_air(world);
             return;
@@ -26119,7 +26213,7 @@ impl Mob {
         let breath_or_water = self.dolphin_try_find_water(world, in_water);
 
         // Priorité 1 : DolphinSwimToTreasureGoal.
-        if !st.treasure_active && st.got_fish && st.air_supply >= 100 {
+        if !st.treasure_active && st.got_fish && self.air_supply >= 100 {
             st.treasure_active = true;
             st.treasure_stuck = false;
             self.ai.nav.stop();
@@ -26140,7 +26234,7 @@ impl Mob {
             let dist = (dx * dx + dy * dy + dz * dz).sqrt();
             let continue_goal = dist >= DOLPHIN_TREASURE_ARRIVE
                 && !st.treasure_stuck
-                && st.air_supply >= 100;
+                && self.air_supply >= 100;
             if !continue_goal {
                 // `stop` : `setGotFish(false)` si arrivé ou bloqué.
                 if dist < DOLPHIN_TREASURE_ARRIVE || st.treasure_stuck {
@@ -26297,7 +26391,7 @@ impl Mob {
         // Priorité 5 : DolphinJumpGoal (MOVE|JUMP, non interruptible).
         let jump_blocked = st.treasure_active
             || st.swim_with_player
-            || st.air_supply < 140
+            || self.air_supply < 140
             || breath_or_water;
         if st.jumping {
             let vy = self.velocity.y;
@@ -46601,10 +46695,7 @@ mod brain_v3_tests {
             dolphin.dolphin.as_ref().unwrap().moistness_level,
             DOLPHIN_TOTAL_MOISTNESS
         );
-        assert_eq!(
-            dolphin.dolphin.as_ref().unwrap().air_supply,
-            DOLPHIN_TOTAL_AIR_SUPPLY
-        );
+        assert_eq!(dolphin.air_supply, DOLPHIN_TOTAL_AIR_SUPPLY);
         // Hors eau : −1 humidité ; au sol → impulsion +0,5 et décollement.
         dolphin.dolphin.as_mut().unwrap().moistness_level = 5;
         dolphin.on_ground = true;
@@ -50493,6 +50584,173 @@ mod brain_v3_tests {
         mob.tick(&mut world, None);
         assert_eq!(mob.soul_speed_boost, 0.0);
         assert!((mob.movement_speed() - base).abs() < 1e-5);
+    }
+
+    /// `LivingEntity.baseTick` air/noyade des mobs : un terrestre perd 1
+    /// d'air par tick les yeux dans l'eau, noie à -20 (2 dégâts), les
+    /// mort-vivants ne se noient pas et Respiration garde l'air la plupart
+    /// des ticks (`decreaseAirSupply`).
+    #[test]
+    fn air_supply_noyade_terrestre_respiration_et_mort_vivant() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = flat_world();
+        for x in 6..=12 {
+            for z in 6..=12 {
+                for y in 300..=304 {
+                    world.set_block_world(x, y, z, BLOCK_WATER);
+                }
+            }
+        }
+        // Porc terrestre dans l'eau : -1/tick, pas de dégâts avant -20.
+        let mut pig = spawn(MobKind::Pig, 8.5, 300.0, 8.5);
+        let max_hp = pig.health;
+        assert_eq!(pig.air_supply, 300);
+        pig.tick_air_supply(&world, true);
+        assert_eq!(pig.air_supply, 299);
+        assert_eq!(pig.health, max_hp);
+        // À -19, le tick suivant atteint -20 : remise à 0 et 2 dégâts `drown`.
+        pig.air_supply = -19;
+        pig.tick_air_supply(&world, true);
+        assert_eq!(pig.air_supply, 0);
+        assert!((pig.health - (max_hp - 2.0)).abs() < 1e-5, "{}", pig.health);
+        // Hors de l'eau : remontée +4 bornée à 300.
+        pig.position = Vector3::new(20.5, 300.0, 20.5);
+        pig.air_supply = 100;
+        pig.tick_air_supply(&world, false);
+        assert_eq!(pig.air_supply, 104);
+        pig.air_supply = 299;
+        pig.tick_air_supply(&world, false);
+        assert_eq!(pig.air_supply, 300);
+
+        // Mort-vivant (`canBreatheUnderwater` via MobType.UNDEAD) : aucune baisse.
+        let mut zombie = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
+        zombie.air_supply = 50;
+        zombie.tick_air_supply(&world, true);
+        assert_eq!(zombie.air_supply, 50);
+        assert_eq!(zombie.health, zombie.max_health());
+
+        // Respiration III : ~1 baisse sur 4 ticks seulement.
+        let mut diver = spawn(MobKind::Pig, 8.5, 300.0, 8.5);
+        diver.rng = 0x2468_ACE1;
+        diver.equipment.head.stack =
+            ItemStack::new_item(crate::minecraft_data::item_id_u16("leather_helmet").unwrap(), 1);
+        let mut meta = crate::minecraft_data::ItemMeta::default();
+        assert!(meta.add("respiration", 3));
+        diver.equipment.head.meta = Some(meta);
+        for _ in 0..200 {
+            diver.tick_air_supply(&world, true);
+        }
+        assert!(
+            diver.air_supply > 220 && diver.air_supply < 290,
+            "Respiration III doit préserver l'air : {}",
+            diver.air_supply
+        );
+    }
+
+    /// `WaterAnimal.handleAirSupply` (poissons/calmars/têtards s'asphyxient
+    /// hors de l'eau), `Axolotl.handleAirSupply` (dry out 6000) et dauphin
+    /// (canBreatheUnderwater false : noyade à -20, remplissage instantané
+    /// hors de l'eau à 4800).
+    #[test]
+    fn air_supply_aquatiques_axolotl_et_dauphin() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let dry = flat_world();
+        let mut wet = flat_world();
+        for x in 6..=12 {
+            for z in 6..=12 {
+                for y in 300..=304 {
+                    wet.set_block_world(x, y, z, BLOCK_WATER);
+                }
+            }
+        }
+        // Poisson hors de l'eau : -1/tick puis 2 dégâts `drown` à -20.
+        let mut cod = spawn(MobKind::Cod, 8.5, 300.0, 8.5);
+        let max_hp = cod.health;
+        cod.air_supply = -19;
+        cod.tick_air_supply(&dry, false);
+        assert_eq!(cod.air_supply, 0);
+        assert!((cod.health - (max_hp - 2.0)).abs() < 1e-5);
+        // Dans l'eau : remis à 300 sans dégât.
+        let mut salmon = spawn(MobKind::Salmon, 8.5, 300.0, 8.5);
+        salmon.air_supply = 17;
+        salmon.tick_air_supply(&wet, true);
+        assert_eq!(salmon.air_supply, 300);
+        assert_eq!(salmon.health, salmon.max_health());
+
+        // Axolotl : 6000, dry-out hors eau/pluie (2 dégâts `dry_out`).
+        let mut axo = spawn(MobKind::Axolotl, 8.5, 300.0, 8.5);
+        assert_eq!(axo.air_supply, AXOLOTL_MAX_AIR_SUPPLY);
+        axo.air_supply = -19;
+        axo.world_raining = false;
+        axo.tick_air_supply(&dry, false);
+        assert_eq!(axo.air_supply, 0);
+        assert!(
+            (axo.health - (axo.max_health() - AXOLOTL_DRY_OUT_DAMAGE)).abs() < 1e-5,
+            "{}",
+            axo.health
+        );
+        axo.tick_air_supply(&wet, true);
+        assert_eq!(axo.air_supply, AXOLOTL_MAX_AIR_SUPPLY);
+
+        // Dauphin : 4800 ; les yeux dans l'eau le font baisser et noyer.
+        let mut dolphin = spawn(MobKind::Dolphin, 8.5, 300.0, 8.5);
+        assert_eq!(dolphin.air_supply, DOLPHIN_TOTAL_AIR_SUPPLY);
+        dolphin.tick_air_supply(&wet, true);
+        assert_eq!(dolphin.air_supply, DOLPHIN_TOTAL_AIR_SUPPLY - 1);
+        // Hors de l'eau, `Dolphin.increaseAirSupply` rend le maximum d'un coup.
+        dolphin.tick_air_supply(&dry, false);
+        assert_eq!(dolphin.air_supply, DOLPHIN_TOTAL_AIR_SUPPLY);
+        dolphin.air_supply = -19;
+        let max_hp = dolphin.health;
+        dolphin.tick_air_supply(&wet, true);
+        assert_eq!(dolphin.air_supply, 0);
+        assert!((dolphin.health - (max_hp - 2.0)).abs() < 1e-5);
+    }
+
+    /// `LivingEntity.baseTick` (`isInWall` → 1,0 dégât `in_wall`) : un mob
+    /// dont les yeux sont dans un bloc suffocant perd des PV (cadence de
+    /// l'invulnérabilité de 20 ticks), le verre/les feuilles ne suffoquent
+    /// pas et le Vex (`noPhysics`) est exempté.
+    #[test]
+    fn etouffement_des_mobs_dans_un_mur_et_exception_vex() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let glass = crate::minecraft_data::id_by_name("glass").unwrap();
+        let leaves = crate::minecraft_data::id_by_name("oak_leaves").unwrap();
+        let mut world = flat_world();
+        // Yeux de la vache (hauteur 1,4 → 1,19) dans la pierre à y=301.
+        world.set_block_world(16, 301, 16, stone);
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        let max_hp = cow.health;
+        cow.tick_air_supply(&world, false);
+        assert!(
+            (cow.health - (max_hp - 1.0)).abs() < 1e-5,
+            "suffocation : {}",
+            cow.health
+        );
+        // Deuxième tick immédiat : fenêtre d'invulnérabilité (20 ticks > 10),
+        // dégâts bruts égaux → ignorés.
+        cow.tick_air_supply(&world, false);
+        assert!((cow.health - (max_hp - 1.0)).abs() < 1e-5);
+        cow.invulnerable_time = 0;
+        cow.tick_air_supply(&world, false);
+        assert!((cow.health - (max_hp - 2.0)).abs() < 1e-5);
+
+        // Verre et feuilles : `isSuffocating` faux (`Blocks::never`/`leaves`).
+        for block in [glass, leaves] {
+            world.set_block_world(20, 301, 20, block);
+            let mut safe = spawn(MobKind::Cow, 20.5, 300.0, 20.5);
+            let hp = safe.health;
+            safe.tick_air_supply(&world, false);
+            assert_eq!(safe.health, hp, "bloc non suffocant");
+        }
+
+        // Vex : `noPhysics` vrai pendant super.tick() → aucune suffocation.
+        world.set_block_world(24, 301, 24, stone);
+        let mut vex = spawn(MobKind::Vex, 24.5, 300.0, 24.5);
+        let hp = vex.health;
+        vex.tick_air_supply(&world, false);
+        assert_eq!(vex.health, hp, "Vex exempté de isInWall");
     }
 
 }

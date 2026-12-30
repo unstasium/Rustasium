@@ -1,5 +1,50 @@
 ## [Unreleased]
 
+### Gameplay/entités : apnée, noyade, asphyxie aquatique et étouffement des mobs
+- **`entity/registry.rs`** : `MobKind::can_breathe_underwater`,
+  `MobKind::max_air_supply` (300 ; 6000 axolotl ; 4800 dauphin) et
+  `MobKind::is_water_animal` portent `LivingEntity.canBreatheUnderwater`
+  (`MobType.UNDEAD` + surcharges `WaterAnimal`/`Guardian`/`Axolotl`/`Turtle`/
+  `Frog` ; `Dolphin` reste à `false`), `Entity.getMaxAirSupply` et la
+  distinction `WaterAnimal` (`WaterAnimal.java:43-60`, `handleAirSupply`
+  asphyxiant hors de l'eau).
+- **`entity/mob.rs`** : nouveau champ `Mob.air_supply` (`Air` NBT, max par
+  espèce) et `Mob::tick_air_supply` appelé dans `Mob::tick_ctx` :
+  - `LivingEntity.baseTick` l.354-378 : yeux dans l'eau (hors colonne de
+    bulles) → `-1/tick` sauf créatures aquatiques/mort-vivants, garde
+    **Respiration** du casque (`randInt(niveau + 1) == 0`), noyade à `-20`
+    (air remis à 0, 2 dégâts `drown`, `DamageKind::Water` = `BYPASSES_ARMOR`)
+    ; hors de l'eau `+4/tick` borné au max ;
+  - surcharges `WaterAnimal.handleAirSupply` (poissons, calmars, têtards :
+    `-1/tick` hors de l'eau puis 2 dégâts `drown` à `-20`, air 300 dans
+    l'eau), `Axolotl.handleAirSupply` (dry-out 6000 existant centralisé),
+    `Dolphin.canBreatheUnderwater = false`/`increaseAirSupply → 4800`/`noAI`
+    (le dauphin se noie désormais comme Vanilla ; `DolphinState.air_supply`
+    et `AxolotlState.air_supply` fusionnés dans `Mob.air_supply`) ;
+  - **étouffement** `LivingEntity.baseTick` l.342-343 : `isInWall()` →
+    1,0 dégât `in_wall` (`DamageKind::Water`, cadence par l'invulnérabilité
+    de 20 ticks), Vex exempté (`noPhysics`).
+- **`physics/collision.rs` + `app/gameplay.rs`** : `is_suffocating` et
+  `is_in_wall_eye` déplacés dans le cœur physique (`physics::collision`,
+  réexportés par `app::gameplay`) pour être partagés par le joueur et les
+  mobs.
+- **Persistance** : `Air` (Short) lu/écrit dans le NBT Java
+  (`apply_entity_base_nbt`/`mob_entity_nbt`) et `air_supply` (optionnel,
+  défaut max de l'espèce pour les anciens fichiers) dans `SavedMob`.
+- **Tests** : `air_supply_et_apnee_par_espece`,
+  `air_supply_noyade_terrestre_respiration_et_mort_vivant`,
+  `air_supply_aquatiques_axolotl_et_dauphin`,
+  `etouffement_des_mobs_dans_un_mur_et_exception_vex` (+ mise à jour du test
+  dauphin), `air_supply_java_import_export`, aller-retour `Air` dans
+  `saved_mob_persistance_etendue`, et tests existants
+  `etouffement_in_wall_1_degat_toutes_les_10_ticks`/`strider_suffocation_*`
+  verts.
+- **Écarts restants** : `Depth Strider` des bottes des mobs n'est pas lu par
+  la physique aquatique simplifiée ; `isEyeInFluid` approxime l'état du bloc
+  aux yeux (pas la hauteur fine du fluide) ; les particules de bulles de
+  noyade ne sont pas émises côté moteur ; l'axolotl utilise `world_raining`
+  + eau aux pieds/mi-hauteur pour `isInWaterRainOrBubble`.
+
 ### Moteur données : table dense id d'item → nom (gain ×5,65)
 - **`minecraft_data/load.rs` + `access.rs`** : `item_name_by_id` faisait un
   hachage `HashMap<u32, String>` à chaque appel (équipement, main, rendu des

@@ -2331,6 +2331,11 @@ pub fn apply_entity_base_nbt(raw: &Tag, mob: &mut Mob) {
         .and_then(nbt_int)
         .unwrap_or(0)
         .clamp(0, crate::entity::breath::TICKS_REQUIRED_TO_FREEZE);
+    // `Entity.readAdditionalSaveData` (`Entity.java:1676-1678`) :
+    // `setAirSupply(tag.getShort("Air"))` (absent → max de l'espèce).
+    if let Some(air) = raw.get("Air").and_then(nbt_int) {
+        mob.air_supply = air.clamp(i16::MIN as i32, i16::MAX as i32);
+    }
     // `LivingEntity.readAdditionalSaveData` : `Attributes` (liste de
     // compounds `Name`/`Base`/`Modifiers`, filtrés sur les attributs fournis
     // par l'espèce comme `AttributeMap.load`/`getInstance`).
@@ -3146,6 +3151,11 @@ pub fn mob_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], mob: &Mob) -> Tag {
     nbt.set("OnGround", Tag::Byte(mob.on_ground as i8));
     // `Entity.addAdditionalSaveData` (`Entity.java:1586`).
     nbt.set("FallDistance", Tag::Float(mob.fall_distance));
+    // `Entity.saveWithoutId` (`Entity.java:1588`) : `Air` en Short.
+    nbt.set(
+        "Air",
+        Tag::Short(mob.air_supply.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+    );
     // `Entity.saveWithoutId` (`Entity.java:1613-1617`) : `TicksFrozen` écrit
     // seulement s'il est strictement positif.
     if mob.ticks_frozen > 0 {
@@ -8592,6 +8602,31 @@ mod tests {
         let mut back = mob_of(MobKind::Cow);
         apply_variant_nbt(&thawed, &mut back);
         assert_eq!(back.ticks_frozen, 0);
+    }
+
+    /// `Entity.Air` (Short) : lu à l'import, écrit en Short à l'export ; les
+    /// maxima d'espèce (300, 6000 axolotl, 4800 dauphin) servent de défaut.
+    #[test]
+    fn air_supply_java_import_export() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        assert_eq!(mob_of(MobKind::Cow).air_supply, 300);
+        assert_eq!(mob_of(MobKind::Axolotl).air_supply, 6000);
+        assert_eq!(mob_of(MobKind::Dolphin).air_supply, 4800);
+        let mut cow = mob_of(MobKind::Cow);
+        apply_variant_nbt(&compound(&[("Air", Tag::Short(123))]), &mut cow);
+        assert_eq!(cow.air_supply, 123);
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &cow);
+        assert_eq!(out.get("Air"), Some(&Tag::Short(123)));
+        cow.air_supply = -12;
+        let out = mob_entity_nbt(Some(&out), [1, 2, 3, 4], &cow);
+        assert_eq!(out.get("Air"), Some(&Tag::Short(-12)));
+        let mut back = mob_of(MobKind::Cow);
+        apply_variant_nbt(&out, &mut back);
+        assert_eq!(back.air_supply, -12);
+        // NBT sans clé Air : maximum de l'espèce conservé.
+        let mut dolphin = mob_of(MobKind::Dolphin);
+        apply_variant_nbt(&compound(&[]), &mut dolphin);
+        assert_eq!(dolphin.air_supply, 4800);
     }
     /// Shulker NBT Java : `AttachFace`/`Peek`/`Color` (byte 16 = incolore)
     /// relus à l'import et réécrits à l'export, armure couverte synchronisée.

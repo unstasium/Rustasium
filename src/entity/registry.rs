@@ -1553,6 +1553,79 @@ impl MobKind {
                 | MobKind::Wolf
         )
     }
+
+    /// `LivingEntity.canBreatheUnderwater()` (1.20.1) : `getMobType() ==
+    /// UNDEAD` par défaut, surchargé à `true` par `WaterAnimal` (poissons,
+    /// calmars, têtards…), `Guardian`/`ElderGuardian`, `Axolotl`, `Turtle`
+    /// et `Frog` ; `Dolphin` étend `WaterAnimal` mais renvoie `false`
+    /// (`Dolphin.canBreatheUnderwater`, Dolphin.java:89 — le dauphin peut se
+    /// noyer et `increaseAirSupply` le remplit d'un coup hors de l'eau).
+    ///
+    /// Sources : `LivingEntity.java:315-317`, `WaterAnimal.java:23-25`,
+    /// `Guardian.java:102-104`, `Axolotl.java:196-198`,
+    /// `Turtle.java:199-201`, `Frog.java:150-152`, `Dolphin.java:89-91`,
+    /// `getMobType()` de `Zombie`, `AbstractSkeleton`, `Phantom`, `Zoglin`,
+    /// `WitherBoss`, `SkeletonHorse`, `ZombieHorse`.
+    pub fn can_breathe_underwater(self) -> bool {
+        matches!(
+            self,
+            // `MobType.UNDEAD`.
+            MobKind::Zombie
+                | MobKind::Husk
+                | MobKind::Drowned
+                | MobKind::ZombieVillager
+                | MobKind::ZombifiedPiglin
+                | MobKind::Skeleton
+                | MobKind::Stray
+                | MobKind::WitherSkeleton
+                | MobKind::SkeletonHorse
+                | MobKind::ZombieHorse
+                | MobKind::Phantom
+                | MobKind::Zoglin
+                | MobKind::Wither
+                // Surcharges `canBreatheUnderwater() → true`.
+                | MobKind::Axolotl
+                | MobKind::Cod
+                | MobKind::ElderGuardian
+                | MobKind::Frog
+                | MobKind::GlowSquid
+                | MobKind::Guardian
+                | MobKind::Pufferfish
+                | MobKind::Salmon
+                | MobKind::Squid
+                | MobKind::Tadpole
+                | MobKind::TropicalFish
+                | MobKind::Turtle
+        )
+    }
+
+    /// `Entity.getMaxAirSupply()` (Entity.java:2222, défaut 300) avec les
+    /// surcharges `Axolotl` (6000, Axolotl.java:176-178) et `Dolphin` (4800,
+    /// Dolphin.java:180-182).
+    pub fn max_air_supply(self) -> i32 {
+        match self {
+            MobKind::Axolotl => 6000,
+            MobKind::Dolphin => 4800,
+            _ => 300,
+        }
+    }
+
+    /// `WaterAnimal` (poissons, calmars, têtards) : `baseTick` appelé depuis
+    /// `WaterAnimal.baseTick` suivi de `handleAirSupply`, qui asphyxie hors
+    /// de l'eau (`WaterAnimal.java:43-60`). `Dolphin` étend `WaterAnimal`
+    /// mais surcharge `handleAirSupply` en no-op (`Dolphin.java:93-94`).
+    pub fn is_water_animal(self) -> bool {
+        matches!(
+            self,
+            MobKind::Cod
+                | MobKind::GlowSquid
+                | MobKind::Pufferfish
+                | MobKind::Salmon
+                | MobKind::Squid
+                | MobKind::Tadpole
+                | MobKind::TropicalFish
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1816,6 +1889,91 @@ mod tests {
         assert!(!is_armor_stand("minecraft:zombie"));
         assert!(MobKind::from_name(ARMOR_STAND_ID).is_none());
         assert_eq!((ARMOR_STAND_WIDTH, ARMOR_STAND_HEIGHT), (0.5, 1.975));
+    }
+
+    /// `LivingEntity.canBreatheUnderwater`, `getMaxAirSupply` et
+    /// `WaterAnimal` : valeurs Vanilla 1.20.1 par espèce.
+    #[test]
+    fn air_supply_et_apnee_par_espece() {
+        for kind in MobKind::ALL {
+            let expected_max = match kind {
+                MobKind::Axolotl => 6000,
+                MobKind::Dolphin => 4800,
+                _ => 300,
+            };
+            assert_eq!(kind.max_air_supply(), expected_max, "{kind:?}");
+        }
+        // Mort-vivants (`MobType.UNDEAD`) : pas de noyade.
+        for kind in [
+            MobKind::Zombie,
+            MobKind::Husk,
+            MobKind::Drowned,
+            MobKind::ZombieVillager,
+            MobKind::ZombifiedPiglin,
+            MobKind::Skeleton,
+            MobKind::Stray,
+            MobKind::WitherSkeleton,
+            MobKind::SkeletonHorse,
+            MobKind::ZombieHorse,
+            MobKind::Phantom,
+            MobKind::Zoglin,
+            MobKind::Wither,
+        ] {
+            assert!(kind.can_breathe_underwater(), "mort-vivant {kind:?}");
+        }
+        // Créatures aquatiques et surcharges `true`.
+        for kind in [
+            MobKind::Axolotl,
+            MobKind::Cod,
+            MobKind::ElderGuardian,
+            MobKind::Frog,
+            MobKind::GlowSquid,
+            MobKind::Guardian,
+            MobKind::Pufferfish,
+            MobKind::Salmon,
+            MobKind::Squid,
+            MobKind::Tadpole,
+            MobKind::TropicalFish,
+            MobKind::Turtle,
+        ] {
+            assert!(kind.can_breathe_underwater(), "{kind:?}");
+        }
+        // Dauphin : étend WaterAnimal mais `canBreatheUnderwater = false`.
+        assert!(!MobKind::Dolphin.can_breathe_underwater());
+        assert!(!MobKind::Dolphin.is_water_animal());
+        // Terrestres : apnée normale.
+        for kind in [
+            MobKind::Cow,
+            MobKind::Pig,
+            MobKind::Sheep,
+            MobKind::Villager,
+            MobKind::IronGolem,
+            MobKind::Blaze,
+            MobKind::Enderman,
+        ] {
+            assert!(!kind.can_breathe_underwater(), "{kind:?}");
+        }
+        // `WaterAnimal` : poissons, calmars, têtard (asphyxie hors de l'eau).
+        for kind in [
+            MobKind::Cod,
+            MobKind::GlowSquid,
+            MobKind::Pufferfish,
+            MobKind::Salmon,
+            MobKind::Squid,
+            MobKind::Tadpole,
+            MobKind::TropicalFish,
+        ] {
+            assert!(kind.is_water_animal(), "{kind:?}");
+        }
+        for kind in [
+            MobKind::Dolphin,
+            MobKind::Axolotl,
+            MobKind::Turtle,
+            MobKind::Guardian,
+            MobKind::Frog,
+        ] {
+            assert!(!kind.is_water_animal(), "{kind:?}");
+        }
     }
 
     #[test]
