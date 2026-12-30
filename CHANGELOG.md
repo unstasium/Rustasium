@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur rendu/particules : filtre dense des blocs animables (`animate_tick`)
+- **`render/particles_ambient.rs`** : nouvelle table dense
+  `bloc → animateTick potentiel ?` (`MAY_ANIMATE_TABLE`, un octet par bloc)
+  construite une fois depuis `block_may_animate_slow` : le balayage
+  `ClientLevel.animateTick` (1 334 positions aléatoires par tick) testait
+  jusqu'ici chaque position non-air via `block_name` + plusieurs parcours de
+  chaîne (`_leaves`, blocs tombants/suspects, capteurs sculk, bougies) puis la
+  longue table `match name`. Le filtre est géométriquement exhaustif
+  (familles + tous les noms traités) et rejette air/pierre/terre/planches/eau
+  en une lecture indexée. Équivalence table/calcul direct vérifiée sur tout le
+  registre (`table_dense_des_blocs_animes`) ; `bench_animate_tick_blocs_ordinaires`
+  (`#[ignore]`, 1 000 000 d'appels sur pierre/terre/planches/eau) :
+  25,137 ms → 3,139 ms (**×8,01**). Les 29 tests `particles_ambient` restent
+  verts.
+
+
 ### Moteur rendu/météo et éclairs : heightmap par sections vides et tables denses
 - **`world/chunk.rs`** : nouvelle `Chunk::highest_state_y_where(x, z, pred)` qui
   parcourt les sections 16³ de haut en bas en sautant celles entièrement vides

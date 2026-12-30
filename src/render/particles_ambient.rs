@@ -257,6 +257,92 @@ fn do_animate_tick(
     animate_tick(world, particles, rng, state, (x, y, z), sounds);
 }
 
+/// Un bloc a-t-il vocation à exécuter `Block.animateTick`/`Fluid.animateTick`
+/// dans ce module ? Calcul direct (construit la table dense ci-dessous).
+///
+/// La liste couvre géométriquement tous les blocs traités par
+/// [`animate_tick`] : les familles testées par prédicat (blocs tombants,
+/// suspects, capteurs sculk, feuilles, stalactites, passerelles de l'End) et
+/// tous les noms de la table `match name` (bougies incluses). Un bloc absent
+/// de cette classification ne peut produire ni particule ni son : le
+/// balayage `ClientLevel.animateTick` (1 334 positions aléatoires par tick)
+/// le filtrait jusqu'ici après `block_name` + plusieurs parcours de chaîne.
+fn block_may_animate_slow(block: u16) -> bool {
+    if block == 0 || crate::minecraft_data::block_count() == 0 {
+        return false;
+    }
+    let name = crate::minecraft_data::block_name(block);
+    if name == "air" || name == "cave_air" || name == "void_air" {
+        return false;
+    }
+    if name.ends_with("_leaves")
+        || crate::entity::falling_block::is_falling_block(block)
+        || crate::world::block_entity::brushable::is_brushable_block(block)
+        || crate::world::block_entity::sculk_sensor::is_any_sensor_block(block)
+        || is_candle_block_name(name)
+    {
+        return true;
+    }
+    matches!(
+        name,
+        "pointed_dripstone"
+            | "end_gateway"
+            | "torch"
+            | "soul_torch"
+            | "soul_wall_torch"
+            | "wall_torch"
+            | "redstone_torch"
+            | "redstone_wall_torch"
+            | "campfire"
+            | "soul_campfire"
+            | "furnace"
+            | "smoker"
+            | "blast_furnace"
+            | "enchanting_table"
+            | "nether_portal"
+            | "lava"
+            | "fire"
+            | "soul_fire"
+            | "brewing_stand"
+            | "crying_obsidian"
+            | "wet_sponge"
+            | "respawn_anchor"
+            | "redstone_ore"
+            | "deepslate_redstone_ore"
+            | "repeater"
+            | "lever"
+            | "redstone_wire"
+            | "wither_rose"
+            | "spore_blossom"
+            | "end_rod"
+            | "end_portal"
+            | "mycelium"
+            | "beehive"
+            | "bee_nest"
+            | "bubble_column"
+    )
+}
+
+/// Table dense `bloc → animateTick potentiel ?` (un octet par bloc).
+static MAY_ANIMATE_TABLE: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+
+#[inline]
+fn block_may_animate(block: u16) -> bool {
+    if let Some(table) = MAY_ANIMATE_TABLE.get() {
+        return table.get(block as usize).copied().unwrap_or(0) != 0;
+    }
+    let count = crate::minecraft_data::block_count();
+    if count == 0 {
+        return block_may_animate_slow(block);
+    }
+    let table = MAY_ANIMATE_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|b| u8::from(block_may_animate_slow(b as u16)))
+            .collect::<Box<[u8]>>()
+    });
+    table.get(block as usize).copied().unwrap_or(0) != 0
+}
+
 /// Réplique les `animateTick` de blocs/fluides retenus.
 fn animate_tick(
     world: &World,
@@ -270,6 +356,9 @@ fn animate_tick(
         return;
     }
     let block = block_of_state(state);
+    if !block_may_animate(block) {
+        return;
+    }
     let name = crate::minecraft_data::block_name(block);
     let (x, y, z) = pos;
     let (fx, fy, fz) = (x as f32, y as f32, z as f32);
@@ -2285,4 +2374,120 @@ mod tests {
         assert!(found_up, "ambiance montante attendue");
     }
 
+
+    /// La table dense `bloc → animateTick potentiel` couvre tous les blocs
+    /// traités par `animate_tick` (familles + noms de la table `match`) et
+    /// rejette les blocs ordinaires.
+    #[test]
+    fn table_dense_des_blocs_animes() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let id = |name: &str| crate::minecraft_data::id_by_name(name).unwrap();
+        for name in [
+            "torch",
+            "soul_wall_torch",
+            "wall_torch",
+            "redstone_torch",
+            "campfire",
+            "soul_campfire",
+            "furnace",
+            "smoker",
+            "blast_furnace",
+            "candle",
+            "red_candle_cake",
+            "enchanting_table",
+            "nether_portal",
+            "lava",
+            "fire",
+            "soul_fire",
+            "brewing_stand",
+            "crying_obsidian",
+            "wet_sponge",
+            "respawn_anchor",
+            "redstone_ore",
+            "deepslate_redstone_ore",
+            "repeater",
+            "lever",
+            "redstone_wire",
+            "wither_rose",
+            "spore_blossom",
+            "end_rod",
+            "end_portal",
+            "mycelium",
+            "cherry_leaves",
+            "oak_leaves",
+            "beehive",
+            "bee_nest",
+            "bubble_column",
+            "pointed_dripstone",
+            "end_gateway",
+            "sand",
+            "suspicious_sand",
+            "suspicious_gravel",
+            "sculk_sensor",
+            "calibrated_sculk_sensor",
+        ] {
+            assert!(
+                block_may_animate(id(name)),
+                "{name} doit être classé animable"
+            );
+            assert!(
+                block_may_animate_slow(id(name)),
+                "calcul direct : {name} animable"
+            );
+        }
+        for name in [
+            "air",
+            "stone",
+            "dirt",
+            "oak_planks",
+            "water",
+            "glass",
+            "deepslate",
+            "grass_block",
+            "smooth_stone",
+        ] {
+            assert!(
+                !block_may_animate(id(name)),
+                "{name} ne doit pas être classé animable"
+            );
+        }
+        // Équivalence table / calcul direct sur tout le registre.
+        for block in 0..crate::minecraft_data::block_count() as u16 {
+            assert_eq!(
+                block_may_animate(block),
+                block_may_animate_slow(block),
+                "bloc {block}"
+            );
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 1 000 000 d'appels
+    /// `animate_tick` sur des états ordinaires sans `animateTick` (pierre,
+    /// terre, planches, eau) — le balayage `ClientLevel.animateTick` en fait
+    /// 1 334 par tick. Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_animate_tick_blocs_ordinaires -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_animate_tick_blocs_ordinaires() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let world = World::with_seed(99);
+        let states = [
+            etat_de("stone", &[]),
+            etat_de("dirt", &[]),
+            etat_de("oak_planks", &[]),
+            etat_de("water", &[("level", "0")]),
+        ];
+        let n = 1_000_000usize;
+        let mut ps = ParticleSystem::new(7);
+        let mut rng = 7u32;
+        let mut sounds = Vec::new();
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            let state = std::hint::black_box(states[i % states.len()]);
+            animate_tick(&world, &mut ps, &mut rng, state, (3, 64, 5), &mut sounds);
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        assert!(ps.is_empty() && sounds.is_empty());
+        println!("[ANIMATE-TICK-ORDINAIRE] {n} appels : {ms:.3} ms");
+    }
 }
