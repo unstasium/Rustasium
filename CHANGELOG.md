@@ -1,5 +1,45 @@
 ## [Unreleased]
 
+### Moteur environnement : table dense d'entrave par état et solidité legacy sans allocation
+- **`world/block/environment.rs`** : `stuck_multiplier_for_state` (appelé par
+  `Entity.checkInsideBlocks` pour chaque cellule de l'AABB du joueur et des
+  mobs à chaque tick) lisait jusqu'ici `block_of_state` + `block_name` +
+  comparaisons de chaînes ; une table dense `état → StuckKind`
+  (`STUCK_KIND_TABLE`, construite après chargement du registre, repli direct
+  avant installation) distingue buisson à baies sucrées, poudreuse et toile
+  d'araignée par un octet. `stuck_multiplier_in_aabb` résout aussi le bloc aux
+  pieds via cette table au lieu d'un `block_name`.
+- **`world/block/environment.rs`** : `is_legacy_solid_state` lit directement la
+  tranche `'static` de `BlockInfo::state_boxes` (aucune `Vec` par appel) au
+  lieu d'allouer la copie de `collision_boxes_for_state` ; seuil `35/48` et
+  hauteur `≥ 1` inchangés.
+- **Tests** : `table_dense_entrave_egale_le_calcul_direct` vérifie l'égalité
+  stricte de la table et des quatre branches de `stuck_multiplier_for_state`
+  avec le calcul par nom sur **tous** les états du registre ;
+  `legacy_solid_sans_allocation_egale_reference` compare le calcul sans
+  allocation à la référence allouée sur tous les états ; les 19 tests
+  `world::block::environment` et 22 tests `physics::collision` restent verts.
+- **Mesure reproductible** (`bench_entrave_dense`, 1 000 000 cellules, meilleur
+  de 5 passes) : 2,538 ms → 1,977 ms, **gain ×1,3**.
+
+### Moteur mesher/collisions : table dense des tags de connexion des blocs (gain ×4,9)
+- **`world/block_model.rs`** : `is_exception_for_connection`, `is_fence`,
+  `is_wooden_fence`, `is_wall`, `is_iron_bars_like`, `is_fence_gate`,
+  `is_wall_post_override` et `connect_family` refaisaient chacun
+  `block_name` + test de suffixes (`_fence`, `_wall`, `_pane`,
+  `_fence_gate`…) pour chaque voisin de chaque barrière, muret ou vitre dans
+  `connected_state` (mesher et collisions). Une table dense
+  `id de bloc → ConnectInfo` (`CONNECT_INFO_TABLE`, construite une fois après
+  chargement des données, repli direct avant installation) porte tous ces
+  drapeaux et la famille en une seule lecture.
+- **Tests** : `table_dense_connexions_egale_le_calcul_direct` compare les huit
+  classificateurs et la famille au calcul direct par nom sur **tous** les blocs
+  du registre Prismarine ; 17 tests `world::block_model` et 87 tests
+  `world::mesher` restent verts.
+- **Mesure reproductible** (`bench_connexions_blocs_dense`, 400 000
+  classifications de 26 blocs, meilleur de 5 passes) : 8,952 ms → 1,832 ms,
+  **gain ×4,9**.
+
 ### Moteur cartes : tables denses état → couleur/fluide et boîte unique sans allocation (gain ×3,1)
 - **`world/map.rs`** : `map_color_of_state` et `fluid_kind_at` lisent désormais
   des tables denses par **état** (`STATE_MAP_COLOR_TABLE`,

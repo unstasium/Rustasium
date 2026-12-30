@@ -477,18 +477,88 @@ pub enum ConnectFamily {
     Bars,
 }
 
-/// Famille de connexion d'un bloc (`None` = bloc sans `updateShape`).
-pub fn connect_family(block_id: u16) -> Option<ConnectFamily> {
+/// Informations de connexion dérivées du nom d'un bloc (tags 1.20.1).
+///
+/// Regroupées dans une seule table dense `id de bloc -> drapeaux` pour éviter
+/// de rejouer `block_name` + suffixes à chaque voisin de barrière, muret ou
+/// vitre dans `connected_state` (mesher et collisions).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ConnectInfo {
+    family: Option<ConnectFamily>,
+    exception: bool,
+    fence: bool,
+    wooden_fence: bool,
+    wall: bool,
+    bars: bool,
+    fence_gate: bool,
+    wall_post_override: bool,
+}
+
+/// Calcul direct des informations de connexion depuis le nom Prismarine.
+fn connect_info_slow(block_id: u16) -> ConnectInfo {
     let name = crate::minecraft_data::block_name(block_id);
-    if name.ends_with("_fence") {
+    let fence = name.ends_with("_fence");
+    let wall = name.ends_with("_wall");
+    let bars = name == "iron_bars" || name.ends_with("_pane");
+    let family = if fence {
         Some(ConnectFamily::Fence)
-    } else if name.ends_with("_wall") {
+    } else if wall {
         Some(ConnectFamily::Wall)
-    } else if name == "iron_bars" || name.ends_with("_pane") {
+    } else if bars {
         Some(ConnectFamily::Bars)
     } else {
         None
+    };
+    let exception = name.ends_with("_leaves")
+        || matches!(
+            name,
+            "barrier" | "carved_pumpkin" | "jack_o_lantern" | "melon" | "pumpkin"
+        )
+        || name == "shulker_box"
+        || name.ends_with("_shulker_box");
+    let wooden_fence = fence && name != "nether_brick_fence";
+    let fence_gate = name.ends_with("_fence_gate");
+    let wall_post_override = matches!(
+        name,
+        "torch" | "soul_torch" | "redstone_torch" | "tripwire"
+    ) || name.ends_with("_pressure_plate")
+        || (name.ends_with("_sign") && !name.contains("hanging"))
+        || name.ends_with("_banner");
+    ConnectInfo {
+        family,
+        exception,
+        fence,
+        wooden_fence,
+        wall,
+        bars,
+        fence_gate,
+        wall_post_override,
     }
+}
+
+/// Table dense `id de bloc -> ConnectInfo`, construite une fois après
+/// chargement des données Prismarine (jamais figée vide avant installation).
+static CONNECT_INFO_TABLE: std::sync::OnceLock<Vec<ConnectInfo>> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn connect_info(block_id: u16) -> ConnectInfo {
+    if crate::world::block::is_installed() {
+        let table = CONNECT_INFO_TABLE.get_or_init(|| {
+            (0..crate::minecraft_data::block_count())
+                .map(|b| connect_info_slow(b as u16))
+                .collect()
+        });
+        if let Some(&info) = table.get(block_id as usize) {
+            return info;
+        }
+    }
+    connect_info_slow(block_id)
+}
+
+/// Famille de connexion d'un bloc (`None` = bloc sans `updateShape`).
+pub fn connect_family(block_id: u16) -> Option<ConnectFamily> {
+    connect_info(block_id).family
 }
 
 /// Table dense `état → famille à connexions` (`ConnectFamily`) : évite
@@ -808,41 +878,32 @@ pub fn face_slice_contains(boxes: &[[f32; 6]], dir: Face, test: [f32; 6]) -> boo
 /// `Block.isExceptionForConnection` : feuilles, barrier, citrouilles/melon,
 /// boîtes de shulker (jamais « pleines » pour une connexion).
 fn is_exception_for_connection(block_id: u16) -> bool {
-    let name = crate::minecraft_data::block_name(block_id);
-    name.ends_with("_leaves")
-        || matches!(
-            name,
-            "barrier" | "carved_pumpkin" | "jack_o_lantern" | "melon" | "pumpkin"
-        )
-        || name == "shulker_box"
-        || name.ends_with("_shulker_box")
+    connect_info(block_id).exception
 }
 
 /// `BlockTags.FENCES` : tous les `*_fence`.
 fn is_fence(block_id: u16) -> bool {
-    crate::minecraft_data::block_name(block_id).ends_with("_fence")
+    connect_info(block_id).fence
 }
 
 /// `BlockTags.WOODEN_FENCES` : FENCES sauf `nether_brick_fence`.
 fn is_wooden_fence(block_id: u16) -> bool {
-    let name = crate::minecraft_data::block_name(block_id);
-    name.ends_with("_fence") && name != "nether_brick_fence"
+    connect_info(block_id).wooden_fence
 }
 
 /// `BlockTags.WALLS` : tous les `*_wall`.
 fn is_wall(block_id: u16) -> bool {
-    crate::minecraft_data::block_name(block_id).ends_with("_wall")
+    connect_info(block_id).wall
 }
 
 /// `instanceof IronBarsBlock` : `iron_bars` et toutes les vitres `*_pane`
 /// (`StainedGlassPaneBlock extends IronBarsBlock`).
 fn is_iron_bars_like(block_id: u16) -> bool {
-    let name = crate::minecraft_data::block_name(block_id);
-    name == "iron_bars" || name.ends_with("_pane")
+    connect_info(block_id).bars
 }
 
 fn is_fence_gate(block_id: u16) -> bool {
-    crate::minecraft_data::block_name(block_id).ends_with("_fence_gate")
+    connect_info(block_id).fence_gate
 }
 
 /// `FenceGateBlock.connectsToDirection` : l'axe du `facing` de la barrière est
@@ -862,11 +923,7 @@ fn gate_connects_to_direction(gate_state: u16, dir: Face) -> bool {
 /// `BlockTags.WALL_POST_OVERRIDE` (1.20.1) : torches au sol, tripwire,
 /// plaques de pression, panneaux (hors suspendus) et bannières.
 fn is_wall_post_override(block_id: u16) -> bool {
-    let name = crate::minecraft_data::block_name(block_id);
-    matches!(name, "torch" | "soul_torch" | "redstone_torch" | "tripwire")
-        || name.ends_with("_pressure_plate")
-        || (name.ends_with("_sign") && !name.contains("hanging"))
-        || name.ends_with("_banner")
+    connect_info(block_id).wall_post_override
 }
 
 // ── Règles de connexion (MCP-Reborn 1.20.1) ─────────────────────────────────
@@ -2889,6 +2946,114 @@ mod tests {
         );
         assert_eq!(connect_family(id("oak_door")), None);
         assert_eq!(connect_family(BLOCK_STONE), None);
+    }
+
+    /// **Non-régression** : la table dense de connexion (`id de bloc ->
+    /// drapeaux`) est strictement égale au calcul direct par nom sur **tous**
+    /// les blocs du registre Prismarine (famille, exception, tags FENCES /
+    /// WOODEN_FENCES / WALLS / barreaux / portails / WALL_POST_OVERRIDE).
+    #[test]
+    fn table_dense_connexions_egale_le_calcul_direct() {
+        data();
+        let count = crate::minecraft_data::block_count();
+        assert!(count > 1000, "registre Prismarine attendu ({count} blocs)");
+        let mut fences = 0usize;
+        let mut walls = 0usize;
+        let mut bars = 0usize;
+        for b in 0..count as u32 {
+            let id = b as u16;
+            let dense = connect_info(id);
+            let slow = connect_info_slow(id);
+            assert_eq!(dense, slow, "bloc {id} ({})", crate::minecraft_data::block_name(id));
+            assert_eq!(connect_family(id), slow.family);
+            assert_eq!(is_exception_for_connection(id), slow.exception);
+            assert_eq!(is_fence(id), slow.fence);
+            assert_eq!(is_wooden_fence(id), slow.wooden_fence);
+            assert_eq!(is_wall(id), slow.wall);
+            assert_eq!(is_iron_bars_like(id), slow.bars);
+            assert_eq!(is_fence_gate(id), slow.fence_gate);
+            assert_eq!(is_wall_post_override(id), slow.wall_post_override);
+            if dense.family == Some(ConnectFamily::Fence) {
+                fences += 1;
+            } else if dense.family == Some(ConnectFamily::Wall) {
+                walls += 1;
+            } else if dense.family == Some(ConnectFamily::Bars) {
+                bars += 1;
+            }
+        }
+        assert!(fences >= 10 && walls >= 10 && bars >= 10);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : classification de voisins de
+    /// connexions (mesher/collisions) par noms/suffixes contre table dense.
+    /// `cargo test --bin minecraft_rs --profile test bench_connexions_blocs_dense -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_connexions_blocs_dense() {
+        data();
+        let mut ids = Vec::new();
+        for name in [
+            "oak_fence", "nether_brick_fence", "crimson_fence", "cobblestone_wall",
+            "blackstone_wall", "glass_pane", "white_stained_glass_pane", "iron_bars",
+            "oak_fence_gate", "oak_leaves", "azalea_leaves", "pumpkin", "melon",
+            "white_shulker_box", "torch", "soul_torch", "redstone_torch", "tripwire",
+            "oak_pressure_plate", "oak_sign", "oak_hanging_sign", "white_banner",
+            "stone", "dirt", "water", "air",
+        ] {
+            if let Some(id) = crate::minecraft_data::id_by_name(name) {
+                ids.push(id);
+            }
+        }
+        assert!(ids.len() >= 20);
+        let n = 400_000usize;
+        let old = || -> usize {
+            let mut acc = 0usize;
+            for i in 0..n {
+                let id = ids[i % ids.len()];
+                let info = connect_info_slow(id);
+                acc = acc.wrapping_add(info.family.is_some() as usize)
+                    + info.exception as usize
+                    + info.fence as usize
+                    + info.wooden_fence as usize
+                    + info.wall as usize
+                    + info.bars as usize
+                    + info.fence_gate as usize
+                    + info.wall_post_override as usize;
+            }
+            std::hint::black_box(acc)
+        };
+        let new = || -> usize {
+            let mut acc = 0usize;
+            for i in 0..n {
+                let id = ids[i % ids.len()];
+                acc = acc.wrapping_add(connect_family(id).is_some() as usize)
+                    + is_exception_for_connection(id) as usize
+                    + is_fence(id) as usize
+                    + is_wooden_fence(id) as usize
+                    + is_wall(id) as usize
+                    + is_iron_bars_like(id) as usize
+                    + is_fence_gate(id) as usize
+                    + is_wall_post_override(id) as usize;
+            }
+            std::hint::black_box(acc)
+        };
+        let _ = (old(), new());
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let a = old();
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = new();
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box((a, b));
+        }
+        println!(
+            "[CONNEXIONS-BLOCS] {n} classifications : direct {best_old:.3} ms → table dense {best_new:.3} ms (×{:.1})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
     }
 }
 

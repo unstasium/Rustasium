@@ -304,19 +304,82 @@ pub fn stuck_multiplier_for_block(
     }
 }
 
+/// Nature `makeStuckInBlock` d'un état de bloc (table dense par état).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum StuckKind {
+    None = 0,
+    SweetBerry = 1,
+    PowderSnow = 2,
+    Cobweb = 3,
+}
+
+fn stuck_kind_slow(state: u16) -> StuckKind {
+    match crate::minecraft_data::block_name(block_of_state(state)) {
+        "sweet_berry_bush" => StuckKind::SweetBerry,
+        "powder_snow" => StuckKind::PowderSnow,
+        "cobweb" => StuckKind::Cobweb,
+        _ => StuckKind::None,
+    }
+}
+
+/// Table dense `état -> StuckKind`, construite une fois après chargement du
+/// registre : `Entity.checkInsideBlocks` appelle `makeStuckInBlock` pour
+/// chaque cellule de l'AABB à chaque tick du joueur et des mobs ; le chemin
+/// chaud évite `block_of_state` + `block_name` + comparaisons de chaînes.
+static STUCK_KIND_TABLE: OnceLock<Vec<u8>> = OnceLock::new();
+
+#[inline]
+fn stuck_kind_of_state(state: u16) -> StuckKind {
+    if let Some(table) = STUCK_KIND_TABLE.get() {
+        if let Some(&kind) = table.get(state as usize) {
+            return match kind {
+                1 => StuckKind::SweetBerry,
+                2 => StuckKind::PowderSnow,
+                3 => StuckKind::Cobweb,
+                _ => StuckKind::None,
+            };
+        }
+    }
+    if is_installed() {
+        let count = crate::world::block::state_count();
+        if count > 0 {
+            let table = STUCK_KIND_TABLE.get_or_init(|| {
+                (0..count)
+                    .map(|s| stuck_kind_slow(s as u16) as u8)
+                    .collect()
+            });
+            if let Some(&kind) = table.get(state as usize) {
+                return match kind {
+                    1 => StuckKind::SweetBerry,
+                    2 => StuckKind::PowderSnow,
+                    3 => StuckKind::Cobweb,
+                    _ => StuckKind::None,
+                };
+            }
+        }
+    }
+    stuck_kind_slow(state)
+}
+
 /// Variante état de bloc de [`stuck_multiplier_for_block`].
+#[inline]
 pub fn stuck_multiplier_for_state(
     state: u16,
     is_living: bool,
     is_fox_or_bee: bool,
     feet_block_is_powder_snow: bool,
 ) -> Option<Vector3<f32>> {
-    stuck_multiplier_for_block(
-        crate::minecraft_data::block_name(block_of_state(state)),
-        is_living,
-        is_fox_or_bee,
-        feet_block_is_powder_snow,
-    )
+    match stuck_kind_of_state(state) {
+        StuckKind::SweetBerry if is_living && !is_fox_or_bee => {
+            Some(SWEET_BERRY_BUSH_STUCK_SPEED)
+        }
+        StuckKind::PowderSnow if !is_living || feet_block_is_powder_snow => {
+            Some(POWDER_SNOW_STUCK_SPEED)
+        }
+        StuckKind::Cobweb => Some(COBWEB_STUCK_SPEED),
+        _ => None,
+    }
 }
 
 /// Parcourt les cellules de l'AABB (mêmes bornes que `Entity.checkInsideBlocks` :
@@ -330,9 +393,8 @@ pub fn stuck_multiplier_in_aabb(
     is_living: bool,
     is_fox_or_bee: bool,
 ) -> Option<Vector3<f32>> {
-    let feet_is_powder_snow =
-        crate::minecraft_data::block_name(world.get_block_world(feet.0, feet.1, feet.2))
-            == "powder_snow";
+    let feet_state = world.get_state_world(feet.0, feet.1, feet.2);
+    let feet_is_powder_snow = stuck_kind_of_state(feet_state) == StuckKind::PowderSnow;
     let x0 = (aabb.min.x as f64 + 1.0e-7).floor() as i32;
     let y0 = (aabb.min.y as f64 + 1.0e-7).floor() as i32;
     let z0 = (aabb.min.z as f64 + 1.0e-7).floor() as i32;
@@ -705,13 +767,19 @@ pub fn tick_farmland(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
 /// dont les dimensions moyennes `(x+y+z)/3 >= 35/48` ou la hauteur `y >= 1`
 /// (`forceSolidOn`/`forceSolidOff` ne concernent aucun bloc de ce test).
 pub fn is_legacy_solid_state(state: u16) -> bool {
-    let boxes = crate::minecraft_data::collision_boxes_for_state(state);
+    // Lecture directe de la tranche `'static` (aucune `Vec` par appel : le
+    // voisinage de farmland/chemin appelle `can_survive` à chaque mise à jour).
+    let block = block_of_state(state);
+    let boxes: &[[f32; 6]] = crate::minecraft_data::block_by_id(block)
+        .and_then(|info| info.state_boxes(state))
+        .or_else(|| crate::minecraft_data::collision_boxes(block))
+        .unwrap_or(&[]);
     if boxes.is_empty() {
         return false;
     }
     let (mut min_x, mut min_y, mut min_z) = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
     let (mut max_x, mut max_y, mut max_z) = (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for b in &boxes {
+    for b in boxes {
         min_x = min_x.min(b[0]);
         min_y = min_y.min(b[1]);
         min_z = min_z.min(b[2]);
@@ -1972,6 +2040,132 @@ mod tests {
         set(&mut world, 8, 301, 8, default_state(BLOCK_STONE));
         assert!(!random_tick(&mut world, (8, 300, 8), &mut 1).is_empty());
         assert_eq!(block_of_state(world.get_state_world(8, 300, 8)), netherrack);
+    }
+
+    /// **Non-régression** : la table dense `état -> StuckKind` est strictement
+    /// égale au calcul direct par nom sur **tous** les états du registre, et
+    /// `stuck_multiplier_for_state` reproduit toutes les branches de
+    /// `stuck_multiplier_for_block` (herbe sucrée, poudreuse, toile d'araignée,
+    /// conditions vivant/renard-abeille/pieds dans la poudreuse).
+    #[test]
+    fn table_dense_entrave_egale_le_calcul_direct() {
+        data();
+        let count = crate::world::block::state_count();
+        assert!(count > 20_000, "registre d'états Prismarine attendu ({count})");
+        let mut counts = [0usize; 4];
+        for state in 0..count as u32 {
+            let state = state as u16;
+            let dense = stuck_kind_of_state(state);
+            let slow = stuck_kind_slow(state);
+            assert_eq!(dense, slow, "état {state}");
+            counts[dense as usize] += 1;
+            let name = crate::minecraft_data::block_name(block_of_state(state));
+            for (is_living, is_fox) in [(true, false), (false, false), (true, true)] {
+                for feet in [false, true] {
+                    assert_eq!(
+                        stuck_multiplier_for_state(state, is_living, is_fox, feet),
+                        stuck_multiplier_for_block(name, is_living, is_fox, feet),
+                        "état {state} ({name})"
+                    );
+                }
+            }
+        }
+        assert!(counts[1] > 0, "buisson à baies sucrées");
+        assert!(counts[2] > 0, "poudreuse");
+        assert!(counts[3] > 0, "toile d'araignée");
+    }
+
+    /// `is_legacy_solid_state` sans allocation égale la version à boîte
+    /// allouée (mêmes bornes, même seuil 35/48).
+    #[test]
+    fn legacy_solid_sans_allocation_egale_reference() {
+        data();
+        let reference = |state: u16| -> bool {
+            let boxes = crate::minecraft_data::collision_boxes_for_state(state);
+            if boxes.is_empty() {
+                return false;
+            }
+            let (mut min_x, mut min_y, mut min_z) =
+                (f32::INFINITY, f32::INFINITY, f32::INFINITY);
+            let (mut max_x, mut max_y, mut max_z) = (
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for b in &boxes {
+                min_x = min_x.min(b[0]);
+                min_y = min_y.min(b[1]);
+                min_z = min_z.min(b[2]);
+                max_x = max_x.max(b[3]);
+                max_y = max_y.max(b[4]);
+                max_z = max_z.max(b[5]);
+            }
+            let avg = (max_x - min_x + max_y - min_y + max_z - min_z) / 3.0;
+            avg >= 0.729_166_7 || (max_y - min_y) >= 1.0
+        };
+        let count = crate::world::block::state_count();
+        for state in 0..count as u32 {
+            let state = state as u16;
+            assert_eq!(is_legacy_solid_state(state), reference(state), "état {state}");
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : `makeStuckInBlock` par cellule
+    /// d'AABB (appelé chaque tick pour le joueur et les mobs) : `block_of_state`
+    /// + `block_name` contre table dense d'états.
+    /// `cargo test --bin minecraft_rs --profile test bench_entrave_dense -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_entrave_dense() {
+        data();
+        let mut states = Vec::new();
+        for name in [
+            "air", "stone", "water", "dirt", "grass_block", "oak_planks", "glass",
+            "sweet_berry_bush", "powder_snow", "cobweb", "snow", "sand", "gravel",
+            "oak_leaves", "oak_fence", "torch", "kelp", "vine",
+        ] {
+            if let Some(id) = crate::minecraft_data::id_by_name(name) {
+                states.push(crate::world::block::default_state(id));
+            }
+        }
+        assert!(states.len() >= 15);
+        let n = 1_000_000usize;
+        let old = || -> usize {
+            let mut acc = 0usize;
+            for i in 0..n {
+                let state = states[i % states.len()];
+                let name = crate::minecraft_data::block_name(block_of_state(state));
+                let v = stuck_multiplier_for_block(name, true, false, false);
+                acc = acc.wrapping_add(v.is_some() as usize);
+            }
+            std::hint::black_box(acc)
+        };
+        let new = || -> usize {
+            let mut acc = 0usize;
+            for i in 0..n {
+                let state = states[i % states.len()];
+                let v = stuck_multiplier_for_state(state, true, false, false);
+                acc = acc.wrapping_add(v.is_some() as usize);
+            }
+            std::hint::black_box(acc)
+        };
+        let _ = (old(), new());
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let a = old();
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = new();
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box((a, b));
+        }
+        println!(
+            "[ENTRAVE-DENSE] {n} cellules : direct {best_old:.3} ms → table dense {best_new:.3} ms (×{:.1})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
     }
 }
 
