@@ -25,7 +25,9 @@
 //     l'End, gâteau/bougie, ancre de réapparition) ou d'un conteneur devant
 //     (interface `ContainerSignal` fournie par l'appelant : coffres, hoppers,
 //     fours, jukebox, bibliothèque sculptée, capteur sculk…), ou derrière un
-//     bloc plein (sans cadre d'objet, non modélisé) ;
+//     bloc plein (sortie du bloc au-delà et/ou **cadre d'objet** de même
+//     direction via `RedstoneWorld::item_frame_analog_output`, comme
+//     `ComparatorBlock.getItemFrame`) ;
 //   - comparaison : `sortie = entrée` si côté ≤ entrée, sinon 0 ;
 //     soustraction : `sortie = entrée - côté` si côté ≤ entrée, sinon 0 ;
 //   - `powered = sortie > 0`, mise à jour après 2 ticks ;
@@ -304,10 +306,17 @@ fn comparator_input(world: &impl RedstoneWorld, pos: Pos, state: u16) -> u8 {
     }
     if signal < 15 && world.is_solid(world.get_state(front)) {
         let beyond = offset(front, facing);
-        if let Some(output) =
-            block_analog_output(world, beyond).or_else(|| container_output(world, beyond))
-        {
-            signal = output;
+        // `ComparatorBlock.getItemFrame` : `max` de la sortie du cadre
+        // (0..8, 0 si vide) et de celle du bloc au-delà, en ignorant les
+        // absents (`Integer.MIN_VALUE` Java) ; `i = j` dès qu'au moins un
+        // existe.
+        let frame = world.item_frame_analog_output(beyond, facing);
+        let block = block_analog_output(world, beyond).or_else(|| container_output(world, beyond));
+        match (frame, block) {
+            (None, None) => {}
+            (Some(a), Some(b)) => signal = a.max(b),
+            (Some(a), None) => signal = a,
+            (None, Some(b)) => signal = b,
         }
     }
     signal

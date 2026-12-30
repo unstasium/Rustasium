@@ -13815,6 +13815,20 @@ impl App {
         true
     }
 
+    /// `Level.updateNeighbourForOutputSignal` depuis la cellule d'un cadre
+    /// d'objet : prévient le comparateur voisin (ou derrière un conducteur) et
+    /// re-maille les chunks touchés.
+    fn notify_item_frame_output_signal(&mut self, tile: [i32; 3]) {
+        if let Ok(mut world) = self.world.lock() {
+            let keys = world.redstone_output_signal_changed((tile[0], tile[1], tile[2]));
+            if let Some(mesher) = &self.mesher {
+                for key in keys {
+                    mesher.request_mesh(key);
+                }
+            }
+        }
+    }
+
     /// Clic droit sur un cadre (`ItemFrame.interact`, 1.20.1) :
     /// - cadre **vide** + item tenu → insertion (1 item consommé hors créatif) ;
     /// - cadre **plein** (main vide ou non) → rotation `(rotation + 1) % 8`.
@@ -13864,6 +13878,7 @@ impl App {
         if frame.fixed {
             return false;
         }
+        let frame_tile = frame.tile;
         if frame.item.is_empty() {
             if !held.is_empty() && frame.insert_item(held) {
                 if let Some(id) = map_id {
@@ -13888,6 +13903,10 @@ impl App {
                 a.play_at(crate::audio::SoundEvent::ItemFrameRotateItem, sound_pos);
             }
         }
+        // `ItemFrame.setItem`/`setRotation` →
+        // `Level.updateNeighbourForOutputSignal(pos, AIR)` : le comparateur
+        // lisant ce cadre est notifié immédiatement.
+        self.notify_item_frame_output_signal(frame_tile);
         true
     }
 
@@ -14541,12 +14560,19 @@ impl App {
                 if let Some(a) = &mut self.audio {
                     a.play_at(crate::audio::SoundEvent::ItemFrameRemoveItem, sound_pos);
                 }
+                // `ItemFrame.dropItem` → `setItem(EMPTY)` →
+                // `updateNeighbourForOutputSignal`.
+                self.notify_item_frame_output_signal(tile);
                 return true;
             }
         }
         let decoration = self.worlds.decorations.swap_remove(index);
         let position = decoration.position();
         let sound_pos = [position.x, position.y, position.z];
+        let frame_tile = match &decoration {
+            crate::entity::decoration::Decoration::Frame(frame) => Some(frame.tile),
+            crate::entity::decoration::Decoration::Painting(_) => None,
+        };
         match decoration {
             Decoration::Frame(mut frame) => {
                 // `MapItemSavedData.removedFromFrame` (carte exposée détruite).
@@ -14589,6 +14615,9 @@ impl App {
                     a.play_at(crate::audio::SoundEvent::PaintingBreak, sound_pos);
                 }
             }
+        }
+        if let Some(tile) = frame_tile {
+            self.notify_item_frame_output_signal(tile);
         }
         true
     }
@@ -14907,6 +14936,18 @@ impl App {
                     }
                 }
             }
+        }
+        // Cadres retirés (support disparu) : leur sortie analogique s'éteint
+        // (`updateNeighbourForOutputSignal` de `ItemFrame.dropItem`).
+        let removed_frame_tiles: Vec<[i32; 3]> = removed
+            .iter()
+            .filter_map(|d| match d {
+                crate::entity::decoration::Decoration::Frame(frame) => Some(frame.tile),
+                _ => None,
+            })
+            .collect();
+        for tile in removed_frame_tiles {
+            self.notify_item_frame_output_signal(tile);
         }
     }
 

@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Gameplay/redstone : sortie analogique des cadres d'objet lue par les comparateurs
+- **`redstone/mod.rs`** : nouveau `RedstoneWorld::item_frame_analog_output(pos,
+  facing)` (défaut `None`) et `redstone::neighbor_changed(world, ticks, pos,
+  source)` pour notifier un bloc précis comme `Level.neighborChanged`.
+- **`redstone/gate.rs`** : `comparator_input` reproduit `ComparatorBlock.
+  getItemFrame` derrière un bloc plein : maximum de la sortie du cadre de même
+  direction (`ItemFrame.getAnalogOutput` = 0 si vide, sinon
+  `rotation % 8 + 1`) et de la sortie analogique du bloc au-delà, en ignorant
+  les absents ; un cadre vide écrase donc bien le signal direct.
+- **`redstone/integration.rs`** : sondes thread-local `ItemFrameProbe`
+  (`set_item_frame_probes`/`clear_item_frame_probes`) ; l'adaptateur ne
+  renvoie la sortie que s'il existe **exactement un** cadre de la direction
+  demandée dans la cellule (`list.size() == 1`) ; nouveau
+  `World::redstone_output_signal_changed(pos)` reproduisant
+  `Level.updateNeighbourForOutputSignal` (comparateur voisin direct ou derrière
+  un bloc conducteur, directions horizontales).
+- **`app/mobs.rs`** : `publish_redstone_entity_snapshots` publie les cadres des
+  décorations (position, direction, sortie).
+- **`app/gameplay.rs`** : insertion, rotation, retrait d'item, casse et
+  disparition du support d'un cadre notifient immédiatement les comparateurs
+  concernés et re-maillent les chunks touchés.
+- **Tests** : `redstone::tests::comparateur_lit_cadre_objet_derriere_un_bloc`
+  (cadre absent, rotation 3 puis 7, mauvaise direction, cadre vide) et
+  `redstone::integration::tests::cadres_objet_exposes_au_comparateur` (sonde,
+  cadre unique, notification du comparateur derrière un bloc) ; 108 tests
+  `redstone::` verts.
+
 ### Gameplay : messages de mort fidèles par source de dégâts et cause sur l'écran de mort
 - **`entity/damage_source.rs`** (nouveau) : portage pur de
   `DamageTypes` (`msgId` Vanilla), `DamageSource.getLocalizedDeathMessage` et

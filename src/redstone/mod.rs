@@ -299,6 +299,16 @@ pub trait RedstoneWorld {
         None
     }
 
+    /// `ComparatorBlock.getItemFrame` : sortie analogique du cadre d'objet
+    /// occupant la cellule `pos` avec la direction `facing`
+    /// (`ItemFrame.getAnalogOutput` = 0 si vide, sinon `rotation % 8 + 1`).
+    /// `None` s'il n'y a pas exactement un cadre correspondant (Vanilla :
+    /// `list.size() == 1`). Défaut : aucun cadre (monde de test).
+    fn item_frame_analog_output(&self, pos: Pos, facing: Dir) -> Option<u8> {
+        let _ = (pos, facing);
+        None
+    }
+
     /// `DispenserBlock.tick` → `dispenseFrom` : déclenche la distribution du
     /// distributeur/goutteur à `pos` (block entity + comportement d'item côté
     /// intégration). Renvoie `false` si aucun block entity n'a pu être lu.
@@ -597,6 +607,24 @@ pub fn on_neighbor_changed(world: &mut impl RedstoneWorld, ticks: &mut RedstoneT
     let mut pending = Pending::new();
     pending.push((pos, pos));
     notify_neighbors(&mut pending, pos);
+    flush(world, ticks, &mut pending);
+}
+
+/// Notifie **un** bloc `pos` qu'un voisin `source` a changé
+/// (`Level.neighborChanged(stateAtPos, pos, sourceBlock, source, ...)`), sans
+/// toucher aux autres voisins. Utilisé pour
+/// `Level.updateNeighbourForOutputSignal` (cadres d'objet → comparateur).
+pub fn neighbor_changed(
+    world: &mut impl RedstoneWorld,
+    ticks: &mut RedstoneTicks,
+    pos: Pos,
+    source: Pos,
+) {
+    if !ready() {
+        return;
+    }
+    let mut pending = Pending::new();
+    pending.push((pos, source));
     flush(world, ticks, &mut pending);
 }
 

@@ -208,6 +208,8 @@ struct Grid {
     containers: HashMap<Pos, u8>,
     /// Sortie analogique des bureaux de lecture (`has_book=true`).
     lecterns: HashMap<Pos, u8>,
+    /// Cadres d'objet : sortie analogique par `(cellule, direction)`.
+    item_frames: HashMap<(Pos, Dir), u8>,
     /// Positions ayant reçu `dispense` (hook distributeur/goutteur).
     dispensed: Vec<Pos>,
     /// Positions ayant reçu `ignite_tnt` (hook TNT).
@@ -248,6 +250,7 @@ impl Default for Grid {
             scheduled: Vec::new(),
             containers: HashMap::new(),
             lecterns: HashMap::new(),
+            item_frames: HashMap::new(),
             dispensed: Vec::new(),
             ignited: Vec::new(),
             minecarts: HashMap::new(),
@@ -308,6 +311,10 @@ impl RedstoneWorld for Grid {
 
     fn lectern_analog_output(&self, pos: Pos) -> Option<u8> {
         self.lecterns.get(&pos).copied()
+    }
+
+    fn item_frame_analog_output(&self, pos: Pos, facing: Dir) -> Option<u8> {
+        self.item_frames.get(&(pos, facing)).copied()
     }
 
     fn dispense(&mut self, pos: Pos) -> bool {
@@ -2592,6 +2599,59 @@ fn comparateur_lit_bureau_de_lecture() {
             &[("facing", "north"), ("has_book", "false"), ("powered", "false")],
         ),
     );
+    run(&mut world, &mut ticks, 2);
+    assert_eq!(power_at(&world, (-1, 0, 0)), 0);
+}
+
+/// `ComparatorBlock.getItemFrame` / `ItemFrame.getAnalogOutput` : derrière un
+/// bloc plein, le comparateur lit un cadre d'objet de même direction
+/// (`rotation % 8 + 1`, 0 si vide) ; une direction différente ou aucun cadre
+/// ne donne rien.
+#[test]
+fn comparateur_lit_cadre_objet_derriere_un_bloc() {
+    setup();
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    // Comparateur en (0,0,0) facing=east → devant (1,0,0) pierre → au-delà
+    // (2,0,0) : cadre d'objet de direction East.
+    place(
+        &mut world,
+        &mut ticks,
+        (1, 0, 0),
+        st("stone", &[]),
+    );
+    place(&mut world, &mut ticks, (0, 0, 0), comparator("east", "compare"));
+    place(&mut world, &mut ticks, (-1, 0, 0), wire(0));
+    let frame_pos = (2, 0, 0);
+
+    // Cadre absent : 0.
+    run(&mut world, &mut ticks, 2);
+    assert_eq!(power_at(&world, (-1, 0, 0)), 0);
+
+    // Cadre plein rotation 3 → 3 % 8 + 1 = 4. Le comparateur est derrière le
+    // bloc plein : `neighbor_changed` le notifie comme
+    // `updateNeighbourForOutputSignal` (source = cadre).
+    world.item_frames.insert((frame_pos, Dir::East), 4);
+    neighbor_changed(&mut world, &mut ticks, (0, 0, 0), frame_pos);
+    run(&mut world, &mut ticks, 2);
+    assert_eq!(power_at(&world, (-1, 0, 0)), 4);
+
+    // Rotation 7 → 8 (maximum d'un cadre).
+    world.item_frames.insert((frame_pos, Dir::East), 8);
+    neighbor_changed(&mut world, &mut ticks, (0, 0, 0), frame_pos);
+    run(&mut world, &mut ticks, 2);
+    assert_eq!(power_at(&world, (-1, 0, 0)), 8);
+
+    // Mauvaise direction : le cadre n'est pas vu (`getDirection() == facing`).
+    world.item_frames.insert((frame_pos, Dir::East), 8);
+    world.item_frames.insert((frame_pos, Dir::West), 7);
+    neighbor_changed(&mut world, &mut ticks, (0, 0, 0), frame_pos);
+    run(&mut world, &mut ticks, 2);
+    assert_eq!(power_at(&world, (-1, 0, 0)), 8);
+
+    // Cadre vide : sortie 0 lue (elle remplace le signal direct éventuel).
+    world.item_frames.insert((frame_pos, Dir::East), 0);
+    neighbor_changed(&mut world, &mut ticks, (0, 0, 0), frame_pos);
     run(&mut world, &mut ticks, 2);
     assert_eq!(power_at(&world, (-1, 0, 0)), 0);
 }

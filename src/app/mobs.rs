@@ -8812,7 +8812,10 @@ impl App {
     /// Le joueur est ajouté séparément par `WorldRedstone::all_trigger_contacts`
     /// depuis `spawner::player_position` (AABB 0,6 × 1,8).
     pub fn publish_redstone_entity_snapshots(&self) {
-        use crate::redstone::integration::{set_extra_trigger_entities, set_minecart_probes};
+        use crate::redstone::integration::{
+            set_extra_trigger_entities, set_item_frame_probes, set_minecart_probes,
+            ItemFrameProbe,
+        };
         use crate::redstone::{EntityAabb, EntityContact};
         let mk = |min: [f32; 3], max: [f32; 3], living: bool, ignoring: bool| EntityContact {
             aabb: EntityAabb::new(
@@ -8878,6 +8881,37 @@ impl App {
         });
         set_extra_trigger_entities(contacts);
         set_minecart_probes(probes);
+        // `ComparatorBlock.getItemFrame` : sonde des cadres d'objet
+        // (`ItemFrame.getAnalogOutput` = 0 vide, sinon rotation % 8 + 1).
+        let frame_probes: Vec<ItemFrameProbe> = self
+            .worlds
+            .decorations
+            .iter()
+            .filter_map(|dec| match dec {
+                crate::entity::decoration::Decoration::Frame(frame) => {
+                    let dir = match frame.direction {
+                        crate::world::chunk::Face::Down => crate::redstone::Dir::Down,
+                        crate::world::chunk::Face::Up => crate::redstone::Dir::Up,
+                        crate::world::chunk::Face::North => crate::redstone::Dir::North,
+                        crate::world::chunk::Face::South => crate::redstone::Dir::South,
+                        crate::world::chunk::Face::West => crate::redstone::Dir::West,
+                        crate::world::chunk::Face::East => crate::redstone::Dir::East,
+                    };
+                    let output = if frame.item.is_empty() {
+                        0
+                    } else {
+                        (frame.rotation % 8) + 1
+                    };
+                    Some(ItemFrameProbe {
+                        pos: (frame.tile[0], frame.tile[1], frame.tile[2]),
+                        dir,
+                        output,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        set_item_frame_probes(frame_probes);
     }
 
     /// Fait apparaître un bateau (item utilisé, `/summon` futur, test).

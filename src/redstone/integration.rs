@@ -21,7 +21,11 @@
 //     pression et fil de déclenchement ;
 //   · `minecart_on_rail`/`minecart_analog_output` → sondes de wagonnets
 //     thread-local ([`set_minecart_probes`]) ; `World::redstone_minecart_pass`
-//     branche `on_minecart_pass` sur les rails détecteurs/activateurs.
+//     branche `on_minecart_pass` sur les rails détecteurs/activateurs ;
+//   · `item_frame_analog_output` → sondes de cadres d'objet thread-local
+//     ([`set_item_frame_probes`]) : un comparateur derrière un bloc plein lit
+//     le cadre de même direction dans la cellule au-delà
+//     (`ComparatorBlock.getItemFrame`).
 use std::cell::RefCell;
 
 use super::{ContainerSignal, EntityAabb, EntityContact, Pos, RedstoneWorld};
@@ -62,6 +66,20 @@ thread_local! {
     /// `minecart_analog_output`) : le `World` ne possède pas les entités, elles
     /// vivent dans `App`.
     static MINECART_PROBES: RefCell<Vec<MinecartProbe>> = RefCell::new(Vec::new());
+    /// Instantané des cadres d'objet exposés aux comparateurs
+    /// (`ComparatorBlock.getItemFrame` / `ItemFrame.getAnalogOutput`) : les
+    /// décorations vivent dans `App::worlds`, pas dans `World`.
+    static ITEM_FRAME_PROBES: RefCell<Vec<ItemFrameProbe>> = RefCell::new(Vec::new());
+}
+
+/// Instantané d'un cadre d'objet vu par les comparateurs : cellule occupée
+/// (`ItemFrame.pos`), direction (`Facing`) et sortie analogique
+/// (`ItemFrame.getAnalogOutput` : 0 vide, sinon `rotation % 8 + 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemFrameProbe {
+    pub pos: Pos,
+    pub dir: super::Dir,
+    pub output: u8,
 }
 
 /// Instantané d'un wagonnet vu par les rails détecteurs/activateurs
@@ -120,6 +138,16 @@ pub fn set_minecart_probes(probes: Vec<MinecartProbe>) {
 /// Vide l'instantané thread-local des wagonnets.
 pub fn clear_minecart_probes() {
     MINECART_PROBES.with(|slot| slot.borrow_mut().clear());
+}
+
+/// Remplace l'instantané thread-local des cadres d'objet (comparateurs).
+pub fn set_item_frame_probes(probes: Vec<ItemFrameProbe>) {
+    ITEM_FRAME_PROBES.with(|slot| *slot.borrow_mut() = probes);
+}
+
+/// Vide l'instantané thread-local des cadres d'objet.
+pub fn clear_item_frame_probes() {
+    ITEM_FRAME_PROBES.with(|slot| slot.borrow_mut().clear());
 }
 
 fn gen_dir(dir: super::Dir) -> crate::world::gen::block_predicate::Dir {
@@ -240,6 +268,22 @@ impl<'a> RedstoneWorld for WorldRedstone<'a> {
 
     fn lectern_analog_output(&self, pos: Pos) -> Option<u8> {
         crate::world::block_entity::lectern::signal_at(pos)
+    }
+
+    fn item_frame_analog_output(&self, pos: Pos, facing: super::Dir) -> Option<u8> {
+        // `ComparatorBlock.getItemFrame` : un seul cadre de cette direction
+        // dans la cellule ; plusieurs cadres → `null` (`list.size() == 1`).
+        ITEM_FRAME_PROBES.with(|slot| {
+            let mut found = None;
+            let mut count = 0usize;
+            for probe in slot.borrow().iter() {
+                if probe.pos == pos && probe.dir == facing {
+                    count += 1;
+                    found = Some(probe.output.min(15));
+                }
+            }
+            (count == 1).then_some(found).flatten()
+        })
     }
 
     fn jukebox_playing(&self, pos: Pos) -> bool {
@@ -484,6 +528,55 @@ impl<'a> ContainerSignal for WorldRedstone<'a> {
 /// à re-mailler. Le `mem::take` évite l'emprunt double `&mut World` +
 /// `&mut world.redstone_ticks`.
 impl crate::world::world::World {
+    /// `Level.updateNeighbourForOutputSignal(pos, block)` : une entité vient
+    /// de changer sa sortie analogique (cadre d'objet, `ItemFrame.setItem` /
+    /// `setRotation` / `dropItem`). Pour chaque direction horizontale, si le
+    /// voisin direct est un comparateur, il est notifié ; sinon s'il est un
+    /// conducteur de redstone (`isSolidBlock`), le bloc d'après l'est à son
+    /// tour. Renvoie les chunks à re-mailler.
+    pub fn redstone_output_signal_changed(&mut self, pos: Pos) -> Vec<(i32, i32)> {
+        if !super::ready() {
+            return Vec::new();
+        }
+        use super::Dir;
+        let mut comparators: Vec<Pos> = Vec::new();
+        for dir in [Dir::North, Dir::South, Dir::West, Dir::East] {
+            let n = super::dir::offset(pos, dir);
+            let state = self.get_state_world(n.0, n.1, n.2);
+            let block = crate::world::block::block_of_state(state);
+            let name = crate::minecraft_data::block_name(block);
+            if name == "comparator" {
+                comparators.push(n);
+                continue;
+            }
+            if !super::registry::default_is_solid(state, block) {
+                continue;
+            }
+            let beyond = super::dir::offset(n, dir);
+            let bstate = self.get_state_world(beyond.0, beyond.1, beyond.2);
+            let bblock = crate::world::block::block_of_state(bstate);
+            if crate::minecraft_data::block_name(bblock) == "comparator" {
+                comparators.push(beyond);
+            }
+        }
+        comparators.sort_unstable();
+        comparators.dedup();
+        if comparators.is_empty() {
+            return Vec::new();
+        }
+        let mut ticks = std::mem::take(&mut self.redstone_ticks);
+        let mut adapter = WorldRedstone::new(self);
+        for cpos in comparators {
+            super::neighbor_changed(&mut adapter, &mut ticks, cpos, pos);
+        }
+        let mut dirty = std::mem::take(&mut adapter.dirty);
+        drop(adapter);
+        self.redstone_ticks = ticks;
+        dirty.sort_unstable();
+        dirty.dedup();
+        dirty
+    }
+
     /// Un état a changé à `pos` (`Block.updateNeighbourShapes`) : recalcule la
     /// poudre autour, torches, portes logiques, lampes, pistons, observateurs.
     pub fn redstone_neighbor_changed(&mut self, pos: Pos) -> Vec<(i32, i32)> {
@@ -965,6 +1058,73 @@ mod tests {
         assert_eq!(drops, vec![(pos, state)]);
         assert!(world.take_piston_drops().is_empty());
     }
+    /// `ComparatorBlock.getItemFrame` : l'adaptateur expose les cadres d'objet
+    /// publiés par l'app (un seul cadre de la direction demandée dans la
+    /// cellule), et `redstone_output_signal_changed` notifie le comparateur
+    /// adjacent ou derrière un bloc conducteur.
+    #[test]
+    fn cadres_objet_exposes_au_comparateur() {
+        data();
+        let _guard = block_entity::test_lock();
+        let mut world = empty_world(8);
+        let name_id = |n: &str| crate::minecraft_data::id_by_name(n).unwrap();
+        let stone = crate::world::block::default_state(name_id("stone"));
+        let comparator = crate::world::block::state_with_over(
+            crate::world::block::default_state(name_id("comparator")),
+            &[("facing", "east")],
+        )
+        .unwrap();
+        let comp_pos = (2000, 64, 2000);
+        world.set_state_world(2000, 63, 2000, stone);
+        world.set_state_world(2001, 64, 2000, stone);
+        world.set_state_world(comp_pos.0, comp_pos.1, comp_pos.2, comparator);
+        let frame_pos = (2002, 64, 2000);
+        set_item_frame_probes(vec![ItemFrameProbe {
+            pos: frame_pos,
+            dir: super::super::Dir::East,
+            output: 5,
+        }]);
+        {
+            let adapter = WorldRedstone::new(&mut world);
+            assert_eq!(
+                adapter.item_frame_analog_output(frame_pos, super::super::Dir::East),
+                Some(5)
+            );
+            assert_eq!(
+                adapter.item_frame_analog_output(frame_pos, super::super::Dir::West),
+                None
+            );
+        }
+        // Le comparateur derrière la pierre est notifié (tick planifié).
+        let _ = world.redstone_output_signal_changed(frame_pos);
+        assert!(
+            world.redstone_ticks.is_scheduled(comp_pos),
+            "tick du comparateur planifié derrière le bloc conducteur"
+        );
+        // Deux cadres dans la même cellule + même direction : `list.size() != 1`
+        // → le comparateur ne voit aucun cadre (`getItemFrame` renvoie null).
+        set_item_frame_probes(vec![
+            ItemFrameProbe {
+                pos: frame_pos,
+                dir: super::super::Dir::East,
+                output: 5,
+            },
+            ItemFrameProbe {
+                pos: frame_pos,
+                dir: super::super::Dir::East,
+                output: 2,
+            },
+        ]);
+        {
+            let adapter = WorldRedstone::new(&mut world);
+            assert_eq!(
+                adapter.item_frame_analog_output(frame_pos, super::super::Dir::East),
+                None
+            );
+        }
+        clear_item_frame_probes();
+    }
+
     /// `canSurvive` branché sur les formes réelles du monde : une torche posée
     /// sur de la pierre OU sur une barrière (support CENTER) survit, tombe avec
     /// son butin quand son support disparaît ; une poudre au-dessus d'un hopper
