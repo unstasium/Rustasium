@@ -2929,9 +2929,9 @@ impl App {
             }
             // Expérience de fonte gagnée mais pas encore versée (fermeture
             // juste après le retrait du résultat).
-            let pending_xp = c.take_pending_xp();
-            if pending_xp > 0 {
-                self.worlds.experience.add_points(pending_xp);
+            let pending_xp = c.take_pending_xp_with_rolls();
+            if pending_xp.0 > 0 || !pending_xp.1.is_empty() {
+                self.award_container_xp(pending_xp.1, pending_xp.0);
             }
         }
         // Réinstalle l'état mis à jour (offres/XP/stock) dans le Mob villageois.
@@ -6591,15 +6591,30 @@ impl App {
         (recipe, ingredients)
     }
 
-    /// Verse au joueur l'expérience gagnée dans la fenêtre ouverte (fonte).
+    /// `GrindstoneMenu.getExperienceAmount` : ajoute `nextInt(i1)` à chaque
+    /// base `i1 > 0` de meule puis verse le total (base + bonus) à l'XP.
+    fn award_container_xp(&mut self, grindstone_bases: Vec<i32>, base: i32) {
+        let mut total = base;
+        for i1 in grindstone_bases {
+            if i1 > 0 {
+                total += crate::entity::rand_int(&mut self.rng, i1 as u32) as i32;
+            }
+        }
+        if total > 0 {
+            self.worlds.experience.add_points(total);
+        }
+    }
+
+    /// Verse au joueur l'expérience gagnée dans la fenêtre ouverte (fonte,
+    /// meule avec le bonus `nextInt(i1)` de `getExperienceAmount`).
     fn drain_container_xp(&mut self) {
-        let xp = self
+        let (base, rolls) = self
             .container
             .as_mut()
-            .map(|c| c.take_pending_xp())
-            .unwrap_or(0);
-        if xp > 0 {
-            self.worlds.experience.add_points(xp);
+            .map(|c| c.take_pending_xp_with_rolls())
+            .unwrap_or_default();
+        if base > 0 || !rolls.is_empty() {
+            self.award_container_xp(rolls, base);
         }
     }
 

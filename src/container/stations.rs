@@ -388,7 +388,10 @@ impl Container {
             return None;
         }
         let (out, _meta, xp) = self.grindstone.take()?;
-        self.pending_xp += xp;
+        if xp > 0 {
+            self.pending_xp += xp;
+            self.pending_xp_rolls.push(xp);
+        }
         self.push_cursor(out);
         Some(out)
     }
@@ -721,7 +724,10 @@ pub fn quick_move_station(
             let Some((_, _, xp)) = c.grindstone.take() else {
                 return false;
             };
-            c.pending_xp += xp;
+            if xp > 0 {
+                c.pending_xp += xp;
+                c.pending_xp_rolls.push(xp);
+            }
             stacks[0] = ItemStack::EMPTY;
             stacks[1] = ItemStack::EMPTY;
             stacks[2] = ItemStack::EMPTY;
@@ -910,6 +916,31 @@ mod tests {
         assert!(c.grindstone.input.is_empty());
         assert!(c.grindstone.additional.is_empty());
         assert!(c.take_pending_xp() > 0);
+    }
+
+    /// `GrindstoneMenu.getExperienceAmount` : la prise expose la base
+    /// `i1 = ceil(total/2)` dans `pending_xp_rolls` pour que l'App tire
+    /// `nextInt(i1)` (bonus aléatoire) ; le drainage sans RNG la consomme une
+    /// seule fois.
+    #[test]
+    fn meule_prise_expose_la_base_du_bonus_aleatoire() {
+        data();
+        let mut c = Container::new_grindstone((0, 0, 0));
+        let mut inv = Inventory::new();
+        c.cursor = item("diamond_sword", 1);
+        c.cursor_meta = Some(crate::minecraft_data::ItemMeta {
+            enchantments: vec![
+                crate::minecraft_data::EnchantmentInstance::new("sharpness", 3),
+                crate::minecraft_data::EnchantmentInstance::new("unbreaking", 2),
+            ],
+            ..Default::default()
+        });
+        c.click(SlotRef::Grindstone(0), false, &mut inv);
+        c.click(SlotRef::Grindstone(2), false, &mut inv);
+        let (base, rolls) = c.take_pending_xp_with_rolls();
+        assert!(base > 0, "expérience de meule positive");
+        assert_eq!(rolls, vec![base], "une base de bonus par prise");
+        assert_eq!(c.take_pending_xp_with_rolls(), (0, Vec::new()));
     }
 
     #[test]

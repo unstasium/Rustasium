@@ -9,7 +9,10 @@
 //   · conservation des malédictions (`binding_curse`, `vanishing_curse`) et
 //     d'un éventuel nom personnalisé ;
 //   · une livre enchantée sans malédiction redevient une livre simple ;
-//   · expérience gagnée à la prise (voir la limite documentée plus bas).
+//   · expérience gagnée à la prise : `i1 = ceil(total / 2)` puis
+//     `i1 + random.nextInt(i1)` (`GrindstoneMenu.getExperienceAmount`) ; le
+//     tirage est effectué par l'App au drainage (`Container::pending_xp_rolls`)
+//     pour garder la meule pure et sans RNG.
 //
 // `ItemStack` reste `Copy` : les enchantements/dégâts/noms vivent dans
 // `ItemMeta`, stockée à côté de chaque entrée et du résultat.
@@ -35,8 +38,8 @@ pub struct GrindstoneState {
     pub additional_meta: Option<ItemMeta>,
     pub result: ItemStack,
     pub result_meta: Option<ItemMeta>,
-    /// Expérience de base gagnée à la prise (partie déterministe de
-    /// `getExperienceAmount` : `ceil(total / 2)`, sans le bonus aléatoire).
+    /// Expérience de base `i1 = ceil(total / 2)` de `getExperienceAmount` ;
+    /// le bonus `nextInt(i1)` est tiré à la prise par l'App.
     pub xp: i32,
 }
 
@@ -330,8 +333,8 @@ fn stack_matches(a: ItemStack, a_meta: &ItemMeta, b: ItemStack, b_meta: &ItemMet
 /// enchantements non maudits (coût propre au registre, cf.
 /// `minecraft_data::min_cost`), divisée par deux et arrondie au supérieur.
 ///
-/// Limite : Vanilla ajoute `random.nextInt(i1)` orbes ; le moteur de conteneur
-/// est pur (aucun RNG), on crédite donc la base sans le bonus aléatoire.
+/// Vanilla ajoute `random.nextInt(i1)` orbes à la prise ; la meule reste pure
+/// et expose `i1` (`xp`), l'App tire le bonus via `Container::pending_xp_rolls`.
 fn experience_amount(first: &ItemMeta, second: &ItemMeta) -> i32 {
     let mut total = 0;
     for meta in [first, second] {

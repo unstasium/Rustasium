@@ -9655,10 +9655,12 @@ impl Mob {
             };
         }
         let s = self.scale();
-        let f = self.phantom_dimension_factor() * self.puffer_dimension_factor();
+        let f = self.phantom_dimension_factor()
+            * self.puffer_dimension_factor()
+            * self.polar_bear_dimension_factor();
         Aabb::new(
             Point3::new(self.position.x, self.position.y, self.position.z),
-            self.kind.width() * s * f,
+            self.kind.width() * s * self.phantom_dimension_factor() * self.puffer_dimension_factor(),
             self.kind.height() * s * f,
         )
     }
@@ -9676,6 +9678,20 @@ impl Mob {
             1 => 0.7,
             _ => 1.0,
         }
+    }
+
+    /// Facteur de hauteur de `PolarBear.getDimensions`
+    /// (`PolarBear.java:189-195`) : `1 + stand_animation / 6` quand
+    /// `clientSideStandAnimation > 0`, sinon 1 ; 1 pour les autres espèces.
+    pub fn polar_bear_dimension_factor(&self) -> f32 {
+        if self.kind != MobKind::PolarBear {
+            return 1.0;
+        }
+        self.polar_bear
+            .as_ref()
+            .filter(|st| st.stand_animation > 0.0)
+            .map(|st| 1.0 + st.stand_animation / 6.0)
+            .unwrap_or(1.0)
     }
 
     /// Facteur de `Phantom.getDimensions` (`(width + 0.2 × taille) / width`,
@@ -9705,6 +9721,7 @@ impl Mob {
                 * self.scale()
                 * self.phantom_dimension_factor()
                 * self.puffer_dimension_factor()
+                * self.polar_bear_dimension_factor()
         }
     }
 
@@ -26672,8 +26689,9 @@ impl Mob {
     }
 
     /// `PolarBear.tick` : interpolation de `clientSideStandAnimation`
-    /// (0..6) et `warningSoundTicks`. La dimension dynamique
-    /// (`getDimensions` mis à l'échelle) n'est pas appliquée à la hitbox.
+    /// (0..6) et `warningSoundTicks`. `PolarBear.getDimensions` étire la
+    /// hauteur de la hitbox de `× (1 + animation/6)` quand
+    /// `stand_animation > 0` (voir `polar_bear_dimension_factor`).
     fn tick_polar_bear(&mut self) {
         let Some(mut st) = self.polar_bear.take() else {
             return;
@@ -46604,12 +46622,15 @@ mod brain_v3_tests {
         data();
         let mut world = flat_world();
         let mut bear = spawn(MobKind::PolarBear, 8.5, 300.0, 8.5);
+        let base_height = bear.aabb().max.y - bear.aabb().min.y;
+        assert!((bear.polar_bear_dimension_factor() - 1.0).abs() < 1e-6);
         bear.polar_bear_set_standing(true);
         bear.polar_bear.as_mut().unwrap().warning_sound_ticks = 40;
         bear.tick(&mut world, None);
         let st = bear.polar_bear.as_ref().unwrap();
         assert_eq!(st.stand_animation, 1.0);
         assert_eq!(st.warning_sound_ticks, 39);
+        assert!((bear.aabb().max.y - bear.aabb().min.y - base_height * (1.0 + 1.0 / 6.0)).abs() < 1e-4);
         assert!((bear.render_visuals().animation.polar_bear_standing_scale - 1.0 / 6.0).abs() < 1e-5);
         let mid = bear.render_visuals_at(0.5);
         assert!(
@@ -46620,11 +46641,13 @@ mod brain_v3_tests {
             bear.tick(&mut world, None);
         }
         assert_eq!(bear.polar_bear.as_ref().unwrap().stand_animation, 6.0);
+        assert!((bear.aabb().max.y - bear.aabb().min.y - base_height * 2.0).abs() < 1e-4);
         assert!((bear.render_visuals().animation.polar_bear_standing_scale - 1.0).abs() < 1e-5);
         bear.polar_bear_set_standing(false);
         bear.tick(&mut world, None);
         let st = bear.polar_bear.as_ref().unwrap();
         assert_eq!(st.stand_animation, 5.0);
+        assert!((bear.aabb().max.y - bear.aabb().min.y - base_height * (1.0 + 5.0 / 6.0)).abs() < 1e-4);
         let mid = bear.render_visuals_at(0.5);
         assert!(
             (mid.animation.polar_bear_standing_scale - 5.5 / 6.0).abs() < 1e-5

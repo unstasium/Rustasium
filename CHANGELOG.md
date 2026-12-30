@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Gameplay/entités et conteneurs : hitbox dynamique de l'ours polaire, bonus d'XP de la meule
+- **`entity/mob.rs`** : `PolarBear.getDimensions` (`PolarBear.java:189-195`) :
+  nouvelle `Mob::polar_bear_dimension_factor()` (`1 + stand_animation / 6`
+  quand `stand_animation > 0`, sinon `1`) appliquée à `Mob::height()` et
+  `Mob::aabb()` (hauteur jusqu'à ×2 debout, largeur inchangée ; les ours
+  autres espèces restent inchangés). La hitbox, la portée des flèches/coups et
+  la ligne de vue suivent désormais l'animation ; test
+  `animation_ours_polaire_debout_et_avertissement` étendu (hauteur ×7/6, ×2
+  puis ×11/6 en redescendant).
+- **`container/grindstone.rs` / `container/mod.rs` / `container/stations.rs` /
+  `app/containers.rs`** : `GrindstoneMenu.getExperienceAmount` complet :
+  la meule expose toujours `i1 = ceil(total / 2)` dans `xp`, crédité dans
+  `Container::pending_xp` **et** enregistré dans `Container::pending_xp_rolls` ;
+  l'App tire `i1 + nextInt(i1)` (`award_container_xp` via
+  `entity::rand_int`) au drainage de la fenêtre (fermeture ou action
+  suivante), comme `ResultSlot.onTake`. `take_pending_xp` reste déterministe
+  (consomme les bases sans tirage) et `take_pending_xp_with_rolls` sert l'App.
+  Test `meule_prise_expose_la_base_du_bonus_aleatoire` + 6 tests meule verts.
+
+
 ### Gameplay/mort : `CombatTracker` complet et `FallLocation` (messages `death.fell.*`)
 - **`entity/damage_source.rs`** : port de `CombatTracker.java` et
   `FallLocation.java` 1.20.1 : `CombatEntry` (source, dégâts, localisation et

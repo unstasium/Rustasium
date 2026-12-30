@@ -895,6 +895,11 @@ pub struct Container {
     /// joueur (fonte : `FurnaceResultSlot.checkTakeAchievements`). L'app les
     /// draine après chaque action avec [`Container::take_pending_xp`].
     pub pending_xp: i32,
+    /// Bases `i1 = ceil(total/2)` des meules ayant crédité `pending_xp` : le
+    /// bonus aléatoire `random.nextInt(i1)` de
+    /// `GrindstoneMenu.getExperienceAmount` est tiré par l'app au drainage
+    /// (`take_pending_xp_with_rolls` + RNG de l'App). Vide pour la fonte.
+    pub pending_xp_rolls: Vec<i32>,
     /// Recette **fantôme** affichée (`placeRecipe` sans shift) : ingrédients
     /// semi-transparents posés sur la grille / le slot d'entrée, résultat
     /// affiché — jamais consommés tant qu'un vrai craft n'a pas lieu.
@@ -983,6 +988,7 @@ impl Container {
             minecart_entity: None,
             levels: 0,
             pending_xp: 0,
+            pending_xp_rolls: Vec::new(),
             ghost: GhostRecipe::default(),
             creative: None,
             player_creative: false,
@@ -2428,8 +2434,20 @@ impl Container {
 
     /// Draine les points d'expérience gagnés dans la fenêtre (fonte) pour que
     /// l'app les ajoute à `worlds.experience`. Retourne `0` s'il n'y a rien.
+    /// Les bases de bonus de meule sont écartées sans tirage (variante
+    /// déterministe ; l'App utilise `take_pending_xp_with_rolls`).
     pub fn take_pending_xp(&mut self) -> i32 {
+        self.pending_xp_rolls.clear();
         std::mem::take(&mut self.pending_xp)
+    }
+
+    /// Variante pour l'App : renvoie `(base, bases_bonus_meule)`. Chaque base
+    /// `i1 > 0` reçoit `nextInt(i1)` de `GrindstoneMenu.getExperienceAmount`.
+    pub fn take_pending_xp_with_rolls(&mut self) -> (i32, Vec<i32>) {
+        (
+            std::mem::take(&mut self.pending_xp),
+            std::mem::take(&mut self.pending_xp_rolls),
+        )
     }
 
     /// Consomme un ingrédient par case non vide de la grille (`ResultSlot.onTake`)
