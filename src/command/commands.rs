@@ -338,12 +338,25 @@
 //     formules de `facing`/`Entity.lookAt` sont les formules Java dans cette
 //     convention.
 //
-// ── `/particle` : sous-ensemble porté ───────────────────────────────────────
+// ── `/particle` : options de type portées ───────────────────────────────────
 // Le registre complet de 1.20.1 (`ParticleTypes.java`) est accepté pour le
-// parse et les suggestions. L'émission utilise `render::particles` : les noms
-// sans `ParticleKind` correspondant échouent avec `commands.particle.failed`
-// (aucun client ne les affiche). Les options de particule à argument
-// (`block`, `dust`, `item`…) ne consomment pas leurs paramètres ici.
+// parse et les suggestions. `ParticleArgument` consomme le **préfixe nu** de
+// particules (`flame`, `crit`, …) et les options à paramètres :
+//   · `block <état>` / `block_marker <état>` → `TerrainParticle` coloré par
+//     `0,6 × BlockColors` (`BlockDust`), `falling_dust <état>` →
+//     `FallingDustParticle` (gravité 0,003, taille/durée `Grow32`) ;
+//   · `dust <r> <g> <b> <échelle>` → `DustParticle` (échelle bornée
+//     0,01..4, vitesse ×0,1, durée et taille ×échelle) ;
+//   · `dust_color_transition <r> <g> <b> <échelle> <r2> <g2> <b2>` ;
+//   · `item <pile>` → `BreakingItemParticle` (`item_id` moteur, NBT du jeton
+//     consommé et ignoré : seule l'icône compte).
+// Les couleurs flottantes `0..1` sont quantifiées en 8 bits par canal
+// (`rgb_to_rgba`/`u32`), comme les autres particules du moteur. Les noms sans
+// `ParticleKind` correspondant échouent avec `commands.particle.failed`
+// (aucun client ne les affiche). Les options des particules non portées
+// (`sculk_charge`, `vibration`…) ne sont pas consommées : elles échouent de
+// toute façon faute de rendu. La distribution `pos ± delta` / `count` suit la
+// convention du moteur (`ParticleSystem::spawn`, pas de tirage gaussien).
 // `normal`/`force` sont acceptés : le moteur n'a pas de culling par distance
 // (les deux modes émettent identiquement), `viewers` se limite au joueur local.
 //
@@ -4610,7 +4623,6 @@ fn particle_kind(name: &str) -> Option<crate::render::particles::ParticleKind> {
         "ambient_entity_effect" | "entity_effect" => K::Glow,
         "angry_villager" => K::AngryVillager,
         "ash" | "white_ash" => K::Ash,
-        "block" | "block_marker" | "falling_dust" => K::BlockDust,
         "bubble" => K::Bubble,
         "campfire_cosy_smoke" => K::CampfireSmoke,
         "campfire_signal_smoke" => K::CampfireSignalSmoke,
@@ -4649,11 +4661,16 @@ fn particle_kind(name: &str) -> Option<crate::render::particles::ParticleKind> {
 }
 
 fn exec_particle(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
-    let name = match ctx.args.get("name") {
+    use super::types::ParticleArg;
+    let arg = match ctx.args.get("name") {
         Some(super::types::ArgValue::Particle(v)) => v.clone(),
         _ => return Err(simple(msg("commands.particle.failed", "The particle was not visible for anybody"))),
     };
-    let short = name.strip_prefix("minecraft:").unwrap_or(&name).to_string();
+    let short = arg
+        .name()
+        .strip_prefix("minecraft:")
+        .unwrap_or(arg.name())
+        .to_string();
     // `viewers` : seul le joueur local existe ; vide si autre joueur demandé.
     if let Some(viewers) = arg_entity(ctx, "viewers") {
         if !is_self(app, ctx, &viewers) && viewers != "@a" && viewers != "@e" {
@@ -4677,28 +4694,46 @@ fn exec_particle(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxE
     // particule (`addParticle`), pas zéro.
     let count = (ctx.int("count").unwrap_or(0).max(0) as usize).max(1);
     let spread = delta[0].abs().max(delta[1].abs()).max(delta[2].abs()) as f32;
-    let Some(kind) = particle_kind(&short) else {
-        // Particule du registre sans équivalent dans le moteur : aucun client
-        // ne l'affiche (documenté dans l'en-tête).
-        return Err(simple(msg(
-            "commands.particle.failed",
-            "The particle was not visible for anybody",
-        )));
-    };
+    let position = Vector3::new(pos[0] as f32, pos[1] as f32, pos[2] as f32);
     let Some(renderer) = app.renderer.as_mut() else {
         return Err(simple(msg(
             "commands.particle.failed",
             "The particle was not visible for anybody",
         )));
     };
-    // `speed` = vitesse ; `count` = nombre ; `delta` = dispersion.
-    renderer.particles_mut().spawn(
-        kind,
-        Vector3::new(pos[0] as f32, pos[1] as f32, pos[2] as f32),
-        count,
-        spread,
-        speed,
-    );
+    let particles = renderer.particles_mut();
+    match &arg {
+        ParticleArg::Simple(_) => {
+            let Some(kind) = particle_kind(&short) else {
+                // Particule du registre sans équivalent dans le moteur :
+                // aucun client ne l'affiche (documenté dans l'en-tête).
+                return Err(simple(msg(
+                    "commands.particle.failed",
+                    "The particle was not visible for anybody",
+                )));
+            };
+            // `speed` = vitesse ; `count` = nombre ; `delta` = dispersion.
+            particles.spawn(kind, position, count, spread, speed);
+        }
+        ParticleArg::Block { block_id, .. } => {
+            if short == "falling_dust" {
+                particles.spawn_falling_dust_burst(*block_id, position, count, spread);
+            } else {
+                particles.spawn_block_dust_burst(*block_id, position, count, spread, speed);
+            }
+        }
+        ParticleArg::Dust { rgb, scale, .. } => {
+            particles.spawn_dust_burst(position, *rgb, *scale, count, spread, speed);
+        }
+        ParticleArg::DustColorTransition { from, to, scale, .. } => {
+            particles.spawn_dust_color_transition_burst(
+                position, *from, *to, *scale, count, spread, speed,
+            );
+        }
+        ParticleArg::Item { item_id, .. } => {
+            particles.spawn_item_burst(*item_id, position, count, spread, speed);
+        }
+    }
     success(
         ctx,
         fmt_msg(
@@ -19715,6 +19750,33 @@ mod tests {
         // Sans renderer (tests), aucune particule visible (message Vanilla).
         let lines = run_command(&mut app, "/particle minecraft:flame 0 0 0 0 0 0 1");
         assert_eq!(text(&lines), "The particle was not visible for anybody");
+        // Les options de `ParticleArgument` sont parsées avant l'échec de
+        // visibilité (renderer absent) : le message n'est pas une erreur de
+        // syntaxe.
+        for cmd in [
+            "/particle minecraft:block minecraft:stone 0 0 0 0 0 1",
+            "/particle minecraft:block_marker minecraft:oak_stairs[facing=east] 0 0 0 0 0 1",
+            "/particle minecraft:dust 1 0 0 1.5 0 0 0 0 0 1",
+            "/particle minecraft:dust_color_transition 1 0 0 1 0 1 0 0 0 0 0 0 1",
+            "/particle minecraft:item minecraft:apple 0 0 0 0 0 1",
+            "/particle minecraft:falling_dust minecraft:sand 0 0 0 0 0 1",
+        ] {
+            let lines = run_command(&mut app, cmd);
+            assert_eq!(
+                text(&lines),
+                "The particle was not visible for anybody",
+                "{cmd}"
+            );
+        }
+        // Option manquante ou invalide : erreur d'argument.
+        let lines = run_command(&mut app, "/particle minecraft:block");
+        assert!(
+            text(&lines).to_lowercase().contains("invalid"),
+            "{}",
+            text(&lines)
+        );
+        let lines = run_command(&mut app, "/particle minecraft:item minecraft:inconnu");
+        assert!(text(&lines).to_lowercase().contains("unknown"), "{}", text(&lines));
     }
 
     /// `/data entity` sur un mob vivant : lecture du NBT `saveWithoutId`

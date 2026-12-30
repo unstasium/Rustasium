@@ -110,6 +110,43 @@ impl Weather {
     }
 }
 
+/// Particule de `/particle` (`ParticleArgument` : identifiant nu ou suivi de
+/// l'option du type, ex. `block minecraft:stone`, `dust 1 0 0 1`,
+/// `dust_color_transition 1 0 0 1 0 0 1`, `item minecraft:apple`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParticleArg {
+    /// Particule sans option (`minecraft:flame`…).
+    Simple(String),
+    /// `BlockParticleOption` (`block`, `block_marker`, `falling_dust`) : bloc
+    /// résolu depuis `block_state` (propriétés validées, NBT accepté/ignoré
+    /// comme l'état seul de la particule).
+    Block { name: String, block_id: u16 },
+    /// `DustParticleOptions` : `r g b scale` (`scale` borné `0,01..4`).
+    Dust { name: String, rgb: u32, scale: f32 },
+    /// `DustColorTransitionOptions` : `r g b scale r2 g2 b2`.
+    DustColorTransition {
+        name: String,
+        from: u32,
+        to: u32,
+        scale: f32,
+    },
+    /// `ItemParticleOption` : pile d'item (seul l'id moteur est conservé).
+    Item { name: String, item_id: u16 },
+}
+
+impl ParticleArg {
+    /// Nom complet `namespace:path` de la particule.
+    pub fn name(&self) -> &str {
+        match self {
+            ParticleArg::Simple(n)
+            | ParticleArg::Block { name: n, .. }
+            | ParticleArg::Dust { name: n, .. }
+            | ParticleArg::DustColorTransition { name: n, .. }
+            | ParticleArg::Item { name: n, .. } => n,
+        }
+    }
+}
+
 /// Valeur d'argument produite par un type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ArgValue {
@@ -140,8 +177,8 @@ pub enum ArgValue {
     Rotation(crate::command::parser::Coord, crate::command::parser::Coord),
     /// Plage d'entiers (`RangeArgument.intRange()`, `/execute if score … matches`).
     IntRange(crate::command::parser::IntRange),
-    /// Identifiant de particule (`ParticleArgument`).
-    Particle(String),
+    /// Particule (`ParticleArgument` : nom + option du type).
+    Particle(ParticleArg),
     /// Angle (`AngleArgument`) : absolu ou relatif (`~`).
     Angle(crate::command::parser::Coord),
 }
@@ -551,6 +588,23 @@ pub const PARTICLE_NAMES: &[&str] = &[
 pub fn particle(name: &str) -> Option<&'static str> {
     let short = name.strip_prefix("minecraft:").unwrap_or(name);
     PARTICLE_NAMES.iter().find(|n| **n == short).copied()
+}
+
+/// Float d'option de particule (`StringReader.readFloat` précédé de
+/// `expect(' ')` dans les désérialiseurs Java).
+fn particle_option_float(reader: &mut StringReader) -> Result<f32, CommandSyntaxException> {
+    reader.skip_whitespace();
+    if !reader.can_read() {
+        return Err(reader.error("Expected float"));
+    }
+    reader.read_float()
+}
+
+/// Convertit trois composantes couleur `0..1` (floats de commande, comme
+/// `Vec3.fromRGB24`/`DustParticleOptions`) en RGB 8 bits.
+fn particle_rgb(r: f32, g: f32, b: f32) -> u32 {
+    let q = |v: f32| ((v.clamp(0.0, 1.0) * 255.0).round() as u32) & 0xFF;
+    (q(r) << 16) | (q(g) << 8) | q(b)
 }
 
 fn particle_names() -> Vec<String> {
@@ -1380,19 +1434,85 @@ impl ArgumentType {
                 Ok(ArgValue::IntRange(range))
             }
             ArgumentType::Particle => {
-                // `ParticleArgument.particle` : `ResourceLocation` puis
-                // résolution dans `BuiltInRegistries.PARTICLE_TYPE`
-                // (`argument.particle.invalid` si absent).
+                // `ParticleArgument.particle` : `ResourceLocation`, résolution
+                // dans `BuiltInRegistries.PARTICLE_TYPE`, puis désérialiseur
+                // d'option du type (`DustParticleOptions`,
+                // `DustColorTransitionOptions`, `BlockParticleOption`,
+                // `ItemParticleOption`). Le désérialiseur Java consomme
+                // l'espace puis les jetons d'option **dans le même argument**.
                 let location = reader.read_resource_location_checked()?;
                 let full = format!("{}:{}", location.namespace, location.path);
-                match particle(&full) {
-                    Some(name) => Ok(ArgValue::Particle(full)),
-                    None => Err(reader.error(fmt(
+                let Some(name) = particle(&full) else {
+                    return Err(reader.error(fmt(
                         "particle.notFound",
                         "Unknown particle: %s",
                         &[&full],
-                    ))),
-                }
+                    )));
+                };
+                let arg = match location.path.as_str() {
+                    "block" | "block_marker" | "falling_dust" => {
+                        // `BlockParticleOption.DESERIALIZER` : `expect(' ')` puis
+                        // `BlockStateParser.parseForBlock(..., false)`.
+                        reader.skip_whitespace();
+                        let input = super::block_predicate::parse_block_input(reader)?;
+                        ParticleArg::Block {
+                            name: full,
+                            block_id: input.block,
+                        }
+                    }
+                    "dust" => {
+                        // `DustParticleOptions.DESERIALIZER` : 3 floats puis scale.
+                        let r = particle_option_float(reader)?;
+                        let g = particle_option_float(reader)?;
+                        let b = particle_option_float(reader)?;
+                        let scale = particle_option_float(reader)?;
+                        ParticleArg::Dust {
+                            name: full,
+                            rgb: particle_rgb(r, g, b),
+                            scale: scale.clamp(0.01, 4.0),
+                        }
+                    }
+                    "dust_color_transition" => {
+                        // `DustColorTransitionOptions.DESERIALIZER` :
+                        // from r,g,b, scale, to r2,g2,b2.
+                        let r = particle_option_float(reader)?;
+                        let g = particle_option_float(reader)?;
+                        let b = particle_option_float(reader)?;
+                        let scale = particle_option_float(reader)?;
+                        let r2 = particle_option_float(reader)?;
+                        let g2 = particle_option_float(reader)?;
+                        let b2 = particle_option_float(reader)?;
+                        ParticleArg::DustColorTransition {
+                            name: full,
+                            from: particle_rgb(r, g, b),
+                            to: particle_rgb(r2, g2, b2),
+                            scale: scale.clamp(0.01, 4.0),
+                        }
+                    }
+                    "item" => {
+                        // `ItemParticleOption.DESERIALIZER` : `ItemArgument`
+                        // (`ItemParser` : id puis NBT optionnel, conservé
+                        // consommé — seule l'icône d'item est rendue).
+                        reader.skip_whitespace();
+                        let raw = reader.read_resource_location();
+                        let Some(item_name) = normalize_resource(&raw) else {
+                            return Err(reader.error("Invalid ID"));
+                        };
+                        let Some(item_id) = crate::minecraft_data::item_id_by_name(&item_name)
+                        else {
+                            return Err(reader.error(format!("Unknown item '{}'", raw)));
+                        };
+                        if reader.peek() == Some('{') {
+                            let _ = read_nbt_compound_raw(reader);
+                        }
+                        ParticleArg::Item {
+                            name: full,
+                            item_id: item_id as u16,
+                        }
+                    }
+                    _ => ParticleArg::Simple(full),
+                };
+                Ok(ArgValue::Particle(arg))
             }
             ArgumentType::NbtPath => {
                 // `NbtPathArgument.nbtPath` : stocké brut, validé par
@@ -2168,13 +2288,67 @@ mod tests {
         let mut r = StringReader::new("minecraft:flame");
         assert_eq!(
             ArgumentType::Particle.parse(&mut r).unwrap(),
-            ArgValue::Particle("minecraft:flame".into())
+            ArgValue::Particle(ParticleArg::Simple("minecraft:flame".into()))
         );
         let mut r = StringReader::new("minecraft:inconnu");
         assert_eq!(
             ArgumentType::Particle.parse(&mut r).unwrap_err().message,
             "Unknown particle: minecraft:inconnu"
         );
+        // Options de `ParticleArgument` : bloc, dust, dust_color_transition, item.
+        let mut r = StringReader::new("block minecraft:stone");
+        assert_eq!(
+            ArgumentType::Particle.parse(&mut r).unwrap(),
+            ArgValue::Particle(ParticleArg::Block {
+                name: "minecraft:block".into(),
+                block_id: crate::minecraft_data::id_by_name("stone").unwrap(),
+            })
+        );
+        assert!(!r.can_read(), "le jeton d'option est consommé");
+        let mut r = StringReader::new("dust 1 0 0 2.5");
+        assert_eq!(
+            ArgumentType::Particle.parse(&mut r).unwrap(),
+            ArgValue::Particle(ParticleArg::Dust {
+                name: "minecraft:dust".into(),
+                rgb: 0xFF0000,
+                scale: 2.5,
+            })
+        );
+        let mut r = StringReader::new("dust 0 0 0 9");
+        match ArgumentType::Particle.parse(&mut r).unwrap() {
+            ArgValue::Particle(ParticleArg::Dust { scale, .. }) => {
+                assert_eq!(scale, 4.0, "échelle bornée 0,01..4");
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut r = StringReader::new("dust_color_transition 1 0 0 1 0 1 0");
+        assert_eq!(
+            ArgumentType::Particle.parse(&mut r).unwrap(),
+            ArgValue::Particle(ParticleArg::DustColorTransition {
+                name: "minecraft:dust_color_transition".into(),
+                from: 0xFF0000,
+                to: 0x00FF00,
+                scale: 1.0,
+            })
+        );
+        let apple = crate::minecraft_data::item_id_by_name("apple").unwrap() as u16;
+        let mut r = StringReader::new("item minecraft:apple");
+        assert_eq!(
+            ArgumentType::Particle.parse(&mut r).unwrap(),
+            ArgValue::Particle(ParticleArg::Item {
+                name: "minecraft:item".into(),
+                item_id: apple,
+            })
+        );
+        // Option manquante : `block` sans état échoue.
+        let mut r = StringReader::new("block");
+        assert!(ArgumentType::Particle.parse(&mut r).is_err());
+        // Le paquet `block` valide les propriétés (`oak_stairs[facing=east]`).
+        let mut r = StringReader::new("block minecraft:oak_stairs[facing=east]");
+        assert!(matches!(
+            ArgumentType::Particle.parse(&mut r).unwrap(),
+            ArgValue::Particle(ParticleArg::Block { .. })
+        ));
 
         let ctx = SuggestionCtx::default();
         let all = ArgumentType::Particle.suggestions("", &ctx);

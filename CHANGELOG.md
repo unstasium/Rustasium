@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### `/particle` : options de type `block`/`dust`/`dust_color_transition`/`item` fidèles
+- **`command/types.rs`** : `ArgValue::Particle` porte désormais `ParticleArg`
+  (`ParticleArgument` : nom nu ou option du type). Le parseur consomme, dans
+  le même argument comme Java, les options :
+  `block`/`block_marker`/`falling_dust <état>` (`BlockStateParser` :
+  propriétés validées, NBT consommé, `argument.block.id.invalid` sinon),
+  `dust <r> <g> <b> <échelle>` et
+  `dust_color_transition <r> <g> <b> <échelle> <r2> <g2> <b2>` (couleurs
+  `0..1` quantifiées 8 bits, échelle bornée `0,01..4`), `item <pile>`
+  (`ItemParser` : id d'item + NBT optionnel consommé).
+- **`render/particles.rs`** : `ParticleKind::BlockDust { block_id }` porte le
+  bloc (teinte `0,6 × BlockColors` via `block_break_color`, fin de l'écart
+  « sans état de bloc ») ; nouveaux bursts fidèles aux constructeurs Java :
+  `spawn_block_dust_burst` (`TerrainParticle`), `spawn_falling_dust_burst`
+  (`FallingDustParticle` sans vitesse), `spawn_dust_burst` et
+  `spawn_dust_color_transition_burst` (`DustParticleBase` : taille `0,15 ×
+  scale`, durée `max(i × scale, 1)`, vitesse ×0,1), `spawn_item_burst`
+  (`BreakingItemParticle` : vitesse ×0,1, icône aléatoire 4×4).
+  `brush_dust_particles` transmet le bloc brossé.
+- **`command/commands.rs`** : `exec_particle` route chaque option vers le
+  burst correspondant (`falling_dust` → `FallingDust`, `block`/`block_marker`
+  → `BlockDust`, `dust`…), message de succès inchangé ; en-tête mis à jour.
+- **Tests** : `execute_arguments_swizzle_anchor_particle` (parse des cinq
+  familles d'options, bornes d'échelle, erreurs), `particle_parse_et_registre`
+  (commandes complètes acceptées, option manquante/invalide rejetée) et
+  `options_de_commande_block_dust_et_item` (tailles, vitesses, durées,
+  couleurs, gravités) ; les 81 tests `render::particles` restent verts.
+
 ### Slime / magma cube : animation de rebond `squish`, sons et particules d'atterrissage
 - **`entity/mob.rs`** : `Slime.tick` porté (`SlimeAnimState` : `squish`,
   `oSquish`, `targetSquish`, `wasOnGround`) — lissage `squish += (target −

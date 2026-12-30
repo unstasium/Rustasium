@@ -2523,15 +2523,15 @@ fn sign_front_facing_player(state: u16, pos: (i32, i32, i32), player: &PlayerPhy
 }
 
 /// `BrushItem.spawnDustParticles` : poussière `ParticleTypes.BLOCK` (ici
-/// `ParticleKind::BlockDust`, sans état de bloc — écart documenté dans
-/// `render/particles.rs`) projetée depuis la face cliquée avec le delta
-/// `DustParticlesDelta` Vanilla.
+/// `ParticleKind::BlockDust { block_id }`, teinte du bloc brossé) projetée
+/// depuis la face cliquée avec le delta `DustParticlesDelta` Vanilla.
 ///
 /// `count` = `level.random.nextInt(7, 12)` (7..=11), chaque particule reçoit
 /// `xd * armSign * 3.0 * rand`, `yd = 0`, `zd * armSign * 3.0 * rand`. Le
 /// moteur ne distingue pas la main secondaire : `armSign = +1` (droite).
 fn brush_dust_particles(
     ps: &mut crate::render::particles::ParticleSystem,
+    block_id: u16,
     hit_pos: cgmath::Point3<f32>,
     face: Face,
     view: cgmath::Vector3<f32>,
@@ -2548,7 +2548,7 @@ fn brush_dust_particles(
         let vx = delta[0] * 3.0 * crate::entity::rand01(rng);
         let vz = delta[2] * 3.0 * crate::entity::rand01(rng);
         ps.spawn_with_velocity(
-            crate::render::particles::ParticleKind::BlockDust,
+            crate::render::particles::ParticleKind::BlockDust { block_id },
             cgmath::Vector3::new(x, hit_pos.y, z),
             cgmath::Vector3::new(vx, 0.0, vz),
         );
@@ -11383,6 +11383,7 @@ impl App {
                 let mut rng = self.rng;
                 brush_dust_particles(
                     renderer.particles_mut(),
+                    block_id,
                     hit.hit_pos,
                     hit.face,
                     view,
@@ -32777,11 +32778,11 @@ mod tests {
         let mut rng = 42u32;
         let hit = Point3::new(2.5f32, 101.62f32, 4.0f32);
         let view = Vector3::new(-0.2f32, 0.0, -0.98);
-        brush_dust_particles(&mut ps, hit, Face::North, view, &mut rng);
+        brush_dust_particles(&mut ps, 1, hit, Face::North, view, &mut rng);
         let count = ps.particles.len();
         assert!((7..=11).contains(&count), "nextInt(7, 12) : {count}");
         for p in &ps.particles {
-            assert_eq!(p.kind, ParticleKind::BlockDust);
+            assert_eq!(p.kind, ParticleKind::BlockDust { block_id: 1 });
             assert!((p.position.x - hit.x).abs() < 1e-6);
             assert!((p.position.y - hit.y).abs() < 1e-6);
             assert!(
@@ -32795,7 +32796,7 @@ mod tests {
         // Face West : décalage x - 1e-6 ; delta (-0.1, 0, -1).
         let mut ps2 = ParticleSystem::new(7);
         let mut rng2 = 42u32;
-        brush_dust_particles(&mut ps2, hit, Face::West, view, &mut rng2);
+        brush_dust_particles(&mut ps2, 1, hit, Face::West, view, &mut rng2);
         assert!((7..=11).contains(&ps2.particles.len()));
         for p in &ps2.particles {
             assert!((p.position.x - (hit.x - 1.0e-6)).abs() < 1e-9);

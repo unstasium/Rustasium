@@ -70,9 +70,13 @@
 // - la casse de bloc échantillonne bien la texture du bloc (`TerrainParticle`,
 //   cellule 4×4), via l'atlas dynamique et son second bind group ; la teinte
 //   biome de l'herbe/des feuilles n'est pas appliquée (0.6 de Vanilla) ;
-// - `BlockDust` (poussière de `ParticleTypes.BLOCK` / commande `/particle`)
-//   n'a pas d'état de bloc ; `FallingDust` porte l'id du bloc et sa couleur
-//   `BlockColors`/`getDustColor` (`DustColorTransition` porte ses couleurs
+// - `BlockDust` (`ParticleTypes.BLOCK`/`BLOCK_MARKER` / `/particle block`) porte
+//   l'id du bloc et sa couleur `0,6 × BlockColors` (`block_break_color`) ;
+//   `FallingDust` porte l'id du bloc et sa couleur `BlockColors`/`getDustColor`
+//   (`DustColorTransition` porte ses couleurs et l'échelle de commande via
+//   `spawn_dust_burst`/`spawn_dust_color_transition_burst` ; l'état précis des
+//   propriétés d'un bloc (ex. `oak_stairs[facing=…]`) n'est pas distingué pour
+//   la teinte, seule la couleur du bloc compte comme `BlockColors`).
 //   randomisées `from`/`to` par particule) ;
 // - l'émetteur `ExplosionEmitter` (`HugeExplosionSeedParticle`, NoRender) ne
 //   génère pas ses particules filles : il n'est simplement pas rendu ;
@@ -346,8 +350,10 @@ pub enum ParticleKind {
     /// `u`/`v` sélectionnent une cellule 4×4 de la texture du bloc
     /// (`TerrainParticle.getU0/getU1`, `uo/vo = random.nextFloat() * 3`).
     BlockBreak { block_id: u16, u: u8, v: u8 },
-    /// Poussière de bloc : `TerrainParticle`, teinte neutre.
-    BlockDust,
+    /// Poussière de bloc : `TerrainParticle` (`ParticleTypes.BLOCK` /
+    /// `BLOCK_MARKER`, commande `/particle block …`), teinte du bloc
+    /// (`BlockColors`, facteur `0,6` comme `TerrainParticle`).
+    BlockDust { block_id: u16 },
     /// Poussière qui tombe d'un bloc (`ParticleTypes.FALLING_DUST`,
     /// `BlockParticleOption` + `FallingDustParticle`) : teinte du bloc
     /// (`BlockColors`, ou `FallingBlock.getDustColor` pour les blocs tombants),
@@ -597,7 +603,7 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
     match kind {
         // `TerrainParticle` : `gravity = 1.0`, `quadSize /= 2`, couleur 0.6
         // multipliée par la teinte du bloc, durée de base `4/(r·0.9+0.1)`.
-        BlockBreak { .. } | BlockDust => KindSpec {
+        BlockBreak { .. } | BlockDust { .. } => KindSpec {
             lifetime: (4, 40),
             size: (0.1, 0.2),
             color: gray(0.6),
@@ -1666,7 +1672,8 @@ impl ParticleSystem {
 
             let color = match kind {
                 ParticleKind::Note => self.next_note_color(),
-                ParticleKind::BlockBreak { block_id, .. } => block_break_color(block_id),
+                ParticleKind::BlockBreak { block_id, .. }
+                | ParticleKind::BlockDust { block_id } => block_break_color(block_id),
                 ParticleKind::FallingDust { block_id } => {
                     rgb_to_rgba(falling_dust_color(block_id))
                 }
@@ -2197,7 +2204,8 @@ impl ParticleSystem {
         let size = self.next_f32_range(spec.size.0, spec.size.1).max(0.0);
         let color = match kind {
             ParticleKind::Note => self.next_note_color(),
-            ParticleKind::BlockBreak { block_id, .. } => block_break_color(block_id),
+            ParticleKind::BlockBreak { block_id, .. }
+            | ParticleKind::BlockDust { block_id } => block_break_color(block_id),
             ParticleKind::FallingDust { block_id } => {
                 rgb_to_rgba(falling_dust_color(block_id))
             }
@@ -2403,6 +2411,72 @@ impl ParticleSystem {
         });
     }
 
+    /// `/particle dust <r> <g> <b> <scale>` : `DustParticleOptions` +
+    /// `DustParticleBase` — `scale` borné `0,01..4`, `quadSize = 0,15 ×
+    /// scale`, durée `max((int)(8 / (r·0,8+0,2)) × scale, 1)`, vitesse
+    /// d'entrée ×0,1 (`xd *= 0.1F`). `count` particules autour de `pos`
+    /// (demi-arête `spread`, vitesse `direction × speed × [0,5..1]`).
+    pub fn spawn_dust_burst(
+        &mut self,
+        pos: Vector3<f32>,
+        rgb: u32,
+        scale: f32,
+        count: usize,
+        spread: f32,
+        speed: f32,
+    ) {
+        let scale = if scale.is_finite() {
+            scale.clamp(0.01, 4.0)
+        } else {
+            1.0
+        };
+        let spread = if spread.is_finite() { spread.abs() } else { 0.0 };
+        let speed = if speed.is_finite() { speed.abs() } else { 0.0 };
+        let room = MAX_PARTICLES.saturating_sub(self.particles.len());
+        let count = count.min(MAX_SPAWN_PER_CALL).min(room);
+        for _ in 0..count {
+            let offset = Vector3::new(
+                self.next_f32_range(-spread, spread),
+                self.next_f32_range(-spread, spread),
+                self.next_f32_range(-spread, spread),
+            );
+            let direction = self.next_direction();
+            let speed_scale = self.next_f32_range(0.5, 1.0);
+            let velocity = direction * (speed * speed_scale * 0.1);
+            let f = self.next_f32() * 0.4 + 0.6;
+            let channel = |value: u8, rng: &mut Self| {
+                let c = value as f32 / 255.0;
+                (rng.next_f32() * 0.2 + 0.8) * c * f
+            };
+            let r = channel((rgb >> 16) as u8, self);
+            let g = channel((rgb >> 8) as u8, self);
+            let b = channel(rgb as u8, self);
+            let max_age = {
+                let i = (8.0 / (self.next_f32() * 0.8 + 0.2)) as i32;
+                ((i as f32) * scale).max(1.0) as i32
+            };
+            self.particles.push(Particle {
+                kind: ParticleKind::Dust { rgb },
+                position: pos + offset,
+                start: pos + offset,
+                velocity,
+                age: 0,
+                max_age,
+                size: 0.15 * scale,
+                color: [r, g, b, 1.0],
+                gravity: 0.0,
+                friction: 0.96,
+                sprite: 0,
+                roll: 0.0,
+                spin: 0.0,
+                spin_accel: 0.0,
+                particle_random: 0.0,
+                on_ground: false,
+                stopped_by_collision: false,
+            });
+        }
+    }
+
     /// `ParticleTypes.FALLING_DUST` (`BlockParticleOption` +
     /// `FallingDustParticle`) : poussière qui tombe d'un bloc (sable, gravier,
     /// béton en poudre, enclume, œuf de dragon, sable/gravier suspects).
@@ -2492,6 +2566,109 @@ impl ParticleSystem {
         });
     }
 
+    /// `/particle dust_color_transition <r> <g> <b> <scale> <r2> <g2> <b2>` :
+    /// même base que [`Self::spawn_dust_burst`] (`scale` borné `0,01..4`,
+    /// vitesse ×0,1, taille et durée ×`scale`), avec `from → to` randomisés
+    /// par `DustColorTransitionParticle`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_dust_color_transition_burst(
+        &mut self,
+        pos: Vector3<f32>,
+        from_rgb: u32,
+        to_rgb: u32,
+        scale: f32,
+        count: usize,
+        spread: f32,
+        speed: f32,
+    ) {
+        let scale = if scale.is_finite() {
+            scale.clamp(0.01, 4.0)
+        } else {
+            1.0
+        };
+        let spread = if spread.is_finite() { spread.abs() } else { 0.0 };
+        let speed = if speed.is_finite() { speed.abs() } else { 0.0 };
+        let room = MAX_PARTICLES.saturating_sub(self.particles.len());
+        let count = count.min(MAX_SPAWN_PER_CALL).min(room);
+        for _ in 0..count {
+            let offset = Vector3::new(
+                self.next_f32_range(-spread, spread),
+                self.next_f32_range(-spread, spread),
+                self.next_f32_range(-spread, spread),
+            );
+            let direction = self.next_direction();
+            let speed_scale = self.next_f32_range(0.5, 1.0);
+            let velocity = direction * (speed * speed_scale * 0.1);
+            let i = (8.0 / (self.next_f32() * 0.8 + 0.2)) as i32;
+            let max_age = ((i as f32) * scale).max(1.0) as i32;
+            let f = self.next_f32() * 0.4 + 0.6;
+            let from = self.randomize_transition_color(from_rgb, f);
+            let to = self.randomize_transition_color(to_rgb, f);
+            self.particles.push(Particle {
+                kind: ParticleKind::DustColorTransition { from, to },
+                position: pos + offset,
+                start: pos + offset,
+                velocity,
+                age: 0,
+                max_age,
+                size: 0.15 * scale,
+                color: rgb_to_rgba(from),
+                gravity: 0.0,
+                friction: 0.96,
+                sprite: 0,
+                roll: 0.0,
+                spin: 0.0,
+                spin_accel: 0.0,
+                particle_random: 0.0,
+                on_ground: false,
+                stopped_by_collision: false,
+            });
+        }
+    }
+
+    /// `/particle block <bloc>` / `block_marker` : `TerrainParticle` de l'état
+    /// donné (`BlockParticleOption`), couleur `0,6 × BlockColors`. La vitesse
+    /// suit la convention commune de [`Self::spawn`].
+    pub fn spawn_block_dust_burst(
+        &mut self,
+        block_id: u16,
+        pos: Vector3<f32>,
+        count: usize,
+        spread: f32,
+        speed: f32,
+    ) {
+        self.spawn(
+            ParticleKind::BlockDust { block_id },
+            pos,
+            count,
+            spread,
+            speed,
+        );
+    }
+
+    /// `/particle falling_dust <bloc>` : `FallingDustParticle` (constructeur
+    /// sans vitesse : gravité 0,003, taille/durée de
+    /// [`Self::spawn_falling_dust`]), `count` particules autour de `pos`.
+    pub fn spawn_falling_dust_burst(
+        &mut self,
+        block_id: u16,
+        pos: Vector3<f32>,
+        count: usize,
+        spread: f32,
+    ) {
+        let spread = if spread.is_finite() { spread.abs() } else { 0.0 };
+        let room = MAX_PARTICLES.saturating_sub(self.particles.len());
+        let count = count.min(MAX_SPAWN_PER_CALL).min(room);
+        for _ in 0..count {
+            let offset = Vector3::new(
+                self.next_f32_range(-spread, spread),
+                self.next_f32_range(-spread, spread),
+                self.next_f32_range(-spread, spread),
+            );
+            self.spawn_falling_dust(block_id, pos + offset, Vector3::new(0.0, 0.0, 0.0));
+        }
+    }
+
     /// `DustColorTransitionParticle.randomizeColor` par canal :
     /// `(nextFloat() · 0.2 + 0.8) · canal · f`.
     fn randomize_transition_color(&mut self, rgb: u32, f: f32) -> u32 {
@@ -2552,6 +2729,35 @@ impl ParticleSystem {
             on_ground: false,
             stopped_by_collision: false,
         });
+    }
+
+    /// `/particle item <pile>` : `BreakingItemParticle` (`ItemParticleOption`)
+    /// — `count` éclats autour de `pos` (demi-arête `spread`), vitesse
+    /// `direction × speed × [0,5..1] × 0,1` (`xd *= 0.1F`), avec la cellule
+    /// d'icône aléatoire de [`Self::spawn_item_particle`].
+    pub fn spawn_item_burst(
+        &mut self,
+        item_id: u16,
+        pos: Vector3<f32>,
+        count: usize,
+        spread: f32,
+        speed: f32,
+    ) {
+        let spread = if spread.is_finite() { spread.abs() } else { 0.0 };
+        let speed = if speed.is_finite() { speed.abs() } else { 0.0 };
+        let room = MAX_PARTICLES.saturating_sub(self.particles.len());
+        let count = count.min(MAX_SPAWN_PER_CALL).min(room);
+        for _ in 0..count {
+            let offset = Vector3::new(
+                self.next_f32_range(-spread, spread),
+                self.next_f32_range(-spread, spread),
+                self.next_f32_range(-spread, spread),
+            );
+            let direction = self.next_direction();
+            let speed_scale = self.next_f32_range(0.5, 1.0);
+            let velocity = direction * (speed * speed_scale * 0.1);
+            self.spawn_item_particle(item_id, pos + offset, velocity);
+        }
     }
 
     /// `TrackingEmitter` (3 ticks par défaut) : 16 essais par tick dans le cube
@@ -3745,7 +3951,7 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
     match kind {
         // `TerrainParticle` échantillonne `TextureAtlas.LOCATION_BLOCKS` ;
         // sans atlas de blocs ici, on garde un sprite neutre (écart documenté).
-        BlockBreak { .. } | BlockDust => &["generic_0"],
+        BlockBreak { .. } | BlockDust { .. } => &["generic_0"],
         // `dust.json`, `dust_color_transition.json`, `falling_dust.json` :
         // tous `generic_7 → generic_0` (`setSpriteFromAge`).
         FallingDust { .. } | DustColorTransition { .. } => &[
@@ -5073,7 +5279,7 @@ mod tests {
     #[test]
     fn gravity_and_drag_integrate_velocity() {
         let mut ps = ParticleSystem::new(3);
-        let mut p = manual_particle(ParticleKind::BlockDust, v(0.0, 10.0, 0.0));
+        let mut p = manual_particle(ParticleKind::BlockDust { block_id: 1 }, v(0.0, 10.0, 0.0));
         p.gravity = 1.0;
         p.velocity = v(1.0, 0.0, 0.0);
         ps.particles.push(p);
@@ -5276,7 +5482,7 @@ mod tests {
     fn kinds_map_to_existing_particle_textures() {
         let dir = std::path::Path::new("assets/minecraft/textures/particle");
         let kinds = [
-            ParticleKind::BlockDust,
+            ParticleKind::BlockDust { block_id: 1 },
             ParticleKind::CriticalHit,
             ParticleKind::Explosion,
             ParticleKind::Splash,
@@ -5474,7 +5680,7 @@ mod tests {
     fn tailles_de_quad_vanilla() {
         let default = kind_spec(ParticleKind::Flame);
         assert_eq!(default.size, (0.2, 0.4)); // 2 × [0.1, 0.2]
-        assert_eq!(kind_spec(ParticleKind::BlockDust).size, (0.1, 0.2));
+        assert_eq!(kind_spec(ParticleKind::BlockDust { block_id: 1 }).size, (0.1, 0.2));
         assert_eq!(kind_spec(ParticleKind::Smoke).size, (0.15, 0.3)); // ×0.75
         assert_eq!(kind_spec(ParticleKind::LargeSmoke).size, (0.375, 0.75)); // ×0.75×2.5
         assert_eq!(kind_spec(ParticleKind::CampfireSmoke).size, (0.6, 1.2)); // ×3
@@ -5504,7 +5710,7 @@ mod tests {
     fn gravite_et_friction_vanilla() {
         // `Particle.tick` : 0.04·gravity.
         let cases = [
-            (ParticleKind::BlockDust, 1.0, 0.98),
+            (ParticleKind::BlockDust { block_id: 1 }, 1.0, 0.98),
             (ParticleKind::CriticalHit, 0.5, 0.7),
             (ParticleKind::Smoke, -0.1, 0.96),
             (ParticleKind::Lava, 0.75, 0.999),
@@ -7029,6 +7235,79 @@ mod tests {
         let rd = ps.render_data();
         assert!(rd[0].roll != 0.0);
         *world_slot().lock().unwrap() = None;
+    }
+
+    /// Options de `/particle` : `block` (TerrainParticle teinté du bloc),
+    /// `dust`/`dust_color_transition` (échelle bornée 0,01..4, taille et durée
+    /// ×échelle, vitesse ×0,1) et `item` (éclats `BreakingItemParticle`).
+    #[test]
+    fn options_de_commande_block_dust_et_item() {
+        let mut ps = ParticleSystem::new(0xABCD);
+        // `block` : 4 particules `BlockDust` de l'id 1 (pierre), couleur 0,6 × gris.
+        ps.spawn_block_dust_burst(1, v(2.0, 5.0, 3.0), 4, 0.5, 0.2);
+        assert_eq!(ps.len(), 4);
+        for p in ps.iter() {
+            assert_eq!(p.kind, ParticleKind::BlockDust { block_id: 1 });
+            assert_eq!(p.gravity, 1.0);
+            assert!(p.color[0] <= 1.0 && p.color[0] > 0.0);
+            let off = p.position - v(2.0, 5.0, 3.0);
+            assert!(off.x.abs() <= 0.5 && off.y.abs() <= 0.5 && off.z.abs() <= 0.5);
+        }
+        // `dust` : échelle 3 → taille 0,45 et durée `max(i·3, 1)`.
+        let mut ps = ParticleSystem::new(0xABCD);
+        ps.spawn_dust_burst(v(0.0, 1.0, 0.0), 0x00FF00, 3.0, 8, 0.0, 0.5);
+        assert_eq!(ps.len(), 8);
+        for p in ps.iter() {
+            assert!(matches!(p.kind, ParticleKind::Dust { rgb: 0x00FF00 }));
+            assert!((p.size - 0.45).abs() < 1e-5, "size = {}", p.size);
+            assert!(p.max_age >= 1);
+            assert!(p.velocity.magnitude() <= 0.5 * 0.1 + 1e-5, "vitesse ×0,1");
+            assert!(p.max_age <= (40.0 * 3.0) as i32);
+        }
+        // Échelle hors bornes : bornée 0,01..4 (taille max 0,6).
+        let mut ps = ParticleSystem::new(0xABCD);
+        ps.spawn_dust_burst(v(0.0, 0.0, 0.0), 0xFF0000, 99.0, 1, 0.0, 0.0);
+        assert!((ps.particles[0].size - 0.6).abs() < 1e-5);
+        // `dust_color_transition` : couleurs from/to distinctes.
+        let mut ps = ParticleSystem::new(0xABCD);
+        ps.spawn_dust_color_transition_burst(
+            v(0.0, 0.0, 0.0),
+            0xFF0000,
+            0x0000FF,
+            2.0,
+            4,
+            0.0,
+            0.0,
+        );
+        assert_eq!(ps.len(), 4);
+        for p in ps.iter() {
+            match p.kind {
+                ParticleKind::DustColorTransition { from, to } => {
+                    assert_ne!(from, to);
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!((p.size - 0.3).abs() < 1e-5);
+        }
+        // `item` : 6 éclats de l'item 10, vitesse ×0,1, gravité 1.
+        let mut ps = ParticleSystem::new(0xABCD);
+        ps.spawn_item_burst(10, v(1.0, 2.0, 3.0), 6, 0.25, 1.0);
+        assert_eq!(ps.len(), 6);
+        for p in ps.iter() {
+            assert!(matches!(p.kind, ParticleKind::Item { item_id: 10, .. }));
+            assert_eq!(p.gravity, 1.0);
+            assert!(p.velocity.magnitude() <= 0.1 + 1e-5);
+        }
+        // `falling_dust` : gravité 0,003 et vitesse nulle (constructeur sans
+        // vitesse), taille 0,135..0,27.
+        let mut ps = ParticleSystem::new(0xABCD);
+        ps.spawn_falling_dust_burst(1, v(0.0, 3.0, 0.0), 3, 0.0);
+        assert_eq!(ps.len(), 3);
+        for p in ps.iter() {
+            assert_eq!(p.kind, ParticleKind::FallingDust { block_id: 1 });
+            assert_eq!(p.velocity, v(0.0, 0.0, 0.0));
+            assert!((p.size >= 0.135 && p.size <= 0.27), "size = {}", p.size);
+        }
     }
 
 }
