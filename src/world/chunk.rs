@@ -1083,6 +1083,36 @@ impl Chunk {
     /// `section_non_air` : équivalent exact de `(0..CHUNK_SIZE_Y).rev().find(
     /// |&y| chunk.get_block(x, y, z) != BLOCK_AIR)` mais sans balayer les
     /// ~15 sections d'air au-dessus du terrain (teintes de biome, LOD).
+    /// Coordonnée `y` locale la plus haute de la colonne `(x, z)` dont
+    /// l'**état** satisfait `pred`, en sautant les sections 16³ entièrement
+    /// vides (`section_is_empty`).
+    ///
+    /// Utilisé par les heightmaps à prédicat (`MOTION_BLOCKING` de la météo et
+    /// des éclairs) pour éviter de balayer les ~300 blocs d'air au-dessus du
+    /// relief à chaque échantillon.
+    pub fn highest_state_y_where<F: FnMut(u16) -> bool>(
+        &self,
+        x: usize,
+        z: usize,
+        mut pred: F,
+    ) -> Option<usize> {
+        if x >= CHUNK_SIZE_X || z >= CHUNK_SIZE_Z {
+            return None;
+        }
+        for sy in (0..CHUNK_SIZE_Y / 16).rev() {
+            if self.section_is_empty(sy) {
+                continue;
+            }
+            let base = sy * 16;
+            for y in (base..base + 16).rev() {
+                if pred(self.get_state(x, y, z)) {
+                    return Some(y);
+                }
+            }
+        }
+        None
+    }
+
     pub fn highest_non_air_y(&self, x: usize, z: usize) -> Option<usize> {
         if x >= CHUNK_SIZE_X || z >= CHUNK_SIZE_Z {
             return None;

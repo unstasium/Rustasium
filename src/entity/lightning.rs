@@ -267,23 +267,19 @@ pub fn storm_allows_lightning(raining: bool, thundering: bool) -> bool {
 /// libre au-dessus du bloc le plus haut solide/fluide). Les chunks chargés
 /// font foi ; un chunk absent retombe sur la heightmap du générateur.
 fn motion_blocking_height(world: &World, x: i32, z: i32) -> i32 {
-    use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+    use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Z};
     let cx = x.div_euclid(CHUNK_SIZE_X as i32);
     let cz = z.div_euclid(CHUNK_SIZE_Z as i32);
     let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
     let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
     if let Some(chunk_arc) = world.get_chunk(cx, cz) {
         if let Ok(chunk) = chunk_arc.lock() {
-            for y in (0..CHUNK_SIZE_Y).rev() {
-                let state = chunk.get_state(lx, y, lz);
+            let top = chunk.highest_state_y_where(lx, lz, |state| {
                 let block = crate::world::block::block_of_state(state);
-                if crate::world::gen::chunk_gen::is_motion_blocking_state(state)
+                crate::world::gen::chunk_gen::is_motion_blocking_state(state)
                     || crate::world::gen::blocks::is_fluid_block(block)
-                {
-                    return y as i32 + 1;
-                }
-            }
-            return 0;
+            });
+            return top.map_or(0, |y| y as i32 + 1);
         }
     }
     world.get_height(x as f32 + 0.5, z as f32 + 0.5)
@@ -292,20 +288,18 @@ fn motion_blocking_height(world: &World, x: i32, z: i32) -> i32 {
 /// `Heightmap.Types.WORLD_SURFACE` - 1 : `y` du bloc non-air le plus haut de
 /// la colonne (`-1` si la colonne est vide).
 fn world_surface_top(world: &World, x: i32, z: i32) -> i32 {
-    use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+    use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Z};
     let cx = x.div_euclid(CHUNK_SIZE_X as i32);
     let cz = z.div_euclid(CHUNK_SIZE_Z as i32);
     let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
     let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
     if let Some(chunk_arc) = world.get_chunk(cx, cz) {
         if let Ok(chunk) = chunk_arc.lock() {
-            for y in (0..CHUNK_SIZE_Y).rev() {
-                let state = chunk.get_state(lx, y, lz);
-                if !crate::world::block::is_air_state(state) {
-                    return y as i32;
-                }
-            }
-            return -1;
+            return chunk
+                .highest_state_y_where(lx, lz, |state| {
+                    !crate::world::block::is_air_state(state)
+                })
+                .map_or(-1, |y| y as i32);
         }
     }
     motion_blocking_height(world, x, z) - 1

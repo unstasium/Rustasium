@@ -47,6 +47,11 @@
 // (`renderSnowAndRain`) ; `SnowflakeParticle` n'est émis que par
 // `PowderSnowBlock`, hors météo.
 //
+// Perf : `motion_blocking_height` utilise `Chunk::highest_state_y_where`
+// (sections 16³ vides sautées, boîtes de collision par état sans allocation) et
+// la fumée de pluie passe par une table dense `état → magma/feu de camp allumé`
+// au lieu de relire `block_name`/`property` à chaque éclaboussure.
+//
 /// Vrai si une édition de bloc depuis `since_revision` touche le carré de
 /// colonnes de pluie/neige rendues autour de `camera` (rayon `radius`, bornes
 /// incluses comme la boucle `-radius..=radius` de `build_columns_with_light_into`).
@@ -900,25 +905,23 @@ pub(crate) fn tick_rain_sound_core(
 /// Équivalent de `world::block::environment::ice_and_snow_tick` : seuls les
 /// blocs avec boîte de collision ou les fluides bloquent (`MOTION_BLOCKING`).
 pub fn motion_blocking_height(world: &World, x: i32, z: i32) -> Option<i32> {
-    use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+    use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Z};
     let cx = x.div_euclid(CHUNK_SIZE_X as i32);
     let cz = z.div_euclid(CHUNK_SIZE_Z as i32);
     let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
     let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
     let chunk_arc = world.get_chunk(cx, cz)?;
     let chunk = chunk_arc.lock().ok()?;
-    for y in (0..CHUNK_SIZE_Y).rev() {
-        let state = chunk.get_state(lx, y, lz);
-        if state == 0 {
-            continue;
-        }
-        let solid = !crate::minecraft_data::collision_boxes_for_state(state).is_empty();
-        let fluid = crate::world::fluid::fluid_of_state(state).is_some();
-        if solid || fluid {
-            return Some(y as i32 + 1);
-        }
-    }
-    Some(0)
+    // `Heightmap.Types.MOTION_BLOCKING` : seuls les blocs avec boîte de
+    // collision (par état, table dense) ou les fluides bloquent. Le parcours
+    // saute les sections 16³ vides au-dessus du relief au lieu de balayer
+    // ~300 blocs d'air par échantillon de pluie.
+    let top = chunk.highest_state_y_where(lx, lz, |state| {
+        state != 0
+            && (!crate::physics::collision::block_collision_boxes_for_state(state).is_empty()
+                || crate::world::fluid::fluid_of_state(state).is_some())
+    });
+    Some(top.map_or(0, |y| y as i32 + 1))
 }
 
 /// `VoxelShape.max(Axis.Y, d0, d1)` + hauteur de fluide du bloc sous la goutte,
@@ -927,11 +930,45 @@ pub fn motion_blocking_height(world: &World, x: i32, z: i32) -> Option<i32> {
 /// La forme est celle de **l'état** (`collision_boxes_for_state`) : dalles,
 /// escaliers et tapis utilisent leur hauteur réelle ; la hauteur de fluide
 /// est exacte (`FluidState.getHeight`).
+fn splash_smoke_raw(state: u16) -> bool {
+    let block = crate::world::block::block_of_state(state);
+    let name = crate::minecraft_data::block_name(block);
+    name.contains("magma")
+        || (name.contains("campfire")
+            && crate::world::block::property(state, "lit") == Some("true"))
+}
+
+/// Table dense `état → fumée de pluie` (magma ou feu de camp allumé),
+/// construite une fois : `splash_surface` est appelé pour chaque goutte de
+/// pluie et relisait sinon `block_name` + `contains` + `property` à chaque
+/// impact.
+static STATE_RAIN_SMOKE: OnceLock<Box<[u8]>> = OnceLock::new();
+
+#[inline]
+fn state_rain_smoke(state: u16) -> bool {
+    if let Some(table) = STATE_RAIN_SMOKE.get() {
+        if let Some(&v) = table.get(state as usize) {
+            return v != 0;
+        }
+    }
+    let count = crate::world::block::state_count();
+    if count > 0 && crate::world::block::is_installed() {
+        let table = STATE_RAIN_SMOKE.get_or_init(|| {
+            (0..count)
+                .map(|s| u8::from(splash_smoke_raw(s as u16)))
+                .collect()
+        });
+        if let Some(&v) = table.get(state as usize) {
+            return v != 0;
+        }
+    }
+    splash_smoke_raw(state)
+}
+
 fn splash_surface(world: &World, x: i32, y: i32, z: i32, d0: f32, d1: f32) -> SplashSurface {
     let state = world.get_state_world(x, y, z);
-    let block = crate::world::block::block_of_state(state);
     let mut height = 0.0f32;
-    for b in crate::minecraft_data::collision_boxes_for_state(state) {
+    for b in crate::physics::collision::block_collision_boxes_for_state(state) {
         // Boîte relative `[minx,miny,minz,maxx,maxy,maxz]`.
         if d0 >= b[0] && d0 <= b[3] && d1 >= b[2] && d1 <= b[5] {
             height = height.max(b[4]);
@@ -945,12 +982,7 @@ fn splash_surface(world: &World, x: i32, y: i32, z: i32, d0: f32, d1: f32) -> Sp
         }
     }
     // `blockstate.is(Blocks.MAGMA_BLOCK) || CampfireBlock.isLitCampfire(blockstate)`.
-    if crate::minecraft_data::block_name(block).contains("magma") {
-        smoke = true;
-    }
-    if crate::minecraft_data::block_name(block).contains("campfire")
-        && crate::world::block::property(state, "lit") == Some("true")
-    {
+    if state_rain_smoke(state) {
         smoke = true;
     }
     SplashSurface { height, smoke }
@@ -2540,6 +2572,175 @@ mod tests {
             best_alloc * 1000.0,
             best_into * 1000.0,
             best_alloc / best_into.max(1e-9)
+        );
+    }
+
+    /// Équivalence exhaustive : la table dense `état → fumée de pluie` donne
+    /// exactement le prédicat historique (`magma` ou feu de camp `lit=true`).
+    #[test]
+    fn fumee_pluie_dense_equivaut_au_predicat_brut() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let count = crate::world::block::state_count();
+        assert!(count > 0);
+        for state in 0..count as u16 {
+            assert_eq!(
+                state_rain_smoke(state),
+                splash_smoke_raw(state),
+                "état {state}"
+            );
+        }
+        // Cas de référence via `splash_surface` : magma, feu de camp allumé /
+        // éteint (même état de bloc, propriété `lit`).
+        use crate::world::chunk::Chunk;
+        use std::sync::{Arc, Mutex};
+        let mut world = World::with_seed(42);
+        world
+            .chunks
+            .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+        let magma = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("magma_block").unwrap(),
+        );
+        world.set_state_world(1, 70, 1, magma);
+        assert!(splash_surface(&world, 1, 70, 1, 0.5, 0.5).smoke);
+        let campfire = crate::minecraft_data::id_by_name("campfire").unwrap();
+        let lit = crate::world::block::state_with(campfire, &[("lit", "true")]).unwrap();
+        let unlit = crate::world::block::state_with(campfire, &[("lit", "false")]).unwrap();
+        world.set_state_world(2, 70, 1, unlit);
+        assert!(!splash_surface(&world, 2, 70, 1, 0.5, 0.5).smoke);
+        world.set_state_world(2, 70, 1, lit);
+        assert!(splash_surface(&world, 2, 70, 1, 0.5, 0.5).smoke);
+    }
+
+    /// La hauteur `MOTION_BLOCKING` saute les sections vides sans changer le
+    /// résultat du balayage naïf : bloc solide, dalle, plante traversable et
+    /// fluide au-dessus sont classés comme avant.
+    #[test]
+    fn hauteur_pluie_saute_les_sections_vides_sans_changer_le_resultat() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::world::chunk::{Chunk, CHUNK_SIZE_Y, BLOCK_OAK_SLAB, BLOCK_STONE};
+        use std::sync::{Arc, Mutex};
+        let mut world = World::with_seed(42);
+        world
+            .chunks
+            .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+        fn naive(world: &World, x: i32, z: i32) -> Option<i32> {
+            use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+            let cx = x.div_euclid(CHUNK_SIZE_X as i32);
+            let cz = z.div_euclid(CHUNK_SIZE_Z as i32);
+            let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
+            let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+            let arc = world.get_chunk(cx, cz)?;
+            let chunk = arc.lock().ok()?;
+            for y in (0..CHUNK_SIZE_Y).rev() {
+                let state = chunk.get_state(lx, y, lz);
+                if state == 0 {
+                    continue;
+                }
+                let solid = !crate::minecraft_data::collision_boxes_for_state(state).is_empty();
+                let fluid = crate::world::fluid::fluid_of_state(state).is_some();
+                if solid || fluid {
+                    return Some(y as i32 + 1);
+                }
+            }
+            Some(0)
+        }
+        assert_eq!(motion_blocking_height(&world, 3, 4), Some(0));
+        assert_eq!(motion_blocking_height(&world, 3, 4), naive(&world, 3, 4));
+        // Plante/buisson sans collision sous le solide : ignoré par les deux.
+        let grass = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("short_grass").unwrap_or(
+                crate::minecraft_data::id_by_name("grass").unwrap(),
+            ),
+        );
+        world.set_state_world(3, 70, 4, grass);
+        assert_eq!(motion_blocking_height(&world, 3, 4), naive(&world, 3, 4));
+        world.set_state_world(
+            3,
+            70,
+            4,
+            crate::world::block::default_state(BLOCK_STONE),
+        );
+        assert_eq!(motion_blocking_height(&world, 3, 4), Some(71));
+        assert_eq!(motion_blocking_height(&world, 3, 4), naive(&world, 3, 4));
+        // Dalle haute au-dessus du solide, puis eau plus haut.
+        let top = crate::world::block::state_with(BLOCK_OAK_SLAB, &[("type", "top")]).unwrap();
+        world.set_state_world(3, 74, 4, top);
+        assert_eq!(motion_blocking_height(&world, 3, 4), naive(&world, 3, 4));
+        let water = crate::world::block::default_state(crate::world::chunk::BLOCK_WATER);
+        world.set_state_world(3, 80, 4, water);
+        assert_eq!(motion_blocking_height(&world, 3, 4), Some(81));
+        assert_eq!(motion_blocking_height(&world, 3, 4), naive(&world, 3, 4));
+        // Colonne vide d'un chunk chargé : 0 (et non None).
+        assert_eq!(motion_blocking_height(&world, 3, 4), Some(81));
+        assert_eq!(motion_blocking_height(&world, 0, 0), Some(0));
+        let _ = CHUNK_SIZE_Y;
+    }
+
+    /// Mesure reproductible (ignoré) : hauteur `MOTION_BLOCKING` d'une colonne
+    /// de chunk chargé (solide à y=70) — balayage naïf sur 384 blocs contre
+    /// parcours par sections vides. Meilleur sur 3 passages de 100 000 appels.
+    #[test]
+    #[ignore = "benchmark long"]
+    fn bench_hauteur_pluie_sections_vides() {
+        use crate::world::chunk::{Chunk, CHUNK_SIZE_Y};
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = World::with_seed(42);
+        world
+            .chunks
+            .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+        world.set_state_world(
+            3,
+            70,
+            4,
+            crate::world::block::default_state(crate::world::chunk::BLOCK_STONE),
+        );
+        let naive = |x: i32, z: i32| -> Option<i32> {
+            let arc = world.get_chunk(0, 0)?;
+            let chunk = arc.lock().ok()?;
+            let lx = x.rem_euclid(16) as usize;
+            let lz = z.rem_euclid(16) as usize;
+            for y in (0..CHUNK_SIZE_Y).rev() {
+                let state = chunk.get_state(lx, y, lz);
+                if state == 0 {
+                    continue;
+                }
+                let solid =
+                    !crate::minecraft_data::collision_boxes_for_state(state).is_empty();
+                let fluid = crate::world::fluid::fluid_of_state(state).is_some();
+                if solid || fluid {
+                    return Some(y as i32 + 1);
+                }
+            }
+            Some(0)
+        };
+        let iterations = 50_000usize;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            let mut sink = 0i64;
+            for i in 0..iterations {
+                sink += naive((i & 15) as i32, ((i >> 4) & 15) as i32).unwrap() as i64;
+            }
+            std::hint::black_box(sink);
+            best_old = best_old.min(start.elapsed().as_secs_f64());
+
+            let start = Instant::now();
+            let mut sink = 0i64;
+            for i in 0..iterations {
+                sink += motion_blocking_height(&world, (i & 15) as i32, ((i >> 4) & 15) as i32)
+                    .unwrap() as i64;
+            }
+            std::hint::black_box(sink);
+            best_new = best_new.min(start.elapsed().as_secs_f64());
+        }
+        println!(
+            "[BENCH hauteur pluie] {iterations} appels : naïf {:.3} ms, sections {:.3} ms (×{:.2})",
+            best_old * 1000.0,
+            best_new * 1000.0,
+            best_old / best_new.max(1e-9)
         );
     }
 }

@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur rendu/météo et éclairs : heightmap par sections vides et tables denses
+- **`world/chunk.rs`** : nouvelle `Chunk::highest_state_y_where(x, z, pred)` qui
+  parcourt les sections 16³ de haut en bas en sautant celles entièrement vides
+  (`section_is_empty`) au lieu de balayer les ~300 blocs d'air au-dessus du
+  relief.
+- **`render/weather.rs`** : `motion_blocking_height` s'appuie sur ce parcours
+  (boîtes de collision par état lues en tranche dense sans allocation via
+  `physics::collision::block_collision_boxes_for_state` + fluide) ;
+  `splash_surface` utilise la même tranche non allouante et une table dense
+  `état → fumée de pluie` (`STATE_RAIN_SMOKE` : magma ou feu de camp `lit=true`)
+  au lieu de relire `block_name`/`property` à chaque goutte. Équivalence
+  vérifiée (test dédié comparant le balayage naïf, exhaustif sur les états pour
+  la fumée) ; `bench_hauteur_pluie_sections_vides` (`#[ignore]`, 50 000 appels
+  sur colonne chargée) : 39,649 ms → 2,713 ms (**×14,62**).
+- **`entity/lightning.rs`** : `motion_blocking_height` et `world_surface_top`
+  (recherche de paratonnerre, cibles d'éclair, `isRainingAt`) passent aussi par
+  le parcours par sections au lieu du balayage complet 0..384 ; mêmes résultats
+  (tests éclairs/paratonnerre verts).
+
 ### Moteur : tables denses de suffocation, contour d'interaction, fluides et fleurs
 - **`physics/collision.rs`** : `is_suffocating` (utilisé par `Entity.isInWall`
   pour le joueur et chaque mob à chaque tick) et `interaction_outline_for_state`
