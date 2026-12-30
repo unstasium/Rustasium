@@ -1128,35 +1128,40 @@ impl MeshGrid {
         };
         // Drapeaux par entrée de palette : bit 0 = émission (`FULL_BRIGHT`),
         // bit 1 = occulte (AO), bit 2 = exclu du greedy (non cubique ou
-        // fluide). Calculés une fois par fenêtre (quelques dizaines
-        // d'entrées) au lieu d'un `state_light_emission` + `is_occluding` +
-        // `is_non_cube` + `FluidKind::of_block` par voxel et par face.
+        // fluide), bit 3 = nécessite la passe extras (non cubique ou tout
+        // fluide, waterlogging compris). Calculés une fois par fenêtre
+        // (quelques dizaines d'entrées) au lieu d'un `state_light_emission` +
+        // `is_occluding` + `is_non_cube` + `FluidKind` par voxel et par face.
         // Palette 8 bits : ≤ 256 entrées, pile suffit.
+        let palette_flag = |st: u16, bl: u16| -> u8 {
+            let non_cube = crate::world::chunk::is_non_cube(bl);
+            let excl = non_cube || crate::world::fluid::FluidKind::of_block(bl).is_some();
+            let extras = non_cube
+                || crate::world::fluid::fluid_of_state_or_waterlogged(st).is_some();
+            (u8::from(st != 0 && state_light_emission(st) > 0))
+                | (u8::from(crate::world::chunk::is_occluding(bl)) << 1)
+                | (u8::from(excl) << 2)
+                | (u8::from(extras) << 3)
+        };
         let mut pal_flags = [0u8; 256];
         let mut pal_flags_dyn: Vec<u8> = Vec::new();
         let flags: &[u8] = if pal_states.len() <= 256 {
             for (p, (&st, &bl)) in pal_states.iter().zip(pal_blocks.iter()).enumerate() {
-                pal_flags[p] = (u8::from(st != 0 && state_light_emission(st) > 0))
-                    | (u8::from(crate::world::chunk::is_occluding(bl)) << 1)
-                    | (u8::from(
-                        crate::world::chunk::is_non_cube(bl)
-                            || crate::world::fluid::FluidKind::of_block(bl).is_some(),
-                    ) << 2);
+                pal_flags[p] = palette_flag(st, bl);
             }
             &pal_flags[..pal_states.len()]
         } else {
-            pal_flags_dyn.extend(pal_states.iter().zip(pal_blocks.iter()).map(|(&st, &bl)| {
-                (u8::from(st != 0 && state_light_emission(st) > 0))
-                    | (u8::from(crate::world::chunk::is_occluding(bl)) << 1)
-                    | (u8::from(
-                        crate::world::chunk::is_non_cube(bl)
-                            || crate::world::fluid::FluidKind::of_block(bl).is_some(),
-                    ) << 2)
-            }));
+            pal_flags_dyn.extend(
+                pal_states
+                    .iter()
+                    .zip(pal_blocks.iter())
+                    .map(|(&st, &bl)| palette_flag(st, bl)),
+            );
             &pal_flags_dyn
         };
-        // `opaque` : bit 0 = occulte (AO), bit 1 = exclu du greedy.
-        let opaque_flags = |fl: u8| (fl >> 1) & 0b11;
+        // `opaque` : bit 0 = occulte (AO), bit 1 = exclu du greedy,
+        // bit 2 = nécessite la passe extras (fluid/waterlogged/non cubique).
+        let opaque_flags = |fl: u8| ((fl >> 1) & 0b11) | (((fl >> 3) & 1) << 2);
 
         for gy in 0..rows {
             let y = scan_start as i32 - 1 + gy as i32;
@@ -1178,11 +1183,7 @@ impl MeshGrid {
                         states[idx] = st;
                         blocks[idx] = bl;
                         light[idx] = lc;
-                        opaque[idx] = u8::from(crate::world::chunk::is_occluding(bl))
-                            | (u8::from(
-                                crate::world::chunk::is_non_cube(bl)
-                                    || crate::world::fluid::FluidKind::of_block(bl).is_some(),
-                            ) << 1);
+                        opaque[idx] = opaque_flags(palette_flag(st, bl));
                     }
                     continue;
                 }
@@ -1197,11 +1198,7 @@ impl MeshGrid {
                     states[idx] = st;
                     blocks[idx] = bl;
                     light[idx] = lc;
-                    opaque[idx] = u8::from(crate::world::chunk::is_occluding(bl))
-                        | (u8::from(
-                            crate::world::chunk::is_non_cube(bl)
-                                || crate::world::fluid::FluidKind::of_block(bl).is_some(),
-                        ) << 1);
+                    opaque[idx] = opaque_flags(palette_flag(st, bl));
                 }
                 // Intérieur x = 0..16 : lecture directe de la palette + lumière.
                 let base = (y * CHUNK_SIZE_X + zu) * CHUNK_SIZE_X;
@@ -1272,6 +1269,15 @@ impl MeshGrid {
     #[inline]
     pub(super) fn state(&self, x: usize, y: usize, z: usize) -> u16 {
         self.states[self.index(x, y, z)]
+    }
+
+    /// Vrai si la cellule a besoin de la passe extras (bloc non cubique ou
+    /// porteur d'un fluide, waterlogging compris) : drapeau précalculé dans
+    /// `opaque` bit 2, évite `fluid_of_state_or_waterlogged` + `is_non_cube`
+    /// pour chaque cube plein d'une section.
+    #[inline]
+    pub(super) fn needs_extras(&self, x: usize, y: usize, z: usize) -> bool {
+        self.opaque[self.index(x, y, z)] & 4 != 0
     }
 
     #[inline]

@@ -472,7 +472,12 @@ impl GreedyMesher {
         for y in y_start..y_end {
             for z in 0..CHUNK_SIZE_Z {
                 for x in 0..CHUNK_SIZE_X {
-                    // La grille de fenêtre a déjà lu palette + bordures.
+                    // La grille de fenêtre a déjà lu palette + bordures et
+                    // marque les seules cellules non cubiques/fluides : un cube
+                    // plein (immense majorité du terrain) n'a rien à émettre ici.
+                    if !grid.needs_extras(x, y, z) {
+                        continue;
+                    }
                     let (state, id) = grid.state_block(x, y, z);
                     if state == 0 {
                         continue;
@@ -1531,6 +1536,31 @@ mod tests {
             v.block_id() == crate::world::chunk::BLOCK_DANDELION && v.alpha_test()
         }), "fleur croisée en cutout avec alpha test");
         assert!(!mesh.transparent_indices.is_empty());
+    }
+
+    /// Un cube plein waterloggé (`oak_leaves` waterlogged, traité comme cube
+    /// plein par le greedy) garde son eau dans la passe extras : le drapeau
+    /// `needs_extras` de la grille ne repose pas que sur `is_non_cube`.
+    #[test]
+    fn cube_plein_waterlogge_emet_quand_meme_son_eau() {
+        data();
+        let leaves = crate::minecraft_data::id_by_name("oak_leaves").expect("leaves");
+        let wet = crate::world::block::state_with(leaves, &[("waterlogged", "true")])
+            .expect("état waterlogged");
+        assert_ne!(wet, crate::world::block::default_state(leaves));
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(4, 64, 4, wet);
+        let mesh = GreedyMesher::mesh_chunk_with_seed(&chunk, &NeighborBorders::default(), Some(1));
+        assert!(
+            mesh.transparent_vertices
+                .iter()
+                .any(|v| v.block_id() == crate::world::chunk::BLOCK_WATER),
+            "l'eau du cube waterloggé doit être émise"
+        );
+        assert!(
+            !mesh.opaque_vertices.is_empty(),
+            "le cube hôte reste maillé par le greedy"
+        );
     }
 
     /// Le shader ne jette l'alpha que lorsque la couche l'exige (bit 6 du

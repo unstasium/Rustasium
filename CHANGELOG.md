@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur mesher : passe extras filtrée par la grille (`needs_extras`)
+- **`world/mesher/greedy.rs`** : `MeshGrid::build_impl` précalcule un nouveau
+  drapeau par palette/cellule (bit 2 de `opaque`) indiquant si la cellule doit
+  passer par `emit_section_extras` (bloc non cubique **ou** porteur d'un fluide,
+  waterlogging compris via `fluid_of_state_or_waterlogged`). Le bit 1
+  d'exclusion du greedy reste inchangé (les blocs pleins waterloggés comme les
+  feuilles restent maillés par le greedy). Nouveau `MeshGrid::needs_extras`.
+  Évite pour chaque cube plein du terrain deux lookups de fluide + un test
+  `is_non_cube` dans la boucle par section.
+- **`world/mesher/mod.rs`** : `emit_section_extras` saute immédiatement les
+  cellules sans drapeau extras avant de lire `state_block`.
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, 16 colonnes, 3
+  passes) : meilleur 2,07 ms/colonne → 1,98 ms/colonne, **gain ×1,05** sur le
+  maillage complet d'une colonne (84717 quads identiques).
+- **Tests** : `cube_plein_waterlogge_emet_quand_meme_son_eau` (feuilles
+  `oak_leaves[waterlogged=true]` : l'eau est toujours émise et le cube reste
+  maillé) ; suite `world::mesher::` (89 passés, 13 ignorés) verte.
+
+## [Unreleased]
+
 ### Items : lore (`display.Lore`) et fonctions `/item modify` étendues
 - **`minecraft_data/item_meta.rs`** : champ `lore` (`display.Lore`, liste de
   composants JSON lus en texte brut, écrits en `{"text":…}`), inclus dans
