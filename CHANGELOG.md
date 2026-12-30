@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Moteur worldgen : dispatch dense de `update_shape` et des supports (gain ×18,3)
+- **`world/gen/shape_update.rs`** : `update_shape` classait jusqu'ici chaque
+  bloc par `block_name` + chaîne de suffixes/égaliés à chaque appel (six
+  voisins par édition de bloc, mises à jour de forme des structures et des
+  arbres) ; une table dense `id de bloc → ShapeKind` (construite une fois après
+  chargement des données Prismarine, repli sur la classification par nom avant
+  chargement ou hors registre) remplace cette chaîne par un `match` direct.
+- **`world/gen/shape_update.rs`** : nouvelle table dense `id de bloc →
+  SupportClass` (feuilles → support vide, `soul_sand`/`mud` → plein, `snow`
+  par couches, `fence_gate` pour `UNSTABLE_BOTTOM_CENTER`) lue par
+  `support_face_full`, `support_center_face`, `support_rigid_face` et
+  `can_support_center_state` (redstone : torches, rails, boutons, plaques,
+  poudre) sans `block_name` par appel.
+- **Tests** : `table_dense_shape_kind_et_support_egales_au_calcul_direct`
+  vérifie l'égalité stricte avec la classification par nom sur **tous** les
+  blocs du registre (et le repli hors registre) ; les 9 tests `shape_update`
+  restent verts.
+- **Mesure reproductible** (`bench_dispatch_shape_kind`, 500 000
+  classifications de 31 blocs, meilleur de 5 passes) : 15,754 ms → 0,863 ms,
+  **gain ×18,3**.
+
 ### Moteur physique : table dense des propriétés physiques par bloc (gain ×1,42)
 - **`world/block/mod.rs`** : `block_friction`, `block_speed_factor` et
   `block_jump_factor` lisent désormais `BLOCK_PHYSICS_PROPS`

@@ -401,6 +401,223 @@ pub fn update_from_neighbour_shapes<W: ShapeWorld + ?Sized>(
     current
 }
 
+/// Nature du dispatch `update_shape` d'un bloc (classification par nom une
+/// seule fois, table dense `id de bloc → kind` ensuite).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShapeKind {
+    Other,
+    Fence,
+    NetherFence,
+    IronBars,
+    Wall,
+    FenceGate,
+    Stairs,
+    Chest,
+    Bed,
+    Door,
+    DoublePlant,
+    SnowyDirt,
+    Vine,
+    Multiface,
+    ChorusPlant,
+    HugeMushroom,
+    Torch,
+    WallTorch,
+    Lantern,
+    Ladder,
+    Cocoa,
+    Bell,
+    Campfire,
+    Snow,
+    Carpet,
+    StandingSign,
+    WallSign,
+    HangingSign,
+    WallHangingSign,
+    StandingBanner,
+    WallBanner,
+    PressurePlate,
+    Diode,
+    FaceAttached,
+    SeaPickle,
+    HangingRoots,
+    SporeBlossom,
+    BigDripleaf,
+    Cake,
+    FlowerPot,
+    Bush,
+}
+
+/// Classification historique par nom (repli avant chargement des données et
+/// construction de la table dense). L'ordre des tests est celui de la chaîne
+/// d'origine, pour conserver exactement les priorités (p. ex. `_fence` avant
+/// `_stairs`, trappes avant portes).
+fn shape_kind_from_name(name: &str) -> ShapeKind {
+    if name.ends_with("_fence") {
+        if name == "nether_brick_fence" {
+            ShapeKind::NetherFence
+        } else {
+            ShapeKind::Fence
+        }
+    } else if name == "iron_bars" || name.ends_with("_pane") {
+        ShapeKind::IronBars
+    } else if name.ends_with("_wall") {
+        ShapeKind::Wall
+    } else if name.ends_with("_fence_gate") {
+        ShapeKind::FenceGate
+    } else if name.ends_with("_stairs") {
+        ShapeKind::Stairs
+    } else if name == "chest" || name == "trapped_chest" {
+        ShapeKind::Chest
+    } else if name.ends_with("_bed") {
+        ShapeKind::Bed
+    } else if name.ends_with("_door") && !name.ends_with("_trapdoor") {
+        ShapeKind::Door
+    } else if matches!(
+        name,
+        "sunflower" | "lilac" | "rose_bush" | "peony" | "tall_grass" | "large_fern"
+            | "pitcher_plant"
+    ) {
+        ShapeKind::DoublePlant
+    } else if matches!(name, "grass_block" | "podzol" | "mycelium") {
+        ShapeKind::SnowyDirt
+    } else if name == "vine" {
+        ShapeKind::Vine
+    } else if name == "glow_lichen" || name == "sculk_vein" {
+        ShapeKind::Multiface
+    } else if name == "chorus_plant" {
+        ShapeKind::ChorusPlant
+    } else if matches!(
+        name,
+        "brown_mushroom_block" | "red_mushroom_block" | "mushroom_stem"
+    ) {
+        ShapeKind::HugeMushroom
+    } else if matches!(name, "torch" | "soul_torch" | "redstone_torch") {
+        ShapeKind::Torch
+    } else if matches!(name, "wall_torch" | "soul_wall_torch" | "redstone_wall_torch") {
+        ShapeKind::WallTorch
+    } else if matches!(name, "lantern" | "soul_lantern") {
+        ShapeKind::Lantern
+    } else if name == "ladder" {
+        ShapeKind::Ladder
+    } else if name == "cocoa" {
+        ShapeKind::Cocoa
+    } else if name == "bell" {
+        ShapeKind::Bell
+    } else if name == "campfire" || name == "soul_campfire" {
+        ShapeKind::Campfire
+    } else if name == "snow" {
+        ShapeKind::Snow
+    } else if name.ends_with("_carpet") || name == "moss_carpet" {
+        ShapeKind::Carpet
+    } else if is_standing_sign_name(name) {
+        ShapeKind::StandingSign
+    } else if name.ends_with("_wall_sign") {
+        ShapeKind::WallSign
+    } else if name.ends_with("_hanging_sign") && !name.ends_with("_wall_hanging_sign") {
+        ShapeKind::HangingSign
+    } else if name.ends_with("_wall_hanging_sign") {
+        ShapeKind::WallHangingSign
+    } else if name.ends_with("_banner") && !name.ends_with("_wall_banner") {
+        ShapeKind::StandingBanner
+    } else if name.ends_with("_wall_banner") {
+        ShapeKind::WallBanner
+    } else if is_pressure_plate_name(name) {
+        ShapeKind::PressurePlate
+    } else if name == "repeater" || name == "comparator" {
+        ShapeKind::Diode
+    } else if name == "lever" || name.ends_with("_button") {
+        ShapeKind::FaceAttached
+    } else if name == "sea_pickle" {
+        ShapeKind::SeaPickle
+    } else if name == "hanging_roots" {
+        ShapeKind::HangingRoots
+    } else if name == "spore_blossom" {
+        ShapeKind::SporeBlossom
+    } else if name == "big_dripleaf" {
+        ShapeKind::BigDripleaf
+    } else if name == "cake" || name.ends_with("_candle_cake") || name == "candle_cake" {
+        ShapeKind::Cake
+    } else if is_flower_pot_name(name) {
+        ShapeKind::FlowerPot
+    } else if is_bush_like_name(name) {
+        ShapeKind::Bush
+    } else {
+        ShapeKind::Other
+    }
+}
+
+/// Table dense `id de bloc → ShapeKind`, construite une seule fois après
+/// chargement des données Prismarine. `update_shape` est appelé sur chaque
+/// voisin de chaque édition de bloc et par les mises à jour de forme au
+/// worldgen : sans table, chaque appel refaisait `block_name` + une chaîne de
+/// correspondances de suffixes.
+static SHAPE_KIND_TABLE: std::sync::OnceLock<Box<[ShapeKind]>> = std::sync::OnceLock::new();
+
+#[inline]
+fn shape_kind(block: u16) -> ShapeKind {
+    if crate::world::block::is_installed() {
+        let table = SHAPE_KIND_TABLE.get_or_init(|| {
+            (0..crate::minecraft_data::block_count())
+                .map(|b| shape_kind_from_name(block_name(b as u16)))
+                .collect()
+        });
+        if let Some(&kind) = table.get(block as usize) {
+            return kind;
+        }
+    }
+    shape_kind_from_name(block_name(block))
+}
+
+/// Classe de support d'un bloc (`isFaceSturdy`/`SupportType`) : les seules
+/// exceptions Vanilla 1.20.1 aux formes de collision (`feuilles` → vide,
+/// `soul_sand`/`mud` → plein, `snow` par couches, `fence_gate` pour
+/// `UNSTABLE_BOTTOM_CENTER`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SupportClass {
+    Normal,
+    Leaves,
+    Full,
+    Snow,
+    FenceGate,
+}
+
+fn support_class_from_name(name: &str) -> SupportClass {
+    if is_leaves_name(name) {
+        SupportClass::Leaves
+    } else if matches!(name, "soul_sand" | "mud") {
+        SupportClass::Full
+    } else if name == "snow" {
+        SupportClass::Snow
+    } else if name.ends_with("_fence_gate") {
+        SupportClass::FenceGate
+    } else {
+        SupportClass::Normal
+    }
+}
+
+static SUPPORT_CLASS_TABLE: std::sync::OnceLock<Box<[SupportClass]>> = std::sync::OnceLock::new();
+
+#[inline]
+fn support_class_of_block(block: u16) -> SupportClass {
+    if crate::world::block::is_installed() {
+        let table = SUPPORT_CLASS_TABLE.get_or_init(|| {
+            (0..crate::minecraft_data::block_count())
+                .map(|b| support_class_from_name(block_name(b as u16)))
+                .collect()
+        });
+        if let Some(&class) = table.get(block as usize) {
+            return class;
+        }
+    }
+    support_class_from_name(block_name(block))
+}
+
+#[inline]
+fn support_class(state: u16) -> SupportClass {
+    support_class_of_block(block_of_state(state))
+}
+
 /// `BlockState.updateShape(direction, neighborState, level, pos, neighborPos)`.
 pub fn update_shape<W: ShapeWorld + ?Sized>(
     state: u16,
@@ -414,276 +631,255 @@ pub fn update_shape<W: ShapeWorld + ?Sized>(
         return state;
     }
     let block = block_of_state(state);
-    let name = block_name(block);
-    if name == "unknown" {
-        return state;
-    }
+    let kind = shape_kind(block);
 
-    // ── Connexions (FenceBlock / WallBlock / IronBarsBlock) ─────────────────
-    if name.ends_with("_fence") {
-        if !is_horizontal(dir) {
-            return state;
+    match kind {
+        // ── Connexions (FenceBlock / WallBlock / IronBarsBlock) ─────────────
+        ShapeKind::Fence | ShapeKind::NetherFence => {
+            if !is_horizontal(dir) {
+                return state;
+            }
+            let sturdy = support_face_sturdy(dir.opposite(), neighbor);
+            let conn = fence_connects_to(
+                kind == ShapeKind::Fence,
+                neighbor,
+                sturdy,
+                dir,
+            );
+            set_prop(state, dir_name(dir), bool_str(conn))
         }
-        let sturdy = support_face_sturdy(dir.opposite(), neighbor);
-        let conn = fence_connects_to(
-            name != "nether_brick_fence",
-            neighbor,
-            sturdy,
-            dir,
-        );
-        return set_prop(state, dir_name(dir), bool_str(conn));
-    }
-    if name == "iron_bars" || name.ends_with("_pane") {
-        if !is_horizontal(dir) {
-            return state;
+        ShapeKind::IronBars => {
+            if !is_horizontal(dir) {
+                return state;
+            }
+            let sturdy = support_face_sturdy(dir.opposite(), neighbor);
+            let conn = bars_attachs_to(neighbor, sturdy);
+            set_prop(state, dir_name(dir), bool_str(conn))
         }
-        let sturdy = support_face_sturdy(dir.opposite(), neighbor);
-        let conn = bars_attachs_to(neighbor, sturdy);
-        return set_prop(state, dir_name(dir), bool_str(conn));
-    }
-    if name.ends_with("_wall") {
-        return wall_update_shape(state, dir, neighbor, world, pos, neighbor_pos);
-    }
-    if name.ends_with("_fence_gate") {
-        return fence_gate_update_shape(state, dir, world, pos, neighbor);
-    }
+        ShapeKind::Wall => wall_update_shape(state, dir, neighbor, world, pos, neighbor_pos),
+        ShapeKind::FenceGate => fence_gate_update_shape(state, dir, world, pos, neighbor),
 
-    // ── Formes ──────────────────────────────────────────────────────────────
-    if name.ends_with("_stairs") {
-        if !is_horizontal(dir) {
-            return state;
+        // ── Formes ──────────────────────────────────────────────────────────
+        ShapeKind::Stairs => {
+            if !is_horizontal(dir) {
+                return state;
+            }
+            set_prop(state, "shape", stairs_shape(state, world, pos))
         }
-        return set_prop(state, "shape", stairs_shape(state, world, pos));
-    }
-    if name == "chest" || name == "trapped_chest" {
-        return chest_update_shape(state, block, dir, neighbor);
-    }
-    if name.ends_with("_bed") {
-        return bed_update_shape(state, block, dir, neighbor);
-    }
-    if name.ends_with("_door") && !name.ends_with("_trapdoor") {
-        return door_update_shape(state, block, dir, neighbor, world, pos);
-    }
-    if matches!(
-        name,
-        "sunflower" | "lilac" | "rose_bush" | "peony" | "tall_grass" | "large_fern"
-            | "pitcher_plant"
-    ) {
-        return double_plant_update_shape(state, block, dir, neighbor, world, pos);
-    }
-    if matches!(name, "grass_block" | "podzol" | "mycelium") {
-        if dir == Dir::Up {
-            let snowy = matches!(block_name(block_of_state(neighbor)), "snow" | "snow_block" | "powder_snow");
-            return set_prop(state, "snowy", bool_str(snowy));
+        ShapeKind::Chest => chest_update_shape(state, block, dir, neighbor),
+        ShapeKind::Bed => bed_update_shape(state, block, dir, neighbor),
+        ShapeKind::Door => door_update_shape(state, block, dir, neighbor, world, pos),
+        ShapeKind::DoublePlant => {
+            double_plant_update_shape(state, block, dir, neighbor, world, pos)
         }
-        return state;
-    }
+        ShapeKind::SnowyDirt => {
+            if dir == Dir::Up {
+                let snowy = matches!(
+                    block_name(block_of_state(neighbor)),
+                    "snow" | "snow_block" | "powder_snow"
+                );
+                return set_prop(state, "snowy", bool_str(snowy));
+            }
+            state
+        }
 
-    // ── Vignes / multifaces / chorus / grands champignons ───────────────────
-    if name == "vine" {
-        return vine_update_shape(state, dir, world, pos);
-    }
-    if name == "glow_lichen" || name == "sculk_vein" {
-        return multiface_update_shape(state, dir, neighbor);
-    }
-    if name == "chorus_plant" {
-        return chorus_plant_update_shape(state, dir, neighbor, world, pos);
-    }
-    if matches!(
-        name,
-        "brown_mushroom_block" | "red_mushroom_block" | "mushroom_stem"
-    ) {
-        if block_of_state(neighbor) == block {
-            return set_prop(state, dir_name(dir), "false");
-        }
-        return state;
-    }
-
-    // ── Supports simples ────────────────────────────────────────────────────
-    if matches!(name, "torch" | "soul_torch" | "redstone_torch") {
-        if dir == Dir::Down {
-            let p = offset(pos, Dir::Down);
-            if !can_support_center(world, p, Dir::Up) {
-                return BLOCK_AIR;
+        // ── Vignes / multifaces / chorus / grands champignons ───────────────
+        ShapeKind::Vine => vine_update_shape(state, dir, world, pos),
+        ShapeKind::Multiface => multiface_update_shape(state, dir, neighbor),
+        ShapeKind::ChorusPlant => chorus_plant_update_shape(state, dir, neighbor, world, pos),
+        ShapeKind::HugeMushroom => {
+            if block_of_state(neighbor) == block {
+                set_prop(state, dir_name(dir), "false")
+            } else {
+                state
             }
         }
-        return state;
-    }
-    if matches!(name, "wall_torch" | "soul_wall_torch" | "redstone_wall_torch") {
-        let facing = facing_of(state).unwrap_or(Dir::North);
-        if dir == facing.opposite() && !support_face_sturdy(facing, neighbor) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if matches!(name, "lantern" | "soul_lantern") {
-        let hanging = property(state, "hanging") == Some("true");
-        let connected = if hanging { Dir::Down } else { Dir::Up };
-        if connected.opposite() == dir && !lantern_can_survive(state, world, pos) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if name == "ladder" {
-        let facing = facing_of(state).unwrap_or(Dir::North);
-        if dir.opposite() == facing && !support_face_sturdy(facing, neighbor) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if name == "cocoa" {
-        let facing = facing_of(state).unwrap_or(Dir::North);
-        if dir == facing && !is_jungle_log(neighbor) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if name == "bell" {
-        return bell_update_shape(state, dir, neighbor, world, pos);
-    }
-    if name == "campfire" || name == "soul_campfire" {
-        if dir == Dir::Down {
-            let signal = block_name(block_of_state(neighbor)) == "hay_block";
-            return set_prop(state, "signal_fire", bool_str(signal));
-        }
-        return state;
-    }
-    if name == "snow" {
-        if !snow_can_survive(state, world, pos) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if name.ends_with("_carpet") || name == "moss_carpet" {
-        let below = world.get_state(pos.0, pos.1 - 1, pos.2);
-        if is_air_state(below) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if is_standing_sign_name(name) {
-        if dir == Dir::Down && !is_legacy_solid(neighbor) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if name.ends_with("_wall_sign") {
-        let facing = facing_of(state).unwrap_or(Dir::North);
-        if dir == facing.opposite() && !is_legacy_solid(neighbor) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if name.ends_with("_hanging_sign") && !name.ends_with("_wall_hanging_sign") {
-        if dir == Dir::Up && !support_center_face(Dir::Down, neighbor) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if name.ends_with("_wall_hanging_sign") {
-        let facing = facing_of(state).unwrap_or(Dir::North);
-        let side_axis = dir_axis(clockwise(facing));
-        if dir_axis(dir) == side_axis
-            && !support_face_sturdy(facing, world.get_state(
-                pos.0 + facing.opposite().step().0,
-                pos.1 + facing.opposite().step().1,
-                pos.2 + facing.opposite().step().2,
-            ))
-        {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if name.ends_with("_banner") && !name.ends_with("_wall_banner") {
-        if dir == Dir::Down && !is_legacy_solid(neighbor) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if name.ends_with("_wall_banner") {
-        let facing = facing_of(state).unwrap_or(Dir::North);
-        if dir == facing.opposite() && !is_legacy_solid(neighbor) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if is_pressure_plate_name(name) {
-        if dir == Dir::Down && !pressure_plate_can_survive(world, pos) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    // `DiodeBlock.canSurvive` : `canSupportRigidBlock(level, pos.below())`.
-    if name == "repeater" || name == "comparator" {
-        if dir == Dir::Down && !can_support_rigid_block(neighbor) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    // `ButtonBlock`/`LeverBlock` (`FaceAttachedHorizontalDirectionalBlock`) :
-    // `getConnectedDirection(state).getOpposite() == dir` et support rigide
-    // de face `connected` (sol → dessous UP, plafond → dessus DOWN, mur →
-    // `facing`).
-    if name == "lever" || name.ends_with("_button") {
-        let connected = match property(state, "face") {
-            Some("ceiling") => Dir::Down,
-            Some("floor") => Dir::Up,
-            _ => facing_of(state).unwrap_or(Dir::North),
-        };
-        if dir == connected.opposite() && !support_face_sturdy(connected, neighbor) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if name == "sea_pickle" {
-        if !sea_pickle_can_survive(world, pos) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if name == "hanging_roots" {
-        if dir == Dir::Up && !support_face_sturdy(Dir::Down, neighbor) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if name == "spore_blossom" {
-        if dir == Dir::Up && !support_center_face(Dir::Down, neighbor) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if name == "big_dripleaf" {
-        if dir == Dir::Down && !big_dripleaf_can_survive(world, pos) {
-            return BLOCK_AIR;
-        }
-        if dir == Dir::Up && block_name(block_of_state(neighbor)) == "big_dripleaf" {
-            return with_block_properties(state, "big_dripleaf_stem");
-        }
-        return state;
-    }
-    if name == "cake" || name.ends_with("_candle_cake") || name == "candle_cake" {
-        if dir == Dir::Down && !is_legacy_solid(neighbor) {
-            return BLOCK_AIR;
-        }
-        return state;
-    }
-    if is_flower_pot_name(name) {
-        // `FlowerPotBlock.updateShape` appelle `canSurvive`, qui n'est pas
-        // surchargé en 1.20.1 (`Block.canSurvive` → true) : identité.
-        return state;
-    }
 
-    // ── BushBlock et sous-classes ───────────────────────────────────────────
-    if is_bush_like_name(name) {
-        return bush_update_shape(state, neighbor, world, pos, dir);
+        // ── Supports simples ────────────────────────────────────────────────
+        ShapeKind::Torch => {
+            if dir == Dir::Down {
+                let p = offset(pos, Dir::Down);
+                if !can_support_center(world, p, Dir::Up) {
+                    return BLOCK_AIR;
+                }
+            }
+            state
+        }
+        ShapeKind::WallTorch => {
+            let facing = facing_of(state).unwrap_or(Dir::North);
+            if dir == facing.opposite() && !support_face_sturdy(facing, neighbor) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::Lantern => {
+            let hanging = property(state, "hanging") == Some("true");
+            let connected = if hanging { Dir::Down } else { Dir::Up };
+            if connected.opposite() == dir && !lantern_can_survive(state, world, pos) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::Ladder => {
+            let facing = facing_of(state).unwrap_or(Dir::North);
+            if dir.opposite() == facing && !support_face_sturdy(facing, neighbor) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::Cocoa => {
+            let facing = facing_of(state).unwrap_or(Dir::North);
+            if dir == facing && !is_jungle_log(neighbor) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::Bell => bell_update_shape(state, dir, neighbor, world, pos),
+        ShapeKind::Campfire => {
+            if dir == Dir::Down {
+                let signal = block_name(block_of_state(neighbor)) == "hay_block";
+                return set_prop(state, "signal_fire", bool_str(signal));
+            }
+            state
+        }
+        ShapeKind::Snow => {
+            if !snow_can_survive(state, world, pos) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::Carpet => {
+            let below = world.get_state(pos.0, pos.1 - 1, pos.2);
+            if is_air_state(below) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::StandingSign => {
+            if dir == Dir::Down && !is_legacy_solid(neighbor) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::WallSign => {
+            let facing = facing_of(state).unwrap_or(Dir::North);
+            if dir == facing.opposite() && !is_legacy_solid(neighbor) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::HangingSign => {
+            if dir == Dir::Up && !support_center_face(Dir::Down, neighbor) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::WallHangingSign => {
+            let facing = facing_of(state).unwrap_or(Dir::North);
+            let side_axis = dir_axis(clockwise(facing));
+            if dir_axis(dir) == side_axis
+                && !support_face_sturdy(
+                    facing,
+                    world.get_state(
+                        pos.0 + facing.opposite().step().0,
+                        pos.1 + facing.opposite().step().1,
+                        pos.2 + facing.opposite().step().2,
+                    ),
+                )
+            {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::StandingBanner => {
+            if dir == Dir::Down && !is_legacy_solid(neighbor) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::WallBanner => {
+            let facing = facing_of(state).unwrap_or(Dir::North);
+            if dir == facing.opposite() && !is_legacy_solid(neighbor) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::PressurePlate => {
+            if dir == Dir::Down && !pressure_plate_can_survive(world, pos) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        // `DiodeBlock.canSurvive` : `canSupportRigidBlock(level, pos.below())`.
+        ShapeKind::Diode => {
+            if dir == Dir::Down && !can_support_rigid_block(neighbor) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        // `ButtonBlock`/`LeverBlock` (`FaceAttachedHorizontalDirectionalBlock`) :
+        // `getConnectedDirection(state).getOpposite() == dir` et support rigide
+        // de face `connected` (sol → dessous UP, plafond → dessus DOWN, mur →
+        // `facing`).
+        ShapeKind::FaceAttached => {
+            let connected = match property(state, "face") {
+                Some("ceiling") => Dir::Down,
+                Some("floor") => Dir::Up,
+                _ => facing_of(state).unwrap_or(Dir::North),
+            };
+            if dir == connected.opposite() && !support_face_sturdy(connected, neighbor) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::SeaPickle => {
+            if !sea_pickle_can_survive(world, pos) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::HangingRoots => {
+            if dir == Dir::Up && !support_face_sturdy(Dir::Down, neighbor) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::SporeBlossom => {
+            if dir == Dir::Up && !support_center_face(Dir::Down, neighbor) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::BigDripleaf => {
+            if dir == Dir::Down && !big_dripleaf_can_survive(world, pos) {
+                return BLOCK_AIR;
+            }
+            if dir == Dir::Up && block_name(block_of_state(neighbor)) == "big_dripleaf" {
+                return with_block_properties(state, "big_dripleaf_stem");
+            }
+            state
+        }
+        ShapeKind::Cake => {
+            if dir == Dir::Down && !is_legacy_solid(neighbor) {
+                return BLOCK_AIR;
+            }
+            state
+        }
+        ShapeKind::FlowerPot => {
+            // `FlowerPotBlock.updateShape` appelle `canSurvive`, qui n'est pas
+            // surchargé en 1.20.1 (`Block.canSurvive` → true) : identité.
+            state
+        }
+        // ── BushBlock et sous-classes ───────────────────────────────────────
+        ShapeKind::Bush => bush_update_shape(state, neighbor, world, pos, dir),
+        // Autres blocs sans changement d'état dans `updateShape` (LeavesBlock
+        // planifie un tick, CactusBlock planifie un tick, trapdoor/slab/rail/chain
+        // ne font que planifier un tick d'eau, etc.).
+        ShapeKind::Other => {
+            let _ = (neighbor_pos, neighbor);
+            state
+        }
     }
-
-    // Autres blocs sans changement d'état dans `updateShape` (LeavesBlock
-    // planifie un tick, CactusBlock planifie un tick, trapdoor/slab/rail/chain
-    // ne font que planifier un tick d'eau, etc.).
-    let _ = (neighbor_pos, neighbor);
-    state
 }
 
 fn bool_str(v: bool) -> &'static str {
@@ -753,19 +949,14 @@ fn snow_layers(state: u16) -> i32 {
 
 /// `BlockState.isFaceSturdy(dir, SupportType.FULL)` (via `getBlockSupportShape`).
 fn support_face_full(state: u16, dir: Dir) -> bool {
-    let name = block_name(block_of_state(state));
-    if is_leaves_name(name) {
-        return false;
-    }
-    if matches!(name, "soul_sand" | "mud") {
-        return true;
-    }
-    if name == "snow" {
+    match support_class(state) {
+        SupportClass::Leaves => false,
+        SupportClass::Full => true,
         // `SnowLayerBlock.getBlockSupportShape` = SHAPE_BY_LAYER[layers]
         // (hauteur 2·layers/16, cube plein à layers = 8).
-        return snow_layers(state) >= 8;
+        SupportClass::Snow => snow_layers(state) >= 8,
+        SupportClass::Normal | SupportClass::FenceGate => collision_face_full(state, dir),
     }
-    collision_face_full(state, dir)
 }
 
 fn support_face_sturdy(dir: Dir, neighbor: u16) -> bool {
@@ -775,22 +966,19 @@ fn support_face_sturdy(dir: Dir, neighbor: u16) -> bool {
 /// `SupportType.CENTER` : le prisme central 2×2 (7..9/16) est couvert par la
 /// tranche de face du support.
 fn support_center_face(dir: Dir, neighbor: u16) -> bool {
-    let name = block_name(block_of_state(neighbor));
-    if is_leaves_name(name) {
-        return false;
+    match support_class(neighbor) {
+        SupportClass::Leaves => false,
+        SupportClass::Full => true,
+        SupportClass::Snow => snow_layers(neighbor) >= 8,
+        SupportClass::Normal | SupportClass::FenceGate => {
+            let boxes = block_collision_boxes_for_state(neighbor);
+            face_slice_contains(
+                boxes,
+                face_of(dir),
+                [7.0 / 16.0, 0.0, 7.0 / 16.0, 9.0 / 16.0, 10.0 / 16.0, 9.0 / 16.0],
+            )
+        }
     }
-    if matches!(name, "soul_sand" | "mud") {
-        return true;
-    }
-    if name == "snow" {
-        return snow_layers(neighbor) >= 8;
-    }
-    let boxes = block_collision_boxes_for_state(neighbor);
-    face_slice_contains(
-        boxes,
-        face_of(dir),
-        [7.0 / 16.0, 0.0, 7.0 / 16.0, 9.0 / 16.0, 10.0 / 16.0, 9.0 / 16.0],
-    )
 }
 
 /// `BaseRailBlock.canSurvive`/`shouldBeRemoved` : `canSupportRigidBlock(level,
@@ -817,7 +1005,7 @@ pub fn is_face_rigid(state: u16, dir: Dir) -> bool {
 /// `SupportType.CENTER` (torches au sol, lanternes…) avec l'exclusion
 /// `UNSTABLE_BOTTOM_CENTER` (`#fence_gates` pour `dir == DOWN`).
 pub fn can_support_center_state(state: u16, dir: Dir) -> bool {
-    if dir == Dir::Down && block_name(block_of_state(state)).ends_with("_fence_gate") {
+    if dir == Dir::Down && support_class(state) == SupportClass::FenceGate {
         return false;
     }
     support_center_face(dir, state)
@@ -825,27 +1013,24 @@ pub fn can_support_center_state(state: u16, dir: Dir) -> bool {
 
 /// `SupportType.RIGID` : la bordure de 2/16 autour de la face est couverte.
 fn support_rigid_face(dir: Dir, neighbor: u16) -> bool {
-    let name = block_name(block_of_state(neighbor));
-    if is_leaves_name(name) {
-        return false;
+    match support_class(neighbor) {
+        SupportClass::Leaves => false,
+        SupportClass::Full => true,
+        SupportClass::Snow => snow_layers(neighbor) >= 8,
+        SupportClass::Normal | SupportClass::FenceGate => {
+            let boxes = block_collision_boxes_for_state(neighbor);
+            let f = 2.0 / 16.0;
+            let strips = [
+                [0.0, 0.0, 0.0, f, 1.0, 1.0],
+                [1.0 - f, 0.0, 0.0, 1.0, 1.0, 1.0],
+                [f, 0.0, 0.0, 1.0 - f, 1.0, f],
+                [f, 0.0, 1.0 - f, 1.0 - f, 1.0, 1.0],
+            ];
+            strips
+                .iter()
+                .all(|strip| face_slice_contains(boxes, face_of(dir), *strip))
+        }
     }
-    if matches!(name, "soul_sand" | "mud") {
-        return true;
-    }
-    if name == "snow" {
-        return snow_layers(neighbor) >= 8;
-    }
-    let boxes = block_collision_boxes_for_state(neighbor);
-    let f = 2.0 / 16.0;
-    let strips = [
-        [0.0, 0.0, 0.0, f, 1.0, 1.0],
-        [1.0 - f, 0.0, 0.0, 1.0, 1.0, 1.0],
-        [f, 0.0, 0.0, 1.0 - f, 1.0, f],
-        [f, 0.0, 1.0 - f, 1.0 - f, 1.0, 1.0],
-    ];
-    strips
-        .iter()
-        .all(|strip| face_slice_contains(boxes, face_of(dir), *strip))
 }
 
 /// `Block.canSupportCenter(level, pos, dir)` (avec `UNSTABLE_BOTTOM_CENTER` =
@@ -2074,5 +2259,89 @@ mod tests {
             legacy_count.0 / dense_count.0.max(1e-9)
         );
         assert!(dense_count.0 < legacy_count.0);
+    }
+
+    /// La table dense `id de bloc → ShapeKind` doit classer chaque bloc du
+    /// registre exactement comme la chaîne de noms d'origine (repli), et la
+    /// table de support comme les exceptions de noms (feuilles, sable des
+    /// âmes/boue, neige, portillons).
+    #[test]
+    fn table_dense_shape_kind_et_support_egales_au_calcul_direct() {
+        crate::minecraft_data::init();
+        for id in 0..crate::minecraft_data::block_count() {
+            let block = id as u16;
+            let name = block_name(block);
+            assert_eq!(shape_kind(block), shape_kind_from_name(name), "kind {name}");
+            assert_eq!(
+                support_class_of_block(block),
+                support_class_from_name(name),
+                "support {name}"
+            );
+        }
+        // Bloc hors registre : repli sûr (air/unknown), jamais de panique.
+        let beyond = crate::minecraft_data::block_count() as u16;
+        assert_eq!(shape_kind(beyond), ShapeKind::Other);
+        assert_eq!(support_class_of_block(beyond), SupportClass::Normal);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : coût de la classification
+    /// `update_shape` / support (chemin ancien : `block_name` + chaîne de
+    /// suffixes à chaque appel ; chemin actuel : une lecture de table dense).
+    /// `cargo test --bin minecraft_rs --profile test bench_dispatch_shape_kind -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_dispatch_shape_kind() {
+        crate::minecraft_data::init();
+        let names = [
+            "stone", "oak_fence", "nether_brick_fence", "cobblestone_wall",
+            "oak_fence_gate", "stone_stairs", "chest", "oak_door", "tall_grass",
+            "grass_block", "vine", "glow_lichen", "torch", "redstone_wall_torch",
+            "lantern", "ladder", "cocoa", "bell", "campfire", "snow",
+            "white_carpet", "oak_sign", "oak_hanging_sign", "white_banner",
+            "stone_pressure_plate", "repeater", "lever", "sea_pickle",
+            "big_dripleaf", "flower_pot", "dandelion",
+        ];
+        let blocks: Vec<u16> = names
+            .iter()
+            .map(|n| crate::minecraft_data::id_by_name(n).expect(n))
+            .collect();
+        let n = 500_000usize;
+        let run_old = || -> usize {
+            let mut acc = 0usize;
+            for i in 0..n {
+                let b = blocks[i % blocks.len()];
+                let k = shape_kind_from_name(block_name(b));
+                let c = support_class_from_name(block_name(b));
+                acc = acc.wrapping_add(k as usize ^ (c as usize) << 8);
+            }
+            std::hint::black_box(acc)
+        };
+        let run_new = || -> usize {
+            let mut acc = 0usize;
+            for i in 0..n {
+                let b = blocks[i % blocks.len()];
+                let k = shape_kind(b);
+                let c = support_class_of_block(b);
+                acc = acc.wrapping_add(k as usize ^ (c as usize) << 8);
+            }
+            std::hint::black_box(acc)
+        };
+        let _ = (run_old(), run_new());
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let a = run_old();
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = run_new();
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box((a, b));
+        }
+        println!(
+            "[SHAPE-KIND] {n} classifications : nom+suffixes {best_old:.3} ms → table dense {best_new:.3} ms (×{:.1})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
     }
 }
