@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Moteur mesher : occlusion des fluides sans allocation par face (gain ×3,9)
+- **`world/mesher/fluid.rs`** : les quatre prédicats d'occlusion des fluides
+  (`state_can_occlude`, `state_shape_is_full_block`,
+  `neighbor_uses_water_overlay`, `is_legacy_solid`) lisent désormais une table
+  dense d'octets par **état** (`FLUID_STATE_FLAGS`, paresseuse après
+  installation du registre et chargement des données Prismarine, repli sur le
+  calcul direct avant) au lieu de rejouer `block_name` + `matches!` + les
+  boîtes à chaque face ; `neighbor_uses_water_overlay_raw` n'appelle plus
+  `block_name` que dans le calcul initial.
+- **`world/mesher/fluid.rs`** (`block_occudes`, `rects_cover_rect`) : plus
+  aucune `Vec` par face de fluide dans le cas courant — boîtes écrêtées sans
+  stockage intermédiaire, rectangles projetés sur pile `[ShapeRect; 16]` (max
+  Vanilla pc 1.20 = 15 boîtes), découpes `[f32; 34]`, intervalles
+  `[(f32, f32); 16]` réutilisés par intervalle ; repli tas conservé au-delà de
+  16 rectangles.
+- **Tests** : `table_dense_fluide_egale_le_calcul_direct` vérifie les 4
+  prédicats de la table contre le calcul direct sur **tous** les états du
+  registre ; les 22 tests `world::mesher::fluid` restent verts (mêmes résultats
+  d'occlusion).
+- **Mesure reproductible** (`bench_occlusion_fluide`, 80 000 blocs × 5
+  directions + 4 prédicats d'état, meilleur de 5 passes) : 26,949 ms →
+  6,928 ms, **gain ×3,89**.
+
 ### Moteur audio : table dense `id de bloc → SoundType` (gain ×45)
 - **`audio/sound_type.rs`** : `for_block` mémoïse le résultat du matching de
   motifs de chaînes dans `SOUND_TYPE_TABLE` (`OnceLock<Box<[SoundType]>>`
