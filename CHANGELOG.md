@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur rendu/ombres : chargement groupé par chunk et table dense des blocs d'ombre
+- **`world/world.rs`** : `World::shadow_cells_world_batch` /
+  `shadow_cells_world_batch_into` regroupent les cellules par chunk via
+  `LightQueryScratch` (table ouverte thread-local réutilisée) et ne verrouillent
+  chaque chunk qu'une fois ; `shadow_cell_world` reste l'accesseur unitaire
+  équivalent.
+- **`render/shadows.rs`** : `build_shadow_quads` énumère les cellules de tous
+  les casters (ordre z → x → y conservé), lit `(état du dessous, lumière)` en
+  lot, puis filtre les blocs d'ombre via la table dense par état
+  `SHADOW_STATE_TABLE` (collision pleine une boîte + `RenderShape.INVISIBLE`
+  exclu) au lieu de `block_name` + `matches!` + boîtes à chaque cellule.
+- **Tests** : `table_dense_ombre_equivaut_au_calcul_direct` (exhaustif sur
+  tous les états + hors registre), `batch_ombres_equivaut_shadow_cell_world`,
+  `quads_ombres_lot_identiques_au_chemin_naif` (résultat identique sur monde
+  plat, barrières et casters bébé) ; `bench_ombres_lot_et_table` (`#[ignore]`,
+  256 casters rayon 1,5, meilleur de 3 passes) : **227,60 µs → 121,35 µs
+  (×1,88)**.
+
 ### Gameplay/rendu : illusionniste — copies miroir clientes, nuages et son
 - **`entity/mob.rs`** : nouvel état client `IllusionerRenderState`
   (`clientSideIllusionTicks` + `clientSideIllusionOffsets[2][4]`) et

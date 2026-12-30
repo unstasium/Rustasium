@@ -3918,6 +3918,61 @@ impl World {
         Some((below, light))
     }
 
+    /// Variante groupée de [`Self::shadow_cell_world`] : `(état du bloc en
+    /// dessous, lumière packée au-dessus)` pour une liste de cellules, les
+    /// positions étant regroupées par chunk via la table ouverte
+    /// thread-local (`LightQueryScratch`) et chaque chunk n'étant verrouillé
+    /// qu'une fois. Utilisée par les ombres portées des entités
+    /// (`render::shadows::build_shadow_quads`), qui verrouillait auparavant
+    /// le chunk à chaque cellule de chaque caster. Résultat dans l'ordre de
+    /// `positions` ; `None` hors hauteur ou chunk absent, comme l'accesseur
+    /// unitaire.
+    pub fn shadow_cells_world_batch(
+        &self,
+        positions: &[(i32, i32, i32)],
+    ) -> Vec<Option<(u16, u8)>> {
+        let mut out = Vec::with_capacity(positions.len());
+        self.shadow_cells_world_batch_into(positions, &mut out);
+        out
+    }
+
+    /// Variante de [`Self::shadow_cells_world_batch`] qui réutilise `out`
+    /// (vidé puis rempli) pour éviter une allocation par frame.
+    pub fn shadow_cells_world_batch_into(
+        &self,
+        positions: &[(i32, i32, i32)],
+        out: &mut Vec<Option<(u16, u8)>>,
+    ) {
+        thread_local! {
+            static SHADOW_SCRATCH: std::cell::RefCell<LightQueryScratch> =
+                std::cell::RefCell::new(LightQueryScratch::default());
+        }
+        out.clear();
+        out.resize(positions.len(), None);
+        SHADOW_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.group_positions(positions);
+            for group in &scratch.groups {
+                if let Some(chunk_arc) = self.chunks.get(&group.key) {
+                    if let Ok(chunk) = chunk_arc.lock() {
+                        for e in &group.entries {
+                            let lx = e.lx as usize;
+                            let y = e.y as usize;
+                            let lz = e.lz as usize;
+                            let below = if y == 0 {
+                                0
+                            } else {
+                                chunk.state_in_bounds(lx, y - 1, lz)
+                            };
+                            let light = chunk.light_in_bounds(lx, y, lz);
+                            out[e.index as usize] = Some((below, light));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Bloc, état et lumière d'une position monde lus sous **un seul verrou**
     /// de chunk (un seul hachage). Utilisé par le rendu des block entities et
     /// des décorations, qui lisait auparavant bloc, état et lumière par trois

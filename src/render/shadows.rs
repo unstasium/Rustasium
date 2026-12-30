@@ -18,11 +18,16 @@
 //     bloc (y de la couche, X/Z du bloc entier), couleur noire × alpha.
 //
 // La géométrie est construite sur CPU en espace monde par
-// [`build_shadow_quads`] (un seul verrou de chunk par cellule via
-// `World::shadow_cell_world`), puis uploadée dans un unique draw indexé.
+// [`build_shadow_quads`] : les cellules de tous les casters sont regroupées
+// par chunk (`World::shadow_cells_world_batch`, un verrou de chunk par chunk
+// au lieu d'un par cellule) et le prédicat de bloc d'ombre lit une table
+// dense par état (`SHADOW_STATE_TABLE`), puis le tout est uploadé dans un
+// unique draw indexé.
 // Écart documenté : le `RenderShape.INVISIBLE` de quelques blocs pleins sans
 // rendu (barrière, structure void, lumière) est filtré par nom ; l'ordre des
 // blocs suit z → x → y comme la boucle Java.
+
+use std::sync::OnceLock;
 
 /// `EntityRenderDispatcher` : portée de base de l'atténuation (`d² < 256`).
 pub const SHADOW_DISTANCE_SQR: f32 = 256.0;
@@ -172,6 +177,47 @@ fn has_invisible_render_shape(block: u16) -> bool {
     )
 }
 
+/// Prédicat d'ombre direct d'un **état** : collision pleine (une seule boîte
+/// `[0,0,0..1,1,1]`) et pas `RenderShape.INVISIBLE`.
+fn shadow_state_is_solid_direct(state: u16) -> bool {
+    let block = crate::world::block::block_of_state(state);
+    if has_invisible_render_shape(block) {
+        return false;
+    }
+    let boxes = crate::physics::collision::block_collision_boxes_for_state(state);
+    boxes.len() == 1
+        && boxes[0]
+            .iter()
+            .zip([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+            .all(|(a, b)| (*a - b).abs() < 1e-4)
+}
+
+/// Table dense `état → bloc d'ombre ?` (un octet par état), construite une
+/// fois : `build_shadow_quads` l'interrogeait sinon pour chaque cellule de
+/// chaque caster avec `block_name` + `matches!` + `block_collision_boxes_for_state`.
+static SHADOW_STATE_TABLE: OnceLock<Box<[u8]>> = OnceLock::new();
+
+#[inline]
+fn shadow_state_is_solid(state: u16) -> bool {
+    if let Some(table) = SHADOW_STATE_TABLE.get() {
+        if let Some(&v) = table.get(state as usize) {
+            return v != 0;
+        }
+    }
+    let count = crate::world::block::state_count();
+    if count > 0 && crate::world::block::is_installed() {
+        let table = SHADOW_STATE_TABLE.get_or_init(|| {
+            (0..count)
+                .map(|s| u8::from(shadow_state_is_solid_direct(s as u16)))
+                .collect()
+        });
+        if let Some(&v) = table.get(state as usize) {
+            return v != 0;
+        }
+    }
+    shadow_state_is_solid_direct(state)
+}
+
 /// Construit les quads d'ombre de toutes les entités pour `world`.
 ///
 /// Équivalent CPU de `EntityRenderDispatcher.renderShadow` /
@@ -184,7 +230,6 @@ pub fn build_shadow_quads(
     casters: &[ShadowCaster],
 ) -> Vec<ShadowQuad> {
     use crate::render::lightmap::get_brightness;
-    use crate::world::block::block_of_state;
     // `DimensionType.ambientLight` (LightTexture) : 0.1 au Nether, 0.0 ailleurs
     // (distinct de `Dimension::ambient_light` du moteur, qui vaut 1.0 pour
     // `constantAmbientLight` de l'Overworld/End).
@@ -192,7 +237,20 @@ pub fn build_shadow_quads(
         crate::world::gen::dimension::Dimension::Nether => 0.1,
         _ => 0.0,
     };
-    let mut quads = Vec::new();
+    struct ShadowQuery {
+        bx: i32,
+        by: i32,
+        bz: i32,
+        pos_x: f32,
+        pos_y: f32,
+        pos_z: f32,
+        radius: f32,
+        f: f32,
+    }
+    // Première passe : énumère les cellules des casters dans l'ordre Vanilla
+    // z → x → y et les regroupe pour un verrou de chunk unique par chunk.
+    let mut queries: Vec<ShadowQuery> = Vec::new();
+    let mut positions: Vec<(i32, i32, i32)> = Vec::new();
     for caster in casters {
         let pos = caster.position;
         let dx = f64::from(pos[0] - camera[0]);
@@ -221,58 +279,62 @@ pub fn build_shadow_quads(
         for bz in z_min..=z_max {
             for bx in x_min..=x_max {
                 for by in y_min..=y_max {
-                    let f2 = f - (pos[1] - by as f32) * 0.5;
-                    let Some((state_below, light)) = world.shadow_cell_world(bx, by, bz)
-                    else {
-                        continue;
-                    };
-                    let block = block_of_state(state_below);
-                    // `BlockState.isCollisionShapeFullBlock` : une seule boîte
-                    // de collision pleine [0,0,0..1,1,1].
-                    let boxes =
-                        crate::physics::collision::block_collision_boxes_for_state(state_below);
-                    let full_cube = boxes.len() == 1
-                        && boxes[0]
-                            .iter()
-                            .zip([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
-                            .all(|(a, b)| (*a - b).abs() < 1e-4);
-                    if has_invisible_render_shape(block) || !full_cube {
-                        continue;
-                    }
-                    let raw = raw_brightness(light, sky_darken);
-                    if raw <= 3 {
-                        continue;
-                    }
-                    let brightness = get_brightness(ambient, raw);
-                    let mut alpha = f2 * 0.5 * brightness;
-                    if alpha < 0.0 {
-                        continue;
-                    }
-                    if alpha > 1.0 {
-                        alpha = 1.0;
-                    }
-                    let x0 = bx as f32;
-                    let x1 = x0 + 1.0;
-                    let z0 = bz as f32;
-                    let z1 = z0 + 1.0;
-                    let y = by as f32;
-                    let u0 = -(x0 - pos[0]) / (2.0 * radius) + 0.5;
-                    let u1 = -(x1 - pos[0]) / (2.0 * radius) + 0.5;
-                    let v0 = -(z0 - pos[2]) / (2.0 * radius) + 0.5;
-                    let v1 = -(z1 - pos[2]) / (2.0 * radius) + 0.5;
-                    quads.push(ShadowQuad {
-                        positions: [
-                            [x0, y, z0],
-                            [x0, y, z1],
-                            [x1, y, z1],
-                            [x1, y, z0],
-                        ],
-                        uvs: [[u0, v0], [u0, v1], [u1, v1], [u1, v0]],
-                        alpha,
+                    queries.push(ShadowQuery {
+                        bx,
+                        by,
+                        bz,
+                        pos_x: pos[0],
+                        pos_y: pos[1],
+                        pos_z: pos[2],
+                        radius,
+                        f,
                     });
+                    positions.push((bx, by, bz));
                 }
             }
         }
+    }
+    let cells = world.shadow_cells_world_batch(&positions);
+    let mut quads = Vec::new();
+    for (q, cell) in queries.iter().zip(cells.into_iter()) {
+        let Some((state_below, light)) = cell else {
+            continue;
+        };
+        if !shadow_state_is_solid(state_below) {
+            continue;
+        }
+        let f2 = q.f - (q.pos_y - q.by as f32) * 0.5;
+        let raw = raw_brightness(light, sky_darken);
+        if raw <= 3 {
+            continue;
+        }
+        let brightness = get_brightness(ambient, raw);
+        let mut alpha = f2 * 0.5 * brightness;
+        if alpha < 0.0 {
+            continue;
+        }
+        if alpha > 1.0 {
+            alpha = 1.0;
+        }
+        let x0 = q.bx as f32;
+        let x1 = x0 + 1.0;
+        let z0 = q.bz as f32;
+        let z1 = z0 + 1.0;
+        let y = q.by as f32;
+        let u0 = -(x0 - q.pos_x) / (2.0 * q.radius) + 0.5;
+        let u1 = -(x1 - q.pos_x) / (2.0 * q.radius) + 0.5;
+        let v0 = -(z0 - q.pos_z) / (2.0 * q.radius) + 0.5;
+        let v1 = -(z1 - q.pos_z) / (2.0 * q.radius) + 0.5;
+        quads.push(ShadowQuad {
+            positions: [
+                [x0, y, z0],
+                [x0, y, z1],
+                [x1, y, z1],
+                [x1, y, z0],
+            ],
+            uvs: [[u0, v0], [u0, v1], [u1, v1], [u1, v0]],
+            alpha,
+        });
     }
     quads
 }
@@ -636,6 +698,176 @@ mod tests {
         assert!((a - b).abs() < 1e-4, "{a} != {b}");
     }
 
+    /// La table dense `état → bloc d'ombre` équivaut au calcul direct
+    /// (collision pleine + `RenderShape.INVISIBLE` exclu) sur tout le registre.
+    #[test]
+    fn table_dense_ombre_equivaut_au_calcul_direct() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let count = crate::world::block::state_count();
+        assert!(count > 0);
+        for s in 0..count as u16 {
+            assert_eq!(
+                shadow_state_is_solid(s),
+                shadow_state_is_solid_direct(s),
+                "état {s}"
+            );
+        }
+        // Hors registre : repli direct.
+        assert_eq!(
+            shadow_state_is_solid(u16::MAX),
+            shadow_state_is_solid_direct(u16::MAX)
+        );
+    }
+
+    /// Le lot `shadow_cells_world_batch` équivaut à `shadow_cell_world`
+    /// (ordre conservé, cellules hors hauteur/chunk absent → `None`).
+    #[test]
+    fn batch_ombres_equivaut_shadow_cell_world() {
+        let world = flat_world();
+        let positions = [
+            (0, 0, 0),
+            (8, 151, 8),
+            (8, 150, 8),
+            (8, 400, 8),
+            (-8, 151, 8),
+            (40, 150, 8),
+            (-8, 151, -8),
+            (8, 151, 8),
+        ];
+        let got = world.shadow_cells_world_batch(&positions);
+        for (i, pos) in positions.iter().enumerate() {
+            assert_eq!(got[i], world.shadow_cell_world(pos.0, pos.1, pos.2), "{pos:?}");
+        }
+        let mut reused = vec![Some((1, 1)); 3];
+        world.shadow_cells_world_batch_into(&positions, &mut reused);
+        assert_eq!(reused, got);
+    }
+
+    /// Reconstruction naïve (ancien chemin) pour la mesure avant/après.
+    fn naive_shadow_quads(
+        world: &crate::world::world::World,
+        camera: [f32; 3],
+        sky_darken: f32,
+        casters: &[ShadowCaster],
+    ) -> Vec<ShadowQuad> {
+        use crate::render::lightmap::get_brightness;
+        let ambient = match world.dimension {
+            crate::world::gen::dimension::Dimension::Nether => 0.1,
+            _ => 0.0,
+        };
+        let mut quads = Vec::new();
+        for caster in casters {
+            let pos = caster.position;
+            let dx = f64::from(pos[0] - camera[0]);
+            let dy = f64::from(pos[1] - camera[1]);
+            let dz = f64::from(pos[2] - camera[2]);
+            let f = ((1.0 - (dx * dx + dy * dy + dz * dz) / 256.0) as f32)
+                * caster.strength;
+            if f <= 0.0 || caster.radius <= 0.0 {
+                continue;
+            }
+            let radius = if caster.baby { caster.radius * 0.5 } else { caster.radius };
+            if radius <= 0.0 {
+                continue;
+            }
+            let f1 = (f / 0.5).min(radius);
+            let x_min = (pos[0] - radius).floor() as i32;
+            let x_max = (pos[0] + radius).floor() as i32;
+            let y_min = (pos[1] - f1).floor() as i32;
+            let y_max = pos[1].floor() as i32;
+            let z_min = (pos[2] - radius).floor() as i32;
+            let z_max = (pos[2] + radius).floor() as i32;
+            for bz in z_min..=z_max {
+                for bx in x_min..=x_max {
+                    for by in y_min..=y_max {
+                        let f2 = f - (pos[1] - by as f32) * 0.5;
+                        let Some((state_below, light)) =
+                            world.shadow_cell_world(bx, by, bz)
+                        else {
+                            continue;
+                        };
+                        if !shadow_state_is_solid_direct(state_below) {
+                            continue;
+                        }
+                        let raw = raw_brightness(light, sky_darken);
+                        if raw <= 3 {
+                            continue;
+                        }
+                        let brightness = get_brightness(ambient, raw);
+                        let mut alpha = f2 * 0.5 * brightness;
+                        if alpha < 0.0 {
+                            continue;
+                        }
+                        if alpha > 1.0 {
+                            alpha = 1.0;
+                        }
+                        let x0 = bx as f32;
+                        let x1 = x0 + 1.0;
+                        let z0 = bz as f32;
+                        let z1 = z0 + 1.0;
+                        let y = by as f32;
+                        let u0 = -(x0 - pos[0]) / (2.0 * radius) + 0.5;
+                        let u1 = -(x1 - pos[0]) / (2.0 * radius) + 0.5;
+                        let v0 = -(z0 - pos[2]) / (2.0 * radius) + 0.5;
+                        let v1 = -(z1 - pos[2]) / (2.0 * radius) + 0.5;
+                        quads.push(ShadowQuad {
+                            positions: [
+                                [x0, y, z0],
+                                [x0, y, z1],
+                                [x1, y, z1],
+                                [x1, y, z0],
+                            ],
+                            uvs: [[u0, v0], [u0, v1], [u1, v1], [u1, v0]],
+                            alpha,
+                        });
+                    }
+                }
+            }
+        }
+        quads
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`, comme les autres benches) :
+    /// 256 casters (rayon 1,5) sur un monde plat, 3 passes. Avant : un verrou
+    /// + hachage de chunk et un `block_name`/`matches!` par cellule ; après :
+    /// un verrou par chunk et une lecture indexée de la table dense.
+    #[test]
+    #[ignore]
+    fn bench_ombres_lot_et_table() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let world = flat_world();
+        let camera = [8.5, 151.0, 8.5];
+        let casters: Vec<ShadowCaster> = (0..256)
+            .map(|i| {
+                let gx = (i % 16) as f32;
+                let gz = (i / 16) as f32;
+                ShadowCaster {
+                    position: [1.5 + gx * 0.8, 151.0, 1.5 + gz * 0.8],
+                    radius: 1.5,
+                    baby: i % 7 == 0,
+                    strength: 1.0,
+                }
+            })
+            .collect();
+        let mut best_new = std::time::Duration::MAX;
+        let mut best_old = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let new = build_shadow_quads(&world, camera, 1.0, &casters);
+            best_new = best_new.min(t.elapsed());
+            std::hint::black_box(&new);
+            let t = std::time::Instant::now();
+            let old = naive_shadow_quads(&world, camera, 1.0, &casters);
+            best_old = best_old.min(t.elapsed());
+            std::hint::black_box(&old);
+            assert_eq!(new.len(), old.len());
+        }
+        eprintln!(
+            "bench_ombres_lot_et_table : naïf={best_old:?} lot+table={best_new:?} gain=×{:.2}",
+            best_old.as_secs_f64() / best_new.as_secs_f64().max(1e-9)
+        );
+    }
+
     #[test]
     fn ombre_projetee_sur_blocs_pleins_avec_uv_et_alpha_vanilla() {
         let world = flat_world();
@@ -669,6 +901,33 @@ mod tests {
         approx(q.uvs[0][1], 1.0);
         approx(q.uvs[2][0], 0.0);
         approx(q.uvs[2][1], 0.0);
+    }
+
+    /// Le chemin lot + table dense produit exactement les mêmes quads que
+    /// l'ancien balayage par cellule (y compris sur des états non cubes).
+    #[test]
+    fn quads_ombres_lot_identiques_au_chemin_naif() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        // Dalle (non pleine, pas d'ombre) et bloc invisibles au milieu.
+        let stone = crate::world::chunk::BLOCK_STONE;
+        let barrier = crate::minecraft_data::id_by_name("barrier").unwrap();
+        for x in 4..=10 {
+            for z in 4..=10 {
+                if (x + z) % 2 == 0 {
+                    world.set_block_world(x, 150, z, barrier);
+                }
+            }
+        }
+        world.set_block_world(8, 150, 8, stone);
+        world.flush_light();
+        let casters = [
+            ShadowCaster { position: [8.5, 151.0, 8.5], radius: 1.5, baby: false, strength: 1.0 },
+            ShadowCaster { position: [5.5, 151.0, 6.5], radius: 0.5, baby: true, strength: 0.75 },
+        ];
+        let new = build_shadow_quads(&world, [8.5, 151.0, 8.5], 0.7, &casters);
+        let old = naive_shadow_quads(&world, [8.5, 151.0, 8.5], 0.7, &casters);
+        assert_eq!(new, old);
     }
 
     #[test]
