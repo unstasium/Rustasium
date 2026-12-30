@@ -1616,6 +1616,9 @@ impl App {
                     // `ServerPlayer.die` : message de mort filtré par
                     // `Team.deathMessageVisibility`.
                     self.announce_player_death();
+                    // `ServerPlayer.die` : `getCombatTracker().recheckStatus()`
+                    // après lecture du message (`!isAlive` purge le journal).
+                    self.player_health.combat_tracker.recheck_status(false);
                 }
                 if self.dead {
                     // `LivingEntity.die` : les effets de statut sont retirés à
@@ -1630,6 +1633,11 @@ impl App {
                 // `Gui.tick` : compte à rebours du nom d'item tenu (20 Hz).
                 self.tick_tool_highlight();
                 self.tick_world_clock(); // heure du monde + fin de météo
+                // `LivingEntity.baseTick` : `CombatTracker.recheckStatus`
+                // toutes les 20 ticks (purge 100/300 ticks, `mob.tickCount`
+                // = horloge de tick indépendante de `doDaylightCycle`).
+                self.player_health
+                    .tick_combat_tracker(self.level_render_ticks as i32);
                 // `MinecraftServer.tickServer` : autosave toutes les 6000
                 // ticks (`saveEverything(true, false, false)`) + `Gui.tick`
                 // de l'indicateur (`tickAutosaveIndicator`).

@@ -46,10 +46,13 @@
 //     `death.attack.message_too_long`, lien cliquable de
 //     `bad_respawn_point`) ne sont pas modélisés : le message est du texte
 //     brut dans le chat ;
-//   · `CombatTracker.recheckStatus` (purge après 100 ticks sans dégâts ou
-//     300 en combat) n'est pas piloté par une horloge : les entrées sont
-//     remises à zéro au respawn/chargement (`PlayerHealth::reset`), comme
-//     l'état transitoire Vanilla non sauvegardé.
+//   · `CombatTracker.recheckStatus` est piloté par l'horloge de jeu de l'app
+//     (`PlayerHealth::tick_combat_tracker` via `level_render_ticks`, cadence
+//     Vanilla de 20 ticks, purge à 100 ticks hors combat et 300 en combat) ;
+//     `onEnterCombat`/`onLeaveCombat` ne font qu'armer/terminer l'état local
+//     (mono-joueur, aucun paquet réseau à émettre). Les entrées restent
+//     transitoires (non sauvegardées) et sont aussi remises à zéro au
+//     respawn/chargement (`PlayerHealth::reset`).
 //
 // Persistance : transitoire comme Vanilla (`CombatTracker` n'est pas sauvé),
 // porté par `PlayerHealth::combat_tracker` (et `last_damage_source` conservé
@@ -103,10 +106,24 @@ pub struct CombatEntry {
     pub fall_distance: f32,
 }
 
+/// `CombatTracker.RESET_DAMAGE_STATUS_TIME` : purge des entrées après 100
+/// ticks sans nouveaux dégâts hors combat.
+pub const RESET_DAMAGE_STATUS_TIME: i32 = 100;
+/// `CombatTracker.RESET_COMBAT_STATUS_TIME` : purge après 300 ticks sans
+/// dégâts pendant un combat.
+pub const RESET_COMBAT_STATUS_TIME: i32 = 300;
+
 /// `CombatTracker` (1.20.1) : journal des touches subies par le joueur local.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CombatTracker {
     pub entries: Vec<CombatEntry>,
+    /// `mob.tickCount` courant (horloge de jeu pilotée par l'app).
+    tick_count: i32,
+    last_damage_time: i32,
+    combat_start_time: i32,
+    combat_end_time: i32,
+    in_combat: bool,
+    taking_damage: bool,
 }
 
 impl CombatTracker {
@@ -118,9 +135,87 @@ impl CombatTracker {
         self.entries.clear();
     }
 
-    /// `CombatTracker.recordDamage` : ajoute une entrée (avec la localisation
-    /// et la distance de chute fournies par l'appelant, équivalentes de
-    /// `FallLocation.getCurrentFallLocation(mob)` et `mob.fallDistance`).
+    /// Horloge `mob.tickCount` du tracker (transitoire, comme Vanilla).
+    pub fn tick_count(&self) -> i32 {
+        self.tick_count
+    }
+
+    pub fn set_tick_count(&mut self, tick: i32) {
+        self.tick_count = tick;
+    }
+
+    pub fn is_in_combat(&self) -> bool {
+        self.in_combat
+    }
+
+    pub fn is_taking_damage(&self) -> bool {
+        self.taking_damage
+    }
+
+    /// `CombatTracker.getCombatDuration` : durée du combat courant ou du
+    /// dernier combat terminé.
+    pub fn get_combat_duration(&self) -> i32 {
+        if self.in_combat {
+            self.tick_count - self.combat_start_time
+        } else {
+            self.combat_end_time - self.combat_start_time
+        }
+    }
+
+    /// `CombatTracker.recheckStatus` : si des dégâts ont été pris et que
+    /// l'entité est morte ou que le délai (`100` hors combat, `300` en
+    /// combat) est dépassé, vide le journal et sort du combat. Retourne vrai
+    /// si un combat actif vient de se terminer (`onLeaveCombat`).
+    pub fn recheck_status(&mut self, alive: bool) -> bool {
+        let limit = if self.in_combat {
+            RESET_COMBAT_STATUS_TIME
+        } else {
+            RESET_DAMAGE_STATUS_TIME
+        };
+        if self.taking_damage
+            && (!alive || self.tick_count - self.last_damage_time > limit)
+        {
+            let was_in_combat = self.in_combat;
+            self.taking_damage = false;
+            self.in_combat = false;
+            self.combat_end_time = self.tick_count;
+            self.entries.clear();
+            return was_in_combat;
+        }
+        false
+    }
+
+    /// `CombatTracker.recordDamage` : `recheckStatus` puis ajout d'une entrée
+    /// (avec la localisation et la distance de chute fournies par l'appelant,
+    /// équivalentes de `FallLocation.getCurrentFallLocation(mob)` et
+    /// `mob.fallDistance`). `alive` = `mob.isAlive()` : l'entrée en combat
+    /// n'a lieu que si l'entité est vivante et que la source a un auteur
+    /// (`shouldEnterCombat` : `getEntity() instanceof LivingEntity`).
+    pub fn record_damage_with_status(
+        &mut self,
+        source: DamageSource,
+        damage: f32,
+        fall_location: Option<&'static str>,
+        fall_distance: f32,
+        alive: bool,
+    ) {
+        self.recheck_status(alive);
+        self.entries.push(CombatEntry {
+            source,
+            damage,
+            fall_location,
+            fall_distance,
+        });
+        self.last_damage_time = self.tick_count;
+        self.taking_damage = true;
+        if !self.in_combat && alive && source.attacker.is_some() {
+            self.in_combat = true;
+            self.combat_start_time = self.tick_count;
+            self.combat_end_time = self.tick_count;
+        }
+    }
+
+    /// Variante historique (entité vivante, horloge courante du tracker).
     pub fn record_damage(
         &mut self,
         source: DamageSource,
@@ -128,12 +223,7 @@ impl CombatTracker {
         fall_location: Option<&'static str>,
         fall_distance: f32,
     ) {
-        self.entries.push(CombatEntry {
-            source,
-            damage,
-            fall_location,
-            fall_distance,
-        });
+        self.record_damage_with_status(source, damage, fall_location, fall_distance, true);
     }
 
     /// `CombatTracker.getMostSignificantFall`.
@@ -980,6 +1070,90 @@ mod tests {
             .get_most_significant_fall()
             .expect("out_of_world significatif");
         assert_eq!(fall.source.cause, DamageCause::OutOfWorld);
+    }
+
+    #[test]
+    fn combat_tracker_recheck_status_purge_et_combat() {
+        data();
+        use crate::entity::damage_source::DamageCause;
+        // Combat avec auteur : seuil 300 ticks, retour au calme signalé.
+        let mut tracker = CombatTracker::new();
+        tracker.set_tick_count(0);
+        tracker.record_damage_with_status(
+            DamageSource::new(DamageCause::Mob).with_attacker("Zombie"),
+            1.0,
+            None,
+            0.0,
+            true,
+        );
+        assert!(tracker.is_in_combat());
+        assert!(tracker.is_taking_damage());
+        assert_eq!(tracker.entries.len(), 1);
+        assert_eq!(tracker.get_combat_duration(), 0);
+        tracker.set_tick_count(300);
+        assert!(!tracker.recheck_status(true), "300 n'est pas > 300");
+        assert_eq!(tracker.entries.len(), 1);
+        tracker.set_tick_count(301);
+        assert!(tracker.recheck_status(true), "fin du combat");
+        assert!(!tracker.is_in_combat());
+        assert!(!tracker.is_taking_damage());
+        assert!(tracker.entries.is_empty());
+        assert_eq!(tracker.get_combat_duration(), 301);
+
+        // Hors combat (source sans auteur) : seuil 100 ticks.
+        let mut calm = CombatTracker::new();
+        calm.set_tick_count(10);
+        calm.record_damage_with_status(
+            DamageSource::new(DamageCause::Fall),
+            1.0,
+            None,
+            0.0,
+            true,
+        );
+        assert!(!calm.is_in_combat());
+        calm.set_tick_count(110);
+        assert!(!calm.recheck_status(true), "100 n'est pas > 100");
+        assert_eq!(calm.entries.len(), 1);
+        calm.set_tick_count(111);
+        assert!(!calm.recheck_status(true), "retour au calme hors combat");
+        assert!(calm.entries.is_empty());
+
+        // Mort (`alive = false`) : purge immédiate, quel que soit le délai.
+        let mut dead = CombatTracker::new();
+        dead.set_tick_count(5);
+        dead.record_damage_with_status(
+            DamageSource::new(DamageCause::Mob).with_attacker("Zombie"),
+            2.0,
+            None,
+            0.0,
+            true,
+        );
+        assert!(dead.recheck_status(false));
+        assert!(dead.entries.is_empty());
+        assert!(!dead.is_in_combat());
+
+        // `recordDamage` appelle `recheckStatus` avant d'empiler : une entrée
+        // périmée est purgée puis remplacée par la nouvelle.
+        let mut stale = CombatTracker::new();
+        stale.set_tick_count(0);
+        stale.record_damage_with_status(
+            DamageSource::new(DamageCause::Fall),
+            1.0,
+            None,
+            0.0,
+            true,
+        );
+        stale.set_tick_count(500);
+        stale.record_damage_with_status(
+            DamageSource::new(DamageCause::Mob).with_attacker("Skeleton"),
+            3.0,
+            None,
+            0.0,
+            true,
+        );
+        assert_eq!(stale.entries.len(), 1, "ancienne entrée purgée");
+        assert!(stale.entries[0].source.attacker.is_some());
+        assert!(stale.is_in_combat());
     }
 
     #[test]

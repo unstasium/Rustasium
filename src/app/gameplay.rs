@@ -3759,12 +3759,12 @@ impl App {
         self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::PlayerDied)
     }
 
-    /// `ServerPlayer.die` (message de mort) : pousse dans le chat le message
-    /// générique `death.attack.generic` (`%1$s died`) quand la règle
+    /// `ServerPlayer.die` (message de mort) : lit
+    /// `getCombatTracker().getDeathMessage()` (messages par source de dégâts et
+    /// `death.fell.*`), le pousse dans le chat quand la règle
     /// `showDeathMessages` est active et que `Team.deathMessageVisibility` de
     /// l'équipe du défunt l'autorise pour le joueur local (seul destinataire
-    /// du moteur). Le `CombatTracker` et les messages par source de dégâts ne
-    /// sont pas modélisés (écart documenté).
+    /// du moteur).
     pub fn announce_player_death(&mut self) {
         if self.game_rules.get("showDeathMessages") == 0 {
             self.death_cause = None;

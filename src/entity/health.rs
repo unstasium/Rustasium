@@ -488,13 +488,26 @@ impl PlayerHealth {
             self.combat_fall_distance
         };
         self.last_damage_source = source;
-        self.combat_tracker.record_damage(
+        let alive = !self.is_dead();
+        self.combat_tracker.record_damage_with_status(
             source,
             self.last_damage_amount,
             fall_location,
             fall_distance,
+            alive,
         );
         self.last_damage_amount = 0.0;
+    }
+
+    /// `LivingEntity.baseTick` : `getCombatTracker().recheckStatus()` toutes
+    /// les 20 ticks (`tickCount % 20 == 0`), avec l'horloge de jeu courante.
+    /// Purge le journal de combat après 100 ticks sans dégâts (300 en combat)
+    /// ou dès que le joueur est mort (`!isAlive`).
+    pub fn tick_combat_tracker(&mut self, tick_count: i32) {
+        self.combat_tracker.set_tick_count(tick_count);
+        if tick_count % 20 == 0 {
+            self.combat_tracker.recheck_status(!self.is_dead());
+        }
     }
 
     /// Variante de [`Self::apply_damage`] qui n'enregistre la source que si
@@ -1349,6 +1362,43 @@ mod tests {
         s.invulnerable = 0;
         assert!(s.apply_starvation(1.0));
         assert!(s.food.exhaustion_level().abs() < 1e-6);
+    }
+
+    /// `LivingEntity.baseTick` : le tracker de combat est piloté toutes les
+    /// 20 ticks (horloge `mob.tickCount`) et purgé après 100 ticks sans
+    /// dégâts (300 en combat) ; la mort purge immédiatement.
+    #[test]
+    fn tick_combat_tracker_purge_le_journal() {
+        use crate::entity::damage_source::{DamageCause, DamageSource};
+        let mut h = PlayerHealth::new();
+        h.apply_damage(1.0);
+        h.record_damage_source(DamageSource::new(DamageCause::Mob).with_attacker("Zombie"));
+        assert_eq!(h.combat_tracker.entries.len(), 1);
+        assert!(h.combat_tracker.is_in_combat());
+        // Tick 20 (cadence de recheck) : combat actif, seuil 300.
+        h.tick_combat_tracker(20);
+        assert_eq!(h.combat_tracker.entries.len(), 1);
+        h.tick_combat_tracker(300);
+        assert_eq!(h.combat_tracker.entries.len(), 1);
+        h.tick_combat_tracker(320);
+        assert!(h.combat_tracker.entries.is_empty(), "purge après 300 ticks");
+        assert!(!h.combat_tracker.is_in_combat());
+
+        // Hors combat : nouvelle touche sans auteur, purge à 100 ticks.
+        h.invulnerable = 0;
+        h.apply_damage(1.0);
+        h.record_damage_source(DamageSource::new(DamageCause::Fall));
+        assert!(!h.combat_tracker.is_in_combat());
+        h.tick_combat_tracker(340);
+        assert_eq!(h.combat_tracker.entries.len(), 1);
+        h.tick_combat_tracker(460);
+        assert!(h.combat_tracker.entries.is_empty());
+
+        // Mort : `!isAlive()` purge au prochain recheck.
+        h.invulnerable = 0;
+        h.kill();
+        h.tick_combat_tracker(480);
+        assert!(h.combat_tracker.entries.is_empty());
     }
 
     /// Manger applique nutrition + saturation (`Player.eat`).

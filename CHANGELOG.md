@@ -19,6 +19,25 @@
   le parcours par sections au lieu du balayage complet 0..384 ; mêmes résultats
   (tests éclairs/paratonnerre verts).
 
+### Gameplay/mort : `CombatTracker.recheckStatus` piloté par l'horloge
+- **`entity/damage_source.rs`** : `CombatTracker` porte l'état complet de
+  Vanilla (`tickCount`, `lastDamageTime`, `combatStartTime`/`combatEndTime`,
+  `inCombat`, `takingDamage`), `record_damage_with_status` appelle
+  `recheckStatus` avant d'empiler et n'entre en combat que si l'entité est
+  vivante et que la source a un auteur (`shouldEnterCombat`),
+  `recheck_status` purge le journal après 100 ticks sans dégâts (300 en
+  combat) ou dès la mort, et `get_combat_duration` est exposé.
+- **`entity/health.rs` / `app/frame.rs`** : `PlayerHealth::tick_combat_tracker`
+  met à jour l'horloge de `mob.tickCount` (`level_render_ticks`, indépendante
+  de `doDaylightCycle`) et appelle `recheck_status` toutes les 20 ticks comme
+  `LivingEntity.baseTick` ; `ServerPlayer.die` purge le tracker après lecture
+  du message de mort.
+- **Tests** : `combat_tracker_recheck_status_purge_et_combat` (seuils 100/300,
+  entrée en combat, purge à la mort, purge avant nouvelle touche) et
+  `tick_combat_tracker_purge_le_journal` (intégration joueur).
+- **Écart restant** : composants stylés (`bad_respawn_point` avec lien
+  cliquable/hover) toujours rendus en texte brut.
+
 ### Moteur : tables denses de suffocation, contour d'interaction, fluides et fleurs
 - **`physics/collision.rs`** : `is_suffocating` (utilisé par `Entity.isInWall`
   pour le joueur et chaque mob à chaque tick) et `interaction_outline_for_state`
