@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Moteur worldgen : remplissage de chunk sans mises à jour inutiles du contexte et heightmaps réutilisées
+- **`world/gen/noise_chunk.rs`** : les interpolateurs du chunk sont mis à jour en
+  une seule passe (`InterpolatorState::update_xyz`) au lieu de la chaîne
+  `update_for_y` + `update_for_x` + `update_for_z`, sans écrire les cellules
+  intermédiaires ; le résultat flottant est bit à bit identique (nouveau test
+  `update_xyz_egale_la_chaine_des_trois_mises_a_jour`). Nouveau
+  `NoiseChunk::set_cell_offset_and_refresh` (décalages dans la cellule connus
+  de la boucle de remplissage) évitant de relire `cell_start_*`.
+- **`world/gen/chunk_gen.rs`** : `fill_from_noise` n'écrit le contexte par voxel
+  (`set_cell_offset`) que lorsqu'un consommateur peut le lire : `density <= 0`
+  (aquifère, `cache_once` de profondeur/érosion) ou `vein_y` (filon de minerai) ;
+  les voxels pleins hors filons n'y touchent plus. Les heightmaps de la passe
+  SURFACE sont transmises telles quelles aux carvers
+  (`apply_carvers_with_heightmaps`) : `apply_carvers` refaisait un
+  `Heightmaps::prime` complet des 256 colonnes alors que `heightmaps.update`
+  les a déjà maintenues à chaque écriture (le wrapper `apply_carvers` reste
+  disponible et prime comme avant). Digest du banc inchangé (`165`), 18 tests
+  `world::gen::tests_chunk` et 274 tests `world::gen::` verts.
+- **Mesure reproductible** (`bench_generation_chunk`, 8 chunks, graine 42,
+  meilleur des passes avant : 11,35 ms/chunk) : **11,35 ms/chunk → médiane
+  10,89 ms/chunk** sur 7 passes (10,83–11,21 ms/chunk), **gain ≈ 4 %**.
+
+
 ### Gameplay/IA : les phantoms fuient les chats proches (`PhantomSweepAttackGoal`)
 - **`entity/mob.rs`** : `Mob::tick_phantom` exécute désormais le balayage
   `PhantomSweepAttackGoal.canContinueToUse` (Phantom.java:446-469) toutes les

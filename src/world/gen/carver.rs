@@ -895,15 +895,31 @@ pub fn apply_carvers(
     world_seed: i64,
 ) -> CarvingMask {
     let settings = generator.settings;
+    // Les heightmaps pré-features sont primées (comme Java à la fin de NOISE)
+    // et mises à jour par les écritures de `carveBlock` (`ProtoChunk.setBlockState`).
+    let mut heightmaps = Heightmaps::prime(chunk, settings.min_y);
+    apply_carvers_with_heightmaps(generator, chunk, nc, world_seed, &mut heightmaps)
+}
+
+/// Variante de [`apply_carvers`] réutilisant les heightmaps déjà maintenues
+/// par les passes NOISE et SURFACE (`Heightmap.primeHeightmaps` à la fin de
+/// NOISE puis `setBlockState` de SURFACE, qui met à jour les six cartes) :
+/// identiques bit à bit à un `Heightmaps::prime` refait sur le chunk courant,
+/// sans le second balayage complet des 256 colonnes.
+pub fn apply_carvers_with_heightmaps(
+    generator: &OverworldGenerator,
+    chunk: &mut Chunk,
+    nc: &NoiseChunk,
+    world_seed: i64,
+    heightmaps: &mut Heightmaps,
+) -> CarvingMask {
+    let settings = generator.settings;
     let ctx = WorldGenContext {
         min_y: settings.min_y,
         height: settings.height,
     };
     let mut mask = CarvingMask::new(settings.min_y, settings.height);
     let chunk_pos = (chunk.chunk_x, chunk.chunk_z);
-    // Les heightmaps pré-features sont primées (comme Java à la fin de NOISE)
-    // et mises à jour par les écritures de `carveBlock` (`ProtoChunk.setBlockState`).
-    let mut heightmaps = Heightmaps::prime(chunk, settings.min_y);
     let mut rng = Rng::legacy_seed(0);
     for j in -8..=8 {
         for k in -8..=8 {
@@ -936,7 +952,7 @@ pub fn apply_carvers(
                         nc,
                         &mut rng,
                         &ctx,
-                        &mut heightmaps,
+                        heightmaps,
                         (cx, cz),
                         &mut mask,
                     );

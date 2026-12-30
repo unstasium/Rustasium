@@ -1132,8 +1132,16 @@ impl OverworldGenerator {
             &mut heightmaps,
         );
         let t3 = std::time::Instant::now();
-        // `ChunkStatus.CARVERS` : `applyCarvers` (grottes/canyons).
-        let mask = super::carver::apply_carvers(self, chunk, &noise_chunk, self.seed);
+        // `ChunkStatus.CARVERS` : `applyCarvers` (grottes/canyons). Les
+        // heightmaps de la passe SURFACE (maintenues à chaque écriture, donc
+        // égales à un `prime` du chunk) sont réutilisées telles quelles.
+        let mask = super::carver::apply_carvers_with_heightmaps(
+            self,
+            chunk,
+            &noise_chunk,
+            self.seed,
+            &mut heightmaps,
+        );
         let t4 = std::time::Instant::now();
         // Structures (avant les features, cf. README).
         self.place_structures_in_chunk(chunk, &starts);
@@ -1354,12 +1362,12 @@ impl OverworldGenerator {
                             for k3 in 0..cell_width {
                                 let block_x = min_block_x + k1 * cell_width + k3;
                                 let lx = (block_x - min_block_x) as usize;
-                                nc.set_block_pos(block_x, block_y, block_z);
                                 let p = crate::world::gen::density::Point {
                                     x: block_x,
                                     y: block_y,
                                     z: block_z,
                                 };
+                                let mut ctx_ready = false;
                                 let density = match &density_values {
                                     Some(values) => {
                                         let idx = (((cell_height - 1 - k2) * cell_width + k3)
@@ -1368,10 +1376,20 @@ impl OverworldGenerator {
                                         values[idx]
                                     }
                                     None => {
-                                        nc.refresh_interpolators();
+                                        nc.set_cell_offset_and_refresh(k3, k2, j4);
+                                        ctx_ready = true;
                                         nc.density.compute_ctx(p, true)
                                     }
                                 };
+                                // L'aquifère ne lit le contexte (`cache_once`
+                                // de profondeur/érosion) que pour `density <= 0` ;
+                                // les filons, seulement dans leur plage `vein_y`.
+                                // Hors ces cas, inutile de mettre à jour le
+                                // contexte par voxel (gain sur le remplissage).
+                                if !ctx_ready && (density <= 0.0 || vein_y) {
+                                    nc.set_cell_offset(k3, k2, j4);
+                                    ctx_ready = true;
+                                }
                                 // IDs de **blocs** (aquifère/filons), convertis en
                                 // états par défaut à l'écriture.
                                 // Densité positive : l'aquifère renvoie `None`
@@ -1394,7 +1412,11 @@ impl OverworldGenerator {
                                     (self.default_block, true)
                                 };
                                 if vein_candidate && vein_y {
-                                    nc.refresh_interpolators();
+                                    if ctx_ready {
+                                        nc.refresh_interpolators();
+                                    } else {
+                                        nc.set_cell_offset_and_refresh(k3, k2, j4);
+                                    }
                                     if let Some(v) = nc
                                         .ore_veinifier
                                         .as_ref()

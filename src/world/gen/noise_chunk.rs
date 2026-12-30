@@ -257,6 +257,22 @@ impl InterpolatorState {
         }
     }
 
+    /// Mise à jour complète `updateForY` + `updateForX` + `updateForZ` en un
+    /// seul passage, sans écrire les cellules intermédiaires `value_xz*` /
+    /// `value_z*` : le résultat stocké dans `value` est bit à bit identique à
+    /// la chaîne des trois mises à jour (même ordre d'opérations flottantes :
+    /// y d'abord, puis x, puis z).
+    #[inline]
+    fn update_xyz(&self, tx: f64, ty: f64, tz: f64) {
+        let y00 = lerp(ty, self.noise000.get(), self.noise010.get());
+        let y10 = lerp(ty, self.noise100.get(), self.noise110.get());
+        let y01 = lerp(ty, self.noise001.get(), self.noise011.get());
+        let y11 = lerp(ty, self.noise101.get(), self.noise111.get());
+        let z0 = lerp(tx, y00, y10);
+        let z1 = lerp(tx, y01, y11);
+        self.value.set(lerp(tz, z0, z1));
+    }
+
     fn swap_slices(&self) {
         let mut s0 = self.slice0.borrow_mut();
         let mut s1 = self.slice1.borrow_mut();
@@ -888,6 +904,40 @@ impl NoiseChunk {
             .set(ctx.interpolation_counter.get() + 1);
     }
 
+    /// Même effet que [`Self::set_block_pos`] quand les coordonnées dans la
+    /// cellule courante sont déjà connues (boucle de remplissage de chunk) :
+    /// évite trois lectures de `cell_start_*` et trois soustractions par voxel.
+    #[inline]
+    pub fn set_cell_offset(&mut self, in_cell_x: i32, in_cell_y: i32, in_cell_z: i32) {
+        let ctx = &self.ctx;
+        ctx.in_cell_x.set(in_cell_x);
+        ctx.in_cell_y.set(in_cell_y);
+        ctx.in_cell_z.set(in_cell_z);
+        ctx.interpolation_counter
+            .set(ctx.interpolation_counter.get() + 1);
+    }
+
+    /// Variante de [`Self::set_cell_offset`] suivie du rafraîchissement des
+    /// interpolateurs, avec les fractions calculées directement depuis les
+    /// décalages dans la cellule (sans relire `in_cell_*` dans le contexte).
+    #[inline]
+    pub fn set_cell_offset_and_refresh(
+        &mut self,
+        in_cell_x: i32,
+        in_cell_y: i32,
+        in_cell_z: i32,
+    ) {
+        self.set_cell_offset(in_cell_x, in_cell_y, in_cell_z);
+        if !self.interpolators.is_empty() {
+            let tx = in_cell_x as f64 / self.cell_width as f64;
+            let ty = in_cell_y as f64 / self.cell_height as f64;
+            let tz = in_cell_z as f64 / self.cell_width as f64;
+            for interp in &self.interpolators {
+                interp.update_xyz(tx, ty, tz);
+            }
+        }
+    }
+
     /// Recalcule les valeurs des interpolateurs pour la position courante du
     /// contexte (`in_cell_x/y/z`) : équivalent de
     /// `update_for_y` + `update_for_x` + `update_for_z`, en un seul passage.
@@ -900,9 +950,7 @@ impl NoiseChunk {
         let ty = self.ctx.in_cell_y.get() as f64 / self.cell_height as f64;
         let tz = self.ctx.in_cell_z.get() as f64 / self.cell_width as f64;
         for interp in &self.interpolators {
-            interp.update_for_y(ty);
-            interp.update_for_x(tx);
-            interp.update_for_z(tz);
+            interp.update_xyz(tx, ty, tz);
         }
     }
 
@@ -1111,6 +1159,39 @@ mod tests {
             nc.ctx.in_cell_z.set(in_cell_z);
             let read = cache.compute(p, true);
             assert_eq!(read.to_bits(), value.to_bits(), "index {idx}");
+        }
+    }
+
+    /// `InterpolatorState::update_xyz` (chemin fusionné du remplissage de
+    /// chunk) donne exactement le même flottant que la chaîne
+    /// `update_for_y` + `update_for_x` + `update_for_z`.
+    #[test]
+    fn update_xyz_egale_la_chaine_des_trois_mises_a_jour() {
+        let generator = OverworldGenerator::load(99).expect("données worldgen");
+        let mut nc = generator.noise_chunk(0, 0, 4);
+        nc.initialize_for_first_cell_x();
+        nc.select_cell_yz(0, 0);
+        assert!(!nc.interpolators.is_empty());
+        let samples = [
+            (0.0f64, 0.0f64, 0.0f64),
+            (0.25, 0.5, 0.75),
+            (0.593, 0.817, 0.211),
+            (1.0, 1.0, 1.0),
+        ];
+        for interp in &nc.interpolators {
+            for &(tx, ty, tz) in &samples {
+                interp.update_for_y(ty);
+                interp.update_for_x(tx);
+                interp.update_for_z(tz);
+                let chained = interp.value.get();
+                interp.update_xyz(tx, ty, tz);
+                let fused = interp.value.get();
+                assert_eq!(
+                    chained.to_bits(),
+                    fused.to_bits(),
+                    "écart pour ({tx}, {ty}, {tz})"
+                );
+            }
         }
     }
 }
