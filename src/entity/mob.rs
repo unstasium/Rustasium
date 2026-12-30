@@ -11976,8 +11976,7 @@ impl Mob {
                     self.position.y,
                     self.position.z,
                 );
-                let name = crate::minecraft_data::block_name(below);
-                if matches!(name, "soul_sand" | "soul_soil") {
+                if crate::world::block::is_soul_speed_block(below) {
                     self.soul_speed_boost = 0.03 * (1.0 + 0.35 * soul_level as f32);
                 }
             }
@@ -33896,18 +33895,14 @@ impl Mob {
             .meta
             .as_ref()
             .is_some_and(|meta| meta.level("soul_speed") > 0)
-            && {
-                let below = crate::world::block::block_below_affects_movement(
+            && crate::world::block::is_soul_speed_block(
+                crate::world::block::block_below_affects_movement(
                     world,
                     self.position.x,
                     self.position.y,
                     self.position.z,
-                );
-                matches!(
-                    crate::minecraft_data::block_name(below),
-                    "soul_sand" | "soul_soil"
-                )
-            };
+                ),
+            );
         let speed_factor = if soul_speed_on_block {
             1.0
         } else {

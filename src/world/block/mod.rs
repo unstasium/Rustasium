@@ -776,33 +776,106 @@ pub fn place_fire_at(world: &mut World, pos: Pos) -> bool {
 // aux pieds (sauf eau/bulle où il s'arrête), puis le bloc du dessous seulement
 // si le facteur des pieds vaut 1,0.
 
+/// Propriétés physiques d'un bloc (`BlockBehaviour.Properties` 1.20.1) :
+/// friction, facteur de vitesse et facteur de saut.
+#[derive(Clone, Copy)]
+struct BlockPhysicsProps {
+    friction: f32,
+    speed_factor: f32,
+    jump_factor: f32,
+    /// `water` ou `bubble_column` : `Entity.getBlockSpeedFactor` s'arrête au
+    /// bloc aux pieds sans consulter celui du dessous.
+    waterlike: bool,
+    /// Bloc du tag `#minecraft:soul_speed_blocks` (`soul_sand`/`soul_soil`).
+    soul_speed_block: bool,
+}
+
+impl BlockPhysicsProps {
+    const DEFAULT: Self = Self {
+        friction: 0.6,
+        speed_factor: 1.0,
+        jump_factor: 1.0,
+        waterlike: false,
+        soul_speed_block: false,
+    };
+
+    fn from_name(name: &str) -> Self {
+        Self {
+            friction: match name {
+                "ice" | "packed_ice" | "frosted_ice" => 0.98,
+                "blue_ice" => 0.989,
+                "slime_block" => 0.8,
+                _ => 0.6,
+            },
+            speed_factor: match name {
+                "soul_sand" | "honey_block" => 0.4,
+                _ => 1.0,
+            },
+            jump_factor: match name {
+                "honey_block" => 0.5,
+                _ => 1.0,
+            },
+            waterlike: matches!(name, "water" | "bubble_column"),
+            soul_speed_block: matches!(name, "soul_sand" | "soul_soil"),
+        }
+    }
+}
+
+/// Table dense `id de bloc → propriétés physiques`, construite une seule fois
+/// après chargement des données Prismarine. `block_friction`,
+/// `block_speed_factor` et `block_jump_factor` sont appelées à chaque tick de
+/// physique (joueur, mobs, particules, véhicules) : sans table, chacune
+/// refaisait `block_name` + correspondance de chaînes.
+static BLOCK_PHYSICS_PROPS: std::sync::OnceLock<Vec<BlockPhysicsProps>> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn block_physics_props(block: u16) -> BlockPhysicsProps {
+    if let Some(table) = BLOCK_PHYSICS_PROPS.get() {
+        if let Some(&props) = table.get(block as usize) {
+            return props;
+        }
+    }
+    let count = crate::minecraft_data::block_count();
+    if count == 0 || block as usize >= count {
+        return BlockPhysicsProps::from_name(crate::minecraft_data::block_name(block));
+    }
+    let table = BLOCK_PHYSICS_PROPS.get_or_init(|| {
+        (0..count)
+            .map(|id| {
+                BlockPhysicsProps::from_name(crate::minecraft_data::block_name(id as u16))
+            })
+            .collect()
+    });
+    table
+        .get(block as usize)
+        .copied()
+        .unwrap_or(BlockPhysicsProps::DEFAULT)
+}
+
 /// `Block.getFriction()` (Vanilla `BlockBehaviour.Properties.friction`).
 #[inline]
 pub fn block_friction(block: u16) -> f32 {
-    match crate::minecraft_data::block_name(block) {
-        "ice" | "packed_ice" | "frosted_ice" => 0.98,
-        "blue_ice" => 0.989,
-        "slime_block" => 0.8,
-        _ => 0.6,
-    }
+    block_physics_props(block).friction
 }
 
 /// `Block.getSpeedFactor()` (Vanilla `BlockBehaviour.Properties.speedFactor`).
 #[inline]
 pub fn block_speed_factor(block: u16) -> f32 {
-    match crate::minecraft_data::block_name(block) {
-        "soul_sand" | "honey_block" => 0.4,
-        _ => 1.0,
-    }
+    block_physics_props(block).speed_factor
 }
 
 /// `Block.getJumpFactor()` (`BlockBehaviour.Properties.jumpFactor`).
 #[inline]
 pub fn block_jump_factor(block: u16) -> f32 {
-    match crate::minecraft_data::block_name(block) {
-        "honey_block" => 0.5,
-        _ => 1.0,
-    }
+    block_physics_props(block).jump_factor
+}
+
+/// Bloc du tag `#minecraft:soul_speed_blocks` (`soul_sand`, `soul_soil`),
+/// lu depuis la table dense (sans `block_name` par appel).
+#[inline]
+pub fn is_soul_speed_block(block: u16) -> bool {
+    block_physics_props(block).soul_speed_block
 }
 
 /// Bloc sous `(x, y, z)` au sens de `getBlockPosBelowThatAffectsMyMovement`
@@ -846,15 +919,14 @@ pub fn speed_factor_at(world: &crate::world::world::World, x: f32, y: f32, z: f3
     let by = y.floor() as i32;
     let bz = z.floor() as i32;
     let feet = world.get_block_world(bx, by, bz);
-    let f = block_speed_factor(feet);
-    let name = crate::minecraft_data::block_name(feet);
-    if name == "water" || name == "bubble_column" {
-        return f;
+    let props = block_physics_props(feet);
+    if props.waterlike {
+        return props.speed_factor;
     }
-    if f == 1.0 {
+    if props.speed_factor == 1.0 {
         block_speed_factor(block_below_affects_movement(world, x, y, z))
     } else {
-        f
+        props.speed_factor
     }
 }
 
@@ -1179,6 +1251,76 @@ mod tests {
         println!(
             "[BLOCK-DISPATCH] {n} appels : prédicats {best_slow:.3} ms → table dense {best_fast:.3} ms (×{:.2})",
             best_slow / best_fast.max(1e-9)
+        );
+    }
+
+    /// Table dense des propriétés physiques : mêmes valeurs Vanilla que
+    /// `BlockBehaviour.Properties` sur les blocs à surcharge, défauts sinon,
+    /// drapeaux `waterlike`/`soul_speed_block` corrects.
+    #[test]
+    fn props_physiques_denses_conformes() {
+        data();
+        let id = |n: &str| crate::minecraft_data::id_by_name(n).unwrap_or_else(|| panic!("{n}"));
+        assert!((block_friction(id("ice")) - 0.98).abs() < 1e-6);
+        assert!((block_friction(id("packed_ice")) - 0.98).abs() < 1e-6);
+        assert!((block_friction(id("frosted_ice")) - 0.98).abs() < 1e-6);
+        assert!((block_friction(id("blue_ice")) - 0.989).abs() < 1e-6);
+        assert!((block_friction(id("slime_block")) - 0.8).abs() < 1e-6);
+        assert!((block_friction(id("stone")) - 0.6).abs() < 1e-6);
+        assert!((block_speed_factor(id("soul_sand")) - 0.4).abs() < 1e-6);
+        assert!((block_speed_factor(id("honey_block")) - 0.4).abs() < 1e-6);
+        assert!((block_speed_factor(id("stone")) - 1.0).abs() < 1e-6);
+        assert!((block_jump_factor(id("honey_block")) - 0.5).abs() < 1e-6);
+        assert!((block_jump_factor(id("stone")) - 1.0).abs() < 1e-6);
+        assert!(is_soul_speed_block(id("soul_sand")));
+        assert!(is_soul_speed_block(id("soul_soil")));
+        assert!(!is_soul_speed_block(id("stone")));
+        assert!(block_physics_props(id("water")).waterlike);
+        assert!(block_physics_props(id("bubble_column")).waterlike);
+        assert!(!block_physics_props(id("stone")).waterlike);
+        // Hachage hors registre / id inconnu : repli sans panique.
+        assert_eq!(block_friction(u16::MAX), 0.6);
+        // Cohérence sur tout le registre.
+        for b in 0..crate::minecraft_data::block_count() as u16 {
+            let name = crate::minecraft_data::block_name(b);
+            let expected = BlockPhysicsProps::from_name(name);
+            assert_eq!(block_friction(b), expected.friction, "{name}");
+            assert_eq!(block_speed_factor(b), expected.speed_factor, "{name}");
+            assert_eq!(block_jump_factor(b), expected.jump_factor, "{name}");
+            assert_eq!(is_soul_speed_block(b), expected.soul_speed_block, "{name}");
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 200 000 lectures des
+    /// propriétés physiques par bloc (`block_friction`, `block_speed_factor`,
+    /// `block_jump_factor`) sur les 16 blocs à surcharge 1.20.1.
+    /// `cargo test ... bench_props_physiques_blocs -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_props_physiques_blocs() {
+        data();
+        let names = [
+            "stone", "ice", "packed_ice", "frosted_ice", "blue_ice", "slime_block",
+            "soul_sand", "honey_block", "water", "grass_block", "oak_planks", "sand",
+            "dirt", "cobblestone", "obsidian", "netherrack",
+        ];
+        let blocks: Vec<u16> = names
+            .iter()
+            .map(|n| crate::minecraft_data::id_by_name(n).expect(n))
+            .collect();
+        let n = 200_000usize;
+        let mut best = f64::MAX;
+        let mut acc = 0.0f32;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let b = blocks[i % blocks.len()];
+                acc += block_friction(b) + block_speed_factor(b) + block_jump_factor(b);
+            }
+            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "[bench props physiques] {n} lookups × 3 propriétés : {best:.3} ms (acc={acc:.1})"
         );
     }
 

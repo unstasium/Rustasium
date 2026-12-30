@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur physique : table dense des propriétés physiques par bloc (gain ×1,42)
+- **`world/block/mod.rs`** : `block_friction`, `block_speed_factor` et
+  `block_jump_factor` lisent désormais `BLOCK_PHYSICS_PROPS`
+  (`OnceLock<Vec<BlockPhysicsProps>>` indexée par id de bloc, construite une
+  fois après chargement des données Prismarine) au lieu de refaire `block_name`
+  + correspondance de chaînes à chaque appel (ticks de physique du joueur, des
+  mobs, des particules et des véhicules) ; repli direct hors registre.
+- **`world/block/mod.rs`** : la table porte aussi les drapeaux `waterlike`
+  (`water`/`bubble_column`) et `soul_speed_block` (`soul_sand`/`soul_soil`) ;
+  `speed_factor_at` évite son `block_name` supplémentaire et
+  `block::is_soul_speed_block` sert au chemin Soul Speed des mobs
+  (`entity/mob.rs`).
+- **Tests** : `world::block::tests::props_physiques_denses_conformes` vérifie
+  les 16 blocs à surcharge, les drapeaux et la cohérence sur tout le registre.
+- **Mesure reproductible** (`bench_props_physiques_blocs`, 200 000 lectures ×
+  3 propriétés sur 16 blocs, meilleur de 5 passes) : 0,795 ms → 0,560 ms,
+  **gain ×1,42**.
+
 ### Gameplay/entités : Frost Walker et Soul Speed des bottes des mobs (`LivingEntity.onChangedBlock`)
 - **`entity/mob.rs`** : nouveau suivi transitoire `last_block_pos` (équivalent
   non sauvegardé d'`Entity.lastPos`) et `soul_speed_boost`, avec
