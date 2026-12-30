@@ -940,11 +940,33 @@ fn collision_face_full(state: u16, dir: Dir) -> bool {
     is_face_full(block_collision_boxes_for_state(state), face_of(dir))
 }
 
-fn snow_layers(state: u16) -> i32 {
+/// Table dense `état de neige → couches` (1..=8), construite une fois : le
+/// mesher et les mises à jour de forme consultent `layers` des milliers de
+/// fois sur les mêmes états. Hors registre ou état inconnu, repli sur
+/// `property(state, "layers").parse()`.
+static SNOW_LAYERS_TABLE: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+
+#[inline]
+fn snow_layers_direct(state: u16) -> i32 {
     property(state, "layers")
         .and_then(|v| v.parse::<i32>().ok())
         .unwrap_or(1)
         .clamp(1, 8)
+}
+
+#[inline]
+fn snow_layers(state: u16) -> i32 {
+    if crate::world::block::is_installed() {
+        let table = SNOW_LAYERS_TABLE.get_or_init(|| {
+            (0..crate::world::block::state_count().min(u16::MAX as usize + 1))
+                .map(|s| snow_layers_direct(s as u16) as u8)
+                .collect()
+        });
+        if let Some(&layers) = table.get(state as usize) {
+            return layers as i32;
+        }
+    }
+    snow_layers_direct(state)
 }
 
 /// `BlockState.isFaceSturdy(dir, SupportType.FULL)` (via `getBlockSupportShape`).
@@ -1043,37 +1065,103 @@ fn can_support_center<W: ShapeWorld + ?Sized>(world: &W, pos: (i32, i32, i32), d
 // Connexions
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn is_exception_for_connection(block: u16) -> bool {
-    let name = block_name(block);
-    name.ends_with("_leaves")
+const CONN_EXCEPTION: u8 = 1 << 0;
+const CONN_FENCE: u8 = 1 << 1;
+const CONN_WOODEN_FENCE: u8 = 1 << 2;
+const CONN_WALL: u8 = 1 << 3;
+const CONN_IRON_BARS: u8 = 1 << 4;
+const CONN_FENCE_GATE: u8 = 1 << 5;
+const CONN_WALL_POST_OVERRIDE: u8 = 1 << 6;
+const CONN_STAIRS: u8 = 1 << 7;
+
+fn conn_flags_from_name(name: &str) -> u8 {
+    let mut f = 0u8;
+    if name.ends_with("_leaves")
         || matches!(
             name,
             "barrier" | "carved_pumpkin" | "jack_o_lantern" | "melon" | "pumpkin"
         )
         || name == "shulker_box"
         || name.ends_with("_shulker_box")
+    {
+        f |= CONN_EXCEPTION;
+    }
+    let ends_fence = name.ends_with("_fence");
+    if ends_fence {
+        f |= CONN_FENCE;
+        if name != "nether_brick_fence" {
+            f |= CONN_WOODEN_FENCE;
+        }
+    }
+    if name.ends_with("_wall") {
+        f |= CONN_WALL;
+    }
+    if name == "iron_bars" || name.ends_with("_pane") {
+        f |= CONN_IRON_BARS;
+    }
+    if name.ends_with("_fence_gate") {
+        f |= CONN_FENCE_GATE;
+    }
+    if matches!(name, "torch" | "soul_torch" | "redstone_torch" | "tripwire")
+        || name.ends_with("_pressure_plate")
+        || (name.ends_with("_sign") && !name.contains("hanging"))
+        || name.ends_with("_banner")
+    {
+        f |= CONN_WALL_POST_OVERRIDE;
+    }
+    if name.ends_with("_stairs") {
+        f |= CONN_STAIRS;
+    }
+    f
 }
 
+/// Table dense `id de bloc → drapeaux de connexion/support` (une lecture par
+/// voisin au lieu de `block_name` + suffixes à chaque appel de `update_shape`).
+static CONN_FLAGS_TABLE: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+
+#[inline]
+fn conn_flags(block: u16) -> u8 {
+    if crate::world::block::is_installed() {
+        let table = CONN_FLAGS_TABLE.get_or_init(|| {
+            (0..crate::minecraft_data::block_count())
+                .map(|b| conn_flags_from_name(block_name(b as u16)))
+                .collect()
+        });
+        if let Some(&flags) = table.get(block as usize) {
+            return flags;
+        }
+    }
+    conn_flags_from_name(block_name(block))
+}
+
+#[inline]
+fn is_exception_for_connection(block: u16) -> bool {
+    conn_flags(block) & CONN_EXCEPTION != 0
+}
+
+#[inline]
 fn is_fence_block(block: u16) -> bool {
-    block_name(block).ends_with("_fence")
+    conn_flags(block) & CONN_FENCE != 0
 }
 
+#[inline]
 fn is_wooden_fence_block(block: u16) -> bool {
-    let n = block_name(block);
-    n.ends_with("_fence") && n != "nether_brick_fence"
+    conn_flags(block) & CONN_WOODEN_FENCE != 0
 }
 
+#[inline]
 fn is_wall_block(block: u16) -> bool {
-    block_name(block).ends_with("_wall")
+    conn_flags(block) & CONN_WALL != 0
 }
 
+#[inline]
 fn is_iron_bars_like(block: u16) -> bool {
-    let n = block_name(block);
-    n == "iron_bars" || n.ends_with("_pane")
+    conn_flags(block) & CONN_IRON_BARS != 0
 }
 
+#[inline]
 fn is_fence_gate_block(block: u16) -> bool {
-    block_name(block).ends_with("_fence_gate")
+    conn_flags(block) & CONN_FENCE_GATE != 0
 }
 
 fn gate_connects_to_direction(gate_state: u16, dir: Dir) -> bool {
@@ -1230,11 +1318,7 @@ fn wall_internal_update(
 }
 
 fn is_wall_post_override(block_id: u16) -> bool {
-    let name = block_name(block_id);
-    matches!(name, "torch" | "soul_torch" | "redstone_torch" | "tripwire")
-        || name.ends_with("_pressure_plate")
-        || (name.ends_with("_sign") && !name.contains("hanging"))
-        || name.ends_with("_banner")
+    conn_flags(block_id) & CONN_WALL_POST_OVERRIDE != 0
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1242,7 +1326,7 @@ fn is_wall_post_override(block_id: u16) -> bool {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn is_stairs_block(block: u16) -> bool {
-    block_name(block).ends_with("_stairs")
+    conn_flags(block) & CONN_STAIRS != 0
 }
 
 fn stairs_shape<W: ShapeWorld + ?Sized>(state: u16, world: &W, pos: (i32, i32, i32)) -> &'static str {
@@ -1701,11 +1785,29 @@ fn is_bush_like_name(name: &str) -> bool {
     )
 }
 
-fn is_jungle_log(neighbor: u16) -> bool {
+fn is_jungle_log_name(name: &str) -> bool {
     matches!(
-        block_name(block_of_state(neighbor)),
+        name,
         "jungle_log" | "jungle_wood" | "stripped_jungle_log" | "stripped_jungle_wood"
     )
+}
+
+static JUNGLE_LOG_TABLE: std::sync::OnceLock<Box<[bool]>> = std::sync::OnceLock::new();
+
+#[inline]
+fn is_jungle_log(neighbor: u16) -> bool {
+    let block = block_of_state(neighbor);
+    if crate::world::block::is_installed() {
+        let table = JUNGLE_LOG_TABLE.get_or_init(|| {
+            (0..crate::minecraft_data::block_count())
+                .map(|b| is_jungle_log_name(block_name(b as u16)))
+                .collect()
+        });
+        if let Some(&flag) = table.get(block as usize) {
+            return flag;
+        }
+    }
+    is_jungle_log_name(block_name(block))
 }
 
 fn is_solid_render_approx(block: u16) -> bool {
@@ -2282,6 +2384,121 @@ mod tests {
         let beyond = crate::minecraft_data::block_count() as u16;
         assert_eq!(shape_kind(beyond), ShapeKind::Other);
         assert_eq!(support_class_of_block(beyond), SupportClass::Normal);
+    }
+
+    /// Les tables denses de connexions (barrières, murets, barreaux, portillons,
+    /// surcharges de poteau, escaliers), de bûches de jungle et de couches de
+    /// neige doivent être strictement égales au calcul par nom/propriété
+    /// pour chaque bloc et chaque état du registre.
+    #[test]
+    fn tables_denses_connexions_et_neige_egales_au_calcul_direct() {
+        crate::minecraft_data::init();
+        for id in 0..crate::minecraft_data::block_count() {
+            let block = id as u16;
+            let name = block_name(block);
+            let direct = conn_flags_from_name(name);
+            assert_eq!(conn_flags(block), direct, "drapeaux {name}");
+            assert_eq!(is_exception_for_connection(block), direct & CONN_EXCEPTION != 0, "{name}");
+            assert_eq!(is_fence_block(block), direct & CONN_FENCE != 0, "{name}");
+            assert_eq!(is_wooden_fence_block(block), direct & CONN_WOODEN_FENCE != 0, "{name}");
+            assert_eq!(is_wall_block(block), direct & CONN_WALL != 0, "{name}");
+            assert_eq!(is_iron_bars_like(block), direct & CONN_IRON_BARS != 0, "{name}");
+            assert_eq!(is_fence_gate_block(block), direct & CONN_FENCE_GATE != 0, "{name}");
+            assert_eq!(
+                is_wall_post_override(block),
+                direct & CONN_WALL_POST_OVERRIDE != 0,
+                "{name}"
+            );
+            assert_eq!(is_stairs_block(block), direct & CONN_STAIRS != 0, "{name}");
+            assert_eq!(
+                is_jungle_log(crate::world::block::default_state(block)),
+                is_jungle_log_name(name),
+                "{name}"
+            );
+        }
+        let beyond = crate::minecraft_data::block_count() as u16;
+        assert_eq!(conn_flags(beyond), 0);
+        assert!(!is_jungle_log(u16::MAX));
+        let states = crate::world::block::state_count().min(u16::MAX as usize + 1);
+        for state in 0..states as u16 {
+            assert_eq!(snow_layers(state), snow_layers_direct(state), "neige état {state}");
+        }
+        assert_eq!(snow_layers(u16::MAX), snow_layers_direct(u16::MAX));
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : coût de classification des
+    /// connexions (`block_name` + suffixes à chaque voisin vs table dense) et de
+    /// `snow_layers` (`property` + `parse::<i32>` vs table dense).
+    /// `cargo test --bin minecraft_rs --profile test bench_connexions_denses -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_connexions_denses() {
+        crate::minecraft_data::init();
+        let names = [
+            "oak_leaves", "barrier", "pumpkin", "shulker_box", "oak_fence",
+            "nether_brick_fence", "cobblestone_wall", "iron_bars", "glass_pane",
+            "oak_fence_gate", "torch", "stone_pressure_plate", "oak_sign",
+            "oak_hanging_sign", "white_banner", "stone_stairs", "jungle_log",
+        ];
+        let blocks: Vec<u16> = names
+            .iter()
+            .map(|n| crate::minecraft_data::id_by_name(n).expect(n))
+            .collect();
+        let states: Vec<u16> = blocks
+            .iter()
+            .map(|&b| crate::world::block::default_state(b))
+            .collect();
+        let snow_block = crate::minecraft_data::id_by_name("snow").unwrap();
+        let snow_states: Vec<u16> = (1..=8)
+            .map(|layer| {
+                let value = layer.to_string();
+                crate::world::block::state_with(snow_block, &[("layers", value.as_str())])
+                    .unwrap()
+            })
+            .collect();
+        let n = 500_000usize;
+        let run_old = || -> usize {
+            let mut acc = 0usize;
+            for i in 0..n {
+                let b = blocks[i % blocks.len()];
+                let name = block_name(b);
+                acc = acc.wrapping_add(conn_flags_from_name(name) as usize);
+                let _ = is_jungle_log_name(name);
+            }
+            for i in 0..n {
+                acc = acc.wrapping_add(snow_layers_direct(snow_states[i % snow_states.len()]) as usize);
+            }
+            std::hint::black_box(acc)
+        };
+        let run_new = || -> usize {
+            let mut acc = 0usize;
+            for i in 0..n {
+                let b = blocks[i % blocks.len()];
+                acc = acc.wrapping_add(conn_flags(b) as usize);
+                let _ = is_jungle_log(states[i % states.len()]);
+            }
+            for i in 0..n {
+                acc = acc.wrapping_add(snow_layers(snow_states[i % snow_states.len()]) as usize);
+            }
+            std::hint::black_box(acc)
+        };
+        let _ = (run_old(), run_new());
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let a = run_old();
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = run_new();
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box((a, b));
+        }
+        println!(
+            "[CONN-DENSE] {n} classifications + {n} couches de neige : noms/property {best_old:.3} ms → tables denses {best_new:.3} ms (×{:.1})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
     }
 
     /// **Mesure reproductible** (`#[ignore]`) : coût de la classification

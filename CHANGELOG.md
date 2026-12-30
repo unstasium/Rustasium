@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Moteur blocs/worldgen : `state_with` dense et tables de connexions/neige de `shape_update`
+- **`world/block/registry.rs`** : `state_with` passe par la table dense
+  `StatePropFast` (état par défaut + delta d'index Prismarine) au lieu de
+  balayer les noms/valeurs par chaînes puis réencoder toutes les propriétés ;
+  repli historique inchangé hors registre. Équivalence exhaustive vérifiée
+  sur tous les blocs/propriétés/valeurs (mêmes résultats, y compris valeurs
+  exotiques `"01"`, propriété répétée et blocs inconnus) ;
+  `bench_state_with_dense` (`#[ignore]`, 300 000 appels) : 6,286 ms →
+  6,123 ms (gain modeste ×1,03, le balayage restant bon marché sur les blocs
+  Vanilla à peu de propriétés).
+- **`world/gen/shape_update.rs`** : les prédicats de connexions
+  (`is_exception_for_connection`, `is_fence_block`, `is_wooden_fence_block`,
+  `is_wall_block`, `is_iron_bars_like`, `is_fence_gate_block`,
+  `is_wall_post_override`, `is_stairs_block`), `is_jungle_log` et
+  `snow_layers` ne refont plus `block_name` + suffixes ni
+  `property(...).parse::<i32>()` à chaque voisin : tables denses
+  `bloc → drapeaux`, `bloc → bûche de jungle` et `état → couches de neige`
+  construites une fois, repli par nom/propriété hors registre. Équivalence
+  exhaustive sur tous les blocs/états ; `bench_connexions_denses`
+  (`#[ignore]`, 500 000 classifications + 500 000 couches) : 16,776 ms →
+  2,459 ms (**×6,8**).
+
+
 ### Correctif stabilité : `Chunk::from_states` calcule `light_stale`
 - **`world/chunk.rs`** : `Chunk::from_states` laissait `light_stale = false`
   alors que `replace_states_from_slice` (référence du test d'équivalence

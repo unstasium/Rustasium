@@ -595,6 +595,43 @@ pub fn state_with(block_id: u16, props: &[(&str, &str)]) -> Option<u16> {
         };
     };
 
+    // Chemin dense : part de l'état par défaut du bloc et applique chaque
+    // propriété par delta d'index Prismarine, sans décoder les autres
+    // propriétés ni balayer les chaînes. Même résultat que le balayage
+    // historique (repli ci-dessous si la table n'est pas disponible).
+    if !props.is_empty() {
+        if let Some(fast) = state_prop_fast() {
+            if let Some(&slot_base) = fast.slot_base.get(block_id as usize) {
+                let mut next = def.default_state;
+                let mut ok = true;
+                for &(name, value) in props {
+                    let Some(pid) = fast.names.lookup(name) else {
+                        ok = false;
+                        break;
+                    };
+                    let rel = fast
+                        .prop_slot
+                        .get(block_id as usize * STATE_PROP_COUNT + pid as usize)
+                        .copied()
+                        .unwrap_or(STATE_SLOT_NONE);
+                    if rel == STATE_SLOT_NONE {
+                        return None;
+                    }
+                    let rel = rel as usize;
+                    let slot = (slot_base + rel as u32) as usize;
+                    let mult = *fast.multipliers.get(slot)?;
+                    let num = def.properties.get(rel)?.num_values.max(1) as u32;
+                    let cur = ((next - def.min_state) as u32 / mult) % num;
+                    let new_idx = fast_value_index(fast, def, rel, slot, value)?;
+                    next = (next as i32 + (new_idx as i32 - cur as i32) * mult as i32) as u16;
+                }
+                if ok {
+                    return Some(next);
+                }
+            }
+        }
+    }
+
     // Indices de l'état par défaut sur la pile : zéro allocation dans le
     // chemin chaud (worldgen, templates, mises à jour de forme) ; les blocs
     // Vanilla ont au plus 7 propriétés. Repli alloué au-delà de 16.
@@ -1482,6 +1519,56 @@ mod tests {
         assert_eq!(
             state_with_over(beyond, &[("facing", "north")]),
             state_with_over_slow(beyond, &[("facing", "north")])
+        );
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 300 000 appels `state_with`
+    /// sur des blocs variés — balayage de chaînes + encodage complet vs delta
+    /// d'index dense depuis l'état par défaut.
+    /// `cargo test --bin minecraft_rs --profile test bench_state_with_dense -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_state_with_dense() {
+        data();
+        let cases: Vec<(u16, &[(&str, &str)])> = vec![
+            (BLOCK_OAK_STAIRS, &[("facing", "east")]),
+            (BLOCK_OAK_STAIRS, &[("facing", "west"), ("half", "top")]),
+            (BLOCK_OAK_LOG, &[("axis", "x")]),
+            (BLOCK_WATER, &[("level", "7")]),
+            (crate::minecraft_data::id_by_name("wheat").unwrap(), &[("age", "5")]),
+            (
+                crate::minecraft_data::id_by_name("oak_fence").unwrap(),
+                &[("north", "true"), ("east", "true")],
+            ),
+            (
+                crate::minecraft_data::id_by_name("cobblestone_wall").unwrap(),
+                &[("up", "true"), ("south", "low")],
+            ),
+        ];
+        let n = 300_000usize;
+        let mut acc_slow = 0u64;
+        let mut acc_fast = 0u64;
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        let _ = state_with(BLOCK_OAK_STAIRS, &[("facing", "east")]);
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let (b, p) = cases[i % cases.len()];
+                acc_slow += state_with_slow(b, p).unwrap_or(0) as u64;
+            }
+            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let (b, p) = cases[i % cases.len()];
+                acc_fast += state_with(b, p).unwrap_or(0) as u64;
+            }
+            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(acc_slow, acc_fast);
+        println!(
+            "[STATE-WITH-DENSE] {n} appels : chaînes+encode {best_slow:.3} ms → delta dense {best_fast:.3} ms (×{:.2})",
+            best_slow / best_fast.max(1e-9)
         );
     }
 
