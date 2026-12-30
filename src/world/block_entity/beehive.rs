@@ -19,9 +19,23 @@
 //   · `/data get|merge|modify|remove block` voit la ruche (`to_anvil`/
 //     `from_anvil`) lorsqu'elle est posée dans le monde.
 //
+// Butin et pose (1.20.1) :
+//   · `BeehiveBlock.playerDestroy` est câblé dans `app::gameplay` : hors
+//     Silk Touch, les occupantes sont relâchées en urgence, la ruche est
+//     vidée et `BeehiveBlock.angerNearbyBees` met en colère les abeilles
+//     proches (AABB `inflate(8, 6, 8)`) ; avec Silk Touch, le butin porte
+//     `BlockEntityTag.Bees` (`copy_nbt`, sérialisé par [`bees_list_hex`]) et
+//     `BlockStateTag.honey_level` (`copy_state`, `ItemMeta::beehive_honey_level`) ;
+//   · à la pose, `BlockItem.updateBlockStateFromTag` / `updateCustomBlockEntityTag`
+//     restaure `honey_level` et les occupants ([`apply_bees_hex`] +
+//     `store_state`) ; la récolte (`BeehiveBlock.use`) libère aussi les
+//     occupantes et met en colère les abeilles proches si le feu de camp
+//     n'est pas enfumé.
+//
 // Écarts documentés :
-//   · `honey_level` n'est pas un property du bloc : `honey_level`/`set_honey_level`
-//     sont exposés pour l'app et le rendu ;
+//   · `honey_level` reste synchronisé dans l'état du bloc (`sync_block_states`)
+//     et dans le registre de ruches ; le registre reste la source des
+//     occupants (pas de `BlockEntity` générique) ;
 //   · les sons `block.beehive.*` sont émis par l'app au moment du dépôt/retrait.
 //
 // Références : `BeehiveBlockEntity.java` (constantes l. 38-41, `addOccupant`
@@ -523,6 +537,79 @@ pub fn bee_from_nbt(tag: &AnvilTag) -> Option<Mob> {
     Some(mob)
 }
 
+/// Liste NBT `Bees` (`BeehiveBlockEntity.writeBees`) : compounds
+/// `{EntityData, TicksInHive, MinOccupationTicks}` sans UUID.
+pub fn bees_list_tag(state: &BeehiveState) -> AnvilTag {
+    let items: Vec<AnvilTag> = state
+        .occupants
+        .iter()
+        .map(|occupant| {
+            AnvilTag::Compound(vec![
+                ("EntityData".to_string(), bee_entity_data(&occupant.mob)),
+                ("TicksInHive".to_string(), AnvilTag::Int(occupant.ticks_in_hive)),
+                (
+                    "MinOccupationTicks".to_string(),
+                    AnvilTag::Int(occupant.min_occupation_ticks),
+                ),
+            ])
+        })
+        .collect();
+    let elem_type = if items.is_empty() { 0 } else { 10 };
+    AnvilTag::List { elem_type, items }
+}
+
+/// Encode `bees_list_tag` en hexadécimal pour `ItemMeta::beehive_bees_nbt`.
+pub fn bees_list_hex(state: &BeehiveState) -> String {
+    crate::minecraft_data::tag_to_hex(&bees_list_tag(state))
+}
+
+/// Relit une liste `Bees` NBT dans `state` (`BeehiveBlockEntity.load` :
+/// mêmes règles que [`from_anvil`] pour chaque occupant). Renvoie le nombre
+/// d'occupants ajoutés.
+pub fn apply_bees_list_tag(state: &mut BeehiveState, tag: &AnvilTag) -> usize {
+    let Some(items) = tag.as_list() else {
+        return 0;
+    };
+    let before = state.occupants.len();
+    for item in items {
+        let Some(data) = item.get("EntityData") else {
+            continue;
+        };
+        let Some(mob) = bee_from_nbt(data) else {
+            continue;
+        };
+        let ticks_in_hive = item
+            .get("TicksInHive")
+            .and_then(|t| t.as_i32())
+            .unwrap_or(0);
+        let has_nectar = mob.has_nectar();
+        let min_occupation_ticks = item
+            .get("MinOccupationTicks")
+            .and_then(|t| t.as_i32())
+            .unwrap_or(if has_nectar {
+                BEEHIVE_MIN_OCCUPATION_NECTAR
+            } else {
+                BEEHIVE_MIN_OCCUPATION_NECTARLESS
+            });
+        state.occupants.push(BeeOccupant {
+            mob,
+            ticks_in_hive,
+            min_occupation_ticks,
+        });
+    }
+    state.occupants.len() - before
+}
+
+/// Variante hexadécimale de [`apply_bees_list_tag`] (métadonnée d'item
+/// `BlockEntityTag.Bees`). Renvoie `false` si le tag est illisible.
+pub fn apply_bees_hex(state: &mut BeehiveState, hex: &str) -> bool {
+    let Some(tag) = crate::minecraft_data::hex_to_tag(hex) else {
+        return false;
+    };
+    apply_bees_list_tag(state, &tag);
+    true
+}
+
 /// Sérialise une ruche en compound Anvil (`BeehiveBlockEntity.saveAdditional`) :
 /// `Bees` (liste de `{EntityData, TicksInHive, MinOccupationTicks}`) et
 /// `FlowerPos` optionnel ; les champs inconnus du NBT d'origine sont conservés.
@@ -544,28 +631,7 @@ pub fn to_anvil(
     tag.set("x", AnvilTag::Int(pos.x));
     tag.set("y", AnvilTag::Int(pos.y - 64));
     tag.set("z", AnvilTag::Int(pos.z));
-    let items: Vec<AnvilTag> = state
-        .occupants
-        .iter()
-        .map(|occupant| {
-            AnvilTag::Compound(vec![
-                ("EntityData".to_string(), bee_entity_data(&occupant.mob)),
-                ("TicksInHive".to_string(), AnvilTag::Int(occupant.ticks_in_hive)),
-                (
-                    "MinOccupationTicks".to_string(),
-                    AnvilTag::Int(occupant.min_occupation_ticks),
-                ),
-            ])
-        })
-        .collect();
-    let elem_type = if items.is_empty() { 0 } else { 10 };
-    tag.set(
-        "Bees",
-        AnvilTag::List {
-            elem_type,
-            items,
-        },
-    );
+    tag.set("Bees", bees_list_tag(state));
     if let Some(flower) = state.saved_flower_pos {
         tag.set("FlowerPos", java_block_pos(flower));
     } else {
@@ -577,33 +643,8 @@ pub fn to_anvil(
 /// Relit une ruche depuis un compound Anvil (`BeehiveBlockEntity.load`).
 pub fn from_anvil(tag: &AnvilTag) -> BeehiveState {
     let mut state = BeehiveState::default();
-    if let Some(items) = tag.get("Bees").and_then(|t| t.as_list()) {
-        for item in items {
-            let Some(data) = item.get("EntityData") else {
-                continue;
-            };
-            let Some(mob) = bee_from_nbt(data) else {
-                continue;
-            };
-            let ticks_in_hive = item
-                .get("TicksInHive")
-                .and_then(|t| t.as_i32())
-                .unwrap_or(0);
-            let has_nectar = mob.has_nectar();
-            let min_occupation_ticks = item
-                .get("MinOccupationTicks")
-                .and_then(|t| t.as_i32())
-                .unwrap_or(if has_nectar {
-                    BEEHIVE_MIN_OCCUPATION_NECTAR
-                } else {
-                    BEEHIVE_MIN_OCCUPATION_NECTARLESS
-                });
-            state.occupants.push(BeeOccupant {
-                mob,
-                ticks_in_hive,
-                min_occupation_ticks,
-            });
-        }
+    if let Some(bees) = tag.get("Bees") {
+        apply_bees_list_tag(&mut state, bees);
     }
     state.saved_flower_pos = read_java_block_pos(tag.get("FlowerPos"));
     state

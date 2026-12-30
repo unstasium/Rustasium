@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### Gameplay : ruches/nids — butin Silk Touch (`Bees` + `honey_level`), pose restaurée, libération et colère
+- **`minecraft_data/item_meta.rs`** : `ItemMeta` porte `beehive_bees_nbt`
+  (`BlockEntityTag.Bees`, liste NBT hexadécimale des occupants avec
+  `TicksInHive`/`MinOccupationTicks`/`EntityData`) et `beehive_honey_level`
+  (`BlockStateTag.honey_level`, 0..=5), lus/écrits en NBT avec préservation des
+  autres champs de `BlockEntityTag`/`BlockStateTag` et conservés par la meule
+  (`container/grindstone.rs`).
+- **`world/block_entity/beehive.rs`** : `bees_list_tag`/`bees_list_hex`/
+  `apply_bees_list_tag`/`apply_bees_hex` factorisent la sérialisation
+  `BeehiveBlockEntity.writeBees` et la relecture `load` (réutilisées par
+  `to_anvil`/`from_anvil`).
+- **`app/gameplay.rs`** : `BeehiveBlock.playerDestroy` : hors Silk Touch,
+  `release_all` immédiat (abeilles relâchées au côté de la ruche, son
+  `block.beehive.exit`) + `angerNearbyBees` (AABB `inflate(8, 6, 8)`, cible
+  le joueur local via `Mob::bee_anger_from_hive_break` : colère
+  `400 + nextInt(380)`) ; avec Silk Touch, l'item lâché reçoit `Bees` et
+  `honey_level` (`copy_nbt`/`copy_state` de `blocks/beehive`). La pose
+  applique `BlockStateTag.honey_level` (`BlockItem.updateBlockStateFromTag`)
+  puis restaure les occupants et le miel dans le registre de ruches
+  (`store_state`). La récolte (`BeehiveBlock.use`) met aussi en colère les
+  abeilles proches lorsqu'elle contenait des occupantes.
+- **`entity/mob.rs`** : `Mob::bee_anger_from_hive_break` (`Bee.setTarget` →
+  colère persistante et cible joueur).
+- **Tests** : `ruche_casse_soie_transporte_abeilles_et_miel_a_la_pose` et
+  `ruche_casse_et_recolte_sans_soie_liberent_et_mettent_en_colere` (casse
+  Silk Touch, aller-retour NBT, pose restaurée, casse/récolte hors soie avec
+  libération et colère immédiates).
+
 ### Moteur fluides : table dense `état → infos de flux` (gain ×1,55 sur `get_flow`)
 - **`world/fluid/flow.rs`** : `get_flow` (poussée des entités par les courants,
   UV animées du mesher, calculs de `FlowingFluid.getFlow`) dérivait pour chaque

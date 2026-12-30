@@ -13662,6 +13662,19 @@ impl Mob {
         }
     }
 
+    /// `BeehiveBlock.angerNearbyBees` : cible le joueur local (`setTarget`)
+    /// — colère persistante `400 + nextInt(380)` sans changer une cible
+    /// existante. Retourne vrai si l'abeille a été mise en colère.
+    pub fn bee_anger_from_hive_break(&mut self) -> bool {
+        if self.kind != MobKind::Bee || self.has_stung() || self.ai.target.is_some() {
+            return false;
+        }
+        self.ai.anger_ticks =
+            ANGER_MIN_TICKS + rand_int(&mut self.rng, ANGER_SPAN_TICKS) as i32;
+        self.ai.target = Some(EntityId::PLAYER);
+        true
+    }
+
     /// `Bat.customServerAiStep` (Bat.java:117-165) : repos (conducteur de
     /// redstone au-dessus, joueur à ≤ 4 blocs, réveil sinon), choix de
     /// `targetPosition` aléatoire (`±7`, `-2..+3`, re-tirage 1/30 ou à moins

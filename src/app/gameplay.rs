@@ -13289,6 +13289,8 @@ impl App {
             };
             let mut mined = false;
             let mut beehive_event: Option<(String, crate::advancements::ItemSnapshot, i32)> = None;
+            let mut beehive_drop_meta: Option<(u16, Option<String>, u8)> = None;
+            let mut beehive_break_action: Option<(crate::world::gen::feature::Pos, bool)> = None;
             {
                 let id = world.get_block_world(bx, by, bz);
                 if id != crate::world::chunk::BLOCK_AIR {
@@ -13299,9 +13301,42 @@ impl App {
                     // (état du bloc, outil utilisé, nombre d'abeilles dedans).
                     let break_block_name = crate::minecraft_data::block_name(id);
                     if matches!(break_block_name, "beehive" | "bee_nest") {
-                        let occupants = crate::world::block_entity::beehive::occupant_count(
-                            crate::world::gen::feature::Pos::new(bx, by, bz),
-                        ) as i32;
+                        // `BeehiveBlock.playerDestroy` : hors soie, vide la
+                        // ruche en urgence et met en colère les abeilles
+                        // proches ; avec soie, le butin `blocks/beehive`
+                        // transporte `Bees` (`copy_nbt`) et `honey_level`
+                        // (`copy_state`).
+                        let hive_pos = crate::world::gen::feature::Pos::new(bx, by, bz);
+                        let hive_state =
+                            crate::world::block_entity::beehive::state(hive_pos);
+                        let occupants = hive_state
+                            .as_ref()
+                            .map(|s| s.occupant_count())
+                            .unwrap_or(0) as i32;
+                        let silk_touch = self
+                            .held_enchantments()
+                            .iter()
+                            .any(|(name, level)| *name == "silk_touch" && *level > 0);
+                        let honey = crate::world::block::property(broken_state, "honey_level")
+                            .and_then(|v| v.parse::<u8>().ok())
+                            .or_else(|| hive_state.as_ref().map(|s| s.honey_level))
+                            .unwrap_or(0)
+                            .min(crate::entity::mob::BEEHIVE_MAX_HONEY);
+                        if silk_touch {
+                            let state_ref = hive_state.unwrap_or_default();
+                            beehive_drop_meta = Some((
+                                id,
+                                Some(
+                                    crate::world::block_entity::beehive::bees_list_hex(
+                                        &state_ref,
+                                    ),
+                                ),
+                                honey,
+                            ));
+                            beehive_break_action = Some((hive_pos, false));
+                        } else {
+                            beehive_break_action = Some((hive_pos, true));
+                        }
                         let tool = self.inventory.selected_stack();
                         if let Some(snapshot) =
                             Self::advancement_item_snapshot(tool, self.inventory.held_meta())
@@ -13541,6 +13576,16 @@ impl App {
                     if !self.game_mode.is_creative_like() && !is_shulker && tile_drops {
                         let drops_start = self.items.len();
                         self.spawn_drops_state(id, broken_state, Some(&neighbors), bx, by, bz);
+                        if let Some((hive_id, bees_hex, honey)) = &beehive_drop_meta {
+                            for ent in self.items.iter_mut().skip(drops_start) {
+                                if ent.block_id == *hive_id {
+                                    let meta =
+                                        ent.meta.get_or_insert_with(Default::default);
+                                    meta.beehive_bees_nbt = bees_hex.clone();
+                                    meta.beehive_honey_level = Some(*honey);
+                                }
+                            }
+                        }
                         self.attach_container_custom_name_to_drops(
                             drops_start,
                             id,
@@ -13598,6 +13643,43 @@ impl App {
                 }
             }
             drop(world);
+            // `BeehiveBlock.playerDestroy` : libération d'urgence et colère
+            // des abeilles proches hors soie ; le registre de ruche est
+            // toujours nettoyé après récupération du butin.
+            if let Some((hive_pos, release)) = beehive_break_action {
+                use crate::world::block_entity::beehive;
+                let released = if release {
+                    let mobs = beehive::release_all(hive_pos);
+                    self.anger_nearby_bees((hive_pos.x, hive_pos.y, hive_pos.z));
+                    mobs
+                } else {
+                    Vec::new()
+                };
+                let center = [
+                    hive_pos.x as f32 + 0.5,
+                    hive_pos.y as f32 + 0.5,
+                    hive_pos.z as f32 + 0.5,
+                ];
+                for mut mob in released {
+                    let width = mob.width();
+                    mob.position = Vector3::new(
+                        hive_pos.x as f32 + 1.0 + 0.55 + width / 2.0,
+                        hive_pos.y as f32 + 0.5 - mob.height() / 2.0,
+                        hive_pos.z as f32 + 0.5,
+                    );
+                    self.mobs.push(mob);
+                    if let Some(a) = &mut self.audio {
+                        a.play_named(
+                            "block.beehive.exit",
+                            crate::audio::SoundCategory::Blocks,
+                            center,
+                            1.0,
+                            1.0,
+                        );
+                    }
+                }
+                beehive::remove(hive_pos);
+            }
             if let Some((block, item, num_bees_inside)) = beehive_event {
                 self.advancement_bee_nest_destroyed(&block, item, num_bees_inside);
             }
@@ -15070,6 +15152,25 @@ impl App {
                 }
             }
         }
+        // `BlockItem.updateBlockStateFromTag` : `BlockStateTag.honey_level`
+        // d'une ruche/nid posé fixe le miel (butin `copy_state`).
+        if crate::world::block_entity::beehive::is_beehive_block(placement.block_id) {
+            if let Some(level) = self
+                .inventory
+                .held_meta()
+                .and_then(|meta| meta.beehive_honey_level)
+            {
+                let value = level
+                    .min(crate::entity::mob::BEEHIVE_MAX_HONEY)
+                    .to_string();
+                if let Some(state) = crate::world::block::state_with_over(
+                    placement.state,
+                    &[("honey_level", value.as_str())],
+                ) {
+                    placement.state = state;
+                }
+            }
+        }
 
         // Formes de connexion/voisinage de l'état posé (`BlockItem` :
         // `getStateForPlacement` de barrières/murets/escaliers calcule les
@@ -15351,6 +15452,28 @@ impl App {
                 crate::world::block_entity::BlockEntity::ShulkerBox(state),
             );
             crate::container::store_block_entity_meta((place_x, place_y, place_z), metas);
+        }
+        // `BeehiveBlock` + `BlockItem.updateCustomBlockEntityTag` : la ruche
+        // posée reprend `BlockEntityTag.Bees` (occupants) et son
+        // `honey_level` (état déjà fixé ci-dessus) dans le registre.
+        if crate::world::block_entity::beehive::is_beehive_block(placement.block_id) {
+            let held_meta = self.inventory.held_meta().cloned();
+            let honey = crate::world::block::property(placement.state, "honey_level")
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0)
+                .min(crate::entity::mob::BEEHIVE_MAX_HONEY);
+            let mut hive = crate::world::block_entity::beehive::BeehiveState::default();
+            hive.honey_level = honey;
+            if let Some(hex) = held_meta
+                .as_ref()
+                .and_then(|meta| meta.beehive_bees_nbt.as_deref())
+            {
+                crate::world::block_entity::beehive::apply_bees_hex(&mut hive, hex);
+            }
+            crate::world::block_entity::beehive::store_state(
+                crate::world::gen::feature::Pos::new(place_x, place_y, place_z),
+                hive,
+            );
         }
         // `JukeboxBlock.setPlacedBy` + `BlockItem.updateCustomBlockEntityTag` :
         // `BlockEntityTag.RecordItem` de l'item posé remplit le juke-box
@@ -17740,6 +17863,45 @@ impl App {
         true
     }
 
+    /// `BeehiveBlock.angerNearbyBees` : les abeilles vivantes dans l'AABB
+    /// `inflate(8, 6, 8)` autour du bloc (sans cible) prennent le joueur local
+    /// pour cible s'il est dans cette AABB (sinon aucun joueur → rien).
+    fn anger_nearby_bees(&mut self, pos: (i32, i32, i32)) {
+        use crate::entity::registry::MobKind;
+        use crate::physics::Aabb;
+        let zone = Aabb {
+            min: cgmath::Point3::new(
+                pos.0 as f32 - 8.0,
+                pos.1 as f32 - 6.0,
+                pos.2 as f32 - 8.0,
+            ),
+            max: cgmath::Point3::new(
+                pos.0 as f32 + 9.0,
+                pos.1 as f32 + 7.0,
+                pos.2 as f32 + 9.0,
+            ),
+        };
+        let player_in = self
+            .player
+            .as_ref()
+            .is_some_and(|p| p.aabb().intersects(&zone));
+        if !player_in {
+            return;
+        }
+        let any_bee = self
+            .mobs
+            .iter()
+            .any(|m| m.kind == MobKind::Bee && m.is_alive() && m.aabb().intersects(&zone));
+        if !any_bee {
+            return;
+        }
+        for m in self.mobs.iter_mut() {
+            if m.kind == MobKind::Bee && m.is_alive() && m.aabb().intersects(&zone) {
+                m.bee_anger_from_hive_break();
+            }
+        }
+    }
+
     /// `BeehiveBlock.use` : ruche pleine (`honey_level >= 5`) → bouteille de
     /// verre → `honey_bottle`, cisailles → 3 rayons de miel + 1 durabilité ;
     /// puis miel remis à 0 et abeilles relâchées en urgence, sauf si un feu de
@@ -17770,6 +17932,7 @@ impl App {
             world.set_state_world(bx, by, bz, next);
         }
         let hive_pos = crate::world::gen::feature::Pos::new(bx, by, bz);
+        let had_bees = !crate::world::block_entity::beehive::is_empty(hive_pos);
         crate::world::block_entity::beehive::set_honey_level(hive_pos, 0);
         let center = [bx as f32 + 0.5, by as f32 + 0.5, bz as f32 + 0.5];
         let sneaking = self.player.map(|p| p.sneaking).unwrap_or(false);
@@ -17822,6 +17985,11 @@ impl App {
         // cisailles comme pour la bouteille de verre.
         self.award_stat_item_used(held);
         if !Self::beehive_is_smokey(world, pos) {
+            // `BeehiveBlock.use` → `angerNearbyBees` si la ruche contenait
+            // des abeilles (avant la sortie des occupantes).
+            if had_bees {
+                self.anger_nearby_bees(pos);
+            }
             let released = crate::world::block_entity::beehive::release_all(hive_pos);
             for mut mob in released {
                 let width = mob.width();
@@ -31093,6 +31261,252 @@ mod tests {
                 Some(CauldronKind::Lava)
             );
         }
+    }
+
+    /// `BeehiveBlock.playerDestroy` + loot `blocks/beehive` : avec Silk Touch,
+    /// la ruche cassée libère un item portant `BlockEntityTag.Bees`
+    /// (`copy_nbt`) et `BlockStateTag.honey_level` (`copy_state`), sans
+    /// relâcher les abeilles ; la pose restaure les occupants et le miel
+    /// (`BlockItem.updateCustomBlockEntityTag` / `updateBlockStateFromTag`).
+    #[test]
+    fn ruche_casse_soie_transporte_abeilles_et_miel_a_la_pose() {
+        data();
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+        use crate::minecraft_data::ItemMeta;
+        use crate::world::block_entity::beehive;
+
+        let mut app = App::new();
+        app.audio = None;
+        app.game_mode = gamerules::GameMode::Survival;
+        let pos = (8i32, 90i32, 8i32);
+        let hive_pos = crate::world::gen::feature::Pos::new(pos.0, pos.1, pos.2);
+        let hive = crate::minecraft_data::id_by_name("beehive").unwrap();
+        let hive_state = crate::world::block::state_with(
+            hive,
+            &[("honey_level", "3")],
+        )
+        .unwrap();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_state_world(pos.0, pos.1, pos.2, hive_state);
+        }
+        beehive::set_honey_level(hive_pos, 3);
+        let mut rng = 11u32;
+        let mut bee = Mob::new(
+            MobKind::Bee,
+            cgmath::Vector3::new(8.5, 90.5, 8.5),
+            &mut rng,
+        );
+        bee.set_has_nectar(true);
+        assert!(beehive::add_occupant(hive_pos, bee, true));
+        assert_eq!(beehive::occupant_count(hive_pos), 1);
+
+        app.player = Some(PlayerPhysics::new(Point3::new(8.5, 90.0, 10.0)));
+        app.player.as_mut().unwrap().on_ground = true;
+        hold_clean(&mut app, "shears", 1);
+        let slot = app.inventory.selected_slot();
+        let mut tool_meta = ItemMeta::default();
+        assert!(tool_meta.add("silk_touch", 1));
+        app.inventory.set_meta(slot, Some(tool_meta));
+        app.targeted_block = Some(pos);
+        app.input_state.pressed_mouse.insert(MouseButton::Left);
+        let before = app.items.len();
+        for _ in 0..400 {
+            app.update_mining(physics::TICK_SECONDS);
+            if app.world.lock().unwrap().get_block_world(pos.0, pos.1, pos.2)
+                == crate::world::chunk::BLOCK_AIR
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            app.world.lock().unwrap().get_block_world(pos.0, pos.1, pos.2),
+            crate::world::chunk::BLOCK_AIR,
+            "ruche cassée"
+        );
+        assert!(app.mobs.is_empty(), "soie : aucune abeille relâchée");
+        assert_eq!(beehive::occupant_count(hive_pos), 0, "registre nettoyé");
+        let drop = app
+            .items
+            .iter()
+            .skip(before)
+            .find(|e| e.block_id == hive)
+            .expect("item ruche lâché");
+        let meta = drop.meta.as_ref().expect("métadonnées de butin");
+        assert_eq!(meta.beehive_honey_level, Some(3));
+        let bees_hex = meta.beehive_bees_nbt.as_deref().expect("Bees");
+        let mut restored = beehive::BeehiveState::default();
+        assert!(beehive::apply_bees_hex(&mut restored, bees_hex));
+        assert_eq!(restored.occupant_count(), 1);
+        assert!(restored.occupants[0].mob.has_nectar());
+        // Aller-retour NBT d'item (`BlockEntityTag.Bees` + `BlockStateTag.honey_level`).
+        let nbt = meta.to_nbt();
+        let roundtrip = ItemMeta::from_nbt(&nbt);
+        assert_eq!(roundtrip.beehive_honey_level, Some(3));
+        assert_eq!(
+            roundtrip.beehive_bees_nbt.as_deref(),
+            Some(bees_hex)
+        );
+        assert_eq!(
+            nbt.get("BlockStateTag")
+                .and_then(|t| t.get("honey_level"))
+                .and_then(|t| t.as_str()),
+            Some("3")
+        );
+
+        // Pose de l'item de butin : miel et occupants restaurés.
+        let drop_meta = drop.meta.clone();
+        app.input_state.pressed_mouse.remove(&MouseButton::Left);
+        let target = (10, 91, 8);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_block_world(10, 90, 8, crate::world::chunk::BLOCK_STONE);
+            w.set_block_world(target.0, target.1, target.2, crate::world::chunk::BLOCK_AIR);
+        }
+        let hit = flat_hit((10, 90, 8), Face::Up);
+        hold_clean(&mut app, "beehive", 1);
+        let slot = app.inventory.selected_slot();
+        app.inventory.set_meta(slot, drop_meta);
+        let player = app.player.clone().unwrap();
+        {
+            let world_arc = app.world.clone();
+            let mut w = world_arc.lock().unwrap();
+            assert!(app.place_block(&mut w, &hit, &player));
+            let state = w.get_state_world(target.0, target.1, target.2);
+            assert_eq!(
+                crate::world::block::property(state, "honey_level"),
+                Some("3")
+            );
+        }
+        let new_pos = crate::world::gen::feature::Pos::new(target.0, target.1, target.2);
+        let placed = beehive::state(new_pos).expect("ruche posée");
+        assert_eq!(placed.honey_level, 3);
+        assert_eq!(placed.occupant_count(), 1);
+        assert!(placed.occupants[0].mob.has_nectar());
+        beehive::remove(new_pos);
+    }
+
+    /// `BeehiveBlock.playerDestroy` hors soie + `BeehiveBlock.use` :
+    /// libération d'urgence des occupantes, colère immédiate des abeilles
+    /// proches (`angerNearbyBees`, AABB 8×6×8) dans les deux cas.
+    #[test]
+    fn ruche_casse_et_recolte_sans_soie_liberent_et_mettent_en_colere() {
+        data();
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+        use crate::world::block_entity::beehive;
+
+        let mut app = App::new();
+        app.audio = None;
+        app.game_mode = gamerules::GameMode::Survival;
+        let pos = (12i32, 90i32, 12i32);
+        let hive_pos = crate::world::gen::feature::Pos::new(pos.0, pos.1, pos.2);
+        let hive = crate::minecraft_data::id_by_name("beehive").unwrap();
+        let full_state = crate::world::block::state_with(hive, &[("honey_level", "5")]).unwrap();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_state_world(pos.0, pos.1, pos.2, full_state);
+        }
+        beehive::set_honey_level(hive_pos, 5);
+        let mut rng = 13u32;
+        assert!(beehive::add_occupant(
+            hive_pos,
+            Mob::new(
+                MobKind::Bee,
+                cgmath::Vector3::new(12.5, 90.5, 12.5),
+                &mut rng
+            ),
+            true
+        ));
+        // Une abeille sauvage à ≤ 8×6×8 blocs, sans cible.
+        let wild = Mob::new(
+            MobKind::Bee,
+            cgmath::Vector3::new(14.5, 91.5, 12.5),
+            &mut rng,
+        );
+        app.mobs.push(wild);
+        app.player = Some(PlayerPhysics::new(Point3::new(12.5, 90.0, 14.0)));
+        app.player.as_mut().unwrap().on_ground = true;
+
+        // Récolte (bouteille de verre) : l'occupante sort, la sauvage devient
+        // en colère (colère 400..780 ticks, cible le joueur).
+        let hit = flat_hit(pos, Face::Up);
+        hold_clean(&mut app, "glass_bottle", 1);
+        {
+            let world_arc = app.world.clone();
+            let mut w = world_arc.lock().unwrap();
+            assert!(app.use_block(&mut w, &hit));
+        }
+        assert_eq!(app.mobs.len(), 2, "occupante relâchée + sauvage");
+        assert!(
+            app.mobs[0].ai.anger_ticks >= 400,
+            "abeille proche en colère ({} ticks)",
+            app.mobs[0].ai.anger_ticks
+        );
+        assert_eq!(app.mobs[0].ai.target, Some(crate::entity::ai::EntityId::PLAYER));
+        assert_eq!(beehive::occupant_count(hive_pos), 0);
+        app.mobs.clear();
+
+        // Casse hors soie : nouvel occupant relâché, nouvelle sauvage en
+        // colère, et le butin ne porte ni Bees ni honey_level.
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_state_world(pos.0, pos.1, pos.2, full_state);
+        }
+        beehive::set_honey_level(hive_pos, 5);
+        assert!(beehive::add_occupant(
+            hive_pos,
+            Mob::new(
+                MobKind::Bee,
+                cgmath::Vector3::new(12.5, 90.5, 12.5),
+                &mut rng
+            ),
+            true
+        ));
+        let wild2 = Mob::new(
+            MobKind::Bee,
+            cgmath::Vector3::new(13.5, 90.0, 12.5),
+            &mut rng,
+        );
+        app.mobs.push(wild2);
+        hold_clean(&mut app, "iron_pickaxe", 1);
+        app.targeted_block = Some(pos);
+        app.input_state.pressed_mouse.insert(MouseButton::Left);
+        let before = app.items.len();
+        for _ in 0..800 {
+            app.update_mining(physics::TICK_SECONDS);
+            if app.world.lock().unwrap().get_block_world(pos.0, pos.1, pos.2)
+                == crate::world::chunk::BLOCK_AIR
+            {
+                break;
+            }
+        }
+        app.input_state.pressed_mouse.remove(&MouseButton::Left);
+        assert_eq!(
+            app.world.lock().unwrap().get_block_world(pos.0, pos.1, pos.2),
+            crate::world::chunk::BLOCK_AIR,
+            "ruche cassée"
+        );
+        assert_eq!(app.mobs.len(), 2, "occupante relâchée + sauvage");
+        assert!(app.mobs[0].ai.anger_ticks >= 400, "colère immédiate à la casse");
+        let drop = app
+            .items
+            .iter()
+            .skip(before)
+            .find(|e| e.block_id == hive)
+            .expect("item ruche lâché");
+        assert!(
+            drop.meta
+                .as_ref()
+                .is_none_or(|m| m.beehive_bees_nbt.is_none() && m.beehive_honey_level.is_none()),
+            "hors soie : pas de Bees/honey_level dans le butin"
+        );
+        // Nettoyage.
+        app.mobs.clear();
+        beehive::remove(hive_pos);
     }
 
     /// `BeehiveBlock.use` : ruche pleine → bouteille de verre (honey_bottle)

@@ -20,6 +20,8 @@
 //   Trim: {pattern:"minecraft:coast", material:"minecraft:gold"}
 //   Unbreakable: 1b
 //   BlockEntityTag: {id:"minecraft:banner", Patterns:[{Pattern:"cre", Color:14}, …]}
+//   BlockEntityTag.Bees (ruche/nid, `copy_nbt`) + BlockStateTag.honey_level
+//   (`copy_state`) : aller-retour du butin Silk Touch.
 //       (bannière : `BannerBlockEntity.TAG_PATTERNS` ; hashname + `DyeColor.id`)
 //   BlockEntityTag: {id:"minecraft:banner", Base:14, Patterns:[…]}
 //       (bouclier décoré : `ShieldItem.TAG_BASE_COLOR` + motifs de la bannière)
@@ -792,6 +794,14 @@ pub struct ItemMeta {
     /// `Painting.storeVariant`/`loadVariant`) : nom court (`kebab`,
     /// `donkey_kong`…). `None` = pas d'`EntityTag` (pose aléatoire).
     pub painting_variant: Option<String>,
+    /// `BlockEntityTag.Bees` d'une ruche/nid d'abeilles (`copy_nbt` du butin
+    /// `blocks/beehive`/`blocks/bee_nest` + `BeehiveBlockEntity.saveAdditional`) :
+    /// liste NBT `Bees` encodée en hexadécimal (mêmes compounds que
+    /// l'export Java). `None` = aucune abeille transportée.
+    pub beehive_bees_nbt: Option<String>,
+    /// `BlockStateTag.honey_level` d'une ruche/nid (`copy_state` du butin) :
+    /// niveau 0..=5 restauré à la pose (`BlockItem.updateBlockStateFromTag`).
+    pub beehive_honey_level: Option<u8>,
     /// `BlockStateTag.level` d'un item `light` (`LightBlock.setLightOnStack`) :
     /// niveau 0..=14 (le niveau 15 par défaut n'écrit pas de tag, comme
     /// Vanilla). `None` = niveau par défaut du bloc (`15`).
@@ -852,6 +862,8 @@ impl ItemMeta {
             && self.lodestone_dimension.is_none()
             && self.lodestone_tracked.is_none()
             && self.painting_variant.is_none()
+            && self.beehive_bees_nbt.is_none()
+            && self.beehive_honey_level.is_none()
             && self.block_state_level.filter(|level| *level < 15).is_none()
             && self.debug_properties.is_empty()
     }
@@ -1535,6 +1547,9 @@ impl ItemMeta {
         let has_sherds_field = existing_bet
             .as_ref()
             .is_some_and(|v| v.iter().any(|(k, _)| k == "sherds"));
+        let has_bees_field = existing_bet
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|(k, _)| k == "Bees"));
         let has_lock_field = existing_bet
             .as_ref()
             .is_some_and(|v| v.iter().any(|(k, _)| k == "Lock"));
@@ -1544,6 +1559,7 @@ impl ItemMeta {
         let has_book = self.block_entity_book.is_some();
         let has_note_sound = self.note_block_sound.is_some();
         let has_sherds = self.sherds.is_some();
+        let has_bees = self.beehive_bees_nbt.is_some();
         let has_lock = self.lock.is_some();
         let banner_removed = !has_banner && (has_patterns_field || has_base_field);
         let items_removed = !has_container_items && has_items_field;
@@ -1551,6 +1567,7 @@ impl ItemMeta {
         let book_removed = !has_book && has_book_field;
         let note_sound_removed = !has_note_sound && has_note_sound_field;
         let sherds_removed = !has_sherds && has_sherds_field;
+        let bees_removed = !has_bees && has_bees_field;
         let lock_removed = !has_lock && has_lock_field;
         if has_banner
             || has_container_items
@@ -1558,6 +1575,7 @@ impl ItemMeta {
             || has_book
             || has_note_sound
             || has_sherds
+            || has_bees
             || has_lock
             || banner_removed
             || items_removed
@@ -1565,6 +1583,7 @@ impl ItemMeta {
             || book_removed
             || note_sound_removed
             || sherds_removed
+            || bees_removed
             || lock_removed
         {
             let mut bet = Tag::Compound(existing_bet.unwrap_or_default());
@@ -1696,6 +1715,18 @@ impl ItemMeta {
                         bet.remove("id");
                     }
                 }
+            }
+            // `BeehiveBlockEntity.writeBees` : liste `Bees` des occupants.
+            if has_bees {
+                if let Some(list) = self
+                    .beehive_bees_nbt
+                    .as_deref()
+                    .and_then(hex_to_tag)
+                {
+                    bet.set("Bees", list);
+                }
+            } else if bees_removed {
+                bet.remove("Bees");
             }
             // `LockCode.addToTag` : `Lock` String écrit seulement si non vide.
             if has_lock {
@@ -1846,14 +1877,21 @@ impl ItemMeta {
         }
 
         // `LightBlock.setLightOnStack` : `BlockStateTag.level` en chaîne,
-        // seulement pour un niveau différent de 15.
-        if let Some(level) = self.block_state_level.filter(|level| *level < 15) {
-            let mut state_tag = match tag.get("BlockStateTag") {
+        // seulement pour un niveau différent de 15 ; `copy_state` d'une
+        // ruche écrit `BlockStateTag.honey_level` (chaîne 0..5).
+        let light_level = self.block_state_level.filter(|level| *level < 15);
+        if light_level.is_some() || self.beehive_honey_level.is_some() {
+            let state_tag = match tag.get("BlockStateTag") {
                 Some(Tag::Compound(v)) => v.clone(),
                 _ => Vec::new(),
             };
             let mut state = Tag::Compound(state_tag);
-            state.set("level", Tag::String(level.to_string()));
+            if let Some(level) = light_level {
+                state.set("level", Tag::String(level.to_string()));
+            }
+            if let Some(level) = self.beehive_honey_level {
+                state.set("honey_level", Tag::String(level.min(5).to_string()));
+            }
             tag.set("BlockStateTag", state);
         }
 
@@ -2143,6 +2181,16 @@ impl ItemMeta {
                     .or_else(|| tag_i32(value).and_then(|v| u8::try_from(v).ok()))
             })
             .filter(|level| *level < 15);
+        meta.beehive_honey_level = tag
+            .get("BlockStateTag")
+            .and_then(|state| state.get("honey_level"))
+            .and_then(|value| {
+                value
+                    .as_str()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .or_else(|| tag_i32(value).and_then(|v| u8::try_from(v).ok()))
+            })
+            .filter(|level| *level <= 5);
         if let Some(Tag::Compound(entries)) = tag.get("DebugProperty") {
             for (block, value) in entries {
                 if let Some(prop) = value.as_str() {
@@ -2253,6 +2301,12 @@ impl ItemMeta {
                 .and_then(|(_, v)| v.as_str())
                 .filter(|key| !key.is_empty())
                 .map(str::to_string);
+            // `BlockEntityTag.Bees` : occupants d'une ruche/nid d'abeilles
+            // (`BeehiveBlockEntity.load` via `copy_nbt`).
+            meta.beehive_bees_nbt = bet
+                .iter()
+                .find(|(k, _)| k == "Bees")
+                .map(|(_, v)| tag_to_hex(v));
             // `BlockEntityTag.Items` : contenu d'une boîte de shulker
             // (`ContainerHelper.loadAllItems`).
             if let Some(Tag::List { items, .. }) =
