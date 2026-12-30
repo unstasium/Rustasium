@@ -171,6 +171,10 @@ fn one_f32() -> f32 {
 pub(super) static BY_ID: OnceLock<Vec<BlockInfo>> = OnceLock::new();
 pub(super) static BY_NAME: OnceLock<HashMap<String, u16>> = OnceLock::new();
 pub(super) static ITEM_NAME: OnceLock<HashMap<u32, String>> = OnceLock::new();
+/// Table dense `id d'item → nom` (chaînes internées une fois) : `item_name_by_id`
+/// est appelé des centaines de fois par frame (équipement, main, rendu, IA) et
+/// faisait un hachage `HashMap<u32, String>` à chaque appel.
+pub(super) static ITEM_NAME_DENSE: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
 pub(super) static ITEM_ID: OnceLock<HashMap<String, u32>> = OnceLock::new();
 /// Par id de bloc : exige-t-il un outil correct (`harvestTools` non vide) ?
 pub(super) static REQUIRES_TOOL: OnceLock<Vec<bool>> = OnceLock::new();
@@ -345,11 +349,17 @@ fn init_registries() -> bool {
     if let Some(items) = read_json::<Vec<RawItem>>("items.json") {
         let mut names = HashMap::new();
         let mut ids = HashMap::new();
+        let mut dense: Vec<Option<&'static str>> = Vec::new();
         for it in items {
+            if it.id as usize >= dense.len() {
+                dense.resize(it.id as usize + 1, None);
+            }
+            dense[it.id as usize] = Some(Box::leak(it.name.clone().into_boxed_str()));
             names.insert(it.id, it.name.clone());
             ids.insert(it.name, it.id);
         }
         let _ = ITEM_NAME.set(names);
+        let _ = ITEM_NAME_DENSE.set(dense);
         let _ = ITEM_ID.set(ids);
     }
 

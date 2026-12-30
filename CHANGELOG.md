@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Moteur données : table dense id d'item → nom (gain ×5,65)
+- **`minecraft_data/load.rs` + `access.rs`** : `item_name_by_id` faisait un
+  hachage `HashMap<u32, String>` à chaque appel (équipement, main, rendu des
+  objets, IA d'interaction — plusieurs centaines d'appels par frame). Les noms
+  sont désormais internés une fois dans une table dense `Vec<Option<&'static
+  str>>` (`ITEM_NAME_DENSE`), le `HashMap` historique restant le repli avant
+  chargement des données et pour `item_id_by_name`/`item_count`.
+- **Tests** : `item_name_dense_equivalent_au_hashmap` (tous les ids + trous +
+  `u32::MAX` : égalité stricte) ; `bench_item_name_dense` (2 000 000 lectures,
+  1 255 ids, 5 passes) : hachage 18,766 ms → dense 3,319 ms (**×5,65**).
+
 ### Moteur physique joueur : tables denses de pas, grimpe, âme et poudreuse (gain ×8,2)
 - **`physics/player.rs`** : les quatre classifications de pas/bruit
   (`step_state_climbable`, `step_state_inside`, `step_state_combination`,

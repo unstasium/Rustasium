@@ -1,7 +1,8 @@
 // minecraft_data/access.rs - Accesseurs publics sur les registres chargés.
 
 use super::load::{
-    BY_ID, BY_NAME, DROPS, ID_BOXES, ITEM_ID, ITEM_NAME, LANG, RECIPES, REQUIRES_TOOL,
+    BY_ID, BY_NAME, DROPS, ID_BOXES, ITEM_ID, ITEM_NAME, ITEM_NAME_DENSE, LANG, RECIPES,
+    REQUIRES_TOOL,
 };
 use super::types::{BlockInfo, DropEntry, Recipe};
 use crate::world::block::block_of_state;
@@ -34,6 +35,12 @@ pub fn id_by_name(name: &str) -> Option<u16> {
     BY_NAME.get()?.get(name).copied()
 }
 pub fn item_name_by_id(id: u32) -> Option<&'static str> {
+    if let Some(table) = ITEM_NAME_DENSE.get() {
+        if let Some(slot) = table.get(id as usize) {
+            return *slot;
+        }
+        return None;
+    }
     ITEM_NAME.get()?.get(&id).map(|s| s.as_str())
 }
 pub fn item_id_by_name(name: &str) -> Option<u32> {
@@ -445,6 +452,58 @@ mod tests {
         assert_eq!(
             info.collision_boxes_for_state(state),
             collision_boxes_for_state(state)
+        );
+    }
+
+    /// Table dense `id d'item → nom` : égalité stricte avec le `HashMap`
+    /// historique pour tous les ids (y compris trous et ids hors bornes).
+    #[test]
+    fn item_name_dense_equivalent_au_hashmap() {
+        data();
+        let raw = crate::minecraft_data::load::ITEM_NAME.get().expect("items.json");
+        let max_id = raw.keys().copied().max().unwrap_or(0);
+        for id in 0..=max_id.saturating_add(64) {
+            let expected = raw.get(&id).map(|s| s.as_str());
+            assert_eq!(item_name_by_id(id), expected, "item {id}");
+        }
+        assert_eq!(item_name_by_id(u32::MAX), None);
+        assert!(item_count() > 100);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 2 000 000 de lectures
+    /// `item_name_by_id` (équipement/rendu/IA) — `HashMap` vs table dense.
+    /// `cargo test --bin minecraft_rs --profile test bench_item_name_dense -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_item_name_dense() {
+        data();
+        let raw = crate::minecraft_data::load::ITEM_NAME.get().expect("items.json");
+        let max_id = raw.keys().copied().max().unwrap_or(0);
+        let ids: Vec<u32> = (0..=max_id).collect();
+        let n = 2_000_000usize;
+        let mut acc_slow = 0u64;
+        let mut acc_fast = 0u64;
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let id = ids[(i * 7919) % ids.len()];
+                acc_slow += raw.get(&id).map_or(0, |s| s.len() as u64);
+            }
+            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let id = ids[(i * 7919) % ids.len()];
+                acc_fast += item_name_by_id(id).map_or(0, |s| s.len() as u64);
+            }
+            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(acc_slow, acc_fast);
+        println!(
+            "[ITEM-NAME-DENSE] {n} lectures ({} ids) : hashmap {best_slow:.3} ms → dense {best_fast:.3} ms (×{:.2})",
+            ids.len(),
+            best_slow / best_fast.max(1e-9)
         );
     }
 }
