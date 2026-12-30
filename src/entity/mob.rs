@@ -66,7 +66,14 @@
 // `FlyingWander` (WaterAvoidingRandomFlyingGoal/ParrotWanderGoal/BeeWanderGoal),
 // `RandomLookAround`, `LookAtPlayer`, `TakeBlock`/`LeaveBlock` (enderman).
 //
-// Écarts documentés de ce portage : `Mob::entity_id` (pas de compteur global
+// Écarts documentés de ce portage : les enchantements de bottes des mobs
+// sont portés par `LivingEntity.onChangedBlock` pour **Frost Walker**
+// (`apply_frost_walker`) et **Soul Speed** (modificateur transitoire
+// `soul_speed_boost` et `getBlockSpeedFactor` à 1,0 sur les blocs d'âmes) ;
+// **Depth Strider** et **Respiration** ne sont pas appliqués aux mobs (leur
+// déplacement aquatique ne lit pas `getWaterSlowDown` et les mobs n'ont pas
+// de réserve d'air générique, seuls Axolotl/Dauphin en portent une) ;
+// `Mob::entity_id` (pas de compteur global
 // d'IDs, 0 par défaut) ; `update_control_flags` ne connaît que le cavalier de
 // Ravager (pas de passager `Mob`/bateau générique) ; `Float` applique le
 // tirage 0,8 de `FloatGoal.tick`/`Swim.tick` (`float_jump`) ; `Panic` ne
@@ -4724,6 +4731,16 @@ pub struct Mob {
     /// [`Mob::tick_freeze`] seulement si le bloc sous les pieds n'est pas de
     /// l'air (`getBlockStateOnLegacy().isAir()`).
     pub frost_speed_modifier: f32,
+    /// `LivingEntity.lastPos` : dernière position de bloc des pieds observée
+    /// par [`Mob::on_changed_block`] (`blockPosition()`, non sauvegardée).
+    /// Sert à appeler `onChangedBlock` quand la position de bloc change
+    /// (Frost Walker, Soul Speed), comme `LivingEntity.baseTick`.
+    pub last_block_pos: Option<(i32, i32, i32)>,
+    /// Modificateur transitoire de Soul Speed des bottes
+    /// (`LivingEntity.tryAddSoulSpeed` : `0,03 × (1 + 0,35 × niveau)` en
+    /// `ADDITION` sur `MOVEMENT_SPEED`), recalculé par
+    /// [`Mob::on_changed_block`] et retiré par `removeSoulSpeed`.
+    pub soul_speed_boost: f32,
     /// `Entity.fallDistance` (blocs tombés depuis le dernier contact) :
     /// accumulé par [`Mob::move_and_collide`] (`checkFallDamage`), remis à
     /// zéro à l'atterrissage, dans l'eau et sous Slow Falling/Lévitation.
@@ -8148,6 +8165,8 @@ impl Mob {
             fire_ticks: 0,
             ticks_frozen: 0,
             frost_speed_modifier: 0.0,
+            last_block_pos: None,
+            soul_speed_boost: 0.0,
             fall_distance: 0.0,
             on_ground: false,
             horizontal_collision: false,
@@ -11891,6 +11910,80 @@ impl Mob {
         self.tick_ctx_with_view(world, player, holding_wheat, difficulty, None)
     }
 
+    /// `LivingEntity.onChangedBlock` : appelé au changement de position de
+    /// bloc des pieds (`LivingEntity.baseTick`). Porte :
+    ///  - `FrostWalkerEnchantment.onEntityMoved` : niveau de `frost_walker`
+    ///    des bottes (`EnchantmentHelper.getEnchantmentLevel`) → conversion
+    ///    des eaux sources autour du mob en glace givrée (`self.on_ground`
+    ///    requis, comme Vanilla) ;
+    ///  - `shouldRemoveSoulSpeed`/`removeSoulSpeed` : le bloc aux pieds legacy
+    ///    (`getOnPosLegacy`, y − 0,2) non aérien retire le modificateur
+    ///    transitoire `soul_speed_boost` ;
+    ///  - `tryAddSoulSpeed` : si ce même bloc n'est pas de l'air et que le
+    ///    bloc sous les pieds (`getBlockPosBelowThatAffectsMyMovement`,
+    ///    y − 0,500001) est `soul_sand`/`soul_soil`, un niveau `soul_speed`
+    ///    > 0 ajoute `0,03 × (1 + 0,35 × niveau)` à `MOVEMENT_SPEED`.
+    ///
+    /// Écart documenté : `lastPos` n'est pas sauvegardé (transitoire comme
+    /// Vanilla `Entity.lastPos`).
+    fn on_changed_block(&mut self, world: &mut World) {
+        let pos = (
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        );
+        if self.last_block_pos == Some(pos) {
+            return;
+        }
+        self.last_block_pos = Some(pos);
+
+        let frost_level = self
+            .equipment
+            .feet
+            .meta
+            .as_ref()
+            .map_or(0, |meta| meta.level("frost_walker"));
+        if frost_level > 0 {
+            let mut rng = self.rng;
+            let _ = crate::world::block::frosted_ice::apply_frost_walker(
+                world,
+                cgmath::Point3::new(self.position.x, self.position.y, self.position.z),
+                frost_level,
+                self.on_ground,
+                &mut rng,
+            );
+            self.rng = rng;
+        }
+
+        // `getBlockStateOnLegacy()` = bloc à `getOnPosLegacy()` (y − 0,2).
+        let legacy_y = (self.position.y - 0.2_f32).floor() as i32;
+        let legacy_state = world.get_state_world(pos.0, legacy_y, pos.2);
+        let legacy_air = crate::world::block::is_air_state(legacy_state);
+        if !legacy_air {
+            // `shouldRemoveSoulSpeed` (pas de FallFlying chez les mobs).
+            self.soul_speed_boost = 0.0;
+            // `tryAddSoulSpeed`.
+            let soul_level = self
+                .equipment
+                .feet
+                .meta
+                .as_ref()
+                .map_or(0, |meta| meta.level("soul_speed"));
+            if soul_level > 0 {
+                let below = crate::world::block::block_below_affects_movement(
+                    world,
+                    self.position.x,
+                    self.position.y,
+                    self.position.z,
+                );
+                let name = crate::minecraft_data::block_name(below);
+                if matches!(name, "soul_sand" | "soul_soil") {
+                    self.soul_speed_boost = 0.03 * (1.0 + 0.35 * soul_level as f32);
+                }
+            }
+        }
+    }
+
     /// Variante de [`Mob::tick_ctx`] avec un snapshot d'entités du tick
     /// (`EntityView`, construit par `app::mobs::update_mobs`) : le
     /// `targetSelector` y lit les autres mobs et le joueur. Sans snapshot
@@ -11965,6 +12058,14 @@ impl Mob {
             self.tick_death();
             return None;
         }
+        // `LivingEntity.baseTick` (l. 381-387) : quand `blockPosition()` change,
+        // `onChangedBlock` applique Frost Walker (`apply_frost_walker`, un
+        // `blockPosition()` par tick comme Vanilla) puis il retire/ajoute le
+        // modificateur transitoire Soul Speed (`removeSoulSpeed`/
+        // `tryAddSoulSpeed`). Les mobs équipés de bottes enchantées (commande
+        // `/item`, distributeur) bénéficient donc des mêmes enchantements que
+        // le joueur.
+        self.on_changed_block(world);
         // `Monster.aiStep` → `updateNoActionTime` + `Mob.serverAiStep` :
         // compteur de désépawn (avant la physique/les buts ce tick).
         self.tick_no_action_time(world, view);
@@ -31812,7 +31913,10 @@ impl Mob {
         // (appliqué seulement si le bloc sous les pieds n'est pas de l'air) ;
         // valeur transitoire recalculée par `tick_freeze`.
         let frost = self.frost_speed_modifier;
-        (base + frost).max(0.0)
+        // `LivingEntity.tryAddSoulSpeed` : modificateur ADDITION transitoire
+        // stocké par [`Mob::on_changed_block`].
+        let soul = self.soul_speed_boost;
+        (base + frost + soul).max(0.0)
             * crate::physics::player::movement_multiplier(&self.effects)
     }
 
@@ -33782,13 +33886,38 @@ impl Mob {
         }
         // `Entity.move` → `getBlockSpeedFactor()` (sable des âmes/miel 0,4) :
         // appliqué au déplacement et à la vitesse horizontale (accélération
-        // directe des mobs comprise), avant le balayage.
-        let speed_factor = crate::world::block::speed_factor_at(
-            world,
-            self.position.x,
-            self.position.y,
-            self.position.z,
-        );
+        // directe des mobs comprise), avant le balayage. `LivingEntity.
+        // getBlockSpeedFactor` renvoie 1,0 sur un bloc d'âmes quand des bottes
+        // Soul Speed sont portées (`onSoulSpeedBlock() && niveau > 0`), pour
+        // ne pas annuler le bonus de vitesse.
+        let soul_speed_on_block = self
+            .equipment
+            .feet
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.level("soul_speed") > 0)
+            && {
+                let below = crate::world::block::block_below_affects_movement(
+                    world,
+                    self.position.x,
+                    self.position.y,
+                    self.position.z,
+                );
+                matches!(
+                    crate::minecraft_data::block_name(below),
+                    "soul_sand" | "soul_soil"
+                )
+            };
+        let speed_factor = if soul_speed_on_block {
+            1.0
+        } else {
+            crate::world::block::speed_factor_at(
+                world,
+                self.position.x,
+                self.position.y,
+                self.position.z,
+            )
+        };
         if speed_factor != 1.0 {
             delta.x *= speed_factor;
             delta.z *= speed_factor;
@@ -49698,6 +49827,125 @@ mod brain_v3_tests {
         // Un seconde pile de potion différente ne peut plus entrer.
         meta_healing.potion = Some("healing".to_string());
         assert!(!a.allay_wants_to_pickup_with_meta(&stack, Some(&meta_healing)));
+    }
+
+    /// `LivingEntity.onChangedBlock` → Frost Walker : un mob aux bottes
+    /// enchantées gèle l'eau source sous ses pieds à son premier
+    /// `blockPosition()` (comme le joueur) ; sans l'enchantement rien ne gèle.
+    #[test]
+    fn frost_walker_des_mobs_gele_l_eau_source() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let boots = || ItemStack::new_item(crate::minecraft_data::item_id_u16("leather_boots").unwrap(), 1);
+        let mut meta = crate::minecraft_data::ItemMeta::default();
+        assert!(meta.add("frost_walker", 2));
+
+        let make_world = || {
+            let mut world = flat_world();
+            for x in 12..=20 {
+                for z in 12..=20 {
+                    world.set_block_world(x, 298, z, BLOCK_STONE);
+                    world.set_state_world_no_update(
+                        x,
+                        299,
+                        z,
+                        crate::world::fluid::fluid_source_state(
+                            crate::world::fluid::FluidKind::Water,
+                        ),
+                    );
+                    world.set_block_world(x, 300, z, BLOCK_AIR);
+                }
+            }
+            world
+        };
+        let is_frosted = |world: &World, x: i32, y: i32, z: i32| {
+            crate::minecraft_data::block_name(crate::world::block::block_of_state(
+                world.get_state_world(x, y, z),
+            )) == "frosted_ice"
+        };
+
+        // Avec Frost Walker : la cellule sous les pieds gèle.
+        let mut world = make_world();
+        let mut mob = spawn(MobKind::Zombie, 16.5, 300.0, 16.5);
+        mob.ai.clear_goals();
+        mob.no_ai = true;
+        mob.on_ground = true;
+        mob.velocity = Vector3::new(0.0, 0.0, 0.0);
+        mob.equipment.feet.stack = boots();
+        mob.equipment.feet.meta = Some(meta.clone());
+        mob.tick(&mut world, None);
+        assert!(is_frosted(&world, 16, 299, 16), "eau sous le mob gelée");
+
+        // Sans l'enchantement : l'eau reste de l'eau.
+        let mut world = make_world();
+        let mut plain = spawn(MobKind::Zombie, 16.5, 300.0, 16.5);
+        plain.ai.clear_goals();
+        plain.no_ai = true;
+        plain.on_ground = true;
+        plain.velocity = Vector3::new(0.0, 0.0, 0.0);
+        plain.equipment.feet.stack = boots();
+        plain.tick(&mut world, None);
+        assert!(!is_frosted(&world, 16, 299, 16), "sans Frost Walker rien ne gèle");
+
+        // Hors sol : rien (comme `FrostWalkerEnchantment.onEntityMoved`).
+        let mut world = make_world();
+        let mut airborne = spawn(MobKind::Zombie, 16.5, 302.0, 16.5);
+        airborne.ai.clear_goals();
+        airborne.no_ai = true;
+        airborne.on_ground = false;
+        airborne.velocity = Vector3::new(0.0, 0.0, 0.0);
+        airborne.equipment.feet.stack = boots();
+        airborne.equipment.feet.meta = Some(meta);
+        airborne.tick(&mut world, None);
+        assert!(!is_frosted(&world, 16, 299, 16), "hors sol : pas de glace");
+    }
+
+    /// `LivingEntity.onChangedBlock` → Soul Speed : bottes `soul_speed`
+    /// ajoutent `0,03 × (1 + 0,35 × niveau)` à `MOVEMENT_SPEED` sur
+    /// sable/terre des âmes (facteur de bloc annulé), retiré en quittant le
+    /// bloc.
+    #[test]
+    fn soul_speed_des_mobs_accelere_puis_se_retire() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let soul_sand = crate::minecraft_data::id_by_name("soul_sand").expect("soul_sand");
+        let mut meta = crate::minecraft_data::ItemMeta::default();
+        assert!(meta.add("soul_speed", 2));
+
+        let mut world = flat_world();
+        world.set_block_world(16, 299, 16, soul_sand);
+        let mut mob = spawn(MobKind::Zombie, 16.5, 300.0, 16.5);
+        mob.ai.clear_goals();
+        mob.no_ai = true;
+        mob.on_ground = true;
+        mob.velocity = Vector3::new(0.0, 0.0, 0.0);
+        mob.equipment.feet.stack =
+            ItemStack::new_item(crate::minecraft_data::item_id_u16("leather_boots").unwrap(), 1);
+        mob.equipment.feet.meta = Some(meta);
+        let base = mob.movement_speed();
+        assert_eq!(mob.soul_speed_boost, 0.0);
+        mob.tick(&mut world, None);
+        let expected = 0.03 * (1.0 + 0.35 * 2.0);
+        assert!(
+            (mob.soul_speed_boost - expected).abs() < 1e-6,
+            "bonus Soul Speed attendu {expected}, obtenu {}",
+            mob.soul_speed_boost
+        );
+        assert!(
+            (mob.movement_speed() - (base + expected)).abs() < 1e-5,
+            "MOVEMENT_SPEED augmenté du bonus"
+        );
+        // `getBlockSpeedFactor` vaut 1,0 sur le bloc d'âmes avec Soul Speed :
+        // le facteur 0,4 du sable des âmes ne s'applique pas au déplacement.
+        assert_eq!(
+            crate::world::block::speed_factor_at(&world, 16.5, 300.0, 16.5),
+            0.4
+        );
+        // Changement de position de bloc vers de la pierre : retrait.
+        mob.position = Vector3::new(18.5, 300.0, 16.5);
+        mob.on_ground = true;
+        mob.velocity = Vector3::new(0.0, 0.0, 0.0);
+        mob.tick(&mut world, None);
+        assert_eq!(mob.soul_speed_boost, 0.0);
+        assert!((mob.movement_speed() - base).abs() < 1e-5);
     }
 
 }

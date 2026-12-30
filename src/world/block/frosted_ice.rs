@@ -34,9 +34,11 @@
 //     (aucune surcharge) ;
 //   · le RNG est le RNG xorshift du moteur (`entity::rand_int`), pas le
 //     `RandomSource` Java ;
-//   · côté app, Frost Walker est appliqué au joueur (changement de bloc des
-//     pieds, cf. `LivingEntity.onChangedBlock`) ; les mobs portant des bottes
-//     Frost Walker ne créent pas de glace givrée.
+//   · Frost Walker est appliqué au joueur (`app::gameplay`) et aux mobs
+//     (`Mob::on_changed_block`, `LivingEntity.onChangedBlock`) au changement
+//     de position de bloc des pieds, avec la même fonction
+//     [`apply_frost_walker`] ; `lastPos` des mobs n'est pas sauvegardé
+//     (transitoire comme Vanilla).
 
 use cgmath::Point3;
 

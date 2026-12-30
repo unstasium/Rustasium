@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+### Gameplay/entités : Frost Walker et Soul Speed des bottes des mobs (`LivingEntity.onChangedBlock`)
+- **`entity/mob.rs`** : nouveau suivi transitoire `last_block_pos` (équivalent
+  non sauvegardé d'`Entity.lastPos`) et `soul_speed_boost`, avec
+  `Mob::on_changed_block` appelé depuis `tick_ctx_with_view` quand la position
+  de bloc des pieds change (même emplacement que `LivingEntity.baseTick`) :
+  - **Frost Walker** : lit `frost_walker` sur la meta des bottes équipées et
+    appelle la même `world::block::frosted_ice::apply_frost_walker` que le
+    joueur (`on_ground` requis, rayon `min(16, 2 + niveau)`, tick de fonte
+    planifié) ; les sections salies sont remaillées par le flux normal du
+    monde.
+  - **Soul Speed** : `removeSoulSpeed`/`tryAddSoulSpeed` fidèles
+    (`getBlockStateOnLegacy` y − 0,2 non aérien, bloc sous les pieds
+    `getBlockPosBelowThatAffectsMyMovement` y − 0,500001 en
+    `soul_sand`/`soul_soil`) ajoutent `0,03 × (1 + 0,35 × niveau)` en
+    `ADDITION` à `MOVEMENT_SPEED` (`Mob::movement_speed`) et
+    `Mob::move_and_collide` force `getBlockSpeedFactor` à 1,0 sur ces blocs,
+    comme `LivingEntity.getBlockSpeedFactor`.
+- **`world/block/frosted_ice.rs`** : en-tête actualisé (les mobs créent
+  désormais de la glace givrée comme le joueur).
+- **Écarts documentés** : Depth Strider et Respiration ne s'appliquent pas aux
+  mobs (déplacement aquatique sans `getWaterSlowDown`, pas de réserve d'air
+  générique hors Axolotl/Dauphin) ; `lastPos` et le modificateur Soul Speed ne
+  sont pas sauvegardés (transitoires comme en Vanilla).
+- **Tests** : `entity::mob::tests::frost_walker_des_mobs_gele_l_eau_source`
+  (bottes enchantées, sans enchantement, hors sol) et
+  `entity::mob::tests::soul_speed_des_mobs_accelere_puis_se_retire` (bonus
+  exact, facteur de bloc, retrait en quittant le bloc) ; 9 tests
+  `world::block::frosted_ice` verts.
+
 ### Moteur mesher : occlusion des fluides sans allocation par face (gain ×3,9)
 - **`world/mesher/fluid.rs`** : les quatre prédicats d'occlusion des fluides
   (`state_can_occlude`, `state_shape_is_full_block`,
