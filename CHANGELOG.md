@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Gameplay/rendu : armor stands — bouclier tenu en `ShieldModel` 3D
+- **`render/entity/armor_stand.rs`** : un bouclier tenu par un armor stand
+  n'est plus un quad plat d'atlas : il passe par `ShieldModel` (poignée +
+  plaque `entity/shield_base_nopattern.png` ou `entity/shield_base.png`, puis
+  une passe par motif de `BannerPatternInstance` sur la plaque, teinte
+  `DyeColor`), comme `ItemInHandLayer` des joueurs et des mobs. La pose de
+  l'objet utilise le bras même quand `ShowArms=false`
+  (`ArmorStandModel.translateToHand` rétablit temporairement la visibilité du
+  bras côté Vanilla) : les objets tenus restent rendus. Le reflet
+  d'enchantement (`glint_item_mesh`) couvre la poignée, la plaque et chaque
+  motif, et les objets tenus d'un stand sans bras restent inclus.
+- **Tests** : `bouclier_tendu_modele_3d_et_reflet` (bouclier uni, sans bras,
+  décoré `base` + `cre` + reflet, comptage des couches et sommets) ;
+  28 tests `armor_stand` verts.
+- **Écart restant** : l'icône d'inventaire du bouclier reste un sprite d'atlas
+  2D (pas d'infrastructure de rendu 3D d'item en GUI).
+
 ### Moteur rendu/particules : tables denses des couleurs de casse et de poussière
 - **`render/particles.rs`** : `block_break_color` (appelée pour chaque
   particule `BlockBreak`/`BlockDust` d'une casse de bloc, d'une explosion ou de

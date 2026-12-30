@@ -15,8 +15,11 @@
 // [`EntityLayer`] standard, dessinées par le chemin entités existant ;
 // l'équipement lit la `ItemMeta` de chaque emplacement (ornementation `Trim`
 // en couche séparée, reflet `glint_mesh_with_layer`/`glint_item_mesh`, teinte
-// cuir, bouclier décoré). Écart documenté : un bouclier tenu est rendu comme
-// un quad plat d'atlas (pas de `ShieldModel` 3D sur les stands).
+// cuir). Un bouclier tenu passe par `ShieldModel` (`models::shield::layers`,
+// poignée + plaque + motifs sur la plaque), comme `ItemInHandLayer` du joueur
+// et des mobs ; les objets sont attachés aux bras même quand `ShowArms` est
+// faux (`ItemInHandLayer` rend l'objet, `ArmorStandModel.translateToHand`
+// rétablit temporairement la visibilité du bras pour le calcul de pose).
 
 use cgmath::{Matrix4, Point3, Rad, Transform};
 
@@ -311,7 +314,15 @@ fn pose_rotation(data: &ArmorStandRenderData, name: &str, base: [f32; 3]) -> [f3
 }
 
 fn part_local(data: &ArmorStandRenderData, name: &str) -> Option<Mat4> {
-    let model = build_model(data.show_arms, data.no_base_plate);
+    part_local_with_arms(data, name, data.show_arms)
+}
+
+fn part_local_with_arms(
+    data: &ArmorStandRenderData,
+    name: &str,
+    show_arms: bool,
+) -> Option<Mat4> {
+    let model = build_model(show_arms, data.no_base_plate);
     let world = world_transform(data);
     model.get(name).map(|part| {
         let base = part.rotation.map(f32::to_radians);
@@ -319,25 +330,29 @@ fn part_local(data: &ArmorStandRenderData, name: &str) -> Option<Mat4> {
     })
 }
 
-/// Couche d'un objet tenu (`ItemInHandLayer`), attachée au bras posé.
-fn held_layer(
+/// Matrice de la main dans le repère du bras (`ArmorStandModel.translateToHand`
+/// rétablit temporairement `visible = true` : la pose du bras est toujours
+/// définie, même quand `ShowArms` masque les cubes du bras).
+fn held_arm_transform(data: &ArmorStandRenderData, hand: EquipmentHand) -> Option<Mat4> {
+    let arm = part_local_with_arms(data, hand.part_name(), true)?;
+    let [ox, oy, oz] = hand.hand_offset();
+    Some(
+        arm * Matrix4::from_translation(cgmath::vec3(
+            ox / UNITS_PER_BLOCK,
+            oy / UNITS_PER_BLOCK,
+            oz / UNITS_PER_BLOCK,
+        )),
+    )
+}
+
+/// Quad plat d'un objet tenu (`ItemInHandLayer`), attaché au bras posé.
+fn held_flat_layer(
     data: &ArmorStandRenderData,
     hand: EquipmentHand,
     item: HeldItem,
 ) -> Option<EntityLayer> {
-    if !data.show_arms {
-        return None;
-    }
     let key = item.icon_key()?;
-    let part_name = hand.part_name();
-    let arm = part_local(data, part_name)?;
-    let [ox, oy, oz] = hand.hand_offset();
-    let arm = arm
-        * Matrix4::from_translation(cgmath::vec3(
-            ox / UNITS_PER_BLOCK,
-            oy / UNITS_PER_BLOCK,
-            oz / UNITS_PER_BLOCK,
-        ));
+    let arm = held_arm_transform(data, hand)?;
     let transform = crate::render::entity::equipment::item_in_hand_transform(arm, hand);
     let half = 0.18_f32;
     let length = 0.42_f32;
@@ -365,6 +380,26 @@ fn held_layer(
         indices: vec![0, 1, 2, 0, 2, 3],
         item_atlas: true,
     })
+}
+
+/// Couches d'un objet tenu : modèle 3D `ShieldModel` (poignée + plaque +
+/// motifs) pour un bouclier, sinon quad d'atlas. Le bouclier n'est jamais
+/// bloquant sur un armor stand (`ArmPose.BLOCK` absent de son état) : display
+/// `item/shield` (troisième personne), comme les mobs.
+fn held_layers(
+    data: &ArmorStandRenderData,
+    hand: EquipmentHand,
+    item: HeldItem,
+) -> Vec<EntityLayer> {
+    if crate::minecraft_data::item_name_by_id(item.item_id as u32) == Some("shield") {
+        let Some(arm) = held_arm_transform(data, hand) else {
+            return Vec::new();
+        };
+        let transform =
+            crate::render::entity::equipment::shield_item_transform(arm, hand, false);
+        return crate::render::entity::models::shield::layers(transform, item.shield.as_ref());
+    }
+    held_flat_layer(data, hand, item).into_iter().collect()
 }
 
 fn armor_layers(data: &ArmorStandRenderData, piece: ArmorPiece) -> Vec<EntityLayer> {
@@ -436,21 +471,22 @@ pub fn glint_mesh_with_layer(
 }
 
 /// Reflet des objets tenus d'un stand (`ItemInHandLayer`, `scale = 8.0`).
-/// Réutilise les sommets du quad tenu ; un bouclier n'est pas un quad ici
-/// (écart documenté de [`held_layer`], qui ne rend pas le modèle 3D).
+/// Réutilise les sommets du quad tenu ou, pour un bouclier, de la poignée,
+/// de la plaque et de chaque motif (`BlockEntityWithoutLevelRenderer` passe
+/// `hasFoil()` à chaque passe).
 pub fn glint_item_mesh(
     data: &ArmorStandRenderData,
     layer: u32,
 ) -> crate::render::entity::glint::GlintMesh {
     let mut mesh = crate::render::entity::glint::GlintMesh::default();
-    if data.marker || !data.show_arms {
+    if data.marker {
         return mesh;
     }
     for (hand, item) in data.equipment.held_items() {
         if !item.foil {
             continue;
         }
-        if let Some(layer_item) = held_layer(data, hand, item) {
+        for layer_item in held_layers(data, hand, item) {
             mesh.append(&crate::render::entity::glint::mesh_from_entity_vertices(
                 &layer_item.vertices,
                 &layer_item.indices,
@@ -494,9 +530,7 @@ pub fn layers(data: &ArmorStandRenderData) -> Vec<EntityLayer> {
         ));
     }
     for (hand, item) in data.equipment.held_items() {
-        if let Some(layer) = held_layer(data, hand, item) {
-            out.push(layer);
-        }
+        out.extend(held_layers(data, hand, item));
     }
     if let Some(packed) = data.light {
         let block = crate::world::chunk::light::block_light_of(packed) as f32;
@@ -768,6 +802,76 @@ mod tests {
         d.equipment.main_hand.foil = true;
         let items = glint_item_mesh(&d, 1);
         assert!(!items.vertices.is_empty());
+    }
+
+    /// Bouclier tenu par un stand : `ShieldModel` 3D (poignée + plaque),
+    /// motifs sur la plaque, rendu même sans bras, reflet par couche.
+    #[test]
+    fn bouclier_tendu_modele_3d_et_reflet() {
+        use crate::entity::mob::{EquippedItem, EquippedItems};
+        use crate::inventory::ItemStack;
+        use crate::minecraft_data::ItemMeta;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let shield = ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("shield").unwrap(),
+            1,
+        );
+
+        // Bouclier uni : poignée + plaque (`entity/shield_base_nopattern`).
+        let mut d = data();
+        d.equipment.main_hand = HeldItem::from_stack(shield);
+        let l = layers(&d);
+        assert_eq!(l.len(), 3, "bois + poignée + plaque : {l:?}");
+        let shield_layers: Vec<&EntityLayer> =
+            l.iter().filter(|layer| !layer.item_atlas).collect();
+        assert_eq!(shield_layers.len(), 3);
+        for layer in &l[1..] {
+            assert_eq!(
+                layer.texture_path,
+                crate::render::entity::models::shield::SHIELD_NO_PATTERN_TEXTURE
+            );
+            assert_eq!(layer.vertices.len(), 24);
+            assert_eq!(layer.indices.len(), 36);
+        }
+
+        // Sans bras (`ShowArms=false`) : l'objet reste rendu, attaché au bras
+        // masqué (`translateToHand` rétablit la pose).
+        let mut no_arms = data();
+        no_arms.show_arms = false;
+        no_arms.equipment.main_hand = HeldItem::from_stack(shield);
+        assert_eq!(layers(&no_arms).len(), 3);
+
+        // Bouclier décoré + reflet : base `SHIELD_BASE` + motifs sur la plaque.
+        let mut meta = ItemMeta {
+            shield_base: Some(14),
+            patterns: vec![crate::minecraft_data::BannerPatternInstance::new("cre", 15)],
+            ..ItemMeta::default()
+        };
+        assert!(meta.add("unbreaking", 1));
+        let mut equipment = EquippedItems::default();
+        equipment.main_hand = EquippedItem {
+            stack: shield,
+            meta: Some(meta),
+            raw: None,
+            ..EquippedItem::default()
+        };
+        let mut d = data();
+        d.equipment = equipment_from_equipped(&equipment);
+        let l = layers(&d);
+        // bois + poignée + plaque + base + motif `cre`.
+        assert_eq!(l.len(), 5, "couches : {l:?}");
+        assert_eq!(
+            l[1].texture_path,
+            crate::render::entity::models::shield::SHIELD_BASE_TEXTURE
+        );
+        assert!(l.iter().any(|layer| layer
+            .texture_path
+            .ends_with("textures/entity/shield/creeper.png")));
+        let glint = glint_item_mesh(&d, 0);
+        assert!(
+            !glint.vertices.is_empty() && !glint.indices.is_empty(),
+            "reflet du bouclier décoré"
+        );
     }
 
     fn bounds(v: &[EntityVertex], axis: usize) -> (f32, f32) {
