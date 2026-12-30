@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### Feuilles : ticks planifiés `LeavesBlock.updateShape`/`tick`, butin de décomposition et pose persistante
+- **`world/block/leaves.rs`** : port fidèle du maintien de `distance` par
+  ticks planifiés (Vanilla `LeavesBlock.updateShape` → `scheduleTick(1)` →
+  `LeavesBlock.tick` → `updateDistance`) au lieu du recalcul BFS au random
+  tick : `neighbor_update` planifie le tick de feuille à 1 tick si
+  `getDistanceAt(voisin) + 1 != 1` ou diffère de la `distance` courante (et
+  replanifie l'eau si `waterlogged`), `scheduled_tick` recalcule
+  `min(getDistanceAt(voisin) + 1, 7)` sur les 6 voisins et écrit l'état via
+  `edit_world` (notification de voisinage → cascade anneau par anneau) ;
+  `random_tick` suit exactement `LeavesBlock.randomTick` : seule une feuille
+  `decaying` (`!persistent && distance == 7`) dépose son butin
+  (`pending_leaf_drops`) puis est retirée ; `state_for_placement`
+  (`getStateForPlacement`) pose `persistent=true`, `waterlogged` selon l'eau
+  de la case et la `distance` calculée depuis les voisins ; `distance_from_logs`
+  reste comme utilitaire de vérification.
+- **`world/block/mod.rs`** : `ScheduledKind::Leaves` (table dense) et
+  `NeighborKind::Leaves` câblés dans `scheduled_tick`/`block_neighbor_update`.
+- **`world/world.rs` + `app/frame.rs`** : file `pending_leaf_drops` /
+  `take_leaf_drops` drainée hors verrou vers `spawn_drops_state` (butin réel
+  `blocks/*_leaves` sans outil : pousse, bâton, pomme, etc.).
+- **`app/gameplay.rs`** : `resolve_placement` applique
+  `LeavesBlock.getStateForPlacement` aux feuilles tenues (les feuilles posées
+  par le joueur ne se décomposent plus et transmettent leur distance aux
+  feuilles naturelles voisines).
+- **Tests** : 10 tests `world::block::leaves` (décomposition + file de butin,
+  persistance, distance par ticks planifiés, borne 7, stabilité, retrait de
+  bûche qui planifie, pose persistante/waterlogged, dispatch et tick planifié,
+  parcours BFS) + `app::gameplay::tests::pose_feuilles_persistantes_et_distance` ;
+  les 255 tests `world::block::`, les 24 tests `world::tick::` et les tests de
+  placement restent verts.
+
 ### Objets au sol : feu, lave, cactus et résistance au feu (`ItemEntity.hurt`)
 - **`entity/mod.rs`** : `ItemEntity.remaining_fire_ticks` (`Entity.Fire` NBT,
   défaut -1) et `Entity.baseTick` : `clearFire` dans l'eau, brûlure `1,0`

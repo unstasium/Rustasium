@@ -1707,6 +1707,7 @@ impl App {
                 let mut entity_pushes = Vec::new();
                 let mut piston_drops = Vec::new();
                 let mut scaffolding_drops = Vec::new();
+                let mut leaf_drops = Vec::new();
                 let mut fluid_fizz = Vec::new();
                 let mut scheduled_block_sounds: Vec<(
                     (i32, i32, i32),
@@ -2329,6 +2330,7 @@ impl App {
                     entity_pushes = world.take_pending_entity_pushes();
                     piston_drops = world.take_piston_drops();
                     scaffolding_drops = world.take_scaffolding_drops();
+                    leaf_drops = world.take_leaf_drops();
                     fluid_fizz = world.take_fluid_fizz();
                 }
                 // `Block.pushEntitiesUp` du tick monde : soulève joueur/mobs
@@ -2420,6 +2422,12 @@ impl App {
                 // `ScaffoldingBlock.tick` → `destroyBlock(pos, true)` :
                 // butin de l'échafaudage instable cassé.
                 for (pos, state) in scaffolding_drops {
+                    let id = crate::world::block::block_of_state(state);
+                    self.spawn_drops_state(id, state, None, pos.0, pos.1, pos.2);
+                }
+                // `LeavesBlock.randomTick` → `dropResources` + `removeBlock` :
+                // butin des feuilles décomposées (pousse, bâton, pomme…).
+                for (pos, state) in leaf_drops {
                     let id = crate::world::block::block_of_state(state);
                     self.spawn_drops_state(id, state, None, pos.0, pos.1, pos.2);
                 }

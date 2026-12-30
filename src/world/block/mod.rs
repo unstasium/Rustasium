@@ -300,6 +300,7 @@ enum ScheduledKind {
     Chorus,
     Coral,
     BubbleColumn,
+    Leaves,
 }
 
 fn scheduled_kind_slow(block: u16) -> ScheduledKind {
@@ -332,6 +333,8 @@ fn scheduled_kind_slow(block: u16) -> ScheduledKind {
         ScheduledKind::Scaffolding
     } else if frosted_ice::is_frosted_ice(block) {
         ScheduledKind::FrostedIce
+    } else if leaves::is_leaves(block) {
+        ScheduledKind::Leaves
     } else if matches!(
         crate::minecraft_data::block_name(block),
         "farmland" | "dirt_path"
@@ -391,6 +394,7 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
         ScheduledKind::SnifferEgg => sniffer_egg::scheduled_tick(world, pos),
         ScheduledKind::Scaffolding => scaffolding::scheduled_tick(world, pos),
         ScheduledKind::FrostedIce => frosted_ice::scheduled_tick(world, pos),
+        ScheduledKind::Leaves => leaves::scheduled_tick(world, pos),
         ScheduledKind::Environment => environment::scheduled_tick(world, pos, block),
         ScheduledKind::CaveVines => growth::cave_vines_scheduled_tick(world, pos),
         ScheduledKind::Chorus => chorus::scheduled_tick(world, pos),
@@ -414,6 +418,9 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
 ///     (retour en terre, `FarmBlock`/`DirtPathBlock.updateShape`) ;
 ///   - blocs suspects (`BrushableBlock.updateShape`) : planification du
 ///     contrôle de chute à 2 ticks (`schedule_fall_check`) ;
+///   - feuilles (`LeavesBlock.updateShape`) : planification d'un tick de
+///     recalcul de distance à 1 tick (cascade de décomposition), eau si
+///     `waterlogged` ;
 ///   - `sponge` : `SpongeBlock.onPlace`/`neighborChanged` → absorption de
 ///     l'eau (`maxDepth` 6, max 64 blocs) et passage en `wet_sponge` ;
 ///   - `wet_sponge` : `WetSpongeBlock.onPlace` → séchage en `sponge` en
@@ -443,6 +450,7 @@ enum NeighborKind {
     WetSponge,
     Environment,
     BubbleColumn,
+    Leaves,
 }
 
 fn neighbor_kind_slow(block: u16) -> NeighborKind {
@@ -492,6 +500,8 @@ fn neighbor_kind_slow(block: u16) -> NeighborKind {
         NeighborKind::Sponge
     } else if sponge::is_wet_sponge_block(block) {
         NeighborKind::WetSponge
+    } else if leaves::is_leaves(block) {
+        NeighborKind::Leaves
     } else if matches!(
         crate::minecraft_data::block_name(block),
         "farmland" | "dirt_path"
@@ -562,6 +572,7 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         NeighborKind::WetSponge => sponge::wet_neighbor_update(world, pos),
         NeighborKind::Environment => environment::neighbor_update(world, pos),
         NeighborKind::BubbleColumn => bubble_column::neighbor_update(world, pos),
+        NeighborKind::Leaves => leaves::neighbor_update(world, pos),
     }
 }
 

@@ -755,6 +755,10 @@ pub struct World {
     /// Échafaudages détruits par `ScaffoldingBlock.tick` (distance 7 après
     /// `destroyBlock(pos, true)`), état d'origine à convertir en items au sol.
     pub pending_scaffolding_drops: Vec<((i32, i32, i32), u16)>,
+    /// Feuilles décomposées par `LeavesBlock.randomTick` (`dropResources` +
+    /// `removeBlock(pos, false)`), état d'origine à convertir en items au sol
+    /// par l'app (`spawn_drops_state`, table `blocks/*_leaves` sans outil).
+    pub pending_leaf_drops: Vec<((i32, i32, i32), u16)>,
     /// `LavaFluid.beforeDestroyingBlock` : `levelEvent(1501)` (fizz) émis quand
     /// la lave détruit un bloc ; drainé par l'app (fumée + son).
     pub pending_fluid_fizz: Vec<(i32, i32, i32)>,
@@ -1253,6 +1257,7 @@ impl World {
             pending_fluid_drops: Vec::new(),
             pending_piston_drops: Vec::new(),
             pending_scaffolding_drops: Vec::new(),
+            pending_leaf_drops: Vec::new(),
             pending_fluid_fizz: Vec::new(),
             pending_bells: Vec::new(),
             pending_block_sounds: Vec::new(),
@@ -1976,6 +1981,12 @@ impl World {
     /// convertir en items au sol par l'app (`spawn_drops_state`).
     pub fn take_scaffolding_drops(&mut self) -> Vec<((i32, i32, i32), u16)> {
         std::mem::take(&mut self.pending_scaffolding_drops)
+    }
+
+    /// Feuilles décomposées au random tick (`LeavesBlock.randomTick`) à
+    /// convertir en items au sol par l'app (`spawn_drops_state`).
+    pub fn take_leaf_drops(&mut self) -> Vec<((i32, i32, i32), u16)> {
+        std::mem::take(&mut self.pending_leaf_drops)
     }
 
     /// `levelEvent(1501)` de la lave (`LavaFluid.beforeDestroyingBlock`) :

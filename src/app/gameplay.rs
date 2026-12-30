@@ -2279,6 +2279,20 @@ fn resolve_placement(
         return Some(simple(state));
     }
 
+    // Feuilles (`LeavesBlock.getStateForPlacement`) : `persistent=true`,
+    // `waterlogged` selon l'eau de la case, `distance` calculée depuis les
+    // voisins (`updateDistance`) — les feuilles posées par le joueur ne se
+    // décomposent donc jamais, mais transmettent la distance aux feuilles
+    // naturelles voisines.
+    if crate::world::block::leaves::is_leaves(held_id) {
+        let state = crate::world::block::leaves::state_for_placement(
+            world,
+            (px, py, pz),
+            held_id,
+        );
+        return Some(simple(state));
+    }
+
     // Corail vivant (`BaseCoralPlantTypeBlock`/`BaseCoralWallFanBlock
     // .getStateForPlacement`) : `waterlogged` selon l'eau source de la case ;
     // un éventail mural choisit `facing` d'après les directions du joueur.
@@ -20130,6 +20144,35 @@ mod tests {
         drop(w);
         // Survie : 64 → 63 dans le slot sélectionné.
         assert_eq!(app.inventory.selected_stack().count, 63);
+    }
+
+    /// Pose de feuilles : `LeavesBlock.getStateForPlacement` → `persistent =
+    /// true` et `distance` calculée (1 près d'une bûche), donc jamais de
+    /// décomposition des feuilles posées par le joueur.
+    #[test]
+    fn pose_feuilles_persistantes_et_distance() {
+        data();
+        let leaves_id = crate::minecraft_data::id_by_name("oak_leaves").unwrap();
+        let log_id = crate::minecraft_data::id_by_name("oak_log").unwrap();
+        let mut app = App::new();
+        app.inventory.slots[0] =
+            crate::inventory::ItemStack::new(leaves_id, 16);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(1, 90, 1, log_id);
+        }
+        let player = PlayerPhysics::new(Point3::new(100.0, 100.0, 100.0));
+        let hit = flat_hit((1, 90, 1), Face::Up);
+        let world_arc = app.world.clone();
+        let mut w = world_arc.lock().unwrap();
+        assert!(app.place_block(&mut w, &hit, &player));
+        let placed = w.get_state_world(1, 91, 1);
+        assert_eq!(crate::world::block::block_of_state(placed), leaves_id);
+        assert_eq!(crate::world::block::property(placed, "persistent"), Some("true"));
+        assert_eq!(crate::world::block::property(placed, "distance"), Some("1"));
+        drop(w);
+        assert_eq!(app.inventory.selected_stack().count, 15);
     }
 
     #[test]
