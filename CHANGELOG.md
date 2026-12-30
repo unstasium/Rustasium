@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Slime / magma cube : animation de rebond `squish`, sons et particules d'atterrissage
+- **`entity/mob.rs`** : `Slime.tick` porté (`SlimeAnimState` : `squish`,
+  `oSquish`, `targetSquish`, `wasOnGround`) — lissage `squish += (target −
+  squish) × 0,5` avant le tick, puis après la physique : atterrissage
+  (`onGround && !wasOnGround`) → `targetSquish = -0,5`, son
+  `entity.slime.squish` / `entity.magma_cube.squish` (petits : `_small`),
+  volume `0,4 × taille`, pitch `((rand − rand) × 0,2 + 1) / 0,8`, et
+  `taille × 8` particules (`ITEM_SLIME` = item `slime_ball` pour le slime,
+  `FLAME` pour le magma cube, distribution `sin/cos(f) × taille × 0,5 × f1`) ;
+  décollage → `targetSquish = 1,0` ; `decreaseSquish` ×0,6 (slime) / ×0,9
+  (magma cube). `wasOnGround` est persisté dans le NBT Java
+  (`mob_entity_nbt` / import `app/mobs.rs`).
+- **`entity/mob.rs`** : son de saut `SlimeMoveControl.tick`
+  (`entity.slime.jump` / `_small`, `entity.magma_cube.jump`, pitch
+  `(rand − rand) × 0,2 + 1` × `1,4` petit / `0,8` adulte, volume `0,4 ×
+  taille`).
+- **`entity/mob.rs` + `app/mobs.rs`** : `MobParticleKind::Flame` ajouté ;
+  `Mob::renderer_scale` applique désormais `SlimeRenderer.scale` anisotrope
+  `[0,999·f3, 0,999/f3, 0,999·f3]` où `f3 = 1 / (squish / (taille × 0,5 + 1)
+  + 1)` ; `render_visuals`/`render_visuals_at` publient `animation.squish`
+  (modèle du magma cube et `lava_slime::part_pose_ext`).
+- **Tests** : `slime_squish_atterrissage_son_particules_et_echelle` (chute,
+  32 particules `ITEM_SLIME`, son/volume, `targetSquish = -0,3`, échelle
+  anisotrope, magma cube `FLAME`/`-0,45`) ; les 22 tests `slime` restent
+  verts.
+
 ### Moteur worldgen : dispatch dense de `can_survive` (gain ×1,3)
 - **`world/gen/block_predicate.rs`** : `can_survive` (appelé pour chaque
   position candidate des features via `would_survive`, arbres, bambou, vigne,

@@ -3216,6 +3216,10 @@ pub fn mob_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], mob: &Mob) -> Tag {
     }
     if matches!(mob.kind, MobKind::Slime | MobKind::MagmaCube) {
         nbt.set("Size", Tag::Int(mob.size));
+        // `Slime.addAdditionalSaveData` (Slime.java:98-99) : `putBoolean("wasOnGround", ...)`.
+        if let Some(st) = mob.slime.as_ref() {
+            nbt.set("wasOnGround", Tag::Byte(st.was_on_ground as i8));
+        }
     }
     // Variantes : jamais réécrites pour un import sans donnée typée (les clés
     // inconnues du `raw` restent intactes) ; valeurs Vanilla par défaut pour

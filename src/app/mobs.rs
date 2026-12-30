@@ -2525,6 +2525,13 @@ impl App {
                             p.velocity,
                         );
                     }
+                    MobParticleKind::Flame => {
+                        particles.spawn_with_velocity(
+                            ParticleKind::Flame,
+                            p.position,
+                            p.velocity,
+                        );
+                    }
                     MobParticleKind::BlockBreak => {
                         // `levelEvent(2001)` : état de bloc stocké dans `color`.
                         let state = p.color as u16;
@@ -6386,6 +6393,13 @@ impl App {
                 }
                 if let Some(size) = entity.raw.get("Size").and_then(|t| t.as_i32()) {
                     mob.size = size.clamp(1, 127);
+                }
+                // `Slime.readAdditionalSaveData` (Slime.java:105-106) :
+                // `wasOnGround = getBoolean("wasOnGround")`.
+                if let Some(st) = mob.slime.as_mut() {
+                    if let Some(was) = entity.raw.get("wasOnGround").and_then(|t| t.as_i8()) {
+                        st.was_on_ground = was != 0;
+                    }
                 }
                 // Villageois importé : métier/niveau/XP lus depuis
                 // `VillagerData` (les offres sont régénérées, le NBT brut

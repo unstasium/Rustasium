@@ -2741,6 +2741,8 @@ pub enum MobParticleKind {
     SonicBoom,
     /// `ParticleTypes.HAPPY_VILLAGER` (`Dolphin.handleEntityEvent(38)`).
     HappyVillager,
+    /// `ParticleTypes.FLAME` (`MagmaCube.getParticleType` à l'atterrissage).
+    Flame,
 }
 
 /// Une particule différée du tick (position + éventuelle couleur RGB).
@@ -4649,6 +4651,19 @@ pub struct RabbitAnimState {
     pub was_on_ground: bool,
 }
 
+/// État d'animation du slime / magma cube (`Slime.java` 1.20.1) :
+/// `squish`, `oSquish`, `targetSquish` et `wasOnGround`. Mis à jour par
+/// `Slime.tick` (lissage `squish += (target − squish) × 0,5`, `oSquish =
+/// squish`, atterrissage/décollage puis `decreaseSquish`). Lu par
+/// `SlimeRenderer.scale` (facteur anisotrope) et le modèle du magma cube.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SlimeAnimState {
+    pub squish: f32,
+    pub o_squish: f32,
+    pub target_squish: f32,
+    pub was_on_ground: bool,
+}
+
 /// État d'animation de l'ours polaire (`PolarBear.java` 1.20.1) :
 /// `DATA_STANDING_ID`, `clientSideStandAnimation` (et `*O`),
 /// `warningSoundTicks`.
@@ -5054,6 +5069,8 @@ pub struct Mob {
     pub fox_trusted: [Option<[i32; 4]>; 2],
     /// État d'animation du lapin (`None` hors lapin).
     pub rabbit_anim: Option<RabbitAnimState>,
+    /// État d'animation du slime / magma cube (`None` hors slime).
+    pub slime: Option<SlimeAnimState>,
     /// État d'animation de l'ours polaire (`None` hors ours polaire).
     pub polar_bear: Option<PolarBearState>,
     /// `OcelotAttackGoal.attackTime` (chat et ocelot).
@@ -8284,6 +8301,8 @@ impl Mob {
             fox_anim: (kind == MobKind::Fox).then(FoxAnimState::default),
             fox_trusted: [None, None],
             rabbit_anim: (kind == MobKind::Rabbit).then(RabbitAnimState::default),
+            slime: (matches!(kind, MobKind::Slime | MobKind::MagmaCube))
+                .then(SlimeAnimState::default),
             polar_bear: (kind == MobKind::PolarBear).then(PolarBearState::default),
             ocelot_attack_time: 0,
             phantom,
@@ -11996,6 +12015,12 @@ impl Mob {
         difficulty: i32,
         view: Option<&EntityView>,
     ) -> Option<f32> {
+        // `Slime.tick` (Slime.java:121-123) : lissage du squish **avant**
+        // `super.tick()` (`oSquish` recopie la valeur lissée).
+        if let Some(st) = self.slime.as_mut() {
+            st.squish += (st.target_squish - st.squish) * 0.5;
+            st.o_squish = st.squish;
+        }
         // `ShoulderRidingEntity.tick` : `++rideCooldownCounter` puis
         // `super.tick()` (perroquet uniquement ; inoffensif ailleurs).
         if self.kind == MobKind::Parrot {
@@ -12658,6 +12683,12 @@ impl Mob {
         // `vitesse × 0,5 + 0,05 vertical`).
         if self.kind == MobKind::Strider {
             self.strider_float(world);
+        }
+        // `Slime.tick` (Slime.java:124-142) : après `super.tick()` (physique et
+        // mise à jour de `onGround`), atterrissage/décollage → `targetSquish`,
+        // puis `wasOnGround = onGround()` et `decreaseSquish()`.
+        if self.slime.is_some() {
+            self.tick_slime_squish();
         }
         // Animations des espèces hors Brain/sélecteur : calmar, renard,
         // lapin, ours polaire et équidés/chameau (`AbstractHorse`).
@@ -32698,6 +32729,20 @@ impl Mob {
                 self.velocity.y = behaviors::slime_jump_power(magma, self.size);
                 self.on_ground = false;
                 self.ai.desired = dir * speed;
+                // `SlimeMoveControl.tick` (Slime.java:463-470) : son de saut
+                // (`getJumpSound`, `getSoundVolume` = 0,4 × taille,
+                // `getSoundPitch` = (rand − rand) × 0,2 + 1 × (petit ? 1,4 : 0,8)).
+                let tiny = self.size <= 1;
+                let name = if magma {
+                    "entity.magma_cube.jump"
+                } else if tiny {
+                    "entity.slime.jump_small"
+                } else {
+                    "entity.slime.jump"
+                };
+                let pitch = ((rand01(&mut self.rng) - rand01(&mut self.rng)) * 0.2 + 1.0)
+                    * if tiny { 1.4 } else { 0.8 };
+                self.push_sound_event(name, 0.4 * self.size as f32, pitch);
             } else {
                 // En attente du saut : `zza = 0` (l. 464-468).
                 self.ai.jump_delay -= 1;
@@ -32742,6 +32787,76 @@ impl Mob {
             }
         }
         None
+    }
+
+    /// `Slime.tick` (Slime.java:124-142) : après `super.tick()`, un atterrissage
+    /// (`onGround && !wasOnGround`) émet le son d'écrasement et `taille × 8`
+    /// particules (`ITEM_SLIME` pour le slime, `FLAME` pour le magma cube) et
+    /// pose `targetSquish = -0,5` ; un décollage inverse pose `targetSquish =
+    /// 1,0`. `wasOnGround` prend l'état courant puis `decreaseSquish()`
+    /// multiplie la cible par 0,6 (slime) ou 0,9 (magma cube).
+    fn tick_slime_squish(&mut self) {
+        let Some(mut st) = self.slime.take() else {
+            return;
+        };
+        let magma = self.kind == MobKind::MagmaCube;
+        let on_ground = self.on_ground;
+        if on_ground && !st.was_on_ground {
+            let size = self.size;
+            // Particules : `i × 8` avec `f = rand × 2π`, `f1 = rand × 0,5 + 0,5`,
+            // `f2 = sin(f) × i × 0,5 × f1`, `f3 = cos(f) × i × 0,5 × f1`.
+            let mut color = 0u32;
+            if !magma {
+                if let Some(id) = crate::minecraft_data::item_id_by_name("slime_ball") {
+                    color = id as u32;
+                }
+            }
+            for _ in 0..size * 8 {
+                let f = rand01(&mut self.rng) * std::f32::consts::TAU;
+                let f1 = rand01(&mut self.rng) * 0.5 + 0.5;
+                let f2 = f.sin() * size as f32 * 0.5 * f1;
+                let f3 = f.cos() * size as f32 * 0.5 * f1;
+                let kind = if magma {
+                    MobParticleKind::Flame
+                } else {
+                    MobParticleKind::Item
+                };
+                self.pending_particles.push(MobParticle {
+                    kind,
+                    position: Vector3::new(
+                        self.position.x + f2,
+                        self.position.y,
+                        self.position.z + f3,
+                    ),
+                    color,
+                    velocity: Vector3::new(0.0, 0.0, 0.0),
+                });
+            }
+            // `playSound(getSquishSound(), getSoundVolume(), ((rand − rand) ×
+            // 0,2 + 1) / 0,8)`.
+            let tiny = size <= 1;
+            let name = if magma {
+                if tiny {
+                    "entity.magma_cube.squish_small"
+                } else {
+                    "entity.magma_cube.squish"
+                }
+            } else if tiny {
+                "entity.slime.squish_small"
+            } else {
+                "entity.slime.squish"
+            };
+            let pitch =
+                ((rand01(&mut self.rng) - rand01(&mut self.rng)) * 0.2 + 1.0) / 0.8;
+            self.push_sound_event(name, 0.4 * size as f32, pitch);
+            st.target_squish = -0.5;
+        } else if !on_ground && st.was_on_ground {
+            st.target_squish = 1.0;
+        }
+        st.was_on_ground = on_ground;
+        // `decreaseSquish` : magma cube 0,9, slime 0,6.
+        st.target_squish *= if magma { 0.9 } else { 0.6 };
+        self.slime = Some(st);
     }
 
     /// `FollowParentGoal.tick` (FollowParentGoal.java:380-385) : rejoint
@@ -34496,6 +34611,9 @@ impl Mob {
         visual.animation.death_time =
             ((self.death_time as f32 + a) / DEATH_TICKS as f32).clamp(0.0, 1.0);
         visual.sheep_fur_tint = self.sheep_rainbow_tint(a);
+        if let Some(st) = self.slime.as_ref() {
+            visual.animation.squish = st.o_squish + (st.squish - st.o_squish) * a;
+        }
         if self.kind == MobKind::Panda {
             if let Some(st) = self.panda.as_ref() {
                 let lerp = |o: f32, c: f32| o + (c - o) * a;
@@ -34685,9 +34803,8 @@ impl Mob {
     /// - `AbstractHorseRenderer` : cheval 1.1, âne 0.87, mule 0.92,
     ///   chevaux squelettes/zombies 1.0 ;
     /// - `PhantomRenderer` `1 + 0.15 × getPhantomSize()` ;
-    /// - `SlimeRenderer` / `MagmaCubeRenderer` `0.999` (le facteur de
-    ///   `squish` anisotrope `f3`/`1/f3` n'est pas encore modélisé côté
-    ///   serveur : `squish` vaut 0, donc `f3 = 1`) ;
+    /// - `SlimeRenderer` / `MagmaCubeRenderer` 0.999 × facteur anisotrope
+    ///   `f3`/`1/f3` de `squish` (`[0,999·f3, 0,999/f3, 0,999·f3]`) ;
     /// - `WitherBossRenderer` 2.0 (la croissance pendant l'invulnérabilité de
     ///   naissance `2 − (ticks − partial)/220 × 0.5` n'est pas transmise au
     ///   rendu des mobs : écart documenté).
@@ -34699,6 +34816,18 @@ impl Mob {
         if self.kind == MobKind::Phantom {
             let s = 1.0 + 0.15 * self.phantom_size() as f32;
             return [s, s, s];
+        }
+        if let Some(st) = self.slime.as_ref() {
+            // `SlimeRenderer.scale` / `MagmaCubeRenderer` (1.20.1) :
+            // `f = 0,999`, `f2 = squish / (taille × 0,5 + 1)`, `f3 = 1 / (f2 + 1)`,
+            // puis `scale(f3 × taille, 1/f3 × taille, f3 × taille)`. Le `scale`
+            // global du modèle porte ici `taille` (`render_data`), donc le
+            // facteur par axe du renderer est `0,999 × f3`, `0,999 / f3`,
+            // `0,999 × f3`.
+            let f1 = self.size.clamp(1, 127) as f32;
+            let f2 = st.squish / (f1 * 0.5 + 1.0);
+            let f3 = 1.0 / (f2 + 1.0);
+            return [0.999 * f3, 0.999 / f3, 0.999 * f3];
         }
         default_renderer_scale(self.kind)
     }
@@ -34979,6 +35108,12 @@ impl Mob {
         if self.kind == MobKind::Enderman {
             animation.carrying = self.ai.carried_block.is_some();
             animation.creepy = self.is_creepy();
+        }
+        if let Some(st) = self.slime.as_ref() {
+            // `Mth.lerp(partialTick, oSquish, squish)` : `oSquish == squish`
+            // dans `Slime.tick`, l'interpolation est raffinée dans
+            // `render_visuals_at`.
+            animation.squish = st.squish;
         }
         if self.kind == MobKind::Shulker {
             if let Some(st) = self.shulker.as_ref() {
@@ -37753,6 +37888,86 @@ mod tests {
             hits.iter().all(|d| (*d - 6.0).abs() < 1e-3),
             "taille +2 (MagmaCube.java:82-84) : {hits:?}"
         );
+    }
+
+    /// **Slime / magma cube** : `Slime.tick` — lissage `squish` (0,5),
+    /// atterrissage → `targetSquish = -0,5`, `taille × 8` particules
+    /// (`ITEM_SLIME`/`FLAME`), son `entity.slime.squish`/`magma_cube.squish`
+    /// (volume `0,4 × taille`), `decreaseSquish` (0,6 slime / 0,9 magma), et
+    /// échelle anisotrope `SlimeRenderer.scale` (`f3`/`1/f3`).
+    #[test]
+    fn slime_squish_atterrissage_son_particules_et_echelle() {
+        let mut world = flat_world();
+        let mut mob = spawn(MobKind::Slime, 16.5, 302.0, 16.5);
+        mob.ai.clear_goals();
+        let mut sounds = Vec::new();
+        let mut particles = Vec::new();
+        let mut landed = false;
+        for _ in 0..80 {
+            mob.tick(&mut world, None);
+            sounds.extend(mob.take_sound_events());
+            particles.extend(mob.take_pending_particles());
+            if mob.on_ground {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "le slime doit atterrir");
+        let st = mob.slime.as_ref().expect("état slime");
+        assert!(st.was_on_ground);
+        // 4 × 8 particules `ITEM_SLIME` (id `slime_ball`) à l'atterrissage.
+        assert_eq!(particles.len(), 32, "taille 4 → 32 particules");
+        assert!(particles
+            .iter()
+            .all(|p| p.kind == MobParticleKind::Item && p.color != 0));
+        let squish = sounds
+            .iter()
+            .find(|s| s.name == "entity.slime.squish")
+            .expect("son d'écrasement du slime");
+        assert!((squish.volume - 1.6).abs() < 1e-5, "volume = 0,4 × 4");
+        // `targetSquish = -0,5` puis `decreaseSquish` ×0,6 = -0,3.
+        assert!((st.target_squish + 0.3).abs() < 1e-5, "{}", st.target_squish);
+
+        // Échelle anisotrope : taille 2, squish 1 → f1=2, f2=0,5, f3=2/3.
+        if let Some(st) = mob.slime.as_mut() {
+            st.squish = 1.0;
+            st.o_squish = 1.0;
+        }
+        mob.set_slime_size(2, false);
+        let s = mob.renderer_scale();
+        let f3 = 1.0 / (1.0 / (2.0 * 0.5 + 1.0) + 1.0);
+        assert!((s[0] - 0.999 * f3).abs() < 1e-5);
+        assert!((s[1] - 0.999 / f3).abs() < 1e-5);
+        assert!((s[2] - 0.999 * f3).abs() < 1e-5);
+        let rd = mob.render_data();
+        assert_eq!(rd.renderer_scale, s);
+        assert_eq!(rd.scale, 2.0);
+        let visual = mob.render_visuals_at(0.5);
+        assert!((visual.animation.squish - 1.0).abs() < 1e-5);
+
+        // Magma cube : particules `FLAME`, son `entity.magma_cube.squish`,
+        // `decreaseSquish` ×0,9 → targetSquish = -0,45.
+        let mut cube = spawn(MobKind::MagmaCube, 8.5, 302.0, 8.5);
+        cube.ai.clear_goals();
+        let mut cube_sounds = Vec::new();
+        let mut cube_particles = Vec::new();
+        for _ in 0..80 {
+            cube.tick(&mut world, None);
+            cube_sounds.extend(cube.take_sound_events());
+            cube_particles.extend(cube.take_pending_particles());
+            if cube.on_ground {
+                break;
+            }
+        }
+        assert!(cube_particles
+            .iter()
+            .all(|p| p.kind == MobParticleKind::Flame));
+        assert_eq!(cube_particles.len(), 32);
+        assert!(cube_sounds
+            .iter()
+            .any(|s| s.name == "entity.magma_cube.squish"));
+        let st = cube.slime.as_ref().unwrap();
+        assert!((st.target_squish + 0.45).abs() < 1e-5, "{}", st.target_squish);
     }
 
     /// **Araignée** : grimpe un mur en collision horizontale
