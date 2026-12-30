@@ -593,6 +593,8 @@ pub struct Renderer {
     // buffer réutilisé. Les textures sont dans `entity_texture_cache` (une
     // entrée par chemin : familles, variantes, overlays, armures).
     entity_pipeline: wgpu::RenderPipeline,
+    /// Couches émissives (Warden) : pipeline translucide sans éclairage.
+    entity_emissive_pipeline: wgpu::RenderPipeline,
     entity_vertex_buffer: wgpu::Buffer,
     entity_vertex_capacity: usize,
     entity_index_buffer: wgpu::Buffer,
@@ -880,6 +882,13 @@ impl Renderer {
             &pipeline_layout,
             config.format,
             &entity_shader,
+        );
+        let entity_emissive_shader = pipelines::create_entity_emissive_shader(&device);
+        let entity_emissive_pipeline = pipelines::create_entity_emissive_pipeline(
+            &device,
+            &pipeline_layout,
+            config.format,
+            &entity_emissive_shader,
         );
         let entity_glow_shader = pipelines::create_entity_glow_shader(&device);
         let entity_glow_pipeline = pipelines::create_entity_glow_pipeline(
@@ -1298,6 +1307,7 @@ impl Renderer {
             projectile_index_capacity: 384,
             projectile_index_count: 0,
             entity_pipeline,
+            entity_emissive_pipeline,
             entity_vertex_buffer,
             entity_vertex_capacity: pipelines::ENTITY_INITIAL_VERTEX_CAPACITY,
             entity_index_buffer,

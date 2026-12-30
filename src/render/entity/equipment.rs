@@ -789,6 +789,10 @@ pub struct EntityLayer {
     pub indices: Vec<u32>,
     /// `true` si la texture est une clé de l'atlas GUI (objets tenus).
     pub item_atlas: bool,
+    /// `true` pour une couche émissive (`WardenEmissiveLayer`,
+    /// `RenderType.entityTranslucentEmissive`) : ignorée par la lumière,
+    /// fondue par `tint[3]` (alpha) et dessinée avec mélange alpha.
+    pub emissive: bool,
 }
 
 /// Familles humanoïdes qui peuvent porter une armure.
@@ -1326,6 +1330,7 @@ pub fn elytra_layer(
         vertices,
         indices,
         item_atlas: false,
+        emissive: false,
     }
 }
 
@@ -1403,6 +1408,7 @@ pub fn custom_head_transform_layer(head: Mat4, kind: SkullType) -> EntityLayer {
         vertices,
         indices,
         item_atlas: false,
+        emissive: false,
     }
 }
 
@@ -1432,6 +1438,7 @@ pub fn armor_layers(data: &EntityRenderData, equipment: &EntityEquipment) -> Vec
                 vertices,
                 indices,
                 item_atlas: false,
+                emissive: false,
             };
             let mut out = Vec::with_capacity(2);
             if let Some(trim_path) = layer.trim_texture_path() {
@@ -1441,6 +1448,7 @@ pub fn armor_layers(data: &EntityRenderData, equipment: &EntityEquipment) -> Vec
                     vertices: base.vertices.clone(),
                     indices: base.indices.clone(),
                     item_atlas: false,
+                    emissive: false,
                 });
             }
             out.insert(0, base);
@@ -1577,6 +1585,7 @@ fn held_flat_layer(transform: Matrix4<f32>, key: String, tint: [f32; 4], z: f32)
         vertices,
         indices,
         item_atlas: true,
+        emissive: false,
     }
 }
 

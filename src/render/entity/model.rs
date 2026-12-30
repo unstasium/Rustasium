@@ -608,6 +608,55 @@ pub fn render_posed_extended_indices(
     }
 }
 
+/// Rend uniquement les cubes des parties nommées par `selected` (équivalent
+/// `WardenEmissiveLayer.onlyDrawSelectedParts`, sans `skipDraw` mutable) :
+/// la hiérarchie et les transformations des ancêtres sont conservées, seuls
+/// les cubes des nœuds sélectionnés sont émis.
+pub fn render_posed_parts_indices(
+    model: &ModelPart,
+    tex_size: [u32; 2],
+    transform: Mat4,
+    pose: &dyn Fn(&str, [f32; 3]) -> PartPose,
+    selected: &[&str],
+    out_vertices: &mut Vec<EntityVertex>,
+    out_indices: &mut Vec<u32>,
+) {
+    fn visit(
+        part: &ModelPart,
+        parent: Mat4,
+        pose: &dyn Fn(&str, [f32; 3]) -> PartPose,
+        name: &str,
+        selected: &[&str],
+        out: &mut Vec<EntityVertex>,
+        tex_size: [u32; 2],
+    ) {
+        let base = part.rotation.map(f32::to_radians);
+        let p = pose(name, base);
+        if !p.visible {
+            return;
+        }
+        let transform = part.local_transform_pose(parent, p);
+        if selected.contains(&name) {
+            for cube in &part.cubes {
+                cube.emit(out, tex_size, transform);
+            }
+        }
+        for (child_name, child) in &part.children {
+            visit(child, transform, pose, child_name, selected, out, tex_size);
+        }
+    }
+    let start = out_vertices.len();
+    visit(model, transform, pose, "", selected, out_vertices, tex_size);
+    let added = out_vertices.len() - start;
+    debug_assert_eq!(added % 4, 0, "un modèle émet des quads de 4 sommets");
+    let quads = added / 4;
+    out_indices.reserve(quads * 6);
+    for q in 0..quads {
+        let base = start as u32 + (q * 4) as u32;
+        out_indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
 /// Variante de [`model_vertices`] avec poses étendues (décalage/échelle).
 pub fn model_vertices_ext(
     model: &ModelPart,

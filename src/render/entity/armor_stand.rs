@@ -379,6 +379,7 @@ fn held_flat_layer(
         vertices,
         indices: vec![0, 1, 2, 0, 2, 3],
         item_atlas: true,
+        emissive: false,
     })
 }
 
@@ -417,6 +418,7 @@ fn armor_layers(data: &ArmorStandRenderData, piece: ArmorPiece) -> Vec<EntityLay
         vertices,
         indices,
         item_atlas: false,
+        emissive: false,
     };
     let mut out = Vec::with_capacity(2);
     // `HumanoidArmorLayer.renderTrim` : couche d'ornementation sur la même
@@ -429,6 +431,7 @@ fn armor_layers(data: &ArmorStandRenderData, piece: ArmorPiece) -> Vec<EntityLay
             vertices: base.vertices.clone(),
             indices: base.indices.clone(),
             item_atlas: false,
+            emissive: false,
         });
     }
     out.insert(0, base);
@@ -520,6 +523,7 @@ pub fn layers(data: &ArmorStandRenderData) -> Vec<EntityLayer> {
             vertices,
             indices,
             item_atlas: false,
+            emissive: false,
         });
     }
     for piece in data.equipment.armor_layers() {

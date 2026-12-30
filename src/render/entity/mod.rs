@@ -485,6 +485,9 @@ pub fn entity_vertices(data: &EntityRenderData) -> (Vec<EntityVertex>, Vec<u32>)
 /// Source WGSL de la silhouette lumineuse (`Glowing`, pass dédié).
 pub const ENTITY_GLOW_WGSL: &str = include_str!("entity_glow.wgsl");
 
+/// Source WGSL des couches émissives (`WardenEmissiveLayer`).
+pub const ENTITY_EMISSIVE_WGSL: &str = include_str!("entity_emissive.wgsl");
+
 /// Bascule de mort Vanilla, en degrés autour de l'axe Z local de l'entité.
 ///
 /// `LivingEntityRenderer.setupRotations` (l. 184-191) :
@@ -649,15 +652,20 @@ pub fn iron_golem_crack_texture(crackiness: u8) -> Option<&'static str> {
 /// exactement la couche de base historique de `entity_vertices`.
 pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) -> Vec<EntityLayer> {
     let mut layers = Vec::new();
-    visit_entity_layers(data, visuals, |texture_path, tint, item_atlas, vertices, indices| {
-        layers.push(EntityLayer {
-            texture_path: texture_path.to_string(),
-            tint,
-            vertices: vertices.to_vec(),
-            indices: indices.to_vec(),
-            item_atlas,
-        });
-    });
+    visit_entity_layers(
+        data,
+        visuals,
+        |texture_path, tint, item_atlas, emissive, vertices, indices| {
+            layers.push(EntityLayer {
+                texture_path: texture_path.to_string(),
+                tint,
+                vertices: vertices.to_vec(),
+                indices: indices.to_vec(),
+                item_atlas,
+                emissive,
+            });
+        },
+    );
     layers
 }
 
@@ -871,7 +879,7 @@ fn visit_entity_layers_scratch<F>(
     temp_i: &mut Vec<u32>,
     mut emit: F,
 ) where
-    F: FnMut(&str, [f32; 4], bool, &[EntityVertex], &[u32]),
+    F: FnMut(&str, [f32; 4], bool, bool, &[EntityVertex], &[u32]),
 {
     let prepared = prepare_entity(data, visuals);
     let d = &prepared.data;
@@ -880,7 +888,78 @@ fn visit_entity_layers_scratch<F>(
     base_i.clear();
     render_base_geometry(&prepared, visuals, base_v, base_i);
 
-    emit(prepared.base_path, prepared.base_tint, false, base_v, base_i);
+    emit(prepared.base_path, prepared.base_tint, false, false, base_v, base_i);
+
+    // `WardenRenderer` : cinq `WardenEmissiveLayer` après le modèle de base
+    // (`entityTranslucentEmissive`, sans éclairage, alpha de `tint[3]`) :
+    //   - `warden_bioluminescent_layer.png` (tête, bras, jambes) alpha 1 ;
+    //   - `warden_pulsating_spots_1/2.png` (corps, tête, bras, jambes)
+    //     `max(0, cos(ageTicks × 0,045 [+ π]) × 0,25)` ;
+    //   - `warden.png` sur les seuls tentacules, alpha `getTendrilAnimation` ;
+    //   - `warden_heart.png` sur le corps, alpha `getHeartAnimation`.
+    if d.model == ModelKind::Warden {
+        let age = visuals.animation.age_in_ticks;
+        let spots = |phase: f32| {
+            ((age * 0.045 + phase).cos().max(0.0) * 0.25).clamp(0.0, 1.0)
+        };
+        let spots_parts: &[&str] = &[
+            "body",
+            "head",
+            "left_arm",
+            "right_arm",
+            "left_leg",
+            "right_leg",
+        ];
+        let layers: [(&str, f32, &[&str]); 5] = [
+            (
+                "minecraft/textures/entity/warden/warden_bioluminescent_layer.png",
+                1.0,
+                &["head", "left_arm", "right_arm", "left_leg", "right_leg"],
+            ),
+            (
+                "minecraft/textures/entity/warden/warden_pulsating_spots_1.png",
+                spots(0.0),
+                spots_parts,
+            ),
+            (
+                "minecraft/textures/entity/warden/warden_pulsating_spots_2.png",
+                spots(std::f32::consts::PI),
+                spots_parts,
+            ),
+            (
+                "minecraft/textures/entity/warden/warden.png",
+                visuals.animation.warden_tendril_animation.clamp(0.0, 1.0),
+                &["left_tendril", "right_tendril"],
+            ),
+            (
+                "minecraft/textures/entity/warden/warden_heart.png",
+                visuals.animation.warden_heart_animation.clamp(0.0, 1.0),
+                &["body"],
+            ),
+        ];
+        for (path, alpha, parts) in layers {
+            temp_v.clear();
+            temp_i.clear();
+            model::render_posed_parts_indices(
+                models::template(ModelKind::Warden),
+                prepared.tex_size,
+                prepared.transform,
+                &pose,
+                parts,
+                temp_v,
+                temp_i,
+            );
+            apply_visual_transforms(temp_v, d, visuals, prepared.panda_transform.as_ref());
+            emit(
+                path,
+                [1.0, 1.0, 1.0, alpha],
+                false,
+                true,
+                temp_v,
+                temp_i,
+            );
+        }
+    }
 
     // `SaddleLayer` (`PigRenderer.java:18-20`, `StriderRenderer.java:24`) :
     // même modèle que l'entité, texture `pig_saddle.png`/`strider_saddle.png`
@@ -892,7 +971,7 @@ fn visit_entity_layers_scratch<F>(
             _ => None,
         };
         if let Some(path) = saddle_path {
-            emit(path, variants::NO_TINT, false, base_v, base_i);
+            emit(path, variants::NO_TINT, false, false, base_v, base_i);
         }
     }
 
@@ -904,6 +983,7 @@ fn visit_entity_layers_scratch<F>(
         emit(
             "minecraft/textures/entity/enderman/enderman_eyes.png",
             variants::NO_TINT,
+            false,
             false,
             base_v,
             base_i,
@@ -919,6 +999,7 @@ fn visit_entity_layers_scratch<F>(
         emit(
             "minecraft/textures/entity/creeper/creeper_armor.png",
             variants::NO_TINT,
+            false,
             false,
             base_v,
             base_i,
@@ -975,9 +1056,9 @@ fn visit_entity_layers_scratch<F>(
                 visuals,
                 prepared.panda_transform.as_ref(),
             );
-            emit(path, tint, false, temp_v, temp_i);
+            emit(path, tint, false, false, temp_v, temp_i);
         } else {
-            emit(path, tint, false, base_v, base_i);
+            emit(path, tint, false, false, base_v, base_i);
         }
     }
 
@@ -986,7 +1067,7 @@ fn visit_entity_layers_scratch<F>(
     // texture `iron_golem_crackiness_{high,medium,low}.png`).
     if d.model == ModelKind::IronGolem {
         if let Some(path) = iron_golem_crack_texture(visuals.animation.iron_golem_crackiness) {
-            emit(path, variants::NO_TINT, false, base_v, base_i);
+            emit(path, variants::NO_TINT, false, false, base_v, base_i);
         }
     }
 
@@ -1005,6 +1086,7 @@ fn visit_entity_layers_scratch<F>(
             &layer.texture_path,
             layer.tint,
             layer.item_atlas,
+            layer.emissive,
             &layer.vertices,
             &layer.indices,
         );
@@ -1035,6 +1117,7 @@ fn visit_entity_layers_scratch<F>(
             "minecraft/textures/entity/zombie/drowned_outer_layer.png",
             variants::NO_TINT,
             false,
+            false,
             temp_v,
             temp_i,
         );
@@ -1047,7 +1130,7 @@ fn visit_entity_layers<F>(
     visuals: &EntityVisualData,
     mut emit: F,
 ) where
-    F: FnMut(&str, [f32; 4], bool, &[EntityVertex], &[u32]),
+    F: FnMut(&str, [f32; 4], bool, bool, &[EntityVertex], &[u32]),
 {
     let mut base_v = Vec::new();
     let mut base_i = Vec::new();
@@ -1060,8 +1143,8 @@ fn visit_entity_layers<F>(
         &mut base_i,
         &mut temp_v,
         &mut temp_i,
-        |path, tint, item_atlas, vertices, indices| {
-            emit(path, tint, item_atlas, vertices, indices);
+        |path, tint, item_atlas, emissive, vertices, indices| {
+            emit(path, tint, item_atlas, emissive, vertices, indices);
         },
     );
 }
@@ -1079,6 +1162,9 @@ pub struct EntityTextureBatch {
     pub texture_path: String,
     /// `true` pour une icône d'atlas (`HeldItem::icon_key`).
     pub item_atlas: bool,
+    /// `true` pour les couches émissives (`WardenEmissiveLayer`) : pipeline
+    /// translucide émissif dédié (sans éclairage, alpha de `tint[3]`).
+    pub emissive: bool,
     pub first_vertex: u32,
     pub vertex_count: u32,
     pub first_index: u32,
@@ -1098,16 +1184,18 @@ pub fn batch_entity_layers(
     // Regroupement sans allocation par couche : les lots uniques sont peu
     // nombreux (une entité = 1..4 textures), une recherche linéaire sur les
     // clés déjà vues évite un `HashMap` + deux clones de `String` par couche.
-    let mut order: Vec<(String, bool)> = Vec::new();
+    let mut order: Vec<(String, bool, bool)> = Vec::new();
     let mut groups: Vec<Vec<EntityLayer>> = Vec::new();
     for layer in layers {
-        let found = order.iter().position(|(path, atlas)| {
-            *atlas == layer.item_atlas && path == &layer.texture_path
+        let found = order.iter().position(|(path, atlas, emissive)| {
+            *atlas == layer.item_atlas
+                && *emissive == layer.emissive
+                && path == &layer.texture_path
         });
         let index = match found {
             Some(index) => index,
             None => {
-                order.push((layer.texture_path.clone(), layer.item_atlas));
+                order.push((layer.texture_path.clone(), layer.item_atlas, layer.emissive));
                 groups.push(Vec::new());
                 groups.len() - 1
             }
@@ -1132,6 +1220,7 @@ pub fn batch_entity_layers(
             batches.push(EntityTextureBatch {
                 texture_path: key.0,
                 item_atlas: key.1,
+                emissive: key.2,
                 first_vertex,
                 vertex_count,
                 first_index,
@@ -1159,9 +1248,11 @@ struct LayerMeta {
 pub struct EntityBatchScratch {
     slab_v: Vec<EntityVertex>,
     slab_i: Vec<u32>,
-    keys: Vec<(String, bool)>,
+    keys: Vec<(String, bool, bool)>,
     lookup_opaque: FastStringMap<usize>,
     lookup_atlas: FastStringMap<usize>,
+    lookup_emissive_opaque: FastStringMap<usize>,
+    lookup_emissive_atlas: FastStringMap<usize>,
     by_key: Vec<Vec<LayerMeta>>,
     base_v: Vec<EntityVertex>,
     base_i: Vec<u32>,
@@ -1198,6 +1289,8 @@ impl EntityBatchScratch {
         self.keys.clear();
         self.lookup_opaque.clear();
         self.lookup_atlas.clear();
+        self.lookup_emissive_opaque.clear();
+        self.lookup_emissive_atlas.clear();
         for list in &mut self.by_key {
             list.clear();
         }
@@ -1219,6 +1312,8 @@ impl EntityBatchScratch {
             keys,
             lookup_opaque,
             lookup_atlas,
+            lookup_emissive_opaque,
+            lookup_emissive_atlas,
             by_key,
             base_v,
             base_i,
@@ -1238,20 +1333,21 @@ impl EntityBatchScratch {
                 base_i,
                 temp_v,
                 temp_i,
-                |path, _tint, item_atlas, vertices, indices| {
+                |path, _tint, item_atlas, emissive, vertices, indices| {
                     if vertices.is_empty() || indices.is_empty() {
                         return;
                     }
-                    let map = if item_atlas {
-                        &mut *lookup_atlas
-                    } else {
-                        &mut *lookup_opaque
+                    let map = match (item_atlas, emissive) {
+                        (false, false) => &mut *lookup_opaque,
+                        (true, false) => &mut *lookup_atlas,
+                        (false, true) => &mut *lookup_emissive_opaque,
+                        (true, true) => &mut *lookup_emissive_atlas,
                     };
                     let key_index = match map.get(path) {
                         Some(&found) => found,
                         None => {
                             let id = keys.len();
-                            keys.push((path.to_string(), item_atlas));
+                            keys.push((path.to_string(), item_atlas, emissive));
                             if id >= by_key.len() {
                                 by_key.push(Vec::new());
                             }
@@ -1294,7 +1390,7 @@ impl EntityBatchScratch {
         vertices.reserve(slab_v.len());
         indices.reserve(slab_i.len());
         batches.reserve(keys.len());
-        for (key_index, (texture_path, item_atlas)) in keys.drain(..).enumerate() {
+        for (key_index, (texture_path, item_atlas, emissive)) in keys.drain(..).enumerate() {
             let first_vertex = vertices.len() as u32;
             let first_index = indices.len() as u32;
             for meta in &by_key[key_index] {
@@ -1314,6 +1410,7 @@ impl EntityBatchScratch {
                 batches.push(EntityTextureBatch {
                     texture_path,
                     item_atlas,
+                    emissive,
                     first_vertex,
                     vertex_count,
                     first_index,
@@ -2800,6 +2897,7 @@ mod tests {
             ],
             indices: vec![0, 1, 0],
             item_atlas: atlas,
+            emissive: false,
         }
     }
 
@@ -2844,10 +2942,10 @@ mod tests {
             .collect();
         let iterations = 100usize;
         let old = || {
-            let mut order: Vec<(String, bool)> = Vec::new();
-            let mut grouped: HashMap<(String, bool), Vec<EntityLayer>> = HashMap::new();
+            let mut order: Vec<(String, bool, bool)> = Vec::new();
+            let mut grouped: HashMap<(String, bool, bool), Vec<EntityLayer>> = HashMap::new();
             for layer in layers.iter().cloned() {
-                let key = (layer.texture_path.clone(), layer.item_atlas);
+                let key = (layer.texture_path.clone(), layer.item_atlas, layer.emissive);
                 if !grouped.contains_key(&key) {
                     order.push(key.clone());
                 }
@@ -2868,6 +2966,7 @@ mod tests {
                 batches.push(EntityTextureBatch {
                     texture_path: key.0,
                     item_atlas: key.1,
+                    emissive: key.2,
                     first_vertex,
                     vertex_count: vertices.len() as u32 - first_vertex,
                     first_index,
@@ -2950,6 +3049,74 @@ mod tests {
         assert!(scratch.vertices.is_empty());
         assert!(scratch.indices.is_empty());
         assert!(scratch.batches.is_empty());
+    }
+
+    /// `WardenRenderer` : cinq couches émissives (`WardenEmissiveLayer`) après
+    /// le modèle de base, parties sélectionnées et alpha Vanilla exacts
+    /// (`max(0, cos(age × 0,045 [+ π]) × 0,25)`, tentacules, cœur).
+    #[test]
+    fn couches_emissives_warden_textures_alpha_et_parties() {
+        let warden = data(ModelKind::Warden);
+        let mut visuals = EntityVisualData::default();
+        visuals.animation.age_in_ticks = 0.0;
+        visuals.animation.warden_tendril_animation = 0.4;
+        visuals.animation.warden_heart_animation = 0.2;
+        let layers = entity_layers_ext(&warden, &visuals);
+        assert_eq!(layers.len(), 6, "base + 5 couches émissives");
+        assert!(!layers[0].emissive);
+        assert_eq!(layers[0].vertices.len(), 10 * 24, "10 cubes Warden");
+        let expected = [
+            (
+                "minecraft/textures/entity/warden/warden_bioluminescent_layer.png",
+                1.0f32,
+                5 * 24,
+            ),
+            (
+                "minecraft/textures/entity/warden/warden_pulsating_spots_1.png",
+                0.25,
+                6 * 24,
+            ),
+            (
+                "minecraft/textures/entity/warden/warden_pulsating_spots_2.png",
+                0.0,
+                6 * 24,
+            ),
+            (
+                "minecraft/textures/entity/warden/warden.png",
+                0.4,
+                2 * 24,
+            ),
+            (
+                "minecraft/textures/entity/warden/warden_heart.png",
+                0.2,
+                1 * 24,
+            ),
+        ];
+        for (index, (path, alpha, vertices)) in expected.iter().enumerate() {
+            let layer = &layers[index + 1];
+            assert!(layer.emissive, "couche {index} émissive");
+            assert_eq!(layer.texture_path, *path);
+            assert_eq!(layer.tint, [1.0, 1.0, 1.0, *alpha]);
+            assert_eq!(layer.vertices.len(), *vertices, "parties de {path}");
+            assert_eq!(layer.indices.len(), *vertices / 4 * 6);
+        }
+        // Phase inversée un quart de période plus tard : les deux pulsations
+        // échangent leur intensité.
+        visuals.animation.age_in_ticks = std::f32::consts::PI / 0.045;
+        let swapped = entity_layers_ext(&warden, &visuals);
+        assert!((swapped[2].tint[3] - 0.0).abs() < 1e-5);
+        assert!((swapped[3].tint[3] - 0.25).abs() < 1e-5);
+
+        // Le groupement sépare la base `warden.png` opaque des tentacules
+        // émissifs qui réutilisent la même texture.
+        let (_, _, batches) = entity_layer_batches(&[warden], &[visuals]);
+        let warden_batches: Vec<_> = batches
+            .iter()
+            .filter(|b| b.texture_path == "minecraft/textures/entity/warden/warden.png")
+            .collect();
+        assert_eq!(warden_batches.len(), 2);
+        assert!(warden_batches.iter().any(|b| !b.emissive));
+        assert!(warden_batches.iter().any(|b| b.emissive));
     }
 
 }

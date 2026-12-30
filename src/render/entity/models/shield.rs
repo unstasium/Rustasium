@@ -97,6 +97,7 @@ pub fn base_layers(
                 vertices,
                 indices,
                 item_atlas: false,
+                emissive: false,
             });
         }
     }
@@ -125,6 +126,7 @@ pub fn pattern_layers(
             vertices,
             indices,
             item_atlas: false,
+            emissive: false,
         });
     }
     layers

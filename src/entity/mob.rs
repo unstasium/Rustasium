@@ -3999,8 +3999,10 @@ impl EquippedItems {
 //     rayon 20, toutes les 120 ticks) ; le `getId()` Vanilla n'existe pas,
 //     la phase vaut donc `tickCount % 120` (un seul Warden réel) ;
 //   · les animations (émergence, rugissement, reniflement, sonic boom) sont
-//     **exposées** en ticks (`pose_ticks`, `*_animation`) mais le modèle de
-//     rendu ne consomme que marche/regard (`models/warden.rs`).
+//     exposées en ticks (`pose_ticks`, `*_animation`) et consommées par
+//     `models/warden.rs` (`WardenAnimation` keyframées) ; les cinq couches
+//     émissives (`WardenEmissiveLayer` : bioluminescence, deux pulsations,
+//     tentacules, cœur) sont rendues par le chemin entités (`emissive`).
 
 /// Pose/activité du Warden (`Pose.EMERGING/DIGGING/ROARING/SNIFFING` + sonic).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1426,7 +1426,7 @@ impl Renderer {
                 self.entity_index_buffer.slice(..),
                 wgpu::IndexFormat::Uint32,
             );
-            for batch in &self.entity_layer_batches {
+            for batch in self.entity_layer_batches.iter().filter(|b| !b.emissive) {
                 // Lots vides (entité sans géométrie après filtrage) : aucun draw.
                 if batch.index_count == 0 {
                     continue;
@@ -1441,6 +1441,28 @@ impl Renderer {
                     0,
                     0..1,
                 );
+            }
+            // Couches émissives (`WardenEmissiveLayer`, `entityTranslucentEmissive`) :
+            // par-dessus le modèle de base, sans écriture de profondeur, mélange
+            // alpha et alpha `tint.a` (pulsations, tentacules, cœur).
+            if self.entity_layer_batches.iter().any(|b| b.emissive && b.index_count > 0) {
+                render_pass.set_pipeline(&self.entity_emissive_pipeline);
+                for batch in self.entity_layer_batches.iter().filter(|b| b.emissive) {
+                    if batch.index_count == 0 {
+                        continue;
+                    }
+                    render_pass.set_bind_group(
+                        0,
+                        self.entity_layer_bind_group(&batch.texture_path, batch.item_atlas),
+                        &[],
+                    );
+                    render_pass.draw_indexed(
+                        batch.first_index..batch.first_index + batch.index_count,
+                        0,
+                        0..1,
+                    );
+                }
+                render_pass.set_pipeline(&self.entity_pipeline);
             }
             // Armures enchantées (`HumanoidArmorLayer.renderGlint`) : reflet
             // additif sur les mêmes pixels (profondeur `EQUAL`).
@@ -2288,6 +2310,8 @@ fn entity_layers_fingerprint(
             animation.creeper_swell,
             animation.shulker_peek,
             animation.age_in_ticks,
+            animation.warden_tendril_animation,
+            animation.warden_heart_animation,
         ] {
             mix(&mut h, value.to_bits() as u64);
         }

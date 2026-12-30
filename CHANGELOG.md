@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Rendu entités : couches émissives du Warden (`WardenEmissiveLayer`)
+- **`render/entity/mod.rs`** : `EntityLayer`/`EntityTextureBatch` portent un
+  drapeau `emissive` (clé de lot `(texture, item_atlas, emissive)` : la base
+  `warden.png` opaque et les tentacules émissifs qui réutilisent la même
+  texture restent deux lots distincts). `visit_entity_layers_scratch` émet,
+  pour `ModelKind::Warden`, les cinq couches de `WardenRenderer` dans l'ordre
+  Vanilla : bioluminescence (tête/bras/jambes, alpha 1), pulsations 1 et 2
+  (corps/tête/bras/jambes, `max(0, cos(age_ticks × 0,045 [+ π]) × 0,25)`),
+  tentacules (`warden.png`, alpha `getTendrilAnimation`) et cœur
+  (`warden_heart.png`, alpha `getHeartAnimation`). Sélection des parties par
+  `model::render_posed_parts_indices` (hiérarchie/transformations conservées,
+  seuls les cubes des parties choisies sont émis).
+- **`render/entity/entity_emissive.wgsl`**, **`render/pipelines.rs`**,
+  **`render/mod.rs`**, **`render/passes.rs`** : pipeline et shader émissifs
+  dédiés (`entityTranslucentEmissive` : sans échantillonnage de lightmap,
+  alpha = `texture.a × tint.a`, brouillard multiplicatif, mélange alpha, sans
+  écriture de profondeur ni culling pour les côtes/tentacules plans) ; la
+  passe des entités dessine les lots opaques puis les lots émissifs ;
+  l'empreinte de reconstruction inclut les animations de tentacules/cœur.
+- **`entity/mob.rs`** : commentaire d'écart mis à jour (les animations
+  `WardenAnimation` et les couches émissives sont désormais consommées par le
+  rendu).
+- **Tests** : `couches_emissives_warden_textures_alpha_et_parties` (6 couches,
+  chemins, alphas, comptes de sommets par parties, phase inversée des
+  pulsations, séparation des lots `warden.png` opaque/émissif) ; suites
+  `render::entity::` (431) et `render::models::` (46) vertes.
+
 ### Gameplay commandes : block entity par défaut à la pose (`/setblock`, `/fill`, `/clone`)
 - **`command/commands.rs`** : `BlockInput.place` crée désormais le block
   entity **par défaut** du bloc dès que l'état change
