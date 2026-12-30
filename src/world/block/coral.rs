@@ -23,8 +23,9 @@
 // Écarts documentés :
 //   · le PRNG est le xorshift du moteur (`world.random_tick_rng`) au lieu de
 //     `Level.random` (même convention que les autres blocs) ;
-//   · la destruction par support perdu passe par `edit_world(..., AIR)` sans
-//     déposer le butin (même convention que `sapling`/`amethyst`) ;
+//   · la destruction par support perdu met l'état retiré en file
+//     `World::pending_piston_drops` (équivalent `destroyBlock(pos, true)`),
+//     drainée par l'app pour créer les items au sol ;
 //   · la pose ventrale/plafond d'un corail (fans muraux) utilise
 //     `getNearestLookingDirections` : les directions ordonnées du joueur sont
 //     fournies par l'appelant (`placement_state`).
@@ -303,8 +304,10 @@ pub fn scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     if has_water {
         return dirty;
     }
-    // Support perdu : un corail/éventail au sol ou mural disparaît aussi.
+    // Support perdu : un corail/éventail au sol ou mural disparaît aussi
+    // (`updateOrDestroy` → `destroyBlock(pos, true)`, butin mis en file).
     if !can_survive(world, pos, state) {
+        world.pending_piston_drops.push((pos, state));
         if world.set_state_world_no_update(pos.0, pos.1, pos.2, BLOCK_AIR) {
             dirty.push(crate::world::tick::chunk_key_of(pos));
         }
@@ -328,6 +331,7 @@ pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         return dirty;
     };
     if kind != CoralKind::Block && !can_survive(world, pos, state) {
+        world.pending_piston_drops.push((pos, state));
         edit_world(world, pos, BLOCK_AIR, &mut dirty);
         return dirty;
     }
@@ -427,5 +431,10 @@ mod tests {
         let dirty = neighbor_update(&mut w, pos);
         assert!(!dirty.is_empty());
         assert_eq!(w.get_state_world(8, 300, 8), 0);
+        assert_eq!(
+            w.take_piston_drops(),
+            vec![(pos, state)],
+            "support perdu : butin du corail en file"
+        );
     }
 }

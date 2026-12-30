@@ -202,6 +202,7 @@ pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         return dirty;
     }
     if !can_survive(world, pos, state) {
+        world.pending_piston_drops.push((pos, state));
         edit_world(world, pos, BLOCK_AIR, &mut dirty);
     }
     dirty
@@ -502,12 +503,20 @@ mod tests {
         assert_eq!(world.get_state_world(8, 300, 8), state);
         assert!(can_survive(&world, (8, 300, 8), state));
 
-        // Retrait du support : le hook de voisinage retire le cristal.
+        // Retrait du support : le hook de voisinage retire le cristal et met
+        // son état en file de butin.
         world.set_block_world(8, 299, 8, crate::world::chunk::BLOCK_AIR);
         assert_eq!(
             world.get_block_world(8, 300, 8),
             crate::world::chunk::BLOCK_AIR,
             "cristal retiré avec son support"
+        );
+        assert!(
+            world
+                .take_piston_drops()
+                .iter()
+                .any(|&(p, s)| p == (8, 300, 8) && s == state),
+            "cristal retiré : butin en file"
         );
 
         // Même règle pour un cristal latéral (facing=east, support à l'ouest).
@@ -521,6 +530,13 @@ mod tests {
         assert_eq!(world.get_state_world(8, 300, 8), lateral);
         world.set_block_world(7, 300, 8, crate::world::chunk::BLOCK_AIR);
         assert_eq!(world.get_block_world(8, 300, 8), crate::world::chunk::BLOCK_AIR);
+        assert!(
+            world
+                .take_piston_drops()
+                .iter()
+                .any(|&(p, s)| p == (8, 300, 8) && s == lateral),
+            "cristal latéral retiré : butin en file"
+        );
     }
 
     /// Placement : `facing = face cliquée`, `waterlogged` selon l'eau présente.

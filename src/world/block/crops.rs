@@ -371,6 +371,9 @@ pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     let below_ok =
         crate::minecraft_data::block_name(block_of_state(below)) == "farmland";
     if !below_ok || !sufficient_light(world, pos) {
+        // `updateOrDestroy` → `destroyBlock(pos, true)` : la culture arrachée
+        // laisse son butin (graines + récolte selon l'âge).
+        world.pending_piston_drops.push((pos, state));
         edit_world(world, pos, crate::world::chunk::BLOCK_AIR, &mut dirty);
     }
     dirty
@@ -736,9 +739,17 @@ mod tests {
             property(world.get_state_world(5, 300, 4), "age"),
             Some("0")
         );
-        // Retrait du farmland : le tick de voisinage retire la culture.
+        // Retrait du farmland : le tick de voisinage retire la culture et
+        // met son état en file de butin (`destroyBlock(pos, true)`).
         world.set_block_world(5, 299, 4, BLOCK_STONE);
         assert_eq!(world.get_block_world(5, 300, 4), crate::world::chunk::BLOCK_AIR);
+        assert!(
+            world
+                .take_piston_drops()
+                .iter()
+                .any(|&(p, s)| p == (5, 300, 4) && s == wheat),
+            "butin de la culture en file"
+        );
     }
 
     /// `CropBlock.canSurvive` : lumière brute < 8 sans `canSeeSky` (toit posé

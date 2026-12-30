@@ -750,6 +750,8 @@ pub fn scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         return dirty;
     }
     if is_stalagmite(state) && !can_survive(world, pos, state) {
+        // `PointedDripstoneBlock.tick` : `destroyBlock(pos, true)`.
+        world.pending_piston_drops.push((pos, state));
         edit_world(world, pos, BLOCK_AIR, &mut dirty);
         return dirty;
     }
@@ -1098,10 +1100,18 @@ mod tests {
         world.random_tick_speed = 0;
         world.set_block_world(8, 299, 8, BLOCK_STONE);
         world.set_state_world(8, 300, 8, pointed("up", "tip", false));
+        let stalagmite = world.get_state_world(8, 300, 8);
         world.set_block_world(8, 299, 8, BLOCK_AIR);
         world.tick();
         assert_eq!(world.get_block_world(8, 300, 8), BLOCK_AIR);
         assert_eq!(falling_block_count(), 0);
+        assert!(
+            world
+                .take_piston_drops()
+                .iter()
+                .any(|&(p, s)| p == (8, 300, 8) && s == stalagmite),
+            "stalagmite non supportée : butin en file"
+        );
         // Stalagmite supportée : le tick planifié ne fait rien.
         let mut world = empty_world(14);
         world.set_block_world(8, 299, 8, BLOCK_STONE);

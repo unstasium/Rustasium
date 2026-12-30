@@ -230,6 +230,7 @@ pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         return dirty;
     }
     if !sapling_can_survive(world, pos, state) {
+        world.pending_piston_drops.push((pos, state));
         edit_world(world, pos, BLOCK_AIR, &mut dirty);
     }
     dirty
@@ -245,6 +246,7 @@ pub fn mangrove_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         return dirty;
     }
     if !mangrove_can_survive(world, pos, state) {
+        world.pending_piston_drops.push((pos, state));
         edit_world(world, pos, BLOCK_AIR, &mut dirty);
     }
     dirty
@@ -1357,9 +1359,16 @@ use std::sync::{Arc, Mutex};
             crate::minecraft_data::id_by_name("farmland").unwrap(),
         );
         assert!(sapling_can_survive(&world, (8, 300, 8), oak));
-        // Support pierre : retirée par le hook de voisinage.
+        // Support pierre : retirée par le hook de voisinage, pousse en file.
         world.set_block_world(8, 299, 8, BLOCK_STONE);
         assert_eq!(world.get_block_world(8, 300, 8), BLOCK_AIR);
+        assert!(
+            world
+                .take_piston_drops()
+                .iter()
+                .any(|&(p, s)| p == (8, 300, 8) && s == oak),
+            "pousse retirée : butin en file"
+        );
     }
 
 }

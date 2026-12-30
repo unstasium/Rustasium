@@ -351,6 +351,8 @@ pub fn scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         true
     };
     if !ok {
+        // `destroyBlock(pos, true)` : la tige/fleur sans support laisse son butin.
+        world.pending_piston_drops.push((pos, state));
         edit_world(world, pos, BLOCK_AIR, &mut dirty);
     }
     dirty
@@ -437,6 +439,11 @@ mod tests {
         let dirty = scheduled_tick(&mut w, pos);
         assert!(!dirty.is_empty());
         assert_eq!(w.get_state_world(pos.0, pos.1, pos.2), 0);
+        assert_eq!(
+            w.take_piston_drops(),
+            vec![(pos, flower0)],
+            "fleur sans support : butin en file"
+        );
         // Une fleur posée à côté d'une tige de chorus (sans dessous) survit.
         w.set_state_world_no_update(7, 300, 8, default_state(id("chorus_plant")));
         assert!(flower_can_survive(&w, pos));

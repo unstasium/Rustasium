@@ -18,9 +18,10 @@
 //     et âge ≥ 3 ⇒ moitié haute présente) sinon le bloc devient de l'air
 //     (retrait immédiat, comme `PitcherCropBlock.updateShape`).
 //
-// Écarts documentés : les drops à la destruction (`updateShape` renvoyant AIR
-// ne passe pas par `destroyBlock` dans Vanilla non plus, sauf casse joueur) et
-// l'écrasement par un Ravager (`entityInside`) restent hors de ce module.
+// Écarts documentés : les drops à la destruction par perte de support passent
+// par `World::pending_piston_drops` (équivalent `destroyBlock(pos, true)`),
+// drainés par l'app ; l'écrasement par un Ravager (`entityInside`) est traité
+// par `entity::mob::refresh_inside_blocks` (`crops::ravager_tramples`).
 
 use crate::entity::rand_int;
 use crate::world::block::{
@@ -210,6 +211,7 @@ pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         return dirty;
     }
     if !can_survive(world, pos, state) {
+        world.pending_piston_drops.push((pos, state));
         edit_world(world, pos, BLOCK_AIR, &mut dirty);
     }
     dirty
@@ -338,8 +340,20 @@ mod tests {
         let dirty = neighbor_update(&mut w, pos);
         assert!(!dirty.is_empty());
         assert_eq!(w.get_state_world(pos.0, pos.1, pos.2), 0);
+        let mut drops = w.take_piston_drops();
+        assert!(
+            drops.iter().any(|&(p, s)| p == pos && s == lower),
+            "moitié basse : butin en file"
+        );
         // Moitié haute seule (dessous air) : retirée tôt ou par updateShape.
         let _ = neighbor_update(&mut w, (pos.0, pos.1 + 1, pos.2));
         assert_eq!(w.get_state_world(pos.0, pos.1 + 1, pos.2), 0);
+        drops.extend(w.take_piston_drops());
+        assert!(
+            drops
+                .iter()
+                .any(|&(p, s)| p == (pos.0, pos.1 + 1, pos.2) && s == upper),
+            "moitié haute : butin en file"
+        );
     }
 }
