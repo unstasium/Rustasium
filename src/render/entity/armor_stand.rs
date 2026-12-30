@@ -709,6 +709,7 @@ mod tests {
         use crate::entity::mob::{EquippedItem, EquippedItems};
         use crate::inventory::ItemStack;
         use crate::minecraft_data::{ArmorTrim, ItemMeta};
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
 
         let mut d = data();
         let mut equipment = EquippedItems::default();
