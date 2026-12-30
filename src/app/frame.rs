@@ -5280,8 +5280,13 @@ fn player_preview_equipment(
     equipment.elytra = crate::render::entity::equipment::is_elytra(
         inv.slots[crate::inventory::Inventory::armor_slot(2)],
     );
-    equipment.head_skull = crate::render::entity::equipment::skull_from_stack(
-        inv.slots[crate::inventory::Inventory::armor_slot(3)],
+    let head_slot = crate::inventory::Inventory::armor_slot(3);
+    let head_stack = inv.slots[head_slot];
+    equipment.head_skull =
+        crate::render::entity::equipment::skull_from_stack(head_stack);
+    equipment.head_item = crate::render::entity::equipment::head_item_from_stack_with_meta(
+        head_stack,
+        inv.meta(head_slot),
     );
     equipment
 }

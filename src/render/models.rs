@@ -1201,6 +1201,8 @@ pub fn player_preview_layers(
         if let Some(layer) = player_custom_head_layer(data, kind) {
             layers.push(layer);
         }
+    } else if let Some(item) = equipment.head_item {
+        layers.extend(player_head_item_layers(data, item));
     }
     // `ParrotOnShoulderLayer` (après `ElytraLayer`, comme `PlayerRenderer`).
     layers.extend(player_shoulder_parrot_layers(data));
@@ -1361,6 +1363,8 @@ fn player_extra_layers_impl(
         if let Some(layer) = player_custom_head_layer(data, kind) {
             layers.push(layer);
         }
+    } else if let Some(item) = equipment.head_item {
+        layers.extend(player_head_item_layers(data, item));
     }
     // `ParrotOnShoulderLayer` en monde (3ᵉ personne).
     layers.extend(player_shoulder_parrot_layers(data));
@@ -1523,12 +1527,9 @@ pub fn player_cape_layer(
     }
 }
 
-/// `CustomHeadLayer` du joueur : crâne attaché au pivot `head` du
-/// `PlayerModel` (pose réelle : tête tournée, accroupi).
-pub fn player_custom_head_layer(
-    data: &PlayerRenderData,
-    kind: crate::render::block_entity::SkullType,
-) -> Option<crate::render::entity::EntityLayer> {
+/// Transformation monde du pivot `head` du `PlayerModel` (pose réelle : tête
+/// tournée, accroupi) — partagée par les couches `CustomHeadLayer`.
+fn player_head_transform(data: &PlayerRenderData) -> Option<Mat4> {
     let model = if data.sneaking {
         player_model_crouching()
     } else {
@@ -1537,11 +1538,39 @@ pub fn player_custom_head_layer(
     let head = model.get("head")?;
     let world = player_world_transform(data);
     let base = head.rotation.map(f32::to_radians);
-    let head_transform = head.local_transform_pose(world, player_part_pose(data, "head", base));
-    Some(crate::render::entity::equipment::custom_head_transform_layer(
+    Some(head.local_transform_pose(world, player_part_pose(data, "head", base)))
+}
+
+/// `CustomHeadLayer` du joueur : crâne attaché au pivot `head` du
+/// `PlayerModel` (pose réelle : tête tournée, accroupi). La mâchoire du dragon
+/// et les oreilles du piglin suivent `walkAnimation.position` (`limb_swing`).
+pub fn player_custom_head_layer(
+    data: &PlayerRenderData,
+    kind: crate::render::block_entity::SkullType,
+) -> Option<crate::render::entity::EntityLayer> {
+    let head_transform = player_head_transform(data)?;
+    Some(crate::render::entity::equipment::custom_head_transform_layer_animated(
         head_transform,
         kind,
+        data.limb_swing,
+        false,
     ))
+}
+
+/// `CustomHeadLayer` du joueur pour un objet non-crâne porté sur la tête
+/// (`translateToHead` + `ItemDisplayContext.HEAD`).
+pub fn player_head_item_layers(
+    data: &PlayerRenderData,
+    item: crate::render::entity::equipment::HeldItem,
+) -> Vec<crate::render::entity::EntityLayer> {
+    let Some(head_transform) = player_head_transform(data) else {
+        return Vec::new();
+    };
+    crate::render::entity::equipment::head_item_layers_from_pivot(
+        head_transform,
+        false,
+        item,
+    )
 }
 
 /// Couches d'armure du joueur : port de `HumanoidArmorLayer.render` — même

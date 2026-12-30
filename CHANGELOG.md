@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### Rendu entités : `CustomHeadLayer` complet (têtes dragon/piglin, objets sur la tête)
+- **`render/entity/equipment.rs`** : `CustomHeadLayer` fidèle à Vanilla 1.20.1 :
+  - modèles dédiés `DragonHeadModel` (256×256, 7 boîtes dont la mâchoire) et
+    `PiglinHeadModel` (64×64, 6 boîtes dont les deux oreilles), animés par
+    `walkAnimation.position` (`dragon_jaw_angle` / `piglin_ear_rotations`, qui
+    utilisaient auparavant le modèle humanoïde 8×8×8 générique avec animation
+    nulle) ;
+  - chaîne de transformation exacte (`head` · `S(1.1875,-1.1875,-1.1875)` ·
+    `T(0, 0.0625, 0)` pour villageois/zombie-villageois · `S(-1,-1,1)` ·
+    `yRot=180°`) et pose de tête issue de `layer_part_transform` + état
+    d'animation (au lieu de la pose neutre statique) ;
+  - règles **bébé** (`T(0,0.03125,0)·S(0.7)·T(0,1,0)` avant le pivot, sauf
+    villageois) et garde `supports_head_layer` (les familles sans
+    `CustomHeadLayer` — witch, vex, allay, animaux — n'en reçoivent pas) ;
+  - **objets non-crânes/non-armures** sur l'emplacement tête (citrouille
+    sculptée, bloc via `/item replace`) rendus par `translateToHead` ·
+    `T(0,-0.25,0)·Ry(180°)·S(0.625,-0.625,-0.625)` (· `T(0,0.1875,0)` pour
+    villageois) · `display.head` (`ItemDisplayContext.HEAD`, nouveau contexte
+    dans le résolveur de transforms d'items) · modèle de bloc 3D ou
+    `item/generated` ; nouveau champ `EntityEquipment::head_item` alimenté par
+    `from_stacks*` et l'aperçu joueur (`app/frame.rs`). Écart documenté :
+    bouclier sur la tête via `/item` rendu en icône, pas en `ShieldModel`.
+- **`render/models.rs`** : le joueur 3ᵉ personne et l'aperçu d'inventaire
+  utilisent `player_custom_head_layer` animé par `limb_swing` et
+  `player_head_item_layers` ; pivot de tête factorisé (`player_head_transform`).
+- **Tests** : `tetes_dragon_et_piglin_modeles_et_animation`,
+  `objet_tete_non_crane_rendu_translate_to_head` ; suites
+  `render::entity::` (447) et `render::models::` (48) vertes.
+
+## [Unreleased]
+
 ### Rendu entités : couches Vanilla manquantes (yeux émissifs, habits du stray, blocs des golems, Riptide)
 - **`render/entity/mod.rs`** : couches `PhantomEyesLayer` (`phantom_eyes.png`) et
   `SpiderEyesLayer` (`spider_eyes.png`, araignée et araignée venimeuse), et
@@ -11824,3 +11855,4 @@
 ### Paquets
 - ZIP portable Linux/macOS, `.deb`, Flatpak, AppImage, ZIP Windows, DMG macOS.
 - CI GitHub Actions : build multi-plateformes et release sur tag `v*`.
+

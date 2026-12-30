@@ -621,6 +621,30 @@ pub fn skull_from_stack(stack: ItemStack) -> Option<SkullType> {
     })
 }
 
+/// `CustomHeadLayer` : objet non-armure et non-crâne porté sur la tête.
+///
+/// Vanilla rend tout item de l'emplacement `HEAD` qui n'est ni un
+/// `ArmorItem` d'armure ni un `AbstractSkullBlock` via
+/// `ItemInHandRenderer.renderItem(..., ItemDisplayContext.HEAD, ...)`.
+pub fn head_item_from_stack(stack: ItemStack) -> Option<HeldItem> {
+    if stack.is_empty() || armor_piece_from_stack(stack).is_some() || skull_from_stack(stack).is_some() {
+        return None;
+    }
+    Some(HeldItem::from_stack(stack))
+}
+
+/// Variante de [`head_item_from_stack`] conservant les métadonnées d'item
+/// (reflet enchanté, teinte cuir…).
+pub fn head_item_from_stack_with_meta(
+    stack: ItemStack,
+    meta: Option<&ItemMeta>,
+) -> Option<HeldItem> {
+    if stack.is_empty() || armor_piece_from_stack(stack).is_some() || skull_from_stack(stack).is_some() {
+        return None;
+    }
+    Some(HeldItem::from_stack_with_meta(stack, meta))
+}
+
 /// Équipement complet d'une entité (tous les champs ont un `Default`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct EntityEquipment {
@@ -637,6 +661,10 @@ pub struct EntityEquipment {
     /// `CustomHeadLayer` : tête/tête de joueur/crâne porté sur la tête.
     /// `None` pour un casque d'armure classique.
     pub head_skull: Option<SkullType>,
+    /// `CustomHeadLayer` : tout autre objet porté sur la tête (citrouille,
+    /// bloc, item) rendu par `ItemRenderer` au contexte `HEAD` puis
+    /// `translateToHead`.
+    pub head_item: Option<HeldItem>,
 }
 
 impl EntityEquipment {
@@ -686,6 +714,7 @@ impl EntityEquipment {
         let mut equipment = Self::default();
         equipment.elytra = armor[2].is_some_and(is_elytra);
         equipment.head_skull = armor[3].and_then(skull_from_stack);
+        equipment.head_item = armor[3].and_then(head_item_from_stack);
         for (stack, slot) in armor.into_iter().zip(ARMOR_SLOTS) {
             let Some(piece) = stack.and_then(armor_piece_from_stack) else {
                 continue;
@@ -718,6 +747,9 @@ impl EntityEquipment {
         let mut equipment = Self::default();
         equipment.elytra = armor[2].0.is_some_and(is_elytra);
         equipment.head_skull = armor[3].0.and_then(skull_from_stack);
+        equipment.head_item = armor[3]
+            .0
+            .and_then(|stack| head_item_from_stack_with_meta(stack, armor[3].1));
         for ((stack, meta), slot) in armor.into_iter().zip(ARMOR_SLOTS) {
             let Some(piece) = stack.and_then(|s| ArmorPiece::from_stack_with_meta(s, meta)) else {
                 continue;
@@ -827,6 +859,34 @@ pub fn supports_armor(kind: ModelKind) -> bool {
     )
 }
 
+/// Familles dont le renderer Vanilla ajoute `CustomHeadLayer` :
+/// `HumanoidMobRenderer` (zombies, squelettes, piglins…), `IllagerRenderer`
+/// (illusionniste, évocateur, vindicateur, pillage), `VillagerRenderer`,
+/// `WanderingTraderRenderer` et `ArmorStandRenderer` (chemin dédié).
+/// `WitchRenderer`, `VexRenderer` et `AllayRenderer` n'ajoutent pas cette
+/// couche.
+pub fn supports_head_layer(kind: ModelKind) -> bool {
+    matches!(
+        kind,
+        ModelKind::Zombie
+            | ModelKind::Husk
+            | ModelKind::Drowned
+            | ModelKind::Skeleton
+            | ModelKind::Stray
+            | ModelKind::WitherSkeleton
+            | ModelKind::ZombieVillager
+            | ModelKind::Villager
+            | ModelKind::WanderingTrader
+            | ModelKind::Piglin
+            | ModelKind::PiglinBrute
+            | ModelKind::ZombifiedPiglin
+            | ModelKind::Illusioner
+            | ModelKind::Evoker
+            | ModelKind::Vindicator
+            | ModelKind::Pillager
+    )
+}
+
 /// Partie du modèle par nom, récursivement.
 pub fn find_part<'a>(model: &'a ModelPart, name: &str) -> Option<&'a ModelPart> {
     if let Some(part) = model.get(name) {
@@ -906,6 +966,14 @@ impl ItemDisplayTransform {
         rotation: [0.0; 3],
         translation: [0.0, 2.0 / 16.0, 0.0],
         scale: [0.5; 3],
+    };
+
+    /// `item/generated` → `display.head` (`rotation [0,180,0]`,
+    /// translation `[0,13,7]` en 1/16) : contexte `ItemDisplayContext.HEAD`.
+    pub const GENERATED_HEAD: Self = Self {
+        rotation: [0.0, 180.0, 0.0],
+        translation: [0.0, 13.0 / 16.0, 7.0 / 16.0],
+        scale: [1.0; 3],
     };
 
     /// Matrice `ItemTransform.apply(leftHand)` : `T · Rxyz · S` ; pour la main
@@ -1106,6 +1174,7 @@ fn display_context_id(context: &str) -> u8 {
         "firstperson" => 1,
         "fixed" => 2,
         "ground" => 3,
+        "head" => 4,
         _ => 255,
     }
 }
@@ -1187,6 +1256,7 @@ fn load_item_model_display_transform(
         "firstperson" => ("firstperson_righthand", "firstperson_lefthand"),
         "fixed" => ("fixed", "fixed"),
         "ground" => ("ground", "ground"),
+        "head" => ("head", "head"),
         _ => return None,
     };
     let mut current = model.to_string();
@@ -1377,49 +1447,173 @@ pub fn skull_tex_size(kind: SkullType) -> [u32; 2] {
     }
 }
 
-/// `CustomHeadLayer.render` : crâne/tête porté sur la tête.
-///
-/// Chaîne Vanilla : `head.translateAndRotate` ·
-/// `scale(1.1875, −1.1875, −1.1875)` · `T(−0.5, 0, −0.5)` ·
-/// `SkullBlockRenderer.renderSkull(null, 180°, bob=0)` =
-/// `T(0.5,0,0.5)` · `scale(−1,−1,1)` · `head.yRot = 180°`, ce qui se simplifie
-/// en `scale(−1.1875, 1.1875, −1.1875)` autour du pivot de la tête.
-///
-/// Le dragon et le piglin utilisent leurs modèles dédiés Vanilla (rendus par le
-/// chemin block entity) : la couche d'entité reprend le modèle humanoïde
-/// 8×8×8 documenté (`SkullModel`), qui est aussi celui du joueur.
+/// `CustomHeadLayer.render` : crâne/tête porté sur la tête (état d'animation
+/// par défaut, sans rotation de tête propre).
 pub fn custom_head_layer(data: &EntityRenderData, kind: SkullType) -> Option<EntityLayer> {
     let head = part_world_transform(data, "head")?;
     Some(custom_head_transform_layer(head, kind))
 }
 
-/// [`custom_head_layer`] depuis la transformation monde du pivot `head`
-/// (partagé avec le `PlayerModel`).
-pub fn custom_head_transform_layer(head: Mat4, kind: SkullType) -> EntityLayer {
-    let transform = head * Matrix4::from_nonuniform_scale(-1.1875, 1.1875, -1.1875);
-    let tex_size = skull_tex_size(kind);
-    let mut model = ModelPart::new([0.0, 0.0, 0.0])
-        .add_box([0, 0], [-4.0, -8.0, -4.0], [8.0, 8.0, 8.0]);
-    if kind == SkullType::Player {
-        // `createHumanoidHeadLayer` : chapeau gonflé de 0.25, texOffs(32,0).
-        model = model.add_box_inflated(
-            [32, 0],
-            [-4.0, -8.0, -4.0],
-            [8.0, 8.0, 8.0],
-            0.25,
-        );
+/// Variante animée de [`custom_head_layer`] : utilise la pose réelle de la
+/// tête (`layer_part_transform` + `EntityAnimationState`) et les règles bébé
+/// de `CustomHeadLayer` (`isBaby() && !(entity instanceof Villager)` :
+/// `translate(0, 0.03125, 0); scale(0.7); translate(0, 1, 0)`).
+pub fn custom_head_layer_with_animation(
+    data: &EntityRenderData,
+    animation: &super::EntityAnimationState,
+    kind: SkullType,
+) -> Option<EntityLayer> {
+    if !supports_head_layer(data.model) {
+        return None;
     }
-    // `SkullModel.setupAnim` : `head.yRot = 180°` (le cube est symétrique, la
-    // rotation est conservée pour rester fidèle au graphe Vanilla).
-    let sleep = |_: &str, _base: [f32; 3]| model::PartPose {
-        rotation: [0.0, std::f32::consts::PI, 0.0],
-        offset: [0.0; 3],
-        scale: [1.0; 3],
-        pre_scale: [1.0; 3],
-        pre_offset: [0.0; 3],
-        visible: true,
+    let head = custom_head_pivot(data, animation)?;
+    Some(custom_head_transform_layer_animated(
+        head,
+        kind,
+        data.limb_swing,
+        is_villager_head(data.model),
+    ))
+}
+
+fn is_villager_head(model: ModelKind) -> bool {
+    matches!(model, ModelKind::Villager | ModelKind::ZombieVillager)
+}
+
+/// Transformation monde du pivot `head` pour `CustomHeadLayer` (bébé
+/// appliqué avant le pivot, comme Vanilla).
+pub(crate) fn custom_head_pivot(
+    data: &EntityRenderData,
+    animation: &super::EntityAnimationState,
+) -> Option<Mat4> {
+    let mut base = layer_world_transform(data, animation, false);
+    let baby = animation.is_baby || (data.scale - 0.5).abs() < 1e-6;
+    if baby && data.model != ModelKind::Villager {
+        base = base
+            * Matrix4::from_translation(cgmath::vec3(0.0, 0.03125, 0.0))
+            * Matrix4::from_scale(0.7)
+            * Matrix4::from_translation(cgmath::vec3(0.0, 1.0, 0.0));
+    }
+    layer_part_transform(base, data, animation, "head")
+}
+
+/// [`custom_head_transform_layer`] avec animation de modèle (`walkAnimation`
+/// pour la mâchoire du dragon / les oreilles du piglin) et décalage
+/// villageois (`translate(0, 0.0625, 0)` avant `renderSkull`).
+pub fn custom_head_transform_layer_animated(
+    head: Mat4,
+    kind: SkullType,
+    limb_swing: f32,
+    villager: bool,
+) -> EntityLayer {
+    // Chaîne Java exacte : `head.translateAndRotate` ·
+    // `scale(1.1875, -1.1875, -1.1875)` · [villageois `T(0,0.0625,0)`] ·
+    // `T(-0.5,0,-0.5)` · `renderSkull` (`T(0.5,0,0.5)` · `S(-1,-1,1)` ·
+    // `setupAnim(animation=walkAnimation.position, yRot=180°, xRot=0)`).
+    let mut transform = head
+        * Matrix4::from_nonuniform_scale(1.1875, -1.1875, -1.1875);
+    if villager {
+        transform = transform * Matrix4::from_translation(cgmath::vec3(0.0, 0.0625, 0.0));
+    }
+    transform = transform * Matrix4::from_nonuniform_scale(-1.0, -1.0, 1.0);
+
+    let (vertices, indices) = match kind {
+        SkullType::Dragon => {
+            // `DragonHeadModel.createHeadLayer` (256×256) : tête + mâchoire,
+            // `renderToBuffer` : `T(0, -0.374375, 0) · S(0.75)`.
+            let model = ModelPart::new([0.0, 0.0, 0.0]).child(
+                "head",
+                ModelPart::new([0.0, 0.0, 0.0])
+                    .add_box([176, 44], [-6.0, -1.0, -24.0], [12.0, 5.0, 16.0])
+                    .add_box([112, 30], [-8.0, -8.0, -10.0], [16.0, 16.0, 16.0])
+                    .add_box_mirrored([0, 0], [-5.0, -12.0, -4.0], [2.0, 4.0, 6.0])
+                    .add_box([112, 0], [-5.0, -3.0, -22.0], [2.0, 2.0, 4.0])
+                    .add_box([0, 0], [3.0, -12.0, -4.0], [2.0, 4.0, 6.0])
+                    .add_box([112, 0], [3.0, -3.0, -22.0], [2.0, 2.0, 4.0])
+                    .child(
+                        "jaw",
+                        ModelPart::new([0.0, 4.0, -8.0]).add_box(
+                            [176, 65],
+                            [-6.0, 0.0, -16.0],
+                            [12.0, 4.0, 16.0],
+                        ),
+                    ),
+            );
+            let m = transform
+                * Matrix4::from_translation(cgmath::vec3(0.0, -0.374375, 0.0))
+                * Matrix4::from_nonuniform_scale(0.75, 0.75, 0.75);
+            let jaw_angle =
+                crate::world::block_entity::skull::dragon_jaw_angle(limb_swing);
+            let pose = |name: &str, _base: [f32; 3]| -> model::PartPose {
+                let rotation = match name {
+                    "head" => [0.0, std::f32::consts::PI, 0.0],
+                    "jaw" => [jaw_angle, 0.0, 0.0],
+                    _ => [0.0; 3],
+                };
+                model::PartPose {
+                    rotation,
+                    ..model::PartPose::IDENTITY
+                }
+            };
+            model::model_vertices_ext(&model, [256, 256], m, &pose)
+        }
+        SkullType::Piglin => {
+            // `PiglinHeadModel.createHeadModel` (64×64) : `PiglinModel.addHead`
+            // + oreilles (`piglin_ear_rotations`).
+            let (left_rot, right_rot) =
+                crate::world::block_entity::skull::piglin_ear_rotations(limb_swing);
+            let model = ModelPart::new([0.0, 0.0, 0.0]).child(
+                "head",
+                ModelPart::new([0.0, 0.0, 0.0])
+                    .add_box([0, 0], [-5.0, -8.0, -4.0], [10.0, 8.0, 8.0])
+                    .add_box([31, 1], [-2.0, -4.0, -5.0], [4.0, 4.0, 1.0])
+                    .add_box([2, 4], [2.0, -2.0, -5.0], [1.0, 2.0, 1.0])
+                    .add_box([2, 0], [-3.0, -2.0, -5.0], [1.0, 2.0, 1.0])
+                    .child(
+                        "left_ear",
+                        ModelPart::new([4.5, -6.0, 0.0])
+                            .add_box([51, 6], [0.0, 0.0, -2.0], [1.0, 5.0, 4.0]),
+                    )
+                    .child(
+                        "right_ear",
+                        ModelPart::new([-4.5, -6.0, 0.0])
+                            .add_box([39, 6], [-1.0, 0.0, -2.0], [1.0, 5.0, 4.0]),
+                    ),
+            );
+            let pose = |name: &str, _base: [f32; 3]| -> model::PartPose {
+                let rotation = match name {
+                    "head" => [0.0, std::f32::consts::PI, 0.0],
+                    "left_ear" => [0.0, 0.0, left_rot],
+                    "right_ear" => [0.0, 0.0, right_rot],
+                    _ => [0.0; 3],
+                };
+                model::PartPose {
+                    rotation,
+                    ..model::PartPose::IDENTITY
+                }
+            };
+            model::model_vertices_ext(&model, [64, 64], transform, &pose)
+        }
+        _ => {
+            let mut model = ModelPart::new([0.0, 0.0, 0.0])
+                .add_box([0, 0], [-4.0, -8.0, -4.0], [8.0, 8.0, 8.0]);
+            if kind == SkullType::Player {
+                // `createHumanoidHeadLayer` : chapeau gonflé de 0.25.
+                model = model.add_box_inflated(
+                    [32, 0],
+                    [-4.0, -8.0, -4.0],
+                    [8.0, 8.0, 8.0],
+                    0.25,
+                );
+            }
+            let pose = |_: &str, _base: [f32; 3]| -> model::PartPose {
+                model::PartPose {
+                    rotation: [0.0, std::f32::consts::PI, 0.0],
+                    ..model::PartPose::IDENTITY
+                }
+            };
+            model::model_vertices_ext(&model, skull_tex_size(kind), transform, &pose)
+        }
     };
-    let (vertices, indices) = model::model_vertices_ext(&model, tex_size, transform, &sleep);
     EntityLayer {
         texture_path: skull_texture_path(kind).to_string(),
         tint: [1.0; 4],
@@ -1428,6 +1622,70 @@ pub fn custom_head_transform_layer(head: Mat4, kind: SkullType) -> EntityLayer {
         item_atlas: false,
         emissive: false,
     }
+}
+
+/// Ancienne API (état neutre) : voir [`custom_head_transform_layer_animated`].
+pub fn custom_head_transform_layer(head: Mat4, kind: SkullType) -> EntityLayer {
+    custom_head_transform_layer_animated(head, kind, 0.0, false)
+}
+
+/// `ItemDisplayContext.HEAD` : `display.head` du modèle d'item, repli
+/// `GENERATED_HEAD` (comme `item/generated`) si les assets manquent.
+pub fn item_head_transform(item_id: u16) -> ItemDisplayTransform {
+    crate::minecraft_data::item_name_by_id(item_id as u32)
+        .and_then(|name| {
+            item_model_display_transform(&format!("item/{name}"), "head", false)
+        })
+        .or_else(|| item_model_display_transform("item/generated", "head", false))
+        .unwrap_or(ItemDisplayTransform::GENERATED_HEAD)
+}
+
+/// `CustomHeadLayer` : objet non-crâne/non-armure porté sur la tête
+/// (`translateToHead` + `ItemInHandRenderer.renderItem(..., HEAD, ...)`).
+///
+/// Écart documenté : un bouclier posé sur la tête par `/item` est rendu par
+/// l'icône `item/generated` (pas de `ShieldModel` en contexte `HEAD`, cas
+/// hors survie Vanilla).
+pub fn head_item_layers_from_pivot(
+    head: Mat4,
+    villager: bool,
+    item: HeldItem,
+) -> Vec<EntityLayer> {
+    if item.is_empty() {
+        return Vec::new();
+    }
+    let mut transform = head
+        * Matrix4::from_translation(cgmath::vec3(0.0, -0.25, 0.0))
+        * Matrix4::from_angle_y(cgmath::Rad(std::f32::consts::PI))
+        * Matrix4::from_nonuniform_scale(0.625, -0.625, -0.625);
+    if villager {
+        transform = transform * Matrix4::from_translation(cgmath::vec3(0.0, 0.1875, 0.0));
+    }
+    transform = transform * item_head_transform(item.item_id).matrix(false);
+    if let Some(block_id) = crate::minecraft_data::item_block_item_of(item.item_id) {
+        if let Some(layers) = block_item_layers(block_id, transform, [0.0, 15.0]) {
+            return layers;
+        }
+    }
+    let Some((key, tint)) = item.icon() else {
+        return Vec::new();
+    };
+    vec![generated_item_layer(transform, key, tint)]
+}
+
+/// Couche `CustomHeadLayer` d'un objet porté sur la tête d'une entité.
+pub fn head_item_layer_with_animation(
+    data: &EntityRenderData,
+    animation: &super::EntityAnimationState,
+    item: HeldItem,
+) -> Vec<EntityLayer> {
+    if !supports_head_layer(data.model) {
+        return Vec::new();
+    }
+    let Some(head) = custom_head_pivot(data, animation) else {
+        return Vec::new();
+    };
+    head_item_layers_from_pivot(head, is_villager_head(data.model), item)
 }
 
 /// Couches d'armure rendues (une par pièce), sommets monde.
@@ -1992,9 +2250,13 @@ pub fn equipment_layers_with_animation(
             false,
         ));
     }
-    if let Some(kind) = equipment.head_skull {
-        if let Some(layer) = custom_head_layer(data, kind) {
-            layers.push(layer);
+    if supports_head_layer(data.model) {
+        if let Some(kind) = equipment.head_skull {
+            if let Some(layer) = custom_head_layer_with_animation(data, animation, kind) {
+                layers.push(layer);
+            }
+        } else if let Some(item) = equipment.head_item {
+            layers.extend(head_item_layer_with_animation(data, animation, item));
         }
     }
     for (hand, item) in equipment.held_items() {
@@ -2345,7 +2607,9 @@ mod tests {
         assert_eq!(eq.off_hand.item_id, 9999);
         assert!(eq.off_hand.icon_key().is_some(), "repli d'atlas");
         let layers = equipment_layers(&data(ModelKind::Zombie), &eq);
-        assert_eq!(layers.len(), 2, "deux objets tenus, aucune armure");
+        // Le bloc de pierre de l'emplacement tête est rendu par
+        // `CustomHeadLayer` (contexte HEAD), en plus des deux mains.
+        assert_eq!(layers.len(), 3, "deux objets tenus + bloc sur la tête");
         assert!(layers.iter().all(|layer| layer.item_atlas));
         assert!(equipment_layers(&data(ModelKind::Cow), &eq).is_empty());
     }
@@ -2969,5 +3233,86 @@ mod tests {
         );
         assert!(best_new_hand < best_old_hand);
         assert!(best_new_disp < best_old_disp);
+    }
+
+    /// `CustomHeadLayer` : têtes dragon/piglin avec leurs modèles dédiés
+    /// (`DragonHeadModel` 256×256, `PiglinHeadModel` 64×64) et animation
+    /// (`walkAnimation.position` : mâchoire / oreilles).
+    #[test]
+    fn tetes_dragon_et_piglin_modeles_et_animation() {
+        let mut d = data(ModelKind::Zombie);
+        let state = crate::render::entity::EntityAnimationState::default();
+        let dragon = custom_head_layer_with_animation(&d, &state, SkullType::Dragon).unwrap();
+        assert_eq!(
+            dragon.texture_path,
+            "minecraft/textures/entity/enderdragon/dragon.png"
+        );
+        assert_eq!(dragon.vertices.len(), 7 * 24, "7 boîtes (dont mâchoire)");
+        assert_eq!(dragon.indices.len(), 7 * 36);
+        let piglin = custom_head_layer_with_animation(&d, &state, SkullType::Piglin).unwrap();
+        assert_eq!(
+            piglin.texture_path,
+            "minecraft/textures/entity/piglin/piglin.png"
+        );
+        assert_eq!(piglin.vertices.len(), 6 * 24, "6 boîtes (dont 2 oreilles)");
+        // Animation non nulle : la mâchoire / les oreilles bougent.
+        d.limb_swing = 2.5;
+        let dragon_a = custom_head_layer_with_animation(&d, &state, SkullType::Dragon).unwrap();
+        let piglin_a = custom_head_layer_with_animation(&d, &state, SkullType::Piglin).unwrap();
+        assert_ne!(dragon.vertices, dragon_a.vertices);
+        assert_ne!(piglin.vertices, piglin_a.vertices);
+        // Le crâne squelette reste le modèle humanoïde 8×8×8 (1 boîte).
+        let skeleton = custom_head_layer_with_animation(&d, &state, SkullType::Skeleton).unwrap();
+        assert_eq!(skeleton.vertices.len(), 24);
+    }
+
+    /// `CustomHeadLayer` : un objet non-crâne/non-armure posé sur la tête
+    /// (citrouille sculptée) est rendu au contexte `HEAD` sur le pivot `head`.
+    #[test]
+    fn objet_tete_non_crane_rendu_translate_to_head() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let pumpkin = crate::minecraft_data::id_by_name("carved_pumpkin").unwrap();
+        let stack = ItemStack::new(pumpkin, 1);
+        let eq = EntityEquipment::from_stacks([None, None, None, Some(stack)], [None, None]);
+        assert_eq!(eq.head_skull, None);
+        assert!(eq.head_item.is_some());
+        let layers = equipment_layers(&data(ModelKind::Zombie), &eq);
+        assert!(!layers.is_empty());
+        assert!(layers.iter().any(|l| l.item_atlas), "modèle d'item/bloc");
+        // Au-dessus du torse (pivot tête).
+        let max_y: f32 = layers
+            .iter()
+            .flat_map(|l| l.vertices.iter())
+            .map(|v| v.position[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_y > 1.0, "objet sur la tête : max_y={max_y}");
+        // Un bébé applique `T(0,0.03125,0)·S(0.7)·T(0,1,0)` avant le pivot.
+        let baby = EntityRenderData {
+            scale: 0.5,
+            ..data(ModelKind::Zombie)
+        };
+        let baby_layers = equipment_layers(&baby, &eq);
+        assert!(!baby_layers.is_empty());
+        assert_ne!(layers, baby_layers);
+        // Un crâne n'est jamais rendu par `head_item`, une armure non plus.
+        let skull = ItemStack::new(
+            crate::minecraft_data::id_by_name("zombie_head").unwrap(),
+            1,
+        );
+        let eq_skull =
+            EntityEquipment::from_stacks([None, None, None, Some(skull)], [None, None]);
+        assert_eq!(eq_skull.head_skull, Some(SkullType::Zombie));
+        assert!(eq_skull.head_item.is_none());
+        let diamond = ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("diamond_helmet").unwrap() as u16,
+            1,
+        );
+        let eq_helm =
+            EntityEquipment::from_stacks([None, None, None, Some(diamond)], [None, None]);
+        assert!(eq_helm.helmet.is_some());
+        assert!(eq_helm.head_item.is_none());
+        let _ = item_head_transform(
+            crate::minecraft_data::item_id_by_name("diamond").unwrap() as u16,
+        );
     }
 }
