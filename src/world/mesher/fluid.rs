@@ -478,9 +478,18 @@ fn is_solid_render(state: u16) -> bool {
     state_can_occlude(state) && state_shape_is_full_block(state)
 }
 
-/// `BlockState.canOcclude()` approché par `!transparent` de `blocks.json`
-/// (Prismarine n'expose pas le drapeau `canOcclude`).
-fn state_can_occlude(state: u16) -> bool {
+/// Drapeaux d'état précalculés pour l'occlusion des fluides (un octet par
+/// état, construit une seule fois) : les prédicats ne dépendent que de l'état
+/// et rejouer `block_name` + `matches!` + les boîtes à chaque face de fluide
+/// coûtait cher.
+const FLAG_CAN_OCCLUDE: u8 = 1;
+const FLAG_SHAPE_FULL: u8 = 2;
+const FLAG_WATER_OVERLAY: u8 = 4;
+const FLAG_LEGACY_SOLID: u8 = 8;
+
+static FLUID_STATE_FLAGS: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+
+fn state_can_occlude_raw(state: u16) -> bool {
     let block = block_of_state(state);
     if crate::minecraft_data::block_count() != 0 {
         crate::minecraft_data::block_by_id(block)
@@ -491,8 +500,7 @@ fn state_can_occlude(state: u16) -> bool {
     }
 }
 
-/// Vrai si la forme (boîtes de collision de l'état) couvre le cube entier.
-fn state_shape_is_full_block(state: u16) -> bool {
+fn state_shape_is_full_block_raw(state: u16) -> bool {
     let boxes = state_shape(state);
     boxes.iter().any(|b| {
         b[0] <= SHAPE_EPS
@@ -502,6 +510,141 @@ fn state_shape_is_full_block(state: u16) -> bool {
             && b[4] >= 1.0 - SHAPE_EPS
             && b[5] >= 1.0 - SHAPE_EPS
     })
+}
+
+fn neighbor_uses_water_overlay_raw(state: u16) -> bool {
+    let block = block_of_state(state);
+    let name = crate::minecraft_data::block_name(block);
+    if name.ends_with("_leaves") {
+        return true;
+    }
+    matches!(
+        name,
+        "glass"
+            | "tinted_glass"
+            | "ice"
+            | "frosted_ice"
+            | "blue_ice"
+            | "slime_block"
+            | "honey_block"
+    ) || name.ends_with("_stained_glass")
+}
+
+fn is_legacy_solid_raw(state: u16) -> bool {
+    let name = crate::minecraft_data::block_name(block_of_state(state));
+    if matches!(
+        name,
+        "ladder"
+            | "snow"
+            | "end_rod"
+            | "chorus_plant"
+            | "chorus_flower"
+            | "azalea"
+            | "flowering_azalea"
+            | "big_dripleaf"
+    ) {
+        return false;
+    }
+    if matches!(
+        name,
+        "cobweb"
+            | "moving_piston"
+            | "cake"
+            | "chain"
+            | "bell"
+            | "lantern"
+            | "soul_lantern"
+            | "lightning_rod"
+            | "pointed_dripstone"
+            | "sculk_vein"
+            | "amethyst_cluster"
+            | "small_amethyst_bud"
+            | "medium_amethyst_bud"
+            | "large_amethyst_bud"
+    ) || name.ends_with("_sign")
+        || name.ends_with("_banner")
+        || name.ends_with("_pressure_plate")
+        || name.ends_with("_fence")
+        || name.ends_with("_fence_gate")
+        || name.ends_with("_wall")
+        || name.ends_with("_shulker_box")
+    {
+        return true;
+    }
+    let boxes = state_shape(state);
+    if boxes.is_empty() {
+        return false;
+    }
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for b in boxes {
+        for a in 0..3 {
+            min[a] = min[a].min(b[a]);
+            max[a] = max[a].max(b[3 + a]);
+        }
+    }
+    let size = ((max[0] - min[0]) as f64
+        + (max[1] - min[1]) as f64
+        + (max[2] - min[2]) as f64)
+        / 3.0;
+    size >= 0.7291666666666666 || (max[1] - min[1]) as f64 >= 1.0
+}
+
+/// Table dense des drapeaux d'état si le registre de blocs et les données
+/// Prismarine sont installés ; `None` avant chargement (tests purs).
+#[inline]
+fn fluid_state_flags(state: u16) -> Option<u8> {
+    if let Some(table) = FLUID_STATE_FLAGS.get() {
+        return table.get(state as usize).copied();
+    }
+    let count = crate::world::block::state_count();
+    if count == 0
+        || !crate::world::block::is_installed()
+        || crate::minecraft_data::block_count() == 0
+    {
+        return None;
+    }
+    let table = FLUID_STATE_FLAGS.get_or_init(|| {
+        (0..count)
+            .map(|s| {
+                let s = s as u16;
+                let mut flags = 0u8;
+                if state_can_occlude_raw(s) {
+                    flags |= FLAG_CAN_OCCLUDE;
+                }
+                if state_shape_is_full_block_raw(s) {
+                    flags |= FLAG_SHAPE_FULL;
+                }
+                if neighbor_uses_water_overlay_raw(s) {
+                    flags |= FLAG_WATER_OVERLAY;
+                }
+                if is_legacy_solid_raw(s) {
+                    flags |= FLAG_LEGACY_SOLID;
+                }
+                flags
+            })
+            .collect()
+    });
+    table.get(state as usize).copied()
+}
+
+/// `BlockState.canOcclude()` approché par `!transparent` de `blocks.json`
+/// (Prismarine n'expose pas le drapeau `canOcclude`).
+#[inline]
+fn state_can_occlude(state: u16) -> bool {
+    match fluid_state_flags(state) {
+        Some(flags) => flags & FLAG_CAN_OCCLUDE != 0,
+        None => state_can_occlude_raw(state),
+    }
+}
+
+/// Vrai si la forme (boîtes de collision de l'état) couvre le cube entier.
+#[inline]
+fn state_shape_is_full_block(state: u16) -> bool {
+    match fluid_state_flags(state) {
+        Some(flags) => flags & FLAG_SHAPE_FULL != 0,
+        None => state_shape_is_full_block_raw(state),
+    }
 }
 
 /// Forme d'occlusion approchée par les boîtes de collision par état
@@ -592,9 +735,13 @@ fn block_occudes(fluid_h: f32, neighbor_boxes: &[[f32; 6]], direction: Face) -> 
         }
     }
 
-    let mut boxes: Vec<[f32; 6]> = Vec::with_capacity(neighbor_boxes.len());
+    // Formes de collision Vanilla : au plus 15 boîtes (pc 1.20), donc tout
+    // tient sur la pile sans allocation dans le cas courant ; repli tas
+    // au-delà de 16.
+    const STACK_BOXES: usize = 16;
     let mut shape_min = f32::INFINITY;
     let mut shape_max = f32::NEG_INFINITY;
+    let mut valid = 0usize;
     for b in neighbor_boxes {
         let clipped = [
             b[0].clamp(0.0, 1.0),
@@ -612,9 +759,9 @@ fn block_occudes(fluid_h: f32, neighbor_boxes: &[[f32; 6]], direction: Face) -> 
         }
         shape_min = shape_min.min(clipped[axis]);
         shape_max = shape_max.max(clipped[3 + axis]);
-        boxes.push(clipped);
+        valid += 1;
     }
-    if boxes.is_empty() {
+    if valid == 0 {
         return false;
     }
 
@@ -647,32 +794,83 @@ fn block_occudes(fluid_h: f32, neighbor_boxes: &[[f32; 6]], direction: Face) -> 
         v1,
     };
 
+    let zero = ShapeRect {
+        u0: 0.0,
+        v0: 0.0,
+        u1: 0.0,
+        v1: 0.0,
+    };
+    let mut rect_buf = [zero; STACK_BOXES];
+    let mut rect_count = 0usize;
+    let mut heap_rects: Option<Vec<ShapeRect>> = if neighbor_boxes.len() > STACK_BOXES {
+        Some(Vec::with_capacity(neighbor_boxes.len()))
+    } else {
+        None
+    };
+
     // Boîtes du voisin qui occupent la tranche au contact :
     // positive → première tranche (min ≈ 0) ; négative → dernière (max ≈ 1).
-    let mut rects: Vec<ShapeRect> = Vec::with_capacity(boxes.len());
-    for b in &boxes {
+    for b in neighbor_boxes {
+        let clipped = [
+            b[0].clamp(0.0, 1.0),
+            b[1].clamp(0.0, 1.0),
+            b[2].clamp(0.0, 1.0),
+            b[3].clamp(0.0, 1.0),
+            b[4].clamp(0.0, 1.0),
+            b[5].clamp(0.0, 1.0),
+        ];
+        if clipped[3] - clipped[0] < 1.0e-7
+            || clipped[4] - clipped[1] < 1.0e-7
+            || clipped[5] - clipped[2] < 1.0e-7
+        {
+            continue;
+        }
         let touches = if positive {
-            b[axis] <= SHAPE_EPS
+            clipped[axis] <= SHAPE_EPS
         } else {
-            b[3 + axis] >= 1.0 - SHAPE_EPS
+            clipped[3 + axis] >= 1.0 - SHAPE_EPS
         };
         if !touches {
             continue;
         }
-        rects.push(ShapeRect {
-            u0: b[u_axis],
-            v0: b[v_axis],
-            u1: b[3 + u_axis],
-            v1: b[3 + v_axis],
-        });
+        let rect = ShapeRect {
+            u0: clipped[u_axis],
+            v0: clipped[v_axis],
+            u1: clipped[3 + u_axis],
+            v1: clipped[3 + v_axis],
+        };
+        if let Some(vec) = heap_rects.as_mut() {
+            vec.push(rect);
+        } else {
+            rect_buf[rect_count] = rect;
+            rect_count += 1;
+        }
     }
-    rects_cover_rect(target, &rects)
+    let rects: &[ShapeRect] = match heap_rects.as_ref() {
+        Some(vec) => vec.as_slice(),
+        None => &rect_buf[..rect_count],
+    };
+    rects_cover_rect(target, rects)
 }
 
 /// Vrai si l'union des `rects` couvre entièrement `target` (balayage sur u
-/// avec fusion d'intervalles sur v).
+/// avec fusion d'intervalles sur v) — variante sans allocation tas pour les
+/// formes usuelles (≤ 16 rectangles projetés).
 fn rects_cover_rect(target: ShapeRect, rects: &[ShapeRect]) -> bool {
-    let mut clipped: Vec<ShapeRect> = Vec::new();
+    const MAX_RECTS: usize = 16;
+    let zero = ShapeRect {
+        u0: 0.0,
+        v0: 0.0,
+        u1: 0.0,
+        v1: 0.0,
+    };
+    let mut clipped_buf = [zero; MAX_RECTS];
+    let mut heap_clipped: Option<Vec<ShapeRect>> = if rects.len() > MAX_RECTS {
+        Some(Vec::with_capacity(rects.len()))
+    } else {
+        None
+    };
+    let mut n = 0usize;
     for r in rects {
         let c = ShapeRect {
             u0: r.u0.max(target.u0),
@@ -690,15 +888,86 @@ fn rects_cover_rect(target: ShapeRect, rects: &[ShapeRect]) -> bool {
         {
             return true;
         }
-        clipped.push(c);
+        if let Some(vec) = heap_clipped.as_mut() {
+            vec.push(c);
+        } else {
+            clipped_buf[n] = c;
+            n += 1;
+        }
     }
-    if clipped.is_empty() {
+    if let Some(vec) = heap_clipped.as_ref() {
+        if vec.is_empty() {
+            return false;
+        }
+        return rects_cover_rect_generic(target, vec);
+    }
+    if n == 0 {
         return false;
     }
+    let clipped = &clipped_buf[..n];
+    let mut cuts = [0.0f32; MAX_RECTS * 2 + 2];
+    cuts[0] = target.u0;
+    cuts[1] = target.u1;
+    let mut cn = 2usize;
+    for r in clipped {
+        cuts[cn] = r.u0;
+        cuts[cn + 1] = r.u1;
+        cn += 2;
+    }
+    cuts[..cn].sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    // Dédoublonnage en place (tolérance `SHAPE_EPS`).
+    let mut uniq = 0usize;
+    for i in 0..cn {
+        if uniq == 0 || (cuts[i] - cuts[uniq - 1]).abs() >= 1.0e-7 {
+            cuts[uniq] = cuts[i];
+            uniq += 1;
+        }
+    }
+    let mut spans = [(0.0f32, 0.0f32); MAX_RECTS];
+    for w in 0..uniq.saturating_sub(1) {
+        let a = cuts[w];
+        let b = cuts[w + 1];
+        if b - a < 1.0e-7 {
+            continue;
+        }
+        let mid = (a + b) * 0.5;
+        let mut sn = 0usize;
+        for r in clipped {
+            if r.u0 <= mid && mid <= r.u1 {
+                spans[sn] = (r.v0, r.v1);
+                sn += 1;
+            }
+        }
+        spans[..sn].sort_by(|x, y| {
+            x.0.partial_cmp(&y.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let mut covered = target.v0;
+        for &(v0, v1) in &spans[..sn] {
+            if v0 > covered + SHAPE_EPS {
+                return false;
+            }
+            if v1 > covered {
+                covered = v1;
+            }
+            if covered >= target.v1 - SHAPE_EPS {
+                break;
+            }
+        }
+        if covered < target.v1 - SHAPE_EPS {
+            return false;
+        }
+    }
+    true
+}
+
+/// Repli avec allocation pour un nombre inhabituel de rectangles (> 16).
+fn rects_cover_rect_generic(target: ShapeRect, clipped: &[ShapeRect]) -> bool {
     let mut cuts: Vec<f32> = Vec::with_capacity(clipped.len() * 2 + 2);
     cuts.push(target.u0);
     cuts.push(target.u1);
-    for r in &clipped {
+    for r in clipped {
         cuts.push(r.u0);
         cuts.push(r.u1);
     }
@@ -743,21 +1012,10 @@ fn rects_cover_rect(target: ShapeRect, rects: &[ShapeRect]) -> bool {
 /// `waterOverlay` remplace la texture « flow » sur les faces latérales de
 /// l'eau adjacentes à ces blocs).
 fn neighbor_uses_water_overlay(state: u16) -> bool {
-    let block = block_of_state(state);
-    let name = crate::minecraft_data::block_name(block);
-    if name.ends_with("_leaves") {
-        return true;
+    match fluid_state_flags(state) {
+        Some(flags) => flags & FLAG_WATER_OVERLAY != 0,
+        None => neighbor_uses_water_overlay_raw(state),
     }
-    matches!(
-        name,
-        "glass"
-            | "tinted_glass"
-            | "ice"
-            | "frosted_ice"
-            | "blue_ice"
-            | "slime_block"
-            | "honey_block"
-    ) || name.ends_with("_stained_glass")
 }
 
 /// Maximum **par composante** (skylight, blocklight) de deux lumières packées
@@ -790,63 +1048,10 @@ fn surface_height(ctx: &MeshCtx, kind: FluidKind, x: i32, y: i32, z: i32, state:
 /// (motifs pour les familles : panneaux, bannières, plaques de pression,
 /// clôtures, murets, boîtes de shulker, améthyste).
 fn is_legacy_solid(state: u16) -> bool {
-    let name = crate::minecraft_data::block_name(block_of_state(state));
-    if matches!(
-        name,
-        "ladder"
-            | "snow"
-            | "end_rod"
-            | "chorus_plant"
-            | "chorus_flower"
-            | "azalea"
-            | "flowering_azalea"
-            | "big_dripleaf"
-    ) {
-        return false;
+    match fluid_state_flags(state) {
+        Some(flags) => flags & FLAG_LEGACY_SOLID != 0,
+        None => is_legacy_solid_raw(state),
     }
-    if matches!(
-        name,
-        "cobweb"
-            | "moving_piston"
-            | "cake"
-            | "chain"
-            | "bell"
-            | "lantern"
-            | "soul_lantern"
-            | "lightning_rod"
-            | "pointed_dripstone"
-            | "sculk_vein"
-            | "amethyst_cluster"
-            | "small_amethyst_bud"
-            | "medium_amethyst_bud"
-            | "large_amethyst_bud"
-    ) || name.ends_with("_sign")
-        || name.ends_with("_banner")
-        || name.ends_with("_pressure_plate")
-        || name.ends_with("_fence")
-        || name.ends_with("_fence_gate")
-        || name.ends_with("_wall")
-        || name.ends_with("_shulker_box")
-    {
-        return true;
-    }
-    let boxes = state_shape(state);
-    if boxes.is_empty() {
-        return false;
-    }
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for b in boxes {
-        for a in 0..3 {
-            min[a] = min[a].min(b[a]);
-            max[a] = max[a].max(b[3 + a]);
-        }
-    }
-    let size = ((max[0] - min[0]) as f64
-        + (max[1] - min[1]) as f64
-        + (max[2] - min[2]) as f64)
-        / 3.0;
-    size >= 0.7291666666666666 || (max[1] - min[1]) as f64 >= 1.0
 }
 
 /// Hauteur d'un **voisin** pour le moyennage des coins :
@@ -1919,5 +2124,287 @@ mod tests {
                 "{name} ne doit pas utiliser water_overlay"
             );
         }
+    }
+
+    /// La table dense d'état (`FLUID_STATE_FLAGS`) donne exactement les mêmes
+    /// prédicats que les calculs directs pour **tous** les états du registre.
+    #[test]
+    fn table_dense_fluide_egale_le_calcul_direct() {
+        data();
+        let count = crate::world::block::state_count();
+        assert!(count > 1000, "registre d'états trop petit : {count}");
+        let mut checked_occlude = 0usize;
+        for s in 0..count as u16 {
+            let flags = fluid_state_flags(s).expect("table construite avec les données");
+            assert_eq!(
+                flags & FLAG_CAN_OCCLUDE != 0,
+                state_can_occlude_raw(s),
+                "can_occlude état {s}"
+            );
+            assert_eq!(
+                flags & FLAG_SHAPE_FULL != 0,
+                state_shape_is_full_block_raw(s),
+                "shape_full état {s}"
+            );
+            assert_eq!(
+                flags & FLAG_WATER_OVERLAY != 0,
+                neighbor_uses_water_overlay_raw(s),
+                "water_overlay état {s}"
+            );
+            assert_eq!(
+                flags & FLAG_LEGACY_SOLID != 0,
+                is_legacy_solid_raw(s),
+                "legacy_solid état {s}"
+            );
+            if flags & FLAG_CAN_OCCLUDE != 0 {
+                checked_occlude += 1;
+            }
+        }
+        assert!(checked_occlude > 50);
+    }
+
+    /// Ancienne implémentation de `block_occudes` (allocations par face), gardée
+    /// uniquement pour la mesure avant/après du banc.
+    fn block_occudes_avant(fluid_h: f32, neighbor_boxes: &[[f32; 6]], direction: Face) -> bool {
+        if neighbor_boxes.is_empty() || fluid_h < 1.0e-7 {
+            return false;
+        }
+        let (axis, positive) = match direction {
+            Face::East => (0usize, true),
+            Face::West => (0, false),
+            Face::Up => (1, true),
+            Face::Down => (1, false),
+            Face::South => (2, true),
+            Face::North => (2, false),
+        };
+        if neighbor_boxes.len() == 1 {
+            let b = neighbor_boxes[0];
+            if b[0] <= SHAPE_EPS
+                && b[1] <= SHAPE_EPS
+                && b[2] <= SHAPE_EPS
+                && b[3] >= 1.0 - SHAPE_EPS
+                && b[4] >= 1.0 - SHAPE_EPS
+                && b[5] >= 1.0 - SHAPE_EPS
+            {
+                return match direction {
+                    Face::Up => fluid_h >= 1.0 - SHAPE_EPS,
+                    Face::Down | Face::North | Face::South | Face::West | Face::East => true,
+                };
+            }
+        }
+        let mut boxes: Vec<[f32; 6]> = Vec::with_capacity(neighbor_boxes.len());
+        let mut shape_min = f32::INFINITY;
+        let mut shape_max = f32::NEG_INFINITY;
+        for b in neighbor_boxes {
+            let clipped = [
+                b[0].clamp(0.0, 1.0),
+                b[1].clamp(0.0, 1.0),
+                b[2].clamp(0.0, 1.0),
+                b[3].clamp(0.0, 1.0),
+                b[4].clamp(0.0, 1.0),
+                b[5].clamp(0.0, 1.0),
+            ];
+            if clipped[3] - clipped[0] < 1.0e-7
+                || clipped[4] - clipped[1] < 1.0e-7
+                || clipped[5] - clipped[2] < 1.0e-7
+            {
+                continue;
+            }
+            shape_min = shape_min.min(clipped[axis]);
+            shape_max = shape_max.max(clipped[3 + axis]);
+            boxes.push(clipped);
+        }
+        if boxes.is_empty() {
+            return false;
+        }
+        let fluid_max = if axis == 1 { fluid_h } else { 1.0 };
+        if positive {
+            if (fluid_max - 1.0).abs() > SHAPE_EPS || shape_min.abs() > SHAPE_EPS {
+                return false;
+            }
+        } else if (shape_max - 1.0).abs() > SHAPE_EPS {
+            return false;
+        }
+        let (u_axis, v_axis) = match axis {
+            0 => (1usize, 2usize),
+            1 => (0, 2),
+            _ => (0, 1),
+        };
+        let (u1, v1) = match axis {
+            0 => (fluid_h, 1.0),
+            1 => (1.0, 1.0),
+            _ => (1.0, fluid_h),
+        };
+        let target = ShapeRect {
+            u0: 0.0,
+            v0: 0.0,
+            u1,
+            v1,
+        };
+        let mut rects: Vec<ShapeRect> = Vec::with_capacity(boxes.len());
+        for b in &boxes {
+            let touches = if positive {
+                b[axis] <= SHAPE_EPS
+            } else {
+                b[3 + axis] >= 1.0 - SHAPE_EPS
+            };
+            if !touches {
+                continue;
+            }
+            rects.push(ShapeRect {
+                u0: b[u_axis],
+                v0: b[v_axis],
+                u1: b[3 + u_axis],
+                v1: b[3 + v_axis],
+            });
+        }
+        let mut clipped: Vec<ShapeRect> = Vec::new();
+        for r in &rects {
+            let c = ShapeRect {
+                u0: r.u0.max(target.u0),
+                v0: r.v0.max(target.v0),
+                u1: r.u1.min(target.u1),
+                v1: r.v1.min(target.v1),
+            };
+            if c.u1 - c.u0 < 1.0e-7 || c.v1 - c.v0 < 1.0e-7 {
+                continue;
+            }
+            if c.u0 <= target.u0 + SHAPE_EPS
+                && c.u1 >= target.u1 - SHAPE_EPS
+                && c.v0 <= target.v0 + SHAPE_EPS
+                && c.v1 >= target.v1 - SHAPE_EPS
+            {
+                return true;
+            }
+            clipped.push(c);
+        }
+        if clipped.is_empty() {
+            return false;
+        }
+        let mut cuts: Vec<f32> = Vec::with_capacity(clipped.len() * 2 + 2);
+        cuts.push(target.u0);
+        cuts.push(target.u1);
+        for r in &clipped {
+            cuts.push(r.u0);
+            cuts.push(r.u1);
+        }
+        cuts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        cuts.dedup_by(|a, b| (*a - *b).abs() < 1.0e-7);
+        for pair in cuts.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if b - a < 1.0e-7 {
+                continue;
+            }
+            let mid = (a + b) * 0.5;
+            let mut spans: Vec<(f32, f32)> = clipped
+                .iter()
+                .filter(|r| r.u0 <= mid && mid <= r.u1)
+                .map(|r| (r.v0, r.v1))
+                .collect();
+            spans.sort_by(|x, y| {
+                x.0.partial_cmp(&y.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            let mut covered = target.v0;
+            for (v0, v1) in spans {
+                if v0 > covered + SHAPE_EPS {
+                    return false;
+                }
+                if v1 > covered {
+                    covered = v1;
+                }
+                if covered >= target.v1 - SHAPE_EPS {
+                    break;
+                }
+            }
+            if covered < target.v1 - SHAPE_EPS {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Mesure reproductible de l'occlusion des fluides :
+    /// `cargo test --bin minecraft_rs --profile test bench_occlusion_fluide -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_occlusion_fluide() {
+        data();
+        let state_of = |name: &str, props: &[(&str, &str)]| {
+            let id = crate::minecraft_data::id_by_name(name).unwrap();
+            if props.is_empty() {
+                default_state(id)
+            } else {
+                state_with(id, props).unwrap()
+            }
+        };
+        let slab = state_shape(state_of("oak_slab", &[("type", "bottom")]));
+        let fence = state_shape(state_of("oak_fence", &[]));
+        let stairs = state_shape(state_of("oak_stairs", &[("facing", "north")]));
+        let shapes: [&[[f32; 6]]; 3] = [slab, fence, stairs];
+        for sh in shapes {
+            for dir in [Face::North, Face::South, Face::Up, Face::Down, Face::East] {
+                assert_eq!(
+                    block_occudes(0.9, sh, dir),
+                    block_occudes_avant(0.9, sh, dir),
+                    "équivalence occlusion"
+                );
+            }
+        }
+        let probe_states = [
+            state_of("stone", &[]),
+            state_of("oak_slab", &[("type", "bottom")]),
+            state_of("oak_fence", &[]),
+            state_of("oak_leaves", &[]),
+            state_of("glass", &[]),
+            state_of("water", &[]),
+        ];
+        let rounds = 80_000usize;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let mut acc = 0usize;
+            for i in 0..rounds {
+                let sh = shapes[i % shapes.len()];
+                for dir in [Face::North, Face::South, Face::Up, Face::Down, Face::East] {
+                    if block_occudes_avant(0.9, sh, dir) {
+                        acc += 1;
+                    }
+                }
+                let s = probe_states[i % probe_states.len()];
+                acc += usize::from(state_can_occlude_raw(s))
+                    + usize::from(state_shape_is_full_block_raw(s))
+                    + usize::from(neighbor_uses_water_overlay_raw(s))
+                    + usize::from(is_legacy_solid_raw(s));
+            }
+            std::hint::black_box(acc);
+            best_old = best_old.min(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = std::time::Instant::now();
+            let mut acc = 0usize;
+            for i in 0..rounds {
+                let sh = shapes[i % shapes.len()];
+                for dir in [Face::North, Face::South, Face::Up, Face::Down, Face::East] {
+                    if block_occudes(0.9, sh, dir) {
+                        acc += 1;
+                    }
+                }
+                let s = probe_states[i % probe_states.len()];
+                acc += usize::from(state_can_occlude(s))
+                    + usize::from(state_shape_is_full_block(s))
+                    + usize::from(neighbor_uses_water_overlay(s))
+                    + usize::from(is_legacy_solid(s));
+            }
+            std::hint::black_box(acc);
+            best_new = best_new.min(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "[bench_occlusion_fluide] {rounds} blocs : allocations {:.3} ms → table dense + pile {:.3} ms (×{:.2})",
+            best_old,
+            best_new,
+            best_old / best_new.max(1.0e-9)
+        );
     }
 }
