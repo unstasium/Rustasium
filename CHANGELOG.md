@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Moteur blocs : cache dense `property()` état × propriété (gain ×1,69)
+- **`world/block/registry.rs`** : `property(state, name)` consultait à chaque
+  appel le `Vec<(String, String)>` de l'état avec des comparaisons de chaînes
+  (redstone, portes, fluides, cultures, physique…). Les 35 noms de propriétés
+  les plus fréquents sont désormais servis par un cache dense construit une
+  seule fois après installation du registre (`état × nom → index de valeur
+  internée`, `u16::MAX` = absente) ; tout autre nom, un registre absent ou un
+  état hors bornes retombe sur le balayage historique, au résultat identique.
+- **Tests** : `cache_proprietes_dense_equivalent_au_balayage` (tous les états ×
+  noms couverts, noms inconnus et états hors bornes : égalité stricte) ;
+  `bench_property_dense` (500 000 lectures, 8 045 états, 5 passes) : balayage
+  5,150 ms → cache 3,049 ms (**×1,69**).
+
 ### Gameplay/IA : lapin — `RaidGardenGoal`, `moreCarrotTicks` et persistance
 - **`entity/ai/mod.rs` + `entity/ai/tables.rs`** : nouveau but `Goal::RaidGarden`
   (`Rabbit.RaidGardenGoal`, `MoveToBlockGoal` 0.7 / portée 16 / verticale 1,

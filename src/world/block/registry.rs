@@ -300,12 +300,165 @@ pub fn cycle_state_property(state: u16, name: &str, backward: bool) -> Option<(u
     Some((new_state, prop.value_of(next)))
 }
 
-/// Valeur textuelle d'une propriété d'un état (`None` si absente).
-pub fn property(state: u16, name: &str) -> Option<&'static str> {
+/// Noms de propriétés les plus consultés par les chemins chauds (tick de
+/// blocs, redstone, fluides, entités, physique) : le cache dense ci-dessous
+/// ne couvre que cette liste, les autres noms retombent sur le balayage de
+/// [`state_properties`].
+const FAST_PROPERTY_NAMES: &[&str] = &[
+    "facing",
+    "waterlogged",
+    "age",
+    "lit",
+    "half",
+    "open",
+    "powered",
+    "level",
+    "rotation",
+    "distance",
+    "up",
+    "east",
+    "attachment",
+    "shape",
+    "honey_level",
+    "berries",
+    "stage",
+    "north",
+    "layers",
+    "hanging",
+    "axis",
+    "signal_fire",
+    "part",
+    "has_book",
+    "face",
+    "dusted",
+    "type",
+    "drag",
+    "west",
+    "thickness",
+    "hinge",
+    "charges",
+    "attached",
+    "south",
+    "persistent",
+];
+
+/// Numéro de propriété dans [`FAST_PROPERTY_NAMES`] (`None` si non couverte).
+#[inline]
+fn fast_property_id(name: &str) -> Option<usize> {
+    Some(match name {
+        "facing" => 0,
+        "waterlogged" => 1,
+        "age" => 2,
+        "lit" => 3,
+        "half" => 4,
+        "open" => 5,
+        "powered" => 6,
+        "level" => 7,
+        "rotation" => 8,
+        "distance" => 9,
+        "up" => 10,
+        "east" => 11,
+        "attachment" => 12,
+        "shape" => 13,
+        "honey_level" => 14,
+        "berries" => 15,
+        "stage" => 16,
+        "north" => 17,
+        "layers" => 18,
+        "hanging" => 19,
+        "axis" => 20,
+        "signal_fire" => 21,
+        "part" => 22,
+        "has_book" => 23,
+        "face" => 24,
+        "dusted" => 25,
+        "type" => 26,
+        "drag" => 27,
+        "west" => 28,
+        "thickness" => 29,
+        "hinge" => 30,
+        "charges" => 31,
+        "attached" => 32,
+        "south" => 33,
+        "persistent" => 34,
+        _ => return None,
+    })
+}
+
+/// Cache dense `(état, propriété couverte) → index de valeur`.
+///
+/// `property()` était appelé des centaines de milliers de fois par tick
+/// (redstone, portes, fluides, cultures, physique) et parcourait à chaque
+/// fois le `Vec<(String, String)>` de l'état avec des comparaisons de chaînes.
+/// La table est construite une seule fois après l'installation du registre :
+/// une entrée `u16` par couple état × nom couvert (`u16::MAX` = propriété
+/// absente) et une table de valeurs internées (`&'static str`, comme le
+/// renvoi historique de `property`). Hors registre ou état inconnu, repli
+/// sur le balayage d'origine (résultat strictement identique).
+struct FastPropertyTable {
+    /// `values[id]` = chaînes internées de la propriété `id`.
+    values: Vec<Vec<&'static str>>,
+    /// `table[state * FAST_PROPERTY_NAMES.len() + id]` = index dans
+    /// `values[id]`, ou `u16::MAX` si l'état n'a pas cette propriété.
+    table: Vec<u16>,
+}
+
+static FAST_PROPERTY_TABLE: OnceLock<FastPropertyTable> = OnceLock::new();
+
+#[inline]
+fn fast_property_table() -> Option<&'static FastPropertyTable> {
+    // Sans registre installé, aucune table (le repli historique renvoie None).
+    REGISTRY.get()?;
+    if let Some(table) = FAST_PROPERTY_TABLE.get() {
+        return Some(table);
+    }
+    let reg = REGISTRY.get()?;
+    let n = FAST_PROPERTY_NAMES.len();
+    let states = reg.state_count;
+    let mut values: Vec<Vec<&'static str>> = vec![Vec::new(); n];
+    let mut table = vec![u16::MAX; states * n];
+    for (state, props) in reg.props_of_state.iter().enumerate() {
+        for (name, value) in props {
+            let Some(id) = fast_property_id(name) else {
+                continue;
+            };
+            let vals = &mut values[id];
+            let idx = match vals.iter().position(|v| *v == value.as_str()) {
+                Some(i) => i,
+                None => {
+                    let leaked: &'static str = Box::leak(value.clone().into_boxed_str());
+                    vals.push(leaked);
+                    vals.len() - 1
+                }
+            };
+            table[state * n + id] = idx as u16;
+        }
+    }
+    Some(FAST_PROPERTY_TABLE.get_or_init(|| FastPropertyTable { values, table }))
+}
+
+/// Balayage historique de `state_properties` (repli et référence des tests).
+fn property_by_scan(state: u16, name: &str) -> Option<&'static str> {
     state_properties(state)
         .iter()
         .find(|(n, _)| n == name)
         .map(|(_, value)| value.as_str())
+}
+
+/// Valeur textuelle d'une propriété d'un état (`None` si absente).
+pub fn property(state: u16, name: &str) -> Option<&'static str> {
+    if let Some(id) = fast_property_id(name) {
+        if let Some(table) = fast_property_table() {
+            let n = FAST_PROPERTY_NAMES.len();
+            if let Some(&idx) = table.table.get(state as usize * n + id) {
+                if idx == u16::MAX {
+                    return None;
+                }
+                return table.values[id].get(idx as usize).copied();
+            }
+        }
+    }
+    property_by_scan(state, name)
 }
 
 /// État dérivé d'un état **existant** avec des propriétés surchargées : les
@@ -761,6 +914,73 @@ mod tests {
         assert_eq!(acc_slow, acc_fast);
         println!(
             "[STATE-WITH] {n} appels : clone {best_slow:.3} ms → pile {best_fast:.3} ms (×{:.2})",
+            best_slow / best_fast.max(1e-9)
+        );
+    }
+
+    /// Équivalence exhaustive du cache dense `property()` avec le balayage
+    /// historique : tous les états × noms couverts + noms non couverts et
+    /// quelques états hors bornes.
+    #[test]
+    fn cache_proprietes_dense_equivalent_au_balayage() {
+        data();
+        let states = state_count() as u16;
+        let mut probes: Vec<&str> = FAST_PROPERTY_NAMES.to_vec();
+        probes.extend(["no_such_prop", "instrument", "note", "mode", "facingx"]);
+        let mut checked = 0usize;
+        for s in 0..states {
+            for name in &probes {
+                assert_eq!(property(s, name), property_by_scan(s, name), "état {s} prop {name}");
+                checked += 1;
+            }
+        }
+        // État hors bornes : repli identique (None sans données pour cet état).
+        for s in [states, states.saturating_add(7), u16::MAX] {
+            for name in &probes {
+                assert_eq!(property(s, name), property_by_scan(s, name), "état {s} prop {name}");
+            }
+        }
+        assert!(checked > 20_000, "états balayés : {checked}");
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 500 000 lectures de `property`
+    /// sur des états réels (escaliers, cultures, portes, fluides, bûches) —
+    /// balayage historique vs cache dense.
+    /// `cargo test --bin minecraft_rs --profile test bench_property_dense -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_property_dense() {
+        data();
+        let count = state_count();
+        let states: Vec<u16> = (0..count as u16).step_by(3).collect();
+        let names = ["facing", "waterlogged", "age", "lit", "half", "level", "axis", "shape"];
+        let n = 500_000usize;
+        let mut acc_slow = 0u64;
+        let mut acc_fast = 0u64;
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        // Échauffement (construction du cache).
+        let _ = property(states[0], "facing");
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let s = states[(i * 7919) % states.len()];
+                let name = names[i % names.len()];
+                acc_slow += property_by_scan(s, name).map_or(0, |v| v.len() as u64);
+            }
+            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let s = states[(i * 7919) % states.len()];
+                let name = names[i % names.len()];
+                acc_fast += property(s, name).map_or(0, |v| v.len() as u64);
+            }
+            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(acc_slow, acc_fast);
+        println!(
+            "[PROPERTY-DENSE] {n} lectures ({} états) : balayage {best_slow:.3} ms → cache {best_fast:.3} ms (×{:.2})",
+            states.len(),
             best_slow / best_fast.max(1e-9)
         );
     }
