@@ -4432,17 +4432,41 @@ mod tests {
 
 /// Ordre des quads translucides back-to-front (`VertexSorting.byDistance` :
 /// plus loin d'abord), tie-break déterministe sur l'index d'origine.
-pub(crate) fn sort_quad_order(centroids: &[[f32; 3]], cam: [f32; 3]) -> Vec<usize> {
-    let dist2 = |p: [f32; 3]| {
-        (p[0] - cam[0]).powi(2) + (p[1] - cam[1]).powi(2) + (p[2] - cam[2]).powi(2)
-    };
-    let mut order: Vec<usize> = (0..centroids.len()).collect();
-    order.sort_unstable_by(|&a, &b| {
-        dist2(centroids[b])
-            .partial_cmp(&dist2(centroids[a]))
+///
+/// Variante avec tampons réutilisés : les distances² sont calculées **une
+/// seule fois** par quad dans `keys` (au lieu d'être recalculées à chaque
+/// comparaison par le comparateur, en `O(n log n)`), puis triées et
+/// recopiées dans `order`. Les distances nulles/NaN retombent sur
+/// `Ordering::Equal` comme la version historique, avec le même tie-break
+/// `index` croissant.
+pub(crate) fn sort_quad_order_into(
+    centroids: &[[f32; 3]],
+    cam: [f32; 3],
+    keys: &mut Vec<(f32, usize)>,
+    order: &mut Vec<usize>,
+) {
+    keys.clear();
+    keys.reserve(centroids.len());
+    for (i, p) in centroids.iter().enumerate() {
+        let dx = p[0] - cam[0];
+        let dy = p[1] - cam[1];
+        let dz = p[2] - cam[2];
+        keys.push((dx * dx + dy * dy + dz * dz, i));
+    }
+    keys.sort_unstable_by(|a, b| {
+        b.0.partial_cmp(&a.0)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.cmp(&b))
+            .then_with(|| a.1.cmp(&b.1))
     });
+    order.clear();
+    order.extend(keys.iter().map(|&(_, i)| i));
+}
+
+/// Version allouante conservée pour les tests et les appelants ponctuels.
+pub(crate) fn sort_quad_order(centroids: &[[f32; 3]], cam: [f32; 3]) -> Vec<usize> {
+    let mut keys = Vec::new();
+    let mut order = Vec::new();
+    sort_quad_order_into(centroids, cam, &mut keys, &mut order);
     order
 }
 
@@ -4496,7 +4520,6 @@ impl Renderer {
         });
 
         let queue = std::sync::Arc::clone(&self.queue);
-        let mut reordered: Vec<u32> = Vec::new();
         for (_, i) in candidates.into_iter().take(15) {
             let c = &mut self.chunk_data[i];
             let (Some(centroids), Some(indices)) =
@@ -4507,14 +4530,20 @@ impl Renderer {
             if indices.len() != centroids.len() * 6 {
                 continue;
             }
-            let order = sort_quad_order(centroids, cam);
+            sort_quad_order_into(
+                centroids,
+                cam,
+                &mut self.translucent_sort_keys,
+                &mut self.translucent_sort_order,
+            );
+            let reordered = &mut self.translucent_sort_indices;
             reordered.clear();
             reordered.reserve(indices.len());
-            for &g in &order {
+            for &g in &self.translucent_sort_order {
                 reordered.extend_from_slice(&indices[g * 6..g * 6 + 6]);
             }
             let vertex_count = indices.iter().copied().max().unwrap_or(0) as usize + 1;
-            let packed = pack_indices(&reordered, vertex_count);
+            let packed = pack_indices(reordered, vertex_count);
             if let Some(index_buffer) = &c.transparent_index_buffer {
                 queue.write_buffer(index_buffer, 0, packed.as_bytes());
                 c.transparent_index_format = packed.format();
@@ -4569,6 +4598,107 @@ mod translucent_sort_tests {
     fn tri_quads_egalite_deterministe() {
         let centroids = [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
         assert_eq!(sort_quad_order(&centroids, [0.0, 0.0, 0.0]), vec![0, 1, 2]);
+    }
+
+    /// La version à distances précalculées donne exactement le même ordre
+    /// (distance décroissante, puis index croissant) que le comparateur
+    /// historique qui recalcule `dist2` à chaque comparaison.
+    #[test]
+    fn tri_quads_precalcule_egale_reference() {
+        use super::sort_quad_order_into;
+        let mut centroids = Vec::new();
+        let mut state = 0x9E37_79B9u32;
+        for _ in 0..500 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let x = (state >> 8) as f32 / 16_777_216.0 * 40.0 - 20.0;
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let y = (state >> 8) as f32 / 16_777_216.0 * 20.0 - 10.0;
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let z = (state >> 8) as f32 / 16_777_216.0 * 40.0 - 20.0;
+            // Quelques doublons exacts pour exercer le tie-break.
+            if centroids.len() % 37 == 0 && !centroids.is_empty() {
+                centroids.push(centroids[centroids.len() - 1]);
+            } else {
+                centroids.push([x.round() / 2.0, y.round() / 2.0, z.round() / 2.0]);
+            }
+        }
+        let dist2 = |p: [f32; 3], cam: [f32; 3]| {
+            (p[0] - cam[0]).powi(2) + (p[1] - cam[1]).powi(2) + (p[2] - cam[2]).powi(2)
+        };
+        for cam in [[0.0, 0.0, 0.0], [8.5, 4.25, -3.75], [-17.0, 12.0, 9.0]] {
+            let mut reference: Vec<usize> = (0..centroids.len()).collect();
+            reference.sort_unstable_by(|&a, &b| {
+                dist2(centroids[b], cam)
+                    .partial_cmp(&dist2(centroids[a], cam))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut keys = Vec::new();
+            let mut order = Vec::new();
+            sort_quad_order_into(&centroids, cam, &mut keys, &mut order);
+            assert_eq!(order, reference);
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : tri back-to-front de 15
+    /// sections × 512 quads (cas maximal de `resort_nearby_translucent`),
+    /// comparateur historique recalculant `dist2` contre `sort_quad_order_into`
+    /// avec distances précalculées et tampons réutilisés.
+    #[test]
+    #[ignore]
+    fn bench_tri_quads_translucides() {
+        use super::sort_quad_order_into;
+        let mut centroids = Vec::with_capacity(512);
+        let mut state = 0x1234_5678u32;
+        for i in 0..512 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let x = (state >> 8) as f32 / 16_777_216.0 * 16.0 + (i % 16) as f32;
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let y = (state >> 8) as f32 / 16_777_216.0 * 16.0;
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let z = (state >> 8) as f32 / 16_777_216.0 * 16.0;
+            centroids.push([x, y, z]);
+        }
+        let cam = [8.3, 22.7, -4.1];
+        let dist2 = |p: [f32; 3]| {
+            (p[0] - cam[0]).powi(2) + (p[1] - cam[1]).powi(2) + (p[2] - cam[2]).powi(2)
+        };
+        let rounds = 200usize;
+        let sections = 15usize;
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            for _ in 0..sections {
+                let mut order: Vec<usize> = (0..centroids.len()).collect();
+                order.sort_unstable_by(|&a, &b| {
+                    dist2(centroids[b])
+                        .partial_cmp(&dist2(centroids[a]))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.cmp(&b))
+                });
+                std::hint::black_box(&order);
+            }
+        }
+        let naive_ms = start.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        let mut keys: Vec<(f32, usize)> = Vec::new();
+        let mut order: Vec<usize> = Vec::new();
+        let mut best = f64::INFINITY;
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                for _ in 0..sections {
+                    sort_quad_order_into(&centroids, cam, &mut keys, &mut order);
+                    std::hint::black_box(&order);
+                }
+            }
+            best = best.min(start.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
+        }
+        assert_eq!(order.len(), centroids.len());
+        println!(
+            "bench_tri_quads_translucides (15×512 quads) : comparateur historique {:.4} ms → précalcul + tampons réutilisés {:.4} ms (×{:.2})",
+            naive_ms,
+            best,
+            naive_ms / best
+        );
     }
 
     /// Mesure reproductible de `plan_chunk_sync` (allocations) contre

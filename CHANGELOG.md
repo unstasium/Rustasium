@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Moteur rendu : tri back-to-front des quads translucides sans recalcul par comparaison
+- **`render/draw.rs`** (`sort_quad_order_into`, `resort_nearby_translucent`) : les
+  distances² des centroïdes sont désormais calculées **une seule fois** dans un
+  tampon de clés `(distance², index)` trié, au lieu d'être recalculées à chaque
+  comparaison (`O(n log n)` appels à `powi(2)` dans le comparateur historique).
+  Nouvelle fonction `sort_quad_order_into` avec ordre/indices réutilisés ;
+  `sort_quad_order` reste un wrapper allouant pour les tests. Même ordre exact
+  (distance décroissante, tie-break index croissant), vérifié par le nouveau test
+  `tri_quads_precalcule_egale_reference` sur 500 quads et 3 caméras.
+- **`render/mod.rs`** : trois tampons scratch sur `Renderer`
+  (`translucent_sort_keys`, `translucent_sort_order`, `translucent_sort_indices`)
+  pour `resort_nearby_translucent` : plus aucune allocation de `Vec` par section
+  re-triée lors d'un déplacement de section caméra.
+- **Mesure reproductible** (`bench_tri_quads_translucides`, 15 sections ×
+  512 quads, meilleur de 5 passes sur 200 tours) : 0,3453 ms → 0,1370 ms,
+  **gain ×2,52** sur le tri back-to-front proche.
+
 ### Moteur worldgen : remplissage de chunk sans mises à jour inutiles du contexte et heightmaps réutilisées
 - **`world/gen/noise_chunk.rs`** : les interpolateurs du chunk sont mis à jour en
   une seule passe (`InterpolatorState::update_xyz`) au lieu de la chaîne

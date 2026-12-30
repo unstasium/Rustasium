@@ -394,6 +394,12 @@ pub struct Renderer {
     /// Section caméra du dernier tri des quads translucides proches
     /// (`LevelRenderer.resortTransparency`) : évite de re-trier chaque frame.
     translucent_sort_center: Option<(i32, i32, i32)>,
+    /// Tampons réutilisés par `resort_nearby_translucent` : clés
+    /// `(distance², index)` triées, ordre des quads et indices réordonnés
+    /// (aucune allocation à chaque déplacement de section caméra).
+    translucent_sort_keys: Vec<(f32, usize)>,
+    translucent_sort_order: Vec<usize>,
+    translucent_sort_indices: Vec<u32>,
     // Diagnostic PERF du dernier `sync_chunk_meshes`.
     uploads_last_frame: usize,
     upload_bytes_last_frame: u64,
@@ -1138,6 +1144,9 @@ impl Renderer {
             chunk_layout_revision: 0,
             chunk_order: draw::ChunkOrderCache::default(),
             translucent_sort_center: None,
+            translucent_sort_keys: Vec::new(),
+            translucent_sort_order: Vec::new(),
+            translucent_sort_indices: Vec::new(),
             uploads_last_frame: 0,
             upload_bytes_last_frame: 0,
             culled_chunks_last_frame: 0,
