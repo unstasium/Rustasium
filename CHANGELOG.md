@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Moteur pathfinding : table dense état → type de chemin et malus précompensés
+- **`entity/pathfinding.rs`** : `FlyAccess` lit désormais le type brut
+  (`getBlockPathTypeRaw`) et le danger de voisinage (`checkNeighbourBlocks`)
+  dans une table dense par état (`PATH_STATE_TABLE`, construite une fois pour
+  tous les états du registre), au lieu de relire `block_name`, les propriétés
+  (`open`, `lit`) et les boîtes de collision à chaque cellule. La table porte
+  les mêmes règles et le même ordre de priorité que le calcul historique
+  (`table_etats_pathfinding_egale_le_calcul_direct` le vérifie pour tous les
+  états). Les surcharges de malus par mob sont appliquées une fois dans un
+  tableau de 25 entrées (`malus_table`) et `boxed_type` n'itère plus que les
+  bits réellement présents (ordre `BlockPathType::ALL` conservé), au lieu de
+  parcourir les 25 variantes à chaque cellule. Les collisions du pathfinding
+  terrestre comparent directement les bornes de l'AABB sans construire d'AABB
+  par boîte.
+- **Mesure reproductible** (`fly_pathfinding_bench`, 120 recherches 3D,
+  meilleur de 3 exécutions) : 0,887 ms/recherche avant → 0,675–0,696
+  ms/recherche après, **gain ≈ 23 %**. `pathfinding_bench` (0,110 ms) et
+  `swim_pathfinding_bench` (~0,56 ms) inchangés.
+- **Tests** : 28 tests `entity::pathfinding::` verts (3 benchmarks ignorés),
+  dont `table_etats_pathfinding_egale_le_calcul_direct` et les tests de
+  classification/vol/nage existants.
+
 ### Moteur worldgen : `PreliminarySurface` partagé et IDs d'air résolus une fois par chunk
 - **`world/gen/noise_chunk.rs`** : `NoiseChunk` expose désormais son instance
   `PreliminarySurface` (`preliminary: Rc<PreliminarySurface>`), la même que

@@ -27,7 +27,9 @@
 //   - **caches de recherche** (résultat strictement identique) : chaque
 //     recherche dispose d'une table plate `NodeMap` (adressage ouvert) pour
 //     `g`/parent et de caches par appel des états de blocs lus et des
-//     résultats `floor_node_mode(x, z, from_y)` ; les deux essais de
+//     résultats `floor_node_mode(x, z, from_y)` ; le vol lit une table dense
+//     par état (type brut + danger de voisinage) et un tableau de malus
+//     précompensés (`PATH_STATE_TABLE`, `FlyAccess::malus_table`) ; les deux essais de
 //     `find_path` partagent ces caches (`World` immuable pendant la
 //     recherche). Tampons réutilisés par thread (`SearchScratch` : tables
 //     `NodeMap`, tas ouvert, tampon de lissage) ; les requêtes ponctuelles
@@ -701,6 +703,105 @@ fn is_full_collision_state(state: u16) -> bool {
     boxes.len() == 1 && boxes[0] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
 }
 
+/// Type `getBlockPathTypeRaw` d'un état et danger de voisinage
+/// (`checkNeighbourBlocks`) : les deux sont calculés une fois par état dans
+/// une table dense, au lieu de relire le nom du bloc et ses propriétés à
+/// chaque cellule évaluée par `FlyNodeEvaluator`.
+#[derive(Clone, Copy)]
+struct PathStateInfo {
+    raw: BlockPathType,
+    neighbor: Option<BlockPathType>,
+}
+
+fn compute_path_state_info(state: u16) -> PathStateInfo {
+    let block = block_of_state(state);
+    let name: &'static str = block_name(block);
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    let fluid = fluid_of_state_or_waterlogged(state);
+    // Ordre de `checkNeighbourBlocks` (premier danger rencontré).
+    let neighbor = if name == "cactus" || name == "sweet_berry_bush" {
+        Some(BlockPathType::DangerOther)
+    } else if is_burning_state(state, block, name) {
+        Some(BlockPathType::DangerFire)
+    } else if fluid == Some(FluidKind::Water) {
+        Some(BlockPathType::WaterBorder)
+    } else if name == "wither_rose" || name == "pointed_dripstone" {
+        Some(BlockPathType::DamageCautious)
+    } else {
+        None
+    };
+    let raw = if is_air_state(state) {
+        BlockPathType::Open
+    } else if name.ends_with("_trapdoor") || name == "lily_pad" || name == "big_dripleaf" {
+        BlockPathType::Trapdoor
+    } else if name == "powder_snow" {
+        BlockPathType::PowderSnow
+    } else if name == "cactus" || name == "sweet_berry_bush" {
+        BlockPathType::DamageOther
+    } else if name == "honey_block" {
+        BlockPathType::StickyHoney
+    } else if name == "cocoa" {
+        BlockPathType::Cocoa
+    } else if name == "wither_rose" || name == "pointed_dripstone" {
+        BlockPathType::DamageCautious
+    } else if fluid == Some(FluidKind::Lava) {
+        BlockPathType::Lava
+    } else if is_burning_state(state, block, name) {
+        BlockPathType::DamageFire
+    } else if is_door(block) {
+        if property(state, "open") == Some("true") {
+            BlockPathType::DoorOpen
+        } else if is_wooden_door(block) {
+            BlockPathType::DoorWoodClosed
+        } else {
+            BlockPathType::DoorIronClosed
+        }
+    } else if is_rail_name(name) {
+        BlockPathType::Rail
+    } else if name.ends_with("_leaves") {
+        BlockPathType::Leaves
+    } else if name.ends_with("_fence")
+        || name.ends_with("_wall")
+        || (name.ends_with("_fence_gate") && property(state, "open") != Some("true"))
+    {
+        BlockPathType::Fence
+    } else if is_full_collision_state(state) {
+        BlockPathType::Blocked
+    } else if fluid == Some(FluidKind::Water) {
+        BlockPathType::Water
+    } else {
+        BlockPathType::Open
+    };
+    PathStateInfo { raw, neighbor }
+}
+
+static PATH_STATE_TABLE: std::sync::OnceLock<Vec<PathStateInfo>> = std::sync::OnceLock::new();
+
+/// Table dense `état → (type brut, danger de voisinage)`. Construite une seule
+/// fois après chargement du registre ; repli direct si les données Prismarine
+/// ne sont pas installées (états inconnus).
+#[inline]
+fn path_state_info(state: u16) -> PathStateInfo {
+    if let Some(table) = PATH_STATE_TABLE.get() {
+        if let Some(&info) = table.get(state as usize) {
+            return info;
+        }
+    }
+    let count = crate::world::block::state_count();
+    if count == 0 {
+        return compute_path_state_info(state);
+    }
+    let table = PATH_STATE_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|s| compute_path_state_info(s as u16))
+            .collect()
+    });
+    table
+        .get(state as usize)
+        .copied()
+        .unwrap_or_else(|| compute_path_state_info(state))
+}
+
 /// Évaluateur paresseux des types de cellules (caches par recherche).
 struct FlyAccess<'a> {
     world: &'a World,
@@ -709,10 +810,11 @@ struct FlyAccess<'a> {
     entity_depth: i32,
     mob_pos: (i32, i32, i32),
     states: NodeMap<u16>,
-    raw: NodeMap<BlockPathType>,
     cells: NodeMap<BlockPathType>,
     boxed: NodeMap<BlockPathType>,
-    malus_overrides: Vec<MalusOverride>,
+    /// Table de malus par `BlockPathType` (`ty as usize` = index dans
+    /// `BlockPathType::ALL`), surcharges de mob déjà appliquées.
+    malus_table: [f32; 25],
 }
 
 impl<'a> FlyAccess<'a> {
@@ -730,20 +832,24 @@ impl<'a> FlyAccess<'a> {
             entity_depth: (width + 1.0).floor().max(1.0) as i32,
             mob_pos,
             states: NodeMap::with_capacity(128),
-            raw: NodeMap::with_capacity(128),
             cells: NodeMap::with_capacity(128),
             boxed: NodeMap::with_capacity(128),
-            malus_overrides,
+            malus_table: {
+                let mut table = [0.0f32; 25];
+                for t in BlockPathType::ALL {
+                    table[t as usize] = t.malus();
+                }
+                for (t, m) in &malus_overrides {
+                    table[*t as usize] = *m;
+                }
+                table
+            },
         }
     }
 
+    #[inline]
     fn malus(&self, ty: BlockPathType) -> f32 {
-        for (t, m) in &self.malus_overrides {
-            if *t == ty {
-                return *m;
-            }
-        }
-        ty.malus()
+        self.malus_table[ty as usize]
     }
 
     #[inline]
@@ -760,80 +866,12 @@ impl<'a> FlyAccess<'a> {
         s
     }
 
-    /// `WalkNodeEvaluator.getBlockPathTypeRaw` (tags approchés par noms).
+    /// `WalkNodeEvaluator.getBlockPathTypeRaw` (tags approchés par noms),
+    /// résolu par la table dense d'états.
+    #[inline]
     fn raw_type(&mut self, x: i32, y: i32, z: i32) -> BlockPathType {
-        let key = Node::new(x, y, z);
-        if let Some(t) = self.raw.get(key) {
-            return t;
-        }
-        let t = self.compute_raw_type(x, y, z);
-        self.raw.insert(key, t);
-        t
-    }
-
-    fn compute_raw_type(&mut self, x: i32, y: i32, z: i32) -> BlockPathType {
         let state = self.state(x, y, z);
-        if is_air_state(state) {
-            return BlockPathType::Open;
-        }
-        let block = block_of_state(state);
-        let name = block_name(block);
-        let name = name.strip_prefix("minecraft:").unwrap_or(name);
-        if name.ends_with("_trapdoor") || name == "lily_pad" || name == "big_dripleaf" {
-            return BlockPathType::Trapdoor;
-        }
-        if name == "powder_snow" {
-            return BlockPathType::PowderSnow;
-        }
-        if name == "cactus" || name == "sweet_berry_bush" {
-            return BlockPathType::DamageOther;
-        }
-        if name == "honey_block" {
-            return BlockPathType::StickyHoney;
-        }
-        if name == "cocoa" {
-            return BlockPathType::Cocoa;
-        }
-        if name == "wither_rose" || name == "pointed_dripstone" {
-            return BlockPathType::DamageCautious;
-        }
-        let fluid = fluid_of_state_or_waterlogged(state);
-        if fluid == Some(FluidKind::Lava) {
-            return BlockPathType::Lava;
-        }
-        if is_burning_state(state, block, name) {
-            return BlockPathType::DamageFire;
-        }
-        if is_door(block) {
-            if property(state, "open") == Some("true") {
-                return BlockPathType::DoorOpen;
-            }
-            return if is_wooden_door(block) {
-                BlockPathType::DoorWoodClosed
-            } else {
-                BlockPathType::DoorIronClosed
-            };
-        }
-        if is_rail_name(name) {
-            return BlockPathType::Rail;
-        }
-        if name.ends_with("_leaves") {
-            return BlockPathType::Leaves;
-        }
-        if name.ends_with("_fence")
-            || name.ends_with("_wall")
-            || (name.ends_with("_fence_gate") && property(state, "open") != Some("true"))
-        {
-            return BlockPathType::Fence;
-        }
-        // `!isPathfindable(LAND)` = `isCollisionShapeFullBlock`.
-        if is_full_collision_state(state) {
-            return BlockPathType::Blocked;
-        }
-        if fluid == Some(FluidKind::Water) {
-            return BlockPathType::Water;
-        }
-        BlockPathType::Open
+        path_state_info(state).raw
     }
 
     /// `WalkNodeEvaluator.checkNeighbourBlocks` (voisins à dx ou dz non nul,
@@ -845,22 +883,9 @@ impl<'a> FlyAccess<'a> {
                     if l == 0 && j1 == 0 {
                         continue;
                     }
-                    let (nx, ny, nz) = (x + l, y + i1, z + j1);
-                    let state = self.state(nx, ny, nz);
-                    let block = block_of_state(state);
-                    let name = block_name(block);
-                    let name = name.strip_prefix("minecraft:").unwrap_or(name);
-                    if name == "cactus" || name == "sweet_berry_bush" {
-                        return BlockPathType::DangerOther;
-                    }
-                    if is_burning_state(state, block, name) {
-                        return BlockPathType::DangerFire;
-                    }
-                    if fluid_of_state_or_waterlogged(state) == Some(FluidKind::Water) {
-                        return BlockPathType::WaterBorder;
-                    }
-                    if name == "wither_rose" || name == "pointed_dripstone" {
-                        return BlockPathType::DamageCautious;
+                    let state = self.state(x + l, y + i1, z + j1);
+                    if let Some(t) = path_state_info(state).neighbor {
+                        return t;
                     }
                 }
             }
@@ -916,11 +941,9 @@ impl<'a> FlyAccess<'a> {
         if t == BlockPathType::Rail {
             let here = self.state(x, y, z);
             let below = self.state(x, y - 1, z);
-            let name_of = |s: u16| {
-                let n: &'static str = block_name(block_of_state(s));
-                n.strip_prefix("minecraft:").unwrap_or(n)
-            };
-            if !is_rail_name(name_of(here)) && !is_rail_name(name_of(below)) {
+            if path_state_info(here).raw != BlockPathType::Rail
+                && path_state_info(below).raw != BlockPathType::Rail
+            {
                 t = BlockPathType::UnpassableRail;
             }
         }
@@ -953,25 +976,32 @@ impl<'a> FlyAccess<'a> {
             BlockPathType::Fence
         } else {
             let mut best = BlockPathType::Blocked;
+            let mut best_malus = self.malus(BlockPathType::Blocked);
             let mut result = None;
-            for t in BlockPathType::ALL {
-                if set & t.bit() == 0 {
-                    continue;
-                }
+            // Itère les seuls types présents (bits dans l'ordre de `ALL`),
+            // sans parcourir les 25 variantes à chaque cellule.
+            let mut bits = set;
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let Some(&t) = BlockPathType::ALL.get(i) else {
+                    break;
+                };
                 let m = self.malus(t);
                 if m < 0.0 {
                     result = Some(t);
                     break;
                 }
-                if m >= self.malus(best) {
+                if m >= best_malus {
                     best = t;
+                    best_malus = m;
                 }
             }
             match result {
                 Some(t) => t,
                 None => {
                     if default == BlockPathType::Open
-                        && self.malus(best) == 0.0
+                        && best_malus == 0.0
                         && self.entity_width <= 1
                     {
                         BlockPathType::Open
@@ -2136,36 +2166,30 @@ impl<'a> PathAccess<'a> {
                     // franchissable. Toutes les portes (`DoorBlock`) sont
                     // concernées, pas seulement le chêne : villages (essences de
                     // biome) et forteresses (fer).
+                    let (fx, fy, fz) = (x as f32, y as f32, z as f32);
                     if crate::world::block::is_door(block) {
-                        if crate::world::block::property(state, "open") != Some("true") {
-                            let door_cell = Aabb {
-                                min: Point3::new(x as f32, y as f32, z as f32),
-                                max: Point3::new(
-                                    x as f32 + 1.0,
-                                    y as f32 + 1.0,
-                                    z as f32 + 1.0,
-                                ),
-                            };
-                            if aabb.intersects(&door_cell) {
-                                return true;
-                            }
+                        if crate::world::block::property(state, "open") != Some("true")
+                            && aabb.min.x < fx + 1.0
+                            && aabb.max.x > fx
+                            && aabb.min.y < fy + 1.0
+                            && aabb.max.y > fy
+                            && aabb.min.z < fz + 1.0
+                            && aabb.max.z > fz
+                        {
+                            return true;
                         }
                         continue;
                     }
+                    // Comparaison directe des bornes (mêmes inégalités strictes
+                    // que `Aabb::intersects`, sans construire d'AABB par boîte).
                     for b in block_collision_boxes_for_state(state) {
-                        let block_aabb = Aabb {
-                            min: Point3::new(
-                                x as f32 + b[0],
-                                y as f32 + b[1],
-                                z as f32 + b[2],
-                            ),
-                            max: Point3::new(
-                                x as f32 + b[3],
-                                y as f32 + b[4],
-                                z as f32 + b[5],
-                            ),
-                        };
-                        if aabb.intersects(&block_aabb) {
+                        if aabb.min.x < fx + b[3]
+                            && aabb.max.x > fx + b[0]
+                            && aabb.min.y < fy + b[4]
+                            && aabb.max.y > fy + b[1]
+                            && aabb.min.z < fz + b[5]
+                            && aabb.max.z > fz + b[2]
+                        {
                             return true;
                         }
                     }
@@ -3180,6 +3204,7 @@ mod tests {
         assert_eq!(BlockPathType::ALL.len(), expected.len());
         for (i, (ty, m)) in expected.iter().enumerate() {
             assert_eq!(BlockPathType::ALL[i], *ty);
+            assert_eq!(*ty as usize, i, "discriminant = index dans ALL");
             assert_eq!(ty.malus(), *m, "{ty:?}");
         }
     }
@@ -3714,4 +3739,19 @@ mod tests {
             nodes
         );
     }
+    /// La table dense `path_state_info` redonne exactement le calcul direct
+    /// pour tous les états du registre.
+    #[test]
+    fn table_etats_pathfinding_egale_le_calcul_direct() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let count = crate::world::block::state_count();
+        assert!(count > 0);
+        for state in 0..count as u16 {
+            let table = path_state_info(state);
+            let direct = compute_path_state_info(state);
+            assert_eq!(table.raw, direct.raw, "type brut état {state}");
+            assert_eq!(table.neighbor, direct.neighbor, "voisin état {state}");
+        }
+    }
+
 }
