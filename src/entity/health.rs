@@ -411,6 +411,11 @@ pub struct PlayerHealth {
     /// `apply_damage_inner`). Permet à la caméra (`PlayerPhysics::sync_hurt`)
     /// de déclencher `LivingEntity.hurtTime` au bon tick.
     pub hurt_events: u64,
+    /// Dernière source de dégâts **effectivement encaissés** (`CombatTracker`
+    /// côté joueur local) : alimente le message de mort du chat et la cause
+    /// affichée sur l'écran de mort (`DamageSource.getLocalizedDeathMessage`).
+    /// Transitoire, comme Vanilla.
+    pub last_damage_source: crate::entity::damage_source::DamageSource,
 }
 
 impl Default for PlayerHealth {
@@ -443,7 +448,31 @@ impl PlayerHealth {
             protection_epf: [0; 6],
             fire_protection_level: 0,
             hurt_events: 0,
+            last_damage_source: crate::entity::damage_source::DamageSource::default(),
         }
+    }
+
+    /// Enregistre la source d'un coup effectivement appliqué (équivalent
+    /// `CombatTracker.recordDamage`).
+    pub fn record_damage_source(
+        &mut self,
+        source: crate::entity::damage_source::DamageSource,
+    ) {
+        self.last_damage_source = source;
+    }
+
+    /// Variante de [`Self::apply_damage`] qui n'enregistre la source que si
+    /// les dégâts ont réellement été appliqués (invulnérabilité/i-frames).
+    pub fn apply_damage_sourced(
+        &mut self,
+        amount: f32,
+        source: crate::entity::damage_source::DamageSource,
+    ) -> bool {
+        let applied = self.apply_damage(amount);
+        if applied {
+            self.last_damage_source = source;
+        }
+        applied
     }
 
     /// Recopie le contexte d'armure du tick (`Inventory`) : points, robustesse
@@ -587,7 +616,13 @@ impl PlayerHealth {
     /// Dégâts de **famine** (`DamageSource.starve`, `DamageTypes.java` l.63 :
     /// exhaustion 0.0 — pas d'auto-entretien de la faim).
     pub fn apply_starvation(&mut self, amount: f32) -> bool {
-        self.apply_damage_inner(amount, 0.0)
+        let applied = self.apply_damage_inner(amount, 0.0);
+        if applied {
+            self.record_damage_source(crate::entity::damage_source::DamageSource::new(
+                crate::entity::damage_source::DamageCause::Starve,
+            ));
+        }
+        applied
     }
 
     /// Dégâts **avec armure** : `LivingEntity.getDamageAfterArmorAbsorb`
@@ -912,13 +947,21 @@ impl PlayerHealth {
             // dégât pour garantir « jamais sous 1 PV ».
             let damage = EFFECT_DAMAGE.min((self.health - 1.0).max(0.0));
             if damage > 0.0 {
-                self.apply_effect_damage(damage);
+                // `MobEffectPoison` : `damageSources().magic()`.
+                self.apply_effect_damage(
+                    damage,
+                    crate::entity::damage_source::DamageCause::Magic,
+                );
             }
         }
 
         let wither = effects.get(WITHER_EFFECT).map(|e| e.amplifier);
         if EffectTimers::advance(&mut self.effect_timers.wither, wither, WITHER_BASE_INTERVAL) {
-            self.apply_effect_damage(EFFECT_DAMAGE);
+            // `MobEffectWither` : `damageSources().wither()`.
+            self.apply_effect_damage(
+                EFFECT_DAMAGE,
+                crate::entity::damage_source::DamageCause::Wither,
+            );
         }
 
         let regeneration = effects.get(REGENERATION_EFFECT).map(|e| e.amplifier);
@@ -936,7 +979,11 @@ impl PlayerHealth {
 
     /// Dégât d'effet (`magic`/`wither` : exhaustion 0,0) : mêmes gardes que
     /// `apply_damage_inner` (mort/invulnérabilité) mais sans exhaustion.
-    fn apply_effect_damage(&mut self, amount: f32) -> bool {
+    fn apply_effect_damage(
+        &mut self,
+        amount: f32,
+        cause: crate::entity::damage_source::DamageCause,
+    ) -> bool {
         let amount = amount * self.resistance_multiplier;
         if amount <= 0.0 || self.is_dead() || self.invulnerable > 0 {
             return false;
@@ -945,6 +992,7 @@ impl PlayerHealth {
         self.health = (self.health - remaining).max(0.0);
         self.invulnerable = HURT_INVULNERABILITY_TICKS;
         self.last_damage_bypasses_invulnerability = false;
+        self.record_damage_source(crate::entity::damage_source::DamageSource::new(cause));
         true
     }
 

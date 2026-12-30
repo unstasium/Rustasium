@@ -202,6 +202,76 @@ fn finalize_structure_mob(
         crate::entity::rand01(rng) < crate::entity::mob::LEFT_HANDED_SPAWN_CHANCE;
 }
 
+/// Nom affiché d'un mob auteur de dégâts (`getDisplayName()` : nom
+/// personnalisé sinon nom d'espèce traduit) et nom personnalisé éventuel de
+/// l'arme en main (`ItemStack.hasCustomHoverName()` — le suffixe `.item` du
+/// message de mort Vanilla n'apparaît que pour une arme renommée).
+fn mob_attacker_damage_source(
+    mob: &Mob,
+    cause: crate::entity::damage_source::DamageCause,
+) -> crate::entity::damage_source::DamageSource {
+    let name = mob
+        .custom_name
+        .clone()
+        .unwrap_or_else(|| mob.kind.display_name());
+    let weapon = mob
+        .equipment
+        .main_hand
+        .meta
+        .as_ref()
+        .and_then(|m| m.custom_name.clone())
+        .filter(|n| !n.is_empty());
+    crate::entity::damage_source::DamageSource::new(cause)
+        .with_attacker(name)
+        .with_custom_weapon(weapon)
+}
+
+/// Source de dégâts d'un projectile touchant le joueur (`DamageSource`
+/// construit par chaque `onHitEntity` : flèche/trident/fireball/mob…).
+fn projectile_damage_source(
+    p: &projectile::Projectile,
+    player_name: &str,
+) -> crate::entity::damage_source::DamageSource {
+    use crate::entity::damage_source::{DamageCause, DamageSource};
+    use crate::entity::mob::projectile::{ProjectileKind, ProjectileOwner};
+    let mut cause = match p.kind {
+        ProjectileKind::Arrow | ProjectileKind::SpectralArrow => DamageCause::Arrow,
+        ProjectileKind::Trident => DamageCause::Trident,
+        ProjectileKind::Fireball
+        | ProjectileKind::SmallFireball
+        | ProjectileKind::DragonFireball => DamageCause::Fireball,
+        ProjectileKind::WitherSkull | ProjectileKind::WitherSkullDangerous => {
+            DamageCause::WitherSkull
+        }
+        ProjectileKind::ShulkerBullet
+        | ProjectileKind::LlamaSpit
+        | ProjectileKind::EvokerFangs => DamageCause::Mob,
+        ProjectileKind::FireworkRocket => DamageCause::Fireworks,
+        ProjectileKind::Snowball
+        | ProjectileKind::Egg
+        | ProjectileKind::EnderPearl
+        | ProjectileKind::Potion
+        | ProjectileKind::ExperienceBottle
+        | ProjectileKind::EyeOfEnder => DamageCause::Thrown,
+    };
+    let attacker = match p.owner {
+        ProjectileOwner::Player => Some(player_name.to_string()),
+        ProjectileOwner::Mob => p.owner_kind.map(|k| k.display_name()),
+    };
+    // `UNATTRIBUTED_FIREBALL` : `msgId` `onFire` sans entité source.
+    if attacker.is_none()
+        && matches!(
+            p.kind,
+            ProjectileKind::Fireball | ProjectileKind::SmallFireball
+        )
+    {
+        cause = DamageCause::OnFire;
+    }
+    let mut source = DamageSource::new(cause);
+    source.attacker = attacker.map(|name| crate::entity::damage_source::FixedName::new(&name));
+    source
+}
+
 impl App {
     /// `SkeletonTrapGoal.canUse`/`tick` : détecte les chevaux-squelettes
     /// piégés à portée du joueur et déclenche l'embuscade.
@@ -649,6 +719,7 @@ impl App {
     /// aux buts, comme `EntitySelector.ATTACK_ALLOWED`) ; en créatif et
     /// spectateur, les dégâts sont **filtrés** (`is_invulnerable`).
     pub fn update_mobs(&mut self) -> Option<f32> {
+        self.pending_mob_damage_source = None;
         // `ClientLevel.tickEntities` : chaque entité mémorise sa pose de rendu
         // (`setOldPosAndRot`) **avant** le tick du monde. Les boss, véhicules
         // et IA ci-dessous déplacent les mobs : l'instantané doit être pris
@@ -752,15 +823,24 @@ impl App {
         let mut melee_damage = 0.0f32;
         let mut melee_source: Option<[f32; 3]> = None;
         let mut melee_axe = false;
+        // Dernière source de dégâts du tick (message de mort) : la mêlée
+        // l'emporte sur l'éclair si les deux touchent dans le même tick.
+        let mut last_damage_source: Option<crate::entity::damage_source::DamageSource> = None;
         // Éclairs (`LightningBolt.tick` + `ServerLevel.tickChunk` branche
         // thunder) : flash de ciel, feu, dégâts 5.0, sons, apparition pendant
         // l'orage. Le flash est décrémenté avant les ticks d'éclair (comme
         // `ClientLevel.tick`), puis remis à 2 par un éclair vivant.
-        damage += self.tick_lightning(Vector3::new(
+        let lightning_damage = self.tick_lightning(Vector3::new(
             player.position.x,
             player.position.y,
             player.position.z,
         ));
+        if lightning_damage > 0.0 {
+            damage += lightning_damage;
+            last_damage_source = Some(crate::entity::damage_source::DamageSource::new(
+                crate::entity::damage_source::DamageCause::LightningBolt,
+            ));
+        }
 
         let mut mobs = std::mem::take(&mut self.mobs);
         // Contexte Evoker (Vex proches, mouton bleu WOLOLO) avant les ticks,
@@ -1061,6 +1141,12 @@ impl App {
                         difficulty,
                         Some(&entity_view),
                     ) {
+                        if dmg > 0.0 {
+                            last_damage_source = Some(mob_attacker_damage_source(
+                                mob,
+                                crate::entity::damage_source::DamageCause::Mob,
+                            ));
+                        }
                         damage += dmg;
                         melee_damage += dmg;
                         melee_source = Some([mob.position.x, mob.position.y, mob.position.z]);
@@ -1077,10 +1163,14 @@ impl App {
                         difficulty,
                         Some(&entity_view),
                     ) {
-                        damage += dmg;
                         if dmg > 0.0 {
+                            last_damage_source = Some(mob_attacker_damage_source(
+                                mob,
+                                crate::entity::damage_source::DamageCause::Mob,
+                            ));
                             player_hurt_by_uid = Some(mob.uid);
                         }
+                        damage += dmg;
                         melee_damage += dmg;
                         melee_source = Some([mob.position.x, mob.position.y, mob.position.z]);
                         let name = if mob.equipment.main_hand.stack.item {
@@ -3239,6 +3329,11 @@ impl App {
             }
         }
         if damage > 0.0 && !invulnerable {
+            self.pending_mob_damage_source = Some(last_damage_source.unwrap_or_else(|| {
+                crate::entity::damage_source::DamageSource::new(
+                    crate::entity::damage_source::DamageCause::Mob,
+                )
+            }));
             self.stat_damage_taken(damage);
             // Recul du joueur (même helper que les projectiles) : une seule
             // impulsion par tick, la dernière attaque gagne.
@@ -3392,12 +3487,14 @@ impl App {
                         [view.x, view.y, view.z],
                         false,
                     );
+                let projectile_source = projectile_damage_source(&p, &self.player_name);
                 let outcome = if p.kind == ProjectileKind::FireworkRocket && p.attached_to_player {
                     match player_mut.as_mut() {
                         Some(pl) => p.tick_attached(pl),
                         None => TickOutcome::None,
                     }
                 } else {
+                    let hit_source = projectile_source.clone();
                     p.tick(&world, player_target, &mut mobs, &mut |dmg, kb, on_fire| {
                         if invulnerable {
                             return false; // `isInvulnerableTo` (créatif/spectateur)
@@ -3430,6 +3527,9 @@ impl App {
                         };
                         if applied {
                             applied_damage += dmg;
+                            if dmg > 0.0 {
+                                health.record_damage_source(hit_source.clone());
+                            }
                             // `AbstractArrow.onHitEntity` : flèche Flamme →
                             // `entity.setSecondsOnFire(5)`.
                             if on_fire && dmg > 0.0 {
@@ -3564,8 +3664,16 @@ impl App {
                     }
                     false
                 };
+                let firework_source = || {
+                    crate::entity::damage_source::DamageSource::new(
+                        crate::entity::damage_source::DamageCause::Fireworks,
+                    )
+                };
                 if ev.attached_to_player {
-                    if ev.strength > 0.0 && !invulnerable && health.apply_damage(ev.strength) {
+                    if ev.strength > 0.0
+                        && !invulnerable
+                        && health.apply_damage_sourced(ev.strength, firework_source())
+                    {
                         applied_damage += ev.strength;
                     }
                 } else if let Some(p) = player_target {
@@ -3576,7 +3684,9 @@ impl App {
                         && visible(target)
                     {
                         let dmg = ev.damage_at(distance);
-                        if dmg > 0.0 && health.apply_damage(dmg) {
+                        if dmg > 0.0
+                            && health.apply_damage_sourced(dmg, firework_source())
+                        {
                             applied_damage += dmg;
                         }
                     }
@@ -3828,6 +3938,12 @@ impl App {
                 );
                 if applied {
                     applied_damage += impact.damage;
+                    // Effet instantané d'une flèche trempée : magie.
+                    self.player_health.record_damage_source(
+                        crate::entity::damage_source::DamageSource::new(
+                            crate::entity::damage_source::DamageCause::Magic,
+                        ),
+                    );
                 } else if previous > 0 && self.player_health.invulnerable == 0 {
                     self.player_health.invulnerable = previous;
                 }
@@ -3871,6 +3987,13 @@ impl App {
                     )
                 {
                     applied_damage += 5.0;
+                    // `ThrownEnderpearl.onHit` : `damageSources().fall()`
+                    // (distance de chute nulle → `death.attack.fall`).
+                    self.player_health.record_damage_source(
+                        crate::entity::damage_source::DamageSource::new(
+                            crate::entity::damage_source::DamageCause::Fall,
+                        ),
+                    );
                 }
             }
             for mite in mites {
@@ -4084,6 +4207,13 @@ impl App {
                     epf,
                 ) {
                     applied_damage += impact.player_damage;
+                    // Potion instantanée : `MobEffect.applyInstantenousEffect`
+                    // de type magie (source sans entité : `magic`).
+                    self.player_health.record_damage_source(
+                        crate::entity::damage_source::DamageSource::new(
+                            crate::entity::damage_source::DamageCause::Magic,
+                        ),
+                    );
                 }
             }
             if impact.player_heal > 0.0 {
@@ -6929,8 +7059,13 @@ impl App {
                     } => {
                         if targetable && !invulnerable {
                             let d = (target - player_pos.unwrap_or(target)).magnitude2();
-                            if d <= 4.0 {
-                                self.player_health.apply_damage(amount);
+                            if d <= 4.0 && self.player_health.apply_damage(amount) {
+                                self.player_health.record_damage_source(
+                                    crate::entity::damage_source::DamageSource::new(
+                                        crate::entity::damage_source::DamageCause::Mob,
+                                    )
+                                    .with_attacker(MobKind::EnderDragon.display_name()),
+                                );
                             }
                         }
                     }
@@ -7027,8 +7162,12 @@ impl App {
                 if let Some(pos) = player_pos {
                     let d = (pos - position).magnitude2();
                     let radius = (power * 2.0).max(1.0);
-                    if d <= radius * radius {
-                        self.player_health.apply_damage(power);
+                    if d <= radius * radius && self.player_health.apply_damage(power) {
+                        self.player_health.record_damage_source(
+                            crate::entity::damage_source::DamageSource::new(
+                                crate::entity::damage_source::DamageCause::Explosion,
+                            ),
+                        );
                     }
                 }
             }
@@ -7160,7 +7299,14 @@ impl App {
                     // `WitherSkull.onHitEntity` : dégâts 8 + Wither II 10 s en
                     // normal, 40 s en hard, aucun effet en easy/peaceful.
                     if player_hit && targetable && !invulnerable {
-                        self.player_health.apply_damage(p.kind.damage());
+                        if self.player_health.apply_damage(p.kind.damage()) {
+                            self.player_health.record_damage_source(
+                                crate::entity::damage_source::DamageSource::new(
+                                    crate::entity::damage_source::DamageCause::WitherSkull,
+                                )
+                                .with_attacker(MobKind::Wither.display_name()),
+                            );
+                        }
                         let ticks = p.kind.wither_ticks();
                         if ticks > 0 && self.worlds.difficulty >= 2 {
                             let duration = if self.worlds.difficulty >= 3 {
@@ -7255,9 +7401,15 @@ impl App {
                     if damage > 0.0 {
                         use crate::entity::enchant_effects::DamageType;
                         let epf = self.player_health.epf(DamageType::Generic);
-                        self.player_health.apply_damage_armored_epf(
+                        if self.player_health.apply_damage_armored_epf(
                             damage, 0.0, 0.0, 0.0, epf,
-                        );
+                        ) {
+                            self.player_health.record_damage_source(
+                                crate::entity::damage_source::DamageSource::new(
+                                    crate::entity::damage_source::DamageCause::Magic,
+                                ),
+                            );
+                        }
                     }
                 } else {
                     self.worlds
@@ -7398,8 +7550,14 @@ impl App {
                                 ) - Vector3::new(position[0], position[1], position[2]))
                                 .magnitude2();
                                 let radius = (power * 2.0).max(1.0);
-                                if d <= radius * radius {
-                                    self.player_health.apply_damage(power);
+                                if d <= radius * radius
+                                    && self.player_health.apply_damage(power)
+                                {
+                                    self.player_health.record_damage_source(
+                                        crate::entity::damage_source::DamageSource::new(
+                                            crate::entity::damage_source::DamageCause::Explosion,
+                                        ),
+                                    );
                                 }
                             }
                         }

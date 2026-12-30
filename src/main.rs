@@ -772,6 +772,14 @@ struct App {
     dead: bool,
     /// Frames écoulées depuis la mort (délai des boutons du DeathScreen).
     death_ticks: u32,
+    /// Message de mort construit à la dernière mort (`CombatTracker
+    /// .getDeathMessage`), affiché comme `causeOfDeath` de l'écran de mort
+    /// (`DeathScreen.setCauseOfDeath`). `None` si `showDeathMessages` est faux.
+    death_cause: Option<String>,
+    /// Source de dégâts à associer au prochain `mob_damage` appliqué par
+    /// `app/frame.rs` (`update_mobs` agrège les coups du tick et perd
+    /// l'espèce de l'attaquant dans son `Option<f32>`).
+    pending_mob_damage_source: Option<entity::damage_source::DamageSource>,
     /// Suivi des critères de scoreboard en lecture seule
     /// (`ServerPlayer.lastRecorded*` : santé, faim, air, armure, XP, niveau).
     scoreboard_criteria: crate::world::scoreboard::ScoreboardCriteriaTracker,

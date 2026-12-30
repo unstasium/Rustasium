@@ -1545,8 +1545,14 @@ impl App {
                 }
                 self.apply_breeding_advancements();
                 if let Some(dmg) = mob_damage {
-                    self.player_health.apply_damage(dmg);
+                    let applied = self.player_health.apply_damage(dmg);
+                    if applied {
+                        if let Some(source) = self.pending_mob_damage_source.take() {
+                            self.player_health.record_damage_source(source);
+                        }
+                    }
                 }
+                self.pending_mob_damage_source = None;
                 self.advance_lightning_advancements();
                 // Effets de statut (1.20.1) : Poison/Wither/Régénération se
                 // déclenchent une fois par tick de jeu (`tickEffects`), puis
@@ -2471,7 +2477,26 @@ impl App {
                                 _ => false,
                             };
                             if !blocked {
-                                self.player_health.apply_damage(dmg.damage);
+                                if self.player_health.apply_damage(dmg.damage) {
+                                    let source = match dmg.source {
+                                        Some(crate::world::block_entity::tnt::TntOwner::Player) => {
+                                            crate::entity::damage_source::DamageSource::new(
+                                                crate::entity::damage_source::DamageCause::PlayerExplosion,
+                                            )
+                                            .with_attacker(self.player_name.clone())
+                                        }
+                                        Some(crate::world::block_entity::tnt::TntOwner::Mob(kind)) => {
+                                            crate::entity::damage_source::DamageSource::new(
+                                                crate::entity::damage_source::DamageCause::PlayerExplosion,
+                                            )
+                                            .with_attacker(kind.display_name())
+                                        }
+                                        None => crate::entity::damage_source::DamageSource::new(
+                                            crate::entity::damage_source::DamageCause::Explosion,
+                                        ),
+                                    };
+                                    self.player_health.record_damage_source(source);
+                                }
                                 // `ProtectionEnchantment.getExplosionKnockbackAfterDampener`
                                 // (niveau max sur l'équipement, Protection contre
                                 // les explosions : ×(1 − 0,15 × niveau)).
@@ -3124,7 +3149,7 @@ impl App {
                     // `DeathScreen` lit `player.getScore()` : dans le moteur,
                     // le score suit l'XP totale gagnée (`worlds.experience`).
                     self.worlds.experience.total.max(0),
-                    None,
+                    self.death_cause.as_deref(),
                     self.death_ticks >= death::BUTTON_DELAY,
                     mouse,
                 );

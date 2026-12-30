@@ -53,6 +53,7 @@ pub mod attributes;
 pub mod boss;
 pub mod breath;
 pub mod breeding;
+pub mod damage_source;
 pub mod decoration;
 pub mod drops;
 pub mod effect;

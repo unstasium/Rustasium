@@ -8711,11 +8711,18 @@ fn exec_effect_give(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSynt
                 app.player_health.heal((4u32 << amp) as f32);
             }
             "minecraft:instant_damage" => {
-                app.player_health.apply_damage_typed(
+                let applied = app.player_health.apply_damage_typed(
                     (6u32 << amp) as f32,
                     crate::entity::enchant_effects::DamageType::Generic,
                     0.0,
                 );
+                if applied {
+                    app.player_health.record_damage_source(
+                        crate::entity::damage_source::DamageSource::new(
+                            crate::entity::damage_source::DamageCause::Magic,
+                        ),
+                    );
+                }
             }
             "minecraft:saturation" => {
                 app.player_health.food.eat(amp as i32 + 1, 1.0);
@@ -8770,6 +8777,11 @@ fn exec_kill(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExcep
     // `App::check_player_death` (écran de mort `death.rs`, respawn Entrée/R,
     // Échap = Title Screen).
     let was_dead = app.dead;
+    app.player_health.record_damage_source(
+        crate::entity::damage_source::DamageSource::new(
+            crate::entity::damage_source::DamageCause::GenericKill,
+        ),
+    );
     app.player_health.kill();
     app.check_player_death();
     if !was_dead && app.dead {
@@ -15299,6 +15311,49 @@ fn damage_type_family(short: &str) -> crate::entity::enchant_effects::DamageType
     }
 }
 
+/// Source de dégâts d'une commande `/damage` : type Vanilla (msgId du message
+/// de mort), entité `by <entity>` comme auteur et arme renommée éventuelle.
+fn damage_source_for_command(
+    app: &App,
+    short: &str,
+    attacker: Option<super::dispatcher::CommandEntity>,
+) -> crate::entity::damage_source::DamageSource {
+    use crate::entity::damage_source::{DamageCause, DamageSource, FixedName};
+    let cause = DamageCause::from_vanilla_id(short).unwrap_or(DamageCause::Generic);
+    let mut source = DamageSource::new(cause);
+    match attacker {
+        Some(super::dispatcher::CommandEntity::Player) => {
+            source.attacker = Some(FixedName::new(&app.player_name));
+            source.custom_weapon = app
+                .inventory
+                .held_meta()
+                .and_then(|m| m.custom_name.clone())
+                .filter(|n| !n.is_empty())
+                .map(|n| FixedName::new(&n));
+        }
+        Some(super::dispatcher::CommandEntity::Mob(index)) => {
+            if let Some(mob) = app.mobs.get(index) {
+                source.attacker = Some(FixedName::new(
+                    &mob
+                        .custom_name
+                        .clone()
+                        .unwrap_or_else(|| mob.kind.display_name()),
+                ));
+                source.custom_weapon = mob
+                    .equipment
+                    .main_hand
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.custom_name.clone())
+                    .filter(|n| !n.is_empty())
+                    .map(|n| FixedName::new(&n));
+            }
+        }
+        _ => {}
+    }
+    source
+}
+
 fn exec_damage(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
     let target_raw = arg_entity(ctx, "target").unwrap_or_default();
     let target = super::dispatcher::resolve_command_entity(app, ctx, &target_raw)?;
@@ -15329,6 +15384,7 @@ fn exec_damage(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExc
     let bypass_invulnerability = damage_type_bypasses_invulnerability(&short);
     let bypass_armor = damage_type_bypasses_armor(&short);
     let bypass_shield = damage_type_bypasses_shield(&short);
+    let damage_source = damage_source_for_command(app, &short, attacker);
     let applied = match target {
         super::dispatcher::CommandEntity::Player => {
             let enabled = match short.as_str() {
@@ -15347,7 +15403,7 @@ fn exec_damage(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExc
                     false
                 } else {
                     app.sync_armor_context();
-                    let applied = app.apply_environment_damage_with_helmet(
+                    let applied = app.apply_environment_damage_with_helmet_cause(
                         amount,
                         damage_type_exhaustion(&short),
                         true,
@@ -15355,6 +15411,7 @@ fn exec_damage(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExc
                         bypass_invulnerability,
                         damage_type_family(&short),
                         damage_type_damages_helmet(&short),
+                        damage_source.clone(),
                     );
                     if applied && app.player_health.is_dead()
                         && !app.check_totem_death_protection()
@@ -15369,7 +15426,7 @@ fn exec_damage(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExc
                 }
             } else {
                 app.sync_armor_context();
-                let applied = app.apply_environment_damage_with_helmet(
+                let applied = app.apply_environment_damage_with_helmet_cause(
                     amount,
                     damage_type_exhaustion(&short),
                     true,
@@ -15377,6 +15434,7 @@ fn exec_damage(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExc
                     bypass_invulnerability,
                     damage_type_family(&short),
                     damage_type_damages_helmet(&short),
+                    damage_source.clone(),
                 );
                 if applied && app.player_health.is_dead()
                     && !app.check_totem_death_protection()

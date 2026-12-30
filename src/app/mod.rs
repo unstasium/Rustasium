@@ -250,6 +250,8 @@ impl App {
             ender_chests: crate::world::block_entity::ender_chest::EnderChestRegistry::new(),
             dead: false,
             death_ticks: 0,
+            death_cause: None,
+            pending_mob_damage_source: None,
             title_display: crate::ui::hud::TitleDisplay::default(),
         }
     }
@@ -308,6 +310,8 @@ impl App {
         self.dead = false;
         self.death_ticks = 0;
         self.death_time = 0;
+        self.death_cause = None;
+        self.pending_mob_damage_source = None;
         self.player_health.reset();
         self.scoreboard_criteria.reset();
         let spawn = self.spawn_pos;

@@ -546,6 +546,8 @@ impl App {
         // Nouveau monde : vie remise à plein (`PlayerHealth` ne survit pas au
         // chargement d'un autre monde).
         self.player_health.reset();
+        self.death_cause = None;
+        self.pending_mob_damage_source = None;
         self.player_attributes = crate::entity::attributes::AttributeMap::new();
         self.scoreboard_criteria.reset();
         self.player_elytra_rot = [0.0; 3];

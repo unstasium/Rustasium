@@ -3258,7 +3258,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|p| p.aabb().intersects(&box_));
             if player_hit {
-                self.apply_environment_damage_with_helmet(
+                self.apply_environment_damage_with_helmet_cause(
                     damage,
                     0.1,
                     true,
@@ -3266,6 +3266,9 @@ impl App {
                     false,
                     crate::entity::enchant_effects::DamageType::Generic,
                     damages_helmet,
+                    crate::entity::damage_source::DamageSource::new(
+                        crate::entity::damage_source::DamageCause::FallingStalactite,
+                    ),
                 );
             }
             for mob in &mut self.mobs {
@@ -3844,8 +3847,21 @@ impl App {
     /// sont pas modélisés (écart documenté).
     pub fn announce_player_death(&mut self) {
         if self.game_rules.get("showDeathMessages") == 0 {
+            self.death_cause = None;
             return;
         }
+        // `ServerPlayer.die` : `getCombatTracker().getDeathMessage()` est
+        // envoyé dans `ClientboundPlayerCombatKillPacket` (cause de mort de
+        // l'écran de mort) **et** diffusé dans le chat selon la visibilité
+        // d'équipe (`Team.deathMessageVisibility`). Le moteur n'a qu'un joueur
+        // local : filtrer par `death_message_visible_to` couvre les quatre
+        // valeurs Vanilla (`ALWAYS`, `HIDE_FOR_OTHER_TEAMS`,
+        // `HIDE_FOR_OWN_TEAM`, `NEVER`).
+        let text = self
+            .player_health
+            .last_damage_source
+            .localized_death_message(&self.player_name);
+        self.death_cause = Some(text.clone());
         let visible = self
             .world
             .lock()
@@ -3858,14 +3874,6 @@ impl App {
         if !visible {
             return;
         }
-        let template = crate::minecraft_data::lang("death.attack.generic");
-        let text = if template.is_empty() {
-            format!("{} died", self.player_name)
-        } else {
-            template
-                .replace("%1$s", &self.player_name)
-                .replacen("%s", &self.player_name, 1)
-        };
         self.chat_messages
             .push(crate::chatscreen::ChatLine::system(text));
     }
@@ -6645,6 +6653,7 @@ impl App {
                 true,
                 false,
                 crate::entity::enchant_effects::DamageType::Generic,
+                crate::entity::damage_source::DamageCause::FlyIntoWall,
             );
         }
 
@@ -7620,6 +7629,7 @@ impl App {
                 false,
                 false,
                 crate::entity::enchant_effects::DamageType::Fire,
+                crate::entity::damage_source::DamageCause::OnFire,
             );
         }
 
@@ -7650,6 +7660,7 @@ impl App {
                     false,
                     false,
                     crate::entity::enchant_effects::DamageType::Fire,
+                    crate::entity::damage_source::DamageCause::Lava,
                 );
             }
         }
@@ -7666,6 +7677,7 @@ impl App {
                 false,
                 false,
                 crate::entity::enchant_effects::DamageType::Fire,
+                crate::entity::damage_source::DamageCause::Lava,
             );
             if let Some(p) = &mut self.player {
                 p.fall_distance *= 0.5;
@@ -7683,6 +7695,7 @@ impl App {
                 true,
                 true,
                 crate::entity::enchant_effects::DamageType::Generic,
+                crate::entity::damage_source::DamageCause::OutOfWorld,
             );
         }
 
@@ -7701,6 +7714,7 @@ impl App {
                 true,
                 false,
                 crate::entity::enchant_effects::DamageType::Generic,
+                crate::entity::damage_source::DamageCause::InWall,
             );
         } else {
             // Bordure du monde (`LivingEntity.baseTick`, branche joueur) :
@@ -7720,6 +7734,7 @@ impl App {
                     true,
                     false,
                     crate::entity::enchant_effects::DamageType::Generic,
+                    crate::entity::damage_source::DamageCause::OutsideBorder,
                 );
             }
         }
@@ -7736,6 +7751,7 @@ impl App {
                 false,
                 false,
                 crate::entity::enchant_effects::DamageType::Fire,
+                crate::entity::damage_source::DamageCause::InFire,
             );
         }
         if cactus {
@@ -7748,6 +7764,7 @@ impl App {
                 false,
                 false,
                 crate::entity::enchant_effects::DamageType::Generic,
+                crate::entity::damage_source::DamageCause::Cactus,
             );
         }
         if magma {
@@ -7760,6 +7777,7 @@ impl App {
                 false,
                 false,
                 crate::entity::enchant_effects::DamageType::Fire,
+                crate::entity::damage_source::DamageCause::HotFloor,
             );
         }
         if sweet_berry_aged {
@@ -7782,6 +7800,7 @@ impl App {
                     false,
                     false,
                     crate::entity::enchant_effects::DamageType::Generic,
+                    crate::entity::damage_source::DamageCause::SweetBerryBush,
                 );
             }
         }
@@ -7797,6 +7816,7 @@ impl App {
                 false,
                 false,
                 crate::entity::enchant_effects::DamageType::Fire,
+                crate::entity::damage_source::DamageCause::InFire,
             );
         }
 
@@ -7840,6 +7860,7 @@ impl App {
                 false,
                 false,
                 crate::entity::enchant_effects::DamageType::Generic,
+                crate::entity::damage_source::DamageCause::Drown,
             );
         }
 
@@ -7883,6 +7904,7 @@ impl App {
                 false,
                 false,
                 crate::entity::enchant_effects::DamageType::Freeze,
+                crate::entity::damage_source::DamageCause::Freeze,
             );
         }
 
@@ -7909,6 +7931,7 @@ impl App {
                 true,
                 false,
                 crate::entity::enchant_effects::DamageType::Generic,
+                crate::entity::damage_source::DamageCause::Cramming,
             );
         }
 
@@ -7956,9 +7979,10 @@ impl App {
                 // la stalagmite (`PointedDripstoneBlock.fallOn`).
                 let jump_boost =
                     crate::entity::effect::jump_boost_fall_bonus(&self.worlds.effects);
-                let damage = if crate::world::block::dripstone::is_hurting_stalagmite(
+                let is_stalagmite = crate::world::block::dripstone::is_hurting_stalagmite(
                     landing_state,
-                ) {
+                );
+                let damage = if is_stalagmite {
                     crate::world::block::dripstone::stalagmite_fall_damage_with_jump_boost(
                         fall_distance,
                         jump_boost,
@@ -8003,13 +8027,22 @@ impl App {
                             );
                         }
                     }
-                    self.apply_environment_damage(
+                    let cause = if is_stalagmite {
+                        crate::entity::damage_source::DamageCause::Stalagmite
+                    } else {
+                        crate::entity::damage_source::DamageCause::Fall
+                    };
+                    let source = crate::entity::damage_source::DamageSource::new(cause)
+                        .with_fall_distance(fall_distance);
+                    self.apply_environment_damage_with_helmet_cause(
                         damage as f32,
                         EXHAUSTION_FALL,
                         self.game_rules.get("fallDamage") != 0,
                         false,
                         false,
                         crate::entity::enchant_effects::DamageType::Fall,
+                        false,
+                        source,
                     );
                 }
             }
@@ -8124,8 +8157,9 @@ impl App {
         bypasses_armor: bool,
         bypasses_invulnerability: bool,
         damage_type: crate::entity::enchant_effects::DamageType,
+        cause: crate::entity::damage_source::DamageCause,
     ) -> bool {
-        self.apply_environment_damage_with_helmet(
+        self.apply_environment_damage_with_helmet_cause(
             amount,
             exhaustion,
             enabled,
@@ -8133,6 +8167,7 @@ impl App {
             bypasses_invulnerability,
             damage_type,
             false,
+            crate::entity::damage_source::DamageSource::new(cause),
         )
     }
 
@@ -8149,6 +8184,35 @@ impl App {
         bypasses_invulnerability: bool,
         damage_type: crate::entity::enchant_effects::DamageType,
         damages_helmet: bool,
+    ) -> bool {
+        self.apply_environment_damage_with_helmet_cause(
+            amount,
+            exhaustion,
+            enabled,
+            bypasses_armor,
+            bypasses_invulnerability,
+            damage_type,
+            damages_helmet,
+            crate::entity::damage_source::DamageSource::new(
+                crate::entity::damage_source::DamageCause::Generic,
+            ),
+        )
+    }
+
+    /// Variante avec la source Vanilla exacte (message de mort du chat et
+    /// cause de l'écran de mort) : la source n'est enregistrée que si les
+    /// dégâts sont réellement encaissés.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_environment_damage_with_helmet_cause(
+        &mut self,
+        amount: f32,
+        exhaustion: f32,
+        enabled: bool,
+        bypasses_armor: bool,
+        bypasses_invulnerability: bool,
+        damage_type: crate::entity::enchant_effects::DamageType,
+        damages_helmet: bool,
+        source: crate::entity::damage_source::DamageSource,
     ) -> bool {
         if !enabled || amount <= 0.0 {
             return false;
@@ -8188,6 +8252,7 @@ impl App {
             // totem ne s'active pas sur cette touche.
             self.player_health
                 .set_damage_bypasses_invulnerability(bypasses_invulnerability);
+            self.player_health.record_damage_source(source);
         }
         if applied && !self.game_mode.is_creative_like() {
             let mut rng = self.rng;
@@ -10328,9 +10393,16 @@ impl App {
                 false,
             );
             if damage > 0.0 {
-                self.player_health.apply_damage_armored_epf_res(
+                let applied = self.player_health.apply_damage_armored_epf_res(
                     damage, 0.0, 0.0, 0.0, 0, false,
                 );
+                if applied {
+                    self.player_health.record_damage_source(
+                        crate::entity::damage_source::DamageSource::new(
+                            crate::entity::damage_source::DamageCause::Magic,
+                        ),
+                    );
+                }
             }
             if heal > 0.0 && !self.player_health.is_dead() {
                 self.player_health.heal(heal);
@@ -33184,6 +33256,70 @@ mod tests {
 
     /// Message de mort : `showDeathMessages` et
     /// `Team.deathMessageVisibility` filtrent le seul destinataire local.
+    #[test]
+    fn message_de_mort_suit_la_source_de_degats_et_alimente_la_cause() {
+        data();
+        use crate::entity::damage_source::{DamageCause, DamageSource};
+        let mut app = App::new();
+        app.audio = None;
+        app.player_name = "Player".to_string();
+
+        // Mort par un mob : `death.attack.mob` avec le nom affiché du tueur.
+        app.player_health.apply_damage_sourced(
+            100.0,
+            DamageSource::new(DamageCause::Mob).with_attacker("Zombie"),
+        );
+        app.check_player_death();
+        app.announce_player_death();
+        let lines = app.chat_messages.lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Player was slain by Zombie");
+        assert_eq!(app.death_cause.as_deref(), Some("Player was slain by Zombie"));
+
+        // Chute significative : `death.fell.accident.generic`.
+        let mut monte = App::new();
+        monte.audio = None;
+        monte.player_name = "Player".to_string();
+        monte.player_health.apply_damage_sourced(
+            100.0,
+            DamageSource::new(DamageCause::Fall).with_fall_distance(9.0),
+        );
+        monte.check_player_death();
+        monte.announce_player_death();
+        assert_eq!(
+            monte.chat_messages.lines()[0].text,
+            "Player fell from a high place"
+        );
+
+        // Dégâts environnementaux : la cause passée au helper est enregistrée
+        // seulement si le coup passe (armure/vie).
+        let mut env = App::new();
+        env.audio = None;
+        env.player_name = "Player".to_string();
+        let applied = env.apply_environment_damage_with_helmet_cause(
+            4.0,
+            0.0,
+            true,
+            false,
+            false,
+            crate::entity::enchant_effects::DamageType::Generic,
+            false,
+            DamageSource::new(DamageCause::Cactus),
+        );
+        assert!(applied);
+        assert_eq!(env.player_health.last_damage_source.cause, DamageCause::Cactus);
+
+        // `/kill` : `generic_kill` → « was killed ».
+        let mut killed = App::new();
+        killed.audio = None;
+        killed.player_name = "Player".to_string();
+        killed.player_health.record_damage_source(DamageSource::new(DamageCause::GenericKill));
+        killed.player_health.kill();
+        killed.check_player_death();
+        killed.announce_player_death();
+        assert_eq!(killed.chat_messages.lines()[0].text, "Player was killed");
+    }
+
     #[test]
     fn message_de_mort_filtre_par_death_message_visibility() {
         data();

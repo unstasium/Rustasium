@@ -1,5 +1,49 @@
 ## [Unreleased]
 
+### Gameplay : messages de mort fidèles par source de dégâts et cause sur l'écran de mort
+- **`entity/damage_source.rs`** (nouveau) : portage pur de
+  `DamageTypes` (`msgId` Vanilla), `DamageSource.getLocalizedDeathMessage` et
+  `CombatTracker.getDeathMessage` : `DamageCause` (40 types, correspondance
+  `from_vanilla_id` pour `/damage`), `DamageSource` (`Copy`, noms inline
+  `FixedName` 64 octets pour rester un champ de `PlayerHealth` `Copy`),
+  formatage des gabarits `%1$s`/`%2$s`/`%3$s`/`%s`/`%%`, variantes `.player`
+  (crédit de mise à mort), `.item` **uniquement pour une arme renommée**
+  (`ItemStack.hasCustomHoverName()`), chutes > 5 blocs
+  (`death.fell.accident.*`) et `bad_respawn_point`.
+- **`entity/health.rs`** : `PlayerHealth::last_damage_source` (transitoire) +
+  `record_damage_source`/`apply_damage_sourced` ; famine (`starve`), Poison
+  (`magic`) et Wither (`wither`) enregistrent leur cause lorsqu'ils blessent.
+- **`app/gameplay.rs`** : `apply_environment_damage_with_helmet_cause` transmet
+  la cause Vanilla exacte de chaque dégât d'environnement (feu, lave, lave au
+  chaudron, vide, mur, bordure du monde, cactus, magma, baies sucrées, feu de
+  camp, noyade, gel, cramming, chute avec distance, chute sur stalagmite,
+  stalactite, énergie cinétique, magie des potions) ; `announce_player_death`
+  construit le message depuis la dernière source, l'affiche comme
+  `causeOfDeath` de l'écran de mort (`App::death_cause`) et conserve le
+  filtrage `Team.deathMessageVisibility`.
+- **`app/mobs.rs`** : dégâts de mêlée (nom personnalisé ou nom d'espèce du mob,
+  arme renommée), éclairs (`lightningBolt`), projectiles (flèche/trident,
+  fireball/onFire non attribué, crâne du Wither, shulker/llama/evoker, fusée,
+  lancés), explosions de boss, nuages instantanés et boules de feu enregistrent
+  leur source ; `App::pending_mob_damage_source` transporte l'attaquant agrégé
+  par `update_mobs` jusqu'à `app/frame.rs`.
+- **`app/frame.rs`** : application des dégâts de mobs avec leur source et des
+  explosions (`TntOwner::Player`/mob → `explosion.player`, sans propriétaire →
+  `explosion`).
+- **`command/commands.rs`** : `/kill` (`generic_kill`), `/damage` (type
+  Vanilla, `by <entity>`, arme renommée) et `/effect instant_damage` (magie)
+  enregistrent la source.
+- **Écarts documentés** : le `CombatTracker` complet (liste d'entrées et
+  messages `death.fell.assist`/`finish`) n'est pas porté (dernière source
+  seulement) ; la localisation de chute reste `generic` ; l'entité directe
+  d'une explosion non attribuée (`TNT`) n'est pas nommée ; les composants
+  stylés/hover de `death.attack.message_too_long` ne sont pas modélisés ; noms
+  tronqués au-delà de 64 octets.
+- **Tests** : 5 tests `entity::damage_source` + nouveau test d'intégration
+  `app::gameplay::tests::message_de_mort_suit_la_source_de_degats_et_alimente_la_cause`
+  (mob, chute, environnement, `/kill`) ; tests existants de visibilité,
+  d'environnement, de combat, de commandes et `entity::health` verts.
+
 ### Moteur rendu : tri back-to-front des quads translucides sans recalcul par comparaison
 - **`render/draw.rs`** (`sort_quad_order_into`, `resort_nearby_translucent`) : les
   distances² des centroïdes sont désormais calculées **une seule fois** dans un
