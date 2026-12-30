@@ -377,6 +377,82 @@ impl Renderer {
             }
         }
 
+        // Silhouette lumineuse (`Glowing`) : mêmes couches que les entités,
+        // filtrées sur `visual.glowing` et teintées de la couleur d'équipe
+        // (UV d'atlas remappées comme les lots ordinaires pour l'alpha-cutout).
+        self.entity_glow_scratch
+            .build_glowing(&self.entity_cull_scratch, &self.entity_visual_cull_scratch);
+        for batch in &self.entity_glow_scratch.batches {
+            if !batch.item_atlas {
+                continue;
+            }
+            let Some(uv) = self.atlas.get_uv(&batch.texture_path) else {
+                continue;
+            };
+            let start = batch.first_vertex as usize;
+            let end = start + batch.vertex_count as usize;
+            for vertex in &mut self.entity_glow_scratch.vertices[start..end] {
+                vertex.uv = [
+                    uv.u_min + vertex.uv[0] * (uv.u_max - uv.u_min),
+                    uv.v_min + vertex.uv[1] * (uv.v_max - uv.v_min),
+                ];
+            }
+        }
+        std::mem::swap(
+            &mut self.entity_glow_batches,
+            &mut self.entity_glow_scratch.batches,
+        );
+        let glow_layers: Vec<(String, bool)> = self
+            .entity_glow_batches
+            .iter()
+            .map(|batch| (batch.texture_path.clone(), batch.item_atlas))
+            .collect();
+        for (path, item_atlas) in &glow_layers {
+            self.ensure_entity_layer_bind_group(path, *item_atlas);
+        }
+        let glow_vertices = &self.entity_glow_scratch.vertices;
+        let glow_indices = &self.entity_glow_scratch.indices;
+        if !glow_vertices.is_empty() && !glow_indices.is_empty() {
+            if glow_vertices.len() > self.entity_glow_vertex_capacity {
+                self.entity_glow_vertex_capacity =
+                    (glow_vertices.len() * 2).next_power_of_two();
+                self.entity_glow_vertex_buffer =
+                    self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Entity Glow Vertex Buffer (grown)"),
+                        size: (self.entity_glow_vertex_capacity
+                            * std::mem::size_of::<crate::render::entity::EntityVertex>())
+                            as u64,
+                        usage: wgpu::BufferUsages::VERTEX
+                            | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+            }
+            if glow_indices.len() > self.entity_glow_index_capacity {
+                self.entity_glow_index_capacity =
+                    (glow_indices.len() * 2).next_power_of_two();
+                self.entity_glow_index_buffer =
+                    self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Entity Glow Index Buffer (grown)"),
+                        size: (self.entity_glow_index_capacity
+                            * std::mem::size_of::<u32>())
+                            as u64,
+                        usage: wgpu::BufferUsages::INDEX
+                            | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+            }
+            self.queue.write_buffer(
+                &self.entity_glow_vertex_buffer,
+                0,
+                bytemuck::cast_slice(glow_vertices),
+            );
+            self.queue.write_buffer(
+                &self.entity_glow_index_buffer,
+                0,
+                bytemuck::cast_slice(glow_indices),
+            );
+        }
+
         // Le scratch garde ses tampons de vertices/indices (réutilisés à la
         // frame suivante) ; seules les plages de lots basculent vers le champ
         // persistant du renderer, tandis que l'ancienne liste revient au
@@ -1232,6 +1308,63 @@ impl Renderer {
             // Reflet des items lancés (`RenderType.glintDirect`).
             if self.glint.projectile_index_count() > 0 {
                 self.glint.draw_projectile(&mut render_pass);
+            }
+        }
+
+        // Pass 1b2t: Silhouettes lumineuses (`Glowing`, `isCurrentlyGlowing`).
+        // Dessinées avant la passe des entités, à travers les murs (profondeur
+        // `Always`, sans écriture) : la couleur vient de `Entity.getTeamColor()`
+        // portée par la teinte des sommets ; la passe texturée qui suit recouvre
+        // la silhouette là où l'entité est visible.
+        let glow_index_total: u32 = self
+            .entity_glow_batches
+            .iter()
+            .filter(|batch| batch.index_count > 0)
+            .map(|batch| batch.index_count)
+            .sum();
+        if glow_index_total > 0 {
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Entity Glow Render Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_texture,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            render_pass.set_pipeline(&self.entity_glow_pipeline);
+            render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
+            render_pass.set_vertex_buffer(0, self.entity_glow_vertex_buffer.slice(..));
+            render_pass.set_index_buffer(
+                self.entity_glow_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            for batch in &self.entity_glow_batches {
+                if batch.index_count == 0 {
+                    continue;
+                }
+                render_pass.set_bind_group(
+                    0,
+                    self.entity_layer_bind_group(&batch.texture_path, batch.item_atlas),
+                    &[],
+                );
+                render_pass.draw_indexed(
+                    batch.first_index..batch.first_index + batch.index_count,
+                    0,
+                    0..1,
+                );
             }
         }
 
@@ -2154,6 +2287,16 @@ fn entity_layers_fingerprint(
         }
         // Lightmap : un changement de torche/lampe doit ré-uploader les sommets.
         mix(&mut h, visual.light.map_or(u64::MAX, |l| l as u64));
+        // Silhouette lumineuse (`Glowing`) : la couleur d'équipe change la passe.
+        match visual.glowing {
+            None => mix(&mut h, 0),
+            Some(color) => {
+                mix(&mut h, 1);
+                for value in color {
+                    mix(&mut h, value.to_bits() as u64);
+                }
+            }
+        }
     }
     h
 }

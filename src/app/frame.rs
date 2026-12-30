@@ -3702,6 +3702,28 @@ impl App {
                 for (visual, light) in entity_visuals.iter_mut().zip(frame_lights.iter().copied()) {
                     visual.light = Some(light);
                 }
+                // `Entity.getTeamColor()` : couleur de l'équipe scoreboard du
+                // mob (`getScoreboardName()` = UUID Java ; un mob natif sans
+                // UUID n'appartient à aucune équipe, écart documenté), blanc
+                // `16777215` par défaut comme Vanilla.
+                for (visual, &mob_index) in
+                    entity_visuals.iter_mut().zip(visible_mobs.iter())
+                {
+                    if visual.glowing.is_some() {
+                        let color = self.mobs[mob_index]
+                            .java_uuid
+                            .map(crate::world::java_stats::java_uuid_string)
+                            .and_then(|name| {
+                                world
+                                    .scoreboard
+                                    .player_team(&name)
+                                    .map(|team| team.color.as_str())
+                            })
+                            .map(crate::world::scoreboard::team_color_rgb)
+                            .unwrap_or([1.0, 1.0, 1.0]);
+                        visual.glowing = Some(color);
+                    }
+                }
             }
             // `CarriedBlockLayer` : bloc porté au-dessus de la tête des
             // Endermans visibles (position/lacet interpolés, lumière du corps).

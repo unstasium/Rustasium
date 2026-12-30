@@ -1,5 +1,39 @@
 ## [Unreleased]
 
+### Rendu/entités : silhouette lumineuse `Glowing` (effet, drapeau NBT et couleur d'équipe)
+- **`render/entity/variants.rs`** : `EntityVisualData::glowing: Option<[f32; 3]>`
+  porte `Entity.isCurrentlyGlowing()` et `Entity.getTeamColor()` (blanc
+  `16777215` par défaut).
+- **`entity/mob.rs`** : `Mob::is_currently_glowing()` (`LivingEntity` : effet
+  `minecraft:glowing` ou `Entity.hasGlowingTag()` porté par `Mob::glowing` /
+  NBT `Glowing`), alimenté dans `render_visuals`/`render_visuals_at`.
+- **`world/scoreboard.rs`** : `team_color_rgb` convertit la couleur d'équipe
+  `ChatFormatting` (vide/`reset` → blanc, inconnue → blanc) en RGB normalisé.
+- **`app/frame.rs`** : la couleur d'équipe du mob (nom scoreboard = UUID Java
+  importé/assigné ; un mob natif sans UUID reste blanc, écart documenté) est
+  appliquée aux visuels lumineux visibles.
+- **`render/entity/mod.rs` + `entity_glow.wgsl` + `render/pipelines.rs` +
+  `render/mod.rs` + `render/passes.rs`** : `EntityBatchScratch::build_glowing`
+  filtre les entités lumineuses et force la teinte des sommets à la couleur
+  d'équipe ; nouveau shader/pipeline `Entity Glow Pipeline` (alpha-cutout
+  `entityCutout`, couleur unie sans lumière/brouillard, profondeur `Always`
+  sans écriture) et buffers dédiés ; passe dessinée avant les entités
+  texturées, donc silhouette colorée visible à travers les murs puis recouverte
+  par le modèle texturé là où il est visible (`OutlineBufferSource` de
+  Vanilla). L'empreinte des lots inclut la couleur de lueur.
+- **Tests** : `lots_silhouette_lumineuse_filtrent_et_teintent` (filtrage,
+  teinte par couleur d'équipe, deux couleurs, aucun lumineux → vide),
+  `lueur_drapeau_ou_effet_glowing_dans_les_visuels` (drapeau, effet, retrait,
+  `render_visuals_at`), `couleur_equipe_rgb_pour_silhouette_lumineuse`,
+  `shader_validation::tous_les_shaders_wgsl_compilent` et 28 tests
+  `render::entity::tests`, 15 `world::scoreboard::tests`, 15
+  `app::frame::tests` verts.
+- **Écarts restants** : pas de halo flou autour de l'entité visible ni de
+  post-traitement `entityEffect` (la silhouette à travers les murs est une
+  passe pleine sans flou) ; pas de contour des joueurs spectateurs
+  (mono-joueur, aucun autre joueur) ; les mobs natifs sans UUID Java
+  n'appartiennent à aucune équipe du scoreboard.
+
 
 ### Moteur blocs : `state_with_over` par delta d'index dense (gain ×1,35)
 - **`world/block/registry.rs`** : `state_with_over` décodait toutes les

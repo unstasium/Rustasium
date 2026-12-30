@@ -808,6 +808,68 @@ pub(super) fn create_entity_pipeline(
     })
 }
 
+/// Shader de la silhouette lumineuse (`Glowing`, `entity_glow.wgsl`).
+pub(super) fn create_entity_glow_shader(device: &wgpu::Device) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Entity Glow Shader"),
+        source: wgpu::ShaderSource::Wgsl(
+            crate::render::entity::ENTITY_GLOW_WGSL.into(),
+        ),
+    })
+}
+
+/// Pipeline de la silhouette lumineuse (`Glowing`) : même layout de bind
+/// groups et même géométrie que les entités, mais couleur unie `tint` sans
+/// éclairage ni brouillard, profondeur `Always` et sans écriture : la
+/// silhouette colorée reste visible à travers les murs (équivalent
+/// `OutlineBufferSource` de Vanilla), puis la passe des entités la recouvre
+/// d'une texture là où l'entité est visible.
+pub(super) fn create_entity_glow_pipeline(
+    device: &wgpu::Device,
+    pipeline_layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    shader: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Entity Glow Pipeline"),
+        layout: Some(pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: "vs_main",
+            buffers: &[crate::render::entity::EntityVertex::desc()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: "fs_main",
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Always,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    })
+}
+
 /// Capacité initiale (sommets) des block entities : une centaine de quads
 /// (coffres, bannières, faisceaux…), agrandie à la volée par `prepare`.
 pub(super) const BLOCK_ENTITY_INITIAL_VERTEX_CAPACITY: usize = 2048;

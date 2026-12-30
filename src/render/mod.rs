@@ -608,6 +608,15 @@ pub struct Renderer {
     /// Tampons réutilisés de la construction des lots d'entités (aucune
     /// allocation de slab/clés/sorties par reconstruction).
     entity_batch_scratch: crate::render::entity::EntityBatchScratch,
+    /// Silhouette lumineuse (`Glowing`) : pipeline dédié (couleur d'équipe,
+    /// profondeur `Always`), buffers et lots des seules entités lumineuses.
+    entity_glow_pipeline: wgpu::RenderPipeline,
+    entity_glow_vertex_buffer: wgpu::Buffer,
+    entity_glow_vertex_capacity: usize,
+    entity_glow_index_buffer: wgpu::Buffer,
+    entity_glow_index_capacity: usize,
+    entity_glow_batches: Vec<crate::render::entity::EntityTextureBatch>,
+    entity_glow_scratch: crate::render::entity::EntityBatchScratch,
     /// Empreinte du chemin multi-couches (indépendante de `entity_fingerprint`
     /// pour ne pas perturber l'ancien `set_entities_with_visuals`).
     entity_layer_fingerprint: u64,
@@ -872,6 +881,28 @@ impl Renderer {
             config.format,
             &entity_shader,
         );
+        let entity_glow_shader = pipelines::create_entity_glow_shader(&device);
+        let entity_glow_pipeline = pipelines::create_entity_glow_pipeline(
+            &device,
+            &pipeline_layout,
+            config.format,
+            &entity_glow_shader,
+        );
+        let entity_glow_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Entity Glow Vertex Buffer"),
+            size: (pipelines::ENTITY_INITIAL_VERTEX_CAPACITY
+                * std::mem::size_of::<crate::render::entity::EntityVertex>())
+                as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let entity_glow_index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Entity Glow Index Buffer"),
+            size: (pipelines::ENTITY_INITIAL_INDEX_CAPACITY
+                * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let (entity_bind_groups, entity_vertex_buffer, entity_index_buffer) =
             resources::create_entity_resources(
                 &device,
@@ -1275,6 +1306,13 @@ impl Renderer {
             entity_fingerprint: 0,
             entity_layer_batches: Vec::new(),
             entity_batch_scratch: crate::render::entity::EntityBatchScratch::default(),
+            entity_glow_pipeline,
+            entity_glow_vertex_buffer,
+            entity_glow_vertex_capacity: pipelines::ENTITY_INITIAL_VERTEX_CAPACITY,
+            entity_glow_index_buffer,
+            entity_glow_index_capacity: pipelines::ENTITY_INITIAL_INDEX_CAPACITY,
+            entity_glow_batches: Vec::new(),
+            entity_glow_scratch: crate::render::entity::EntityBatchScratch::default(),
             entity_layer_fingerprint: 0,
             armor_stands: Vec::new(),
             armor_stands_rendered: false,

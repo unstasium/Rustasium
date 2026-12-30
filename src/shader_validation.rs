@@ -19,7 +19,7 @@ fn validate_wgsl(name: &str, source: &str) {
 
 #[test]
 fn tous_les_shaders_wgsl_compilent() {
-    let shaders: [(&str, &str); 16] = [
+    let shaders: [(&str, &str); 17] = [
         ("shader", include_str!("shader.wgsl")),
         ("player", include_str!("player.wgsl")),
         ("gui", include_str!("gui.wgsl")),
@@ -29,6 +29,10 @@ fn tous_les_shaders_wgsl_compilent() {
         (
             "entity",
             include_str!("render/entity/entity.wgsl"),
+        ),
+        (
+            "entity_glow",
+            crate::render::entity::ENTITY_GLOW_WGSL,
         ),
         ("sky", include_str!("render/sky.wgsl")),
         ("clouds", include_str!("render/clouds.wgsl")),

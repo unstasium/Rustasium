@@ -482,6 +482,9 @@ pub fn entity_vertices(data: &EntityRenderData) -> (Vec<EntityVertex>, Vec<u32>)
     model::model_vertices(model, models::tex_size(data.model), transform, &pose)
 }
 
+/// Source WGSL de la silhouette lumineuse (`Glowing`, pass dédié).
+pub const ENTITY_GLOW_WGSL: &str = include_str!("entity_glow.wgsl");
+
 /// Bascule de mort Vanilla, en degrés autour de l'axe Z local de l'entité.
 ///
 /// `LivingEntityRenderer.setupRotations` (l. 184-191) :
@@ -1173,6 +1176,23 @@ impl EntityBatchScratch {
     /// Reconstruit les lots groupés par texture dans ce scratch (les tampons
     /// de sortie sont vidés puis réutilisés).
     pub fn build(&mut self, entities: &[EntityRenderData], visuals: &[EntityVisualData]) {
+        self.build_filtered(entities, visuals, false);
+    }
+
+    /// Variante « silhouette lumineuse » (`Glowing`) : ne garde que les
+    /// entités dont `visual.glowing` est `Some(rgb)` et force la teinte de
+    /// chaque sommet à cette couleur d'équipe (le shader `entity_glow.wgsl`
+    /// n'utilise la texture que pour l'alpha-cutout).
+    pub fn build_glowing(&mut self, entities: &[EntityRenderData], visuals: &[EntityVisualData]) {
+        self.build_filtered(entities, visuals, true);
+    }
+
+    fn build_filtered(
+        &mut self,
+        entities: &[EntityRenderData],
+        visuals: &[EntityVisualData],
+        glow_only: bool,
+    ) {
         self.slab_v.clear();
         self.slab_i.clear();
         self.keys.clear();
@@ -1208,6 +1228,9 @@ impl EntityBatchScratch {
         } = self;
         for (index, data) in entities.iter().enumerate() {
             let visual = visuals.get(index).copied().unwrap_or_default();
+            if glow_only && visual.glowing.is_none() {
+                continue;
+            }
             visit_entity_layers_scratch(
                 data,
                 &visual,
@@ -1239,6 +1262,13 @@ impl EntityBatchScratch {
                     let first_vertex = slab_v.len();
                     let first_index = slab_i.len();
                     slab_v.extend_from_slice(vertices);
+                    if glow_only {
+                        if let Some(color) = visual.glowing {
+                            for vertex in &mut slab_v[first_vertex..] {
+                                vertex.tint = [color[0], color[1], color[2], 1.0];
+                            }
+                        }
+                    }
                     slab_i.extend_from_slice(indices);
                     by_key[key_index].push(LayerMeta {
                         first_vertex,
@@ -2872,4 +2902,54 @@ mod tests {
             best_old / best_new.max(1e-9)
         );
     }
+    /// `EntityBatchScratch::build_glowing` : seules les entités lumineuses
+    /// (`Glowing`) sont émises, avec la teinte forcée à la couleur d'équipe ;
+    /// sans entité lumineuse le tampon reste vide.
+    #[test]
+    fn lots_silhouette_lumineuse_filtrent_et_teintent() {
+        let cow = data(ModelKind::Cow);
+        let pig = data(ModelKind::Pig);
+        let mut cow_v = EntityVisualData::default();
+        cow_v.glowing = Some([1.0, 0.2, 0.3]);
+        let pig_v = EntityVisualData::default();
+
+        let mut scratch = EntityBatchScratch::default();
+        scratch.build_glowing(
+            &[cow, pig],
+            &[cow_v, pig_v],
+        );
+        assert!(!scratch.vertices.is_empty());
+        assert!(!scratch.batches.is_empty());
+        assert!(scratch
+            .vertices
+            .iter()
+            .all(|v| v.tint == [1.0, 0.2, 0.3, 1.0]));
+        let reference: usize = entity_layers_ext(&cow, &cow_v)
+            .iter()
+            .map(|layer| layer.vertices.len())
+            .sum();
+        assert_eq!(scratch.vertices.len(), reference, "seule la vache lumineuse");
+
+        // Deux couleurs distinctes dans le même tampon.
+        let mut pig_glow = pig_v;
+        pig_glow.glowing = Some([0.0, 1.0, 0.0]);
+        scratch.build_glowing(&[cow, pig], &[cow_v, pig_glow]);
+        assert!(scratch
+            .vertices
+            .iter()
+            .any(|v| v.tint == [1.0, 0.2, 0.3, 1.0]));
+        assert!(scratch
+            .vertices
+            .iter()
+            .any(|v| v.tint == [0.0, 1.0, 0.0, 1.0]));
+
+        // Aucune entité lumineuse : lots vides.
+        let mut cow_v_none = cow_v;
+        cow_v_none.glowing = None;
+        scratch.build_glowing(&[cow, pig], &[cow_v_none, pig_v]);
+        assert!(scratch.vertices.is_empty());
+        assert!(scratch.indices.is_empty());
+        assert!(scratch.batches.is_empty());
+    }
+
 }

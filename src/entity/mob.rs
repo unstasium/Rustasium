@@ -35970,6 +35970,9 @@ impl Mob {
         });
         let upside_down_height = if upside_down { self.height() } else { 0.0 };
         let sheep_fur_tint = self.sheep_rainbow_tint(0.0);
+        let glowing = self
+            .is_currently_glowing()
+            .then_some([1.0f32, 1.0, 1.0]);
         EntityVisualData {
             variant,
             equipment,
@@ -35979,7 +35982,18 @@ impl Mob {
             upside_down,
             upside_down_height,
             sheep_fur_tint,
+            glowing,
         }
+    }
+
+    /// `LivingEntity.isCurrentlyGlowing()` (1.20.1) : effet `Glowing` actif ou
+    /// drapeau `Entity.hasGlowingTag()` (`Glowing` NBT / commande `/data`).
+    pub fn is_currently_glowing(&self) -> bool {
+        self.glowing
+            || self
+                .effects
+                .get(crate::entity::effect::GLOWING_EFFECT)
+                .is_some()
     }
 
     /// `SheepFurLayer.render` : un mouton `jeb_` non tondu teinte sa toison
@@ -50751,6 +50765,38 @@ mod brain_v3_tests {
         let hp = vex.health;
         vex.tick_air_supply(&world, false);
         assert_eq!(vex.health, hp, "Vex exempté de isInWall");
+    }
+
+    /// `LivingEntity.isCurrentlyGlowing` : drapeau `Glowing` ou effet
+    /// `minecraft:glowing`, transmis à `EntityVisualData::glowing` pour la
+    /// passe silhouette lumineuse.
+    #[test]
+    fn lueur_drapeau_ou_effet_glowing_dans_les_visuels() {
+        let mut rng = 0x1234_5678u32;
+        let mut mob = Mob::new(
+            MobKind::Zombie,
+            Vector3::new(0.5, 64.0, 0.5),
+            &mut rng,
+        );
+        assert!(!mob.is_currently_glowing());
+        assert_eq!(mob.render_visuals().glowing, None);
+        mob.glowing = true;
+        assert!(mob.is_currently_glowing());
+        assert_eq!(mob.render_visuals().glowing, Some([1.0, 1.0, 1.0]));
+        mob.glowing = false;
+        mob.effects.add(crate::entity::effect::ActiveEffect {
+            id: crate::entity::effect::GLOWING_EFFECT.to_string(),
+            amplifier: 0,
+            duration: 200,
+            ambient: false,
+            show_particles: false,
+            show_icon: true,
+        });
+        assert!(mob.is_currently_glowing());
+        assert_eq!(mob.render_visuals_at(0.5).glowing, Some([1.0, 1.0, 1.0]));
+        mob.effects.remove(crate::entity::effect::GLOWING_EFFECT);
+        assert!(!mob.is_currently_glowing());
+        assert_eq!(mob.render_visuals().glowing, None);
     }
 
 }

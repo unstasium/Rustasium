@@ -1232,6 +1232,11 @@ pub struct EntityVisualData {
     /// Teinte de toison dynamique (`SheepFurLayer`, mouton `jeb_`) : remplace
     /// la teinte statique de `sheep_fur.png` quand `Some`.
     pub sheep_fur_tint: Option<Tint>,
+    /// `Entity.isCurrentlyGlowing()` (`LivingEntity` : effet `Glowing` ou
+    /// `hasGlowingTag`) et couleur `Entity.getTeamColor()` (blanc par défaut,
+    /// couleur de l'équipe scoreboard sinon). `Some(rgb)` déclenche la passe
+    /// silhouette lumineuse à travers les murs (`OutlineBufferSource`).
+    pub glowing: Option<[f32; 3]>,
 }
 
 impl EntityVisualData {

@@ -336,6 +336,20 @@ pub fn is_reset_color(color: &str) -> bool {
     color.is_empty() || color == "reset"
 }
 
+/// Couleur d'équipe (`ChatFormatting`) → RGB normalisé 0..1 pour
+/// `Entity.getTeamColor()` (`16777215` blanc quand l'équipe est absente ou
+/// `RESET`, comme Vanilla).
+pub fn team_color_rgb(color: &str) -> [f32; 3] {
+    if is_reset_color(color) {
+        return [1.0, 1.0, 1.0];
+    }
+    crate::command::components::NAMED_COLORS
+        .iter()
+        .find(|(name, _, _)| *name == color)
+        .map(|(_, _, rgb)| [rgb[0], rgb[1], rgb[2]])
+        .unwrap_or([1.0, 1.0, 1.0])
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Team {
     pub name: String,
@@ -1874,6 +1888,23 @@ mod tests {
         values.food = 20;
         assert_eq!(tracker.update(&mut board, "Player", &values), 6);
         assert_eq!(board.get_score("faim", "Player"), Some(20));
+    }
+
+    /// `Entity.getTeamColor()` → RGB : couleur d'équipe connue, blanc par
+    /// défaut (sans équipe ou `RESET`), inconnue → blanc.
+    #[test]
+    fn couleur_equipe_rgb_pour_silhouette_lumineuse() {
+        assert_eq!(team_color_rgb(""), [1.0, 1.0, 1.0]);
+        assert_eq!(team_color_rgb("reset"), [1.0, 1.0, 1.0]);
+        assert_eq!(
+            team_color_rgb("red"),
+            [1.0, 85.0 / 255.0, 85.0 / 255.0]
+        );
+        assert_eq!(
+            team_color_rgb("dark_blue"),
+            [0.0, 0.0, 170.0 / 255.0]
+        );
+        assert_eq!(team_color_rgb("inconnue"), [1.0, 1.0, 1.0]);
     }
 
 }
