@@ -133,16 +133,13 @@ fn max_offsets(block_name: &str) -> (f32, f32) {
     }
 }
 
-/// Offset de modèle Vanilla (`BlockBehaviour.Properties.offsetType`) :
-/// hash `Mth.getSeed(x, 0, z)`, X/Z dans ±maxHorizontal, Y dans [-maxV, 0]
-/// (`XYZ` seulement). Résultat en blocs.
-pub fn plant_offset(block_name: &str, x: i32, z: i32) -> [f32; 3] {
-    let kind = offset_type(block_name);
+/// Calcule l'offset Vanilla à partir des paramètres résolus (type + bornes).
+#[inline]
+fn plant_offset_from(kind: OffsetType, max_h: f32, max_v: f32, x: i32, z: i32) -> [f32; 3] {
     if kind == OffsetType::None {
         return [0.0; 3];
     }
     let seed = crate::world::gen::rng::mth_get_seed(x, 0, z);
-    let (max_h, max_v) = max_offsets(block_name);
     let horizontal = |v: u64| {
         ((((v & 15) as f32) / 15.0 - 0.5) * 0.5).clamp(-max_h, max_h)
     };
@@ -154,6 +151,58 @@ pub fn plant_offset(block_name: &str, x: i32, z: i32) -> [f32; 3] {
         0.0
     };
     [dx, dy, dz]
+}
+
+/// Offset de modèle Vanilla (`BlockBehaviour.Properties.offsetType`) :
+/// hash `Mth.getSeed(x, 0, z)`, X/Z dans ±maxHorizontal, Y dans [-maxV, 0]
+/// (`XYZ` seulement). Résultat en blocs.
+pub fn plant_offset(block_name: &str, x: i32, z: i32) -> [f32; 3] {
+    let kind = offset_type(block_name);
+    if kind == OffsetType::None {
+        return [0.0; 3];
+    }
+    let (max_h, max_v) = max_offsets(block_name);
+    plant_offset_from(kind, max_h, max_v, x, z)
+}
+
+/// Paramètres `(offsetType, maxHorizontal, maxVertical)` d'un bloc, précompilés
+/// dans une table dense `block_id -> info` : le mesher appelait `offset_type`
+/// et `max_offsets` (correspondances de chaînes) pour chaque bloc non cubique
+/// émis.
+#[derive(Clone, Copy)]
+struct PlantOffsetInfo {
+    kind: OffsetType,
+    max_h: f32,
+    max_v: f32,
+}
+
+static PLANT_OFFSET_TABLE: OnceLock<Vec<PlantOffsetInfo>> = OnceLock::new();
+
+/// Offset d'un bloc par son **id** (table dense, sans nom ni comparaison de
+/// chaînes). Repli sur le calcul par nom tant que les données ne sont pas
+/// installées.
+#[inline]
+pub fn plant_offset_for_id(block_id: u16, x: i32, z: i32) -> [f32; 3] {
+    let count = crate::minecraft_data::block_count();
+    if count == 0 {
+        return plant_offset(crate::minecraft_data::block_name(block_id), x, z);
+    }
+    let table = PLANT_OFFSET_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|b| {
+                let name = crate::minecraft_data::block_name(b as u16);
+                let kind = offset_type(name);
+                let (max_h, max_v) = max_offsets(name);
+                PlantOffsetInfo { kind, max_h, max_v }
+            })
+            .collect()
+    });
+    let info = table.get(block_id as usize).copied().unwrap_or(PlantOffsetInfo {
+        kind: OffsetType::None,
+        max_h: 0.25,
+        max_v: 0.2,
+    });
+    plant_offset_from(info.kind, info.max_h, info.max_v, x, z)
 }
 
 /// Une boîte du modèle (unités 0..16).
@@ -3199,5 +3248,25 @@ mod uvlock_tests {
         assert_eq!(offset_type("poppy"), OffsetType::Xz);
         assert_eq!(offset_type("bamboo"), OffsetType::Xz);
         assert_eq!(offset_type("oak_stairs"), OffsetType::None);
+    }
+
+    /// La table dense `bloc -> infos d'offset` donne exactement le même résultat
+    /// que le calcul par nom pour tous les blocs du registre (plusieurs coords).
+    #[test]
+    fn offset_dense_egale_le_par_nom() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let count = crate::minecraft_data::block_count();
+        assert!(count > 0);
+        let coords = [(0, 0), (12, -7), (-31, 44), (1000, -999)];
+        for id in 0..count {
+            let name = crate::minecraft_data::block_name(id as u16);
+            for &(x, z) in &coords {
+                assert_eq!(
+                    plant_offset_for_id(id as u16, x, z),
+                    plant_offset(name, x, z),
+                    "bloc {name} ({id}) en ({x}, {z})"
+                );
+            }
+        }
     }
 }

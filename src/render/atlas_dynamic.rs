@@ -189,7 +189,7 @@ pub fn sprite_mip_chain(
 }
 
 /// Coordonnées UV normalisées dans l'atlas
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UvRect {
     pub u_min: f32,
     pub v_min: f32,

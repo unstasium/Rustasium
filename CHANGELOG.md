@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Moteur mesher : offsets de plantes et UV de faces tournées en tables denses (gain ×1,25 à ×9,3)
+- **`world/block_model.rs`** : `plant_offset_for_id` lit une table dense
+  `bloc → (OffsetType, maxHorizontal, maxVertical)` construite une fois
+  (`PLANT_OFFSET_TABLE`) au lieu de refaire `offset_type`/`max_offsets`
+  (correspondances de chaînes) à chaque bloc non cubique émis ; repli sur
+  `plant_offset(&str)` avant installation des données.
+- **`world/mesher/models.rs`** : cache dense `STATE_FACE_UV`
+  (`état → 6 faces`, `OnceLock<Vec<[OnceLock<Option<UvRect>>; 6]>>`) pour
+  `state_face_uv` : le greedy appelait la résolution de variante (RefCell +
+  clone d'`Arc`) puis le hachage de chaîne `texture_uv` à chaque quad des blocs
+  à variante tournée (bûches, fourneaux, escaliers). Seuls les résultats `Some`
+  sont mémorisés, et seulement une fois l'atlas de textures installé
+  (`atlas::texture_atlas_ready`). `emit_model_part` utilise désormais
+  `plant_offset_for_id`.
+- **`render/atlas_dynamic.rs`** : `UvRect` dérive `PartialEq` (comparaisons de
+  cache/tests).
+- **Tests** : `offset_dense_egale_le_par_nom` (tous les blocs × 4 coords) et
+  `cache_uv_faces_tournees_egal_au_chemin_direct` (tous les états × 6 faces).
+- **Mesures reproductibles** : `bench_emission_modeles_non_cubiques`
+  (2 048 blocs non cubiques) 1,854 → ~1,48–1,53 ms/section (×1,25) ;
+  `bench_uv_faces_tournees` (300 000 appels) 15,15 → 1,62 ms (**×9,3**).
+
 ### Gameplay : ruches/nids — butin Silk Touch (`Bees` + `honey_level`), pose restaurée, libération et colère
 - **`minecraft_data/item_meta.rs`** : `ItemMeta` porte `beehive_bees_nbt`
   (`BlockEntityTag.Bees`, liste NBT hexadécimale des occupants avec

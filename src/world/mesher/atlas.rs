@@ -61,3 +61,11 @@ pub fn set_texture_atlas(map: UvMap) {
 pub fn texture_uv(name: &str) -> Option<UvRect> {
     GLOBAL_TEXTURES.get()?.get(name).copied()
 }
+
+/// Vrai si l'atlas de textures nommées est installé (les caches qui dépendent
+/// de ses UV ne mémorisent un résultat que dans ce cas : un `None` obtenu
+/// avant l'installation ne doit pas rester figé).
+#[inline]
+pub(crate) fn texture_atlas_ready() -> bool {
+    GLOBAL_TEXTURES.get().is_some()
+}

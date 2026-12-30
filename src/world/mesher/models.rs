@@ -11,9 +11,11 @@
 //
 // Le greedy meshing des blocs **pleins** profite aussi de la sélection : les
 // directions de faces du modèle tourné sont remappées dans le repère monde
-// (`state_face_uv`), ce qui oriente les bûches `axis=x/z` sans sortir du
-// greedy. `uvlock` est ignoré (les UV d'atlas sont des rectangles par face ; la
-// géométrie reste exacte) — limitation documentée.
+// (`state_face_uv`, cache dense `état → 6 faces`), ce qui oriente les bûches
+// `axis=x/z` sans sortir du greedy. Les offsets de plantes (`plant_offset`)
+// passent par une table dense `bloc → infos`. `uvlock` est ignoré (les UV
+// d'atlas sont des rectangles par face ; la géométrie reste exacte) —
+// limitation documentée.
 use super::atlas::texture_uv;
 use super::biome_color::ChunkBiomeTints;
 use super::greedy::{GreedyMesher, GreedyVertex, MeshCtx};
@@ -21,6 +23,7 @@ use crate::render::atlas_dynamic::UvRect;
 use crate::world::block::{block_of_state, state_properties};
 use crate::world::block_model::{self, ResolvedModel};
 use crate::world::chunk::{is_cross, is_cutout, Face, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+use super::atlas::texture_atlas_ready;
 use crate::world::world::ChunkHasher;
 
 /// Cache des variantes par `(bloc, état)` à hachage rapide (`ChunkHasher`).
@@ -117,9 +120,8 @@ impl GreedyMesher {
         // Décalage déterministe Vanilla des plantes (`OffsetType` XZ/XYZ) :
         // hash `Mth.getSeed(x, 0, z)`, identique pour toutes les faces et
         // boîtes du modèle (calculé une fois par bloc, pas par face).
-        let block_name = crate::minecraft_data::block_name(id);
-        let plant_offset = block_model::plant_offset(
-            &block_name,
+        let plant_offset = block_model::plant_offset_for_id(
+            id,
             base_x.floor() as i32,
             base_z.floor() as i32,
         );
@@ -730,6 +732,41 @@ pub fn block_has_rotated_variants(block_id: u16) -> bool {
 /// `block_atlas_uv(block_id, …)`) ou si la texture n'est pas dans l'atlas.
 pub fn state_face_uv(state: u16, face: Face) -> Option<UvRect> {
     let block = block_of_state(state);
+    if !block_has_rotated_variants(block) {
+        return None;
+    }
+    // Cache dense `état → 6 faces` : le greedy appelait `state_face_uv` par
+    // quad (bûches, fourneaux, escaliers…) et refaisait à chaque fois le cache
+    // `variant_entries` (RefCell + clone d'`Arc`) puis le hachage de chaîne
+    // `texture_uv`. Seuls les résultats `Some` (atlas installé) sont mémorisés.
+    let count = crate::world::block::state_count();
+    if count > 0 && texture_atlas_ready() {
+        let table = STATE_FACE_UV.get_or_init(|| {
+            (0..count)
+                .map(|_| std::array::from_fn(|_| OnceLock::new()))
+                .collect()
+        });
+        if let Some(slot) = table
+            .get(state as usize)
+            .and_then(|faces| faces.get(face as usize))
+        {
+            if let Some(cached) = slot.get() {
+                return *cached;
+            }
+            let uv = compute_state_face_uv(state, face, block)?;
+            let _ = slot.set(Some(uv));
+            return Some(uv);
+        }
+    }
+    compute_state_face_uv(state, face, block)
+}
+
+/// Table dense `état → [OnceLock<Option<UvRect>>; 6]` du cache de
+/// [`state_face_uv`].
+static STATE_FACE_UV: OnceLock<Vec<[OnceLock<Option<UvRect>>; 6]>> = OnceLock::new();
+
+/// Calcul direct de l'UV de face d'un état à variante tournée.
+fn compute_state_face_uv(state: u16, face: Face, block: u16) -> Option<UvRect> {
     let entries = variant_entries(block, state);
     let e = entries.first()?;
     if e.rot_x == 0.0 && e.rot_y == 0.0 {
@@ -2242,6 +2279,135 @@ mod tests {
         }
         eprintln!(
             "[bench cache variantes] {N} recherches : SipHash {best_old:.3} ms → ChunkHasher {best_new:.3} ms (×{:.2})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
+    }
+
+    /// Le cache dense `état -> 6 faces` de [`state_face_uv`] retourne exactement
+    /// le calcul direct original (variante + `texture_uv`) pour tous les états
+    /// à variantes tournées (et `None` pour les autres).
+    #[test]
+    fn cache_uv_faces_tournees_egal_au_chemin_direct() {
+        data();
+        let mut map = crate::render::atlas_dynamic::UvMap::default();
+        for (i, name) in [
+            "minecraft_textures_block_oak_log_top",
+            "minecraft_textures_block_oak_log",
+            "minecraft_textures_block_furnace_top",
+            "minecraft_textures_block_furnace_front",
+            "minecraft_textures_block_furnace_side",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            map.insert(name.to_string(), UvRect::new(i as u32 * 16, 0, 16, 16, 4096, 4096));
+        }
+        crate::world::mesher::set_texture_atlas(map);
+        let direct = |state: u16, face: Face| -> Option<UvRect> {
+            let block = crate::world::block::block_of_state(state);
+            if !block_has_rotated_variants(block) {
+                return None;
+            }
+            let entries = variant_entries(block, state);
+            let e = entries.first()?;
+            if e.rot_x == 0.0 && e.rot_y == 0.0 {
+                return None;
+            }
+            let name = e.face_textures[face as usize].as_deref()?;
+            texture_uv(name)
+        };
+        let count = crate::world::block::state_count();
+        assert!(count > 0);
+        let mut some = 0usize;
+        for state in 0..count as u16 {
+            for face in Face::ALL {
+                let got = state_face_uv(state, face);
+                let expected = direct(state, face);
+                assert_eq!(got, expected, "état {state}, face {face:?}");
+                if got.is_some() {
+                    some += 1;
+                }
+            }
+        }
+        assert!(some > 0, "au moins des UV de bûches/fourneaux attendues");
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : appels répétés de
+    /// `state_face_uv` sur des états tournés (bûche `axis=x`, fourneau
+    /// `facing=east`, escalier) — ancien chemin (cache variante + hachage de
+    /// chaîne `texture_uv`) contre cache dense `état -> faces`.
+    /// `cargo test ... bench_uv_faces_tournees -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_uv_faces_tournees() {
+        data();
+        let mut map = crate::render::atlas_dynamic::UvMap::default();
+        map.insert(
+            "minecraft_textures_block_oak_log_top".to_string(),
+            UvRect::new(0, 0, 16, 16, 4096, 4096),
+        );
+        map.insert(
+            "minecraft_textures_block_oak_log".to_string(),
+            UvRect::new(16, 0, 16, 16, 4096, 4096),
+        );
+        map.insert(
+            "minecraft_textures_block_furnace_top".to_string(),
+            UvRect::new(32, 0, 16, 16, 4096, 4096),
+        );
+        crate::world::mesher::set_texture_atlas(map);
+        let log_x = state_with(BLOCK_OAK_LOG, &[("axis", "x")]).unwrap();
+        let log_z = state_with(BLOCK_OAK_LOG, &[("axis", "z")]).unwrap();
+        let states = [log_x, log_z];
+        for &state in &states {
+            for face in Face::ALL {
+                std::hint::black_box(state_face_uv(state, face));
+            }
+        }
+        let iterations = 25_000usize;
+        let direct = |state: u16, face: Face| -> Option<UvRect> {
+            let block = crate::world::block::block_of_state(state);
+            let entries = variant_entries(block, state);
+            let e = entries.first()?;
+            if e.rot_x == 0.0 && e.rot_y == 0.0 {
+                return None;
+            }
+            let name = e.face_textures[face as usize].as_deref()?;
+            texture_uv(name)
+        };
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..iterations {
+                for &state in &states {
+                    for face in Face::ALL {
+                        if std::hint::black_box(direct(state, face)).is_some() {
+                            acc += 1;
+                        }
+                    }
+                }
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(acc);
+            let t = std::time::Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..iterations {
+                for &state in &states {
+                    for face in Face::ALL {
+                        if std::hint::black_box(state_face_uv(state, face)).is_some() {
+                            acc += 1;
+                        }
+                    }
+                }
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(acc);
+        }
+        println!(
+            "[UV-FACES] {} appels : direct {best_old:.2} ms → cache dense {best_new:.2} ms (×{:.1})",
+            iterations * states.len() * 6,
             best_old / best_new.max(1e-9)
         );
         assert!(best_new < best_old);
