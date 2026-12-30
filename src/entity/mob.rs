@@ -4783,6 +4783,18 @@ pub struct Mob {
     /// Une flèche Flamme embrase la cible de 5 s = 100 ticks ; 1 dégât
     /// `on_fire` tous les 20 ticks (`Entity.baseTick`).
     pub fire_ticks: i32,
+    /// `LivingEntity.DATA_ARROW_COUNT_ID` : flèches plantées (transitoire,
+    /// non persisté comme Vanilla) ; `AbstractArrow` hors Trident et sans
+    /// percement l'incrémente. Seul le joueur a un renderer `ArrowLayer`.
+    pub arrow_count: i32,
+    /// `LivingEntity.removeArrowTime` : compte à rebours de retrait
+    /// (`LivingEntity.tick`, `20 × (30 − arrow_count)` ticks).
+    pub remove_arrow_time: i32,
+    /// `LivingEntity.DATA_STINGER_COUNT_ID` : dards d'abeille plantés.
+    pub stinger_count: i32,
+    /// `LivingEntity.removeStingerTime` : compte à rebours de retrait
+    /// (`LivingEntity.tick`, `20 × (30 − stinger_count)` ticks).
+    pub remove_stinger_time: i32,
     /// `Entity.ticksFrozen` (`DATA_TICKS_FROZEN`) : 0..=`TICKS_REQUIRED_TO_FREEZE`
     /// (140). +1 par tick dans la poudreuse (`canFreeze`), −2/tick sinon ;
     /// dégât `freeze` 1,0 tous les 40 ticks une fois entièrement gelé
@@ -8254,6 +8266,10 @@ impl Mob {
             death_time: 0,
             death_loot_dropped: false,
             fire_ticks: 0,
+            arrow_count: 0,
+            remove_arrow_time: 0,
+            stinger_count: 0,
+            remove_stinger_time: 0,
             ticks_frozen: 0,
             air_supply: kind.max_air_supply(),
             frost_speed_modifier: 0.0,
@@ -12203,6 +12219,29 @@ impl Mob {
         }
     }
 
+    /// `LivingEntity.tick` (l. 2208-2239) : décroissance des compteurs de
+    /// flèches et dards plantés (`20 × (30 − count)` ticks par retrait).
+    pub fn tick_stuck_in_body_counts(&mut self) {
+        if self.arrow_count > 0 {
+            if self.remove_arrow_time <= 0 {
+                self.remove_arrow_time = 20 * (30 - self.arrow_count);
+            }
+            self.remove_arrow_time -= 1;
+            if self.remove_arrow_time <= 0 {
+                self.arrow_count -= 1;
+            }
+        }
+        if self.stinger_count > 0 {
+            if self.remove_stinger_time <= 0 {
+                self.remove_stinger_time = 20 * (30 - self.stinger_count);
+            }
+            self.remove_stinger_time -= 1;
+            if self.remove_stinger_time <= 0 {
+                self.stinger_count -= 1;
+            }
+        }
+    }
+
     /// Variante de [`Mob::tick_ctx`] avec un snapshot d'entités du tick
     /// (`EntityView`, construit par `app::mobs::update_mobs`) : le
     /// `targetSelector` y lit les autres mobs et le joueur. Sans snapshot
@@ -12267,6 +12306,8 @@ impl Mob {
             self.ai.last_hurt_by_mob = None;
             self.ai.last_hurt_by_mob_timestamp = self.age_ticks;
         }
+        // `LivingEntity.tick` (l. 2208-2239) : flèches/dards plantés.
+        self.tick_stuck_in_body_counts();
         // `LivingEntity.baseTick` (l. 394-396) : `if (hurtTime > 0) --hurtTime`.
         if self.hurt_time > 0 {
             self.hurt_time -= 1;
@@ -21101,6 +21142,7 @@ impl Mob {
         view: Option<&EntityView>,
     ) -> Option<f32> {
         self.age_ticks += 1;
+        self.tick_stuck_in_body_counts();
         if self.hurt_time > 0 {
             self.hurt_time -= 1;
         }

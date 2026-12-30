@@ -35,6 +35,7 @@ pub mod leash;
 pub mod model;
 pub mod models;
 pub mod projectile;
+pub mod stuck;
 pub mod texture;
 pub mod variants;
 pub mod vehicle;

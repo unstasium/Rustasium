@@ -1,5 +1,41 @@
 ## [Unreleased]
 
+### Gameplay/rendu : flèches et dards d'abeille plantés (`ArrowLayer`/`BeeStingerLayer`)
+- **`entity/health.rs`**, **`entity/mob.rs`** : compteurs Vanilla
+  `arrow_count`/`remove_arrow_time` et `stinger_count`/`remove_stinger_time`
+  (`LivingEntity.DATA_ARROW_COUNT_ID`/`DATA_STINGER_COUNT_ID`, transitoires
+  non persistés) ; décroissance fidèle de `LivingEntity.tick`
+  (`20 × (30 − count)` ticks avant chaque retrait) sur le joueur et les mobs
+  (tick normal et passager).
+- **`entity/projectile.rs`**, **`app/mobs.rs`** : `AbstractArrow.onHitEntity`
+  incrémente `arrow_count` d'un mob ou du joueur quand une flèche/flèche
+  spectrale (jamais un Trident) touche sans PierceLevel ; `Bee.doHurtTarget`
+  incrémente `stinger_count` du joueur à la piqûre. Les deux chemins sont
+  couverts par les tests existants (`fleche_touche_un_mob_recul_et_degats`,
+  `fleche_percante_traverse_les_mobs_et_s_arrete`,
+  `fleche_de_squelette_blesse_le_joueur`) et un nouveau test de piqûre.
+- **`render/entity/stuck.rs`** (nouveau), **`render/entity/mod.rs`**,
+  **`render/models.rs`**, **`app/frame.rs`** : portage de
+  `StuckInBodyLayer`/`ArrowLayer`/`BeeStingerLayer` sur le joueur 3ᵉ personne
+  (Vanilla n'ajoute ces couches qu'à `PlayerRenderer`) — tirage déterministe
+  d'une partie/cube des 14 parties du `PlayerModel` via
+  `LegacyRandomSource`, direction `(1 − 2u)`, géométrie de flèche
+  `ArrowRenderer` (6 quads, `arrow.png`) et de dard `BeeStingerLayer` (4 quads
+  croisés double face, `bee_stinger.png`), transformations réelles du modèle
+  (`player_world_transform` + pose `setupAnim`, y compris accroupi).
+  Écart documenté : ordre des parties distinct de la `HashMap` Java
+  (`PartDefinition.children`) et graine d'entité 0 pour le joueur local.
+- **`entity/projectile.rs`** : en-tête « Écarts » mis à jour (distributeur
+  `tipped_arrow`/`spectral_arrow` déjà porté, compteur de flèches plantées
+  désormais rendu).
+- **Tests** : `fleches_et_dards_plantes_decrivent_en_vanilla`,
+  `parties_joueur_et_tirage_deterministe`,
+  `orientation_des_quads_et_double_face`,
+  `couches_fleches_et_dards_plantes_du_joueur`,
+  `piqure_d_abeille_ajoute_un_dard_plante_et_empoisonne` ; suites
+  `render::models::` (47), `render::entity::` (433), `entity::health::` (44),
+  `entity::mob::projectile::` (60) et `app::mobs::tests` (126) vertes.
+
 ### Rendu entités : couches émissives du Warden (`WardenEmissiveLayer`)
 - **`render/entity/mod.rs`** : `EntityLayer`/`EntityTextureBatch` portent un
   drapeau `emissive` (clé de lot `(texture, item_atlas, emissive)` : la base

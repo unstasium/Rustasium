@@ -152,10 +152,13 @@
 //         l'ordre dans un même tick suivent Vanilla ;
 //       · `TickOutcome::Hit` est unique par tick : l'app joue un seul son
 //         `ArrowHit` et émet un seul `GameEvent::ProjectileLand` même si
-//         plusieurs entités sont percées dans le même tick ; `setArrowCount`
-//         (flèches plantées dans le modèle), `piercedAndKilledEntities`
-//         (critère `KILLED_BY_CROSSBOW`) et le son `CROSSBOW_HIT` ne sont pas
-//         portés ;
+//         plusieurs entités sont percées dans le même tick ;
+//         `setArrowCount` (flèches plantées dans le modèle, `arrow_count` du
+//         joueur et des mobs, décroissance `LivingEntity.tick`) est porté et
+//         rendu par `ArrowLayer`/`StuckInBodyLayer` sur le joueur (comme
+//         Vanilla : seul `PlayerRenderer` ajoute ces couches) ;
+//         `piercedAndKilledEntities` (critère `KILLED_BY_CROSSBOW`) et le son
+//         `CROSSBOW_HIT` ne sont pas portés ;
 //       · effets instantanés (`instant_damage`/`instant_health`/`saturation`)
 //         appliqués immédiatement à l'impact avec les montants de
 //         `MobEffect.applyEffectTick` (Vanilla ajoute un `MobEffectInstance`
@@ -169,13 +172,10 @@
 //         `Potion` + effets personnalisés seulement si `CustomPotionEffects`
 //         est non vide (`!this.effects.isEmpty()` en 1.20.1), comme Vanilla ;
 //         pas de NBT de projectile persisté (registre runtime `thread_local`) ;
-//       · **distributeur** (`world/block_entity/dispenser.rs`, hors
-//         périmètre de ce lot) : `Behavior::Arrow` crée encore une flèche
-//         normale et ignore l'identité `tipped_arrow`/`spectral_arrow` ainsi
-//         que `ItemMeta` (`Potion`/`CustomPotionEffects`/`CustomPotionColor`).
-//         Intégration à faire côté dispenser : appeler
-//         `Projectile::apply_arrow_item(nom_item, meta)` après
-//         `arrow_from_player` (noms avec ou sans `minecraft:` acceptés) ;
+//       · **distributeur** (`world/block_entity/dispenser.rs`) :
+//         `Behavior::Arrow` appelle `Projectile::apply_arrow_item(nom_item,
+//         meta)` après `arrow_from_player` (`tipped_arrow`/`spectral_arrow`
+//         et `ItemMeta` conservés, son de lancement et item consommé) ;
 //       · **enderman** : la téléportation de fuite sur projectile est portée
 //         (`hurt_kind_sourced` pose `enderman_teleport_tries` = 64 pour un
 //         projectile, consommée par `Mob::tick_ctx` → `enderman_teleport`) ;
@@ -3336,6 +3336,10 @@ impl Projectile {
                             apply_arrow_effects_to_mob(&mut mobs[i], &effects);
                         }
                         if !piercing {
+                            // `AbstractArrow.onHitEntity` (l. 334-337) :
+                            // flèche/speciale sans PierceLevel → +1 flèche
+                            // plantée (`LivingEntity.setArrowCount`).
+                            mobs[i].arrow_count += 1;
                             self.removed = true;
                         }
                         TickOutcome::Hit
@@ -4618,6 +4622,8 @@ mod tests {
         // Recul `LivingEntity.knockback(0.4)` : poussé **loin du tireur**
         // (à l'ouest, x = 8.5) → vers +X.
         assert!(mobs[0].velocity.x > 0.2, "recul : {:?}", mobs[0].velocity);
+        // `AbstractArrow.onHitEntity` : +1 flèche plantée sans percement.
+        assert_eq!(mobs[0].arrow_count, 1, "flèche plantée comptée");
     }
 
     /// Flèche de mob → joueur : le callback reçoit les dégâts et le recul ;
@@ -5779,6 +5785,8 @@ mod tests {
         assert!(mobs[0].health < 20.0, "1er mob traversé");
         assert!(mobs[1].health < 20.0, "2e mob traversé");
         assert_eq!(mobs[2].health, 20.0, "3e mob épargné");
+        assert_eq!(mobs[0].arrow_count, 0, "percement : aucune flèche plantée");
+        assert_eq!(mobs[1].arrow_count, 0);
 
         // Sans percement : arrêt au premier mob.
         let mut only = vec![Mob::new(
@@ -5806,6 +5814,7 @@ mod tests {
         }
         assert!(p2.is_removed());
         assert!(only[0].health < 20.0);
+        assert_eq!(only[0].arrow_count, 1, "flèche sans percement plantée");
     }
 
     /// Œil de l'Ender : cible à 12 blocs dans la direction du stronghold

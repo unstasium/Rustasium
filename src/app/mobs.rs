@@ -1441,6 +1441,9 @@ impl App {
                 // Piqûre d'abeille (`Bee.doHurtTarget`, Bee.java:219-242) :
                 // Poison 10 s (Normal) / 18 s (Hard), amplificateur 0.
                 if targetable && !invulnerable && mob.take_bee_sting() {
+                    // `Bee.doHurtTarget` : `setStingerCount(+1)` sur la cible
+                    // vivante (rendu par `BeeStingerLayer` sur le joueur).
+                    self.player_health.stinger_count += 1;
                     let duration = mob.bee_poison_ticks(difficulty);
                     if duration > 0 {
                         self.worlds.effects.add(crate::entity::effect::ActiveEffect {
@@ -3506,6 +3509,12 @@ impl App {
                         false,
                     );
                 let projectile_source = projectile_damage_source(&p, &self.player_name);
+                // `AbstractArrow.onHitEntity` (l. 334-337) : une flèche ou
+                // flèche spectrale sans PierceLevel touche le joueur →
+                // `setArrowCount(+1)` si `hurt` réussit (`ArrowLayer`).
+                let sticks_in_player = p.kind != ProjectileKind::Trident
+                    && p.kind.is_arrow()
+                    && p.pierce_level <= 0;
                 let outcome = if p.kind == ProjectileKind::FireworkRocket && p.attached_to_player {
                     match player_mut.as_mut() {
                         Some(pl) => p.tick_attached(pl),
@@ -3545,6 +3554,9 @@ impl App {
                         };
                         if applied {
                             applied_damage += dmg;
+                            if sticks_in_player {
+                                health.arrow_count += 1;
+                            }
                             if dmg > 0.0 {
                                 health.record_damage_source(hit_source.clone());
                             }
@@ -13609,7 +13621,45 @@ mod tests {
             "le joueur doit être touché par une flèche : {} PV",
             app.player_health.health
         );
+        assert!(
+            app.player_health.arrow_count > 0,
+            "une flèche sans percement reste plantée dans le joueur"
+        );
         projectile::clear_projectiles();
+    }
+
+    /// `Bee.doHurtTarget` : une piqûre d'abeille ajoute un dard planté
+    /// (`setStingerCount(+1)`) et le Poison Normal de 10 s sur le joueur.
+    #[test]
+    fn piqure_d_abeille_ajoute_un_dard_plante_et_empoisonne() {
+        let mut app = flat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 11u32;
+        let mut bee = Mob::new(
+            MobKind::Bee,
+            Vector3::new(p.x + 1.0, p.y, p.z),
+            &mut rng,
+        );
+        if let Some(b) = bee.bee.as_mut() {
+            b.has_stung = false;
+        }
+        bee.ai.anger_ticks = 40;
+        bee.ai.target = Some(crate::entity::ai::EntityId::PLAYER);
+        app.mobs.push(bee);
+        app.mob_spawn_cooldown = i32::MAX;
+        for _ in 0..10 {
+            app.update_mobs();
+            if app.player_health.stinger_count > 0 {
+                break;
+            }
+        }
+        assert_eq!(app.player_health.stinger_count, 1, "dard d'abeille planté");
+        let poison = app
+            .worlds
+            .effects
+            .get("minecraft:poison")
+            .expect("Poison appliqué par la piqûre");
+        assert_eq!(poison.duration, 200, "10 s en Normal");
     }
 
     /// **Ponte d'œuf** (`ThrownEgg.onHit`, 1/8) : l'œuf lancé contre le sol

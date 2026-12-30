@@ -3387,6 +3387,8 @@ impl App {
                                 auto_spin_attack: super::gameplay::riptide_spin_active(),
                                 shoulder_left: self.worlds.shoulder_left.as_ref().map(|s| s.variant),
                                 shoulder_right: self.worlds.shoulder_right.as_ref().map(|s| s.variant),
+                                arrow_count: self.player_health.arrow_count,
+                                stinger_count: self.player_health.stinger_count,
                             },
                         )
                     } else {
@@ -3418,6 +3420,8 @@ impl App {
                                 auto_spin_attack: super::gameplay::riptide_spin_active(),
                                 shoulder_left: self.worlds.shoulder_left.as_ref().map(|s| s.variant),
                                 shoulder_right: self.worlds.shoulder_right.as_ref().map(|s| s.variant),
+                                arrow_count: self.player_health.arrow_count,
+                                stinger_count: self.player_health.stinger_count,
                             },
                         )
                     }

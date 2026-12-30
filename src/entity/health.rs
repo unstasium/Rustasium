@@ -427,6 +427,20 @@ pub struct PlayerHealth {
     /// Dégâts réellement encaissés (`f1` de `actuallyHurt`) de la dernière
     /// touche appliquée, consommés par `record_damage_source`.
     pub last_damage_amount: f32,
+    /// `LivingEntity.DATA_ARROW_COUNT_ID` : flèches plantées visibles
+    /// (`ArrowLayer`, `StuckInBodyLayer`). Transitoire comme Vanilla (non
+    /// persisté dans `player.json`/NBT) ; incrémenté par `AbstractArrow`
+    /// quand une flèche (hors Trident) touche sans percer.
+    pub arrow_count: i32,
+    /// `LivingEntity.removeArrowTime` : compte à rebours avant de retirer une
+    /// flèche plantée (`20 × (30 − arrow_count)` ticks, `LivingEntity.tick`).
+    pub remove_arrow_time: i32,
+    /// `LivingEntity.DATA_STINGER_COUNT_ID` : dards d'abeille plantés
+    /// (`BeeStingerLayer`), incrémenté par `Bee.doHurtTarget`.
+    pub stinger_count: i32,
+    /// `LivingEntity.removeStingerTime` : compte à rebours avant de retirer un
+    /// dard (`20 × (30 − stinger_count)` ticks, `LivingEntity.tick`).
+    pub remove_stinger_time: i32,
 }
 
 impl Default for PlayerHealth {
@@ -464,6 +478,10 @@ impl PlayerHealth {
             combat_fall_location: None,
             combat_fall_distance: 0.0,
             last_damage_amount: 0.0,
+            arrow_count: 0,
+            remove_arrow_time: 0,
+            stinger_count: 0,
+            remove_stinger_time: 0,
         }
     }
 
@@ -901,6 +919,26 @@ impl PlayerHealth {
     pub fn tick(&mut self) {
         if self.invulnerable > 0 {
             self.invulnerable -= 1;
+        }
+        // `LivingEntity.tick` (l. 2208-2239) : retrait progressif des flèches
+        // et dards plantés (`20 × (30 − count)` ticks avant le prochain).
+        if self.arrow_count > 0 {
+            if self.remove_arrow_time <= 0 {
+                self.remove_arrow_time = 20 * (30 - self.arrow_count);
+            }
+            self.remove_arrow_time -= 1;
+            if self.remove_arrow_time <= 0 {
+                self.arrow_count -= 1;
+            }
+        }
+        if self.stinger_count > 0 {
+            if self.remove_stinger_time <= 0 {
+                self.remove_stinger_time = 20 * (30 - self.stinger_count);
+            }
+            self.remove_stinger_time -= 1;
+            if self.remove_stinger_time <= 0 {
+                self.stinger_count -= 1;
+            }
         }
     }
 
@@ -2165,4 +2203,50 @@ mod tests {
         assert_eq!(restored.breath.air(), 120);
         assert_eq!(restored.breath.ticks_frozen(), 9);
     }
+    /// `LivingEntity.tick` (l. 2208-2239) : retrait progressif des flèches et
+    /// des dards plantés (`20 × (30 − count)` ticks par retrait).
+    #[test]
+    fn fleches_et_dards_plantes_decrivent_en_vanilla() {
+        let mut h = PlayerHealth::new();
+        assert_eq!(h.arrow_count, 0);
+        assert_eq!(h.stinger_count, 0);
+        h.arrow_count = 2;
+        // Premier tick : removeArrowTime = 20 × (30 − 2) = 560, puis −1.
+        h.tick();
+        assert_eq!(h.arrow_count, 2);
+        assert_eq!(h.remove_arrow_time, 559);
+        // 558 ticks plus tard : encore 2 (temps restant 1 après le tick 559).
+        for _ in 0..558 {
+            h.tick();
+        }
+        assert_eq!(h.arrow_count, 2);
+        assert_eq!(h.remove_arrow_time, 1);
+        h.tick();
+        assert_eq!(h.arrow_count, 1, "un retrait à l'échéance");
+        // Nouveau délai pour la dernière flèche : 20 × (30 − 1) = 580 ticks.
+        h.tick();
+        assert_eq!(h.remove_arrow_time, 579);
+        for _ in 0..579 {
+            h.tick();
+        }
+        assert_eq!(h.arrow_count, 0, "dernière flèche retirée");
+        assert_eq!(h.remove_arrow_time, 0);
+
+        h.stinger_count = 1;
+        h.tick();
+        assert_eq!(h.stinger_count, 1);
+        assert_eq!(h.remove_stinger_time, 579);
+        for _ in 0..579 {
+            h.tick();
+        }
+        assert_eq!(h.stinger_count, 0);
+
+        // Non persisté : reset/restauration repartent de zéro.
+        h.arrow_count = 3;
+        h.reset();
+        assert_eq!(h.arrow_count, 0);
+        assert_eq!(h.remove_arrow_time, 0);
+        assert_eq!(h.stinger_count, 0);
+    }
+
 }

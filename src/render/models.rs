@@ -258,6 +258,12 @@ pub struct PlayerRenderData {
     pub shoulder_left: Option<crate::render::entity::variants::ParrotVariant>,
     /// Perroquet perché sur l'épaule droite.
     pub shoulder_right: Option<crate::render::entity::variants::ParrotVariant>,
+    /// `LivingEntity.getArrowCount()` : nombre de flèches plantées
+    /// (`PlayerRenderer` → `ArrowLayer`).
+    pub arrow_count: i32,
+    /// `LivingEntity.getStingerCount()` : nombre de dards d'abeille plantés
+    /// (`PlayerRenderer` → `BeeStingerLayer`).
+    pub stinger_count: i32,
 }
 
 impl Default for PlayerRenderData {
@@ -286,6 +292,8 @@ impl Default for PlayerRenderData {
             auto_spin_attack: false,
             shoulder_left: None,
             shoulder_right: None,
+            arrow_count: 0,
+            stinger_count: 0,
         }
     }
 }
@@ -1190,6 +1198,33 @@ pub fn player_preview_layers(
     layers
 }
 
+/// Couches `ArrowLayer` et `BeeStingerLayer` du joueur 3ᵉ personne
+/// (`StuckInBodyLayer.render`) : sélection déterministe d'une partie/cube du
+/// `PlayerModel` (graine d'entité 0, cf. `render::entity::stuck`), puis
+/// géométrie monde à partir de la pose réelle du modèle.
+pub fn player_stuck_layers(data: &PlayerRenderData) -> Vec<crate::render::entity::EntityLayer> {
+    if data.first_person || (data.arrow_count <= 0 && data.stinger_count <= 0) {
+        return Vec::new();
+    }
+    let world = player_world_transform(data);
+    let part_transform = |spec: &crate::render::entity::stuck::StuckPart| {
+        let pose = if spec.pose_source.is_empty() {
+            crate::render::entity::model::PartPose::IDENTITY
+        } else {
+            player_part_pose(data, spec.pose_source, [0.0; 3])
+        };
+        let part = crate::render::entity::model::ModelPart::new(spec.origin);
+        part.local_transform_pose(world, pose)
+    };
+    crate::render::entity::stuck::build_stuck_layers(
+        0,
+        data.arrow_count,
+        data.stinger_count,
+        data.sneaking,
+        &part_transform,
+    )
+}
+
 /// Couches d'équipement du joueur en **monde** (3ᵉ personne) : armure puis
 /// objets tenus main principale/secondaire, dans l'ordre Vanilla. Chaque
 /// couche utilise la pose réelle du `PlayerModel` et la transformation monde
@@ -1260,6 +1295,9 @@ fn player_extra_layers_impl(
         }
         layers.extend(player_shield_layers(data, hand, item, light));
     }
+    // `PlayerRenderer` : `ArrowLayer` puis `BeeStingerLayer` (flèches et
+    // dards plantés). Vanilla ne pose ces couches que sur `PlayerRenderer`.
+    layers.extend(player_stuck_layers(data));
     // Lightmap unique par entité, appliquée à toutes les couches.
     let block = crate::world::chunk::light::block_light_of(light) as f32;
     let sky = crate::world::chunk::light::sky_light_of(light) as f32;
@@ -4525,6 +4563,52 @@ mod items_into_tests {
             best_old / best_new.max(1e-9)
         );
         assert!(best_new < best_old);
+    }
+
+    #[test]
+    fn couches_fleches_et_dards_plantes_du_joueur() {
+        use crate::render::entity::stuck::{BEE_STINGER_TEXTURE, STUCK_ARROW_TEXTURE};
+        let data = PlayerRenderData {
+            arrow_count: 2,
+            stinger_count: 1,
+            ..PlayerRenderData::default()
+        };
+        let layers = player_extra_layers(
+            &data,
+            &crate::render::entity::EntityEquipment::default(),
+            0xF0,
+        );
+        let arrow = layers
+            .iter()
+            .find(|l| l.texture_path == STUCK_ARROW_TEXTURE)
+            .expect("couche ArrowLayer");
+        assert_eq!(arrow.vertices.len(), 48, "2 flèches × 24 sommets");
+        assert_eq!(arrow.indices.len(), 72);
+        assert!(arrow.vertices.iter().all(|v| v.light == [0.0, 15.0]));
+        let stinger = layers
+            .iter()
+            .find(|l| l.texture_path == BEE_STINGER_TEXTURE)
+            .expect("couche BeeStingerLayer");
+        assert_eq!(stinger.vertices.len(), 32, "1 dard × 4 quads double face");
+        assert_eq!(stinger.indices.len(), 48);
+        // Joueur sain : aucune couche supplémentaire.
+        let clean = player_extra_layers(
+            &PlayerRenderData::default(),
+            &crate::render::entity::EntityEquipment::default(),
+            0xF0,
+        );
+        assert!(clean
+            .iter()
+            .all(|l| l.texture_path != STUCK_ARROW_TEXTURE
+                && l.texture_path != BEE_STINGER_TEXTURE));
+        // Vue 1ʳᵉ personne : le corps n'est pas rendu, donc pas de couches.
+        let first = PlayerRenderData {
+            first_person: true,
+            arrow_count: 2,
+            stinger_count: 1,
+            ..PlayerRenderData::default()
+        };
+        assert!(player_stuck_layers(&first).is_empty());
     }
 
 }
