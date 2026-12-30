@@ -292,7 +292,7 @@ impl DistantLodWorkers {
         for i in 0..workers {
             let queue = Arc::clone(&queue);
             let res_tx = res_tx.clone();
-            let handle = thread::Builder::new()
+            let spawned = thread::Builder::new()
                 .name(format!("mcrs-lod-{i}"))
                 .spawn(move || loop {
                     let (seq, job, cancel) = {
@@ -372,9 +372,13 @@ impl DistantLodWorkers {
                     if res_tx.send(result).is_err() {
                         break;
                     }
-                })
-                .expect("spawn worker LOD");
-            handles.push(handle);
+                });
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                // Création de thread refusée (limite système) : on dégrade le
+                // parallélisme au lieu de paniquer le thread principal.
+                Err(_) => break,
+            }
         }
         // Le sender original du canal de résultats n'est pas gardé : quand
         // tous les workers s'arrêtent, `rx` se déconnecte au lieu de bloquer

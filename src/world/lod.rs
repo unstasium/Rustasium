@@ -60,8 +60,9 @@
 //     worldgen (hauteur de surface + biome, sans générer le chunk) pour les
 //     colonnes lointaines : la palette de surface y est approchée par biome
 //     (herbe/sable/neige/pierre, **herbe et eau teintées par le biome** comme
-//     les chunks chargés, eau si le biome est aquatique et le sommet sous le
-//     niveau de la mer ; Nether : netherrack et lave sous le niveau de la mer
+//     les chunks chargés, eau pour toute colonne Overworld sous le niveau de
+//     la mer (biome quelconque, comme l'aquifère global) ; Nether :
+//     netherrack et lave sous le niveau de la mer
 //     de lave), le toit de bedrock du Nether (`5` dernières couches) est
 //     ignoré pour exposer le terrain réel, et les structures/features (dont
 //     la canopée des forêts lointaines) ne sont pas représentées ;
@@ -706,20 +707,21 @@ fn build_mesh_from_grid(
                         color,
                     };
                     if dx < 0 {
-                        // Face -X (Ouest), normale -X.
+                        // Face -X (Ouest), normale -X : ordre inversé par
+                        // rapport à la face Est pour rester CCW vu de -X.
                         builder.quad([
-                            v(z0, bottom),
-                            v(z0, top),
-                            v(z1, top),
                             v(z1, bottom),
+                            v(z1, top),
+                            v(z0, top),
+                            v(z0, bottom),
                         ]);
                     } else {
                         // Face +X (Est), normale +X.
                         builder.quad([
                             v(z0, bottom),
                             v(z0, top),
-                            v(z0 + (z1 - z0), top),
-                            v(z0 + (z1 - z0), bottom),
+                            v(z1, top),
+                            v(z1, bottom),
                         ]);
                     }
                     gz += w;
@@ -817,8 +819,9 @@ pub fn build_column_lod_for_dimension_seed(
 ///
 /// `top_local` est l'index local du bloc de surface (premier non-air depuis le
 /// haut, `base_height - 1 - min_y`) ; `sea_local` = `to_local_y(sea_level)`.
-/// Un biome aquatique (`ocean`/`river` dans la clé) dont le sommet est sous le
-/// niveau de la mer devient une surface d'eau. La palette de sol suit le biome
+/// Toute colonne Overworld dont le sommet (`WORLD_SURFACE_WG`, eau comprise)
+/// est sous le niveau de la mer devient une surface d'eau teintée par le
+/// biome, pas seulement les biomes océan/rivière. La palette de sol suit le biome
 /// (sable pour désert/plage, neige pour les biomes enneigés, pierre pour les
 /// pics, mycelium pour champignon, herbe sinon, end_stone dans l'End), comme
 /// approximation documentée de la règle de surface Vanilla.
@@ -846,10 +849,11 @@ fn distant_surface_cell(
             None => state_rgb(state),
         }
     };
-    if dimension == Dimension::Overworld
-        && top_local < sea_local
-        && (lower.contains("ocean") || lower.contains("river"))
-    {
+    if dimension == Dimension::Overworld && top_local < sea_local {
+        // `WORLD_SURFACE_WG` inclut déjà l'eau : sous le niveau de la mer,
+        // `top_local` est le sommet de la colonne d'eau (l'aquifère global
+        // remplit toute colonne Overworld sous `sea_level`, quel que soit le
+        // biome — pas seulement les biomes océan/rivière).
         let water = default_state(BLOCK_WATER);
         return LodCell {
             top_y: top_local as f32 + 0.875,
@@ -1232,7 +1236,7 @@ impl World {
         revision: u64,
     ) -> Option<LodMesh> {
         let arc = self.chunks.get(&key)?;
-        let chunk = arc.lock().unwrap();
+        let chunk = arc.lock().unwrap_or_else(|e| e.into_inner());
         Some(build_column_lod_for_dimension_seed(
             &chunk,
             stride,
@@ -1430,6 +1434,82 @@ mod tests {
             }
         }
         assert_eq!(cliff, 1, "une seule face fusionnée le long de z");
+    }
+
+    #[test]
+    fn normales_flancs_toutes_orientees_vers_exterieur() {
+        data();
+        // Colonne centrale surélevée (stride 4) : les quatre flancs intérieurs
+        // et les quatre jupes de bord doivent tous avoir une normale sortante
+        // pour ne pas être éliminés par le back-face culling.
+        let mut chunk = Chunk::new(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                let y = if (4..12).contains(&x) && (4..12).contains(&z) { 68 } else { 64 };
+                put(&mut chunk, x, y, z, BLOCK_STONE);
+            }
+        }
+        let mesh = build_column_lod(&chunk, 4, 1);
+        let mut west_jupes = 0usize;
+        let mut checked = 0usize;
+        for idx in mesh.indices.chunks_exact(6) {
+            let base = idx[0] as usize;
+            let p: Vec<[f32; 3]> = mesh.vertices[base..base + 4]
+                .iter()
+                .map(|v| v.position)
+                .collect();
+            let min_y = p.iter().map(|v| v[1]).fold(f32::INFINITY, f32::min);
+            let max_y = p.iter().map(|v| v[1]).fold(f32::NEG_INFINITY, f32::max);
+            if (max_y - min_y).abs() <= 1e-4 {
+                continue;
+            }
+            let a = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+            let b = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+            let n = [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ];
+            let all_x_same = p.iter().all(|v| (v[0] - p[0][0]).abs() < 1e-4);
+            let all_z_same = p.iter().all(|v| (v[2] - p[0][2]).abs() < 1e-4);
+            // Cellules surélevées (centres 6 et 10) : jupes aux bords
+            // (0/16) et falaises aux plans 4 et 12. Une normale doit pointer
+            // vers le côté bas (extérieur de la bosse).
+            if all_x_same {
+                let plane_x = p[0][0];
+                if (plane_x - 0.0).abs() < 1e-3 {
+                    assert!(n[0] < 0.0, "jupe Ouest (x=0) doit regarder -X, n={n:?}");
+                    west_jupes += 1;
+                    checked += 1;
+                } else if (plane_x - 16.0).abs() < 1e-3 {
+                    assert!(n[0] > 0.0, "jupe Est (x=16) doit regarder +X, n={n:?}");
+                    checked += 1;
+                } else if (plane_x - 4.0).abs() < 1e-3 {
+                    assert!(n[0] < 0.0, "falaise Ouest x=4 doit regarder -X, n={n:?}");
+                    checked += 1;
+                } else if (plane_x - 12.0).abs() < 1e-3 {
+                    assert!(n[0] > 0.0, "falaise Est x=12 doit regarder +X, n={n:?}");
+                    checked += 1;
+                }
+            } else if all_z_same {
+                let plane_z = p[0][2];
+                if (plane_z - 0.0).abs() < 1e-3 {
+                    assert!(n[2] < 0.0, "jupe Nord (z=0) doit regarder -Z, n={n:?}");
+                    checked += 1;
+                } else if (plane_z - 16.0).abs() < 1e-3 {
+                    assert!(n[2] > 0.0, "jupe Sud (z=16) doit regarder +Z, n={n:?}");
+                    checked += 1;
+                } else if (plane_z - 4.0).abs() < 1e-3 {
+                    assert!(n[2] < 0.0, "falaise Nord z=4 doit regarder -Z, n={n:?}");
+                    checked += 1;
+                } else if (plane_z - 12.0).abs() < 1e-3 {
+                    assert!(n[2] > 0.0, "falaise Sud z=12 doit regarder +Z, n={n:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(west_jupes, 1, "jupe Ouest présente et orientée -X");
+        assert!(checked >= 8, "flancs vérifiés : {checked}");
     }
 
     #[test]
@@ -1765,6 +1845,19 @@ mod tests {
             sea,
         );
         assert_eq!(fallback.rgb, state_rgb(default_state(BLOCK_GRASS_BLOCK)));
+        // Biome sec sous le niveau de la mer : l'aquifère global remplit
+        // quand même la colonne d'eau (même surface que les chunks réels).
+        let flooded = distant_surface_cell(
+            Dimension::Overworld,
+            "minecraft:plains",
+            Some(plains),
+            3,
+            -2,
+            sea - 3,
+            sea,
+        );
+        assert!((flooded.top_y - (sea as f32 - 3.0 + 0.875)).abs() < 1e-4);
+        assert_eq!(flooded.rgb, rgb_of(water_color_of(plains)));
 
         // Colonne lointaine réelle générée sans chunk : déterministe et bornée.
         let mesh = build_worldgen_column_lod(42, Dimension::Overworld, (3, -2), 8, 1)

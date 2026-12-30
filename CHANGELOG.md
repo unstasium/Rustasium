@@ -1,3 +1,35 @@
+## [Unreleased]
+
+### Moteur LOD : falaises Ouest corrigées, eau sous le niveau de la mer, file/robustesse/perf
+- **`world/lod.rs`** : ordre des sommets de la face **Ouest** inversé (normale
+  -X sortante ; toutes les falaises et jupes Ouest étaient éliminées par le
+  back-face culling CCW du pipeline LOD) et face Est simplifiée. Nouveau test
+  `normales_flancs_toutes_orientees_vers_exterieur` vérifiant les 4 jupes et
+  les 4 falaises d'une bosse.
+- **`world/lod.rs`** : une colonne lointaine Overworld sous `sea_level` est
+  désormais toujours une surface d'eau teintée par le biome (l'aquifère global
+  remplit toutes les colonnes sous la mer, pas seulement `ocean`/`river` :
+  plus de sol herbeux dans les cuvettes avant l'arrivée du chunk réel) ; test
+  `worldgen_lod_lointain_et_palette_biome` étendu. `World::build_lod_column`
+  tolère un mutex de chunk empoisonné (`into_inner`).
+- **`world/lod_worker.rs`** : échec de création de thread worker dégradé
+  proprement (plus de `expect` qui panique le thread principal).
+- **`render/lod_render.rs`** :
+  - éviction croisée `Worldgen` ↔ `Loaded` : `forget_pending_job` nettoie la
+    bonne table `pending_*` (une colonne chargée évincée n'est plus perdue) ;
+  - meshes chargés prêts mais non téléversés faute de budget par frame
+    **différés** (`deferred_loaded`) au lieu d'être jetés/recalculés ;
+  - meshes lointains refusés par le budget mémoire mémorisés
+    (`rejected_distant`, compteur `rejected_oversize`) : fin de la boucle de
+    régénération infinie ;
+  - `ready_distant_set` (mirroir O(1) du `VecDeque`, balayage lointain plus
+    de `contains` linéaire par clé), cache de la victime GPU
+    (`farthest_cache`, invalidé aux insertions/retraits/changements de
+    centre), élagages `store.prune_outside`/`ready_distant` uniquement au
+    changement de centre/réglages/graine ;
+  - test `eviction_croisee_nettoie_la_bonne_table_pending_et_cache_victime`.
+- **Tests** : suite complète `minecraft_rs` 5404 passés, 0 échec, 123 ignorés.
+
 ### Moteur mesher : `MeshGrid` sans zéro-initialisation (gain ×1,17)
 - **`world/mesher/greedy.rs`** : `MeshGrid::build` n'initialise plus les quatre
   tableaux denses (`states`, `blocks`, `light`, `opaque`, ~128 Kio par fenêtre

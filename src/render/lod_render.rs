@@ -54,6 +54,16 @@
 //     distance égale) peut être évincée au profit d'une colonne plus proche,
 //     ce qui fait tourner le LOD autour du joueur au lieu de rester bloqué
 //     sur des colonnes restées derrière lui ;
+//   · robustesse de la file et du budget : une éviction croisée
+//     (`Worldgen` ↔ `Loaded`) nettoie la table `pending_*` de la bonne source,
+//     les meshes chargés prêts mais non téléversés faute de budget par frame
+//     sont différés (pas reconstruits), un mesh lointain refusé par le budget
+//     mémoire n'est plus redemandé en boucle (`rejected_distant`), et les
+//     élagages O(colonnes) de `store`/`ready_distant` ne tournent qu'au
+//     changement de centre/réglages/graine. Le miroir `ready_distant_set` et
+//     le cache de la victime GPU (`farthest_cache`, invalidé aux
+//     insertions/retraits/changements de centre) évitent les parcours
+//     linéaires répétés par clé scannée ;
 //   · le balayage des anneaux lointains repart du premier anneau lointain
 //     (`near_radius + 1`) dès que le centre (même d'un seul chunk), les
 //     réglages, la graine ou la dimension changent, afin de combler les
@@ -675,10 +685,36 @@ pub struct LodLayer {
     distant_workers: Option<DistantLodWorkers>,
     /// Tâches lointaines en vol : clé → `(stride, révision)`.
     pending_distant: ChunkValueMap<(u8, u64)>,
-    /// Tâches de colonnes chargées en vol : clé → `(stride, révision)`.
+    /// Tâches de colonnes chargées en vol (ou résultat en attente de budget) :
+    /// clé → `(stride, révision)`.
     pending_loaded: ChunkValueMap<(u8, u64)>,
     /// Clés dont le mesh est prêt dans `store` et attend son téléversement.
     ready_distant: VecDeque<ChunkKey>,
+    /// Miroir O(1) de `ready_distant` (évite un `contains` linéaire par clé
+    /// examinée dans le balayage lointain, jusqu'à 4096 par frame).
+    ready_distant_set: crate::world::world::ChunkSet,
+    /// Clés lointaines dont le mesh a été refusé par le budget du `LodStore`
+    /// (mesh plus gros que le budget) : ne pas les redemander en boucle tant
+    /// que les réglages/la graine/le centre ne changent pas.
+    rejected_distant: crate::world::world::ChunkSet,
+    /// Meshes de colonnes chargées déjà calculés par les workers mais non
+    /// téléversés faute de budget par frame : réutilisés au frame suivant au
+    /// lieu d'être jetés et recalculés.
+    deferred_loaded: Vec<LodJobResult>,
+    /// Budget mémoire du cache CPU précédent (pour vider `rejected_distant`
+    /// quand le budget augmente).
+    last_store_budget: usize,
+    /// Dernière clé de balayage lointain (pour n'élaguer `store` /
+    /// `ready_distant` que lors d'un changement de centre/réglages/graine).
+    last_pruned_scan: Option<DistantScanKey>,
+    /// Cache de la colonne GPU la plus lointaine (invalidé à chaque
+    /// insertion/retrait de colonne) : évite un parcours O(colonnes) répété
+    /// dans `make_room_for` quand des candidats sont refusés.
+    farthest_cache: Option<(ChunkKey, i64, bool)>,
+    farthest_cache_center: ChunkKey,
+    farthest_cache_valid: bool,
+    /// Compteur cumulé de meshes lointains refusés par le budget mémoire.
+    pub rejected_oversize: u64,
     pub uploaded_columns: u64,
     pub uploaded_bytes: u64,
     pub distant_built: u64,
@@ -725,6 +761,15 @@ impl LodLayer {
             pending_distant: ChunkValueMap::default(),
             pending_loaded: ChunkValueMap::default(),
             ready_distant: VecDeque::new(),
+            ready_distant_set: crate::world::world::ChunkSet::default(),
+            rejected_distant: crate::world::world::ChunkSet::default(),
+            deferred_loaded: Vec::new(),
+            last_store_budget: crate::world::lod::DEFAULT_LOD_MEMORY_BUDGET,
+            last_pruned_scan: None,
+            farthest_cache: None,
+            farthest_cache_center: (0, 0),
+            farthest_cache_valid: false,
+            rejected_oversize: 0,
             uploaded_columns: 0,
             uploaded_bytes: 0,
             distant_built: 0,
@@ -771,6 +816,7 @@ impl LodLayer {
     /// Remplace ou insère une colonne en libérant l'ancienne allocation
     /// d'arène (si elle existait).
     fn insert_column(&mut self, key: ChunkKey, column: LodColumn) {
+        self.farthest_cache_valid = false;
         if let Some(old) = self.columns.insert(key, column) {
             if let (Some(range), Some(arena)) = (old.buffers, self.arena.as_mut()) {
                 arena.free_range(range);
@@ -780,11 +826,49 @@ impl LodLayer {
 
     /// Retire une colonne et rend ses plages à l'arène.
     fn remove_column(&mut self, key: ChunkKey) -> Option<LodColumn> {
+        self.farthest_cache_valid = false;
         let old = self.columns.remove(&key)?;
         if let (Some(range), Some(arena)) = (old.buffers, self.arena.as_mut()) {
             arena.free_range(range);
         }
         Some(old)
+    }
+
+    fn ready_push_back(&mut self, key: ChunkKey) {
+        if self.ready_distant_set.insert(key) {
+            self.ready_distant.push_back(key);
+        }
+    }
+
+    fn ready_push_front(&mut self, key: ChunkKey) {
+        if self.ready_distant_set.insert(key) {
+            self.ready_distant.push_front(key);
+        }
+    }
+
+    fn ready_pop_front(&mut self) -> Option<ChunkKey> {
+        let key = self.ready_distant.pop_front()?;
+        self.ready_distant_set.remove(&key);
+        Some(key)
+    }
+
+    fn ready_contains(&self, key: ChunkKey) -> bool {
+        self.ready_distant_set.contains(&key)
+    }
+
+    /// Oublie la ou les entrées `pending_*` d'une tâche évincée de la file,
+    /// selon sa source (`Worldgen` → `pending_distant`, `Loaded` →
+    /// `pending_loaded`). Sans cela, la clé évincée resterait marquée « en
+    /// vol » et sa colonne ne serait jamais remaillée.
+    fn forget_pending_job(&mut self, job: &LodJob) {
+        match job.source {
+            LodJobSource::Worldgen => {
+                self.pending_distant.remove(&job.key);
+            }
+            LodJobSource::Loaded(_) => {
+                self.pending_loaded.remove(&job.key);
+            }
+        }
     }
 
     /// Garantit une place GPU pour la colonne `key` : si le plafond
@@ -805,9 +889,13 @@ impl LodLayer {
         if self.columns.contains_key(&key) || self.columns.len() < limit {
             return true;
         }
-        let Some(victim) =
-            farthest_gpu_column(center, self.columns.iter().map(|(k, c)| (*k, c.distant)))
-        else {
+        if !self.farthest_cache_valid || self.farthest_cache_center != center {
+            self.farthest_cache =
+                farthest_gpu_column(center, self.columns.iter().map(|(k, c)| (*k, c.distant)));
+            self.farthest_cache_center = center;
+            self.farthest_cache_valid = true;
+        }
+        let Some(victim) = self.farthest_cache else {
             return false;
         };
         if !gpu_candidate_admitted(center, key, loaded, victim) {
@@ -902,11 +990,16 @@ impl LodLayer {
         let center_changed = self
             .distant_scan
             .is_some_and(|prev| prev.center != center);
+        let scan_changed = self.distant_scan != Some(distant_scan);
         // Tout déplacement (même d'un chunk) ou changement de réglages/graine/
         // dimension fait entrer de nouvelles colonnes sur le bord avant de
         // chaque anneau : repartir du premier anneau pour les combler.
         self.distant_ring = next_distant_ring(self.distant_scan, distant_scan, self.distant_ring);
         self.distant_scan = Some(distant_scan);
+        if scan_changed || self.last_store_budget != settings.memory_budget_bytes {
+            self.rejected_distant.clear();
+            self.last_store_budget = settings.memory_budget_bytes;
+        }
 
         // Élagage + candidats des chunks chargés : ne refait le balayage (et
         // les allocations/tris) que si le centre, les réglages, le nombre de
@@ -1007,14 +1100,9 @@ impl LodLayer {
                         self.pending_loaded.insert(key, (stride, revision));
                     }
                     SubmitOutcome::Replaced(old) => {
-                        match old.source {
-                            LodJobSource::Worldgen => {
-                                self.pending_distant.remove(&old.key);
-                            }
-                            LodJobSource::Loaded(_) => {
-                                self.pending_loaded.remove(&old.key);
-                            }
-                        }
+                        // La victime peut venir de l'autre source (chargée ou
+                        // lointaine) : nettoyer la table correspondante.
+                        self.forget_pending_job(&old);
                         self.pending_loaded.insert(key, (stride, revision));
                     }
                     SubmitOutcome::Rejected => {
@@ -1035,9 +1123,15 @@ impl LodLayer {
         // workers (`world::lod_worker`) ; le thread principal ne fait que
         // soumettre les anneaux proches et téléverser les meshes prêts.
         self.store.set_budget(settings.memory_budget_bytes);
-        self.store.prune_outside(center, settings.max_radius);
-        self.ready_distant
-            .retain(|&key| settings.enabled && settings.stride_for_key(center, key).is_some());
+        // Élagage seulement quand le centre/réglages changent (pas de parcours
+        // O(colonnes) à chaque frame au repos).
+        if scan_changed || self.last_pruned_scan.is_none() {
+            self.store.prune_outside(center, settings.max_radius);
+            self.ready_distant
+                .retain(|&key| settings.enabled && settings.stride_for_key(center, key).is_some());
+            self.ready_distant_set = self.ready_distant.iter().copied().collect();
+            self.last_pruned_scan = Some(distant_scan);
+        }
 
         // Annulation / repriorisation des tâches encore en file : une tâche
         // devenue obsolète (hors rayon, stride/graine/dimension/révision
@@ -1088,42 +1182,60 @@ impl LodLayer {
 
         // 1. Résultats des workers → cache CPU borné (aucun blocage).
         let mut drained = std::mem::take(&mut self.drained_scratch);
-        drained.clear();
         if let Some(workers) = self.distant_workers.as_mut() {
             workers.drain_ready_into(DEFAULT_MAX_LOD_IN_FLIGHT, &mut drained);
+        } else {
+            drained.clear();
+        }
+        if !self.deferred_loaded.is_empty() {
+            // Reprendre d'abord les meshes chargés différés faute de budget
+            // au frame précédent (aucune reconstruction).
+            let mut combined = std::mem::take(&mut self.deferred_loaded);
+            combined.append(&mut drained);
+            drained = combined;
         }
         for result in drained.drain(..) {
             if result.loaded {
-                if self.pending_loaded.get(&result.key) == Some(&(result.stride, result.revision)) {
-                    self.pending_loaded.remove(&result.key);
-                }
-                // Une colonne vient d'être libérée côté pool : relancer le
-                // balayage des candidats chargés pour soumettre le suivant.
+                // Une colonne vient d'être libérée (ou un résultat différé
+                // revient) : relancer le balayage des candidats chargés.
                 self.loaded_scan_pending = true;
-                if !settings.enabled {
+                let valid = settings.enabled
+                    && settings.stride_for_key(center, result.key) == Some(result.stride)
+                    && result.seed == seed
+                    && result.dimension == dimension
+                    && world.chunks.contains_key(&result.key)
+                    && world.lod_column_revision(result.key) == result.revision
+                    && result.mesh.is_some();
+                if !valid {
+                    if self.pending_loaded.get(&result.key)
+                        == Some(&(result.stride, result.revision))
+                    {
+                        self.pending_loaded.remove(&result.key);
+                    }
                     continue;
-                }
-                let Some(stride) = settings.stride_for_key(center, result.key) else {
-                    continue;
-                };
-                if stride != result.stride || result.seed != seed || result.dimension != dimension
-                {
-                    continue;
-                }
-                if !world.chunks.contains_key(&result.key) {
-                    continue; // chunk déchargé entre-temps
-                }
-                if world.lod_column_revision(result.key) != result.revision {
-                    continue; // chunk modifié entre-temps
                 }
                 if built >= budget {
-                    continue; // budget atteint : resoumis au prochain balayage
+                    // Budget de téléversement atteint : garder le mesh déjà
+                    // calculé et la clé marquée en vol jusqu'au prochain frame.
+                    self.deferred_loaded.push(result);
+                    continue;
                 }
                 let Some(mesh) = result.mesh else {
+                    self.pending_loaded.remove(&result.key);
                     continue;
                 };
                 if !self.make_room_for(center, result.key, true) {
+                    if self.pending_loaded.get(&result.key)
+                        == Some(&(result.stride, result.revision))
+                    {
+                        self.pending_loaded.remove(&result.key);
+                    }
                     continue;
+                }
+                if self.pending_loaded.get(&result.key)
+                    == Some(&(result.stride, result.revision))
+                {
+                    self.pending_loaded.remove(&result.key);
                 }
                 let mut column = {
                     let arena = self.arena.as_mut().expect("arène LOD initialisée");
@@ -1162,10 +1274,13 @@ impl LodLayer {
                 continue;
             };
             let key = result.key;
-            if self.store.insert(key, result.revision, mesh)
-                && !self.ready_distant.contains(&key)
-            {
-                self.ready_distant.push_back(key);
+            if self.store.insert(key, result.revision, mesh) {
+                self.ready_push_back(key);
+            } else {
+                // Mesh refusé par le budget du cache : ne pas redemander la
+                // même colonne indéfiniment (livelock workers/CPU).
+                self.rejected_distant.insert(key);
+                self.rejected_oversize += 1;
             }
         }
         self.drained_scratch = drained;
@@ -1173,7 +1288,7 @@ impl LodLayer {
         // 2. Téléversement GPU des colonnes prêtes, dans le budget par frame.
         let mut remaining = budget.saturating_sub(built);
         while remaining > 0 {
-            let Some(key) = self.ready_distant.pop_front() else {
+            let Some(key) = self.ready_pop_front() else {
                 break;
             };
             if !settings.enabled {
@@ -1186,7 +1301,7 @@ impl LodLayer {
                 continue;
             }
             if !self.make_room_for(center, key, false) {
-                self.ready_distant.push_front(key);
+                self.ready_push_front(key);
                 break;
             }
             let revision = distant_revision(seed, dimension, stride);
@@ -1242,11 +1357,14 @@ impl LodLayer {
                     if self.pending_distant.get(&key) == Some(&(stride, revision)) {
                         continue; // déjà en cours de génération
                     }
-                    if self.ready_distant.contains(&key) {
+                    if self.rejected_distant.contains(&key) {
+                        continue; // mesh plus gros que le budget mémoire courant
+                    }
+                    if self.ready_contains(key) {
                         continue; // mesh prêt, en attente de téléversement
                     }
                     if self.store.get(key, revision).is_some() {
-                        self.ready_distant.push_back(key);
+                        self.ready_push_back(key);
                         continue;
                     }
                     if self.columns.len() + self.pending_distant.len() >= MAX_LOD_COLUMNS
@@ -1272,7 +1390,10 @@ impl LodLayer {
                             self.pending_distant.insert(key, (stride, revision));
                         }
                         SubmitOutcome::Replaced(old) => {
-                            self.pending_distant.remove(&old.key);
+                            // La victime peut être une tâche `Loaded` : nettoyer
+                            // la table de la bonne source pour ne pas perdre la
+                            // colonne chargée.
+                            self.forget_pending_job(&old);
                             self.pending_distant.insert(key, (stride, revision));
                         }
                         SubmitOutcome::Rejected => {
@@ -1712,6 +1833,56 @@ mod tests {
             ((40, 0), 40, false)
         ));
         assert!(gpu_candidate_admitted(center, (0, 40), false, victim));
+    }
+
+    #[test]
+    fn eviction_croisee_nettoie_la_bonne_table_pending_et_cache_victime() {
+        use crate::world::gen::dimension::Dimension;
+        let mut layer = LodLayer::new();
+        layer.pending_distant.insert((1, 0), (8, 11));
+        layer.pending_loaded.insert((2, 0), (8, 12));
+        let worldgen = LodJob {
+            key: (1, 0),
+            stride: 8,
+            revision: 11,
+            seed: 42,
+            dimension: Dimension::Overworld,
+            priority: 100,
+            source: LodJobSource::Worldgen,
+        };
+        layer.forget_pending_job(&worldgen);
+        assert!(!layer.pending_distant.contains_key(&(1, 0)));
+        assert!(layer.pending_loaded.contains_key(&(2, 0)));
+        let loaded = LodJob {
+            key: (2, 0),
+            stride: 8,
+            revision: 12,
+            seed: 42,
+            dimension: Dimension::Overworld,
+            priority: 100,
+            source: LodJobSource::Loaded(std::sync::Arc::new(std::sync::Mutex::new(
+                crate::world::chunk::Chunk::new(0, 0),
+            ))),
+        };
+        layer.forget_pending_job(&loaded);
+        assert!(!layer.pending_loaded.contains_key(&(2, 0)));
+
+        // Le cache de victime est invalidé dès qu'une colonne entre/sort : une
+        // éviction acceptée suivie d'un refus utilise la nouvelle plus
+        // lointaine, jamais l'ancienne déjà retirée.
+        layer.columns.insert((192, 0), test_column((192, 0), 8, true));
+        layer.columns.insert((0, -192), test_column((0, -192), 8, true));
+        assert!(layer.make_room_for_with_limit((0, 0), (0, 100), false, 2));
+        assert!(!layer.columns.contains_key(&(192, 0)));
+        // Après insertion de la candidate, la plus lointaine est (0, -192).
+        layer.columns.insert((0, 100), test_column((0, 100), 8, true));
+        assert!(!layer.make_room_for_with_limit((0, 0), (0, -193), false, 2));
+        assert!(layer.columns.contains_key(&(0, -192)));
+        assert!(layer.columns.contains_key(&(0, 100)));
+        // Un changement de centre recalcule la victime (pas de cache périmé).
+        assert!(layer.make_room_for_with_limit((100, 0), (0, 0), false, 2));
+        assert!(!layer.columns.contains_key(&(0, -192)));
+        assert!(layer.columns.contains_key(&(0, 100)));
     }
 
     #[test]
