@@ -974,7 +974,7 @@ fn read_block_pos_tag(tag: Option<&Tag>) -> Option<(i32, i32, i32)> {
 }
 
 /// `BlockTags.FLOWERS` (1.20.1), approché par les blocs présents au registre.
-pub fn is_flower_block(id: u16) -> bool {
+fn is_flower_block_raw(id: u16) -> bool {
     let name = crate::minecraft_data::block_name(id);
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
     matches!(
@@ -1004,6 +1004,28 @@ pub fn is_flower_block(id: u16) -> bool {
             | "pink_petals"
             | "spore_blossom"
     )
+}
+
+/// Table dense `bloc → fleur (BlockTags.FLOWERS)` : `BeePollinateGoal`
+/// parcourt jusqu'à ~1 000 blocs par recherche (spirale 5×5×5) et testait le
+/// nom de chaque bloc ; la table remplace `block_name` + `matches!`.
+static FLOWER_BLOCK_TABLE: std::sync::OnceLock<Box<[bool]>> = std::sync::OnceLock::new();
+
+#[inline]
+pub fn is_flower_block(id: u16) -> bool {
+    if let Some(table) = FLOWER_BLOCK_TABLE.get() {
+        return table.get(id as usize).copied().unwrap_or(false);
+    }
+    let count = crate::minecraft_data::block_count();
+    if count == 0 {
+        return is_flower_block_raw(id);
+    }
+    let table = FLOWER_BLOCK_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|b| is_flower_block_raw(b as u16))
+            .collect::<Box<[bool]>>()
+    });
+    table.get(id as usize).copied().unwrap_or(false)
 }
 
 /// Recherche de fleur de `BeePollinateGoal.findNearestBlock` (Bee.java:1155-1177) :
@@ -4671,6 +4693,10 @@ pub struct PolarBearState {
     pub stand_animation_o: f32,
     pub warning_sound_ticks: i32,
 }
+
+/// `TraderLlama.DespawnDelay` par défaut (`47999`, TraderLlama.java:21).
+/// `TraderLlama` sans `DespawnDelay` NBT garde ce compte à rebours.
+pub const TRADER_LLAMA_DESPAWN_DELAY: i32 = 47_999;
 
 /// Un mob vivant (monstre ou créature) : physique + IA.
 #[derive(Clone, Debug)]
@@ -8365,7 +8391,11 @@ impl Mob {
             pending_mob_sounds: Vec::new(),
             discarded: false,
             leash: None,
-            despawn_delay: 0,
+            despawn_delay: if kind == MobKind::TraderLlama {
+                TRADER_LLAMA_DESPAWN_DELAY
+            } else {
+                0
+            },
             pending_lead_drop: false,
             horse_max_health,
             horse_movement_speed,
@@ -12890,6 +12920,33 @@ impl Mob {
             }
         }
         damage
+    }
+
+    /// `TraderLlama.maybeDespawn` (TraderLlama.java:67-79) : un lama marchand
+    /// non apprivoisé, sans passager joueur et non attaché à autre chose que
+    /// le marchand errant perd 1 tick de `DespawnDelay` par tick ; à 0 il
+    /// lâche sa laisse (`dropLeash(true, false)`) et est retiré (`discard`).
+    ///
+    /// Écart documenté : la laisse vers le `WanderingTrader` n'étant pas
+    /// représentée par [`super::leash::LeashHolder`], le compte à rebours du
+    /// lama avance indépendamment (même échéance 47 999 ticks que le marchand
+    /// 48 000) au lieu de recopier `trader.despawnDelay - 1` chaque tick ; une
+    /// pause de commerce du marchand ne suspend donc pas le lama.
+    pub fn tick_trader_llama_despawn(&mut self, ridden_by_player: bool) {
+        if self.kind != MobKind::TraderLlama
+            || self.horse_tamed
+            || ridden_by_player
+            || self.leash.is_some()
+        {
+            return;
+        }
+        if self.despawn_delay > 0 {
+            self.despawn_delay -= 1;
+            if self.despawn_delay == 0 {
+                self.drop_leash(true);
+                self.discarded = true;
+            }
+        }
     }
 
     /// `Panda.tick` (Panda.java:322-379) : inquiétude/orage, compteurs
@@ -21789,6 +21846,11 @@ impl Mob {
                 }
             }
         }
+        // `TraderLlama.addAdditionalSaveData` (TraderLlama.java:31-34) :
+        // `DespawnDelay` toujours écrit pour un lama marchand.
+        if self.kind == MobKind::TraderLlama {
+            nbt.set("DespawnDelay", Tag::Int(self.despawn_delay));
+        }
         // `IronGolem.addAdditionalSaveData` (l. 132-136) : `PlayerCreated`
         // toujours écrit (`putBoolean` → octet).
         if self.kind == MobKind::IronGolem {
@@ -22035,6 +22097,13 @@ impl Mob {
             }
             let age = self.get_age();
             self.set_age(age.max(0));
+        }
+        // `TraderLlama.readAdditionalSaveData` (TraderLlama.java:36-43) :
+        // `DespawnDelay` relu s'il est présent.
+        if self.kind == MobKind::TraderLlama {
+            if let Some(delay) = raw.get("DespawnDelay").and_then(|t| t.as_i32()) {
+                self.despawn_delay = delay;
+            }
         }
         // `IronGolem.readAdditionalSaveData` (l. 138-142).
         if self.kind == MobKind::IronGolem {
@@ -44784,9 +44853,117 @@ mod brain_v3_tests {
         crate::minecraft_data::id_by_name(name).unwrap_or_else(|| panic!("bloc {name}"))
     }
 
+    /// `TraderLlama.maybeDespawn` : compte à rebours 47 999 par défaut,
+    /// décrémenté sauf apprivoisé / monté / attaché, puis `dropLeash` +
+    /// `discard` à zéro ; NBT `DespawnDelay` écrit/relu.
+    #[test]
+    fn lama_marchand_despawn_delay_et_nbt() {
+        data();
+        let mut rng = 0x77DDu32;
+        let mut llama = Mob::new(MobKind::TraderLlama, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        assert_eq!(llama.despawn_delay, 47_999);
+        llama.tick_trader_llama_despawn(false);
+        assert_eq!(llama.despawn_delay, 47_998);
+        assert!(!llama.discarded);
+        // Apprivoisé : aucun décrément.
+        llama.horse_tamed = true;
+        llama.tick_trader_llama_despawn(false);
+        assert_eq!(llama.despawn_delay, 47_998);
+        llama.horse_tamed = false;
+        // Monté par le joueur : aucun décrément.
+        llama.tick_trader_llama_despawn(true);
+        assert_eq!(llama.despawn_delay, 47_998);
+        // Attaché (nœud/autre) : aucun décrément.
+        llama.set_leashed_to(crate::entity::leash::LeashHolder::Knot { x: 2, y: 300, z: 2 });
+        llama.tick_trader_llama_despawn(false);
+        assert_eq!(llama.despawn_delay, 47_998);
+        llama.drop_leash(true);
+        // Seuil : dernier tick → lâche la laisse et marque retiré.
+        llama.despawn_delay = 1;
+        llama.set_leashed_to(crate::entity::leash::LeashHolder::Knot { x: 2, y: 300, z: 2 });
+        llama.despawn_delay = 1;
+        // La laisse bloque encore : on la retire pour toucher zéro.
+        llama.drop_leash(true);
+        llama.tick_trader_llama_despawn(false);
+        assert_eq!(llama.despawn_delay, 0);
+        assert!(llama.discarded);
+        // NBT Java : `DespawnDelay` écrit et relu.
+        let mut nbt = Tag::Compound(Vec::new());
+        llama.despawn_delay = 1234;
+        llama.discarded = false;
+        llama.write_goal_nbt(&mut nbt);
+        assert_eq!(nbt.get("DespawnDelay").and_then(|t| t.as_i32()), Some(1234));
+        let mut loaded = Mob::new(MobKind::TraderLlama, Vector3::new(0.0, 300.0, 0.0), &mut rng);
+        loaded.apply_goal_nbt(&nbt);
+        assert_eq!(loaded.despawn_delay, 1234);
+        // Un lama normal n'est pas affecté.
+        let mut normal = Mob::new(MobKind::Llama, Vector3::new(0.0, 300.0, 0.0), &mut rng);
+        normal.tick_trader_llama_despawn(false);
+        assert_eq!(normal.despawn_delay, 0);
+        assert!(!normal.discarded);
+    }
+
     fn item_id(name: &str) -> u16 {
         data();
         crate::minecraft_data::item_id_u16(name).unwrap_or_else(|| panic!("item {name}"))
+    }
+
+    /// Table dense des fleurs (`BlockTags.FLOWERS`) : équivalence exhaustive
+    /// avec le matching de nom direct sur tous les blocs du registre.
+    #[test]
+    fn table_dense_fleurs_equivalente() {
+        data();
+        let count = crate::minecraft_data::block_count();
+        assert!(count > 0, "registre de blocs installé");
+        for b in 0..count as u16 {
+            assert_eq!(
+                is_flower_block(b),
+                is_flower_block_raw(b),
+                "fleur pour le bloc {b}"
+            );
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 1 000 000 de tests de fleur,
+    /// table dense contre matching de chaîne direct.
+    /// `cargo test --bin minecraft_rs --profile test bench_fleurs_dense -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_fleurs_dense() {
+        data();
+        let count = crate::minecraft_data::block_count();
+        assert!(count > 0);
+        let blocks: Vec<u16> = (0..count).map(|b| b as u16).collect();
+        let n = 1_000_000usize;
+        let _ = is_flower_block(0);
+        let mut best_dense = std::time::Duration::MAX;
+        let mut best_raw = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let mut acc = 0usize;
+            for i in 0..n {
+                if is_flower_block(blocks[i % blocks.len()]) {
+                    acc += 1;
+                }
+            }
+            std::hint::black_box(acc);
+            best_dense = best_dense.min(t.elapsed());
+            let t = std::time::Instant::now();
+            let mut acc = 0usize;
+            for i in 0..n {
+                if is_flower_block_raw(blocks[i % blocks.len()]) {
+                    acc += 1;
+                }
+            }
+            std::hint::black_box(acc);
+            best_raw = best_raw.min(t.elapsed());
+        }
+        eprintln!(
+            "[FLEURS-DENSE] {n} tests : direct {:.3} ms, dense {:.3} ms, gain ×{:.2}",
+            best_raw.as_secs_f64() * 1000.0,
+            best_dense.as_secs_f64() * 1000.0,
+            best_raw.as_secs_f64() / best_dense.as_secs_f64().max(1e-9)
+        );
     }
 
     fn stack_item(name: &str, count: u8) -> ItemStack {
@@ -48349,7 +48526,7 @@ mod brain_v3_tests {
         assert_eq!(b.ai.caravan_head, None);
 
         // Tête en laisse à 5 blocs : B la rejoint (`joinCaravan`).
-        a.set_leashed_to(super::super::leash::LeashHolder::Knot {
+        a.set_leashed_to(crate::entity::leash::LeashHolder::Knot {
             x: 8,
             y: 300,
             z: 8,
@@ -48416,7 +48593,7 @@ mod brain_v3_tests {
         let world = flat_world();
         let mut a = spawn(MobKind::Llama, 8.5, 300.0, 8.5);
         let mut b = spawn(MobKind::Llama, 13.5, 300.0, 8.5);
-        a.set_leashed_to(super::super::leash::LeashHolder::Knot {
+        a.set_leashed_to(crate::entity::leash::LeashHolder::Knot {
             x: 8,
             y: 300,
             z: 8,
@@ -48507,7 +48684,7 @@ mod brain_v3_tests {
         let mut world = flat_world();
         let mut a = spawn(MobKind::Llama, 13.5, 300.0, 8.5);
         let mut b = spawn(MobKind::Llama, 8.5, 300.0, 8.5);
-        a.set_leashed_to(super::super::leash::LeashHolder::Knot {
+        a.set_leashed_to(crate::entity::leash::LeashHolder::Knot {
             x: 13,
             y: 300,
             z: 8,

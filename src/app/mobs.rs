@@ -1250,6 +1250,10 @@ impl App {
                 // hors zombie, 1/100 en marche), sous réserve de `mobGriefing`
                 // (et hors tortue/chauve-souris, cf. `canDestroyEgg`). Le PRNG
                 // est `Level.random` (`World::random_tick_rng`).
+                // `TraderLlama.aiStep` → `maybeDespawn` (TraderLlama.java:61-79).
+                if mob.kind == MobKind::TraderLlama {
+                    mob.tick_trader_llama_despawn(ridden_here);
+                }
                 let egg_requests = mob.take_turtle_egg_break_requests();
                 if !egg_requests.is_empty() {
                     use crate::entity::mob::TurtleEggBreakMode;

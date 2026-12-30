@@ -1,5 +1,46 @@
 ## [Unreleased]
 
+### Moteur : tables denses de suffocation, contour d'interaction, fluides et fleurs
+- **`physics/collision.rs`** : `is_suffocating` (utilisé par `Entity.isInWall`
+  pour le joueur et chaque mob à chaque tick) et `interaction_outline_for_state`
+  (raycast de chaque frame) lisent désormais des tables denses par état
+  (`STATE_SUFFOCATING`, `STATE_INTERACTION_OUTLINES`), construites une fois,
+  avec repli direct inchangé hors registre. Équivalence exhaustive sur tous
+  les états ; `bench_suffocation_et_contour` (`#[ignore]`, 1 000 000 paires) :
+  26,856 ms → 2,241 ms (**×11,98**).
+- **`world/fluid/sim.rs`** : `can_hold_fluid_state` (`FlowingFluid.canHoldFluid`)
+  passe par une table dense de drapeaux par état (waterloggable, collision,
+  exclusion sans collision) au lieu de relire `property("waterlogged")`, les
+  boîtes et le nom à chaque voisin lors d'une diffusion. Équivalence
+  exhaustive sur tous les états et combinaisons eau/lave/source ;
+  `bench_can_hold_fluid` (`#[ignore]`, 1 000 000 appels) : 2,408 ms →
+  1,673 ms (**×1,44**).
+- **`entity/mob.rs`** : `is_flower_block` (`BlockTags.FLOWERS`, parcouru par
+  `BeePollinateGoal.findNearestBlock` en spirale 5×5×5) lit une table dense
+  `bloc → bool` ; équivalence exhaustive sur tous les blocs ;
+  `bench_fleurs_dense` (`#[ignore]`, 1 000 000 tests) : 12,458 ms → 1,748 ms
+  (**×7,13**).
+
+### Gameplay/entités : désépawn et persistance `DespawnDelay` du lama marchand
+- **`entity/mob.rs`** : `TraderLlama.maybeDespawn` (TraderLlama.java:61-79) :
+  `TRADER_LLAMA_DESPAWN_DELAY` = 47 999 par défaut pour un `TraderLlama`,
+  décrémenté par tick sauf apprivoisé (`horse_tamed`), monté par le joueur ou
+  attaché (`LeashHolder` non nul) ; à zéro, `dropLeash(true)` puis `discard`.
+  `DespawnDelay` est écrit/relu en NBT Java uniquement pour le lama marchand
+  (toujours écrit, relu s'il est présent), en plus de la persistance native
+  `entities.json` déjà générique.
+- **`app/mobs.rs`** : l'appel `tick_trader_llama_despawn(ridden_here)` est câblé
+  dans la boucle des mobs (après le tick, avec l'état de monture joueur).
+- **Tests** : `lama_marchand_despawn_delay_et_nbt` (défaut, décrément, blocages
+  apprivoisé/monté/attaché, seuil zéro + discard, aller-retour NBT, lama
+  ordinaire inchangé).
+- **Écart restant** : la laisse lama → `WanderingTrader` n'étant pas
+  représentée par `LeashHolder` (joueur ou nœud seulement), le compteur du lama
+  avance indépendamment (même échéance que le marchand à 48 000) et n'est pas
+  suspendu pendant une session de commerce ; `TraderLlamaDefendWanderingTraderGoal`
+  reste non porté pour la même raison.
+
+
 ### Gameplay/entités et conteneurs : hitbox dynamique de l'ours polaire, bonus d'XP de la meule
 - **`entity/mob.rs`** : `PolarBear.getDimensions` (`PolarBear.java:189-195`) :
   nouvelle `Mob::polar_bear_dimension_factor()` (`1 + stand_animation / 6`

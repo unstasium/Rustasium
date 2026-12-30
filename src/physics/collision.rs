@@ -147,10 +147,8 @@ const OUTLINE_BUTTON_WALL_SOUTH: [[f32; 6]; 1] = [[0.3125, 0.3125, 0.75, 0.6875,
 const OUTLINE_BUTTON_WALL_WEST: [[f32; 6]; 1] = [[0.0, 0.3125, 0.3125, 0.25, 0.6875, 0.6875]];
 const OUTLINE_BUTTON_WALL_EAST: [[f32; 6]; 1] = [[0.75, 0.3125, 0.3125, 1.0, 0.6875, 0.6875]];
 
-/// Contour d'interaction d'un **état** de bloc : `Some` pour les blocs
-/// cliquables à collision vide (torche murale/sol, plaque de pression, bouton,
-/// levier), `None` sinon (le rayon utilise alors la collision, ou traverse).
-pub fn interaction_outline_for_state(state: u16) -> Option<&'static [[f32; 6]]> {
+/// Calcul direct du contour d'interaction d'un état (sans la table dense).
+fn interaction_outline_for_state_raw(state: u16) -> Option<&'static [[f32; 6]]> {
     let name = crate::minecraft_data::block_name(crate::world::block::block_of_state(state));
     if name.ends_with("torch") {
         return Some(&OUTLINE_TORCH);
@@ -173,6 +171,36 @@ pub fn interaction_outline_for_state(state: u16) -> Option<&'static [[f32; 6]]> 
         );
     }
     None
+}
+
+/// Table dense `état → contour d'interaction` (pointeur `Option` précalculé),
+/// construite une fois : le raycast (chaque frame) appelait
+/// `block_name` + `ends_with` + `property` pour chaque état traversé.
+static STATE_INTERACTION_OUTLINES: std::sync::OnceLock<Vec<Option<&'static [[f32; 6]]>>> =
+    std::sync::OnceLock::new();
+
+/// Contour d'interaction d'un **état** de bloc : `Some` pour les blocs
+/// cliquables à collision vide (torche murale/sol, plaque de pression, bouton,
+/// levier), `None` sinon (le rayon utilise alors la collision, ou traverse).
+#[inline]
+pub fn interaction_outline_for_state(state: u16) -> Option<&'static [[f32; 6]]> {
+    if let Some(table) = STATE_INTERACTION_OUTLINES.get() {
+        if let Some(&outline) = table.get(state as usize) {
+            return outline;
+        }
+    }
+    let count = crate::world::block::state_count();
+    if count > 0 && crate::world::block::is_installed() {
+        let table = STATE_INTERACTION_OUTLINES.get_or_init(|| {
+            (0..count)
+                .map(|s| interaction_outline_for_state_raw(s as u16))
+                .collect()
+        });
+        if let Some(&outline) = table.get(state as usize) {
+            return outline;
+        }
+    }
+    interaction_outline_for_state_raw(state)
 }
 
 /// Boîtes de collision locales d'un bloc (unités 0..1). Vide = traversable.
@@ -1208,7 +1236,7 @@ impl PendingEntityPush {
 /// `isViewBlocking` et `isSuffocating` partagent les mêmes surcharges dans
 /// `Blocks.java` ; la neige `LAYERS >= 8` est un cube plein de collision
 /// (donc `isSuffocating` vrai) comme `isViewBlocking`.
-pub fn is_suffocating(state: u16) -> bool {
+fn is_suffocating_raw(state: u16) -> bool {
     let block = crate::world::block::block_of_state(state);
     let name = crate::minecraft_data::block_name(block);
     match name {
@@ -1236,6 +1264,40 @@ pub fn is_suffocating(state: u16) -> bool {
             boxes.len() == 1 && boxes[0] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
         }
     }
+}
+
+/// Table dense `état → suffocant` (octet 0/1), construite une fois depuis
+/// [`is_suffocating_raw`] : `Entity.isInWall` (joueur et chaque mob à chaque
+/// tick) appelait `block_name` + `ends_with` + une seconde lecture de boîtes
+/// pour chaque cellule de la boîte des yeux.
+static STATE_SUFFOCATING: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+
+#[inline]
+fn state_suffocating_table() -> Option<&'static [u8]> {
+    if let Some(table) = STATE_SUFFOCATING.get() {
+        return Some(table.as_ref());
+    }
+    let count = crate::world::block::state_count();
+    if count == 0 || !crate::world::block::is_installed() {
+        return None;
+    }
+    let table = STATE_SUFFOCATING.get_or_init(|| {
+        (0..count)
+            .map(|s| u8::from(is_suffocating_raw(s as u16)))
+            .collect::<Box<[u8]>>()
+    });
+    Some(table.as_ref())
+}
+
+/// `BlockBehaviour.BlockStateBase.isSuffocating` par état, lecture dense.
+#[inline]
+pub fn is_suffocating(state: u16) -> bool {
+    if let Some(table) = state_suffocating_table() {
+        if let Some(&v) = table.get(state as usize) {
+            return v != 0;
+        }
+    }
+    is_suffocating_raw(state)
 }
 
 /// `Entity.isInWall` (l.1805-1817) : sans `noPhysics`, boîte de
@@ -2138,6 +2200,88 @@ mod tests {
         assert!((dy_none + 0.5).abs() < 1e-6, "sans bottes : dy={dy_none}");
         let dy_sneak = sweep_movement_ctx(&world, &aabb, down, Some(&sneaking)).y;
         assert!((dy_sneak + 0.5).abs() < 1e-6, "accroupi : dy={dy_sneak}");
+    }
+
+    /// Tables denses de suffocation et de contour d'interaction : équivalence
+    /// exhaustive avec le calcul direct sur tous les états du registre.
+    #[test]
+    fn tables_denses_suffocation_et_contour_equivalents() {
+        data();
+        let count = crate::world::block::state_count();
+        assert!(count > 0, "registre d'états installé");
+        for raw in 0..count as u32 {
+            let state = raw as u16;
+            assert_eq!(
+                is_suffocating(state),
+                is_suffocating_raw(state),
+                "suffocation de l'état {state}"
+            );
+            assert_eq!(
+                interaction_outline_for_state(state),
+                interaction_outline_for_state_raw(state),
+                "contour d'interaction de l'état {state}"
+            );
+        }
+        // Hors table (état inconnu), le repli direct reste équivalent.
+        let unknown = crate::world::block::state_count() as u16 + 7;
+        assert_eq!(is_suffocating(unknown), is_suffocating_raw(unknown));
+        assert_eq!(
+            interaction_outline_for_state(unknown),
+            interaction_outline_for_state_raw(unknown)
+        );
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`, comme les autres benches) :
+    /// 1 000 000 d'appels à `is_suffocating` et `interaction_outline_for_state`
+    /// en lecture dense contre le calcul direct par chaînes.
+    /// `cargo test --bin minecraft_rs --profile test bench_suffocation_et_contour -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_suffocation_et_contour() {
+        data();
+        let count = crate::world::block::state_count();
+        assert!(count > 0);
+        let states: Vec<u16> = (0..count).map(|s| s as u16).collect();
+        let n = 1_000_000usize;
+        // Force la construction des tables avant la mesure.
+        let _ = is_suffocating(0);
+        let _ = interaction_outline_for_state(0);
+        let mut best_dense = std::time::Duration::MAX;
+        let mut best_raw = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let mut acc = 0usize;
+            for i in 0..n {
+                let s = states[i % states.len()];
+                if is_suffocating(s) {
+                    acc += 1;
+                }
+                if interaction_outline_for_state(s).is_some() {
+                    acc += 1;
+                }
+            }
+            std::hint::black_box(acc);
+            best_dense = best_dense.min(t.elapsed());
+            let t = std::time::Instant::now();
+            let mut acc = 0usize;
+            for i in 0..n {
+                let s = states[i % states.len()];
+                if is_suffocating_raw(s) {
+                    acc += 1;
+                }
+                if interaction_outline_for_state_raw(s).is_some() {
+                    acc += 1;
+                }
+            }
+            std::hint::black_box(acc);
+            best_raw = best_raw.min(t.elapsed());
+        }
+        eprintln!(
+            "[SUFFOCATION-CONTOUR] {n} paires : direct {:.3} ms, dense {:.3} ms, gain ×{:.2}",
+            best_raw.as_secs_f64() * 1000.0,
+            best_dense.as_secs_f64() * 1000.0,
+            best_raw.as_secs_f64() / best_dense.as_secs_f64().max(1e-9)
+        );
     }
 
     /// Mesure reproductible (`#[ignore]`) : balayage de collision d'un joueur

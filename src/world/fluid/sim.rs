@@ -892,7 +892,7 @@ fn has_collision(state: u16) -> bool {
 ///   waterloggables sont donc exclus pour la lave et pour l'eau qui coule ;
 /// - sinon : pas de collision, plus les exclusions Vanilla sans collision
 ///   (échelles, cannes à sucre, panneaux, portails…).
-fn can_hold_fluid_state(state: u16, incoming: Option<FluidKind>, incoming_source: bool) -> bool {
+fn can_hold_fluid_state_raw(state: u16, incoming: Option<FluidKind>, incoming_source: bool) -> bool {
     if has_waterlogged_property(state) {
         return incoming == Some(FluidKind::Water) && incoming_source;
     }
@@ -910,6 +910,74 @@ fn can_hold_fluid_state(state: u16, incoming: Option<FluidKind>, incoming_source
             | "end_gateway"
             | "structure_void"
     )
+}
+
+/// Drapeaux précalculés de `canHoldFluid` par état (`u8`) : waterloggable,
+/// collidable, exclu sans collision. Le tick des fluides interroge chaque
+/// voisin à chaque diffusion ; rejouer `property("waterlogged")`,
+/// `block_collision_boxes_for_state` et le matching de nom coûtait cher.
+const HOLD_WATERLOGGED: u8 = 1 << 0;
+const HOLD_COLLISION: u8 = 1 << 1;
+const HOLD_EXCLUDED: u8 = 1 << 2;
+
+static FLUID_HOLD_TABLE: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+
+#[inline]
+fn fluid_hold_table() -> Option<&'static [u8]> {
+    if let Some(table) = FLUID_HOLD_TABLE.get() {
+        return Some(table.as_ref());
+    }
+    let count = crate::world::block::state_count();
+    if count == 0 || !crate::world::block::is_installed() {
+        return None;
+    }
+    let table = FLUID_HOLD_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|s| {
+                let state = s as u16;
+                let mut flags = 0u8;
+                if has_waterlogged_property(state) {
+                    flags |= HOLD_WATERLOGGED;
+                }
+                if has_collision(state) {
+                    flags |= HOLD_COLLISION;
+                }
+                let name = crate::minecraft_data::block_name(
+                    crate::world::block::block_of_state(state),
+                );
+                if matches!(
+                    name,
+                    "ladder"
+                        | "sugar_cane"
+                        | "bubble_column"
+                        | "nether_portal"
+                        | "end_portal"
+                        | "end_gateway"
+                        | "structure_void"
+                ) {
+                    flags |= HOLD_EXCLUDED;
+                }
+                flags
+            })
+            .collect::<Box<[u8]>>()
+    });
+    Some(table.as_ref())
+}
+
+#[inline]
+fn can_hold_fluid_state(state: u16, incoming: Option<FluidKind>, incoming_source: bool) -> bool {
+    if let Some(table) = fluid_hold_table() {
+        if let Some(&flags) = table.get(state as usize) {
+            if flags & HOLD_WATERLOGGED != 0 {
+                return incoming == Some(FluidKind::Water) && incoming_source;
+            }
+            if flags & HOLD_COLLISION != 0 {
+                return false;
+            }
+            return flags & HOLD_EXCLUDED == 0;
+        }
+    }
+    can_hold_fluid_state_raw(state, incoming, incoming_source)
 }
 
 /// Vanilla `FlowingFluid.getHeight` : hauteur visible d'un fluide à `pos`
@@ -1316,6 +1384,76 @@ mod tests {
                 "l'eau doit s'assécher en x={x}"
             );
         }
+    }
+
+    /// Table dense `canHoldFluid` : équivalence exhaustive avec le calcul
+    /// direct pour tous les états et les combinaisons fluide/source.
+    #[test]
+    fn table_dense_can_hold_fluid_equivalente() {
+        data();
+        let count = crate::world::block::state_count();
+        assert!(count > 0, "registre d'états installé");
+        let incoming_cases = [
+            (None, false),
+            (Some(FluidKind::Water), false),
+            (Some(FluidKind::Water), true),
+            (Some(FluidKind::Lava), false),
+            (Some(FluidKind::Lava), true),
+        ];
+        for raw in 0..count as u32 {
+            let state = raw as u16;
+            for &(incoming, source) in &incoming_cases {
+                assert_eq!(
+                    can_hold_fluid_state(state, incoming, source),
+                    can_hold_fluid_state_raw(state, incoming, source),
+                    "canHoldFluid état {state}, {incoming:?}, source={source}"
+                );
+            }
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 1 000 000 d'appels à
+    /// `can_hold_fluid_state` (table dense contre calcul direct).
+    /// `cargo test --bin minecraft_rs --profile test bench_can_hold_fluid -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_can_hold_fluid() {
+        data();
+        let count = crate::world::block::state_count();
+        assert!(count > 0);
+        let states: Vec<u16> = (0..count).map(|s| s as u16).collect();
+        let n = 1_000_000usize;
+        let _ = can_hold_fluid_state(0, Some(FluidKind::Water), true);
+        let mut best_dense = std::time::Duration::MAX;
+        let mut best_raw = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let mut acc = 0usize;
+            for i in 0..n {
+                let s = states[i % states.len()];
+                if can_hold_fluid_state(s, Some(FluidKind::Water), false) {
+                    acc += 1;
+                }
+            }
+            std::hint::black_box(acc);
+            best_dense = best_dense.min(t.elapsed());
+            let t = std::time::Instant::now();
+            let mut acc = 0usize;
+            for i in 0..n {
+                let s = states[i % states.len()];
+                if can_hold_fluid_state_raw(s, Some(FluidKind::Water), false) {
+                    acc += 1;
+                }
+            }
+            std::hint::black_box(acc);
+            best_raw = best_raw.min(t.elapsed());
+        }
+        eprintln!(
+            "[CAN-HOLD-FLUID] {n} appels : direct {:.3} ms, dense {:.3} ms, gain ×{:.2}",
+            best_raw.as_secs_f64() * 1000.0,
+            best_dense.as_secs_f64() * 1000.0,
+            best_raw.as_secs_f64() / best_dense.as_secs_f64().max(1e-9)
+        );
     }
 
     /// État waterloggé d'une trappe (source d'eau Vanilla
