@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur mesher : drapeaux de palette précalculés, AO en codes 2 bits et décalages de face hissés
+- **`world/mesher/greedy.rs`** : la grille de fenêtre (`MeshGrid`) précalcule
+  désormais un bit « exclu du greedy » (bloc non cubique ou fluide) avec
+  l'occultation et l'émission par entrée de palette, au lieu d'appeler
+  `is_non_cube`/`FluidKind::of_block` par cellule et par face ; les bords
+  voisins gardent les mêmes tests. Le masque 2D stocke directement les codes
+  AO (2 bits par coin) produits par `face_ao_light_codes` (plus de conversion
+  f32 → code par cellule visible ; la conversion inverse reste une seule fois
+  par quad fusionné), et les 9 décalages de voisinage de la face sont calculés
+  une fois par passe (`MeshGrid::face_offsets`) au lieu de refaire
+  `face.normal()`/`face.uv_axes()` à chaque cellule. `face_ao` public et le
+  format `GreedyQuad` sont inchangés.
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, 16 colonnes
+  générées, meilleur de 3 passes) : 38,10 ms avant → 33,43–33,89 ms après
+  (2,09–2,12 ms/colonne), mêmes 84 717 quads, **gain ≈ 12 %**.
+- **Tests** : `grille_de_fenetre_egale_les_lectures_mesh_ctx` vérifie aussi le
+  drapeau d'exclusion greedy ; les 86 tests `world::mesher::` verts (10
+  ignorés).
+
 ### Moteur lumière incrémentale : voisins intérieurs sans division par cellule
 - **`world/light.rs`** (`LightGrid::increase` / `LightGrid::decrease`) : dans
   le lot BFS par chunk, les coordonnées locales de la cellule sont lues une
