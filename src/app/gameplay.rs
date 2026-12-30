@@ -3779,8 +3779,8 @@ impl App {
         // `HIDE_FOR_OWN_TEAM`, `NEVER`).
         let text = self
             .player_health
-            .last_damage_source
-            .localized_death_message(&self.player_name);
+            .combat_tracker
+            .get_death_message(&self.player_name);
         self.death_cause = Some(text.clone());
         let visible = self
             .world
@@ -7076,6 +7076,7 @@ impl App {
         let aabb = player.aabb();
         let on_ground = player.on_ground;
         let mut fall_distance = player.fall_distance;
+        let mut last_climbable_pos = player.last_climbable_pos;
         let invulnerable = self.game_mode.is_invulnerable();
         // Effets de statut (1.20.1) : Fire Resistance annule les dégâts
         // `IS_FIRE` ; Water Breathing/Conduit Power empêche la baisse d'air.
@@ -7115,6 +7116,7 @@ impl App {
         let mut landing_block = 0u16; // bloc d'atterrissage (`getOnPosLegacy`)
         let mut landing_state = 0u16;
         let mut game_time = 0u64;
+        let mut combat_fall_location: Option<&'static str> = None;
         {
             let Ok(world) = self.world.lock() else { return };
             game_time = world.ticks.now();
@@ -7245,6 +7247,22 @@ impl App {
                 || feet_name.contains("vines")
                 || feet_name == "vine"
                 || feet_name == "scaffolding";
+            // `LivingEntity.onClimbable` : mémorise `lastClimbablePos` quand les
+            // pieds touchent un bloc de `#climbable` (ou une trappe ouverte
+            // au-dessus d'une échelle), effacé à l'atterrissage plus bas.
+            if climbable {
+                last_climbable_pos = Some(feet);
+            }
+            let last_climbable_block = last_climbable_pos.map(|(lx, ly, lz)| {
+                let st = world.get_state_world(lx, ly, lz);
+                crate::minecraft_data::block_name(crate::world::block::block_of_state(st))
+            });
+            // `FallLocation.getCurrentFallLocation` : dernier bloc grimpable,
+            // sinon eau, sinon aucune localisation.
+            combat_fall_location = crate::entity::damage_source::current_fall_location(
+                last_climbable_block,
+                in_water,
+            );
             // `Entity.isInWall` : `LivingEntity.isInWall` ajoute
             // `!isSleeping()`, `Entity.isInWall` `!noPhysics` (spectateur).
             in_wall = self.game_mode.has_collision()
@@ -7303,6 +7321,11 @@ impl App {
                     }
                 }
             }
+        }
+        self.player_health
+            .set_combat_fall_state(combat_fall_location, fall_distance);
+        if let Some(p) = self.player.as_mut() {
+            p.last_climbable_pos = last_climbable_pos;
         }
 
         // `BubbleColumnBlock.entityInside` → `Entity.onAboveBubbleCol` /
@@ -7952,8 +7975,11 @@ impl App {
                     } else {
                         crate::entity::damage_source::DamageCause::Fall
                     };
-                    let source = crate::entity::damage_source::DamageSource::new(cause)
+                    let mut source = crate::entity::damage_source::DamageSource::new(cause)
                         .with_fall_distance(fall_distance);
+                    if let Some(location) = combat_fall_location {
+                        source = source.with_fall_location(location);
+                    }
                     self.apply_environment_damage_with_helmet_cause(
                         damage as f32,
                         EXHAUSTION_FALL,
@@ -7969,7 +7995,16 @@ impl App {
             if let Some(p) = &mut self.player {
                 p.fall_distance = 0.0;
             }
+            if !climbable {
+                last_climbable_pos = None;
+                combat_fall_location = if in_water { Some("water") } else { None };
+            }
         }
+        if let Some(p) = &mut self.player {
+            p.last_climbable_pos = last_climbable_pos;
+        }
+        self.player_health
+            .set_combat_fall_state(combat_fall_location, fall_distance);
     }
 
     /// `LivingEntity.checkTotemDeathProtection` (l.1194-1226) : si le joueur
@@ -25817,6 +25852,47 @@ mod tests {
             );
             assert_eq!(app.player.unwrap().fall_distance, 0.0);
         }
+    }
+
+    /// Chute après avoir lâché une échelle : `lastClimbablePos` est mémorisé
+    /// (`FallLocation.LADDER`), capturé dans l'entrée de combat, puis effacé
+    /// à l'atterrissage (`LivingEntity.checkFallDamage`). Le message de mort
+    /// utilise `death.fell.accident.ladder`.
+    #[test]
+    fn chute_depuis_echelle_localise_la_chute_et_la_nettoie() {
+        data();
+        let mut app = env_app(300.0);
+        let ladder = crate::minecraft_data::id_by_name("ladder").unwrap();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_block_world(8, 298, 8, ladder);
+        }
+        {
+            let p = app.player.as_mut().unwrap();
+            p.on_ground = true;
+            p.fall_distance = 7.0;
+            p.last_climbable_pos = Some((8, 298, 8));
+        }
+        app.update_environment();
+        assert_eq!(app.player_health.health, 16.0);
+        assert_eq!(
+            app.player_health.last_damage_source.fall_location,
+            Some("ladder")
+        );
+        let entry = app
+            .player_health
+            .combat_tracker
+            .entries
+            .last()
+            .expect("entrée de chute");
+        assert_eq!(entry.fall_location, Some("ladder"));
+        assert_eq!(entry.fall_distance, 7.0);
+        let text = app
+            .player_health
+            .combat_tracker
+            .get_death_message("Player");
+        assert_eq!(text, "Player fell off a ladder");
+        assert_eq!(app.player.unwrap().last_climbable_pos, None);
     }
 
     /// **Stalagmite** (`PointedDripstoneBlock.fallOn`) : `TIP_DIRECTION=up` et

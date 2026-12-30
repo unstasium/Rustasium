@@ -348,7 +348,7 @@ impl EffectTimers {
 /// seul champ de survie (`player_health`), donc PV et faim restent solidaires
 /// (respawn, mort, tests de l'app). La consommation en cours
 /// (`LivingEntity.useItem`) est pilotée par `app/gameplay.rs`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlayerHealth {
     /// Points de vie restants (0 = mort).
     pub health: f32,
@@ -412,10 +412,21 @@ pub struct PlayerHealth {
     /// de déclencher `LivingEntity.hurtTime` au bon tick.
     pub hurt_events: u64,
     /// Dernière source de dégâts **effectivement encaissés** (`CombatTracker`
-    /// côté joueur local) : alimente le message de mort du chat et la cause
-    /// affichée sur l'écran de mort (`DamageSource.getLocalizedDeathMessage`).
+    /// côté joueur local, miroir de la dernière `CombatEntry`).
     /// Transitoire, comme Vanilla.
     pub last_damage_source: crate::entity::damage_source::DamageSource,
+    /// `CombatTracker` complet (liste des `CombatEntry`, `getMostSignificantFall`,
+    /// messages `death.fell.*`).
+    pub combat_tracker: crate::entity::damage_source::CombatTracker,
+    /// `FallLocation.getCurrentFallLocation(mob)` courant, mis à jour par
+    /// `app::gameplay::update_environment` à partir du dernier bloc grimpable
+    /// (`lastClimbablePos`) ou de l'eau.
+    pub combat_fall_location: Option<&'static str>,
+    /// `Entity.fallDistance` courant capturé pour les `CombatEntry`.
+    pub combat_fall_distance: f32,
+    /// Dégâts réellement encaissés (`f1` de `actuallyHurt`) de la dernière
+    /// touche appliquée, consommés par `record_damage_source`.
+    pub last_damage_amount: f32,
 }
 
 impl Default for PlayerHealth {
@@ -449,16 +460,41 @@ impl PlayerHealth {
             fire_protection_level: 0,
             hurt_events: 0,
             last_damage_source: crate::entity::damage_source::DamageSource::default(),
+            combat_tracker: crate::entity::damage_source::CombatTracker::new(),
+            combat_fall_location: None,
+            combat_fall_distance: 0.0,
+            last_damage_amount: 0.0,
         }
     }
 
+    /// Met à jour la localisation et la distance de chute capturées par le
+    /// prochain `CombatTracker.recordDamage` (`FallLocation` +
+    /// `mob.fallDistance`), appelé une fois par tick avec l'état du joueur.
+    pub fn set_combat_fall_state(&mut self, fall_location: Option<&'static str>, fall_distance: f32) {
+        self.combat_fall_location = fall_location;
+        self.combat_fall_distance = fall_distance.max(0.0);
+    }
+
     /// Enregistre la source d'un coup effectivement appliqué (équivalent
-    /// `CombatTracker.recordDamage`).
+    /// `CombatTracker.recordDamage` avec les dégâts réellement encaissés).
     pub fn record_damage_source(
         &mut self,
         source: crate::entity::damage_source::DamageSource,
     ) {
+        let fall_location = source.fall_location.or(self.combat_fall_location);
+        let fall_distance = if source.fall_distance > 0.0 {
+            source.fall_distance
+        } else {
+            self.combat_fall_distance
+        };
         self.last_damage_source = source;
+        self.combat_tracker.record_damage(
+            source,
+            self.last_damage_amount,
+            fall_location,
+            fall_distance,
+        );
+        self.last_damage_amount = 0.0;
     }
 
     /// Variante de [`Self::apply_damage`] qui n'enregistre la source que si
@@ -470,7 +506,7 @@ impl PlayerHealth {
     ) -> bool {
         let applied = self.apply_damage(amount);
         if applied {
-            self.last_damage_source = source;
+            self.record_damage_source(source);
         }
         applied
     }
@@ -694,6 +730,7 @@ impl PlayerHealth {
         } else {
             amount
         };
+        self.last_damage_amount = 0.0;
         if amount <= 0.0 || self.is_dead() || self.invulnerable > 0 {
             return false;
         }
@@ -705,6 +742,7 @@ impl PlayerHealth {
         self.last_damage_bypasses_invulnerability = false;
         self.hurt_events = self.hurt_events.wrapping_add(1);
         self.food.add_exhaustion(exhaustion);
+        self.last_damage_amount = remaining;
         true
     }
 
@@ -992,6 +1030,7 @@ impl PlayerHealth {
         self.health = (self.health - remaining).max(0.0);
         self.invulnerable = HURT_INVULNERABILITY_TICKS;
         self.last_damage_bypasses_invulnerability = false;
+        self.last_damage_amount = remaining;
         self.record_damage_source(crate::entity::damage_source::DamageSource::new(cause));
         true
     }

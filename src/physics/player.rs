@@ -781,6 +781,11 @@ pub struct PlayerPhysics {    /// Position des pieds (bas de l'AABB) — positio
     /// l'atterrissage — les dégâts (`ceil((distance − 3) × mult)`) sont
     /// appliqués par `app::gameplay::update_environment`.
     pub fall_distance: f32,
+    /// `LivingEntity.lastClimbablePos` (l.220) : dernière position d'un bloc
+    /// grimpable occupée par les pieds, utilisée par
+    /// `FallLocation.getCurrentFallLocation` pour les messages de mort ; non
+    /// persisté, effacé à l'atterrissage (`LivingEntity.checkFallDamage`).
+    pub last_climbable_pos: Option<(i32, i32, i32)>,
     /// `LivingEntity.isFallFlying()` (`getSharedFlag(7)`) : vol en élytre.
     pub fall_flying: bool,
     /// `LivingEntity.fallFlyTicks` (l.218) : ticks consécutifs de vol plané,
@@ -1003,6 +1008,7 @@ impl PlayerPhysics {
             flying: false,
             camera: Camera::new(CameraSettings::default()),
             fall_distance: 0.0,
+            last_climbable_pos: None,
             fall_flying: false,
             fall_fly_ticks: 0,
             fly_dist: 0.0,

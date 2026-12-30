@@ -27,21 +27,284 @@
 //   · `DeathMessageType.INTENTIONAL_GAME_DESIGN` (`bad_respawn_point`) :
 //     `death.attack.badRespawnPoint.message` avec `[Intentional Game Design]`.
 //
+//   · `CombatTracker` complet (`recordDamage`, `getMostSignificantFall`,
+//     `getFallMessage`) : liste des `CombatEntry` (source, dégâts, localisation
+//     et distance de chute), messages `death.fell.accident.*`,
+//     `death.fell.assist` / `.item`, `death.fell.finish` / `.item`,
+//     `death.fell.killer`, sélection de la chute la plus significative
+//     (`IS_FALL` = `fall`/`stalagmite`, `ALWAYS_MOST_SIGNIFICANT_FALL` =
+//     `out_of_world`).
+//   · `FallLocation` (`blockToFallLocation` / `getCurrentFallLocation`) :
+//     la physique du joueur mémorise `lastClimbablePos` (bloc grimpable aux
+//     pieds, effacé à l'atterrissage comme `LivingEntity.checkFallDamage`) et
+//     la localisation est capturée à chaque touche (`ladder`, `vines`,
+//     `weeping_vines`, `twisting_vines`, `scaffolding`, `other_climbable`,
+//     `water`, sinon `generic` pour une chute significative).
+//
 // Écarts documentés :
-//   · le `CombatTracker` complet (liste d'entrées, `getMostSignificantFall`,
-//     messages `death.fell.assist`/`death.fell.finish` mêlant chute et
-//     attaque) n'est pas porté : on conserve la **dernière** source de dégâts
-//     (comme la dernière `CombatEntry`) et sa distance de chute ;
-//   · la localisation de chute (`FallLocation.getCurrentFallLocation`) n'est
-//     pas suivie par la physique du joueur : `fall_location` vaut
-//     `Some("generic")` par défaut pour une chute significative (le joueur
-//     tombe d'une hauteur sans support identifiable) ;
 //   · les composants stylés (`Component.withStyle`, hover event
-//     `death.attack.message_too_long`) ne sont pas modélisés : le message est
-//     du texte brut dans le chat.
+//     `death.attack.message_too_long`, lien cliquable de
+//     `bad_respawn_point`) ne sont pas modélisés : le message est du texte
+//     brut dans le chat ;
+//   · `CombatTracker.recheckStatus` (purge après 100 ticks sans dégâts ou
+//     300 en combat) n'est pas piloté par une horloge : les entrées sont
+//     remises à zéro au respawn/chargement (`PlayerHealth::reset`), comme
+//     l'état transitoire Vanilla non sauvegardé.
 //
 // Persistance : transitoire comme Vanilla (`CombatTracker` n'est pas sauvé),
-// porté par `PlayerHealth::last_damage_source`.
+// porté par `PlayerHealth::combat_tracker` (et `last_damage_source` conservé
+// comme miroir de la dernière entrée).
+
+/// `FallLocation` (1.20.1) : identifiants des messages
+/// `death.fell.accident.<id>`.
+pub const FALL_LOCATION_GENERIC: &str = "generic";
+
+/// `FallLocation.blockToFallLocation(BlockState)` : classe un bloc grimpable
+/// par son nom de registre (ordre exact de `FallLocation.java`).
+pub fn block_to_fall_location(name: &str) -> &'static str {
+    if name == "ladder" || name.ends_with("_trapdoor") {
+        "ladder"
+    } else if name == "vine" {
+        "vines"
+    } else if name == "weeping_vines" || name == "weeping_vines_plant" {
+        "weeping_vines"
+    } else if name == "twisting_vines" || name == "twisting_vines_plant" {
+        "twisting_vines"
+    } else if name == "scaffolding" {
+        "scaffolding"
+    } else {
+        "other_climbable"
+    }
+}
+
+/// `FallLocation.getCurrentFallLocation(LivingEntity)` : localisation d'après
+/// le dernier bloc grimpable (`lastClimbablePos`), sinon `water` si le joueur
+/// est dans l'eau, sinon `None`.
+pub fn current_fall_location(
+    last_climbable_block: Option<&str>,
+    in_water: bool,
+) -> Option<&'static str> {
+    if let Some(name) = last_climbable_block {
+        Some(block_to_fall_location(name))
+    } else if in_water {
+        Some("water")
+    } else {
+        None
+    }
+}
+
+/// `CombatEntry` (1.20.1) : une touche enregistrée avec la distance de chute
+/// et la localisation de chute au moment de l'enregistrement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CombatEntry {
+    pub source: DamageSource,
+    pub damage: f32,
+    pub fall_location: Option<&'static str>,
+    pub fall_distance: f32,
+}
+
+/// `CombatTracker` (1.20.1) : journal des touches subies par le joueur local.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CombatTracker {
+    pub entries: Vec<CombatEntry>,
+}
+
+impl CombatTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// `CombatTracker.recordDamage` : ajoute une entrée (avec la localisation
+    /// et la distance de chute fournies par l'appelant, équivalentes de
+    /// `FallLocation.getCurrentFallLocation(mob)` et `mob.fallDistance`).
+    pub fn record_damage(
+        &mut self,
+        source: DamageSource,
+        damage: f32,
+        fall_location: Option<&'static str>,
+        fall_distance: f32,
+    ) {
+        self.entries.push(CombatEntry {
+            source,
+            damage,
+            fall_location,
+            fall_distance,
+        });
+    }
+
+    /// `CombatTracker.getMostSignificantFall`.
+    pub fn get_most_significant_fall(&self) -> Option<CombatEntry> {
+        let mut fall_source_entry: Option<CombatEntry> = None;
+        let mut fall_location_entry: Option<CombatEntry> = None;
+        let mut best_fall_distance = 0.0f32;
+        let mut best_fall_location_damage = 0.0f32;
+        for (i, entry) in self.entries.iter().enumerate() {
+            let previous = if i > 0 { Some(self.entries[i - 1]) } else { None };
+            let source = entry.source;
+            let always = source.cause == DamageCause::OutOfWorld;
+            let is_fall = matches!(source.cause, DamageCause::Fall | DamageCause::Stalagmite);
+            let f2 = if always { f32::MAX } else { entry.fall_distance };
+            if (is_fall || always)
+                && f2 > 0.0
+                && (fall_source_entry.is_none() || f2 > best_fall_distance)
+            {
+                fall_source_entry = Some(if i > 0 {
+                    previous.unwrap_or(*entry)
+                } else {
+                    *entry
+                });
+                best_fall_distance = f2;
+            }
+            if entry.fall_location.is_some()
+                && (fall_location_entry.is_none() || entry.damage > best_fall_location_damage)
+            {
+                fall_location_entry = Some(*entry);
+                best_fall_location_damage = entry.damage;
+            }
+        }
+        if best_fall_distance > 5.0 && fall_source_entry.is_some() {
+            fall_source_entry
+        } else if best_fall_location_damage > 5.0 {
+            fall_location_entry
+        } else {
+            None
+        }
+    }
+
+    /// `CombatTracker.getMessageForAssistedFall` : `%1$s` = victime,
+    /// `%2$s` = nom de l'entité créditée, `%3$s` = arme renommée éventuelle
+    /// (main de l'entité, uniquement si `hasCustomHoverName`).
+    fn assisted_fall_message(
+        entry: CombatEntry,
+        attacker_name: Option<&FixedName>,
+        attacker_weapon: Option<&FixedName>,
+        assist_keys: (&str, &str),
+        victim: &str,
+    ) -> String {
+        let Some(attacker) = attacker_name else {
+            return format_fallback("death.fell.killer", &[victim], victim);
+        };
+        if let Some(weapon) = attacker_weapon {
+            let template = crate::minecraft_data::lang(assist_keys.0);
+            if template.is_empty() {
+                return format_fallback(assist_keys.0, &[victim, attacker.as_str(), weapon.as_str()], victim);
+            }
+            format_translation(
+                template,
+                &[victim, attacker.as_str(), weapon.as_str()],
+            )
+        } else {
+            let template = crate::minecraft_data::lang(assist_keys.1);
+            if template.is_empty() {
+                return format_fallback(assist_keys.1, &[victim, attacker.as_str()], victim);
+            }
+            format_translation(template, &[victim, attacker.as_str()])
+        }
+    }
+
+    /// `CombatTracker.getFallMessage(entry, killerEntity)` : `killer_source` est
+    /// la source de la dernière touche (dernier `CombatEntry`), dont
+    /// `getEntity()` est passé comme `p_289561_` par `getDeathMessage`.
+    pub fn get_fall_message(&self, entry: CombatEntry, killer_source: DamageSource, victim: &str) -> String {
+        let source = entry.source;
+        let is_fall = matches!(source.cause, DamageCause::Fall | DamageCause::Stalagmite);
+        let always = source.cause == DamageCause::OutOfWorld;
+        if is_fall || always {
+            let location = entry.fall_location.unwrap_or(FALL_LOCATION_GENERIC);
+            let key = format!("death.fell.accident.{location}");
+            let template = crate::minecraft_data::lang(&key);
+            if template.is_empty() {
+                return format_fallback(&key, &[victim], victim);
+            }
+            return format_translation(template, &[victim]);
+        }
+        let killer_name = killer_source.attacker;
+        let fall_attacker = source.attacker;
+        let fall_weapon = source.custom_weapon;
+        if fall_attacker.is_some() && fall_attacker != killer_name {
+            return Self::assisted_fall_message(
+                entry,
+                fall_attacker.as_ref(),
+                fall_weapon.as_ref(),
+                ("death.fell.assist.item", "death.fell.assist"),
+                victim,
+            );
+        }
+        if killer_name.is_some() {
+            return Self::assisted_fall_message(
+                entry,
+                killer_name.as_ref(),
+                killer_source.custom_weapon.as_ref(),
+                ("death.fell.finish.item", "death.fell.finish"),
+                victim,
+            );
+        }
+        let template = crate::minecraft_data::lang("death.fell.killer");
+        if template.is_empty() {
+            return format_fallback("death.fell.killer", &[victim], victim);
+        }
+        format_translation(template, &[victim])
+    }
+
+    /// `CombatTracker.getDeathMessage`.
+    pub fn get_death_message(&self, victim: &str) -> String {
+        let Some(last) = self.entries.last() else {
+            let template = crate::minecraft_data::lang("death.attack.generic");
+            if template.is_empty() {
+                return format!("{victim} died");
+            }
+            return format_translation(template, &[victim]);
+        };
+        let last_source = last.source;
+        if last_source.cause == DamageCause::Fall {
+            if let Some(fall_entry) = self.get_most_significant_fall() {
+                return self.get_fall_message(fall_entry, last_source, victim);
+            }
+        }
+        last_source.localized_death_message(victim)
+    }
+}
+
+/// Repli local pour les clés de chute (ressources de langue absentes).
+fn format_fallback(key: &str, args: &[&str], victim: &str) -> String {
+    match key {
+        "death.fell.killer" => format!("{victim} was doomed to fall"),
+        "death.fell.assist" => format!(
+            "{victim} was doomed to fall by {}",
+            args.get(1).copied().unwrap_or("")
+        ),
+        "death.fell.assist.item" => format!(
+            "{victim} was doomed to fall by {} using {}",
+            args.get(1).copied().unwrap_or(""),
+            args.get(2).copied().unwrap_or("")
+        ),
+        "death.fell.finish" => format!(
+            "{victim} fell too far and was finished by {}",
+            args.get(1).copied().unwrap_or("")
+        ),
+        "death.fell.finish.item" => format!(
+            "{victim} fell too far and was finished by {} using {}",
+            args.get(1).copied().unwrap_or(""),
+            args.get(2).copied().unwrap_or("")
+        ),
+        "death.fell.accident.ladder" => format!("{victim} fell off a ladder"),
+        "death.fell.accident.vines" => format!("{victim} fell off some vines"),
+        "death.fell.accident.weeping_vines" => {
+            format!("{victim} fell off some weeping vines")
+        }
+        "death.fell.accident.twisting_vines" => {
+            format!("{victim} fell off some twisting vines")
+        }
+        "death.fell.accident.scaffolding" => format!("{victim} fell off scaffolding"),
+        "death.fell.accident.other_climbable" => format!("{victim} fell while climbing"),
+        "death.fell.accident.water" => format!("{victim} fell out of the water"),
+        _ => format!("{victim} fell from a high place"),
+    }
+}
 
 /// Type de dégâts Vanilla (`DamageTypes`), limité aux `msgId` utiles au
 /// joueur local.
@@ -554,6 +817,169 @@ mod tests {
             respawn.localized_death_message("Player"),
             "Player was killed by [Intentional Game Design]"
         );
+    }
+
+    #[test]
+    fn fall_location_classes_vanilla() {
+        assert_eq!(block_to_fall_location("ladder"), "ladder");
+        assert_eq!(block_to_fall_location("oak_trapdoor"), "ladder");
+        assert_eq!(block_to_fall_location("vine"), "vines");
+        assert_eq!(block_to_fall_location("weeping_vines"), "weeping_vines");
+        assert_eq!(block_to_fall_location("weeping_vines_plant"), "weeping_vines");
+        assert_eq!(block_to_fall_location("twisting_vines"), "twisting_vines");
+        assert_eq!(block_to_fall_location("twisting_vines_plant"), "twisting_vines");
+        assert_eq!(block_to_fall_location("scaffolding"), "scaffolding");
+        assert_eq!(block_to_fall_location("cave_vines"), "other_climbable");
+        assert_eq!(block_to_fall_location("cave_vines_plant"), "other_climbable");
+        assert_eq!(current_fall_location(None, false), None);
+        assert_eq!(current_fall_location(None, true), Some("water"));
+        // Le bloc grimpable l'emporte sur l'eau (repli de getCurrentFallLocation).
+        assert_eq!(current_fall_location(Some("ladder"), true), Some("ladder"));
+        assert_eq!(
+            current_fall_location(Some("oak_trapdoor"), false),
+            Some("ladder")
+        );
+    }
+
+    #[test]
+    fn combat_tracker_chute_accident_et_assist_depuis_entrees() {
+        data();
+        use crate::entity::damage_source::DamageCause;
+        let mut tracker = CombatTracker::new();
+        assert_eq!(tracker.get_death_message("Player"), "Player died");
+
+        // Chute directe significative (> 5) : accident localisé.
+        tracker.record_damage(
+            DamageSource::new(DamageCause::Fall).with_fall_distance(9.0),
+            6.0,
+            Some("ladder"),
+            9.0,
+        );
+        assert_eq!(
+            tracker.get_death_message("Player"),
+            "Player fell off a ladder"
+        );
+
+        // Chute après un coup de zombie : l'entrée précédente (le coup) est
+        // retenue comme chute la plus significative → `death.fell.assist`.
+        let mut assist = CombatTracker::new();
+        let hit = DamageSource::new(DamageCause::Mob).with_attacker("Zombie");
+        assist.record_damage(hit, 2.0, None, 0.0);
+        assist.record_damage(
+            DamageSource::new(DamageCause::Fall).with_fall_distance(8.0),
+            20.0,
+            None,
+            8.0,
+        );
+        assert_eq!(
+            assist.get_death_message("Player"),
+            "Player was doomed to fall by Zombie"
+        );
+
+        // Arme renommée sur l'entrée de chute (assist.item).
+        let mut assist_item = CombatTracker::new();
+        assist_item.record_damage(
+            DamageSource::new(DamageCause::Mob)
+                .with_attacker("Zombie")
+                .with_custom_weapon(Some("Iron Sword".to_string())),
+            2.0,
+            None,
+            0.0,
+        );
+        assist_item.record_damage(
+            DamageSource::new(DamageCause::Fall).with_fall_distance(8.0),
+            20.0,
+            None,
+            8.0,
+        );
+        assert_eq!(
+            assist_item.get_death_message("Player"),
+            "Player was doomed to fall by Zombie using Iron Sword"
+        );
+
+        // Même attaquant sur le coup final : `death.fell.finish` (+ item).
+        let mut finish = CombatTracker::new();
+        finish.record_damage(
+            DamageSource::new(DamageCause::Mob).with_attacker("Alex"),
+            2.0,
+            None,
+            0.0,
+        );
+        finish.record_damage(
+            DamageSource::new(DamageCause::Fall)
+                .with_attacker("Alex")
+                .with_custom_weapon(Some("Bow".to_string()))
+                .with_fall_distance(8.0),
+            20.0,
+            None,
+            8.0,
+        );
+        assert_eq!(
+            finish.get_death_message("Player"),
+            "Player fell too far and was finished by Alex using Bow"
+        );
+
+        // Aucune entité identifiable : `death.fell.killer`.
+        let mut killer = CombatTracker::new();
+        killer.record_damage(
+            DamageSource::new(DamageCause::Mob),
+            2.0,
+            None,
+            0.0,
+        );
+        killer.record_damage(
+            DamageSource::new(DamageCause::Fall).with_fall_distance(8.0),
+            20.0,
+            None,
+            8.0,
+        );
+        assert_eq!(killer.get_death_message("Player"), "Player was doomed to fall");
+
+        // Chute ≤ 5 : pas de variante fell, le type FALL_VARIANTS retombe sur
+        // `death.attack.fall`.
+        let mut small = CombatTracker::new();
+        small.record_damage(
+            DamageSource::new(DamageCause::Fall).with_fall_distance(5.0),
+            2.0,
+            None,
+            5.0,
+        );
+        assert_eq!(small.get_death_message("Player"), "Player hit the ground too hard");
+    }
+
+    #[test]
+    fn combat_tracker_stalagmite_et_chute_hors_monde() {
+        data();
+        let mut stalagmite = CombatTracker::new();
+        stalagmite.record_damage(
+            DamageSource::new(DamageCause::Stalagmite).with_fall_distance(7.0),
+            10.0,
+            Some("vines"),
+            7.0,
+        );
+        // Le type `stalagmite` n'a pas FALL_VARIANTS : message localisé normal.
+        assert!(stalagmite.get_death_message("Player").contains("stalagmite"));
+
+        // `out_of_world` est ALWAYS_MOST_SIGNIFICANT_FALL : même sans
+        // FALL_VARIANTS sur la dernière source, `getMostSignificantFall` le
+        // retient (valeur f2 = MAX).
+        let mut void_tracker = CombatTracker::new();
+        void_tracker.record_damage(
+            DamageSource::new(DamageCause::OutOfWorld),
+            4.0,
+            Some("generic"),
+            0.0,
+        );
+        void_tracker.record_damage(
+            DamageSource::new(DamageCause::Generic).with_attacker("Zombie"),
+            1.0,
+            None,
+            0.0,
+        );
+        let fall = void_tracker
+            .get_most_significant_fall()
+            .expect("out_of_world significatif");
+        assert_eq!(fall.source.cause, DamageCause::OutOfWorld);
     }
 
     #[test]

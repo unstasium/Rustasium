@@ -1,5 +1,39 @@
 ## [Unreleased]
 
+### Gameplay/mort : `CombatTracker` complet et `FallLocation` (messages `death.fell.*`)
+- **`entity/damage_source.rs`** : port de `CombatTracker.java` et
+  `FallLocation.java` 1.20.1 : `CombatEntry` (source, dégâts, localisation et
+  distance de chute), `CombatTracker::record_damage`,
+  `get_most_significant_fall` (`IS_FALL` = `fall`/`stalagmite`,
+  `ALWAYS_MOST_SIGNIFICANT_FALL` = `out_of_world`, seuil `> 5,0`),
+  `get_fall_message` / `get_death_message` couvrant
+  `death.fell.accident.<ladder|vines|weeping_vines|twisting_vines|scaffolding|other_climbable|water|generic>`,
+  `death.fell.assist` / `.item`, `death.fell.finish` / `.item` et
+  `death.fell.killer` ; `block_to_fall_location` et `current_fall_location`
+  (dernier bloc grimpable, sinon eau, sinon aucune).
+- **`entity/health.rs`** : `PlayerHealth` porte `combat_tracker` (plus `Copy`,
+  toujours `Clone`/`PartialEq`), la localisation et la distance de chute
+  courantes, et les dégâts réellement encaissés (`last_damage_amount`) ;
+  `record_damage_source` empile une `CombatEntry` comme
+  `CombatTracker.recordDamage` et `apply_damage_sourced` passe par ce chemin.
+  Remise à zéro au respawn/chargement (`reset`).
+- **`physics/player.rs`** : `PlayerPhysics.last_climbable_pos`
+  (`LivingEntity.lastClimbablePos`), non persisté.
+- **`app/gameplay.rs`** : `update_environment` mémorise le bloc grimpable aux
+  pieds, calcule la `FallLocation` du tick, la joint aux dégâts de chute et
+  l'efface à l'atterrissage (`LivingEntity.checkFallDamage`), puis
+  `announce_player_death` lit `combat_tracker.get_death_message`.
+- **Tests** : `fall_location_classes_vanilla`,
+  `combat_tracker_chute_accident_et_assist_depuis_entrees` (accident échelle,
+  assist, assist.item, finish.item, killer, chute ≤ 5),
+  `combat_tracker_stalagmite_et_chute_hors_monde`,
+  `chute_depuis_echelle_localise_la_chute_et_la_nettoie` (capture, nettoyage,
+  message), 42 tests `health`, 3 tests visibilité/message de mort verts.
+- **Écarts restants** : `CombatTracker.recheckStatus` (purge temporelle après
+  100/300 ticks) non pilotée par une horloge ; composants stylés du lien
+  `bad_respawn_point` non modélisés (texte brut).
+
+
 ### Moteur blocs/worldgen : `state_with` dense et tables de connexions/neige de `shape_update`
 - **`world/block/registry.rs`** : `state_with` passe par la table dense
   `StatePropFast` (état par défaut + delta d'index Prismarine) au lieu de
