@@ -330,8 +330,10 @@ struct FocusGrid {
     pull_sky: Vec<(i32, i32, i32, u8)>,
     /// Graines « pull » blocklight des bordures voisines (tampon du pool).
     pull_block: Vec<(i32, i32, i32, u8)>,
-    /// File BFS de `increase` (tampon du pool).
-    queue: VecDeque<(i32, i32, i32, u8)>,
+    /// File BFS de `increase` (tampon du pool) : cellules empaquetées
+    /// `(y << 14) | ((lz + 1) << 9) | ((lx + 1) << 4) | niveau` (coordonnées
+    /// locales relatives au focus, `-1..=16` pour les graines de bordure).
+    queue: Vec<u32>,
 }
 
 /// Tampons réutilisables d'une préparation `FocusGrid` à l'autre (pool
@@ -353,7 +355,7 @@ struct FocusBuffers {
     block_seeds: Vec<(i32, i32, i32, u8)>,
     pull_sky: Vec<(i32, i32, i32, u8)>,
     pull_block: Vec<(i32, i32, i32, u8)>,
-    queue: VecDeque<(i32, i32, i32, u8)>,
+    queue: Vec<u32>,
 }
 
 /// Plafond du pool thread-local (`16 × ~196 Kio` ≈ 3,1 Mio).
@@ -397,7 +399,7 @@ fn take_focus_buffers(count: usize) -> FocusBuffers {
             block_seeds: Vec::new(),
             pull_sky: Vec::new(),
             pull_block: Vec::new(),
-            queue: VecDeque::new(),
+            queue: Vec::new(),
         },
     }
 }
@@ -1164,28 +1166,43 @@ impl FocusGrid {
     /// Diffusion d'augmentation (Vanilla `LightEngine.propagateIncrease`) :
     /// `nouveau = niveau - max(1, filtre)` dans les 6 directions.
     fn increase(&mut self, layer: Layer, seeds: &[(i32, i32, i32, u8)]) {
+        // Empaquetage : 4 bits de niveau, 5 bits par coordonnée relative
+        // (`lx + 1`/`lz + 1`, 0..=17), 9 bits de `y` (0..384). La file reste
+        // contiguë (`Vec` + tête) au lieu de `VecDeque` de tuples 16 o.
+        #[inline(always)]
+        fn pack(lx: i32, y: i32, lz: i32, level: u8) -> u32 {
+            (level & 0x0F) as u32
+                | (((lx + 1) as u32) << 4)
+                | (((lz + 1) as u32) << 9)
+                | ((y as u32) << 14)
+        }
         let mut queue = std::mem::take(&mut self.queue);
         queue.clear();
-        queue.extend(seeds.iter().copied());
         let base_x = self.key.0 * CHUNK_SIZE_X as i32;
         let base_z = self.key.1 * CHUNK_SIZE_Z as i32;
+        for &(x, y, z, level) in seeds {
+            queue.push(pack(x - base_x, y, z - base_z, level));
+        }
         let height = CHUNK_SIZE_Y as i32;
         let size = CHUNK_SIZE_X as i32;
-        while let Some((x, y, z, level)) = queue.pop_front() {
+        let mut head = 0usize;
+        while head < queue.len() {
+            let packed = queue[head];
+            head += 1;
+            let level = (packed & 0x0F) as u8;
             if level <= 1 {
                 continue;
             }
-            let lx0 = x - base_x;
-            let lz0 = z - base_z;
+            let lx0 = ((packed >> 4) & 0x1F) as i32 - 1;
+            let lz0 = ((packed >> 9) & 0x1F) as i32 - 1;
+            let y = (packed >> 14) as i32;
             for (dx, dy, dz) in DIRS {
-                let nx = x + dx;
+                let lx = lx0 + dx;
                 let ny = y + dy;
-                let nz = z + dz;
+                let lz = lz0 + dz;
                 if ny < 0 || ny >= height {
                     continue;
                 }
-                let lx = lx0 + dx;
-                let lz = lz0 + dz;
                 if lx >= 0 && lx < size && lz >= 0 && lz < size {
                     // Chemin chaud : voisin dans le chunk focus, accès direct
                     // au tampon sans passer par `filter_at`/`get`/`set`.
@@ -1209,7 +1226,7 @@ impl FocusGrid {
                         Layer::Block => with_block_light(cur, new),
                     };
                     if new > 1 {
-                        queue.push_back((nx, ny, nz, new));
+                        queue.push(pack(lx, ny, lz, new));
                     }
                     continue;
                 }
@@ -1217,9 +1234,8 @@ impl FocusGrid {
                 // l'écriture vers le voisin sans poursuivre le BFS dans son
                 // plan — `get` y lit un instantané figé, donc les cycles de la
                 // bordure feraient exploser la file.
-                if ny < 0 || ny >= height {
-                    continue;
-                }
+                let nx = base_x + lx;
+                let nz = base_z + lz;
                 let Some(filter) = self.filter_at(nx, ny, nz) else {
                     continue;
                 };
@@ -1230,6 +1246,7 @@ impl FocusGrid {
                 let _ = self.set(nx, ny, nz, layer, new);
             }
         }
+        queue.clear();
         self.queue = queue;
     }
 

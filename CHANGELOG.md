@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur lumière : file BFS du recalcul de chunk empaquetée dans des u32 contigus
+- **`world/light.rs`** (`FocusGrid::increase`) : la file de diffusion du recalcul
+  complet de chunk stocke désormais chaque cellule dans un `u32` (niveau 4 bits,
+  `lx+1`/`lz+1` 5 bits chacun, `y` 9 bits) dans un `Vec` contigu parcouru par
+  tête, au lieu d'un `VecDeque<(i32, i32, i32, u8)>` de tuples de 16 octets.
+  Les voisins intérieurs se déduisent par décalages et masques sans
+  multiplications de coordonnées ; le comportement et le point fixe du BFS
+  sont inchangés (aucun changement de file pour l'édition incrémentale, dont
+  la file locale en tuples reste plus rapide : mesure ci-dessous).
+- **Mesure reproductible** (`bench_light_flush_chunks`, 64 chunks, meilleur de
+  5 passes) : 87,63 ms (1,369 ms/chunk) avant → 83,71–84,62 ms
+  (1,308–1,322 ms/chunk) après, **gain ≈ 4 %**. Les bancs incrémentaux
+  (`bench_incremental_sky_edit` 0,040–0,041 ms/aller-retour,
+  `bench_incremental_torch_toggle` 0,141–0,142 ms/aller-retour) sont
+  inchangés.
+- **Tests** : 19 tests `world::chunk::light::tests` verts (3 benchmarks
+  ignorés).
+
 ### Moteur pathfinding : table dense état → type de chemin et malus précompensés
 - **`entity/pathfinding.rs`** : `FlyAccess` lit désormais le type brut
   (`getBlockPathTypeRaw`) et le danger de voisinage (`checkNeighbourBlocks`)
