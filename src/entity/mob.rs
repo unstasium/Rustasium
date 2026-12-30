@@ -1563,6 +1563,27 @@ pub struct EvokerState {
     pub last_blindness_target: Option<super::ai::entity_view::EntityId>,
 }
 
+/// État visuel client de l'Illusioner (`Illusioner.clientSideIllusionTicks`
+/// et `clientSideIllusionOffsets`, 1.20.1) : quatre copies interpolées entre
+/// `offsets[0]` (précédente) et `offsets[1]` (courante) sur 3 ticks quand
+/// l'entité est invisible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IllusionerRenderState {
+    /// `Illusioner.clientSideIllusionTicks` (0..=3).
+    pub client_illusion_ticks: i32,
+    /// `clientSideIllusionOffsets[2][4]` : `[0]` = anciens, `[1]` = courants.
+    pub offsets: [[[f32; 3]; 4]; 2],
+}
+
+impl Default for IllusionerRenderState {
+    fn default() -> Self {
+        Self {
+            client_illusion_ticks: 0,
+            offsets: [[[0.0; 3]; 4]; 2],
+        }
+    }
+}
+
 /// État du Vex : origine liée, durée de vie limitée, charge.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VexState {
@@ -2764,6 +2785,9 @@ pub enum MobParticleKind {
     HappyVillager,
     /// `ParticleTypes.FLAME` (`MagmaCube.getParticleType` à l'atterrissage).
     Flame,
+    /// `ParticleTypes.CLOUD` (`Illusioner.aiStep` côté client : 16 nuages lors
+    /// du déplacement des illusions, `PlayerCloudParticle`).
+    Cloud,
 }
 
 /// Une particule différée du tick (position + éventuelle couleur RGB).
@@ -5192,6 +5216,9 @@ pub struct Mob {
     /// État `SpellcasterIllager` de l'Evoker **et de l'Illusioner**
     /// (`None` pour les autres espèces).
     pub evoker: Option<EvokerState>,
+    /// État visuel client de l'Illusioner (copies miroir quand invisible) —
+    /// `None` pour les autres espèces.
+    pub illusioner_render: Option<IllusionerRenderState>,
     /// État du Vex (`None` pour les autres espèces).
     pub vex: Option<VexState>,
     /// État de la Witch (`None` pour les autres espèces).
@@ -8420,6 +8447,8 @@ impl Mob {
             skeleton_trap: false,
             skeleton_trap_time: 0,
             evoker: matches!(kind, MobKind::Evoker | MobKind::Illusioner).then(EvokerState::default),
+            illusioner_render: (kind == MobKind::Illusioner)
+                .then(IllusionerRenderState::default),
             vex: (kind == MobKind::Vex).then(VexState::default),
             witch: (kind == MobKind::Witch).then(WitchState::default),
             ravager: (kind == MobKind::Ravager).then(RavagerState::default),
@@ -12676,6 +12705,7 @@ impl Mob {
                 special_freeze = special_ai;
             }
             MobKind::Illusioner => {
+                self.tick_illusioner_client_side();
                 special_ai = self.tick_illusioner(world, player, difficulty);
                 special_freeze = special_ai;
             }
@@ -22410,6 +22440,87 @@ impl Mob {
         false
     }
 
+    /// `Illusioner.aiStep` côté client (1.20.1, l. 103-147) : quand
+    /// l'Illusioner est invisible, fait décroître `clientSideIllusionTicks`,
+    /// remet les copies à zéro au premier tick de dégât
+    /// (`hurtTime == hurtDuration - 1`), ou les déplace aléatoirement
+    /// (`x/z = (-6 + nextInt(13)) × 0,5`, `y = max(0, nextInt(6) - 4)`) quand
+    /// `hurtTime == 1` ou `tickCount % 1200 == 0`, avec 16 particules `CLOUD`
+    /// (`getRandomX/Y/Z`) et le son local `entity.illusioner.mirror_move`.
+    fn tick_illusioner_client_side(&mut self) {
+        if !crate::entity::effect::is_invisible(&self.effects) {
+            return;
+        }
+        let Some(mut st) = self.illusioner_render else {
+            return;
+        };
+        st.client_illusion_ticks -= 1;
+        if st.client_illusion_ticks < 0 {
+            st.client_illusion_ticks = 0;
+        }
+        if self.hurt_time != 1 && self.age_ticks % 1200 != 0 {
+            if self.hurt_time == HURT_DURATION - 1 {
+                st.client_illusion_ticks = 3;
+                for k in 0..4 {
+                    st.offsets[0][k] = st.offsets[1][k];
+                    st.offsets[1][k] = [0.0; 3];
+                }
+            }
+        } else {
+            st.client_illusion_ticks = 3;
+            for j in 0..4 {
+                st.offsets[0][j] = st.offsets[1][j];
+                let x = (-6.0 + rand_int(&mut self.rng, 13) as f32) * 0.5;
+                let y = (rand_int(&mut self.rng, 6) as f32 - 4.0).max(0.0);
+                let z = (-6.0 + rand_int(&mut self.rng, 13) as f32) * 0.5;
+                st.offsets[1][j] = [x, y, z];
+            }
+            let width = self.width();
+            let height = self.height();
+            for _ in 0..16 {
+                let px = self.position.x
+                    + (2.0 * rand01(&mut self.rng) - 1.0) * 0.5 * width;
+                let py = self.position.y + rand01(&mut self.rng) * height;
+                let pz = self.position.z
+                    + (2.0 * rand01(&mut self.rng) - 1.0) * 0.5 * width;
+                self.pending_particles.push(MobParticle {
+                    kind: MobParticleKind::Cloud,
+                    position: Vector3::new(px, py, pz),
+                    color: 0,
+                    velocity: Vector3::new(0.0, 0.0, 0.0),
+                });
+            }
+            self.push_sound_event("entity.illusioner.mirror_move", 1.0, 1.0);
+        }
+        self.illusioner_render = Some(st);
+    }
+
+    /// `Illusioner.getIllusionOffsets(partialTick)` : positions des 4 copies
+    /// (interpolation `pow((ticks - partialTick) / 3, 0.25)` entre `offsets[0]`
+    /// et `offsets[1]`, ou `offsets[1]` quand `clientSideIllusionTicks <= 0`).
+    /// `None` hors Illusioner.
+    pub fn illusioner_illusion_offsets(&self, partial: f32) -> Option<[[f32; 3]; 4]> {
+        if self.kind != MobKind::Illusioner {
+            return None;
+        }
+        let st = self.illusioner_render?;
+        if st.client_illusion_ticks <= 0 {
+            return Some(st.offsets[1]);
+        }
+        let a = partial.clamp(0.0, 1.0);
+        let d0 = ((st.client_illusion_ticks as f32 - a) / 3.0)
+            .max(0.0)
+            .powf(0.25);
+        let mut out = [[0.0f32; 3]; 4];
+        for i in 0..4 {
+            for k in 0..3 {
+                out[i][k] =
+                    st.offsets[1][i][k] * (1.0 - d0) + st.offsets[0][i][k] * d0;
+            }
+        }
+        Some(out)
+    }
+
     /// Automate de l'Illusioner (`Illusioner.java` / `SpellcasterIllager.java`).
     /// Retourne `true` quand le mob est immobilisé ce tick (incantation en
     /// cours) : miroir (invisibilité 1200 ticks, priorité 4), cécité (400
@@ -22417,9 +22528,10 @@ impl Mob {
     /// incantation, le tir à l'arc (`RangedBowAttackGoal`, priorité 6) est
     /// assuré par [`Mob::ranged_attack_tick`].
     ///
-    /// Écarts documentés : les 4 illusions client (`clientSideIllusionOffsets`)
-    /// et les particules `CLOUD`/son `entity.illusioner.mirror_move` de
-    /// `Illusioner.aiStep` côté client ne sont pas rendus.
+    /// Les 4 illusions client (`clientSideIllusionOffsets`) sont simulées par
+    /// [`Mob::tick_illusioner_client_side`] ; l'app étend l'Illusioner
+    /// invisible en quatre copies à la position interpolée
+    /// (`Mob::illusioner_illusion_offsets`), comme `IllusionerRenderer.render`.
     fn tick_illusioner(
         &mut self,
         _world: &World,
@@ -40971,6 +41083,101 @@ mod tests {
         mob.tick_ctx(&mut world, Some(&player), false, 2);
         let after = mob.evoker.as_ref().unwrap().spell_ticks;
         assert!(after <= before, "pas de nouvelle incantation pendant l'effet");
+    }
+
+    /// Illusioner invisible : `Illusioner.aiStep` côté client déplace les
+    /// 4 illusions toutes les 1200 ticks (ou à `hurtTime == 1`), 16 nuages
+    /// `CLOUD` + son `entity.illusioner.mirror_move`, et remet les offsets à
+    /// zéro au premier tick de dégât (`hurtTime == hurtDuration - 1`) ;
+    /// `getIllusionOffsets` interpole sur 3 ticks.
+    #[test]
+    fn illusioner_copies_miroir_et_interpolation() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut mob = spawn(MobKind::Illusioner, 8.5, 300.0, 8.5);
+        // Sans Invisibilité : aucun état miroir n'est mis à jour.
+        mob.age_ticks = 1200;
+        mob.tick_illusioner_client_side();
+        assert_eq!(mob.illusioner_render.unwrap().client_illusion_ticks, 0);
+        assert!(mob.take_pending_particles().is_empty());
+
+        mob.effects.add(ActiveEffect {
+            id: "minecraft:invisibility".to_string(),
+            amplifier: 0,
+            duration: 1200,
+            ambient: false,
+            show_particles: false,
+            show_icon: true,
+        });
+        mob.age_ticks = 1200;
+        mob.hurt_time = 0;
+        mob.tick_illusioner_client_side();
+        let st = mob.illusioner_render.unwrap();
+        assert_eq!(st.client_illusion_ticks, 3);
+        assert!(
+            st.offsets[1].iter().any(|o| o != &[0.0, 0.0, 0.0]),
+            "offsets courants aléatoires : {:?}",
+            st.offsets[1]
+        );
+        assert_eq!(st.offsets[0], [[0.0; 3]; 4], "anciens offsets conservés");
+        for o in &st.offsets[1] {
+            // x/z = (-6 + nextInt(13)) × 0,5 ∈ [-3, 3] ; y ∈ [0, 1].
+            assert!((-3.0..=3.0).contains(&o[0]) && o[1] >= 0.0 && o[1] <= 1.0);
+            assert!((-3.0..=3.0).contains(&o[2]));
+            assert!((o[0] * 2.0).fract() == 0.0 && (o[2] * 2.0).fract() == 0.0);
+        }
+        let particles = mob.take_pending_particles();
+        assert_eq!(particles.len(), 16, "16 nuages CLOUD");
+        assert!(particles
+            .iter()
+            .all(|p| p.kind == MobParticleKind::Cloud && p.velocity == Vector3::new(0.0, 0.0, 0.0)));
+        assert!(mob
+            .take_sound_events()
+            .iter()
+            .any(|s| s.name == "entity.illusioner.mirror_move" && s.volume == 1.0 && s.pitch == 1.0));
+
+        // Interpolation : à partial 0 (d0 = 1) on est sur les anciens offsets
+        // (zéro), à partial 1 le mélange tend vers les nouveaux.
+        let at0 = mob.illusioner_illusion_offsets(0.0).unwrap();
+        assert_eq!(at0, [[0.0; 3]; 4]);
+        let at1 = mob.illusioner_illusion_offsets(1.0).unwrap();
+        assert_ne!(at1, st.offsets[1]);
+        let at_curr = mob.illusioner_illusion_offsets(1.0).unwrap();
+        assert!(at_curr.iter().flatten().all(|v| v.is_finite()));
+
+        // Tick suivant sans condition : ticks décroît, offsets inchangés.
+        mob.age_ticks = 1201;
+        mob.tick_illusioner_client_side();
+        assert_eq!(mob.illusioner_render.unwrap().client_illusion_ticks, 2);
+        assert_eq!(mob.illusioner_render.unwrap().offsets[1], st.offsets[1]);
+
+        // `hurtTime == hurtDuration - 1` : copies remises au centre, ticks = 3.
+        mob.hurt_time = HURT_DURATION - 1;
+        mob.age_ticks = 1201;
+        mob.tick_illusioner_client_side();
+        let reset = mob.illusioner_render.unwrap();
+        assert_eq!(reset.offsets[1], [[0.0; 3]; 4]);
+        assert_eq!(reset.offsets[0], st.offsets[1]);
+        assert_eq!(reset.client_illusion_ticks, 3);
+        assert!(mob.take_pending_particles().is_empty());
+
+        // `hurtTime == 1` : nouveau déplacement aléatoire même hors multiple.
+        mob.hurt_time = 1;
+        mob.age_ticks = 1202;
+        mob.tick_illusioner_client_side();
+        let reloc = mob.illusioner_render.unwrap();
+        assert_eq!(reloc.client_illusion_ticks, 3);
+        assert!(reloc.offsets[1].iter().any(|o| o != &[0.0, 0.0, 0.0]));
+        assert_eq!(mob.take_pending_particles().len(), 16);
+
+        // `getIllusionOffsets` : `None` hors Illusioner ; `offsets[1]` à
+        // `clientSideIllusionTicks <= 0`.
+        let mut other = spawn(MobKind::Evoker, 8.5, 300.0, 8.5);
+        assert!(other.illusioner_illusion_offsets(0.0).is_none());
+        let mut st0 = mob.illusioner_render.unwrap();
+        st0.client_illusion_ticks = 0;
+        mob.illusioner_render = Some(st0);
+        assert_eq!(mob.illusioner_illusion_offsets(0.5), Some(st0.offsets[1]));
+        let _ = &mut other;
     }
 
     /// Illusioner : cécité 400 ticks en Hard uniquement, une seule fois par

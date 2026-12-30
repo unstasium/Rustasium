@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Gameplay/rendu : illusionniste — copies miroir clientes, nuages et son
+- **`entity/mob.rs`** : nouvel état client `IllusionerRenderState`
+  (`clientSideIllusionTicks` + `clientSideIllusionOffsets[2][4]`) et
+  `Mob::tick_illusioner_client_side` (port de `Illusioner.aiStep` côté client
+  1.20.1) : quand l'Illusioner est invisible, les copies sont déplacées
+  aléatoirement toutes les 1200 ticks ou à `hurtTime == 1`
+  (`x/z = (-6 + nextInt(13)) × 0,5`, `y = max(0, nextInt(6) - 4)`), avec
+  16 particules `CLOUD` (`getRandomX/Y/Z`) et le son local
+  `entity.illusioner.mirror_move` ; au premier tick de dégât
+  (`hurtTime == hurtDuration - 1`) les copies reviennent au centre.
+  `Mob::illusioner_illusion_offsets(partial)` reproduit
+  `Illusioner.getIllusionOffsets` (interpolation `pow((ticks - partial)/3,
+  0,25)` sur 3 ticks). Nouveau `MobParticleKind::Cloud` mappé vers
+  `ParticleKind::Cloud` dans `app/mobs.rs`.
+- **`app/frame.rs`** : `IllusionerRenderer.isBodyVisible` est toujours vrai et
+  un Illusioner invisible est rendu en **quatre copies** aux offsets
+  interpolés (hombre, ombres, lumieres, coloration d'équipe et couches
+  associées comprises), au lieu d'être filtré comme une entité invisible
+  ordinaire.
+- **Tests** : `illusioner_copies_miroir_et_interpolation` (déplacement
+  aléatoire, 16 nuages + son, interpolation des offsets, reset à
+  `hurtTime == hurtDuration - 1`, relocalisation à `hurtTime == 1`,
+  `None` hors Illusioner) ; les 4 tests `illusioner` existants restent verts.
+- **Écart restant** : `getBoundingBoxForCulling` élargie de ±3 blocs côté
+  Vanilla n'est pas appliquée (culling par AABB d'entité standard).
+
 ### Gameplay/rendu : armor stands — bouclier tenu en `ShieldModel` 3D
 - **`render/entity/armor_stand.rs`** : un bouclier tenu par un armor stand
   n'est plus un quad plat d'atlas : il passe par `ShieldModel` (poignée +

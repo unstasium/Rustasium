@@ -2536,6 +2536,13 @@ impl App {
                             p.velocity,
                         );
                     }
+                    MobParticleKind::Cloud => {
+                        particles.spawn_with_velocity(
+                            ParticleKind::Cloud,
+                            p.position,
+                            p.velocity,
+                        );
+                    }
                     MobParticleKind::BlockBreak => {
                         // `levelEvent(2001)` : état de bloc stocké dans `color`.
                         let state = p.color as u16;

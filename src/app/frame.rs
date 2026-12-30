@@ -3617,6 +3617,9 @@ impl App {
             // (`Entity.isInvisibleTo(joueur)`) est retirée de la passe modèles
             // sauf si l'équipe du spectateur voit ses invisibles alliés
             // (`Team.seeFriendlyInvisibles`, cf. `Scoreboard::entity_visible_to`).
+            // `IllusionerRenderer.isBodyVisible` renvoie toujours `true` : un
+            // Illusioner invisible est rendu en **quatre copies** aux offsets
+            // de `Illusioner.getIllusionOffsets(partialTick)` (son sort miroir).
             let visible_mobs: Vec<usize> = {
                 let world = self.world.lock().ok();
                 self.mobs
@@ -3626,6 +3629,9 @@ impl App {
                         let invisible =
                             crate::entity::effect::is_invisible(&mob.effects);
                         if !invisible {
+                            return true;
+                        }
+                        if mob.kind == crate::entity::registry::MobKind::Illusioner {
                             return true;
                         }
                         match (world.as_deref(), mob.java_uuid) {
@@ -3645,11 +3651,40 @@ impl App {
                     .map(|(index, _)| index)
                     .collect()
             };
-            let mut entity_data: Vec<crate::render::entity::EntityRenderData> = visible_mobs
-                .iter()
-                .map(|&index| self.mobs[index].render_data_at(partial))
-                .collect();
-            for (slot, &mob_index) in visible_mobs.iter().enumerate() {
+            // Instances de rendu : `(index du mob, offset monde éventuel)`.
+            // Un Illusioner invisible produit 4 copies (offsets nulls avant le
+            // premier déplacement, comme Vanilla) ; tout autre mob une seule.
+            let mut render_instances: Vec<(usize, Option<[f32; 3]>)> =
+                Vec::with_capacity(visible_mobs.len());
+            for &mob_index in &visible_mobs {
+                let mob = &self.mobs[mob_index];
+                if mob.kind == crate::entity::registry::MobKind::Illusioner
+                    && crate::entity::effect::is_invisible(&mob.effects)
+                {
+                    let offsets = mob
+                        .illusioner_illusion_offsets(partial)
+                        .unwrap_or([[0.0; 3]; 4]);
+                    for offset in offsets {
+                        render_instances.push((mob_index, Some(offset)));
+                    }
+                } else {
+                    render_instances.push((mob_index, None));
+                }
+            }
+            let mut entity_data: Vec<crate::render::entity::EntityRenderData> =
+                render_instances
+                    .iter()
+                    .map(|&(mob_index, offset)| {
+                        let mut data = self.mobs[mob_index].render_data_at(partial);
+                        if let Some(off) = offset {
+                            for k in 0..3 {
+                                data.position[k] += off[k];
+                            }
+                        }
+                        data
+                    })
+                    .collect();
+            for (slot, &(mob_index, _)) in render_instances.iter().enumerate() {
                 let mob = &self.mobs[mob_index];
                 let radius = crate::render::shadows::mob_shadow_radius(mob);
                 if radius > 0.0 {
@@ -3665,15 +3700,17 @@ impl App {
             // sans changer `EntityRenderData` : `EntityVisualData::default()`
             // reproduit exactement l'ancienne géométrie pour les autres mobs.
             let mut entity_visuals: Vec<crate::render::entity::EntityVisualData> =
-                visible_mobs
+                render_instances
                     .iter()
-                    .map(|&index| self.mobs[index].render_visuals_at(partial))
+                    .map(|&(index, _)| self.mobs[index].render_visuals_at(partial))
                     .collect();
             // `Entity.isVehicle()` pour le rendu : un mob monté par le joueur
             // local (équidés/chameau/cochon/strider via `PlayerPhysics.riding`)
             // ou portant un cavalier mob (`Ravager`/`ai.ravager_rider`) est un
             // véhicule (rênes du chameau, `vehicle` des animations).
-            for (visual, &mob_index) in entity_visuals.iter_mut().zip(visible_mobs.iter()) {
+            for (visual, &(mob_index, _)) in
+                entity_visuals.iter_mut().zip(render_instances.iter())
+            {
                 let mob = &self.mobs[mob_index];
                 let player_rides = self
                     .player
@@ -3705,8 +3742,8 @@ impl App {
                 // mob (`getScoreboardName()` = UUID Java ; un mob natif sans
                 // UUID n'appartient à aucune équipe, écart documenté), blanc
                 // `16777215` par défaut comme Vanilla.
-                for (visual, &mob_index) in
-                    entity_visuals.iter_mut().zip(visible_mobs.iter())
+                for (visual, &(mob_index, _)) in
+                    entity_visuals.iter_mut().zip(render_instances.iter())
                 {
                     if visual.glowing.is_some() {
                         let color = self.mobs[mob_index]
@@ -3728,10 +3765,10 @@ impl App {
             // Endermans visibles (position/lacet interpolés, lumière du corps).
             let carried_blocks: Vec<
                 crate::render::entity::projectile::CarriedBlockRenderData,
-            > = visible_mobs
+            > = render_instances
                 .iter()
                 .enumerate()
-                .filter_map(|(slot, &mob_index)| {
+                .filter_map(|(slot, &(mob_index, _))| {
                     let mob = &self.mobs[mob_index];
                     if mob.kind != crate::entity::registry::MobKind::Enderman {
                         return None;
@@ -3756,10 +3793,10 @@ impl App {
             // corps), texte rouge ou brun selon la variante.
             let mooshrooms: Vec<
                 crate::render::entity::projectile::MooshroomMushroomRenderData,
-            > = visible_mobs
+            > = render_instances
                 .iter()
                 .enumerate()
-                .filter_map(|(slot, &mob_index)| {
+                .filter_map(|(slot, &(mob_index, _))| {
                     let mob = &self.mobs[mob_index];
                     if mob.kind != crate::entity::registry::MobKind::Mooshroom || mob.baby {
                         return None;
