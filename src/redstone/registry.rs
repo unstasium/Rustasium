@@ -182,6 +182,92 @@ fn registry() -> Option<&'static Registry> {
     }
 }
 
+/// Informations dérivées par bloc (famille redstone + heuristiques de nom),
+/// mémorisées dans un cache direct-mappé par thread pour éviter de refaire la
+/// chaîne de comparaisons et les recherches de suffixes à chaque lecture
+/// redstone (`kind`, solidité et poussabilité sont consultées sur chaque
+/// voisin de chaque pâte/édition). La clé porte l'adresse du registre courant :
+/// en production le `OnceLock` est unique, en test chaque réinstallation
+/// thread-local obtient une nouvelle allocation et invalide donc le cache.
+#[derive(Clone, Copy)]
+struct BlockInfo {
+    kind: Kind,
+    air_name: bool,
+    solid_name: bool,
+    block_entity_name: bool,
+    listed_non_pushable: bool,
+}
+
+const BLOCK_INFO_CACHE_SLOTS: usize = 512;
+const BLOCK_INFO_CACHE_MASK: usize = BLOCK_INFO_CACHE_SLOTS - 1;
+
+#[derive(Clone, Copy)]
+struct BlockInfoCacheEntry {
+    registry_id: usize,
+    block: u16,
+    valid: bool,
+    info: BlockInfo,
+}
+
+const EMPTY_BLOCK_INFO: BlockInfo = BlockInfo {
+    kind: Kind::Unknown,
+    air_name: false,
+    solid_name: false,
+    block_entity_name: false,
+    listed_non_pushable: false,
+};
+
+const EMPTY_BLOCK_INFO_ENTRY: BlockInfoCacheEntry = BlockInfoCacheEntry {
+    registry_id: 0,
+    block: 0,
+    valid: false,
+    info: EMPTY_BLOCK_INFO,
+};
+
+thread_local! {
+    static BLOCK_INFO_CACHE: std::cell::RefCell<[BlockInfoCacheEntry; BLOCK_INFO_CACHE_SLOTS]> =
+        const { std::cell::RefCell::new([EMPTY_BLOCK_INFO_ENTRY; BLOCK_INFO_CACHE_SLOTS]) };
+}
+
+#[inline]
+fn block_info_cache_slot(registry_id: usize, block: u16) -> usize {
+    let h = (registry_id as u64)
+        .wrapping_mul(0x9E37_79B1_85EB_CA87)
+        .wrapping_add((block as u64).wrapping_mul(0x9E37_79B1));
+    ((h ^ (h >> 32)) as usize) & BLOCK_INFO_CACHE_MASK
+}
+
+#[inline]
+fn block_info(block: u16) -> Option<BlockInfo> {
+    let reg = registry()?;
+    let registry_id = reg as *const Registry as usize;
+    let slot = block_info_cache_slot(registry_id, block);
+    let hit = BLOCK_INFO_CACHE.with(|cache| {
+        let e = cache.borrow()[slot];
+        (e.valid && e.registry_id == registry_id && e.block == block).then_some(e.info)
+    });
+    if let Some(info) = hit {
+        return Some(info);
+    }
+    let name = (reg.name_of)(block);
+    let info = BlockInfo {
+        kind: kind_slow(reg, block),
+        air_name: matches!(name, "air" | "cave_air" | "void_air"),
+        solid_name: !is_non_solid_name(name),
+        block_entity_name: is_block_entity_name(name),
+        listed_non_pushable: reg.non_pushable.contains(&block),
+    };
+    BLOCK_INFO_CACHE.with(|cache| {
+        cache.borrow_mut()[slot] = BlockInfoCacheEntry {
+            registry_id,
+            block,
+            valid: true,
+            info,
+        };
+    });
+    Some(info)
+}
+
 fn install_registry(reg: Registry) -> bool {
     #[cfg(not(test))]
     {
@@ -615,11 +701,15 @@ pub fn installed() -> bool {
     registry().is_some()
 }
 
-/// Famille redstone d'un ID de bloc.
+/// Famille redstone d'un ID de bloc (cache direct-mappé par thread).
 pub fn kind(block: u16) -> Kind {
-    let Some(reg) = registry() else {
-        return Kind::Unknown;
-    };
+    match block_info(block) {
+        Some(info) => info.kind,
+        None => Kind::Unknown,
+    }
+}
+
+fn kind_slow(reg: &Registry, block: u16) -> Kind {
     if block == reg.wire {
         Kind::Wire
     } else if block == reg.torch {
@@ -740,13 +830,7 @@ pub fn is_air(block: u16) -> bool {
     if block == 0 {
         return true;
     }
-    match registry() {
-        Some(reg) => {
-            let name = (reg.name_of)(block);
-            matches!(name, "air" | "cave_air" | "void_air")
-        }
-        None => false,
-    }
+    block_info(block).is_some_and(|info| info.air_name)
 }
 
 /// Vrai si le bloc est détruit par une poussée (`PistonBehavior.DESTROY`).
@@ -876,13 +960,16 @@ fn is_block_entity_name(name: &str) -> bool {
 /// trappes, vitres, barrières…) sont reconnues par suffixe. L'intégration peut
 /// fournir la vraie solidité via `RedstoneWorld::is_solid`.
 pub fn default_is_solid(state: u16, block: u16) -> bool {
-    if is_air(block) {
+    if block == 0 {
         return false;
     }
-    let Some(reg) = registry() else {
+    let Some(info) = block_info(block) else {
         return true;
     };
-    match kind(block) {
+    if info.air_name {
+        return false;
+    }
+    match info.kind {
         Kind::Wire
         | Kind::Torch
         | Kind::WallTorch
@@ -908,25 +995,25 @@ pub fn default_is_solid(state: u16, block: u16) -> bool {
         }
         _ => {}
     }
-    !is_non_solid_name((reg.name_of)(block))
+    info.solid_name
 }
 
 /// Heuristique de poussabilité (`PistonBaseBlock.isPushable`).
 pub fn default_is_pushable(state: u16, block: u16) -> bool {
-    match kind(block) {
+    let Some(info) = block_info(block) else {
+        return true;
+    };
+    match info.kind {
         Kind::Piston | Kind::StickyPiston => {
             return !props::prop_bool(state, "extended").unwrap_or(false);
         }
         Kind::PistonHead | Kind::MovingPiston => return false,
         _ => {}
     }
-    let Some(reg) = registry() else {
-        return true;
-    };
-    if reg.non_pushable.contains(&block) {
+    if info.listed_non_pushable {
         return false;
     }
-    !is_block_entity_name((reg.name_of)(block))
+    !info.block_entity_name
 }
 
 /// Vrai si le nom de bloc n'est pas un cube plein opaque (heuristique).
@@ -1040,4 +1127,170 @@ fn is_non_solid_name(name: &str) -> bool {
                 | "oak_button"
                 | "oak_pressure_plate"
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_block_info_egal_le_calcul_direct_et_sinvalide() {
+        assert!(crate::minecraft_data::init());
+        let _ = install_block_registry(
+            crate::minecraft_data::id_by_name,
+            crate::minecraft_data::block_name,
+        );
+        let reg = registry().expect("registre installé");
+        for id in 0..crate::minecraft_data::block_count() {
+            let block = id as u16;
+            let name = (reg.name_of)(block);
+            assert_eq!(kind(block), kind_slow(reg, block), "kind {name}");
+            assert_eq!(
+                is_air(block),
+                block == 0 || matches!(name, "air" | "cave_air" | "void_air"),
+                "air {name}"
+            );
+            let expected_solid = {
+                let k = kind_slow(reg, block);
+                if block == 0
+                    || matches!(name, "air" | "cave_air" | "void_air")
+                    || matches!(
+                        k,
+                        Kind::Wire
+                            | Kind::Torch
+                            | Kind::WallTorch
+                            | Kind::Repeater
+                            | Kind::Comparator
+                            | Kind::Lever
+                            | Kind::Button
+                            | Kind::Plate
+                            | Kind::PistonHead
+                            | Kind::MovingPiston
+                            | Kind::DaylightDetector
+                            | Kind::Rail
+                            | Kind::PoweredRail
+                            | Kind::DetectorRail
+                            | Kind::ActivatorRail
+                            | Kind::Bell
+                            | Kind::LightningRod
+                            | Kind::Tripwire
+                            | Kind::TripwireHook
+                    )
+                {
+                    false
+                } else if matches!(k, Kind::Piston | Kind::StickyPiston) {
+                    !props::prop_bool(0, "extended").unwrap_or(false)
+                } else {
+                    !is_non_solid_name(name)
+                }
+            };
+            assert_eq!(default_is_solid(0, block), expected_solid, "solid {name}");
+            assert_eq!(
+                default_is_pushable(0, block),
+                match kind_slow(reg, block) {
+                    Kind::Piston | Kind::StickyPiston =>
+                        !props::prop_bool(0, "extended").unwrap_or(false),
+                    Kind::PistonHead | Kind::MovingPiston => false,
+                    _ => !reg.non_pushable.contains(&block) && !is_block_entity_name(name),
+                },
+                "pushable {name}"
+            );
+        }
+
+        // Réinstallation d'un registre : le cache (clé = adresse du registre)
+        // doit être invalidé immédiatement.
+        fn name_a(id: u16) -> &'static str {
+            match id {
+                0 => "air",
+                1 => "glass",
+                _ => "stone",
+            }
+        }
+        fn name_b(id: u16) -> &'static str {
+            match id {
+                0 => "air",
+                1 => "stone",
+                _ => "glass",
+            }
+        }
+        fn id_a(n: &str) -> Option<u16> {
+            match n {
+                "air" => Some(0),
+                "glass" => Some(1),
+                "stone" => Some(2),
+                _ => None,
+            }
+        }
+        let _ = install_block_registry(id_a, name_a);
+        assert!(!default_is_solid(0, 1), "glass non solide sous le registre A");
+        let _ = install_block_registry(id_a, name_b);
+        assert!(default_is_solid(0, 1), "stone solide sous le registre B");
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : famille redstone + solidité +
+    /// poussabilité sur 24 blocs répétés, ancienne heuristique de noms à chaque
+    /// appel contre cache direct-mappé actuel.
+    /// `cargo test --bin minecraft_rs --profile test bench_kind_solid_pushable -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_kind_solid_pushable() {
+        assert!(crate::minecraft_data::init());
+        let _ = install_block_registry(
+            crate::minecraft_data::id_by_name,
+            crate::minecraft_data::block_name,
+        );
+        let reg = registry().unwrap();
+        let names = [
+            "stone", "dirt", "glass", "oak_planks", "redstone_wire", "repeater",
+            "comparator", "lever", "stone_button", "oak_pressure_plate",
+            "piston", "sticky_piston", "observer", "redstone_lamp",
+            "redstone_block", "dispenser", "hopper", "oak_door", "oak_trapdoor",
+            "oak_fence", "oak_sign", "chest", "slime_block", "oak_stairs",
+        ];
+        let blocks: Vec<u16> = names
+            .iter()
+            .map(|n| crate::minecraft_data::id_by_name(n).expect(n))
+            .collect();
+        let n = 300_000usize;
+        let old = || -> usize {
+            let mut acc = 0usize;
+            for i in 0..n {
+                let b = blocks[i % blocks.len()];
+                let name = (reg.name_of)(b);
+                let k = kind_slow(reg, b);
+                let solid = !is_non_solid_name(name);
+                let push = !reg.non_pushable.contains(&b) && !is_block_entity_name(name);
+                acc = acc.wrapping_add(k as usize + solid as usize + (push as usize) * 2);
+            }
+            std::hint::black_box(acc)
+        };
+        let new = || -> usize {
+            let mut acc = 0usize;
+            for i in 0..n {
+                let b = blocks[i % blocks.len()];
+                let k = kind(b);
+                let solid = default_is_solid(0, b);
+                let push = default_is_pushable(0, b);
+                acc = acc.wrapping_add(k as usize + solid as usize + (push as usize) * 2);
+            }
+            std::hint::black_box(acc)
+        };
+        let _ = (old(), new());
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let a = old();
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = new();
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box((a, b));
+        }
+        println!(
+            "[REDSTONE-KIND] {n} triplets (kind/solid/pushable) : noms {best_old:.3} ms → cache {best_new:.3} ms (×{:.1})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
+    }
 }

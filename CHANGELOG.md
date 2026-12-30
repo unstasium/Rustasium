@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur redstone : cache direct-mappé des classifications de blocs (gain ×3,1)
+- **`redstone/registry.rs`** : `kind`, `is_air`, `default_is_solid` et
+  `default_is_pushable` refaisaient à chaque appel la chaîne de comparaisons
+  de familles et/ou `name_of` + recherche de suffixes (`_stairs`, `glass`,
+  `_shulker_box`…) et listes `Vec::contains` ; un cache direct-mappé
+  thread-local (512 entrées) mémorise par `(adresse du registre, id de bloc)`
+  la famille redstone et les heuristiques de nom. La clé porte l'adresse du
+  registre : en production le `OnceLock` est unique, en test chaque
+  réinstallation thread-local invalide immédiatement le cache (vérifié par un
+  test dédié).
+- **Tests** : `cache_block_info_egal_le_calcul_direct_et_sinvalide` compare
+  `kind`, `is_air`, `default_is_solid` et `default_is_pushable` au calcul
+  direct sur **tous** les blocs du registre Prismarine, puis vérifie
+  l'invalidation après réinstallation d'un registre différent ; les 109 tests
+  `redstone::` restent verts.
+- **Mesure reproductible** (`bench_kind_solid_pushable`, 300 000 triplets
+  `kind`/`default_is_solid`/`default_is_pushable` sur 24 blocs, meilleur de
+  5 passes) : 27,335 ms → 8,718 ms, **gain ×3,1**.
+
 ### Moteur worldgen : dispatch dense de `update_shape` et des supports (gain ×18,3)
 - **`world/gen/shape_update.rs`** : `update_shape` classait jusqu'ici chaque
   bloc par `block_name` + chaîne de suffixes/égaliés à chaque appel (six
