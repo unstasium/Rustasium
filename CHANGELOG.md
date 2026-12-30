@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur fluides : table dense `état → infos de flux` (gain ×1,55 sur `get_flow`)
+- **`world/fluid/flow.rs`** : `get_flow` (poussée des entités par les courants,
+  UV animées du mesher, calculs de `FlowingFluid.getFlow`) dérivait pour chaque
+  état lu — bloc et jusqu'à 10 voisins — le fluide waterloggé, la hauteur propre,
+  les boîtes de collision, `state_is_falling` et `is_ice` (`block_name` +
+  comparaisons de chaînes). Une table dense immuable `état → FlowStateInfo`
+  (hauteur, boîtes, code fluide, `falling`, glace, `blocks_motion`) est
+  construite une fois après chargement du registre ; `get_flow` et
+  `is_solid_face_info` lisent cette entrée unique sans verrou ni allocation.
+  Repli direct avant installation des données. `fluid_own_height` ne relit plus
+  `state_level` deux fois.
+- **Tests** : `table_dense_flux_egale_au_calcul_direct` vérifie l'égalité
+  stricte (fluide, hauteur, `falling`, glace, collision, boîtes) avec le calcul
+  direct sur **tous** les états du registre ; les 33 tests `world::fluid::`
+  restent verts.
+- **Mesure reproductible** (`bench_get_flow`, 200 000 appels sur un motif
+  source/pente/voisin vide/fluide en chute, meilleur de 5 passes) :
+  chemin direct 7,75 ms → table dense 5,01 ms, **gain ×1,55**.
+
+
 ### Feuilles : ticks planifiés `LeavesBlock.updateShape`/`tick`, butin de décomposition et pose persistante
 - **`world/block/leaves.rs`** : port fidèle du maintien de `distance` par
   ticks planifiés (Vanilla `LeavesBlock.updateShape` → `scheduleTick(1)` →

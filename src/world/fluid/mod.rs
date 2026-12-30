@@ -410,9 +410,10 @@ pub fn fluid_flowing_state(kind: FluidKind, amount: u8) -> u16 {
 ///   - chute (`level >= 8`) : 8/9 (la colonne est couverte par le fluide
 ///     du dessus, la hauteur visible vaut alors 1.0, cf. mesher).
 pub fn fluid_own_height(state: u16) -> f32 {
-    match state_level(state) {
+    let level = state_level(state);
+    match level {
         0 => SOURCE_HEIGHT,
-        1..=7 => (8 - state_level(state)) as f32 / 9.0,
+        1..=7 => (8 - level) as f32 / 9.0,
         _ => SOURCE_HEIGHT,
     }
 }
