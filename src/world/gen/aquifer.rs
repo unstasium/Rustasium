@@ -11,7 +11,7 @@
 //! `minecraft:aquifer`, donc deux chunks voisins voient exactement les mêmes
 //! centres → océans continus.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use super::blocks::{BLOCK_AIR, BLOCK_LAVA, BLOCK_WATER};
@@ -79,6 +79,32 @@ pub trait Aquifer {
     fn should_schedule_fluid_update(&self) -> bool;
 }
 
+/// Aquifère concret d'un `NoiseChunk` : enum au lieu de `dyn Aquifer` pour
+/// que `compute_substance` soit en ligne dans le remplissage de chunk (pas de
+/// dispatch dynamique par voxel).
+pub enum ChunkAquifer {
+    Disabled(DisabledAquifer),
+    Noise(Box<NoiseBasedAquifer>),
+}
+
+impl ChunkAquifer {
+    #[inline]
+    pub fn compute_substance(&self, p: Point, density: f64) -> Option<u16> {
+        match self {
+            ChunkAquifer::Disabled(a) => a.compute_substance(p, density),
+            ChunkAquifer::Noise(a) => a.compute_substance_impl(p, density),
+        }
+    }
+
+    #[inline]
+    pub fn should_schedule_fluid_update(&self) -> bool {
+        match self {
+            ChunkAquifer::Disabled(a) => a.should_schedule_fluid_update(),
+            ChunkAquifer::Noise(a) => a.should_schedule_fluid_update(),
+        }
+    }
+}
+
 /// `Aquifer.createDisabled`.
 pub struct DisabledAquifer {
     picker: GlobalFluidPicker,
@@ -91,6 +117,7 @@ impl DisabledAquifer {
 }
 
 impl Aquifer for DisabledAquifer {
+    #[inline]
     fn compute_substance(&self, p: Point, density: f64) -> Option<u16> {
         if density > 0.0 {
             None
@@ -145,12 +172,15 @@ pub struct NoiseBasedAquifer {
     grid_size_x: i32,
     grid_size_y: i32,
     grid_size_z: i32,
-    aquifer_cache: RefCell<Vec<Option<FluidStatus>>>,
+    aquifer_cache: Vec<Cell<Option<FluidStatus>>>,
     /// Centres d'aquifère des 12 voisins de chaque nœud 16×12×16 de la grille
     /// du chunk (positions pré-décodées `(x, y, z)`). Dépend uniquement des
     /// coordonnées de nœud (`PositionalFactory::at` est sans état) : calculés
     /// une fois par chunk au lieu d'être reconstruits à chaque voxel.
     candidate_positions: Vec<[(i32, i32, i32); 12]>,
+    /// Index de grille de chaque centre de `candidate_positions` (évite de
+    /// recalculer divisions/indices de grille à chaque voxel).
+    candidate_indices: Vec<[u32; 12]>,
     should_schedule_fluid_update: Cell<bool>,
 }
 
@@ -263,6 +293,49 @@ pub(crate) fn select_three_nearest_xyz(
     (j2, k2, l2, k1, l1, i2)
 }
 
+/// Comme [`select_three_nearest_xyz`], mais renvoie les **slots** (0..12) des
+/// trois centres dans `candidates` avec leurs distances : le chemin chaud lit
+/// ensuite l'index de grille précalculé du slot.
+#[inline]
+pub(crate) fn select_three_nearest_slots(
+    candidates: &[(i32, i32, i32); 12],
+    p: Point,
+) -> (usize, usize, usize, i32, i32, i32) {
+    let (i, j, k) = (p.x, p.y, p.z);
+    let mut k1 = i32::MAX;
+    let mut l1 = i32::MAX;
+    let mut i2 = i32::MAX;
+    let mut s2 = 0usize;
+    let mut s3 = 0usize;
+    let mut s4 = 0usize;
+    for (slot, &(cx, cy, cz)) in candidates.iter().enumerate() {
+        let i6 = cx - i;
+        let j5 = cy - j;
+        let k5 = cz - k;
+        let l5 = i6
+            .wrapping_mul(i6)
+            .wrapping_add(j5.wrapping_mul(j5))
+            .wrapping_add(k5.wrapping_mul(k5));
+        if k1 >= l5 {
+            s3 = s2;
+            s2 = s4;
+            s4 = slot;
+            i2 = l1;
+            l1 = k1;
+            k1 = l5;
+        } else if l1 >= l5 {
+            s3 = s2;
+            s2 = slot;
+            i2 = l1;
+            l1 = l5;
+        } else if i2 >= l5 {
+            s3 = slot;
+            i2 = l5;
+        }
+    }
+    (s4, s2, s3, k1, l1, i2)
+}
+
 /// `NoiseBasedAquifer.similarity` (exposé pour les tests).
 #[inline]
 pub fn similarity(a: i32, b: i32) -> f64 {
@@ -318,6 +391,7 @@ impl NoiseBasedAquifer {
         let len = (grid_size_x * grid_size_y * grid_size_z) as usize;
         let mut candidate_positions: Vec<[(i32, i32, i32); 12]> =
             vec![[(0, 0, 0); 12]; len];
+        let mut candidate_indices: Vec<[u32; 12]> = vec![[0; 12]; len];
         // Nœuds `(l, i1, j1)` effectivement interrogés dans ce chunk : leurs
         // 12 voisins tiennent dans la grille allouée (voir NASM).
         for l in min_grid_x..=(min_grid_x + grid_size_x - 2) {
@@ -334,6 +408,7 @@ impl NoiseBasedAquifer {
                         j1,
                     );
                     let mut arr = [(0i32, 0i32, 0i32); 12];
+                    let mut idx_arr = [0u32; 12];
                     let mut count = 0usize;
                     for i3 in 0..=1 {
                         for j3 in -1..=1 {
@@ -351,11 +426,22 @@ impl NoiseBasedAquifer {
                                     j4 * Z_SPACING
                                         + randomsource.next_int_bounded(Z_RANGE),
                                 );
+                                idx_arr[count] = get_grid_index(
+                                    min_grid_x,
+                                    min_grid_y,
+                                    min_grid_z,
+                                    grid_size_x,
+                                    grid_size_z,
+                                    l3,
+                                    i4,
+                                    j4,
+                                ) as u32;
                                 count += 1;
                             }
                         }
                     }
                     candidate_positions[base] = arr;
+                    candidate_indices[base] = idx_arr;
                 }
             }
         }
@@ -375,8 +461,9 @@ impl NoiseBasedAquifer {
             grid_size_x,
             grid_size_y,
             grid_size_z,
-            aquifer_cache: RefCell::new(vec![None; len]),
+            aquifer_cache: vec![Cell::new(None); len],
             candidate_positions,
+            candidate_indices,
             should_schedule_fluid_update: Cell::new(false),
         }
     }
@@ -441,10 +528,10 @@ impl NoiseBasedAquifer {
             i1,
             j1,
         );
-        let (j2, k2, l2, k1, l1, i2) =
-            select_three_nearest_xyz(&self.candidate_positions[base], p);
+        let (slot1, slot2, slot3, k1, l1, i2) =
+            select_three_nearest_slots(&self.candidate_positions[base], p);
 
-        let status1 = self.get_aquifer_status(j2.0, j2.1, j2.2);
+        let status1 = self.get_aquifer_status_slot(base, slot1);
         let d1 = similarity(k1, l1);
         let blockstate = status1.at(j);
         if d1 <= 0.0 {
@@ -463,13 +550,13 @@ impl NoiseBasedAquifer {
             return Some(blockstate);
         }
         let mut barrier = f64::NAN;
-        let status2 = self.get_aquifer_status(k2.0, k2.1, k2.2);
+        let status2 = self.get_aquifer_status_slot(base, slot2);
         let d2 = d1 * self.calculate_pressure(p, &mut barrier, status1, status2);
         if density + d2 > 0.0 {
             self.should_schedule_fluid_update.set(false);
             return None;
         }
-        let status3 = self.get_aquifer_status(l2.0, l2.1, l2.2);
+        let status3 = self.get_aquifer_status_slot(base, slot3);
         let d0 = similarity(k1, i2);
         if d0 > 0.0 {
             let d3 = d1 * d0 * self.calculate_pressure(p, &mut barrier, status1, status3);
@@ -542,21 +629,26 @@ impl NoiseBasedAquifer {
         }
     }
 
-    /// `NoiseBasedAquifer.getAquiferStatus`.
-    #[inline]
-    fn get_aquifer_status(&self, i: i32, j: i32, k: i32) -> FluidStatus {
-        let l = Self::grid_x(i);
-        let i1 = Self::grid_y(j);
-        let j1 = Self::grid_z(k);
-        let k1 = self.get_index(l, i1, j1);
-        // Un seul emprunt mutable : `compute_fluid` ne touche pas au cache
-        // d'aquifères (il ne consulte que `preliminary` et les bruits).
-        let mut cache = self.aquifer_cache.borrow_mut();
-        if let Some(status) = cache[k1] {
+    /// `NoiseBasedAquifer.getAquiferStatus` pour un centre précalculé du
+    /// nœud `base` (slot `0..12`) : l'index de grille est précalculé et le
+    /// cache n'utilise qu'une `Cell` (sans drapeau d'emprunt `RefCell`).
+    /// Le calcul froid (`compute_fluid`) est hors ligne pour garder le chemin
+    /// « cache touché » petit et inlinable dans `computeSubstance`.
+    #[inline(always)]
+    fn get_aquifer_status_slot(&self, base: usize, slot: usize) -> FluidStatus {
+        let k1 = self.candidate_indices[base][slot] as usize;
+        if let Some(status) = self.aquifer_cache[k1].get() {
             return status;
         }
+        self.compute_status_slot(base, slot, k1)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_status_slot(&self, base: usize, slot: usize, k1: usize) -> FluidStatus {
+        let (i, j, k) = self.candidate_positions[base][slot];
         let status = self.compute_fluid(i, j, k);
-        cache[k1] = Some(status);
+        self.aquifer_cache[k1].set(Some(status));
         status
     }
 

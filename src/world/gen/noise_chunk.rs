@@ -19,7 +19,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::aquifer::{Aquifer, DisabledAquifer, GlobalFluidPicker, NoiseBasedAquifer};
+use super::aquifer::{ChunkAquifer, DisabledAquifer, GlobalFluidPicker, NoiseBasedAquifer};
 use super::density::{map_all, DensityFunction, DfRef, DfVisitor, Kind, Point};
 use super::ore_veinifier::OreVeinifier;
 use super::rng::PositionalFactory;
@@ -602,7 +602,7 @@ pub struct NoiseChunk {
     /// toujours `ChunkCellCache` dans le routeur Vanilla) : accès direct pendant
     /// `fillFromNoise` sans traversée du graphe.
     density_cache: Option<Rc<CellCacheState>>,
-    pub aquifer: Rc<dyn Aquifer>,
+    pub aquifer: ChunkAquifer,
     pub ore_veinifier: Option<OreVeinifier>,
 }
 
@@ -694,8 +694,8 @@ impl NoiseChunk {
             settings.height,
             cell_height,
         ));
-        let aquifer: Rc<dyn Aquifer> = if aquifers_enabled {
-            Rc::new(NoiseBasedAquifer::new(
+        let aquifer = if aquifers_enabled {
+            ChunkAquifer::Noise(Box::new(NoiseBasedAquifer::new(
                 preliminary,
                 barrier,
                 fluid_level_floodedness,
@@ -709,9 +709,9 @@ impl NoiseChunk {
                 settings.min_y,
                 settings.height,
                 fluid_picker,
-            ))
+            )))
         } else {
-            Rc::new(DisabledAquifer::new(fluid_picker))
+            ChunkAquifer::Disabled(DisabledAquifer::new(fluid_picker))
         };
         let ore_veinifier = if ore_veins_enabled {
             Some(OreVeinifier::new(

@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Moteur worldgen : aquifère sans dispatch ni `RefCell` par voxel, plan des gradients et boucle de remplissage contiguë
+- **`world/gen/aquifer.rs`** : `NoiseChunk.aquifer` devient l'enum concret
+  `ChunkAquifer` (`Disabled`/`Noise`) au lieu de `Rc<dyn Aquifer>` : plus de
+  dispatch dynamique ni d'appel indirect par voxel. Le cache d'aquifères
+  utilise `Vec<Cell<Option<FluidStatus>>>` (plus de drapeau d'emprunt
+  `RefCell`), chaque nœud précalcule l'index de grille de ses 12 centres
+  (`candidate_indices`), et `select_three_nearest_slots` renvoie les slots
+  choisis avec les mêmes comparaisons `>=` (égalités Vanilla inchangées). Le
+  calcul froid `compute_fluid` est sorti dans `compute_status_slot`
+  (`#[cold] #[inline(never)]`) pour garder le chemin « cache touché »
+  inlinable.
+- **`world/gen/chunk_gen.rs`** (`fill_from_noise`) : plan des règles
+  `vertical_gradient` par étage `ly` (`gradient_rows` : bloc constant hors
+  bande de transition, tirage positionnel par voxel conservé dans les bandes) ;
+  boucle interne z→x pour des écritures contiguës du tampon `states` ; mémo
+  `last_block`/`last_state` pour éviter `default_state` à chaque voxel d'un
+  même run ; `vein_y` hissé hors des boucles x/z et calcul du filon factorisé
+  après l'aquifère (même ordre de priorité, aucun tirage déplacé). Le `set_block_pos`
+  du contexte reste fidèle aux coordonnées de cellule.
+- **Fidélité** : digest du banc inchangé (`165`), 273 tests `world::gen::`
+  verts (14 ignorés) dont goldens, aquifères, Nether, End, surface et
+  structures.
+- **Mesure reproductible** (`bench_generation_chunk`, 8 chunks générés,
+  graine 42) : **12,53 ms/chunk → 11,33–11,45 ms/chunk**, **gain ≈ 9 %**.
+
 ### Moteur mesher : drapeaux de palette précalculés, AO en codes 2 bits et décalages de face hissés
 - **`world/mesher/greedy.rs`** : la grille de fenêtre (`MeshGrid`) précalcule
   désormais un bit « exclu du greedy » (bloc non cubique ou fluide) avec

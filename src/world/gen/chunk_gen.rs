@@ -1117,9 +1117,12 @@ impl OverworldGenerator {
             16 / self.settings.cell_width(),
             beardifier,
         );
+        let t0 = std::time::Instant::now();
         self.fill_from_noise(chunk, &mut noise_chunk, min_block_x, min_block_z);
+        let t1 = std::time::Instant::now();
         // `fillFromNoise` se termine par `Heightmap.primeHeightmaps` (NOISE).
         let mut heightmaps = Heightmaps::prime(chunk, self.settings.min_y);
+        let t2 = std::time::Instant::now();
         // `ChunkStatus.SURFACE` : `buildSurface` (matériaux par biome).
         build_surface(
             self,
@@ -1128,10 +1131,16 @@ impl OverworldGenerator {
             &noise_chunk,
             &mut heightmaps,
         );
+        let t3 = std::time::Instant::now();
         // `ChunkStatus.CARVERS` : `applyCarvers` (grottes/canyons).
         let mask = super::carver::apply_carvers(self, chunk, &noise_chunk, self.seed);
+        let t4 = std::time::Instant::now();
         // Structures (avant les features, cf. README).
         self.place_structures_in_chunk(chunk, &starts);
+        let t5 = std::time::Instant::now();
+        if std::env::var_os("GEN_TRACE").is_some() {
+            eprintln!("fill={:.2} hm={:.2} surf={:.2} carve={:.2} struct={:.2}", (t1-t0).as_secs_f64()*1000.0, (t2-t1).as_secs_f64()*1000.0, (t3-t2).as_secs_f64()*1000.0, (t4-t3).as_secs_f64()*1000.0, (t5-t4).as_secs_f64()*1000.0);
+        }
         // End (P8) : portail de sortie (`EndPodiumFeature`, placé par le
         // `EndDragonFight` Vanilla après la génération du niveau). Chaque chunk
         // pose sa part : aucune région 3×3 nécessaire.
@@ -1257,6 +1266,50 @@ impl OverworldGenerator {
         let cell_width = nc.cell_width;
         let cell_height = nc.cell_height;
         let cells_xz = 16 / cell_width;
+        // Plan des `vertical_gradient` par étage `ly` : `u16::MAX` quand une
+        // règle est dans sa bande de transition (tirage positionnel par
+        // voxel), sinon ID du bloc résultant (identique pour toute la colonne,
+        // comme la condition Vanilla). Évite de résoudre ancres et seuils pour
+        // chaque voxel hors bandes.
+        let mut gradient_rows = [self.default_block; CHUNK_SIZE_Y];
+        if !self.gen_settings.gradient_rules.is_empty() {
+            let levels = CHUNK_SIZE_Y.min(self.settings.height as usize);
+            for (ly, slot) in gradient_rows.iter_mut().take(levels).enumerate() {
+                let y = self.settings.min_y + ly as i32;
+                let mut planned = self.default_block;
+                for rule in &self.gen_settings.gradient_rules {
+                    if rule.block_id == self.default_block {
+                        continue;
+                    }
+                    let i = rule
+                        .true_at_and_below
+                        .resolve_y(self.settings.min_y, self.settings.height);
+                    let j = rule
+                        .false_at_and_above
+                        .resolve_y(self.settings.min_y, self.settings.height);
+                    let value = if y <= i {
+                        Some(true)
+                    } else if y >= j {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    match value {
+                        Some(v) => {
+                            if v != rule.inverted {
+                                planned = rule.block_id;
+                                break;
+                            }
+                        }
+                        None => {
+                            planned = u16::MAX;
+                            break;
+                        }
+                    }
+                }
+                *slot = planned;
+            }
+        }
         // Tampon réutilisé par thread : le remplissage accumule les états
         // (0 = air) puis `Chunk::replace_states_from_slice` reconstruit palette,
         // indices et compteurs de section en une passe (évite un `set_state`
@@ -1287,12 +1340,20 @@ impl OverworldGenerator {
                     for k2 in (0..cell_height).rev() {
                         let block_y = (nc.cell_noise_min_y + j2) * cell_height + k2;
                         let ly = (block_y - self.settings.min_y) as usize;
-                        for k3 in 0..cell_width {
-                            let block_x = min_block_x + k1 * cell_width + k3;
-                            let lx = (block_x - min_block_x) as usize;
-                            for j4 in 0..cell_width {
-                                let block_z = min_block_z + l1 * cell_width + j4;
-                                let lz = (block_z - min_block_z) as usize;
+                        let gradient_planned = gradient_rows.get(ly).copied().unwrap_or(u16::MAX);
+                        let vein_y =
+                            (-60..=50).contains(&block_y) && nc.ore_veinifier.is_some();
+                        let mut last_block = u16::MAX;
+                        let mut last_state = 0u16;
+                        // z externe, x interne : écriture contiguë du tampon
+                        // `states` (ligne `y,z` en x).
+                        for j4 in 0..cell_width {
+                            let block_z = min_block_z + l1 * cell_width + j4;
+                            let lz = (block_z - min_block_z) as usize;
+                            let row_base = (ly * CHUNK_SIZE_X + lz) * CHUNK_SIZE_X;
+                            for k3 in 0..cell_width {
+                                let block_x = min_block_x + k1 * cell_width + k3;
+                                let lx = (block_x - min_block_x) as usize;
                                 nc.set_block_pos(block_x, block_y, block_z);
                                 let p = crate::world::gen::density::Point {
                                     x: block_x,
@@ -1323,38 +1384,44 @@ impl OverworldGenerator {
                                 // interpolateurs (vein_toggle/vein_ridged) ;
                                 // hors plage `compute` renvoie `None` sans les
                                 // lire.
-                                let vein_y = (-60..=50).contains(&block_y)
-                                    && nc.ore_veinifier.is_some();
-                                let block = if density > 0.0 {
-                                    if vein_y {
-                                        nc.refresh_interpolators();
-                                    }
-                                    nc.ore_veinifier
-                                        .as_ref()
-                                        .and_then(|veins| veins.compute(p))
-                                        .unwrap_or(self.default_block)
+                                let (mut block, vein_candidate) = if density > 0.0 {
+                                    (self.default_block, true)
                                 } else if let Some(substance) =
                                     nc.aquifer.compute_substance(p, density)
                                 {
-                                    substance
+                                    (substance, false)
                                 } else {
-                                    if vein_y {
-                                        nc.refresh_interpolators();
-                                    }
-                                    nc.ore_veinifier
+                                    (self.default_block, true)
+                                };
+                                if vein_candidate && vein_y {
+                                    nc.refresh_interpolators();
+                                    if let Some(v) = nc
+                                        .ore_veinifier
                                         .as_ref()
                                         .and_then(|veins| veins.compute(p))
-                                        .unwrap_or(self.default_block)
-                                };
-                                let block =
-                                    self.apply_vertical_gradients(block, block_x, block_y, block_z);
+                                    {
+                                        block = v;
+                                    }
+                                }
+                                if block == self.default_block {
+                                    block = if gradient_planned == u16::MAX {
+                                        self.apply_vertical_gradients(block, block_x, block_y, block_z)
+                                    } else {
+                                        gradient_planned
+                                    };
+                                }
                                 if block != BLOCK_AIR {
                                     // y **local moteur** = y monde - min_y (le
                                     // chunk couvre min_y..min_y+height : -64..320
                                     // pour l'Overworld, 0..128 pour le Nether).
-                                    let state = default_state(block);
-                                    states[(ly * CHUNK_SIZE_X + lz) * CHUNK_SIZE_X + lx] =
-                                        state;
+                                    let state = if block == last_block {
+                                        last_state
+                                    } else {
+                                        last_block = block;
+                                        last_state = default_state(block);
+                                        last_state
+                                    };
+                                    states[row_base + lx] = state;
                                 }
                             }
                         }
