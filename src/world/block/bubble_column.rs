@@ -310,8 +310,19 @@ pub fn effect_at(world: &World, x: i32, y: i32, z: i32) -> Option<(bool, bool)> 
     if !is_bubble_column_state(state) {
         return None;
     }
-    let drag_down = property(state, "drag") == Some("true");
     let above = world.get_state_world(x, y + 1, z);
+    effect_for_state_and_above(state, above)
+}
+
+/// Variante [`effect_at`] quand l'appelant tient déjà l'état de la cellule
+/// (`Entity.checkInsideBlocks` scanne déjà chaque cellule) : évite de relire
+/// le bloc et de refaire `block_of_state` + `block_name`.
+#[inline]
+pub fn effect_for_state_and_above(state: u16, above: u16) -> Option<(bool, bool)> {
+    if !is_bubble_column_state(state) {
+        return None;
+    }
+    let drag_down = property(state, "drag") == Some("true");
     let above_is_air = is_air_state(above);
     Some((drag_down, above_is_air))
 }

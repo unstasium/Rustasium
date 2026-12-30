@@ -7131,106 +7131,99 @@ impl App {
                 for y in y0..=y1 {
                     for z in z0..=z1 {
                         let state = world.get_state_world(x, y, z);
-                        let block = crate::world::block::block_of_state(state);
-                        let name = crate::minecraft_data::block_name(block);
+                        // Classification dense par état (une lecture indexée
+                        // au lieu de `block_name` + `match` + `property` par
+                        // cellule de l'AABB à chaque tick).
+                        use crate::world::block::environment as env;
+                        let flags = env::inside_state_flags(state);
                         // `Entity.isInWater` : l'état de fluide de l'eau
                         // waterloggée est une source d'eau Vanilla.
-                        if crate::world::fluid::is_water_state(state) {
+                        if flags & env::INSIDE_WATER != 0 {
                             in_water = true;
                         }
-                        match name {
-                            "water" => in_water = true,
-                            "bubble_column" => {
-                                // `BubbleColumnBlock.entityInside` : le fluide
-                                // compte comme de l'eau (`isInWater`) et la
-                                // poussée verticale est appliquée après le scan.
-                                in_water = true;
-                                let drag = crate::world::block::property(state, "drag")
-                                    == Some("true");
-                                let above = world.get_state_world(x, y + 1, z);
-                                bubble_columns.push((
-                                    drag,
-                                    crate::world::block::is_air_state(above),
-                                ));
-                            }
-                            "lava" => {
-                                in_lava = true;
-                                in_fire_or_lava = true;
-                            }
-                            "fire" | "soul_fire" => {
-                                in_fire = true;
-                                in_fire_or_lava = true;
-                            }
-                            "cactus" => cactus = true,
-                            "powder_snow" => {
-                                in_powder_snow = true;
-                                powder_snow_cells.push((x, y, z));
-                            }
-                            "water_cauldron" | "powder_snow_cauldron" => {
-                                // `LayeredCauldronBlock.entityInside` : le
-                                // premier chaudron dont le contenu englobe le
-                                // joueur (l'extinction est évaluée après le
-                                // feu de `baseTick`, comme `aiStep`).
-                                if water_cauldron.is_none()
-                                    && crate::world::block::cauldron::is_entity_inside_content(
-                                        state,
-                                        y,
-                                        player.position.y,
-                                        aabb.max.y,
-                                    )
-                                {
-                                    water_cauldron = Some((x, y, z));
-                                }
-                            }
-                            "lava_cauldron" => {
-                                if crate::world::block::cauldron::is_entity_inside_content(
+                        if flags & env::INSIDE_BUBBLE_COLUMN != 0 {
+                            // `BubbleColumnBlock.entityInside` : le fluide
+                            // compte comme de l'eau (`isInWater`) et la
+                            // poussée verticale est appliquée après le scan.
+                            let drag = crate::world::block::property(state, "drag")
+                                == Some("true");
+                            let above = world.get_state_world(x, y + 1, z);
+                            bubble_columns.push((
+                                drag,
+                                crate::world::block::is_air_state(above),
+                            ));
+                        }
+                        if flags & env::INSIDE_LAVA != 0 {
+                            in_lava = true;
+                            in_fire_or_lava = true;
+                        }
+                        if flags & env::INSIDE_FIRE != 0 {
+                            in_fire = true;
+                            in_fire_or_lava = true;
+                        }
+                        if flags & env::INSIDE_CACTUS != 0 {
+                            cactus = true;
+                        }
+                        if flags & env::INSIDE_POWDER_SNOW != 0 {
+                            in_powder_snow = true;
+                            powder_snow_cells.push((x, y, z));
+                        }
+                        if flags
+                            & (env::INSIDE_WATER_CAULDRON
+                                | env::INSIDE_POWDER_SNOW_CAULDRON)
+                            != 0
+                        {
+                            // `LayeredCauldronBlock.entityInside` : le
+                            // premier chaudron dont le contenu englobe le
+                            // joueur (l'extinction est évaluée après le
+                            // feu de `baseTick`, comme `aiStep`).
+                            if water_cauldron.is_none()
+                                && crate::world::block::cauldron::is_entity_inside_content(
                                     state,
                                     y,
                                     player.position.y,
                                     aabb.max.y,
-                                ) {
-                                    in_lava_cauldron = true;
-                                }
+                                )
+                            {
+                                water_cauldron = Some((x, y, z));
                             }
-                            "sweet_berry_bush" => {
-                                // `SweetBerryBushBlock.entityInside` :
-                                // `p_57270_.getValue(AGE) > 0` (l'âge 0 = pousse
-                                // sans épines ; âges 1..3 piquent).
-                                if crate::world::block::property(state, "age")
-                                    .and_then(|v| v.parse::<u8>().ok())
-                                    .is_some_and(|age| age > 0)
-                                {
-                                    sweet_berry_aged = true;
-                                }
+                        }
+                        if flags & env::INSIDE_LAVA_CAULDRON != 0 {
+                            if crate::world::block::cauldron::is_entity_inside_content(
+                                state,
+                                y,
+                                player.position.y,
+                                aabb.max.y,
+                            ) {
+                                in_lava_cauldron = true;
                             }
-                            "wither_rose" => {
-                                // `WitherRoseBlock.entityInside` (l.43-53) :
-                                // `LivingEntity` non invulnérable au Wither et
-                                // difficulté Non-Peaceful → Wither 40 ticks.
-                                wither_rose = true;
+                        }
+                        if flags & env::INSIDE_SWEET_BERRY_AGED != 0 {
+                            // `SweetBerryBushBlock.entityInside` :
+                            // `getValue(AGE) > 0` (âge 0 = pousse sans
+                            // épines ; âges 1..3 piquent).
+                            sweet_berry_aged = true;
+                        }
+                        if flags & env::INSIDE_WITHER_ROSE != 0 {
+                            // `WitherRoseBlock.entityInside` (l.43-53).
+                            wither_rose = true;
+                        }
+                        if flags & env::INSIDE_CAMPFIRE != 0 {
+                            // `CampfireBlock.entityInside` (l.84-90) :
+                            // 1,0/2,0 dégâts `in_fire` si `LIT` et sans
+                            // Frost Walker (pas de `setRemainingFireTicks`).
+                            if campfire_burn.is_none() {
+                                campfire_burn = crate::world::block_entity::campfire::entity_inside_burn(
+                                    state,
+                                    true,
+                                    frost_walker,
+                                );
                             }
-                            "campfire" | "soul_campfire" => {
-                                // `CampfireBlock.entityInside` (l.84-90) :
-                                // 1,0/2,0 dégâts `in_fire` si `LIT` et sans
-                                // Frost Walker (pas de `setRemainingFireTicks`).
-                                if campfire_burn.is_none() {
-                                    campfire_burn = crate::world::block_entity::campfire::entity_inside_burn(
-                                        state,
-                                        true,
-                                        frost_walker,
-                                    );
-                                }
-                            }
-                            "big_dripleaf" => {
-                                // `BigDripleafBlock.entityInside` : feuille
-                                // `tilt=none` sous l'entité au sol.
-                                if crate::world::block::property(state, "tilt")
-                                    == Some("none")
-                                {
-                                    big_dripleaf_cells.push((x, y, z));
-                                }
-                            }
-                            _ => {}
+                        }
+                        if flags & env::INSIDE_BIG_DRIPLEAF_NONE != 0 {
+                            // `BigDripleafBlock.entityInside` : feuille
+                            // `tilt=none` sous l'entité au sol.
+                            big_dripleaf_cells.push((x, y, z));
                         }
                     }
                 }

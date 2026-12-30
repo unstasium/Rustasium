@@ -34705,9 +34705,9 @@ impl Mob {
             let fx = self.position.x.floor() as i32;
             let fy = self.position.y.floor() as i32;
             let fz = self.position.z.floor() as i32;
-            if crate::minecraft_data::block_name(crate::world::block::block_of_state(
-                world.get_state_world(fx, fy, fz),
-            )) == "powder_snow"
+            if crate::world::block::environment::inside_state_flags(world.get_state_world(fx, fy, fz))
+                & crate::world::block::environment::INSIDE_POWDER_SNOW
+                != 0
             {
                 self.velocity.y = CLIMB_VELOCITY;
             }
@@ -34737,9 +34737,13 @@ impl Mob {
             self.position.z.floor() as i32,
         );
         let is_fox_or_bee = matches!(self.kind, MobKind::Fox | MobKind::Bee);
-        let feet_is_powder_snow = crate::minecraft_data::block_name(
-            world.get_block_world(feet.0, feet.1, feet.2),
-        ) == "powder_snow";
+        let feet_is_powder_snow =
+            crate::world::block::environment::inside_state_flags(world.get_state_world(
+                feet.0,
+                feet.1,
+                feet.2,
+            )) & crate::world::block::environment::INSIDE_POWDER_SNOW
+                != 0;
         let x0 = (aabb.min.x as f64 + 1.0e-7).floor() as i32;
         let y0 = (aabb.min.y as f64 + 1.0e-7).floor() as i32;
         let z0 = (aabb.min.z as f64 + 1.0e-7).floor() as i32;
@@ -34758,47 +34762,43 @@ impl Mob {
             for y in y0..=y1 {
                 for z in z0..=z1 {
                     let state = world.get_state_world(x, y, z);
-                    let name = crate::minecraft_data::block_name(
-                        crate::world::block::block_of_state(state),
-                    );
+                    use crate::world::block::environment as env;
+                    let flags = env::inside_state_flags(state);
                     // `BubbleColumnBlock.entityInside` : poussée verticale
                     // (`onAboveBubbleCol` / `onInsideBubbleColumn`) dans l'ordre
                     // de balayage x, y, z.
-                    if let Some((drag_down, above_is_air)) =
-                        crate::world::block::bubble_column::effect_at(world, x, y, z)
-                    {
-                        if crate::world::block::bubble_column::apply_entity_inside(
-                            drag_down,
-                            above_is_air,
-                            &mut self.velocity,
-                        ) {
-                            bubble_reset_fall = true;
+                    if flags & env::INSIDE_BUBBLE_COLUMN != 0 {
+                        let above = world.get_state_world(x, y + 1, z);
+                        if let Some((drag_down, above_is_air)) =
+                            crate::world::block::bubble_column::effect_for_state_and_above(
+                                state, above,
+                            )
+                        {
+                            if crate::world::block::bubble_column::apply_entity_inside(
+                                drag_down,
+                                above_is_air,
+                                &mut self.velocity,
+                            ) {
+                                bubble_reset_fall = true;
+                            }
                         }
                     }
-                    if let Some(factor) =
-                        crate::world::block::environment::stuck_multiplier_for_state(
-                            state,
-                            true,
-                            is_fox_or_bee,
-                            feet_is_powder_snow,
-                        )
-                    {
+                    if let Some(factor) = env::stuck_multiplier_for_state(
+                        state,
+                        true,
+                        is_fox_or_bee,
+                        feet_is_powder_snow,
+                    ) {
                         stuck = Some(factor);
                     }
-                    if name == "cactus" {
+                    if flags & env::INSIDE_CACTUS != 0 {
                         cactus = true;
-                    } else if name == "sweet_berry_bush"
-                        && !is_fox_or_bee
-                        && crate::world::block::property(state, "age")
-                            .and_then(|a| a.parse::<u8>().ok())
-                            .unwrap_or(0)
-                            > 0
-                    {
+                    } else if !is_fox_or_bee && flags & env::INSIDE_SWEET_BERRY_AGED != 0 {
                         sweet_berry_aged = true;
                     }
-                    if name == "powder_snow" {
+                    if flags & env::INSIDE_POWDER_SNOW != 0 {
                         in_powder = true;
-                        if crate::world::block::environment::powder_snow_breaks_on_fire(
+                        if env::powder_snow_breaks_on_fire(
                             self.is_on_fire(),
                             false,
                             self.mob_griefing,

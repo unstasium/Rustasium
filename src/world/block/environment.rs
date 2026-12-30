@@ -448,6 +448,108 @@ pub fn powder_snow_breaks_on_fire(
     is_on_fire && (mob_griefing || is_player) && may_interact
 }
 
+/// Drapeaux d'un état de bloc pour `Entity.checkInsideBlocks` (joueur et
+/// mobs) : la boucle chaude appelait `block_name` + une longue chaîne de
+/// `match`/`property` pour chaque cellule de l'AABB à chaque tick. Une table
+/// dense par état précalcule ces classifications une fois après chargement du
+/// registre ; les variantes rares (chaudron, feu de camp, dripleaf) sont
+/// résolues par le même jeu de drapeaux, puis l'appelant garde ses tests de
+/// contenu/état (position, `LIT`, `tilt`) comme en Vanilla.
+pub const INSIDE_WATER: u16 = 1 << 0;
+/// `BubbleColumnBlock.entityInside` (`bubble_column`).
+pub const INSIDE_BUBBLE_COLUMN: u16 = 1 << 1;
+/// Bloc `lava` (fluide de lave).
+pub const INSIDE_LAVA: u16 = 1 << 2;
+/// `fire` / `soul_fire` (`BlockTags.FIRE`).
+pub const INSIDE_FIRE: u16 = 1 << 3;
+/// `CactusBlock.entityInside`.
+pub const INSIDE_CACTUS: u16 = 1 << 4;
+/// `PowderSnowBlock.entityInside`.
+pub const INSIDE_POWDER_SNOW: u16 = 1 << 5;
+/// `LayeredCauldronBlock.entityInside` (`water_cauldron`).
+pub const INSIDE_WATER_CAULDRON: u16 = 1 << 6;
+/// `LayeredCauldronBlock.entityInside` (`powder_snow_cauldron`).
+pub const INSIDE_POWDER_SNOW_CAULDRON: u16 = 1 << 7;
+/// `LavaCauldronBlock.entityInside` (`lava_cauldron`).
+pub const INSIDE_LAVA_CAULDRON: u16 = 1 << 8;
+/// `SweetBerryBushBlock.entityInside` avec `age > 0` (épines).
+pub const INSIDE_SWEET_BERRY_AGED: u16 = 1 << 9;
+/// `WitherRoseBlock.entityInside`.
+pub const INSIDE_WITHER_ROSE: u16 = 1 << 10;
+/// `CampfireBlock.entityInside` (`campfire`/`soul_campfire`, `lit` testé par
+/// `campfire::entity_inside_burn`).
+pub const INSIDE_CAMPFIRE: u16 = 1 << 11;
+/// `BigDripleafBlock.entityInside` avec `tilt == none` (feuille à plat).
+pub const INSIDE_BIG_DRIPLEAF_NONE: u16 = 1 << 12;
+
+/// Calcul direct des drapeaux `inside_state_flags` (référence exhaustive des
+/// tests et repli avant installation du registre).
+fn inside_state_flags_direct(state: u16) -> u16 {
+    let block = block_of_state(state);
+    let name = crate::minecraft_data::block_name(block);
+    let mut flags = 0u16;
+    if crate::world::fluid::is_water_state(state)
+        || name == "water"
+        || name == "bubble_column"
+    {
+        flags |= INSIDE_WATER;
+    }
+    match name {
+        "bubble_column" => flags |= INSIDE_BUBBLE_COLUMN,
+        "lava" => flags |= INSIDE_LAVA,
+        "fire" | "soul_fire" => flags |= INSIDE_FIRE,
+        "cactus" => flags |= INSIDE_CACTUS,
+        "powder_snow" => flags |= INSIDE_POWDER_SNOW,
+        "water_cauldron" => flags |= INSIDE_WATER_CAULDRON,
+        "powder_snow_cauldron" => flags |= INSIDE_POWDER_SNOW_CAULDRON,
+        "lava_cauldron" => flags |= INSIDE_LAVA_CAULDRON,
+        "sweet_berry_bush" => {
+            if property(state, "age")
+                .and_then(|v| v.parse::<u8>().ok())
+                .is_some_and(|age| age > 0)
+            {
+                flags |= INSIDE_SWEET_BERRY_AGED;
+            }
+        }
+        "wither_rose" => flags |= INSIDE_WITHER_ROSE,
+        "campfire" | "soul_campfire" => flags |= INSIDE_CAMPFIRE,
+        "big_dripleaf" => {
+            if property(state, "tilt") == Some("none") {
+                flags |= INSIDE_BIG_DRIPLEAF_NONE;
+            }
+        }
+        _ => {}
+    }
+    flags
+}
+
+/// Table dense `état → drapeaux` des blocs traversés par une entité.
+static INSIDE_FLAGS_TABLE: OnceLock<Vec<u16>> = OnceLock::new();
+
+/// Drapeaux `Entity.checkInsideBlocks` d'un **état** (lecture dense).
+#[inline]
+pub fn inside_state_flags(state: u16) -> u16 {
+    if let Some(table) = INSIDE_FLAGS_TABLE.get() {
+        if let Some(&flags) = table.get(state as usize) {
+            return flags;
+        }
+    }
+    if is_installed() {
+        let count = crate::world::block::state_count();
+        if count > 0 {
+            let table = INSIDE_FLAGS_TABLE.get_or_init(|| {
+                (0..count)
+                    .map(|s| inside_state_flags_direct(s as u16))
+                    .collect()
+            });
+            if let Some(&flags) = table.get(state as usize) {
+                return flags;
+            }
+        }
+    }
+    inside_state_flags_direct(state)
+}
+
 // ─────────────────────────────── Lumière ─────────────────────────────────────
 
 /// Un bloc occulte-t-il le ciel ?
@@ -998,6 +1100,142 @@ mod tests {
 
     fn data() {
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
+    }
+
+    /// La table dense `état → drapeaux checkInsideBlocks` est exhaustivement
+    /// équivalente au calcul direct sur tous les états du registre et hors
+    /// registre.
+    #[test]
+    fn drapeaux_etats_traverses_equivalents_au_calcul_direct() {
+        data();
+        let count = crate::world::block::state_count();
+        assert!(count > 1000, "registre d'états attendu, obtenu {count}");
+        for s in 0..count as u32 {
+            let state = s as u16;
+            assert_eq!(
+                inside_state_flags(state),
+                inside_state_flags_direct(state),
+                "état {state}"
+            );
+        }
+        for state in [u16::MAX, count as u16, count as u16 + 17] {
+            assert_eq!(
+                inside_state_flags(state),
+                inside_state_flags_direct(state),
+                "hors registre {state}"
+            );
+        }
+    }
+
+    /// Sémantique des drapeaux sur les familles Vanilla (âge des baies,
+    /// `tilt` du dripleaf, eau/lave, chaudrons, campfire).
+    #[test]
+    fn drapeaux_etats_traverses_familles_vanilla() {
+        data();
+        let state = |name: &str, extra: &[(&str, &str)]| -> u16 {
+            let id = crate::minecraft_data::id_by_name(name)
+                .unwrap_or_else(|| panic!("bloc {name}"));
+            let st = if extra.is_empty() {
+                default_state(id)
+            } else {
+                state_with(id, extra).unwrap_or_else(|| panic!("état {name} {extra:?}"))
+            };
+            st
+        };
+        assert_eq!(inside_state_flags(state("stone", &[])), 0);
+        assert!(inside_state_flags(state("water", &[])) & INSIDE_WATER != 0);
+        let bubble = state("bubble_column", &[]);
+        let bf = inside_state_flags(bubble);
+        assert!(bf & INSIDE_WATER != 0 && bf & INSIDE_BUBBLE_COLUMN != 0);
+        assert!(inside_state_flags(state("lava", &[])) & INSIDE_LAVA != 0);
+        assert!(inside_state_flags(state("soul_fire", &[])) & INSIDE_FIRE != 0);
+        assert!(inside_state_flags(state("cactus", &[])) & INSIDE_CACTUS != 0);
+        assert!(
+            inside_state_flags(state("powder_snow", &[])) & INSIDE_POWDER_SNOW != 0
+        );
+        assert!(
+            inside_state_flags(state("water_cauldron", &[("level", "2")]))
+                & INSIDE_WATER_CAULDRON
+                != 0
+        );
+        assert!(
+            inside_state_flags(state("powder_snow_cauldron", &[("level", "1")]))
+                & INSIDE_POWDER_SNOW_CAULDRON
+                != 0
+        );
+        assert!(
+            inside_state_flags(state("lava_cauldron", &[])) & INSIDE_LAVA_CAULDRON
+                != 0
+        );
+        assert!(
+            inside_state_flags(state("sweet_berry_bush", &[("age", "0")]))
+                & INSIDE_SWEET_BERRY_AGED
+                == 0
+        );
+        assert!(
+            inside_state_flags(state("sweet_berry_bush", &[("age", "3")]))
+                & INSIDE_SWEET_BERRY_AGED
+                != 0
+        );
+        assert!(inside_state_flags(state("wither_rose", &[])) & INSIDE_WITHER_ROSE != 0);
+        assert!(inside_state_flags(state("campfire", &[])) & INSIDE_CAMPFIRE != 0);
+        assert!(inside_state_flags(state("soul_campfire", &[])) & INSIDE_CAMPFIRE != 0);
+        assert!(
+            inside_state_flags(state("big_dripleaf", &[("tilt", "none")]))
+                & INSIDE_BIG_DRIPLEAF_NONE
+                != 0
+        );
+        assert!(
+            inside_state_flags(state("big_dripleaf", &[("tilt", "full")]))
+                & INSIDE_BIG_DRIPLEAF_NONE
+                == 0
+        );
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : classification `checkInsideBlocks`
+    /// sur 12 états courants (pierre, air, herbe, eau, lave, sable, terre,
+    /// feuilles, chêne, verre, neige, cactus), 2 000 000 d'appels : calcul direct
+    /// (`block_name` + `match` + `property`) contre table dense.
+    /// `cargo test --bin minecraft_rs --profile test bench_drapeaux_traverses -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_drapeaux_traverses() {
+        data();
+        let names = [
+            "stone", "air", "grass_block", "water", "lava", "sand", "dirt",
+            "oak_leaves", "oak_log", "glass", "snow", "cactus",
+        ];
+        let states: Vec<u16> = names
+            .iter()
+            .filter_map(|n| crate::minecraft_data::id_by_name(n).map(default_state))
+            .collect();
+        assert_eq!(states.len(), names.len());
+        // Appel d'amorçage : construit la table avant la mesure.
+        for &s in &states {
+            std::hint::black_box(inside_state_flags(s));
+        }
+        let calls = 2_000_000usize;
+        let run = |f: fn(u16) -> u16| -> (f64, usize) {
+            let mut best = f64::INFINITY;
+            let mut acc = 0usize;
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                for i in 0..calls {
+                    let s = states[i % states.len()];
+                    acc = acc.wrapping_add(f(std::hint::black_box(s)) as usize);
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            (best, acc)
+        };
+        let (direct_ms, a) = run(inside_state_flags_direct);
+        let (dense_ms, b) = run(inside_state_flags);
+        std::hint::black_box((a, b));
+        println!(
+            "bench_drapeaux_traverses ({calls} appels) : direct {direct_ms:.2} ms → table dense {dense_ms:.2} ms (×{:.2})",
+            direct_ms / dense_ms.max(1e-9)
+        );
+        assert!(dense_ms < direct_ms, "la table dense doit être plus rapide");
     }
 
     fn empty_world(seed: u32) -> World {
