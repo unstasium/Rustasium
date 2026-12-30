@@ -321,12 +321,43 @@ pub fn is_liquid_state(state: u16) -> bool {
     fluid_of_state(state).is_some()
 }
 
-/// `level` d'un état fluide (0..15, borné) ; 0 (source) si la propriété est absente.
-pub fn state_level(state: u16) -> u8 {
+/// Table dense `état → level` (un octet par état) : `state_level` est appelé
+/// pour chaque voxel fluide par la simulation, le mesher et la physique ; sans
+/// cache il relisait `property(state, "level")` puis analysait la chaîne
+/// (`parse::<u8>`). Construite une fois après chargement du registre, repli
+/// direct avant installation.
+static STATE_LEVEL_TABLE: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn state_level_direct(state: u16) -> u8 {
     property(state, "level")
         .and_then(|v| v.parse::<u8>().ok())
         .unwrap_or(0)
         .min(15)
+}
+
+#[inline]
+fn state_level_table() -> Option<&'static [u8]> {
+    if let Some(table) = STATE_LEVEL_TABLE.get() {
+        return Some(table.as_slice());
+    }
+    let count = crate::world::block::state_count();
+    if count == 0 {
+        return None;
+    }
+    let table = STATE_LEVEL_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|state| state_level_direct(state as u16))
+            .collect()
+    });
+    (table.len() == count).then_some(table.as_slice())
+}
+
+/// `level` d'un état fluide (0..15, borné) ; 0 (source) si la propriété est absente.
+pub fn state_level(state: u16) -> u8 {
+    if let Some(&level) = state_level_table().and_then(|t| t.get(state as usize)) {
+        return level;
+    }
+    state_level_direct(state)
 }
 
 /// `FluidState.isSource()` : `level == 0` (à n'utiliser que sur un état fluide).
@@ -392,6 +423,68 @@ mod tests {
 
     fn data() {
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
+    }
+
+    /// Table dense `state_level` : égalité stricte avec le calcul direct
+    /// (`property` + `parse`) sur **tous** les états du registre.
+    #[test]
+    fn table_dense_level_egale_au_calcul_direct() {
+        data();
+        let count = crate::world::block::state_count() as u16;
+        assert!(count > 20_000);
+        for state in 0..count {
+            assert_eq!(
+                state_level(state),
+                state_level_direct(state),
+                "level état {state}"
+            );
+        }
+        assert_eq!(state_level(u16::MAX), state_level_direct(u16::MAX));
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 1 000 000 lectures de
+    /// `state_level` sur eau/lave (niveaux 0..15) et blocs ordinaires —
+    /// `property` + `parse::<u8>` vs table dense octet.
+    /// `cargo test --bin minecraft_rs --profile test bench_state_level_dense -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_state_level_dense() {
+        data();
+        let mut etats: Vec<u16> = Vec::new();
+        for kind in [FluidKind::Water, FluidKind::Lava] {
+            for level in 0..=15u8 {
+                etats.push(fluid_state(kind, level));
+            }
+        }
+        for nom in ["air", "stone", "oak_stairs", "oak_leaves", "dirt", "grass_block"] {
+            if let Some(b) = crate::minecraft_data::id_by_name(nom) {
+                etats.push(crate::world::block::default_state(b));
+            }
+        }
+        let n = 1_000_000usize;
+        let total = etats.len();
+        let mut acc_slow = 0u64;
+        let mut acc_fast = 0u64;
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                acc_slow += state_level_direct(etats[(i * 7919) % total]) as u64;
+            }
+            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                acc_fast += state_level(etats[(i * 7919) % total]) as u64;
+            }
+            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(acc_slow, acc_fast);
+        println!(
+            "[STATE-LEVEL-DENSE] {n} lectures ({} états) : direct {best_slow:.3} ms → dense {best_fast:.3} ms (×{:.2})",
+            etats.len(),
+            best_slow / best_fast.max(1e-9)
+        );
     }
 
     /// Les états Prismarine `water`/`lava` portent la propriété `level` 0..15 et

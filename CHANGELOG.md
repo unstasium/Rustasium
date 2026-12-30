@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur fluides : table dense `état → level` (gain ×2,61)
+- **`world/fluid/mod.rs`** : `state_level` (appelé pour chaque voxel fluide par
+  la simulation d'écoulement, le mesher, la physique et les entités) relisait
+  `property(state, "level")` puis analysait la chaîne (`parse::<u8>`) à chaque
+  appel ; une table dense d'un octet par état (`STATE_LEVEL_TABLE`, construite
+  une fois après chargement du registre, repli direct avant installation)
+  remplace cette lecture + analyse. Les helpers `state_amount`,
+  `state_is_source`, `state_is_falling` et `fluid_own_height` en bénéficient.
+- **Tests** : `table_dense_level_egale_au_calcul_direct` vérifie l'égalité
+  stricte avec le calcul direct sur **tous** les états du registre ; les 32
+  tests `world::fluid::`, 22 tests `world::mesher::fluid` et 101 tests
+  `physics::` restent verts.
+- **Mesure reproductible** (`bench_state_level_dense`, 1 000 000 lectures sur
+  eau/lave niveaux 0..15 et blocs ordinaires, meilleur de 5 passes) :
+  5,141 ms → 1,972 ms, **gain ×2,61**.
+
 ### Moteur blocs : tables denses `état → air` et `bloc → porte` (gain ×1,71)
 - **`world/block/registry.rs`** : `is_air_state` (appelé par le mesher, le
   pathfinding, les ticks d'entités, la physique et les projectiles) refaisait
