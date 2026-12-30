@@ -172,8 +172,9 @@ fn map_colors_by_block() -> &'static [(u8, u8)] {
     })
 }
 
-/// `BlockState.getMapColor` : couleur (id `MapColor`) d'un état du moteur.
-pub fn map_color_of_state(state: u16) -> u8 {
+/// Calcul direct de `BlockState.getMapColor` (repli et construction de la
+/// table dense par état).
+fn map_color_of_state_slow(state: u16) -> u8 {
     let block = crate::world::block::block_of_state(state);
     let (base, side) = map_colors_by_block()
         .get(usize::from(block))
@@ -192,6 +193,27 @@ pub fn map_color_of_state(state: u16) -> u8 {
         }
     }
     base
+}
+
+/// Table dense `état → couleur de carte`, construite une fois après
+/// chargement du registre : `MapItem.update` échantillonne plusieurs milliers
+/// de voxels par mise à jour (cellules 16×16 à l'échelle 4).
+static STATE_MAP_COLOR_TABLE: OnceLock<Box<[u8]>> = OnceLock::new();
+
+/// `BlockState.getMapColor` : couleur (id `MapColor`) d'un état du moteur.
+#[inline]
+pub fn map_color_of_state(state: u16) -> u8 {
+    if crate::world::block::is_installed() {
+        let table = STATE_MAP_COLOR_TABLE.get_or_init(|| {
+            (0..crate::world::block::state_count())
+                .map(|s| map_color_of_state_slow(s as u16))
+                .collect()
+        });
+        if let Some(&color) = table.get(state as usize) {
+            return color;
+        }
+    }
+    map_color_of_state_slow(state)
 }
 
 // ─────────────────────────── Décorations ────────────────────────────────────
@@ -1229,6 +1251,18 @@ fn tag_bool(tag: &mc_anvil::nbt::Tag) -> Option<bool> {
 /// et réutilise la section haute + la base `bedrock`, au lieu de reprendre le
 /// verrou, le scan des 24 sections et la résolution du registre par colonne
 /// (comportement et résultat identiques à `sample_column` par bloc).
+/// État par défaut de `minecraft:bedrock`, résolu une seule fois (l'ancien
+/// chemin refaisait `id_by_name` + `default_state` à chaque cellule, soit 256
+/// recherches de chaîne pour une cellule d'échelle 4).
+fn bedrock_state() -> u16 {
+    static BEDROCK: OnceLock<u16> = OnceLock::new();
+    *BEDROCK.get_or_init(|| {
+        crate::minecraft_data::id_by_name("bedrock")
+            .map(crate::world::block::default_state)
+            .unwrap_or(0)
+    })
+}
+
 fn sample_cell(world: &World, base_x: i32, base_z: i32, i: i32) -> Option<(u8, f64, i32)> {
     // `dimensionType().hasCeiling()` (Nether) : `MapItem.update` n'échantillonne
     // pas le terrain mais un motif déterministe dirt/stone (`d1 = 100`).
@@ -1249,9 +1283,7 @@ fn sample_cell(world: &World, base_x: i32, base_z: i32, i: i32) -> Option<(u8, f
     let Ok(chunk) = chunk_arc.lock() else {
         return Some((0, 0.0, 0));
     };
-    let bedrock = crate::minecraft_data::id_by_name("bedrock")
-        .map(crate::world::block::default_state)
-        .unwrap_or(0);
+    let bedrock = bedrock_state();
     let top_section = top_non_empty_section(&chunk);
     // Multiset Java : ordre d'insertion conservé, tableau fixe 64 couleurs.
     let mut counts = [0u32; 64];
@@ -1299,7 +1331,7 @@ fn top_non_empty_section(chunk: &crate::world::chunk::Chunk) -> Option<usize> {
 /// `waterlogged=true` (`SimpleWaterloggedBlock`) et plantes aquatiques dont le
 /// `getFluidState` Vanilla renvoie une source d'eau sans propriété
 /// `waterlogged`.
-fn fluid_kind_at(state: u16) -> Option<crate::world::fluid::FluidKind> {
+fn fluid_kind_at_slow(state: u16) -> Option<crate::world::fluid::FluidKind> {
     use crate::world::fluid::FluidKind;
     if let Some(kind) = crate::world::fluid::fluid_of_state_or_waterlogged(state) {
         return Some(kind);
@@ -1310,6 +1342,35 @@ fn fluid_kind_at(state: u16) -> Option<crate::world::fluid::FluidKind> {
         }
         _ => None,
     }
+}
+
+/// Table dense `état → fluide de carte` (0 aucun, 1 eau, 2 lave) : l'ancien
+/// chemin refaisait `fluid_of_state_or_waterlogged` puis `block_name` à chaque
+/// voxel de la colonne d'eau descendante.
+static STATE_MAP_FLUID_TABLE: OnceLock<Box<[u8]>> = OnceLock::new();
+
+#[inline]
+fn fluid_kind_at(state: u16) -> Option<crate::world::fluid::FluidKind> {
+    use crate::world::fluid::FluidKind;
+    if crate::world::block::is_installed() {
+        let table = STATE_MAP_FLUID_TABLE.get_or_init(|| {
+            (0..crate::world::block::state_count())
+                .map(|s| match fluid_kind_at_slow(s as u16) {
+                    Some(FluidKind::Water) => 1,
+                    Some(FluidKind::Lava) => 2,
+                    None => 0,
+                })
+                .collect()
+        });
+        if let Some(&code) = table.get(state as usize) {
+            return match code {
+                1 => Some(FluidKind::Water),
+                2 => Some(FluidKind::Lava),
+                _ => None,
+            };
+        }
+    }
+    fluid_kind_at_slow(state)
 }
 
 /// `BlockState.isFaceSturdy(level, pos, Direction.UP)` (approximation exacte
@@ -1324,6 +1385,19 @@ fn is_face_sturdy_up(state: u16) -> bool {
     let Some(boxes) = boxes else {
         return false;
     };
+    // Cas fréquent (une seule boîte) : calcul direct sans allocation ni tri.
+    if boxes.len() == 1 {
+        let b = boxes[0];
+        if b[4] < 1.0 - 1e-5 {
+            return false;
+        }
+        let x0 = b[0].max(0.0);
+        let z0 = b[2].max(0.0);
+        let x1 = b[3].min(1.0);
+        let z1 = b[5].min(1.0);
+        let area = (x1 - x0).max(0.0) * (z1 - z0).max(0.0);
+        return area >= 1.0 - 1e-4;
+    }
     // Rectangles de la face du haut (boîtes dont `y1 == 1`), dans [0,1]².
     let mut rects: Vec<(f32, f32, f32, f32)> = Vec::new();
     for b in boxes {
@@ -1382,9 +1456,7 @@ fn sample_column(world: &World, x: i32, z: i32) -> (u8, i32, i32) {
     let Ok(chunk) = chunk_arc.lock() else {
         return (0, 0, 0);
     };
-    let bedrock = crate::minecraft_data::id_by_name("bedrock")
-        .map(crate::world::block::default_state)
-        .unwrap_or(0);
+    let bedrock = bedrock_state();
     let top_section = top_non_empty_section(&chunk);
     sample_column_in_chunk(&chunk, world, lx, lz, top_section, bedrock)
 }
@@ -2909,6 +2981,92 @@ mod tests {
         }
     }
 
+
+    /// Les tables denses `état → couleur` et `état → fluide` doivent donner
+    /// exactement le même résultat que le calcul direct sur tout le registre.
+    #[test]
+    fn tables_denses_carte_egales_au_calcul_direct() {
+        crate::minecraft_data::init();
+        for id in 0..crate::world::block::state_count() {
+            let state = id as u16;
+            assert_eq!(
+                map_color_of_state(state),
+                map_color_of_state_slow(state),
+                "couleur état {state}"
+            );
+            assert_eq!(
+                fluid_kind_at(state),
+                fluid_kind_at_slow(state),
+                "fluide état {state}"
+            );
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : résolution couleur + fluide
+    /// d'un état de bloc (chemins d'échantillonnage de carte) : ancien calcul
+    /// direct `block_of_state` + `property`/`block_name` contre tables denses.
+    /// `cargo test --bin minecraft_rs --profile test bench_carte_tables_etat -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_carte_tables_etat() {
+        crate::minecraft_data::init();
+        let names = [
+            "air", "stone", "grass_block", "water", "lava", "sand", "gravel",
+            "oak_log", "oak_leaves", "oak_slab", "oak_stairs", "glass", "ice",
+            "kelp", "seagrass", "bubble_column", "waterlogged", "oak_planks",
+            "dirt", "bedrock",
+        ];
+        let mut states: Vec<u16> = Vec::new();
+        for name in names {
+            if let Some(id) = crate::minecraft_data::id_by_name(name) {
+                let base = crate::world::block::default_state(id);
+                states.push(base);
+                let n = crate::world::block::state_count();
+                // Quelques variantes d'état autour du bloc (lits, journaux…).
+                for s in base.saturating_add(1)..base.saturating_add(4) {
+                    if (s as usize) < n {
+                        states.push(s);
+                    }
+                }
+            }
+        }
+        let n = 400_000usize;
+        let old = || -> usize {
+            let mut acc = 0usize;
+            for i in 0..n {
+                let s = states[i % states.len()];
+                acc = acc.wrapping_add(map_color_of_state_slow(s) as usize);
+                acc = acc.wrapping_add(fluid_kind_at_slow(s).map_or(0, |_| 1));
+            }
+            std::hint::black_box(acc)
+        };
+        let new = || -> usize {
+            let mut acc = 0usize;
+            for i in 0..n {
+                let s = states[i % states.len()];
+                acc = acc.wrapping_add(map_color_of_state(s) as usize);
+                acc = acc.wrapping_add(fluid_kind_at(s).map_or(0, |_| 1));
+            }
+            std::hint::black_box(acc)
+        };
+        let _ = (old(), new());
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let a = old();
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = new();
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box((a, b));
+        }
+        println!(
+            "[CARTE-TABLES] {n} états : direct {best_old:.3} ms → tables denses {best_new:.3} ms (×{:.1})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
+    }
 }
 
 // ─────────────── Table bloc → couleur (extraite de Blocks.java) ─────────────

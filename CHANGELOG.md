@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur cartes : tables denses état → couleur/fluide et boîte unique sans allocation (gain ×3,1)
+- **`world/map.rs`** : `map_color_of_state` et `fluid_kind_at` lisent désormais
+  des tables denses par **état** (`STATE_MAP_COLOR_TABLE`,
+  `STATE_MAP_FLUID_TABLE`), construites une fois après chargement du registre
+  (repli sur le calcul direct avant chargement ou hors registre) :
+  `MapItem.update` échantillonne des milliers de voxels par mise à jour
+  (`block_of_state` + `property "axis"/"part"` + `fluid_of_state_or_waterlogged`
+  + `block_name` par voxel supprimés du chemin chaud).
+- **`world/map.rs`** : l'état par défaut de `bedrock` est résolu une seule fois
+  (`OnceLock`) au lieu de refaire `id_by_name` + `default_state` par cellule
+  échantillonnée (256 recherches de chaîne par cellule à l'échelle 4) ;
+  `is_face_sturdy_up` traite le cas d'une seule boîte sans allouer ni trier.
+- **Tests** : `tables_denses_carte_egales_au_calcul_direct` vérifie l'égalité
+  stricte des deux tables avec le calcul direct sur **tous** les états du
+  registre ; les 27 tests `world::map::` restent verts.
+- **Mesure reproductible** (`bench_carte_tables_etat`, 400 000 états,
+  meilleur de 5 passes) : 2,434 ms → 0,774 ms, **gain ×3,1**.
+
 ### Moteur redstone : cache direct-mappé des classifications de blocs (gain ×3,1)
 - **`redstone/registry.rs`** : `kind`, `is_air`, `default_is_solid` et
   `default_is_pushable` refaisaient à chaque appel la chaîne de comparaisons
