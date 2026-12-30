@@ -332,6 +332,22 @@ impl Renderer {
                     );
                 }
             }
+            // Reflet des armures et objets tenus des armor stands
+            // (`ArmorStandRenderer` → `LivingEntityRenderer` + couches).
+            for stand in &self.armor_stands {
+                if let Some(layer) = entity_layer {
+                    mesh.append(
+                        &crate::render::entity::armor_stand::glint_mesh_with_layer(
+                            stand, layer,
+                        ),
+                    );
+                }
+                if let Some(layer) = item_layer {
+                    mesh.append(
+                        &crate::render::entity::armor_stand::glint_item_mesh(stand, layer),
+                    );
+                }
+            }
             mesh
         };
         self.glint

@@ -8,7 +8,9 @@
 // Ce module ne contient que l'état monde testable sans GPU :
 //   - flags `invisible`/`small`/`showArms`/`noBasePlate`/`marker` + `disabledSlots` ;
 //   - poses des 6 parties (`Rotations`, degrés) avec les valeurs par défaut Vanilla ;
-//   - équipement 4 slots d'armure + 2 mains (ordre `ArmorItems`/`HandItems`) ;
+//   - équipement 4 slots d'armure + 2 mains (ordre `ArmorItems`/`HandItems`),
+//     avec `ItemMeta` et compound brut conservés par emplacement
+//     (`swap_equipped_item`, `set_equipped_item`) ;
 //   - `interactAt` : équiper/déséquiper (règles `getClickedSlot`/`swapItem`) ;
 //   - gravité + collision (`LivingEntity.travel`, pas de marche : `setMaxUpStep(0)`) ;
 //   - `hurt` simplifié (créatif → destruction immédiate ; survie → 2e coup en
@@ -358,6 +360,13 @@ impl ArmorStand {
         item.meta = None;
     }
 
+    /// `setItemSlot` avec `EquippedItem` complet : conserve `ItemMeta` (nom,
+    /// enchantements/reflet, ornementation `Trim`, teinte cuir) et le compound
+    /// brut éventuel de la pile déposée sur le stand.
+    pub fn set_equipped_item(&mut self, slot: EquipSlot, item: EquippedItem) {
+        *self.item_mut(slot) = item;
+    }
+
     /// `ArmorStand.getClickedSlot` : emplacement désigné par la hauteur locale
     /// du clic (`offset_y` depuis les pieds).
     pub fn clicked_slot(&self, offset_y: f32) -> EquipSlot {
@@ -405,32 +414,74 @@ impl ArmorStand {
         held: ItemStack,
         creative: bool,
     ) -> Option<ItemStack> {
-        let current = self.item(slot).stack;
-        if !current.is_empty()
+        let held = EquippedItem {
+            stack: held,
+            ..EquippedItem::default()
+        };
+        self.swap_equipped_item(slot, held, creative)
+            .map(|item| item.stack)
+    }
+
+    /// `swapItem` avec métadonnées : la pile déposée sur le stand conserve son
+    /// `ItemMeta` (ornementation `Trim`, reflet, teinte cuir, nom) et son
+    /// compound brut ; la pile retirée est renvoyée avec les siens
+    /// (`EquippedItem`). Mêmes règles que [`ArmorStand::swap_item`] :
+    /// créatif sur slot vide → copie à 1 et main inchangée ; pile > 1 → un seul
+    /// exemplaire déposé, la pile rendue garde `meta`/`raw` ; sinon échange.
+    pub fn swap_equipped_item(
+        &mut self,
+        slot: EquipSlot,
+        held: EquippedItem,
+        creative: bool,
+    ) -> Option<EquippedItem> {
+        let current = self.item(slot).clone();
+        if !self.item(slot).is_empty()
             && (self.disabled_slots & (1 << (slot.filter_flag() + DISABLE_TAKING_OFFSET))) != 0
         {
             return None;
         }
-        if current.is_empty()
+        if self.item(slot).is_empty()
             && (self.disabled_slots & (1 << (slot.filter_flag() + DISABLE_PUTTING_OFFSET))) != 0
         {
             return None;
         }
-        if creative && current.is_empty() && !held.is_empty() {
-            self.set_item(slot, ItemStack { count: 1, ..held });
+        let held_empty = held.stack.is_empty() && held.raw.is_none();
+        if creative && self.item(slot).is_empty() && !held_empty {
+            self.set_equipped_item(
+                slot,
+                EquippedItem {
+                    stack: ItemStack {
+                        count: 1,
+                        ..held.stack
+                    },
+                    ..held.clone()
+                },
+            );
             return Some(held);
         }
-        if !held.is_empty() && held.count > 1 {
-            if !current.is_empty() {
+        if held.stack.count > 1 {
+            if !self.item(slot).is_empty() {
                 return None;
             }
-            self.set_item(slot, ItemStack { count: 1, ..held });
-            return Some(ItemStack {
-                count: held.count - 1,
+            self.set_equipped_item(
+                slot,
+                EquippedItem {
+                    stack: ItemStack {
+                        count: 1,
+                        ..held.stack
+                    },
+                    ..held.clone()
+                },
+            );
+            return Some(EquippedItem {
+                stack: ItemStack {
+                    count: held.stack.count - 1,
+                    ..held.stack
+                },
                 ..held
             });
         }
-        self.set_item(slot, held);
+        self.set_equipped_item(slot, held);
         Some(current)
     }
 
@@ -607,6 +658,59 @@ mod tests {
         assert_eq!(s.clicked_slot(0.06), EquipSlot::Feet);
         assert_eq!(s.clicked_slot(0.3), EquipSlot::Feet);
         assert_eq!(s.clicked_slot(0.75), EquipSlot::MainHand);
+    }
+
+    /// `swap_equipped_item` conserve `ItemMeta`/`raw` dans les deux sens
+    /// (dépôt d'une pièce ornée sur le stand, puis récupération).
+    #[test]
+    fn swap_equipped_conserve_meta_et_raw() {
+        let mut s = stand();
+        let helmet = ItemStack::new_item(1, 1);
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        meta.add("protection", 4);
+        meta.trim = Some(crate::minecraft_data::ArmorTrim {
+            pattern: "minecraft:coast".into(),
+            material: "minecraft:gold".into(),
+        });
+        let raw = mc_anvil::nbt::Tag::Compound(vec![(
+            "tag".to_string(),
+            mc_anvil::nbt::Tag::Int(7),
+        )]);
+        let held = EquippedItem {
+            stack: helmet,
+            meta: Some(meta.clone()),
+            raw: Some(raw.clone()),
+            drop_chance: 0.085,
+        };
+        let back = s
+            .swap_equipped_item(EquipSlot::Head, held.clone(), false)
+            .expect("échange");
+        assert!(back.stack.is_empty() && back.meta.is_none());
+        let stored = s.item(EquipSlot::Head);
+        assert_eq!(stored.stack, helmet);
+        assert_eq!(stored.meta.as_ref(), Some(&meta));
+        assert_eq!(stored.raw.as_ref(), Some(&raw));
+
+        // Pile > 1 : un exemplaire déposé, la pile rendue garde meta et raw.
+        let mut s2 = stand();
+        let second = EquippedItem {
+            stack: ItemStack::new_item(2, 5),
+            meta: Some(meta.clone()),
+            raw: Some(raw.clone()),
+            drop_chance: 0.085,
+        };
+        let rest = s2
+            .swap_equipped_item(EquipSlot::Head, second.clone(), false)
+            .expect("dépôt partiel");
+        assert_eq!(rest.stack.count, 4);
+        assert_eq!(rest.meta, second.meta);
+        assert_eq!(rest.raw, second.raw);
+        assert_eq!(s2.item(EquipSlot::Head).stack.count, 1);
+        assert_eq!(s2.item(EquipSlot::Head).meta, second.meta);
+        // Slot occupé : refuse une pile > 1.
+        assert!(s2
+            .swap_equipped_item(EquipSlot::Head, second, false)
+            .is_none());
     }
 
     #[test]

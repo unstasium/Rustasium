@@ -12,7 +12,11 @@
 // L'armor stand n'est pas une famille `ModelKind` : il porte ses **6 poses**
 // (tête, corps, bras, jambes) et ses flags (`ShowArms`, `NoBasePlate`,
 // `Small`), donc il est construit à la demande. Les couches produites sont des
-// [`EntityLayer`] standard, dessinées par le chemin entités existant.
+// [`EntityLayer`] standard, dessinées par le chemin entités existant ;
+// l'équipement lit la `ItemMeta` de chaque emplacement (ornementation `Trim`
+// en couche séparée, reflet `glint_mesh_with_layer`/`glint_item_mesh`, teinte
+// cuir, bouclier décoré). Écart documenté : un bouclier tenu est rendu comme
+// un quad plat d'atlas (pas de `ShieldModel` 3D sur les stands).
 
 use cgmath::{Matrix4, Point3, Rad, Transform};
 
@@ -363,22 +367,99 @@ fn held_layer(
     })
 }
 
-fn armor_layer(data: &ArmorStandRenderData, piece: ArmorPiece) -> Option<EntityLayer> {
+fn armor_layers(data: &ArmorStandRenderData, piece: ArmorPiece) -> Vec<EntityLayer> {
     let model = build_armor_model(piece.slot);
     if model.children.is_empty() {
-        return None;
+        return Vec::new();
     }
     let transform = world_transform(data);
     let (vertices, indices) = model::model_vertices(&model, [64, 32], transform, &|name, base| {
         pose_rotation(data, name, base)
     });
-    Some(EntityLayer {
+    let base = EntityLayer {
         texture_path: piece.texture_path().to_string(),
         tint: piece.tint(),
         vertices,
         indices,
         item_atlas: false,
-    })
+    };
+    let mut out = Vec::with_capacity(2);
+    // `HumanoidArmorLayer.renderTrim` : couche d'ornementation sur la même
+    // géométrie, rendue après la pièce de base (teinte blanche).
+    if let Some(trim) = piece.trim {
+        let trim_path = trim.texture_path(piece.slot, piece.material);
+        out.push(EntityLayer {
+            texture_path: trim_path,
+            tint: [1.0; 4],
+            vertices: base.vertices.clone(),
+            indices: base.indices.clone(),
+            item_atlas: false,
+        });
+    }
+    out.insert(0, base);
+    out
+}
+
+/// Reflet d'enchantement des pièces d'armure d'un stand
+/// (`HumanoidArmorLayer.renderArmorPiece` → `RenderType.armorEntityGlint`,
+/// échelle entité 0.16), sur la même géométrie monde que [`layers`]. Les
+/// objets tenus ont leur propre maillage ([`glint_item_mesh`], échelle 8.0).
+pub fn glint_mesh_with_layer(
+    data: &ArmorStandRenderData,
+    layer: u32,
+) -> crate::render::entity::glint::GlintMesh {
+    let mut mesh = crate::render::entity::glint::GlintMesh::default();
+    if data.marker {
+        return mesh;
+    }
+    let transform = world_transform(data);
+    for piece in data.equipment.armor_layers() {
+        if !piece.foil {
+            continue;
+        }
+        let model = build_armor_model(piece.slot);
+        if model.children.is_empty() {
+            continue;
+        }
+        let (vertices, indices) =
+            model::model_vertices(&model, [64, 32], transform, &|name, base| {
+                pose_rotation(data, name, base)
+            });
+        mesh.append(&crate::render::entity::glint::mesh_from_entity_vertices(
+            &vertices,
+            &indices,
+            layer,
+            crate::render::entity::glint::GLINT_SCALE_ENTITY,
+        ));
+    }
+    mesh
+}
+
+/// Reflet des objets tenus d'un stand (`ItemInHandLayer`, `scale = 8.0`).
+/// Réutilise les sommets du quad tenu ; un bouclier n'est pas un quad ici
+/// (écart documenté de [`held_layer`], qui ne rend pas le modèle 3D).
+pub fn glint_item_mesh(
+    data: &ArmorStandRenderData,
+    layer: u32,
+) -> crate::render::entity::glint::GlintMesh {
+    let mut mesh = crate::render::entity::glint::GlintMesh::default();
+    if data.marker || !data.show_arms {
+        return mesh;
+    }
+    for (hand, item) in data.equipment.held_items() {
+        if !item.foil {
+            continue;
+        }
+        if let Some(layer_item) = held_layer(data, hand, item) {
+            mesh.append(&crate::render::entity::glint::mesh_from_entity_vertices(
+                &layer_item.vertices,
+                &layer_item.indices,
+                layer,
+                crate::render::entity::glint::GLINT_SCALE_ITEM,
+            ));
+        }
+    }
+    mesh
 }
 
 /// Toutes les couches d'un armor stand : modèle bois, armures puis items tenus.
@@ -406,9 +487,11 @@ pub fn layers(data: &ArmorStandRenderData) -> Vec<EntityLayer> {
         });
     }
     for piece in data.equipment.armor_layers() {
-        if let Some(layer) = armor_layer(data, ArmorPiece::new(piece.material, piece.slot)) {
-            out.push(layer);
-        }
+        out.extend(armor_layers(
+            data,
+            ArmorPiece::new(piece.material, piece.slot)
+                .with_trim(piece.trim),
+        ));
     }
     for (hand, item) in data.equipment.held_items() {
         if let Some(layer) = held_layer(data, hand, item) {
@@ -436,7 +519,7 @@ pub fn all_layers(stands: &[ArmorStandRenderData]) -> Vec<EntityLayer> {
     out
 }
 
-/// Équipement de rendu depuis les piles moteur d'un stand.
+/// Équipement de rendu depuis les piles moteur d'un stand (sans métadonnées).
 pub fn equipment_from_stacks(armor: [ItemStack; 4], hands: [ItemStack; 2]) -> EntityEquipment {
     EntityEquipment::from_stacks(
         [
@@ -450,6 +533,47 @@ pub fn equipment_from_stacks(armor: [ItemStack; 4], hands: [ItemStack; 2]) -> En
             (!hands[1].is_empty()).then_some(hands[1]),
         ],
     )
+}
+
+/// Équipement de rendu depuis l'équipement complet d'un stand : conserve la
+/// `ItemMeta` de chaque emplacement (ornementation `Trim`, reflet des pièces
+/// et objets enchantés, teinte cuir, bouclier décoré).
+pub fn equipment_from_equipped(
+    items: &crate::entity::mob::EquippedItems,
+) -> EntityEquipment {
+    use crate::render::entity::equipment::HeldItem;
+    let armor = [
+        (!items.feet.is_empty()).then_some(items.feet.stack),
+        (!items.legs.is_empty()).then_some(items.legs.stack),
+        (!items.chest.is_empty()).then_some(items.chest.stack),
+        (!items.head.is_empty()).then_some(items.head.stack),
+    ];
+    // Même règle d'indexation que `EntityEquipment::from_stacks_with_meta` :
+    // `(pieds, jambes, torse, tête)` dans l'ordre `ArmorItems`.
+    let armor_meta = [
+        (armor[0], items.feet.meta.as_ref()),
+        (armor[1], items.legs.meta.as_ref()),
+        (armor[2], items.chest.meta.as_ref()),
+        (armor[3], items.head.meta.as_ref()),
+    ];
+    let mut equipment = EntityEquipment::from_stacks_with_meta(
+        armor_meta,
+        [
+            (!items.main_hand.is_empty()).then_some(items.main_hand.stack),
+            (!items.off_hand.is_empty()).then_some(items.off_hand.stack),
+        ],
+    );
+    equipment.main_hand = if items.main_hand.is_empty() {
+        HeldItem::default()
+    } else {
+        HeldItem::from_stack_with_meta(items.main_hand.stack, items.main_hand.meta.as_ref())
+    };
+    equipment.off_hand = if items.off_hand.is_empty() {
+        HeldItem::default()
+    } else {
+        HeldItem::from_stack_with_meta(items.off_hand.stack, items.off_hand.meta.as_ref())
+    };
+    equipment
 }
 
 #[cfg(test)]
@@ -576,6 +700,73 @@ mod tests {
             .iter()
             .any(|layer| layer.texture_path.contains("armor/iron")));
         assert_eq!(l[0].vertices.len(), 10 * 24);
+    }
+
+    /// `equipment_from_equipped` propage `ItemMeta` : ornementation (couche de
+    /// trim supplémentaire), reflet (maillage glint) et teinte cuir.
+    #[test]
+    fn equipement_meta_trim_et_reflet() {
+        use crate::entity::mob::{EquippedItem, EquippedItems};
+        use crate::inventory::ItemStack;
+        use crate::minecraft_data::{ArmorTrim, ItemMeta};
+
+        let mut d = data();
+        let mut equipment = EquippedItems::default();
+        let mut helmet_meta = ItemMeta::new();
+        assert!(helmet_meta.add("protection", 2));
+        helmet_meta.trim = Some(ArmorTrim {
+            pattern: "minecraft:coast".into(),
+            material: "minecraft:gold".into(),
+        });
+        equipment.head = EquippedItem {
+            stack: ItemStack::new_item(
+                crate::minecraft_data::item_id_u16("iron_helmet").unwrap(),
+                1,
+            ),
+            meta: Some(helmet_meta),
+            raw: None,
+            drop_chance: 0.085,
+        };
+        let mut boots_meta = ItemMeta::new();
+        boots_meta.display_color = Some(0x00FF00);
+        equipment.feet = EquippedItem {
+            stack: ItemStack::new_item(
+                crate::minecraft_data::item_id_u16("leather_boots").unwrap(),
+                1,
+            ),
+            meta: Some(boots_meta),
+            raw: None,
+            drop_chance: 0.085,
+        };
+        equipment.main_hand = EquippedItem {
+            stack: ItemStack::new_item(
+                crate::minecraft_data::item_id_u16("stick").unwrap(),
+                1,
+            ),
+            raw: None,
+            ..EquippedItem::default()
+        };
+        d.equipment = equipment_from_equipped(&equipment);
+        let helmet = d.equipment.helmet.expect("casque");
+        assert!(helmet.foil, "Protection II → reflet");
+        assert!(helmet.trim.is_some(), "trim porté par l'equipment");
+        let l = layers(&d);
+        assert!(
+            l.iter().any(|layer| layer
+                .texture_path
+                .contains("trims/models/armor/coast_gold.png")),
+            "couche de trim sur le casque : {l:?}"
+        );
+        let boots = d.equipment.boots.expect("bottes");
+        assert!(boots.color.is_some(), "teinte cuir");
+        // Maillages de reflet : casque + objets tenus foil, vides sans foil.
+        let glint = glint_mesh_with_layer(&d, 0);
+        assert!(!glint.vertices.is_empty() && !glint.indices.is_empty());
+        let items = glint_item_mesh(&d, 1);
+        assert!(items.vertices.is_empty(), "bâton non enchanté");
+        d.equipment.main_hand.foil = true;
+        let items = glint_item_mesh(&d, 1);
+        assert!(!items.vertices.is_empty());
     }
 
     fn bounds(v: &[EntityVertex], axis: usize) -> (f32, f32) {

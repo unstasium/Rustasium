@@ -14,10 +14,11 @@
 //     armures du même matériau) rendue en couche supplémentaire sur la même
 //     géométrie que la pièce (`ArmorTrimSpec::texture_path`). La texture est
 //     composée par `texture.rs` (`PalettedPermutations`) depuis le masque du
-//     motif et la palette `color_palettes`. Écart documenté : les armatures
-//     (armor stands) ne conservent pas `ItemMeta` par pièce dans leur état
-//     d'équipement, donc seules les entités et l'aperçu joueur affichent
-//     l'ornementation.
+//     motif et la palette `color_palettes`. Les armatures conservent aussi
+//     `ItemMeta` par pièce (`EquippedItem.meta`), propagée au rendu par
+//     `armor_stand::equipment_from_equipped` (trim, reflet, teinte cuir) ;
+//     leur reflet est dessiné par `armor_stand::glint_mesh_with_layer` /
+//     `glint_item_mesh` dans la passe glint.
 //
 // Les fonctions de ce module sont **pures** (pas de GPU) : elles produisent
 // des sommets monde et les clés de texture que l'app devra lier. L'interface

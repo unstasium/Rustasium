@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+### Gameplay/rendu : armor stands — `ItemMeta` conservée, ornementations et reflet
+- **`entity/armor_stand.rs`** : `swap_equipped_item` / `set_equipped_item`
+  échangent des `EquippedItem` complets au lieu de simples `ItemStack` :
+  `ItemMeta` (enchantements, `Trim`, teinte cuir, nom) et compound brut sont
+  conservés quand un joueur équipe ou retire une pièce (`swap_item` reste un
+  wrapper sans métadonnées pour compatibilité).
+- **`app/gameplay.rs`** : `try_interact_armor_stand` transmet la `ItemMeta` de
+  la main sélectionnée au stand et la restitue sur la main du joueur lors du
+  retrait (`Inventory::set_meta`), comme `ArmorStand.swapItem` Vanilla qui
+  déplace la pile avec son tag.
+- **`render/entity/armor_stand.rs`** : `equipment_from_equipped` propage la
+  métadonnée de chaque emplacement (`ArmorPiece::from_stack_with_meta` /
+  `HeldItem::from_stack_with_meta`), les pièces ornées émettent leur couche de
+  trim (`HumanoidArmorLayer.renderTrim`), et `glint_mesh_with_layer` /
+  `glint_item_mesh` produisent les maillages de reflet (armure échelle 0,16,
+  objets tenus échelle 8,0) ; `app/frame.rs` et `render/passes.rs` câblent
+  l'équipement complet et ajoutent les stands à la passe glint.
+- **`world/java_entity.rs`** : test d'aller-retour NBT Java incluant la
+  métadonnée (`Protection IV` + trim `coast`/`gold`) du casque d'un stand.
+- **Tests** : `swap_equipped_conserve_meta_et_raw`,
+  `equipement_meta_trim_et_reflet`,
+  `armor_stand_conserve_la_meta_des_pieces`, `armor_stand_nbt_round_trip`
+  (métadonnée) ; 27 tests `armor_stand` et 19 `render::entity::equipment`
+  verts.
+- **Écart restant** : un bouclier tenu par un armor stand est rendu comme un
+  quad plat d'atlas (pas de `ShieldModel` 3D) ; la métadonnée typée revient au
+  joueur mais le compound brut d'un item Java inconnu ne peut pas être porté
+  par l'inventaire moteur.
+
 ### Moteur rendu/particules : filtre dense des blocs animables (`animate_tick`)
 - **`render/particles_ambient.rs`** : nouvelle table dense
   `bloc → animateTick potentiel ?` (`MAY_ANIMATE_TABLE`, un octet par bloc)

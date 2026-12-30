@@ -6692,7 +6692,21 @@ mod tests {
             crate::minecraft_data::item_id_u16("iron_helmet").unwrap(),
             1,
         );
-        stand.set_item(EquipSlot::Head, helmet);
+        let mut helmet_meta = crate::minecraft_data::ItemMeta::new();
+        assert!(helmet_meta.add("protection", 4));
+        helmet_meta.trim = Some(crate::minecraft_data::ArmorTrim {
+            pattern: "minecraft:coast".into(),
+            material: "minecraft:gold".into(),
+        });
+        stand.set_equipped_item(
+            EquipSlot::Head,
+            crate::entity::mob::EquippedItem {
+                stack: helmet,
+                meta: Some(helmet_meta.clone()),
+                raw: None,
+                drop_chance: 0.085,
+            },
+        );
         stand.set_item(
             EquipSlot::MainHand,
             crate::inventory::ItemStack::new_item(
@@ -6744,6 +6758,7 @@ mod tests {
         assert_eq!(back.pose(PosePart::Head), Rotations::new(10.0, 20.0, 30.0));
         assert_eq!(back.pose(PosePart::Body), crate::entity::armor_stand::DEFAULT_BODY_POSE);
         assert_eq!(back.item(EquipSlot::Head).stack, helmet);
+        assert_eq!(back.item(EquipSlot::Head).meta.as_ref(), Some(&helmet_meta));
         assert!(back.has_item_in_slot(EquipSlot::MainHand));
         assert_eq!(back.custom_name.as_deref(), Some("Sentinelle"));
     }

@@ -14023,39 +14023,46 @@ impl App {
             }
             return false;
         }
+        let held_meta = self.inventory.held_meta().cloned();
+        let held_item = crate::entity::mob::EquippedItem {
+            stack: held,
+            meta: held_meta,
+            raw: None,
+            ..Default::default()
+        };
+        let hotbar = self.inventory.hotbar_selected;
         let stand = &mut self.worlds.armor_stands[index];
-        if held.is_empty() {
+        let slot = if held.is_empty() {
             let clicked = stand.clicked_slot(local_y);
-            let slot = if stand.is_disabled(clicked) {
+            if stand.is_disabled(clicked) {
                 EquipSlot::MainHand
             } else {
                 clicked
-            };
-            if stand.has_item_in_slot(slot) {
-                if let Some(new_held) = stand.swap_item(slot, held, self.game_mode.is_creative_like())
-                {
-                    self.inventory.slots[self.inventory.hotbar_selected] = new_held;
-                    return true;
-                }
             }
-            return false;
-        }
-        // Emplacement déduit de l'item (`Mob.getEquipmentSlotForItem`).
-        let slot = match crate::inventory::armor_slot_index_for(held) {
-            Some(0) => EquipSlot::Feet,
-            Some(1) => EquipSlot::Legs,
-            Some(2) => EquipSlot::Chest,
-            Some(3) => EquipSlot::Head,
-            _ => EquipSlot::MainHand,
+        } else {
+            // Emplacement déduit de l'item (`Mob.getEquipmentSlotForItem`).
+            let slot = match crate::inventory::armor_slot_index_for(held) {
+                Some(0) => EquipSlot::Feet,
+                Some(1) => EquipSlot::Legs,
+                Some(2) => EquipSlot::Chest,
+                Some(3) => EquipSlot::Head,
+                _ => EquipSlot::MainHand,
+            };
+            if stand.is_disabled(slot) || (slot.is_hand() && !stand.show_arms) {
+                return false;
+            }
+            slot
         };
-        if stand.is_disabled(slot) {
+        if held.is_empty() && !stand.has_item_in_slot(slot) {
             return false;
         }
-        if slot.is_hand() && !stand.show_arms {
-            return false;
-        }
-        if let Some(new_held) = stand.swap_item(slot, held, self.game_mode.is_creative_like()) {
-            self.inventory.slots[self.inventory.hotbar_selected] = new_held;
+        if let Some(new_item) =
+            stand.swap_equipped_item(slot, held_item, self.game_mode.is_creative_like())
+        {
+            self.inventory.slots[hotbar] = new_item.stack;
+            // La pile retirée du stand restitue son `ItemMeta` (ornementation,
+            // enchantements, nom…) sur la main du joueur.
+            self.inventory.set_meta(hotbar, new_item.meta);
             return true;
         }
         false
@@ -19740,6 +19747,46 @@ mod tests {
         assert!(app.attack_armor_stand_with_item());
         assert!(app.worlds.armor_stands.is_empty(), "stand détruit");
         assert!(app.items.len() > items_before, "item armor_stand droppé");
+    }
+
+    /// Équipement d'un armor stand via le clic : la `ItemMeta` (ornementation
+    /// `Trim`, enchantements) est conservée sur le stand puis restituée sur la
+    /// main du joueur quand on le retire.
+    #[test]
+    fn armor_stand_conserve_la_meta_des_pieces() {
+        data();
+        use crate::entity::armor_stand::{ArmorStand, EquipSlot};
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 91.0, -1.5)));
+        {
+            let p = app.player.as_mut().unwrap();
+            p.camera.yaw = 90.0; // +Z
+            p.camera.pitch = 0.0;
+        }
+        app.worlds
+            .armor_stands
+            .push(ArmorStand::new(Vector3::new(0.5, 91.0, 0.5), 0.0, None));
+        let helmet = hold_item(&mut app, "iron_helmet", 1);
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        assert!(meta.add("protection", 3));
+        meta.trim = Some(crate::minecraft_data::ArmorTrim {
+            pattern: "minecraft:coast".into(),
+            material: "minecraft:gold".into(),
+        });
+        let slot = app.inventory.selected_slot();
+        app.inventory.set_meta(slot, Some(meta.clone()));
+        assert!(app.try_interact_armor_stand(0.0, 99.0), "casque équipé");
+        let stored = app.worlds.armor_stands[0].item(EquipSlot::Head);
+        assert_eq!(stored.stack.id, helmet);
+        assert_eq!(stored.meta.as_ref(), Some(&meta));
+        assert!(app.inventory.selected_stack().is_empty());
+
+        // Main vide : le casque revient avec sa métadonnée.
+        assert!(app.try_interact_armor_stand(0.0, 99.0), "casque retiré");
+        assert_eq!(app.inventory.selected_stack().id, helmet);
+        assert_eq!(app.inventory.held_meta(), Some(&meta));
+        assert!(!app.worlds.armor_stands[0].has_item_in_slot(EquipSlot::Head));
     }
 
     /// `NameTagItem.interactLivingEntity` sur un porte-armure : applique le

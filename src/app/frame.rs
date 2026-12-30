@@ -324,16 +324,7 @@ fn build_armor_stand_render_data(
             } else {
                 0.0
             };
-            let armor = [
-                stand.equipment.feet.stack,
-                stand.equipment.legs.stack,
-                stand.equipment.chest.stack,
-                stand.equipment.head.stack,
-            ];
-            let hands = [
-                stand.equipment.main_hand.stack,
-                stand.equipment.off_hand.stack,
-            ];
+            let equipment = rd::equipment_from_equipped(&stand.equipment);
             let position = crate::render::models::lerp_render_position(
                 [
                     stand.prev_position.x,
@@ -359,7 +350,7 @@ fn build_armor_stand_render_data(
                 invisible: stand.invisible,
                 marker: stand.marker,
                 poses: stand.poses,
-                equipment: rd::equipment_from_stacks(armor, hands),
+                equipment,
                 light: Some(light),
             }
         })
