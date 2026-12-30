@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Items : lore (`display.Lore`) et fonctions `/item modify` étendues
+- **`minecraft_data/item_meta.rs`** : champ `lore` (`display.Lore`, liste de
+  composants JSON lus en texte brut, écrits en `{"text":…}`), inclus dans
+  `is_empty`, la fusion d'enclume (`combine`) et la préservation NBT ; test
+  `lore_nbt_aller_retour_et_fusion`.
+- **`ui/tooltip.rs`** : lignes de lore affichées en `DARK_PURPLE`
+  (`ItemStack.LORE_STYLE`) après les enchantements et avant `Unbreakable`,
+  comme Vanilla ; test
+  `lore_affiche_en_violet_apres_enchantements_avant_incassable`.
+- **`command/commands.rs`** : `apply_item_modifier_json` supporte désormais
+  `set_lore` (`lore`, `replace`), `set_damage` (`damage`, `add`),
+  `set_enchantments` (`enchantments`, `add`, livre → `enchanted_book`),
+  `enchant_randomly` (liste blanche ou enchantements applicables, livre →
+  `enchanted_book`), `enchant_with_levels` (`levels`, `treasure`, réutilise
+  `loot::enchant_item_with_levels`), `set_potion` (`id`) et `set_nbt`
+  (fusion récursive SNBT des champs connus d'`ItemMeta`) en plus de
+  `set_count`/`set_name`. Écarts documentés en tête : `conditions` non
+  évaluées (no-op), clés NBT non modélisées par `ItemMeta` perdues pour
+  `set_nbt`, styles fins des composants non conservés. Test
+  `item_modifiers_lore_degats_enchantements_potion_nbt`.
+- **`container/grindstone.rs`** : la meule conserve le lore en retirant les
+  enchantements (hors malédictions), comme `GrindstoneMenu`.
+- **Tests** : suite complète `minecraft_rs` 5407 passés, 0 échec, 123 ignorés.
+
+## [Unreleased]
+
 ### Moteur LOD : falaises Ouest corrigées, eau sous le niveau de la mer, file/robustesse/perf
 - **`world/lod.rs`** : ordre des sommets de la face **Ouest** inversé (normale
   -X sortante ; toutes les falaises et jupes Ouest étaient éliminées par le

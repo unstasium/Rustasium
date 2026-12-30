@@ -16,9 +16,12 @@
 //     durabilité, identifiant `minecraft:<nom>` puis nombre de tags NBT.
 //
 // Écarts assumés (données absentes du modèle Rust, documentés) :
-//   · `ItemMeta` ne porte ni `CanDestroy`/`CanPlaceOn`, ni lore, ni couleur de
+//   · `ItemMeta` ne porte ni `CanDestroy`/`CanPlaceOn`, ni couleur de
 //     cuir, ni modificateurs d'attribut : ces lignes sont omises (aucune valeur
-//     inventée). `HideFlags` est porté et masque bien les sections
+//     inventée). Le lore (`display.Lore`) est porté en texte brut (styles des
+//     composants résolus à la lecture) et rendu en violet foncé ; l'italique
+//     de `LORE_STYLE` n'est pas rendu par la police bitmap. `HideFlags` est
+//     porté et masque bien les sections
 //     `ADDITIONAL` (motifs de bannière), `ENCHANTMENTS` et `UNBREAKABLE`, comme
 //     `ItemStack.addDetailsToTooltip` ;
 //   · le compte de tags NBT couvre les tags connus d'`ItemMeta` (le modèle ne
@@ -90,6 +93,8 @@ pub mod color {
     pub const LIGHT_PURPLE: [f32; 4] = srgb(0xFF55FF);
     /// `ChatFormatting.DARK_GRAY` (identifiant et compte NBT avancés).
     pub const DARK_GRAY: [f32; 4] = srgb(0x555555);
+    /// `ChatFormatting.DARK_PURPLE` (`ItemStack.LORE_STYLE`).
+    pub const DARK_PURPLE: [f32; 4] = srgb(0xAA00AA);
 }
 
 /// `Options.advancedItemTooltips` (bascule `F3+H`). Le réglage vit dans
@@ -425,6 +430,12 @@ pub fn item_lines_with(
         for ench in &meta.enchantments {
             lines.push(enchantment_line(&ench.id, ench.level));
         }
+    }
+
+    // `display.Lore` : `ItemStack.getTooltipLines` ajoute chaque ligne après
+    // les enchantements, avec `LORE_STYLE` (violet foncé, italique).
+    for line in &meta.lore {
+        lines.push(TooltipLine::new(line.clone(), color::DARK_PURPLE));
     }
 
     if meta.unbreakable && tooltip_part_visible(meta.hide_flags, HIDE_UNBREAKABLE) {
@@ -966,5 +977,25 @@ mod tests {
             plain[0].text,
             crate::ui::container::stack_display_name(compass)
         );
+    }
+
+    #[test]
+    fn lore_affiche_en_violet_apres_enchantements_avant_incassable() {
+        init();
+        let sword = item("diamond_sword");
+        let meta = ItemMeta {
+            enchantments: vec![crate::minecraft_data::EnchantmentInstance::new("sharpness", 2)],
+            lore: vec!["Ligne 1".to_string(), "Ligne 2".to_string()],
+            unbreakable: true,
+            ..ItemMeta::default()
+        };
+        let lines = item_lines_with(sword, Some(&meta), false);
+        let pos_sharp = lines.iter().position(|l| l.text == "Sharpness II").unwrap();
+        let pos_l1 = lines.iter().position(|l| l.text == "Ligne 1").unwrap();
+        let pos_l2 = lines.iter().position(|l| l.text == "Ligne 2").unwrap();
+        let pos_unbreak = lines.iter().position(|l| l.text == "Unbreakable").unwrap();
+        assert!(pos_sharp < pos_l1 && pos_l1 < pos_l2 && pos_l2 < pos_unbreak);
+        assert_eq!(lines[pos_l1].color, color::DARK_PURPLE);
+        assert_eq!(lines[pos_l2].color, color::DARK_PURPLE);
     }
 }

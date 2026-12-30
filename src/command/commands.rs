@@ -253,9 +253,17 @@
 // exige un coffre équin équipé. Équipement des mobs (mains/armure), selle,
 // armure et coffre de cheval, inventaire Ender (table `App::ender_chests`).
 // Les modificateurs d'item viennent de `data/<ns>/item_modifiers/**` ; fonctions
-// portées : `set_count` (`count` nombre/constante/uniforme, `add`) et
-// `set_name`. Écarts : `conditions` d'un modificateur non évaluées (no-op),
-// autres fonctions en erreur explicite ; `meta` d'item préservée pour joueur/
+// portées : `set_count` (`count` nombre/constante/uniforme, `add`),
+// `set_name`, `set_lore` (`lore`, `replace`), `set_damage` (`damage`, `add`),
+// `set_enchantments` (`enchantments`, `add`), `enchant_randomly` (liste
+// blanche optionnelle), `enchant_with_levels` (`levels`, `treasure`),
+// `set_potion` (`id`) et `set_nbt` (fusion des champs connus d'`ItemMeta` via
+// SNBT). Écarts : `conditions` d'un modificateur non évaluées (no-op),
+// autres fonctions en erreur explicite (`copy_*`, `set_contents`…) ; un
+// `set_nbt` dont les clés ne sont pas modélisées par `ItemMeta` perd ces
+// clés (pas de compound brut dans le modèle) ; le lore et le nom conservent
+// le texte résolu des composants sans styles fins (italique/couleur de
+// composant) ; `meta` d'item préservée pour joueur/
 // Ender/mob/block entity, non portée pour selle/armure/stockage de cheval ;
 // un bloc conteneur sans block entity au registre (ex. `/setblock … chest`
 // sans NBT) reçoit un état par défaut à la première utilisation par `/item`.
@@ -14887,6 +14895,25 @@ fn number_provider_float(app: &mut App, value: &serde_json::Value) -> Result<f32
     }
 }
 
+/// Fusion récursive de compounds NBT (`CompoundTag.merge`, utilisé par
+/// `SetNbtFunction`) : les clés absentes sont ajoutées, les compounds
+/// fusionnent récursivement, les autres valeurs sont remplacées.
+fn merge_nbt_compound(dst: &mut NbtTag, src: &NbtTag) {
+    if let NbtTag::Compound(dst_entries) = dst {
+        if let NbtTag::Compound(src_entries) = src {
+            for (key, value) in src_entries {
+                if let Some(pos) = dst_entries.iter().position(|(k, _)| k == key) {
+                    merge_nbt_compound(&mut dst_entries[pos].1, value);
+                } else {
+                    dst_entries.push((key.clone(), value.clone()));
+                }
+            }
+            return;
+        }
+    }
+    *dst = src.clone();
+}
+
 fn apply_item_modifier_json(
     app: &mut App,
     modifier: &serde_json::Value,
@@ -14941,6 +14968,201 @@ fn apply_item_modifier_json(
                             value.meta = Some(meta);
                         }
                     }
+                }
+                "set_lore" => {
+                    let replace = obj
+                        .get("replace")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let lines: Vec<String> = obj
+                        .get("lore")
+                        .and_then(Value::as_array)
+                        .map(|list| {
+                            list.iter()
+                                .map(|line| {
+                                    components::to_plain_text(&components::from_json(line))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if replace || !lines.is_empty() {
+                        let mut meta = value.meta.clone().unwrap_or_default();
+                        if replace {
+                            meta.lore.clear();
+                        }
+                        meta.lore.extend(lines);
+                        value.meta = if meta.is_empty() { None } else { Some(meta) };
+                    }
+                }
+                "set_damage" => {
+                    if value.stack.is_damageable() {
+                        let max = value.stack.max_damage();
+                        if max > 0 {
+                            let damage = number_provider_float(
+                                app,
+                                obj.get("damage")
+                                    .ok_or_else(|| simple("Missing set_damage damage"))?,
+                            )?;
+                            let add = obj
+                                .get("add")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let base = if add {
+                                1.0 - value.stack.damage as f32 / max as f32
+                            } else {
+                                0.0
+                            };
+                            let lost = 1.0 - (damage + base).clamp(0.0, 1.0);
+                            let new_damage = (lost * max as f32).floor().max(0.0) as u16;
+                            value.stack.damage = new_damage;
+                            let mut meta = value.meta.clone().unwrap_or_default();
+                            meta.damage = new_damage as i32;
+                            value.meta = if meta.is_empty() { None } else { Some(meta) };
+                        }
+                    }
+                }
+                "set_enchantments" => {
+                    let map = obj
+                        .get("enchantments")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    let add = obj
+                        .get("add")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let is_book = command_stack_name(value.stack).as_deref() == Some("book");
+                    if is_book {
+                        if let Some(id) = crate::minecraft_data::item_id_by_name("enchanted_book") {
+                            value.stack.id = id as u16;
+                            value.stack.item = true;
+                        }
+                    }
+                    let mut meta = value.meta.clone().unwrap_or_default();
+                    for (raw_id, level_value) in map {
+                        let level = number_provider_float(app, &level_value)?.round() as i32;
+                        let short = raw_id.strip_prefix("minecraft:").unwrap_or(&raw_id);
+                        let current = meta.level(short);
+                        let new_level = if add {
+                            (current + level).max(0)
+                        } else {
+                            level.max(0)
+                        };
+                        if new_level == 0 {
+                            meta.remove(short);
+                        } else if let Some(slot) = meta
+                            .enchantments
+                            .iter_mut()
+                            .find(|e| e.id.strip_prefix("minecraft:").unwrap_or(&e.id) == short)
+                        {
+                            slot.level = new_level;
+                        } else {
+                            meta.enchantments.push(
+                                crate::minecraft_data::EnchantmentInstance::new(short, new_level),
+                            );
+                        }
+                    }
+                    value.meta = if meta.is_empty() { None } else { Some(meta) };
+                }
+                "enchant_randomly" => {
+                    use crate::minecraft_data::{all_enchantments, can_enchant, enchantment};
+                    let original_name = command_stack_name(value.stack).unwrap_or_default();
+                    let is_book = original_name == "book";
+                    let whitelist: Vec<&str> = obj
+                        .get("enchantments")
+                        .and_then(Value::as_array)
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(Value::as_str)
+                                .map(|s| s.strip_prefix("minecraft:").unwrap_or(s))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let candidates: Vec<(&str, i32)> = if whitelist.is_empty() {
+                        all_enchantments()
+                            .iter()
+                            .filter(|e| {
+                                e.discoverable
+                                    && (is_book || can_enchant(&original_name, &e.name))
+                            })
+                            .map(|e| (e.name.as_str(), e.max_level))
+                            .collect()
+                    } else {
+                        whitelist
+                            .into_iter()
+                            .filter_map(enchantment)
+                            .map(|e| (e.name.as_str(), e.max_level))
+                            .collect()
+                    };
+                    if !candidates.is_empty() {
+                        let idx = crate::entity::rand_int(&mut app.rng, candidates.len() as u32)
+                            as usize;
+                        let (name, max_level) = candidates[idx.min(candidates.len() - 1)];
+                        let level = 1 + crate::entity::rand_int(
+                            &mut app.rng,
+                            max_level.max(1) as u32,
+                        ) as i32;
+                        if is_book {
+                            if let Some(id) =
+                                crate::minecraft_data::item_id_by_name("enchanted_book")
+                            {
+                                value.stack.id = id as u16;
+                                value.stack.item = true;
+                            }
+                        }
+                        let mut meta = value.meta.clone().unwrap_or_default();
+                        if let Some(slot) = meta
+                            .enchantments
+                            .iter_mut()
+                            .find(|e| e.id.strip_prefix("minecraft:").unwrap_or(&e.id) == name)
+                        {
+                            slot.level = level;
+                        } else {
+                            meta.enchantments
+                                .push(crate::minecraft_data::EnchantmentInstance::new(name, level));
+                        }
+                        value.meta = Some(meta);
+                    }
+                }
+                "enchant_with_levels" => {
+                    let levels = number_provider_float(
+                        app,
+                        obj.get("levels")
+                            .ok_or_else(|| simple("Missing enchant_with_levels levels"))?,
+                    )?
+                    .round() as i32;
+                    let treasure = obj
+                        .get("treasure")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    crate::minecraft_data::loot::enchant_item_with_levels(
+                        &mut value.stack,
+                        &mut value.meta,
+                        levels,
+                        treasure,
+                        &mut app.rng,
+                    );
+                }
+                "set_potion" => {
+                    let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+                    let short = id.strip_prefix("minecraft:").unwrap_or(id);
+                    if !short.is_empty() {
+                        let mut meta = value.meta.clone().unwrap_or_default();
+                        meta.potion = Some(short.to_string());
+                        value.meta = Some(meta);
+                    }
+                }
+                "set_nbt" => {
+                    let raw = obj.get("nbt").and_then(Value::as_str).unwrap_or("");
+                    let source = parse_snbt(raw)?;
+                    if !matches!(source, NbtTag::Compound(_)) {
+                        return Err(simple("set_nbt requires a compound tag"));
+                    }
+                    let mut base = value.meta.clone().unwrap_or_default().to_nbt();
+                    merge_nbt_compound(&mut base, &source);
+                    let meta = crate::minecraft_data::ItemMeta::from_nbt(&base);
+                    value.stack.damage = meta.damage.clamp(0, u16::MAX as i32) as u16;
+                    value.meta = if meta.is_empty() { None } else { Some(meta) };
                 }
                 other => {
                     return Err(simple(format!(
@@ -23765,5 +23987,118 @@ mod attribute_command_tests {
         assert_eq!(text(&lines), "-> [blue] <Player> bonjour l'equipe");
         let lines = run_command(&mut app, "/tm salut");
         assert_eq!(text(&lines), "-> [blue] <Player> salut");
+    }
+
+    /// Modificateurs d'item étendus : `set_lore`, `set_damage`,
+    /// `set_enchantments`, `enchant_randomly`, `enchant_with_levels`,
+    /// `set_potion` et `set_nbt`.
+    #[test]
+    fn item_modifiers_lore_degats_enchantements_potion_nbt() {
+        let mut app = test_app();
+        {
+            let mut world = app.world.lock().unwrap();
+            world.data_packs.item_modifiers.insert(
+                "test:lore".to_string(),
+                serde_json::json!({
+                    "function": "minecraft:set_lore",
+                    "lore": [{"text": "Ligne A"}, {"text": "Ligne B"}]
+                }),
+            );
+            world.data_packs.item_modifiers.insert(
+                "test:lore_add".to_string(),
+                serde_json::json!({
+                    "function": "minecraft:set_lore",
+                    "replace": false,
+                    "lore": [{"text": "Ligne C"}]
+                }),
+            );
+            world.data_packs.item_modifiers.insert(
+                "test:damage".to_string(),
+                serde_json::json!({"function": "minecraft:set_damage", "damage": 0.25}),
+            );
+            world.data_packs.item_modifiers.insert(
+                "test:ench".to_string(),
+                serde_json::json!({
+                    "function": "minecraft:set_enchantments",
+                    "enchantments": {"minecraft:sharpness": 3}
+                }),
+            );
+            world.data_packs.item_modifiers.insert(
+                "test:random".to_string(),
+                serde_json::json!({
+                    "function": "minecraft:enchant_randomly",
+                    "enchantments": ["minecraft:mending"]
+                }),
+            );
+            world.data_packs.item_modifiers.insert(
+                "test:levels".to_string(),
+                serde_json::json!({
+                    "function": "minecraft:enchant_with_levels",
+                    "levels": 30
+                }),
+            );
+            world.data_packs.item_modifiers.insert(
+                "test:potion".to_string(),
+                serde_json::json!({
+                    "function": "minecraft:set_potion",
+                    "id": "minecraft:swiftness"
+                }),
+            );
+            world.data_packs.item_modifiers.insert(
+                "test:nbt".to_string(),
+                serde_json::json!({
+                    "function": "minecraft:set_nbt",
+                    "nbt": "{display:{Name:'{\"text\":\"Arme NBT\"}'},Unbreakable:1b}"
+                }),
+            );
+        }
+        run_command(
+            &mut app,
+            "/item replace entity @s weapon.mainhand with diamond_sword",
+        );
+        run_command(&mut app, "/item modify entity @s weapon.mainhand test:lore");
+        run_command(&mut app, "/item modify entity @s weapon.mainhand test:lore_add");
+        let slot = app.inventory.selected_slot();
+        let meta = app.inventory.meta(slot).cloned().expect("métadonnées de lore");
+        assert_eq!(meta.lore, vec!["Ligne A", "Ligne B", "Ligne C"]);
+
+        run_command(&mut app, "/item modify entity @s weapon.mainhand test:damage");
+        let max = app.inventory.slots[slot].max_damage() as f32;
+        let damage = app.inventory.slots[slot].damage;
+        assert_eq!(damage, (0.75 * max).floor() as u16);
+        assert_eq!(app.inventory.meta(slot).unwrap().damage, damage as i32);
+
+        run_command(&mut app, "/item modify entity @s weapon.mainhand test:ench");
+        run_command(&mut app, "/item modify entity @s weapon.mainhand test:random");
+        let meta = app.inventory.meta(slot).unwrap();
+        assert_eq!(meta.level("sharpness"), 3);
+        assert_eq!(meta.level("mending"), 1);
+
+        // `set_nbt` fusionne les champs connus (nom + incassable) sans perdre
+        // les enchantements déjà présents.
+        run_command(&mut app, "/item modify entity @s weapon.mainhand test:nbt");
+        let meta = app.inventory.meta(slot).unwrap();
+        assert_eq!(meta.custom_name.as_deref(), Some("Arme NBT"));
+        assert!(meta.unbreakable);
+        assert_eq!(meta.level("sharpness"), 3);
+
+        // Livre : `set_enchantments` transforme `book` en `enchanted_book`.
+        run_command(&mut app, "/item replace entity @s hotbar.1 with book");
+        run_command(&mut app, "/item modify entity @s hotbar.1 test:ench");
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(app.inventory.slots[1].id as u32),
+            Some("enchanted_book")
+        );
+        assert_eq!(app.inventory.meta(1).unwrap().level("sharpness"), 3);
+
+        // `enchant_with_levels` sur un livre enchanté ajoute au moins un
+        // enchantement ; `set_potion` pose l'identifiant court.
+        run_command(&mut app, "/item replace entity @s hotbar.1 with potion");
+        run_command(&mut app, "/item modify entity @s hotbar.1 test:potion");
+        assert_eq!(app.inventory.meta(1).unwrap().potion.as_deref(), Some("swiftness"));
+        run_command(&mut app, "/item replace entity @s hotbar.2 with diamond_chestplate");
+        run_command(&mut app, "/item modify entity @s hotbar.2 test:levels");
+        assert!(!app.inventory.meta(2).unwrap().enchantments.is_empty());
+        crate::world::block_entity::clear_registry();
     }
 }

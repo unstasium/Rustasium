@@ -247,6 +247,7 @@ fn remove_non_curses(
     let mut meta = ItemMeta {
         enchantments: curses,
         custom_name: base_meta.custom_name.clone(),
+        lore: base_meta.lore.clone(),
         display_color: base_meta.display_color,
         damage: damage as i32,
         repair_cost: 0,

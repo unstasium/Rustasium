@@ -5,7 +5,7 @@
 // au rendu. Il fournit le modèle et les conversions NBT 1.20.1, afin qu'un futur
 // `ItemStack` puisse porter un `ItemMeta` et rendre persistants :
 //   - les enchantements (silk touch, fortune, table, enclume) ;
-//   - les noms personnalisés ;
+//   - les noms personnalisés et le lore (`display.Lore`) ;
 //   - les dégâts et le coût de réparation (pénalité de travail antérieur) ;
 //   - les armures trimmées (`Trim`) ;
 //   - l'incassable (`Unbreakable`) ;
@@ -675,6 +675,10 @@ impl BucketTag {
 pub struct ItemMeta {
     pub enchantments: Vec<EnchantmentInstance>,
     pub custom_name: Option<String>,
+    /// `display.Lore` (`ItemStack.TAG_LORE`) : lignes de lore en texte brut
+    /// (styles/couleurs des composants JSON résolus en texte à la lecture,
+    /// comme `custom_name`). Affichées en violet foncé dans l'infobulle.
+    pub lore: Vec<String>,
     /// `display.color` (`DyeableLeatherItem.TAG_COLOR`) d'une armure en cuir.
     /// `None` = pas de teinte explicite ; `DyeableLeatherItem.getColor`
     /// retombe alors sur `DEFAULT_LEATHER_COLOR` (10511680 = 0xA06540).
@@ -825,6 +829,7 @@ impl ItemMeta {
     pub fn is_empty(&self) -> bool {
         self.enchantments.is_empty()
             && self.custom_name.is_none()
+            && self.lore.is_empty()
             && self.display_color.is_none()
             && self.damage == 0
             && self.repair_cost == 0
@@ -1119,6 +1124,9 @@ impl ItemMeta {
         if other.custom_name.is_some() {
             out.custom_name = other.custom_name.clone();
         }
+        if !other.lore.is_empty() {
+            out.lore = other.lore.clone();
+        }
         if other.display_color.is_some() {
             out.display_color = other.display_color;
         }
@@ -1220,6 +1228,22 @@ impl ItemMeta {
             None => {
                 display.remove("Name");
             }
+        }
+        if self.lore.is_empty() {
+            display.remove("Lore");
+        } else {
+            let items = self
+                .lore
+                .iter()
+                .map(|line| Tag::String(name_json(line)))
+                .collect();
+            display.set(
+                "Lore",
+                Tag::List {
+                    elem_type: 8,
+                    items,
+                },
+            );
         }
         match self.display_color {
             Some(color) => display.set("color", Tag::Int(color)),
@@ -1988,6 +2012,17 @@ impl ItemMeta {
                     .and_then(|n| n.as_str())
                     .map(parse_name)
             });
+
+        // `ItemStack.TAG_LORE` : `display.Lore` liste de composants JSON.
+        if let Some(Tag::List { items, .. }) =
+            tag.get("display").and_then(|d| d.get("Lore"))
+        {
+            for item in items {
+                if let Some(raw) = item.as_str() {
+                    meta.lore.push(parse_name(raw));
+                }
+            }
+        }
 
         // `DyeableLeatherItem.getColor` : `display.color` (entier).
         meta.display_color = tag
@@ -3144,13 +3179,7 @@ mod tests {
         base.set("CustomModelData", Tag::Int(1234));
         let mut display = Tag::Compound(Vec::new());
         display.set("Name", Tag::String("{\"text\":\"Ancien\"}".to_string()));
-        display.set(
-            "Lore",
-            Tag::List {
-                elem_type: 8,
-                items: vec![Tag::String("{\"text\":\"ligne\"}".to_string())],
-            },
-        );
+        display.set("custom_display_field", Tag::Int(99));
         base.set("display", display);
         let mut trim = Tag::Compound(Vec::new());
         trim.set("pattern", Tag::String("minecraft:coast".to_string()));
@@ -3170,13 +3199,16 @@ mod tests {
 
         assert_eq!(out.get("Foo"), Some(&Tag::Int(7)));
         assert_eq!(out.get("CustomModelData"), Some(&Tag::Int(1234)));
-        // Le nom est remplacé, le lore inconnu est conservé.
+        // Le nom est remplacé, les sous-champs inconnus de display restent.
         assert!(out
             .get("display")
             .and_then(|d| d.get("Name"))
             .and_then(|n| n.as_str())
             .is_some_and(|n| n.contains("Nouveau")));
-        assert!(out.get("display").and_then(|d| d.get("Lore")).is_some());
+        assert_eq!(
+            out.get("display").and_then(|d| d.get("custom_display_field")).and_then(tag_i32),
+            Some(99)
+        );
         // Sous-champ inconnu de Trim conservé.
         assert_eq!(
             out.get("Trim").and_then(|t| t.get("custom_trim_field")),
@@ -4249,4 +4281,52 @@ mod tests {
             .is_none_or(|bet| bet.iter().all(|(k, _)| k != "Book")));
     }
 
+
+    /// Lore (`display.Lore`) : lecture des composants JSON, écriture en
+    /// liste de chaînes JSON, fusion en enclume et comptage de métadonnées.
+    #[test]
+    fn lore_nbt_aller_retour_et_fusion() {
+        let mut nbt = Tag::Compound(Vec::new());
+        let mut display = Tag::Compound(Vec::new());
+        display.set(
+            "Lore",
+            Tag::List {
+                elem_type: 8,
+                items: vec![
+                    Tag::String("{\"text\":\"Ligne une\"}".to_string()),
+                    Tag::String("\"Ligne deux\"".to_string()),
+                ],
+            },
+        );
+        nbt.set("display", display);
+        let meta = ItemMeta::from_nbt(&nbt);
+        assert_eq!(meta.lore, vec!["Ligne une".to_string(), "Ligne deux".to_string()]);
+        assert!(!meta.is_empty());
+
+        let written = meta.to_nbt();
+        let lore = written
+            .get("display")
+            .and_then(|d| d.get("Lore"))
+            .and_then(|l| match l {
+                Tag::List { items, .. } => Some(items),
+                _ => None,
+            })
+            .expect("Lore écrit");
+        assert_eq!(lore.len(), 2);
+        assert!(lore[0].as_str().is_some_and(|s| s.contains("Ligne une")));
+        let round = ItemMeta::from_nbt(&written);
+        assert_eq!(round, meta);
+
+        // Fusion « enclume » : le lore de l'apport remplace s'il est non vide.
+        let base = ItemMeta {
+            lore: vec!["ancien".to_string()],
+            ..ItemMeta::default()
+        };
+        let other = ItemMeta {
+            lore: vec!["nouveau".to_string()],
+            ..ItemMeta::default()
+        };
+        assert_eq!(base.combine(&other).lore, vec!["nouveau".to_string()]);
+        assert_eq!(base.combine(&ItemMeta::default()).lore, vec!["ancien".to_string()]);
+    }
 }
