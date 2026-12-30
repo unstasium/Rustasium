@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Moteur worldgen : tags de blocs sans verrou ni allocation, table dense `remplaçable`
+- **`world/gen/tags.rs`** : `is_in_tag` (appelé par les prédicats de placement,
+  la survie des blocs, les arbres, les carvers, les features et les structures)
+  verrouillait un `Mutex<HashMap>`, clonait le `Vec<u16>` du tag puis le
+  parcourait linéairement à **chaque** appel. Les 41 tags connus sont désormais
+  résolus une seule fois après chargement du registre dans une table immuable
+  `(nom court → index)` + **bitset par bloc** (`TagTables`), lus sans verrou,
+  sans allocation et testés en O(1). `tag_blocks` garde son ordre et sa
+  sémantique (copie de la liste mémoïsée). Un échec de construction avant
+  installation complète des données n'est pas mémoïsé (même garde que l'ancien
+  cache).
+- **`world/gen/tags.rs`** : `is_replaceable` refaisait `block_name` + une
+  longue chaîne de comparaisons par position candidate ; une table dense
+  `bloc → bool` (construction unique, repli par nom hors registre) remplace ce
+  calcul.
+- **Tests** : `tous_les_tags_connus_sont_listes`,
+  `table_tags_egale_resolution_directe` (égalité stricte avec la résolution
+  directe par noms sur **tous** les blocs et les 41 tags, formes `minecraft:` et
+  `#minecraft:` comprises) et `table_remplacable_egale_calcul_par_nom` (tous les
+  blocs) ; 7 tests `world::gen::tags`, 29 tests `world::gen::tests_features` et
+  les tests `block_predicate` restent verts.
+- **Mesure reproductible** (`bench_is_in_tag_et_remplacable`, 2 000 000 appels,
+  meilleur de 5 passes) : `is_in_tag` 59,654 ms → 48,184 ms (**gain ×1,2**
+  mono-thread, sans verrou global ni allocation) ; `is_replaceable`
+  8,157 ms → 3,293 ms (**gain ×2,5**).
+
 ### Moteur fluides : table dense `état → level` (gain ×2,61)
 - **`world/fluid/mod.rs`** : `state_level` (appelé pour chaque voxel fluide par
   la simulation d'écoulement, le mesher, la physique et les entités) relisait

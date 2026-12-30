@@ -664,55 +664,172 @@ pub fn block_id(name: &str) -> u16 {
     crate::minecraft_data::id_by_name(short).unwrap_or(0)
 }
 
-/// Blocs d'un tag (cache par nom) ; vide si le tag est inconnu.
+/// Forme courte d'un nom de tag (`#minecraft:dirt` → `dirt`), identique à
+/// [`tag_names`].
+fn short_tag(tag: &str) -> &str {
+    tag.trim_start_matches('#')
+        .strip_prefix("minecraft:")
+        .unwrap_or_else(|| tag.trim_start_matches('#'))
+}
+
+/// Tous les tags connus de [`tag_names`] (nom court). Sert à construire la
+/// table immuable des tags une seule fois après chargement des données ; un
+/// test vérifie que chaque entrée est reconnue par `tag_names`.
+const ALL_TAGS: &[&str] = &[
+    "dirt",
+    "sand",
+    "mushroom_grow_block",
+    "enchantment_power_provider",
+    "sniffer_egg_hatch_boost",
+    "terracotta",
+    "base_stone_overworld",
+    "base_stone_nether",
+    "nylium",
+    "wart_blocks",
+    "soul_fire_base_blocks",
+    "beacon_base_blocks",
+    "wither_immune",
+    "nether_carver_replaceables",
+    "stone_ore_replaceables",
+    "deepslate_ore_replaceables",
+    "iron_ores",
+    "copper_ores",
+    "overworld_carver_replaceables",
+    "replaceable_by_trees",
+    "logs",
+    "leaves",
+    "bamboo_plantable_on",
+    "flowers",
+    "saplings",
+    "azalea_grows_on",
+    "moss_replaceable",
+    "lush_ground_replaceable",
+    "azalea_root_replaceable",
+    "features_cannot_replace",
+    "geode_invalid_blocks",
+    "coral_blocks",
+    "coral_plants",
+    "corals",
+    "wall_corals",
+    "dripstone_replaceable_blocks",
+    "sculk_replaceable",
+    "sculk_replaceable_world_gen",
+    "mangrove_roots_can_grow_through",
+    "mangrove_logs_can_grow_through",
+    "substrate_overworld",
+];
+
+type TagKeyMap = HashMap<&'static str, usize, std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>>;
+
+/// Table immuable des tags résolus en IDs Prismarine : listes ordonnées (pour
+/// l'API `Vec<u16>` existante) et **bitsets** par bloc pour `is_in_tag`, sans
+/// verrou ni allocation sur le chemin chaud.
+///
+/// Avant cette table, chaque `is_in_tag` (appelé par les prédicats de
+/// placement, la survie des blocs, les arbres, les carvers et les features)
+/// verrouillait un `Mutex<HashMap>`, clonait le `Vec<u16>` du tag puis le
+/// parcourait linéairement. Ici la table est construite une fois, lue sans
+/// verrou et testée en O(1) par bit.
+struct TagTables {
+    index: TagKeyMap,
+    lists: Vec<Vec<u16>>,
+    bits: Vec<Vec<u64>>,
+}
+
+impl TagTables {
+    fn build() -> Option<Self> {
+        let count = crate::minecraft_data::block_count();
+        if count == 0 {
+            return None;
+        }
+        let words = count.div_ceil(64).max(1);
+        let mut index = TagKeyMap::default();
+        let mut lists = Vec::with_capacity(ALL_TAGS.len());
+        let mut bits = Vec::with_capacity(ALL_TAGS.len());
+        for (i, &tag) in ALL_TAGS.iter().enumerate() {
+            let names = tag_names(tag)?;
+            let mut list = Vec::new();
+            let mut words_bits = vec![0u64; words];
+            for n in names {
+                let id = block_id(n);
+                if id != 0 {
+                    list.push(id);
+                    let w = id as usize / 64;
+                    if let Some(word) = words_bits.get_mut(w) {
+                        *word |= 1u64 << (id % 64);
+                    }
+                }
+            }
+            // Registre de blocs en cours d'installation : un tag connu qui ne
+            // résout rien ne doit pas figer une table vide (même garde que
+            // l'ancien cache). On abandonne la construction pour réessayer.
+            if list.is_empty() && !names.is_empty() {
+                return None;
+            }
+            index.insert(tag, i);
+            lists.push(list);
+            bits.push(words_bits);
+        }
+        Some(Self { index, lists, bits })
+    }
+
+    fn tag_index(&self, tag: &str) -> Option<usize> {
+        self.index.get(short_tag(tag)).copied()
+    }
+
+    fn contains(&self, tag: &str, block: u16) -> bool {
+        let Some(i) = self.tag_index(tag) else {
+            return false;
+        };
+        let w = block as usize / 64;
+        self.bits[i]
+            .get(w)
+            .is_some_and(|word| word & (1u64 << (block % 64)) != 0)
+    }
+}
+
+static TAG_TABLES: OnceLock<TagTables> = OnceLock::new();
+
+/// Table des tags si les données sont prêtes (jamais construite avant
+/// l'installation du registre de blocs ; un échec de construction n'est pas
+/// mémoïsé, comme l'ancien cache qui ne figeait pas un tag vide).
+#[inline]
+fn tag_tables() -> Option<&'static TagTables> {
+    if let Some(tables) = TAG_TABLES.get() {
+        return Some(tables);
+    }
+    let built = TagTables::build()?;
+    let _ = TAG_TABLES.set(built);
+    TAG_TABLES.get()
+}
+
+/// Blocs d'un tag (cache immuable par nom) ; vide si le tag est inconnu.
 ///
 /// Sans données Prismarine chargées, aucun ID n'est résolvable : on renvoie
-/// vide **sans mémoïser** (sinon le premier appel avant `init()` figerait un
-/// tag vide pour tout le processus).
+/// vide sans mémoïser (le prochain appel réessaiera).
 pub fn tag_blocks(tag: &str) -> Vec<u16> {
-    if crate::minecraft_data::block_count() == 0 {
-        return Vec::new();
+    match tag_tables().and_then(|t| t.tag_index(tag).map(|i| (t, i))) {
+        Some((t, i)) => t.lists[i].clone(),
+        None => Vec::new(),
     }
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, Vec<u16>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(blocks) = guard.get(tag) {
-            return blocks.clone();
-        }
-    }
-    let names = tag_names(tag);
-    let blocks: Vec<u16> = names
-        .map(|names| {
-            names
-                .iter()
-                .map(|n| block_id(n))
-                .filter(|id| *id != 0)
-                .collect()
-        })
-        .unwrap_or_default();
-    // Un tag connu qui ne résout **rien** (registre de blocs en cours
-    // d'installation, cf. `init()` non atomique) n'est pas mémoïsé : le
-    // prochain appel réessaiera.
-    let retry = blocks.is_empty() && names.map(|n| !n.is_empty()).unwrap_or(false);
-    if !retry {
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(tag.to_string(), blocks.clone());
-        }
-    }
-    blocks
 }
 
-/// Vrai si `block` appartient au tag.
+/// Vrai si `block` appartient au tag (test O(1) sans verrou ni allocation).
+#[inline]
 pub fn is_in_tag(tag: &str, block: u16) -> bool {
-    tag_blocks(tag).contains(&block)
+    if let Some(tables) = tag_tables() {
+        return tables.contains(tag, block);
+    }
+    false
 }
 
-/// `BlockTags.REPLACEABLE` (1.20.1) : air, fluides, herbes hautes, neige…
-/// Copie locale de la liste de `minecraft_data::access` (non re-exportée) ;
-/// identique à celle utilisée par `place_block`.
-pub fn is_replaceable(block: u16) -> bool {
+/// Table dense `bloc → remplaçable` (construite une fois après chargement des
+/// données) : `is_replaceable` est appelé pour chaque position candidate des
+/// features (arbres, végétation, minerais) et refaisait sinon
+/// `block_name` + une longue chaîne de comparaisons.
+fn is_replaceable_name(name: &str) -> bool {
     matches!(
-        crate::minecraft_data::block_name(block),
+        name,
         "air"
             | "cave_air"
             | "void_air"
@@ -737,6 +854,28 @@ pub fn is_replaceable(block: u16) -> bool {
             | "structure_void"
             | "sculk_vein"
     )
+}
+
+static REPLACEABLE_TABLE: OnceLock<Box<[bool]>> = OnceLock::new();
+
+/// `BlockTags.REPLACEABLE` (1.20.1) : air, fluides, herbes hautes, neige…
+/// Copie locale de la liste de `minecraft_data::access` (non re-exportée) ;
+/// identique à celle utilisée par `place_block`.
+#[inline]
+pub fn is_replaceable(block: u16) -> bool {
+    let count = crate::minecraft_data::block_count();
+    if count == 0 {
+        return is_replaceable_name(crate::minecraft_data::block_name(block));
+    }
+    let table = REPLACEABLE_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|id| is_replaceable_name(crate::minecraft_data::block_name(id as u16)))
+            .collect()
+    });
+    table
+        .get(block as usize)
+        .copied()
+        .unwrap_or_else(|| is_replaceable_name(crate::minecraft_data::block_name(block)))
 }
 
 #[cfg(test)]
@@ -790,5 +929,173 @@ mod tests {
             assert!(is_in_tag("minecraft:mushroom_grow_block", block_id(name)));
         }
         assert!(!is_in_tag("minecraft:mushroom_grow_block", block_id("stone")));
+    }
+
+    /// Chaque tag listé dans `ALL_TAGS` correspond à une branche de
+    /// `tag_names` et se résout en au moins un bloc.
+    #[test]
+    fn tous_les_tags_connus_sont_listes() {
+        assert!(crate::minecraft_data::init());
+        for &tag in ALL_TAGS {
+            assert!(tag_names(tag).is_some(), "tag inconnu dans ALL_TAGS : {tag}");
+            assert!(!tag_blocks(tag).is_empty(), "tag vide : {tag}");
+        }
+    }
+
+    /// Équivalence stricte : pour **tous** les blocs du registre et **tous** les
+    /// tags, la table immuable + bitset répond comme la résolution directe par
+    /// noms (`tag_names` → `block_id` → `contains`), y compris pour les formes
+    /// préfixées `#`/`minecraft:` et un tag inconnu.
+    #[test]
+    fn table_tags_egale_resolution_directe() {
+        assert!(crate::minecraft_data::init());
+        let count = crate::minecraft_data::block_count();
+        assert!(count > 0);
+        let tables = tag_tables().expect("table des tags");
+        for &tag in ALL_TAGS {
+            let direct: Vec<u16> = tag_names(tag)
+                .unwrap()
+                .iter()
+                .map(|n| block_id(n))
+                .filter(|id| *id != 0)
+                .collect();
+            assert_eq!(tag_blocks(tag), direct, "liste du tag {tag}");
+            let prefixed = format!("minecraft:{tag}");
+            let hashed = format!("#minecraft:{tag}");
+            for block in 0..count as u16 {
+                let expected = direct.contains(&block);
+                assert_eq!(is_in_tag(tag, block), expected, "tag {tag}, bloc {block}");
+                assert_eq!(is_in_tag(&prefixed, block), expected, "tag {prefixed}, bloc {block}");
+                assert_eq!(is_in_tag(&hashed, block), expected, "tag {hashed}, bloc {block}");
+                assert!(tables.contains(tag, block) == expected);
+            }
+        }
+        assert!(tag_blocks("minecraft:tag_inconnu").is_empty());
+        assert!(!is_in_tag("minecraft:tag_inconnu", block_id("stone")));
+        // Bloc hors table (id inconnu) : jamais dans un tag.
+        assert!(!is_in_tag("minecraft:dirt", u16::MAX));
+    }
+
+    /// Équivalence stricte de la table dense `is_replaceable` avec le calcul
+    /// par nom sur tous les blocs du registre.
+    #[test]
+    fn table_remplacable_egale_calcul_par_nom() {
+        assert!(crate::minecraft_data::init());
+        let count = crate::minecraft_data::block_count();
+        for block in 0..count as u16 {
+            let expected = is_replaceable_name(crate::minecraft_data::block_name(block));
+            assert_eq!(is_replaceable(block), expected, "bloc {block}");
+        }
+    }
+
+    /// Reproduce l'ancien chemin chaud (`Mutex<HashMap>` + clone du `Vec` +
+    /// `contains`) pour la mesure avant/après.
+    fn ancien_is_in_tag(
+        cache: &std::sync::Mutex<HashMap<String, Vec<u16>>>,
+        tag: &str,
+        block: u16,
+    ) -> bool {
+        if let Ok(guard) = cache.lock() {
+            if let Some(blocks) = guard.get(tag) {
+                return blocks.contains(&block);
+            }
+        }
+        let direct: Vec<u16> = tag_names(tag)
+            .unwrap_or(&[])
+            .iter()
+            .map(|n| block_id(n))
+            .filter(|id| *id != 0)
+            .collect();
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(tag.to_string(), direct.clone());
+        }
+        direct.contains(&block)
+    }
+
+    /// Mesure reproductible : 2 000 000 tests `is_in_tag` sur les tags chauds
+    /// du worldgen, ancien chemin verrouillé + clone vs table immuable + bitset.
+    /// `cargo test --bin minecraft_rs --profile test bench_is_in_tag_et_remplacable -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_is_in_tag_et_remplacable() {
+        assert!(crate::minecraft_data::init());
+        const N: usize = 2_000_000;
+        let tags = [
+            "minecraft:dirt",
+            "minecraft:sand",
+            "minecraft:logs",
+            "minecraft:leaves",
+            "minecraft:replaceable_by_trees",
+            "minecraft:overworld_carver_replaceables",
+            "minecraft:sculk_replaceable",
+        ];
+        let blocks: Vec<u16> = [
+            "stone", "deepslate", "dirt", "grass_block", "oak_log", "oak_leaves", "water",
+            "air", "sand", "tuff", "gravel", "short_grass",
+        ]
+        .iter()
+        .map(|n| block_id(n))
+        .collect();
+        let mut old_cache: std::sync::Mutex<HashMap<String, Vec<u16>>> =
+            std::sync::Mutex::new(HashMap::new());
+        for &tag in &tags {
+            let _ = ancien_is_in_tag(&old_cache, tag, 0);
+        }
+        let mut checksum = 0u64;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for i in 0..N {
+                let tag = tags[i % tags.len()];
+                let block = blocks[(i / tags.len()) % blocks.len()];
+                if ancien_is_in_tag(&old_cache, tag, block) {
+                    checksum += 1;
+                }
+            }
+            best_old = best_old.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for i in 0..N {
+                let tag = tags[i % tags.len()];
+                let block = blocks[(i / tags.len()) % blocks.len()];
+                if is_in_tag(tag, block) {
+                    checksum += 1;
+                }
+            }
+            best_new = best_new.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut old_replaceable = f64::MAX;
+        let mut new_replaceable = f64::MAX;
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for i in 0..N {
+                let block = blocks[i % blocks.len()];
+                if is_replaceable_name(crate::minecraft_data::block_name(block)) {
+                    checksum += 1;
+                }
+            }
+            old_replaceable = old_replaceable.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for i in 0..N {
+                let block = blocks[i % blocks.len()];
+                if is_replaceable(block) {
+                    checksum += 1;
+                }
+            }
+            new_replaceable = new_replaceable.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "bench_is_in_tag ({N} appels, meilleur de 5) : ancien verrou+clone {best_old:.3} ms → table+bitset {best_new:.3} ms (gain ×{:.1})",
+            best_old / best_new
+        );
+        eprintln!(
+            "bench_is_replaceable ({N} appels, meilleur de 5) : nom+chaîne {old_replaceable:.3} ms → table dense {new_replaceable:.3} ms (gain ×{:.1})",
+            old_replaceable / new_replaceable
+        );
+        assert!(checksum > 0);
     }
 }
