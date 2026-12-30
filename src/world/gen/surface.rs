@@ -1004,15 +1004,20 @@ fn is_stone_state(state: u16) -> bool {
 /// Variante sur l'ID de **bloc** (table `palette_blocks`) de `is_air_state` :
 /// air et ses variantes `cave_air`/`void_air` (IDs résolus une fois).
 #[inline]
+fn is_air_block_gen_ids() -> &'static [u16; 3] {
+    static AIR_BLOCKS: std::sync::OnceLock<[u16; 3]> = std::sync::OnceLock::new();
+    AIR_BLOCKS.get_or_init(|| {
+        let look = |name: &str| crate::minecraft_data::id_by_name(name).unwrap_or(u16::MAX);
+        [look("air"), look("cave_air"), look("void_air")]
+    })
+}
+
+#[cfg(test)]
 fn is_air_block_gen(block: u16) -> bool {
     if block == BLOCK_AIR || block == 0 {
         return true;
     }
-    static AIR_BLOCKS: std::sync::OnceLock<[u16; 3]> = std::sync::OnceLock::new();
-    let ids = AIR_BLOCKS.get_or_init(|| {
-        let look = |name: &str| crate::minecraft_data::id_by_name(name).unwrap_or(u16::MAX);
-        [look("air"), look("cave_air"), look("void_air")]
-    });
+    let ids = is_air_block_gen_ids();
     block == ids[0] || block == ids[1] || block == ids[2]
 }
 
@@ -1030,15 +1035,15 @@ pub fn build_surface(
     let min_y = generator.settings.min_y;
     let min_x = chunk.chunk_x * CHUNK_SIZE_X as i32;
     let min_z = chunk.chunk_z * CHUNK_SIZE_Z as i32;
-    // `noiseChunk.preliminarySurfaceLevel` : même fonction que l'aquifère
-    // (mémorisée par colonne quart ; valeurs identiques).
-    let preliminary = PreliminarySurface::new(
-        nc.initial_density_no_jaggedness.clone(),
-        min_y,
-        generator.settings.height,
-        generator.settings.cell_height(),
-    );
-    let mut ctx = SurfaceContext::new(system, generator, &preliminary, generator.condition_count);
+    // `noiseChunk.preliminarySurfaceLevel` : instance unique du `NoiseChunk`
+    // partagée avec l'aquifère (comme Vanilla), déjà remplie pendant NOISE.
+    let preliminary: &PreliminarySurface = nc.preliminary.as_ref();
+    let mut ctx = SurfaceContext::new(system, generator, preliminary, generator.condition_count);
+    // IDs d'air résolus une fois par chunk (évite un `OnceLock` par voxel).
+    let air_ids = *is_air_block_gen_ids();
+    let is_air_block = |block: u16| {
+        block == BLOCK_AIR || block == air_ids[0] || block == air_ids[1] || block == air_ids[2]
+    };
 
     for k in 0..CHUNK_SIZE_X {
         for l in 0..CHUNK_SIZE_Z {
@@ -1069,7 +1074,7 @@ pub fn build_surface(
                 // font sur l'ID de bloc (table dense), sans `block_of_state` ni
                 // comparaison de noms de blocs par voxel.
                 let (state, block) = chunk.state_and_block_in_bounds(k, ly, l);
-                if is_air_block_gen(block) {
+                if is_air_block(block) {
                     stone_depth_above = 0;
                     water_height = i32::MIN;
                 } else if is_fluid_block(block) {
@@ -1086,7 +1091,7 @@ pub fn build_surface(
                             } else {
                                 BLOCK_AIR
                             };
-                            if is_air_block_gen(below) || is_fluid_block(below) || j3 <= min_y - 1 {
+                            if is_air_block(below) || is_fluid_block(below) || j3 <= min_y - 1 {
                                 k2 = j3 + 1;
                                 break;
                             }
@@ -1141,16 +1146,11 @@ pub fn top_material(
     z: i32,
     water: bool,
 ) -> Option<u16> {
-    let preliminary = PreliminarySurface::new(
-        nc.initial_density_no_jaggedness.clone(),
-        generator.settings.min_y,
-        generator.settings.height,
-        generator.settings.cell_height(),
-    );
+    let preliminary: &PreliminarySurface = nc.preliminary.as_ref();
     let mut ctx = SurfaceContext::new(
         &generator.surface,
         generator,
-        &preliminary,
+        preliminary,
         generator.condition_count,
     );
     ctx.update_xz(x, z);

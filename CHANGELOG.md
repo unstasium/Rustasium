@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Moteur worldgen : `PreliminarySurface` partagé et IDs d'air résolus une fois par chunk
+- **`world/gen/noise_chunk.rs`** : `NoiseChunk` expose désormais son instance
+  `PreliminarySurface` (`preliminary: Rc<PreliminarySurface>`), la même que
+  celle de l'aquifère (`NoiseChunk.preliminarySurfaceLevel` unique et mémoïsé
+  par chunk côté Vanilla). Elle est transmise à l'aquifère par clone `Rc`.
+- **`world/gen/surface.rs`** : `build_surface` et `top_material` réutilisent
+  ce cache au lieu de reconstruire un `PreliminarySurface` (et son `HashMap`
+  RefCell) à chaque chunk et à chaque appel de carver ; les IDs d'air
+  (`air`/`cave_air`/`void_air`) sont résolus une fois par chunk dans
+  `build_surface` au lieu d'un `OnceLock::get_or_init` par voxel. Digest du
+  banc inchangé (`165`), tests `world::gen::` inchangés.
 ### Moteur worldgen : aquifère sans dispatch ni `RefCell` par voxel, plan des gradients et boucle de remplissage contiguë
 - **`world/gen/aquifer.rs`** : `NoiseChunk.aquifer` devient l'enum concret
   `ChunkAquifer` (`Disabled`/`Noise`) au lieu de `Rc<dyn Aquifer>` : plus de

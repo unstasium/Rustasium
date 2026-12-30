@@ -604,6 +604,9 @@ pub struct NoiseChunk {
     density_cache: Option<Rc<CellCacheState>>,
     pub aquifer: ChunkAquifer,
     pub ore_veinifier: Option<OreVeinifier>,
+    /// `NoiseChunk.preliminarySurfaceLevel` partagé par l'aquifère, la surface
+    /// et les carvers (comme l'instance unique Java mise en cache par chunk).
+    pub preliminary: Rc<PreliminarySurface>,
 }
 
 /// Mode de remplissage d'un tableau (`ContextProvider` Java).
@@ -696,7 +699,7 @@ impl NoiseChunk {
         ));
         let aquifer = if aquifers_enabled {
             ChunkAquifer::Noise(Box::new(NoiseBasedAquifer::new(
-                preliminary,
+                preliminary.clone(),
                 barrier,
                 fluid_level_floodedness,
                 fluid_level_spread,
@@ -744,6 +747,7 @@ impl NoiseChunk {
             density_cache,
             aquifer,
             ore_veinifier,
+            preliminary,
         }
     }
     /// `NoiseChunk.blockX/blockY/blockZ` (contexte courant).
