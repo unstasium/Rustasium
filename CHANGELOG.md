@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Moteur POI : `sectionsToVillage` borné par l'index de chunks (gain ×11,3)
+- **`world/poi.rs`** : `PoiManager::min_village_section_distance` porte le
+  calcul de `Level.sectionsToVillage` (distance de Manhattan en sections au POI
+  de village occupé le plus proche, plafond 7) en ne parcourant que les chunks
+  `(x >> 4, z >> 4)` dans ±6 sections : un POI à moins de 7 sections vérifie
+  forcément `|Δx| ≤ 6` et `|Δz| ≤ 6`, donc le résultat est strictement
+  identique au balayage global (arrêt anticipé à 0 conservé).
+  `PoiManager::for_each_in_chunk_range` expose le parcours borné.
+- **`world/world.rs`** : `World::sections_to_village` délègue à l'index borné
+  (appelé à chaque tick par les mobs via `is_close_to_village`, `Raider`,
+  `StrollThroughVillage`, spawners…) et `nearby_village_section_center` limite
+  la recherche aux chunks à ±3 sections du centre (bornes exactes du cube ±2
+  sections avec le voisinage ±1 de chaque POI).
+- **Tests** : `distance_section_village_bornee_equivaut_au_balayage_global`
+  (4 000 POI de 5 types, réservations partielles, 5 000 sections tirées :
+  égalité stricte avec le balayage global, y compris négatif) et les tests
+  `world::poi::` / villages existants restent verts.
+- **Mesure reproductible** (`bench_poi_sections_village`, 20 000 POI,
+  50 000 requêtes) : balayage global 1 985 ms → index borné 176 ms,
+  **gain ×11,3**.
+
 ### Moteur worldgen : balayage des PoI de village borné aux sections non vides et table dense de blocs (gain ×3,7)
 - **`world/world.rs`** : `village_poi_type_for_block` lit une table dense
   `bloc → Option<PoiType>` (`VILLAGE_POI_TABLE`) au lieu de comparer les noms

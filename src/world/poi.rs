@@ -505,6 +505,76 @@ impl PoiManager {
         Ok(())
     }
 
+    /// `Level.sectionsToVillage` borné : distance de Manhattan en sections
+    /// (plafonnée à 7) du POI de village **occupé** le plus proche
+    /// (`Home`/`Meeting`/`JobSite` avec au moins un ticket réservé).
+    ///
+    /// Équivalent exact du balayage global filtré : un POI à moins de 7
+    /// sections a forcément ses sections x/z à ±6 de la section cherchée
+    /// (`|dx| + |dz| ≤ |dx| + |dy| + |dz| < 7`), donc l'index par chunk
+    /// `(x >> 4, z >> 4)` suffit et aucune autre section ne peut améliorer le
+    /// plafond 7.
+    pub fn min_village_section_distance(&self, section: (i32, i32, i32)) -> i32 {
+        let (sx, sy, sz) = section;
+        let mut best = 7;
+        'chunks: for dx in -6..=6i32 {
+            let cx = sx.saturating_add(dx);
+            for dz in -6..=6i32 {
+                let cz = sz.saturating_add(dz);
+                let Some(positions) = self.chunks.get(&(cx, cz)) else {
+                    continue;
+                };
+                for &pos in positions {
+                    let Some(record) = self.records.get(&pos) else {
+                        continue;
+                    };
+                    if !matches!(
+                        record.kind,
+                        PoiType::Home | PoiType::Meeting | PoiType::JobSite
+                    ) || record.free_tickets == record.max_tickets
+                    {
+                        continue;
+                    }
+                    let d = ((record.pos.x >> 4) - sx).abs()
+                        + ((record.pos.y >> 4) - sy).abs()
+                        + ((record.pos.z >> 4) - sz).abs();
+                    if d < best {
+                        best = d;
+                        if best == 0 {
+                            break 'chunks;
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Parcourt les POI dont le chunk `(x >> 4, z >> 4)` est dans le rectangle
+    /// inclusif `[cx0, cx1] × [cz0, cz1]`. Ordre d'itération : chunks en
+    /// `(cx, cz)` croissant puis ensemble du chunk.
+    pub fn for_each_in_chunk_range(
+        &self,
+        cx0: i32,
+        cx1: i32,
+        cz0: i32,
+        cz1: i32,
+        mut f: impl FnMut(&PoiRecord),
+    ) {
+        for cx in cx0..=cx1 {
+            for cz in cz0..=cz1 {
+                let Some(positions) = self.chunks.get(&(cx, cz)) else {
+                    continue;
+                };
+                for &pos in positions {
+                    if let Some(record) = self.records.get(&pos) {
+                        f(record);
+                    }
+                }
+            }
+        }
+    }
+
     /// Retire tous les POI.
     pub fn clear(&mut self) {
         self.records.clear();
@@ -866,6 +936,149 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `min_village_section_distance` (index par chunks borné ±6 sections) est
+    /// strictement équivalent au balayage global filtré, pour toutes les
+    /// positions et les POI non-village / non occupés.
+    #[test]
+    fn distance_section_village_bornee_equivaut_au_balayage_global() {
+        // Générateur déterministe simple.
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut m = PoiManager::new();
+        let kinds = [
+            PoiType::Home,
+            PoiType::Meeting,
+            PoiType::JobSite,
+            PoiType::Bed,
+            PoiType::Bell,
+        ];
+        for i in 0..4000u32 {
+            let cx = (next() % 80) as i32 - 40;
+            let cz = (next() % 80) as i32 - 40;
+            let x = cx * 16 + (next() % 16) as i32;
+            let z = cz * 16 + (next() % 16) as i32;
+            let y = (next() % 320) as i32 - 64;
+            let kind = kinds[(i as usize) % kinds.len()];
+            if m.add(pos(x, y, z), kind, kind.max_tickets()).is_ok() && next() % 3 == 0 {
+                let _ = m.reserve(pos(x, y, z));
+            }
+        }
+        let global = |sx: i32, sy: i32, sz: i32| -> i32 {
+            let mut best = 7;
+            for record in m.iter() {
+                if !matches!(
+                    record.kind,
+                    PoiType::Home | PoiType::Meeting | PoiType::JobSite
+                ) || record.free_tickets == record.max_tickets
+                {
+                    continue;
+                }
+                let d = ((record.pos.x >> 4) - sx).abs()
+                    + ((record.pos.y >> 4) - sy).abs()
+                    + ((record.pos.z >> 4) - sz).abs();
+                if d < best {
+                    best = d;
+                }
+            }
+            best
+        };
+        for _ in 0..5000 {
+            let sx = (next() % 120) as i32 - 60;
+            let sy = (next() % 26) as i32 - 3;
+            let sz = (next() % 120) as i32 - 60;
+            assert_eq!(
+                m.min_village_section_distance((sx, sy, sz)),
+                global(sx, sy, sz),
+                "section ({sx},{sy},{sz})"
+            );
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : `min_village_section_distance`
+    /// (souvent appelé par mob/tick via `is_close_to_village`) sur 20 000 POI
+    /// et 50 000 requêtes : balayage global contre index borné par chunks.
+    /// `cargo test --bin minecraft_rs --profile test bench_poi_sections_village -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_poi_sections_village() {
+        let mut m = PoiManager::new();
+        for i in 0..20_000u32 {
+            let cx = (i % 100) as i32;
+            let cz = (i / 100) as i32;
+            let x = cx * 16 + ((i * 7) % 16) as i32;
+            let y = 64 + (i % 7) as i32;
+            let z = cz * 16 + ((i * 11) % 16) as i32;
+            let kind = if i % 5 == 0 { PoiType::Home } else { PoiType::JobSite };
+            m.add(pos(x, y, z), kind, kind.max_tickets()).unwrap();
+            if i % 9 == 0 {
+                let _ = m.reserve(pos(x, y, z));
+            }
+        }
+        let queries: Vec<(i32, i32, i32)> = (0..50_000)
+            .map(|i| {
+                (
+                    ((i * 37) % 1600) as i32 / 16 - 8,
+                    4 + (i % 5) as i32,
+                    ((i * 53) % 3200) as i32 / 16,
+                )
+            })
+            .collect();
+        let old_run = || {
+            let mut acc = 0usize;
+            for &(sx, sy, sz) in &queries {
+                let mut best = 7;
+                for record in m.iter() {
+                    if !matches!(
+                        record.kind,
+                        PoiType::Home | PoiType::Meeting | PoiType::JobSite
+                    ) || record.free_tickets == record.max_tickets
+                    {
+                        continue;
+                    }
+                    let d = ((record.pos.x >> 4) - sx).abs()
+                        + ((record.pos.y >> 4) - sy).abs()
+                        + ((record.pos.z >> 4) - sz).abs();
+                    if d < best {
+                        best = d;
+                        if best == 0 {
+                            break;
+                        }
+                    }
+                }
+                acc += best as usize;
+            }
+            acc
+        };
+        let new_run = || {
+            let mut acc = 0usize;
+            for &(sx, sy, sz) in &queries {
+                acc += m.min_village_section_distance((sx, sy, sz)) as usize;
+            }
+            acc
+        };
+        assert_eq!(old_run(), new_run(), "mêmes résultats");
+        let mut old = f64::MAX;
+        let mut new = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            std::hint::black_box(old_run());
+            old = old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            std::hint::black_box(new_run());
+            new = new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "POI 20k, 50k sections village : balayage global {old:.3} ms → index chunks borné {new:.3} ms, gain ×{:.2}",
+            old / new.max(1e-9)
+        );
+        assert!(new < old);
     }
 
     /// **Mesure reproductible** (`#[ignore]`) : 200 recherches `nearest_free_within`

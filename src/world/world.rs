@@ -1912,24 +1912,10 @@ impl World {
     /// Écart documenté : seuls les POI chargés de `world.pois` comptent (pas de
     /// chargement paresseux des sections non chargées).
     pub fn sections_to_village(&self, section: (i32, i32, i32)) -> i32 {
-        let mut best = 7;
-        for record in self.pois.iter() {
-            if !matches!(record.kind, PoiType::Home | PoiType::Meeting | PoiType::JobSite)
-                || record.free_tickets == record.max_tickets
-            {
-                continue;
-            }
-            let d = ((record.pos.x >> 4) - section.0).abs()
-                + ((record.pos.y >> 4) - section.1).abs()
-                + ((record.pos.z >> 4) - section.2).abs();
-            if d < best {
-                best = d;
-                if best == 0 {
-                    break;
-                }
-            }
-        }
-        best
+        // Recherche bornée à l'index par chunk (`|Δsection| ≤ 6` pour toute
+        // distance < 7) : équivalent exact du balayage global, sans parcourir
+        // les milliers de POI hors de portée.
+        self.pois.min_village_section_distance(section)
     }
 
     /// `ServerLevel.isVillage(BlockPos)` : `sectionsToVillage <= 1`.
@@ -1952,41 +1938,51 @@ impl World {
         let csy = center.y >> 4;
         let csz = center.z >> 4;
         let mut best: Option<(i64, Pos)> = None;
-        for record in self.pois.iter() {
-            // `isVillageCenter` : POI de village **occupé** uniquement.
-            if !matches!(record.kind, PoiType::Home | PoiType::Meeting | PoiType::JobSite)
-                || record.free_tickets == record.max_tickets
-            {
-                continue;
-            }
-            let rsx = record.pos.x >> 4;
-            let rsy = record.pos.y >> 4;
-            let rsz = record.pos.z >> 4;
-            for (dx, dy, dz) in [
-                (0, 0, 0),
-                (1, 0, 0),
-                (-1, 0, 0),
-                (0, 1, 0),
-                (0, -1, 0),
-                (0, 0, 1),
-                (0, 0, -1),
-            ] {
-                let sx = rsx + dx;
-                let sy = rsy + dy;
-                let sz = rsz + dz;
-                if (sx - csx).abs() > 2 || (sy - csy).abs() > 2 || (sz - csz).abs() > 2 {
-                    continue;
+        // Un POI ne peut contribuer que si sa section x/z est à ±3 de celle du
+        // centre (`±2` pour la section candidate, `±1` pour le voisinage testé).
+        self.pois.for_each_in_chunk_range(
+            csx - 3,
+            csx + 3,
+            csz - 3,
+            csz + 3,
+            |record| {
+                // `isVillageCenter` : POI de village **occupé** uniquement.
+                if !matches!(
+                    record.kind,
+                    PoiType::Home | PoiType::Meeting | PoiType::JobSite
+                ) || record.free_tickets == record.max_tickets
+                {
+                    return;
                 }
-                let cand = Pos::new(sx * 16 + 8, sy * 16 + 8, sz * 16 + 8);
-                let dx = i64::from(cand.x - center.x);
-                let dy = i64::from(cand.y - center.y);
-                let dz = i64::from(cand.z - center.z);
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if best.is_none_or(|(best_d2, _)| d2 < best_d2) {
-                    best = Some((d2, cand));
+                let rsx = record.pos.x >> 4;
+                let rsy = record.pos.y >> 4;
+                let rsz = record.pos.z >> 4;
+                for (dx, dy, dz) in [
+                    (0, 0, 0),
+                    (1, 0, 0),
+                    (-1, 0, 0),
+                    (0, 1, 0),
+                    (0, -1, 0),
+                    (0, 0, 1),
+                    (0, 0, -1),
+                ] {
+                    let sx = rsx + dx;
+                    let sy = rsy + dy;
+                    let sz = rsz + dz;
+                    if (sx - csx).abs() > 2 || (sy - csy).abs() > 2 || (sz - csz).abs() > 2 {
+                        continue;
+                    }
+                    let cand = Pos::new(sx * 16 + 8, sy * 16 + 8, sz * 16 + 8);
+                    let dx = i64::from(cand.x - center.x);
+                    let dy = i64::from(cand.y - center.y);
+                    let dz = i64::from(cand.z - center.z);
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if best.is_none_or(|(best_d2, _)| d2 < best_d2) {
+                        best = Some((d2, cand));
+                    }
                 }
-            }
-        }
+            },
+        );
         best.map(|(_, pos)| pos)
     }
 
