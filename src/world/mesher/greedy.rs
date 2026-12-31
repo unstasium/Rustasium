@@ -59,6 +59,16 @@ pub fn unpack_tint(v: u8) -> f32 {
     v as f32 * (TINT_SCALE / 127.0)
 }
 
+/// Packe une teinte RVB en 21 bits (`r | g<<7 | b<<14`), une seule fois pour
+/// les 4 sommets d'un quad.
+#[inline]
+pub fn pack_tint_rgb(tint: [f32; 3]) -> u32 {
+    let r = pack_tint(tint[0]) as u32;
+    let g = pack_tint(tint[1]) as u32;
+    let b = pack_tint(tint[2]) as u32;
+    r | (g << 7) | (b << 14)
+}
+
 /// Nombre de texels de l'atlas de référence pour quantifier les UV (4096²).
 const ATLAS_TEXELS: f32 = 4096.0;
 
@@ -372,14 +382,38 @@ impl GreedyVertex {
         quad_size: [usize; 2],
         layer: u16,
     ) -> Self {
+        Self::new_packed_light_layer_packed_tint_at(
+            origin,
+            position,
+            tex_coords,
+            pack_tint_rgb(tint),
+            ao,
+            light,
+            face_id,
+            quad_size,
+            layer,
+        )
+    }
+
+    /// Comme [`Self::new_packed_light_layer_at`] avec la teinte déjà packée
+    /// (`pack_tint_rgb`) : le mesher de terrain calcule la teinte une fois par
+    /// quad et la réutilise pour ses 4 sommets (au lieu de 12 `pack_tint`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_packed_light_layer_packed_tint_at(
+        origin: [f32; 3],
+        position: [f32; 3],
+        tex_coords: [f32; 2],
+        tint_bits: u32,
+        ao: f32,
+        light: u8,
+        face_id: u8,
+        quad_size: [usize; 2],
+        layer: u16,
+    ) -> Self {
         let mut position_bits = Self::pack_position(position, origin, (quad_size[0], quad_size[1]));
         position_bits[3] = layer;
 
         // Teinte 7 bits par canal, AO sur 2 bits (4 paliers exacts).
-        let r = pack_tint(tint[0]) as u32;
-        let g = pack_tint(tint[1]) as u32;
-        let b = pack_tint(tint[2]) as u32;
-        let tint_bits = r | (g << 7) | (b << 14);
         let ao_code = (((ao.clamp(0.25, 1.0) - 0.25) / 0.25).round() as u8).min(3);
 
         Self {
@@ -721,6 +755,54 @@ fn pack_mask_cell(
         | MASK_VISIBLE
         | (ao_bits as u128) << 57
         | light_bits << 65
+}
+
+/// Variante de [`pack_mask_cell`] avec une teinte déjà quantifiée : aucun
+/// `pack_tint` par face visible.
+#[inline]
+fn pack_mask_cell_packed(
+    state: u16,
+    block_id: u16,
+    tint: [u8; 3],
+    ao_bits: u8,
+    light: [u8; 4],
+) -> MaskCell {
+    let light_bits = u32::from_le_bytes(light) as u128;
+    state as u128
+        | (block_id as u128) << 16
+        | (tint[0] as u128) << 32
+        | (tint[1] as u128) << 40
+        | (tint[2] as u128) << 48
+        | MASK_VISIBLE
+        | (ao_bits as u128) << 57
+        | light_bits << 65
+}
+
+/// Teinte du registre quantifiée en 7 bits par canal, en cache dense par
+/// `(bloc, face)` (utilisée comme repli des blocs non teintés par biome).
+#[inline]
+pub(crate) fn registry_tint_packed(block_id: u16, face_idx: usize) -> [u8; 3] {
+    use std::sync::OnceLock;
+    let pack = |id: u16, fi: usize| -> [u8; 3] {
+        let t = crate::registry::tint(id, fi);
+        [pack_tint(t[0]), pack_tint(t[1]), pack_tint(t[2])]
+    };
+    if !crate::registry::is_ready() {
+        return pack(block_id, face_idx);
+    }
+    static TABLE: OnceLock<Vec<[[u8; 3]; 3]>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let len = crate::minecraft_data::block_count().max(1) + 1024;
+        (0..len)
+            .map(|id| {
+                std::array::from_fn(|fi| pack(id as u16, fi))
+            })
+            .collect()
+    });
+    table
+        .get(block_id as usize)
+        .map(|faces| faces[face_idx.min(2)])
+        .unwrap_or_else(|| pack(block_id, face_idx))
 }
 
 #[inline]
@@ -1642,6 +1724,13 @@ impl GreedyMesher {
                 scratch.mask.resize(needed, EMPTY_MASK_CELL);
             }
             let mask = &mut scratch.mask[..needed];
+            // Le masque est remis à zéro **une seule fois** par appel : la
+            // boucle de fusion de chaque tranche efface intégralement les
+            // cellules non vides qu'elle a posées (chaque run est marqué
+            // `EMPTY_MASK_CELL`), donc le masque ressort vide de
+            // `greedy_2d_slice`. L'ancien `fill` par tranche réécrivait
+            // 16 × la taille du masque par face et par fenêtre.
+            mask.fill(EMPTY_MASK_CELL);
 
             // Pour chaque tranche perpendiculaire à la face normale :
             // North/South : normale selon Z -> tranches Z constantes, plan (X, Y)
@@ -1752,10 +1841,8 @@ impl GreedyMesher {
         F: Fn(usize, usize) -> (usize, usize),
     {
         // Masque des faces visibles pour cette tranche, réutilisé sans
-        // allocation (capacité maximale 16×384 pour les faces verticales).
-        let cells = dim_u * dim_v;
-        mask[..cells].fill(EMPTY_MASK_CELL);
-
+        // allocation et déjà vide (voir `extract_quads` : la fusion efface
+        // chaque run consommé, l'invariant « masque vide en sortie » tient).
         let n_off = off.n;
         for v in 0..dim_v {
             let row_base = base_index + v * v_stride;
@@ -1780,11 +1867,12 @@ impl GreedyMesher {
                 }
                 // Teinte de biome de la colonne (repli : teinte du registre).
                 let (tx, tz) = tint_coord(u, v);
-                let tint = tints.face_tint(block_id, tx, tz, face).unwrap_or_else(|| {
-                    crate::registry::tint(block_id, registry_tint_index(face))
-                });
+                let tint = tints
+                    .face_tint_packed(block_id, tx, tz, face)
+                    .unwrap_or_else(|| registry_tint_packed(block_id, registry_tint_index(face)));
                 let (ao_bits, light) = grid.face_ao_light_codes(base, off);
-                mask[u + v * dim_u] = pack_mask_cell(state, block_id, tint, ao_bits, light);
+                mask[u + v * dim_u] =
+                    pack_mask_cell_packed(state, block_id, tint, ao_bits, light);
             }
         }
 

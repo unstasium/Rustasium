@@ -420,6 +420,22 @@ pub struct ColumnTint {
     pub biome: &'static str,
 }
 
+/// Teintes d'une colonne déjà quantifiées sur 7 bits (format du masque/vertex
+/// greedy) : évite de repacker les flottants pour chaque face visible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackedColumnTint {
+    pub grass: Option<[u8; 3]>,
+    pub foliage: Option<[u8; 3]>,
+    pub water: [u8; 3],
+}
+
+/// Quantifie une teinte flottante en 3 octets 7 bits (`greedy::pack_tint`).
+#[inline]
+pub fn pack_tint_rgb_u8(tint: [f32; 3]) -> [u8; 3] {
+    use crate::world::mesher::greedy::pack_tint;
+    [pack_tint(tint[0]), pack_tint(tint[1]), pack_tint(tint[2])]
+}
+
 /// Teintes de biome d'un chunk, calculées **une fois par colonne** (le biome
 /// coûte un échantillonnage `MultiNoise` + recherche floue sur les 8 coins
 /// quart : jamais par bloc).
@@ -444,6 +460,8 @@ pub struct ChunkBiomeTints<'a> {
     /// Sections de biomes Java décodées **une seule fois** par chunk.
     java_sections: OnceCell<Vec<JavaBiomeSection>>,
     columns: [OnceCell<Option<ColumnTint>>; CHUNK_SIZE_X * CHUNK_SIZE_Z],
+    /// Miroir quantifié de `columns` (cache paresseux par colonne).
+    packed_columns: [OnceCell<Option<PackedColumnTint>>; CHUNK_SIZE_X * CHUNK_SIZE_Z],
     /// Mémo des biomes de génération par `(x, y local, z)` : les fenêtres 5×5
     /// des colonnes voisines partagent la majorité de leurs 25 échantillons
     /// (et les trois teintes herbe/feuillage/eau réutilisent le même biome).
@@ -462,6 +480,7 @@ impl<'a> ChunkBiomeTints<'a> {
             seed,
             java_sections: OnceCell::new(),
             columns: std::array::from_fn(|_| OnceCell::new()),
+            packed_columns: std::array::from_fn(|_| OnceCell::new()),
             biome_memo: std::cell::RefCell::new(BiomeMemo::default()),
             worldgen: OnceCell::new(),
         }
@@ -662,6 +681,50 @@ impl<'a> ChunkBiomeTints<'a> {
             TintClass::Evergreen => Some(color_tint(EVERGREEN_FOLIAGE_COLOR)),
             TintClass::Birch => Some(color_tint(BIRCH_FOLIAGE_COLOR)),
             TintClass::LilyPad => Some(color_tint(LILY_PAD_COLOR)),
+        }
+    }
+
+    /// Comme [`Self::face_tint`], mais la teinte de colonne est déjà quantifiée
+    /// sur 7 bits (cache `packed_columns`) : chemin chaud du mesher greedy.
+    pub fn face_tint_packed(
+        &self,
+        block_id: u16,
+        x: usize,
+        z: usize,
+        face: Face,
+    ) -> Option<[u8; 3]> {
+        let packed = |this: &Self| -> Option<PackedColumnTint> {
+            let (x, z) = (x & (CHUNK_SIZE_X - 1), z & (CHUNK_SIZE_Z - 1));
+            this.packed_columns[z * CHUNK_SIZE_X + x]
+                .get_or_init(|| {
+                    this.column(x, z).map(|c| PackedColumnTint {
+                        grass: c.grass.map(pack_tint_rgb_u8),
+                        foliage: c.foliage.map(pack_tint_rgb_u8),
+                        water: pack_tint_rgb_u8(c.water),
+                    })
+                })
+                .as_ref()
+                .copied()
+        };
+        match tint_class(block_id) {
+            TintClass::None => None,
+            TintClass::GrassTop if face != Face::Up => None,
+            TintClass::GrassTop => packed(self).and_then(|c| c.grass),
+            TintClass::Grass => packed(self).and_then(|c| c.grass),
+            TintClass::Foliage => packed(self).and_then(|c| c.foliage),
+            TintClass::Water => packed(self).map(|c| c.water),
+            TintClass::Evergreen => {
+                static C: std::sync::OnceLock<[u8; 3]> = std::sync::OnceLock::new();
+                Some(*C.get_or_init(|| pack_tint_rgb_u8(color_tint(EVERGREEN_FOLIAGE_COLOR))))
+            }
+            TintClass::Birch => {
+                static C: std::sync::OnceLock<[u8; 3]> = std::sync::OnceLock::new();
+                Some(*C.get_or_init(|| pack_tint_rgb_u8(color_tint(BIRCH_FOLIAGE_COLOR))))
+            }
+            TintClass::LilyPad => {
+                static C: std::sync::OnceLock<[u8; 3]> = std::sync::OnceLock::new();
+                Some(*C.get_or_init(|| pack_tint_rgb_u8(color_tint(LILY_PAD_COLOR))))
+            }
         }
     }
 }
@@ -1124,6 +1187,47 @@ mod tests {
             elapsed.as_secs_f64() * 1000.0 / 16.0
         );
         assert_eq!(resolved, 16 * CHUNK_SIZE_X * CHUNK_SIZE_Z);
+    }
+
+    /// Le cache quantifié `face_tint_packed` est bit à bit identique à
+    /// `face_tint` suivi de `pack_tint` (chemin chaud du mesher greedy) pour
+    /// toutes les classes de teinte, faces et colonnes, y compris au second
+    /// appel (cache `packed_columns`).
+    #[test]
+    fn teinte_packed_egale_teinte_flottante() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = crate::world::world::World::with_seed(42);
+        let arc = world.get_or_create_chunk(0, 0);
+        let chunk = arc.lock().unwrap();
+        let tints = ChunkBiomeTints::new(&chunk, Some(42));
+        let id = |name: &str| crate::minecraft_data::id_by_name(name).unwrap();
+        for name in [
+            "grass_block",
+            "grass",
+            "tall_grass",
+            "oak_leaves",
+            "spruce_leaves",
+            "birch_leaves",
+            "water",
+            "lily_pad",
+            "stone",
+        ] {
+            let block = id(name);
+            for &face in &Face::ALL {
+                for &(x, z) in &[(0usize, 0usize), (3, 5), (7, 13), (15, 15)] {
+                    let expected = tints
+                        .face_tint(block, x, z, face)
+                        .map(pack_tint_rgb_u8);
+                    for pass in 0..2 {
+                        let got = tints.face_tint_packed(block, x, z, face);
+                        assert_eq!(
+                            got, expected,
+                            "{name} face {face:?} colonne ({x},{z}) passe {pass}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Liste brute `sections` du NBT du chunk (0,0) d'une région.

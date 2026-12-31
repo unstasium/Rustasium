@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Moteur mesher : masque vidé une fois, teintes pré-quantifiées (gain ×1,08)
+- **`world/mesher/greedy.rs`** : le masque 2D n'est plus remis à zéro à chaque
+  tranche de `greedy_2d_slice` (16 × la taille du masque réécrite par face et
+  par fenêtre) : `extract_quads` le vide une seule fois et la fusion efface
+  intégralement chaque run consommé (invariant « masque vide en sortie »).
+  Nouveaux helpers `pack_tint_rgb`, `pack_mask_cell_packed`,
+  `registry_tint_packed` (cache dense `(bloc, face)`) et
+  `GreedyVertex::new_packed_light_layer_packed_tint_at` : la teinte du quad
+  est quantifiée une seule fois (`pack_tint_rgb`) au lieu de 12 `pack_tint`
+  pour ses 4 sommets.
+- **`world/mesher/biome_color.rs`** : `PackedColumnTint` / cache paresseux
+  `packed_columns` et `ChunkBiomeTints::face_tint_packed` (teintes herbe /
+  feuillage / eau quantifiées une fois par colonne, constantes sapin /
+  bouleau / nénuphar en `OnceLock`), `pack_tint_rgb_u8`.
+- **`world/mesher/mod.rs`** : `MeshBuffers::push_greedy_quad` résout la teinte
+  packée une fois par quad et passe par le constructeur pré-quantifié.
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, 16 colonnes 4×4,
+  3 passes, 84 717 quads) : 1,91 ms/colonne → 1,77 ms/colonne, **gain ×1,08**
+  (couche d'atlas par quad et passe extras filtrée : 2,07 → 1,77 ms/colonne,
+  ×1,17 cumulé).
+- **Tests** : `teinte_packed_egale_teinte_flottante` (équivalence bit à bit
+  `face_tint` + `pack_tint` vs `face_tint_packed`, cache compris) ; suite
+  `world::mesher::` (91 passés, 13 ignorés) verte.
+
+## [Unreleased]
+
 ### Gameplay pêche : arrêt de la ligne sur propriétaire absent ou mort
 - **`world/fishing.rs`** : `shouldStopFishing` complété comme
   `FishingHook.shouldStopFishing(Player)` : la ligne est remontée

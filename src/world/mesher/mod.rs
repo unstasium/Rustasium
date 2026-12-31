@@ -765,13 +765,14 @@ impl MeshBuffers {
         // Couche d'atlas résolue une seule fois pour les 4 sommets du quad.
         let vertex_layer =
             greedy::register_atlas_layer(block_id, atlas_uv_min, atlas_uv_max);
+        let tint_bits = greedy::pack_tint_rgb(tint);
         let add_quad = |vertices: &mut Vec<GreedyVertex>, indices: &mut Vec<u32>, base: u32| {
             for (k, corner) in corners.iter().enumerate() {
-                let mut v = GreedyVertex::new_packed_light_layer_at(
+                let mut v = GreedyVertex::new_packed_light_layer_packed_tint_at(
                     self.origin,
                     *corner,
                     quad_uvs[k],
-                    tint,
+                    tint_bits,
                     ao_corners[k],
                     light_corners[k],
                     face as u8,
