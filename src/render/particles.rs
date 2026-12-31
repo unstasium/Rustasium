@@ -1776,13 +1776,13 @@ impl ParticleSystem {
                 input + Vector3::new(jx, jy, jz)
             }
             EnchantedHit => input * 0.4,
-            InstantEffect => {
+            InstantEffect | Witch => {
                 // `SpellParticle` : `xd = 0.5 - RANDOM.nextDouble()`,
                 // `zd = 0.5 - RANDOM.nextDouble()`, `yd = input.y`; puis
                 // `yd *= 0.2`; si l'argument `xd`/`zd` entrant est nul,
                 // `xd/zd *= 0.1`.
-                let mut xd = 0.5 - self.next_f32() as f64 as f32;
-                let mut zd = 0.5 - self.next_f32() as f64 as f32;
+                let mut xd = 0.5 - self.next_f32();
+                let mut zd = 0.5 - self.next_f32();
                 let mut yd = input.y;
                 yd *= 0.2;
                 if input.x == 0.0 && input.z == 0.0 {
@@ -1791,6 +1791,9 @@ impl ParticleSystem {
                 }
                 Vector3::new(xd, yd, zd)
             }
+            // `OverlayParticle` (`FLASH`) : constructeur à 4 arguments, la
+            // vitesse passée est ignorée.
+            FireworkFlash => Vector3::new(0.0, 0.0, 0.0),
             Underwater => Vector3::new(0.0, 0.0, 0.0),
             CrimsonSpore => Vector3::new(
                 self.next_gaussian() * 1.0e-6,
@@ -1907,6 +1910,11 @@ impl ParticleSystem {
                 } else {
                     [0.43, 0.77, 0.62, 1.0]
                 }
+            }
+            // `SpellParticle.WitchProvider` : `f = r·0.5 + 0.35`, `(f, 0, f)`.
+            ParticleKind::Witch => {
+                let f = self.next_f32() * 0.5 + 0.35;
+                [f, 0.0, f, 1.0]
             }
             // `SuspendedTownParticle.DolphinSpeedProvider` : couleur
             // (0.3, 0.5, 1.0), alpha `1 − rand·0.7`.
@@ -8813,6 +8821,28 @@ mod tests {
         assert!((p.color[1] - 31.0 / 255.0).abs() < 1e-5);
         assert!((p.color[2] - 102.0 / 255.0).abs() < 1e-5);
         assert!((p.friction - 0.92).abs() < 1e-6);
+        // Witch : `(f, 0, f)` avec f ∈ [0.35, 0.85], même constructeur
+        // SpellParticle que InstantEffect.
+        let mut wi = ParticleSystem::new(19);
+        wi.spawn_with_velocity(
+            ParticleKind::Witch,
+            v(0.0, 64.0, 0.0),
+            v(0.0, 1.0, 0.0),
+        );
+        let p = &wi.particles[0];
+        assert_eq!(p.kind, ParticleKind::Witch);
+        assert_eq!(p.color[1], 0.0);
+        assert!((p.color[0] - p.color[2]).abs() < 1e-6);
+        assert!(p.color[0] >= 0.35 - 1e-5 && p.color[0] <= 0.85 + 1e-5);
+        assert!((p.velocity.y - 0.2).abs() < 1e-6);
+        // Flash : vitesse ignorée (`OverlayParticle` 4-arg), 4 ticks.
+        let mut fl = ParticleSystem::new(21);
+        fl.spawn_with_velocity(
+            ParticleKind::FireworkFlash,
+            v(0.0, 64.0, 0.0),
+            v(1.0, 2.0, 3.0),
+        );
+        assert_eq!(fl.particles[0].velocity, Vector3::new(0.0, 0.0, 0.0));
         // Scrape : vitesse ×0.01, couleur parmi les deux teintes Vanilla.
         let mut sc = ParticleSystem::new(13);
         sc.spawn_with_velocity(

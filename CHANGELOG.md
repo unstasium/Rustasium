@@ -26,7 +26,9 @@
   simples de `ParticleTypes` ajoutés (`poof`, `enchanted_hit`, `nautilus`,
   `instant_effect`, `bubble_pop`, `underwater`, `crimson_spore`,
   `warped_spore`, `white_ash`, `falling_nectar`, `glow_squid_ink`, `scrape`,
-  `dolphin`).
+  `dolphin`, `witch`, `flash`) ; `witch`/`flash` passent par le constructeur
+  exact (`SpellParticle.WitchProvider` sur le RNG de particule, `OverlayParticle`
+  à vitesse nulle).
 - **Écarts documentés** : un type d'ambiance de datapack hors des quatre noms
   Vanilla est ignoré ; les RNG restent les xorshift déterministes du moteur ;
   `SpellParticle` hors champ de vision (lunette) n'est pas modélisé comme

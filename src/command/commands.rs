@@ -368,7 +368,7 @@
 // désormais résolus (dont `poof`, `enchanted_hit`, `nautilus`,
 // `instant_effect`, `bubble_pop`, `underwater`, `crimson_spore`,
 // `warped_spore`, `white_ash`, `falling_nectar`, `glow_squid_ink`, `scrape`,
-// `dolphin`). La distribution `pos ± delta` / `count` suit la
+// `dolphin`, `witch`, `flash`). La distribution `pos ± delta` / `count` suit la
 // convention du moteur (`ParticleSystem::spawn`, pas de tirage gaussien).
 // `normal`/`force` sont acceptés : le moteur n'a pas de culling par distance
 // (les deux modes émettent identiquement), `viewers` se limite au joueur local.
@@ -4642,6 +4642,8 @@ fn particle_kind(name: &str) -> Option<crate::render::particles::ParticleKind> {
         "bubble_pop" => K::BubblePop,
         "crimson_spore" => K::CrimsonSpore,
         "dolphin" => K::Dolphin,
+        "flash" => K::FireworkFlash,
+        "witch" => K::Witch,
         "enchanted_hit" => K::EnchantedHit,
         "falling_nectar" => K::FallingNectar,
         "glow_squid_ink" => K::GlowSquidInk,
@@ -20288,6 +20290,8 @@ mod tests {
             ("glow_squid_ink", K::GlowSquidInk),
             ("scrape", K::Scrape),
             ("dolphin", K::Dolphin),
+            ("flash", K::FireworkFlash),
+            ("witch", K::Witch),
         ];
         for (name, expected) in cases {
             assert_eq!(
