@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Worldgen/structures : `block_entity_modifier: append_loot` des processeurs JSON (trail ruins)
+- **`world/gen/structure/template.rs`** : `Processor::JsonRule` applique
+  désormais `AppendLoot.apply` lorsqu'une règle avec `block_entity_modifier
+  append_loot` matche : le NBT existant du bloc est copié (ou créé), `LootTable`
+  reçoit l'identifiant complet (`minecraft:archaeology/trail_ruins_common` /
+  `trail_ruins_rare`, préfixe `minecraft:` ajouté si absent) et `LootTableSeed`
+  le `nextLong()` du `RandomSource` positionnel du bloc (`Mth.getSeed(pos)`),
+  après les prédicats et dans le même flux RNG qu'en Java. Le NBT est propagé
+  par `process_with_nbt` / `process_with_random_and_nbt` (et `CappedDelegate`)
+  jusqu'à `processed`, puis au block entity `brushable_block` matérialisé par
+  `materialize_block_entity_nbt` : les sables/graviers suspects des ruines de
+  sentier portent donc leur table de butin et un tirage déterministe.
+- **Tests** : `json_rule_append_loot_ecrit_table_et_graine_dans_le_nbt`
+  (table, graine égale au `nextLong` positionnel, conservation du NBT existant,
+  préfixe `minecraft:`) ; suites `structure::template` et
+  `tests_structures` (58 tests) vertes.
+
 ### Moteur/physique : contours d'interaction Vanilla des plantes et petits blocs (`getShape`)
 - **`physics/collision.rs`** : `interaction_outline_for_state` porte désormais les
   formes `VoxelShape` exactes de `BlockBehaviour.getShape` (constantes

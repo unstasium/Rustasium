@@ -647,28 +647,32 @@ impl StructureTemplate {
                 rel.2 + template_pos.2,
             );
             let mut state = info.state;
+            let mut processed_nbt = info.nbt.clone();
             // Processeurs (états **non tournés**, comme Java `processBlockInfos`).
             let mut keep = true;
             for processor in &settings.processors {
                 let kept = match shared_rng.as_deref_mut() {
-                    Some(rng) => processor.process_with_random(
+                    Some(rng) => processor.process_with_random_and_nbt(
                         world,
                         template_pos,
                         original_pos,
                         info,
                         &mut pos,
                         &mut state,
+                        &mut processed_nbt,
                         settings,
                         rng,
                     ),
-                    None => processor.process(
+                    None => processor.process_with_nbt(
                         world,
                         template_pos,
                         original_pos,
                         info,
                         &mut pos,
                         &mut state,
+                        &mut processed_nbt,
                         settings,
+                        None,
                     ),
                 };
                 if !kept {
@@ -685,7 +689,7 @@ impl StructureTemplate {
                 processed.push(StructureBlockInfo {
                     pos,
                     state,
-                    nbt: info.nbt.clone(),
+                    nbt: processed_nbt,
                 });
             }
         }
@@ -1627,10 +1631,10 @@ pub struct JsonRule {
     pub location: RuleLocation,
     pub position: Option<PosRule>,
     pub output: u16,
-    /// `block_entity_modifier` `append_loot` (trail ruins) : table de butin à
-    /// associer au bloc produit. Le moteur ne possède pas de block entity
-    /// `brushable` pour `suspicious_sand`/`suspicious_gravel` (hors périmètre
-    /// worldgen) : la table est conservée pour l'intégration future.
+    /// `block_entity_modifier` `append_loot` (trail ruins, processor lists
+    /// JSON) : table de butin écrite dans le NBT du bloc produit avec
+    /// `LootTableSeed = randomsource.nextLong()` (cf. `AppendLoot.apply`),
+    /// comme le fait `RuleProcessor` Java.
     pub loot_table: Option<String>,
 }
 
@@ -2167,6 +2171,34 @@ impl Processor {
         state: &mut u16,
         settings: &StructurePlaceSettings,
     ) -> bool {
+        let mut nbt = original.nbt.clone();
+        self.process_with_nbt(
+            world,
+            template_pos,
+            original_pos,
+            original,
+            pos,
+            state,
+            &mut nbt,
+            settings,
+            None,
+        )
+    }
+
+    /// Variante qui propage aussi le NBT du bloc (modificateur `append_loot`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_with_nbt(
+        &self,
+        world: &dyn StructureWorld,
+        template_pos: (i32, i32, i32),
+        original_pos: (i32, i32, i32),
+        original: &StructureBlockInfo,
+        pos: &mut (i32, i32, i32),
+        state: &mut u16,
+        nbt: &mut Option<Tag>,
+        settings: &StructurePlaceSettings,
+        rng: Option<&mut Rng>,
+    ) -> bool {
         self.process_impl(
             world,
             template_pos,
@@ -2174,8 +2206,9 @@ impl Processor {
             original,
             pos,
             state,
+            nbt,
             settings,
-            None,
+            rng,
         )
     }
 
@@ -2197,6 +2230,34 @@ impl Processor {
         settings: &StructurePlaceSettings,
         rng: &mut Rng,
     ) -> bool {
+        let mut nbt = original.nbt.clone();
+        self.process_with_random_and_nbt(
+            world,
+            template_pos,
+            original_pos,
+            original,
+            pos,
+            state,
+            &mut nbt,
+            settings,
+            rng,
+        )
+    }
+
+    /// Variante `process_with_random` qui propage aussi le NBT (`append_loot`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_with_random_and_nbt(
+        &self,
+        world: &dyn StructureWorld,
+        template_pos: (i32, i32, i32),
+        original_pos: (i32, i32, i32),
+        original: &StructureBlockInfo,
+        pos: &mut (i32, i32, i32),
+        state: &mut u16,
+        nbt: &mut Option<Tag>,
+        settings: &StructurePlaceSettings,
+        rng: &mut Rng,
+    ) -> bool {
         self.process_impl(
             world,
             template_pos,
@@ -2204,6 +2265,7 @@ impl Processor {
             original,
             pos,
             state,
+            nbt,
             settings,
             Some(rng),
         )
@@ -2218,6 +2280,7 @@ impl Processor {
         original: &StructureBlockInfo,
         pos: &mut (i32, i32, i32),
         state: &mut u16,
+        nbt: &mut Option<Tag>,
         settings: &StructurePlaceSettings,
         mut shared_rng: Option<&mut Rng>,
     ) -> bool {
@@ -2366,6 +2429,13 @@ impl Processor {
                         &mut rng,
                     ) {
                         *state = rule.output;
+                        if let Some(table) = &rule.loot_table {
+                            // `ProcessorRule.getOutputTag` → `AppendLoot.apply` :
+                            // copie du NBT existant, `LootTable` (ResourceLocation
+                            // complète), `LootTableSeed = randomsource.nextLong()`.
+                            let seed = rng.next_long();
+                            append_loot_nbt(nbt, table, seed);
+                        }
                         break;
                     }
                 }
@@ -2466,25 +2536,31 @@ impl Processor {
             let info = &processed[k];
             let mut pos = info.pos;
             let mut state = info.state;
+            let mut nbt = info.nbt.clone();
             let mut keep = true;
             match delegate {
                 // `CappedProcessor` fidèle : seul le `delegate` est appliqué.
                 Some(delegate) => {
-                    keep = delegate.process(
+                    keep = delegate.process_with_nbt(
                         world,
                         template_pos,
                         original_pos,
                         &originals[k],
                         &mut pos,
                         &mut state,
+                        &mut nbt,
                         settings,
+                        None,
                     );
                 }
                 None => {}
             }
-            if keep && state != info.state {
-                processed[k].state = state;
-                changed += 1;
+            if keep {
+                if state != info.state {
+                    processed[k].state = state;
+                    changed += 1;
+                }
+                processed[k].nbt = nbt;
             }
         }
     }
@@ -2544,6 +2620,29 @@ impl Processor {
             }
         }
     }
+}
+
+/// `AppendLoot.apply(random, tag)` : copie le compound existant (ou en crée
+/// un), écrit `LootTable` (identifiant complet `namespace:path`) et
+/// `LootTableSeed = random.nextLong()`.
+fn append_loot_nbt(nbt: &mut Option<Tag>, table: &str, seed: i64) {
+    let full = if table.contains(':') {
+        table.to_string()
+    } else {
+        format!("minecraft:{table}")
+    };
+    let entries = match nbt {
+        Some(Tag::Compound(entries)) => entries,
+        _ => {
+            *nbt = Some(Tag::Compound(Vec::new()));
+            match nbt {
+                Some(Tag::Compound(entries)) => entries,
+                _ => unreachable!(),
+            }
+        }
+    };
+    nbt_set(entries, "LootTable", Tag::String(full));
+    nbt_set(entries, "LootTableSeed", Tag::Long(seed));
 }
 
 /// `ProcessorRule.test` : input → location → position (court-circuit, le RNG
@@ -3105,6 +3204,107 @@ mod tests {
             &world, (0, 0, 0), (0, 60, 0), &original, &mut pos, &mut state, &settings
         ));
         assert_eq!(state, if f <= 0.5 { dirt } else { stone });
+    }
+
+    /// `block_entity_modifier` `append_loot` (trail ruins) : `RuleProcessor`
+    /// Java appelle `AppendLoot.apply(random, nbt)` après le match, avec le
+    /// `RandomSource` positionnel du bloc (`LootTableSeed = nextLong()`).
+    #[test]
+    fn json_rule_append_loot_ecrit_table_et_graine_dans_le_nbt() {
+        let sand = block_state("sand");
+        let suspicious = block_state("suspicious_sand");
+        let rule = parse_json_rule(&json!({
+            "input_predicate": {"predicate_type": "minecraft:block_match", "block": "minecraft:sand"},
+            "location_predicate": {"predicate_type": "minecraft:always_true"},
+            "output_state": {"Name": "minecraft:suspicious_sand"},
+            "block_entity_modifier": {
+                "type": "minecraft:append_loot",
+                "loot_table": "minecraft:archaeology/trail_ruins_common"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            rule.loot_table.as_deref(),
+            Some("minecraft:archaeology/trail_ruins_common")
+        );
+        let template = StructureTemplate {
+            size: (1, 1, 1),
+            palettes: vec![vec![StructureBlockInfo {
+                pos: (0, 0, 0),
+                state: sand,
+                nbt: None,
+            }]],
+            entities: Vec::new(),
+        };
+        let settings = StructurePlaceSettings::default()
+            .add_processor(Processor::JsonRule(vec![rule]));
+        let mut world = TestWorld::new();
+        let mut rng = Rng::legacy_seed(7);
+        assert!(template.place_in_world(
+            &mut world,
+            (4, 64, 8),
+            (0, 0, 0),
+            &settings,
+            &mut rng,
+        ));
+        assert_eq!(world.get_state(4, 64, 8), suspicious);
+        let ((x, y, z), nbt) = world
+            .block_entities
+            .first()
+            .expect("NBT append_loot transmis au monde");
+        assert_eq!((*x, *y, *z), (4, 64, 8));
+        assert_eq!(
+            nbt.string("LootTable"),
+            Some("minecraft:archaeology/trail_ruins_common")
+        );
+        // Graine = premier `nextLong()` du RNG positionnel `Mth.getSeed(pos)`.
+        let expected = Rng::legacy_seed(mth_get_seed(4, 64, 8) as i64).next_long();
+        assert_eq!(
+            nbt.get("LootTableSeed"),
+            Some(&Tag::Long(expected)),
+            "LootTableSeed doit être le nextLong du RNG positionnel"
+        );
+
+        // Le NBT existant est conservé (copie) et la table sans namespace est
+        // préfixée `minecraft:`.
+        let with_nbt = StructureBlockInfo {
+            pos: (0, 0, 0),
+            state: sand,
+            nbt: Some(Tag::Compound(vec![(
+                "CustomName".to_string(),
+                Tag::String("relique".to_string()),
+            )])),
+        };
+        let rule = parse_json_rule(&json!({
+            "input_predicate": {"predicate_type": "minecraft:always_true"},
+            "location_predicate": {"predicate_type": "minecraft:always_true"},
+            "output_state": {"Name": "minecraft:suspicious_sand"},
+            "block_entity_modifier": {
+                "type": "minecraft:append_loot",
+                "loot_table": "archaeology/suspicious_sand"
+            }
+        }))
+        .unwrap();
+        let processor = Processor::JsonRule(vec![rule]);
+        let mut pos = (0, 64, 0);
+        let mut state = sand;
+        let mut out_nbt = with_nbt.nbt.clone();
+        let settings = StructurePlaceSettings::default();
+        assert!(processor.process_with_nbt(
+            &world,
+            (0, 0, 0),
+            (0, 0, 0),
+            &with_nbt,
+            &mut pos,
+            &mut state,
+            &mut out_nbt,
+            &settings,
+            None,
+        ));
+        let out = out_nbt.as_ref().expect("compound");
+        assert_eq!(out.string("CustomName"), Some("relique"));
+        assert_eq!(out.string("LootTable"), Some("minecraft:archaeology/suspicious_sand"));
+        assert!(matches!(out.get("LootTableSeed"), Some(Tag::Long(_))));
     }
 
     /// Les 11 `StructureProcessorType` 1.20.1 sont reconnus ; un type inconnu
