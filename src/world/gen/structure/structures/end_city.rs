@@ -1,617 +1,934 @@
-//! `EndCityStructure` + `EndCityPieces` — constructeur autonome branché dans
-//! [`super::StructureKind::EndCity`] (fichier Vanilla `end_city.json`).
+//! `EndCityStructure` + `EndCityPieces` — port fidèle 1:1 des templates NBT
+//! (`structures/EndCityPieces.java`, Minecraft Java 1.20.1).
 //!
-//! Version simplifiée mais reconnaissable de la cité de l'End Vanilla
-//! (`structures/EndCityPieces*.java`) : une tour en trois tronçons
-//! (`Base` → `Middle` → `Top`) surmontée d'une flèche, plus le **vaisseau**
-//! latéral avec son mât et la salle de l'élytre.
+//! La génération reproduit `EndCityPieces.startHouseTower` et les quatre
+//! `SectionGenerator` Vanilla (`HOUSE_TOWER_GENERATOR`, `TOWER_GENERATOR`,
+//! `TOWER_BRIDGE_GENERATOR`, `FAT_TOWER_GENERATOR`) à partir des 20 templates
+//! `minecraft_data_json/worldgen/structures/end_city/*.nbt` :
+//!   - `addPiece` calcule la position de la pièce via
+//!     `StructureTemplate.calculateConnectedPosition` (transformation de
+//!     l'offset par la rotation de la pièce parente, pivot `ZERO`) ;
+//!   - `recursiveChildren` génère dans une liste temporaire, tire
+//!     `nextInt()` pour `GD` (`genDepth`) de toutes les pièces du lot, puis
+//!     rejette le lot si une pièce entre en collision avec une pièce déjà
+//!     retenue dont `GD` diffère de celui du parent ;
+//!   - `TOWER_BRIDGE_GENERATOR.shipCreated` est réinitialisé au début de la
+//!     cité puis partagé par toute la récursion (un seul vaisseau par cité) ;
+//!   - `EndCityPiece.makeSettings(OW, rotation)` : `ignoreEntities = true`,
+//!     `BlockIgnoreProcessor.STRUCTURE_BLOCK` si `OW` (vrai) sinon
+//!     `STRUCTURE_AND_AIR`, rotation demandée ;
+//!   - `handleDataMarker` : marqueur `Chest` → table `chests/end_city_treasure`
+//!     sur le bloc **sous** le marqueur ; `Sentry` → shulker ; `Elytra` →
+//!     cadre d'objet contenant l'élytre, filtrés par la boîte inscriptible et
+//!     `Level.isInSpawnableBounds`.
 //!
-//! - tour : emprise 9 × 9, murs de purpur, piliers de purpur, sols en
-//!   `end_stone_bricks`, vitres de verre teinté magenta, end rods ;
-//! - tronçon haut effilé (9 → 7 → 5) puis toit en gradins ;
-//! - vaisseau : coque en purpur/end stone, pont, mât, cabine et coffres
-//!   (`chests/end_city_treasure`) ;
-//! - repères : shulkers (entités) et élytre (objet) — l'intégration les
-//!   matérialisera.
+//! `EndCityStructure.findGenerationPoint` (rotation aléatoire,
+//! `getLowestYIn5by5BoxOffset7Blocks`, `y < 60` → rien) est dans
+//! [`super::find_valid_generation_point`].
 //!
-//! Aucun fichier partagé n'est modifié : [`build`] renvoie un
-//! [`EndCityLayout`] (pièces, blocs [`BlockUpdate`] triés, coffres, entités,
-//! objets, boîte englobante). L'intégration (propriétaire de
-//! `structures/mod.rs`) pourra l'envelopper dans une `Piece`.
-//!
-//! Convention d'`origin` : **centre** de la tour au niveau de son sol
-//! (`origin.1` = première couche). La tour occupe `x/z = origin ± 4` ; le
-//! vaisseau s'étend vers `+X`.
+//! Écarts documentés :
+//!   - les entités/objets des marqueurs sont exposés par
+//!     `Piece::spawned_entities`/`spawned_items` (canal du worldgen moteur) :
+//!     le shulker est créé à `(x + 0.5, y, z + 0.5)` par `app::mobs` et le
+//!     cadre d'objet par défaut face au sud, sans conserver la rotation
+//!     `placeSettings.getRotation().rotate(Direction.SOUTH)` (même limite que
+//!     l'ancien canal `spawned_items`, à étendre si nécessaire) ;
+//!   - `Level.isInSpawnableBounds` est appliqué aux positions des marqueurs
+//!     (`|x|,|z| < 30 000 000`, `-20 000 000 ≤ y < 20 000 000`).
 
-use std::collections::BTreeMap;
+use std::rc::Rc;
 
-use crate::world::block::growth::BlockUpdate;
-use crate::world::block::{block_of_state, default_state, state_with};
+use super::super::bounding::BoundingBox;
+use super::super::piece::{
+    transform_pos, Mirror, PieceBase, Rotation, StructureWorld,
+};
 use crate::world::gen::rng::Rng;
-use crate::world::gen::structure::bounding::BoundingBox;
+use super::super::template::{
+    block_ignore_structure_and_air, block_ignore_structure_block, StructurePlaceSettings,
+    StructureTemplate,
+};
+use super::super::GenContext;
+use super::{Piece, TemplatePiece};
 
-/// Demi-largeur de la tour (emprise 9 × 9).
-pub const TOWER_HALF: i32 = 4;
-/// Hauteur du tronçon `Base`.
-pub const BASE_HEIGHT: i32 = 12;
-/// Hauteur du tronçon `Middle`.
-pub const MIDDLE_HEIGHT: i32 = 12;
-/// Hauteur du tronçon `Top` (toit et flèche compris).
-pub const TOP_HEIGHT: i32 = 18;
-/// Hauteur totale de la tour.
-pub const TOWER_HEIGHT: i32 = BASE_HEIGHT + MIDDLE_HEIGHT + TOP_HEIGHT; // 42
-/// Table de butin des coffres de la cité.
+/// Table de butin des coffres de la cité de l'End (`BuiltInLootTables.END_CITY_TREASURE`).
 pub const LOOT_TABLE: &str = "chests/end_city_treasure";
 
-/// Type de pièce de la cité.
+/// `EndCityPieces.MAX_GEN_DEPTH`.
+pub const MAX_GEN_DEPTH: i32 = 8;
+
+/// `EndCityPieces.TOWER_BRIDGES`.
+pub const TOWER_BRIDGES: [(Rotation, (i32, i32, i32)); 4] = [
+    (Rotation::None, (1, -1, 0)),
+    (Rotation::Clockwise90, (6, -1, 1)),
+    (Rotation::CounterClockwise90, (0, -1, 5)),
+    (Rotation::Clockwise180, (5, -1, 6)),
+];
+
+/// `EndCityPieces.FAT_TOWER_BRIDGES`.
+pub const FAT_TOWER_BRIDGES: [(Rotation, (i32, i32, i32)); 4] = [
+    (Rotation::None, (4, -1, 0)),
+    (Rotation::Clockwise90, (12, -1, 4)),
+    (Rotation::CounterClockwise90, (0, -1, 8)),
+    (Rotation::Clockwise180, (8, -1, 12)),
+];
+
+/// `EndCityPieces.SectionGenerator` (les quatre générateurs Vanilla).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EndCityPieceKind {
-    Base,
-    Middle,
-    Top,
-    Ship,
+enum SectionGenerator {
+    HouseTower,
+    Tower,
+    TowerBridge,
+    FatTower,
 }
 
-/// Entité repère.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EndCityEntitySpawn {
-    pub pos: (i32, i32, i32),
-    /// `"shulker"` (placeholder d'entité).
-    pub kind: &'static str,
-}
-
-/// Objet repère (l'élytre du vaisseau).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EndCityItemSpawn {
-    pub pos: (i32, i32, i32),
-    /// `"elytra"`.
-    pub item: &'static str,
-}
-
-/// Coffre posé par la cité.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EndCityChest {
-    pub pos: (i32, i32, i32),
-    pub loot_table: &'static str,
-}
-
-/// Une pièce de la cité (blocs bornés par `bounds`).
-#[derive(Clone, Debug)]
+/// `EndCityPieces.EndCityPiece` : pièce `TemplateStructurePiece` (template
+/// `end_city/<nom>`), avec la rotation, le drapeau `OW` et les marqueurs
+/// d'entités/objets collectés depuis le template.
 pub struct EndCityPiece {
-    pub kind: EndCityPieceKind,
-    pub bounds: BoundingBox,
-    pub blocks: Vec<BlockUpdate>,
+    inner: TemplatePiece,
+    /// Nom court du template (`base_floor`, `ship`…) tel que stocké dans le
+    /// champ NBT `Template` (`makeResourceLocation` ajoute `end_city/`).
+    short_name: String,
+    rotation: Rotation,
+    /// `OW` : `true` = `BlockIgnoreProcessor.STRUCTURE_BLOCK`, `false` =
+    /// `STRUCTURE_AND_AIR` (air ignoré).
+    overwrite: bool,
+    entities: Vec<((i32, i32, i32), &'static str)>,
+    items: Vec<((i32, i32, i32), &'static str)>,
 }
 
-/// Résultat de [`build`].
-#[derive(Clone, Debug)]
-pub struct EndCityLayout {
-    /// Boîte englobante de toutes les pièces.
-    pub bounds: BoundingBox,
-    /// Pièces dans l'ordre : base, middle, top, ship.
-    pub pieces: Vec<EndCityPiece>,
-    /// Blocs de toutes les pièces, concaténés (tri par pièce puis position).
-    pub blocks: Vec<BlockUpdate>,
-    pub chests: Vec<EndCityChest>,
-    pub entities: Vec<EndCityEntitySpawn>,
-    pub items: Vec<EndCityItemSpawn>,
-    /// Origine reçue par [`build`].
-    pub origin: (i32, i32, i32),
-}
-
-impl EndCityLayout {
-    /// État posé en `pos`, s'il existe.
-    pub fn block_at(&self, pos: (i32, i32, i32)) -> Option<u16> {
-        self.blocks.iter().find(|u| u.pos == pos).map(|u| u.state)
-    }
-
-    /// Nombre d'écritures dont le bloc porte ce nom.
-    pub fn count_block(&self, name: &str) -> usize {
-        let name = name.strip_prefix("minecraft:").unwrap_or(name);
-        self.blocks
-            .iter()
-            .filter(|u| crate::minecraft_data::block_name(block_of_state(u.state)) == name)
-            .count()
-    }
-
-    /// Pièce d'un type donné.
-    pub fn piece(&self, kind: EndCityPieceKind) -> Option<&EndCityPiece> {
-        self.pieces.iter().find(|p| p.kind == kind)
-    }
-}
-
-struct Palette {
-    purpur: u16,
-    pillar: u16,
-    slab: u16,
-    end_stone: u16,
-    end_stone_bricks: u16,
-    glass: u16,
-    end_rod: u16,
-    chest: u16,
-    air: u16,
-}
-
-fn palette() -> Palette {
-    let _ = crate::minecraft_data::init();
-    let id = |name: &str| crate::minecraft_data::id_by_name(name).unwrap_or(0);
-    let pillar = default_state(id("purpur_pillar"));
-    Palette {
-        purpur: default_state(id("purpur_block")),
-        pillar: state_with(pillar, &[("axis", "y")]).unwrap_or(pillar),
-        slab: default_state(id("purpur_slab")),
-        end_stone: default_state(id("end_stone")),
-        end_stone_bricks: default_state(id("end_stone_bricks")),
-        glass: default_state(id("magenta_stained_glass")),
-        end_rod: default_state(id("end_rod")),
-        chest: default_state(id("chest")),
-        air: 0,
-    }
-}
-
-/// Toile bornée : dernières écritures gagnantes, sortie triée.
-struct Canvas {
-    bounds: BoundingBox,
-    map: BTreeMap<(i32, i32, i32), u16>,
-}
-
-impl Canvas {
-    fn new(bounds: BoundingBox) -> Self {
+impl Clone for EndCityPiece {
+    fn clone(&self) -> Self {
         Self {
-            bounds,
-            map: BTreeMap::new(),
+            inner: TemplatePiece {
+                base: self.inner.base.clone(),
+                template_name: self.inner.template_name.clone(),
+                template: self.inner.template.clone(),
+                settings: self.inner.settings.clone(),
+                template_position: self.inner.template_position,
+            },
+            short_name: self.short_name.clone(),
+            rotation: self.rotation,
+            overwrite: self.overwrite,
+            entities: self.entities.clone(),
+            items: self.items.clone(),
         }
     }
+}
 
-    fn set(&mut self, x: i32, y: i32, z: i32, state: u16) {
-        if self.bounds.is_inside(x, y, z) {
-            self.map.insert((x, y, z), state);
-        }
+impl EndCityPiece {
+    /// `EndCityPiece.makeSettings(overwrite, rotation)`.
+    pub fn make_settings(overwrite: bool, rotation: Rotation) -> StructurePlaceSettings {
+        let mut settings = StructurePlaceSettings::default()
+            .set_rotation(rotation)
+            .set_mirror(Mirror::None)
+            .add_processor(if overwrite {
+                block_ignore_structure_block()
+            } else {
+                block_ignore_structure_and_air()
+            });
+        settings.ignore_entities = true;
+        settings
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fill(&mut self, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, state: u16) {
-        let (x1, x2) = (x1.min(x2), x1.max(x2));
-        let (y1, y2) = (y1.min(y2), y1.max(y2));
-        let (z1, z2) = (z1.min(z2), z1.max(z2));
-        for y in y1..=y2 {
-            for x in x1..=x2 {
-                for z in z1..=z2 {
-                    self.set(x, y, z, state);
-                }
+    /// Construit une pièce depuis le template `end_city/<short_name>`.
+    pub fn new(
+        ctx: &GenContext<'_>,
+        short_name: &str,
+        template_position: (i32, i32, i32),
+        rotation: Rotation,
+        overwrite: bool,
+    ) -> Result<Self, String> {
+        let location = format!("end_city/{short_name}");
+        let template: Rc<StructureTemplate> = ctx.template(&location)?;
+        let settings = Self::make_settings(overwrite, rotation);
+        let inner = TemplatePiece::new(
+            0,
+            template,
+            short_name,
+            settings,
+            template_position,
+        );
+        let mut piece = Self {
+            inner,
+            short_name: short_name.to_string(),
+            rotation,
+            overwrite,
+            entities: Vec::new(),
+            items: Vec::new(),
+        };
+        piece.collect_markers();
+        Ok(piece)
+    }
+
+    /// `EndCityPiece.handleDataMarker` : collecte les marqueurs `Sentry` et
+    /// `Elytra` (le marqueur `Chest` est traité au `postProcess` par chunk
+    /// comme Vanilla). Filtre `boundingBox.isInside` + `isInSpawnableBounds`.
+    fn collect_markers(&mut self) {
+        let structure_block =
+            crate::minecraft_data::id_by_name("structure_block").unwrap_or(0);
+        if structure_block == 0 {
+            return;
+        }
+        let markers = self.inner.template.filter_blocks(
+            self.inner.template_position,
+            &self.inner.settings,
+            structure_block,
+        );
+        let bbox = self.inner.base.bounding_box;
+        for (x, y, z, _, nbt) in markers {
+            let Some(nbt) = nbt else {
+                continue;
+            };
+            if nbt.string("mode") != Some("DATA") {
+                continue;
+            }
+            let metadata = nbt.string("metadata").unwrap_or("");
+            if !bbox.is_inside(x, y, z) || !is_in_spawnable_bounds((x, y, z)) {
+                continue;
+            }
+            if metadata.starts_with("Sentry") {
+                self.entities.push(((x, y, z), "shulker"));
+            } else if metadata.starts_with("Elytra") {
+                self.items.push(((x, y, z), "elytra"));
             }
         }
     }
 
-    fn into_blocks(self) -> Vec<BlockUpdate> {
-        self.map
-            .into_iter()
-            .map(|(pos, state)| BlockUpdate { pos, state })
-            .collect()
+    pub fn base(&self) -> &PieceBase {
+        &self.inner.base
+    }
+
+    pub fn base_mut(&mut self) -> &mut PieceBase {
+        &mut self.inner.base
+    }
+
+    pub fn rotation(&self) -> Rotation {
+        self.rotation
+    }
+
+    pub fn overwrite(&self) -> bool {
+        self.overwrite
+    }
+
+    pub fn template_position(&self) -> (i32, i32, i32) {
+        self.inner.template_position
+    }
+
+    pub fn template_name(&self) -> &str {
+        &self.short_name
+    }
+
+    pub fn spawned_entities(&self) -> &[((i32, i32, i32), &'static str)] {
+        &self.entities
+    }
+
+    pub fn spawned_items(&self) -> &[((i32, i32, i32), &'static str)] {
+        &self.items
+    }
+
+    /// `EndCityPiece.addAdditionalSaveData` : `TPX/TPY/TPZ`, `Template` (nom
+    /// court, sans namespace), `Rot` et `OW`.
+    pub fn java_nbt(&self) -> mc_anvil::nbt::Tag {
+        use crate::world::gen::structure::piece::{java_piece_nbt, nbt_bool};
+        use mc_anvil::nbt::Tag;
+        let pos = self.inner.template_position;
+        let fields = vec![
+            ("TPX", Tag::Int(pos.0)),
+            ("TPY", Tag::Int(pos.1)),
+            ("TPZ", Tag::Int(pos.2)),
+            ("Template", Tag::String(self.short_name.clone())),
+            ("Rot", Tag::String(self.rotation.name().to_string())),
+            ("OW", nbt_bool(self.overwrite)),
+        ];
+        java_piece_nbt("minecraft:ecp", &self.inner.base, fields)
+    }
+
+    /// `EndCityPiece.postProcess` : place le template dans la boîte
+    /// inscriptible puis traite les marqueurs `DATA` (`Chest` → table de
+    /// butin sous le marqueur).
+    pub fn post_process(
+        &mut self,
+        world: &mut dyn StructureWorld,
+        rng: &mut Rng,
+        writable: &mut BoundingBox,
+        chunk_center: (i32, i32, i32),
+    ) {
+        let writable_copy = *writable;
+        let mut handler = |metadata: &str,
+                           pos: (i32, i32, i32),
+                           world: &mut dyn StructureWorld,
+                           _rng: &mut Rng| {
+            if metadata.starts_with("Chest") {
+                let below = (pos.0, pos.1 - 1, pos.2);
+                if writable_copy.is_inside(below.0, below.1, below.2) {
+                    world.set_chest_loot(below.0, below.1, below.2, LOOT_TABLE);
+                }
+            }
+            // `Sentry`/`Elytra` sont matérialisés via `spawned_entities` /
+            // `spawned_items` (canal du worldgen moteur), filtrés par chunk.
+        };
+        self.inner
+            .post_process(world, rng, writable, chunk_center, &mut handler);
     }
 }
 
-/// Coque carrée d'un tronçon : sol, murs, plafond et fenêtres.
+/// `Level.isInSpawnableBounds` (1.20.1) : bornes horizontales ±30 000 000 et
+/// hauteur `[-20 000 000, 20 000 000)`.
+pub fn is_in_spawnable_bounds((x, y, z): (i32, i32, i32)) -> bool {
+    x >= -30_000_000
+        && z >= -30_000_000
+        && x < 30_000_000
+        && z < 30_000_000
+        && y >= -20_000_000
+        && y < 20_000_000
+}
+
+/// `StructureTemplate.calculateConnectedPosition(parent.settings, offset,
+/// child.settings, ZERO)` : les pièces de la cité n'ont ni miroir ni pivot de
+/// rotation (`ZERO`), donc la position relative est simplement l'offset
+/// tourné par la rotation de la pièce parente.
+pub fn relative_offset(offset: (i32, i32, i32), parent_rotation: Rotation) -> (i32, i32, i32) {
+    transform_pos(offset, Mirror::None, parent_rotation, (0, 0, 0))
+}
+
+/// `EndCityPieces.addPiece` : nouvelle pièce dont la position est
+/// `parent.templatePosition + relative_offset(offset, parent.rotation)`.
+fn add_piece(
+    ctx: &GenContext<'_>,
+    parent: &EndCityPiece,
+    offset: (i32, i32, i32),
+    name: &str,
+    rotation: Rotation,
+    overwrite: bool,
+) -> Result<EndCityPiece, String> {
+    let rel = relative_offset(offset, parent.rotation);
+    let p = parent.template_position();
+    let pos = (p.0 + rel.0, p.1 + rel.1, p.2 + rel.2);
+    EndCityPiece::new(ctx, name, pos, rotation, overwrite)
+}
+
+/// `EndCityPieces.recursiveChildren` : génère un lot dans une liste
+/// temporaire, pose le `GD` tiré (`nextInt()`), vérifie les collisions avec
+/// les pièces déjà retenues puis ajoute le lot si aucun conflit.
+fn recursive_children(
+    ctx: &mut GenContext<'_>,
+    generator: SectionGenerator,
+    depth: i32,
+    parent: &EndCityPiece,
+    offset: Option<(i32, i32, i32)>,
+    pieces: &mut Vec<Piece>,
+    ship_created: &mut bool,
+) -> Result<bool, String> {
+    if depth > MAX_GEN_DEPTH {
+        return Ok(false);
+    }
+    let mut temp: Vec<Piece> = Vec::new();
+    if generate_section(
+        ctx,
+        generator,
+        depth,
+        parent,
+        offset,
+        &mut temp,
+        ship_created,
+    )? {
+        let mut collides = false;
+        let gen_depth = ctx.random.next_int();
+        for piece in &mut temp {
+            match piece {
+                Piece::EndCity(ec) => ec.inner.base.gen_depth = gen_depth,
+                _ => {}
+            }
+        }
+        for piece in &temp {
+            let bb = piece.base().bounding_box;
+            if let Some(existing) = pieces
+                .iter()
+                .find(|p| p.base().bounding_box.intersects(&bb))
+            {
+                if existing.base().gen_depth != parent.base().gen_depth {
+                    collides = true;
+                    break;
+                }
+            }
+        }
+        if !collides {
+            pieces.extend(temp);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `SectionGenerator.generate` des quatre générateurs Vanilla.
 #[allow(clippy::too_many_arguments)]
-fn tower_shell(c: &mut Canvas, cx: i32, cz: i32, y0: i32, height: i32, half: i32, p: &Palette) {
-    let (x1, x2) = (cx - half, cx + half);
-    let (z1, z2) = (cz - half, cz + half);
-    // Sol et plafond.
-    c.fill(x1, y0, z1, x2, y0, z2, p.end_stone_bricks);
-    c.fill(x1, y0 + height - 1, z1, x2, y0 + height - 1, z2, p.purpur);
-    // Murs.
-    for y in y0 + 1..y0 + height - 1 {
-        c.fill(x1, y, z1, x2, y, z1, p.purpur);
-        c.fill(x1, y, z2, x2, y, z2, p.purpur);
-        c.fill(x1, y, z1, x1, y, z2, p.purpur);
-        c.fill(x2, y, z1, x2, y, z2, p.purpur);
-    }
-    // Piliers aux angles.
-    for (x, z) in [(x1, z1), (x2, z1), (x1, z2), (x2, z2)] {
-        for y in y0 + 1..y0 + height - 1 {
-            c.set(x, y, z, p.pillar);
+fn generate_section(
+    ctx: &mut GenContext<'_>,
+    generator: SectionGenerator,
+    depth: i32,
+    parent: &EndCityPiece,
+    offset: Option<(i32, i32, i32)>,
+    out: &mut Vec<Piece>,
+    ship_created: &mut bool,
+) -> Result<bool, String> {
+    match generator {
+        SectionGenerator::HouseTower => {
+            if depth > MAX_GEN_DEPTH {
+                return Ok(false);
+            }
+            let rotation = parent.rotation;
+            let offset = offset.unwrap_or((0, 0, 0));
+            let mut piece = add_piece(ctx, parent, offset, "base_floor", rotation, true)?;
+            out.push(Piece::EndCity(piece.clone()));
+            let i = ctx.random.next_int_bounded(3);
+            if i == 0 {
+                piece = add_piece(ctx, &piece, (-1, 4, -1), "base_roof", rotation, true)?;
+                out.push(Piece::EndCity(piece));
+            } else if i == 1 {
+                piece = add_piece(
+                    ctx,
+                    &piece,
+                    (-1, 0, -1),
+                    "second_floor_2",
+                    rotation,
+                    false,
+                )?;
+                out.push(Piece::EndCity(piece.clone()));
+                piece = add_piece(ctx, &piece, (-1, 8, -1), "second_roof", rotation, false)?;
+                out.push(Piece::EndCity(piece.clone()));
+                recursive_children(
+                    ctx,
+                    SectionGenerator::Tower,
+                    depth + 1,
+                    &piece,
+                    None,
+                    out,
+                    ship_created,
+                )?;
+            } else if i == 2 {
+                piece = add_piece(
+                    ctx,
+                    &piece,
+                    (-1, 0, -1),
+                    "second_floor_2",
+                    rotation,
+                    false,
+                )?;
+                out.push(Piece::EndCity(piece.clone()));
+                piece = add_piece(ctx, &piece, (-1, 4, -1), "third_floor_2", rotation, false)?;
+                out.push(Piece::EndCity(piece.clone()));
+                piece = add_piece(ctx, &piece, (-1, 8, -1), "third_roof", rotation, true)?;
+                out.push(Piece::EndCity(piece.clone()));
+                recursive_children(
+                    ctx,
+                    SectionGenerator::Tower,
+                    depth + 1,
+                    &piece,
+                    None,
+                    out,
+                    ship_created,
+                )?;
+            }
+            Ok(true)
         }
-    }
-    // Intérieur vide.
-    c.fill(
-        x1 + 1,
-        y0 + 1,
-        z1 + 1,
-        x2 - 1,
-        y0 + height - 2,
-        z2 - 1,
-        p.air,
-    );
-    // Fenêtres (deux niveaux, centres de faces).
-    for y in [y0 + 4, y0 + height - 4] {
-        if y > y0 && y < y0 + height - 1 {
-            c.set(cx, y, z1, p.glass);
-            c.set(cx, y, z2, p.glass);
-            c.set(x1, y, cz, p.glass);
-            c.set(x2, y, cz, p.glass);
-            c.set(cx - 2, y, z1, p.glass);
-            c.set(cx + 2, y, z1, p.glass);
-            c.set(cx - 2, y, z2, p.glass);
-            c.set(cx + 2, y, z2, p.glass);
+        SectionGenerator::Tower => {
+            let rotation = parent.rotation;
+            let x = 3 + ctx.random.next_int_bounded(2);
+            let z = 3 + ctx.random.next_int_bounded(2);
+            let mut piece =
+                add_piece(ctx, parent, (x, -3, z), "tower_base", rotation, true)?;
+            out.push(Piece::EndCity(piece.clone()));
+            piece = add_piece(ctx, &piece, (0, 7, 0), "tower_piece", rotation, true)?;
+            out.push(Piece::EndCity(piece.clone()));
+            let mut bridge_anchor = if ctx.random.next_int_bounded(3) == 0 {
+                Some(piece.clone())
+            } else {
+                None
+            };
+            let i = 1 + ctx.random.next_int_bounded(3);
+            for j in 0..i {
+                piece = add_piece(ctx, &piece, (0, 4, 0), "tower_piece", rotation, true)?;
+                out.push(Piece::EndCity(piece.clone()));
+                if j < i - 1 && ctx.random.next_boolean() {
+                    bridge_anchor = Some(piece.clone());
+                }
+            }
+            if let Some(anchor) = bridge_anchor {
+                for (tuple_rotation, tuple_pos) in TOWER_BRIDGES {
+                    if ctx.random.next_boolean() {
+                        let bridge = add_piece(
+                            ctx,
+                            &anchor,
+                            tuple_pos,
+                            "bridge_end",
+                            rotation.rotated(tuple_rotation),
+                            true,
+                        )?;
+                        out.push(Piece::EndCity(bridge.clone()));
+                        recursive_children(
+                            ctx,
+                            SectionGenerator::TowerBridge,
+                            depth + 1,
+                            &bridge,
+                            None,
+                            out,
+                            ship_created,
+                        )?;
+                    }
+                }
+                piece = add_piece(ctx, &piece, (-1, 4, -1), "tower_top", rotation, true)?;
+                out.push(Piece::EndCity(piece));
+            } else if depth != 7 {
+                return recursive_children(
+                    ctx,
+                    SectionGenerator::FatTower,
+                    depth + 1,
+                    &piece,
+                    None,
+                    out,
+                    ship_created,
+                );
+            } else {
+                piece = add_piece(ctx, &piece, (-1, 4, -1), "tower_top", rotation, true)?;
+                out.push(Piece::EndCity(piece));
+            }
+            Ok(true)
+        }
+        SectionGenerator::TowerBridge => {
+            let rotation = parent.rotation;
+            let i = ctx.random.next_int_bounded(4) + 1;
+            let mut piece =
+                add_piece(ctx, parent, (0, 0, -4), "bridge_piece", rotation, true)?;
+            piece.inner.base.gen_depth = -1;
+            out.push(Piece::EndCity(piece.clone()));
+            let mut j = 0;
+            for _ in 0..i {
+                if ctx.random.next_boolean() {
+                    piece = add_piece(
+                        ctx,
+                        &piece,
+                        (0, j, -4),
+                        "bridge_piece",
+                        rotation,
+                        true,
+                    )?;
+                    j = 0;
+                } else {
+                    if ctx.random.next_boolean() {
+                        piece = add_piece(
+                            ctx,
+                            &piece,
+                            (0, j, -4),
+                            "bridge_steep_stairs",
+                            rotation,
+                            true,
+                        )?;
+                    } else {
+                        piece = add_piece(
+                            ctx,
+                            &piece,
+                            (0, j, -8),
+                            "bridge_gentle_stairs",
+                            rotation,
+                            true,
+                        )?;
+                    }
+                    j = 4;
+                }
+                out.push(Piece::EndCity(piece.clone()));
+            }
+            if !*ship_created && ctx.random.next_int_bounded(10 - depth) == 0 {
+                let sx = -8 + ctx.random.next_int_bounded(8);
+                let sz = -70 + ctx.random.next_int_bounded(10);
+                let ship = add_piece(ctx, &piece, (sx, j, sz), "ship", rotation, true)?;
+                out.push(Piece::EndCity(ship));
+                *ship_created = true;
+            } else if !recursive_children(
+                ctx,
+                SectionGenerator::HouseTower,
+                depth + 1,
+                &piece,
+                Some((-3, j + 1, -11)),
+                out,
+                ship_created,
+            )? {
+                return Ok(false);
+            }
+            piece = add_piece(
+                ctx,
+                &piece,
+                (4, j, 0),
+                "bridge_end",
+                rotation.rotated(Rotation::Clockwise180),
+                true,
+            )?;
+            piece.inner.base.gen_depth = -1;
+            out.push(Piece::EndCity(piece));
+            Ok(true)
+        }
+        SectionGenerator::FatTower => {
+            let rotation = parent.rotation;
+            let mut piece = add_piece(
+                ctx,
+                parent,
+                (-3, 4, -3),
+                "fat_tower_base",
+                rotation,
+                true,
+            )?;
+            out.push(Piece::EndCity(piece.clone()));
+            piece = add_piece(
+                ctx,
+                &piece,
+                (0, 4, 0),
+                "fat_tower_middle",
+                rotation,
+                true,
+            )?;
+            out.push(Piece::EndCity(piece.clone()));
+            let mut i = 0;
+            while i < 2 && ctx.random.next_int_bounded(3) != 0 {
+                piece = add_piece(
+                    ctx,
+                    &piece,
+                    (0, 8, 0),
+                    "fat_tower_middle",
+                    rotation,
+                    true,
+                )?;
+                out.push(Piece::EndCity(piece.clone()));
+                for (tuple_rotation, tuple_pos) in FAT_TOWER_BRIDGES {
+                    if ctx.random.next_boolean() {
+                        let bridge = add_piece(
+                            ctx,
+                            &piece,
+                            tuple_pos,
+                            "bridge_end",
+                            rotation.rotated(tuple_rotation),
+                            true,
+                        )?;
+                        out.push(Piece::EndCity(bridge.clone()));
+                        recursive_children(
+                            ctx,
+                            SectionGenerator::TowerBridge,
+                            depth + 1,
+                            &bridge,
+                            None,
+                            out,
+                            ship_created,
+                        )?;
+                    }
+                }
+                i += 1;
+            }
+            piece = add_piece(ctx, &piece, (-2, 8, -2), "fat_tower_top", rotation, true)?;
+            out.push(Piece::EndCity(piece));
+            Ok(true)
         }
     }
 }
 
-fn new_piece(kind: EndCityPieceKind, bounds: BoundingBox, canvas: Canvas) -> EndCityPiece {
-    EndCityPiece {
-        kind,
-        bounds,
-        blocks: canvas.into_blocks(),
-    }
+/// `EndCityPieces.startHouseTower` : point d'entrée de la cité à partir du
+/// stub (`stub` = `BlockPos` de départ Vanilla, `rotation` tirée par
+/// `EndCityStructure.findGenerationPoint`).
+pub fn start_house_tower(
+    ctx: &mut GenContext<'_>,
+    stub: (i32, i32, i32),
+    rotation: Rotation,
+) -> Result<Vec<Piece>, String> {
+    let mut ship_created = false;
+    let mut pieces: Vec<Piece> = Vec::new();
+    let base = EndCityPiece::new(ctx, "base_floor", stub, rotation, true)?;
+    pieces.push(Piece::EndCity(base.clone()));
+    let piece = add_piece(ctx, &base, (-1, 0, -1), "second_floor_1", rotation, false)?;
+    pieces.push(Piece::EndCity(piece.clone()));
+    let piece = add_piece(ctx, &piece, (-1, 4, -1), "third_floor_1", rotation, false)?;
+    pieces.push(Piece::EndCity(piece.clone()));
+    let piece = add_piece(ctx, &piece, (-1, 8, -1), "third_roof", rotation, true)?;
+    pieces.push(Piece::EndCity(piece.clone()));
+    recursive_children(
+        ctx,
+        SectionGenerator::Tower,
+        1,
+        &piece,
+        None,
+        &mut pieces,
+        &mut ship_created,
+    )?;
+    Ok(pieces)
 }
 
-/// Construit une cité de l'End déterministe.
+/// `EndCityPieces.addPiece` récursif avec sortie directe (utile aux tests).
 ///
-/// `origin` est le centre de la tour au niveau du sol ; `seed` pilote les
-/// coffres, les shulkers et quelques variations de vitres.
-pub fn build(origin: (i32, i32, i32), seed: i64) -> EndCityLayout {
-    let (ox, oy, oz) = origin;
-    let p = palette();
-    let mut rng = Rng::legacy_seed(seed ^ 0xE4D_C17A_0000_0001u64 as i64);
-    let mut pieces = Vec::with_capacity(4);
-    let mut chests = Vec::new();
-    let mut entities = Vec::new();
-    let mut items = Vec::new();
-
-    // ── Base (y 0..11) ──────────────────────────────────────────────────────
-    let base_bounds = BoundingBox::new(
-        ox - TOWER_HALF,
-        oy,
-        oz - TOWER_HALF,
-        ox + TOWER_HALF,
-        oy + BASE_HEIGHT - 1,
-        oz + TOWER_HALF,
-    );
-    let mut c = Canvas::new(base_bounds);
-    tower_shell(&mut c, ox, oz, oy, BASE_HEIGHT, TOWER_HALF, &p);
-    // Variation déterministe des vitres de la base (pilotée par la graine).
-    let vy = oy + 2 + rng.next_int_bounded(3);
-    let vx = ox - 2 + rng.next_int_bounded(5);
-    let vz = oz - 2 + rng.next_int_bounded(5);
-    c.set(vx, vy, oz - TOWER_HALF, p.glass);
-    c.set(ox - TOWER_HALF, vy, vz, p.glass);
-    // Coffres contre les murs, positions symétriques déterministes.
-    for (dx, dz) in [(-2, -2), (2, 2)] {
-        let pos = (ox + dx, oy + 1, oz + dz);
-        c.set(pos.0, pos.1, pos.2, p.chest);
-        chests.push(EndCityChest {
-            pos,
-            loot_table: LOOT_TABLE,
-        });
-    }
-    // Shulkers.
-    for (dx, dz) in [(-2, 2), (2, -2)] {
-        entities.push(EndCityEntitySpawn {
-            pos: (ox + dx, oy + 1, oz + dz),
-            kind: "shulker",
-        });
-    }
-    pieces.push(new_piece(EndCityPieceKind::Base, base_bounds, c));
-
-    // ── Middle (y 12..23) + balcons ─────────────────────────────────────────
-    let mid_y = oy + BASE_HEIGHT;
-    let balcony = TOWER_HALF + 2;
-    let middle_bounds = BoundingBox::new(
-        ox - balcony,
-        mid_y,
-        oz - balcony,
-        ox + balcony,
-        mid_y + MIDDLE_HEIGHT - 1,
-        oz + balcony,
-    );
-    let mut c = Canvas::new(middle_bounds);
-    tower_shell(&mut c, ox, oz, mid_y, MIDDLE_HEIGHT, TOWER_HALF, &p);
-    // Balcons : anneau de slabs à mi-hauteur, poteaux aux angles.
-    for (dx, dz) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-        let x = ox + dx * balcony;
-        let z = oz + dz * balcony;
-        c.fill(x, mid_y + 5, z, x, mid_y + 7, z, p.pillar);
-        c.set(x, mid_y + 8, z, p.end_rod);
-    }
-    for x in ox - balcony..=ox + balcony {
-        c.set(x, mid_y + 5, oz - balcony, p.slab);
-        c.set(x, mid_y + 5, oz + balcony, p.slab);
-    }
-    for z in oz - balcony..=oz + balcony {
-        c.set(ox - balcony, mid_y + 5, z, p.slab);
-        c.set(ox + balcony, mid_y + 5, z, p.slab);
-    }
-    // Shulkers sur le palier.
-    for (dx, dz) in [(-2, 2), (2, -2), (0, 0)] {
-        entities.push(EndCityEntitySpawn {
-            pos: (ox + dx, mid_y + 1, oz + dz),
-            kind: "shulker",
-        });
-    }
-    chests.push(EndCityChest {
-        pos: (ox + 2, mid_y + 1, oz - 2),
-        loot_table: LOOT_TABLE,
-    });
-    c.set(ox + 2, mid_y + 1, oz - 2, p.chest);
-    pieces.push(new_piece(EndCityPieceKind::Middle, middle_bounds, c));
-
-    // ── Top (y 24..41) : 9 → 7 → 5 puis toit ───────────────────────────────
-    let top_y = oy + BASE_HEIGHT + MIDDLE_HEIGHT;
-    let top_bounds = BoundingBox::new(
-        ox - TOWER_HALF,
-        top_y,
-        oz - TOWER_HALF,
-        ox + TOWER_HALF,
-        top_y + TOP_HEIGHT - 1,
-        oz + TOWER_HALF,
-    );
-    let mut c = Canvas::new(top_bounds);
-    // Sections (début relatif, fin relative, demi-largeur).
-    for &(start, end, half) in &[(0, 4, 4), (5, 9, 3), (10, 13, 2)] {
-        let y0 = top_y + start;
-        let height = end - start + 1;
-        tower_shell(&mut c, ox, oz, y0, height, half, &p);
-        // Ouverture de circulation entre sections.
-        c.fill(ox - 1, y0, oz - 1, ox + 1, y0, oz + 1, p.air);
-    }
-    // Toit en gradins et flèche.
-    c.fill(
-        ox - 2,
-        top_y + 14,
-        oz - 2,
-        ox + 2,
-        top_y + 14,
-        oz + 2,
-        p.purpur,
-    );
-    c.fill(
-        ox - 1,
-        top_y + 15,
-        oz - 1,
-        ox + 1,
-        top_y + 15,
-        oz + 1,
-        p.slab,
-    );
-    c.set(ox, top_y + 16, oz, p.purpur);
-    c.set(ox, top_y + 17, oz, p.end_rod);
-    // Passage vers le vaisseau (+X), à la hauteur du pont.
-    c.fill(ox + 3, top_y + 5, oz - 1, ox + 4, top_y + 7, oz + 1, p.air);
-    // Coffre et shulkers du sommet.
-    chests.push(EndCityChest {
-        pos: (ox - 2, top_y + 1, oz - 2),
-        loot_table: LOOT_TABLE,
-    });
-    c.set(ox - 2, top_y + 1, oz - 2, p.chest);
-    for (dx, dz) in [(-2, 2), (2, -2)] {
-        entities.push(EndCityEntitySpawn {
-            pos: (ox + dx, top_y + 1, oz + dz),
-            kind: "shulker",
-        });
-    }
-    pieces.push(new_piece(EndCityPieceKind::Top, top_bounds, c));
-
-    // ── Vaisseau (+X), pont à `top_y + 5` ──────────────────────────────────
-    let ship_y = top_y + 5; // = oy + 29
-    let ship_bounds = BoundingBox::new(ox + 5, ship_y, oz - 4, ox + 24, ship_y + 12, oz + 4);
-    let mut c = Canvas::new(ship_bounds);
-    // Coque : fond + flancs, effilée vers la proue (+X).
-    let width_at = |x: i32| -> i32 {
-        let dx = x - (ox + 5);
-        if dx >= 19 {
-            2
-        } else if dx >= 16 {
-            3
-        } else {
-            4
-        }
-    };
-    for x in ox + 5..=ox + 24 {
-        let w = width_at(x);
-        c.fill(x, ship_y, oz - w, x, ship_y, oz + w, p.end_stone);
-        for y in ship_y + 1..=ship_y + 3 {
-            c.fill(x, y, oz - w, x, y, oz - w, p.purpur);
-            c.fill(x, y, oz + w, x, y, oz + w, p.purpur);
-            // Le pont est couvert plus bas.
-            c.fill(x, y, oz - w + 1, x, y, oz + w - 1, p.air);
-        }
-        // Pont en slabs.
-        c.fill(x, ship_y + 4, oz - w, x, ship_y + 4, oz + w, p.slab);
-    }
-    // Proue et poupe fermées.
-    for (x, dir) in [(ox + 5, -1), (ox + 24, 1)] {
-        let _ = dir;
-        let w = width_at(x);
-        c.fill(x, ship_y, oz - w, x, ship_y + 4, oz - w, p.purpur);
-        c.fill(x, ship_y, oz + w, x, ship_y + 4, oz + w, p.purpur);
-    }
-    // Mât central.
-    c.fill(ox + 12, ship_y + 5, oz, ox + 12, ship_y + 11, oz, p.pillar);
-    c.set(ox + 12, ship_y + 12, oz, p.end_rod);
-    // Vergue.
-    c.fill(ox + 10, ship_y + 9, oz, ox + 14, ship_y + 9, oz, p.purpur);
-    // Cabine de poupe (salle de l'élytre).
-    let cabin_x1 = ox + 17;
-    let cabin_x2 = ox + 21;
-    c.fill(
-        cabin_x1,
-        ship_y + 4,
-        oz - 2,
-        cabin_x2,
-        ship_y + 4,
-        oz + 2,
-        p.purpur,
-    );
-    c.fill(
-        cabin_x1,
-        ship_y + 8,
-        oz - 2,
-        cabin_x2,
-        ship_y + 8,
-        oz + 2,
-        p.purpur,
-    );
-    for y in ship_y + 5..=ship_y + 7 {
-        c.fill(cabin_x1, y, oz - 2, cabin_x2, y, oz - 2, p.purpur);
-        c.fill(cabin_x1, y, oz + 2, cabin_x2, y, oz + 2, p.purpur);
-        c.fill(cabin_x1, y, oz - 2, cabin_x1, y, oz + 2, p.purpur);
-        c.fill(cabin_x2, y, oz - 2, cabin_x2, y, oz + 2, p.purpur);
-        c.fill(cabin_x1 + 1, y, oz - 1, cabin_x2 - 1, y, oz + 1, p.air);
-    }
-    // Porte de cabine côté tour.
-    c.fill(cabin_x1, ship_y + 5, oz, cabin_x1, ship_y + 6, oz, p.air);
-    // Élytre (objet repère) + coffre du trésor.
-    items.push(EndCityItemSpawn {
-        pos: (ox + 19, ship_y + 5, oz),
-        item: "elytra",
-    });
-    chests.push(EndCityChest {
-        pos: (ox + 20, ship_y + 5, oz + 1),
-        loot_table: LOOT_TABLE,
-    });
-    c.set(ox + 20, ship_y + 5, oz + 1, p.chest);
-    // Shulkers sur le pont.
-    for (dx, dz) in [(8, -3), (8, 3), (15, 0)] {
-        entities.push(EndCityEntitySpawn {
-            pos: (ox + dx, ship_y + 5, oz + dz),
-            kind: "shulker",
-        });
-    }
-    // Passerelle tour → vaisseau.
-    c.fill(ox + 5, ship_y, oz - 1, ox + 8, ship_y, oz + 1, p.purpur);
-    c.fill(
-        ox + 5,
-        ship_y + 1,
-        oz - 1,
-        ox + 8,
-        ship_y + 1,
-        oz + 1,
-        p.air,
-    );
-    pieces.push(new_piece(EndCityPieceKind::Ship, ship_bounds, c));
-
-    let bounds = BoundingBox::encapsulating(&pieces.iter().map(|p| p.bounds).collect::<Vec<_>>())
-        .unwrap_or_else(|| BoundingBox::of_block(ox, oy, oz));
-    let blocks = pieces
-        .iter()
-        .flat_map(|p| p.blocks.iter().copied())
-        .collect();
-
-    EndCityLayout {
-        bounds,
-        pieces,
-        blocks,
-        chests,
-        entities,
-        items,
-        origin,
-    }
-}
-
+/// `EndCityStructure.findGenerationPoint` est implémenté dans
+/// [`super::find_valid_generation_point`] via [`super::end_city_generation_point`].
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::gen::dimension::Dimension;
+    use crate::world::gen::rng::Rng;
 
     fn data() {
-        assert!(crate::minecraft_data::init(), "données de blocs requises");
+        assert!(crate::minecraft_data::init(), "données requises");
+    }
+
+    fn end_gen(seed: i64) -> Rc<crate::world::gen::chunk_gen::OverworldGenerator> {
+        crate::world::gen::world_gen_rc_dim(seed, Dimension::End).expect("générateur End")
     }
 
     #[test]
-    fn deterministic_layout() {
-        data();
-        let a = build((200, 90, -50), 77);
-        let b = build((200, 90, -50), 77);
-        assert_eq!(a.bounds, b.bounds);
-        assert_eq!(a.blocks, b.blocks);
-        assert_eq!(a.chests, b.chests);
-        assert_eq!(a.entities, b.entities);
-        assert_eq!(a.items, b.items);
-        // Trois tronçons + vaisseau, dans l'ordre.
-        assert_eq!(a.pieces.len(), 4);
-        assert_eq!(
-            a.piece(EndCityPieceKind::Base).map(|p| p.kind),
-            Some(EndCityPieceKind::Base)
-        );
-        assert_eq!(
-            a.piece(EndCityPieceKind::Ship).map(|p| p.kind),
-            Some(EndCityPieceKind::Ship)
-        );
-    }
-
-    #[test]
-    fn expected_key_blocks() {
-        data();
-        let layout = build((0, 80, 0), 3);
-        assert!(layout.count_block("purpur_block") > 500);
-        assert!(layout.count_block("end_stone_bricks") > 100);
-        assert!(layout.count_block("end_stone") > 50);
-        assert!(layout.count_block("end_rod") >= 4);
-        assert!(layout.count_block("magenta_stained_glass") > 20);
-        assert!(!layout.chests.is_empty());
-        assert!(layout.chests.iter().all(|ch| ch.loot_table == LOOT_TABLE));
-        // Au moins un shulker par tronçon, et l'élytre du vaisseau.
-        assert!(layout.entities.len() >= 8);
-        assert!(layout.entities.iter().all(|e| e.kind == "shulker"));
-        assert_eq!(layout.items.len(), 1);
-        assert_eq!(layout.items[0].item, "elytra");
-    }
-
-    #[test]
-    fn piece_and_global_bounds() {
-        data();
-        for (origin, seed) in [
-            ((0, 0, 0), 0),
-            ((-1234, 64, 4321), -42),
-            ((i32::MAX / 2, 40, i32::MIN / 2), i64::MIN),
+    fn rotation_rotated_est_l_addition_modulo_4() {
+        use Rotation::*;
+        for (a, b, expected) in [
+            (None, None, None),
+            (None, Clockwise90, Clockwise90),
+            (Clockwise90, Clockwise90, Clockwise180),
+            (Clockwise90, CounterClockwise90, None),
+            (Clockwise180, Clockwise90, CounterClockwise90),
+            (CounterClockwise90, Clockwise90, None),
+            (CounterClockwise90, CounterClockwise90, Clockwise180),
         ] {
-            let layout = build(origin, seed);
-            assert_eq!(layout.bounds.y_span(), TOWER_HEIGHT);
-            for piece in &layout.pieces {
-                for u in &piece.blocks {
-                    assert!(
-                        piece.bounds.is_inside(u.pos.0, u.pos.1, u.pos.2),
-                        "bloc {:?} hors de la pièce {:?}",
-                        u.pos,
-                        piece.kind
-                    );
-                    assert!(layout.bounds.is_inside(u.pos.0, u.pos.1, u.pos.2));
+            assert_eq!(a.rotated(b), expected, "{a:?}.rotated({b:?})");
+        }
+    }
+
+    #[test]
+    fn offset_relatif_tourne_autour_de_zero() {
+        assert_eq!(relative_offset((1, 2, 3), Rotation::None), (1, 2, 3));
+        assert_eq!(
+            relative_offset((1, 2, 3), Rotation::Clockwise90),
+            (-3, 2, 1)
+        );
+        assert_eq!(
+            relative_offset((1, 2, 3), Rotation::Clockwise180),
+            (-1, 2, -3)
+        );
+        assert_eq!(
+            relative_offset((1, 2, 3), Rotation::CounterClockwise90),
+            (3, 2, -1)
+        );
+    }
+
+    #[test]
+    fn start_house_tower_genere_des_pieces_template_deterministes() {
+        data();
+        let gen = end_gen(42);
+        let mut ctx = GenContext {
+            gen: &gen,
+            chunk: (0, 0),
+            random: Rng::legacy_seed(0x1234_5678),
+            seed: 42,
+        };
+        let a = start_house_tower(&mut ctx, (8, 80, 8), Rotation::None).expect("cité");
+        let mut ctx_b = GenContext {
+            gen: &gen,
+            chunk: (0, 0),
+            random: Rng::legacy_seed(0x1234_5678),
+            seed: 42,
+        };
+        let b = start_house_tower(&mut ctx_b, (8, 80, 8), Rotation::None).expect("cité");
+        assert!(!a.is_empty(), "au moins une pièce");
+        assert_eq!(a.len(), b.len(), "déterminisme du nombre de pièces");
+        let names: Vec<&str> = a
+            .iter()
+            .map(|p| match p {
+                Piece::EndCity(ec) => ec.template_name(),
+                _ => panic!("pièce non EndCity"),
+            })
+            .collect();
+        assert!(names.contains(&"base_floor"));
+        assert!(names.contains(&"second_floor_1"));
+        assert!(names.contains(&"third_floor_1"));
+        assert!(names.contains(&"third_roof"));
+        for piece in &a {
+            let base = piece.base();
+            assert!(base.bounding_box.x_span() > 0);
+            assert_eq!(piece.java_id(), "minecraft:ecp");
+            match piece.java_nbt() {
+                mc_anvil::nbt::Tag::Compound(entries) => {
+                    let template = entries
+                        .iter()
+                        .find(|(k, _)| k == "Template")
+                        .and_then(|(_, v)| v.as_str());
+                    assert!(template.is_some(), "Template écrit");
+                    let rot = entries
+                        .iter()
+                        .find(|(k, _)| k == "Rot")
+                        .and_then(|(_, v)| v.as_str());
+                    assert!(matches!(
+                        rot,
+                        Some("none" | "clockwise_90" | "180" | "counterclockwise_90")
+                    ));
                 }
+                _ => panic!("NBT compound attendu"),
             }
-            for ch in &layout.chests {
-                assert!(layout.bounds.is_inside(ch.pos.0, ch.pos.1, ch.pos.2));
-                let state = layout.block_at(ch.pos).expect("coffre posé");
-                assert_eq!(
-                    crate::minecraft_data::block_name(block_of_state(state)),
-                    "chest"
+        }
+        // Le `Template` NBT est le nom court Vanilla (sans `end_city/`).
+        let first = match &a[0] {
+            Piece::EndCity(ec) => ec,
+            _ => unreachable!(),
+        };
+        assert_eq!(first.template_name(), "base_floor");
+        assert_eq!(first.template_position(), (8, 80, 8));
+        assert!(first.overwrite());
+    }
+
+    #[test]
+    fn ship_et_bridges_generes_sur_plusieurs_graines() {
+        data();
+        let gen = end_gen(1);
+        let mut ships = 0usize;
+        let mut bridges = 0usize;
+        let mut fat_towers = 0usize;
+        for seed in 0..512i64 {
+            let mut ctx = GenContext {
+                gen: &gen,
+                chunk: (0, 0),
+                random: Rng::legacy_seed(seed),
+                seed,
+            };
+            let pieces =
+                start_house_tower(&mut ctx, (8, 80, 8), Rotation::None).expect("cité");
+            let mut city_ships = 0usize;
+            for piece in &pieces {
+                let Piece::EndCity(ec) = piece else {
+                    panic!("pièce non EndCity");
+                };
+                match ec.template_name() {
+                    "ship" => city_ships += 1,
+                    "bridge_end" | "bridge_piece" | "bridge_steep_stairs"
+                    | "bridge_gentle_stairs" => bridges += 1,
+                    "fat_tower_base" | "fat_tower_middle" | "fat_tower_top" => {
+                        fat_towers += 1
+                    }
+                    _ => {}
+                }
+                let name = ec.template_name();
+                assert!(
+                    [
+                        "base_floor", "base_roof", "second_floor_1", "second_floor_2",
+                        "second_roof", "third_floor_1", "third_floor_2", "third_roof",
+                        "tower_base", "tower_piece", "tower_top", "bridge_end",
+                        "bridge_piece", "bridge_steep_stairs", "bridge_gentle_stairs",
+                        "ship", "fat_tower_base", "fat_tower_middle", "fat_tower_top",
+                    ]
+                    .contains(&name),
+                    "template inattendu : {name}"
                 );
             }
-            for e in &layout.entities {
-                assert!(layout.bounds.is_inside(e.pos.0, e.pos.1, e.pos.2));
+            assert!(city_ships <= 1, "au plus un vaisseau par cité");
+            ships += city_ships;
+        }
+        assert!(ships > 0, "au moins un vaisseau sur 512 cités");
+        assert!(bridges > 0, "des ponts générés");
+        assert!(fat_towers > 0, "des grosses tours générées");
+    }
+
+    #[test]
+    fn coffre_du_marqueur_pose_la_table_de_butin_sous_le_marqueur() {
+        data();
+        use std::collections::HashMap;
+        struct TestWorld {
+            states: HashMap<(i32, i32, i32), u16>,
+            loot: Vec<((i32, i32, i32), String)>,
+        }
+        impl StructureWorld for TestWorld {
+            fn get_state(&self, x: i32, y: i32, z: i32) -> u16 {
+                *self.states.get(&(x, y, z)).unwrap_or(&0)
             }
-            for it in &layout.items {
-                assert!(layout.bounds.is_inside(it.pos.0, it.pos.1, it.pos.2));
+            fn set_state(&mut self, x: i32, y: i32, z: i32, state: u16) {
+                self.states.insert((x, y, z), state);
             }
+            fn get_height(&self, _kind: crate::world::gen::chunk_gen::HeightmapKind, _x: i32, _z: i32) -> i32 {
+                100
+            }
+            fn min_y(&self) -> i32 {
+                -64
+            }
+            fn max_y(&self) -> i32 {
+                320
+            }
+            fn seed(&self) -> i64 {
+                0
+            }
+            fn set_chest_loot(&mut self, x: i32, y: i32, z: i32, table: &str) {
+                self.loot.push(((x, y, z), table.to_string()));
+            }
+        }
+        let gen = end_gen(1);
+        let ctx = GenContext {
+            gen: &gen,
+            chunk: (0, 0),
+            random: Rng::legacy_seed(1),
+            seed: 1,
+        };
+        let mut piece =
+            EndCityPiece::new(&ctx, "ship", (0, 64, 0), Rotation::None, true).expect("ship");
+        let mut writable = piece.base().bounding_box;
+        let mut world = TestWorld {
+            states: HashMap::new(),
+            loot: Vec::new(),
+        };
+        piece.post_process(
+            &mut world,
+            &mut Rng::legacy_seed(2),
+            &mut writable,
+            (0, 64, 0),
+        );
+        assert!(!world.loot.is_empty(), "marqueurs Chest du vaisseau traités");
+        assert!(
+            world.loot.iter().all(|(_, table)| table == LOOT_TABLE),
+            "table de butin end_city_treasure"
+        );
+        for &((x, y, z), _) in &world.loot {
+            let state = world.get_state(x, y, z);
+            assert_eq!(
+                crate::minecraft_data::block_name(crate::world::block::block_of_state(state)),
+                "chest",
+                "coffre posé sous le marqueur ({x}, {y}, {z})"
+            );
         }
     }
 
     #[test]
-    fn no_panic_and_tower_stack() {
+    fn marqueurs_sentry_et_elytra_collectes() {
         data();
-        // Graines variées, y compris négatives : la tour reste empilée.
-        for seed in [0, 1, -1, i64::MAX, i64::MIN] {
-            let layout = build((5, 60, 5), seed);
-            let base = layout.piece(EndCityPieceKind::Base).expect("base");
-            let middle = layout.piece(EndCityPieceKind::Middle).expect("middle");
-            let top = layout.piece(EndCityPieceKind::Top).expect("top");
-            assert_eq!(base.bounds.max_y + 1, middle.bounds.min_y);
-            assert_eq!(middle.bounds.max_y + 1, top.bounds.min_y);
-            // Le vaisseau est accroché au tronçon haut.
-            let ship = layout.piece(EndCityPieceKind::Ship).expect("ship");
-            assert!(ship.bounds.min_x > top.bounds.max_x);
-            assert_eq!(
-                ship.blocks.iter().filter(|u| u.state != 0).count() > 0,
-                true
-            );
-        }
+        let gen = end_gen(1);
+        let ctx = GenContext {
+            gen: &gen,
+            chunk: (0, 0),
+            random: Rng::legacy_seed(1),
+            seed: 1,
+        };
+        let base = EndCityPiece::new(&ctx, "base_floor", (0, 64, 0), Rotation::None, true)
+            .expect("base_floor");
+        assert!(
+            !base.spawned_entities().is_empty(),
+            "marqueurs Sentry de base_floor"
+        );
+        assert!(base
+            .spawned_entities()
+            .iter()
+            .all(|(_, kind)| *kind == "shulker"));
+        let ship = EndCityPiece::new(&ctx, "ship", (0, 64, 0), Rotation::None, true)
+            .expect("ship");
+        assert_eq!(ship.spawned_items().len(), 1, "un marqueur Elytra");
+        assert_eq!(ship.spawned_items()[0].1, "elytra");
+        assert!(
+            ship.spawned_entities().len() >= 1,
+            "marqueurs Sentry du vaisseau"
+        );
+        // Rotation 90° : la position du marqueur tourne autour du coin du
+        // template (pivot ZERO).
+        let rotated =
+            EndCityPiece::new(&ctx, "ship", (0, 64, 0), Rotation::Clockwise90, true)
+                .expect("ship tourné");
+        assert_eq!(rotated.spawned_items().len(), 1);
+        assert_ne!(
+            rotated.spawned_items()[0].0,
+            ship.spawned_items()[0].0,
+            "marqueur tourné"
+        );
     }
 }

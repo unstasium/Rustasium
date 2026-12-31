@@ -80,6 +80,23 @@ impl Rotation {
         }
     }
 
+    /// `Rotation.getRotated(Rotation)` : composition des deux rotations
+    /// autour de l'axe Y (addition modulo 4 ; les rotations commutent).
+    pub fn rotated(self, other: Rotation) -> Rotation {
+        let index = |r: Rotation| match r {
+            Rotation::None => 0u8,
+            Rotation::Clockwise90 => 1,
+            Rotation::Clockwise180 => 2,
+            Rotation::CounterClockwise90 => 3,
+        };
+        match (index(self) + index(other)) % 4 {
+            0 => Rotation::None,
+            1 => Rotation::Clockwise90,
+            2 => Rotation::Clockwise180,
+            _ => Rotation::CounterClockwise90,
+        }
+    }
+
     /// `Rotation.getRandom` (`Util.getRandom(values(), rnd)`).
     pub fn random(rng: &mut Rng) -> Self {
         match rng.next_int_bounded(4) {

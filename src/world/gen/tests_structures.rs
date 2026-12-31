@@ -2555,7 +2555,18 @@ fn end_city_generates_tower_and_shulkers() {
         "[P2E] cité de l'End : chunk {:?}, boîte {:?}",
         start.chunk, bbox
     );
-    assert_eq!(start.pieces.len(), 1, "tour + vaisseau dans une pièce");
+    assert!(
+        start.pieces.len() >= 4,
+        "cité multi-pièces (templates Vanilla) : {} pièces",
+        start.pieces.len()
+    );
+    assert!(
+        start
+            .pieces
+            .iter()
+            .all(|p| p.java_id() == "minecraft:ecp"),
+        "toutes les pièces sont des EndCityPiece"
+    );
     let shulkers = start
         .pieces
         .iter()
@@ -2569,7 +2580,15 @@ fn end_city_generates_tower_and_shulkers() {
         .filter(|(_, item)| *item == "elytra")
         .count();
     assert!(shulkers >= 4, "shulkers ({shulkers})");
-    assert_eq!(elytra, 1, "élytre du vaisseau");
+    let has_ship = start.pieces.iter().any(|p| match p {
+        super::structure::structures::Piece::EndCity(ec) => ec.template_name() == "ship",
+        _ => false,
+    });
+    assert_eq!(
+        elytra,
+        usize::from(has_ship),
+        "élytre uniquement si la cité a un vaisseau (vaisseau={has_ship})"
+    );
 
     let loot = crate::minecraft_data::loot::index_of("chests/end_city_treasure")
         .expect("table chests/end_city_treasure");
@@ -2605,8 +2624,9 @@ fn end_city_generates_tower_and_shulkers() {
             >= 4,
         "shulkers capturés dans les chunks ({generated_entities:?})"
     );
-    assert!(
-        generated_items.iter().any(|(_, item)| *item == "elytra"),
+    assert_eq!(
+        generated_items.iter().filter(|(_, item)| *item == "elytra").count(),
+        usize::from(has_ship),
         "élytre capturée dans le chunk du vaisseau"
     );
     println!(
@@ -2614,7 +2634,18 @@ fn end_city_generates_tower_and_shulkers() {
     );
     assert!(purpur > 500, "purpur de la tour ({purpur})");
     assert!(end_stone > 100, "end stone du vaisseau ({end_stone})");
-    assert!(chests >= 1, "coffres de la cité ({chests})");
+    let has_chest_template = start.pieces.iter().any(|p| match p {
+        super::structure::structures::Piece::EndCity(ec) => matches!(
+            ec.template_name(),
+            "ship" | "third_floor_2" | "fat_tower_top"
+        ),
+        _ => false,
+    });
+    assert_eq!(
+        chests >= 1,
+        has_chest_template,
+        "coffres de la cité ({chests}, template à coffre={has_chest_template})"
+    );
     assert_eq!(mapped, chests, "tous les coffres à table end_city_treasure");
 }
 

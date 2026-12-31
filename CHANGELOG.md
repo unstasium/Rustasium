@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Worldgen/structures : cité de l'End fidèle (`EndCityPieces` + templates NBT)
+- **`world/gen/structure/structures/end_city.rs`** : remplacement du
+  constructeur simplifié par le port 1:1 de `EndCityPieces.java` (1.20.1) sur
+  les 20 templates `end_city/*.nbt` : `startHouseTower` et les quatre
+  `SectionGenerator` (`HouseTower`, `Tower`, `TowerBridge`, `FatTower`),
+  `addPiece` avec `calculateConnectedPosition` (offset tourné par la rotation
+  du parent, pivot `ZERO`), `recursiveChildren` (liste temporaire, `GD` tiré
+  par `nextInt()`, rejet si collision avec une pièce de `GD` différent),
+  `shipCreated` partagé par la récursion (au plus un vaisseau par cité),
+  `makeSettings(OW, rotation)` (`ignoreEntities`, `BlockIgnore`
+  `STRUCTURE_BLOCK`/`STRUCTURE_AND_AIR`), `handleDataMarker` (`Chest` → table
+  `chests/end_city_treasure` sous le marqueur, `Sentry` → shulker, `Elytra` →
+  cadre d'objet), bornes `Level.isInSpawnableBounds`, `Rot`/`OW`/`Template`
+  court dans le NBT Java des pièces.
+- **`world/gen/structure/piece.rs`** : `Rotation::rotated` (composition des
+  rotations Y, addition modulo 4).
+- **`world/gen/structure/structures/mod.rs`** : `Piece::EndCity(EndCityPiece)`,
+  `post_process` avec RNG/boîte inscriptible, `spawned_entities`/`spawned_items`
+  lus sur la pièce, `end_city_generation_point` sur `startHouseTower`.
+- **Écarts documentés** : le cadre d'objet de l'élytre est recréé face au sud
+  par le canal `spawned_items` (la rotation `Rotation.rotate(SOUTH)` n'est pas
+  propagée) ; les entités/objets restent matérialisés via
+  `spawned_entities`/`spawned_items` comme les autres structures.
+- **Tests** : `rotation_rotated_est_l_addition_modulo_4`,
+  `offset_relatif_tourne_autour_de_zero`,
+  `start_house_tower_genere_des_pieces_template_deterministes`,
+  `coffre_du_marqueur_pose_la_table_de_butin_sous_le_marqueur`,
+  `marqueurs_sentry_et_elytra_collectes`,
+  `ship_et_bridges_generes_sur_plusieurs_graines`, test d'intégration
+  `end_city_generates_tower_and_shulkers` adapté (multi-pièces, coffres/élytre
+  conditionnels au template), suites `world::gen::structure::` (54) et
+  `world::gen::tests_structures` (46) vertes.
+
 ### Gameplay/advancements : expéditeur des entités item (`ItemEntity.thrower`), ramassages d'objets jetés et œil de l'Ender
 - **`entity/mod.rs`** : nouvelle piece `ItemEntity.owner: Option<ItemOwner>` (`Player` ou `Mob { uid, kind, baby, java_uuid }`) portant `ItemEntity.thrower`/`getOwner` (1.20.1) : renseigné par le joueur qui jette/ferme un conteneur (`Player.drop(stack, false, true)`), par `BehaviorUtils.throwItem` (drops différés des Brains : troc Piglin, Allay qui donne un objet…) ; les drops naturels (butin, mort, `/give`, récompenses d'advancement) restent sans expéditeur. Écart restant documenté : `ItemEntity.target` (cible de fusion/ramassage) n'est toujours pas modélisé.
 - **`saves.rs`, `world/java_entity.rs`** : persistance native `SavedItemOwner` (`entities.json`, rétrocompatible avec les sauvegardes sans champ) et export Java `Thrower` (UUID IntArray) quand l'expéditeur est un mob doté d'un UUID Java ; un joueur local sans UUID exporté n'écrit pas `Thrower` (écart documenté). Import Java de `Thrower` non résolu (pas de registre d'entités à la conversion).
