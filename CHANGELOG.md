@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur lumière : BFS incrémental par index linéaire et tables hissées
+- **`world/chunk.rs`** : nouveaux accesseurs chauds `state_and_light_at_index`
+  (état + lumière sans lire `palette_blocks`), `set_light_at_index_in_bounds`
+  et `set_light_in_bounds`, utilisés par le BFS de lumière.
+- **`world/light.rs`** : `LightGrid::increase`/`decrease` traitent la file
+  locale du chunk en **index linéaire** `(u32, u8)` (voisins par décalage
+  ±1/±16/±256, plus de recalcul `chunk_key_of`/`local_coords` ni de bornage de
+  tableau par voisin) ; `chunk_key_of`/`local_coords` passent aux opérations
+  binaires (16 = puissance de deux) ; les tables denses `(filtre, émission)`
+  sont hissées une fois par boucle (`table_light_filter`/`table_light_emission`)
+  pour `spread_cell`, `decrease_neighbor` et `update_sky_column` ; le
+  chargement d'une colonne de ciel utilise les accès directs in-bounds.
+- **Mesure reproductible** (`bench_incremental_torch_toggle`, 500 allers-retours
+  torche, meilleur de 5 passes) : 71,16 ms → 69,54 ms (**gain ×1,02**) ;
+  `bench_light_flush_chunks` (64 chunks) : 84,81 → 83,16 ms (**×1,02**).
+- **Tests** : `cles_et_coordonnees_locales_binaires_equivalentes` (équivalence
+  exhaustive `div_euclid`/`rem_euclid` sur -64..64) ; suite
+  `world::chunk::light::` (20 passés, 3 ignorés) verte.
+
+
 ### Moteur éditions de blocs : bornage et décalages binaires dans `set_state_world_no_update`
 - **`world/world.rs`** : `set_state_world_no_update` rejette tôt les `y` hors
   monde, remplace `div_euclid`/`rem_euclid` par les décalages/masques binaires

@@ -1294,6 +1294,21 @@ impl Chunk {
         self.state_block_light_at_index(Self::index(x, y, z))
     }
 
+    /// État et lumière d'un **index linéaire** déjà validé (chemin chaud du
+    /// BFS de lumière : pas de lecture de `palette_blocks` inutile).
+    #[inline]
+    pub(crate) fn state_and_light_at_index(&self, i: usize) -> (u16, u8) {
+        debug_assert!(i < VOXEL_COUNT);
+        if self.palette.len() == 1 {
+            return (self.palette[0], self.light[i]);
+        }
+        let idx = match &self.indices16 {
+            Some(indices16) => indices16[i] as usize,
+            None => self.indices[i] as usize,
+        };
+        (self.palette[idx], self.light[i])
+    }
+
     /// État, bloc et lumière d'un **index linéaire** déjà validé.
     #[inline]
     pub(crate) fn state_block_light_at_index(&self, i: usize) -> (u16, u16, u8) {
@@ -1333,6 +1348,21 @@ impl Chunk {
     pub(crate) fn light_in_bounds(&self, x: usize, y: usize, z: usize) -> u8 {
         debug_assert!(x < CHUNK_SIZE_X && y < CHUNK_SIZE_Y && z < CHUNK_SIZE_Z);
         self.light[Self::index(x, y, z)]
+    }
+
+    /// Écriture de la lumière d'une position locale **déjà validée** (chemin
+    /// chaud du BFS de lumière incrémental : pas de rebouclage de bornes ni de
+    /// second calcul d'index).
+    #[inline]
+    pub(crate) fn set_light_in_bounds(
+        &mut self,
+        x: usize,
+        y: usize,
+        z: usize,
+        value: u8,
+    ) {
+        debug_assert!(x < CHUNK_SIZE_X && y < CHUNK_SIZE_Y && z < CHUNK_SIZE_Z);
+        self.light[Self::index(x, y, z)] = value;
     }
 
     /// Bloc d'un index linéaire (via le cache de palette), air hors bornes.
@@ -1475,6 +1505,14 @@ impl Chunk {
         if i < VOXEL_COUNT {
             self.light[i] = value;
         }
+    }
+
+    /// Écriture de la lumière par index linéaire **déjà validé** (chemin chaud
+    /// du BFS de lumière incrémental).
+    #[inline]
+    pub(crate) fn set_light_at_index_in_bounds(&mut self, i: usize, value: u8) {
+        debug_assert!(i < VOXEL_COUNT);
+        self.light[i] = value;
     }
 
     /// Skylight (nibble haut) à une position locale.

@@ -125,7 +125,12 @@ pub fn block_light_emission(block_id: u16) -> u8 {
 static STATE_LIGHT_TABLES: std::sync::OnceLock<Vec<(u8, u8)>> = std::sync::OnceLock::new();
 
 #[inline]
-fn state_light_tables() -> Option<&'static [(u8, u8)]> {
+pub(crate) fn state_light_tables() -> Option<&'static [(u8, u8)]> {
+    state_light_tables_inner()
+}
+
+#[inline]
+fn state_light_tables_inner() -> Option<&'static [(u8, u8)]> {
     // Chemin rapide : une fois la table construite (registre installé une
     // seule fois), un seul `OnceLock::get` suffit — sans relire `REGISTRY`
     // ni recompter les états à chaque appel (AO/lumière du mesher).
@@ -168,6 +173,26 @@ fn state_light_tables() -> Option<&'static [(u8, u8)]> {
         Some(table)
     } else {
         None
+    }
+}
+
+/// Filtre de lumière d'un état depuis une table déjà résolue par l'appelant
+/// (chemin chaud du BFS : un seul `OnceLock::get` par boucle au lieu d'un par
+/// cellule voisine).
+#[inline]
+fn table_light_filter(table: Option<&[(u8, u8)]>, state: u16) -> u8 {
+    match table.and_then(|t| t.get(state as usize)) {
+        Some(&(filter, _)) => filter,
+        None => state_light_filter(state),
+    }
+}
+
+/// Émission de lumière d'un état depuis une table déjà résolue.
+#[inline]
+fn table_light_emission(table: Option<&[(u8, u8)]>, state: u16) -> u8 {
+    match table.and_then(|t| t.get(state as usize)) {
+        Some(&(_, emission)) => emission,
+        None => state_light_emission(state),
     }
 }
 
@@ -284,21 +309,19 @@ const DIRS: [(i32, i32, i32); 6] = [
 ];
 
 /// Clé de chunk d'une position monde (division euclidienne).
+///
+/// `CHUNK_SIZE_X`/`Z` valent 16 : la division euclidienne par une puissance de
+/// deux est un décalage arithmétique (mêmes résultats pour les coordonnées
+/// négatives, `div_euclid(16) == x >> 4`).
 #[inline]
 fn chunk_key_of(x: i32, z: i32) -> ChunkKey {
-    (
-        x.div_euclid(CHUNK_SIZE_X as i32),
-        z.div_euclid(CHUNK_SIZE_Z as i32),
-    )
+    (x >> 4, z >> 4)
 }
 
-/// Coordonnées locales (0..16) d'une position monde.
+/// Coordonnées locales (0..16) d'une position monde (`rem_euclid(16) == x & 15`).
 #[inline]
 fn local_coords(x: i32, z: i32) -> (usize, usize) {
-    (
-        x.rem_euclid(CHUNK_SIZE_X as i32) as usize,
-        z.rem_euclid(CHUNK_SIZE_Z as i32) as usize,
-    )
+    ((x & 15) as usize, (z & 15) as usize)
 }
 
 /// État **autonome** d'un recalcul complet de chunk, sans aucune référence au
@@ -442,8 +465,8 @@ struct LightScratch {
     touched: ChunkSet,
     /// File BFS principale (`increase`/`decrease`).
     queue: VecDeque<(i32, i32, i32, u8)>,
-    /// File locale du lot par chunk.
-    local: VecDeque<(i32, i32, i32, u8)>,
+    /// File locale du lot par chunk : `(index linéaire dans le chunk, niveau)`.
+    local: VecDeque<(u32, u8)>,
     /// Cellules de bordure différées hors verrou.
     boundary: Vec<(i32, i32, i32, u8)>,
     /// Graines d'augmentation collectées par `decrease`.
@@ -641,16 +664,17 @@ impl<'w> LightGrid<'w> {
             return (SpreadStep::Blocked, 0);
         };
         let (lx, lz) = local_coords(x, z);
+        let table = state_light_tables();
         let new = {
             let Ok(mut chunk) = mutex.lock() else {
                 return (SpreadStep::Blocked, 0);
             };
-            let filter = state_light_filter(chunk.get_state(lx, y as usize, lz));
+            let (state, cur) = chunk.state_and_light_in_bounds(lx, y as usize, lz);
+            let filter = table_light_filter(table, state);
             let new = level.saturating_sub(filter.max(1));
             if new == 0 {
                 return (SpreadStep::Blocked, 0);
             }
-            let cur = chunk.get_light(lx, y as usize, lz);
             let cur_n = match layer {
                 Layer::Sky => sky_light_of(cur),
                 Layer::Block => block_light_of(cur),
@@ -662,9 +686,10 @@ impl<'w> LightGrid<'w> {
                 Layer::Sky => with_sky_light(cur, new),
                 Layer::Block => with_block_light(cur, new),
             };
-            if !chunk.set_light(lx, y as usize, lz, next) {
+            if next == cur {
                 return (SpreadStep::Blocked, 0);
             }
+            chunk.set_light_in_bounds(lx, y as usize, lz, next);
             new
         };
         self.scratch.touched.insert(key);
@@ -693,6 +718,7 @@ impl<'w> LightGrid<'w> {
         queue.extend(seeds.iter().copied());
         let mut local = std::mem::take(&mut self.scratch.local);
         let mut boundary = std::mem::take(&mut self.scratch.boundary);
+        let table = state_light_tables();
         while let Some((sx, sy, sz, slevel)) = queue.pop_front() {
             if slevel <= 1 {
                 continue;
@@ -708,40 +734,44 @@ impl<'w> LightGrid<'w> {
                 let Ok(mut chunk) = mutex.lock() else {
                     continue;
                 };
-                local.push_back((sx, sy, sz, slevel));
-                while let Some((x, y, z, level)) = local.pop_front() {
+                let (lx0, lz0) = local_coords(sx, sz);
+                local.push_back((crate::world::chunk::Chunk::index(lx0, sy as usize, lz0) as u32, slevel));
+                while let Some((idx, level)) = local.pop_front() {
                     if level <= 1 {
                         continue;
                     }
-                    // Coordonnées locales du chunk `key` une seule fois par
-                    // cellule : les 6 voisins intérieurs se déduisent par
-                    // ±1 sans refaire `chunk_key_of` / `local_coords` par
-                    // voisin (la taille 16 est une puissance de deux, seuls
-                    // les tests de bordure restent).
-                    let (lx0, lz0) = local_coords(x, z);
+                    // La file locale porte l'index linéaire dans le chunk :
+                    // les 6 voisins intérieurs se déduisent par un décalage
+                    // d'index (±1, ±16, ±256) sans relire ni recalculer les
+                    // coordonnées ni refaire de bornage de tableau.
+                    let i = idx as i32;
+                    let lx0 = i & 15;
+                    let lz0 = (i >> 4) & 15;
+                    let y = i >> 8;
                     for (dx, dy, dz) in DIRS {
                         let ny = y + dy;
                         if ny < 0 || ny >= CHUNK_SIZE_Y as i32 {
                             continue;
                         }
-                        let nlx = lx0 as i32 + dx;
-                        let nlz = lz0 as i32 + dz;
+                        let nlx = lx0 + dx;
+                        let nlz = lz0 + dz;
                         if nlx < 0
                             || nlx >= CHUNK_SIZE_X as i32
                             || nlz < 0
                             || nlz >= CHUNK_SIZE_Z as i32
                         {
-                            boundary.push((x + dx, ny, z + dz, level));
+                            let wx = key.0 * CHUNK_SIZE_X as i32 + lx0;
+                            let wz = key.1 * CHUNK_SIZE_Z as i32 + lz0;
+                            boundary.push((wx + dx, ny, wz + dz, level));
                             continue;
                         }
-                        let (lx, lz) = (nlx as usize, nlz as usize);
-                        let ly = ny as usize;
-                        let filter = state_light_filter(chunk.get_state(lx, ly, lz));
+                        let ni = (ny * 256 + nlz * 16 + nlx) as usize;
+                        let (state, cur) = chunk.state_and_light_at_index(ni);
+                        let filter = table_light_filter(table, state);
                         let new = level.saturating_sub(filter.max(1));
                         if new == 0 {
                             continue;
                         }
-                        let cur = chunk.get_light(lx, ly, lz);
                         let cur_n = match layer {
                             Layer::Sky => sky_light_of(cur),
                             Layer::Block => block_light_of(cur),
@@ -753,12 +783,10 @@ impl<'w> LightGrid<'w> {
                             Layer::Sky => with_sky_light(cur, new),
                             Layer::Block => with_block_light(cur, new),
                         };
-                        if !chunk.set_light(lx, ly, lz, next) {
-                            continue;
-                        }
+                        chunk.set_light_at_index_in_bounds(ni, next);
                         wrote_chunk = true;
                         if new > 1 {
-                            local.push_back((x + dx, ny, z + dz, new));
+                            local.push_back((ni as u32, new));
                         }
                     }
                 }
@@ -825,11 +853,12 @@ impl<'w> LightGrid<'w> {
         let mut cleared = None;
         let mut kept = 0u8;
         let mut emitted = 0u8;
+        let table = state_light_tables();
         {
             let Ok(mut chunk) = mutex.lock() else {
                 return None;
             };
-            let cur = chunk.get_light(lx, y as usize, lz);
+            let (state, cur) = chunk.state_and_light_in_bounds(lx, y as usize, lz);
             let nl = match layer {
                 Layer::Sky => sky_light_of(cur),
                 Layer::Block => block_light_of(cur),
@@ -842,16 +871,14 @@ impl<'w> LightGrid<'w> {
                     Layer::Sky => with_sky_light(cur, 0),
                     Layer::Block => with_block_light(cur, 0),
                 };
-                if !chunk.set_light(lx, y as usize, lz, next) {
-                    return None;
-                }
+                chunk.set_light_in_bounds(lx, y as usize, lz, next);
                 if layer == Layer::Block {
                     // `restore_emission` : une source de bloc se rallume à sa
                     // propre émission sous le même verrou.
-                    emitted = state_light_emission(chunk.get_state(lx, y as usize, lz));
+                    emitted = table_light_emission(table, state);
                     if emitted > 0 {
                         let restored = with_block_light(next, emitted);
-                        chunk.set_light(lx, y as usize, lz, restored);
+                        chunk.set_light_in_bounds(lx, y as usize, lz, restored);
                     }
                 }
                 cleared = Some(nl);
@@ -900,6 +927,7 @@ impl<'w> LightGrid<'w> {
         }
         let mut local = std::mem::take(&mut self.scratch.local);
         let mut boundary = std::mem::take(&mut self.scratch.boundary);
+        let table = state_light_tables();
         while let Some((sx, sy, sz, slevel)) = queue.pop_front() {
             if slevel == 0 {
                 continue;
@@ -915,27 +943,32 @@ impl<'w> LightGrid<'w> {
                 let Ok(mut chunk) = mutex.lock() else {
                     continue;
                 };
-                local.push_back((sx, sy, sz, slevel));
-                while let Some((x, y, z, level)) = local.pop_front() {
-                    let (lx0, lz0) = local_coords(x, z);
+                let (lx0, lz0) = local_coords(sx, sz);
+                local.push_back((crate::world::chunk::Chunk::index(lx0, sy as usize, lz0) as u32, slevel));
+                while let Some((idx, level)) = local.pop_front() {
+                    let i = idx as i32;
+                    let lx0 = i & 15;
+                    let lz0 = (i >> 4) & 15;
+                    let y = i >> 8;
                     for (dx, dy, dz) in DIRS {
                         let ny = y + dy;
                         if ny < 0 || ny >= CHUNK_SIZE_Y as i32 {
                             continue;
                         }
-                        let nlx = lx0 as i32 + dx;
-                        let nlz = lz0 as i32 + dz;
+                        let nlx = lx0 + dx;
+                        let nlz = lz0 + dz;
                         if nlx < 0
                             || nlx >= CHUNK_SIZE_X as i32
                             || nlz < 0
                             || nlz >= CHUNK_SIZE_Z as i32
                         {
-                            boundary.push((x + dx, ny, z + dz, level));
+                            let wx = key.0 * CHUNK_SIZE_X as i32 + lx0;
+                            let wz = key.1 * CHUNK_SIZE_Z as i32 + lz0;
+                            boundary.push((wx + dx, ny, wz + dz, level));
                             continue;
                         }
-                        let (lx, lz) = (nlx as usize, nlz as usize);
-                        let ly = ny as usize;
-                        let cur = chunk.get_light(lx, ly, lz);
+                        let ni = (ny * 256 + nlz * 16 + nlx) as usize;
+                        let (state, cur) = chunk.state_and_light_at_index(ni);
                         let nl = match layer {
                             Layer::Sky => sky_light_of(cur),
                             Layer::Block => block_light_of(cur),
@@ -948,26 +981,28 @@ impl<'w> LightGrid<'w> {
                                 Layer::Sky => with_sky_light(cur, 0),
                                 Layer::Block => with_block_light(cur, 0),
                             };
-                            if !chunk.set_light(lx, ly, lz, next) {
-                                continue;
-                            }
+                            chunk.set_light_at_index_in_bounds(ni, next);
                             let mut emitted = 0u8;
                             if layer == Layer::Block {
                                 // `restore_emission` sous le même verrou.
-                                emitted = state_light_emission(chunk.get_state(lx, ly, lz));
+                                emitted = table_light_emission(table, state);
                                 if emitted > 0 {
                                     let restored = with_block_light(next, emitted);
-                                    chunk.set_light(lx, ly, lz, restored);
+                                    chunk.set_light_at_index_in_bounds(ni, restored);
                                 }
                             }
                             wrote_chunk = true;
                             if emitted > 0 {
-                                increases.push((x + dx, ny, z + dz, emitted));
+                                let wx = key.0 * CHUNK_SIZE_X as i32 + lx0 + dx;
+                                let wz = key.1 * CHUNK_SIZE_Z as i32 + lz0 + dz;
+                                increases.push((wx, ny, wz, emitted));
                             }
-                            local.push_back((x + dx, ny, z + dz, nl));
+                            local.push_back((ni as u32, nl));
                         } else if nl > 0 {
                             // Voisin resté plus clair : graine d'augmentation.
-                            increases.push((x + dx, ny, z + dz, nl));
+                            let wx = key.0 * CHUNK_SIZE_X as i32 + lx0 + dx;
+                            let wz = key.1 * CHUNK_SIZE_Z as i32 + lz0 + dz;
+                            increases.push((wx, ny, wz, nl));
                         }
                     }
                 }
@@ -1011,30 +1046,31 @@ impl<'w> LightGrid<'w> {
         let mut increases = std::mem::take(&mut self.scratch.sky_seeds);
         increases.clear();
         let mut wrote = false;
+        let table = state_light_tables();
         {
             let Ok(mut chunk) = mutex.lock() else {
                 return;
             };
             // Pas de bloc occultant dans la colonne → ciel jusqu'en bas (0).
             for y in (0..CHUNK_SIZE_Y as i32).rev() {
-                let filter = state_light_filter(chunk.get_state(lx, y as usize, lz));
+                let state = chunk.state_in_bounds(lx, y as usize, lz);
+                let filter = table_light_filter(table, state);
                 if filter != 0 {
                     run_bottom = y + 1;
                     break;
                 }
             }
             for y in run_bottom..CHUNK_SIZE_Y as i32 {
-                let cur = chunk.get_light(lx, y as usize, lz);
+                let cur = chunk.light_in_bounds(lx, y as usize, lz);
                 if sky_light_of(cur) != LIGHT_MAX {
                     let next = with_sky_light(cur, LIGHT_MAX);
-                    if chunk.set_light(lx, y as usize, lz, next) {
-                        wrote = true;
-                    }
+                    chunk.set_light_in_bounds(lx, y as usize, lz, next);
+                    wrote = true;
                     increases.push((x, y, z, LIGHT_MAX));
                 }
             }
             for y in 0..run_bottom {
-                let l = sky_light_of(chunk.get_light(lx, y as usize, lz));
+                let l = sky_light_of(chunk.light_in_bounds(lx, y as usize, lz));
                 // Les 15 de l'ancienne colonne sont retirés ; la cellule éditée
                 // l'est aussi si elle porte une lumière dérivée (Vanilla
                 // `checkNode` : `setStoredLevel(0)` + `enqueueDecrease`).
@@ -2922,4 +2958,30 @@ mod tests {
         );
     }
 
+    /// Les raccourcis binaires (`>> 4`, `& 15`) du BFS de lumière restent
+    /// équivalents à `div_euclid`/`rem_euclid` pour toutes les coordonnées,
+    /// y compris négatives.
+    #[test]
+    fn cles_et_coordonnees_locales_binaires_equivalentes() {
+        for x in -64i32..=64 {
+            for z in -64i32..=64 {
+                let key = chunk_key_of(x, z);
+                assert_eq!(
+                    key,
+                    (
+                        x.div_euclid(CHUNK_SIZE_X as i32),
+                        z.div_euclid(CHUNK_SIZE_Z as i32)
+                    )
+                );
+                let local = local_coords(x, z);
+                assert_eq!(
+                    local,
+                    (
+                        x.rem_euclid(CHUNK_SIZE_X as i32) as usize,
+                        z.rem_euclid(CHUNK_SIZE_Z as i32) as usize
+                    )
+                );
+            }
+        }
+    }
 }
