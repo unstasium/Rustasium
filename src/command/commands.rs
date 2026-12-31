@@ -4634,39 +4634,72 @@ fn particle_kind(name: &str) -> Option<crate::render::particles::ParticleKind> {
         "angry_villager" => K::AngryVillager,
         "ash" | "white_ash" => K::Ash,
         "bubble" => K::Bubble,
+        "bubble_column_up" => K::BubbleColumnUp,
         "campfire_cosy_smoke" => K::CampfireSmoke,
         "campfire_signal_smoke" => K::CampfireSignalSmoke,
+        "cherry_leaves" => K::CherryLeaves,
+        "cloud" => K::Cloud,
+        "composter" => K::Composter,
         "crit" => K::CriticalHit,
+        "current_down" => K::CurrentDown,
         "damage_indicator" => K::DamageIndicator,
         "dragon_breath" => K::DragonBreath,
-        "dripping_water" | "dripping_dripstone_water" => K::DrippingWater,
+        "dripping_honey" => K::DrippingHoney,
+        "dripping_obsidian_tear" => K::DrippingObsidianTear,
+        "dripping_water" => K::DrippingWater,
+        "dripping_dripstone_water" => K::DrippingDripstoneWater,
+        "dripping_lava" | "dripping_dripstone_lava" => K::DrippingDripstoneLava,
+        "falling_water" => K::FallingWater,
+        "falling_lava" => K::FallingLava,
+        "falling_dripstone_water" => K::FallingDripstoneWater,
+        "falling_dripstone_lava" => K::FallingDripstoneLava,
+        "falling_honey" => K::FallingHoney,
+        "falling_obsidian_tear" => K::FallingObsidianTear,
+        "falling_spore_blossom" => K::FallingSporeBlossom,
+        "landing_lava" => K::LandingLava,
+        "landing_honey" => K::LandingHoney,
+        "landing_obsidian_tear" => K::LandingObsidianTear,
         // `dust`/`dust_color_transition` exigent une couleur (`DustParticleOptions`)
-        // non consommée ici : aucune valeur inventée, la particule échoue.
+        // portée par `ParticleArg`, jamais ici.
+        "egg_crack" => K::EggCrack,
         "electric_spark" => K::ElectricSpark,
         "enchant" => K::Enchantment,
+        "end_rod" => K::EndRod,
         "explosion" => K::Explosion,
         "explosion_emitter" => K::ExplosionEmitter,
+        "fishing" => K::Fishing,
         "flame" => K::Flame,
         "glow" => K::Glow,
         "happy_villager" => K::HappyVillager,
         "heart" => K::Heart,
         "large_smoke" => K::LargeSmoke,
         "lava" => K::Lava,
+        "mycelium" => K::Mycelium,
         "note" => K::Note,
-        "portal" | "reverse_portal" => K::Portal,
+        "portal" => K::Portal,
+        "reverse_portal" => K::ReversePortal,
         "rain" => K::Rain,
+        "sculk_charge_pop" => K::SculkChargePop,
         "sculk_soul" => K::SculkSoul,
         "small_flame" => K::SmallFlame,
         "smoke" => K::Smoke,
+        "sneeze" => K::Sneeze,
         "snowflake" => K::Snowflake,
+        "sonic_boom" => K::SonicBoom,
         "soul" => K::Soul,
         "soul_fire_flame" => K::SoulFlame,
+        "spit" => K::Spit,
         "splash" => K::Splash,
+        "spore_blossom_air" => K::SporeBlossomAir,
         "squid_ink" => K::SquidInk,
         "sweep_attack" => K::SweepAttack,
         "totem_of_undying" => K::Totem,
         "wax_off" => K::WaxOff,
         "wax_on" => K::WaxOn,
+        // Types à options (`vibration`, `shriek`, `sculk_charge`, `firework`,
+        // `block`, `dust`, `item`, …) ou sans équivalent moteur (`poof`,
+        // `enchanted_hit`, `nautilus`, `glow_squid_ink`…) : refus explicite,
+        // aucune particule inventée.
         _ => return None,
     })
 }
@@ -20184,6 +20217,65 @@ mod tests {
         );
         let lines = run_command(&mut app, "/particle minecraft:item minecraft:inconnu");
         assert!(text(&lines).to_lowercase().contains("unknown"), "{}", text(&lines));
+    }
+
+    /// `/particle` : les types sans option du registre 1.20.1 portés par
+    /// `ParticleKind` sont tous résolus vers leur variante exacte (et non un
+    /// repli), tandis que `reverse_portal` n'est plus confondu avec `portal`
+    /// ni `dripping_water` avec `dripping_dripstone_water`.
+    #[test]
+    fn particle_kind_couvre_les_types_portes_et_distingue_les_variantes() {
+        use crate::render::particles::ParticleKind as K;
+        let cases: &[(&str, K)] = &[
+            ("spit", K::Spit),
+            ("end_rod", K::EndRod),
+            ("fishing", K::Fishing),
+            ("sneeze", K::Sneeze),
+            ("cloud", K::Cloud),
+            ("composter", K::Composter),
+            ("portal", K::Portal),
+            ("reverse_portal", K::ReversePortal),
+            ("dripping_water", K::DrippingWater),
+            ("dripping_dripstone_water", K::DrippingDripstoneWater),
+            ("dripping_lava", K::DrippingDripstoneLava),
+            ("dripping_dripstone_lava", K::DrippingDripstoneLava),
+            ("falling_water", K::FallingWater),
+            ("falling_lava", K::FallingLava),
+            ("falling_dripstone_water", K::FallingDripstoneWater),
+            ("falling_dripstone_lava", K::FallingDripstoneLava),
+            ("falling_honey", K::FallingHoney),
+            ("falling_obsidian_tear", K::FallingObsidianTear),
+            ("landing_lava", K::LandingLava),
+            ("landing_honey", K::LandingHoney),
+            ("landing_obsidian_tear", K::LandingObsidianTear),
+            ("bubble_column_up", K::BubbleColumnUp),
+            ("current_down", K::CurrentDown),
+            ("cherry_leaves", K::CherryLeaves),
+            ("mycelium", K::Mycelium),
+            ("egg_crack", K::EggCrack),
+            ("sonic_boom", K::SonicBoom),
+            ("sculk_charge_pop", K::SculkChargePop),
+            ("spore_blossom_air", K::SporeBlossomAir),
+            ("falling_spore_blossom", K::FallingSporeBlossom),
+            ("dripping_honey", K::DrippingHoney),
+            ("dripping_obsidian_tear", K::DrippingObsidianTear),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(
+                particle_kind(name),
+                Some(*expected),
+                "particule /particle {name}"
+            );
+            assert_eq!(
+                particle_kind(&format!("minecraft:{name}")),
+                Some(*expected),
+                "namespace {name}"
+            );
+        }
+        // Tous les noms résolus existent dans le registre de `ParticleArgument`.
+        assert!(super::super::types::particle("minecraft:spit").is_some());
+        assert!(super::super::types::particle("minecraft:reverse_portal").is_some());
+        assert!(super::super::types::particle("minecraft:cloud").is_some());
     }
 
     /// `/data entity` sur un mob vivant : lecture du NBT `saveWithoutId`

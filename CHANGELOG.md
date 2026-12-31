@@ -19,6 +19,25 @@
   restent refusés explicitement, sans particule inventée.
 - **Test** : `particle_kind_couvre_les_types_portes_et_distingue_les_variantes`.
 
+### Commandes/rendu : `/particle` couvre tous les types simples portés
+- **`command/commands.rs` (`particle_kind`)** : résolution complète des noms
+  de `ParticleTypes` 1.20.1 sans option vers leur `ParticleKind` exact :
+  `spit`, `end_rod`, `fishing`, `sneeze`, `cloud`, `composter`,
+  `bubble_column_up`, `current_down`, `cherry_leaves`, `mycelium`,
+  `egg_crack`, `sonic_boom`, `sculk_charge_pop`, `spore_blossom_air`,
+  gouttes/chutes/impacts (`dripping_*`, `falling_*`, `landing_*`,
+  `falling_spore_blossom`).
+- **Corrections de fidélité** : `reverse_portal` produisait `Portal` au lieu
+  de `ReversePortal` ; `dripping_dripstone_water` retombait sur
+  `DrippingWater` au lieu de `DrippingDripstoneWater` ; `dripping_lava`/
+  `dripping_dripstone_lava` sont désormais résolus.
+- **Écarts documentés** : les types à options (`vibration`, `shriek`,
+  `sculk_charge`, `firework`, `block`, `dust`, `item` — portés par
+  `ParticleArg`) et les types sans équivalent moteur (`poof`,
+  `enchanted_hit`, `nautilus`, `glow_squid_ink`, `warped_spore`, `scrape`…)
+  restent refusés explicitement, sans particule inventée.
+- **Test** : `particle_kind_couvre_les_types_portes_et_distingue_les_variantes`.
+
 ### Persistance moteur : projectiles vivants dans `entities.json`
 - **`saves.rs`** : nouveau `SavedProjectile` (flèches, trident, flèche
   spectrale, œuf, boule de neige, perle de l'Ender, potion, bouteille d'XP,
