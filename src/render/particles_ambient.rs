@@ -397,6 +397,7 @@ fn block_may_animate_slow(block: u16) -> bool {
             | "smoker"
             | "blast_furnace"
             | "enchanting_table"
+            | "ender_chest"
             | "nether_portal"
             | "lava"
             | "fire"
@@ -965,6 +966,25 @@ fn animate_tick_with_weather(
                     d2 = fz + 0.5 + 0.25 * j as f32;
                     d5 = next_f32(rng) * 2.0 * j as f32;
                 }
+                particles.spawn_with_velocity(
+                    ParticleKind::Portal,
+                    Vector3::new(d0, d1, d2),
+                    Vector3::new(d3, d4, d5),
+                );
+            }
+        }
+        // `EnderChestBlock.animateTick` : 3 particules `PORTAL` dans le cube
+        // (`±0.25` en X/Z, Y aléatoire, vitesses `d3/d4/d5` Vanilla).
+        "ender_chest" => {
+            for _ in 0..3 {
+                let j = next_int(rng, 2) * 2 - 1;
+                let k = next_int(rng, 2) * 2 - 1;
+                let d0 = fx + 0.5 + 0.25 * j as f32;
+                let d1 = fy + next_f32(rng);
+                let d2 = fz + 0.5 + 0.25 * k as f32;
+                let d3 = next_f32(rng) * j as f32;
+                let d4 = (next_f32(rng) - 0.5) * 0.125;
+                let d5 = next_f32(rng) * k as f32;
                 particles.spawn_with_velocity(
                     ParticleKind::Portal,
                     Vector3::new(d0, d1, d2),
@@ -2014,6 +2034,31 @@ mod tests {
         }
     }
 
+    /// `EnderChestBlock.animateTick` : 3 particules `PORTAL` dans le cube du
+    /// coffre de l'Ender (`±0.25` en X/Z, Y aléatoire, vitesses Vanilla).
+    #[test]
+    fn coffre_de_l_ender_emet_trois_particules_portail() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let world = World::with_seed(11);
+        let id = crate::minecraft_data::id_by_name("ender_chest").expect("ender_chest");
+        let state = crate::world::block::default_state(id);
+        let mut ps = ParticleSystem::new(21);
+        let mut rng = ps.ambient_rng;
+        let mut sounds = Vec::new();
+        animate_tick(&world, &mut ps, &mut rng, state, (4, 70, 9), &mut sounds);
+        assert!(sounds.is_empty(), "pas de son pour le coffre de l'Ender");
+        assert_eq!(ps.len(), 3, "3 particules PORTAL");
+        for p in ps.iter() {
+            assert_eq!(p.kind, ParticleKind::Portal);
+            assert!((p.position.x - 4.5).abs() <= 0.25 + 1e-6);
+            assert!((p.position.z - 9.5).abs() <= 0.25 + 1e-6);
+            assert!(p.position.y >= 70.0 && p.position.y < 71.0);
+            assert!(p.velocity.x.abs() <= 1.0 + 1e-6);
+            assert!(p.velocity.y.abs() <= 0.0625 + 1e-6);
+            assert!(p.velocity.z.abs() <= 1.0 + 1e-6);
+        }
+    }
+
     /// Une torche de redstone allumée émet une `Dust` rouge au centre
     /// (`±0.1` sur chaque axe), sans probabilité.
     #[test]
@@ -2762,6 +2807,7 @@ mod tests {
             "candle",
             "red_candle_cake",
             "enchanting_table",
+            "ender_chest",
             "nether_portal",
             "lava",
             "fire",

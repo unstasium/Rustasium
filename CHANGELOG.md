@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Rendu/particules : teinte `TerrainParticle` fidèle, frames `pickSprite` et coffre de l'Ender
+- **`render/particles.rs`** : `block_break_color` renvoie le gris neutre Vanilla
+  `0,6` (`TerrainParticle` : `rCol = gCol = bCol = 0.6F`, puis `BlockColors ×
+  0,6` sauf `grass_block`) au lieu d'une palette par mots-clés inventée ; la
+  teinte de biome reste appliquée par `spawn_block_break_tinted`
+  (`spawn_block_break` → `0,6` neutre). Les particules `Splash` et
+  `CampfireSmoke`/`CampfireSignalSmoke` utilisent leur `pickSprite` complet
+  (`splash_0..3`, `big_smoke_0..11`) au lieu de la seule frame 0, avec tirage
+  de frame à la naissance comme Vanilla.
+- **`render/particles_ambient.rs`** : ajout de `EnderChestBlock.animateTick`
+  (`ender_chest` dans la table dense + 3 particules `PORTAL` par tick avec les
+  coordonnées/vitesses et l'ordre de tirages Java).
+- **Tests** : `block_break_color_is_deterministic`,
+  `toutes_les_frames_animees_existent` (frames `pickSprite` et diversité) et
+  `coffre_de_l_ender_emet_trois_particules_portail` verts ; suites
+  `render::particles` et `render::particles_ambient` vertes.
+
 ### Butin : graines des coffres de structures procédurales (sans changer la séquence d'aléa)
 - **`desert_pyramid`, `jungle_temple` (coffre + distributeur), `nether_fortress`,
   `stronghold`, `ocean_ruin`** : le `rng.next_long()` déjà consommé par le

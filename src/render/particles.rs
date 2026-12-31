@@ -78,7 +78,9 @@
 //   cellule 4×4), via l'atlas dynamique et son second bind group ; la teinte
 //   biome de l'herbe/des feuilles n'est pas appliquée (0.6 de Vanilla) ;
 // - `BlockDust` (`ParticleTypes.BLOCK`/`BLOCK_MARKER` / `/particle block`) porte
-//   l'id du bloc et sa couleur `0,6 × BlockColors` (`block_break_color`) ;
+//   l'id du bloc ; couleur par défaut `0,6` neutre (`block_break_color`, comme
+//   `TerrainParticle` sans teinte) et `0,6 × BlockColors` par
+//   `spawn_block_break_tinted` (herbe/feuilles/eau teintées par biome) ;
 //   `FallingDust` porte l'id du bloc et sa couleur `BlockColors`/`getDustColor`
 //   (`DustColorTransition` porte ses couleurs et l'échelle de commande via
 //   `spawn_dust_burst`/`spawn_dust_color_transition_burst` ; l'état précis des
@@ -4762,13 +4764,13 @@ fn falling_dust_color_direct(block_id: u16) -> u32 {
     }
 }
 
-/// Couleur de casse d'un bloc, déterministe.
-///
-/// Vanilla échantillonne la texture du bloc (`TerrainParticle` / `BlockParticleOption`)
-/// via l'atlas ; ici, sans GPU, on approxime par une palette par mot-clé du nom
-/// du bloc (`minecraft_data::block_name`), puis une variation de luminosité
-/// issue d'un hash FNV-1a du nom et de l'id. Le résultat ne dépend que de
-/// `block_id` (et du registre chargé), jamais du RNG ni de l'ordre des appels.
+/// Couleur de base d'une particule de casse (`TerrainParticle`) : gris neutre
+/// `0,6` (Vanilla `rCol = gCol = bCol = 0.6F`, puis `BlockColors` × 0,6 sauf
+/// `grass_block`). La teinte de biome réelle est appliquée par
+/// [`ParticleSystem::spawn_block_break_tinted`] (couleur `0,6 × tint`), car
+/// ce calcul pur n'a pas accès au monde ; un `/particle block` ou un paquet
+/// sans position de biome garde donc le gris neutre Vanilla. Le résultat ne
+/// dépend que du bloc, jamais du RNG ni de l'ordre des appels.
 pub fn block_break_color(block_id: u16) -> [f32; 4] {
     if let Some(table) = BLOCK_BREAK_COLOR_TABLE.get() {
         if let Some(&color) = table.get(block_id as usize) {
@@ -4798,85 +4800,10 @@ pub fn block_break_color(block_id: u16) -> [f32; 4] {
 static BLOCK_BREAK_COLOR_TABLE: std::sync::OnceLock<Box<[[f32; 4]]>> =
     std::sync::OnceLock::new();
 
-fn block_break_color_direct(block_id: u16) -> [f32; 4] {
-    let name = crate::minecraft_data::block_name(block_id);
-    let name = if name == "unknown" { "" } else { name };
-    block_break_color_for_name(name, block_id)
-}
-
-/// Variante pure de [`block_break_color`], testable sans registre de blocs.
-fn block_break_color_for_name(name: &str, block_id: u16) -> [f32; 4] {
-    // L'ordre compte : les mots-clés les plus spécifiques d'abord.
-    const PALETTE: &[(&str, [f32; 3])] = &[
-        ("sandstone", [0.86, 0.80, 0.58]),
-        ("red_sand", [0.78, 0.45, 0.24]),
-        ("sand", [0.86, 0.82, 0.60]),
-        ("grass", [0.38, 0.60, 0.25]),
-        ("leaves", [0.30, 0.50, 0.20]),
-        ("moss", [0.35, 0.52, 0.24]),
-        ("dirt", [0.47, 0.34, 0.22]),
-        ("mud", [0.36, 0.30, 0.25]),
-        ("clay", [0.62, 0.64, 0.68]),
-        ("snow", [0.88, 0.92, 0.95]),
-        ("ice", [0.62, 0.78, 0.92]),
-        ("water", [0.25, 0.42, 0.72]),
-        ("lava", [0.95, 0.38, 0.08]),
-        ("magma", [0.55, 0.20, 0.10]),
-        ("netherrack", [0.42, 0.20, 0.20]),
-        ("soul", [0.30, 0.42, 0.42]),
-        ("obsidian", [0.18, 0.14, 0.26]),
-        ("purpur", [0.62, 0.42, 0.60]),
-        ("quartz", [0.88, 0.86, 0.82]),
-        ("copper", [0.55, 0.72, 0.62]),
-        ("gold", [0.88, 0.72, 0.24]),
-        ("iron", [0.62, 0.62, 0.62]),
-        ("diamond", [0.40, 0.80, 0.82]),
-        ("emerald", [0.30, 0.72, 0.40]),
-        ("redstone", [0.72, 0.16, 0.16]),
-        ("lapis", [0.22, 0.32, 0.68]),
-        ("amethyst", [0.60, 0.42, 0.78]),
-        ("wood", [0.58, 0.43, 0.26]),
-        ("planks", [0.62, 0.47, 0.28]),
-        ("log", [0.40, 0.30, 0.18]),
-        ("stem", [0.45, 0.30, 0.32]),
-        ("hyphae", [0.42, 0.30, 0.26]),
-        ("bamboo", [0.66, 0.68, 0.32]),
-        ("cactus", [0.32, 0.52, 0.24]),
-        ("pumpkin", [0.82, 0.52, 0.14]),
-        ("melon", [0.42, 0.65, 0.22]),
-        ("hay", [0.78, 0.68, 0.24]),
-        ("stone", [0.52, 0.52, 0.52]),
-        ("cobble", [0.46, 0.46, 0.46]),
-        ("brick", [0.62, 0.34, 0.28]),
-        ("terracotta", [0.62, 0.40, 0.30]),
-        ("concrete", [0.48, 0.48, 0.48]),
-        ("glass", [0.78, 0.85, 0.88]),
-        ("wool", [0.75, 0.75, 0.75]),
-        ("deepslate", [0.28, 0.28, 0.30]),
-        ("blackstone", [0.20, 0.18, 0.20]),
-        ("basalt", [0.30, 0.30, 0.32]),
-        ("tuff", [0.36, 0.36, 0.32]),
-        ("calcite", [0.78, 0.77, 0.72]),
-        ("dripstone", [0.48, 0.38, 0.32]),
-        ("sculk", [0.10, 0.20, 0.22]),
-    ];
-
-    let base = PALETTE
-        .iter()
-        .find(|(key, _)| name.contains(key))
-        .map(|(_, c)| *c)
-        // Bloc inconnu (registre non chargé) : gris-brun neutre.
-        .unwrap_or([0.55, 0.51, 0.44]);
-
-    // Hash FNV-1a sur le nom + id : variation de luminosité 0.72..1.0.
-    let mut hash = 0x811C_9DC5u32;
-    for b in name.bytes() {
-        hash ^= b as u32;
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    hash ^= (block_id as u32).wrapping_mul(0x9E37_79B9);
-    let shade = 0.72 + ((hash & 0xFF) as f32 / 255.0) * 0.28;
-    [base[0] * shade, base[1] * shade, base[2] * shade, 1.0]
+fn block_break_color_direct(_block_id: u16) -> [f32; 4] {
+    // `TerrainParticle` : `rCol = gCol = bCol = 0.6F`, puis multipliés par
+    // `BlockColors.getColor` (blanc pour la majorité des blocs).
+    [0.6, 0.6, 0.6, 1.0]
 }
 
 /// Xorshift32 pur, partagé par `ParticleSystem::next_u32` et par les émetteurs
@@ -4964,7 +4891,8 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         ],
         // `HugeExplosionSeedParticle` est NoRender ; le sprite n'est jamais tiré.
         ExplosionEmitter => &["explosion_0"],
-        Splash => &["splash_0"],
+        // `splash.json` : splash_0..splash_3 (`pickSprite` à la naissance).
+        Splash => &["splash_0", "splash_1", "splash_2", "splash_3"],
         Bubble => &["bubble"],
         // `squid_ink.json` / `glow_squid_ink.json` : generic_7 → generic_0.
         SquidInk => &[
@@ -5120,7 +5048,21 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
             "soul_8", "soul_9", "soul_10",
         ],
         Glow | WaxOn | WaxOff | ElectricSpark => &["glow"],
-        CampfireSmoke => &["big_smoke_0"],
+        // `campfire_cosy_smoke.json` : big_smoke_0..11 (`pickSprite`).
+        CampfireSmoke => &[
+            "big_smoke_0",
+            "big_smoke_1",
+            "big_smoke_2",
+            "big_smoke_3",
+            "big_smoke_4",
+            "big_smoke_5",
+            "big_smoke_6",
+            "big_smoke_7",
+            "big_smoke_8",
+            "big_smoke_9",
+            "big_smoke_10",
+            "big_smoke_11",
+        ],
         SculkSoul => &[
             "sculk_soul_0",
             "sculk_soul_1",
@@ -5237,8 +5179,21 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         SoulFlame => &["soul_fire_flame"],
         // `small_flame.json` : même sprite `flame`, moitié de taille.
         SmallFlame => &["flame"],
-        // `campfire_signal_smoke.json` : mêmes frames que la fumée de camp.
-        CampfireSignalSmoke => &["big_smoke_0"],
+        // `campfire_signal_smoke.json` : big_smoke_0..11 (`pickSprite`).
+        CampfireSignalSmoke => &[
+            "big_smoke_0",
+            "big_smoke_1",
+            "big_smoke_2",
+            "big_smoke_3",
+            "big_smoke_4",
+            "big_smoke_5",
+            "big_smoke_6",
+            "big_smoke_7",
+            "big_smoke_8",
+            "big_smoke_9",
+            "big_smoke_10",
+            "big_smoke_11",
+        ],
         // `sweep_attack.json` : 8 frames `sweep_0..sweep_7`.
         SweepAttack => &[
             "sweep_0", "sweep_1", "sweep_2", "sweep_3", "sweep_4", "sweep_5", "sweep_6",
@@ -5297,6 +5252,9 @@ fn kind_picks_random_sprite(kind: ParticleKind) -> bool {
             | ParticleKind::ReversePortal
             | ParticleKind::Mycelium
             | ParticleKind::CherryLeaves
+            | ParticleKind::Splash
+            | ParticleKind::CampfireSmoke
+            | ParticleKind::CampfireSignalSmoke
     )
 }
 
@@ -6424,26 +6382,13 @@ mod tests {
             assert!(c.is_finite() && (0.0..=1.0).contains(&c));
         }
 
-        // La palette par nom est bien utilisée (et reste distincte d'un bloc
-        // neutre), sans dépendre du registre chargé.
-        let grass = block_break_color_for_name("grass_block", 8);
-        let stone = block_break_color_for_name("stone", 1);
-        assert_ne!(grass, stone);
-        assert!(
-            grass[1] > grass[0] && grass[1] > grass[2],
-            "teinte herbe = {:?}",
-            grass
-        );
-        let red_sandstone = block_break_color_for_name("red_sandstone", 1);
-        assert!(red_sandstone[0] > red_sandstone[2]);
-        let neutral = block_break_color_for_name("", 1);
-        for c in neutral {
-            assert!(c.is_finite() && (0.0..=1.0).contains(&c));
-        }
-
-        // Y compris pour un id hors registre (repli neutre).
+        // `TerrainParticle` : couleur de base gris neutre `0,6` pour tout bloc
+        // (la teinte `BlockColors` passe par `spawn_block_break_tinted`).
+        assert_eq!(a, [0.6, 0.6, 0.6, 1.0]);
+        let stone = block_break_color(1);
+        assert_eq!(stone, [0.6, 0.6, 0.6, 1.0]);
         let unknown = block_break_color(u16::MAX);
-        assert_eq!(unknown, block_break_color(u16::MAX));
+        assert_eq!(unknown, [0.6, 0.6, 0.6, 1.0]);
 
         // Le spawn block-break reproduit `ParticleEngine.destroy` (cube plein :
         // 4×4×4 = 64 particules), couleur `TerrainParticle` 0.6 et cellule
@@ -6802,6 +6747,35 @@ mod tests {
         assert_eq!(kind_texture_frames(ParticleKind::Totem)[0], "glitter_7");
         assert_eq!(kind_texture_frames(ParticleKind::Explosion).len(), 16);
         assert_eq!(kind_texture_frames(ParticleKind::Soul).len(), 11);
+
+        // `pickSprite` : `splash_0..3` et `big_smoke_0..11` (une frame tirée à
+        // la naissance, toutes présentes dans l'atlas).
+        for (kind, expected) in [
+            (ParticleKind::Splash, "splash_0"),
+            (ParticleKind::CampfireSmoke, "big_smoke_0"),
+            (ParticleKind::CampfireSignalSmoke, "big_smoke_0"),
+        ] {
+            assert!(kind_picks_random_sprite(kind), "{kind:?} doit tirer une frame");
+            let frames = kind_texture_frames(kind);
+            assert_eq!(frames[0], expected);
+            assert!(frames.len() > 1, "{kind:?} doit avoir plusieurs frames");
+            for name in frames {
+                let path = dir.join(format!("{name}.png"));
+                assert!(path.is_file(), "frame manquante pour {kind:?} : {name}");
+            }
+        }
+        assert_eq!(kind_texture_frames(ParticleKind::Splash).len(), 4);
+        assert_eq!(kind_texture_frames(ParticleKind::CampfireSmoke).len(), 12);
+        assert_eq!(kind_texture_frames(ParticleKind::CampfireSignalSmoke).len(), 12);
+        // Les frames tirées couvrent bien [0, len) pour une même graine.
+        let mut seen = std::collections::HashSet::new();
+        let mut ps = ParticleSystem::new(7);
+        ps.spawn(ParticleKind::CampfireSmoke, v(0.0, 0.0, 0.0), 100, 0.0, 0.0);
+        for p in ps.iter() {
+            assert!((p.sprite as usize) < 12);
+            seen.insert(p.sprite);
+        }
+        assert!(seen.len() > 1, "pickSprite doit varier les frames");
     }
 
     #[test]
