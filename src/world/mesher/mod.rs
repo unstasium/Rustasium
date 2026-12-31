@@ -762,20 +762,21 @@ impl MeshBuffers {
             layer,
             crate::registry::RenderLayer::Solid | crate::registry::RenderLayer::Translucent
         );
+        // Couche d'atlas résolue une seule fois pour les 4 sommets du quad.
+        let vertex_layer =
+            greedy::register_atlas_layer(block_id, atlas_uv_min, atlas_uv_max);
         let add_quad = |vertices: &mut Vec<GreedyVertex>, indices: &mut Vec<u32>, base: u32| {
             for (k, corner) in corners.iter().enumerate() {
-                let mut v = GreedyVertex::new_packed_light_at(
+                let mut v = GreedyVertex::new_packed_light_layer_at(
                     self.origin,
                     *corner,
                     quad_uvs[k],
-                    atlas_uv_min,
-                    atlas_uv_max,
                     tint,
                     ao_corners[k],
                     light_corners[k],
-                    block_id,
                     face as u8,
                     [w, h],
+                    vertex_layer,
                 );
                 v.set_alpha_test(alpha_test);
                 vertices.push(v);
@@ -1078,11 +1079,16 @@ mod tests {
         chunk.set_block(6, 70, 4, crate::world::chunk::BLOCK_WATER);
         let nb = NeighborBorders::default();
         let mut checked = 0usize;
+        // Teintes explicites partagées : `mesh_*_with_borders` lit la graine
+        // globale `WORLD_SEED`, qu'un test parallèle peut modifier entre les
+        // deux appels (comparaison déterministe indépendante du thread).
+        let tints = ChunkBiomeTints::new(&chunk, Some(123));
         for first in (0..CHUNK_SIZE_Y / SECTION_SIZE).step_by(RUN_SECTIONS) {
-            let window = GreedyMesher::mesh_window_with_borders(&chunk, &nb, first);
+            let window =
+                GreedyMesher::mesh_window_with_borders_and_tints(&chunk, &nb, first, &tints);
             assert_eq!(window.len(), RUN_SECTIONS.min(CHUNK_SIZE_Y / SECTION_SIZE - first));
             for (sy, a) in window {
-                let b = GreedyMesher::mesh_section_with_borders(&chunk, &nb, sy);
+                let b = GreedyMesher::mesh_section_with_tints(&chunk, &nb, sy, &tints);
                 assert_eq!(a.origin, b.origin, "origine section {sy}");
                 assert_eq!(a.opaque_vertices, b.opaque_vertices, "sommets opaques {sy}");
                 assert_eq!(a.opaque_indices, b.opaque_indices, "indices opaques {sy}");

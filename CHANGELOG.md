@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur mesher : couche d'atlas résolue une fois par quad (gain ×1,04)
+- **`world/mesher/greedy.rs`** : nouveau `GreedyVertex::new_packed_light_layer_at`
+  (couche d'atlas déjà résolue) ; `new_packed_light_at` reste l'enveloppe
+  compatible. Le mesher résout `register_atlas_layer` une seule fois par quad
+  (`push_greedy_quad`) puis construit les 4 sommets avec cette couche, au lieu
+  de refaire la clé UV, le hachage et l'accès thread-local par sommet.
+- **`world/mesher/mod.rs`** : `mesh_window_with_borders_identique_aux_sections_isolees`
+  compare désormais avec des teintes explicites (`mesh_window_with_borders_and_tints`
+  vs `mesh_section_with_tints`) : le test ne dépend plus de la graine globale
+  `WORLD_SEED` modifiable par les tests parallèles (supprime une flakiness
+  intermittente).
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, 16 colonnes, 3
+  passes) : meilleur 1,98 ms/colonne → 1,90 ms/colonne, **gain ×1,04** (et
+  ×1,09 cumulé avec le drapeau `needs_extras` du commit précédent, 2,07 →
+  1,90 ms/colonne).
+- **Tests** : suite `world::mesher::` (90 passés, 13 ignorés) verte.
+
+## [Unreleased]
+
 ### Moteur mesher : passe extras filtrée par la grille (`needs_extras`)
 - **`world/mesher/greedy.rs`** : `MeshGrid::build_impl` précalcule un nouveau
   drapeau par palette/cellule (bit 2 de `opaque`) indiquant si la cellule doit

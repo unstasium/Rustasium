@@ -344,6 +344,34 @@ impl GreedyVertex {
         quad_size: [usize; 2],
     ) -> Self {
         let layer = register_atlas_layer(block_id, atlas_uv_min, atlas_uv_max);
+        Self::new_packed_light_layer_at(
+            origin,
+            position,
+            tex_coords,
+            tint,
+            ao,
+            light,
+            face_id,
+            quad_size,
+            layer,
+        )
+    }
+
+    /// Comme [`Self::new_packed_light_at`] avec la couche d'atlas déjà
+    /// résolue (`register_atlas_layer` appelé une seule fois par quad au lieu
+    /// de quatre fois, un appel par sommet).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_packed_light_layer_at(
+        origin: [f32; 3],
+        position: [f32; 3],
+        tex_coords: [f32; 2],
+        tint: [f32; 3],
+        ao: f32,
+        light: u8,
+        face_id: u8,
+        quad_size: [usize; 2],
+        layer: u16,
+    ) -> Self {
         let mut position_bits = Self::pack_position(position, origin, (quad_size[0], quad_size[1]));
         position_bits[3] = layer;
 
