@@ -1,8 +1,8 @@
 // minecraft_data/access.rs - Accesseurs publics sur les registres chargés.
 
 use super::load::{
-    BY_ID, BY_NAME, DROPS, ID_BOXES, ITEM_ID, ITEM_NAME, ITEM_NAME_DENSE, LANG, RECIPES,
-    REQUIRES_TOOL,
+    BLOCK_NAME_DENSE, BY_ID, BY_NAME, DROPS, ID_BOXES, ITEM_ID, ITEM_NAME, ITEM_NAME_DENSE, LANG,
+    RECIPES, REQUIRES_TOOL,
 };
 use super::types::{BlockInfo, DropEntry, Recipe};
 use crate::world::block::block_of_state;
@@ -154,6 +154,12 @@ pub fn material(id: u16) -> &'static str {
     block_by_id(id).map(|b| b.material.as_str()).unwrap_or("")
 }
 pub fn block_name(id: u16) -> &'static str {
+    if let Some(table) = BLOCK_NAME_DENSE.get() {
+        if let Some(name) = table.get(id as usize) {
+            return name;
+        }
+        return "unknown";
+    }
     block_by_id(id)
         .map(|b| b.name.as_str())
         .unwrap_or("unknown")
@@ -455,6 +461,63 @@ mod tests {
         );
     }
 
+    /// Tables `nom → id` à hachage rapide : égalité stricte avec l'ancien
+    /// `HashMap` SipHash pour tous les noms de blocs et d'items, et `None`
+    /// pour un nom inconnu.
+    #[test]
+    fn tables_nom_vers_id_hachage_rapide_equivalentes() {
+        data();
+        let blocks = crate::minecraft_data::load::BY_NAME.get().expect("blocks");
+        let items = crate::minecraft_data::load::ITEM_ID.get().expect("items");
+        for (name, &id) in blocks.iter() {
+            assert_eq!(id_by_name(name), Some(id), "bloc {name}");
+        }
+        for (name, &id) in items.iter() {
+            assert_eq!(item_id_by_name(name), Some(id), "item {name}");
+        }
+        assert_eq!(id_by_name("bloc_inexistant"), None);
+        assert_eq!(item_id_by_name("item_inexistant"), None);
+        assert_eq!(id_by_name(""), None);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 2 000 000 de recherches
+    /// `id_by_name` — ancien `HashMap` SipHash contre `FastStrHasher`.
+    /// `cargo test --bin minecraft_rs --profile test bench_id_by_name_fast_hasher -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_id_by_name_fast_hasher() {
+        data();
+        let fast = crate::minecraft_data::load::BY_NAME.get().expect("blocks");
+        let slow: std::collections::HashMap<String, u16> =
+            fast.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let names: Vec<&str> = fast.keys().map(|s| s.as_str()).collect();
+        let n = 2_000_000usize;
+        let mut acc_slow = 0u64;
+        let mut acc_fast = 0u64;
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let name = names[(i * 7919) % names.len()];
+                acc_slow += slow.get(name).copied().unwrap_or(0) as u64;
+            }
+            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let name = names[(i * 7919) % names.len()];
+                acc_fast += id_by_name(name).unwrap_or(0) as u64;
+            }
+            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(acc_slow, acc_fast);
+        println!(
+            "[ID-BY-NAME-FAST] {n} recherches ({} noms) : SipHash {best_slow:.3} ms → Fx-like {best_fast:.3} ms (×{:.2})",
+            names.len(),
+            best_slow / best_fast.max(1e-9)
+        );
+    }
+
     /// Table dense `id d'item → nom` : égalité stricte avec le `HashMap`
     /// historique pour tous les ids (y compris trous et ids hors bornes).
     #[test]
@@ -502,6 +565,63 @@ mod tests {
         assert_eq!(acc_slow, acc_fast);
         println!(
             "[ITEM-NAME-DENSE] {n} lectures ({} ids) : hashmap {best_slow:.3} ms → dense {best_fast:.3} ms (×{:.2})",
+            ids.len(),
+            best_slow / best_fast.max(1e-9)
+        );
+    }
+
+    /// Table dense `id de bloc → nom` : égalité stricte avec l'ancien chemin
+    /// (`block_by_id` + `BlockInfo::name`) pour tous les ids, trous et
+    /// ids hors bornes compris.
+    #[test]
+    fn block_name_dense_equivalent_a_block_by_id() {
+        data();
+        let count = block_count();
+        assert!(count > 100);
+        for id in 0..=(count as u16).saturating_add(64) {
+            let expected = block_by_id(id)
+                .map(|b| b.name.as_str())
+                .unwrap_or("unknown");
+            assert_eq!(block_name(id), expected, "bloc {id}");
+        }
+        assert_eq!(block_name(u16::MAX), "unknown");
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 2 000 000 de lectures
+    /// `block_name` (IA/physique/mesher/rendu) — ancien chemin `block_by_id`
+    /// + `String` contre la table dense.
+    /// `cargo test --bin minecraft_rs --profile test bench_block_name_dense -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_block_name_dense() {
+        data();
+        let count = block_count();
+        let ids: Vec<u16> = (0..count as u16).collect();
+        let n = 2_000_000usize;
+        let mut acc_slow = 0u64;
+        let mut acc_fast = 0u64;
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let id = ids[(i * 7919) % ids.len()];
+                acc_slow += super::block_by_id(id)
+                    .map(|b| b.name.as_str())
+                    .unwrap_or("unknown")
+                    .len() as u64;
+            }
+            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let id = ids[(i * 7919) % ids.len()];
+                acc_fast += block_name(id).len() as u64;
+            }
+            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(acc_slow, acc_fast);
+        println!(
+            "[BLOCK-NAME-DENSE] {n} lectures ({} ids) : block_by_id {best_slow:.3} ms → dense {best_fast:.3} ms (×{:.2})",
             ids.len(),
             best_slow / best_fast.max(1e-9)
         );

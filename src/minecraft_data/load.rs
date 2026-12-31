@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -169,13 +170,73 @@ fn one_f32() -> f32 {
 // ─────────────────────────── Registres chargés ───────────────────────────────
 
 pub(super) static BY_ID: OnceLock<Vec<BlockInfo>> = OnceLock::new();
-pub(super) static BY_NAME: OnceLock<HashMap<String, u16>> = OnceLock::new();
+
+/// Hachage Fx-like pour les tables `nom → id` (blocs, items) : les clés sont
+/// de courts identifiants ASCII (`oak_stairs`, `iron_ingot`…) relus dans les
+/// chemins chauds (recettes, rendu, commandes, IA). Le `HashMap` par défaut
+/// (SipHash) dominait le coût d'`id_by_name`/`item_id_by_name` ; traitement
+/// par mots de 8/4/2/1 octets sans allocation, résultat interne au processus.
+#[derive(Default)]
+pub struct FastStrHasher {
+    hash: u64,
+}
+
+const FAST_STR_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+impl FastStrHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FAST_STR_SEED);
+    }
+}
+
+impl Hasher for FastStrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i + 8 <= bytes.len() {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&bytes[i..i + 8]);
+            self.add(u64::from_ne_bytes(w));
+            i += 8;
+        }
+        if i + 4 <= bytes.len() {
+            let mut w = [0u8; 4];
+            w.copy_from_slice(&bytes[i..i + 4]);
+            self.add(u32::from_ne_bytes(w) as u64);
+            i += 4;
+        }
+        if i + 2 <= bytes.len() {
+            let mut w = [0u8; 2];
+            w.copy_from_slice(&bytes[i..i + 2]);
+            self.add(u16::from_ne_bytes(w) as u64);
+            i += 2;
+        }
+        if i < bytes.len() {
+            self.add(bytes[i] as u64);
+        }
+    }
+}
+
+pub(super) type FastStrMap<V> = HashMap<String, V, BuildHasherDefault<FastStrHasher>>;
+
+pub(super) static BY_NAME: OnceLock<FastStrMap<u16>> = OnceLock::new();
 pub(super) static ITEM_NAME: OnceLock<HashMap<u32, String>> = OnceLock::new();
 /// Table dense `id d'item → nom` (chaînes internées une fois) : `item_name_by_id`
 /// est appelé des centaines de fois par frame (équipement, main, rendu, IA) et
 /// faisait un hachage `HashMap<u32, String>` à chaque appel.
 pub(super) static ITEM_NAME_DENSE: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
-pub(super) static ITEM_ID: OnceLock<HashMap<String, u32>> = OnceLock::new();
+/// Table dense `id de bloc → nom` (chaînes internées une fois) : `block_name`
+/// est appelé des centaines de fois par frame (IA, physique, mesher, rendu,
+/// pose/casse) et refaisait un `OnceLock` + `Option<BlockInfo>` + accès
+/// `String` à chaque appel.
+pub(super) static BLOCK_NAME_DENSE: OnceLock<Vec<&'static str>> = OnceLock::new();
+pub(super) static ITEM_ID: OnceLock<FastStrMap<u32>> = OnceLock::new();
 /// Par id de bloc : exige-t-il un outil correct (`harvestTools` non vide) ?
 pub(super) static REQUIRES_TOOL: OnceLock<Vec<bool>> = OnceLock::new();
 pub(super) static RECIPES: OnceLock<HashMap<u32, Vec<Recipe>>> = OnceLock::new();
@@ -276,7 +337,8 @@ fn init_registries() -> bool {
         .max()
         .unwrap_or(0);
     let mut by_id: Vec<BlockInfo> = vec![BlockInfo::default(); n];
-    let mut by_name: HashMap<String, u16> = HashMap::new();
+    let mut block_name_dense: Vec<&'static str> = vec!["unknown"; n];
+    let mut by_name: FastStrMap<u16> = HashMap::default();
     let mut boxes_by_id: Vec<Vec<[f32; 6]>> = vec![Vec::new(); n];
     let mut requires_tool: Vec<bool> = vec![false; n];
     // Registre d'états (state id ↔ bloc + propriétés) construit en parallèle.
@@ -316,6 +378,7 @@ fn init_registries() -> bool {
             .unwrap_or_default();
         let boxes = pick_shape(&b.name, &shapes);
         by_name.insert(b.name.clone(), b.id);
+        block_name_dense[idx] = Box::leak(b.name.clone().into_boxed_str());
         boxes_by_id[idx] = boxes;
         by_id[idx] = BlockInfo {
             id: b.id,
@@ -333,6 +396,7 @@ fn init_registries() -> bool {
         };
     }
     let _ = BY_ID.set(by_id);
+    let _ = BLOCK_NAME_DENSE.set(block_name_dense);
     let _ = BY_NAME.set(by_name.clone());
     let _ = ID_BOXES.set(boxes_by_id);
     let _ = REQUIRES_TOOL.set(requires_tool);
@@ -348,7 +412,7 @@ fn init_registries() -> bool {
     // Items
     if let Some(items) = read_json::<Vec<RawItem>>("items.json") {
         let mut names = HashMap::new();
-        let mut ids = HashMap::new();
+        let mut ids: FastStrMap<u32> = HashMap::default();
         let mut dense: Vec<Option<&'static str>> = Vec::new();
         for it in items {
             if it.id as usize >= dense.len() {

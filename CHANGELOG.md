@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Moteur données : table dense id de bloc → nom et hachage rapide nom → id
+- **`minecraft_data/load.rs`** : table dense `BLOCK_NAME_DENSE` (`id de bloc →
+  &'static str`, chaînes internées une fois comme les noms d'items) alimentée
+  au chargement de `blocks.json`, et hachage `FastStrHasher` (mots 8/4/2/1
+  octets, style Fx) pour les tables `nom → id` des blocs (`BY_NAME`) et des
+  items (`ITEM_ID`), à la place du `HashMap` SipHash par défaut.
+- **`minecraft_data/access.rs`** : `block_name` lit la table dense (repli
+  `block_by_id` conservé hors chargement) ; tests d'équivalence exhaustive
+  (`block_name_dense_equivalent_a_block_by_id`,
+  `tables_nom_vers_id_hachage_rapide_equivalentes`) et mesures reproductibles
+  `bench_block_name_dense` (2 000 000 lectures : 4,193 → 3,951 ms, **×1,06**)
+  et `bench_id_by_name_fast_hasher` (2 000 000 recherches : 39,719 → 33,045 ms,
+  **×1,20**).
+- **Tests** : `minecraft_data::access::tests::` 10 passés, 3 ignorés.
+
 ### Moteur mesher : masque vidé une fois, teintes pré-quantifiées (gain ×1,08)
 - **`world/mesher/greedy.rs`** : le masque 2D n'est plus remis à zéro à chaque
   tranche de `greedy_2d_slice` (16 × la taille du masque réécrite par face et
