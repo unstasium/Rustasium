@@ -2982,8 +2982,36 @@ pub struct SavedFishing {
     /// Absent des anciennes sauvegardes → 0.0 (`serde(default)`).
     pub fish_angle: f32,
     pub last_category: Option<String>,
+    /// Vitesse courante du bouchon (`deltaMovement`).
+    pub bobber_velocity: SavedVec3,
+    /// Physique active (lancer joueur) / état `BOBBING` / compteurs d'eau.
+    pub bobber_physics: bool,
+    pub bobber_bobbing: bool,
+    pub bobber_out_of_water: u8,
+    pub bobber_life: u32,
+    /// `Player.getLuck()` synchronisé au dernier tick.
+    pub player_luck: f32,
+    /// Entité ferrée (`FishingHook.hookedIn`) : `"item"` ou `"mob"`.
+    pub hooked_entity: Option<String>,
+    /// PRNG du flux visuel séparé ; `None` (ancienne sauvegarde) → dérivé de
+    /// la graine du bouchon par `FishingState::new`.
+    pub fx_rng: Option<u32>,
+    /// Pitch du dernier son d'éclaboussure ; `None` → 1.0.
+    pub bite_sound_pitch: Option<f32>,
+    /// Particules de pêche en attente d'injection au rendu.
+    pub particles: Vec<SavedFishingParticle>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Particule de pêche persistée (`FishingParticle`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedFishingParticle {
+    /// `"bubble"`, `"fishing"` ou `"splash"`.
+    pub kind: String,
+    pub position: SavedVec3,
+    pub velocity: SavedVec3,
 }
 
 /// Un illager de raid encore vivant.
@@ -5661,6 +5689,29 @@ impl SavedFishing {
         })
     }
 
+    fn particle_kind_name(
+        kind: crate::world::fishing::FishingParticleKind,
+    ) -> &'static str {
+        use crate::world::fishing::FishingParticleKind;
+        match kind {
+            FishingParticleKind::Bubble => "bubble",
+            FishingParticleKind::Fishing => "fishing",
+            FishingParticleKind::Splash => "splash",
+        }
+    }
+
+    fn particle_kind_from(
+        name: &str,
+    ) -> Option<crate::world::fishing::FishingParticleKind> {
+        use crate::world::fishing::FishingParticleKind;
+        Some(match name {
+            "bubble" => FishingParticleKind::Bubble,
+            "fishing" => FishingParticleKind::Fishing,
+            "splash" => FishingParticleKind::Splash,
+            _ => return None,
+        })
+    }
+
     /// Capture la partie de pêche (seulement si une ligne est lancée ou cassée).
     pub fn from_state(state: &crate::world::fishing::FishingState) -> Option<Self> {
         if !state.cast && !state.rod_broken {
@@ -5684,6 +5735,30 @@ impl SavedFishing {
             last_category: state
                 .last_category
                 .map(|c| Self::category_name(c).to_string()),
+            bobber_velocity: SavedVec3::from_vec(state.bobber_velocity),
+            bobber_physics: state.bobber_physics,
+            bobber_bobbing: state.bobber_bobbing,
+            bobber_out_of_water: state.bobber_out_of_water,
+            bobber_life: state.bobber_life,
+            player_luck: state.player_luck,
+            hooked_entity: state.hooked_entity.map(|k| {
+                use crate::world::fishing::HookedEntityKind;
+                match k {
+                    HookedEntityKind::Item => "item".to_string(),
+                    HookedEntityKind::Mob => "mob".to_string(),
+                }
+            }),
+            fx_rng: Some(state.visual_rng()),
+            bite_sound_pitch: Some(state.bite_sound_pitch()),
+            particles: state
+                .particles_snapshot()
+                .iter()
+                .map(|p| SavedFishingParticle {
+                    kind: Self::particle_kind_name(p.kind).to_string(),
+                    position: SavedVec3::from_vec(p.position),
+                    velocity: SavedVec3::from_vec(p.velocity),
+                })
+                .collect(),
             extra: HashMap::new(),
         })
     }
@@ -5697,12 +5772,45 @@ impl SavedFishing {
         state.nibble_ticks = self.nibble_ticks;
         state.wait_lure = self.wait_lure;
         state.bobber_pos = self.bobber_pos.to_vec();
+        state.bobber_prev_pos = state.bobber_pos;
+        state.bobber_velocity = self.bobber_velocity.to_vec();
+        state.bobber_physics = self.bobber_physics;
+        state.bobber_bobbing = self.bobber_bobbing;
+        state.bobber_out_of_water = self.bobber_out_of_water;
+        state.bobber_life = self.bobber_life;
+        state.player_luck = self.player_luck;
         state.in_open_water = self.in_open_water;
         state.rod_damage = self.rod_damage;
         state.rod_max_damage = self.rod_max_damage.max(1);
         state.rod_broken = self.rod_broken;
         state.fish_angle = self.fish_angle;
         state.last_category = self.last_category.as_deref().and_then(Self::category_from);
+        state.hooked_entity = self.hooked_entity.as_deref().and_then(|k| {
+            use crate::world::fishing::HookedEntityKind;
+            match k {
+                "item" => Some(HookedEntityKind::Item),
+                "mob" => Some(HookedEntityKind::Mob),
+                _ => None,
+            }
+        });
+        if let Some(rng) = self.fx_rng {
+            state.set_visual_rng(rng);
+        }
+        if let Some(pitch) = self.bite_sound_pitch {
+            state.set_bite_sound_pitch(pitch);
+        }
+        let particles = self
+            .particles
+            .iter()
+            .filter_map(|p| {
+                Some(crate::world::fishing::FishingParticle {
+                    kind: Self::particle_kind_from(&p.kind)?,
+                    position: p.position.to_vec(),
+                    velocity: p.velocity.to_vec(),
+                })
+            })
+            .collect();
+        state.restore_particles(particles);
         state
     }
 }
@@ -7594,6 +7702,20 @@ mod tests {
                 rng: 123,
                 fish_angle: 42.5,
                 last_category: Some("treasure".into()),
+                bobber_velocity: SavedVec3::new(0.15, -0.03, -0.2),
+                bobber_physics: true,
+                bobber_bobbing: true,
+                bobber_out_of_water: 3,
+                bobber_life: 17,
+                player_luck: 1.5,
+                hooked_entity: Some("mob".into()),
+                fx_rng: Some(0x1234_5678),
+                bite_sound_pitch: Some(1.13),
+                particles: vec![SavedFishingParticle {
+                    kind: "bubble".into(),
+                    position: SavedVec3::new(8.25, 61.5, 8.75),
+                    velocity: SavedVec3::new(0.01, 0.02, -0.01),
+                }],
                 extra: HashMap::new(),
             }),
             fishing_xp: 9,
@@ -7650,11 +7772,25 @@ mod tests {
         assert_eq!(back.raids.bad_omen, 3);
         assert_eq!(back.fishing.as_ref().unwrap().rod_damage, 13);
         assert_eq!(back.fishing.as_ref().unwrap().fish_angle, 42.5);
+        let fishing = back.fishing.as_ref().unwrap().to_state();
+        assert_eq!(fishing.fish_angle, 42.5, "fishAngle restauré dans l'état");
+        assert_eq!(fishing.bobber_velocity, cgmath::Vector3::new(0.15, -0.03, -0.2));
+        assert!(fishing.bobber_physics);
+        assert!(fishing.bobber_bobbing);
+        assert_eq!(fishing.bobber_out_of_water, 3);
+        assert_eq!(fishing.bobber_life, 17);
+        assert_eq!(fishing.player_luck, 1.5);
         assert_eq!(
-            back.fishing.as_ref().unwrap().to_state().fish_angle,
-            42.5,
-            "fishAngle restauré dans l'état"
+            fishing.hooked_entity,
+            Some(crate::world::fishing::HookedEntityKind::Mob)
         );
+        assert_eq!(fishing.visual_rng(), 0x1234_5678);
+        assert_eq!(fishing.bite_sound_pitch(), 1.13);
+        let particles = fishing.particles_snapshot();
+        assert_eq!(particles.len(), 1);
+        assert_eq!(particles[0].kind, crate::world::fishing::FishingParticleKind::Bubble);
+        assert_eq!(particles[0].position, cgmath::Vector3::new(8.25, 61.5, 8.75));
+        assert_eq!(particles[0].velocity, cgmath::Vector3::new(0.01, 0.02, -0.01));
         assert_eq!(back.primed_tnt.len(), 1);
         let primed = back.primed_tnt[0].to_primed();
         assert_eq!(primed.fuse, 67);
@@ -7835,6 +7971,76 @@ mod tests {
         assert!(back.horse_tamed);
         assert_eq!(back.horse_owner, Some(owner));
         assert_eq!(back.horse_temper, 77);
+    }
+
+    /// Ancienne sauvegarde de pêche sans les champs ajoutés : valeurs par
+    /// défaut (pitch 1.0, PRNG visuel dérivé de la graine, aucune particule,
+    /// aucune entité ferrée), sans perdre les champs historiques.
+    #[test]
+    fn saved_fishing_old_json_defaults_and_state_roundtrip() {
+        let old: SavedFishing = serde_json::from_value(serde_json::json!({
+            "cast": true,
+            "wait_ticks": 40,
+            "bite_ticks": 0,
+            "nibble_ticks": 25,
+            "wait_lure": 2,
+            "bobber_pos": {"x": 8.0, "y": 61.0, "z": 8.0},
+            "lure": 2,
+            "luck": 1,
+            "in_open_water": true,
+            "rod_damage": 13,
+            "rod_max_damage": 64,
+            "rod_broken": false,
+            "rng": 123,
+            "fish_angle": 42.5,
+            "last_category": "treasure"
+        }))
+        .unwrap();
+        let state = old.to_state();
+        assert!(state.cast);
+        assert_eq!(state.fish_angle, 42.5);
+        assert_eq!(state.bobber_velocity, cgmath::Vector3::new(0.0, 0.0, 0.0));
+        assert!(!state.bobber_physics);
+        assert!(!state.bobber_bobbing);
+        assert_eq!(state.hooked_entity, None);
+        assert_eq!(state.bite_sound_pitch(), 1.0);
+        assert_eq!(state.visual_rng(), 123 ^ 0x85EB_CA6B);
+        assert!(state.particles_snapshot().is_empty());
+
+        // Aller-retour complet depuis l'état (particules et PRNG visuels
+        // compris, sans consommer le PRNG de jeu).
+        let mut source = crate::world::fishing::FishingState::new(3, 2, 777);
+        source.cast = true;
+        source.bobber_velocity = cgmath::Vector3::new(0.2, -0.04, 0.1);
+        source.bobber_physics = true;
+        source.bobber_bobbing = true;
+        source.bobber_out_of_water = 4;
+        source.bobber_life = 9;
+        source.player_luck = 2.0;
+        source.hooked_entity = Some(crate::world::fishing::HookedEntityKind::Item);
+        source.set_visual_rng(0xDEAD_BEEF);
+        source.set_bite_sound_pitch(0.87);
+        source.restore_particles(vec![
+            crate::world::fishing::FishingParticle {
+                kind: crate::world::fishing::FishingParticleKind::Fishing,
+                position: cgmath::Vector3::new(1.0, 2.0, 3.0),
+                velocity: cgmath::Vector3::new(0.1, 0.0, -0.1),
+            },
+            crate::world::fishing::FishingParticle {
+                kind: crate::world::fishing::FishingParticleKind::Splash,
+                position: cgmath::Vector3::new(4.0, 5.0, 6.0),
+                velocity: cgmath::Vector3::new(0.0, 0.2, 0.0),
+            },
+        ]);
+        let back = SavedFishing::from_state(&source).unwrap().to_state();
+        assert_eq!(back.bobber_velocity, source.bobber_velocity);
+        assert_eq!(back.bobber_life, 9);
+        assert_eq!(back.player_luck, 2.0);
+        assert_eq!(back.hooked_entity, source.hooked_entity);
+        assert_eq!(back.visual_rng(), 0xDEAD_BEEF);
+        assert_eq!(back.bite_sound_pitch(), 0.87);
+        assert_eq!(back.particles_snapshot(), source.particles_snapshot());
+        assert_eq!(back.rng, 777);
     }
 
     /// Les champs JSON inconnus (fichier et enregistrements) survivent à un

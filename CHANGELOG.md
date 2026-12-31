@@ -13,6 +13,22 @@
   rayons 0..=5) ; suites `world::streaming::` et `render::lod_render::`
   (13 tests) vertes.
 
+### Persistance/pêche : état complet du bouchon, PRNG visuel, particules et pitch
+- **`saves.rs`** : `SavedFishing` persiste désormais aussi la vitesse du
+  bouchon, la physique active, `bobbing`, `out_of_water`, `bobber_life`,
+  `player_luck`, l'entité ferrée (`item`/`mob`), le PRNG du flux visuel
+  (`fx_rng`), le pitch de touche et la file de particules en attente
+  (`SavedFishingParticle`), avec rétrocompatibilité : les anciennes
+  sauvegardes sans ces clés reprennent les valeurs par défaut (pitch 1.0,
+  PRNG visuel dérivé de la graine, aucune particule, aucune entité ferrée).
+- **`world/fishing.rs`** : accesseurs bornés pour la persistance
+  (`visual_rng`/`set_visual_rng`, `set_bite_sound_pitch`,
+  `particles_snapshot`/`restore_particles`) sans toucher au PRNG de jeu ;
+  `bobber_prev_pos` est recalé sur la position restaurée.
+- **Tests** : `saved_fishing_old_json_defaults_and_state_roundtrip` et
+  aller-retour complet de `entities_round_trip_villager_item_boat_boss` ;
+  suite `world::fishing::` (24 tests) verte.
+
 ### Gameplay/UI : restes de recette jetés si l'inventaire est plein et chiffres dans l'éditeur de panneau
 - **`container/mod.rs`** : `Container::craft_overflow` / `take_craft_overflow` :
   lorsqu'un reste de recette (`Recipe.getRemainingItems`, ex. bol d'un ragoût

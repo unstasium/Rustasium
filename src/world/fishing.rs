@@ -47,9 +47,11 @@
 // `shouldStopFishing` est complet : propriétaire absent (`owner == None`,
 // `getPlayerOwner() == null`), propriétaire mort/retiré (`alive == false` via
 // `tick_with_owner_and_rod_alive`), canne absente de la main principale et de
-// la seconde main (`has_rod`), ou distance > 32 blocs. Écarts restants
-// documentés : la file de particules et le pitch de touche ne sont pas
-// persistés dans `entities.json`.
+// la seconde main (`has_rod`), ou distance > 32 blocs. Toute la partie
+// (physique du bouchon, compteurs d'attente/touche, PRNG de jeu et flux
+// visuel `fx_rng`, particules en attente, pitch de touche, entité ferrée)
+// est persistée dans `entities.json` (`SavedFishing`), avec repli sur les
+// valeurs par défaut pour les anciennes sauvegardes.
 // L'accroche est balayée le long du déplacement réel du bouchon
 // (`bobber_prev_pos` → `bobber_pos`, AABB gonflée de 0,3) ; Vanilla teste le
 // vecteur `position → position + deltaMovement` avant gravité et déplacement
@@ -958,6 +960,32 @@ impl FishingState {
     /// (`1 + (rand − rand) × 0,4`, `FishingHook.catchingFish`).
     pub fn bite_sound_pitch(&self) -> f32 {
         self.bite_sound_pitch
+    }
+
+    /// Rétablit le pitch de touche persisté (`SavedFishing`).
+    pub fn set_bite_sound_pitch(&mut self, pitch: f32) {
+        self.bite_sound_pitch = pitch;
+    }
+
+    /// PRNG du flux visuel séparé (gaussiennes des particules client).
+    pub fn visual_rng(&self) -> u32 {
+        self.fx_rng
+    }
+
+    /// Rétablit le PRNG du flux visuel persisté (`SavedFishing`).
+    pub fn set_visual_rng(&mut self, rng: u32) {
+        self.fx_rng = if rng == 0 { 0x9E37_79B9 } else { rng };
+    }
+
+    /// Réinjecte des particules persistées avant le premier tick après
+    /// chargement (même ordre que la file d'origine).
+    pub fn restore_particles(&mut self, particles: Vec<FishingParticle>) {
+        self.pending_particles = particles;
+    }
+
+    /// Instantané de la file de particules sans la vider (persistance).
+    pub fn particles_snapshot(&self) -> &[FishingParticle] {
+        &self.pending_particles
     }
 
     /// Drains les particules de pêche accumulées depuis le dernier appel.
