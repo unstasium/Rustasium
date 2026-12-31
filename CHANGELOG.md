@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Gameplay/moteur : vibrations Vanilla manquantes (note, atterrissage, élytre, interaction)
+- **`redstone/integration.rs`** : `WorldRedstone::note_block_play` émet
+  `GameEvent.NOTE_BLOCK_PLAY` au centre du bloc avant `triggerEvent`, comme
+  `NoteBlock.playNote` (y compris pour un `custom_head` sans tête valide ou en
+  échec) ; les capteurs sculk et les Allays le reçoivent désormais.
+- **`app/gameplay.rs` + `physics/player.rs`** : `Entity.checkFallDamage` émet
+  `GameEvent.HIT_GROUND` à l'atterrissage dès qu'une chute positive se termine
+  au sol (même sans dégâts, avec l'état du bloc d'atterrissage comme état
+  affecté) ; `LivingEntity.updateFallFlying` pose le drapeau de sortie
+  `PlayerPhysics::elytra_glide_event` tous les 10 ticks de vol plané
+  (`i = fallFlyTicks + 1`, `i % 10 == 0`) et l'app émet
+  `GameEvent.ELYTRA_GLIDE`.
+- **`app/mobs.rs`** : `GameEvent.ENTITY_INTERACT` est émis à la position du mob
+  pour chaque interaction clic droit consommée (`Mob.interact` /
+  `Player.interactOn`) : nourrissage/apprivoisement/teintage/seau/nom, montée
+  d'équidé, inventaire accroupi, briquet sur creeper, tonte manuelle
+  (`App::try_interact_nearest_mob` et `App::try_shear_nearest_sheep`), au lieu
+  d'être seulement déclaré.
+- **Tests** : `drapeau_elytra_glide_tous_les_dix_ticks`,
+  `note_block_custom_head_lit_note_block_sound_de_la_tete` (assertions
+  `NOTE_BLOCK_PLAY`), `clic_droit_nourrir_emet_entity_interact`,
+  `atterrissage_sans_degat_emet_hit_ground`,
+  `vol_elytre_emet_elytra_glide_tous_les_dix_ticks` ; suites
+  `physics::player::` (72 passés, 1 ignoré), `redstone::integration::` (8),
+  `app::mobs::tests::` (129 passés, 1 ignoré) et
+  `evenements_de_jeu_consommation_et_equipement` vertes.
+
 ### Moteur données : table dense id de bloc → nom et hachage rapide nom → id
 - **`minecraft_data/load.rs`** : table dense `BLOCK_NAME_DENSE` (`id de bloc →
   &'static str`, chaînes internées une fois comme les noms d'items) alimentée

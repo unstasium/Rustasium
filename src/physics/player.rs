@@ -840,6 +840,10 @@ pub struct PlayerPhysics {    /// Position des pieds (bas de l'AABB) — positio
     /// `updateFallFlying` (`i % 10 == 0 && (i / 10) % 2 == 0`, soit 1 point
     /// tous les 20 ticks = 1 par seconde). Consommé par `app::gameplay`.
     pub elytra_wear: bool,
+    /// Sortie du tick : `true` au tick où `LivingEntity.updateFallFlying`
+    /// émet `GameEvent.ELYTRA_GLIDE` (`i = fallFlyTicks + 1`, `i % 10 == 0`).
+    /// Consommé par `app::gameplay` pour émettre la vibration.
+    pub elytra_glide_event: bool,
     /// Sortie du tick : dégâts `flyIntoWall` calculés par la branche de vol
     /// (`(d3 − d11) × 10 − 3`, si > 0 et collision horizontale). Consommé par
     /// `app::gameplay`.
@@ -1024,6 +1028,7 @@ impl PlayerPhysics {
             slow_falling: false,
             dolphins_grace: false,
             elytra_wear: false,
+            elytra_glide_event: false,
             fly_into_wall_damage: 0.0,
             take_xp_delay: 0,
             movement_multiplier: 1.0,
@@ -1771,8 +1776,9 @@ impl PlayerPhysics {
                     if j % 2 == 0 {
                         self.elytra_wear = true;
                     }
-                    // `gameEvent(GameEvent.ELYTRA_GLIDE)` tous les 10 ticks :
-                    // les événements de jeu ne sont pas portés par la physique.
+                    // `gameEvent(GameEvent.ELYTRA_GLIDE)` : la physique pose
+                    // le drapeau, `app::gameplay` émet l'événement de jeu.
+                    self.elytra_glide_event = true;
                 }
             } else {
                 flag = false;
@@ -1887,6 +1893,7 @@ impl PlayerPhysics {
         self.begin_render_tick();
         // Sorties du tick remises à zéro (consommées par `app::gameplay`).
         self.elytra_wear = false;
+        self.elytra_glide_event = false;
         self.fly_into_wall_damage = 0.0;
         self.soul_speed_active = false;
         // `Entity.tick` d'un passager : `positionRider` est appliqué par la
@@ -4183,6 +4190,28 @@ mod tests {
         let (down_y, _) = run(30.0);
         assert!(up_y > level_y, "montée {up_y} vs niveau {level_y}");
         assert!(down_y < level_y, "piqué {down_y} vs niveau {level_y}");
+    }
+
+    /// `LivingEntity.updateFallFlying` émet `GameEvent.ELYTRA_GLIDE` tous les
+    /// 10 ticks de vol plané : le drapeau de sortie n'est vrai qu'aux ticks
+    /// 10, 20, … (pas aux 9 premiers).
+    #[test]
+    fn drapeau_elytra_glide_tous_les_dix_ticks() {
+        let world = flat_world();
+        let mut p = flyer();
+        p.fall_flying = true;
+        p.velocity = Vector3::new(0.3, 0.0, 0.0);
+        p.camera.yaw = 0.0;
+        p.camera.pitch = 0.0;
+        for tick in 1..=10 {
+            p.tick(&world, &PlayerInput::default());
+            assert_eq!(
+                p.elytra_glide_event,
+                tick % 10 == 0,
+                "elytra_glide au tick {tick}"
+            );
+            assert_eq!(p.fall_fly_ticks, tick);
+        }
     }
 
     /// Un atterrissage coupe le vol (`if onGround setSharedFlag(7, false)`) et

@@ -7068,6 +7068,22 @@ impl App {
             crate::world::block::environment::dimension_time_of_day(self.world_time),
         );
         let Some(player) = self.player else { return };
+        // `LivingEntity.updateFallFlying` : `GameEvent.ELYTRA_GLIDE` tous les
+        // 10 ticks de vol plané (drapeau posé par `PlayerPhysics::tick`).
+        if player.elytra_glide_event {
+            if let Ok(mut world) = self.world.try_lock() {
+                crate::world::game_event::emit(
+                    &mut world,
+                    crate::world::game_event::GameEvent::ElytraGlide,
+                    [
+                        player.position.x as f64,
+                        player.position.y as f64,
+                        player.position.z as f64,
+                    ],
+                    crate::world::game_event::GameEventContext::new(player.sneaking, None),
+                );
+            }
+        }
         // Contexte d'armure du tick : les dégâts de mobs/projectiles sont
         // appliqués par `app/frame.rs` hors de ce module via
         // `PlayerHealth::apply_damage`, qui lit ces valeurs.
@@ -7877,6 +7893,26 @@ impl App {
         //    THICKNESS TIP) : `causeFallDamage(distance + 2, 2, stalagmite)`
         //    → `ceil((distance + 2 − 3) × 2)`.
         if on_ground {
+            // `Entity.checkFallDamage` : dès qu'une chute positive se termine
+            // au sol (même sans dégâts), `GameEvent.HIT_GROUND` est émis avec
+            // le bloc d'atterrissage comme état affecté.
+            if fall_distance > 0.0 && !climbable {
+                if let Ok(mut world) = self.world.try_lock() {
+                    crate::world::game_event::emit(
+                        &mut world,
+                        crate::world::game_event::GameEvent::HitGround,
+                        [
+                            player.position.x as f64,
+                            player.position.y as f64,
+                            player.position.z as f64,
+                        ],
+                        crate::world::game_event::GameEventContext::new(
+                            player.sneaking,
+                            Some(landing_state),
+                        ),
+                    );
+                }
+            }
             // `TurtleEggBlock.fallOn` : une chute (1/3) écrase les œufs de
             // tortue (sauf zombie ; joueur toujours autorisé).
             if fall_distance > 0.0

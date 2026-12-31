@@ -202,6 +202,14 @@ impl<'a> RedstoneWorld for WorldRedstone<'a> {
     }
 
     fn note_block_play(&mut self, pos: Pos, instrument: &'static str, note: u8) {
+        // `NoteBlock.playNote` : `gameEvent(GameEvent.NOTE_BLOCK_PLAY, pos)`
+        // est émis avant `triggerEvent`, même si le son personnalisé échoue.
+        crate::world::game_event::emit(
+            self.world,
+            crate::world::game_event::GameEvent::NoteBlockPlay,
+            [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5],
+            crate::world::game_event::GameEventContext::new(false, None),
+        );
         if instrument == "custom_head" {
             // `NoteBlock.triggerEvent` → `getCustomSoundId` : lit
             // `SkullBlockEntity.getNoteBlockSound` sur la tête au-dessus ;
@@ -846,10 +854,19 @@ mod tests {
         let skull_pos = (pos.0, pos.1 + 1, pos.2);
         {
             let mut adapter = WorldRedstone::new(&mut world);
+            adapter.world.vibration_log.clear();
             RedstoneWorld::note_block_play(&mut adapter, pos, "custom_head", 0);
             assert!(
                 adapter.world.take_note_block_custom_events().is_empty(),
                 "sans tête au-dessus : silence"
+            );
+            assert!(
+                adapter
+                    .world
+                    .vibration_log
+                    .iter()
+                    .any(|(_, e, _)| *e == crate::world::game_event::GameEvent::NoteBlockPlay),
+                "NOTE_BLOCK_PLAY émis même quand le son personnalisé échoue"
             );
         }
         block_entity::store(
@@ -861,6 +878,7 @@ mod tests {
         );
         {
             let mut adapter = WorldRedstone::new(&mut world);
+            adapter.world.vibration_log.clear();
             RedstoneWorld::note_block_play(&mut adapter, pos, "custom_head", 0);
             assert_eq!(
                 adapter.world.take_note_block_custom_events(),
@@ -869,6 +887,13 @@ mod tests {
             assert!(
                 adapter.world.take_note_block_events().is_empty(),
                 "pas de note normale pour un custom_head"
+            );
+            assert!(
+                adapter.world.vibration_log.iter().any(|(_, event, src)| {
+                    *event == crate::world::game_event::GameEvent::NoteBlockPlay
+                        && *src == [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5]
+                }),
+                "NOTE_BLOCK_PLAY émis même pour un custom_head"
             );
         }
         {

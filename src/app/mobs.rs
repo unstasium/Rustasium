@@ -5446,6 +5446,28 @@ impl App {
     /// La logique est dans `entity::breeding::interact_with_item_ctx` ; l'app
     /// applique la pile, les sons et le délai de clic. Retourne vrai si le
     /// clic a eu un effet.
+    /// Émet `GameEvent.ENTITY_INTERACT` à la position du mob `index` (clic
+    /// droit consommé : `Mob.interact` / `Player.interactOn`). Verrou monde
+    /// non bloquant : le joueur/dégâts ne tiennent jamais le monde ici.
+    fn emit_mob_interact_event(&mut self, index: usize, sneaking: bool) {
+        let Some(mob) = self.mobs.get(index) else {
+            return;
+        };
+        let pos = [
+            mob.position.x as f64,
+            mob.position.y as f64,
+            mob.position.z as f64,
+        ];
+        if let Ok(mut world) = self.world.try_lock() {
+            crate::world::game_event::emit(
+                &mut world,
+                crate::world::game_event::GameEvent::EntityInteract,
+                pos,
+                crate::world::game_event::GameEventContext::new(sneaking, None),
+            );
+        }
+    }
+
     pub fn try_interact_nearest_mob(&mut self) -> bool {
         if !self.game_mode.can_interact() {
             return false;
@@ -5499,6 +5521,7 @@ impl App {
                     } else {
                         self.inventory.slots[slot] = ItemStack::EMPTY;
                     }
+                    self.emit_mob_interact_event(i, sneaking);
                     return true;
                 }
             }
@@ -5511,7 +5534,11 @@ impl App {
                     || (crate::entity::mob::is_horse_like(self.mobs[i].kind)
                         && self.mobs[i].horse_tamed))
             {
-                return self.open_horse_inventory(i);
+                let opened = self.open_horse_inventory(i);
+                if opened {
+                    self.emit_mob_interact_event(i, sneaking);
+                }
+                return opened;
             }
             // `AbstractHorse.mobInteract` (`!isVehicle && !isBaby` + main
             // vide) : monter un équidé sauvage pour le dompter par ruades
@@ -5536,6 +5563,7 @@ impl App {
                     if let Some(p) = &mut self.player {
                         p.riding = Some(VehicleRef::Horse(i));
                     }
+                    self.emit_mob_interact_event(i, sneaking);
                     return true;
                 }
             }
@@ -5586,6 +5614,7 @@ impl App {
                         self.inventory.damage_held_unbreaking(1, &mut rng);
                         self.rng = rng;
                     }
+                    self.emit_mob_interact_event(i, sneaking);
                     return true;
                 }
             }
@@ -5630,6 +5659,7 @@ impl App {
                     // `BucketTag`, puis `FILLED_BUCKET`.
                     self.apply_filled_result_with_meta(pickup.item_name, pickup.meta);
                 }
+                self.emit_mob_interact_event(i, sneaking);
                 return true;
             }
         }
@@ -9947,6 +9977,7 @@ impl App {
                 crate::world::game_event::GameEventContext::new(sneaking, None),
             );
         }
+        self.emit_mob_interact_event(i, sneaking);
         self.wear_held_tool(1);
         true
     }
@@ -13108,6 +13139,96 @@ mod tests {
         assert!(!app.items.is_empty(), "butin rétabli");
         assert!(orb_count() > 0, "orbe d'XP rétabli");
         crate::entity::xp_orb::clear_xp_orbs();
+    }
+
+    /// `GameEvent.ENTITY_INTERACT` : toute interaction consommée sur un mob
+    /// (nourrissage ici) est journalisée comme vibration à la position du mob.
+    #[test]
+    fn clic_droit_nourrir_emet_entity_interact() {
+        let mut app = flat_app();
+        let mut rng = 15u32;
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(p.x + 2.0, p.y, p.z),
+            &mut rng,
+        ));
+        app.inventory.slots[0] =
+            crate::inventory::ItemStack::new(breeding::WHEAT_BLOCK_ID, 3);
+        app.world.lock().unwrap().vibration_log.clear();
+        assert!(app.try_interact_nearest_mob(), "le blé est consommé");
+        let mob_pos = app.mobs[0].position;
+        let world = app.world.lock().unwrap();
+        assert!(
+            world.vibration_log.iter().any(|(_, event, src)| {
+                *event == crate::world::game_event::GameEvent::EntityInteract
+                    && (src[0] - mob_pos.x as f64).abs() < 1e-4
+                    && (src[1] - mob_pos.y as f64).abs() < 1e-4
+                    && (src[2] - mob_pos.z as f64).abs() < 1e-4
+            }),
+            "ENTITY_INTERACT journalisé : {:?}",
+            world.vibration_log
+        );
+    }
+
+    /// `Entity.checkFallDamage` : `HIT_GROUND` est émis à l'atterrissage dès
+    /// qu'une chute positive se termine au sol, même sans dégâts (chute < 3).
+    #[test]
+    fn atterrissage_sans_degat_emet_hit_ground() {
+        let mut app = flat_app();
+        {
+            let p = app.player.as_mut().unwrap();
+            p.on_ground = true;
+            p.fall_distance = 2.0;
+        }
+        app.world.lock().unwrap().vibration_log.clear();
+        app.update_environment();
+        assert!(
+            (app.player_health.health - 20.0).abs() < 1e-5,
+            "pas de dégât pour 2 blocs"
+        );
+        let world = app.world.lock().unwrap();
+        assert!(
+            world
+                .vibration_log
+                .iter()
+                .any(|(_, e, _)| *e == crate::world::game_event::GameEvent::HitGround),
+            "HIT_GROUND journalisé : {:?}",
+            world.vibration_log
+        );
+    }
+
+    /// `LivingEntity.updateFallFlying` : `ELYTRA_GLIDE` est émis tous les 10
+    /// ticks de vol plané via `App::update_physics`.
+    #[test]
+    fn vol_elytre_emet_elytra_glide_tous_les_dix_ticks() {
+        let mut app = flat_app();
+        let start_y = app.player.as_ref().unwrap().position.y + 60.0;
+        let elytra = crate::minecraft_data::item_id_by_name("elytra").unwrap() as u16;
+        app.inventory.slots[crate::inventory::Inventory::armor_slot(2)] =
+            crate::inventory::ItemStack::new_item(elytra, 1);
+        {
+            let p = app.player.as_mut().unwrap();
+            p.position.y = start_y;
+            p.prev_position = p.position;
+            p.on_ground = false;
+            p.fall_flying = true;
+            p.elytra_fly_enabled = true;
+            p.velocity = Vector3::new(0.3, 0.0, 0.0);
+            p.camera.yaw = 0.0;
+            p.camera.pitch = 0.0;
+        }
+        for tick in 1..=10 {
+            app.world.lock().unwrap().vibration_log.clear();
+            app.update_physics(&[]);
+            app.update_environment();
+            let world = app.world.lock().unwrap();
+            let emitted = world
+                .vibration_log
+                .iter()
+                .any(|(_, e, _)| *e == crate::world::game_event::GameEvent::ElytraGlide);
+            assert_eq!(emitted, tick % 10 == 0, "ELYTRA_GLIDE au tick {tick}");
+        }
     }
 
     /// **Nourrissage (P5c)** : clic droit avec du blé en main → love mode du
