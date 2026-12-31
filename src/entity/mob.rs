@@ -43397,6 +43397,11 @@ mod tests {
         assert_eq!(z.fire_ticks, 160, "setSecondsOnFire(8)");
         let soul_id = crate::minecraft_data::id_by_name("soul_fire").unwrap_or(0);
         assert_ne!(soul_id, 0, "bloc soul_fire");
+        // `SoulFireBlock.canSurvive` exige `#soul_fire_base_blocks` dessous
+        // (`set_block_world` déclenche `updateShape`/`onPlace` synchrone depuis
+        // la portabilité du hook feu) : sable des âmes sous le feu d'âme.
+        let soul_sand = crate::minecraft_data::id_by_name("soul_sand").unwrap();
+        world.set_block_world(6, 299, 4, soul_sand);
         world.set_block_world(6, 300, 4, soul_id as u16);
         let mut z = spawn(MobKind::Zombie, 6.5, 300.0, 4.5);
         z.ai.clear_goals();

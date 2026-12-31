@@ -30996,9 +30996,14 @@ mod tests {
         data();
         let mut app = App::new();
         app.audio = None;
-        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 200.0, 0.5)));
+        // Œil à y ≈ 201,90 : au-dessus du contour de l'herbe (13/16 = 0,8125)
+        // du bloc (0,201,0), le rayon passe donc au-dessus d'elle et touche la
+        // pierre (1,201,0) ; la cible du seau est le voisin (0,201,0) qui porte
+        // l'herbe remplaçable (remplacée avec butin + levelEvent 2001).
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 200.28, 0.5)));
         let eye_y = app.player.as_ref().unwrap().eye_position().y;
         let by = eye_y.floor() as i32;
+        assert_eq!(by, 201, "œil dans la tranche y=201");
         let world_arc = app.world.clone();
         let grass = crate::world::block::default_state(
             crate::minecraft_data::id_by_name("grass").unwrap(),
@@ -31007,9 +31012,13 @@ mod tests {
             let mut w = world_arc.lock().unwrap();
             w.get_or_create_chunk(0, 0);
             let dirt = crate::minecraft_data::id_by_name("dirt").unwrap();
-            w.set_block_world(1, by - 1, 0, dirt);
-            w.set_state_world(1, by, 0, grass);
-            w.set_block_world(2, by, 0, crate::world::chunk::BLOCK_STONE);
+            // Le rayon (+X) touche la pierre en (1,by,0) ; le seau vise le
+            // voisin `blockpos.relative(face)` = (0,by,0), qui porte l'herbe
+            // remplaçable (comportement `BucketItem.use` : cible le voisin du
+            // bloc cliqué, `emptyContents` y remplace/écrase le bloc).
+            w.set_block_world(0, by - 1, 0, dirt);
+            w.set_state_world(0, by, 0, grass);
+            w.set_block_world(1, by, 0, crate::world::chunk::BLOCK_STONE);
             w.pending_piston_drops.clear();
         }
         crate::world::block_entity::dispenser::clear_dispenser_level_events();
@@ -31019,7 +31028,7 @@ mod tests {
         {
             let w = world_arc.lock().unwrap();
             assert_eq!(
-                crate::world::fluid::fluid_of_state(w.get_state_world(1, by, 0)),
+                crate::world::fluid::fluid_of_state(w.get_state_world(0, by, 0)),
                 Some(crate::world::fluid::FluidKind::Water)
             );
         }
@@ -31028,7 +31037,7 @@ mod tests {
             events.iter().any(|e| matches!(
                 e,
                 crate::world::block_entity::dispenser::DispenserLevelEvent::BlockBreak {
-                    pos: (1, y, 0),
+                    pos: (0, y, 0),
                     state,
                 } if *y == by && *state == grass
             )),

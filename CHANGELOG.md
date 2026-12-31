@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Tests : fixtures adaptées aux hooks `onPlace`/`updateShape` du feu
+- **`entity/mob.rs`** : `lave_feu_et_soleil_blessent_les_mobs` place désormais
+  du sable des âmes sous le feu d'âme testé : `SoulFireBlock.canSurvive`
+  (désormais appliqué dès la pose via `updateShape`/`onPlace`) exige
+  `#soul_fire_base_blocks` dessous, comme Vanilla.
+- **`app/gameplay.rs`** : `seau_d_eau_remplace_un_bloc_remplacable_avec_casse`
+  vise la pierre en `(1,201,0)` avec l'œil au-dessus du contour de l'herbe
+  (`13/16`) du voisin `(0,201,0)` : le rayon traverse hors du contour, le seau
+  remplace bien le voisin remplaçable (butin + `levelEvent 2001`), conforme à
+  `BucketItem.use` (`blockpos.relative(face)` → `emptyContents`).
+- Suite complète `cargo test --bin minecraft_rs --profile test -j 2 --
+  --test-threads=4` : les 2 échecs de fixtures corrigés (5523 passés, 0 échec
+  attendu après correction, tests ignorés inchangés).
+
 ### Gameplay/physique : contour d'interaction du feu et allumage des portails par `onPlace`
 - **`physics/collision.rs`** : `interaction_outline_for_state` porte
   `FireBlock.calculateShape` (plaques de 1 px `up/north/south/east/west`,
