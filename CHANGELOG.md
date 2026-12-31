@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Moteur lumière : émissions par état fidèles à `Blocks.java` 1.20.1
+- **`world/light.rs`** : la table dense `(filtre, émission)` par état ne
+  reprenait que l'émission par défaut de `blocks.json` (Prismarine) plus les
+  états `lit=true` des fourneaux/fumoirs/hauts-fourneaux et de la lampe de
+  redstone. Elle corrige désormais **tous** les `lightLevel(...)` variables de
+  `Blocks.java` : `litBlockEmission` (minerais de redstone 9, torches de
+  redstone 7, feux de camp 15 et âme 10, gâteaux-bougies 3, fourneaux 13,
+  lampe 15), bougies et 16 variantes colorées (`lit ? 3 × candles : 0`), bloc
+  `light` (`level` 0..15), lichen lumineux (`GlowLichenBlock.emission(7)` si
+  au moins une face), lianes des cavernes `cave_vines`/`cave_vines_plant`
+  (`berries ? 14 : 0`), ancre de réapparition
+  (`floor(charges × 15 / 4)` : 0, 3, 7, 11, 15) et bernicles
+  (`waterlogged ? 3 + 3 × pickles : 0`).
+  Corrige des écarts visibles : bougies allumées noires, feux de camp éteints
+  lumineux, bloc `light` toujours à 15, lichen lumineux sombre ; la lumière
+  incrémentale (`set_state_world` / `light_props_differ`) suit automatiquement
+  les nouveaux états (allumage/extinction d'une bougie testé).
+- **Tests** : `emission_par_etat_vanilla_1_20_1` (toutes les familles et
+  toutes les valeurs), `propagation_et_mise_a_jour_des_emissions_par_etat`
+  (propagation réelle bougie 3 / `light` level=5 / feu de camp éteint 0 et
+  extinction incrémentale) ; suite `world::chunk::light::tests` (22 verts).
+
 ### Worldgen/structures : cité de l'End fidèle (`EndCityPieces` + templates NBT)
 - **`world/gen/structure/structures/end_city.rs`** : remplacement du
   constructeur simplifié par le port 1:1 de `EndCityPieces.java` (1.20.1) sur

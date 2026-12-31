@@ -15,9 +15,14 @@
 //     0 en dessous ; la diffusion horizontale/verticale reprend ensuite par BFS
 //     (atténuation `niveau - max(1, filtre)` comme `LightEngine.getOpacity`).
 //   - **Blocklight** : sources = `getLightEmission` de l'état (table
-//     `blocks.json` `emitLight`, plus les états `lit=true` du fourneau (13) et
-//     de la lampe de redstone (15), Vanilla `litBlockEmission`), diffusion BFS
-//     d'atténuation 1 (par filtre).
+//     `blocks.json` `emitLight` corrigée par les `lightLevel(...)` de
+//     `Blocks.java` 1.20.1 : `litBlockEmission` fourneau 13 / lampe 15 /
+//     minerai de redstone 9 / torche de redstone 7 / feux de camp 15 et 10 /
+//     gâteaux-bougies 3, bougies `3 × candles` si allumées, bloc `light`
+//     `level`, lichen lumineux `7` si au moins une face, lianes des cavernes
+//     `14` si baies, ancre de réapparition `floor(charges × 15 / 4)`, bernicle
+//     `3 + 3 × pickles` si immergé), diffusion BFS d'atténuation 1 (par
+//     filtre).
 //   - **Mises à jour** : `set_state_world` fait une mise à jour **incrémentale**
 //     (retrait BFS de la lumière dérivée + re-diffusion), jamais un recalcul
 //     complet ; le recalcul complet est réservé au chargement/décoration/
@@ -148,23 +153,7 @@ fn state_light_tables_inner() -> Option<&'static [(u8, u8)]> {
                 let block = block_of_state(s);
                 let filter = block_light_filter(block);
                 let base = block_light_emission(block);
-                let emission = match block {
-                    BLOCK_FURNACE | BLOCK_SMOKER | BLOCK_BLAST_FURNACE => {
-                        if property(s, "lit") == Some("true") {
-                            base.max(13)
-                        } else {
-                            base
-                        }
-                    }
-                    BLOCK_REDSTONE_LAMP => {
-                        if property(s, "lit") == Some("true") {
-                            base.max(15)
-                        } else {
-                            base
-                        }
-                    }
-                    _ => base,
-                };
+                let emission = state_light_emission_for(block, s, base);
                 (filter, emission)
             })
             .collect()
@@ -208,9 +197,11 @@ pub fn state_light_filter(state: u16) -> u8 {
 }
 
 /// Émission de lumière d'un **état** (Vanilla `BlockState.getLightEmission`) :
-/// table par bloc, plus les émissions variables par état de 1.20.1 —
-/// `AbstractFurnaceBlock`/`RedstoneLampBlock` (`litBlockEmission(13/15)`,
-/// `lit=true`). `blocks.json` ne donne que l'état par défaut (éteint).
+/// table par bloc (`blocks.json`, état par défaut) corrigée par les émissions
+/// variables par état de 1.20.1 (`Blocks.java`). `Prismarine` ne donne que
+/// l'émission de l'état par défaut : sans ce correctif, une bougie allumée
+/// n'éclairait pas, un feu de camp éteint éclairait encore, le lichen lumineux
+/// était sombre et le bloc `light` émettait toujours 15.
 #[inline]
 pub fn state_light_emission(state: u16) -> u8 {
     if let Some(t) = state_light_tables() {
@@ -220,24 +211,110 @@ pub fn state_light_emission(state: u16) -> u8 {
     }
     let block = block_of_state(state);
     let base = block_light_emission(block);
-    // Seuls quatre blocs ont une émission dépendante de l'état (`lit=true`) :
-    // éviter la recherche de propriété (chaîne `lit`) pour tous les autres
-    // états, très majoritaires dans les lectures du mesher et de la lumière.
+    state_light_emission_for(block, state, base)
+}
+
+/// Émissions dépendant de l'état, port exact des `lightLevel(...)` de
+/// `Blocks.java` (1.20.1) qui ne figurent pas dans `blocks.json` :
+///
+/// · `litBlockEmission` : `furnace`/`smoker`/`blast_furnace` 13,
+///   `redstone_lamp` 15, `redstone_ore`/`deepslate_redstone_ore` 9,
+///   `redstone_torch`/`redstone_wall_torch` 7, `campfire` 15,
+///   `soul_campfire` 10, `*_candle_cake` 3 ;
+/// · `CandleBlock.LIGHT_EMISSION` : `lit ? 3 × candles : 0` (17 bougies) ;
+/// · `LightBlock.LIGHT_EMISSION` : `level` (0..15) ;
+/// · `GlowLichenBlock.emission(7)` : `hasAnyFace ? 7 : 0` ;
+/// · `CaveVines.emission(14)` : `berries ? 14 : 0` ;
+/// · `RespawnAnchorBlock.getScaledChargeLevel(state, 15)` :
+///   `floor(charges / 4 × 15)` (0, 3, 7, 11, 15) ;
+/// · `SeaPickleBlock` : `isDead (non waterlogged) ? 0 : 3 + 3 × pickles`.
+///
+/// Chemin chaud : appelé une seule fois par état à la construction de la table
+/// dense ; le repli hors registre reste correct pour les tests.
+#[inline]
+fn state_light_emission_for(block: u16, state: u16, base: u8) -> u8 {
     match block {
         BLOCK_FURNACE | BLOCK_SMOKER | BLOCK_BLAST_FURNACE => {
-            if property(state, "lit") == Some("true") {
+            return if property(state, "lit") == Some("true") {
                 base.max(13)
             } else {
                 base
-            }
+            };
         }
         BLOCK_REDSTONE_LAMP => {
-            if property(state, "lit") == Some("true") {
+            return if property(state, "lit") == Some("true") {
                 base.max(15)
             } else {
                 base
+            };
+        }
+        _ => {}
+    }
+    let name = crate::minecraft_data::block_name(block);
+    let lit_value = |value: u8| -> u8 {
+        if property(state, "lit") == Some("true") {
+            value
+        } else {
+            0
+        }
+    };
+    match name {
+        "redstone_ore" | "deepslate_redstone_ore" => lit_value(9),
+        "redstone_torch" | "redstone_wall_torch" => lit_value(7),
+        "campfire" => lit_value(15),
+        "soul_campfire" => lit_value(10),
+        "candle_cake" => lit_value(3),
+        "light" => property(state, "level")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(15)
+            .min(LIGHT_MAX),
+        "glow_lichen" => {
+            let any = ["down", "up", "north", "south", "east", "west"]
+                .iter()
+                .any(|face| property(state, face) == Some("true"));
+            if any {
+                7
+            } else {
+                0
             }
         }
+        "cave_vines" | "cave_vines_plant" => {
+            if property(state, "berries") == Some("true") {
+                14
+            } else {
+                0
+            }
+        }
+        "respawn_anchor" => {
+            let charges = property(state, "charges")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0)
+                .min(4);
+            ((charges * 15) / 4) as u8
+        }
+        "sea_pickle" => {
+            if property(state, "waterlogged") == Some("true") {
+                let pickles = property(state, "pickles")
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 4);
+                3 + 3 * pickles
+            } else {
+                0
+            }
+        }
+        _ if name == "candle" || name.ends_with("_candle") => {
+            if property(state, "lit") == Some("true") {
+                let candles = property(state, "candles")
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 4);
+                3 * candles
+            } else {
+                0
+            }
+        }
+        _ if name.ends_with("_candle_cake") => lit_value(3),
         _ => base,
     }
 }
@@ -2307,6 +2384,181 @@ mod tests {
         assert_eq!(block_light_filter(crate::world::chunk::BLOCK_WATER), 1);
         assert_eq!(block_light_filter(BLOCK_GLASS), 0);
         assert_eq!(block_light_filter(BLOCK_AIR), 0);
+    }
+
+    /// Émissions de lumière dépendant de l'état hors fourneau/lampe : port
+    /// exact des `lightLevel(...)` de `Blocks.java` 1.20.1 (bougies, bloc
+    /// `light`, lichen lumineux, lianes des cavernes, feux de camp, ancre de
+    /// réapparition, bernicles, torches/minerais de redstone, gâteaux-bougies).
+    #[test]
+    fn emission_par_etat_vanilla_1_20_1() {
+        data();
+        use crate::world::block::{block_of_state, default_state, state_with};
+        let id = |name: &str| crate::minecraft_data::id_by_name(name).expect(name);
+        let st = |name: &str, props: &[(&str, &str)]| -> u16 {
+            let state = state_with(id(name), props).unwrap_or_else(|| panic!("{name} {props:?}"));
+            assert_eq!(
+                crate::minecraft_data::block_name(block_of_state(state)),
+                name.to_string(),
+            );
+            state
+        };
+
+        // `litBlockEmission(...)`.
+        assert_eq!(state_light_emission(st("redstone_ore", &[("lit", "true")])), 9);
+        assert_eq!(state_light_emission(st("redstone_ore", &[("lit", "false")])), 0);
+        assert_eq!(
+            state_light_emission(st("deepslate_redstone_ore", &[("lit", "true")])),
+            9
+        );
+        assert_eq!(state_light_emission(st("redstone_torch", &[("lit", "true")])), 7);
+        assert_eq!(state_light_emission(st("redstone_torch", &[("lit", "false")])), 0);
+        assert_eq!(
+            state_light_emission(st("redstone_wall_torch", &[("lit", "false")])),
+            0
+        );
+        assert_eq!(state_light_emission(st("campfire", &[("lit", "true")])), 15);
+        assert_eq!(state_light_emission(st("campfire", &[("lit", "false")])), 0);
+        assert_eq!(state_light_emission(st("soul_campfire", &[("lit", "true")])), 10);
+        assert_eq!(state_light_emission(st("soul_campfire", &[("lit", "false")])), 0);
+        assert_eq!(state_light_emission(st("candle_cake", &[("lit", "true")])), 3);
+        assert_eq!(state_light_emission(st("candle_cake", &[("lit", "false")])), 0);
+        assert_eq!(state_light_emission(st("red_candle_cake", &[("lit", "true")])), 3);
+
+        // `CandleBlock.LIGHT_EMISSION = lit ? 3 × candles : 0` (17 bougies).
+        for name in ["candle", "white_candle", "light_blue_candle", "red_candle", "black_candle"] {
+            for n in 1..=4u8 {
+                let n_s = n.to_string();
+                let lit = st(name, &[("lit", "true"), ("candles", &n_s)]);
+                let unlit = st(name, &[("lit", "false"), ("candles", &n_s)]);
+                assert_eq!(state_light_emission(lit), 3 * n, "{name} lit {n}");
+                assert_eq!(state_light_emission(unlit), 0, "{name} éteint {n}");
+            }
+        }
+
+        // `LightBlock.LIGHT_EMISSION = level`.
+        for level in 0..=15u8 {
+            let l = level.to_string();
+            assert_eq!(
+                state_light_emission(st("light", &[("level", &l)])),
+                level,
+                "light level={level}"
+            );
+        }
+
+        // `GlowLichenBlock.emission(7)` : au moins une face.
+        assert_eq!(state_light_emission(st("glow_lichen", &[("north", "true")])), 7);
+        assert_eq!(state_light_emission(st("glow_lichen", &[("down", "true")])), 7);
+        let glaucome_no_faces = st(
+            "glow_lichen",
+            &[
+                ("down", "false"),
+                ("up", "false"),
+                ("north", "false"),
+                ("south", "false"),
+                ("east", "false"),
+                ("west", "false"),
+            ],
+        );
+        assert_eq!(state_light_emission(glaucome_no_faces), 0);
+
+        // `CaveVines.emission(14)` : baies présentes.
+        assert_eq!(state_light_emission(st("cave_vines", &[("berries", "true")])), 14);
+        assert_eq!(state_light_emission(st("cave_vines", &[("berries", "false")])), 0);
+        assert_eq!(
+            state_light_emission(st("cave_vines_plant", &[("berries", "true")])),
+            14
+        );
+        assert_eq!(
+            state_light_emission(st("cave_vines_plant", &[("berries", "false")])),
+            0
+        );
+
+        // `RespawnAnchorBlock.getScaledChargeLevel(state, 15)`.
+        for (charges, expected) in [(0u8, 0u8), (1, 3), (2, 7), (3, 11), (4, 15)] {
+            let c = charges.to_string();
+            assert_eq!(
+                state_light_emission(st("respawn_anchor", &[("charges", &c)])),
+                expected,
+                "respawn_anchor charges={charges}"
+            );
+        }
+
+        // `SeaPickleBlock` : immergé `3 + 3 × pickles`, mort (hors eau) 0.
+        for pickles in 1..=4u8 {
+            let p = pickles.to_string();
+            assert_eq!(
+                state_light_emission(st(
+                    "sea_pickle",
+                    &[("waterlogged", "true"), ("pickles", &p)]
+                )),
+                3 + 3 * pickles
+            );
+            assert_eq!(
+                state_light_emission(st(
+                    "sea_pickle",
+                    &[("waterlogged", "false"), ("pickles", &p)]
+                )),
+                0
+            );
+        }
+
+        // Blocs sans propriété de lumière variable : la valeur par bloc reste.
+        assert_eq!(
+            state_light_emission(default_state(id("torch"))),
+            block_light_emission(id("torch"))
+        );
+        assert_eq!(
+            state_light_emission(default_state(id("glowstone"))),
+            15
+        );
+    }
+
+    /// Propagation réelle des émissions par état : bougie allumée à 3, bloc
+    /// `light` level=5 à 5, changement d'état allumé/éteint incrémental.
+    #[test]
+    fn propagation_et_mise_a_jour_des_emissions_par_etat() {
+        data();
+        use crate::world::block::{default_state, state_with};
+        let candle = crate::minecraft_data::id_by_name("candle").unwrap();
+        let light = crate::minecraft_data::id_by_name("light").unwrap();
+        let campfire = crate::minecraft_data::id_by_name("campfire").unwrap();
+
+        let lit_candle = state_with(candle, &[("lit", "true"), ("candles", "1")]).unwrap();
+        let unlit_candle = state_with(candle, &[("lit", "false"), ("candles", "1")]).unwrap();
+        assert!(light_props_differ(lit_candle, unlit_candle));
+
+        let mut world = World::with_seed(11);
+        let arc = empty_chunk(&mut world, 0, 0);
+        world.set_state_world(4, 50, 8, lit_candle);
+        world.set_state_world(8, 50, 8, state_with(light, &[("level", "5")]).unwrap());
+        world.set_state_world(12, 50, 12, state_with(campfire, &[("lit", "false")]).unwrap());
+        world.flush_light();
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.block_light(4, 50, 8), 3, "bougie allumée");
+            assert_eq!(chunk.block_light(3, 50, 8), 2);
+            assert_eq!(chunk.block_light(1, 50, 8), 0);
+            assert_eq!(chunk.block_light(8, 50, 8), 5, "bloc light level=5");
+            assert_eq!(chunk.block_light(9, 50, 8), 4);
+            assert_eq!(chunk.block_light(12, 50, 12), 0, "feu de camp éteint");
+        }
+
+        // Éteindre la bougie par mise à jour incrémentale retire sa lumière
+        // (il ne reste à x=4 que la traîne du bloc `light` à 4 blocs : 5−4=1).
+        world.set_state_world(4, 50, 8, unlit_candle);
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.block_light(4, 50, 8), 1);
+            assert_eq!(chunk.block_light(3, 50, 8), 0);
+        }
+        // Le bloc `light` peut changer de niveau en place.
+        world.set_state_world(8, 50, 8, default_state(light));
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.block_light(8, 50, 8), 15);
+            assert_eq!(chunk.block_light(9, 50, 8), 14);
+        }
     }
 
     /// Pose/casse **incrémentale** d'une torche (sans recalcul complet) :
