@@ -29,6 +29,23 @@
   aller-retour complet de `entities_round_trip_villager_item_boat_boss` ;
   suite `world::fishing::` (24 tests) verte.
 
+### Inventaire créatif : onglet Search agrégé depuis les onglets (`getSearchTabDisplayItems`)
+- **`container/creative.rs`** : l'onglet Search n'expose plus tout le registre
+  (1254 items dont les 7 hors onglet) mais l'agrégat dédoublonné (item +
+  variante) des `getSearchTabDisplayItems()` de tous les autres onglets dans
+  l'ordre du registre (`CreativeModeTabs.java` l.1099-1111,
+  `ItemStackLinkedSet.createTypeAndTagSet`), soit 1292 piles : les variantes
+  de peinture et de `light` sont conservées dans la liste et dans les
+  résultats filtrés ; les items hors de tout onglet (`bundle`, œufs de boss,
+  `filled_map`, `knowledge_book`, `petrified_oak_slab`, `written_book`) ne
+  sont plus accessibles par Search, comme en Vanilla. L'en-tête des œufs
+  d'apparition est aligné sur la teinte déjà portée par `render/item_tint`.
+- **Tests** : `tab_counts_match_java_accept_lists`,
+  `every_item_is_reachable_and_without_tab_are_documented`,
+  `grid_pages_and_scroll`, `search_filters_by_name_and_display_name` mis à
+  jour (agrégat 1292, exclusions, variantes filtrées) ; suite
+  `container::creative` (16 tests) verte.
+
 ### Gameplay/UI : restes de recette jetés si l'inventaire est plein et chiffres dans l'éditeur de panneau
 - **`container/mod.rs`** : `Container::craft_overflow` / `take_craft_overflow` :
   lorsqu'un reste de recette (`Recipe.getRemainingItems`, ex. bol d'un ragoût

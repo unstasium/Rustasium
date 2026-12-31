@@ -33,20 +33,22 @@
 //       `light` (`LightBlock.setLightOnStack`, niveau 15→0, tag absent à 15)
 //       et les 4 variantes de peinture **hors** `PLACEABLE` (`earth`, `wind`,
 //       `water`, `fire`) triées par le même comparateur ;
-//   · **recherche** (EditBox `itemGroup.search`, 50 caractères) : filtre
-//     **global** sur le nom registry (`diamond`) et le nom affiché
-//     (`Diamond`) — quand la recherche est vide, le filtre est celui de
-//     l'onglet ;
+//   · **recherche** (EditBox `itemGroup.search`, 50 caractères) : l'onglet
+//     Search agrège les `getSearchTabDisplayItems()` de tous les autres
+//     onglets (`CreativeModeTabs.java` l.1099-1111, ordre du registre des
+//     onglets, dédoublonnage par item+tag comme
+//     `ItemStackLinkedSet.createTypeAndTagSet`) puis filtre sur le nom
+//     registry (`diamond`) et le nom affiché (`Diamond`) ; les items hors de
+//     tout onglet (`ITEMS_WITHOUT_TAB`) n'y figurent pas, comme Vanilla ;
 //   · clic sur un item → **pile complète sur le curseur** ; shift-clic → dans
 //     l'inventaire ; slot **Destroy Item** (poubelle) vidant le curseur.
 //
 // Écarts documentés :
-//   · **recherche** : Vanilla agrège les piles des autres onglets
-//     (`CreativeModeTab.getSearchTabDisplayItems`) ; ici **Search** expose tout
-//     le registre (comme historique) — les items qu'aucun onglet n'accepte en
-//     1.20.1 (`bundle`, œufs de boss `ender_dragon_spawn_egg`/
-//     `wither_spawn_egg`, `filled_map`, `knowledge_book`,
-//     `petrified_oak_slab`, `written_book`) y sont donc atteignables ;
+//   · **recherche** : les piles générées par NBT (livres enchantés à tous les
+//     niveaux `SEARCH_TAB_ONLY` l.1471, potions/fusées/stews déclinées) ne
+//     sont représentées que par leur item de base dans la table (même
+//     convention que les onglets) ; l'ensemble des items et leur ordre sont
+//     ceux de `getSearchTabDisplayItems` (items hors onglet exclus) ;
 //   · **variantes de piles** (peintures presets `EntityTag.variant`, niveaux
 //     de `light` `BlockStateTag.level`) : les entrées et leur ordre Java sont
 //     portés (`CreativeVariant`, `CreativeState::item_variant` /
@@ -54,9 +56,11 @@
 //     `ItemMeta` (`CreativeVariant::item_meta` : `painting_variant` /
 //     `block_state_level`), la pose d'une peinture utilise la variante
 //     demandée et celle d'un bloc de lumière recopie le niveau ;
-//   · **œufs d'apparition** : les teintes par mob (`SPAWN_EGG_COLORS`) ne sont
-//     pas composées par `render/item_atlas.rs` (texture `item/spawn_egg.png`
-//     utilisée telle quelle) ;
+//   · **œufs d'apparition** : les teintes par mob (`SPAWN_EGG_COLORS`) sont
+//     composées par `render/item_tint.rs` et `render/item_atlas.rs` (fond
+//     `spawn_egg.png` teinté index 0, taches `spawn_egg_overlay.png` index 1,
+//     comme `ItemColors` / `ItemModelGenerator`), la table du module restant
+//     la référence de parité vérifiée par les tests ;
 //   · **Saved Hotbars** : grille vide (les barres sauvegardées ne sont pas
 //     persistées par ce moteur).
 //
@@ -86,9 +90,10 @@ pub enum CreativeTab {
     FunctionalBlocks,
     RedstoneBlocks,
     /// Onglet **Search** Vanilla (background `item_search.png`, champ de
-    /// recherche) : tout le registre quand la recherche est vide, résultats
-    /// filtrés sinon. Conservé sous le nom historique `AllItems` pour ne pas
-    /// casser les appelants (`app/containers.rs`).
+    /// recherche) : agrégat des `getSearchTabDisplayItems()` des autres
+    /// onglets quand la recherche est vide, résultats filtrés sinon. Conservé
+    /// sous le nom historique `AllItems` pour ne pas casser les appelants
+    /// (`app/containers.rs`).
     AllItems,
     ToolsAndUtilities,
     Combat,
@@ -262,9 +267,10 @@ pub fn full_stack(item_id: u16, min_count: u8) -> ItemStack {
 // `light:15`). Les peintures presets sont triées comme `PAINTING_COMPARATOR`
 // (surface `width*height`, puis largeur, ordre du registre à égalité).
 //
-// Les items hors de tout onglet d'items (œufs boss, items techniques)
-// restent atteignables par **Search** ; la liste exacte est vérifiée par le
-// test `items_without_category_tab_are_documented`.
+// Les items hors de tout onglet d'items (œufs boss, items techniques) ne sont
+// pas dans **Search** (`getSearchTabDisplayItems` ne fait qu'agréger les
+// onglets, `CreativeModeTabs.java` l.1104-1107) ; la liste exacte est vérifiée
+// par le test `items_without_category_tab_are_documented`.
 const TAB_DATA: &str = r#"# Listes d'items par onglet, copiées de `CreativeModeTabs.java` (1.20.1) :
 # une ligne `[clé]` puis les noms registry `accept`és, dans l'ordre Java ;
 # `nom:variante` pour les piles générées (peintures presets, niveaux de light).
@@ -667,6 +673,10 @@ struct TabData {
     /// base (`painting`, `light`) peut apparaître plusieurs fois avec des
     /// variantes différentes (piles distinctes en Vanilla).
     lists: [Vec<TabEntry>; CREATIVE_TAB_COUNT],
+    /// Agrégat ordonné des `getSearchTabDisplayItems()` de tous les onglets
+    /// hors Search (`CreativeModeTabs.java` l.1099-1111), dédoublonné par
+    /// item+tag (`ItemStackLinkedSet.createTypeAndTagSet`).
+    search: Vec<TabEntry>,
     /// Nom registry → masque des onglets (`1 << index`).
     masks: HashMap<&'static str, u32>,
 }
@@ -698,7 +708,22 @@ fn tab_data() -> &'static TabData {
                 *masks.entry(entry.name).or_insert(0) |= 1 << index;
             }
         }
-        TabData { lists, masks }
+        let mut search: Vec<TabEntry> = Vec::new();
+        for tab in CreativeTab::ALL {
+            if tab.is_search() {
+                continue;
+            }
+            for &entry in &lists[tab.index()] {
+                if !search.contains(&entry) {
+                    search.push(entry);
+                }
+            }
+        }
+        TabData {
+            lists,
+            search,
+            masks,
+        }
     })
 }
 
@@ -707,17 +732,17 @@ fn tab_entries(tab: CreativeTab) -> &'static [TabEntry] {
     &tab_data().lists[tab.index()]
 }
 
-/// L'item appartient-il à l'onglet ? (`AllItems` accepte tout le registre,
-/// `Inventory` n'a pas de grille d'items.) Un item peut répondre `true` pour
-/// plusieurs onglets, comme en Vanilla (173 items dont `painting`, présent en
-/// Functional via ses variantes placeables et en OP via ses variantes hors
-/// `PLACEABLE`).
+/// L'item appartient-il à l'onglet ? (`AllItems` = agrégat des onglets,
+/// items hors onglet exclus ; `Inventory` n'a pas de grille d'items.) Un item
+/// peut répondre `true` pour plusieurs onglets, comme en Vanilla (173 items
+/// dont `painting`, présent en Functional via ses variantes placeables et en
+/// OP via ses variantes hors `PLACEABLE`).
 pub fn tab_matches(tab: CreativeTab, item_id: u16) -> bool {
     let Some(name) = crate::minecraft_data::item_registry_name(item_id) else {
         return false;
     };
     match tab {
-        CreativeTab::AllItems => true,
+        CreativeTab::AllItems => tab_data().search.iter().any(|e| e.name == name),
         CreativeTab::Inventory => false,
         _ => tab_data()
             .masks
@@ -933,14 +958,7 @@ impl CreativeState {
             self.variants.clear();
             if filter.is_empty() {
                 match self.tab {
-                    CreativeTab::AllItems => {
-                        for &id in crate::minecraft_data::all_item_ids() {
-                            if id != 0 {
-                                self.items.push(id); // air
-                                self.variants.push(None);
-                            }
-                        }
-                    }
+                    CreativeTab::AllItems => self.fill_entries(&tab_data().search, None),
                     // Vanilla : Saved Hotbars est une grille de barres
                     // sauvegardées (non persistées ici) et Survival Inventory
                     // affiche les slots joueur, jamais la grille d'items.
@@ -952,18 +970,7 @@ impl CreativeState {
                 // onglets de catégorie gardent leur liste `accept` complète.
                 match self.tab {
                     CreativeTab::AllItems => {
-                        for &id in crate::minecraft_data::all_item_ids() {
-                            if id == 0 {
-                                continue; // air
-                            }
-                            let name = crate::minecraft_data::item_registry_name(id).unwrap_or("");
-                            let display =
-                                crate::minecraft_data::item_display_name(id).to_lowercase();
-                            if name.contains(&filter) || display.contains(&filter) {
-                                self.items.push(id);
-                                self.variants.push(None);
-                            }
-                        }
+                        self.fill_entries(&tab_data().search, Some(&filter))
                     }
                     CreativeTab::Inventory | CreativeTab::Hotbar => {}
                     tab => self.fill_tab_entries(tab),
@@ -975,9 +982,24 @@ impl CreativeState {
     }
 
     fn fill_tab_entries(&mut self, tab: CreativeTab) {
-        for entry in tab_entries(tab) {
+        self.fill_entries(tab_entries(tab), None);
+    }
+
+    /// Ajoute les entrées résolues dans le registre d'items, avec leur
+    /// variante (`painting`, `light`) et un filtre optionnel de recherche sur
+    /// le nom registry ou le nom affiché (`CreativeModeInventoryScreen`).
+    fn fill_entries(&mut self, entries: &[TabEntry], filter: Option<&str>) {
+        for entry in entries {
             if let Some(id) = crate::minecraft_data::item_id_by_name(entry.name) {
                 if let Ok(id) = u16::try_from(id) {
+                    if let Some(filter) = filter {
+                        let name = crate::minecraft_data::item_registry_name(id).unwrap_or("");
+                        let display =
+                            crate::minecraft_data::item_display_name(id).to_lowercase();
+                        if !name.contains(filter) && !display.contains(filter) {
+                            continue;
+                        }
+                    }
                     self.items.push(id);
                     self.variants.push(entry.variant);
                 }
@@ -1224,14 +1246,18 @@ mod tests {
             state.set_tab(tab);
             assert_eq!(state.items().len(), count, "{tab:?}");
         }
-        // All Items = tout le registre sauf `air` (1255 entrées - air).
+        // Search = agrégat dédoublonné (item, variante) des autres onglets
+        // (`getSearchTabDisplayItems`) : 1247 items d'onglets + 30 variantes de
+        // peinture hors peinture nue + 15 niveaux de `light` supplémentaires.
         state.set_tab(CreativeTab::AllItems);
-        assert_eq!(state.items().len(), 1254);
+        let search = state.items().len();
+        assert_eq!(search, 1292);
+        assert_eq!(tab_data().search.len(), 1292);
     }
 
-    /// Chaque item (hors `air`) appartient à au moins un onglet : **All Items**
-    /// accepte tout ; et les items hors de tout onglet d'items sont exactement
-    /// la liste documentée (aucun item perdu, aucun item inventé).
+    /// Les items hors de tout onglet d'items sont exactement la liste
+    /// documentée (aucun item perdu, aucun item inventé) et **Search** ne les
+    /// propose pas (`getSearchTabDisplayItems` agrège seulement les onglets).
     #[test]
     fn every_item_is_reachable_and_without_tab_are_documented() {
         data();
@@ -1240,10 +1266,19 @@ mod tests {
             .copied()
             .filter(|&id| id != 0)
             .collect();
-        assert!(ids.iter().all(|&id| tab_matches(CreativeTab::AllItems, id)));
         let mut state = CreativeState::new();
         state.set_tab(CreativeTab::AllItems);
-        assert_eq!(state.items().len(), ids.len());
+        assert_eq!(state.items().len(), tab_data().search.len());
+        for &id in &ids {
+            let name = crate::minecraft_data::item_registry_name(id).unwrap_or("");
+            let expected = !ITEMS_WITHOUT_TAB.contains(&name);
+            assert_eq!(
+                tab_matches(CreativeTab::AllItems, id),
+                expected,
+                "Search pour `{name}`"
+            );
+            assert_eq!(state.items().contains(&id), expected, "Search pour `{name}`");
+        }
 
         // Hors de tout onglet d'items : liste exacte (testée triée).
         let mut without: Vec<&str> = ids
@@ -1670,10 +1705,19 @@ mod tests {
         assert!(state.search_backspace());
         assert_eq!(state.search, "diam");
         // Une recherche non vide bascule sur l'onglet Search ; une fois vide,
-        // Search affiche tout le registre (Vanilla `refreshSearchResults`).
+        // Search affiche l'agrégat des onglets (Vanilla `refreshSearchResults`).
         assert_eq!(state.tab, CreativeTab::AllItems);
         state.set_search(String::new());
-        assert_eq!(state.items().len(), 1254);
+        assert_eq!(state.items().len(), 1292);
+        // Les items hors de tout onglet n'apparaissent pas non plus filtrés.
+        state.set_search("bundle".to_string());
+        assert!(state.items().is_empty());
+        state.set_search("diamond".to_string());
+        // Les variantes de peinture sont conservées dans les résultats filtrés.
+        state.set_search("painting".to_string());
+        assert!(state.items().len() >= 31);
+        assert!(state.variants.iter().any(|v| matches!(v, Some(CreativeVariant::Painting("kebab")))));
+        state.set_search(String::new());
         // Retour à une catégorie : sa liste complète, sans filtre résiduel.
         state.set_tab(CreativeTab::BuildingBlocks);
         assert_eq!(state.items().len(), base);
@@ -1713,15 +1757,15 @@ mod tests {
         let mut state = CreativeState::new();
         state.set_tab(CreativeTab::AllItems);
         let count = state.items().len();
-        assert_eq!(count, 1254);
+        assert_eq!(count, 1292);
         let rows = state.row_count();
         assert_eq!(rows, count.div_ceil(9));
         let max = state.max_scroll();
         assert_eq!(max, rows - GRID_ROWS);
-        // Première page : les 45 premiers items (air exclu).
+        // Première page : premier `accept` de Building Blocks (`oak_log`).
         assert_eq!(
             state.slot_item(0),
-            Some(crate::minecraft_data::all_item_ids()[1])
+            Some(crate::minecraft_data::item_id_by_name("oak_log").unwrap() as u16)
         );
         state.scroll_by(1);
         assert_eq!(state.scroll_row, 1);
@@ -1730,8 +1774,8 @@ mod tests {
         state.scroll_by(10_000);
         assert_eq!(state.scroll_row, max, "borné en bas");
         // Dernière page : la première case correspond à l'item `max * 9`.
-        let ids = crate::minecraft_data::all_item_ids();
-        assert_eq!(state.slot_item(0), Some(ids[1 + max * 9]));
+        let expected = state.items()[max * 9];
+        assert_eq!(state.slot_item(0), Some(expected));
         // Fraction de la barre.
         state.scroll_to_fraction(0.0);
         assert_eq!(state.scroll_row, 0);
