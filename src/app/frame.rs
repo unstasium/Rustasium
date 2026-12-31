@@ -2514,6 +2514,11 @@ impl App {
                 }
                 // Dégâts/recul des explosions (TNT, lit) puis butin des blocs
                 // détruits — appliqués hors du verrou du monde.
+                let mut destroyed_bundle_drops: Vec<(
+                    crate::inventory::ItemStack,
+                    Option<crate::minecraft_data::ItemMeta>,
+                    cgmath::Vector3<f32>,
+                )> = Vec::new();
                 for dmg in
                     crate::world::block_entity::explosion::take_pending_entity_damage()
                 {
@@ -2598,6 +2603,14 @@ impl App {
                         crate::world::block_entity::explosion::DamageTarget::Item(i) => {
                             if let Some(it) = self.items.get_mut(i) {
                                 if it.hurt_by_explosion(dmg.damage) && it.health <= 0 {
+                                    for (stack, meta) in
+                                        crate::container::bundle::destroyed_drops(
+                                            it.item_id,
+                                            it.meta.as_ref(),
+                                        )
+                                    {
+                                        destroyed_bundle_drops.push((stack, meta, it.position));
+                                    }
                                     it.count = 0;
                                 }
                                 it.velocity += kb;
@@ -2608,6 +2621,9 @@ impl App {
                 // Les piles détruites par une explosion (`ItemEntity.hurt` →
                 // `discard`) sont retirées après application des index publiés.
                 self.items.retain(|it| it.count > 0);
+                for (stack, meta, position) in destroyed_bundle_drops {
+                    self.spawn_item_stack_at(stack, meta, position);
+                }
                 let tile_drops = self.game_rules.get("doTileDrops") != 0;
                 for drop in
                     crate::world::block_entity::explosion::take_explosion_drops()

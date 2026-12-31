@@ -24,6 +24,7 @@
 pub mod anvil;
 pub mod beacon;
 pub mod brewing;
+pub mod bundle;
 pub mod cartography;
 pub mod creative;
 pub mod decorated_pot;
@@ -768,6 +769,9 @@ pub struct Container {
     pub cursor: ItemStack,
     /// Métadonnées de l'item tenu par le curseur.
     pub cursor_meta: Option<ItemMeta>,
+    /// Son `BundleItem` à jouer par l'app après un clic (`item.bundle.insert`,
+    /// `item.bundle.remove_one`) : le module conteneur n'a pas accès à l'audio.
+    pub pending_bundle_sound: Option<&'static str>,
     /// Résultat de craft courant (id de bloc, quantité) — `None` si aucun.
     pub result: Option<ItemStack>,
     /// Métadonnées du résultat de craft (décoration de bouclier : `Patterns`
@@ -934,6 +938,7 @@ impl Container {
             grid_meta: std::array::from_fn(|_| None),
             cursor: ItemStack::EMPTY,
             cursor_meta: None,
+            pending_bundle_sound: None,
             result: None,
             result_meta: None,
             craft_remaining: Vec::new(),
@@ -2156,6 +2161,11 @@ impl Container {
         if self.cursed_armor_locked(slot, inv) {
             return;
         }
+        // `AbstractContainerMenu.tryItemClickBehaviourOverride` : clic droit
+        // (`SECONDARY`) avec un sac sur le curseur ou dans le slot.
+        if self.try_bundle_override(slot, right, inv) {
+            return;
+        }
         let track_meta = Self::slot_has_meta_state(slot);
         let before_slot = if track_meta {
             self.slot_stack(slot, inv)
@@ -2340,6 +2350,112 @@ impl Container {
                 before_cursor_meta,
             );
         }
+    }
+
+    /// `AbstractContainerMenu.tryItemClickBehaviourOverride` : clic droit
+    /// (`ClickAction.SECONDARY`) avec un `bundle` tenu par le curseur
+    /// (`overrideStackedOnOther`) ou dans le slot cliqué
+    /// (`overrideOtherStackedOnMe`). Retourne `true` si le clic a été traité.
+    fn try_bundle_override(
+        &mut self,
+        slot: SlotRef,
+        right: bool,
+        inv: &mut Inventory,
+    ) -> bool {
+        use crate::container::bundle;
+        if !right || !Self::slot_has_meta_state(slot) {
+            return false;
+        }
+        let slot_stack = self.slot_stack(slot, inv);
+        let cursor = self.cursor;
+        let carried_bundle = bundle::is_bundle_stack(cursor);
+        let slot_bundle = bundle::is_bundle_stack(slot_stack);
+        if !carried_bundle && !slot_bundle {
+            return false;
+        }
+        self.pending_bundle_sound = None;
+        if carried_bundle {
+            let mut bundle_meta = self.cursor_meta.clone().unwrap_or_default();
+            let slot_meta = self.slot_meta(slot, inv);
+            if slot_stack.is_empty() {
+                // `removeOne(bundle)` puis `slot.safeInsert(removed)`.
+                if let Some((removed, removed_meta)) = bundle::remove_one(&mut bundle_meta) {
+                    self.cursor_meta = (!bundle_meta.is_empty()).then_some(bundle_meta);
+                    self.set_slot_stack(slot, removed, inv);
+                    self.set_slot_meta(slot, removed_meta, inv);
+                    self.pending_bundle_sound = Some("item.bundle.remove_one");
+                }
+                return true;
+            }
+            if bundle::can_fit_inside_container(slot_stack) {
+                let weight = bundle::stack_weight(slot_stack, slot_meta.as_ref());
+                let capacity =
+                    bundle::BUNDLE_MAX_WEIGHT - bundle::content_weight(&bundle_meta);
+                let max_take = if weight > 0 {
+                    (capacity / weight).clamp(0, u8::MAX as i32) as u8
+                } else {
+                    0
+                };
+                let take = slot_stack.count.min(max_take);
+                if take > 0 {
+                    let source = ItemStack {
+                        count: take,
+                        ..slot_stack
+                    };
+                    let added = bundle::add(&mut bundle_meta, source, slot_meta.as_ref());
+                    if added > 0 {
+                        let rest = slot_stack.count - added;
+                        if rest == 0 {
+                            self.set_slot_stack(slot, ItemStack::EMPTY, inv);
+                            self.set_slot_meta(slot, None, inv);
+                        } else {
+                            self.set_slot_stack(
+                                slot,
+                                ItemStack {
+                                    count: rest,
+                                    ..slot_stack
+                                },
+                                inv,
+                            );
+                        }
+                        self.cursor_meta = Some(bundle_meta);
+                        self.pending_bundle_sound = Some("item.bundle.insert");
+                    }
+                }
+            }
+            // `overrideStackedOnOther` rend toujours `true` pour SECONDARY.
+            return true;
+        }
+        // Le slot porte le sac : `overrideOtherStackedOnMe`.
+        let mut bundle_meta = self.slot_meta(slot, inv).unwrap_or_default();
+        let cursor_meta = self.cursor_meta.clone();
+        if cursor.is_empty() {
+            if let Some((removed, removed_meta)) = bundle::remove_one(&mut bundle_meta) {
+                self.set_slot_meta(
+                    slot,
+                    (!bundle_meta.is_empty()).then_some(bundle_meta),
+                    inv,
+                );
+                self.cursor = removed;
+                self.cursor_meta = removed_meta;
+                self.pending_bundle_sound = Some("item.bundle.remove_one");
+            }
+            return true;
+        }
+        if bundle::can_fit_inside_container(cursor) {
+            let added = bundle::add(&mut bundle_meta, cursor, cursor_meta.as_ref());
+            if added > 0 {
+                if added >= cursor.count {
+                    self.cursor = ItemStack::EMPTY;
+                    self.cursor_meta = None;
+                } else {
+                    self.cursor.count -= added;
+                }
+                self.set_slot_meta(slot, Some(bundle_meta), inv);
+                self.pending_bundle_sound = Some("item.bundle.insert");
+            }
+        }
+        true
     }
 
     /// Ramasse le résultat de craft (équivalent `ResultSlot.onTake`).
@@ -6124,5 +6240,51 @@ mod tests {
         );
         crate::container::set_limited_crafting(false);
         recipe_book::reset_session();
+    }
+
+    #[test]
+    fn clic_droit_sac_range_et_ressort() {
+        if !crate::minecraft_data::init() {
+            return;
+        }
+        let bundle_id = crate::minecraft_data::item_id_u16("bundle").expect("bundle");
+        let stone = crate::minecraft_data::id_by_name("stone").expect("stone");
+        let mut inv = Inventory::default();
+        let mut c = Container::new(ContainerKind::PlayerInventory);
+        inv.slots[9] = ItemStack::new(stone, 10);
+        c.cursor = ItemStack::new_item(bundle_id, 1);
+        // Curseur = sac, slot = pierre : clic droit → les 10 pierres entrent
+        // dans le sac (poids 10), le slot se vide, son `insert` est mis en file.
+        c.click(SlotRef::Player(9), true, &mut inv);
+        assert!(inv.slots[9].is_empty());
+        assert_eq!(c.pending_bundle_sound, Some("item.bundle.insert"));
+        assert_eq!(c.cursor.count, 1);
+        let meta = c.cursor_meta.as_ref().expect("contenu du sac");
+        assert_eq!(meta.bundle_items.len(), 1);
+        assert_eq!(meta.bundle_items[0].id, "minecraft:stone");
+        assert_eq!(meta.bundle_items[0].count, 10);
+        // Clic droit sur un slot vide : `removeOne` ressort la pile entière.
+        c.click(SlotRef::Player(9), true, &mut inv);
+        assert_eq!(inv.slots[9].id, stone);
+        assert_eq!(inv.slots[9].count, 10);
+        assert!(c.cursor_meta.is_none(), "sac vide sans autre NBT");
+        assert_eq!(c.pending_bundle_sound, Some("item.bundle.remove_one"));
+        // Sac dans le slot, terre sur le curseur : le curseur est rangé.
+        inv.slots[10] = ItemStack::new_item(bundle_id, 1);
+        let dirt = crate::minecraft_data::id_by_name("dirt").expect("dirt");
+        c.cursor = ItemStack::new(dirt, 3);
+        c.click(SlotRef::Player(10), true, &mut inv);
+        assert!(c.cursor.is_empty());
+        let slot_meta = c.slot_meta(SlotRef::Player(10), &inv).expect("sac du slot");
+        assert_eq!(slot_meta.bundle_items[0].id, "minecraft:dirt");
+        assert_eq!(slot_meta.bundle_items[0].count, 3);
+        // Clic gauche : pas d'interception `BundleItem` (le clic normal prend).
+        inv.slots[10] = ItemStack::new_item(bundle_id, 1);
+        inv.set_meta(10, None);
+        c.cursor = ItemStack::EMPTY;
+        c.click(SlotRef::Player(10), false, &mut inv);
+        assert!(c.cursor_meta.is_none());
+        assert_eq!(c.cursor.id, bundle_id);
+        assert!(inv.slots[10].is_empty());
     }
 }

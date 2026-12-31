@@ -1074,6 +1074,15 @@ pub fn item_icon_for_state_ctx(
                 tex("bow_pulling_0")
             }
         }
+        // `models/item/bundle.json` : overrides `filled` (`fullness > 0`) →
+        // `item/bundle_filled` (`BundleItem.getFullnessDisplay`).
+        "bundle" => {
+            if meta.is_some_and(|m| m.bundle_content_weight() > 0) {
+                tex("bundle_filled")
+            } else {
+                crate::minecraft_data::item_icon(item_id)
+            }
+        }
         // `ItemProperties` : horloge (`time`), boussole / boussole de
         // récupération (`angle`) — texture dynamique selon le contexte monde.
         "clock" | "compass" | "recovery_compass" => {
@@ -1138,7 +1147,7 @@ pub fn item_icon_candidates_tinted_meta(
     let name = crate::minecraft_data::item_name_by_id(item_id as u32).unwrap_or("");
     let stateful = matches!(
         name,
-        "crossbow" | "bow" | "clock" | "compass" | "recovery_compass"
+        "crossbow" | "bow" | "bundle" | "clock" | "compass" | "recovery_compass"
     );
     let first = if stateful {
         Some(item_icon_for_state(item_id, meta, false, 0, 0, 25))

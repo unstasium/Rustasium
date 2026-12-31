@@ -2674,6 +2674,13 @@ impl App {
             crate::inventory::ItemStack,
             Option<crate::minecraft_data::ItemMeta>,
         )> = Vec::new();
+        // Sacs détruits dans le tick (feu/lave/cactus) : `BundleItem.onDestroyed`
+        // relâche les piles internes après la boucle (matérialisées plus bas).
+        let mut destroyed_bundles: Vec<(
+            crate::inventory::ItemStack,
+            Option<crate::minecraft_data::ItemMeta>,
+            Vector3<f32>,
+        )> = Vec::new();
 
         if let Ok(world) = self.world.lock() {
             let mut kept: Vec<ItemEntity> = Vec::with_capacity(items.len());
@@ -2685,7 +2692,16 @@ impl App {
                 if world.get_chunk(cx, cz).is_some() {
                     it.tick(&world);
                 }
-                if it.expired() || it.count == 0 {
+                if it.count == 0 {
+                    for (stack, meta) in crate::container::bundle::destroyed_drops(
+                        it.item_id,
+                        it.meta.as_ref(),
+                    ) {
+                        destroyed_bundles.push((stack, meta, it.position));
+                    }
+                    continue;
+                }
+                if it.expired() {
                     continue;
                 }
                 kept.push(it);
@@ -2737,6 +2753,9 @@ impl App {
 
         self.inventory = inv;
         self.items = items;
+        for (stack, meta, position) in destroyed_bundles {
+            self.spawn_item_stack_at(stack, meta, position);
+        }
 
         // Statistiques : `minecraft:picked_up` global + par item (`items.json`,
         // blocs et items purs — l'entité porte les deux identités). C'est aussi
@@ -9208,6 +9227,39 @@ impl App {
             && matches!(held_name, "carrot_on_a_stick" | "warped_fungus_on_a_stick")
         {
             return self.use_food_on_a_stick(held_name);
+        }
+        // Sac (`BundleItem.use`) : vide le contenu au sol s'il est non vide,
+        // joue `item.bundle.drop_contents` et accorde `Stats.ITEM_USED` ;
+        // un sac vide renvoie `fail` (consomme le clic).
+        if stack.item && held_name == "bundle" {
+            let slot = self.inventory.selected_slot();
+            let mut meta = self.inventory.meta(slot).cloned().unwrap_or_default();
+            let dropped = crate::container::bundle::drop_contents(&mut meta);
+            if dropped.is_empty() {
+                return false;
+            }
+            if meta.is_empty() {
+                self.inventory.set_meta(slot, None);
+            } else {
+                self.inventory.set_meta(slot, Some(meta));
+            }
+            for (dropped_stack, dropped_meta) in dropped {
+                self.drop_stack_with_meta(dropped_stack, dropped_meta);
+            }
+            if let Some(p) = self.player {
+                let pitch = 0.8 + crate::entity::rand01(&mut self.rng) * 0.4;
+                if let Some(a) = &mut self.audio {
+                    a.play_named(
+                        "item.bundle.drop_contents",
+                        crate::audio::SoundCategory::Player,
+                        [p.position.x, p.position.y, p.position.z],
+                        0.8,
+                        pitch,
+                    );
+                }
+            }
+            self.award_stat_item_used(stack);
+            return true;
         }
         // Bouteille de verre (`BottleItem.use`) : source d'eau à portée →
         // potion d'eau.
@@ -35718,6 +35770,40 @@ mod tests {
             "état modifié sauvegardé avec has_book"
         );
         crate::world::block_entity::clear_registry();
+    }
+
+    /// `BundleItem.use` câblé : un sac plein vide ses piles au sol (avec leur
+    /// NBT) et efface son `Items` ; un sac vide ne consomme rien (`fail`).
+    #[test]
+    fn use_sac_vide_contenu_au_sol() {
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 100.0, 0.5)));
+        let bundle_id = hold_clean(&mut app, "bundle", 1);
+        let slot = app.inventory.selected_slot();
+        let stone = crate::minecraft_data::id_by_name("stone").expect("stone");
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        assert_eq!(
+            crate::container::bundle::add(
+                &mut meta,
+                ItemStack::new(stone, 12),
+                None,
+            ),
+            12
+        );
+        app.inventory.set_meta(slot, Some(meta));
+        let before = app.items.len();
+        assert!(app.try_use_item(), "sac plein utilisé");
+        assert_eq!(app.items.len(), before + 1, "une pile relâchée");
+        let dropped = app.items.last().expect("item jeté");
+        assert_eq!(dropped.block_id, stone);
+        assert_eq!(dropped.count, 12);
+        assert!(app.inventory.meta(slot).is_none(), "Items effacé");
+        assert_eq!(app.inventory.selected_stack().id, bundle_id);
+        // Sac vide : `InteractionResultHolder.fail`.
+        assert!(!app.try_use_item(), "sac vide → fail");
+        assert_eq!(app.items.len(), before + 1);
     }
 
 }

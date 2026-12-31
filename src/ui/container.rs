@@ -2798,11 +2798,10 @@ pub fn draw_stack_meta(
     if stack.count > 1 {
         draw_stack_count(gui, scale, rect, stack.count);
     }
-    // Barre de durabilité (`Gui.renderItemDecorations` : fond 13×2 à (2,13),
-    // remplissage `getBarWidth` × 1 px coloré `getBarColor`).
-    if stack.is_damaged() {
-        crate::ui::hud::draw_durability_bar(gui, scale, rect, stack);
-    }
+    // Barre d'item (`Gui.renderItemDecorations` : fond 13×2 à (2,13),
+    // remplissage `getBarWidth` × 1 px coloré `getBarColor`) : durabilité ou
+    // remplissage d'un sac.
+    crate::ui::hud::draw_item_bar(gui, scale, rect, stack, meta);
 }
 
 /// (texture d'atlas, teinte) de l'icône d'une pile — première candidate de la

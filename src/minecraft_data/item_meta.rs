@@ -756,6 +756,13 @@ pub struct ItemMeta {
     /// `LecternBlock.getStateForPlacement` (has_book) et
     /// `BlockItem.updateCustomBlockEntityTag` → `LecternBlockEntity.load`.
     pub block_entity_book: Option<BlockEntityItem>,
+    /// `BundleItem.TAG_ITEMS` (`Items` **à la racine** du tag d'un sac) :
+    /// piles rangées dans un `bundle`, dans l'ordre de la liste Vanilla
+    /// (l'insertion place la pile en tête, `add(0, …)`). Chaque entrée réutilise
+    /// [`BlockEntityItem`] (le champ `slot` vaut 0 et n'est pas écrit : un sac
+    /// n'a pas de `Slot`). `ItemMeta::write_to_nbt` / `from_nbt` sérialisent et
+    /// relisent cette liste, y compris les métadonnées imbriquées.
+    pub bundle_items: Vec<BlockEntityItem>,
     /// `SkullOwner` d'une tête de joueur, en NBT hexadécimal (compound
     /// `GameProfile` à la racine de l'item, lu par
     /// `PlayerHeadBlock.setPlacedBy`). `None` = pas de profil.
@@ -857,6 +864,7 @@ impl ItemMeta {
             && self.block_entity_items.is_empty()
             && self.block_entity_record.is_none()
             && self.block_entity_book.is_none()
+            && self.bundle_items.is_empty()
             && self.skull_owner_nbt.is_none()
             && self.note_block_sound.is_none()
             && self.sherds.is_none()
@@ -1173,18 +1181,38 @@ impl ItemMeta {
     pub fn write_to_nbt(&self, tag: &mut Tag) {
         let stored = tag.get("StoredEnchantments").is_some()
             && tag.get("Enchantments").is_none();
-        self.write_to_nbt_inner(tag, stored);
+        self.write_to_nbt_inner(tag, stored, false);
     }
 
     /// Écrit les champs connus dans `tag` en imposant la clé d'enchantement
     /// (`StoredEnchantments` pour un livre enchanté, `Enchantments` sinon),
     /// comme `ItemStack.save` via `EnchantedBookItem`.
     pub fn write_to_nbt_for_item(&self, tag: &mut Tag, item_name: &str) {
-        let stored = normalize(item_name) == "enchanted_book";
-        self.write_to_nbt_inner(tag, stored);
+        let short = normalize(item_name);
+        let stored = short == "enchanted_book";
+        self.write_to_nbt_inner(tag, stored, short == "bundle");
     }
 
-    fn write_to_nbt_inner(&self, tag: &mut Tag, stored: bool) {
+    /// `BundleItem.getWeight`/`getContentWeight` : poids total des piles
+    /// rangées dans le sac (64 = sac plein). Sert aussi au remplissage de la
+    /// barre d'icône et de l'infobulle.
+    pub fn bundle_content_weight(&self) -> i32 {
+        crate::container::bundle::content_weight(self)
+    }
+
+    /// Une ruche/nid porte-t-elle au moins une abeille dans `Bees` ?
+    /// (`BundleItem.getWeight` : une ruche habitée pèse 64.)
+    pub fn beehive_has_bees(&self) -> bool {
+        self.beehive_bees_nbt
+            .as_deref()
+            .and_then(hex_to_tag)
+            .is_some_and(|tag| match tag {
+                Tag::List { items, .. } => !items.is_empty(),
+                _ => false,
+            })
+    }
+
+    fn write_to_nbt_inner(&self, tag: &mut Tag, stored: bool, is_bundle: bool) {
         if !matches!(tag, Tag::Compound(_)) {
             *tag = Tag::Compound(Vec::new());
         }
@@ -1919,6 +1947,62 @@ impl ItemMeta {
             tag.set("BlockStateTag", state);
         }
 
+        // `BundleItem` : `Items` (ListTag de compounds `{id, Count, [tag]}`)
+        // à la **racine** du tag, sans `Slot`. L'ordre est celui de la liste
+        // Vanilla (le dernier ajout en tête). `removeTagKey("Items")` quand le
+        // sac est vide ; on ne touche jamais une liste `Items` à `Slot` d'un
+        // autre item.
+        let existing_top_items = matches!(tag.get("Items"), Some(Tag::List { .. }));
+        let stale_bundle_items = existing_top_items
+            && match tag.get("Items") {
+                Some(Tag::List { items, .. }) => items.iter().all(|item| {
+                    item.as_compound()
+                        .is_some_and(|c| c.iter().all(|(k, _)| k != "Slot"))
+                }),
+                _ => false,
+            };
+        if self.bundle_items.is_empty() {
+            if is_bundle || stale_bundle_items {
+                tag.remove("Items");
+            }
+        } else {
+            let items = self
+                .bundle_items
+                .iter()
+                .map(|item| {
+                    let mut c = Tag::Compound(Vec::new());
+                    c.set("id", Tag::String(item.id.clone()));
+                    c.set("Count", Tag::Byte(item.count.min(127) as i8));
+                    if item.damage != 0 {
+                        c.set("Damage", Tag::Int(item.damage));
+                    }
+                    let mut nested = item
+                        .raw_tag
+                        .as_deref()
+                        .and_then(hex_to_tag)
+                        .unwrap_or(Tag::Compound(Vec::new()));
+                    if !matches!(&nested, Tag::Compound(_)) {
+                        nested = Tag::Compound(Vec::new());
+                    }
+                    if let Some(meta) = &item.meta {
+                        let short = item.id.strip_prefix("minecraft:").unwrap_or(&item.id);
+                        meta.write_to_nbt_for_item(&mut nested, short);
+                    }
+                    if matches!(&nested, Tag::Compound(v) if !v.is_empty()) {
+                        c.set("tag", nested);
+                    }
+                    c
+                })
+                .collect();
+            tag.set(
+                "Items",
+                Tag::List {
+                    elem_type: 10, // compound
+                    items,
+                },
+            );
+        }
+
         // `DebugStickItem` : `DebugProperty` (compound bloc → propriété).
         if self.debug_properties.is_empty() {
             tag.remove("DebugProperty");
@@ -1954,6 +2038,56 @@ impl ItemMeta {
         let mut meta = Self::default();
         if tag.as_compound().is_none() {
             return meta;
+        }
+
+        // `BundleItem.TAG_ITEMS` : `Items` à la racine du tag (liste de
+        // `{id, Count, [tag]}` sans `Slot`). Une entrée illisible ou sans `id`
+        // est ignorée ; l'ordre de la liste est conservé tel quel.
+        if let Some(Tag::List { items, .. }) = tag.get("Items") {
+            for item in items {
+                let Some(c) = item.as_compound() else {
+                    continue;
+                };
+                let Some(id) = c
+                    .iter()
+                    .find(|(k, _)| k == "id")
+                    .and_then(|(_, v)| v.as_str())
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                let count = c
+                    .iter()
+                    .find(|(k, _)| k == "Count")
+                    .and_then(|(_, v)| tag_i32(v))
+                    .unwrap_or(1)
+                    .clamp(0, 127) as u8;
+                if count == 0 {
+                    continue;
+                }
+                let damage = c
+                    .iter()
+                    .find(|(k, _)| k == "Damage")
+                    .and_then(|(_, v)| tag_i32(v))
+                    .unwrap_or(0);
+                let nested = c.iter().find(|(k, _)| k == "tag").map(|(_, v)| v);
+                let nested_meta = nested
+                    .map(|nested| ItemMeta::from_nbt(nested))
+                    .filter(|m| !m.is_empty());
+                let raw_tag = nested.map(tag_to_hex);
+                meta.bundle_items.push(BlockEntityItem {
+                    slot: 0,
+                    id: id.to_string(),
+                    count,
+                    damage: if damage != 0 {
+                        damage
+                    } else {
+                        nested_meta.as_ref().map_or(0, |m| m.damage)
+                    },
+                    meta: nested_meta.map(Box::new),
+                    raw_tag,
+                });
+            }
         }
 
         // `Enchantments` (items) et `StoredEnchantments` (livres enchantés)

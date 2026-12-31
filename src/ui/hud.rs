@@ -706,11 +706,9 @@ pub fn draw_hud(
         if stack.count > 1 {
             draw_stack_count(gui, scale, icon_rect, stack.count);
         }
-        // Barre de durabilité (`Gui.renderItemDecorations`) pour les outils et
-        // armures endommagés.
-        if stack.is_damaged() {
-            draw_durability_bar(gui, scale, icon_rect, stack);
-        }
+        // Barre d'item (`Gui.renderItemDecorations`) : durabilité des outils et
+        // armures endommagés, remplissage d'un sac (`BundleItem.isBarVisible`).
+        draw_item_bar(gui, scale, icon_rect, stack, inv.meta(i));
     }
 
     // Indicateur d'attaque de la hotbar (`Gui.renderHotbar`, après les slots
@@ -1558,6 +1556,36 @@ pub fn draw_durability_bar(gui: &mut GuiRenderer, scale: f32, rect: [f32; 4], st
     let width = stack.bar_width().clamp(0, 13) as f32;
     if width > 0.0 {
         gui.draw_rect([x, y, width * scale, 1.0 * scale], stack.bar_color());
+    }
+}
+
+/// Barre d'état d'une pile : durabilité (`Item.isBarVisible` endommagé) ou
+/// remplissage d'un sac (`BundleItem.isBarVisible` / `getBarWidth` /
+/// `getBarColor`), au même emplacement `(2, 13)`.
+pub fn draw_item_bar(
+    gui: &mut GuiRenderer,
+    scale: f32,
+    rect: [f32; 4],
+    stack: ItemStack,
+    meta: Option<&crate::minecraft_data::ItemMeta>,
+) {
+    if stack.is_damaged() {
+        draw_durability_bar(gui, scale, rect, stack);
+        return;
+    }
+    if crate::container::bundle::is_bundle_stack(stack)
+        && crate::container::bundle::bar_visible(meta)
+    {
+        let x = rect[0] + 2.0 * scale;
+        let y = rect[1] + 13.0 * scale;
+        gui.draw_rect([x, y, 13.0 * scale, 2.0 * scale], [0.0, 0.0, 0.0, 1.0]);
+        let width = crate::container::bundle::bar_width(meta).clamp(0, 13) as f32;
+        if width > 0.0 {
+            gui.draw_rect(
+                [x, y, width * scale, 1.0 * scale],
+                crate::container::bundle::bar_color(),
+            );
+        }
     }
 }
 

@@ -365,6 +365,19 @@ pub fn item_lines_with(
         ));
     }
 
+    // `BundleItem.appendHoverText` : ligne grise `item.minecraft.bundle.fullness`
+    // (`poids/64`), toujours présente pour un sac (même vide).
+    if stack.item
+        && crate::minecraft_data::item_name_by_id(stack.id as u32) == Some("bundle")
+    {
+        let weight = meta.map_or(0, |m| m.bundle_content_weight());
+        let fmt = crate::ui::lang_or("item.minecraft.bundle.fullness", "%s/%s");
+        let text = fmt
+            .replacen("%s", &weight.to_string(), 1)
+            .replacen("%s", "64", 1);
+        lines.push(TooltipLine::new(text, color::GRAY));
+    }
+
     let Some(meta) = meta else {
         // Pile sans métadonnées : seuls les champs portés par `ItemStack`
         // peuvent apparaître (dégâts importés du monde par exemple). Vanilla

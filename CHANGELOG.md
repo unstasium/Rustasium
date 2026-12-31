@@ -1,5 +1,53 @@
 ## [Unreleased]
 
+### Gameplay : sac (`BundleItem`) — contenu, clics, icône, barre et destruction
+- **`container/bundle.rs`** (nouveau) : portage fidèle de `BundleItem`
+  (1.20.1) : poids Vanilla (`64 / maxStackSize`, sac emboîté `4 + contenu`,
+  ruche/nid habité 64), capacité 64, `add` avec fusion `isSameItemSameTags`
+  et remontée en tête, `removeOne` (pile de tête entière), `dropContents`
+  dans l'ordre de `Items`, refus des boîtes de shulker
+  (`Item.canFitInsideContainerItems`), `getFullnessDisplay`, barre
+  (`1 + 12 × poids / 64` plafonnée à 13, couleur `Mth.color(0.4,0.4,1)`),
+  et `destroyed_drops` (`onDestroyed` au feu/lave/cactus/explosion).
+  Le contenu vit dans `ItemMeta::bundle_items` (`BlockEntityItem` sans
+  `Slot`) sérialisé dans la liste NBT **racine** `Items` (avec métadonnées
+  imbriquées récursives et `Damage`).
+- **`minecraft_data/item_meta.rs`** : champ `bundle_items`, lecture/écriture
+  `Items` raciné (sans toucher aux `Items` à `Slot` d'un autre item),
+  suppression de `Items` quand le sac est vidé, `bundle_content_weight`,
+  `beehive_has_bees` (liste `Bees` non vide) ; `grindstone` conserve le
+  contenu lors du retrait des enchantements.
+- **`container/mod.rs`** : interception `SECONDARY` de
+  `AbstractContainerMenu.tryItemClickBehaviourOverride` — sac sur le
+  curseur (`overrideStackedOnOther` : vider d'un exemplaire / ranger depuis
+  le slot) et sac dans le slot (`overrideOtherStackedOnMe` : ressortir la
+  pile de tête / ranger le curseur), avec transfert de `ItemMeta` et sons
+  `item.bundle.insert` / `item.bundle.remove_one` (`pending_bundle_sound`
+  consommé par `app/containers.rs`, pitch `0.8 + rand × 0.4`).
+- **`app/gameplay.rs` / `app/frame.rs` / `app/containers.rs`** :
+  `BundleItem.use` vide le sac au sol (`item.bundle.drop_contents`,
+  `Stats.ITEM_USED`, sac vide → `fail`) ; un sac détruit par feu/lave/cactus
+  (`App::update_items`) ou par explosion (`app/frame.rs`) relâche ses piles
+  à sa position avec `pickupDelay = 0` (`ItemUtils.onContainerDestroyed`).
+- **`render/item_atlas.rs` / `ui/tooltip.rs` / `ui/hud.rs` / `ui/container.rs`** :
+  icône `bundle_filled` quand le sac n'est pas vide (`models/item/bundle.json`
+  override `filled`), ligne grise `item.minecraft.bundle.fullness` (`poids/64`),
+  et barre de remplissage aux mêmes coordonnées que la durabilité
+  (`draw_item_bar`, hotbar et slots).
+- **Écarts documentés** : la recette expérimentale (`BundleRecipeProvider`)
+  n'est pas dans les données Prismarine par défaut (le sac reste accessible
+  par `/give`, l'import Java et le pack expérimental `bundle`) ; un `id`
+  inconnu dans un sac importé est ignoré ; les champs NBT imbriqués inconnus
+  d'une pile rangée depuis l'inventaire ne sont pas préservés au-delà des
+  champs connus d'`ItemMeta` (un `raw_tag` importé l'est) ; le son de sac
+  utilise le RNG xorshift du joueur.
+- **Tests** : `container::bundle::tests` (9 : poids/capacité, fusion/ordre,
+  troncature/shulker, ruche, ordre de vidage, NBT racine imbriqué, icône +
+  infobulle, destruction), `container::tests::clic_droit_sac_range_et_ressort`,
+  `app::gameplay::tests::use_sac_vide_contenu_au_sol` ; suites
+  `container::` (259), `minecraft_data::item_meta` (39),
+  `render::item_atlas` (26), `ui::tooltip` (15) vertes.
+
 ### Rendu/particules : particules d'ambiance de biome et types simples restants
 - **`world/gen/biome.rs`** : `BiomeEffects.ambient_particle`
   (`AmbientParticleSettings` : `option`, `probability`, `can_spawn`) lu depuis

@@ -5777,6 +5777,7 @@ impl App {
         before: &ContainerAdvancementSnapshot,
         slot: Option<SlotRef>,
     ) {
+        self.play_pending_bundle_sound();
         let new_level = self.container.as_ref().map(|c| c.levels).unwrap_or(0);
         // Enclume / enchantement : les niveaux débités dans la station sont
         // reportés sur l'expérience du joueur (progression préservée).
@@ -5801,6 +5802,28 @@ impl App {
         // `villager_trade` / `enchanted_item` : uniquement si l'action a
         // réellement consommé une offre ou retiré le résultat.
         self.apply_container_advancements(before, slot);
+    }
+
+    /// Joue le son de sac (`item.bundle.insert` / `item.bundle.remove_one`)
+    /// mis en file par `Container::try_bundle_override` : `Entity.playSound`
+    /// au joueur, volume 0.8, pitch `0.8 + rand(0..1) × 0.4`.
+    fn play_pending_bundle_sound(&mut self) {
+        let sound = self
+            .container
+            .as_mut()
+            .and_then(|c| c.pending_bundle_sound.take());
+        let Some(sound) = sound else { return };
+        let Some(player) = self.player else { return };
+        let pitch = 0.8 + crate::entity::rand01(&mut self.rng) * 0.4;
+        if let Some(a) = &mut self.audio {
+            a.play_named(
+                sound,
+                crate::audio::SoundCategory::Player,
+                [player.position.x, player.position.y, player.position.z],
+                0.8,
+                pitch,
+            );
+        }
     }
 
     /// Sons Vanilla émis par une action de station réussie :
@@ -6901,6 +6924,43 @@ impl App {
         // `ServerPlayer.drop` par le joueur : `Stats.DROP`.
         crate::statistics::stats().add_item_dropped();
         true
+    }
+
+    /// Fait apparaître une pile à une position donnée, sans délai de ramassage,
+    /// avec son NBT (`ItemUtils.onContainerDestroyed` : contenu d'un sac détruit,
+    /// `new ItemEntity(level, x, y, z, stack)` → `pickupDelay = 0`).
+    pub(crate) fn spawn_item_stack_at(
+        &mut self,
+        stack: ItemStack,
+        meta: Option<crate::minecraft_data::ItemMeta>,
+        position: cgmath::Vector3<f32>,
+    ) {
+        if stack.is_empty() {
+            return;
+        }
+        let (item_id, block_id) = if stack.item {
+            let name = crate::minecraft_data::item_name_by_id(stack.id as u32).unwrap_or("");
+            (stack.id, crate::container::furnace::visual_block(name))
+        } else {
+            (
+                crate::minecraft_data::item_for_block(stack.id).unwrap_or(stack.id),
+                stack.id,
+            )
+        };
+        let mut ent = ItemEntity::spawn_item(
+            item_id,
+            block_id,
+            stack.count as u32,
+            0,
+            0,
+            0,
+            &mut self.rng,
+        );
+        ent.position = position;
+        ent.prev_position = position;
+        ent.pickup_delay = 0;
+        ent.meta = meta;
+        self.items.push(ent);
     }
 
     /// Jette la pile portée par le curseur (`slotId -999`) en conservant ses
