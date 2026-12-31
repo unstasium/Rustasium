@@ -3,9 +3,10 @@
 //! `mineshaft`, `jigsaw`
 //! (villages, bastion, ancient city, trail ruins, pillager outpost — cf.
 //! [`super::jigsaw`]), `nether_fortress`, `stronghold` (pièces procédurales),
-//! `nether_fossil`, les constructeurs autonomes `ocean_monument` et
-//! `woodland_mansion` (fichiers Vanilla `monument.json` / `mansion.json`), et
-//! `end_city` (pièces template NBT `end_city/*` fidèles à `EndCityPieces`).
+//! `nether_fossil`, le constructeur autonome `ocean_monument` (fichier Vanilla
+//! `monument.json`), `woodland_mansion` (templates NBT `woodland_mansion/*`
+//! fidèles à `WoodlandMansionPieces`) et `end_city` (templates NBT
+//! `end_city/*` fidèles à `EndCityPieces`).
 //!
 //! **Aucun type Vanilla 1.20.1 ne retombe sur [`StructureKind::Unsupported`]** :
 //! les 16 types des 33 fichiers `worldgen/structure/*.json` sont couverts
@@ -51,6 +52,7 @@ use crate::world::gen::rng::Rng;
 use buried_treasure::BuriedTreasurePiece;
 use desert_pyramid::DesertPyramidPiece;
 use end_city::EndCityPiece;
+use woodland_mansion::WoodlandMansionPiece;
 use igloo::IglooPiece;
 use jungle_temple::JungleTemplePiece;
 use mineshaft::MineshaftPiece;
@@ -97,8 +99,8 @@ pub enum StructureKind {
     /// `minecraft:ocean_monument` (`monument.json`) : constructeur autonome
     /// [`ocean_monument`] enveloppé dans une pièce unique.
     OceanMonument,
-    /// `minecraft:woodland_mansion` (`mansion.json`) : constructeur autonome
-    /// [`woodland_mansion`] enveloppé dans une pièce unique.
+    /// `minecraft:woodland_mansion` : `WoodlandMansionPieces` fidèle
+    /// (templates NBT `woodland_mansion/*`, grille 11×11 et pièces template).
     WoodlandMansion,
     /// `minecraft:end_city` : `EndCityPieces` fidèle (templates NBT
     /// `end_city/*`, récursion/collisions Vanilla).
@@ -286,8 +288,9 @@ pub enum Piece {
     Stronghold(StrongholdPiece),
     /// `OceanMonumentPieces.MonumentBuilding` (constructeur autonome).
     OceanMonument(StandalonePiece),
-    /// `WoodlandMansionPieces.WoodlandMansionPiece` (constructeur autonome).
-    WoodlandMansion(StandalonePiece),
+    /// `WoodlandMansionPieces.WoodlandMansionPiece` (templates NBT
+    /// `woodland_mansion/*`).
+    WoodlandMansion(WoodlandMansionPiece),
     /// `EndCityPieces.EndCityPiece` (templates NBT `end_city/*`).
     EndCity(EndCityPiece),
     /// `PoolElementStructurePiece` (moteur jigsaw).
@@ -360,7 +363,7 @@ impl Piece {
             Piece::NetherFortress(p) => p.post_process(world, rng, writable, chunk_center),
             Piece::Stronghold(p) => p.post_process(world, rng, writable, chunk_center),
             Piece::OceanMonument(p) => p.post_process(world, writable),
-            Piece::WoodlandMansion(p) => p.post_process(world, writable),
+            Piece::WoodlandMansion(p) => p.post_process(world, rng, writable, chunk_center),
             Piece::EndCity(p) => p.post_process(world, rng, writable, chunk_center),
             Piece::Jigsaw(p) => p.post_process(world, rng, writable, chunk_center, seed),
         }
@@ -371,7 +374,8 @@ impl Piece {
     /// le start et sont exposés pour l'intégration/les tests.
     pub fn spawned_entities(&self) -> &[((i32, i32, i32), &'static str)] {
         match self {
-            Piece::OceanMonument(p) | Piece::WoodlandMansion(p) => &p.entities,
+            Piece::OceanMonument(p) => &p.entities,
+            Piece::WoodlandMansion(p) => p.spawned_entities(),
             Piece::EndCity(p) => p.spawned_entities(),
             Piece::SwampHut(p) => p.spawned_entities(),
             _ => &[],
@@ -381,7 +385,7 @@ impl Piece {
     /// Objets repères de la pièce (élytre des cités de l'End).
     pub fn spawned_items(&self) -> &[((i32, i32, i32), &'static str)] {
         match self {
-            Piece::OceanMonument(p) | Piece::WoodlandMansion(p) => &p.items,
+            Piece::OceanMonument(p) => &p.items,
             Piece::EndCity(p) => p.spawned_items(),
             _ => &[],
         }
@@ -439,43 +443,11 @@ impl Piece {
             Piece::OceanMonument(p) => {
                 crate::world::gen::structure::piece::java_piece_base_nbt("minecraft:omb", &p.base)
             }
-            Piece::WoodlandMansion(p) => standalone_template_nbt(
-                "minecraft:wmp",
-                p,
-                // `WoodlandMansionPiece.makeLocation` préfixe lui-même
-                // `woodland_mansion/` : le champ `Template` est le nom court.
-                "1x1_a1",
-                &[("Mi", Tag::String("none".to_string()))],
-            ),
+            Piece::WoodlandMansion(p) => p.java_nbt(),
             Piece::EndCity(p) => p.java_nbt(),
             Piece::Jigsaw(p) => p.java_nbt(),
         }
     }
-}
-
-/// NBT d'une pièce autonome projetée sur une pièce **template** Java (`wmp`) :
-/// champs de base, `TPX/TPY/TPZ`, `Template`, `Rot`, puis les champs propres
-/// au type. `template` est écrit **tel quel** : `WoodlandMansionPiece` préfixe
-/// lui-même le dossier (`woodland_mansion/`). La boîte `BB` est celle du layout
-/// moteur ; Java la recalculera depuis le template au chargement. (La cité de
-/// l'End utilise désormais de vraies `EndCityPiece` template, cf. `end_city`.)
-fn standalone_template_nbt(
-    id: &str,
-    piece: &StandalonePiece,
-    template: &str,
-    extra: &[(&'static str, mc_anvil::nbt::Tag)],
-) -> mc_anvil::nbt::Tag {
-    use mc_anvil::nbt::Tag;
-    let bb = piece.base.bounding_box;
-    let mut fields: Vec<(&'static str, Tag)> = vec![
-        ("TPX", Tag::Int(bb.min_x)),
-        ("TPY", Tag::Int(bb.min_y)),
-        ("TPZ", Tag::Int(bb.min_z)),
-        ("Template", Tag::String(template.to_string())),
-        ("Rot", Tag::String("none".to_string())),
-    ];
-    fields.extend(extra.iter().map(|(key, value)| (*key, value.clone())));
-    crate::world::gen::structure::piece::java_piece_nbt(id, &piece.base, fields)
 }
 
 /// `ResourceLocation` complet d'un nom de template (les noms internes sont
@@ -780,46 +752,28 @@ fn lowest_y_5x5(ctx: &GenContext, rotation: usize) -> (i32, i32, i32) {
     (x, heights.into_iter().min().unwrap_or(0), z)
 }
 
-/// `WoodlandMansionStructure.findGenerationPoint` : `y < 60` → pas de manoir,
-/// sinon manoir 66×50 centré sur le stub.
-///
-/// Simplification : la rotation Vanilla est tirée puis **ignorée** (le
-/// constructeur autonome n'a pas de transformation) ; le manoir reste
-/// reconnaissable et déterministe.
-fn woodland_mansion_generation_point(
+/// `WoodlandMansionStructure.findGenerationPoint` : `Rotation.getRandom`,
+/// `getLowestYIn5by5BoxOffset7Blocks`, `y < 60` → pas de manoir, sinon
+/// `WoodlandMansionPieces.generateMansion` (templates NBT
+/// `woodland_mansion/*`).
+pub(crate) fn woodland_mansion_generation_point(
     ctx: &mut GenContext,
 ) -> Option<((i32, i32, i32), Vec<Piece>)> {
-    // Draw Vanilla conservé (rotation), même si le layout est fixe.
-    let rotation = ctx.random_mut().next_int_bounded(4) as usize;
-    let (x, y, z) = lowest_y_5x5(ctx, rotation);
+    let rotation = Rotation::random(ctx.random_mut());
+    let rotation_index = match rotation {
+        Rotation::None => 0,
+        Rotation::Clockwise90 => 1,
+        Rotation::Clockwise180 => 2,
+        Rotation::CounterClockwise90 => 3,
+    };
+    let (x, y, z) = lowest_y_5x5(ctx, rotation_index);
     if y < 60 {
         return None;
     }
     let stub = (x, y, z);
-    let origin = (
-        x - woodland_mansion::WIDTH / 2,
-        y,
-        z - woodland_mansion::DEPTH / 2,
-    );
-    let layout = woodland_mansion::build(origin, standalone_layout_seed(ctx, 0x0A11_50A7));
-    let chests = layout
-        .chests
-        .iter()
-        .map(|c| (c.pos, c.loot_table))
-        .collect();
-    let entities = layout
-        .entities
-        .iter()
-        .map(|e| {
-            let kind = match e.kind {
-                woodland_mansion::MansionEntityKind::Evoker => "evoker",
-                woodland_mansion::MansionEntityKind::Vindicator => "vindicator",
-            };
-            (e.pos, kind)
-        })
-        .collect();
-    let piece = StandalonePiece::new(layout.bounds, layout.blocks, chests, entities, Vec::new());
-    Some((stub, vec![Piece::WoodlandMansion(piece)]))
+    let mut pieces = Vec::new();
+    woodland_mansion::generate_mansion(ctx, stub, rotation, &mut pieces).ok()?;
+    Some((stub, pieces))
 }
 
 /// `EndCityStructure.findGenerationPoint` : rotation aléatoire,

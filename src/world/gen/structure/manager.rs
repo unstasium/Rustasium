@@ -769,6 +769,19 @@ impl OverworldGenerator {
                         }
                     }
                 }
+                // `WoodlandMansionStructure.afterPlace` : piliers de
+                // cobblestone sous le manoir, dans la zone du chunk courant.
+                if matches!(
+                    start.pieces.first(),
+                    Some(structures::Piece::WoodlandMansion(_))
+                ) {
+                    structures::woodland_mansion::after_place(
+                        &mut world,
+                        &start.pieces,
+                        &writable_base,
+                        min_y,
+                    );
+                }
                 i += 1;
             }
         }

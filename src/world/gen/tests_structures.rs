@@ -2482,23 +2482,33 @@ fn woodland_mansion_generates_rooms_and_illagers() {
         find_nearest_set_start(&gen, set, "mansion", 12).expect("un manoir pour la graine 42");
     let bbox = start.bounding_box;
     println!("[P2E] manoir : chunk {:?}, boîte {:?}", start.chunk, bbox);
-    assert_eq!(bbox.x_span(), 66);
-    assert_eq!(bbox.z_span(), 50);
-    assert_eq!(start.pieces.len(), 1, "pièce unique WoodlandMansionPiece");
-
-    let illagers: Vec<&str> = start
-        .pieces
-        .iter()
-        .flat_map(|p| p.spawned_entities())
-        .map(|(_, kind)| *kind)
-        .collect();
+    assert!(bbox.x_span() >= 70 && bbox.x_span() <= 200, "largeur ({})", bbox.x_span());
+    assert!(bbox.z_span() >= 55 && bbox.z_span() <= 200, "profondeur ({})", bbox.z_span());
+    assert_eq!(bbox.y_span(), 31, "hauteur du manoir (3 étages + toit)");
     assert!(
-        illagers.iter().any(|k| *k == "evoker"),
-        "evoker placeholder ({illagers:?})"
+        start.pieces.len() > 50,
+        "manoir multi-pièces WoodlandMansionPiece ({})",
+        start.pieces.len()
     );
     assert!(
-        illagers.iter().any(|k| *k == "vindicator"),
-        "vindicator placeholder ({illagers:?})"
+        start
+            .pieces
+            .iter()
+            .all(|p| matches!(p, super::structure::structures::Piece::WoodlandMansion(_))),
+        "toutes les pièces sont des WoodlandMansionPiece"
+    );
+    assert!(
+        start
+            .pieces
+            .iter()
+            .filter_map(|p| match p {
+                super::structure::structures::Piece::WoodlandMansion(m) => {
+                    Some(m.template_name())
+                }
+                _ => None,
+            })
+            .any(|name| name == "entrance"),
+        "pièce d'entrée"
     );
 
     let loot = crate::minecraft_data::loot::index_of("chests/woodland_mansion")
@@ -2507,27 +2517,63 @@ fn woodland_mansion_generates_rooms_and_illagers() {
     let mut logs = 0usize;
     let mut chests = 0usize;
     let mut mapped = 0usize;
+    let mut entities: Vec<&'static str> = Vec::new();
     for cx in bbox.min_x.div_euclid(16)..=bbox.max_x.div_euclid(16) {
         for cz in bbox.min_z.div_euclid(16)..=bbox.max_z.div_euclid(16) {
             let mut chunk = Chunk::new(cx, cz);
             gen.generate_chunk(&mut chunk);
             planks += count_block(&chunk, "dark_oak_planks");
             logs += count_block(&chunk, "dark_oak_log");
+            entities.extend(chunk.structure_entity_spawns.iter().map(|(_, kind)| *kind));
+            // Coffres de templates (NBT `LootTable` mis en attente par
+            // `set_block_entity`) et coffres des marqueurs (`Chest*`) posés par
+            // `handleDataMarker` (`pending_chest_loot`).
+            let template_loot: Vec<(i32, i32, i32)> =
+                super::structure::template::take_pending_block_entities_in_chunk(
+                    super::dimension::Dimension::Overworld,
+                    seed,
+                    cx,
+                    cz,
+                )
+                .into_iter()
+                .filter(|(_, nbt)| {
+                    nbt.string("LootTable")
+                        .is_some_and(|t| t.ends_with("chests/woodland_mansion"))
+                })
+                .map(|((x, y, z), _)| (x, gen.settings.min_y + y, z))
+                .collect();
             for pos in chest_positions(&chunk, cx, cz, gen.settings.min_y) {
                 chests += 1;
-                if block_entity::pending_chest_loot(pos) == Some(loot) {
+                if block_entity::pending_chest_loot(pos) == Some(loot)
+                    || template_loot.contains(&pos)
+                {
                     mapped += 1;
                 }
             }
         }
     }
     println!(
-        "[P2E] manoir : {planks} planches, {logs} bûches, {chests} coffres ({mapped} à table)"
+        "[P2E] manoir : {planks} planches, {logs} bûches, {chests} coffres ({mapped} à table), entités {entities:?}"
     );
     assert!(planks > 2_000, "planches de bois sombre ({planks})");
     assert!(logs > 100, "bûches de bois sombre ({logs})");
     assert!(chests >= 1, "coffres du manoir ({chests})");
-    assert_eq!(mapped, chests, "tous les coffres à table mansion");
+    assert!(
+        mapped >= 1,
+        "coffres de marqueurs à table mansion ({mapped})"
+    );
+    // Les coffres des templates `woodland_mansion/*` portent `{Items:[]}` et
+    // restent vides (fidèle aux NBT 1.20.1) ; seuls les marqueurs `Chest*`
+    // reçoivent la table de butin (`handleDataMarker`).
+    assert!(mapped <= chests);
+    assert!(
+        entities.iter().any(|k| *k == "evoker"),
+        "évocateur ({entities:?})"
+    );
+    assert!(
+        entities.iter().any(|k| *k == "vindicator"),
+        "vindicateur ({entities:?})"
+    );
 }
 
 /// **Cité de l'End** : enregistrée/parsée dans la dimension End, set
