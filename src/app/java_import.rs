@@ -2030,7 +2030,7 @@ impl App {
 
     /// Mobs importés : met à jour `Pos`/`Health`/`Motion`/`Rotation` dans le NBT
     /// d'origine et calcule les retraits (morts, déséspawnés, changés de chunk).
-    fn java_entity_edits(
+    pub(crate) fn java_entity_edits(
         &self,
     ) -> (
         Vec<mc_anvil::world::EntityEdit>,

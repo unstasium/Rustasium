@@ -528,6 +528,16 @@ pub fn item_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], item: &ItemEntity) -> 
         }
         _ => {}
     }
+    // `ItemEntity.addAdditionalSaveData` (`Owner` = UUID de la cible de
+    // fusion/ramassage, distinct de `Thrower`).
+    match item.target {
+        Some(uuid) => {
+            nbt.set("Owner", Tag::IntArray(uuid.to_vec()));
+        }
+        None => {
+            nbt.remove("Owner");
+        }
+    }
     // `raw["Item"]` est le compound `ItemStack` d'origine (cf. `item_stack_nbt`).
     let raw_item = raw.and_then(|t| t.get("Item"));
     let mut stack = item_stack_nbt(item.item_id, item.block_id, item.count, raw_item);
@@ -1707,7 +1717,7 @@ fn horse_armor_from_item_name(name: &str) -> Option<HorseArmor> {
 
 /// UUID NBT (`IntArray` de 4, ou chaîne `8-4-4-4-12` héritée des anciennes
 /// versions / `OldUsersConverter`).
-fn uuid_from_nbt(tag: &Tag) -> Option<[i32; 4]> {
+pub(crate) fn uuid_from_nbt(tag: &Tag) -> Option<[i32; 4]> {
     match tag {
         Tag::IntArray(parts) if parts.len() == 4 => {
             Some([parts[0], parts[1], parts[2], parts[3]])
@@ -4944,6 +4954,42 @@ mod tests {
         item.owner = Some(crate::entity::ItemOwner::Player);
         let nbt = item_entity_nbt(None, uuid_from_parts(1, 2, 3, 4), &item);
         assert!(nbt.get("Thrower").is_none(), "joueur local sans UUID ici");
+    }
+
+    /// `ItemEntity.addAdditionalSaveData` : `Owner` porte `ItemEntity.target`
+    /// (UUID IntArray), distinct de `Thrower` ; absent quand `target` est nul,
+    /// et réécrit/retiré même si le NBT brut importé contenait un ancien `Owner`.
+    #[test]
+    fn item_entity_target_owner_uuid_java() {
+        assert!(data(), "données Prismarine requises");
+        let mut rng = 0xF00Du32;
+        let mut item = ItemEntity::spawn_item(1, 1, 1, 0, 70, 0, &mut rng);
+        let nbt = item_entity_nbt(None, uuid_from_parts(1, 2, 3, 4), &item);
+        assert!(nbt.get("Owner").is_none(), "drop naturel sans Owner");
+        item.target = Some([11, 22, 33, 44]);
+        let nbt = item_entity_nbt(None, uuid_from_parts(1, 2, 3, 4), &item);
+        assert_eq!(nbt.get("Owner"), Some(&Tag::IntArray(vec![11, 22, 33, 44])));
+        assert!(nbt.get("Thrower").is_none(), "thrower reste distinct");
+        item.owner = Some(crate::entity::ItemOwner::Mob {
+            uid: 1,
+            kind: crate::entity::registry::MobKind::Allay,
+            baby: false,
+            java_uuid: Some([5, 6, 7, 8]),
+        });
+        let nbt = item_entity_nbt(None, uuid_from_parts(1, 2, 3, 4), &item);
+        assert_eq!(nbt.get("Owner"), Some(&Tag::IntArray(vec![11, 22, 33, 44])));
+        assert_eq!(nbt.get("Thrower"), Some(&Tag::IntArray(vec![5, 6, 7, 8])));
+        // NBT brut contenant un `Owner` périmé : réécrit quand target existe,
+        // retiré quand target est remis à nul.
+        let raw = Tag::Compound(vec![
+            ("Owner".into(), Tag::IntArray(vec![99, 98, 97, 96])),
+        ]);
+        let nbt = item_entity_nbt(Some(&raw), uuid_from_parts(1, 2, 3, 4), &item);
+        assert_eq!(nbt.get("Owner"), Some(&Tag::IntArray(vec![11, 22, 33, 44])));
+        item.target = None;
+        let nbt = item_entity_nbt(Some(&raw), uuid_from_parts(1, 2, 3, 4), &item);
+        assert!(nbt.get("Owner").is_none(), "Owner périmé retiré");
+        assert!(nbt.get("Thrower").is_some());
     }
 
     /// 5. `mob_entity_nbt` : équipement/`CustomName` byte-identiques, mais

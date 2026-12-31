@@ -6590,6 +6590,12 @@ impl App {
                     .map(|v| v != 0)
                     .unwrap_or(true);
                 item.java_uuid = entity.uuid;
+                // `ItemEntity.readAdditionalSaveData` : `Owner` (UUID de la
+                // cible de fusion/ramassage ; distinct de `Thrower`).
+                item.target = entity
+                    .raw
+                    .get("Owner")
+                    .and_then(crate::world::java_entity::uuid_from_nbt);
                 // Métadonnées typées (`ItemMeta`) : enchantements/nom/dégâts/
                 // trim, le NBT brut reste la source de vérité pour l'export.
                 item.meta = entity.item_meta.clone();
@@ -12298,6 +12304,49 @@ mod tests {
         assert_eq!(
             goal.state.timestamp, 7,
             "timestamp du dernier blessé du marchand"
+        );
+    }
+
+    /// Import Java : `ItemEntity.Owner` (UUID de la cible de fusion/ramassage)
+    /// est relu dans `ItemEntity.target` puis réécrit à l'export ; `Thrower`
+    /// reste distinct.
+    #[test]
+    fn import_java_item_owner_cible_dans_target() {
+        use mc_anvil::nbt::Tag;
+        let mut app = flat_app();
+        app.items.clear();
+        let owner_uuid = [1, 2, 3, 4];
+        let raw = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:item".into())),
+            (
+                "Pos".to_string(),
+                Tag::List {
+                    elem_type: 6,
+                    items: vec![Tag::Double(8.5), Tag::Double(70.0), Tag::Double(8.5)],
+                },
+            ),
+            ("UUID".to_string(), Tag::IntArray(vec![9, 8, 7, 6])),
+            ("Owner".to_string(), Tag::IntArray(owner_uuid.to_vec())),
+            (
+                "Item".to_string(),
+                Tag::Compound(vec![
+                    ("id".to_string(), Tag::String("minecraft:stone".into())),
+                    ("Count".to_string(), Tag::Byte(2)),
+                ]),
+            ),
+        ]);
+        let entity = crate::world::java::parse_entity(&raw).expect("JavaEntity item");
+        app.spawn_java_entities(&[entity]);
+        assert_eq!(app.items.len(), 1);
+        assert_eq!(app.items[0].target, Some(owner_uuid));
+        let (edits, _) = app.java_entity_edits();
+        let tag = edits
+            .iter()
+            .find(|e| e.uuid == app.items[0].java_uuid.unwrap())
+            .expect("édition item");
+        assert_eq!(
+            tag.nbt.get("Owner"),
+            Some(&Tag::IntArray(owner_uuid.to_vec()))
         );
     }
 

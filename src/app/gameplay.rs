@@ -2651,6 +2651,7 @@ impl App {
             ),
         };
         let can_pick_up = self.game_mode.can_pick_up_items();
+        let player_uuid = Some(self.ender_player_uuid());
 
         let mut inv = std::mem::take(&mut self.inventory);
         let mut items = std::mem::take(&mut self.items);
@@ -2689,7 +2690,10 @@ impl App {
             ItemEntity::merge_with_neighbours(&mut kept);
             kept.retain(|it| it.count > 0);
             for it in kept.iter_mut() {
-                if can_pick_up && it.pickup_delay == 0 && pickup_box.intersects(&it.aabb()) {
+                if can_pick_up
+                    && it.can_be_picked_up_by(player_uuid)
+                    && pickup_box.intersects(&it.aabb())
+                {
                     // Pile d'**item** (charbon, diamant, graines…) et non de bloc :
                     // l'inventaire garde la vraie identité de l'item ramassé.
                     let stack = crate::inventory::pickup_stack(it.item_id, it.block_id, it.count);
@@ -3499,6 +3503,7 @@ impl App {
             }
             self.rng = rng;
             let mut picked_up = false;
+            let player_uuid = self.ender_player_uuid();
             for drop in drops {
                 if drop.stack.is_empty() {
                     continue;
@@ -3511,9 +3516,12 @@ impl App {
                 } else {
                     self.drop_stack_with_meta(rem, drop.meta);
                     // `AdvancementRewards.grant` : `player.drop(itemstack, false)`
-                    // (sans `setThrower`).
+                    // puis `setNoPickUpDelay()` + `setTarget(player.getUUID())`
+                    // (sans `setThrower` : `owner` reste `None`).
                     if let Some(entity) = self.items.last_mut() {
                         entity.owner = None;
+                        entity.pickup_delay = 0;
+                        entity.target = Some(player_uuid);
                     }
                 }
             }
@@ -23526,6 +23534,44 @@ mod tests {
         other.items.push(ent);
         other.update_items();
         assert!(!other.advancement_done("husbandry/allay_deliver_item_to_player"));
+    }
+
+    /// `ItemEntity.playerTouch` : une pile ciblée (`target`/`Owner`) n'est
+    /// ramassée que par le joueur dont l'UUID correspond ; sans cible ou avec
+    /// l'UUID local elle est prise normalement.
+    #[test]
+    fn ramassage_respecte_la_cible_item_target() {
+        data();
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let mut rng = 33u32;
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(100.0, 100.0, 100.0)));
+        let local = app.ender_player_uuid();
+        let other = [9, 9, 9, 9];
+        assert_ne!(local, other);
+
+        // Cible étrangère : aucun ramassage, la pile reste au sol.
+        let mut ent = ItemEntity::spawn_item(stone, stone, 5, 8, 100, 8, &mut rng);
+        ent.pickup_delay = 0;
+        ent.position = Vector3::new(100.0, 100.0, 100.0);
+        ent.target = Some(other);
+        app.items.push(ent);
+        app.update_items();
+        assert_eq!(app.items.len(), 1, "pile ciblée non ramassable");
+        assert!(app.inventory.slots.iter().all(|s| s.is_empty()));
+
+        // Cible = UUID local : ramassée.
+        app.items[0].target = Some(local);
+        app.update_items();
+        assert!(app.items.is_empty(), "pile ramassée par son propriétaire");
+        assert!(
+            app.inventory
+                .slots
+                .iter()
+                .any(|s| s.id == stone && s.count == 5),
+            "5 pierres dans l'inventaire"
+        );
     }
 
     /// Déclencheur → `done` recopié dans `worlds.java_advancements` (source de

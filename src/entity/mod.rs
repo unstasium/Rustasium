@@ -48,8 +48,10 @@
 // Écarts documentés : `thrower` est modélisé par [`ItemOwner`] (joueur local
 // ou mob : uid/espèce/bébé/UUID Java) pour les déclencheurs d'advancement
 // `thrown_item_picked_up_by_player`/`_by_entity` et `Thrower` NBT ; `target`
-// (UUID de cible de fusion/ramassage de `tryToMerge` et `playerTouch`) reste
-// hors du modèle — `tryToMerge` ne compare donc pas `target` ;
+// (`Owner` NBT, UUID Java de la cible de fusion/ramassage de `tryToMerge` et
+// `playerTouch`) est porté par [`ItemEntity::target`] : seul le joueur dont
+// l'UUID correspond peut ramasser une pile ciblée, et deux piles ne fusionnent
+// que si leurs `target` sont égaux (`Objects.equals`) ;
 // `noPhysics`/`moveTowardsClosestSpace` (entité coincée dans un bloc) et le
 // compteur `tickCount` persisté (Vanilla ne le sauvegarde pas non plus) restent
 // hors périmètre ; les sons `entity.generic.burn` de `lavaHurt` ne sont pas
@@ -159,6 +161,12 @@ pub struct ItemEntity {
     /// déclencheurs `thrown_item_picked_up_by_player`/`_by_entity` et le NBT
     /// `Thrower` ; `None` pour un drop naturel (bloc, butin, mort).
     pub owner: Option<ItemOwner>,
+    /// `ItemEntity.target` (NBT `Owner`, UUID Java de 4 entiers) : cible
+    /// autorisée au ramassage (`playerTouch` : `target == null ||
+    /// target.equals(player.getUUID())`) et clé de fusion (`tryToMerge` :
+    /// `Objects.equals(this.target, other.target)`). Renseigné par `/give`
+    /// et les récompenses d'advancement (chute au sol), `None` sinon.
+    pub target: Option<[i32; 4]>,
 }
 
 /// Expéditeur d'une `ItemEntity` (`ItemEntity.thrower`/`getOwner`, 1.20.1) :
@@ -267,6 +275,7 @@ impl ItemEntity {
             touching_water: false,
             remaining_fire_ticks: -1,
             owner: None,
+            target: None,
         }
     }
 
@@ -444,6 +453,19 @@ impl ItemEntity {
             return false;
         }
         a.meta == b.meta
+    }
+
+    /// `ItemEntity.playerTouch` : `this.pickupDelay == 0 && (this.target ==
+    /// null || this.target.equals(player.getUUID()))`. `player_uuid` est
+    /// l'UUID Java du joueur local (`None` si inconnu : seule une pile sans
+    /// cible est alors ramassable).
+    pub fn can_be_picked_up_by(&self, player_uuid: Option<[i32; 4]>) -> bool {
+        self.pickup_delay == 0 && (self.target.is_none() || self.target == player_uuid)
+    }
+
+    /// `ItemEntity.setTarget(UUID)`.
+    pub fn set_target(&mut self, target: Option<[i32; 4]>) {
+        self.target = target;
     }
 
     /// Un tick de physique (1/20 s) — traduction de `ItemEntity.tick()` (partie serveur).
@@ -632,7 +654,9 @@ impl ItemEntity {
                     {
                         continue;
                     }
-                    if !Self::are_mergable(&items[i], &items[j]) {
+                    if items[i].target != items[j].target
+                        || !Self::are_mergable(&items[i], &items[j])
+                    {
                         continue;
                     }
                     Self::merge_pair(items, i, j);
@@ -675,7 +699,9 @@ impl ItemEntity {
                 {
                     continue;
                 }
-                if !Self::are_mergable(&items[i], &items[j]) {
+                if items[i].target != items[j].target
+                    || !Self::are_mergable(&items[i], &items[j])
+                {
                     continue;
                 }
                 Self::merge_pair(items, i, j);
@@ -1110,6 +1136,82 @@ mod tests {
         ItemEntity::merge_with_neighbours(&mut items);
         assert_eq!(items[0].count, 2);
         assert_eq!(items[1].count, 2);
+    }
+
+    /// `ItemEntity.target` : seules les piles de même `target` fusionnent
+    /// (`tryToMerge` : `Objects.equals(this.target, other.target)`) et
+    /// `playerTouch` refuse le ramassage si la cible ne correspond pas au
+    /// joueur (`target == null || target.equals(player.getUUID())`).
+    #[test]
+    fn item_entity_target_filtre_ramassage_et_fusion() {
+        assert!(crate::minecraft_data::init());
+        let stone = crate::minecraft_data::id_by_name("stone")
+            .and_then(crate::minecraft_data::item_for_block)
+            .expect("item stone");
+        let mut rng = 17u32;
+        let mut a = ItemEntity::spawn_item(stone, stone, 1, 0, 100, 0, &mut rng);
+        let player = [1, 2, 3, 4];
+        let other = [9, 8, 7, 6];
+        // Sans cible : ramassable par n'importe quel joueur, délai respecté.
+        a.pickup_delay = 0;
+        assert!(a.can_be_picked_up_by(Some(player)));
+        assert!(a.can_be_picked_up_by(None));
+        a.pickup_delay = 5;
+        assert!(!a.can_be_picked_up_by(Some(player)));
+        a.pickup_delay = 0;
+        // Cible : seul l'UUID exact peut ramasser.
+        a.set_target(Some(player));
+        assert!(a.can_be_picked_up_by(Some(player)));
+        assert!(!a.can_be_picked_up_by(Some(other)));
+        assert!(!a.can_be_picked_up_by(None));
+
+        // Fusion : cibles différentes → jamais fusionnées (petit lot naïf).
+        let mut b = ItemEntity::spawn_item(stone, stone, 1, 0, 100, 0, &mut rng);
+        let mut c = ItemEntity::spawn_item(stone, stone, 1, 0, 100, 0, &mut rng);
+        for it in [&mut b, &mut c] {
+            it.position = Vector3::new(0.5, 100.0, 0.5);
+            it.merge_check = true;
+        }
+        b.target = Some(player);
+        c.target = Some(other);
+        let mut items = vec![b, c];
+        ItemEntity::merge_with_neighbours(&mut items);
+        assert_eq!(items[0].count, 1);
+        assert_eq!(items[1].count, 1);
+        // Même cible (et cible nulle des deux côtés) → fusion.
+        items[1].target = Some(player);
+        items[0].merge_check = true;
+        items[1].merge_check = true;
+        ItemEntity::merge_with_neighbours(&mut items);
+        assert_eq!(items.iter().map(|i| i.count).sum::<u32>(), 2);
+        assert_eq!(
+            items.iter().find(|i| i.count == 2).unwrap().target,
+            Some(player)
+        );
+
+        // Chemin grille (≥ 32 piles) : aucune fusion entre cibles distinctes,
+        // fusion complète par cible, y compris mélangées et adjacentes.
+        let mut many = Vec::new();
+        for i in 0..40u32 {
+            let mut it = ItemEntity::spawn_item(stone, stone, 1, 0, 100, 0, &mut rng);
+            it.position = Vector3::new(0.5 + (i % 2) as f32 * 0.01, 100.0, 0.5);
+            it.target = if i % 2 == 0 { Some(player) } else { Some(other) };
+            it.merge_check = true;
+            many.push(it);
+        }
+        ItemEntity::merge_with_neighbours(&mut many);
+        let mut counts = std::collections::BTreeMap::new();
+        for it in many.iter().filter(|i| i.count > 0) {
+            *counts.entry(it.target).or_insert(0u32) += it.count;
+        }
+        assert_eq!(counts.get(&Some(player)), Some(&20));
+        assert_eq!(counts.get(&Some(other)), Some(&20));
+        assert!(
+            many.iter().filter(|i| i.count > 0).all(|i| {
+                // Chaque pile restante ne contient que sa propre cible.
+                i.target == Some(player) || i.target == Some(other)
+            })
+        );
     }
 
     /// `ItemEntity.tick` : `tickCount` avance, la fusion est demandée à

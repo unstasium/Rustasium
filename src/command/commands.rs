@@ -8104,7 +8104,7 @@ fn exec_give(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExcep
                     player.position.y.floor() as i32,
                     player.position.z.floor() as i32,
                 );
-                let drop = crate::entity::ItemEntity::spawn_item(
+                let mut drop = crate::entity::ItemEntity::spawn_item(
                     item_id as u16,
                     block_id,
                     rem.count as u32,
@@ -8113,6 +8113,10 @@ fn exec_give(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExcep
                     bz,
                     &mut app.rng,
                 );
+                // `GiveCommand` : `setNoPickUpDelay()` + `setTarget(player
+                // .getUUID())` sur la pile lâchée au sol.
+                drop.pickup_delay = 0;
+                drop.target = Some(app.ender_player_uuid());
                 app.items.push(drop);
             }
             break;
@@ -18593,6 +18597,23 @@ mod tests {
         );
         let lines = run_command(&mut app, "/give @e stone");
         assert_eq!(plain(&lines[0]), "No player was found");
+    }
+
+    /// `GiveCommand` : quand l'inventaire est plein, la pile lâchée au sol a
+    /// `PickupDelay = 0` (`setNoPickUpDelay`) et `target = player.getUUID()`
+    /// (`setTarget`) ; elle n'est donc ramassable que par le joueur local.
+    #[test]
+    fn give_inventaire_plein_cible_le_joueur_sans_delai() {
+        let mut app = test_app();
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        for slot in app.inventory.slots.iter_mut() {
+            *slot = crate::inventory::ItemStack::new(stone, 64);
+        }
+        let lines = run_command(&mut app, "/give @s coal 1");
+        assert!(text(&lines).contains("Gave 1 Coal to Player"));
+        let dropped = app.items.last().expect("pile lâchée au sol");
+        assert_eq!(dropped.pickup_delay, 0, "setNoPickUpDelay");
+        assert_eq!(dropped.target, Some(app.ender_player_uuid()));
     }
 
     #[test]

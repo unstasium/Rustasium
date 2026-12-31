@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Moteur entités/items : cible `ItemEntity.target` (`Owner`), fusion et ramassage fidèles
+- **`entity/mod.rs`** : port de `ItemEntity.target` (`Owner` NBT, UUID Java) :
+  nouveau champ `ItemEntity::target`, `set_target`, et
+  `can_be_picked_up_by(uuid)` (`pickupDelay == 0 && (target == null ||
+  target.equals(player.getUUID()))`). `ItemEntity.mergeWithNeighbours` /
+  `tryToMerge` (chemins naïf et grille spatiale) n'acceptent plus que les
+  piles de **même** `target` (`Objects.equals`), en plus de `areMergable`.
+- **`app/gameplay.rs`, `command/commands.rs`** : `update_items` filtre le
+  ramassage joueur par `can_be_picked_up_by` (UUID local/importé via
+  `ender_player_uuid`) ; `/give` (chute au sol quand l'inventaire est plein)
+  applique `setNoPickUpDelay()` + `setTarget(player.getUUID())` comme
+  `GiveCommand` ; `AdvancementRewards.grant` fait de même sur les piles de
+  butin tombées au sol (`pickup_delay = 0`, `target = UUID joueur`, sans
+  `Thrower`).
+- **`saves.rs`** : `SavedItemEntity.target` (`entities.json`, champ optionnel
+  rétrocompatible) aller-retour natif.
+- **`world/java_entity.rs`, `app/mobs.rs`** : export `Owner` (IntArray) depuis
+  `target` (distinct de `Thrower`), import Java d'`Owner` vers `target`
+  (`uuid_from_nbt` exposé `pub(crate)`).
+- **Tests** : `item_entity_target_filtre_ramassage_et_fusion` (ramassage ciblé,
+  fusion naïve et grille sans mélange de cibles),
+  `item_entity_target_roundtrip_natif`,
+  `item_entity_target_owner_uuid_java` (aller-retour + `Owner` brut périmé),
+  `ramassage_respecte_la_cible_item_target`,
+  `give_inventaire_plein_cible_le_joueur_sans_delai`,
+  `import_java_item_owner_cible_dans_target` ; suites ciblées (205 verts).
+
 ### Gameplay/seaux : butin et casse des blocs remplacés par un seau (`BucketItem.emptyContents`)
 - **`world/block_entity/dispenser.rs`** : `place_fluid` émet désormais le
   `destroyBlock(pos, true)` de Vanilla quand un seau d'eau/lave remplace un

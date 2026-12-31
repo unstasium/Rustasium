@@ -2755,6 +2755,10 @@ pub struct SavedItemEntity {
     /// `ItemEntity.thrower` (absent = pas d'expéditeur).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<SavedItemOwner>,
+    /// `ItemEntity.target` (NBT `Owner`, UUID Java de la cible de fusion et de
+    /// ramassage ; absent = aucune cible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<[i32; 4]>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -2776,6 +2780,7 @@ impl Default for SavedItemEntity {
             java_uuid: None,
             meta: None,
             owner: None,
+            target: None,
             extra: HashMap::new(),
         }
     }
@@ -4714,6 +4719,7 @@ impl SavedItemEntity {
             yaw: item.yaw,
             java_uuid: item.java_uuid,
             meta: item.meta.as_ref().map(SavedItemMeta::from_meta),
+            target: item.target,
             owner: item.owner.map(|owner| match owner {
                 crate::entity::ItemOwner::Player => SavedItemOwner {
                     kind: "player".to_string(),
@@ -4757,6 +4763,7 @@ impl SavedItemEntity {
         item.yaw = self.yaw;
         item.java_uuid = self.java_uuid;
         item.meta = self.meta.as_ref().map(SavedItemMeta::to_meta);
+        item.target = self.target;
         item.owner = self.owner.as_ref().and_then(|owner| {
             if owner.kind == "player" {
                 Some(crate::entity::ItemOwner::Player)
@@ -7382,6 +7389,30 @@ mod tests {
         assert_eq!(primed.velocity, cgmath::Vector3::new(-0.04, 0.2, 0.01));
         assert!(primed.owner.is_none());
         std::fs::remove_dir_all(base.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    /// `ItemEntity.target` (`Owner` NBT) : aller-retour natif `SavedItemEntity`
+    /// et rétrocompatibilité (ancien JSON sans `target` → `None`).
+    #[test]
+    fn item_entity_target_roundtrip_natif() {
+        let mut rng = 0x5151u32;
+        let mut item = crate::entity::ItemEntity::spawn_item(1, 1, 1, 0, 70, 0, &mut rng);
+        item.target = Some([11, 22, 33, 44]);
+        let saved = SavedItemEntity::from_item(&item);
+        assert_eq!(saved.target, Some([11, 22, 33, 44]));
+        let back = saved.to_item(&mut rng);
+        assert_eq!(back.target, Some([11, 22, 33, 44]));
+        // JSON : le champ n'apparaît que s'il est présent.
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(json.contains("\"target\""), "target sérialisé : {json}");
+        let old: SavedItemEntity = serde_json::from_str(
+            r#"{"item_id":1,"block_id":1,"count":1,"position":{"x":0.0,"y":70.0,"z":0.0},"velocity":{"x":0.0,"y":0.0,"z":0.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.target, None, "ancien JSON rétrocompatible");
+        let mut no_target = saved.clone();
+        no_target.target = None;
+        assert!(!serde_json::to_string(&no_target).unwrap().contains("\"target\""));
     }
 
     /// Cheval-squelette piégé : `skeleton_trap`/`skeleton_trap_time` font
