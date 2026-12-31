@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Gameplay/UI : restes de recette jetés si l'inventaire est plein et chiffres dans l'éditeur de panneau
+- **`container/mod.rs`** : `Container::craft_overflow` / `take_craft_overflow` :
+  lorsqu'un reste de recette (`Recipe.getRemainingItems`, ex. bol d'un ragoût
+  suspect, seau d'un gâteau) ne peut être rendu ni à la grille ni à
+  l'inventaire plein, il est conservé avec ses métadonnées au lieu d'être
+  perdu ; `App::finish_container_action` le lâche au sol
+  (`ResultSlot.onTake` → `player.drop(remainder, false)`).
+- **`app/keyboard.rs` / `app/containers.rs`** : les touches `1-9` sont routées
+  via `App::on_container_digit_key` : dans l'éditeur de panneau
+  (`SignEditScreen`) le chiffre est saisi dans la ligne active
+  (`on_container_text`), ailleurs l'échange hotbar `ClickType.SWAP` reste
+  inchangé (limitation documentée supprimée).
+- **Tests** : `craft_overflow_conserve_les_restes_quand_l_inventaire_est_plein`,
+  `sign_editor_digit_keys_type_instead_of_hotbar_swap`,
+  `finish_container_action_drops_craft_overflow` ; suite `container::`
+  (261 tests) verte.
+
 ### Worldgen/structures : `block_entity_modifier: append_loot` des processeurs JSON (trail ruins)
 - **`world/gen/structure/template.rs`** : `Processor::JsonRule` applique
   désormais `AppendLoot.apply` lorsqu'une règle avec `block_entity_modifier

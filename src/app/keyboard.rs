@@ -1180,7 +1180,8 @@ impl App {
                         }
                     }
                     // Touches 1-9 : échange le slot survolé avec la hotbar
-                    // (`ClickType.SWAP`, cf. `on_container_hotbar_key`).
+                    // (`ClickType.SWAP`) ; dans l'éditeur de panneau, le
+                    // chiffre est saisi dans la ligne active.
                     PhysicalKey::Code(
                         KeyCode::Digit1
                         | KeyCode::Digit2
@@ -1203,7 +1204,7 @@ impl App {
                             PhysicalKey::Code(KeyCode::Digit8) => 7,
                             _ => 8,
                         };
-                        self.on_container_hotbar_key(i);
+                        self.on_container_digit_key(i, text);
                     }
                     _ => {
                         if let Some(text) = text {

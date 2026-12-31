@@ -782,6 +782,10 @@ pub struct Container {
     /// (`Recipe.getRemainingItems` → `ResultSlot.onTake`) : `(case, pile, NBT)`.
     /// Utilisé par la duplication de bannière et la copie de livre écrit.
     pub craft_remaining: Vec<(usize, ItemStack, Option<ItemMeta>)>,
+    /// Restes de recette qui n'ont pas pu être rendus à la grille ni à
+    /// l'inventaire plein (`ResultSlot.onTake` → `player.drop` en Vanilla) :
+    /// l'app les lâche au sol après l'action ([`Container::take_craft_overflow`]).
+    pub craft_overflow: Vec<(ItemStack, Option<ItemMeta>)>,
     /// Fourneau : slots + valeurs de cuisson (`ContainerKind::Furnace`).
     pub furnace: FurnaceState,
     /// Métadonnées latérales des slots du fourneau.
@@ -942,6 +946,7 @@ impl Container {
             result: None,
             result_meta: None,
             craft_remaining: Vec::new(),
+            craft_overflow: Vec::new(),
             furnace: FurnaceState::new(kind.furnace_kind().unwrap_or_default()),
             furnace_meta: std::array::from_fn(|_| None),
             furnace_pos: None,
@@ -2570,8 +2575,9 @@ impl Container {
     /// puis réapplique les restes de la recette (`getRemainingItems`) :
     ///   · case vide après consommation → le reste y est posé ;
     ///   · même item et mêmes métadonnées que ce qui reste → compteurs cumulés ;
-    ///   · sinon le reste part dans l'inventaire du joueur (écart documenté :
-    ///     l'excédent d'un inventaire plein n'est pas jeté au sol ici).
+    ///   · sinon le reste part dans l'inventaire du joueur, et l'excédent d'un
+    ///     inventaire plein est mis dans `craft_overflow` pour être lâché au
+    ///     sol par l'app (`ResultSlot.onTake` → `player.drop`).
     fn consume_craft_ingredients(&mut self, inv: &mut Inventory) {
         let remaining = std::mem::take(&mut self.craft_remaining);
         for i in 0..self.grid_len() {
@@ -2595,9 +2601,19 @@ impl Container {
             {
                 self.grid[i].count = self.grid[i].count.saturating_add(rem.count);
             } else {
-                let _ = inv.add_stack_with_meta_remainder(rem, rem_meta);
+                let leftover_meta = rem_meta.clone();
+                let leftover = inv.add_stack_with_meta_remainder(rem, rem_meta);
+                if !leftover.is_empty() {
+                    self.craft_overflow.push((leftover, leftover_meta));
+                }
             }
         }
+    }
+
+    /// Restes de recette non rangés (inventaire plein) à lâcher au sol par
+    /// l'appelant (`player.drop(remainder, false)`).
+    pub fn take_craft_overflow(&mut self) -> Vec<(ItemStack, Option<ItemMeta>)> {
+        std::mem::take(&mut self.craft_overflow)
     }
 
     /// Rend au joueur l'item tenu par le curseur (à la fermeture de la fenêtre,
@@ -6286,5 +6302,29 @@ mod tests {
         assert!(c.cursor_meta.is_none());
         assert_eq!(c.cursor.id, bundle_id);
         assert!(inv.slots[10].is_empty());
+    }
+
+    /// Restes de recette (`getRemainingItems`) : si la grille et l'inventaire
+    /// sont pleins, l'excédent est mis dans `craft_overflow` (au lieu d'être
+    /// perdu) pour être jeté au sol par l'App.
+    #[test]
+    fn craft_overflow_conserve_les_restes_quand_l_inventaire_est_plein() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let bowl = crate::minecraft_data::item_id_u16("bowl").unwrap();
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let mut inv = Inventory::default();
+        for slot in inv.slots.iter_mut() {
+            *slot = ItemStack::new(stone, 64);
+        }
+        let mut c = Container::new(ContainerKind::Crafting);
+        // La case 0 reste occupée par un autre item (pas de place pour le reste).
+        c.grid[0] = ItemStack::new(BLOCK_OAK_PLANKS, 2);
+        c.craft_remaining = vec![(0, ItemStack::new_item(bowl, 1), None)];
+        c.consume_craft_ingredients(&mut inv);
+        let overflow = c.take_craft_overflow();
+        assert_eq!(overflow.len(), 1, "reste non rangé conservé");
+        assert_eq!(overflow[0].0.id, bowl);
+        assert_eq!(overflow[0].0.count, 1);
+        assert!(c.take_craft_overflow().is_empty(), "drainé une seule fois");
     }
 }

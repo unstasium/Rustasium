@@ -5800,6 +5800,16 @@ impl App {
             );
         }
         self.sync_enchanting_after_action(before);
+        // Restes de recette non rangés (inventaire plein) : `ResultSlot.onTake`
+        // → `player.drop(remainder, false)`.
+        let craft_overflow = self
+            .container
+            .as_mut()
+            .map(|c| c.take_craft_overflow())
+            .unwrap_or_default();
+        for (stack, meta) in craft_overflow {
+            self.drop_stack_with_meta(stack, meta);
+        }
         // Fonte : expérience accumulée versée à la prise du résultat.
         self.drain_container_xp();
         // NBT de l'offre du marchand (enchantements, potion, carte au trésor)
@@ -6515,6 +6525,20 @@ impl App {
         self.container_swap_key(hotbar, false);
     }
 
+    /// Touches **1-9** routées depuis `app/keyboard.rs` : dans l'éditeur de
+    /// panneau (`SignEditScreen`), le chiffre est saisi dans la ligne active
+    /// (`on_container_text`) ; partout ailleurs il déclenche l'échange hotbar
+    /// (`ClickType.SWAP`).
+    pub fn on_container_digit_key(&mut self, digit: usize, text: Option<&str>) {
+        if self.container.as_ref().is_some_and(|c| c.sign_editor()) {
+            if let Some(text) = text {
+                self.on_container_text(text);
+            }
+        } else {
+            self.on_container_hotbar_key(digit);
+        }
+    }
+
     /// Touche **F** pendant une fenêtre : échange le slot survolé avec
     /// l'off-hand (`ClickType.SWAP` bouton 40, `InventoryMenu.SHIELD_SLOT`).
     pub fn on_container_offhand_key(&mut self) {
@@ -6536,9 +6560,8 @@ impl App {
             return;
         }
         // Éditeur de panneau : aucune hotbar à échanger (l'écran n'a pas de
-        // slots). Limitation documentée : `app/keyboard.rs` route les touches
-        // 1-9 vers l'échange hotbar (pas vers la saisie) — les chiffres ne
-        // peuvent donc pas être tapés dans une ligne de panneau.
+        // slots) ; `app/keyboard.rs` route les chiffres 1-9 vers la saisie
+        // (`on_container_digit_key`), ce garde-fou reste défensif.
         if self.container.as_ref().is_some_and(|c| c.sign_editor()) {
             return;
         }
@@ -13335,5 +13358,59 @@ mod tests {
             "anvil",
             "créatif : pas d'usure"
         );
+    }
+
+    /// Chiffres 1-9 dans l'éditeur de panneau : `on_container_digit_key` les
+    /// saisit dans la ligne active au lieu d'échanger la hotbar ; hors éditeur,
+    /// il échange bien le slot hotbar.
+    #[test]
+    fn sign_editor_digit_keys_type_instead_of_hotbar_swap() {
+        let (mut app, _registry_guard) = test_app_registry();
+        let pos = (438, 64, 434);
+        app.open_sign_editor(pos);
+        app.on_container_digit_key(4, Some("5"));
+        assert_eq!(
+            app.container.as_ref().unwrap().sign.as_ref().unwrap().front[0],
+            "5"
+        );
+        app.on_container_digit_key(8, Some("9"));
+        assert_eq!(
+            app.container.as_ref().unwrap().sign.as_ref().unwrap().front[0],
+            "59"
+        );
+        app.close_container();
+        block_entity::forget(pos);
+    }
+
+    /// Restes de recette en attente : `finish_container_action` les lâche au
+    /// sol (`player.drop`) au lieu de les perdre.
+    #[test]
+    fn finish_container_action_drops_craft_overflow() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        app.player = Some(PlayerPhysics::new(Point3::new(8.5, 70.0, 8.5)));
+        app.open_container(ContainerKind::Crafting);
+        let bowl = crate::minecraft_data::item_id_u16("bowl").unwrap();
+        app.container
+            .as_mut()
+            .unwrap()
+            .craft_overflow
+            .push((ItemStack::new_item(bowl, 1), None));
+        let before = app.container_advancement_snapshot();
+        let level = app.container.as_ref().unwrap().levels;
+        app.finish_container_action(level, &before, None);
+        assert!(
+            app.items
+                .iter()
+                .any(|it| it.item_id == bowl || it.block_id == bowl),
+            "le reste de recette doit être jeté au sol"
+        );
+        assert!(app
+            .container
+            .as_ref()
+            .unwrap()
+            .craft_overflow
+            .is_empty());
+        app.close_container();
     }
 }
