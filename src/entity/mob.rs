@@ -15344,7 +15344,7 @@ impl Mob {
                             );
                             let to = Vector3::new(
                                 p.position.x,
-                                p.position.y + physics::PLAYER_EYE_HEIGHT,
+                                p.position.y + p.eye_height(),
                                 p.position.z,
                             );
                             let delta = to - from;
@@ -16698,7 +16698,9 @@ impl Mob {
                             let p_in_water = world_pos_in_water(
                                 &*world,
                                 pp,
-                                physics::PLAYER_HEIGHT,
+                                player
+                                    .map(|p| p.player_height())
+                                    .unwrap_or(physics::PLAYER_HEIGHT),
                             );
                             if p_in_water == in_water {
                                 Some(pp)
@@ -17160,7 +17162,7 @@ impl Mob {
                         (
                             Vector3::new(p.position.x, p.position.y, p.position.z),
                             physics::PLAYER_WIDTH,
-                            physics::PLAYER_HEIGHT,
+                            p.player_height(),
                             p.velocity,
                             p.on_ground,
                             p.knockback_resistance,
@@ -17581,7 +17583,9 @@ impl Mob {
                         {
                             let pe = Vector3::new(
                                 pp.x,
-                                pp.y + physics::PLAYER_EYE_HEIGHT,
+                                pp.y + player
+                                    .map(|p| p.eye_height())
+                                    .unwrap_or(physics::PLAYER_EYE_HEIGHT),
                                 pp.z,
                             );
                             behaviors::has_line_of_sight(
@@ -18474,7 +18478,9 @@ impl Mob {
                         {
                             let pe = Vector3::new(
                                 pp.x,
-                                pp.y + physics::PLAYER_EYE_HEIGHT,
+                                pp.y + player
+                                    .map(|p| p.eye_height())
+                                    .unwrap_or(physics::PLAYER_EYE_HEIGHT),
                                 pp.z,
                             );
                             behaviors::has_line_of_sight(
@@ -21637,10 +21643,10 @@ impl Mob {
                 target,
                 Vector3::new(
                     target.x,
-                    target.y + physics::PLAYER_EYE_HEIGHT,
+                    target.y + p.eye_height(),
                     target.z,
                 ),
-                physics::PLAYER_HEIGHT,
+                p.player_height(),
                 Some(p),
             )
         };
@@ -23106,7 +23112,7 @@ impl Mob {
                 Vector3::new(p.position.x, p.position.y, p.position.z),
                 Vector3::new(
                     p.position.x,
-                    p.position.y + crate::physics::PLAYER_EYE_HEIGHT,
+                    p.position.y + p.eye_height(),
                     p.position.z,
                 ),
             )
@@ -23267,7 +23273,7 @@ impl Mob {
             self.eye_position(),
             Vector3::new(
                 p.position.x,
-                p.position.y + crate::physics::PLAYER_EYE_HEIGHT,
+                p.position.y + p.eye_height(),
                 p.position.z,
             ),
         );
@@ -23676,7 +23682,7 @@ impl Mob {
             self.eye_position(),
             Vector3::new(
                 p.position.x,
-                p.position.y + crate::physics::PLAYER_EYE_HEIGHT,
+                p.position.y + p.eye_height(),
                 p.position.z,
             ),
         );
@@ -23771,9 +23777,7 @@ impl Mob {
             "poison"
         };
         let dx = target.position.x + target.velocity.x - self.position.x;
-        let dy = target.position.y + crate::physics::PLAYER_EYE_HEIGHT
-            - 1.1
-            - self.position.y;
+        let dy = target.position.y + target.eye_height() - 1.1 - self.position.y;
         let dz = target.position.z + target.velocity.z - self.position.z;
         let d3 = (dx * dx + dz * dz).sqrt();
         let eye = self.eye_position();
@@ -23969,10 +23973,10 @@ impl Mob {
                 target,
                 Vector3::new(
                     target.x,
-                    target.y + physics::PLAYER_EYE_HEIGHT,
+                    target.y + p.eye_height(),
                     target.z,
                 ),
-                physics::PLAYER_HEIGHT,
+                p.player_height(),
                 Some(p),
             )
         };
@@ -25380,7 +25384,7 @@ impl Mob {
                 let eye = self.eye_position();
                 let tgt = Vector3::new(
                     p.position.x,
-                    p.position.y + physics::PLAYER_EYE_HEIGHT,
+                    p.position.y + p.eye_height(),
                     p.position.z,
                 );
                 let look_yaw = yaw_between(eye, tgt);
@@ -35670,7 +35674,7 @@ impl Mob {
                 // lookAt.getEyeY()` (shulker).
                 eye.y
             } else {
-                p.position.y + physics::PLAYER_EYE_HEIGHT
+                p.position.y + p.eye_height()
             };
             let pe = Vector3::new(p.position.x, target_y, p.position.z);
             (yaw_between(eye, pe), pitch_between(eye, pe))

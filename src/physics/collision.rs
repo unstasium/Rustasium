@@ -494,7 +494,7 @@ pub fn can_place_state_at(player: &Aabb, pos: (i32, i32, i32), state: u16) -> bo
 /// vitres) résolues depuis la grille de pile, avec repli `get_state_world`
 /// pour les voisins hors boîte — même résultat que l'ancienne lecture voxel
 /// par voxel (`block_collision_boxes_for_state_at`).
-fn check_aabb_collision(world: &World, aabb: &Aabb) -> bool {
+pub(crate) fn check_aabb_collision(world: &World, aabb: &Aabb) -> bool {
     let min_x = (aabb.min.x - EPSILON).floor() as i32;
     let max_x = (aabb.max.x + EPSILON).floor() as i32;
     let min_y = (aabb.min.y - EPSILON).floor() as i32;
@@ -937,7 +937,22 @@ pub(crate) fn resolve_collision_ctx(
     velocity: Vector3<f32>,
     ctx: Option<&EntityCollisionContext>,
 ) -> (Point3<f32>, bool, Vector3<f32>) {
-    let aabb = Aabb::new(old_pos, PLAYER_WIDTH, PLAYER_HEIGHT);
+    resolve_collision_ctx_height(world, old_pos, velocity, ctx, PLAYER_HEIGHT)
+}
+
+/// Variante de [`resolve_collision_ctx`] avec la hauteur d'AABB de la pose
+/// courante du joueur (`Player.getDimensions(Pose).height` : 1,8 debout,
+/// 1,5 accroupi, 0,6 nage/rampement/vol plané/riptide). Vanilla `Entity.move`
+/// utilise toujours `getBoundingBox()` de la pose courante ; auparavant la
+/// collision du joueur utilisait 1,8 en toutes circonstances.
+pub(crate) fn resolve_collision_ctx_height(
+    world: &World,
+    old_pos: Point3<f32>,
+    velocity: Vector3<f32>,
+    ctx: Option<&EntityCollisionContext>,
+    height: f32,
+) -> (Point3<f32>, bool, Vector3<f32>) {
+    let aabb = Aabb::new(old_pos, PLAYER_WIDTH, height);
     let disp = sweep_movement_ctx(world, &aabb, velocity, ctx);
     let on_ground = velocity.y < 0.0 && disp.y > velocity.y + EPSILON;
 
@@ -947,7 +962,7 @@ pub(crate) fn resolve_collision_ctx(
     let mut total = disp;
     let mut stepped = false;
     if on_ground && (blocked_x || blocked_z) {
-        if let Some(step) = try_step_up_ctx(world, old_pos, velocity, disp, ctx) {
+        if let Some(step) = try_step_up_ctx(world, old_pos, velocity, disp, ctx, height) {
             total = step;
             stepped = true;
         }
@@ -979,8 +994,9 @@ fn try_step_up_ctx(
     velocity: Vector3<f32>,
     normal: Vector3<f32>,
     ctx: Option<&EntityCollisionContext>,
+    height: f32,
 ) -> Option<Vector3<f32>> {
-    let aabb = Aabb::new(pos, PLAYER_WIDTH, PLAYER_HEIGHT);
+    let aabb = Aabb::new(pos, PLAYER_WIDTH, height);
 
     // Sonde 1 : (dx, maxUpStep, dz)
     let up1 = sweep_movement_ctx(
@@ -1030,7 +1046,19 @@ pub(crate) fn maybe_back_off_from_edge(
     dx: f32,
     dz: f32,
 ) -> (f32, f32) {
-    let aabb = Aabb::new(pos, PLAYER_WIDTH, PLAYER_HEIGHT);
+    maybe_back_off_from_edge_height(world, pos, dx, dz, PLAYER_HEIGHT)
+}
+
+/// Variante de [`maybe_back_off_from_edge`] utilisant la hauteur de la pose
+/// courante (`Level.noCollision(box.move(...))` lit `getBoundingBox()`).
+pub(crate) fn maybe_back_off_from_edge_height(
+    world: &World,
+    pos: Point3<f32>,
+    dx: f32,
+    dz: f32,
+    height: f32,
+) -> (f32, f32) {
+    let aabb = Aabb::new(pos, PLAYER_WIDTH, height);
     // `Level.noCollision(box.move(d, -maxUpStep, e))` : vrai si rien ne soutient
     // la boîte décalée à moins de STEP_HEIGHT sous les pieds.
     let no_support = |d: f32, e: f32| {

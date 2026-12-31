@@ -2638,9 +2638,7 @@ impl App {
     /// boîte de ramassage est neutralisée, les items continuent de tomber.
     pub fn update_items(&mut self) {
         let player_bb = match &self.player {
-            Some(p) => {
-                physics::Aabb::new(p.position, physics::PLAYER_WIDTH, physics::PLAYER_HEIGHT)
-            }
+            Some(p) => p.aabb(),
             None => return,
         };
         // AABB joueur gonflée (1.0, 0.5, 1.0) : volume de ramassage Vanilla.
@@ -6564,6 +6562,8 @@ impl App {
         player.using_item = self.player_health.use_item.is_some();
         player.sprinting = actions.contains(&Action::Sprint) && !actions.contains(&Action::Sneak);
         player.sneaking = actions.contains(&Action::Sneak);
+        // `Player.isAutoSpinAttack()` (riptide) : pose `SPIN_ATTACK` (0,6×0,6).
+        player.auto_spin_attack = riptide_spin_active();
         // Vol : permanent en spectateur, coupé hors modes `can_fly` (ceinture
         // de sécurité — `set_game_mode` s'en charge aussi).
         if self.game_mode == gamerules::GameMode::Spectator {
@@ -6648,7 +6648,7 @@ impl App {
             world.get_state_world(fx, player.position.y.floor() as i32, fz),
         ) || crate::world::fluid::is_water_state(world.get_state_world(
             fx,
-            (player.position.y + physics::PLAYER_EYE_HEIGHT).floor() as i32,
+            (player.position.y + player.eye_height()).floor() as i32,
             fz,
         ));
         let (sneaking, sprinting) = (player.sneaking, player.sprinting);
@@ -7204,11 +7204,7 @@ impl App {
         use cgmath::{Point3, Vector3};
         for push in &pushes {
             if let Some(p) = self.player.as_mut() {
-                let aabb = crate::physics::Aabb::new(
-                    p.position,
-                    crate::physics::PLAYER_WIDTH,
-                    crate::physics::PLAYER_HEIGHT,
-                );
+                let aabb = p.aabb();
                 if let Some(dy) = push.displacement_for(&aabb) {
                     let next = Point3::new(p.position.x, p.position.y + dy, p.position.z);
                     p.position = next;
@@ -13323,7 +13319,7 @@ impl App {
                 let yaw = player.camera.yaw.to_radians();
                 renderer.particles_mut().spawn_sweep_attack(cgmath::Vector3::new(
                     player.position.x + yaw.cos(),
-                    player.position.y + crate::physics::PLAYER_HEIGHT * 0.5,
+                    player.position.y + player.player_height() * 0.5,
                     player.position.z + yaw.sin(),
                 ));
             }

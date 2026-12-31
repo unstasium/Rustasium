@@ -3358,11 +3358,7 @@ impl App {
                 });
             }
             if let Some(p) = &self.player {
-                let aabb = crate::physics::Aabb::new(
-                    p.position,
-                    crate::physics::PLAYER_WIDTH,
-                    crate::physics::PLAYER_HEIGHT,
-                );
+                let aabb = p.aabb();
                 targets.push(ExplosionTarget {
                     target: DamageTarget::Player,
                     position: [p.position.x, p.position.y, p.position.z],

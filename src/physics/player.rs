@@ -1,6 +1,7 @@
 // physics/player.rs - Caméra et état physique du joueur (gravité, mouvement, saut)
 use super::collision::{
-    block_collision_boxes, maybe_back_off_from_edge, resolve_collision, resolve_collision_ctx,
+    block_collision_boxes, check_aabb_collision, maybe_back_off_from_edge_height,
+    resolve_collision_ctx_height,
     Aabb, EntityCollisionContext,
 };
 use super::{
@@ -735,6 +736,65 @@ fn block_climbable(block: u16) -> bool {
     table.get(block as usize).copied().unwrap_or_else(|| block_climbable_direct(block))
 }
 
+/// Pose du joueur (`net.minecraft.world.entity.Pose`, 1.20.1).
+///
+/// `Player.POSES` : `STANDING` 0,6×1,8, `CROUCHING` 0,6×1,5,
+/// `SWIMMING`/`FALL_FLYING`/`SPIN_ATTACK` 0,6×0,6. `Player.updatePlayerPose`
+/// la recalcule à chaque tick : la pose préférée (vol plané, nage, riptide,
+/// accroupi, debout) est remplacée par `CROUCHING` puis `SWIMMING` si elle ne
+/// tient pas dans l'espace disponible — c'est ce qui permet de **ramper**
+/// (nage visuelle forcée) dans un couloir de 1 bloc, même hors de l'eau.
+///
+/// Écart documenté : `Pose.SLEEPING` n'est pas posée par la physique (le
+/// sommeil est géré par `App::sleep`, qui fige le joueur sans tick de pose).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlayerPose {
+    #[default]
+    Standing,
+    Crouching,
+    Swimming,
+    FallFlying,
+    SpinAttack,
+}
+
+impl PlayerPose {
+    /// Hauteur d'AABB (`Player.POSES`).
+    #[inline]
+    pub fn height(self) -> f32 {
+        match self {
+            PlayerPose::Standing => PLAYER_HEIGHT,
+            PlayerPose::Crouching => PLAYER_HEIGHT_CROUCHING,
+            PlayerPose::Swimming | PlayerPose::FallFlying | PlayerPose::SpinAttack => {
+                PLAYER_HEIGHT_SWIMMING
+            }
+        }
+    }
+
+    /// `Player.getStandingEyeHeight(Pose, EntityDimensions)`.
+    #[inline]
+    pub fn eye_height(self) -> f32 {
+        match self {
+            PlayerPose::Standing => PLAYER_EYE_HEIGHT,
+            PlayerPose::Crouching => PLAYER_EYE_HEIGHT_CROUCHING,
+            PlayerPose::Swimming | PlayerPose::FallFlying | PlayerPose::SpinAttack => {
+                PLAYER_EYE_HEIGHT_SWIMMING
+            }
+        }
+    }
+
+    /// `Entity.hasPose(Pose.SWIMMING)`.
+    #[inline]
+    pub fn is_swimming_pose(self) -> bool {
+        matches!(self, PlayerPose::Swimming)
+    }
+
+    /// `Entity.hasPose(Pose.CROUCHING)` (`isCrouching`).
+    #[inline]
+    pub fn is_crouching(self) -> bool {
+        matches!(self, PlayerPose::Crouching)
+    }
+}
+
 /// État physique du joueur
 #[derive(Debug, Clone, Copy)]
 pub struct PlayerPhysics {    /// Position des pieds (bas de l'AABB) — position du dernier tick
@@ -757,6 +817,12 @@ pub struct PlayerPhysics {    /// Position des pieds (bas de l'AABB) — positio
     pub sneaking: bool,
     /// Nage (Vanilla `Entity.isSwimming` : sprint + sous l'eau) ?
     pub swimming: bool,
+    /// Pose courante (`Player.updatePlayerPose` en fin de tick). Choisit la
+    /// hauteur/eye-height et le visuel de nage (ramper = pose `Swimming`).
+    pub pose: PlayerPose,
+    /// `Player.isAutoSpinAttack()` (riptide) : renseigné par l'app avant le
+    /// tick (`app::gameplay::riptide_spin_active`), prioritaire sur accroupi.
+    pub auto_spin_attack: bool,
     /// `LivingEntity.swimAmount` : 0 = debout, 1 = nage visuelle. Monte et
     /// descend de 0,09 par tick (`LivingEntity.updateSwimAmount`, l.2854).
     pub swim_amount: f32,
@@ -1005,6 +1071,8 @@ impl PlayerPhysics {
             sprinting: false,
             sneaking: false,
             swimming: false,
+            pose: PlayerPose::Standing,
+            auto_spin_attack: false,
             swim_amount: 0.0,
             prev_swim_amount: 0.0,
             in_water: false,
@@ -1101,31 +1169,80 @@ impl PlayerPhysics {
     }
 
     /// `Player.getStandingEyeHeight(Pose, EntityDimensions)` : 1.62 debout,
-    /// 1.27 accroupi, 0.4 nage/elytra.
+    /// 1.27 accroupi, 0.4 nage/elytra/riptide.
     pub fn eye_height(&self) -> f32 {
-        // `Player.updatePlayerPose` teste `FALL_FLYING` avant `SWIMMING`, donc
-        // le vol plané l'emporte sur la nage ; `getStandingEyeHeight` renvoie
-        // 0,4 pour SWIMMING / FALL_FLYING / SPIN_ATTACK.
-        if self.fall_flying || self.swimming {
-            PLAYER_EYE_HEIGHT_SWIMMING
-        } else if self.sneaking {
-            PLAYER_EYE_HEIGHT_CROUCHING
-        } else {
-            PLAYER_EYE_HEIGHT
-        }
+        self.pose.eye_height()
     }
 
     /// `Player.getDimensions(Pose).height` : 1.8 debout, 1.5 accroupi,
-    /// 0.6 nage/elytra. La largeur reste 0.6.
+    /// 0.6 nage/elytra/riptide (y compris rampement forcé). La largeur reste
+    /// 0.6.
     pub fn player_height(&self) -> f32 {
-        // `Player.POSES` : `Pose.FALL_FLYING` = 0,6 × 0,6 (comme SWIMMING).
-        if self.fall_flying || self.swimming {
-            PLAYER_HEIGHT_SWIMMING
-        } else if self.sneaking {
-            PLAYER_HEIGHT_CROUCHING
-        } else {
-            PLAYER_HEIGHT
+        self.pose.height()
+    }
+
+    /// `Entity.isVisuallySwimming()` / `LivingEntity.isVisuallySwimming()` :
+    /// pose `SWIMMING` (nage en eau ou rampement sous un plafond bas), ou pose
+    /// `FALL_FLYING` alors que le drapeau de vol plané est retombé.
+    #[inline]
+    pub fn is_visually_swimming(&self) -> bool {
+        self.pose.is_swimming_pose()
+            || (!self.fall_flying && matches!(self.pose, PlayerPose::FallFlying))
+    }
+
+    /// `Entity.isVisuallyCrawling()` : nage visuelle hors de l'eau.
+    #[inline]
+    pub fn is_visually_crawling(&self) -> bool {
+        self.is_visually_swimming() && !self.in_water
+    }
+
+    /// `Player.isCrouching()` (`hasPose(Pose.CROUCHING)`).
+    #[inline]
+    pub fn is_crouching(&self) -> bool {
+        self.pose.is_crouching()
+    }
+
+    /// `Entity.canEnterPose(Pose)` : `level.noCollision(this,
+    /// getBoundingBoxForPose(pose).deflate(1.0E-7D))`. Le joueur n'étant pas
+    /// une entité du monde, seules les boîtes de collision des blocs sont
+    /// testées (pas de collision entité-à-entité dans ce moteur).
+    pub fn can_enter_pose(&self, world: &World, pose: PlayerPose) -> bool {
+        let aabb = Aabb::new(self.position, PLAYER_WIDTH, pose.height());
+        const D: f32 = 1.0e-7;
+        let deflated = Aabb {
+            min: Point3::new(aabb.min.x + D, aabb.min.y + D, aabb.min.z + D),
+            max: Point3::new(aabb.max.x - D, aabb.max.y - D, aabb.max.z - D),
+        };
+        !check_aabb_collision(world, &deflated)
+    }
+
+    /// `Player.updatePlayerPose` (1.20.1, l.354-382) : recalcule la pose en
+    /// fin de tick d'après l'espace disponible autour de la position courante.
+    pub fn update_player_pose(&mut self, world: &World) {
+        if !self.can_enter_pose(world, PlayerPose::Swimming) {
+            return;
         }
+        let preferred = if self.fall_flying {
+            PlayerPose::FallFlying
+        } else if self.swimming {
+            PlayerPose::Swimming
+        } else if self.auto_spin_attack {
+            PlayerPose::SpinAttack
+        } else if self.sneaking && !self.flying {
+            PlayerPose::Crouching
+        } else {
+            PlayerPose::Standing
+        };
+        let pose = if self.riding.is_none() && !self.can_enter_pose(world, preferred) {
+            if self.can_enter_pose(world, PlayerPose::Crouching) {
+                PlayerPose::Crouching
+            } else {
+                PlayerPose::Swimming
+            }
+        } else {
+            preferred
+        };
+        self.pose = pose;
     }
 
     /// Position des yeux interpolée (caméra)
@@ -1611,7 +1728,7 @@ impl PlayerPhysics {
     /// la cible lit donc `isVisuallySwimming` du tick précédent.
     fn update_swim_amount(&mut self) {
         self.prev_swim_amount = self.swim_amount;
-        if self.swimming {
+        if self.is_visually_swimming() {
             self.swim_amount = (self.swim_amount + 0.09).min(1.0);
         } else {
             self.swim_amount = (self.swim_amount - 0.09).max(0.0);
@@ -1846,8 +1963,13 @@ impl PlayerPhysics {
             self.velocity = Vector3::new(0.0, 0.0, 0.0);
         }
         let ctx = self.collision_context();
-        let (final_pos, on_ground, disp) =
-            resolve_collision_ctx(world, self.position, move_delta, Some(&ctx));
+        let (final_pos, on_ground, disp) = resolve_collision_ctx_height(
+            world,
+            self.position,
+            move_delta,
+            Some(&ctx),
+            self.player_height(),
+        );
 
         // `Entity.move` annule les composantes bloquées.
         let blocked_x = (disp.x - move_delta.x).abs() > EPSILON;
@@ -1937,8 +2059,23 @@ impl PlayerPhysics {
             );
         }
 
-        // Nage (Vanilla `Entity.updateSwimming`) : sprint + sous l'eau.
-        self.swimming = self.sprinting && in_water && eye_water;
+        // Nage (`Entity.updateSwimming`, l.1177-1183) : depuis la nage, il
+        // suffit de sprinter et d'être dans l'eau ; pour l'entrer, il faut en
+        // plus être sous l'eau (`isUnderWater` = yeux dans l'eau et corps dans
+        // l'eau) et que le bloc aux pieds soit de l'eau.
+        if self.swimming {
+            self.swimming = self.sprinting && in_water;
+        } else {
+            let (fx, fy, fz) = (
+                self.position.x.floor() as i32,
+                self.position.y.floor() as i32,
+                self.position.z.floor() as i32,
+            );
+            let feet_water = fluid_of_state_or_waterlogged(
+                world.get_state_world(fx, fy, fz),
+            ) == Some(FluidKind::Water);
+            self.swimming = self.sprinting && eye_water && in_water && feet_water;
+        }
 
         // `LivingEntity.baseTick` → `removeSoulSpeed`/`tryAddSoulSpeed` :
         // le modificateur `MOVEMENT_SPEED` (`ADDITION` `0.03 × (1 + 0.35 ×
@@ -2111,16 +2248,26 @@ impl PlayerPhysics {
                 self.velocity = Vector3::new(0.0, 0.0, 0.0);
             }
             if self.sneaking && self.on_ground && move_delta.y <= 0.0 {
-                let (dx, dz) =
-                    maybe_back_off_from_edge(world, self.position, move_delta.x, move_delta.z);
+                let (dx, dz) = maybe_back_off_from_edge_height(
+                    world,
+                    self.position,
+                    move_delta.x,
+                    move_delta.z,
+                    self.player_height(),
+                );
                 move_delta.x = dx;
                 move_delta.z = dz;
             }
 
             // 4. Intégration + collision (Vanilla : accélérer → déplacer → traînée).
             let ctx = self.collision_context();
-            let (final_pos, on_ground, disp) =
-                resolve_collision_ctx(world, self.position, move_delta, Some(&ctx));
+            let (final_pos, on_ground, disp) = resolve_collision_ctx_height(
+                world,
+                self.position,
+                move_delta,
+                Some(&ctx),
+                self.player_height(),
+            );
             self.position = final_pos;
             self.on_ground = on_ground;
 
@@ -2292,6 +2439,7 @@ impl PlayerPhysics {
         if self.stuck_speed_multiplier.x != 0.0 {
             self.fall_distance = 0.0;
         }
+        self.update_player_pose(world);
         self.end_render_tick();
     }
 
@@ -2353,8 +2501,13 @@ impl PlayerPhysics {
             self.velocity = Vector3::new(0.0, 0.0, 0.0);
         }
         let ctx = self.collision_context();
-        let (final_pos, on_ground, disp) =
-            resolve_collision_ctx(world, self.position, move_delta, Some(&ctx));
+        let (final_pos, on_ground, disp) = resolve_collision_ctx_height(
+            world,
+            self.position,
+            move_delta,
+            Some(&ctx),
+            self.player_height(),
+        );
         self.position = final_pos;
         self.on_ground = on_ground;
         let block_speed = crate::world::block::speed_factor_at(
@@ -2431,6 +2584,8 @@ impl PlayerPhysics {
         // `Entity.move` alimente `walkDist` aussi en vol (non spectateur) ;
         // `Player.aiStep` garde `bob = 0` hors contact au sol.
         self.update_walk_bob(disp.x.hypot(disp.z));
+        // `Player.tick` (l.279) : `updatePlayerPose()` en fin de tick.
+        self.update_player_pose(world);
         self.end_render_tick();
     }
 
@@ -2485,6 +2640,9 @@ impl PlayerPhysics {
         // `Entity.move` branche `noPhysics` : pas de `walkDist` ; le bobbing
         // (`Player.aiStep`, `onGround = false`) redescend vers 0.
         self.update_walk_bob(0.0);
+        // Spectateur : `Player.isSwimming()` est faux et rien ne bloque la
+        // pose préférée `STANDING` (pas de collision).
+        self.pose = PlayerPose::Standing;
         self.end_render_tick();
     }
 
@@ -5013,6 +5171,106 @@ mod tests {
             "[STEP-DENSE] {n} itérations : noms {best_slow:.3} ms → tables {best_fast:.3} ms (×{:.2})",
             best_slow / best_fast.max(1e-9)
         );
+    }
+
+
+    /// `Player.updatePlayerPose` : sous un plafond à **1 bloc** (300..301) le
+    /// joueur est forcé en pose `SWIMMING` (rampement) : hauteur 0,6, yeux
+    /// 0,4, nage visuelle/crawling sans eau ; il avance dans le couloir grâce
+    /// à la collision à la hauteur de sa pose, puis redevient `STANDING` en
+    /// sortant.
+    #[test]
+    fn rampe_sous_plafond_un_bloc_avec_collision_06() {
+        let mut world = flat_world();
+        // Couloir de 1 bloc de haut : plafond à y=301 sur x=8..=14 (z=8).
+        for x in 8..15 {
+            world.set_block_world(x, 301, 8, BLOCK_STONE);
+        }
+        let mut p = grounded(8.5, 8.5);
+        p.tick(&world, &PlayerInput::default());
+        assert_eq!(p.pose, PlayerPose::Swimming, "plafond 1 bloc → pose nage");
+        assert!((p.player_height() - 0.6).abs() < 1e-6);
+        assert!((p.eye_height() - 0.4).abs() < 1e-6);
+        assert!(p.is_visually_swimming());
+        assert!(p.is_visually_crawling(), "hors eau : rampement visuel");
+        assert!(!p.is_crouching());
+        assert!(!p.swimming, "ramper n'est pas le drapeau isSwimming");
+
+        // Avance dans le couloir (caméra par défaut : +X).
+        let input = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+        for _ in 0..10 {
+            p.tick(&world, &input);
+        }
+        assert!(p.position.x > 9.5, "le joueur rampe dans le couloir : x={}", p.position.x);
+        assert_eq!(p.pose, PlayerPose::Swimming);
+        // Sortie du couloir (x > 15.3) : la pose redevient debout.
+        for _ in 0..40 {
+            p.tick(&world, &input);
+        }
+        assert!(p.position.x > 15.3, "sortie du couloir : x={}", p.position.x);
+        assert_eq!(p.pose, PlayerPose::Standing, "redevient debout");
+        assert!((p.player_height() - 1.8).abs() < 1e-6);
+        assert!(p.eye_height() > 1.6);
+    }
+
+    /// Plafond à 1,5 bloc (dalle haute à y=301) : `STANDING` (1,8) ne tient
+    /// pas, `CROUCHING` (1,5) oui → pose accroupie forcée même sans touche
+    /// accroupi, AABB 1,5 et œil 1,27 (`isCrouching`).
+    #[test]
+    fn accroupissement_force_sous_dalle_haute() {
+        let mut world = flat_world();
+        let top_slab = crate::world::block::state_with(
+            crate::world::chunk::BLOCK_OAK_SLAB,
+            &[("type", "top")],
+        )
+        .unwrap();
+        for x in 8..12 {
+            world.set_state_world(x, 301, 8, top_slab);
+        }
+        let mut p = grounded(8.5, 8.5);
+        p.tick(&world, &PlayerInput::default());
+        assert_eq!(p.pose, PlayerPose::Crouching);
+        assert!(p.is_crouching());
+        assert!((p.player_height() - 1.5).abs() < 1e-6);
+        assert!((p.eye_height() - 1.27).abs() < 1e-6);
+        assert!(!p.is_visually_swimming());
+
+        // Collision à 1,5 : avance sous la dalle (l'ancienne AABB 1,8 était
+        // bloquée par la dalle).
+        let input = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+        for _ in 0..10 {
+            p.tick(&world, &input);
+        }
+        assert!(p.position.x > 9.5, "accroupi forcé avance sous la dalle : x={}", p.position.x);
+    }
+
+    /// Plafond à 2 blocs (y=302) : debout (1,8) tient, aucune pose forcée ;
+    /// accroupi volontaire reste `CROUCHING` (1,5).
+    #[test]
+    fn plafond_deux_blocs_laisse_debout_et_accroupi_volontaire() {
+        let mut world = flat_world();
+        for x in 8..12 {
+            world.set_block_world(x, 302, 8, BLOCK_STONE);
+        }
+        let mut p = grounded(8.5, 8.5);
+        p.tick(&world, &PlayerInput::default());
+        assert_eq!(p.pose, PlayerPose::Standing);
+        assert!((p.player_height() - 1.8).abs() < 1e-6);
+
+        p.sneaking = true;
+        let input = PlayerInput {
+            sneak: true,
+            ..Default::default()
+        };
+        p.tick(&world, &input);
+        assert_eq!(p.pose, PlayerPose::Crouching);
+        assert!((p.player_height() - 1.5).abs() < 1e-6);
     }
 
 }

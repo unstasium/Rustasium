@@ -1725,11 +1725,7 @@ impl App {
                         });
                     }
                     if let Some(p) = &self.player {
-                        let aabb = crate::physics::Aabb::new(
-                            p.position,
-                            crate::physics::PLAYER_WIDTH,
-                            crate::physics::PLAYER_HEIGHT,
-                        );
+                        let aabb = p.aabb();
                         targets.push(ExplosionTarget {
                             target: DamageTarget::Player,
                             position: [p.position.x, p.position.y, p.position.z],
@@ -3443,9 +3439,9 @@ impl App {
                                 head_pitch: p.render_view_pitch(partial),
                                 limb_swing: self.player_walk.position(partial),
                                 limb_swing_amount: self.player_walk.speed(partial),
-                                sneaking: p.sneaking,
+                                sneaking: p.is_crouching(),
                                 swim_amount: p.render_swim_amount(partial),
-                                visually_swimming: p.swimming,
+                                visually_swimming: p.is_visually_swimming(),
                                 in_water: p.in_water,
                                 age_in_ticks: self.player_walk.age_ticks + partial,
                                 attack_time: p.render_attack(partial),
@@ -3478,9 +3474,9 @@ impl App {
                                 head_pitch: p.render_view_pitch(partial),
                                 limb_swing: self.player_walk.position(partial),
                                 limb_swing_amount: self.player_walk.speed(partial),
-                                sneaking: p.sneaking,
+                                sneaking: p.is_crouching(),
                                 swim_amount: p.render_swim_amount(partial),
-                                visually_swimming: p.swimming,
+                                visually_swimming: p.is_visually_swimming(),
                                 in_water: p.in_water,
                                 age_in_ticks: self.player_walk.age_ticks + partial,
                                 attack_time: p.render_attack(partial),
@@ -4224,7 +4220,7 @@ impl App {
                         // conversion vers la convention Vanilla (0 = +Z).
                         body_yaw: p.render_body_yaw(partial) - 90.0,
                         attack: p.render_attack(partial),
-                        sneaking: p.sneaking,
+                        sneaking: p.is_crouching(),
                         first_person: camera_mode == 0,
                         fov: fishing_fov,
                         aspect: fishing_aspect,

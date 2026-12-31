@@ -44,7 +44,7 @@ use cgmath::{InnerSpace, Point3, Vector3};
 
 use crate::entity::rand_int;
 use crate::entity::registry::MobKind;
-use crate::physics::{self, Aabb, PlayerPhysics, EPSILON, PLAYER_EYE_HEIGHT};
+use crate::physics::{self, Aabb, PlayerPhysics, EPSILON};
 use crate::world::fluid::{fluid_of_state_or_waterlogged, FluidKind};
 use crate::world::world::World;
 
@@ -223,7 +223,7 @@ impl XpOrb {
         if let Some(player) = player {
             let target = Vector3::new(
                 player.position.x,
-                player.position.y + PLAYER_EYE_HEIGHT / 2.0,
+                player.position.y + player.eye_height() / 2.0,
                 player.position.z,
             );
             let delta = target - self.position;

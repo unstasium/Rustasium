@@ -261,7 +261,7 @@ pub fn snapshot_player(player: &PlayerPhysics) -> EntitySnapshot {
         in_water: player.in_water,
         tame: false,
         sitting: false,
-        sneaking: player.sneaking,
+        sneaking: player.is_crouching(),
         invisible: false,
         player_created: false,
         target: None,

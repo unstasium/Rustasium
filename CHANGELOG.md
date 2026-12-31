@@ -1,5 +1,45 @@
 ## [Unreleased]
 
+### Moteur/physique : pose du joueur (`Player.updatePlayerPose`), rampement et collision à la hauteur de la pose
+- **`physics/player.rs`** : nouveau `PlayerPose` (`Standing`/`Crouching`/`Swimming`/
+  `FallFlying`/`SpinAttack`) avec hauteurs et eye-heights Vanilla (`Player.POSES`
+  0,6×1,8 / 0,6×1,5 / 0,6×0,6, œil 1,62 / 1,27 / 0,4) ; `PlayerPhysics` porte
+  `pose` et `auto_spin_attack` (riptide renseigné par l'app), et
+  `update_player_pose` reproduit `Player.updatePlayerPose` en fin de tick
+  (`canEnterPose` sur l'AABB dégonflée de `1e-7`, pose préférée selon vol
+  plané/nage/riptide/accroupi/debout, repli `CROUCHING` puis `SWIMMING` si
+  l'espace manque). Le joueur **rampe** donc sous un plafond de 1 bloc (nage
+  visuelle hors eau, `is_visually_swimming`/`is_visually_crawling`) et
+  s'accroupit automatiquement sous une dalle haute, sans touche accroupi.
+  `swim_amount` suit désormais la pose visuelle (`isVisuallySwimming`) et non
+  le seul drapeau `isSwimming`, dont la mise à jour suit exactement
+  `Entity.updateSwimming` (branche « déjà en nage » vs entrée sous l'eau avec
+  bloc d'eau aux pieds). `eye_height`/`player_height`/`aabb` lisent la pose.
+- **`physics/collision.rs`** : `resolve_collision_ctx_height`,
+  `try_step_up_ctx` et `maybe_back_off_from_edge_height` prennent la hauteur
+  d'AABB courante ; la résolution de collision du joueur utilisait auparavant
+  `PLAYER_HEIGHT` (1,8) en toutes circonstances, y compris accroupi ou en
+  nage. Les enveloppes publiques `resolve_collision*`/`maybe_back_off_from_edge`
+  gardent 1,8 (tests existants).
+- **`app/gameplay.rs` / `app/frame.rs` / `app/mobs.rs`** : l'app transmet
+  `auto_spin_attack`, le visuel joueur lit `is_visually_swimming()` et
+  `is_crouching()` (pose) au lieu des entrées brutes, et les AABB joueur
+  (ramassage d'items, poussées de blocs, explosions) ainsi que le statut
+  d'eau utilisent `player_height()`/`eye_height()` ; balayage d'attaque et
+  rayonnements/regards des mobs (`entity/mob.rs`, `entity/xp_orb.rs`,
+  `entity/ai/entity_view.rs`) lisent l'eye-height et la hauteur de pose du
+  joueur (les quelques constructeurs de projectiles qui ne reçoivent qu'un
+  point d'œil gardent le 1,62 documenté).
+- **Écarts documentés** : `Pose.SLEEPING` n'est pas posée par la physique (le
+  sommeil fige le joueur hors tick) ; `canEnterPose` ne teste que les blocs
+  (pas de collision entité-à-entité pour le joueur dans ce moteur) ; le
+  passager garde sa pose précédente pendant la monte.
+- **Tests** : `rampe_sous_plafond_un_bloc_avec_collision_06`,
+  `accroupissement_force_sous_dalle_haute`,
+  `plafond_deux_blocs_laisse_debout_et_accroupi_volontaire` ; suites
+  `physics::` (104), `entity::ai::` (37), `xp_orb` (15), `witch` (13),
+  `goat` (8), `axolotl` (15), `crossbow` (2) vertes.
+
 ### Gameplay : sac (`BundleItem`) — contenu, clics, icône, barre et destruction
 - **`container/bundle.rs`** (nouveau) : portage fidèle de `BundleItem`
   (1.20.1) : poids Vanilla (`64 / maxStackSize`, sac emboîté `4 + contenu`,
