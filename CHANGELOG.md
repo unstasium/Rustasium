@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Moteur/LOD : itération du périmètre d'anneau en O(8r)` (streaming et colonnes lointaines)
+- **`world/streaming.rs`** : `ring_columns` ne balaie plus le carré complet
+  `(2r+1)²` pour filtrer le périmètre à chaque anneau (somme en O(R³) sur un
+  balayage LOD complet) ; l'itérateur émet directement les `8r` colonnes du
+  bord (lignes `dx = ±r` complètes, colonnes intérieures réduites à
+  `dz = ±r`) dans **exactement** le même ordre `dx` puis `dz` croissants,
+  sans allocation. Gain sur le balayage des anneaux LOD (jusqu'à 90+
+  chunks) et le maillage par anneaux.
+- **Tests** : `ring_columns_fast_matches_full_square_filter` (équivalence
+  exacte de séquence avec le filtrage de référence pour plusieurs centres et
+  rayons 0..=5) ; suites `world::streaming::` et `render::lod_render::`
+  (13 tests) vertes.
+
 ### Gameplay/UI : restes de recette jetés si l'inventaire est plein et chiffres dans l'éditeur de panneau
 - **`container/mod.rs`** : `Container::craft_overflow` / `take_craft_overflow` :
   lorsqu'un reste de recette (`Recipe.getRemainingItems`, ex. bol d'un ragoût

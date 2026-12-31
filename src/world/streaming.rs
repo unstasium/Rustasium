@@ -157,9 +157,32 @@ pub(crate) fn chunk_distance2(key: ChunkKey, center: ChunkKey) -> i64 {
 /// sont maillées avant celles du bord, sans tri global ni allocation.
 pub(crate) fn ring_columns(center: ChunkKey, ring: i32) -> impl Iterator<Item = ChunkKey> {
     let r = ring.max(0);
+    // Périmètre seul (O(8r) colonnes au lieu de balayer le carré (2r+1)² et
+    // filtrer) : pour `dx` sur les bords (`±r`), tous les `dz` ; sinon
+    // seulement `dz = ±r`. L'ordre `dx` croissant puis `dz` croissant est
+    // identique au filtrage du carré (aucune allocation par anneau).
     (-r..=r).flat_map(move |dx| {
-        (-r..=r).filter_map(move |dz| {
-            (dx.abs().max(dz.abs()) == r).then_some((center.0 + dx, center.1 + dz))
+        let full_row = dx == -r || dx == r;
+        let mut next_index = 0i32;
+        std::iter::from_fn(move || {
+            if full_row {
+                if next_index > 2 * r {
+                    return None;
+                }
+                let dz = next_index - r;
+                next_index += 1;
+                Some((center.0 + dx, center.1 + dz))
+            } else {
+                let dz = if next_index == 0 {
+                    -r
+                } else if next_index == 1 && r > 0 {
+                    r
+                } else {
+                    return None;
+                };
+                next_index += 1;
+                Some((center.0 + dx, center.1 + dz))
+            }
         })
     })
 }
@@ -693,6 +716,28 @@ mod tests {
         // Priorité : l'anneau 1 est demandé avant l'anneau 3.
         assert!(chunk_distance2((center.0 + 1, center.1), center)
             < chunk_distance2((center.0 + 3, center.1), center));
+    }
+
+    /// L'itérateur optimisé du périmètre produit exactement la même séquence
+    /// que le filtrage du carré complet (ordre `dx` puis `dz` croissants),
+    /// sans parcourir les colonnes intérieures.
+    #[test]
+    fn ring_columns_fast_matches_full_square_filter() {
+        for center in [(0, 0), (7, -4)] {
+            for ring in 0..=5 {
+                let fast: Vec<ChunkKey> = ring_columns(center, ring).collect();
+                let r = ring;
+                let reference: Vec<ChunkKey> = (-r..=r)
+                    .flat_map(move |dx| {
+                        (-r..=r).filter_map(move |dz| {
+                            (dx.abs().max(dz.abs()) == r)
+                                .then_some((center.0 + dx, center.1 + dz))
+                        })
+                    })
+                    .collect();
+                assert_eq!(fast, reference, "centre {center:?}, anneau {ring}");
+            }
+        }
     }
 
     /// La borne de rétention est `(2 × (distance + marge + 2) + 1)²` : le
