@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Gameplay/seaux : butin et casse des blocs remplacés par un seau (`BucketItem.emptyContents`)
+- **`world/block_entity/dispenser.rs`** : `place_fluid` émet désormais le
+  `destroyBlock(pos, true)` de Vanilla quand un seau d'eau/lave remplace un
+  bloc remplaçable non liquide : butin mis en file (`pending_piston_drops` →
+  `spawn_drops_state`) et `levelEvent 2001` (`DispenserLevelEvent::BlockBreak`,
+  particules/son de casse) ; `SimpleWaterloggedBlock.pickupBlock` documenté :
+  aucun bloc `SimpleWaterloggedBlock` 1.20.1 ne fait dépendre `canSurvive` de
+  `waterlogged` (écart sans effet).
+- **`app/gameplay.rs`** : même `levelEvent 2001` pour le seau rempli utilisé
+  par le joueur (`use_filled_bucket`) ; le butin y était déjà lâché.
+- **Tests** : `dispenser_water_bucket_replaces_replaceable_block_with_drop`,
+  `seau_d_eau_remplace_un_bloc_remplacable_avec_casse` ; suite
+  `world::block_entity::dispenser::tests` (51 verts).
+
 ### Worldgen/structures : manoir de bois sombre fidèle (`WoodlandMansionPieces` + templates NBT)
 - **`world/gen/structure/structures/woodland_mansion.rs`** : remplacement du
   constructeur autonome simplifié par le port 1:1 de `WoodlandMansionPieces`
