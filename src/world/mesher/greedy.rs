@@ -1103,6 +1103,12 @@ pub(super) struct MeshGrid {
     blocks: Vec<u16>,
     light: Vec<u8>,
     opaque: Vec<u8>,
+    /// Masque des cellules « extras » (drapeau bit 2 de `opaque`) par tranche
+    /// `(y, z)` : bit `x` (0..16) = un bloc non cubique ou porteur de fluide.
+    /// Permet à `emit_section_extras` de ne parcourir que les rares cellules
+    /// concernées au lieu de tester les 4 096 cellules de chaque section.
+    /// Index : `(y - scan_start + 1) * GRID_DIM_Z + (z + 1)`.
+    extras: Vec<u16>,
 }
 
 /// Scratch par thread des grilles de fenêtre : les quatre vecteurs d'une
@@ -1114,6 +1120,7 @@ struct GridArrays {
     blocks: Vec<u16>,
     light: Vec<u8>,
     opaque: Vec<u8>,
+    extras: Vec<u16>,
 }
 
 thread_local! {
@@ -1127,6 +1134,7 @@ impl Drop for MeshGrid {
             blocks: std::mem::take(&mut self.blocks),
             light: std::mem::take(&mut self.light),
             opaque: std::mem::take(&mut self.opaque),
+            extras: std::mem::take(&mut self.extras),
         };
         GRID_SCRATCH.with(|slot| *slot.borrow_mut() = arrays);
     }
@@ -1166,7 +1174,10 @@ impl MeshGrid {
             mut blocks,
             mut light,
             mut opaque,
+            mut extras,
         } = std::mem::take(&mut arrays);
+        extras.clear();
+        extras.resize(rows * GRID_DIM_Z, 0);
         if prezero {
             states.clear();
             states.resize(n, 0);
@@ -1318,11 +1329,13 @@ impl MeshGrid {
                 }
                 // Intérieur x = 0..16 : lecture directe de la palette + lumière.
                 let base = (y * CHUNK_SIZE_X + zu) * CHUNK_SIZE_X;
+                let extras_idx = gy * GRID_DIM_Z + gz;
                 if uniform {
                     let st = pal_states[0];
                     let bl = pal_blocks[0];
                     let full = flags[0] & 1 != 0;
                     let op = opaques[0];
+                    let mask: u16 = if op & 4 != 0 { 0xFFFF } else { 0 };
                     if full {
                         for gx in 1..GRID_DIM_X - 1 {
                             let idx = row + gx;
@@ -1341,26 +1354,35 @@ impl MeshGrid {
                             opaque[idx] = op;
                         }
                     }
+                    extras[extras_idx] = mask;
                 } else if let Some(indices16) = indices16 {
+                    let mut mask = 0u16;
                     for gx in 1..GRID_DIM_X - 1 {
                         let i = base + gx - 1;
                         let p = indices16[i] as usize;
                         let idx = row + gx;
+                        let op = opaques[p];
                         states[idx] = pal_states[p];
                         blocks[idx] = pal_blocks[p];
                         light[idx] = if flags[p] & 1 != 0 { FULL_BRIGHT } else { light_slice[i] };
-                        opaque[idx] = opaques[p];
+                        opaque[idx] = op;
+                        mask |= (((op >> 2) & 1) as u16) << (gx - 1);
                     }
+                    extras[extras_idx] = mask;
                 } else {
+                    let mut mask = 0u16;
                     for gx in 1..GRID_DIM_X - 1 {
                         let i = base + gx - 1;
                         let p = indices8[i] as usize;
                         let idx = row + gx;
+                        let op = opaques[p];
                         states[idx] = pal_states[p];
                         blocks[idx] = pal_blocks[p];
                         light[idx] = if flags[p] & 1 != 0 { FULL_BRIGHT } else { light_slice[i] };
-                        opaque[idx] = opaques[p];
+                        opaque[idx] = op;
+                        mask |= (((op >> 2) & 1) as u16) << (gx - 1);
                     }
+                    extras[extras_idx] = mask;
                 }
             }
         }
@@ -1370,6 +1392,7 @@ impl MeshGrid {
             blocks,
             light,
             opaque,
+            extras,
         }
     }
 
@@ -1400,6 +1423,19 @@ impl MeshGrid {
     #[inline]
     pub(super) fn needs_extras(&self, x: usize, y: usize, z: usize) -> bool {
         self.opaque[self.index(x, y, z)] & 4 != 0
+    }
+
+    /// Masque des cellules « extras » de la rangée `(y, z)` : bit `x` = cellule
+    /// à traiter par `emit_section_extras` (16 bits pour x 0..16).
+    #[inline]
+    pub(super) fn extras_row_mask(&self, gy: usize, z: usize) -> u16 {
+        self.extras[gy * GRID_DIM_Z + z + 1]
+    }
+
+    /// Rangée de grille `gy` d'un `y` local de chunk (`scan_start..`).
+    #[inline]
+    pub(super) fn grid_row(&self, y: usize) -> usize {
+        y + 1 - self.scan_start
     }
 
     #[inline]

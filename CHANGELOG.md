@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur mesher : passe extras pilotée par masque par rangée (×62 sur le balayage)
+- **`world/mesher/greedy.rs`** : `MeshGrid` construit en même temps que la
+  grille un masque `extras` (`u16` par rangée `(y, z)`, bit `x`) à partir du
+  drapeau déjà précalculé par palette (bloc non cubique ou porteur de fluide,
+  waterlogging compris), recyclé dans le pool `GridArrays` comme les autres
+  tampons. Accesseurs `extras_row_mask` / `grid_row`.
+- **`world/mesher/mod.rs`** (`emit_section_extras`) : la passe n'itère plus les
+  4 096 cellules de chaque section avec `needs_extras` (index + lecture) mais
+  seulement les bits levés du masque, dans le même ordre `y → z → x` ; les
+  quads émis sont identiques octet pour octet (tests de non-régression du
+  mesher et goldens verts). Sur un chunk généré réel (fenêtre de 4 sections),
+  le balayage seul passe de 4,702 ms à 0,075 ms pour 200 fenêtres (×62,7,
+  mesure reproductible) ; sur le maillage complet d'une colonne, gain modeste
+  (~2 à 5 %, dominé par la grille et les quads greedy).
+- **Tests** : `masque_extras_equivaut_a_needs_extras_sur_chunk_genere`
+  (équivalence exhaustive sur toutes les fenêtres d'un chunk généré),
+  `bench_extras_masque_par_rangee` (mesure `#[ignore]` avant/après) ; suite
+  `world::mesher` (91 passés) verte.
+
 ### Moteur/physique : pose du joueur (`Player.updatePlayerPose`), rampement et collision à la hauteur de la pose
 - **`physics/player.rs`** : nouveau `PlayerPose` (`Standing`/`Crouching`/`Swimming`/
   `FallFlying`/`SpinAttack`) avec hauteurs et eye-heights Vanilla (`Player.POSES`

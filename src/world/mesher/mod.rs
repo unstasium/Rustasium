@@ -471,14 +471,16 @@ impl GreedyMesher {
         use crate::world::fluid::fluid_of_state_or_waterlogged;
         let mut translucent: Vec<(usize, usize, usize, u16)> = Vec::new();
         for y in y_start..y_end {
+            let gy = grid.grid_row(y);
             for z in 0..CHUNK_SIZE_Z {
-                for x in 0..CHUNK_SIZE_X {
-                    // La grille de fenêtre a déjà lu palette + bordures et
-                    // marque les seules cellules non cubiques/fluides : un cube
-                    // plein (immense majorité du terrain) n'a rien à émettre ici.
-                    if !grid.needs_extras(x, y, z) {
-                        continue;
-                    }
+                // La grille de fenêtre a déjà lu palette + bordures et porte un
+                // masque par rangée des seules cellules non cubiques/fluides :
+                // un cube plein (immense majorité du terrain) n'est jamais
+                // visité ici (au lieu de tester les 16×16 cellules de la section).
+                let mut mask = grid.extras_row_mask(gy, z);
+                while mask != 0 {
+                    let x = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
                     let (state, id) = grid.state_block(x, y, z);
                     if state == 0 {
                         continue;
@@ -1651,6 +1653,118 @@ mod tests {
             naga::valid::Capabilities::default(),
         );
         validator.validate(&module).expect("validation WGSL");
+    }
+
+
+    /// Le masque d'extras par rangée de `MeshGrid` est exactement
+    /// `needs_extras(x, y, z)` pour chaque cellule de la fenêtre (toutes les
+    /// fenêtres d'un chunk généré réel : air, pierre, eau, plantes...).
+    #[test]
+    fn masque_extras_equivaut_a_needs_extras_sur_chunk_genere() {
+        data();
+        let mut world = crate::world::world::World::with_seed(42);
+        let arc = world.get_or_create_chunk(0, 0);
+        let chunk = arc.lock().unwrap();
+        let nb = NeighborBorders::default();
+        let mut checked = 0usize;
+        for sy_first in (0..24usize).step_by(RUN_SECTIONS) {
+            let count = RUN_SECTIONS.min(24 - sy_first);
+            let span = non_empty_section_span(&chunk, sy_first, count);
+            let (scan_start, scan_end) = match span {
+                Some((f, l)) => (f * SECTION_SIZE, l * SECTION_SIZE),
+                None => continue,
+            };
+            let ctx = MeshCtx {
+                chunk: &chunk,
+                nb: &nb,
+                origin: [0.0; 3],
+            };
+            let grid = greedy::MeshGrid::build(&ctx, scan_start, scan_end);
+            for y in scan_start..scan_end {
+                let gy = grid.grid_row(y);
+                for z in 0..CHUNK_SIZE_Z {
+                    let mask = grid.extras_row_mask(gy, z);
+                    for x in 0..CHUNK_SIZE_X {
+                        assert_eq!(
+                            mask & (1 << x) != 0,
+                            grid.needs_extras(x, y, z),
+                            "masque extras ({x}, {y}, {z})"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "chunk généré non vide");
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : parcours des cellules extras
+    /// d'une section (balayage complet 16×16×16 contre masque par rangée) sur
+    /// un chunk généré réel. Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_extras_masque -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_extras_masque_par_rangee() {
+        data();
+        let mut world = crate::world::world::World::with_seed(42);
+        let arc = world.get_or_create_chunk(0, 0);
+        let chunk = arc.lock().unwrap();
+        let nb = NeighborBorders::default();
+        // Fenêtre 4 sections (64 blocs) du terrain généré (0..64).
+        let ctx = MeshCtx {
+            chunk: &chunk,
+            nb: &nb,
+            origin: [0.0; 3],
+        };
+        let grid = greedy::MeshGrid::build(&ctx, 0, 64);
+        let (y_start, y_end) = (0usize, 64usize);
+        let scan = || -> u64 {
+            let mut acc = 0u64;
+            for y in y_start..y_end {
+                for z in 0..CHUNK_SIZE_Z {
+                    for x in 0..CHUNK_SIZE_X {
+                        if grid.needs_extras(x, y, z) {
+                            acc += 1;
+                        }
+                    }
+                }
+            }
+            std::hint::black_box(acc)
+        };
+        let masked = || -> u64 {
+            let mut acc = 0u64;
+            for y in y_start..y_end {
+                let gy = grid.grid_row(y);
+                for z in 0..CHUNK_SIZE_Z {
+                    let mut m = grid.extras_row_mask(gy, z);
+                    while m != 0 {
+                        m &= m - 1;
+                        acc += 1;
+                    }
+                }
+            }
+            std::hint::black_box(acc)
+        };
+        assert_eq!(scan(), masked());
+        let iterations = 200usize;
+        let measure = |f: &dyn Fn() -> u64| -> f64 {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                for _ in 0..iterations {
+                    f();
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            best
+        };
+        let old = measure(&scan);
+        let new = measure(&masked);
+        println!(
+            "[MESHER-EXTRAS] {iterations} fenêtres : balayage {old:.3} ms → masque {new:.3} ms (×{:.2})",
+            old / new.max(1e-9)
+        );
+        assert!(new < old);
     }
 
 }
