@@ -551,7 +551,75 @@ impl ItemEntity {
     /// marquées `merge_check` avec leurs voisines (AABB gonflée de 0,5 en X/Z,
     /// pas en Y) selon `tryToMerge`/`merge` (l. 203-245). Les piles vidées ont
     /// `count == 0` et doivent être retirées par l'appelant.
+    ///
+    /// **Accélération moteur** : au-delà de [`MERGE_GRID_THRESHOLD`] piles, les
+    /// candidates sont indexées dans une grille spatiale 1×1 (table ouverte
+    /// thread-local, listes chaînées triées par index croissant) au lieu de
+    /// parcourir les `n` piles pour chacune. L'ordre exact des candidats `j`
+    /// (croissant) et donc le résultat des fusions multi-piles restent
+    /// identiques à la version naïve (vérifié par test et bench reproductible).
     pub fn merge_with_neighbours(items: &mut [Self]) {
+        if items.len() < MERGE_GRID_THRESHOLD {
+            Self::merge_with_neighbours_naive(items);
+            return;
+        }
+        thread_local! {
+            static GRID: std::cell::RefCell<MergeGrid> =
+                std::cell::RefCell::new(MergeGrid::default());
+        }
+        GRID.with(|cell| {
+            let mut grid = cell.borrow_mut();
+            grid.build(items);
+            let n = items.len();
+            for i in 0..n {
+                if items[i].count == 0 || !items[i].merge_check {
+                    continue;
+                }
+                items[i].merge_check = false;
+                if !items[i].is_mergable() {
+                    continue;
+                }
+                let p = items[i].position;
+                let min_x = p.x - (ITEM_WIDTH * 0.5 + MERGE_INFLATE + ITEM_WIDTH * 0.5);
+                let max_x = p.x + (ITEM_WIDTH * 0.5 + MERGE_INFLATE + ITEM_WIDTH * 0.5);
+                let min_z = p.z - (ITEM_WIDTH * 0.5 + MERGE_INFLATE + ITEM_WIDTH * 0.5);
+                let max_z = p.z + (ITEM_WIDTH * 0.5 + MERGE_INFLATE + ITEM_WIDTH * 0.5);
+                grid.query(min_x, max_x, min_z, max_z);
+                let bb = items[i].aabb();
+                let mmin_x = bb.min.x - MERGE_INFLATE;
+                let mmax_x = bb.max.x + MERGE_INFLATE;
+                let mmin_z = bb.min.z - MERGE_INFLATE;
+                let mmax_z = bb.max.z + MERGE_INFLATE;
+                for k in 0..grid.candidates.len() {
+                    let j = grid.candidates[k];
+                    if j == i || items[j].count == 0 || !items[j].is_mergable() {
+                        continue;
+                    }
+                    let other = items[j].aabb();
+                    if other.max.x < mmin_x
+                        || other.min.x > mmax_x
+                        || other.max.z < mmin_z
+                        || other.min.z > mmax_z
+                        || other.max.y < bb.min.y
+                        || other.min.y > bb.max.y
+                    {
+                        continue;
+                    }
+                    if !Self::are_mergable(&items[i], &items[j]) {
+                        continue;
+                    }
+                    Self::merge_pair(items, i, j);
+                    if items[i].count == 0 {
+                        break;
+                    }
+                }
+            }
+            grid.clear();
+        });
+    }
+
+    /// Version naïve historique (référence des tests et bench avant/après).
+    pub fn merge_with_neighbours_naive(items: &mut [Self]) {
         let n = items.len();
         for i in 0..n {
             if items[i].count == 0 || !items[i].merge_check {
@@ -583,31 +651,33 @@ impl ItemEntity {
                 if !Self::are_mergable(&items[i], &items[j]) {
                     continue;
                 }
-                // `tryToMerge` : la pile au plus gros compte absorbe l'autre
-                // (à égalité, `itemstack1.getCount() < itemstack.getCount()`
-                // est faux → `other` absorbe `self`).
-                let (primary, secondary) = if items[j].count < items[i].count {
-                    (i, j)
-                } else {
-                    (j, i)
-                };
-                let max_stack = crate::minecraft_data::item_max_stack(
-                    items[primary].item_id,
-                ) as u32;
-                let moved = max_stack
-                    .min(crate::inventory::MAX_STACK as u32)
-                    .saturating_sub(items[primary].count)
-                    .min(items[secondary].count);
-                items[primary].count += moved;
-                items[secondary].count -= moved;
-                items[primary].pickup_delay =
-                    items[primary].pickup_delay.max(items[secondary].pickup_delay);
-                items[primary].age = items[primary].age.min(items[secondary].age);
+                Self::merge_pair(items, i, j);
                 if items[i].count == 0 {
                     break;
                 }
             }
         }
+    }
+
+    /// `tryToMerge` : la pile au plus gros compte absorbe l'autre (à égalité,
+    /// `itemstack1.getCount() < itemstack.getCount()` est faux → `j` absorbe `i`).
+    fn merge_pair(items: &mut [Self], i: usize, j: usize) {
+        let (primary, secondary) = if items[j].count < items[i].count {
+            (i, j)
+        } else {
+            (j, i)
+        };
+        let max_stack =
+            crate::minecraft_data::item_max_stack(items[primary].item_id) as u32;
+        let moved = max_stack
+            .min(crate::inventory::MAX_STACK as u32)
+            .saturating_sub(items[primary].count)
+            .min(items[secondary].count);
+        items[primary].count += moved;
+        items[secondary].count -= moved;
+        items[primary].pickup_delay =
+            items[primary].pickup_delay.max(items[secondary].pickup_delay);
+        items[primary].age = items[primary].age.min(items[secondary].age);
     }
 
     /// Vrai si l'entité doit disparaître (`age >= 6000`).
@@ -690,6 +760,120 @@ pub fn next_gaussian(rng: &mut u32) -> f32 {
     let u1 = rand01(rng).max(1e-7);
     let u2 = rand01(rng);
     (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+}
+
+/// Seuil (nombre de piles) au-dessus duquel [`ItemEntity::merge_with_neighbours`]
+/// construit la grille spatiale ; en deçà, le coût de construction dépasserait
+/// le parcours naïf (petites quantités de drops).
+pub const MERGE_GRID_THRESHOLD: usize = 32;
+
+/// Grille spatiale réutilisable de la fusion des piles (cellules 1×1 en X/Z,
+/// une liste chaînée par cellule dans une table ouverte). Les indices sont
+/// insérés en ordre décroissant pour que chaque liste soit croissante ; la
+/// requête collecte les 9 cellules voisines puis trie les rares candidats,
+/// ce qui reproduit l'ordre croissant de `for j in 0..n`.
+#[derive(Default)]
+struct MergeGrid {
+    keys: Vec<u64>,
+    heads: Vec<i32>,
+    used_slots: Vec<usize>,
+    next: Vec<i32>,
+    candidates: Vec<usize>,
+}
+
+impl MergeGrid {
+    fn slot_key(cx: i32, cz: i32) -> u64 {
+        ((cx as u32 as u64) << 32) | (cz as u32 as u64)
+    }
+
+    fn hash(key: u64) -> usize {
+        let mut h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 29;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (h ^ (h >> 32)) as usize
+    }
+
+    fn build(&mut self, items: &[ItemEntity]) {
+        let n = items.len();
+        let mut cap = 16usize;
+        while cap < n.saturating_mul(2) {
+            cap <<= 1;
+        }
+        if self.heads.len() < cap || self.candidates.capacity() < 64 {
+            self.heads = vec![-1; cap];
+            self.keys = vec![0; cap];
+            self.used_slots.clear();
+            self.candidates = Vec::with_capacity(64);
+        }
+        self.next.clear();
+        self.next.resize(n, -1);
+        let mask = self.heads.len() - 1;
+        for idx in (0..n).rev() {
+            let it = &items[idx];
+            if it.count == 0
+                || !it.is_mergable()
+            {
+                continue;
+            }
+            let cx = it.position.x.floor() as i32;
+            let cz = it.position.z.floor() as i32;
+            let key = Self::slot_key(cx, cz);
+            let mut slot = Self::hash(key) & mask;
+            loop {
+                let head = self.heads[slot];
+                if head == -1 {
+                    self.keys[slot] = key;
+                    self.heads[slot] = idx as i32;
+                    self.used_slots.push(slot);
+                    break;
+                }
+                if self.keys[slot] == key {
+                    self.next[idx] = head;
+                    self.heads[slot] = idx as i32;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+    }
+
+    fn query(&mut self, min_x: f32, max_x: f32, min_z: f32, max_z: f32) {
+        self.candidates.clear();
+        let cx0 = min_x.floor() as i32;
+        let cx1 = max_x.floor() as i32;
+        let cz0 = min_z.floor() as i32;
+        let cz1 = max_z.floor() as i32;
+        let mask = self.heads.len() - 1;
+        for cx in cx0..=cx1 {
+            for cz in cz0..=cz1 {
+                let key = Self::slot_key(cx, cz);
+                let mut slot = Self::hash(key) & mask;
+                loop {
+                    let head = self.heads[slot];
+                    if head == -1 {
+                        break;
+                    }
+                    if self.keys[slot] == key {
+                        let mut idx = head;
+                        while idx != -1 {
+                            self.candidates.push(idx as usize);
+                            idx = self.next[idx as usize];
+                        }
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        }
+        self.candidates.sort_unstable();
+    }
+
+    fn clear(&mut self) {
+        for &slot in &self.used_slots {
+            self.heads[slot] = -1;
+        }
+        self.used_slots.clear();
+    }
 }
 
 #[cfg(test)]
@@ -1128,5 +1312,108 @@ mod tests {
             assert!(it.count > 0);
             assert!(!it.is_on_fire());
         }
+    }
+
+    /// Grille spatiale vs naïve : résultat identique (ordre des candidats,
+    /// fusions multi-piles, pile pleine, méta, réutilisation entre appels).
+    #[test]
+    fn fusion_grille_equivaut_a_la_version_naive() {
+        assert!(crate::minecraft_data::init());
+        let stone = crate::minecraft_data::id_by_name("stone")
+            .and_then(crate::minecraft_data::item_for_block)
+            .expect("item stone");
+        let dirt = crate::minecraft_data::id_by_name("dirt")
+            .and_then(crate::minecraft_data::item_for_block)
+            .expect("item dirt");
+        let build = || {
+            let mut rng = 0x1234_5678u32;
+            let mut items = Vec::new();
+            // Cluster dense dans quelques blocs + dispersion : dépasse le seuil
+            // de grille et exerce à la fois les rafales et les cellules vides.
+            for n in 0..260usize {
+                let (x, z) = if n % 3 == 0 {
+                    ((n % 5) as f32 * 0.15, ((n / 5) % 4) as f32 * 0.15)
+                } else {
+                    ((n * 37 % 173) as f32 * 0.07, (n * 53 % 197) as f32 * 0.07)
+                };
+                let id = if n % 4 == 0 { dirt } else { stone };
+                let count = 1 + (n as u32 * 7) % 15;
+                let mut it = ItemEntity::spawn_item(id, id, count, 0, 100, 0, &mut rng);
+                it.position = Vector3::new(x, 100.0 + ((n % 7) as f32) * 0.01, z);
+                it.prev_position = it.position;
+                it.pickup_delay = (n as i32 % 20).max(0);
+                it.age = (n as i32 * 3) % 500;
+                it.merge_check = n % 2 == 0 || n % 11 == 0;
+                if n % 13 == 0 {
+                    it.meta = Some(crate::minecraft_data::ItemMeta {
+                        custom_name: Some(format!("lot-{}", n % 3)),
+                        ..Default::default()
+                    });
+                }
+                items.push(it);
+            }
+            items
+        };
+        let mut a = build();
+        let mut b = build();
+        ItemEntity::merge_with_neighbours_naive(&mut a);
+        ItemEntity::merge_with_neighbours(&mut b);
+        let snap = |v: &[ItemEntity]| -> Vec<(u32, i32, i32, bool)> {
+            v.iter()
+                .map(|i| (i.count, i.pickup_delay, i.age, i.merge_check))
+                .collect()
+        };
+        assert_eq!(snap(&a), snap(&b));
+        // deuxième appel (grille réutilisée, aucun état résiduel).
+        let mut a2 = build();
+        let mut b2 = build();
+        ItemEntity::merge_with_neighbours_naive(&mut a2);
+        ItemEntity::merge_with_neighbours(&mut b2);
+        assert_eq!(snap(&a2), snap(&b2));
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : fusion de 2 000 piles (naïve
+    /// O(n²) vs grille spatiale).
+    /// `cargo test --bin minecraft_rs --profile test bench_fusion_items -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_fusion_items() {
+        assert!(crate::minecraft_data::init());
+        let stone = crate::minecraft_data::id_by_name("stone")
+            .and_then(crate::minecraft_data::item_for_block)
+            .expect("item stone");
+        let build = || {
+            let mut rng = 7u32;
+            let mut items = Vec::with_capacity(2000);
+            for n in 0..2000usize {
+                let mut it = ItemEntity::spawn_item(stone, stone, 1 + (n as u32 % 20), 0, 100, 0, &mut rng);
+                it.position = Vector3::new(
+                    ((n * 37) % 160) as f32 * 0.25,
+                    100.0,
+                    ((n * 53) % 160) as f32 * 0.25,
+                );
+                it.prev_position = it.position;
+                it.merge_check = true;
+                items.push(it);
+            }
+            items
+        };
+        let mut naive_min = f64::MAX;
+        let mut grid_min = f64::MAX;
+        for _ in 0..3 {
+            let mut items = build();
+            let t = std::time::Instant::now();
+            ItemEntity::merge_with_neighbours_naive(&mut items);
+            naive_min = naive_min.min(t.elapsed().as_secs_f64() * 1000.0);
+            let mut items = build();
+            let t = std::time::Instant::now();
+            ItemEntity::merge_with_neighbours(&mut items);
+            grid_min = grid_min.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "fusion 2000 piles : naïve {naive_min:.3} ms → grille {grid_min:.3} ms (×{:.2})",
+            naive_min / grid_min.max(1e-9)
+        );
+        assert!(grid_min < naive_min);
     }
 }

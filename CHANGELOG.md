@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur entités : fusion des piles d'objets par grille spatiale
+- **`entity/mod.rs` (`ItemEntity::merge_with_neighbours`)** : au-delà de
+  `MERGE_GRID_THRESHOLD` (32 piles), les candidates de fusion sont indexées dans
+  une grille spatiale 1×1 réutilisée par thread (`MergeGrid` : table ouverte
+  maison + listes chaînées d'indices insérés en ordre décroissant pour rester
+  croissantes, requête des cellules chevauchant l'AABB gonflée de 0,5 puis tri
+  des rares candidats). L'ordre croissant exact des `j` de la boucle Vanilla
+  `mergeWithNeighbours` est conservé (même résultat multi-piles, même choix de
+  pile absorbante, mêmes `pickup_delay`/`age`) ; `merge_with_neighbours_naive`
+  reste la référence (petits lots < 32 piles et tests/bench).
+- **Mesure reproductible** : `bench_fusion_items` (2 000 piles, 160×160 quarts
+  de bloc, `#[ignore]`) : **2,389 ms → 0,098 ms (×24,4)**.
+- **Tests** : `fusion_grille_equivaut_a_la_version_naive` (260 piles mêlant
+  clusters, dispersion, piles pleines, méta, `merge_check` partiels, second
+  appel avec grille réutilisée) ; suites `item_entity_*` existantes vertes.
+
 ### Rendu joueur : Skin Customization et modèle slim (Alex)
 - **`render/models.rs`** : `PlayerModel.createMesh(CubeDeformation.NONE, slim)`
   porte désormais les **deux variantes** : wide historique (bras 4 px) et slim
