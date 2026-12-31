@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+### Rendu joueur : Skin Customization et modèle slim (Alex)
+- **`render/models.rs`** : `PlayerModel.createMesh(CubeDeformation.NONE, slim)`
+  porte désormais les **deux variantes** : wide historique (bras 4 px) et slim
+  (bras 3 px : droite `(-2,-2,-2, 3,12,4)`, gauche `(-1,-2,-2, 3,12,4)`, manches
+  correspondantes gonflées de 0,25, mêmes UV `40,16`/`40,32`/`32,48`/`48,48`).
+  `PlayerModelPart` complet (`CAPE`/`JACKET`/`LEFT_SLEEVE`/`RIGHT_SLEEVE`/
+  `LEFT_PANTS_LEG`/`RIGHT_PANTS_LEG`/`HAT`, masque 7 bits, défaut `0x7F`) via
+  `PlayerSkinConfig` et `player_vertices_with_config` : chaque couche externe
+  masquée n'émet plus sa boîte (3ᵉ personne, aperçu d'inventaire) et la manche
+  droite 1ʳᵉ personne suit `RIGHT_SLEEVE` ; le chapeau suit `HAT`.
+- **`app/settings.rs`** : `App::apply_options` publie `Options.modelPart_*` vers
+  `set_player_skin_config` (les options étaient déjà persistées et affichées
+  par l'écran Skin Customization, elles pilotent maintenant le rendu).
+- **`render/resources.rs`, `render/mod.rs`, `render/passes.rs`** : texture du
+  skin par défaut choisie par `player_skin_texture_path()`
+  (`wide/steve.png` ou `slim/steve.png`), aperçu d'inventaire et passe joueur
+  cohérents avec le modèle slim.
+- **Écarts documentés** : la cape (bit `CAPE`) est stockée mais aucune couche de
+  cape n'est câblée par l'app (aucune cape chargée) ; `MainHand` reste sans
+  effet (pas de rendu de la main secondaire en 1ʳᵉ personne, donc pas de
+  permutation main gauche/droite) ; le modèle slim n'est pas sélectionné
+  automatiquement depuis un UUID/skin (skin par défaut wide tant que
+  `PlayerSkinConfig::slim` n'est pas activé) ; changer slim après la création
+  du renderer ne recharge pas le bind group du joueur.
+- **Tests** : `modele_slim_boites_et_uv_vanilla`,
+  `skin_customization_masque_les_couches_externes`,
+  `premiere_personne_manche_et_bras_slim` + suites `render::models::tests::`
+  (39), `options::tests::` (25), `ui::tests::` (14), `cargo check`.
+
 ### Gameplay : Épines (Thorns) câblées au combat (mêlée et projectiles)
 - **`entity/enchant_effects.rs`** : `thorns_post_hurt` porte exactement
   `EnchantmentHelper.doPostHurtEffects` + `ThornsEnchantment.doPostHurt` :

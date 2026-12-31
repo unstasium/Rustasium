@@ -946,7 +946,7 @@ impl Renderer {
             &device,
             &queue,
             assets_root,
-            crate::render::models::PLAYER_TEXTURE,
+            crate::render::models::player_skin_texture_path(),
             [255, 255, 255, 255],
         );
         let preview_view = preview_texture.create_view(&wgpu::TextureViewDescriptor::default());

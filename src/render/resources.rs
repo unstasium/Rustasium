@@ -1,5 +1,5 @@
 // render/resources.rs - Buffers uniformes, bind groups et ressources des items au sol
-use crate::render::models::{PLAYER_FALLBACK_COLOR, PLAYER_TEXTURE, PLAYER_TEX_SIZE};
+use crate::render::models::{PLAYER_FALLBACK_COLOR, PLAYER_TEX_SIZE};
 use crate::world::mesher::GreedyVertex;
 use wgpu::util::DeviceExt;
 
@@ -23,7 +23,7 @@ pub(super) fn create_player_skin_texture(
     assets_root: &std::path::Path,
 ) -> wgpu::Texture {
     let [width, height] = PLAYER_TEX_SIZE;
-    let path = assets_root.join(PLAYER_TEXTURE);
+    let path = assets_root.join(crate::render::models::player_skin_texture_path());
     let image = match image::open(&path) {
         Ok(img) => {
             let rgba = img.to_rgba8();

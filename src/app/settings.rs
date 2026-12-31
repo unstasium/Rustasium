@@ -48,7 +48,9 @@
 //    PanoramaSpeed.
 //  * Souris : MouseWheelSensitivity, DiscreteMouseScroll, Touchscreen,
 //    RawMouseInput.
-//  * Skin : Cape…Hat, MainHand (aucun rendu de modèle personnalisé).
+//  * Skin : Cape…Hat appliqués au modèle du joueur (parties externes + manche
+//    1ʳᵉ personne, aperçu d'inventaire) ; MainHand reste sans effet (pas de
+//    main secondaire rendue en 1ʳᵉ personne, écart documenté).
 //  * Divers : OperatorItemsTab, RealmsNotifications, AllowServerListing.
 //
 // Persistance : `OptionsState` lit/écrit `options.txt` (racine du jeu, format
@@ -86,6 +88,23 @@ impl App {
         // Graphics (Fast/Fancy/Fabulous) : état fancy du routeur de couche des
         // feuilles, comme `ItemBlockRenderTypes.setFancy` dans `allChanged`.
         self.apply_graphics_mode();
+        // Skin Customization (`Options.modelPart_*`) : parties externes du skin
+        // visibles ou masquées (chapeau, veste, manches, pantalons), lues par le
+        // maillage du joueur 1ʳᵉ/3ᵉ personne et l'aperçu d'inventaire. Le
+        // modèle reste `wide` (skin par défaut `wide/steve.png`).
+        let mut skin = crate::render::models::PlayerSkinConfig::default();
+        for (opt, part) in [
+            (options::Opt::Cape, crate::render::models::PLAYER_PART_CAPE),
+            (options::Opt::Jacket, crate::render::models::PLAYER_PART_JACKET),
+            (options::Opt::LeftSleeve, crate::render::models::PLAYER_PART_LEFT_SLEEVE),
+            (options::Opt::RightSleeve, crate::render::models::PLAYER_PART_RIGHT_SLEEVE),
+            (options::Opt::LeftPantsLeg, crate::render::models::PLAYER_PART_LEFT_PANTS),
+            (options::Opt::RightPantsLeg, crate::render::models::PLAYER_PART_RIGHT_PANTS),
+            (options::Opt::Hat, crate::render::models::PLAYER_PART_HAT),
+        ] {
+            skin.set_part(part, self.opts.index(opt) == 1);
+        }
+        crate::render::models::set_player_skin_config(skin);
         // BiomeBlend (`Options.biomeBlendRadius`, 0..7) : rayon du mélange des
         // couleurs de biome ; `levelRenderer.allChanged()` si la valeur change.
         self.apply_biome_blend_radius();

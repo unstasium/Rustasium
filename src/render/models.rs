@@ -51,16 +51,22 @@ impl Vertex {
 //
 // `PlayerModel.createMesh` remplace `left_arm`/`left_leg` par les régions du
 // skin moderne (texOffs 32,48 / 16,48, **non mirroitées**) et reprend
-// `right_arm`/`right_leg` d'`HumanoidModel` (texOffs 40,16 / 0,16). Le modèle
-// « slim » d'Alex (bras 3 px, `PlayerModel.createMesh(.., true)`) est présent
-// sur disque (`player/slim/alex.png`) mais pas câblé : le joueur prend
-// `wide/steve.png` (skin historique de Steve, format 64×64).
+// `right_arm`/`right_leg` d'`HumanoidModel` (texOffs 40,16 / 0,16). Les deux
+// variantes de `PlayerModel.createMesh(CubeDeformation.NONE, slim)` sont
+// portées : le modèle **wide** historique (bras 4 px, `wide/steve.png`) et le
+// modèle **slim** d'Alex (bras 3 px, `slim/steve.png`, boîtes `(-2,-2,-2,
+// 3,12,4)` à droite et `(-1,-2,-2, 3,12,4)` à gauche, mêmes pivots que le
+// wide après `setupAnim`). `PlayerSkinConfig::slim` choisit la variante ;
+// `player_skin_texture_path()` choisit la texture par défaut associée.
 //
 // Les couches d'habillage (`jacket`/`*_sleeve`/`*_pants`, `PlayerModel`
 // lignes 64-75, gonflées de 0.25 et copiées des parties de base) sont rendues
 // comme dans Vanilla : sur `wide/steve.png` ces régions sont transparentes
 // (hors 16 px de manchette par manche) et le cutout de `player.wgsl` les
-// masque ; un skin personnalisé avec des vêtements les affiche.
+// masque ; un skin personnalisé avec des vêtements les affiche. Chacune suit
+// son interrupteur `PlayerModelPart` (`Options.modelPart_*` : Skin
+// Customization), `hat` compris ; `cape` est stocké mais la couche de cape
+// n'est pas câblée par l'app (aucune cape chargée, écart documenté).
 use crate::render::entity::model::{model_vertices, model_vertices_ext, Mat4, ModelPart};
 use crate::render::entity::EntityVertex;
 use cgmath::Matrix4;
@@ -71,6 +77,96 @@ pub const PLAYER_TEX_SIZE: [u32; 2] = [64, 64];
 /// Skin par défaut, relatif à `./assets` : modèle « wide » + `steve.png`
 /// (`assets/minecraft/textures/entity/player/wide/steve.png`).
 pub const PLAYER_TEXTURE: &str = "minecraft/textures/entity/player/wide/steve.png";
+
+/// Skin par défaut de la variante **slim** (`DefaultPlayerSkin` index 6,
+/// `assets/minecraft/textures/entity/player/slim/steve.png`).
+pub const PLAYER_SLIM_TEXTURE: &str = "minecraft/textures/entity/player/slim/steve.png";
+
+// ── Skin Customization (`PlayerModelPart` + modèle slim) ─────────────────────
+//
+// `PlayerModelPart.java` : 7 bits dans l'ordre CAPE(0), JACKET(1),
+// LEFT_SLEEVE(2), RIGHT_SLEEVE(3), LEFT_PANTS_LEG(4), RIGHT_PANTS_LEG(5),
+// HAT(6). `Options.modelPart_*` pilote `AbstractClientPlayer.isModelPartShown`
+// → `PlayerModel` / `HumanoidArmorLayer` (les parties externes du skin
+// disparaissent, l'armure reste) et `renderHand` (manche première personne).
+pub const PLAYER_PART_CAPE: u8 = 0;
+pub const PLAYER_PART_JACKET: u8 = 1;
+pub const PLAYER_PART_LEFT_SLEEVE: u8 = 2;
+pub const PLAYER_PART_RIGHT_SLEEVE: u8 = 3;
+pub const PLAYER_PART_LEFT_PANTS: u8 = 4;
+pub const PLAYER_PART_RIGHT_PANTS: u8 = 5;
+pub const PLAYER_PART_HAT: u8 = 6;
+/// Masque de toutes les parties activées (défauts `options.txt` Vanilla).
+pub const PLAYER_PARTS_ALL: u8 = 0x7F;
+
+/// Configuration d'apparence du joueur local (options Skin Customization et
+/// choix du modèle de skin). Publiée par `App::apply_options` et lue au
+/// maillage du modèle (vue 3ᵉ personne, bras 1ʳᵉ personne, aperçu
+/// d'inventaire) ; un seul joueur local, comme `Options.modelParts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayerSkinConfig {
+    /// Modèle slim (bras 3 px) au lieu du modèle wide (4 px).
+    pub slim: bool,
+    /// Masque `PlayerModelPart.getMask()` : bit `n` = partie visible.
+    pub parts: u8,
+}
+
+impl Default for PlayerSkinConfig {
+    fn default() -> Self {
+        Self {
+            slim: false,
+            parts: PLAYER_PARTS_ALL,
+        }
+    }
+}
+
+impl PlayerSkinConfig {
+    /// `AbstractClientPlayer.isModelPartShown(part)` : bit du masque.
+    pub fn shows_part(&self, part: u8) -> bool {
+        part < 7 && (self.parts & (1 << part)) != 0
+    }
+
+    /// Applique une partie (`PlayerModelPart`), bit 0..6.
+    pub fn set_part(&mut self, part: u8, shown: bool) {
+        if part < 7 {
+            if shown {
+                self.parts |= 1 << part;
+            } else {
+                self.parts &= !(1 << part);
+            }
+        }
+    }
+}
+
+/// Configuration courante (même principe que `mesher::fancy_graphics` :
+/// état global publié par les options, lu par le rendu sans GPU).
+static PLAYER_SKIN_SLIM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PLAYER_SKIN_PARTS: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(PLAYER_PARTS_ALL);
+
+/// Publie la configuration d'apparence du joueur (options appliquées).
+pub fn set_player_skin_config(config: PlayerSkinConfig) {
+    PLAYER_SKIN_SLIM.store(config.slim, std::sync::atomic::Ordering::Relaxed);
+    PLAYER_SKIN_PARTS.store(config.parts & PLAYER_PARTS_ALL, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Configuration d'apparence courante.
+pub fn player_skin_config() -> PlayerSkinConfig {
+    PlayerSkinConfig {
+        slim: PLAYER_SKIN_SLIM.load(std::sync::atomic::Ordering::Relaxed),
+        parts: PLAYER_SKIN_PARTS.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Chemin `assets/` de la texture du skin par défaut selon le modèle courant.
+pub fn player_skin_texture_path() -> &'static str {
+    if player_skin_config().slim {
+        PLAYER_SLIM_TEXTURE
+    } else {
+        PLAYER_TEXTURE
+    }
+}
 
 /// Couleur de repli (texture absente) : teinte du skin de Steve, comme
 /// l'ancien modèle à couleurs unies.
@@ -300,8 +396,12 @@ impl Default for PlayerRenderData {
 
 /// Modèle du joueur au repos (pivots Vanilla), construit une seule fois.
 pub fn player_model() -> &'static ModelPart {
-    static MODEL: OnceLock<ModelPart> = OnceLock::new();
-    MODEL.get_or_init(|| build_player_model(false))
+    player_model_for(false, false)
+}
+
+/// Modèle slim (Alex) au repos, variante `PlayerModel.createMesh(.., true)`.
+pub fn player_model_slim() -> &'static ModelPart {
+    player_model_for(false, true)
 }
 
 /// Modèle accroupi : les pivots déplacés par `HumanoidModel.setupAnim` (lignes
@@ -309,17 +409,46 @@ pub fn player_model() -> &'static ModelPart {
 /// à la construction — `ModelPart::render_posed` ne déplace pas les pivots
 /// (`pose` ne renvoie que des rotations).
 pub fn player_model_crouching() -> &'static ModelPart {
-    static MODEL: OnceLock<ModelPart> = OnceLock::new();
-    MODEL.get_or_init(|| build_player_model(true))
+    player_model_for(true, false)
 }
 
-/// `PlayerModel.createMesh(CubeDeformation.NONE, false)` : boîtes, UV et
-/// pivots Vanilla (cf. tableau en tête de section).
-fn build_player_model(crouching: bool) -> ModelPart {
+/// Modèle slim accroupi.
+pub fn player_model_crouching_slim() -> &'static ModelPart {
+    player_model_for(true, true)
+}
+
+/// Sélectionne la variante wide/slim et debout/accroupi (cache statique).
+pub fn player_model_for(crouching: bool, slim: bool) -> &'static ModelPart {
+    static WIDE: OnceLock<ModelPart> = OnceLock::new();
+    static WIDE_CROUCH: OnceLock<ModelPart> = OnceLock::new();
+    static SLIM: OnceLock<ModelPart> = OnceLock::new();
+    static SLIM_CROUCH: OnceLock<ModelPart> = OnceLock::new();
+    match (crouching, slim) {
+        (false, false) => WIDE.get_or_init(|| build_player_model(false, false)),
+        (true, false) => WIDE_CROUCH.get_or_init(|| build_player_model(true, false)),
+        (false, true) => SLIM.get_or_init(|| build_player_model(false, true)),
+        (true, true) => SLIM_CROUCH.get_or_init(|| build_player_model(true, true)),
+    }
+}
+
+/// `PlayerModel.createMesh(CubeDeformation.NONE, slim)` : boîtes, UV et
+/// pivots Vanilla (cf. tableau en tête de section). Le modèle slim reprend
+/// `PlayerModel.createMesh(.., true)` (bras 3 px, mêmes UV modernes).
+fn build_player_model(crouching: bool, slim: bool) -> ModelPart {
     let (head_y, body_y, arm_y, leg_y, leg_z) = if crouching {
         (4.2, 3.2, 5.2, 12.2, 4.0)
     } else {
         (0.0, 0.0, 2.0, 12.0, 0.0)
+    };
+    let (right_arm_min, arm_w) = if slim {
+        ([-2.0f32, -2.0, -2.0], 3.0f32)
+    } else {
+        ([-3.0f32, -2.0, -2.0], 4.0f32)
+    };
+    let (left_arm_min, left_size_w) = if slim {
+        ([-1.0f32, -2.0, -2.0], 3.0f32)
+    } else {
+        ([-1.0f32, -2.0, -2.0], 4.0f32)
     };
     ModelPart::new([0.0, 0.0, 0.0])
         .child(
@@ -347,16 +476,16 @@ fn build_player_model(crouching: bool) -> ModelPart {
             "right_arm",
             ModelPart::new([-5.0, arm_y, 0.0]).add_box(
                 [40, 16],
-                [-3.0, -2.0, -2.0],
-                [4.0, 12.0, 4.0],
+                right_arm_min,
+                [arm_w, 12.0, 4.0],
             ),
         )
         .child(
             "left_arm",
             ModelPart::new([5.0, arm_y, 0.0]).add_box(
                 [32, 48],
-                [-1.0, -2.0, -2.0],
-                [4.0, 12.0, 4.0],
+                left_arm_min,
+                [left_size_w, 12.0, 4.0],
             ),
         )
         .child(
@@ -392,8 +521,8 @@ fn build_player_model(crouching: bool) -> ModelPart {
             "right_sleeve",
             ModelPart::new([-5.0, arm_y, 0.0]).add_box_inflated(
                 [40, 32],
-                [-3.0, -2.0, -2.0],
-                [4.0, 12.0, 4.0],
+                right_arm_min,
+                [arm_w, 12.0, 4.0],
                 0.25,
             ),
         )
@@ -401,8 +530,8 @@ fn build_player_model(crouching: bool) -> ModelPart {
             "left_sleeve",
             ModelPart::new([5.0, arm_y, 0.0]).add_box_inflated(
                 [48, 48],
-                [-1.0, -2.0, -2.0],
-                [4.0, 12.0, 4.0],
+                left_arm_min,
+                [left_size_w, 12.0, 4.0],
                 0.25,
             ),
         )
@@ -723,28 +852,35 @@ fn player_world_transform(data: &PlayerRenderData) -> Mat4 {
 /// (`PlayerModel` : `rightArm` à `(-5, 2, 0)`, boîte `(-3,-2,-2)..(1,10,4)`)
 /// et couche externe (`rightSleeve`, gonflée de 0.25). Le reste du corps n'est
 /// pas émis.
-fn first_person_arm_model() -> &'static ModelPart {
-    static MODEL: OnceLock<ModelPart> = OnceLock::new();
-    MODEL.get_or_init(|| {
+fn first_person_arm_model(slim: bool) -> &'static ModelPart {
+    static WIDE: OnceLock<ModelPart> = OnceLock::new();
+    static SLIM: OnceLock<ModelPart> = OnceLock::new();
+    let build = || {
+        // `PlayerRenderer.renderHand` appelle `PlayerModel.setupAnim` avec
+        // `crouching = false` : le pivot du bras reste (∓5, 2, 0), y compris
+        // pour le modèle slim (l'offset de mesh 2,5 est écrasé par
+        // `HumanoidModel.setupAnim`). `translateToHand` décale seulement la
+        // matrice de l'objet tenu, pas le rendu du bras.
+        let (min, size) = if slim {
+            ([-2.0f32, -2.0, -2.0], [3.0f32, 12.0, 4.0])
+        } else {
+            ([-3.0f32, -2.0, -2.0], [4.0f32, 12.0, 4.0])
+        };
         ModelPart::new([0.0, 0.0, 0.0])
             .child(
                 "right_arm",
-                ModelPart::new([-5.0, 2.0, 0.0]).add_box(
-                    [40, 16],
-                    [-3.0, -2.0, -2.0],
-                    [4.0, 12.0, 4.0],
-                ),
+                ModelPart::new([-5.0, 2.0, 0.0]).add_box([40, 16], min, size),
             )
             .child(
                 "right_sleeve",
-                ModelPart::new([-5.0, 2.0, 0.0]).add_box_inflated(
-                    [40, 32],
-                    [-3.0, -2.0, -2.0],
-                    [4.0, 12.0, 4.0],
-                    0.25,
-                ),
+                ModelPart::new([-5.0, 2.0, 0.0]).add_box_inflated([40, 32], min, size, 0.25),
             )
-    })
+    };
+    if slim {
+        SLIM.get_or_init(build)
+    } else {
+        WIDE.get_or_init(build)
+    }
 }
 
 /// Matrice caméra → monde (repère local : +X droite, +Y haut, −Z avant),
@@ -816,6 +952,15 @@ fn first_person_arm_transform(data: &PlayerRenderData) -> Mat4 {
 /// modèle « wide » (ou accroupi), `setupAnim` puis transformation monde.
 /// En vue subjective, seule la boîte du bras droit est émise (espace caméra).
 pub fn player_vertices(data: &PlayerRenderData) -> (Vec<EntityVertex>, Vec<u32>) {
+    player_vertices_with_config(data, player_skin_config())
+}
+
+/// Variante pure de [`player_vertices`] avec une configuration d'apparence
+/// explicite (tests déterministes sans état global).
+pub fn player_vertices_with_config(
+    data: &PlayerRenderData,
+    skin: PlayerSkinConfig,
+) -> (Vec<EntityVertex>, Vec<u32>) {
     if data.first_person {
         // `ItemInHandRenderer.renderArmWithItem` : avec une pile en main, seul
         // l'objet est rendu ; le bras nu ne l'est que main vide. Sans cela, le
@@ -827,27 +972,32 @@ pub fn player_vertices(data: &PlayerRenderData) -> (Vec<EntityVertex>, Vec<u32>)
         // `HumanoidModel.setupAnim(..., ageInTicks = 0)` : `bobModelPart` du
         // bras droit (facteur +1) ajoute `zRot = +0.1` et `xRot = 0`, puis
         // `PlayerRenderer.renderHand` remet `xRot` à 0 (`zRot` est conservé).
-        // Aucune échelle inventée : modèle Vanilla 4×12×4, 1/16 bloc.
-        let pose = |name: &str, base: [f32; 3]| {
-            if name == "right_arm" || name == "right_sleeve" {
+        // `PlayerModelPart.RIGHT_SLEEVE` masque la manche externe.
+        let sleeve_visible = skin.shows_part(PLAYER_PART_RIGHT_SLEEVE);
+        let pose = |name: &str, base: [f32; 3]| crate::render::entity::model::PartPose {
+            rotation: if name == "right_arm" || name == "right_sleeve" {
                 [0.0, 0.0, 0.1]
             } else {
                 base
-            }
+            },
+            visible: name != "right_sleeve" || sleeve_visible,
+            ..crate::render::entity::model::PartPose::IDENTITY
         };
-        let (vertices, indices) =
-            model_vertices(first_person_arm_model(), PLAYER_TEX_SIZE, transform, &pose);
+        let (vertices, indices) = model_vertices_ext(
+            first_person_arm_model(skin.slim),
+            PLAYER_TEX_SIZE,
+            transform,
+            &pose,
+        );
         // `PlayerRenderer.renderHand` utilise `OverlayTexture.NO_OVERLAY`.
         return (vertices, indices);
     }
-    let model = if data.sneaking {
-        player_model_crouching()
-    } else {
-        player_model()
-    };
+    let model = player_model_for(data.sneaking, skin.slim);
     let transform = player_world_transform(data);
     // `PlayerModel.setupAnim` : `leftSleeve`/`rightSleeve`/`pants`/`jacket`
-    // copient la pose de leur partie de base (`copyFrom`), offsets compris.
+    // copient la pose de leur partie de base (`copyFrom`), offsets compris ;
+    // `hat` copie `head`. `PlayerModelPart` pilote la visibilité des couches
+    // externes (`renderHand`/`PlayerRenderer.render` : parties invisibles).
     let pose = |name: &str, base: [f32; 3]| {
         let target = match name {
             "right_sleeve" => "right_arm",
@@ -855,9 +1005,20 @@ pub fn player_vertices(data: &PlayerRenderData) -> (Vec<EntityVertex>, Vec<u32>)
             "right_pants" => "right_leg",
             "left_pants" => "left_leg",
             "jacket" => "body",
+            "hat" => "head",
             _ => name,
         };
-        player_part_pose(data, target, base)
+        let mut p = player_part_pose(data, target, base);
+        p.visible = match name {
+            "hat" => skin.shows_part(PLAYER_PART_HAT),
+            "jacket" => skin.shows_part(PLAYER_PART_JACKET),
+            "left_sleeve" => skin.shows_part(PLAYER_PART_LEFT_SLEEVE),
+            "right_sleeve" => skin.shows_part(PLAYER_PART_RIGHT_SLEEVE),
+            "left_pants" => skin.shows_part(PLAYER_PART_LEFT_PANTS),
+            "right_pants" => skin.shows_part(PLAYER_PART_RIGHT_PANTS),
+            _ => true,
+        };
+        p
     };
     let (mut vertices, indices) = model_vertices_ext(model, PLAYER_TEX_SIZE, transform, &pose);
     apply_hurt_tint(&mut vertices, data.hurt_time);
@@ -1179,7 +1340,7 @@ pub fn player_preview_layers(
     let data = &preview;
     let (vertices, indices) = player_vertices(data);
     let mut layers = vec![EntityLayer {
-        texture_path: PLAYER_TEXTURE.to_string(),
+        texture_path: player_skin_texture_path().to_string(),
         tint: NO_TINT,
         vertices,
         indices,
@@ -3787,6 +3948,134 @@ mod tests {
             assert!((a.y - c.y).abs() > 1e-3 || (a.z - c.z).abs() > 1e-3);
         }
     }
+
+    /// `PlayerModel.createMesh(.., true)` : bras de 3 px, mêmes UV et mêmes
+    /// pivots que le wide après `setupAnim` (2.0 debout, 5.2 accroupi).
+    #[test]
+    fn modele_slim_boites_et_uv_vanilla() {
+        let wide = player_model_for(false, false);
+        let slim = player_model_for(false, true);
+        let ra = slim.get("right_arm").unwrap();
+        assert_eq!(ra.origin, [-5.0, 2.0, 0.0]);
+        assert_eq!(ra.cubes[0].tex_offs, [40, 16]);
+        assert_eq!(ra.cubes[0].min, [-2.0, -2.0, -2.0]);
+        assert_eq!(ra.cubes[0].size(), [3.0, 12.0, 4.0]);
+        let la = slim.get("left_arm").unwrap();
+        assert_eq!(la.origin, [5.0, 2.0, 0.0]);
+        assert_eq!(la.cubes[0].tex_offs, [32, 48]);
+        assert_eq!(la.cubes[0].min, [-1.0, -2.0, -2.0]);
+        assert_eq!(la.cubes[0].size(), [3.0, 12.0, 4.0]);
+        let rs = slim.get("right_sleeve").unwrap();
+        assert_eq!(rs.cubes[0].tex_offs, [40, 32]);
+        assert_eq!(rs.cubes[0].size(), [3.0, 12.0, 4.0]);
+        assert_eq!(rs.cubes[0].inflate, 0.25);
+        let ls = slim.get("left_sleeve").unwrap();
+        assert_eq!(ls.cubes[0].size(), [3.0, 12.0, 4.0]);
+        // Le wide garde ses bras 4 px ; les autres parties sont identiques.
+        assert_eq!(wide.get("right_arm").unwrap().cubes[0].size(), [4.0, 12.0, 4.0]);
+        assert_eq!(wide.get("left_arm").unwrap().cubes[0].size(), [4.0, 12.0, 4.0]);
+        for name in ["head", "hat", "body", "right_leg", "left_leg"] {
+            assert_eq!(
+                slim.get(name).unwrap().cubes[0],
+                wide.get(name).unwrap().cubes[0],
+                "{name}"
+            );
+        }
+        // Accroupi slim : mêmes pivots déplacés par `setupAnim`.
+        let crouch = player_model_for(true, true);
+        assert_eq!(crouch.get("right_arm").unwrap().origin, [-5.0, 5.2, 0.0]);
+        assert_eq!(crouch.get("right_sleeve").unwrap().origin, [-5.0, 5.2, 0.0]);
+        assert_eq!(crouch.get("left_pants").unwrap().origin, [1.9, 12.2, 4.0]);
+    }
+
+    /// `Options.modelPart_*` : chaque la couche externe masquée retire sa boîte
+    /// du maillage (24 sommets / 36 indices), les parties de base restent.
+    #[test]
+    fn skin_customization_masque_les_couches_externes() {
+        let data = PlayerRenderData::default();
+        let all = player_vertices_with_config(&data, PlayerSkinConfig::default());
+        assert_eq!(all.0.len(), 12 * 24, "7 parties + 5 couches");
+        assert_eq!(all.1.len(), 12 * 36);
+
+        let mut cfg = PlayerSkinConfig::default();
+        for part in [
+            PLAYER_PART_HAT,
+            PLAYER_PART_JACKET,
+            PLAYER_PART_LEFT_SLEEVE,
+            PLAYER_PART_RIGHT_SLEEVE,
+            PLAYER_PART_LEFT_PANTS,
+            PLAYER_PART_RIGHT_PANTS,
+        ] {
+            let before = player_vertices_with_config(&data, cfg).0.len();
+            cfg.set_part(part, false);
+            let after = player_vertices_with_config(&data, cfg).0.len();
+            assert_eq!(before - after, 24, "partie {part}");
+        }
+        // Toutes les couches externes masquées : 6 parties de base seulement.
+        assert_eq!(player_vertices_with_config(&data, cfg).0.len(), 6 * 24);
+        // La cape n'influence pas la géométrie du corps.
+        let without_cape = PlayerSkinConfig {
+            parts: PLAYER_PARTS_ALL & !(1 << PLAYER_PART_CAPE),
+            ..PlayerSkinConfig::default()
+        };
+        assert_eq!(
+            player_vertices_with_config(&data, without_cape).0.len(),
+            all.0.len()
+        );
+        // Modèle slim : 12 boîtes aussi, positions différentes.
+        let slim = PlayerSkinConfig {
+            slim: true,
+            ..PlayerSkinConfig::default()
+        };
+        let s = player_vertices_with_config(&data, slim);
+        assert_eq!(s.0.len(), all.0.len());
+        let pos = |v: &[EntityVertex]| -> Vec<[f32; 3]> { v.iter().map(|x| x.position).collect() };
+        assert_ne!(pos(&s.0), pos(&all.0), "géométrie slim différente");
+        assert_eq!(player_skin_texture_path_for(slim), PLAYER_SLIM_TEXTURE);
+        assert_eq!(
+            player_skin_texture_path_for(PlayerSkinConfig::default()),
+            PLAYER_TEXTURE
+        );
+        // Masques : bit 0..6, hors plage ignoré.
+        assert!(PlayerSkinConfig::default().shows_part(PLAYER_PART_HAT));
+        assert!(!cfg.shows_part(PLAYER_PART_HAT));
+        assert!(!cfg.shows_part(7));
+        assert_eq!(PLAYER_PARTS_ALL, 0x7F);
+    }
+
+    /// Manche externe en 1ʳᵉ personne : masquée par `RIGHT_SLEEVE`, le bras nu
+    /// reste (24 sommets / 36 indices) ; le bras slim est 3 px.
+    #[test]
+    fn premiere_personne_manche_et_bras_slim() {
+        let data = PlayerRenderData {
+            first_person: true,
+            ..PlayerRenderData::default()
+        };
+        let all = player_vertices_with_config(&data, PlayerSkinConfig::default());
+        assert_eq!(all.0.len(), 48, "bras + manche");
+        assert_eq!(all.1.len(), 72);
+        let mut cfg = PlayerSkinConfig::default();
+        cfg.set_part(PLAYER_PART_RIGHT_SLEEVE, false);
+        let bare = player_vertices_with_config(&data, cfg);
+        assert_eq!(bare.0.len(), 24, "bras seul");
+        assert_eq!(bare.1.len(), 36);
+        // Modèle slim : la boîte du bras fait 3/16 de large.
+        let slim = PlayerSkinConfig {
+            slim: true,
+            ..PlayerSkinConfig::default()
+        };
+        let arm = first_person_arm_model(true).get("right_arm").unwrap();
+        assert_eq!(arm.cubes[0].size(), [3.0, 12.0, 4.0]);
+        let bare_slim = player_vertices_with_config(&data, PlayerSkinConfig { parts: 0x7F & !(1 << PLAYER_PART_RIGHT_SLEEVE), ..slim });
+        assert_eq!(bare_slim.0.len(), 24);
+        // `options.modelPart_*` : bits persistés identiques à `PlayerModelPart`.
+        assert_eq!(PLAYER_PART_CAPE, 0);
+        assert_eq!(PLAYER_PART_HAT, 6);
+    }
+
+    fn player_skin_texture_path_for(cfg: PlayerSkinConfig) -> &'static str {
+        if cfg.slim { PLAYER_SLIM_TEXTURE } else { PLAYER_TEXTURE }
+    }
 }
 
 /// Cache des faces plates d'un item pur, indexé par id d'item et teinte
@@ -4797,5 +5086,6 @@ mod items_into_tests {
         };
         assert!(player_stuck_layers(&first).is_empty());
     }
+
 
 }

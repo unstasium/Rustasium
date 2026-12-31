@@ -822,17 +822,16 @@ impl Renderer {
         self.queue
             .write_buffer(&self.player_preview_ubo, 0, bytemuck::bytes_of(&uniforms));
 
+        let player_tex = crate::render::models::player_skin_texture_path();
         for batch in &batches {
-            if batch.item_atlas || batch.texture_path != crate::render::models::PLAYER_TEXTURE {
+            if batch.item_atlas || batch.texture_path != player_tex {
                 self.ensure_entity_layer_bind_group(&batch.texture_path, batch.item_atlas);
             }
         }
         let draws: Vec<(&wgpu::BindGroup, u32, u32)> = batches
             .iter()
             .map(|batch| {
-                let bind_group = if !batch.item_atlas
-                    && batch.texture_path == crate::render::models::PLAYER_TEXTURE
-                {
+                let bind_group = if !batch.item_atlas && batch.texture_path == player_tex {
                     &self.player_preview_bind_group
                 } else {
                     self.entity_layer_bind_group(&batch.texture_path, batch.item_atlas)
