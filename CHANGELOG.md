@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### Gameplay/advancements : ramasseurs de mobs → `thrown_item_picked_up_by_entity`
+- **`app/mobs.rs`** : `Allay.pickUpItem` (`allay_pickup_items`), `Panda.pickUpItem`
+  (`panda_pickup_items`), `Fox.pickUpItem` (`fox_pickup_items`, pile d'un
+  exemplaire après `split(i - 1)`), `Dolphin.pickUpItem`
+  (`dolphin_pickup_items` renvoie ses événements à `update_mobs`) et
+  `Raider.pickUpItem` (`raider_pickup_banners`) produisent désormais les
+  événements `LivingEntity.onItemPickup` quand la pile ramassée a été jetée
+  par le joueur local (`owner == ItemOwner::Player`), avec la **pile d'origine**
+  avant mutation et sa `ItemMeta` ; ils sont consommés par
+  `advancement_mob_picked_up_thrown_item` (même chemin que le Piglin).
+- **`entity/villager.rs`** : nouveau
+  `villager_pickup_items_with_events` (`InventoryCarrier.pickUpItem` :
+  événement avant `addItem`, pile entière d'origine) ; `villager_pickup_items`
+  reste l'enveloppe compatible (retourne le compte).
+- **Sonde de test** : `App::take_test_mob_pickup_triggers` (`#[cfg(test)]`)
+  enregistre les appels du déclencheur pour vérifier le câblage des ramasseurs
+  (l'unique advancement vanilla `nether/distract_piglin` ne vise que le
+  piglin).
+- **Écart restant documenté** : `Pillager.pickUpItem` de bannière blanche en
+  raid (`wantsItem`) hors bannière funeste du chef n'est pas modélisé comme
+  ramassage générique ; `Fox.pickUpItem` déclenche bien avec la pile d'un
+  exemplaire comme Vanilla (`onItemPickup` après `split`).
+- **Tests** : `ramasseurs_emettent_thrown_item_picked_up_by_entity` (Allay,
+  Panda, Renard, Dauphin + drop naturel sans déclenchement),
+  `pickup_villageois_emet_evenement_pour_item_jete_par_joueur` (villageois,
+  méta/pile d'origine, drop naturel), assertion ajoutée à
+  `raid_banniere_ramassee_et_celebration_de_defaite` (Raider).
+
 ### Moteur entités/items : cible `ItemEntity.target` (`Owner`), fusion et ramassage fidèles
 - **`entity/mod.rs`** : port de `ItemEntity.target` (`Owner` NBT, UUID Java) :
   nouveau champ `ItemEntity::target`, `set_target`, et

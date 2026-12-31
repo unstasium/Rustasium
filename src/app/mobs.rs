@@ -915,7 +915,8 @@ impl App {
         // `Mob.aiStep` looting → `Dolphin.pickUpItem` (main principale vide,
         // pile entière en main, `setGuaranteedDrop`), puis contexte
         // `PlayWithItemsGoal` / `FollowBoatGoal` avant les ticks.
-        Self::dolphin_pickup_items(&mut mobs, &mut self.items, mob_griefing);
+        let dolphin_pickup_events =
+            Self::dolphin_pickup_items(&mut mobs, &mut self.items, mob_griefing);
         let dolphin_boat = if player.last_input.left
             || player.last_input.right
             || player.last_input.forward
@@ -2215,6 +2216,9 @@ impl App {
             }
         }
         self.mobs = mobs;
+        for (mob_index, stack, meta) in dolphin_pickup_events {
+            self.advancement_mob_picked_up_thrown_item(mob_index, stack, meta);
+        }
         // `Creeper.explodeCreeper` : les demandes d'explosion produites pendant
         // le tick des mobs sont collectées avant le retrait des cadavres (le
         // creeper explose passe à `death_time = 20` et sort de `self.mobs`).
@@ -2280,11 +2284,15 @@ impl App {
         }
         // `Mob.aiStep` → `InventoryCarrier.pickUpItem` pour les villageois
         // (`WANTED_ITEMS` / `requestedItems`, `mobGriefing` requis).
-        crate::entity::villager::villager_pickup_items(
-            &mut self.mobs,
-            &mut self.items,
-            mob_griefing,
-        );
+        let (_, villager_pickup_events) =
+            crate::entity::villager::villager_pickup_items_with_events(
+                &mut self.mobs,
+                &mut self.items,
+                mob_griefing,
+            );
+        for (mob_index, stack, meta) in villager_pickup_events {
+            self.advancement_mob_picked_up_thrown_item(mob_index, stack, meta);
+        }
         // `PiglinAi.broadcastAngerTarget` / `StartHuntingHoglin` : la chasse
         // lancée par un piglin est propagée aux adultes proches (le tick d'un
         // mob ne voit pas les autres).
@@ -5126,7 +5134,12 @@ impl App {
             return;
         }
         let mut items = std::mem::take(&mut self.items);
-        for mob in self.mobs.iter_mut() {
+        let mut pickup_events: Vec<(
+            usize,
+            crate::inventory::ItemStack,
+            Option<crate::minecraft_data::ItemMeta>,
+        )> = Vec::new();
+        for (mob_index, mob) in self.mobs.iter_mut().enumerate() {
             if mob.kind != MobKind::Allay || mob.is_dead() || !mob.allay_can_pick_up_loot() {
                 continue;
             }
@@ -5145,12 +5158,22 @@ impl App {
                 let count = item.count.min(u8::MAX as u32) as u8;
                 let mut stack = ItemStack::new_item(item.item_id, count);
                 if mob.allay_pick_up_item_with_meta(&mut stack, item.meta.as_ref()) {
-                    item.count = item.count.saturating_sub((count - stack.count) as u32);
+                    let taken = (count - stack.count) as u32;
+                    if taken > 0 && item.owner == Some(crate::entity::ItemOwner::Player) {
+                        // `LivingEntity.onItemPickup` avant la mutation de la
+                        // pile : instantané de la pile d'origine (`count`).
+                        let event_stack = crate::inventory::ItemStack { count, ..stack };
+                        pickup_events.push((mob_index, event_stack, item.meta.clone()));
+                    }
+                    item.count = item.count.saturating_sub(taken);
                 }
             }
         }
         items.retain(|item| item.count > 0);
         self.items = items;
+        for (mob_index, stack, meta) in pickup_events {
+            self.advancement_mob_picked_up_thrown_item(mob_index, stack, meta);
+        }
     }
 
     /// `Dolphin.pickUpItem` (Dolphin.java:213-224) : via `Mob.aiStep`
@@ -5158,11 +5181,20 @@ impl App {
     /// `canHoldItem` (toujours vrai chez le dauphin) → la pile entière de
     /// l'`ItemEntity` dans l'AABB gonflée de `(1, 0, 1)` passe en main avec
     /// `setGuaranteedDrop(MAINHAND)` (chance 2,0) et l'entité est retirée.
-    fn dolphin_pickup_items(mobs: &mut [Mob], items: &mut Vec<ItemEntity>, mob_griefing: bool) {
+    fn dolphin_pickup_items(
+        mobs: &mut [Mob],
+        items: &mut Vec<ItemEntity>,
+        mob_griefing: bool,
+    ) -> Vec<(
+        usize,
+        crate::inventory::ItemStack,
+        Option<crate::minecraft_data::ItemMeta>,
+    )> {
+        let mut pickup_events = Vec::new();
         if !mob_griefing || items.is_empty() {
-            return;
+            return pickup_events;
         }
-        for mob in mobs.iter_mut() {
+        for (mob_index, mob) in mobs.iter_mut().enumerate() {
             if mob.kind != MobKind::Dolphin
                 || mob.is_dead()
                 || !mob.can_pick_up_loot
@@ -5190,6 +5222,10 @@ impl App {
                 if stack.is_empty() {
                     continue;
                 }
+                // `Dolphin.pickUpItem` : `onItemPickup` avant `discard`.
+                if item.owner == Some(crate::entity::ItemOwner::Player) {
+                    pickup_events.push((mob_index, stack, item.meta.clone()));
+                }
                 mob.equipment.main_hand.stack = stack;
                 mob.equipment.main_hand.meta = item.meta.clone();
                 mob.equipment.main_hand.raw = None;
@@ -5200,6 +5236,7 @@ impl App {
             }
         }
         items.retain(|item| item.count > 0);
+        pickup_events
     }
 
     /// `Panda.pickUpItem` (Panda.java:508-519) : main principale vide et
@@ -5210,7 +5247,12 @@ impl App {
             return;
         }
         let mut items = std::mem::take(&mut self.items);
-        for mob in self.mobs.iter_mut() {
+        let mut pickup_events: Vec<(
+            usize,
+            crate::inventory::ItemStack,
+            Option<crate::minecraft_data::ItemMeta>,
+        )> = Vec::new();
+        for (mob_index, mob) in self.mobs.iter_mut().enumerate() {
             if mob.kind != MobKind::Panda || mob.is_dead() || !mob.equipment.main_hand.is_empty() {
                 continue;
             }
@@ -5237,6 +5279,11 @@ impl App {
                 }
                 let meta = item.meta.clone();
                 if mob.panda_try_pick_up_stack(stack) {
+                    if item.owner == Some(crate::entity::ItemOwner::Player) {
+                        // `Panda.pickUpItem` : `onItemPickup` avant la
+                        // prise/main (pile entière d'origine).
+                        pickup_events.push((mob_index, stack, meta.clone()));
+                    }
                     mob.equipment.main_hand.meta = meta;
                     item.count = 0;
                 }
@@ -5244,6 +5291,9 @@ impl App {
         }
         items.retain(|item| item.count > 0);
         self.items = items;
+        for (mob_index, stack, meta) in pickup_events {
+            self.advancement_mob_picked_up_thrown_item(mob_index, stack, meta);
+        }
     }
 
     /// `Fox.pickUpItem` / `Fox.canHoldItem` / `Fox.spitOutItem` (Fox.java:
@@ -5259,7 +5309,12 @@ impl App {
         let mut items = std::mem::take(&mut self.items);
         let mut new_drops: Vec<(u16, u16, u32, Vector3<f32>, Option<crate::minecraft_data::ItemMeta>, i32)> =
             Vec::new();
-        for mob in self.mobs.iter_mut() {
+        let mut pickup_events: Vec<(
+            usize,
+            crate::inventory::ItemStack,
+            Option<crate::minecraft_data::ItemMeta>,
+        )> = Vec::new();
+        for (mob_index, mob) in self.mobs.iter_mut().enumerate() {
             if mob.kind != MobKind::Fox || mob.is_dead() {
                 continue;
             }
@@ -5349,6 +5404,11 @@ impl App {
                 // `setItemSlot(MAINHAND, itemstack.split(1))` +
                 // `setGuaranteedDrop(MAINHAND)` + `ticksSinceEaten = 0`.
                 let single = crate::inventory::pickup_stack(item.item_id, item.block_id, 1);
+                if item.owner == Some(crate::entity::ItemOwner::Player) {
+                    // `Fox.pickUpItem` : `onItemPickup` lit `p.getItem()` après
+                    // `split(i - 1)` → pile d'un exemplaire (`single`).
+                    pickup_events.push((mob_index, single, item.meta.clone()));
+                }
                 mob.equipment.main_hand.stack = single;
                 mob.equipment.main_hand.meta = item.meta.clone();
                 mob.equipment.main_hand.raw = None;
@@ -5383,6 +5443,9 @@ impl App {
             }
             self.items.push(entity);
         }
+        for (mob_index, stack, meta) in pickup_events {
+            self.advancement_mob_picked_up_thrown_item(mob_index, stack, meta);
+        }
     }
 
     /// `Raider.pickUpItem` (Raider.java:223-244) : un raider du raid actif
@@ -5404,7 +5467,12 @@ impl App {
             Option<crate::minecraft_data::ItemMeta>,
             i32,
         )> = Vec::new();
-        for mob in self.mobs.iter_mut() {
+        let mut pickup_events: Vec<(
+            usize,
+            crate::inventory::ItemStack,
+            Option<crate::minecraft_data::ItemMeta>,
+        )> = Vec::new();
+        for (mob_index, mob) in self.mobs.iter_mut().enumerate() {
             if !mob.take_pending_pickup_leader_banner() {
                 continue;
             }
@@ -5477,6 +5545,10 @@ impl App {
             let item = &mut items[idx];
             let stack =
                 crate::inventory::pickup_stack(item.item_id, item.block_id, item.count);
+            if item.owner == Some(crate::entity::ItemOwner::Player) {
+                // `Raider.pickUpItem` : `onItemPickup` avant `setItemSlot`.
+                pickup_events.push((mob_index, stack, item.meta.clone()));
+            }
             mob.equipment.head.stack = stack;
             mob.equipment.head.meta = item.meta.clone();
             mob.equipment.head.raw = None;
@@ -5502,6 +5574,9 @@ impl App {
             entity.prev_position = pos;
             self.items.push(entity);
             self.rng = drop_rng;
+        }
+        for (mob_index, stack, meta) in pickup_events {
+            self.advancement_mob_picked_up_thrown_item(mob_index, stack, meta);
         }
     }
 
@@ -12350,6 +12425,94 @@ mod tests {
         );
     }
 
+    /// Ramasseurs hors piglin (`Allay.pickUpItem`, `Panda.pickUpItem`,
+    /// `Fox.pickUpItem`, `Dolphin.pickUpItem`, `InventoryCarrier.pickUpItem`
+    /// villageois, `Raider.pickUpItem`) : un item jeté par le joueur déclenche
+    /// `thrown_item_picked_up_by_entity` via `advancement_mob_picked_up_thrown_item`
+    /// (`LivingEntity.onItemPickup`), un drop naturel non.
+    #[test]
+    fn ramasseurs_emettent_thrown_item_picked_up_by_entity() {
+        use crate::inventory::ItemStack;
+        let mut app = combat_app();
+        let _ = App::take_test_mob_pickup_triggers();
+
+        fn item_at(app: &mut App, name: &str, pos: Vector3<f32>) -> u16 {
+            let id = crate::minecraft_data::item_id_u16(name).expect("item");
+            let block = crate::minecraft_data::id_by_name(name).unwrap_or(id);
+            let mut rng = app.rng;
+            let mut ent =
+                crate::entity::ItemEntity::spawn_item(id, block, 1, 0, 0, 0, &mut rng);
+            app.rng = rng;
+            ent.position = pos;
+            ent.prev_position = pos;
+            ent.velocity = Vector3::new(0.0, 0.0, 0.0);
+            ent.pickup_delay = 0;
+            ent.owner = Some(crate::entity::ItemOwner::Player);
+            app.items.push(ent);
+            id
+        }
+
+        let p = Vector3::new(8.5, 100.0, 8.5);
+
+        // Allay (main porte déjà le même cookie : `allay_wants_to_pickup`).
+        let cookie = crate::minecraft_data::item_id_u16("cookie").unwrap();
+        let mut allay = Mob::new(MobKind::Allay, p, &mut app.rng);
+        allay.equipment.main_hand.stack = ItemStack::new_item(cookie, 1);
+        app.mobs.push(allay);
+        item_at(&mut app, "cookie", p);
+        app.allay_pickup_items();
+        let trig = App::take_test_mob_pickup_triggers();
+        assert_eq!(trig.len(), 1, "Allay → événement de ramassage");
+        assert_eq!(trig[0].0, 0);
+        assert!(trig[0].1.contains("cookie"), "item : {}", trig[0].1);
+        app.mobs.clear();
+        app.items.clear();
+
+        // Panda (bambou ou gâteau).
+        app.mobs.push(Mob::new(MobKind::Panda, p, &mut app.rng));
+        item_at(&mut app, "bamboo", p);
+        app.panda_pickup_items();
+        let trig = App::take_test_mob_pickup_triggers();
+        assert_eq!(trig.len(), 1, "Panda → événement de ramassage");
+        assert_eq!(trig[0].0, 0);
+        app.mobs.clear();
+        app.items.clear();
+
+        // Renard (main vide).
+        app.mobs.push(Mob::new(MobKind::Fox, p, &mut app.rng));
+        item_at(&mut app, "stone", p);
+        app.fox_pickup_items();
+        let trig = App::take_test_mob_pickup_triggers();
+        assert_eq!(trig.len(), 1, "Renard → événement de ramassage");
+        assert_eq!(trig[0].0, 0);
+        app.mobs.clear();
+        app.items.clear();
+
+        // Dauphin (`dolphin_pickup_items` renvoie l'événement à l'app).
+        let mut dolphin = Mob::new(MobKind::Dolphin, p, &mut app.rng);
+        dolphin.can_pick_up_loot = true;
+        app.mobs.push(dolphin);
+        let stone = item_at(&mut app, "stone", p);
+        let events = App::dolphin_pickup_items(&mut app.mobs, &mut app.items, true);
+        assert_eq!(events.len(), 1, "Dauphin → événement de ramassage");
+        assert_eq!(events[0].0, 0);
+        assert_eq!(events[0].1.id, stone);
+        app.mobs.clear();
+        app.items.clear();
+
+        // Drop naturel : aucun déclenchement (testé sur Allay).
+        let mut allay = Mob::new(MobKind::Allay, p, &mut app.rng);
+        allay.equipment.main_hand.stack = ItemStack::new_item(cookie, 1);
+        app.mobs.push(allay);
+        item_at(&mut app, "cookie", p);
+        app.items.last_mut().unwrap().owner = None;
+        app.allay_pickup_items();
+        assert!(
+            App::take_test_mob_pickup_triggers().is_empty(),
+            "drop naturel sans onItemPickup"
+        );
+    }
+
     /// Import Java : un `Leash.UUID` de lama marchand vers le marchand errant
     /// (même UUID Java) est résolu en `LeashHolder::Mob` (uid du mob importé),
     /// et l'export réécrit `Leash.UUID` depuis ce support.
@@ -15326,10 +15489,12 @@ mod tests {
         );
         item.meta = Some(ominous_banner_meta());
         item.pickup_delay = 0;
+        item.owner = Some(crate::entity::ItemOwner::Player);
         item.position = Vector3::new(p.x + 3.0, p.y, p.z);
         item.prev_position = item.position;
         app.items.push(item);
         app.rng = rng;
+        let _ = App::take_test_mob_pickup_triggers();
 
         assign_raid_banner_contexts(&mut app.mobs, &app.items, &app.worlds.raids);
         assert!(
@@ -15341,6 +15506,9 @@ mod tests {
         // Demande de ramassage (émise par le but) → tête équipée.
         app.mobs[0].pending_pickup_leader_banner = true;
         app.raider_pickup_banners();
+        let trig = App::take_test_mob_pickup_triggers();
+        assert_eq!(trig.len(), 1, "Raider → événement de ramassage");
+        assert_eq!(trig[0].0, 0);
         assert!(app.mobs[0].head_is_ominous_banner());
         assert!(app.mobs[0].patrol_leader && app.mobs[0].patrolling);
         assert_eq!(app.mobs[0].equipment.head.drop_chance, 2.0);

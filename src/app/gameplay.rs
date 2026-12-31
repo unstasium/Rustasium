@@ -2624,6 +2624,12 @@ fn advancement_honey_slide_state(
     None
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_MOB_PICKUP_TRIGGERS: std::cell::RefCell<Vec<(usize, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl App {
     /// Un tick de physique pour chaque entité item + ramassage par le joueur
     /// (`ItemEntity.tick()` + `playerTouch`).
@@ -4025,6 +4031,16 @@ impl App {
         }
     }
 
+
+    /// Sonde de test : enregistre les appels de
+    /// [`Self::advancement_mob_picked_up_thrown_item`] (index du mob, nom
+    /// d'item) pour vérifier le câblage des ramasseurs sans dépendre d'un
+    /// advancement Vanilla qui ne vise que le piglin.
+    #[cfg(test)]
+    pub(crate) fn take_test_mob_pickup_triggers() -> Vec<(usize, String)> {
+        TEST_MOB_PICKUP_TRIGGERS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+    }
+
     /// `LivingEntity.onItemPickup` pour un mob ramasseur : déclenche
     /// `thrown_item_picked_up_by_entity` (entité = picker, joueur = lanceur)
     /// quand la pile ramassée a été jetée par le joueur local.
@@ -4037,6 +4053,10 @@ impl App {
         let Some(item) = Self::advancement_item_snapshot(stack, meta.as_ref()) else {
             return;
         };
+        #[cfg(test)]
+        TEST_MOB_PICKUP_TRIGGERS.with(|slot| {
+            slot.borrow_mut().push((picker_index, item.item.clone()));
+        });
         let dimension = advancement_current_dimension(self);
         let Some(mob) = self.mobs.get(picker_index) else {
             return;

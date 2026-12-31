@@ -4964,11 +4964,31 @@ pub fn villager_pickup_items(
     items: &mut Vec<crate::entity::ItemEntity>,
     mob_griefing: bool,
 ) -> usize {
+    villager_pickup_items_with_events(mobs, items, mob_griefing).0
+}
+
+/// Variante de [`villager_pickup_items`] qui renvoie aussi les événements
+/// `LivingEntity.onItemPickup` (`InventoryCarrier.pickUpItem`) pour les piles
+/// jetées par le joueur : `(index du mob, pile d'origine, méta)` dans l'ordre
+/// des ramassages, consommés par `App::advancement_mob_picked_up_thrown_item`.
+pub fn villager_pickup_items_with_events(
+    mobs: &mut [Mob],
+    items: &mut Vec<crate::entity::ItemEntity>,
+    mob_griefing: bool,
+) -> (
+    usize,
+    Vec<(
+        usize,
+        crate::inventory::ItemStack,
+        Option<crate::minecraft_data::ItemMeta>,
+    )>,
+) {
+    let mut pickup_events = Vec::new();
     if !mob_griefing || items.is_empty() {
-        return 0;
+        return (0, pickup_events);
     }
     let mut picked = 0usize;
-    for mob in mobs.iter_mut() {
+    for (mob_index, mob) in mobs.iter_mut().enumerate() {
         if mob.villager.is_none() || mob.is_dead() || mob.discarded {
             continue;
         }
@@ -4995,6 +5015,11 @@ pub fn villager_pickup_items(
             let left = state.pick_up_item(stack);
             let taken = total.saturating_sub(u32::from(left.count));
             if taken > 0 {
+                if item.owner == Some(crate::entity::ItemOwner::Player) {
+                    // `InventoryCarrier.pickUpItem` : `onItemPickup` avant
+                    // `addItem`, pile entière d'origine.
+                    pickup_events.push((mob_index, stack, item.meta.clone()));
+                }
                 item.count = item.count.saturating_sub(taken);
                 picked += taken as usize;
             }
@@ -5003,7 +5028,7 @@ pub fn villager_pickup_items(
     if picked > 0 {
         items.retain(|item| item.count > 0);
     }
-    picked
+    (picked, pickup_events)
 }
 
 /// Éligibilité d'un villageois aux packages MEET/IDLE pour
@@ -9860,6 +9885,45 @@ mod tests {
         assert_eq!(taker_state.potential_job_site, Some(job));
         assert_eq!(taker_state.move_goal, VillagerMoveGoal::PotentialJobSite);
         assert_eq!(taker_state.target, Some(pos_vec(job)));
+    }
+
+    /// `villager_pickup_items_with_events` : un item jeté par le joueur
+    /// (`owner == Player`) produit un événement `onItemPickup` (index du
+    /// villageois, pile entière d'origine, méta) ; un drop naturel ou un
+    /// villageois hors portée n'en produit pas.
+    #[test]
+    fn pickup_villageois_emet_evenement_pour_item_jete_par_joueur() {
+        data();
+        let mut rng = 0x7777u32;
+        let mut mob = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        let bread_id = crate::minecraft_data::item_id_u16("bread").unwrap();
+        let mut item = crate::entity::ItemEntity::spawn_item(bread_id, bread_id, 3, 8, 65, 8, &mut rng);
+        item.position = Vector3::new(8.8, 65.0, 8.5);
+        item.pickup_delay = 0;
+        item.owner = Some(crate::entity::ItemOwner::Player);
+        let mut items = vec![item];
+        let mut mobs = vec![mob];
+        let (picked, events) = villager_pickup_items_with_events(&mut mobs, &mut items, true);
+        assert_eq!(picked, 3);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, 0);
+        assert_eq!(events[0].1.id, bread_id);
+        assert_eq!(events[0].1.count, 3, "pile d'origine avant addItem");
+        // Drop naturel : aucun événement.
+        let mut item2 = crate::entity::ItemEntity::spawn_item(bread_id, bread_id, 2, 8, 65, 8, &mut rng);
+        item2.position = Vector3::new(8.8, 65.0, 8.5);
+        item2.pickup_delay = 0;
+        let mut items = vec![item2];
+        let (picked, events) = villager_pickup_items_with_events(&mut mobs, &mut items, true);
+        assert_eq!(picked, 2);
+        assert!(events.is_empty(), "sans expéditeur joueur, pas de trigger");
+        mob = mobs.remove(0);
+        let _ = mob;
     }
 
     /// `NearestItemSensor` + `GoToWantedItem` + ramassage villageois
