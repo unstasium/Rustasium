@@ -36,7 +36,7 @@ use crate::render::atlas_dynamic::DynamicTextureAtlas;
 use crate::render::entity::ModelKind;
 use crate::render::gui::{AtlasRegion, GuiRenderer};
 use crate::render::panorama::Panorama;
-use crate::world::world::ChunkKey;
+use crate::world::world::{ChunkKey, SectionValueMap};
 use std::sync::Arc;
 
 /// Densité et gradient **historiques** du brouillard exponentiel. Conservés
@@ -338,6 +338,10 @@ pub struct Renderer {
     darkness_scale: f32,
     // Chunks render data
     chunk_data: Vec<ChunkRenderData>,
+    /// Index `SectionKey → position` dans `chunk_data`, tenu à jour par les
+    /// helpers de `draw.rs` : recherche/retrait en O(1) au lieu d'un parcours
+    /// linéaire par clé (streaming/téléport/mises à jour de blocs).
+    chunk_index: SectionValueMap<usize>,
     // Arène GPU partagée par la géométrie opaque de tous les chunks (buffers
     // persistants, réutilisés via `queue.write_buffer`).
     opaque_arena: draw::OpaqueArena,
@@ -1164,6 +1168,7 @@ impl Renderer {
             darkness_gamma: 0.0,
             darkness_scale: 0.0,
             chunk_data: Vec::new(),
+            chunk_index: SectionValueMap::default(),
             opaque_arena,
             staging,
             atlas_layers_buffer,

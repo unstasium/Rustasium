@@ -5,7 +5,7 @@ use crate::render::models::{
 };
 use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
 use crate::world::mesher::{GreedyMesh, GreedyMesher, GreedyVertex};
-use crate::world::world::{NeighborBorders, SectionKey, World};
+use crate::world::world::{NeighborBorders, SectionKey, SectionValueMap, World};
 use cgmath::Matrix4;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
@@ -227,20 +227,55 @@ impl ChunkOrderCache {
     }
 }
 
-/// Réinsère `data` à l'index `index` laissé libre par un `swap_remove` juste
-/// avant (échange avec la fin), ou l'ajoute en fin si `index == None`.
-/// Renvoie `true` si une nouvelle clé a été ajoutée (la disposition change).
-/// Permet de remplacer un mesh de section **sans déplacer** les autres entrées
-/// de `chunk_data` ni invalider le cache d'ordre de dessin.
-pub(crate) fn push_restoring_index<T>(list: &mut Vec<T>, index: Option<usize>, data: T) -> bool {
-    list.push(data);
+/// Retire `list[index]` par `swap_remove` et met à jour `map` (`clé → index`) :
+/// l'élément déplacé depuis la fin récupère sa nouvelle position en O(1).
+pub(crate) fn indexed_swap_remove<T>(
+    list: &mut Vec<T>,
+    map: &mut SectionValueMap<usize>,
+    index: usize,
+    key_of: impl Fn(&T) -> SectionKey,
+) -> T {
+    let last = list.len() - 1;
+    let removed = list.swap_remove(index);
+    map.remove(&key_of(&removed));
+    if index != last {
+        let moved_key = key_of(&list[index]);
+        map.insert(moved_key, index);
+    }
+    removed
+}
+
+/// Variante indexée de [`push_restoring_index`] : réinsère `data` à l'index
+/// laissé libre par un `apply_swap_remove` juste avant (ou en fin si `None`)
+/// et met à jour `map` pour la nouvelle clé et l'élément éventuellement déplacé.
+pub(crate) fn indexed_push_restoring<T>(
+    list: &mut Vec<T>,
+    map: &mut SectionValueMap<usize>,
+    index: Option<usize>,
+    data: T,
+    key_of: impl Fn(&T) -> SectionKey,
+) -> bool {
+    let key = key_of(&data);
     match index {
         Some(i) => {
-            let last = list.len() - 1;
-            list.swap(i, last);
+            let last = list.len();
+            list.push(data);
+            if i != last {
+                let moved_key = key_of(&list[i]);
+                list.swap(i, last);
+                map.insert(moved_key, last);
+                map.insert(key, i);
+            } else {
+                map.insert(key, last);
+            }
             false
         }
-        None => true,
+        None => {
+            let i = list.len();
+            list.push(data);
+            map.insert(key, i);
+            true
+        }
     }
 }
 
@@ -1359,6 +1394,7 @@ impl Renderer {
     pub fn rebuild_chunk_meshes(&mut self, world: &World) -> ChunkSync {
         let upload_start = std::time::Instant::now();
         self.chunk_data.clear();
+        self.chunk_index.clear();
         // Les buffers GPU de l'arène restent alloués : on remet seulement les
         // allocateurs à zéro (aucune allocation GPU pour un rechargement).
         self.opaque_arena.reset();
@@ -1627,8 +1663,15 @@ impl Renderer {
         // l'index de la section dans `chunk_data` est restauré après
         // `swap_remove`, la disposition ne change donc pas et le cache d'ordre
         // n'est pas invalidé à chaque re-maillage).
-        let index = self.chunk_data.iter().position(|d| d.chunk_pos == key);
-        let old = index.map(|i| self.chunk_data.swap_remove(i));
+        let index = self.chunk_index.get(&key).copied();
+        let old = index.map(|i| {
+            indexed_swap_remove(
+                &mut self.chunk_data,
+                &mut self.chunk_index,
+                i,
+                |d| d.chunk_pos,
+            )
+        });
         let had_old = old.is_some();
         let Some(data) = self.build_chunk_render_data(key, mesh, revision, old) else {
             if had_old {
@@ -1640,7 +1683,13 @@ impl Renderer {
             return UploadOutcome::Empty;
         };
         drop(mesh_guard);
-        let added = push_restoring_index(&mut self.chunk_data, index, data);
+        let added = indexed_push_restoring(
+            &mut self.chunk_data,
+            &mut self.chunk_index,
+            index,
+            data,
+            |d| d.chunk_pos,
+        );
         if added {
             self.chunk_layout_revision = self.chunk_layout_revision.wrapping_add(1);
         }
@@ -2005,11 +2054,13 @@ impl Renderer {
 
     /// Retire l'entrée d'un chunk sans libérer ses buffers (réutilisation).
     fn take_chunk_data(&mut self, key: SectionKey) -> Option<ChunkRenderData> {
-        let index = self
-            .chunk_data
-            .iter()
-            .position(|data| data.chunk_pos == key)?;
-        Some(self.chunk_data.swap_remove(index))
+        let index = *self.chunk_index.get(&key)?;
+        Some(indexed_swap_remove(
+            &mut self.chunk_data,
+            &mut self.chunk_index,
+            index,
+            |d| d.chunk_pos,
+        ))
     }
 
     /// Libère les allocations d'arène d'une entrée retirée du GPU.
@@ -2058,11 +2109,15 @@ impl Renderer {
         // Retirer l'ancien (ses buffers/allocations seront réutilisés) en
         // mémorisant son index pour restaurer la disposition en cas de
         // remplacement (pas de tri d'ordre superflu).
-        let index = self
-            .chunk_data
-            .iter()
-            .position(|data| data.chunk_pos == chunk_key);
-        let mut old = index.map(|i| self.chunk_data.swap_remove(i));
+        let index = self.chunk_index.get(&chunk_key).copied();
+        let mut old = index.map(|i| {
+            indexed_swap_remove(
+                &mut self.chunk_data,
+                &mut self.chunk_index,
+                i,
+                |d| d.chunk_pos,
+            )
+        });
         let had_old = old.is_some();
         let mut replaced = false;
 
@@ -2081,8 +2136,13 @@ impl Renderer {
                     if let Some(data) =
                         self.build_chunk_render_data(chunk_key, &mesh, revision, previous)
                     {
-                        let added =
-                            push_restoring_index(&mut self.chunk_data, index, data);
+                        let added = indexed_push_restoring(
+                            &mut self.chunk_data,
+                            &mut self.chunk_index,
+                            index,
+                            data,
+                            |d| d.chunk_pos,
+                        );
                         if added || !had_old {
                             self.chunk_layout_revision =
                                 self.chunk_layout_revision.wrapping_add(1);
@@ -4056,27 +4116,39 @@ mod tests {
         assert_eq!(cache.rebuilds(), 3);
     }
 
-    /// Remplacement en place : `push_restoring_index` après un `swap_remove`
-    /// restaure exactement la disposition (aucun re-tri d'ordre), et signale
-    /// seulement un ajout de nouvelle clé.
+    /// Remplacement en place : `indexed_push_restoring` après un
+    /// `indexed_swap_remove` restaure exactement la disposition (aucun re-tri
+    /// d'ordre), met à jour la carte des positions et signale seulement un
+    /// ajout de nouvelle clé.
     #[test]
     fn remplacement_en_place_conserve_l_ordre_de_chunk_data() {
-        let mut list = vec![10u32, 20, 30, 40];
-        let index = list.iter().position(|v| *v == 20);
-        let old = index.map(|i| list.swap_remove(i));
+        use super::{indexed_push_restoring, indexed_swap_remove};
+        use crate::world::world::{SectionKey, SectionValueMap};
+        let key = |v: u32| SectionKey::at(v as i32, 0, 0);
+        let mut list: Vec<u32> = vec![10, 20, 30, 40];
+        let mut map: SectionValueMap<usize> = list
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (key(v), i))
+            .collect();
+        let index = map.get(&key(20)).copied();
+        let old = index.map(|i| indexed_swap_remove(&mut list, &mut map, i, |&v| key(v)));
         assert_eq!(old, Some(20));
         assert_eq!(list, vec![10, 40, 30]);
-        let added = push_restoring_index(&mut list, index, 25);
+        let added = indexed_push_restoring(&mut list, &mut map, index, 25, |&v| key(v));
         assert!(!added, "remplacement d'une clé existante");
         assert_eq!(list, vec![10, 25, 30, 40], "ordre d'origine restauré");
         // Même pour la dernière entrée.
         let index = Some(list.len() - 1);
-        let _ = list.swap_remove(index.unwrap());
-        assert!(!push_restoring_index(&mut list, index, 99));
+        let _ = indexed_swap_remove(&mut list, &mut map, index.unwrap(), |&v| key(v));
+        assert!(!indexed_push_restoring(&mut list, &mut map, index, 99, |&v| key(v)));
         assert_eq!(list, vec![10, 25, 30, 99]);
         // Nouvelle clé : ajout en fin, disposition changée (true).
-        assert!(push_restoring_index(&mut list, None, 50));
+        assert!(indexed_push_restoring(&mut list, &mut map, None, 50, |&v| key(v)));
         assert_eq!(list, vec![10, 25, 30, 99, 50]);
+        for (i, &v) in list.iter().enumerate() {
+            assert_eq!(map.get(&key(v)), Some(&i));
+        }
     }
 
     /// Un chunk sans géométrie (pur air) est ignoré par le culling.
@@ -4783,6 +4855,101 @@ mod translucent_sort_tests {
             old_ms / best,
             best_fast,
             best / best_fast
+        );
+    }
+
+    /// Les helpers indexés maintiennent `map` exactement synchronisé avec la
+    /// liste à travers ajouts, remplacements en place et `swap_remove`.
+    #[test]
+    fn indexed_chunk_data_maintient_la_carte_des_positions() {
+        use super::{indexed_push_restoring, indexed_swap_remove};
+        use crate::world::world::{SectionKey, SectionValueMap};
+        let key = |n: i32| SectionKey::at(n, 0, 0);
+        let mut list: Vec<(SectionKey, i32)> = Vec::new();
+        let mut map: SectionValueMap<usize> = SectionValueMap::default();
+        for i in 0..8 {
+            assert!(indexed_push_restoring(
+                &mut list,
+                &mut map,
+                None,
+                (key(i), i),
+                |e| e.0,
+            ));
+        }
+        // Retrait au milieu (élément déplacé depuis la fin) puis restauration.
+        let removed = indexed_swap_remove(&mut list, &mut map, 2, |e| e.0);
+        assert_eq!(removed, (key(2), 2));
+        assert!(!indexed_push_restoring(
+            &mut list,
+            &mut map,
+            Some(2),
+            (key(2), 22),
+            |e| e.0,
+        ));
+        // Remplacement de la dernière entrée (index == len après retrait).
+        let last = list.len() - 1;
+        let _ = indexed_swap_remove(&mut list, &mut map, last, |e| e.0);
+        assert!(!indexed_push_restoring(
+            &mut list,
+            &mut map,
+            Some(last),
+            (key(9), 9),
+            |e| e.0,
+        ));
+        assert_eq!(list.len(), 8);
+        assert_eq!(map.len(), list.len());
+        for (i, e) in list.iter().enumerate() {
+            assert_eq!(map.get(&e.0), Some(&i), "position de {:?}", e.0);
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : retrait en lot de la moitié de
+    /// 6000 sections, ancien parcours linéaire (`iter().position`) contre
+    /// carte d'index O(1).
+    /// `cargo test --bin minecraft_rs --profile test bench_chunk_data_removal -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_chunk_data_removal() {
+        use super::indexed_swap_remove;
+        use crate::world::world::{SectionKey, SectionValueMap};
+        let n = 6000i32;
+        let keys: Vec<SectionKey> = (0..n).map(|i| SectionKey::at(i, 0, 0)).collect();
+        let mut remove: Vec<SectionKey> = keys.iter().copied().step_by(2).collect();
+        remove.sort_unstable();
+        let mut best_old = f64::INFINITY;
+        for _ in 0..5 {
+            let mut list: Vec<(SectionKey, i32)> = keys.iter().map(|&k| (k, 0)).collect();
+            let start = std::time::Instant::now();
+            for key in &remove {
+                if let Some(i) = list.iter().position(|e| e.0 == *key) {
+                    list.swap_remove(i);
+                }
+            }
+            best_old = best_old.min(start.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(list.len());
+        }
+        let mut best_new = f64::INFINITY;
+        for _ in 0..5 {
+            let mut list: Vec<(SectionKey, i32)> = keys.iter().map(|&k| (k, 0)).collect();
+            let mut map: SectionValueMap<usize> = SectionValueMap::default();
+            for (i, e) in list.iter().enumerate() {
+                map.insert(e.0, i);
+            }
+            let start = std::time::Instant::now();
+            for key in &remove {
+                if let Some(&i) = map.get(key) {
+                    indexed_swap_remove(&mut list, &mut map, i, |e| e.0);
+                }
+            }
+            best_new = best_new.min(start.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(list.len());
+        }
+        println!(
+            "bench_chunk_data_removal ({} retraits / {n}) : linéaire {:.3} ms → indexé {:.3} ms (×{:.1})",
+            remove.len(),
+            best_old,
+            best_new,
+            best_old / best_new
         );
     }
 }

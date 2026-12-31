@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur/rendu : index O(1) de `chunk_data` (retraits de sections et mises à jour)
+- **`render/mod.rs` / `render/draw.rs`** : `Renderer` maintient un index
+  `SectionKey → position` (`SectionValueMap<usize>`, `ChunkHasher`) synchronisé
+  avec `chunk_data` par deux helpers (`indexed_swap_remove` /
+  `indexed_push_restoring`) utilisés par `upload_chunk_mesh`,
+  `update_chunk_mesh` et `take_chunk_data`. Les retraits en lot de
+  `sync_chunk_meshes` (téléport/déchargement de milliers de sections) ne font
+  plus un `iter().position` linéaire par clé (O(R×C)) mais O(1) par retrait ;
+  le remplacement en place conserve l'ordre de `chunk_data` et le cache d'ordre
+  de dessin, comme avant. L'ancien helper non indexé `push_restoring_index`
+  est remplacé (son test de disposition utilise le helper indexé).
+- **Mesure** (`bench_chunk_data_removal`, ignoré) : 3000 retraits sur 6000
+  sections 1,453 ms → **0,097 ms** (×15) ; le gain croît quadratiquement avec
+  le nombre de sections chargées.
+- **Tests** : `indexed_chunk_data_maintient_la_carte_des_positions`,
+  `remplacement_en_place_conserve_l_ordre_de_chunk_data` ;
+  suite `render::draw::tests` (39 tests) verte.
+
 ### Moteur/LOD : cache `LodStore` en LRU O(log n) (index `BTreeMap`)
 - **`world/lod.rs`** : l'éviction LRU ne reparcourt plus toute la table avec
   un tri complet à chaque insertion à cache plein (`evict_until_fit` était en
