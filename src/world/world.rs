@@ -709,6 +709,9 @@ pub(crate) struct TickScratch {
     pub(crate) keys: Vec<ChunkKey>,
     pub(crate) world_ticks: Vec<(usize, usize, usize)>,
     pub(crate) in_place: Vec<(usize, usize, usize)>,
+    /// Positions monde des chaudrons du chunk courant (`precipitation_tick`),
+    /// tampon réutilisé entre chunks et entre ticks.
+    pub(crate) cauldron_positions: Vec<(i32, i32, i32)>,
 }
 
 pub struct World {
@@ -3354,15 +3357,13 @@ impl World {
         let Some(arc) = self.chunks.get(&key).cloned() else {
             return;
         };
-        let mut sections = Vec::new();
         if let Ok(chunk) = arc.lock() {
             for sy in 0..SECTION_COUNT {
                 if !chunk.section_is_empty(sy) {
-                    sections.push(SectionKey::at(key.0, key.1, sy));
+                    self.dirty_sections.insert(SectionKey::at(key.0, key.1, sy));
                 }
             }
-        }
-        self.dirty_sections.extend(sections);
+        };
     }
 
     /// Après l'insertion d'un chunk, salit les sections de ses 4 voisins dont

@@ -45,6 +45,7 @@ const F_FULL_CUBE: u8 = 1 << 0;
 const F_OPAQUE: u8 = 1 << 1;
 const F_TRANSPARENT: u8 = 1 << 2;
 const F_MODEL: u8 = 1 << 3;
+const F_CUTOUT: u8 = 1 << 4;
 
 struct DenseRegistry {
     flags: Vec<u8>,
@@ -71,6 +72,12 @@ pub fn set_registry(map: HashMap<u16, Render>) {
         }
         if matches!(r.kind, Kind::Model) {
             bits |= F_MODEL;
+        }
+        // `is_cutout` : modèle JSON ou bloc non opaque présent au registre
+        // (voir l'ancienne formule `F_MODEL || (!F_OPAQUE && get(id))`),
+        // précalculé pour éviter le hachage `RENDER` sur le chemin chaud.
+        if matches!(r.kind, Kind::Model) || !r.opaque {
+            bits |= F_CUTOUT;
         }
         flags[id as usize] = bits;
         tints[id as usize] = r.tint;
@@ -119,7 +126,7 @@ pub fn is_transparent(id: u16) -> bool {
 
 #[inline]
 pub fn is_cutout(id: u16) -> bool {
-    dense_flag(id, F_MODEL) || (dense_flag(id, F_OPAQUE) == false && get(id).is_some())
+    dense_flag(id, F_CUTOUT)
 }
 
 /// Teinte d'une face (0=top, 1=side, 2=bottom).

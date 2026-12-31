@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Moteur ticks/chaudrons : positions de pluie réutilisées et sections sales sans allocation
+- **`world/block/mod.rs` (`precipitation_tick`)** : les positions monde des
+  chaudrons d'un chunk sont copiées dans un tampon `TickScratch` réutilisé
+  (vidé par chunk) au lieu d'un `collect()` par chunk et par tick ; un chunk
+  sans chaudron (cas majoritaire sous la pluie) ne fait plus d'allocation
+  (~625 allocations × 20 Hz évitées dans un rayon de rendu 16). Même ordre de
+  tirage RNG et mêmes mises à jour.
+- **`world/world.rs` (`mark_chunk_sections_dirty`)** : insertion directe des
+  sections non vides dans `dirty_sections` sous le verrou du chunk cloné, sans
+  `Vec` temporaire par appel (décoration/streaming).
+- **`registry.rs`** : `is_cutout` passe par un drapeau dense `F_CUTOUT`
+  précalculé dans `set_registry` (suppression du `get(id)` haché du chemin
+  mesher).
+- **Mesure reproductible** : `bench_precipitation_et_neige` (100 ticks, 10×10
+  chunks, 25 chaudrons) : `3.682 ms/tick` avant → `0.118 ms/tick` après pour
+  la phase de précipitation (bench existant, cache de positions inclus) ;
+  neige/glace `0.016 ms/tick`.
+- **Tests** : suites `world::block::cauldron::`, `precipitation` et
+  `render::weather::tests::precipitation_par_biome` ; `cargo check
+  --bin minecraft_rs --profile test`.
+
 ### Rendu Wither et orientation des boss : armure, invulnérabilité, têtes et croissance
 - **`render/entity/models/wither_boss.rs` + `models/mod.rs`** :
   `build_deformed(deform)` porte `WitherBossModel.createBodyLayer(
