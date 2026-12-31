@@ -1,5 +1,50 @@
 ## [Unreleased]
 
+### Gameplay/règles : `forgiveDeadPlayers`, `maxCommandChainLength` et `globalSoundEvents` câblées
+- **`entity/mob.rs`** : `Mob::on_player_died()` reproduit `NeutralMob.playerDied`
+  pour les six espèces `NeutralMob` 1.20.1 (`Wolf`, `EnderMan`, `IronGolem`,
+  `Bee`, `PolarBear`, `ZombifiedPiglin`) : colère persistante, cible et
+  `lastHurtByMob` effacés. `App::check_player_death` l'appelle sur tous les
+  mobs quand `forgiveDeadPlayers` est actif (désactivée : la colère reste).
+- **`world/world.rs` / `world/tick.rs` / `app/frame.rs` / `command/commands.rs`** :
+  `World::max_command_chain_length` (défaut Vanilla 65 536), synchronisé depuis
+  `/gamerule maxCommandChainLength`, borne les commandes de blocs/fonctions en
+  attente et dépliées par tick ainsi que les boucles de l'app et le traceur
+  `/debug function` ; 0 désactive toute commande, valeurs négatives ramenées à 0.
+- **`app/mod.rs`** : `play_level_event_sound` (1023/1028/1038/1503/3000/3001)
+  applique le rayon de 64 blocs de `ServerLevel.levelEvent` et la règle
+  `globalSoundEvents` pour `globalLevelEvent` (avec noms `sounds.json` exacts :
+  `entity.wither.spawn`, `entity.ender_dragon.death`, `block.end_portal.spawn`,
+  `block.end_portal_frame.fill`, `block.end_gateway.spawn`,
+  `entity.ender_dragon.growl` et leurs volumes/pitches Vanilla).
+- **Écarts documentés** (`gamerules.rs`) : `disableElytraMovementCheck`
+  (anti-triche réseau) et `spectatorsGenerateChunks` (règle dormante en Java
+  1.20.1) restent persistées sans effet moteur.
+- **Tests** : `forgive_dead_players_efface_la_colere_des_mobs_neutres`,
+  `max_command_chain_length_borne_les_commandes_en_attente`,
+  `evenements_de_niveau_borne_64_et_global_sound_events`.
+
+### Audio/End : événements de niveau 3000/3001/1503/1023/1028/1038
+- **`entity/boss.rs`** : `EndDragonFight.set_dragon_killed` émet
+  `FightEvent::LevelEvent { id: 3000 }` à la position de la passerelle avant
+  `SpawnGateway` (`EndDragonFight.spawnNewGateway`).
+- **`app/mobs.rs`** : `apply_fight_events` traite désormais `LevelEvent` :
+  3000 émet `EXPLOSION_EMITTER` au centre du bloc + `block.end_gateway.spawn`
+  (volume 10, pitch `(1 + (r−r)×0,2)×0,7`), 3001 joue
+  `entity.ender_dragon.growl` (volume 64, pitch `0,8 + r×0,3`). Les sons de
+  boss `WitherSpawn`/`DragonDeath` passent par les événements globaux 1023/1028
+  (noms, volumes 1/5 et règle `globalSoundEvents`) au lieu de l'ambiance/de la
+  mort générique du mob.
+- **`app/gameplay.rs`** : insertion d'un œil de l'Ender dans un cadre de
+  portail : `levelEvent 1503` (`block.end_portal_frame.fill` + 16 particules
+  `SMOKE` aux coordonnées Vanilla `(5 + r×6)/16`, y + 0,8125) remplace le son
+  de pose générique ; activation du portail : `globalLevelEvent 1038`
+  (`block.end_portal.spawn` au centre) remplace le repli `block.portal.trigger`.
+- **Tests** : `fight_death_spawns_exit_portal_gateway_and_egg_once` vérifie
+  l'émission de `LevelEvent(3000)` ; suites `command_block` (22),
+  `level_event` (5), `world::tick` et `app::` ciblées vertes.
+
+
 ### Moteur mesher : passe extras pilotée par masque par rangée (×62 sur le balayage)
 - **`world/mesher/greedy.rs`** : `MeshGrid` construit en même temps que la
   grille un masque `extras` (`u16` par rangée `(y, z)`, bit `x`) à partir du

@@ -1824,6 +1824,13 @@ impl App {
                     world.do_warden_spawning =
                         self.game_rules.get("doWardenSpawning") != 0;
                     world.do_mob_spawning = self.game_rules.get("doMobSpawning") != 0;
+                    // `GameRules.RULE_MAX_COMMAND_CHAIN_LENGTH` (défaut 65 536) :
+                    // plafond des chaînes de blocs de commande et des fonctions.
+                    world.max_command_chain_length = self
+                        .game_rules
+                        .get("maxCommandChainLength")
+                        .clamp(0, i64::from(u32::MAX))
+                        as usize;
                     // `Entity.checkInsideBlocks` / `DetectorRailBlock` : publie les
                     // entités de l'app dans les instantanés thread-local lus par
                     // `WorldRedstone` pendant le tick du monde (plaques, fils de
@@ -4890,15 +4897,21 @@ impl App {
     /// pour propager les chaînes conditionnelles. Plafond Vanilla
     /// `maxCommandChainLength` (65 536 commandes par tick).
     fn run_pending_world_commands(&mut self) {
-        const MAX_COMMANDS_PER_TICK: usize = 65_536;
+        // `GameRules.RULE_MAX_COMMAND_CHAIN_LENGTH` (défaut Vanilla 65 536).
+        let max_commands_per_tick = self
+            .game_rules
+            .get("maxCommandChainLength")
+            .clamp(0, i64::from(u32::MAX)) as usize;
         // Fonctions récompense d'advancements différées (mutex du monde tenu
         // au moment de l'obtention) : à planifier avant de drainer les
         // commandes du tick.
         self.flush_pending_advancement_functions();
         let mut executed = 0usize;
-        while executed < MAX_COMMANDS_PER_TICK {
+        while executed < max_commands_per_tick {
             let batch = match self.world.lock() {
-                Ok(mut world) => world.drain_pending_commands(MAX_COMMANDS_PER_TICK - executed),
+                Ok(mut world) => {
+                    world.drain_pending_commands(max_commands_per_tick - executed)
+                }
                 Err(_) => return,
             };
             if batch.is_empty() {

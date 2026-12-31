@@ -561,7 +561,7 @@ impl World {
         // Fonctions `/function` : dépliées ici, exécutées après le tick.
         let commands = self
             .data_packs
-            .take_tick_commands_ctx(crate::world::data_pack::MAX_FUNCTION_COMMANDS_PER_TICK);
+            .take_tick_commands_ctx(self.max_command_chain_length);
         for deployed in commands {
             if !deployed.command.trim().is_empty() {
                 self.push_pending_command(
@@ -586,7 +586,7 @@ impl World {
         function_call: u64,
         function_depth: u32,
     ) {
-        if self.pending_commands.len() < Self::MAX_PENDING_COMMANDS {
+        if self.pending_commands.len() < self.max_command_chain_length {
             self.pending_commands
                 .push(crate::world::command_block::PendingCommand {
                     source,
@@ -1937,6 +1937,42 @@ mod tests {
         );
         // Le tick suivant ne rejoue pas la commande déjà drainée.
         assert!(world.drain_pending_commands(8).is_empty());
+    }
+
+    /// `GameRules.RULE_MAX_COMMAND_CHAIN_LENGTH` borne le nombre de commandes
+    /// en attente par tick (0 = aucune commande de bloc ni fonction).
+    #[test]
+    fn max_command_chain_length_borne_les_commandes_en_attente() {
+        data();
+        use crate::world::command_block::{CommandBlockData, CommandBlockMode};
+        let mut make_world = |limit: usize| {
+            let mut world = World::with_seed(9);
+            world.set_random_tick_speed(0);
+            world.max_command_chain_length = limit;
+            for x in 0..4 {
+                world.command_blocks.register(
+                    (x, 64, 3),
+                    CommandBlockData {
+                        command: format!("say {x}"),
+                        mode: CommandBlockMode::Repeating,
+                        always_active: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            world
+        };
+        let mut full = make_world(65_536);
+        full.tick();
+        assert_eq!(full.drain_pending_commands(8).len(), 4);
+
+        let mut two = make_world(2);
+        two.tick();
+        assert_eq!(two.drain_pending_commands(8).len(), 2);
+
+        let mut none = make_world(0);
+        none.tick();
+        assert!(none.drain_pending_commands(8).is_empty());
     }
 
     #[test]

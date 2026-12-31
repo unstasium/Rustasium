@@ -1064,6 +1064,11 @@ pub struct World {
     /// packs) : l'application les exécute **hors** du verrou du monde, puis
     /// renvoie le résultat à `World::report_command_result`.
     pub pending_commands: Vec<crate::world::command_block::PendingCommand>,
+    /// Règle `maxCommandChainLength` (défaut Vanilla 65 536) : plafond des
+    /// commandes en attente et des lignes dépliées par tick, synchronisé par
+    /// l'app depuis `gamerules` (comme `GameRules.RULE_MAX_COMMAND_CHAIN_LENGTH`
+    /// lu par `CommandBlock.executeChain` / `ServerFunctionManager`).
+    pub max_command_chain_length: usize,
     /// Vrai pendant les phases « planifié / neighbor / random » de
     /// [`World::tick`] : les éditions y diffèrent leurs notifications à la
     /// phase neighbor updates du même tick (groupage/dédup). Les phases
@@ -1423,6 +1428,7 @@ impl World {
             structure_blocks: crate::world::structure_block::StructureBlockRegistry::default(),
             data_packs: crate::world::data_pack::DataPackRegistry::default(),
             pending_commands: Vec::new(),
+            max_command_chain_length: Self::MAX_PENDING_COMMANDS,
             defer_neighbor_updates: false,
             tick_redstone_notify: false,
             in_redstone_notify: false,

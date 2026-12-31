@@ -7673,6 +7673,38 @@ impl Mob {
         self.ai.target = None;
     }
 
+    /// `NeutralMob.playerDied(Player)` (1.20.1) : appelé par
+    /// `ServerPlayer.die` quand la règle `forgiveDeadPlayers` est active. Seuls
+    /// les mobs qui implémentent `NeutralMob` en Java oublient leur colère
+    /// envers le joueur mort (`Wolf`, `EnderMan`, `IronGolem`, `Bee`,
+    /// `PolarBear`, `ZombifiedPiglin`). Renvoie vrai si la colère a été
+    /// effacée.
+    ///
+    /// Écart documenté : le moteur n'a qu'un joueur local (UUID implicite) ;
+    /// la cible de colère persistante est identifiée par `last_hurt_by_mob`/
+    /// `target == EntityId::PLAYER` ou `anger_ticks > 0` (colère toujours
+    /// dirigée vers le joueur dans ces espèces).
+    pub fn on_player_died(&mut self) -> bool {
+        let neutral = matches!(
+            self.kind,
+            MobKind::Wolf
+                | MobKind::Enderman
+                | MobKind::IronGolem
+                | MobKind::Bee
+                | MobKind::PolarBear
+                | MobKind::ZombifiedPiglin
+        );
+        let angry_at_player = self.ai.anger_ticks > 0
+            || self.ai.target == Some(EntityId::PLAYER)
+            || self.ai.last_hurt_by_mob == Some(EntityId::PLAYER);
+        if neutral && angry_at_player {
+            self.stop_being_angry();
+            true
+        } else {
+            false
+        }
+    }
+
     /// `Goal.canUse` d'un but du `targetSelector`.
     fn target_goal_can_use(
         &mut self,

@@ -3848,6 +3848,12 @@ impl DragonFight {
         self.previously_killed = true;
         let mut events = vec![FightEvent::SpawnExitPortal { active: true }];
         if let Some(position) = self.spawn_new_gateway() {
+            // `EndDragonFight.spawnNewGateway(BlockPos)` : `levelEvent(3000, pos, 0)`
+            // (son `block.end_gateway.spawn` + `EXPLOSION_EMITTER`) avant la pose.
+            events.push(FightEvent::LevelEvent {
+                id: 3000,
+                position,
+            });
             events.push(FightEvent::SpawnGateway { position });
         }
         if first_kill {
@@ -7029,12 +7035,18 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| matches!(event, FightEvent::SpawnExitPortal { active: true })));
-        assert_eq!(
+        let gateway = events
+            .iter()
+            .find_map(|event| match event {
+                FightEvent::SpawnGateway { position } => Some(*position),
+                _ => None,
+            })
+            .expect("passerelle à la première mort");
+        assert!(
             events
                 .iter()
-                .filter(|event| matches!(event, FightEvent::SpawnGateway { .. }))
-                .count(),
-            1
+                .any(|event| matches!(event, FightEvent::LevelEvent { id: 3000, position } if *position == gateway)),
+            "`EndDragonFight.spawnNewGateway` émet levelEvent(3000) avant la pose"
         );
         let egg = events
             .iter()

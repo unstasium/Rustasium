@@ -458,6 +458,14 @@ impl App {
         if let Ok(mut world) = self.world.lock() {
             world.scoreboard.on_player_death(&self.player_name);
         }
+        // `ServerPlayer.die` → `tellNeutralMobsThatIDied()` : sous
+        // `GameRules.RULE_FORGIVE_DEAD_PLAYERS`, les mobs `NeutralMob`
+        // oublient leur colère envers le joueur mort.
+        if self.game_rules.get("forgiveDeadPlayers") != 0 {
+            for mob in self.mobs.iter_mut() {
+                mob.on_player_died();
+            }
+        }
         // `entity_killed_player` (Vanilla `ServerPlayer.die` →
         // `CriteriaTriggers.ENTITY_KILLED_PLAYER`) : la garde ci-dessus rend
         // l'appel unique par mort (pas de doublon de critère).
@@ -545,11 +553,165 @@ impl App {
             self.respawn_player();
         }
     }
+
+    /// `ServerLevel.levelEvent(player, id, pos, data)` : l'événement n'est
+    /// envoyé qu'aux joueurs à **64 blocs** ou moins. Le moteur n'a qu'un
+    /// joueur local (pas de joueur → audible par défaut pour les tests).
+    pub(crate) fn level_event_position_audible(&self, pos: [f64; 3]) -> bool {
+        let Some(player) = self.player.as_ref() else {
+            return true;
+        };
+        let dx = player.position.x as f64 - pos[0];
+        let dy = player.position.y as f64 - pos[1];
+        let dz = player.position.z as f64 - pos[2];
+        dx * dx + dy * dy + dz * dz <= 64.0 * 64.0
+    }
+
+    /// `ServerLevel.globalLevelEvent(id, pos, data)` : avec
+    /// `GameRules.RULE_GLOBAL_SOUND_EVENTS` (défaut vrai), l'événement est
+    /// diffusé à tous les joueurs ; sinon il retombe sur `levelEvent`
+    /// (rayon 64 blocs).
+    pub(crate) fn global_level_event_position_audible(&self, pos: [f64; 3]) -> bool {
+        self.game_rules.get("globalSoundEvents") != 0
+            || self.level_event_position_audible(pos)
+    }
+
+    /// Joue le son d'un **événement de niveau** Vanilla
+    /// (`LevelRenderer.globalLevelEvent` / `LevelRenderer.levelEvent`) :
+    /// 1023 (apparition du Wither), 1028 (mort du dragon), 1038 (ouverture du
+    /// portail de l'End), 1503 (œil dans un cadre), 3000 (apparition d'une
+    /// passerelle de l'End), 3001 (rugissement du dragon à la renaissance).
+    /// Retourne vrai si un son a été demandé au moteur audio.
+    ///
+    /// Écarts documentés : `globalLevelEvent` place le son à 2 blocs devant la
+    /// caméra vers l'événement (quirk client) ; ici il est joué à la position
+    /// de l'événement avec le volume Vanilla (même atténuation). Les hasards
+    /// de pitch sont tirés du PRNG déterministe de l'app.
+    pub(crate) fn play_level_event_sound(&mut self, id: i32, pos: [f64; 3]) -> bool {
+        use crate::audio::SoundCategory;
+        let audible = self.level_event_position_audible(pos);
+        let global_audible = self.global_level_event_position_audible(pos);
+        let (name, category, volume, pitch) = match id {
+            1023 if global_audible => ("entity.wither.spawn", SoundCategory::Hostile, 1.0, 1.0),
+            1028 if global_audible => ("entity.ender_dragon.death", SoundCategory::Hostile, 5.0, 1.0),
+            1038 if global_audible => ("block.end_portal.spawn", SoundCategory::Hostile, 1.0, 1.0),
+            1503 if audible => ("block.end_portal_frame.fill", SoundCategory::Blocks, 1.0, 1.0),
+            3000 if audible => {
+                let mut rng = self.rng;
+                let r1 = crate::entity::rand01(&mut rng);
+                let r2 = crate::entity::rand01(&mut rng);
+                self.rng = rng;
+                (
+                    "block.end_gateway.spawn",
+                    SoundCategory::Blocks,
+                    10.0,
+                    (1.0 + (r1 - r2) * 0.2) * 0.7,
+                )
+            }
+            3001 if audible => {
+                let mut rng = self.rng;
+                let r = crate::entity::rand01(&mut rng);
+                self.rng = rng;
+                (
+                    "entity.ender_dragon.growl",
+                    SoundCategory::Hostile,
+                    64.0,
+                    0.8 + r * 0.3,
+                )
+            }
+            _ => return false,
+        };
+        let Some(audio) = self.audio.as_mut() else {
+            return false;
+        };
+        audio.play_named(
+            name,
+            category,
+            [pos[0] as f32, pos[1] as f32, pos[2] as f32],
+            volume,
+            pitch,
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `GameRules.RULE_FORGIVE_DEAD_PLAYERS` : à la mort du joueur, les mobs
+    /// `NeutralMob` (ici loup et enderman) oublient leur colère ; la règle à
+    /// false la conserve.
+    #[test]
+    fn forgive_dead_players_efface_la_colere_des_mobs_neutres() {
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+        fn angry_mob(kind: MobKind, rng: &mut u32) -> Mob {
+            let mut mob = Mob::new(
+                kind,
+                cgmath::Vector3::new(0.0, 64.0, 0.0),
+                rng,
+            );
+            mob.ai.anger_ticks = 100;
+            mob.ai.target = Some(crate::entity::ai::EntityId::PLAYER);
+            mob.ai.last_hurt_by_mob = Some(crate::entity::ai::EntityId::PLAYER);
+            mob
+        }
+        fn kill(app: &mut App) {
+            app.player_health.health = 0.0;
+            app.check_player_death();
+            assert!(app.dead);
+        }
+        let mut rng = 7u32;
+        // Règle active : colère effacée.
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(crate::physics::PlayerPhysics::new(cgmath::Point3::new(
+            8.5, 70.0, 8.5,
+        )));
+        app.mobs = vec![
+            angry_mob(MobKind::Wolf, &mut rng),
+            angry_mob(MobKind::Enderman, &mut rng),
+        ];
+        kill(&mut app);
+        for mob in &app.mobs {
+            assert_eq!(mob.ai.anger_ticks, 0);
+            assert_eq!(mob.ai.target, None);
+            assert_eq!(mob.ai.last_hurt_by_mob, None);
+        }
+        // Règle désactivée : la colère persiste.
+        let mut kept = App::new();
+        kept.audio = None;
+        kept.player = Some(crate::physics::PlayerPhysics::new(cgmath::Point3::new(
+            8.5, 70.0, 8.5,
+        )));
+        kept.game_rules.set("forgiveDeadPlayers", 0);
+        kept.mobs = vec![angry_mob(MobKind::Wolf, &mut rng)];
+        kill(&mut kept);
+        assert_eq!(kept.mobs[0].ai.anger_ticks, 100);
+        assert_eq!(
+            kept.mobs[0].ai.target,
+            Some(crate::entity::ai::EntityId::PLAYER)
+        );
+    }
+
+    /// `globalSoundEvents` et le rayon de 64 blocs des événements de niveau.
+    #[test]
+    fn evenements_de_niveau_borne_64_et_global_sound_events() {
+        let mut app = App::new();
+        app.player = Some(crate::physics::PlayerPhysics::new(cgmath::Point3::new(
+            0.5, 64.0, 0.5,
+        )));
+        assert!(app.level_event_position_audible([64.5, 64.0, 0.5]));
+        assert!(!app.level_event_position_audible([65.5, 64.0, 0.5]));
+        // globalSoundEvents = true (défaut) : les événements globaux portent loin.
+        assert!(app.global_level_event_position_audible([10_000.5, 64.0, 0.5]));
+        app.game_rules.set("globalSoundEvents", 0);
+        assert!(!app.global_level_event_position_audible([65.5, 64.0, 0.5]));
+        assert!(app.global_level_event_position_audible([10.5, 64.0, 0.5]));
+        // Sans joueur (tests/chargement), l'événement reste traité.
+        app.player = None;
+        assert!(app.level_event_position_audible([10_000.5, 64.0, 0.5]));
+    }
 
     /// `Minecraft.showOnlyReducedInfo` = gamerule `reducedDebugInfo` OU option
     /// client `reducedDebugInfo` ; `/gamerule reducedDebugInfo true` active la

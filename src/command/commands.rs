@@ -10705,10 +10705,13 @@ fn debug_trace_dispatch(app: &mut App, command: &str) -> Result<i32, String> {
 /// Exécute récursivement les lignes d'une fonction sous trace et renvoie le
 /// nombre de commandes exécutées (`ExecutionContext.runTopCommand`).
 fn debug_trace_execute_entries(app: &mut App, commands: &[String], depth: u32) -> i32 {
-    const MAX_COMMAND_CHAIN: i32 = 65_536;
+    let max_command_chain = app
+        .game_rules
+        .get("maxCommandChainLength")
+        .clamp(0, i64::from(i32::MAX)) as i32;
     let mut executed = 0;
     for command in commands {
-        if executed >= MAX_COMMAND_CHAIN {
+        if executed >= max_command_chain {
             break;
         }
         debug_trace_with(|trace| trace.on_command(depth, command));
@@ -10732,7 +10735,7 @@ fn debug_trace_execute_entries(app: &mut App, commands: &[String], depth: u32) -
         // `/function` de la ligne sont traités à la profondeur +1.
         for (targets, call_depth) in debug_trace_take_pending() {
             for id in targets {
-                if executed >= MAX_COMMAND_CHAIN {
+                if executed >= max_command_chain {
                     break;
                 }
                 // Entrée `FunctionEntry` comptée par `runTopCommand`.

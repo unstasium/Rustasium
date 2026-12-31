@@ -7725,11 +7725,30 @@ impl App {
 
         // 3) Consommation : sons, explosions (dégâts de zone), XP, butin.
         for (sound, position) in sounds {
-            if let Some(a) = &mut self.audio {
-                a.play_at(
-                    boss_sound_event(sound),
-                    [position.x, position.y, position.z],
-                );
+            // `globalLevelEvent` 1023 (Wither) et 1028 (mort du dragon) : son
+            // Vanilla et règle `globalSoundEvents` (les autres sons de boss
+            // restent des sons d'entité ordinaires).
+            match sound {
+                BossSound::WitherSpawn => {
+                    self.play_level_event_sound(
+                        1023,
+                        [position.x as f64, position.y as f64, position.z as f64],
+                    );
+                }
+                BossSound::DragonDeath => {
+                    self.play_level_event_sound(
+                        1028,
+                        [position.x as f64, position.y as f64, position.z as f64],
+                    );
+                }
+                _ => {
+                    if let Some(a) = &mut self.audio {
+                        a.play_at(
+                            boss_sound_event(sound),
+                            [position.x, position.y, position.z],
+                        );
+                    }
+                }
             }
         }
         if !boss_particles.is_empty() {
@@ -8091,7 +8110,46 @@ impl App {
         let block_decay = self.game_rules.get("blockExplosionDropDecay") != 0;
         for event in events {
             match event {
-                FightEvent::LevelEvent { .. } | FightEvent::SetBeam { .. } => {}
+                FightEvent::LevelEvent { id, position } => {
+                    // `LevelRenderer.levelEvent(1503/3000/3001)` et
+                    // `globalLevelEvent(1023/1028/1038)` : son Vanilla (rayon
+                    // 64 blocs pour `levelEvent`, `globalSoundEvents` pour
+                    // `globalLevelEvent`). L'événement 3000 émet en plus
+                    // `EXPLOSION_EMITTER` au centre du bloc.
+                    if id == 3000 {
+                        if let Some(renderer) = &mut self.renderer {
+                            let kind = crate::render::particles::ParticleKind::ExplosionEmitter;
+                            let pos = Vector3::new(
+                                position[0] as f32 + 0.5,
+                                position[1] as f32 + 0.5,
+                                position[2] as f32 + 0.5,
+                            );
+                            renderer.particles_mut().spawn_with_velocity(
+                                kind,
+                                pos,
+                                Vector3::new(0.0, 0.0, 0.0),
+                            );
+                        }
+                        self.play_level_event_sound(
+                            id,
+                            [
+                                position[0] as f64 + 0.5,
+                                position[1] as f64 + 0.5,
+                                position[2] as f64 + 0.5,
+                            ],
+                        );
+                    } else {
+                        self.play_level_event_sound(
+                            id,
+                            [
+                                position[0] as f64 + 0.5,
+                                position[1] as f64 + 0.5,
+                                position[2] as f64 + 0.5,
+                            ],
+                        );
+                    }
+                }
+                FightEvent::SetBeam { .. } => {}
                 FightEvent::ClearExitPortal { position } => {
                     if let Ok(mut world) = self.world.lock() {
                         clear_exit_portal_pattern(&mut world, position);

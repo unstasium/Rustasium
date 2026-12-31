@@ -2,6 +2,13 @@
 //
 // Catégories et règles dans l'ordre de l'enum `GameRules.Category`, chacune triée par
 // id — exactement comme `EditGameRulesScreen.RuleList`.
+//
+// Écarts documentés : `disableElytraMovementCheck` ne sert qu'au contrôle
+// anti-triche réseau (`ServerGamePacketListenerImpl.handleMovePlayer`) et
+// `spectatorsGenerateChunks` n'est consultée nulle part dans le code serveur
+// Java 1.20.1 (règle dormante) : sans couche réseau, ces deux règles restent
+// persistées sans effet moteur. `forgiveDeadPlayers`, `globalSoundEvents` et
+// `maxCommandChainLength` sont câblées côté app/world.
 
 /// Type d'une règle.
 #[derive(Clone, Copy, PartialEq, Eq)]

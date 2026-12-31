@@ -16812,22 +16812,29 @@ impl App {
                     if !self.game_mode.is_creative_like() {
                         self.inventory.consume_held();
                     }
-                    let pos = [bx as f32 + 0.5, by as f32 + 0.5, bz as f32 + 0.5];
-                    if let Some(a) = &mut self.audio {
-                        use crate::audio::{BlockAction, SoundEvent};
-                        // `block.end_portal_frame.fill` (famille end_stone).
-                        a.play_at(
-                            SoundEvent::Block(
-                                crate::audio::sound_type_for_block(id),
-                                BlockAction::Place,
-                            ),
-                            pos,
-                        );
-                        if result.activated {
-                            // `block.end_portal.spawn` : repli sur le son de
-                            // déclenchement de portail (pas d'événement dédié).
-                            a.play_at(SoundEvent::PortalTrigger, pos);
+                    let pos = [bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5];
+                    // `EnderEyeItem.useOn` → `levelEvent(1503, blockpos, 0)` :
+                    // son `block.end_portal_frame.fill` et 16 particules `SMOKE`
+                    // (client `LevelRenderer.levelEvent`), puis si le motif est
+                    // complet `globalLevelEvent(1038, center, 0)`.
+                    self.play_level_event_sound(1503, pos);
+                    if let Some(renderer) = &mut self.renderer {
+                        let mut rng = self.rng;
+                        for _ in 0..16 {
+                            let d15 = (5.0 + crate::entity::rand01(&mut rng) * 6.0) / 16.0;
+                            let d26 = (5.0 + crate::entity::rand01(&mut rng) * 6.0) / 16.0;
+                            let smoke_pos = cgmath::Vector3::new(
+                                bx as f32 + d15,
+                                by as f32 + 0.8125,
+                                bz as f32 + d26,
+                            );
+                            renderer.particles_mut().spawn_with_velocity(
+                                crate::render::particles::ParticleKind::Smoke,
+                                smoke_pos,
+                                cgmath::Vector3::new(0.0, 0.0, 0.0),
+                            );
                         }
+                        self.rng = rng;
                     }
                     self.request_remesh(bx, bz);
                     if result.activated {
@@ -16837,6 +16844,14 @@ impl App {
                                 (bx, by, bz),
                             )
                         {
+                            self.play_level_event_sound(
+                                1038,
+                                [
+                                    center.0 as f64 + 0.5,
+                                    center.1 as f64 + 0.5,
+                                    center.2 as f64 + 0.5,
+                                ],
+                            );
                             for dx in -1..=1 {
                                 for dz in -1..=1 {
                                     self.request_remesh(center.0 + dx, center.2 + dz);
