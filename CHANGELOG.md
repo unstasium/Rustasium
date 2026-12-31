@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur/LOD : cache `LodStore` en LRU O(log n) (index `BTreeMap`)
+- **`world/lod.rs`** : l'éviction LRU ne reparcourt plus toute la table avec
+  un tri complet à chaque insertion à cache plein (`evict_until_fit` était en
+  O(n log n) par éviction, soit O(n² log n) sur un rattrapage de streaming) ;
+  `LodStore` maintient un index `BTreeMap<(last_used, clé), ()>` synchronisé
+  par `get` (rafraîchissement), `insert`, `remove`, `prune_outside`, `clear`
+  et `set_budget`. `pop_first()` donne la victime exacte en O(log n), à ordre
+  LRU strictement identique (les ex æquo de `last_used` restent départagés par
+  la clé, comme l'ancien tri).
+- **Mesure** (`bench_lod_store_eviction`, ignoré) : 2048 remplacements à cache
+  plein (1024 colonnes, 1785 évictions) 56,37 ms → **0,39 ms** (×143) ;
+  remplissage et `get` restent sous la milliseconde.
+- **Tests** : `lru_index_synchronise_avec_les_entrees` (rafraîchissements
+  `get`, remplacement sans éviction, victime exacte, `remove`/`prune_outside`/
+  `set_budget`) ; suite `world::lod::tests` (18 passés, 7 ignorés).
+
 ### Worldgen/blocs : bambou fidèle (`growBamboo` rétrograde les feuilles des deux blocs dessous)
 - **`world/block/growth.rs`** : `bamboo_plan` reproduit les écritures
   `BAMBOO_LEAVES` de `BambooStalkBlock.growBamboo` : quand le bloc du dessous

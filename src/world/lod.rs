@@ -69,7 +69,7 @@
 //   - la coordonnée `y` d'un mesh LOD est l'index local du chunk (0..384,
 //     convention du mesher pleine résolution), sans décalage `min_y`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -1058,6 +1058,9 @@ struct LodStoreEntry {
 /// est dépassé, l'entrée la moins récemment utilisée est évincée.
 pub struct LodStore {
     entries: ChunkValueMap<LodStoreEntry>,
+    /// Ordre LRU exact `(last_used, clé)` : `pop_first()` donne la victime en
+    /// O(log n), sans parcours ni tri de tous les meshes à l'éviction.
+    lru: BTreeMap<(u64, ChunkKey), ()>,
     bytes: usize,
     budget_bytes: usize,
     clock: u64,
@@ -1076,6 +1079,7 @@ impl LodStore {
     pub fn new(budget_bytes: usize) -> Self {
         Self {
             entries: ChunkValueMap::default(),
+            lru: BTreeMap::new(),
             bytes: 0,
             budget_bytes,
             clock: 0,
@@ -1107,7 +1111,7 @@ impl LodStore {
     /// Change le budget et évince immédiatement le surplus.
     pub fn set_budget(&mut self, budget_bytes: usize) {
         self.budget_bytes = budget_bytes;
-        self.evict_until_fit(0, None);
+        self.evict_until_fit(0);
     }
 
     /// Récupère le mesh d'une colonne si sa révision est à jour.
@@ -1115,16 +1119,26 @@ impl LodStore {
     /// Une révision différente est un `miss` (l'entrée obsolète est retirée).
     pub fn get(&mut self, key: ChunkKey, revision: u64) -> Option<Arc<LodMesh>> {
         self.clock = self.clock.wrapping_add(1);
-        match self.entries.get_mut(&key) {
+        let clock = self.clock;
+        let refreshed = match self.entries.get_mut(&key) {
             Some(e) if e.revision == revision => {
-                e.last_used = self.clock;
-                self.hits += 1;
-                Some(Arc::clone(&e.mesh))
+                let old_stamp = e.last_used;
+                e.last_used = clock;
+                Some((old_stamp, Arc::clone(&e.mesh)))
             }
             Some(_) => {
                 self.remove(key);
-                self.misses += 1;
                 None
+            }
+            None => None,
+        };
+        match refreshed {
+            Some((old_stamp, mesh)) => {
+                // Déplace l'entrée en tête de l'ordre LRU (O(log n)).
+                self.lru.remove(&(old_stamp, key));
+                self.lru.insert((clock, key), ());
+                self.hits += 1;
+                Some(mesh)
             }
             None => {
                 self.misses += 1;
@@ -1141,20 +1155,22 @@ impl LodStore {
         if bytes > self.budget_bytes {
             return false;
         }
-        self.evict_until_fit(bytes, Some(key));
+        self.evict_until_fit(bytes);
         if self.bytes + bytes > self.budget_bytes {
             return false;
         }
         self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
         self.entries.insert(
             key,
             LodStoreEntry {
                 mesh: Arc::new(mesh),
                 revision,
-                last_used: self.clock,
+                last_used: stamp,
                 bytes,
             },
         );
+        self.lru.insert((stamp, key), ());
         self.bytes += bytes;
         true
     }
@@ -1162,6 +1178,7 @@ impl LodStore {
     /// Retire une colonne (déchargement ou invalidation).
     pub fn remove(&mut self, key: ChunkKey) -> bool {
         if let Some(e) = self.entries.remove(&key) {
+            self.lru.remove(&(e.last_used, key));
             self.bytes = self.bytes.saturating_sub(e.bytes);
             true
         } else {
@@ -1180,12 +1197,14 @@ impl LodStore {
         let r = radius.max(0) as i64;
         let mut removed_bytes = 0usize;
         let entries = &mut self.entries;
+        let lru = &mut self.lru;
         entries.retain(|&(x, z), entry| {
             let dx = (x as i64 - center.0 as i64).abs();
             let dz = (z as i64 - center.1 as i64).abs();
             let keep = dx.max(dz) <= r;
             if !keep {
                 removed_bytes += entry.bytes;
+                lru.remove(&(entry.last_used, (x, z)));
             }
             keep
         });
@@ -1195,28 +1214,24 @@ impl LodStore {
     /// Vide le cache.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.lru.clear();
         self.bytes = 0;
     }
 
-    fn evict_until_fit(&mut self, extra: usize, keep: Option<ChunkKey>) {
+    fn evict_until_fit(&mut self, extra: usize) {
         if self.bytes + extra <= self.budget_bytes {
             return;
         }
-        // Tri unique des victimes candidates par ancienneté (LRU) au lieu d'un
-        // parcours complet de la table par éviction (O(n²) lors d'une baisse
-        // de budget ou du rattrapage d'un cache plein).
-        let mut victims: Vec<(u64, ChunkKey)> = self
-            .entries
-            .iter()
-            .filter(|(k, _)| Some(**k) != keep)
-            .map(|(k, e)| (e.last_used, *k))
-            .collect();
-        victims.sort_unstable_by_key(|(last_used, _)| *last_used);
-        for (_, key) in victims {
-            if self.bytes + extra <= self.budget_bytes {
+        // Ordre LRU maintenu par `self.lru` : chaque victime est retirée en
+        // O(log n) (`pop_first`), sans reparcourir ni retrier la table à
+        // chaque insertion à cache plein. `insert` a déjà retiré la clé
+        // éventuellement remplacée avant d'appeler cette méthode.
+        while self.bytes + extra > self.budget_bytes {
+            let Some(((_, key), _)) = self.lru.pop_first() else {
                 break;
-            }
-            if self.remove(key) {
+            };
+            if let Some(e) = self.entries.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(e.bytes);
                 self.evictions += 1;
             }
         }
@@ -1674,6 +1689,118 @@ mod tests {
             );
         }
         assert!(store.get((0, 0), 1).is_none(), "colonne ancienne évincée");
+    }
+
+    /// L'index LRU (`BTreeMap`) reste exactement synchronisé avec `entries`
+    /// après `get` (rafraîchissement), remplacement, retrait, élagage et
+    /// changement de budget : chaque éviction choisit la même victime qu'un
+    /// modèle de référence (liste d'ancienneté).
+    #[test]
+    fn lru_index_synchronise_avec_les_entrees() {
+        let mesh = || LodMesh {
+            vertices: vec![
+                LodVertex {
+                    position: [0.0; 3],
+                    color: [0; 4],
+                };
+                10
+            ],
+            indices: vec![0; 12],
+            stride: 4,
+            revision: 1,
+            min_y: 0.0,
+            max_y: 0.0,
+        };
+        let one = mesh().byte_size();
+        // Capacité exactement 6 entrées (`byte_size` du mesh seul).
+        let mut store = LodStore::new(one * 6);
+        let mut order: Vec<ChunkKey> = Vec::new();
+        for i in 0..6i32 {
+            let key = (i, 0);
+            assert!(store.insert(key, 1, mesh()));
+            order.retain(|&k| k != key);
+            order.push(key);
+        }
+        assert_eq!(store.len(), 6);
+        assert_eq!(store.lru.len(), store.entries.len());
+        // `get` sur (1,0) et (3,0) les remet en tête : (0,0) devient la LRU.
+        for key in [(1, 0), (3, 0)] {
+            assert!(store.get(key, 1).is_some());
+            order.retain(|&k| k != key);
+            order.push(key);
+        }
+        // Remplacement d'une clé existante : pas d'éviction, ordre mis à jour.
+        assert!(store.insert((1, 0), 1, mesh()));
+        order.retain(|&k| k != (1, 0));
+        order.push((1, 0));
+        assert_eq!(store.len(), 6);
+        assert_eq!(store.evictions, 0);
+        // Insertion à plein : la victime est l'élément le plus ancien (0,0).
+        assert!(store.insert((99, 0), 1, mesh()));
+        order.push((99, 0));
+        let victim = order.remove(0);
+        assert_eq!(victim, (0, 0));
+        assert!(store.get(victim, 1).is_none(), "victime LRU {victim:?}");
+        assert_eq!(store.len(), 6);
+        assert_eq!(store.lru.len(), store.entries.len());
+        // Retrait explicite + élagage hors rayon + budget 0.
+        let kept = store.entries.keys().copied().next().unwrap();
+        assert!(store.remove(kept));
+        order.retain(|&k| k != kept);
+        assert_eq!(store.lru.len(), store.entries.len());
+        store.prune_outside((3, 0), 0);
+        assert!(store.lru.iter().all(|(&(_, k), _)| k == (3, 0)));
+        assert_eq!(store.lru.len(), store.entries.len());
+        store.set_budget(0);
+        assert!(store.lru.is_empty());
+        assert!(store.entries.is_empty());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : insertion à cache plein (le cas
+    /// qui stresse l'éviction LRU) et accès `get` chauds.
+    /// `cargo test --bin minecraft_rs --profile test bench_lod_store_eviction -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_lod_store_eviction() {
+        let make_mesh = || LodMesh {
+            vertices: vec![
+                LodVertex {
+                    position: [0.0; 3],
+                    color: [0; 4],
+                };
+                10
+            ],
+            indices: vec![0; 12],
+            stride: 4,
+            revision: 1,
+            min_y: 0.0,
+            max_y: 0.0,
+        };
+        let one = make_mesh().byte_size();
+        // Capacité ~1024 colonnes (les octets comptent aussi le `LodMesh`).
+        let capacity = 1024usize;
+        let mut store = LodStore::new(one * capacity + std::mem::size_of::<LodMesh>() * capacity);
+        let start = std::time::Instant::now();
+        for i in 0..capacity as i32 {
+            assert!(store.insert((i, 0), 1, make_mesh()));
+        }
+        let fill_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let start = std::time::Instant::now();
+        // 2048 insertions à cache plein : 2048 évictions LRU.
+        for i in capacity as i32..(capacity as i32 + 2048) {
+            assert!(store.insert((i, 0), 1, make_mesh()));
+        }
+        let churn_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let start = std::time::Instant::now();
+        for i in capacity as i32 + 2048 - capacity as i32..capacity as i32 + 2048 {
+            assert!(store.get((i, 0), 1).is_some());
+        }
+        let get_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "LodStore: remplissage {capacity} = {fill_ms:.3} ms ; 2048 remplacements à plein = {churn_ms:.3} ms ; {capacity} get = {get_ms:.3} ms (len={}, evictions={})",
+            store.len(),
+            store.evictions
+        );
     }
 
     /// Accès de test sans exposer `contains_key` dans l'API publique.
