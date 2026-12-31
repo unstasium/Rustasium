@@ -134,41 +134,490 @@ fn snow_layer_boxes(state: u16) -> &'static [[f32; 6]] {
 // ── Contours d'interaction (Vanilla `BlockBehaviour.getShape`) ──────────────
 //
 // Les données Prismarine ne fournissent que les formes de **collision**. Les
-// blocs cliquables dont la collision est vide (torche, plaque de pression,
-// bouton, levier) ont ici leur contour Vanilla — approximations documentées des
-// `VoxelShape` du jeu, utilisées par le raycast (`world::raycast`) et le minage
-// pour rendre ces blocs ciblables, comme `ClipContext.Block.OUTLINE`.
-const OUTLINE_TORCH: [[f32; 6]; 1] = [[0.375, 0.0, 0.375, 0.625, 0.625, 0.625]];
-const OUTLINE_PRESSURE_PLATE: [[f32; 6]; 1] = [[0.0625, 0.0, 0.0625, 0.9375, 0.0625, 0.9375]];
-const OUTLINE_BUTTON_FLOOR: [[f32; 6]; 1] = [[0.3125, 0.0, 0.375, 0.6875, 0.25, 0.625]];
-const OUTLINE_BUTTON_CEILING: [[f32; 6]; 1] = [[0.3125, 0.75, 0.375, 0.6875, 1.0, 0.625]];
-const OUTLINE_BUTTON_WALL_NORTH: [[f32; 6]; 1] = [[0.3125, 0.3125, 0.0, 0.6875, 0.6875, 0.25]];
-const OUTLINE_BUTTON_WALL_SOUTH: [[f32; 6]; 1] = [[0.3125, 0.3125, 0.75, 0.6875, 0.6875, 1.0]];
-const OUTLINE_BUTTON_WALL_WEST: [[f32; 6]; 1] = [[0.0, 0.3125, 0.3125, 0.25, 0.6875, 0.6875]];
-const OUTLINE_BUTTON_WALL_EAST: [[f32; 6]; 1] = [[0.75, 0.3125, 0.3125, 1.0, 0.6875, 0.6875]];
+// blocs à collision vide (torches, plaques, boutons, levier, plantes, cultures,
+// échelles, lianes…) ont ici leur contour `VoxelShape` **exact** du jeu
+// (constantes `Block.box(...)` des classes Java 1.20.1), utilisés par le
+// raycast (`world::raycast`) et le minage pour rendre ces blocs ciblables,
+// comme `ClipContext.Block.OUTLINE`.
+const P: f32 = 1.0 / 16.0;
+const fn b(x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) -> [f32; 6] {
+    [x0 * P, y0 * P, z0 * P, x1 * P, y1 * P, z1 * P]
+}
+
+// Torches (`TorchBlock.AABB`, `WallTorchBlock.AABBS`).
+const OUTLINE_TORCH: [[f32; 6]; 1] = [b(6.0, 0.0, 6.0, 10.0, 10.0, 10.0)];
+const OUTLINE_WALL_TORCH_NORTH: [[f32; 6]; 1] = [b(5.5, 3.0, 11.0, 10.5, 13.0, 16.0)];
+const OUTLINE_WALL_TORCH_SOUTH: [[f32; 6]; 1] = [b(5.5, 3.0, 0.0, 10.5, 13.0, 5.0)];
+const OUTLINE_WALL_TORCH_WEST: [[f32; 6]; 1] = [b(11.0, 3.0, 5.5, 16.0, 13.0, 10.5)];
+const OUTLINE_WALL_TORCH_EAST: [[f32; 6]; 1] = [b(0.0, 3.0, 5.5, 5.0, 13.0, 10.5)];
+
+// Plaques de pression (`BasePressurePlateBlock.AABB` / `PRESSED_AABB`).
+const OUTLINE_PRESSURE_PLATE: [[f32; 6]; 1] = [b(1.0, 0.0, 1.0, 15.0, 1.0, 15.0)];
+const OUTLINE_PRESSURE_PLATE_PRESSED: [[f32; 6]; 1] = [b(1.0, 0.0, 1.0, 15.0, 0.5, 15.0)];
+
+// Boutons (`ButtonBlock` : sol/plafond selon l'axe du `facing`, mural, pressé
+// ou non ; 10/16 de large, 2/16 d'épaisseur, 1/16 pressé).
+const BUTTON_FLOOR_X: [[f32; 6]; 1] = [b(6.0, 0.0, 5.0, 10.0, 2.0, 11.0)];
+const BUTTON_FLOOR_Z: [[f32; 6]; 1] = [b(5.0, 0.0, 6.0, 11.0, 2.0, 10.0)];
+const BUTTON_FLOOR_X_PRESSED: [[f32; 6]; 1] = [b(6.0, 0.0, 5.0, 10.0, 1.0, 11.0)];
+const BUTTON_FLOOR_Z_PRESSED: [[f32; 6]; 1] = [b(5.0, 0.0, 6.0, 11.0, 1.0, 10.0)];
+const BUTTON_CEILING_X: [[f32; 6]; 1] = [b(6.0, 14.0, 5.0, 10.0, 16.0, 11.0)];
+const BUTTON_CEILING_Z: [[f32; 6]; 1] = [b(5.0, 14.0, 6.0, 11.0, 16.0, 10.0)];
+const BUTTON_CEILING_X_PRESSED: [[f32; 6]; 1] = [b(6.0, 15.0, 5.0, 10.0, 16.0, 11.0)];
+const BUTTON_CEILING_Z_PRESSED: [[f32; 6]; 1] = [b(5.0, 15.0, 6.0, 11.0, 16.0, 10.0)];
+const BUTTON_WALL_NORTH: [[f32; 6]; 1] = [b(5.0, 6.0, 14.0, 11.0, 10.0, 16.0)];
+const BUTTON_WALL_SOUTH: [[f32; 6]; 1] = [b(5.0, 6.0, 0.0, 11.0, 10.0, 2.0)];
+const BUTTON_WALL_WEST: [[f32; 6]; 1] = [b(14.0, 6.0, 5.0, 16.0, 10.0, 11.0)];
+const BUTTON_WALL_EAST: [[f32; 6]; 1] = [b(0.0, 6.0, 5.0, 2.0, 10.0, 11.0)];
+const BUTTON_WALL_NORTH_PRESSED: [[f32; 6]; 1] = [b(5.0, 6.0, 15.0, 11.0, 10.0, 16.0)];
+const BUTTON_WALL_SOUTH_PRESSED: [[f32; 6]; 1] = [b(5.0, 6.0, 0.0, 11.0, 10.0, 1.0)];
+const BUTTON_WALL_WEST_PRESSED: [[f32; 6]; 1] = [b(15.0, 6.0, 5.0, 16.0, 10.0, 11.0)];
+const BUTTON_WALL_EAST_PRESSED: [[f32; 6]; 1] = [b(0.0, 6.0, 5.0, 1.0, 10.0, 11.0)];
+
+// Levier (`LeverBlock` : AABB mural par `facing`, au sol/plafond par axe).
+const LEVER_NORTH: [[f32; 6]; 1] = [b(5.0, 4.0, 10.0, 11.0, 12.0, 16.0)];
+const LEVER_SOUTH: [[f32; 6]; 1] = [b(5.0, 4.0, 0.0, 11.0, 12.0, 6.0)];
+const LEVER_WEST: [[f32; 6]; 1] = [b(10.0, 4.0, 5.0, 16.0, 12.0, 11.0)];
+const LEVER_EAST: [[f32; 6]; 1] = [b(0.0, 4.0, 5.0, 6.0, 12.0, 11.0)];
+const LEVER_UP_X: [[f32; 6]; 1] = [b(4.0, 0.0, 5.0, 12.0, 6.0, 11.0)];
+const LEVER_UP_Z: [[f32; 6]; 1] = [b(5.0, 0.0, 4.0, 11.0, 6.0, 12.0)];
+const LEVER_DOWN_X: [[f32; 6]; 1] = [b(4.0, 10.0, 5.0, 12.0, 16.0, 11.0)];
+const LEVER_DOWN_Z: [[f32; 6]; 1] = [b(5.0, 10.0, 4.0, 11.0, 16.0, 12.0)];
+
+// Échelle (`LadderBlock` : 3/16 contre la face `facing`).
+const LADDER_EAST: [[f32; 6]; 1] = [b(0.0, 0.0, 0.0, 3.0, 16.0, 16.0)];
+const LADDER_WEST: [[f32; 6]; 1] = [b(13.0, 0.0, 0.0, 16.0, 16.0, 16.0)];
+const LADDER_SOUTH: [[f32; 6]; 1] = [b(0.0, 0.0, 0.0, 16.0, 16.0, 3.0)];
+const LADDER_NORTH: [[f32; 6]; 1] = [b(0.0, 0.0, 13.0, 16.0, 16.0, 16.0)];
+
+// Plantes et petits blocs (formes `getShape` des classes Java).
+const PLANT_TALL_GRASS: [[f32; 6]; 1] = [b(2.0, 0.0, 2.0, 14.0, 13.0, 14.0)];
+const PLANT_FLOWER: [[f32; 6]; 1] = [b(5.0, 0.0, 5.0, 11.0, 10.0, 11.0)];
+const PLANT_SAPLING: [[f32; 6]; 1] = [b(2.0, 0.0, 2.0, 14.0, 12.0, 14.0)];
+const PLANT_SUGAR_CANE: [[f32; 6]; 1] = [b(2.0, 0.0, 2.0, 14.0, 16.0, 14.0)];
+const PLANT_SEAGRASS: [[f32; 6]; 1] = [b(2.0, 0.0, 2.0, 14.0, 12.0, 14.0)];
+const PLANT_TALL_SEAGRASS: [[f32; 6]; 1] = [b(2.0, 0.0, 2.0, 14.0, 16.0, 14.0)];
+const PLANT_CORAL: [[f32; 6]; 1] = [b(2.0, 0.0, 2.0, 14.0, 15.0, 14.0)];
+const PLANT_CORAL_FAN: [[f32; 6]; 1] = [b(2.0, 0.0, 2.0, 14.0, 4.0, 14.0)];
+const CORAL_WALL_FAN_NORTH: [[f32; 6]; 1] = [b(0.0, 4.0, 5.0, 16.0, 12.0, 16.0)];
+const CORAL_WALL_FAN_SOUTH: [[f32; 6]; 1] = [b(0.0, 4.0, 0.0, 16.0, 12.0, 11.0)];
+const CORAL_WALL_FAN_WEST: [[f32; 6]; 1] = [b(5.0, 4.0, 0.0, 16.0, 12.0, 16.0)];
+const CORAL_WALL_FAN_EAST: [[f32; 6]; 1] = [b(0.0, 4.0, 0.0, 11.0, 12.0, 16.0)];
+const PLANT_LILY_PAD: [[f32; 6]; 1] = [b(1.0, 0.0, 1.0, 15.0, 1.5, 15.0)];
+const PLANT_SPORE_BLOSSOM: [[f32; 6]; 1] = [b(2.0, 13.0, 2.0, 14.0, 16.0, 14.0)];
+const PLANT_HANGING_ROOTS: [[f32; 6]; 1] = [b(2.0, 10.0, 2.0, 14.0, 16.0, 14.0)];
+const PLANT_SMALL_DRIPLEAF: [[f32; 6]; 1] = [b(2.0, 0.0, 2.0, 14.0, 13.0, 14.0)];
+const PLANT_CAVE_VINES: [[f32; 6]; 1] = [b(1.0, 0.0, 1.0, 15.0, 16.0, 15.0)];
+const PLANT_FLOWER_POT: [[f32; 6]; 1] = [b(5.0, 0.0, 5.0, 11.0, 6.0, 11.0)];
+const PLANT_PINK_PETALS: [[f32; 6]; 1] = [b(0.0, 0.0, 0.0, 16.0, 3.0, 16.0)];
+const PLANT_BAMBOO_SAPLING: [[f32; 6]; 1] = [b(4.0, 0.0, 4.0, 12.0, 12.0, 12.0)];
+const PLANT_BERRY_LOW: [[f32; 6]; 1] = [b(3.0, 0.0, 3.0, 13.0, 8.0, 13.0)];
+const PLANT_BERRY_MID: [[f32; 6]; 1] = [b(1.0, 0.0, 1.0, 15.0, 16.0, 15.0)];
+
+// Cultures (`CropBlock.SHAPE_BY_AGE`, `StemBlock`, `NetherWartBlock`).
+const CROP_SHAPES: [[[f32; 6]; 1]; 8] = [
+    [b(0.0, 0.0, 0.0, 16.0, 2.0, 16.0)],
+    [b(0.0, 0.0, 0.0, 16.0, 4.0, 16.0)],
+    [b(0.0, 0.0, 0.0, 16.0, 6.0, 16.0)],
+    [b(0.0, 0.0, 0.0, 16.0, 8.0, 16.0)],
+    [b(0.0, 0.0, 0.0, 16.0, 10.0, 16.0)],
+    [b(0.0, 0.0, 0.0, 16.0, 12.0, 16.0)],
+    [b(0.0, 0.0, 0.0, 16.0, 14.0, 16.0)],
+    [b(0.0, 0.0, 0.0, 16.0, 16.0, 16.0)],
+];
+const STEM_SHAPES: [[[f32; 6]; 1]; 8] = [
+    [b(7.0, 0.0, 7.0, 9.0, 2.0, 9.0)],
+    [b(7.0, 0.0, 7.0, 9.0, 4.0, 9.0)],
+    [b(7.0, 0.0, 7.0, 9.0, 6.0, 9.0)],
+    [b(7.0, 0.0, 7.0, 9.0, 8.0, 9.0)],
+    [b(7.0, 0.0, 7.0, 9.0, 10.0, 9.0)],
+    [b(7.0, 0.0, 7.0, 9.0, 12.0, 9.0)],
+    [b(7.0, 0.0, 7.0, 9.0, 14.0, 9.0)],
+    [b(7.0, 0.0, 7.0, 9.0, 16.0, 9.0)],
+];
+const ATTACHED_STEM_NORTH: [[f32; 6]; 1] = [b(6.0, 0.0, 0.0, 10.0, 10.0, 10.0)];
+const ATTACHED_STEM_SOUTH: [[f32; 6]; 1] = [b(6.0, 0.0, 6.0, 10.0, 10.0, 16.0)];
+const ATTACHED_STEM_WEST: [[f32; 6]; 1] = [b(0.0, 0.0, 6.0, 10.0, 10.0, 10.0)];
+const ATTACHED_STEM_EAST: [[f32; 6]; 1] = [b(6.0, 0.0, 6.0, 16.0, 10.0, 10.0)];
+const NETHER_WART_SHAPES: [[[f32; 6]; 1]; 4] = [
+    [b(0.0, 0.0, 0.0, 16.0, 5.0, 16.0)],
+    [b(0.0, 0.0, 0.0, 16.0, 8.0, 16.0)],
+    [b(0.0, 0.0, 0.0, 16.0, 11.0, 16.0)],
+    [b(0.0, 0.0, 0.0, 16.0, 14.0, 16.0)],
+];
+const TORCHFLOWER_CROP_SHAPES: [[[f32; 6]; 1]; 2] = [
+    [b(5.0, 0.0, 5.0, 11.0, 6.0, 11.0)],
+    [b(5.0, 0.0, 5.0, 11.0, 10.0, 11.0)],
+];
+const PITCHER_LOWER_SHAPES: [[[f32; 6]; 1]; 5] = [
+    [b(5.0, -1.0, 5.0, 11.0, 3.0, 11.0)],
+    [b(3.0, -1.0, 3.0, 13.0, 14.0, 13.0)],
+    [b(3.0, -1.0, 3.0, 13.0, 16.0, 13.0)],
+    [b(3.0, -1.0, 3.0, 13.0, 16.0, 13.0)],
+    [b(3.0, -1.0, 3.0, 13.0, 16.0, 13.0)],
+];
+const PITCHER_UPPER_SHAPES: [[[f32; 6]; 1]; 2] = [
+    [b(3.0, 0.0, 3.0, 13.0, 11.0, 13.0)],
+    [b(3.0, 0.0, 3.0, 13.0, 15.0, 13.0)],
+];
+const MANGROVE_PROPAGULE_SHAPES: [[[f32; 6]; 1]; 5] = [
+    [b(7.0, 13.0, 7.0, 9.0, 16.0, 9.0)],
+    [b(7.0, 10.0, 7.0, 9.0, 16.0, 9.0)],
+    [b(7.0, 7.0, 7.0, 9.0, 16.0, 9.0)],
+    [b(7.0, 3.0, 7.0, 9.0, 16.0, 9.0)],
+    [b(7.0, 0.0, 7.0, 9.0, 16.0, 9.0)],
+];
+const BIG_DRIPLEAF_STEM_NORTH: [[f32; 6]; 1] = [b(5.0, 0.0, 9.0, 11.0, 16.0, 15.0)];
+const BIG_DRIPLEAF_STEM_SOUTH: [[f32; 6]; 1] = [b(5.0, 0.0, 1.0, 11.0, 16.0, 7.0)];
+const BIG_DRIPLEAF_STEM_EAST: [[f32; 6]; 1] = [b(1.0, 0.0, 5.0, 7.0, 16.0, 11.0)];
+const BIG_DRIPLEAF_STEM_WEST: [[f32; 6]; 1] = [b(9.0, 0.0, 5.0, 15.0, 16.0, 11.0)];
+
+/// Noms des `FlowerBlock` 1.20.1 (forme `5..11 × 0..10 × 5..11`).
+const SINGLE_FLOWERS: &[&str] = &[
+    "dandelion",
+    "poppy",
+    "blue_orchid",
+    "allium",
+    "azure_bluet",
+    "red_tulip",
+    "orange_tulip",
+    "white_tulip",
+    "pink_tulip",
+    "oxeye_daisy",
+    "cornflower",
+    "lily_of_the_valley",
+    "wither_rose",
+    "torchflower",
+];
+
+fn facing_shape(
+    state: u16,
+    north: &'static [[f32; 6]],
+    south: &'static [[f32; 6]],
+    west: &'static [[f32; 6]],
+    east: &'static [[f32; 6]],
+) -> &'static [[f32; 6]] {
+    match crate::world::block::property(state, "facing").unwrap_or("north") {
+        "south" => south,
+        "west" => west,
+        "east" => east,
+        _ => north,
+    }
+}
+
+/// `ButtonBlock.getShape` exact (face, facing, `powered`).
+fn button_outline(state: u16) -> &'static [[f32; 6]] {
+    let face = crate::world::block::property(state, "face").unwrap_or("floor");
+    let facing = crate::world::block::property(state, "facing").unwrap_or("north");
+    let axis_x = matches!(facing, "east" | "west");
+    let pressed = crate::world::block::property(state, "powered") == Some("true");
+    match face {
+        "ceiling" => match (axis_x, pressed) {
+            (true, true) => &BUTTON_CEILING_X_PRESSED,
+            (true, false) => &BUTTON_CEILING_X,
+            (false, true) => &BUTTON_CEILING_Z_PRESSED,
+            (false, false) => &BUTTON_CEILING_Z,
+        },
+        "wall" => match (facing, pressed) {
+            ("east", true) => &BUTTON_WALL_EAST_PRESSED,
+            ("east", false) => &BUTTON_WALL_EAST,
+            ("west", true) => &BUTTON_WALL_WEST_PRESSED,
+            ("west", false) => &BUTTON_WALL_WEST,
+            ("south", true) => &BUTTON_WALL_SOUTH_PRESSED,
+            ("south", false) => &BUTTON_WALL_SOUTH,
+            (_, true) => &BUTTON_WALL_NORTH_PRESSED,
+            (_, false) => &BUTTON_WALL_NORTH,
+        },
+        _ => match (axis_x, pressed) {
+            (true, true) => &BUTTON_FLOOR_X_PRESSED,
+            (true, false) => &BUTTON_FLOOR_X,
+            (false, true) => &BUTTON_FLOOR_Z_PRESSED,
+            (false, false) => &BUTTON_FLOOR_Z,
+        },
+    }
+}
+
+/// `LeverBlock.getShape` exact (face, facing axis).
+fn lever_outline(state: u16) -> &'static [[f32; 6]] {
+    let face = crate::world::block::property(state, "face").unwrap_or("wall");
+    let facing = crate::world::block::property(state, "facing").unwrap_or("north");
+    let axis_x = matches!(facing, "east" | "west");
+    match face {
+        "floor" => {
+            if axis_x {
+                &LEVER_UP_X
+            } else {
+                &LEVER_UP_Z
+            }
+        }
+        "ceiling" => {
+            if axis_x {
+                &LEVER_DOWN_X
+            } else {
+                &LEVER_DOWN_Z
+            }
+        }
+        _ => facing_shape(
+            state,
+            &LEVER_NORTH,
+            &LEVER_SOUTH,
+            &LEVER_WEST,
+            &LEVER_EAST,
+        ),
+    }
+}
+
+fn mask_shape(
+    cache: &'static std::sync::OnceLock<Vec<&'static [[f32; 6]]>>,
+    mask: usize,
+    faces: &[([f32; 6], u8)],
+    face_count: usize,
+    fallback_full: bool,
+) -> &'static [[f32; 6]] {
+    let table = cache.get_or_init(|| {
+        (0..(1usize << face_count))
+            .map(|m| {
+                let mut boxes = Vec::new();
+                for &(shape, bit) in faces {
+                    if m & (1 << bit) != 0 {
+                        boxes.push(shape);
+                    }
+                }
+                if boxes.is_empty() && fallback_full {
+                    boxes.push(b(0.0, 0.0, 0.0, 16.0, 16.0, 16.0));
+                }
+                &*Box::leak(boxes.into_boxed_slice())
+            })
+            .collect::<Vec<&'static [[f32; 6]]>>()
+    });
+    table[mask.min(table.len() - 1)]
+}
+
+/// `VineBlock.calculateShape` / `MultifaceBlock.calculateMultifaceShape` :
+/// union des faces attachées (`up/north/south/east/west`, `down` en plus pour
+/// le lichen lumineux), cube plein si aucune face (liane).
+fn multiface_outline(state: u16, with_down: bool) -> &'static [[f32; 6]] {
+    static VINE_CACHE: std::sync::OnceLock<Vec<&'static [[f32; 6]]>> = std::sync::OnceLock::new();
+    static LICHEN_CACHE: std::sync::OnceLock<Vec<&'static [[f32; 6]]>> = std::sync::OnceLock::new();
+    let prop = |name: &str| crate::world::block::property(state, name) == Some("true");
+    let faces = [
+        (b(0.0, 15.0, 0.0, 16.0, 16.0, 16.0), 0u8), // up
+        (b(0.0, 0.0, 0.0, 1.0, 16.0, 16.0), 1u8),   // west
+        (b(15.0, 0.0, 0.0, 16.0, 16.0, 16.0), 2u8), // east
+        (b(0.0, 0.0, 0.0, 16.0, 16.0, 1.0), 3u8),   // north
+        (b(0.0, 0.0, 15.0, 16.0, 16.0, 16.0), 4u8), // south
+        (b(0.0, 0.0, 0.0, 16.0, 1.0, 16.0), 5u8),   // down
+    ];
+    let mut mask = 0usize;
+    if prop("up") {
+        mask |= 1;
+    }
+    if prop("west") {
+        mask |= 1 << 1;
+    }
+    if prop("east") {
+        mask |= 1 << 2;
+    }
+    if prop("north") {
+        mask |= 1 << 3;
+    }
+    if prop("south") {
+        mask |= 1 << 4;
+    }
+    if with_down && prop("down") {
+        mask |= 1 << 5;
+    }
+    if with_down {
+        mask_shape(&LICHEN_CACHE, mask, &faces, 6, false)
+    } else {
+        mask_shape(&VINE_CACHE, mask, &faces[..5], 5, true)
+    }
+}
 
 /// Calcul direct du contour d'interaction d'un état (sans la table dense).
 fn interaction_outline_for_state_raw(state: u16) -> Option<&'static [[f32; 6]]> {
-    let name = crate::minecraft_data::block_name(crate::world::block::block_of_state(state));
+    let block = crate::world::block::block_of_state(state);
+    let name = crate::minecraft_data::block_name(block);
+    // Torches murales d'abord (leur nom se termine aussi par `torch`).
+    if name.ends_with("wall_torch") {
+        return Some(facing_shape(
+            state,
+            &OUTLINE_WALL_TORCH_NORTH,
+            &OUTLINE_WALL_TORCH_SOUTH,
+            &OUTLINE_WALL_TORCH_WEST,
+            &OUTLINE_WALL_TORCH_EAST,
+        ));
+    }
     if name.ends_with("torch") {
         return Some(&OUTLINE_TORCH);
     }
     if name.ends_with("_pressure_plate") {
-        return Some(&OUTLINE_PRESSURE_PLATE);
-    }
-    if name.ends_with("_button") || name == "lever" {
         return Some(
-            match crate::world::block::property(state, "face").unwrap_or("floor") {
-                "ceiling" => &OUTLINE_BUTTON_CEILING,
-                "wall" => match crate::world::block::property(state, "facing").unwrap_or("north") {
-                    "south" => &OUTLINE_BUTTON_WALL_SOUTH,
-                    "west" => &OUTLINE_BUTTON_WALL_WEST,
-                    "east" => &OUTLINE_BUTTON_WALL_EAST,
-                    _ => &OUTLINE_BUTTON_WALL_NORTH,
-                },
-                _ => &OUTLINE_BUTTON_FLOOR,
+            if crate::world::block::property(state, "powered") == Some("true") {
+                &OUTLINE_PRESSURE_PLATE_PRESSED
+            } else {
+                &OUTLINE_PRESSURE_PLATE
             },
         );
+    }
+    if name.ends_with("_button") {
+        return Some(button_outline(state));
+    }
+    if name == "lever" {
+        return Some(lever_outline(state));
+    }
+    if name == "ladder" {
+        return Some(facing_shape(
+            state,
+            &LADDER_NORTH,
+            &LADDER_SOUTH,
+            &LADDER_WEST,
+            &LADDER_EAST,
+        ));
+    }
+    if name == "vine" {
+        return Some(multiface_outline(state, false));
+    }
+    if name == "glow_lichen" {
+        return Some(multiface_outline(state, true));
+    }
+    if name == "sugar_cane" {
+        return Some(&PLANT_SUGAR_CANE);
+    }
+    if name == "grass" || name == "fern" || name == "dead_bush" {
+        return Some(&PLANT_TALL_GRASS);
+    }
+    if SINGLE_FLOWERS.contains(&name) {
+        return Some(&PLANT_FLOWER);
+    }
+    if name.ends_with("_sapling") {
+        return Some(&PLANT_SAPLING);
+    }
+    if name == "bamboo_sapling" {
+        return Some(&PLANT_BAMBOO_SAPLING);
+    }
+    if name == "flower_pot" || name.starts_with("potted_") {
+        return Some(&PLANT_FLOWER_POT);
+    }
+    if name == "seagrass" {
+        return Some(&PLANT_SEAGRASS);
+    }
+    if name == "tall_seagrass" {
+        return Some(&PLANT_TALL_SEAGRASS);
+    }
+    if name == "lily_pad" {
+        return Some(&PLANT_LILY_PAD);
+    }
+    if name == "spore_blossom" {
+        return Some(&PLANT_SPORE_BLOSSOM);
+    }
+    if name == "hanging_roots" {
+        return Some(&PLANT_HANGING_ROOTS);
+    }
+    if name == "small_dripleaf" {
+        return Some(&PLANT_SMALL_DRIPLEAF);
+    }
+    if name == "cave_vines" || name == "cave_vines_plant" {
+        return Some(&PLANT_CAVE_VINES);
+    }
+    if name == "pink_petals" {
+        return Some(&PLANT_PINK_PETALS);
+    }
+    if name == "big_dripleaf_stem" {
+        return Some(facing_shape(
+            state,
+            &BIG_DRIPLEAF_STEM_NORTH,
+            &BIG_DRIPLEAF_STEM_SOUTH,
+            &BIG_DRIPLEAF_STEM_WEST,
+            &BIG_DRIPLEAF_STEM_EAST,
+        ));
+    }
+    if name == "sweet_berry_bush" {
+        let age = crate::world::block::property(state, "age")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        return match age {
+            0 => Some(&PLANT_BERRY_LOW),
+            1 | 2 => Some(&PLANT_BERRY_MID),
+            _ => None,
+        };
+    }
+    if name == "wheat" || name == "carrots" || name == "potatoes" || name == "beetroots" {
+        let age = crate::world::block::property(state, "age")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(7);
+        return Some(&CROP_SHAPES[age]);
+    }
+    if name == "torchflower_crop" {
+        let age = crate::world::block::property(state, "age")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(1);
+        return Some(&TORCHFLOWER_CROP_SHAPES[age]);
+    }
+    if name == "pitcher_crop" {
+        let age = crate::world::block::property(state, "age")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let upper = crate::world::block::property(state, "half") == Some("upper");
+        if upper {
+            let idx = (4usize.saturating_sub(age + 1)).min(1);
+            return Some(&PITCHER_UPPER_SHAPES[idx]);
+        }
+        return Some(&PITCHER_LOWER_SHAPES[age.min(4)]);
+    }
+    if name == "pumpkin_stem" || name == "melon_stem" {
+        let age = crate::world::block::property(state, "age")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(7);
+        return Some(&STEM_SHAPES[age]);
+    }
+    if name == "attached_pumpkin_stem" || name == "attached_melon_stem" {
+        return Some(facing_shape(
+            state,
+            &ATTACHED_STEM_NORTH,
+            &ATTACHED_STEM_SOUTH,
+            &ATTACHED_STEM_WEST,
+            &ATTACHED_STEM_EAST,
+        ));
+    }
+    if name == "nether_wart" {
+        let age = crate::world::block::property(state, "age")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(3);
+        return Some(&NETHER_WART_SHAPES[age]);
+    }
+    if name == "mangrove_propagule" {
+        let hanging = crate::world::block::property(state, "hanging")
+            .map(|v| v == "true")
+            .unwrap_or(true);
+        let age = if hanging {
+            crate::world::block::property(state, "age")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(4)
+        } else {
+            4
+        };
+        return Some(&MANGROVE_PROPAGULE_SHAPES[age]);
+    }
+    if name.ends_with("_coral_wall_fan") {
+        return Some(facing_shape(
+            state,
+            &CORAL_WALL_FAN_NORTH,
+            &CORAL_WALL_FAN_SOUTH,
+            &CORAL_WALL_FAN_WEST,
+            &CORAL_WALL_FAN_EAST,
+        ));
+    }
+    if name.ends_with("_coral_fan") {
+        return Some(&PLANT_CORAL_FAN);
+    }
+    if name.ends_with("_coral") {
+        return Some(&PLANT_CORAL);
     }
     None
 }
@@ -1722,9 +2171,9 @@ mod tests {
         );
     }
 
-    /// **Contours d'interaction** : torche, plaque, bouton et levier ont une
-    /// collision vide mais restent ciblables (Vanilla `getShape`) ; les plantes
-    /// n'en ont pas (limitation documentée).
+    /// **Contours d'interaction** : torche, plaque, bouton, levier, plantes et
+    /// petits blocs ont une collision vide mais restent ciblables (Vanilla
+    /// `BlockBehaviour.getShape`). Les formes sont celles des classes Java.
     #[test]
     fn contours_interaction_torche_plaque_bouton_levier() {
         data();
@@ -1736,50 +2185,209 @@ mod tests {
             "torche : collision vide"
         );
         let outline = interaction_outline_for_state(torch).expect("contour de torche");
-        assert_eq!(outline, &[[0.375, 0.0, 0.375, 0.625, 0.625, 0.625]]);
+        assert_eq!(outline, &[b(6.0, 0.0, 6.0, 10.0, 10.0, 10.0)]);
+
+        // Torche murale : boîte `WallTorchBlock.AABBS` tournée par `facing`.
+        let wall_torch = crate::minecraft_data::id_by_name("wall_torch").unwrap();
+        let wt_north = state_with(wall_torch, &[("facing", "north")]).unwrap();
+        let wt_east = state_with(wall_torch, &[("facing", "east")]).unwrap();
+        assert_eq!(
+            interaction_outline_for_state(wt_north),
+            Some(&OUTLINE_WALL_TORCH_NORTH[..])
+        );
+        assert_eq!(
+            interaction_outline_for_state(wt_east),
+            Some(&OUTLINE_WALL_TORCH_EAST[..])
+        );
+        assert_eq!(OUTLINE_WALL_TORCH_NORTH[0], b(5.5, 3.0, 11.0, 10.5, 13.0, 16.0));
 
         let plate = default_state(crate::minecraft_data::id_by_name("oak_pressure_plate").unwrap());
         assert!(block_collision_boxes_for_state(plate).is_empty());
         assert_eq!(
             interaction_outline_for_state(plate),
-            Some(&[[0.0625, 0.0, 0.0625, 0.9375, 0.0625, 0.9375]][..])
+            Some(&OUTLINE_PRESSURE_PLATE[..])
         );
+        let plate_down =
+            state_with(crate::minecraft_data::id_by_name("oak_pressure_plate").unwrap(), &[("powered", "true")])
+                .unwrap();
+        assert_eq!(
+            interaction_outline_for_state(plate_down),
+            Some(&OUTLINE_PRESSURE_PLATE_PRESSED[..])
+        );
+        assert_eq!(OUTLINE_PRESSURE_PLATE_PRESSED[0][4], 0.5 * P);
 
-        // Bouton/levier : le contour suit `face` (sol/plafond/mur).
+        // Bouton : `ButtonBlock.getShape` (sol/plafond selon l'axe, mural, pressé).
         let button = crate::minecraft_data::id_by_name("stone_button").unwrap();
-        let floor = state_with(button, &[("face", "floor")]).unwrap();
+        let floor = state_with(button, &[("face", "floor"), ("facing", "north")]).unwrap();
+        let floor_x = state_with(button, &[("face", "floor"), ("facing", "east")]).unwrap();
         let wall_west = state_with(button, &[("face", "wall"), ("facing", "west")]).unwrap();
-        let ceiling = state_with(button, &[("face", "ceiling")]).unwrap();
+        let wall_pressed =
+            state_with(button, &[("face", "wall"), ("facing", "north"), ("powered", "true")])
+                .unwrap();
+        let ceiling = state_with(button, &[("face", "ceiling"), ("facing", "south")]).unwrap();
+        assert_eq!(interaction_outline_for_state(floor), Some(&BUTTON_FLOOR_Z[..]));
         assert_eq!(
-            interaction_outline_for_state(floor).unwrap()[0][4],
-            0.25,
-            "bouton au sol"
+            interaction_outline_for_state(floor_x),
+            Some(&BUTTON_FLOOR_X[..])
         );
         assert_eq!(
-            interaction_outline_for_state(ceiling).unwrap()[0][1],
-            0.75,
-            "bouton au plafond"
+            interaction_outline_for_state(ceiling),
+            Some(&BUTTON_CEILING_Z[..])
         );
         assert_eq!(
-            interaction_outline_for_state(wall_west).unwrap()[0][0],
-            0.0,
-            "bouton mural ouest"
+            interaction_outline_for_state(wall_west),
+            Some(&BUTTON_WALL_WEST[..])
         );
+        assert_eq!(
+            interaction_outline_for_state(wall_pressed),
+            Some(&BUTTON_WALL_NORTH_PRESSED[..])
+        );
+        assert_eq!(BUTTON_FLOOR_Z[0][4], 2.0 * P);
+        assert_eq!(BUTTON_WALL_NORTH[0][4], 10.0 * P);
+
         let lever = crate::minecraft_data::id_by_name("lever").unwrap();
-        assert!(
-            interaction_outline_for_state(default_state(lever)).is_some(),
-            "levier"
+        assert_eq!(
+            interaction_outline_for_state(default_state(lever)),
+            Some(&LEVER_NORTH[..]),
+            "levier mural par défaut"
+        );
+        let lever_floor =
+            state_with(lever, &[("face", "floor"), ("facing", "east")]).unwrap();
+        assert_eq!(
+            interaction_outline_for_state(lever_floor),
+            Some(&LEVER_UP_X[..])
         );
         assert_eq!(
             interaction_outline_for_state(default_state(BLOCK_STONE)),
             None,
             "pierre : aucun contour"
         );
+    }
+
+    /// Plantes et petits blocs : formes `getShape` exactes (herbe, fleur, culture
+    /// par âge, tige, échelle, liane, canne, corail, pot de fleur…).
+    #[test]
+    fn contours_interaction_plantes_et_petits_blocs() {
+        data();
+        use crate::world::block::{default_state, state_with};
+        let id = |name: &str| crate::minecraft_data::id_by_name(name).unwrap();
+        let outline = |state| interaction_outline_for_state(state);
+
+        // `TallGrassBlock`/`DeadBushBlock`, `FlowerBlock`, `SaplingBlock`.
+        assert_eq!(outline(default_state(BLOCK_GRASS_PLANT)), Some(&PLANT_TALL_GRASS[..]));
+        assert_eq!(outline(default_state(BLOCK_DANDELION)), Some(&PLANT_FLOWER[..]));
+        assert_eq!(outline(default_state(BLOCK_POPPY)), Some(&PLANT_FLOWER[..]));
+        assert_eq!(outline(default_state(id("dead_bush"))), Some(&PLANT_TALL_GRASS[..]));
+        assert_eq!(outline(default_state(id("oak_sapling"))), Some(&PLANT_SAPLING[..]));
+        assert_eq!(outline(default_state(id("sugar_cane"))), Some(&PLANT_SUGAR_CANE[..]));
+        assert_eq!(outline(default_state(id("flower_pot"))), Some(&PLANT_FLOWER_POT[..]));
+
+        // Culture : hauteur linéaire `2·(âge+1)/16` (`CropBlock.SHAPE_BY_AGE`).
+        let wheat = id("wheat");
+        let w0 = default_state(wheat);
+        let w7 = state_with(wheat, &[("age", "7")]).unwrap();
+        assert_eq!(outline(w0), Some(&CROP_SHAPES[0][..]));
+        assert_eq!(outline(w7), Some(&CROP_SHAPES[7][..]));
+        assert_eq!(CROP_SHAPES[0][0][4], 2.0 * P);
+        assert_eq!(CROP_SHAPES[7][0][4], 1.0);
         assert_eq!(
-            interaction_outline_for_state(default_state(BLOCK_GRASS_PLANT)),
-            None,
-            "plante : pas de contour (non ciblable)"
+            outline(
+                state_with(id("beetroots"), &[("age", "3")]).unwrap()
+            ),
+            Some(&CROP_SHAPES[3][..])
         );
+        assert_eq!(
+            outline(state_with(id("torchflower_crop"), &[("age", "1")]).unwrap()),
+            Some(&TORCHFLOWER_CROP_SHAPES[1][..])
+        );
+        assert_eq!(
+            outline(state_with(id("pumpkin_stem"), &[("age", "7")]).unwrap()),
+            Some(&STEM_SHAPES[7][..])
+        );
+        assert_eq!(
+            outline(state_with(id("attached_melon_stem"), &[("facing", "east")]).unwrap()),
+            Some(&ATTACHED_STEM_EAST[..])
+        );
+        assert_eq!(
+            outline(state_with(id("nether_wart"), &[("age", "2")]).unwrap()),
+            Some(&NETHER_WART_SHAPES[2][..])
+        );
+
+        // Échelle : 3/16 contre la face `facing`.
+        let ladder = id("ladder");
+        assert_eq!(
+            outline(state_with(ladder, &[("facing", "north")]).unwrap()),
+            Some(&LADDER_NORTH[..])
+        );
+        assert_eq!(
+            outline(state_with(ladder, &[("facing", "east")]).unwrap()),
+            Some(&LADDER_EAST[..])
+        );
+
+        // Liane : union des faces attachées, cube plein si aucune.
+        let vine = id("vine");
+        let vn = state_with(vine, &[("north", "true")]).unwrap();
+        let vwe = state_with(vine, &[("west", "true"), ("east", "true")]).unwrap();
+        let v_none = state_with(
+            vine,
+            &[
+                ("up", "false"),
+                ("north", "false"),
+                ("south", "false"),
+                ("east", "false"),
+                ("west", "false"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(outline(vn), Some(&[[0.0, 0.0, 0.0, 1.0, 1.0, P]][..]));
+        assert_eq!(
+            outline(vwe),
+            Some(&[[0.0, 0.0, 0.0, P, 1.0, 1.0], [1.0 - P, 0.0, 0.0, 1.0, 1.0, 1.0]][..])
+        );
+        assert_eq!(
+            outline(v_none),
+            Some(&[[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]][..])
+        );
+
+        // Baie sucrée : formes bébé/jeune, aucune à maturité (`super.getShape` vide).
+        let berry = id("sweet_berry_bush");
+        assert_eq!(
+            outline(state_with(berry, &[("age", "0")]).unwrap()),
+            Some(&PLANT_BERRY_LOW[..])
+        );
+        assert_eq!(
+            outline(state_with(berry, &[("age", "1")]).unwrap()),
+            Some(&PLANT_BERRY_MID[..])
+        );
+        assert_eq!(outline(state_with(berry, &[("age", "3")]).unwrap()), None);
+
+        // Corail : plant, fan et fan mural orienté.
+        assert_eq!(outline(default_state(id("tube_coral"))), Some(&PLANT_CORAL[..]));
+        assert_eq!(outline(default_state(id("tube_coral_fan"))), Some(&PLANT_CORAL_FAN[..]));
+        assert_eq!(
+            outline(state_with(id("tube_coral_wall_fan"), &[("facing", "south")]).unwrap()),
+            Some(&CORAL_WALL_FAN_SOUTH[..])
+        );
+
+        // Mangrove : propagule non suspendue = forme de graine (âge 4).
+        assert_eq!(
+            outline(state_with(id("mangrove_propagule"), &[("hanging", "false")]).unwrap()),
+            Some(&MANGROVE_PROPAGULE_SHAPES[4][..])
+        );
+
+        // Les blocs pleins restent sans contour, et l'algue/culture d'eau aussi
+        // visibles :`seagrass`, `lily_pad`, `hanging_roots`, `spore_blossom`.
+        assert_eq!(outline(default_state(id("seagrass"))), Some(&PLANT_SEAGRASS[..]));
+        assert_eq!(outline(default_state(id("lily_pad"))), Some(&PLANT_LILY_PAD[..]));
+        assert_eq!(
+            outline(default_state(id("hanging_roots"))),
+            Some(&PLANT_HANGING_ROOTS[..])
+        );
+        assert_eq!(
+            outline(default_state(id("spore_blossom"))),
+            Some(&PLANT_SPORE_BLOSSOM[..])
+        );
+        assert_eq!(outline(default_state(id("air"))), None);
     }
 
     /// `can_place_state_at` cible une **cellule** (et non `pos + face`) : c'est

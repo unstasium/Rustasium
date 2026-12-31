@@ -695,10 +695,11 @@ mod tests {
         assert!((hit.distance - 1.5).abs() < 1e-6);
     }
 
-    /// Une shape non vide est ciblable (dalle) ; une shape vide est traversée
-    /// (plante : limitation documentée sur `is_targetable`).
+    /// Une shape non vide est ciblable : dalle, mais aussi herbe haute via son
+    /// contour d'interaction Vanilla (`TallGrassBlock.SHAPE`).
     #[test]
-    fn dalle_ciblable_plante_traversee() {
+    fn dalle_et_plante_ciblables() {
+        crate::minecraft_data::init();
         let mut world = empty_world();
         world.set_block_world(1, 0, 0, BLOCK_OAK_SLAB);
         let hit = raycast(
@@ -712,16 +713,30 @@ mod tests {
         assert_eq!(hit.face, Face::West);
 
         let mut world = empty_world();
-        world.set_block_world(1, 0, 0, BLOCK_GRASS_PLANT);
-        world.set_block_world(2, 0, 0, BLOCK_STONE);
+        // Plante soutenue par un bloc de terre (sinon `updateShape` la casse).
+        world.set_block_world(1, 99, 0, crate::world::chunk::BLOCK_DIRT);
+        world.set_block_world(1, 100, 0, BLOCK_GRASS_PLANT);
+        world.set_block_world(2, 100, 0, BLOCK_STONE);
+        // Hauteur y = 0.5 : dans la boîte `2..14 × 0..13 × 2..14` /16.
         let hit = raycast(
             &world,
-            Point3::new(0.5, 0.5, 0.5),
+            Point3::new(0.5, 100.5, 0.5),
+            Vector3::new(1.0, 0.0, 0.0),
+            5.0,
+        )
+        .expect("l'herbe haute doit être ciblable");
+        assert_eq!(hit.block_pos, (1, 100, 0));
+        assert_eq!(hit.face, Face::West);
+        assert!((hit.distance - 0.625).abs() < 1e-4);
+        // Au-dessus de la plante (y = 100.9 > 13/16) : le rayon traverse.
+        let hit = raycast(
+            &world,
+            Point3::new(0.5, 100.9, 0.5),
             Vector3::new(1.0, 0.0, 0.0),
             5.0,
         )
         .expect("la pierre derrière la plante doit être touchée");
-        assert_eq!(hit.block_pos, (2, 0, 0));
+        assert_eq!(hit.block_pos, (2, 100, 0));
     }
 
     /// **Contour d'interaction** : une torche (collision vide) est ciblable à sa

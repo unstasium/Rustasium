@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+### Moteur/physique : contours d'interaction Vanilla des plantes et petits blocs (`getShape`)
+- **`physics/collision.rs`** : `interaction_outline_for_state` porte désormais les
+  formes `VoxelShape` exactes de `BlockBehaviour.getShape` (constantes
+  `Block.box` Java 1.20.1, en 1/16) pour les blocs à collision vide :
+  - torches au sol (`TorchBlock.AABB` 6..10 × 0..10 × 6..10) et torches
+    murales (`WallTorchBlock.AABBS` tournées par `facing`, y 3..13/16) ;
+  - plaques de pression (1..15/16, hauteur 1/16 ou 1/32 pressée) ;
+  - boutons (`ButtonBlock` : 10/16 × 2/16, 1/16 pressé, sol/plafond selon
+    l'axe du `facing`, mural) et levier (`LeverBlock` : mur/sol/plafond) ;
+  - échelles (`LadderBlock`, 3/16 contre la face), lianes (`VineBlock`, union
+    des faces attachées, cube plein si aucune) et lichen lumineux
+    (`MultifaceBlock`, 6 faces) ;
+  - plantes : herbe/`fern`/buisson mort, fleurs simples (`FlowerBlock`),
+    pousses, pot de fleur/`potted_*`, bambou pousse, baie sucrée par âge,
+    canne à sucre, nénuphar, herbes marines, spore/blossom, racines
+    suspendues, petite dripleaf, lianes des cavernes, pétales roses ;
+  - cultures : blé/carottes/pommes de terre/betteraves par âge
+    (`CropBlock.SHAPE_BY_AGE`), tige de citrouille/melon + tige attachée
+    orientée, nether wart, fleur de torche, pitcher (basse/haute par âge),
+    propagule de palétuvier (suspendue ou non) ;
+  - coraux : plants, fans et fans muraux orientés ; tige de grande dripleaf.
+  Les plantes sont désormais ciblables au réticule et minables comme en
+  Vanilla (`ClipContext.Block.OUTLINE`), sans changer les boîtes de collision.
+- **`world/raycast.rs`** : test `dalle_et_plante_ciblables` (herbe haute ciblée
+  à 0,625 bloc, traversée au-dessus de sa boîte ; soutien par terre pour que
+  `updateShape` ne la casse pas) ; nouveaux tests
+  `contours_interaction_plantes_et_petits_blocs` et
+  `contours_interaction_torche_plaque_bouton_levier` (formes exactes par état).
+
 ### Rendu/particules : teinte `TerrainParticle` fidèle, frames `pickSprite` et coffre de l'Ender
 - **`render/particles.rs`** : `block_break_color` renvoie le gris neutre Vanilla
   `0,6` (`TerrainParticle` : `rCol = gCol = bCol = 0.6F`, puis `BlockColors ×
