@@ -417,6 +417,7 @@ fn armor_layers(data: &ArmorStandRenderData, piece: ArmorPiece) -> Vec<EntityLay
         indices,
         item_atlas: false,
         emissive: false,
+        energy_swirl: false,
     };
     let mut out = Vec::with_capacity(2);
     // `HumanoidArmorLayer.renderTrim` : couche d'ornementation sur la même
@@ -430,6 +431,7 @@ fn armor_layers(data: &ArmorStandRenderData, piece: ArmorPiece) -> Vec<EntityLay
             indices: base.indices.clone(),
             item_atlas: false,
             emissive: false,
+            energy_swirl: false,
         });
     }
     out.insert(0, base);
@@ -522,6 +524,7 @@ pub fn layers(data: &ArmorStandRenderData) -> Vec<EntityLayer> {
             indices,
             item_atlas: false,
             emissive: false,
+            energy_swirl: false,
         });
     }
     for piece in data.equipment.armor_layers() {

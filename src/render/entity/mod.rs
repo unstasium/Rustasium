@@ -490,6 +490,44 @@ pub const ENTITY_GLOW_WGSL: &str = include_str!("entity_glow.wgsl");
 /// Source WGSL des couches émissives (`WardenEmissiveLayer`).
 pub const ENTITY_EMISSIVE_WGSL: &str = include_str!("entity_emissive.wgsl");
 
+/// Source WGSL des couches « énergie swirl » (`EnergySwirlLayer`).
+pub const ENTITY_SWIRL_WGSL: &str = include_str!("energy_swirl.wgsl");
+
+/// Décalage UV de `EnergySwirlLayer.render` pour `f = tickCount + partialTick` :
+/// `x = xOffset(f) % 1`, `y = f × 0,01 % 1` (Java `float` modulo, même
+/// signe que le dividende ; le sampler `Repeat` boucle de toute façon).
+///
+/// `xOffset` : creeper `f × 0,01` (`CreeperPowerLayer`), wither
+/// `cos(f × 0,02) × 3` (`WitherArmorLayer`).
+pub fn energy_swirl_uv_offset(model: ModelKind, f: f32) -> [f32; 2] {
+    let x = match model {
+        ModelKind::Creeper => f * 0.01,
+        ModelKind::Wither => (f * 0.02).cos() * 3.0,
+        _ => 0.0,
+    };
+    [x % 1.0, (f * 0.01) % 1.0]
+}
+
+/// Décale les UV d'une couche (`TextureMat` translation de `EnergySwirlLayer`).
+pub fn shift_uv(vertices: &mut [EntityVertex], du: f32, dv: f32) {
+    for vertex in vertices {
+        vertex.uv[0] += du;
+        vertex.uv[1] += dv;
+    }
+}
+
+/// Multiplie la teinte de tous les sommets par `tint` (couleur de couche
+/// `RenderLayer.renderToBuffer` : laine teintée, alpha des pulsations Warden,
+/// `(0,5, 0,5, 0,5, 1)` d'`EnergySwirlLayer`). Les sommets des couches sont
+/// **pré-teintés** ; `EntityLayer::tint` reste la métadonnée de couche.
+pub fn multiply_tint(vertices: &mut [EntityVertex], tint: [f32; 4]) {
+    for vertex in vertices {
+        for k in 0..4 {
+            vertex.tint[k] *= tint[k];
+        }
+    }
+}
+
 /// Bascule de mort Vanilla, en degrés autour de l'axe Z local de l'entité.
 ///
 /// `LivingEntityRenderer.setupRotations` (l. 184-191) :
@@ -665,7 +703,7 @@ pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) ->
     visit_entity_layers(
         data,
         visuals,
-        |texture_path, tint, item_atlas, emissive, vertices, indices| {
+        |texture_path, tint, item_atlas, emissive, energy_swirl, vertices, indices| {
             layers.push(EntityLayer {
                 texture_path: texture_path.to_string(),
                 tint,
@@ -673,6 +711,7 @@ pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) ->
                 indices: indices.to_vec(),
                 item_atlas,
                 emissive,
+                energy_swirl,
             });
         },
     );
@@ -782,6 +821,7 @@ fn render_base_geometry(
         out_vertices,
         out_indices,
     );
+    multiply_tint(&mut out_vertices[start..], prepared.base_tint);
     apply_visual_transforms(
         &mut out_vertices[start..],
         &prepared.data,
@@ -893,7 +933,7 @@ fn visit_entity_layers_scratch<F>(
     temp_i: &mut Vec<u32>,
     mut emit: F,
 ) where
-    F: FnMut(&str, [f32; 4], bool, bool, &[EntityVertex], &[u32]),
+    F: FnMut(&str, [f32; 4], bool, bool, bool, &[EntityVertex], &[u32]),
 {
     let prepared = prepare_entity(data, visuals);
     let d = &prepared.data;
@@ -902,7 +942,7 @@ fn visit_entity_layers_scratch<F>(
     base_i.clear();
     render_base_geometry(&prepared, visuals, base_v, base_i);
 
-    emit(prepared.base_path, prepared.base_tint, false, false, base_v, base_i);
+    emit(prepared.base_path, prepared.base_tint, false, false, false, base_v, base_i);
 
     // `WardenRenderer` : cinq `WardenEmissiveLayer` après le modèle de base
     // (`entityTranslucentEmissive`, sans éclairage, alpha de `tint[3]`) :
@@ -964,11 +1004,13 @@ fn visit_entity_layers_scratch<F>(
                 temp_i,
             );
             apply_visual_transforms(temp_v, d, visuals, prepared.panda_transform.as_ref());
+            multiply_tint(temp_v, [1.0, 1.0, 1.0, alpha]);
             emit(
                 path,
                 [1.0, 1.0, 1.0, alpha],
                 false,
                 true,
+                false,
                 temp_v,
                 temp_i,
             );
@@ -985,7 +1027,7 @@ fn visit_entity_layers_scratch<F>(
             _ => None,
         };
         if let Some(path) = saddle_path {
-            emit(path, variants::NO_TINT, false, false, base_v, base_i);
+            emit(path, variants::NO_TINT, false, false, false, base_v, base_i);
         }
     }
 
@@ -998,6 +1040,7 @@ fn visit_entity_layers_scratch<F>(
             variants::NO_TINT,
             false,
             true,
+            false,
             base_v,
             base_i,
         );
@@ -1008,6 +1051,7 @@ fn visit_entity_layers_scratch<F>(
             variants::NO_TINT,
             false,
             true,
+            false,
             base_v,
             base_i,
         );
@@ -1018,6 +1062,7 @@ fn visit_entity_layers_scratch<F>(
             variants::NO_TINT,
             false,
             true,
+            false,
             base_v,
             base_i,
         );
@@ -1025,17 +1070,24 @@ fn visit_entity_layers_scratch<F>(
 
     // `CreeperPowerLayer` (`CreeperRenderer.java:29-33`) : un creeper chargé
     // superpose `creeper_armor.png` (`EnergySwirlLayer`, décalage UV
-    // `age × 0.01`, couleur `(0,5, 0,5, 0,5, 1)`). Le moteur n'a pas de shader
-    // EnergySwirl : la couche est dessinée avec la géométrie de base et sa
-    // texture, sans le swirl animé (écart documenté).
+    // `f × 0,01` en x et y avec `f = tickCount + partialTick`, couleur
+    // `(0,5, 0,5, 0,5, 1)`), rendu par `RenderType.energySwirl` (shader
+    // `energy_swirl.wgsl` : additif, sans lightmap, UV décalées + sampler
+    // `Repeat`).
     const ENERGY_SWIRL_TINT: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
     if d.model == ModelKind::Creeper && visuals.animation.creeper_powered {
+        let [du, dv] = energy_swirl_uv_offset(ModelKind::Creeper, visuals.animation.age_in_ticks);
+        temp_v.clear();
+        temp_v.extend_from_slice(base_v);
+        multiply_tint(temp_v, ENERGY_SWIRL_TINT);
+        shift_uv(temp_v, du, dv);
         emit(
             "minecraft/textures/entity/creeper/creeper_armor.png",
             ENERGY_SWIRL_TINT,
             false,
             false,
-            base_v,
+            true,
+            temp_v,
             base_i,
         );
     }
@@ -1043,8 +1095,8 @@ fn visit_entity_layers_scratch<F>(
     // `WitherArmorLayer` (`WitherBossRenderer.java:24-26`,
     // `EnergySwirlLayer` sur `ModelLayers.WITHER_ARMOR` : géométrie gonflée de
     // 0,5, texture `wither_armor.png`, couleur `(0,5, 0,5, 0,5, 1)`) dès que
-    // `WitherBoss.isPowered()` (`health <= maxHealth / 2`). Même écart que le
-    // creeper : pas de swirl animé (shader EnergySwirl absent).
+    // `WitherBoss.isPowered()` (`health <= maxHealth / 2`). Décalage UV
+    // `x = cos(f × 0,02) × 3`, `y = f × 0,01` (`WitherArmorLayer.xOffset`).
     if d.model == ModelKind::Wither && visuals.animation.wither_powered {
         temp_v.clear();
         temp_i.clear();
@@ -1062,11 +1114,15 @@ fn visit_entity_layers_scratch<F>(
             visuals,
             prepared.panda_transform.as_ref(),
         );
+        let [du, dv] = energy_swirl_uv_offset(ModelKind::Wither, visuals.animation.age_in_ticks);
+        multiply_tint(temp_v, ENERGY_SWIRL_TINT);
+        shift_uv(temp_v, du, dv);
         emit(
             "minecraft/textures/entity/wither/wither_armor.png",
             ENERGY_SWIRL_TINT,
             false,
             false,
+            true,
             temp_v,
             temp_i,
         );
@@ -1122,9 +1178,13 @@ fn visit_entity_layers_scratch<F>(
                 visuals,
                 prepared.panda_transform.as_ref(),
             );
-            emit(path, tint, false, false, temp_v, temp_i);
+            multiply_tint(temp_v, tint);
+            emit(path, tint, false, false, false, temp_v, temp_i);
         } else {
-            emit(path, tint, false, false, base_v, base_i);
+            temp_v.clear();
+            temp_v.extend_from_slice(base_v);
+            multiply_tint(temp_v, tint);
+            emit(path, tint, false, false, false, temp_v, base_i);
         }
     }
 
@@ -1133,7 +1193,7 @@ fn visit_entity_layers_scratch<F>(
     // texture `iron_golem_crackiness_{high,medium,low}.png`).
     if d.model == ModelKind::IronGolem {
         if let Some(path) = iron_golem_crack_texture(visuals.animation.iron_golem_crackiness) {
-            emit(path, variants::NO_TINT, false, false, base_v, base_i);
+            emit(path, variants::NO_TINT, false, false, false, base_v, base_i);
         }
     }
 
@@ -1153,6 +1213,7 @@ fn visit_entity_layers_scratch<F>(
             layer.tint,
             layer.item_atlas,
             layer.emissive,
+            false,
             &layer.vertices,
             &layer.indices,
         );
@@ -1173,6 +1234,7 @@ fn visit_entity_layers_scratch<F>(
             layer.tint,
             layer.item_atlas,
             layer.emissive,
+            false,
             &layer.vertices,
             &layer.indices,
         );
@@ -1202,6 +1264,7 @@ fn visit_entity_layers_scratch<F>(
         emit(
             "minecraft/textures/entity/zombie/drowned_outer_layer.png",
             variants::NO_TINT,
+            false,
             false,
             false,
             temp_v,
@@ -1235,6 +1298,7 @@ fn visit_entity_layers_scratch<F>(
             variants::NO_TINT,
             false,
             false,
+            false,
             temp_v,
             temp_i,
         );
@@ -1247,7 +1311,7 @@ fn visit_entity_layers<F>(
     visuals: &EntityVisualData,
     mut emit: F,
 ) where
-    F: FnMut(&str, [f32; 4], bool, bool, &[EntityVertex], &[u32]),
+    F: FnMut(&str, [f32; 4], bool, bool, bool, &[EntityVertex], &[u32]),
 {
     let mut base_v = Vec::new();
     let mut base_i = Vec::new();
@@ -1260,8 +1324,16 @@ fn visit_entity_layers<F>(
         &mut base_i,
         &mut temp_v,
         &mut temp_i,
-        |path, tint, item_atlas, emissive, vertices, indices| {
-            emit(path, tint, item_atlas, emissive, vertices, indices);
+        |path, tint, item_atlas, emissive, energy_swirl, vertices, indices| {
+            emit(
+                path,
+                tint,
+                item_atlas,
+                emissive,
+                energy_swirl,
+                vertices,
+                indices,
+            );
         },
     );
 }
@@ -1282,6 +1354,10 @@ pub struct EntityTextureBatch {
     /// `true` pour les couches émissives (`WardenEmissiveLayer`) : pipeline
     /// translucide émissif dédié (sans éclairage, alpha de `tint[3]`).
     pub emissive: bool,
+    /// `true` pour les couches « énergie swirl » (`CreeperPowerLayer`,
+    /// `WitherArmorLayer`, `RenderType.energySwirl`) : pipeline additif sans
+    /// culling, UV décalées côté CPU et sampler `Repeat`.
+    pub energy_swirl: bool,
     pub first_vertex: u32,
     pub vertex_count: u32,
     pub first_index: u32,
@@ -1301,18 +1377,24 @@ pub fn batch_entity_layers(
     // Regroupement sans allocation par couche : les lots uniques sont peu
     // nombreux (une entité = 1..4 textures), une recherche linéaire sur les
     // clés déjà vues évite un `HashMap` + deux clones de `String` par couche.
-    let mut order: Vec<(String, bool, bool)> = Vec::new();
+    let mut order: Vec<(String, bool, bool, bool)> = Vec::new();
     let mut groups: Vec<Vec<EntityLayer>> = Vec::new();
     for layer in layers {
-        let found = order.iter().position(|(path, atlas, emissive)| {
+        let found = order.iter().position(|(path, atlas, emissive, swirl)| {
             *atlas == layer.item_atlas
                 && *emissive == layer.emissive
+                && *swirl == layer.energy_swirl
                 && path == &layer.texture_path
         });
         let index = match found {
             Some(index) => index,
             None => {
-                order.push((layer.texture_path.clone(), layer.item_atlas, layer.emissive));
+                order.push((
+                    layer.texture_path.clone(),
+                    layer.item_atlas,
+                    layer.emissive,
+                    layer.energy_swirl,
+                ));
                 groups.push(Vec::new());
                 groups.len() - 1
             }
@@ -1338,6 +1420,7 @@ pub fn batch_entity_layers(
                 texture_path: key.0,
                 item_atlas: key.1,
                 emissive: key.2,
+                energy_swirl: key.3,
                 first_vertex,
                 vertex_count,
                 first_index,
@@ -1365,11 +1448,12 @@ struct LayerMeta {
 pub struct EntityBatchScratch {
     slab_v: Vec<EntityVertex>,
     slab_i: Vec<u32>,
-    keys: Vec<(String, bool, bool)>,
+    keys: Vec<(String, bool, bool, bool)>,
     lookup_opaque: FastStringMap<usize>,
     lookup_atlas: FastStringMap<usize>,
     lookup_emissive_opaque: FastStringMap<usize>,
     lookup_emissive_atlas: FastStringMap<usize>,
+    lookup_swirl: FastStringMap<usize>,
     by_key: Vec<Vec<LayerMeta>>,
     base_v: Vec<EntityVertex>,
     base_i: Vec<u32>,
@@ -1408,6 +1492,7 @@ impl EntityBatchScratch {
         self.lookup_atlas.clear();
         self.lookup_emissive_opaque.clear();
         self.lookup_emissive_atlas.clear();
+        self.lookup_swirl.clear();
         for list in &mut self.by_key {
             list.clear();
         }
@@ -1431,6 +1516,7 @@ impl EntityBatchScratch {
             lookup_atlas,
             lookup_emissive_opaque,
             lookup_emissive_atlas,
+            lookup_swirl,
             by_key,
             base_v,
             base_i,
@@ -1450,21 +1536,25 @@ impl EntityBatchScratch {
                 base_i,
                 temp_v,
                 temp_i,
-                |path, _tint, item_atlas, emissive, vertices, indices| {
+                |path, _tint, item_atlas, emissive, energy_swirl, vertices, indices| {
                     if vertices.is_empty() || indices.is_empty() {
                         return;
                     }
-                    let map = match (item_atlas, emissive) {
-                        (false, false) => &mut *lookup_opaque,
-                        (true, false) => &mut *lookup_atlas,
-                        (false, true) => &mut *lookup_emissive_opaque,
-                        (true, true) => &mut *lookup_emissive_atlas,
+                    let map = if energy_swirl {
+                        &mut *lookup_swirl
+                    } else {
+                        match (item_atlas, emissive) {
+                            (false, false) => &mut *lookup_opaque,
+                            (true, false) => &mut *lookup_atlas,
+                            (false, true) => &mut *lookup_emissive_opaque,
+                            (true, true) => &mut *lookup_emissive_atlas,
+                        }
                     };
                     let key_index = match map.get(path) {
                         Some(&found) => found,
                         None => {
                             let id = keys.len();
-                            keys.push((path.to_string(), item_atlas, emissive));
+                            keys.push((path.to_string(), item_atlas, emissive, energy_swirl));
                             if id >= by_key.len() {
                                 by_key.push(Vec::new());
                             }
@@ -1507,7 +1597,9 @@ impl EntityBatchScratch {
         vertices.reserve(slab_v.len());
         indices.reserve(slab_i.len());
         batches.reserve(keys.len());
-        for (key_index, (texture_path, item_atlas, emissive)) in keys.drain(..).enumerate() {
+        for (key_index, (texture_path, item_atlas, emissive, energy_swirl)) in
+            keys.drain(..).enumerate()
+        {
             let first_vertex = vertices.len() as u32;
             let first_index = indices.len() as u32;
             for meta in &by_key[key_index] {
@@ -1528,6 +1620,7 @@ impl EntityBatchScratch {
                     texture_path,
                     item_atlas,
                     emissive,
+                    energy_swirl,
                     first_vertex,
                     vertex_count,
                     first_index,
@@ -2412,6 +2505,143 @@ mod tests {
         );
     }
 
+    /// `EnergySwirlLayer` : décalage UV Vanilla et lots `energy_swirl`
+    /// (creeper chargé → `creeper_armor.png`, Wither ≤ 50 % PV →
+    /// `wither_armor.png`), teinte 0,5 et UV décalées de `(xOffset(f), f·0,01)`.
+    #[test]
+    fn couche_energy_swirl_creeper_et_wither() {
+        let [cx, cy] = energy_swirl_uv_offset(ModelKind::Creeper, 150.0);
+        assert!((cx - 0.5).abs() < 1e-5 && (cy - 0.5).abs() < 1e-5);
+        let [wx, wy] = energy_swirl_uv_offset(ModelKind::Wither, 100.0);
+        assert!((wx - (2.0f32.cos() * 3.0 % 1.0)).abs() < 1e-5);
+        assert!(wy.abs() < 1e-5, "100 × 0,01 = 1 → modulo 0");
+        let [wx2, _] = energy_swirl_uv_offset(ModelKind::Wither, 25.0);
+        assert!((wx2 - (0.5f32.cos() * 3.0 % 1.0)).abs() < 1e-5);
+        assert_eq!(energy_swirl_uv_offset(ModelKind::Pig, 12.5), [0.0, 0.125]);
+
+        let wrap = |d: f32| {
+            let r = d.rem_euclid(1.0);
+            r.min(1.0 - r)
+        };
+
+        // Creeper chargé à f = 150 → décalage (0,5, 0,5).
+        let creeper = data(ModelKind::Creeper);
+        let mut cv = EntityVisualData::default();
+        cv.animation.age_in_ticks = 150.0;
+        cv.animation.creeper_powered = true;
+        let (verts, _idx, batches) = entity_layer_batches(&[creeper], &[cv]);
+        let base = batches
+            .iter()
+            .find(|b| b.texture_path.ends_with("/creeper/creeper.png"))
+            .expect("couche de base");
+        let swirl = batches
+            .iter()
+            .find(|b| b.energy_swirl)
+            .expect("lot energy swirl");
+        assert_eq!(
+            swirl.texture_path,
+            "minecraft/textures/entity/creeper/creeper_armor.png"
+        );
+        assert!(!swirl.emissive);
+        let bs = base.first_vertex as usize;
+        let ss = swirl.first_vertex as usize;
+        assert_eq!(base.vertex_count, swirl.vertex_count);
+        for i in 0..swirl.vertex_count as usize {
+            let b = verts[bs + i];
+            let s = verts[ss + i];
+            assert_eq!(s.tint, [0.5, 0.5, 0.5, 1.0]);
+            assert!(wrap(s.uv[0] - b.uv[0] - 0.5) < 1e-4);
+            assert!(wrap(s.uv[1] - b.uv[1] - 0.5) < 1e-4);
+        }
+
+        // Wither à f = 25,2 : décalage x = cos(0,504)×3, y = 0,252.
+        let wither = data(ModelKind::Wither);
+        let mut wv = EntityVisualData::default();
+        wv.animation.age_in_ticks = 25.2;
+        wv.animation.wither_powered = true;
+        let [wdx, wdy] = energy_swirl_uv_offset(ModelKind::Wither, 25.2);
+        let (verts, _idx, batches) = entity_layer_batches(&[wither], &[wv]);
+        let base = batches
+            .iter()
+            .find(|b| b.texture_path.ends_with("/wither/wither.png"))
+            .expect("couche de base");
+        let swirl = batches
+            .iter()
+            .find(|b| b.energy_swirl)
+            .expect("lot energy swirl");
+        assert_eq!(
+            swirl.texture_path,
+            "minecraft/textures/entity/wither/wither_armor.png"
+        );
+        let bs = base.first_vertex as usize;
+        let ss = swirl.first_vertex as usize;
+        assert_eq!(base.vertex_count, swirl.vertex_count);
+        for i in 0..swirl.vertex_count as usize {
+            let b = verts[bs + i];
+            let s = verts[ss + i];
+            assert_eq!(s.tint, [0.5, 0.5, 0.5, 1.0]);
+            assert!(wrap(s.uv[0] - b.uv[0] - wdx) < 1e-4);
+            assert!(wrap(s.uv[1] - b.uv[1] - wdy) < 1e-4);
+        }
+        // Sans `isPowered`, aucune couche swirl.
+        let plain: Vec<_> = batches.iter().filter(|b| b.energy_swirl).collect();
+        assert_eq!(plain.len(), 1);
+    }
+
+    /// Les teintes de couche (`RenderLayer.renderToBuffer`) sont désormais
+    /// appliquées aux sommets des lots : laine de mouton colorée (texte gris
+    /// teinté) et alpha pulsé des couches émissives du Warden.
+    #[test]
+    fn teintes_des_couches_appliquees_aux_sommets() {
+        use crate::render::entity::variants::{EntityVariant, SheepColor};
+        let sheep = data(ModelKind::Sheep);
+        let red = SheepColor::Red.sheep_fur_tint();
+        let visuals = EntityVisualData {
+            variant: EntityVariant::Sheep {
+                color: SheepColor::Red,
+                sheared: false,
+            },
+            ..EntityVisualData::default()
+        };
+        let (verts, _, batches) = entity_layer_batches(&[sheep], &[visuals]);
+        let fur = batches
+            .iter()
+            .find(|b| b.texture_path.ends_with("sheep_fur.png"))
+            .expect("laine");
+        let start = fur.first_vertex as usize;
+        let end = start + fur.vertex_count as usize;
+        assert!(end > start);
+        assert!(
+            verts[start..end].iter().all(|v| v.tint == red),
+            "laine rouge teintée comme RenderLayer"
+        );
+        let base = batches
+            .iter()
+            .find(|b| !b.energy_swirl && !b.emissive && b.texture_path.ends_with("sheep.png"))
+            .expect("base mouton");
+        let bstart = base.first_vertex as usize;
+        let bend = bstart + base.vertex_count as usize;
+        assert!(verts[bstart..bend].iter().all(|v| v.tint == variants::NO_TINT));
+
+        let warden = data(ModelKind::Warden);
+        let mut wv = EntityVisualData::default();
+        wv.animation.warden_tendril_animation = 0.5;
+        let (verts, _, batches) = entity_layer_batches(&[warden], &[wv]);
+        let tendrils = batches
+            .iter()
+            .find(|b| {
+                b.emissive
+                    && b.texture_path
+                        .ends_with("entity/warden/warden.png")
+            })
+            .expect("couche tentacules émissive");
+        let start = tendrils.first_vertex as usize;
+        let end = start + tendrils.vertex_count as usize;
+        assert!(verts[start..end]
+            .iter()
+            .all(|v| (v.tint[3] - 0.5).abs() < 1e-5));
+    }
+
     /// Couches de rendu manquantes : `PhantomEyesLayer`/`SpiderEyesLayer`
     /// émissives (`RenderType.eyes`) et `StrayClothingLayer`
     /// (`stray_overlay.png` sur `HumanoidModel` gonflé 0.25).
@@ -3126,6 +3356,7 @@ mod tests {
             indices: vec![0, 1, 0],
             item_atlas: atlas,
             emissive: false,
+            energy_swirl: false,
         }
     }
 
@@ -3195,6 +3426,7 @@ mod tests {
                     texture_path: key.0,
                     item_atlas: key.1,
                     emissive: key.2,
+                    energy_swirl: false,
                     first_vertex,
                     vertex_count: vertices.len() as u32 - first_vertex,
                     first_index,

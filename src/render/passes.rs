@@ -138,7 +138,7 @@ impl Renderer {
                     }
                 }
             }
-            self.ensure_entity_layer_bind_group(&layer.texture_path, layer.item_atlas);
+            self.ensure_entity_layer_bind_group(&layer.texture_path, layer.item_atlas, false);
             let first_index = indices.len() as u32;
             let base = vertices.len() as u32;
             vertices.extend(layer.vertices.iter().copied());
@@ -424,7 +424,7 @@ impl Renderer {
             .map(|batch| (batch.texture_path.clone(), batch.item_atlas))
             .collect();
         for (path, item_atlas) in &glow_layers {
-            self.ensure_entity_layer_bind_group(path, *item_atlas);
+            self.ensure_entity_layer_bind_group(path, *item_atlas, false);
         }
         let glow_vertices = &self.entity_glow_scratch.vertices;
         let glow_indices = &self.entity_glow_scratch.indices;
@@ -480,13 +480,19 @@ impl Renderer {
         // Bind groups garantis **à la reconstruction des lots** (et non à chaque
         // frame) : le cache par chemin est réutilisé, aucun `create_bind_group`
         // tant que les textures ne changent pas.
-        let layers: Vec<(String, bool)> = self
+        let layers: Vec<(String, bool, bool)> = self
             .entity_layer_batches
             .iter()
-            .map(|batch| (batch.texture_path.clone(), batch.item_atlas))
+            .map(|batch| {
+                (
+                    batch.texture_path.clone(),
+                    batch.item_atlas,
+                    batch.energy_swirl,
+                )
+            })
             .collect();
-        for (path, item_atlas) in &layers {
-            self.ensure_entity_layer_bind_group(path, *item_atlas);
+        for (path, item_atlas, energy_swirl) in &layers {
+            self.ensure_entity_layer_bind_group(path, *item_atlas, *energy_swirl);
         }
         let vertices = &self.entity_batch_scratch.vertices;
         let indices = &self.entity_batch_scratch.indices;
@@ -526,8 +532,13 @@ impl Renderer {
     /// existe pour un chemin `assets/` ou une clé d'atlas GUI. Créé à la
     /// demande et mis en cache ; une texture absente utilise le repli unié de
     /// `entity::texture` (jamais de panic).
-    fn ensure_entity_layer_bind_group(&mut self, path: &str, item_atlas: bool) {
-        let key = entity_layer_cache_key(path, item_atlas);
+    fn ensure_entity_layer_bind_group(
+        &mut self,
+        path: &str,
+        item_atlas: bool,
+        energy_swirl: bool,
+    ) {
+        let key = entity_layer_cache_key(path, item_atlas, energy_swirl);
         if self.entity_texture_cache.contains_key(&key) {
             return;
         }
@@ -546,7 +557,11 @@ impl Renderer {
                 [255, 255, 255, 255],
             );
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let sampler = crate::render::entity::texture::create_entity_sampler(&self.device);
+            let sampler = if energy_swirl {
+                crate::render::entity::texture::create_entity_swirl_sampler(&self.device)
+            } else {
+                crate::render::entity::texture::create_entity_sampler(&self.device)
+            };
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Entity Layer Bind Group"),
                 layout: &self.bind_group_layout,
@@ -578,8 +593,13 @@ impl Renderer {
     }
 
     /// Bind group déjà créé (appelé après [`Self::ensure_entity_layer_bind_group`]).
-    fn entity_layer_bind_group(&self, path: &str, item_atlas: bool) -> &wgpu::BindGroup {
-        let key = entity_layer_cache_key(path, item_atlas);
+    fn entity_layer_bind_group(
+        &self,
+        path: &str,
+        item_atlas: bool,
+        energy_swirl: bool,
+    ) -> &wgpu::BindGroup {
+        let key = entity_layer_cache_key(path, item_atlas, energy_swirl);
         self.entity_texture_cache
             .get(&key)
             .expect("bind group de couche garanti par ensure_entity_layer_bind_group")
@@ -825,7 +845,11 @@ impl Renderer {
         let player_tex = crate::render::models::player_skin_texture_path();
         for batch in &batches {
             if batch.item_atlas || batch.texture_path != player_tex {
-                self.ensure_entity_layer_bind_group(&batch.texture_path, batch.item_atlas);
+                self.ensure_entity_layer_bind_group(
+                    &batch.texture_path,
+                    batch.item_atlas,
+                    batch.energy_swirl,
+                );
             }
         }
         let draws: Vec<(&wgpu::BindGroup, u32, u32)> = batches
@@ -834,7 +858,11 @@ impl Renderer {
                 let bind_group = if !batch.item_atlas && batch.texture_path == player_tex {
                     &self.player_preview_bind_group
                 } else {
-                    self.entity_layer_bind_group(&batch.texture_path, batch.item_atlas)
+                    self.entity_layer_bind_group(
+                        &batch.texture_path,
+                        batch.item_atlas,
+                        batch.energy_swirl,
+                    )
                 };
                 (bind_group, batch.first_index, batch.index_count)
             })
@@ -1372,7 +1400,11 @@ impl Renderer {
                 }
                 render_pass.set_bind_group(
                     0,
-                    self.entity_layer_bind_group(&batch.texture_path, batch.item_atlas),
+                    self.entity_layer_bind_group(
+                        &batch.texture_path,
+                        batch.item_atlas,
+                        batch.energy_swirl,
+                    ),
                     &[],
                 );
                 render_pass.draw_indexed(
@@ -1425,14 +1457,18 @@ impl Renderer {
                 self.entity_index_buffer.slice(..),
                 wgpu::IndexFormat::Uint32,
             );
-            for batch in self.entity_layer_batches.iter().filter(|b| !b.emissive) {
+            for batch in self
+                .entity_layer_batches
+                .iter()
+                .filter(|b| !b.emissive && !b.energy_swirl)
+            {
                 // Lots vides (entité sans géométrie après filtrage) : aucun draw.
                 if batch.index_count == 0 {
                     continue;
                 }
                 render_pass.set_bind_group(
                     0,
-                    self.entity_layer_bind_group(&batch.texture_path, batch.item_atlas),
+                    self.entity_layer_bind_group(&batch.texture_path, batch.item_atlas, false),
                     &[],
                 );
                 render_pass.draw_indexed(
@@ -1452,7 +1488,37 @@ impl Renderer {
                     }
                     render_pass.set_bind_group(
                         0,
-                        self.entity_layer_bind_group(&batch.texture_path, batch.item_atlas),
+                        self.entity_layer_bind_group(&batch.texture_path, batch.item_atlas, false),
+                        &[],
+                    );
+                    render_pass.draw_indexed(
+                        batch.first_index..batch.first_index + batch.index_count,
+                        0,
+                        0..1,
+                    );
+                }
+                render_pass.set_pipeline(&self.entity_pipeline);
+            }
+            // Couches « énergie swirl » (`CreeperPowerLayer`, `WitherArmorLayer`,
+            // `RenderType.energySwirl`) : additif `ONE/ONE`, sans culling ni
+            // écriture de profondeur, sans lightmap.
+            if self
+                .entity_layer_batches
+                .iter()
+                .any(|b| b.energy_swirl && b.index_count > 0)
+            {
+                render_pass.set_pipeline(&self.entity_swirl_pipeline);
+                for batch in self.entity_layer_batches.iter().filter(|b| b.energy_swirl) {
+                    if batch.index_count == 0 {
+                        continue;
+                    }
+                    render_pass.set_bind_group(
+                        0,
+                        self.entity_layer_bind_group(
+                            &batch.texture_path,
+                            batch.item_atlas,
+                            true,
+                        ),
                         &[],
                     );
                     render_pass.draw_indexed(
@@ -1563,6 +1629,7 @@ impl Renderer {
                             self.entity_layer_bind_group(
                                 &segment.texture_path,
                                 segment.item_atlas,
+                                false,
                             ),
                             &[],
                         );
@@ -2341,11 +2408,11 @@ fn entity_layers_fingerprint(
 }
 
 /// Clé du cache de textures de couches (un objet tenu vit dans l'atlas GUI).
-fn entity_layer_cache_key(path: &str, item_atlas: bool) -> String {
-    if item_atlas {
-        format!("atlas:{path}")
-    } else {
-        path.to_string()
+fn entity_layer_cache_key(path: &str, item_atlas: bool, energy_swirl: bool) -> String {
+    match (item_atlas, energy_swirl) {
+        (true, _) => format!("atlas:{path}"),
+        (false, true) => format!("swirl:{path}"),
+        (false, false) => path.to_string(),
     }
 }
 

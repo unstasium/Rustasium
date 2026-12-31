@@ -831,6 +831,10 @@ pub struct EntityLayer {
     /// `RenderType.entityTranslucentEmissive`) : ignorée par la lumière,
     /// fondue par `tint[3]` (alpha) et dessinée avec mélange alpha.
     pub emissive: bool,
+    /// `true` pour une couche « énergie swirl » (`EnergySwirlLayer`,
+    /// `RenderType.energySwirl`) : pipeline additif, sampler `Repeat`, UV
+    /// déjà décalées dans les sommets (`energy_swirl_uv_offset`).
+    pub energy_swirl: bool,
 }
 
 /// Familles humanoïdes qui peuvent porter une armure.
@@ -1419,6 +1423,7 @@ pub fn elytra_layer(
         indices,
         item_atlas: false,
         emissive: false,
+        energy_swirl: false,
     }
 }
 
@@ -1621,6 +1626,7 @@ pub fn custom_head_transform_layer_animated(
         indices,
         item_atlas: false,
         emissive: false,
+        energy_swirl: false,
     }
 }
 
@@ -1715,6 +1721,7 @@ pub fn armor_layers(data: &EntityRenderData, equipment: &EntityEquipment) -> Vec
                 indices,
                 item_atlas: false,
                 emissive: false,
+                energy_swirl: false,
             };
             let mut out = Vec::with_capacity(2);
             if let Some(trim_path) = layer.trim_texture_path() {
@@ -1725,6 +1732,7 @@ pub fn armor_layers(data: &EntityRenderData, equipment: &EntityEquipment) -> Vec
                     indices: base.indices.clone(),
                     item_atlas: false,
                     emissive: false,
+                    energy_swirl: false,
                 });
             }
             out.insert(0, base);
@@ -1921,6 +1929,7 @@ pub(crate) fn generated_item_layer(
         indices,
         item_atlas: true,
         emissive: false,
+        energy_swirl: false,
     }
 }
 
@@ -1969,6 +1978,7 @@ pub(crate) fn faces_to_layers(
                     indices: Vec::new(),
                     item_atlas: true,
                     emissive: false,
+                    energy_swirl: false,
                 });
                 layers.len() - 1
             }

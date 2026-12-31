@@ -18,6 +18,21 @@ pub fn create_entity_sampler(device: &wgpu::Device) -> wgpu::Sampler {
     })
 }
 
+/// Sampler `Repeat` des couches « énergie swirl » (`TextureMat` décale les UV
+/// au-delà de `[0,1]` ; Vanilla échantillonne en `GL_REPEAT`).
+pub fn create_entity_swirl_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("Entity Energy Swirl Sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        mipmap_filter: wgpu::FilterMode::Nearest,
+        ..Default::default()
+    })
+}
+
 /// Crée la texture d'un modèle depuis `assets/<texture_path>`.
 ///
 /// Format `Rgba8UnormSrgb` (comme l'atlas principal). Si le PNG est absent,

@@ -1141,6 +1141,7 @@ fn generated_item_layer_thickness(
         indices,
         item_atlas: true,
         emissive: false,
+        energy_swirl: false,
     }
 }
 
@@ -1313,6 +1314,7 @@ fn player_shoulder_parrot_layers(data: &PlayerRenderData) -> Vec<crate::render::
             indices,
             item_atlas: false,
             emissive: false,
+            energy_swirl: false,
         });
     }
     layers
@@ -1346,6 +1348,7 @@ pub fn player_preview_layers(
         indices,
         item_atlas: false,
         emissive: false,
+        energy_swirl: false,
     }];
 
     // L'armure utilise **la pose du joueur** (`HumanoidArmorLayer` :
@@ -1437,6 +1440,7 @@ fn player_spin_attack_layers(data: &PlayerRenderData) -> Vec<crate::render::enti
         indices,
         item_atlas: false,
         emissive: false,
+        energy_swirl: false,
     }]
 }
 
@@ -1634,6 +1638,7 @@ fn player_elytra_layer_from_pose(
         indices,
         item_atlas: false,
         emissive: false,
+        energy_swirl: false,
     }
 }
 
@@ -1685,6 +1690,7 @@ pub fn player_cape_layer(
         indices,
         item_atlas: false,
         emissive: false,
+        energy_swirl: false,
     }
 }
 
@@ -1762,6 +1768,7 @@ fn player_armor_layers(
                 indices,
                 item_atlas: false,
                 emissive: false,
+                energy_swirl: false,
             };
             let mut out = Vec::with_capacity(2);
             if let Some(trim_path) = layer.trim_texture_path() {
@@ -1772,6 +1779,7 @@ fn player_armor_layers(
                     indices: base.indices.clone(),
                     item_atlas: false,
                     emissive: false,
+                    energy_swirl: false,
                 });
             }
             out.insert(0, base);
@@ -2141,6 +2149,7 @@ pub fn player_trident_layer(
         indices,
         item_atlas: true,
         emissive: false,
+        energy_swirl: false,
     }
 }
 
