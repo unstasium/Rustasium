@@ -972,6 +972,9 @@ impl App {
         // Chunks dont un œuf de tortue a été écrasé par un mob ce tick
         // (`TurtleEggBlock.stepOn`/`fallOn`), re-maillés hors verrou.
         let mut turtle_egg_dirty: Vec<crate::world::world::ChunkKey> = Vec::new();
+        // Grandes dripleaves basculées par un mob (`entityInside`), re-maillées
+        // hors verrou.
+        let mut dripleaf_dirty: Vec<(i32, i32)> = Vec::new();
         // `OfferFlowerGoal` (priorité 5, IronGolem.java:72) : le tick d'un mob
         // ne voit pas les villageois → leurs positions sont collectées avant
         // la boucle ; le tirage 1/8000 et la portée (6, 2, 6) sont dans
@@ -1209,6 +1212,34 @@ impl App {
                             crate::world::chunk::BLOCK_AIR,
                         );
                         powder_snow_breaks.push((bx, by, bz));
+                    }
+                }
+                // `LayeredCauldronBlock.entityInside` : un mob en feu dans un
+                // chaudron d'eau/neige est éteint et baisse le contenu.
+                if mob.is_on_fire() {
+                    for pos in mob.take_pending_cauldron_fire() {
+                        if crate::world::block::cauldron::handle_entity_on_fire_inside(
+                            &mut world,
+                            pos,
+                        ) {
+                            // `handle_entity_on_fire_inside` écrit l'état et
+                            // notifie les voisins ; le remesh suit la casse.
+                        }
+                        mob.extinguish_fire();
+                    }
+                } else {
+                    let _ = mob.take_pending_cauldron_fire();
+                }
+                // `BigDripleafBlock.entityInside` : une feuille `tilt=none` sous
+                // un mob au sol bascule en `unstable` (tick 10, sans son).
+                for pos in mob.take_pending_big_dripleaf_tilts() {
+                    if crate::world::block::big_dripleaf::entity_inside_tick(
+                        &mut world,
+                        pos,
+                        mob.on_ground,
+                        mob.position.y,
+                    ) {
+                        dripleaf_dirty.push((pos.0, pos.2));
                     }
                 }
                 // `Ravager.aiStep` et `CropBlock`/`PitcherCropBlock.entityInside` :
@@ -2126,6 +2157,9 @@ impl App {
         // Œufs de tortue écrasés par des mobs : re-maillage des chunks touchés.
         for key in turtle_egg_dirty {
             self.request_remesh(key.0 * 16, key.1 * 16);
+        }
+        for (x, z) in dripleaf_dirty {
+            self.request_remesh(x, z);
         }
         // Effets des blocs de poudreuse détruits par les mobs (hors verrou).
         if let Some(id) = crate::minecraft_data::id_by_name("powder_snow") {
@@ -3525,8 +3559,8 @@ impl App {
         let mut egg_hits: Vec<Vector3<f32>> = Vec::new();
         let mut snowball_hits: Vec<Vector3<f32>> = Vec::new();
         // Impacts de flèches du tick (`item.crossbow.hit` si arbalète,
-        // `entity.arrow.hit` sinon) : (position, tirée par arbalète).
-        let mut arrow_hits: Vec<([f32; 3], bool)> = Vec::new();
+        // `entity.arrow.hit` sinon) : (position, tirée par arbalète, pitch).
+        let mut arrow_hits: Vec<([f32; 3], bool, f32)> = Vec::new();
         // Impacts des projectiles (`GameEvent.PROJECTILE_LAND`, fréquence 2) :
         // la distinction bloc/entité de `Projectile.onHitBlock/onHitEntity`
         // n'est pas exposée par `TickOutcome::Hit` — écart documenté.
@@ -3797,9 +3831,22 @@ impl App {
                     }
                 }
                 if outcome == TickOutcome::Hit && p.kind.is_arrow() {
+                    // `AbstractArrow.onHitEntity`/`onHitBlock` : pitch
+                    // aléatoire `1.2 / (rand × 0.2 + 0.9)`. Flux visuel
+                    // déterministe dérivé de l'impact pour ne pas consommer
+                    // le PRNG de jeu (identique aux particules client).
+                    let mut pitch_rng = p.position.x.to_bits()
+                        ^ p.position.y.to_bits().rotate_left(7)
+                        ^ p.position.z.to_bits().rotate_left(13)
+                        ^ (p.life as u32).rotate_left(19);
+                    if pitch_rng == 0 {
+                        pitch_rng = 1;
+                    }
+                    let pitch = projectile::arrow_impact_pitch(&mut pitch_rng);
                     arrow_hits.push((
                         [p.position.x, p.position.y, p.position.z],
                         p.shot_from_crossbow,
+                        pitch,
                     ));
                 }
                 if outcome == TickOutcome::Hit {
@@ -4668,17 +4715,22 @@ impl App {
         // d'arbalète (`CrossbowItem.getArrow` → `setSoundEvent(CROSSBOW_HIT)`),
         // `entity.arrow.hit` sinon.
         if let Some(a) = &mut self.audio {
-            for (pos, crossbow) in arrow_hits {
+            for (pos, crossbow, pitch) in arrow_hits {
                 if crossbow {
                     a.play_named(
                         "item.crossbow.hit",
                         crate::audio::SoundCategory::Player,
                         pos,
                         1.0,
-                        1.0,
+                        pitch,
                     );
                 } else {
-                    a.play_at(crate::audio::SoundEvent::ArrowHit, pos);
+                    a.play_at_varied(
+                        crate::audio::SoundEvent::ArrowHit,
+                        pos,
+                        1.0,
+                        pitch,
+                    );
                 }
             }
         }

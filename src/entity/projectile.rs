@@ -348,6 +348,14 @@ pub const THROWABLE_HEIGHT: f32 = 0.25;
 /// déchargés sont retirés (même seuil que les mobs, `spawn::DESPAWN_DISTANCE`).
 pub const PROJECTILE_DESPAWN_DISTANCE: f32 = crate::entity::spawn::DESPAWN_DISTANCE;
 
+/// `AbstractArrow.onHitEntity` / `onHitBlock` (l.371, 398) :
+/// `1.2F / (random.nextFloat() * 0.2F + 0.9F)`. Le tirage consomme le PRNG
+/// fourni (dans l'app, `App::rng` au lieu du `RandomSource` propre à l'entité,
+/// écart documenté : même distribution, même plage `[1.0909, 1.3333]`).
+pub fn arrow_impact_pitch(rng: &mut u32) -> f32 {
+    1.2 / (crate::entity::rand01(rng) * 0.2 + 0.9)
+}
+
 // ── Types ────────────────────────────────────────────────────────────────────
 
 /// Espèce du projectile (dimensions, gravité, traînée, ramassage).
@@ -4641,6 +4649,27 @@ fn hurt_mob_by_projectile(
 
 #[cfg(test)]
 mod tests {
+
+    /// `AbstractArrow` : pitch d'impact `1.2 / (rand × 0.2 + 0.9)` borné à
+    /// `[1.2/1.1, 1.2/0.9]` (1.0909..1.3333), déterministe pour une graine.
+    #[test]
+    fn pitch_impact_fleche_formule_et_bornes() {
+        for seed in 1..=200u32 {
+            let mut r = seed;
+            let p = super::arrow_impact_pitch(&mut r);
+            assert!(r != seed, "consomme le PRNG");
+            assert!(
+                (1.2 / 1.1 - p).abs() < 1e-6 || p > 1.2 / 1.1,
+                "borne basse : {p}"
+            );
+            assert!(
+                (p - 1.2 / 0.9).abs() < 1e-6 || p < 1.2 / 0.9,
+                "borne haute : {p}"
+            );
+            let mut r2 = seed;
+            assert_eq!(p, super::arrow_impact_pitch(&mut r2));
+        }
+    }
     use super::*;
     use crate::physics::collision::Aabb;
     use crate::world::chunk::{BLOCK_AIR, BLOCK_STONE};

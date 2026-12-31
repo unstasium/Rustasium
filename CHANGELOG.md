@@ -1,5 +1,54 @@
 ## [Unreleased]
 
+### Gameplay/mobs : `entityInside` des mobs (rosier, chaudrons, grande dripleaf)
+- **`entity/mob.rs` (`Mob::refresh_inside_blocks`)** :
+  - `WitherRoseBlock.entityInside` (l.43-53) : un mob vivant non invulnérable
+    dans un rosier reçoit `minecraft:wither` 40 ticks hors Paix, via le nouveau
+    champ `world_difficulty` poussé par `tick_ctx_with_view` ;
+  - `LayeredCauldronBlock.entityInside` / `PowderSnowCauldronBlock` : un mob en
+    feu dont le corps est dans le contenu pousse une demande
+    `pending_cauldron_fire` ; `app::mobs::update_mobs` appelle
+    `cauldron::handle_entity_on_fire_inside` (baisse d'un niveau d'eau ou
+    conversion neige → eau) et éteint le mob ;
+  - `LavaCauldronBlock.entityInside` : `lavaHurt` (15 s de feu + 4,0 dégâts)
+    appliqué aux mobs non immunisés ;
+  - `BigDripleafBlock.entityInside` : une feuille `big_dripleaf[tilt=none]` sous
+    un mob au sol pousse `pending_big_dripleaf_tilts`, drainé par l'app via
+    `big_dripleaf::entity_inside_tick` (bascule `unstable`, remesh du chunk).
+- **Écarts documentés** : le PRNG du feu/chaudron reste celui du moteur ; le
+  chaudron de lave utilise `DamageKind::Generic` (le moteur n'a pas de variante
+  `Lava` dédiée, la Résistance au feu et l'immunité au feu sont testées).
+- **Test** : `inside_blocks_mobs_wither_rose_chaudrons_dripleaf` (rosier
+  difficile/Paix, dripleaf et bascule, chaudron d'eau niveau 2 → 1, neige
+  niveau 3 → eau niveau 3, lave 15 s + 4 dégâts, mob hors feu sans demande).
+
+### Gameplay/mobs : Depth Strider et traînée aquatique de `LivingEntity.travel`
+- **`entity/mob.rs`** : nouveau `Mob::water_travel_factors()` portant la branche
+  eau de `LivingEntity.travel` (l.1987-2004) : `f4 = 0.8`, Depth Strider lu sur
+  les bottes (`meta.level("depth_strider")`, borné à 3, moitié hors sol) →
+  `f4 += (0.54600006 - f4) × f6/3`, `f5 = 0.02 + (getSpeed() - 0.02) × f6/3`,
+  Grâce du dauphin `f4 = 0.96`. `apply_physics`, `apply_bat_physics` et
+  `apply_flying_control_physics` appliquent la traînée/accélération ; hors eau
+  la friction habituelle (bloc × 0,91 / aérienne) reste inchangée.
+- **Écarts documentés** : `LivingEntity.isSprinting()` n'est pas modélisé côté
+  mob (traînée de base 0.8) ; la vitesse désirée de l'IA tient déjà lieu de
+  `moveRelative`, la traînée `f4` est appliquée à la vitesse horizontale.
+- **Test** : `depth_strider_des_mobs_trainee_aquatique` (valeurs 0/2/3/9, sol
+  vs hors sol, Grâce du dauphin, application dans l'eau et friction hors eau).
+
+### Gameplay/projectiles : pitch aléatoire d'impact des flèches
+- **`entity/projectile.rs`** : `arrow_impact_pitch(rng)` =
+  `1.2 / (rand × 0.2 + 0.9)` (`AbstractArrow.onHitEntity`/`onHitBlock`) ;
+  **`app/mobs.rs`** tire le pitch à l'impact et le transmet à
+  `entity.arrow.hit` (`play_at_varied`) et `item.crossbow.hit` (fini le pitch
+  fixe 1.0).
+- **Écart documenté** : le tirage utilise un flux visuel déterministe dérivé
+  de la position d'impact (`x/y/z` + `tickCount`) au lieu du `RandomSource`
+  propre à la flèche, pour ne pas consommer le PRNG de jeu (même distribution
+  et même plage `[1.0909, 1.3333]`).
+- **Test** : `pitch_impact_fleche_formule_et_bornes` (bornes, consommation et
+  déterminisme du PRNG).
+
 ### Gameplay/projectiles : `killed_by_crossbow`, son `item.crossbow.hit` et destruction des projectiles de shulker
 - **`entity/projectile.rs`** :
   - champ `Projectile::shot_from_crossbow` (`AbstractArrow.shotFromCrossbow`) :

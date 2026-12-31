@@ -370,6 +370,8 @@ const WATER_UP_PUSH: f32 = 0.04;
 /// demander le saut de nage à chaque tick.
 const FLOAT_SWIM_CHANCE: f32 = 0.8;
 const WATER_DRAG: f32 = 0.8;
+/// `LivingEntity.travel` : cible de traînée avec Depth Strider (`0.54600006F`).
+const WATER_DEPTH_STRIDER_DRAG: f32 = 0.546_000_06;
 const WATER_GRAVITY: f32 = 0.08 / 16.0;
 /// Frictions horizontales (`LivingEntity.travel`) : sol = friction bloc × 0.91.
 const AIR_FRICTION: f32 = 0.91;
@@ -4927,6 +4929,10 @@ pub struct Mob {
     pub player_sleep_timer: i32,
     /// `Level.getTimeOfDay(1.0F)` approché (0..1) pour le cadeau du matin.
     pub world_time_of_day: f32,
+    /// Difficulté courante du monde (0 = Paix, 1 Facile, 2 Normal, 3 Hard),
+    /// poussée par `tick_ctx_with_view` : lue par `WitherRoseBlock.entityInside`
+    /// (`difficulty != PEACEFUL`).
+    pub world_difficulty: i32,
     pub ai: AiState,
     /// Position de l'animation de marche (`WalkAnimationState.position`).
     pub limb_swing: f32,
@@ -5367,6 +5373,14 @@ pub struct Mob {
     /// (`Entity.move` → `checkFallDamage` puis `stepOn`), drainé par
     /// `app::mobs::update_mobs` (le monde n'est pas modifiable dans `move`).
     pub pending_turtle_egg_breaks: Vec<TurtleEggBreakRequest>,
+    /// Chaudrons d'eau/neige poudreuse contenant un mob en feu
+    /// (`LayeredCauldronBlock.entityInside`), drainés par `app::mobs` qui
+    /// éteint le mob et baisse le contenu (`handle_entity_on_fire_inside`).
+    pub pending_cauldron_fire: Vec<(i32, i32, i32)>,
+    /// Grandes dripleaves `tilt=none` traversées par un mob
+    /// (`BigDripleafBlock.entityInside`), drainées par `app::mobs` qui appelle
+    /// `entity_inside_tick` avec le monde mutable.
+    pub pending_big_dripleaf_tilts: Vec<(i32, i32, i32)>,
     /// État `MoveToBlockGoal` de `Zombie.ZombieAttackTurtleEggGoal`
     /// (`RemoveBlockGoal`, Zombie.java:513-527) : recherche (portée 24,
     /// verticale 3, vitesse 1.0), compte à rebours et cible.
@@ -8549,6 +8563,7 @@ impl Mob {
             player_sleeping: false,
             player_sleep_timer: 0,
             world_time_of_day: 0.0,
+            world_difficulty: DEFAULT_DIFFICULTY,
             pending_mob_sounds: Vec::new(),
             discarded: false,
             leash: None,
@@ -8613,6 +8628,8 @@ impl Mob {
             pending_powder_snow_breaks: Vec::new(),
             pending_ravager_destroy: Vec::new(),
             pending_turtle_egg_breaks: Vec::new(),
+            pending_cauldron_fire: Vec::new(),
+            pending_big_dripleaf_tilts: Vec::new(),
             remove_turtle_egg: MoveToBlockState::default(),
             remove_turtle_egg_ticks: 0,
             raid_garden: MoveToBlockState::default(),
@@ -10124,6 +10141,17 @@ impl Mob {
     /// avec le PRNG du monde (`Level.random`).
     pub fn take_turtle_egg_break_requests(&mut self) -> Vec<TurtleEggBreakRequest> {
         std::mem::take(&mut self.pending_turtle_egg_breaks)
+    }
+
+    /// Chaudrons à déclencher pour un mob en feu (`entityInside`), drainés par
+    /// l'app avec le monde mutable.
+    pub fn take_pending_cauldron_fire(&mut self) -> Vec<(i32, i32, i32)> {
+        std::mem::take(&mut self.pending_cauldron_fire)
+    }
+
+    /// Grandes dripleaves à basculer (`entityInside`), drainées par l'app.
+    pub fn take_pending_big_dripleaf_tilts(&mut self) -> Vec<(i32, i32, i32)> {
+        std::mem::take(&mut self.pending_big_dripleaf_tilts)
     }
 
     /// Cultures à détruire par un Ravager ce tick (`CropBlock.entityInside` /
@@ -12392,6 +12420,7 @@ impl Mob {
         difficulty: i32,
         view: Option<&EntityView>,
     ) -> Option<f32> {
+        self.world_difficulty = difficulty;
         // `Slime.tick` (Slime.java:121-123) : lissage du squish **avant**
         // `super.tick()` (`oSquish` recopie la valeur lissée).
         if let Some(st) = self.slime.as_mut() {
@@ -14268,13 +14297,9 @@ impl Mob {
                 self.velocity.y += WATER_UP_PUSH;
             }
             let input = Vector3::new(0.0, 0.0, self.flying_control.zza * 0.98);
-            self.move_relative_input(0.02, input);
+            let (water_drag, accel) = self.water_travel_factors();
+            self.move_relative_input(accel, input);
             let moved = self.move_and_collide(world);
-            let water_drag = if self.has_effect("minecraft:dolphins_grace") {
-                0.96
-            } else {
-                0.8
-            };
             self.velocity.x *= water_drag;
             self.velocity.z *= water_drag;
             self.velocity.y = (self.velocity.y - WATER_GRAVITY) * 0.8;
@@ -34505,13 +34530,9 @@ impl Mob {
                 self.flying_control.yya,
                 self.flying_control.zza * 0.98,
             );
-            self.move_relative_input(0.02, input);
+            let (water_drag, accel) = self.water_travel_factors();
+            self.move_relative_input(accel, input);
             let moved = self.move_and_collide(world);
-            let water_drag = if self.has_effect("minecraft:dolphins_grace") {
-                0.96
-            } else {
-                0.8
-            };
             self.velocity.x *= water_drag;
             self.velocity.z *= water_drag;
             self.velocity.y *= 0.8;
@@ -34650,6 +34671,38 @@ impl Mob {
         }
     }
 
+    /// `LivingEntity.travel` branche eau (l.1987-2004) : facteurs
+    /// `(f4, f5)` — traînée horizontale (`0.8` / `0.9` en sprint, rapprochée
+    /// de `0.54600006` par Depth Strider `min(3) × 0.5` hors sol, `0.96` avec
+    /// Grâce du dauphin) et accélération `f5` (`0.02 + (getSpeed() - 0.02) ×
+    /// f6/3`). `depth_strider` est lu sur les bottes (`EnchantmentHelper.
+    /// getDepthStrider`).
+    fn water_travel_factors(&self) -> (f32, f32) {
+        // `LivingEntity.isSprinting()` n'est pas modélisé côté mob (la
+        // vitesse d'IA porte déjà le modificateur) : traînée de base 0.8.
+        let mut f4 = WATER_DRAG;
+        let mut f5 = 0.02;
+        let mut f6 = self
+            .equipment
+            .feet
+            .meta
+            .as_ref()
+            .map(|meta| meta.level("depth_strider"))
+            .unwrap_or(0)
+            .clamp(0, 3) as f32;
+        if !self.on_ground {
+            f6 *= 0.5;
+        }
+        if f6 > 0.0 {
+            f4 += (WATER_DEPTH_STRIDER_DRAG - f4) * f6 / 3.0;
+            f5 += (self.movement_speed() - f5) * f6 / 3.0;
+        }
+        if self.has_effect("minecraft:dolphins_grace") {
+            f4 = 0.96;
+        }
+        (f4, f5)
+    }
+
     /// Physique d'un tick : vitesse horizontale voulue (ou freinage), gravité /
     /// flottabilité, saut demandé par le chemin, déplacement avec balayage +
     /// pas automatique, animation.
@@ -34676,7 +34729,11 @@ impl Mob {
         if desired.x != 0.0 || desired.z != 0.0 {
             self.velocity.x = desired.x;
             self.velocity.z = desired.z;
-        } else {
+        } else if !in_water {
+            // Hors eau : friction du bloc au sol / aérienne. Dans l'eau,
+            // `LivingEntity.travel` n'applique pas `getBlockSpeedFactor` ni
+            // cette friction : seule la traînée aquatique `f4` ci-dessous
+            // amortit la vitesse horizontale.
             let f = if self.on_ground {
                 crate::world::block::friction_below(
                     world,
@@ -34698,6 +34755,9 @@ impl Mob {
         }
 
         if in_water {
+            let (water_drag, _) = self.water_travel_factors();
+            self.velocity.x *= water_drag;
+            self.velocity.z *= water_drag;
             // Nage 3D (`WaterBoundPathNavigation`) : la composante verticale
             // du chemin (poissons, calmars, dauphin, gardien, têtard) pilote
             // la vitesse verticale avant la gravité aquatique du tick.
@@ -34979,8 +35039,12 @@ impl Mob {
     /// le bloc aux pieds est de la poudreuse ; `isInPowderSnow = true` ;
     /// destruction si en feu + `mobGriefing` ; extinction du feu), et
     /// `BubbleColumnBlock.entityInside` (`onAboveBubbleCol`/`onInsideBubbleColumn`,
-    /// remise à zéro de `fall_distance`). Le dernier `makeStuckInBlock`
-    /// rencontré (ordre x, y, z) écrase le précédent.
+    /// remise à zéro de `fall_distance`), `WitherRoseBlock.entityInside`
+    /// (Wither 40 ticks hors Paix), `LayeredCauldronBlock`/`PowderSnowCauldronBlock`
+    /// (mob en feu : demande d'extinction + baisse du contenu), `LavaCauldronBlock`
+    /// (`lavaHurt` : 15 s de feu + 4,0 dégâts) et `BigDripleafBlock.entityInside`
+    /// (feuille `tilt=none` sous un mob au sol : demande de bascule). Le dernier
+    /// `makeStuckInBlock` rencontré (ordre x, y, z) écrase le précédent.
     fn refresh_inside_blocks(&mut self, world: &World) {
         let aabb = self.aabb();
         let feet = (
@@ -35008,6 +35072,9 @@ impl Mob {
         let mut sweet_berry_aged = false;
         let mut bubble_reset_fall = false;
         let mut breaks = Vec::new();
+        let mut cauldron_fire = Vec::new();
+        let mut dripleaf_tilts = Vec::new();
+        let mut wither_rose = false;
         let ravager_trampling = self.kind == MobKind::Ravager && self.mob_griefing;
         let mut ravager_destroy = Vec::new();
         for x in x0..=x1 {
@@ -35059,6 +35126,49 @@ impl Mob {
                             breaks.push((x, y, z));
                         }
                     }
+                    // `LayeredCauldronBlock.entityInside` (l.52-59) et
+                    // `PowderSnowCauldronBlock` : un mob en feu dont le corps
+                    // est dans le contenu est éteint et baisse le niveau (ou
+                    // convertit la neige en eau), via l'app (monde mutable).
+                    if flags & (env::INSIDE_WATER_CAULDRON | env::INSIDE_POWDER_SNOW_CAULDRON)
+                        != 0
+                        && self.is_on_fire()
+                        && crate::world::block::cauldron::is_entity_inside_content(
+                            state,
+                            y,
+                            self.position.y,
+                            aabb.max.y,
+                        )
+                    {
+                        cauldron_fire.push((x, y, z));
+                    }
+                    // `LavaCauldronBlock.entityInside` : `lavaHurt` (15 s de
+                    // feu + 4,0 dégâts), sans condition de mouvement.
+                    if flags & env::INSIDE_LAVA_CAULDRON != 0
+                        && crate::world::block::cauldron::is_entity_inside_content(
+                            state,
+                            y,
+                            self.position.y,
+                            aabb.max.y,
+                        )
+                        && !self.is_dead()
+                    {
+                        self.set_seconds_on_fire(15);
+                        if !self.is_fire_immune()
+                            && !self.has_effect("minecraft:fire_resistance")
+                        {
+                            self.hurt_kind(4.0, DamageKind::Generic);
+                        }
+                    }
+                    // `WitherRoseBlock.entityInside` (l.43-53) : difficile
+                    // hors Paix, applique Wither 40 ticks (1,0 toutes les
+                    // 40 ticks via `tick_mob_effects`).
+                    if flags & env::INSIDE_WITHER_ROSE != 0 {
+                        wither_rose = true;
+                    }
+                    if flags & env::INSIDE_BIG_DRIPLEAF_NONE != 0 && self.on_ground {
+                        dripleaf_tilts.push((x, y, z));
+                    }
                     if ravager_trampling
                         && crate::world::block::crops::ravager_tramples(
                             crate::world::block::block_of_state(state),
@@ -35076,6 +35186,22 @@ impl Mob {
             stuck.unwrap_or_else(|| Vector3::new(0.0, 0.0, 0.0));
         self.in_powder_snow = in_powder;
         self.pending_powder_snow_breaks = breaks;
+        self.pending_cauldron_fire = cauldron_fire;
+        self.pending_big_dripleaf_tilts = dripleaf_tilts;
+        if wither_rose
+            && self.world_difficulty != 0
+            && self.is_alive()
+            && !self.invulnerable
+        {
+            self.add_effect(ActiveEffect {
+                id: "minecraft:wither".to_string(),
+                amplifier: 0,
+                duration: 40,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+            });
+        }
         if self.kind == MobKind::Ravager {
             self.pending_ravager_destroy = ravager_destroy;
         }
@@ -37525,6 +37651,209 @@ mod tests {
             cube.tick(&mut world, None);
         }
         assert_eq!(cube.health, before, "immunisé au feu : aucun dégât magma");
+    }
+
+    /// `entityInside` côté mobs : rosier (Wither 40 ticks hors Paix),
+    /// grandes dripleaves (`tilt=none` au sol → demande de bascule),
+    /// chaudrons d'eau/neige poudreuse (mob en feu → extinction + baisse du
+    /// contenu) et chaudron de lave (`lavaHurt` 15 s + 4 dégâts).
+    #[test]
+    fn inside_blocks_mobs_wither_rose_chaudrons_dripleaf() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        let air = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("air").unwrap(),
+        );
+        let wither_rose = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("wither_rose").unwrap(),
+        );
+        let dripleaf = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("big_dripleaf").unwrap(),
+        );
+        let water2 = crate::world::block::state_with(
+            crate::minecraft_data::id_by_name("water_cauldron").unwrap(),
+            &[("level", "2")],
+        )
+        .unwrap();
+        let snow3 = crate::world::block::state_with(
+            crate::minecraft_data::id_by_name("powder_snow_cauldron").unwrap(),
+            &[("level", "3")],
+        )
+        .unwrap();
+        let lava = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("lava_cauldron").unwrap(),
+        );
+
+        // Rosier : Wither 40 ticks en difficulté normale, rien en Paix.
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        world.set_state_world(16, 300, 16, wither_rose);
+        cow.world_difficulty = 2;
+        cow.move_and_collide(&world);
+        let wither = cow.effects.get("minecraft:wither").expect("Wither appliqué");
+        assert_eq!((wither.duration, wither.amplifier), (40, 0));
+        let mut peaceful = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        peaceful.ai.clear_goals();
+        peaceful.world_difficulty = 0;
+        peaceful.move_and_collide(&world);
+        assert!(peaceful.effects.get("minecraft:wither").is_none());
+        world.set_state_world(16, 300, 16, air);
+
+        // Grande dripleaf : mob au sol dans une feuille `tilt=none`.
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        world.set_state_world(16, 299, 16, dripleaf);
+        cow.on_ground = true;
+        cow.velocity = Vector3::new(0.0, -0.1, 0.0);
+        cow.move_and_collide(&world);
+        let tilts = cow.take_pending_big_dripleaf_tilts();
+        assert_eq!(tilts, vec![(16, 299, 16)]);
+        assert!(
+            crate::world::block::big_dripleaf::entity_inside_tick(
+                &mut world,
+                (16, 299, 16),
+                true,
+                cow.position.y,
+            ),
+            "bascule en unstable"
+        );
+        world.set_state_world(16, 299, 16, crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("stone").unwrap(),
+        ));
+
+        // Chaudron d'eau niveau 2 : mob en feu → extinction + niveau 1.
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        cow.fire_ticks = 100;
+        world.set_state_world(16, 300, 16, water2);
+        cow.move_and_collide(&world);
+        let caught = cow.take_pending_cauldron_fire();
+        assert_eq!(caught, vec![(16, 300, 16)]);
+        assert!(crate::world::block::cauldron::handle_entity_on_fire_inside(
+            &mut world,
+            caught[0],
+        ));
+        cow.extinguish_fire();
+        assert_eq!(cow.fire_ticks, 0);
+        let state = world.get_state_world(16, 300, 16);
+        assert_eq!(
+            crate::world::block::cauldron::level(state),
+            1,
+            "niveau baissé d'un cran"
+        );
+        // Hors feu : aucune demande.
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        cow.move_and_collide(&world);
+        assert!(cow.take_pending_cauldron_fire().is_empty());
+        // Chaudron de neige poudreuse niveau 3 : converti en eau niveau 3.
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        cow.fire_ticks = 100;
+        world.set_state_world(16, 300, 16, snow3);
+        cow.move_and_collide(&world);
+        let caught = cow.take_pending_cauldron_fire();
+        assert_eq!(caught, vec![(16, 300, 16)]);
+        assert!(crate::world::block::cauldron::handle_entity_on_fire_inside(
+            &mut world,
+            caught[0],
+        ));
+        let state = world.get_state_world(16, 300, 16);
+        assert_eq!(
+            crate::minecraft_data::block_name(crate::world::block::block_of_state(state)),
+            "water_cauldron"
+        );
+        assert_eq!(crate::world::block::cauldron::level(state), 3);
+
+        // Chaudron de lave : `lavaHurt` (15 s de feu + 4 dégâts, ici Generic).
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        cow.health = 10.0;
+        world.set_state_world(16, 300, 16, lava);
+        cow.move_and_collide(&world);
+        assert_eq!(cow.fire_ticks, 300);
+        assert!((cow.health - 6.0).abs() < 1e-6, "4 dégâts de lave");
+    }
+
+    /// `LivingEntity.travel` branche eau côté mobs : Depth Strider lu sur les
+    /// bottes (borné à 3, moitié hors sol), traînée 0.8 → 0.54600006, Grâce du
+    /// dauphin 0.96 prioritaire, accélération `f5` augmentée avec le niveau.
+    #[test]
+    fn depth_strider_des_mobs_trainee_aquatique() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        let boots = |level: i32| {
+            let mut meta = crate::minecraft_data::ItemMeta::default();
+            meta.enchantments
+                .push(crate::minecraft_data::EnchantmentInstance::new(
+                    "depth_strider",
+                    level,
+                ));
+            meta
+        };
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        cow.on_ground = true;
+        let (drag0, accel0) = cow.water_travel_factors();
+        assert!((drag0 - WATER_DRAG).abs() < 1e-6);
+        assert!((accel0 - 0.02).abs() < 1e-6);
+        cow.equipment.feet.meta = Some(boots(3));
+        let (drag3, accel3) = cow.water_travel_factors();
+        assert!((drag3 - WATER_DEPTH_STRIDER_DRAG).abs() < 1e-4);
+        assert!(accel3 > 0.02, "f5 = getSpeed avec Depth Strider III");
+        // Niveau 2 au sol : 0.8 + (0.54600006 - 0.8) * 2/3.
+        cow.equipment.feet.meta = Some(boots(2));
+        let expected2 = WATER_DRAG + (WATER_DEPTH_STRIDER_DRAG - WATER_DRAG) * (2.0 / 3.0);
+        assert!((cow.water_travel_factors().0 - expected2).abs() < 1e-4);
+        // Hors sol : f6 = 2 × 0,5 = 1 → /3.
+        cow.on_ground = false;
+        let expected_air = WATER_DRAG + (WATER_DEPTH_STRIDER_DRAG - WATER_DRAG) / 3.0;
+        assert!((cow.water_travel_factors().0 - expected_air).abs() < 1e-4);
+        // Niveau 9 borné à 3.
+        cow.on_ground = true;
+        cow.equipment.feet.meta = Some(boots(9));
+        assert!((cow.water_travel_factors().0 - WATER_DEPTH_STRIDER_DRAG).abs() < 1e-4);
+        // Grâce du dauphin prioritaire sur la traînée.
+        cow.add_effect(ActiveEffect {
+            id: "minecraft:dolphins_grace".to_string(),
+            amplifier: 0,
+            duration: 200,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        assert!((cow.water_travel_factors().0 - 0.96).abs() < 1e-6);
+
+        // Traînée appliquée au déplacement horizontal en eau.
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        cow.on_ground = true;
+        cow.velocity = Vector3::new(1.0, 0.0, 0.0);
+        cow.apply_physics(&world, true);
+        assert!(
+            (cow.velocity.x - WATER_DRAG).abs() < 1e-4,
+            "mob sans bottes : {}",
+            cow.velocity.x
+        );
+        let mut swift = spawn(MobKind::Cow, 18.5, 300.0, 16.5);
+        swift.ai.clear_goals();
+        swift.on_ground = true;
+        swift.equipment.feet.meta = Some(boots(3));
+        swift.velocity = Vector3::new(1.0, 0.0, 0.0);
+        swift.apply_physics(&world, true);
+        assert!(
+            (swift.velocity.x - WATER_DEPTH_STRIDER_DRAG).abs() < 1e-4,
+            "mob Depth Strider III : {}",
+            swift.velocity.x
+        );
+        // Hors eau : pas de traînée aquatique (friction aérienne 0.91).
+        let mut land = spawn(MobKind::Cow, 20.5, 300.0, 16.5);
+        land.ai.clear_goals();
+        land.on_ground = false;
+        land.velocity = Vector3::new(1.0, 0.0, 0.0);
+        land.apply_physics(&world, false);
+        assert!((land.velocity.x - AIR_FRICTION).abs() < 1e-4);
+        let _ = &mut world;
     }
 
     /// `VexCopyOwnerTargetGoal` : le Vex recopie la cible de son Évocateur
