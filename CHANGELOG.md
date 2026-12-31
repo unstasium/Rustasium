@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Moteur lumière : filtre par état pour dalles doubles et neige pleine
+- **`world/light.rs`** : le filtre de lumière par état (`state_light_filter`,
+  table dense `(filtre, émission)`) ne suivait que `filterLight` par bloc de
+  `blocks.json`. Port de `BlockBehaviour.getLightBlock` (`isSolidRender → 15`)
+  pour les états dont la forme d'occlusion est un cube plein :
+  `*_slab[type=double]` (toutes les dalles simples/doubles : 15, contre 0 pour
+  `bottom`/`top`) et `snow[layers=8]` (15, contre 0 pour 1..7 couches). Une
+  dalle double ou une couche de neige pleine bloque désormais réellement le
+  ciel et la lumière de bloc ; `light_props_differ` détecte le changement et la
+  mise à jour incrémentale suit.
+- **Tests** : `filtre_par_etat_dalles_doubles_et_neige_pleine` (filtre par
+  état, équivalence dalle de pierre/chêne, propagation réelle du skylight sous
+  plafond complet) ; suite `world::chunk::light::tests` (23 verts).
+
 ### Moteur lumière : émissions par état fidèles à `Blocks.java` 1.20.1
 - **`world/light.rs`** : la table dense `(filtre, émission)` par état ne
   reprenait que l'émission par défaut de `blocks.json` (Prismarine) plus les

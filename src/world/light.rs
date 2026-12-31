@@ -32,9 +32,12 @@
 //   - pas de files `enqueue` différées : le BFS est exécuté immédiatement
 //     (borné par l'atténuation ≤ 15 blocs autour de chaque changement) ;
 //   - la forme exacte des blocs (`useShapeForLightOcclusion`) n'est pas
-//     évaluée : le filtre est celui du **bloc** (`filterLight` de
-//     `blocks.json` : 0/1/15) — un escalier/dalle laisse passer la lumière
-//     comme sa table l'indique ;
+//     évaluée en général : le filtre est celui du **bloc** (`filterLight` de
+//     `blocks.json` : 0/1/15), corrigé pour les états dont la forme d'occlusion
+//     est un cube plein (`isSolidRender` de `BlockBehaviour.getLightBlock`) :
+//     dalles `type=double` et `snow[layers=8]` filtrent 15, les demi-dalles et
+//     la neige fine laissent passer (les escaliers/dalles simples gardent leur
+//     table) ;
 //   - les bordures inter-chunks portent **bloc + état** (`NeighborBorders`
 //     `*_state`) : le filtre est lu par état (`state_light_filter`), plus de
 //     repli sur le seul bloc ;
@@ -151,7 +154,8 @@ fn state_light_tables_inner() -> Option<&'static [(u8, u8)]> {
             .map(|state| {
                 let s = state as u16;
                 let block = block_of_state(s);
-                let filter = block_light_filter(block);
+                let filter_base = block_light_filter(block);
+                let filter = state_light_filter_for(block, s, filter_base);
                 let base = block_light_emission(block);
                 let emission = state_light_emission_for(block, s, base);
                 (filter, emission)
@@ -185,7 +189,12 @@ fn table_light_emission(table: Option<&[(u8, u8)]>, state: u16) -> u8 {
     }
 }
 
-/// Filtre de lumière d'un **état** : le filtre est porté par le bloc.
+/// Filtre de lumière d'un **état** (Vanilla `BlockState.getLightBlock`) :
+/// table par bloc (`blocks.json`), corrigée des états dont la forme d'occlusion
+/// est un cube plein (`BlockBehaviour.getLightBlock` : `isSolidRender → 15`).
+/// Concerne en 1.20.1 les **dalles doubles** (`*_slab[type=double]`, cube
+/// plein) et la **neige pleine** (`snow[layers=8]`), qui laissent sinon passer
+/// la lumière comme une dalle/une fine couche.
 #[inline]
 pub fn state_light_filter(state: u16) -> u8 {
     if let Some(t) = state_light_tables() {
@@ -193,7 +202,39 @@ pub fn state_light_filter(state: u16) -> u8 {
             return filter;
         }
     }
-    block_light_filter(block_of_state(state))
+    let block = block_of_state(state);
+    let base = block_light_filter(block);
+    state_light_filter_for(block, state, base)
+}
+
+/// Filtre par état : `Blocks.java`/`BlockBehaviour.getLightBlock` avec les
+/// états pleins des blocs à forme variable (dalles doubles, neige 8 couches).
+#[inline]
+fn state_light_filter_for(block: u16, state: u16, base: u8) -> u8 {
+    if base == LIGHT_MAX {
+        return base;
+    }
+    let name = crate::minecraft_data::block_name(block);
+    match name {
+        "snow" => {
+            let layers = property(state, "layers")
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(1);
+            if layers >= 8 {
+                LIGHT_MAX
+            } else {
+                base
+            }
+        }
+        _ if name.ends_with("_slab") => {
+            if property(state, "type") == Some("double") {
+                LIGHT_MAX
+            } else {
+                base
+            }
+        }
+        _ => base,
+    }
 }
 
 /// Émission de lumière d'un **état** (Vanilla `BlockState.getLightEmission`) :
@@ -2512,6 +2553,73 @@ mod tests {
             state_light_emission(default_state(id("glowstone"))),
             15
         );
+    }
+
+    /// Filtre de lumière par état : une dalle double est un cube plein
+    /// (filtre 15, la lumière ne traverse plus), contrairement aux demi-dalles ;
+    /// la neige à 8 couches est pleine (15), les couches 1..7 laissent passer.
+    #[test]
+    fn filtre_par_etat_dalles_doubles_et_neige_pleine() {
+        data();
+        use crate::world::block::{default_state, state_with};
+        use crate::world::chunk::{BLOCK_OAK_SLAB, BLOCK_SNOW};
+
+        let slab = default_state(BLOCK_OAK_SLAB);
+        let single_bottom = state_with(BLOCK_OAK_SLAB, &[("type", "bottom")]).unwrap();
+        let single_top = state_with(BLOCK_OAK_SLAB, &[("type", "top")]).unwrap();
+        let double = state_with(BLOCK_OAK_SLAB, &[("type", "double")]).unwrap();
+        assert_eq!(slab, single_bottom);
+        assert_eq!(state_light_filter(single_bottom), 0);
+        assert_eq!(state_light_filter(single_top), 0);
+        assert_eq!(state_light_filter(double), 15);
+        assert!(light_props_differ(single_bottom, double));
+        assert!(!light_props_differ(single_bottom, single_top));
+
+        for layer in 1..=8u8 {
+            let l = layer.to_string();
+            let state = state_with(BLOCK_SNOW, &[("layers", &l)]).unwrap();
+            let expected = if layer == 8 { 15 } else { 0 };
+            assert_eq!(state_light_filter(state), expected, "snow layers={layer}");
+        }
+        // Une autre dalle (pierre) suit la même règle.
+        let stone_slab = crate::minecraft_data::id_by_name("stone_slab").unwrap();
+        assert_eq!(
+            state_light_filter(state_with(stone_slab, &[("type", "double")]).unwrap()),
+            15
+        );
+        assert_eq!(
+            state_light_filter(state_with(stone_slab, &[("type", "bottom")]).unwrap()),
+            0
+        );
+
+        // Propagation réelle : un plafond complet de dalles doubles bloque le
+        // ciel dans tout le chunk, un plafond de dalles simples le laisse
+        // passer (deux chunks séparés pour éviter la diffusion latérale).
+        let ceiling_test = |state: u16, seed: u32| -> u8 {
+            let mut world = World::with_seed(seed);
+            let arc = empty_chunk(&mut world, 0, 0);
+            {
+                let mut chunk = arc.lock().unwrap();
+                for x in 0..16 {
+                    for z in 0..16 {
+                        chunk.set_state(x, 100, z, state);
+                    }
+                }
+            }
+            world.flush_light();
+            let light = arc.lock().unwrap().sky_light(3, 99, 8);
+            light
+        };
+        assert_eq!(ceiling_test(double, 12), 0, "dalle double : ciel bloqué");
+        assert_eq!(
+            ceiling_test(single_bottom, 14),
+            15,
+            "dalle simple : le ciel traverse"
+        );
+        let snow8 = state_with(BLOCK_SNOW, &[("layers", "8")]).unwrap();
+        let snow7 = state_with(BLOCK_SNOW, &[("layers", "7")]).unwrap();
+        assert_eq!(ceiling_test(snow8, 13), 0, "neige 8 couches bloquante");
+        assert_eq!(ceiling_test(snow7, 15), 15, "neige 7 couches ouverte");
     }
 
     /// Propagation réelle des émissions par état : bougie allumée à 3, bloc
