@@ -45,13 +45,17 @@
 //   - explosions : `hurt_by_explosion` (étoile du Nether immunisée), appliqué
 //     par l'app.
 //
-// Écarts documentés : `thrower`/`target` (UUID d'expéditeur et de cible de
-// fusion) ne sont pas modélisés — `tryToMerge` ne compare donc pas `target` ;
+// Écarts documentés : `thrower` est modélisé par [`ItemOwner`] (joueur local
+// ou mob : uid/espèce/bébé/UUID Java) pour les déclencheurs d'advancement
+// `thrown_item_picked_up_by_player`/`_by_entity` et `Thrower` NBT ; `target`
+// (UUID de cible de fusion/ramassage de `tryToMerge` et `playerTouch`) reste
+// hors du modèle — `tryToMerge` ne compare donc pas `target` ;
 // `noPhysics`/`moveTowardsClosestSpace` (entité coincée dans un bloc) et le
 // compteur `tickCount` persisté (Vanilla ne le sauvegarde pas non plus) restent
 // hors périmètre ; les sons `entity.generic.burn` de `lavaHurt` ne sont pas
 // émis par ce module (aucune file de sons sur `ItemEntity`).
 
+use crate::entity::registry::MobKind;
 use crate::minecraft_data::ItemMeta;
 use crate::physics::{self, Aabb, EPSILON};
 use crate::world::world::World;
@@ -151,6 +155,28 @@ pub struct ItemEntity {
     /// (`Entity.baseTick` + `BaseFireBlock.entityInside` + `lavaHurt`) ; brûle
     /// la pile au rythme de `ItemEntity.hurt`.
     pub remaining_fire_ticks: i32,
+    /// `ItemEntity.thrower` (`getOwner`) : expéditeur du lâcher/ jet pour les
+    /// déclencheurs `thrown_item_picked_up_by_player`/`_by_entity` et le NBT
+    /// `Thrower` ; `None` pour un drop naturel (bloc, butin, mort).
+    pub owner: Option<ItemOwner>,
+}
+
+/// Expéditeur d'une `ItemEntity` (`ItemEntity.thrower`/`getOwner`, 1.20.1) :
+/// `null` pour un bloc/butin lâché par le monde, le joueur local pour un
+/// lâcher `Player.drop(..., true)`/fermeture d'inventaire, ou le mob pour
+/// `BehaviorUtils.throwItem` (Allay, Piglin, Sniper…). L'entité référencée
+/// est résolue à la demande dans `App::mobs` par `uid` ; l'UUID Java et
+/// l'espèce/drapeau bébé permettent de reconstruire un instantané si elle a
+/// disparu entre-temps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemOwner {
+    Player,
+    Mob {
+        uid: u64,
+        kind: MobKind,
+        baby: bool,
+        java_uuid: Option<[i32; 4]>,
+    },
 }
 
 /// `ItemEntity` : vie initiale (Vanilla `private int health = 5`).
@@ -240,6 +266,7 @@ impl ItemEntity {
             health: ITEM_DEFAULT_HEALTH,
             touching_water: false,
             remaining_fire_ticks: -1,
+            owner: None,
         }
     }
 

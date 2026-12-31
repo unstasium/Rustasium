@@ -516,6 +516,18 @@ pub fn item_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], item: &ItemEntity) -> 
     } else {
         nbt.remove("Fire");
     }
+    // `ItemEntity.addAdditionalSaveData` (`Thrower` = UUID de l'expéditeur).
+    // Seuls les expéditeurs mobs portent un UUID Java ici ; un joueur local ou
+    // un expéditeur sans UUID n'écrit pas `Thrower` (écart documenté).
+    match item.owner {
+        Some(crate::entity::ItemOwner::Mob {
+            java_uuid: Some(uuid),
+            ..
+        }) => {
+            nbt.set("Thrower", Tag::IntArray(uuid.to_vec()));
+        }
+        _ => {}
+    }
     // `raw["Item"]` est le compound `ItemStack` d'origine (cf. `item_stack_nbt`).
     let raw_item = raw.and_then(|t| t.get("Item"));
     let mut stack = item_stack_nbt(item.item_id, item.block_id, item.count, raw_item);
@@ -4909,6 +4921,29 @@ mod tests {
         item.health = 3;
         let nbt = item_entity_nbt(None, uuid_from_parts(1, 2, 3, 4), &item);
         assert_eq!(nbt.get("Health"), Some(&Tag::Short(3)));
+    }
+
+    /// `ItemEntity.addAdditionalSaveData` : `Thrower` est écrit (UUID IntArray)
+    /// pour un mob expéditeur doté d'un UUID Java, absent pour un joueur/drop
+    /// naturel.
+    #[test]
+    fn item_entity_thrower_uuid_java() {
+        assert!(data(), "données Prismarine requises");
+        let mut rng = 0xCAFEu32;
+        let mut item = ItemEntity::spawn_item(1, 1, 1, 0, 70, 0, &mut rng);
+        let nbt = item_entity_nbt(None, uuid_from_parts(1, 2, 3, 4), &item);
+        assert!(nbt.get("Thrower").is_none(), "drop naturel sans Thrower");
+        item.owner = Some(crate::entity::ItemOwner::Mob {
+            uid: 9,
+            kind: crate::entity::registry::MobKind::Piglin,
+            baby: false,
+            java_uuid: Some([10, 20, 30, 40]),
+        });
+        let nbt = item_entity_nbt(None, uuid_from_parts(1, 2, 3, 4), &item);
+        assert_eq!(nbt.get("Thrower"), Some(&Tag::IntArray(vec![10, 20, 30, 40])));
+        item.owner = Some(crate::entity::ItemOwner::Player);
+        let nbt = item_entity_nbt(None, uuid_from_parts(1, 2, 3, 4), &item);
+        assert!(nbt.get("Thrower").is_none(), "joueur local sans UUID ici");
     }
 
     /// 5. `mob_entity_nbt` : équipement/`CustomName` byte-identiques, mais

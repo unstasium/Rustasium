@@ -6951,6 +6951,10 @@ impl App {
             0,
             &mut self.rng,
         );
+        // `Player.drop(stack, false, true)` : `setThrower(this.getUUID())`.
+        if self.player.is_some() {
+            ent.owner = Some(crate::entity::ItemOwner::Player);
+        }
         match &self.player {
             Some(p) => {
                 let eye = p.eye_position();

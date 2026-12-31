@@ -1702,6 +1702,12 @@ impl App {
                 }
                 // Troc (`PiglinAi` 120 ticks) : les réponses de la table
                 // `gameplay/piglin_bartering` tombent au sol devant le piglin.
+                let thrower = crate::entity::ItemOwner::Mob {
+                    uid: mob.uid,
+                    kind: mob.kind,
+                    baby: mob.baby,
+                    java_uuid: mob.java_uuid,
+                };
                 for drop in mob.take_pending_barter_drops() {
                     if drop.count == 0 {
                         continue;
@@ -1710,7 +1716,7 @@ impl App {
                         .unwrap_or("air");
                     let block_id = crate::app::gameplay::item_render_block(name);
                     let mut drop_rng = self.rng;
-                    let entity = crate::entity::ItemEntity::spawn_item(
+                    let mut entity = crate::entity::ItemEntity::spawn_item(
                         drop.id,
                         block_id,
                         drop.count as u32,
@@ -1719,6 +1725,9 @@ impl App {
                         mob.position.z.floor() as i32,
                         &mut drop_rng,
                     );
+                    // `PiglinAi.throwItems` → `BehaviorUtils.throwItem` :
+                    // `setThrower(this.getUUID())`.
+                    entity.owner = Some(thrower);
                     self.rng = drop_rng;
                     self.items.push(entity);
                 }
@@ -1757,6 +1766,13 @@ impl App {
                         &mut drop_rng,
                     );
                     self.rng = drop_rng;
+                    // `BehaviorUtils.throwItem` : `setThrower(mob.getUUID())`.
+                    entity.owner = Some(crate::entity::ItemOwner::Mob {
+                        uid: mob.uid,
+                        kind: mob.kind,
+                        baby: mob.baby,
+                        java_uuid: mob.java_uuid,
+                    });
                     entity.position = drop.position;
                     entity.prev_position = drop.position;
                     entity.meta = drop.meta;
@@ -5500,7 +5516,12 @@ impl App {
             return;
         }
         let mut items = std::mem::take(&mut self.items);
-        for mob in self.mobs.iter_mut() {
+        let mut pickup_events: Vec<(
+            usize,
+            crate::inventory::ItemStack,
+            Option<crate::minecraft_data::ItemMeta>,
+        )> = Vec::new();
+        for (mob_index, mob) in self.mobs.iter_mut().enumerate() {
             if mob.kind != MobKind::Piglin || mob.is_dead() {
                 continue;
             }
@@ -5521,12 +5542,24 @@ impl App {
                 let count = item.count.min(u8::MAX as u32) as u8;
                 let mut stack = ItemStack::new_item(item.item_id, count);
                 if mob.piglin_pick_up_item(&mut stack) {
-                    item.count = item.count.saturating_sub((count - stack.count) as u32);
+                    let total = u32::from(count);
+                    let left = u32::from(stack.count);
+                    let taken = total.saturating_sub(left);
+                    if taken > 0 && item.owner == Some(crate::entity::ItemOwner::Player) {
+                        // `Mob.pickUpItem` : `onItemPickup` avant `shrink` →
+                        // instantané de la pile entière d'origine.
+                        let event_stack = crate::inventory::ItemStack { count, ..stack };
+                        pickup_events.push((mob_index, event_stack, item.meta.clone()));
+                    }
+                    item.count = item.count.saturating_sub(taken);
                 }
             }
         }
         items.retain(|item| item.count > 0);
         self.items = items;
+        for (mob_index, stack, meta) in pickup_events {
+            self.advancement_mob_picked_up_thrown_item(mob_index, stack, meta);
+        }
     }
 
     /// `PiglinAi.mobInteract` (PiglinAi.java:444-455) : clic droit avec un
@@ -17099,6 +17132,73 @@ mod tests {
             crate::entity::mob::PIGLIN_ADMIRE_DURATION
         );
         assert_eq!(app.items[0].count, 1, "un lingot pris sur deux");
+    }
+
+    /// `thrown_item_picked_up_by_entity` : un lingot jeté par le joueur et
+    /// ramassé par un Piglin adulte (sans armure d'or) débloque
+    /// `nether/distract_piglin`.
+    #[test]
+    fn piglin_ramasse_lingot_du_joueur_debloque_distract_piglin() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut app = flat_app();
+        let p = app.player.unwrap().position;
+        let mut rng = 0x99u32;
+        let mut piglin = Mob::new(
+            MobKind::Piglin,
+            Vector3::new(p.x + 1.5, p.y, p.z),
+            &mut rng,
+        );
+        piglin.ai.piglin_offhand = None;
+        piglin.ai.piglin_admiring_ticks = 0;
+        piglin.ai.piglin_inventory = vec![crate::inventory::ItemStack::EMPTY; 8];
+        app.mobs.push(piglin);
+        assert!(!app.advancement_done("nether/distract_piglin"));
+        let gold = crate::minecraft_data::item_id_by_name("gold_ingot").unwrap() as u16;
+        let mut ent = ItemEntity::spawn_item(
+            gold,
+            crate::app::gameplay::item_render_block("gold_ingot"),
+            1,
+            (p.x + 1.5).floor() as i32,
+            p.y.floor() as i32,
+            p.z.floor() as i32,
+            &mut rng,
+        );
+        ent.position = Vector3::new(p.x + 1.5, p.y, p.z);
+        ent.pickup_delay = 0;
+        ent.owner = Some(crate::entity::ItemOwner::Player);
+        app.items.push(ent);
+        app.piglin_pickup_items();
+        assert_eq!(app.mobs[0].ai.piglin_offhand, Some(gold));
+        assert!(
+            app.advancement_done("nether/distract_piglin"),
+            "distract_piglin : piglin adulte a ramassé un item d'or jeté par le joueur"
+        );
+
+        // Un lingot non jeté par le joueur (butin au sol) ne déclenche rien.
+        let mut app2 = flat_app();
+        let mut piglin2 = Mob::new(
+            MobKind::Piglin,
+            Vector3::new(p.x + 1.5, p.y, p.z),
+            &mut rng,
+        );
+        piglin2.ai.piglin_offhand = None;
+        piglin2.ai.piglin_admiring_ticks = 0;
+        piglin2.ai.piglin_inventory = vec![crate::inventory::ItemStack::EMPTY; 8];
+        app2.mobs.push(piglin2);
+        let mut ent2 = ItemEntity::spawn_item(
+            gold,
+            crate::app::gameplay::item_render_block("gold_ingot"),
+            1,
+            (p.x + 1.5).floor() as i32,
+            p.y.floor() as i32,
+            p.z.floor() as i32,
+            &mut rng,
+        );
+        ent2.position = Vector3::new(p.x + 1.5, p.y, p.z);
+        ent2.pickup_delay = 0;
+        app2.items.push(ent2);
+        app2.piglin_pickup_items();
+        assert!(!app2.advancement_done("nether/distract_piglin"));
     }
 
     /// Spawns de structures : entités et cadre à élytre drainés du `World`,

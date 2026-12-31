@@ -2659,6 +2659,14 @@ impl App {
         let mut picked: Vec<(u16, u32)> = Vec::new();
         // Positions des ramassages du tick (son `entity.item.pickup`).
         let mut pickup_sounds: Vec<[f32; 3]> = Vec::new();
+        // Ramassages d'items jetés par une entité (`ItemEntity.thrower`) :
+        // déclenchent `thrown_item_picked_up_by_player` (entité = expéditeur)
+        // et `thrown_item_picked_up_by_entity` si l'expéditeur est le joueur.
+        let mut thrown_pickups: Vec<(
+            crate::entity::ItemOwner,
+            crate::inventory::ItemStack,
+            Option<crate::minecraft_data::ItemMeta>,
+        )> = Vec::new();
 
         if let Ok(world) = self.world.lock() {
             let mut kept: Vec<ItemEntity> = Vec::with_capacity(items.len());
@@ -2685,6 +2693,7 @@ impl App {
                     // Pile d'**item** (charbon, diamant, graines…) et non de bloc :
                     // l'inventaire garde la vraie identité de l'item ramassé.
                     let stack = crate::inventory::pickup_stack(it.item_id, it.block_id, it.count);
+                    let original_count = it.count;
                     // La pile **et** son NBT Java (enchantements, nom, dégâts,
                     // trim) entrent ensemble ; un excédent garde `it.meta`.
                     let left = inv.add_stack_with_meta_remainder(stack, it.meta.clone());
@@ -2694,6 +2703,20 @@ impl App {
                     if added > 0 {
                         picked.push((it.item_id, added));
                         pickup_sounds.push([it.position.x, it.position.y, it.position.z]);
+                        if let Some(owner) = it.owner {
+                            // `ItemEntity.playerTouch` : pile complète restaurée
+                            // (`setCount(i)`) quand tout est pris, sinon le reliquat.
+                            let event_count = if left_count == 0 {
+                                original_count
+                            } else {
+                                left_count
+                            };
+                            let event_stack = crate::inventory::ItemStack {
+                                count: event_count.min(u8::MAX as u32) as u8,
+                                ..stack
+                            };
+                            thrown_pickups.push((owner, event_stack, it.meta.clone()));
+                        }
                     }
                     it.count = left_count;
                 }
@@ -2724,6 +2747,9 @@ impl App {
         // Items entrés dans l'inventaire par un autre chemin (craft/cuisson) :
         // scan idempotent, les critères déjà validés ne changent pas.
         self.sync_inventory_advancements();
+        for (owner, stack, meta) in thrown_pickups {
+            self.trigger_item_pickup_advancements(owner, stack, meta);
+        }
         // Un son de ramassage par pile (`entity.item.pickup`), Vanilla 0.2.
         if let Some(a) = &mut self.audio {
             for pos in pickup_sounds {
@@ -3484,6 +3510,11 @@ impl App {
                     picked_up = true;
                 } else {
                     self.drop_stack_with_meta(rem, drop.meta);
+                    // `AdvancementRewards.grant` : `player.drop(itemstack, false)`
+                    // (sans `setThrower`).
+                    if let Some(entity) = self.items.last_mut() {
+                        entity.owner = None;
+                    }
                 }
             }
             if picked_up {
@@ -3908,6 +3939,109 @@ impl App {
         self.apply_advancement_trigger(
             &crate::advancements::AdvancementTrigger::PlayerLocatedFull(Box::new(snapshot)),
         )
+    }
+
+    /// Instantané d'un expéditeur d'item (`ItemEntity.getOwner`) : le mob
+    /// référencé par `uid` s'il existe encore, sinon un instantané minimal
+    /// (type + drapeau bébé) construit depuis l'espèce mémorisée.
+    fn item_owner_snapshot(
+        &self,
+        owner: crate::entity::ItemOwner,
+        dimension: &str,
+    ) -> crate::advancements::EntitySnapshotFull {
+        use crate::advancements::{
+            EntityFlagsSnapshot, EntitySnapshot, EntitySnapshotFull,
+        };
+        match owner {
+            crate::entity::ItemOwner::Player => self
+                .advancement_self_full_snapshot()
+                .unwrap_or_else(|| {
+                    EntitySnapshotFull::new(EntitySnapshot {
+                        kind: "player".to_string(),
+                        ..EntitySnapshot::default()
+                    })
+                }),
+            crate::entity::ItemOwner::Mob {
+                uid, kind, baby, ..
+            } => {
+                if let Some(mob) = self.mobs.iter().find(|m| m.uid == uid) {
+                    Self::advancement_mob_snapshot_full(mob, None, dimension)
+                } else {
+                    EntitySnapshotFull::new(EntitySnapshot {
+                        kind: kind.path().to_string(),
+                        flags: Some(EntityFlagsSnapshot {
+                            baby,
+                            ..EntityFlagsSnapshot::default()
+                        }),
+                        ..EntitySnapshot::default()
+                    })
+                }
+            }
+        }
+    }
+
+    /// Déclencheurs de ramassage d'un item jeté par une entité
+    /// (`ServerPlayer.onItemPickup` / `LivingEntity.onItemPickup`) :
+    /// `thrown_item_picked_up_by_player` (entité = expéditeur) et, si
+    /// l'expéditeur est le joueur, `thrown_item_picked_up_by_entity`
+    /// (entité = ramasseur, joueur = lanceur).
+    fn trigger_item_pickup_advancements(
+        &mut self,
+        owner: crate::entity::ItemOwner,
+        stack: crate::inventory::ItemStack,
+        meta: Option<crate::minecraft_data::ItemMeta>,
+    ) {
+        let Some(item) = Self::advancement_item_snapshot(stack, meta.as_ref()) else {
+            return;
+        };
+        let dimension = advancement_current_dimension(self);
+        let thrower = self.item_owner_snapshot(owner, &dimension);
+        let picker = self
+            .advancement_self_full_snapshot()
+            .unwrap_or_else(|| thrower.clone());
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::ThrownItemPickedUpByPlayer {
+                item: item.clone(),
+                thrower: Some(Box::new(thrower.clone())),
+                player: Some(Box::new(picker.clone())),
+            },
+        );
+        if matches!(owner, crate::entity::ItemOwner::Player) {
+            self.apply_advancement_trigger(
+                &crate::advancements::AdvancementTrigger::ThrownItemPickedUpByEntity {
+                    item,
+                    entity: Box::new(picker),
+                    player: Some(Box::new(thrower)),
+                },
+            );
+        }
+    }
+
+    /// `LivingEntity.onItemPickup` pour un mob ramasseur : déclenche
+    /// `thrown_item_picked_up_by_entity` (entité = picker, joueur = lanceur)
+    /// quand la pile ramassée a été jetée par le joueur local.
+    pub(crate) fn advancement_mob_picked_up_thrown_item(
+        &mut self,
+        picker_index: usize,
+        stack: crate::inventory::ItemStack,
+        meta: Option<crate::minecraft_data::ItemMeta>,
+    ) {
+        let Some(item) = Self::advancement_item_snapshot(stack, meta.as_ref()) else {
+            return;
+        };
+        let dimension = advancement_current_dimension(self);
+        let Some(mob) = self.mobs.get(picker_index) else {
+            return;
+        };
+        let picker = Self::advancement_mob_snapshot_full(mob, None, &dimension);
+        let player = self.advancement_self_full_snapshot();
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::ThrownItemPickedUpByEntity {
+                item,
+                entity: Box::new(picker),
+                player: player.map(Box::new),
+            },
+        );
     }
 
     // ── Instantanés étendus et déclencheurs récents ─────────────────────────
@@ -9440,6 +9574,15 @@ impl App {
             let sound_pitch = 0.4 / (crate::entity::rand01(&mut rng) * 0.4 + 0.8);
             self.rng = rng;
             projectile::spawn_projectile(eye);
+            // `EnderEyeItem.use` : `USED_ENDER_EYE.trigger(player, blockpos)`
+            // avec `d² = (dx² + dz²)` (distance horizontale au stronghold).
+            let dx = player.position.x - target.0 as f32;
+            let dz = player.position.z - target.2 as f32;
+            self.apply_advancement_trigger(
+                &crate::advancements::AdvancementTrigger::UsedEnderEye {
+                    distance_sqr: (dx * dx + dz * dz) as f64,
+                },
+            );
             if let Ok(mut world) = self.world.lock() {
                 crate::world::game_event::emit(
                     &mut world,
@@ -23334,6 +23477,48 @@ mod tests {
             after.picked_items.get(&coal).copied().unwrap_or(0) >= 2,
             "compteur par item pur (charbon)"
         );
+    }
+
+    /// `thrown_item_picked_up_by_player` : un item jeté par un Allay
+    /// (`ItemEntity.owner = Mob(Allay)`, `BehaviorUtils.throwItem`) ramassé
+    /// par le joueur débloque `husbandry/allay_deliver_item_to_player`.
+    #[test]
+    fn ramassage_item_lance_par_allay_debloque_allay_deliver() {
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(100.0, 100.0, 100.0)));
+        assert!(!app.advancement_done("husbandry/allay_deliver_item_to_player"));
+        let cookie = crate::minecraft_data::item_id_by_name("cookie").unwrap() as u16;
+        let cookie_block = crate::minecraft_data::id_by_name("cookie").unwrap_or(cookie);
+        let mut rng = 9u32;
+        let mut ent = ItemEntity::spawn_item(cookie, cookie_block, 1, 8, 100, 8, &mut rng);
+        ent.pickup_delay = 0;
+        ent.position = Vector3::new(100.0, 100.0, 100.0);
+        ent.owner = Some(crate::entity::ItemOwner::Mob {
+            uid: 4242,
+            kind: crate::entity::registry::MobKind::Allay,
+            baby: false,
+            java_uuid: None,
+        });
+        app.items.push(ent);
+        app.update_items();
+        assert!(app.items.is_empty(), "item ramassé par le joueur");
+        assert!(
+            app.advancement_done("husbandry/allay_deliver_item_to_player"),
+            "allay_deliver_item_to_player doit être validé (expéditeur Allay)"
+        );
+
+        // Un drop naturel (sans expéditeur) ne valide pas ce critère.
+        let mut other = App::new();
+        other.audio = None;
+        other.player = Some(PlayerPhysics::new(Point3::new(100.0, 100.0, 100.0)));
+        let mut ent = ItemEntity::spawn_item(cookie, cookie_block, 1, 8, 100, 8, &mut rng);
+        ent.pickup_delay = 0;
+        ent.position = Vector3::new(100.0, 100.0, 100.0);
+        other.items.push(ent);
+        other.update_items();
+        assert!(!other.advancement_done("husbandry/allay_deliver_item_to_player"));
     }
 
     /// Déclencheur → `done` recopié dans `worlds.java_advancements` (source de

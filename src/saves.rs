@@ -2722,6 +2722,18 @@ fn default_item_health() -> i32 {
     crate::entity::ITEM_DEFAULT_HEALTH
 }
 
+/// Expéditeur persistant d'une entité item (`ItemEntity.thrower`,
+/// `SavedEntity` natif) : joueur local ou mob (espèce + uid + bébé).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct SavedItemOwner {
+    /// `"player"` ou nom d'espèce (`minecraft:allay`, `minecraft:piglin`…).
+    pub kind: String,
+    #[serde(default)]
+    pub uid: u64,
+    #[serde(default)]
+    pub baby: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct SavedItemEntity {
@@ -2740,6 +2752,9 @@ pub struct SavedItemEntity {
     pub yaw: f32,
     pub java_uuid: Option<[i32; 4]>,
     pub meta: Option<SavedItemMeta>,
+    /// `ItemEntity.thrower` (absent = pas d'expéditeur).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<SavedItemOwner>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -2760,6 +2775,7 @@ impl Default for SavedItemEntity {
             yaw: 0.0,
             java_uuid: None,
             meta: None,
+            owner: None,
             extra: HashMap::new(),
         }
     }
@@ -4698,6 +4714,23 @@ impl SavedItemEntity {
             yaw: item.yaw,
             java_uuid: item.java_uuid,
             meta: item.meta.as_ref().map(SavedItemMeta::from_meta),
+            owner: item.owner.map(|owner| match owner {
+                crate::entity::ItemOwner::Player => SavedItemOwner {
+                    kind: "player".to_string(),
+                    uid: 0,
+                    baby: false,
+                },
+                crate::entity::ItemOwner::Mob {
+                    uid,
+                    kind,
+                    baby,
+                    ..
+                } => SavedItemOwner {
+                    kind: kind.path().to_string(),
+                    uid,
+                    baby,
+                },
+            }),
             extra: HashMap::new(),
         }
     }
@@ -4724,6 +4757,20 @@ impl SavedItemEntity {
         item.yaw = self.yaw;
         item.java_uuid = self.java_uuid;
         item.meta = self.meta.as_ref().map(SavedItemMeta::to_meta);
+        item.owner = self.owner.as_ref().and_then(|owner| {
+            if owner.kind == "player" {
+                Some(crate::entity::ItemOwner::Player)
+            } else {
+                crate::entity::registry::MobKind::from_name(&owner.kind).map(|kind| {
+                    crate::entity::ItemOwner::Mob {
+                        uid: owner.uid,
+                        kind,
+                        baby: owner.baby,
+                        java_uuid: None,
+                    }
+                })
+            }
+        });
         item
     }
 }
@@ -7197,6 +7244,12 @@ mod tests {
         item.meta = Some(meta.clone());
         item.pickup_delay = 5;
         item.health = 3;
+        item.owner = Some(crate::entity::ItemOwner::Mob {
+            uid: 77,
+            kind: crate::entity::registry::MobKind::Allay,
+            baby: false,
+            java_uuid: None,
+        });
 
         let mut boat = Boat::with_chest(BoatKind::Bamboo, cgmath::Vector3::new(1.0, 62.0, 5.0));
         boat.passengers[0] = Some(9);
@@ -7278,6 +7331,16 @@ mod tests {
         assert_eq!(restored_meta.damage, 7);
         assert!(restored_meta.unbreakable);
         assert_eq!(restored_item.health, 3, "santé de pile conservée");
+        assert_eq!(
+            restored_item.owner,
+            Some(crate::entity::ItemOwner::Mob {
+                uid: 77,
+                kind: crate::entity::registry::MobKind::Allay,
+                baby: false,
+                java_uuid: None,
+            }),
+            "expéditeur `ItemEntity.thrower` conservé"
+        );
 
         // Villageois : profession, niveau, XP et POI.
         let restored_villager = back.mobs[0].to_mob(&mut rng).expect("mob relu");
