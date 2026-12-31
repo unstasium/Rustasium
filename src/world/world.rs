@@ -1793,7 +1793,9 @@ impl World {
         if crate::world::block_entity::pending_chest_loot_count() == 0 {
             return;
         }
-        for (pos, table) in crate::world::block_entity::pending_entries_in_chunk(key.0, key.1) {
+        for (pos, pending) in crate::world::block_entity::pending_entries_in_chunk(key.0, key.1) {
+            let table = pending.table;
+            let seed = pending.seed;
             let Some(pos) = self.resolve_pending_loot_pos(pos) else {
                 continue;
             };
@@ -1808,6 +1810,7 @@ impl World {
             if crate::world::block_entity::chest::is_chest_block(block) {
                 let mut c = crate::world::block_entity::ChestState::single();
                 c.loot_table = Some(table);
+                c.loot_table_seed = seed;
                 crate::world::block_entity::store(
                     pos,
                     crate::world::block_entity::BlockEntity::Chest(c),
@@ -1835,6 +1838,7 @@ impl World {
                 let mut d =
                     crate::world::block_entity::DispenserState::new(name == "dropper");
                 d.loot_table = Some(table);
+                d.loot_table_seed = seed;
                 crate::world::block_entity::store(
                     pos,
                     crate::world::block_entity::BlockEntity::Dispenser(d),
@@ -1847,7 +1851,7 @@ impl World {
                     continue;
                 };
                 let mut state = crate::world::block_entity::BrushableState::new();
-                state.set_loot_table(table_name, 0);
+                state.set_loot_table(table_name, seed);
                 crate::world::block_entity::store(
                     pos,
                     crate::world::block_entity::BlockEntity::Brushable(state),

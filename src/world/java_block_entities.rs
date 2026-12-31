@@ -105,6 +105,7 @@ pub enum JavaBeKind {
     Chest {
         items: Vec<JavaItemStack>,
         loot_table: Option<String>,
+        loot_table_seed: i64,
         custom_name: Option<String>,
         lock: Option<String>,
     },
@@ -128,6 +129,7 @@ pub enum JavaBeKind {
     Container {
         items: Vec<JavaItemStack>,
         loot_table: Option<String>,
+        loot_table_seed: i64,
         custom_name: Option<String>,
         lock: Option<String>,
     },
@@ -169,6 +171,7 @@ pub enum JavaBeKind {
     ShulkerBox {
         items: Vec<JavaItemStack>,
         loot_table: Option<String>,
+        loot_table_seed: i64,
         custom_name: Option<String>,
         /// `Lock` (`LockCode.key`), `None` si absent/vide.
         lock: Option<String>,
@@ -244,6 +247,7 @@ pub enum JavaBeKind {
     TrappedChest {
         items: Vec<JavaItemStack>,
         loot_table: Option<String>,
+        loot_table_seed: i64,
         custom_name: Option<String>,
         lock: Option<String>,
     },
@@ -558,12 +562,14 @@ pub fn parse_block_entity(tag: &Tag) -> Option<JavaBlockEntity> {
         "minecraft:chest" | "minecraft:barrel" => JavaBeKind::Chest {
             items: items_of(tag),
             loot_table: loot_table_of(tag),
+            loot_table_seed: tag.get("LootTableSeed").and_then(tag_i64).unwrap_or(0),
             custom_name: custom_name_of(tag),
             lock: lock_of(tag),
         },
         "minecraft:trapped_chest" => JavaBeKind::TrappedChest {
             items: items_of(tag),
             loot_table: loot_table_of(tag),
+            loot_table_seed: tag.get("LootTableSeed").and_then(tag_i64).unwrap_or(0),
             custom_name: custom_name_of(tag),
             lock: lock_of(tag),
         },
@@ -594,6 +600,7 @@ pub fn parse_block_entity(tag: &Tag) -> Option<JavaBlockEntity> {
         "minecraft:shulker_box" => JavaBeKind::ShulkerBox {
             items: items_of(tag),
             loot_table: loot_table_of(tag),
+            loot_table_seed: tag.get("LootTableSeed").and_then(tag_i64).unwrap_or(0),
             custom_name: custom_name_of(tag),
             lock: lock_of(tag),
         },
@@ -693,6 +700,7 @@ pub fn parse_block_entity(tag: &Tag) -> Option<JavaBlockEntity> {
         | "minecraft:dropper" => JavaBeKind::Container {
             items: items_of(tag),
             loot_table: loot_table_of(tag),
+            loot_table_seed: tag.get("LootTableSeed").and_then(tag_i64).unwrap_or(0),
             custom_name: custom_name_of(tag),
             lock: lock_of(tag),
         },
@@ -1178,6 +1186,7 @@ mod tests {
             JavaBeKind::Chest {
                 items: Vec::new(),
                 loot_table: Some("minecraft:chests/simple_dungeon".into()),
+                loot_table_seed: 0,
                 custom_name: None,
                 lock: None,
             }
@@ -1482,9 +1491,11 @@ mod tests {
             JavaBeKind::TrappedChest {
                 items,
                 loot_table,
+                loot_table_seed,
                 custom_name,
                 lock,
             } => {
+                assert_eq!(loot_table_seed, 0);
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].slot, 2);
                 assert_eq!(items[0].count, 4);

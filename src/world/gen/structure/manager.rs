@@ -143,6 +143,17 @@ impl StructureWorld for ChunkStructureWorld<'_> {
     /// dans le chunk (`chest`, `dispenser` pour les pièges du temple de jungle,
     /// ou `suspicious_sand`/`suspicious_gravel`).
     fn set_chest_loot(&mut self, x: i32, y: i32, z: i32, table: &str) {
+        self.set_chest_loot_with_seed(x, y, z, table, 0);
+    }
+
+    fn set_chest_loot_with_seed(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        table: &str,
+        seed: i64,
+    ) {
         if y < self.min_y || y >= self.max_y || !self.in_chunk(x, z) {
             return;
         }
@@ -159,7 +170,7 @@ impl StructureWorld for ChunkStructureWorld<'_> {
         {
             return;
         }
-        crate::world::block_entity::set_pending_chest_loot((x, y, z), table);
+        crate::world::block_entity::set_pending_chest_loot_with_seed((x, y, z), table, seed);
     }
 
     /// `StructureTemplateManager.getOrCreate` : templates NBT du moteur

@@ -133,6 +133,17 @@ impl StructureWorld for LiveJigsawWorld<'_> {
     }
 
     fn set_chest_loot(&mut self, x: i32, y: i32, z: i32, table: &str) {
+        self.set_chest_loot_with_seed(x, y, z, table, 0);
+    }
+
+    fn set_chest_loot_with_seed(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        table: &str,
+        seed: i64,
+    ) {
         let Some(ly) = self.to_local(y) else {
             return;
         };
@@ -148,7 +159,7 @@ impl StructureWorld for LiveJigsawWorld<'_> {
         {
             return;
         }
-        crate::world::block_entity::set_pending_chest_loot((x, ly, z), table);
+        crate::world::block_entity::set_pending_chest_loot_with_seed((x, ly, z), table, seed);
     }
 
     fn template(&self, name: &str) -> Option<Rc<StructureTemplate>> {

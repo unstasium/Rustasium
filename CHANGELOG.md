@@ -1,5 +1,45 @@
 ## [Unreleased]
 
+### Butin : `LootTableSeed` des conteneurs aléatoires (graine Java, templates, persistance, import/export)
+- **États conteneurs** (`chest.rs`, `barrel.rs`, `dispenser.rs`, `shulker_box.rs`) :
+  nouveau champ `loot_table_seed` (`RandomizableContainerBlockEntity.lootTableSeed`).
+  `unpack_loot_*` utilise la graine non nulle via `seed_to_rng` (sans consommer
+  le RNG du monde, comme `LootContext.Builder.withOptionalRandomSeed`), puis
+  remet la graine à 0 ; une graine nulle garde le RNG ambiant et met à jour
+  l'état du RNG appelant. La graine accompagne le tirage dans
+  `fill_slots_drops` (mélange/découpage déterministes). Le coffre simple
+  n'utilise que ses 27 slots accessibles (`slot_count()`), le double 54
+  (`ChestBlock.getContainer`).
+- **`world/block_entity/pending_loot.rs`** : la carte d'attente porte
+  `PendingLoot { table, seed }` ; nouvelles API `set_pending_chest_loot_with_seed`,
+  `take_pending_chest_loot_entry`, `pending_chest_loot_entry` (les anciennes
+  restent compatibles, graine 0). Tous les transferts vers coffre, tonneau,
+  distributeur, boîte de shulker et bloc suspect conservent la graine
+  (`mod.rs`, `explosion.rs`, `dispenser.rs`, `app/containers.rs`,
+  `world/world.rs`).
+- **Templates / structures** (`gen/structure/template.rs`, `piece.rs`,
+  `runtime.rs`, `manager.rs`, `block_entity/structure.rs`) : le
+  `LootTableSeed = random.nextLong()` tiré par `StructureTemplate.placeInWorld`
+  pour tout `RandomizableContainerBlockEntity` avec NBT est désormais écrit
+  dans le compound transmis (`LootTableSeed`) **et** passé au coffre en attente
+  (`StructureWorld::set_chest_loot_with_seed`), au lieu d'être jeté ;
+  `block_entity_from_nbt` / `block_entity_to_nbt` lisent et réécrivent la
+  graine (`write_loot_table`), y compris pour les templates capturés.
+- **Persistance native** (`world/block_entity/mod.rs`) : `loot_table_seed` est
+  écrit dans `block_entities.json` quand une table est en attente et relu par
+  `from_saved` (0 si la table est absente/orpheline) ; les fusions de double
+  coffre et la séparation à la casse propagent la graine.
+- **Import/export Java** (`world/java_block_entities.rs`, `app/java_import.rs`) :
+  `LootTableSeed` est décodé pour coffre/tonneau/coffre piégé/conteneur/boîte de
+  shulker (import dans l'état moteur) et réécrit à l'export par
+  `write_loot_fields` (retiré quand la graine vaut 0), au lieu d'être conservé
+  passivement dans le NBT brut.
+- **Tests** :
+  `loot_table_seed_persiste_transfere_et_rend_le_tirage_deterministe`
+  (persistance JSON, tirage identique à graine égale sans consommation du RNG
+  monde, transfert `pending_loot`) ; test template étendu (graine écrite dans
+  le NBT et transmise au coffre).
+
 ### Butin : répartition `LootTable.fill` fidèle (mélange des cases, découpage des piles)
 - **`minecraft_data/loot.rs`** : `fill_slots_drops` prend désormais le RNG et
   reproduit `LootTable.fill` / `getAvailableSlots` / `shuffleAndSplitItems` :

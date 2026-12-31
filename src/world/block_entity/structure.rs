@@ -1077,9 +1077,7 @@ fn chest_half_to_nbt(
 ) -> AnvilTag {
     let mut tag = block_entity_base("minecraft:chest", pos);
     if offset == 0 {
-        if let Some((key, value)) = loot_table_tag(state.loot_table) {
-            tag.set(key, value);
-        }
+        write_loot_table(&mut tag, state.loot_table, state.loot_table_seed);
     }
     let end = (offset + super::CHEST_SLOTS).min(state.slots.len());
     tag.set(
@@ -1155,6 +1153,28 @@ fn loot_table_tag(index: Option<u16>) -> Option<(&'static str, AnvilTag)> {
         .map(|name| ("LootTable", AnvilTag::String(format!("minecraft:{name}"))))
 }
 
+fn loot_table_seed_of(tag: &AnvilTag) -> i64 {
+    tag.get("LootTableSeed")
+        .and_then(|t| {
+            t.as_i64()
+                .or_else(|| t.as_i32().map(i64::from))
+                .or_else(|| t.as_i16().map(i64::from))
+                .or_else(|| t.as_i8().map(i64::from))
+        })
+        .unwrap_or(0)
+}
+
+/// Écrit `LootTable` et, si non nulle, `LootTableSeed`
+/// (`RandomizableContainerBlockEntity.trySaveLootTable`).
+fn write_loot_table(tag: &mut AnvilTag, index: Option<u16>, seed: i64) {
+    if let Some((key, value)) = loot_table_tag(index) {
+        tag.set(key, value);
+        if seed != 0 {
+            tag.set("LootTableSeed", AnvilTag::Long(seed));
+        }
+    }
+}
+
 /// Base d'un compound `saveWithId` (`id`, `x`, `y`, `z`).
 fn block_entity_base(id: &str, pos: Pos) -> AnvilTag {
     AnvilTag::Compound(vec![
@@ -1181,9 +1201,7 @@ pub fn block_entity_to_nbt(pos: Pos, be: &BlockEntity, block_id: u16) -> Option<
             // plus la moitié est à sa position dans le template (voir
             // [`capture_double_chest_nbt`]).
             let mut tag = block_entity_base("minecraft:chest", pos);
-            if let Some((key, value)) = loot_table_tag(state.loot_table) {
-                tag.set(key, value);
-            }
+            write_loot_table(&mut tag, state.loot_table, state.loot_table_seed);
             if state.double {
                 tag.set(
                     "Items",
@@ -1199,9 +1217,7 @@ pub fn block_entity_to_nbt(pos: Pos, be: &BlockEntity, block_id: u16) -> Option<
         }
         BlockEntity::Barrel(state) => {
             let mut tag = block_entity_base("minecraft:barrel", pos);
-            if let Some((key, value)) = loot_table_tag(state.loot_table) {
-                tag.set(key, value);
-            }
+            write_loot_table(&mut tag, state.loot_table, state.loot_table_seed);
             tag.set("Items", items_to_nbt(pos, &state.slots));
             tag
         }
@@ -1247,9 +1263,7 @@ pub fn block_entity_to_nbt(pos: Pos, be: &BlockEntity, block_id: u16) -> Option<
                 "minecraft:dispenser"
             };
             let mut tag = block_entity_base(id, pos);
-            if let Some((key, value)) = loot_table_tag(state.loot_table) {
-                tag.set(key, value);
-            }
+            write_loot_table(&mut tag, state.loot_table, state.loot_table_seed);
             tag.set("Items", items_to_nbt(pos, &state.slots));
             tag
         }
@@ -1471,8 +1485,8 @@ pub fn block_entity_to_nbt(pos: Pos, be: &BlockEntity, block_id: u16) -> Option<
             let mut tag = block_entity_base("minecraft:shulker_box", pos);
             // `BaseContainerBlockEntity.saveAdditional` : `Lock` d'abord.
             state.lock.add_to_anvil(&mut tag);
-            if let Some((key, value)) = loot_table_tag(state.loot_table) {
-                tag.set(key, value);
+            if state.loot_table.is_some() {
+                write_loot_table(&mut tag, state.loot_table, state.loot_table_seed);
             } else {
                 tag.set("Items", items_to_nbt(pos, &state.slots));
             }
@@ -1824,12 +1838,14 @@ pub fn block_entity_from_nbt(pos: Pos, tag: &AnvilTag, block_id: u16) -> Option<
             let mut state = super::ChestState::single();
             apply_items(pos, &mut state.slots[..super::CHEST_SLOTS], &items);
             state.loot_table = loot_table_of(tag);
+            state.loot_table_seed = loot_table_seed_of(tag);
             BlockEntity::Chest(state)
         }
         "minecraft:barrel" => {
             let mut state = super::BarrelState::single();
             apply_items(pos, &mut state.slots, &items);
             state.loot_table = loot_table_of(tag);
+            state.loot_table_seed = loot_table_seed_of(tag);
             BlockEntity::Barrel(state)
         }
         "minecraft:hopper" => {
@@ -1889,6 +1905,7 @@ pub fn block_entity_from_nbt(pos: Pos, tag: &AnvilTag, block_id: u16) -> Option<
             let mut state = super::DispenserState::new(id == "minecraft:dropper");
             apply_items(pos, &mut state.slots, &items);
             state.loot_table = loot_table_of(tag);
+            state.loot_table_seed = loot_table_seed_of(tag);
             BlockEntity::Dispenser(state)
         }
         "minecraft:mob_spawner" => {
@@ -2018,6 +2035,7 @@ pub fn block_entity_from_nbt(pos: Pos, tag: &AnvilTag, block_id: u16) -> Option<
             let mut state = super::ShulkerBoxState::new();
             apply_items(pos, &mut state.slots, &items);
             state.loot_table = loot_table_of(tag);
+            state.loot_table_seed = loot_table_seed_of(tag);
             state.custom_name = tag.get("CustomName").and_then(|t| t.as_str()).map(|raw| {
                 crate::minecraft_data::component_plain_text(raw)
             });
@@ -2351,6 +2369,21 @@ impl StructureWorld for LiveStructureWorld<'_> {
 
     fn set_chest_loot(&mut self, x: i32, y: i32, z: i32, table: &str) {
         crate::world::block_entity::pending_loot::set_pending_chest_loot((x, y, z), table);
+    }
+
+    fn set_chest_loot_with_seed(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        table: &str,
+        seed: i64,
+    ) {
+        crate::world::block_entity::pending_loot::set_pending_chest_loot_with_seed(
+            (x, y, z),
+            table,
+            seed,
+        );
     }
 
     fn spawn_template_entity(

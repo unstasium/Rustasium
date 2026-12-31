@@ -693,7 +693,10 @@ fn collect_block_entity_drops(
         match super::take(pos) {
             Some(BlockEntity::ShulkerBox(mut state)) => {
                 if state.loot_table.is_none() {
-                    state.loot_table = super::take_pending_chest_loot(pos);
+                    if let Some(entry) = super::take_pending_chest_loot_entry(pos) {
+                        state.loot_table = Some(entry.table);
+                        state.loot_table_seed = entry.seed;
+                    }
                 }
                 state.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
                 let metas = crate::container::block_entity_meta_at(pos)

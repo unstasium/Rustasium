@@ -26,34 +26,60 @@ use crate::world::world::PosMap;
 
 use super::Pos;
 
-fn pending() -> &'static Mutex<PosMap<u16>> {
-    static PENDING: OnceLock<Mutex<PosMap<u16>>> = OnceLock::new();
+/// Entrée de la carte d'attente : table de butin (index stable) + graine
+/// `LootTableSeed` (`0` = tirage au RNG du monde, comme Vanilla quand la
+/// graine vaut 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingLoot {
+    pub table: u16,
+    pub seed: i64,
+}
+
+fn pending() -> &'static Mutex<PosMap<PendingLoot>> {
+    static PENDING: OnceLock<Mutex<PosMap<PendingLoot>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(PosMap::default()))
 }
 
 /// Associe la table `table` (`chests/desert_pyramid`, préfixe `minecraft:`
-/// toléré) au coffre de `pos`. Table inconnue → ignorée (aucune table posée).
+/// toléré) au coffre de `pos` avec une graine nulle (tirage au RNG du monde).
+/// Table inconnue → ignorée (aucune table posée).
 pub fn set_pending_chest_loot(pos: Pos, table: &str) {
+    set_pending_chest_loot_with_seed(pos, table, 0);
+}
+
+/// Variante avec `LootTableSeed` (`RandomizableContainerBlockEntity.
+/// setLootTable(loot, random.nextLong())` ou NBT `LootTableSeed`).
+pub fn set_pending_chest_loot_with_seed(pos: Pos, table: &str, seed: i64) {
     let Some(index) = crate::minecraft_data::loot::index_of(table) else {
         return;
     };
     if let Ok(mut map) = pending().lock() {
-        map.insert(pos, index);
+        map.insert(pos, PendingLoot { table: index, seed });
     }
+}
+
+/// Retire et retourne l'entrée complète (table + graine) d'un coffre.
+pub fn take_pending_chest_loot_entry(pos: Pos) -> Option<PendingLoot> {
+    pending().lock().ok().and_then(|mut map| map.remove(&pos))
+}
+
+/// Consulte l'entrée complète sans la retirer.
+pub fn pending_chest_loot_entry(pos: Pos) -> Option<PendingLoot> {
+    pending().lock().ok().and_then(|map| map.get(&pos).copied())
 }
 
 /// Retire et retourne la table en attente d'un coffre (index stable).
 pub fn take_pending_chest_loot(pos: Pos) -> Option<u16> {
-    pending().lock().ok().and_then(|mut map| map.remove(&pos))
+    take_pending_chest_loot_entry(pos).map(|entry| entry.table)
 }
 
 /// Consulte la table en attente sans la retirer.
 pub fn pending_chest_loot(pos: Pos) -> Option<u16> {
-    pending().lock().ok().and_then(|map| map.get(&pos).copied())
+    pending_chest_loot_entry(pos).map(|entry| entry.table)
 }
 
 /// Tables en attente dont la position appartient au chunk `(cx, cz)`.
-pub fn pending_entries_in_chunk(cx: i32, cz: i32) -> Vec<(Pos, u16)> {
+pub fn pending_entries_in_chunk(cx: i32, cz: i32) -> Vec<(Pos, PendingLoot)> {
     let Ok(map) = pending().lock() else {
         return Vec::new();
     };
@@ -61,7 +87,7 @@ pub fn pending_entries_in_chunk(cx: i32, cz: i32) -> Vec<(Pos, u16)> {
         .filter(|(pos, _)| {
             pos.0.div_euclid(16) == cx && pos.2.div_euclid(16) == cz
         })
-        .map(|(pos, table)| (*pos, *table))
+        .map(|(pos, entry)| (*pos, *entry))
         .collect()
 }
 

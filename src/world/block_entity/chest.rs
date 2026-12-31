@@ -168,6 +168,10 @@ pub struct ChestState {
     /// ouverture puis effacée (`unpackLootTable`). `None` = coffre normal
     /// (posé par le joueur, déjà tiré, ou sans table).
     pub loot_table: Option<u16>,
+    /// `RandomizableContainerBlockEntity.lootTableSeed` : graine du tirage
+    /// (`0` = RNG du monde ; non nulle → RNG dérivé déterministe, comme
+    /// `LootTable.getRandomItems(..., seed)`).
+    pub loot_table_seed: i64,
     /// `ChestBlockEntity.chestLidController` (animation cliente, non
     /// persistée).
     pub lid: ChestLidController,
@@ -188,6 +192,7 @@ impl ChestState {
             slots: [ItemStack::EMPTY; DOUBLE_CHEST_SLOTS],
             double: false,
             loot_table: None,
+            loot_table_seed: 0,
             lid: ChestLidController::default(),
             open_count: 0,
         }
@@ -373,14 +378,34 @@ impl ChestState {
         if !self.is_empty() {
             return false;
         }
+        let seed = self.loot_table_seed;
+        self.loot_table_seed = 0;
         let mut ctx = crate::minecraft_data::loot::LootContext::bare()
             .with_luck(luck)
             .with_meta_functions();
         if let Some(resolver) = resolver {
             ctx = ctx.with_exploration_map(resolver);
         }
-        let drops = crate::minecraft_data::loot::roll_drops_index(index, &ctx, rng);
-        let metas = crate::minecraft_data::loot::fill_slots_drops(&mut self.slots, drops, rng);
+        // `withOptionalRandomSeed(seed)` : une graine non nulle crée un RNG
+        // dédié sans consommer celui du monde ; 0 garde le RNG ambiant.
+        let mut local = if seed != 0 {
+            crate::world::block_entity::brushable::seed_to_rng(seed)
+        } else {
+            *rng
+        };
+        let drops = crate::minecraft_data::loot::roll_drops_index(index, &ctx, &mut local);
+        // Seuls les slots accessibles du coffre (27 simple, 54 double)
+        // reçoivent le butin (`ChestBlock.getContainer`).
+        let accessible = self.slot_count();
+        let mut metas = crate::minecraft_data::loot::fill_slots_drops(
+            &mut self.slots[..accessible],
+            drops,
+            &mut local,
+        );
+        metas.resize(self.slots.len(), None);
+        if seed == 0 {
+            *rng = local;
+        }
         if let Some(pos) = pos {
             crate::container::store_block_entity_meta(pos, metas);
         }

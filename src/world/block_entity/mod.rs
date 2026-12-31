@@ -126,7 +126,9 @@ pub use jukebox::JukeboxState;
 pub use lectern::LecternState;
 pub use pending_loot::{
     clear_pending_chest_loot, pending_chest_loot, pending_chest_loot_count,
-    pending_entries_in_chunk, set_pending_chest_loot, take_pending_chest_loot,
+    pending_chest_loot_entry, pending_entries_in_chunk, set_pending_chest_loot,
+    set_pending_chest_loot_with_seed, take_pending_chest_loot,
+    take_pending_chest_loot_entry, PendingLoot,
 };
 pub use sign::{SignState, MAX_LINE_CHARS, SIGN_LINES};
 pub use shulker_box::{LockCode, ShulkerBoxState, SHULKER_BOX_SLOTS};
@@ -767,6 +769,9 @@ impl BlockEntity {
                 if let Some(index) = c.loot_table {
                     data.insert("loot_table".to_string(), index as i64);
                 }
+                if c.loot_table_seed != 0 {
+                    data.insert("loot_table_seed".to_string(), c.loot_table_seed);
+                }
                 slots_to_saved(&c.slots)
             }
             BlockEntity::Hopper(h) => {
@@ -798,6 +803,9 @@ impl BlockEntity {
                 if let Some(index) = b.loot_table {
                     data.insert("loot_table".to_string(), index as i64);
                 }
+                if b.loot_table_seed != 0 {
+                    data.insert("loot_table_seed".to_string(), b.loot_table_seed);
+                }
                 slots_to_saved(&b.slots)
             }
             BlockEntity::Spawner(s) => {
@@ -811,6 +819,9 @@ impl BlockEntity {
             BlockEntity::Dispenser(d) => {
                 if let Some(index) = d.loot_table {
                     data.insert("loot_table".to_string(), index as i64);
+                }
+                if d.loot_table_seed != 0 {
+                    data.insert("loot_table_seed".to_string(), d.loot_table_seed);
                 }
                 slots_to_saved(&d.slots)
             }
@@ -877,6 +888,9 @@ impl BlockEntity {
             BlockEntity::ShulkerBox(s) => {
                 if let Some(index) = s.loot_table {
                     data.insert("loot_table".to_string(), index as i64);
+                }
+                if s.loot_table_seed != 0 {
+                    data.insert("loot_table_seed".to_string(), s.loot_table_seed);
                 }
                 if let Some(name) = &s.custom_name {
                     extra.insert(
@@ -1060,11 +1074,13 @@ pub fn from_saved(saved: &SavedBlockEntity) -> Option<(Pos, BlockEntity)> {
         .get("loot_table")
         .and_then(|&v| u16::try_from(v).ok())
         .filter(|&i| crate::minecraft_data::loot::table_name(i).is_some());
+    let loot_table_seed = saved.data.get("loot_table_seed").copied().unwrap_or(0);
     let be = match kind {
         BlockEntityKind::Chest => {
             let mut c = ChestState::single();
             c.double = counter("double", 0) != 0;
             c.loot_table = loot_table;
+            c.loot_table_seed = if c.loot_table.is_some() { loot_table_seed } else { 0 };
             apply_saved_slots(&mut c.slots, &saved.slots);
             BlockEntity::Chest(c)
         }
@@ -1108,6 +1124,7 @@ pub fn from_saved(saved: &SavedBlockEntity) -> Option<(Pos, BlockEntity)> {
         BlockEntityKind::Barrel => {
             let mut b = BarrelState::single();
             b.loot_table = loot_table;
+            b.loot_table_seed = if b.loot_table.is_some() { loot_table_seed } else { 0 };
             apply_saved_slots(&mut b.slots, &saved.slots);
             BlockEntity::Barrel(b)
         }
@@ -1120,6 +1137,7 @@ pub fn from_saved(saved: &SavedBlockEntity) -> Option<(Pos, BlockEntity)> {
         BlockEntityKind::Dispenser | BlockEntityKind::Dropper => {
             let mut d = DispenserState::new(kind == BlockEntityKind::Dropper);
             d.loot_table = loot_table;
+            d.loot_table_seed = if d.loot_table.is_some() { loot_table_seed } else { 0 };
             apply_saved_slots(&mut d.slots, &saved.slots);
             BlockEntity::Dispenser(d)
         }
@@ -1173,6 +1191,7 @@ pub fn from_saved(saved: &SavedBlockEntity) -> Option<(Pos, BlockEntity)> {
         BlockEntityKind::ShulkerBox => {
             let mut state = ShulkerBoxState::new();
             state.loot_table = loot_table;
+            state.loot_table_seed = if state.loot_table.is_some() { loot_table_seed } else { 0 };
             state.custom_name = saved
                 .extra
                 .get("custom_name")
@@ -2539,13 +2558,21 @@ fn chest_keys(pos: Pos, partner: Option<Pos>) -> Vec<Pos> {
 /// clé canonique du couple, puis la position ouverte et son éventuelle moitié.
 /// La première table trouvée est **consommée** (comme `setLootTable` : une
 /// seule fois par coffre).
-fn take_pending_loot(pos: Pos, partner: Option<Pos>) -> Option<u16> {
+fn take_pending_loot(pos: Pos, partner: Option<Pos>) -> Option<PendingLoot> {
     for key in chest_keys(pos, partner) {
-        if let Some(index) = pending_loot::take_pending_chest_loot(key) {
-            return Some(index);
+        if let Some(entry) = pending_loot::take_pending_chest_loot_entry(key) {
+            return Some(entry);
         }
     }
     None
+}
+
+/// Recopie une entrée de butin en attente (table + graine) dans un état.
+fn apply_pending_loot(table: &mut Option<u16>, seed: &mut i64, entry: Option<PendingLoot>) {
+    if let Some(entry) = entry {
+        *table = Some(entry.table);
+        *seed = entry.seed;
+    }
 }
 
 /// Empile `stack` dans `slots` (piles identiques d'abord, puis cases vides).
@@ -2616,7 +2643,10 @@ fn combine_chest_states(canonical: Pos, double: bool, states: &[(Pos, ChestState
     };
     out.double = double || out.double;
     if out.loot_table.is_none() {
-        out.loot_table = states.iter().find_map(|(_, c)| c.loot_table);
+        if let Some((_, c)) = states.iter().find(|(_, c)| c.loot_table.is_some()) {
+            out.loot_table = c.loot_table;
+            out.loot_table_seed = c.loot_table_seed;
+        }
     }
     for (i, (key, state)) in states.iter().enumerate() {
         if Some(i) == base {
@@ -2690,13 +2720,15 @@ pub fn take_chest(pos: Pos, partner: Option<Pos>) -> ChestState {
     }
     if found.is_empty() {
         let mut state = ChestState::single();
-        state.loot_table = take_pending_loot(pos, partner);
+        let entry = take_pending_loot(pos, partner);
+        apply_pending_loot(&mut state.loot_table, &mut state.loot_table_seed, entry);
         return state;
     }
     let canonical = chest::canonical_pos(pos, partner);
     let mut state = combine_chest_states(canonical, partner.is_some(), &found);
     if state.loot_table.is_none() {
-        state.loot_table = take_pending_loot(pos, partner);
+        let entry = take_pending_loot(pos, partner);
+        apply_pending_loot(&mut state.loot_table, &mut state.loot_table_seed, entry);
     }
     // Les métadonnées suivent la même fusion ; la clé canonique porte les 54
     // entrées pour la fenêtre ouverte comme pour le rendu.
@@ -2752,7 +2784,8 @@ fn drop_chest_pair(pos: Pos, partner: Pos, rng: &mut u32) -> Option<Vec<(ItemSta
     }
     let mut combined = combine_chest_states(canonical, true, &found);
     if combined.loot_table.is_none() {
-        combined.loot_table = take_pending_loot(pos, Some(partner));
+        let entry = take_pending_loot(pos, Some(partner));
+        apply_pending_loot(&mut combined.loot_table, &mut combined.loot_table_seed, entry);
     }
     let broken_west = pos.0 <= partner.0;
     let (drop_start, keep_start) = if broken_west {
@@ -2774,6 +2807,7 @@ fn drop_chest_pair(pos: Pos, partner: Pos, rng: &mut u32) -> Option<Vec<(ItemSta
     // L'autre moitié survit : coffre simple, contenu décalé à l'index 0.
     let mut remaining = ChestState::single();
     remaining.loot_table = combined.loot_table;
+    remaining.loot_table_seed = combined.loot_table_seed;
     remaining.slots[..CHEST_SLOTS]
         .copy_from_slice(&combined.slots[keep_start..keep_start + CHEST_SLOTS]);
     if !remaining.is_empty() || remaining.loot_table.is_some() {
@@ -2835,7 +2869,8 @@ pub fn drop_at_with_meta(
         clear_item_meta(pos);
         clear_item_meta(partner);
         let mut state = ChestState::single();
-        state.loot_table = take_pending_loot(pos, Some(partner));
+        let entry = take_pending_loot(pos, Some(partner));
+        apply_pending_loot(&mut state.loot_table, &mut state.loot_table_seed, entry);
         state.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
         let mut metas = crate::container::take_block_entity_meta(pos).unwrap_or_default();
         let mut dropped = drain_slots_with_meta(&mut state.slots, &mut metas);
@@ -2849,15 +2884,13 @@ pub fn drop_at_with_meta(
         // table de butin éventuelle les complète via `unpack_loot_..._at`,
         // puis `drain_with_meta` les associe aux piles.
         if let BlockEntity::Chest(c) = &mut be {
-            if c.loot_table.is_none() {
-                c.loot_table = take_pending_loot(pos, None);
-            }
+            let entry = if c.loot_table.is_none() { take_pending_loot(pos, None) } else { None };
+            apply_pending_loot(&mut c.loot_table, &mut c.loot_table_seed, entry);
             c.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
         }
         if let BlockEntity::Barrel(b) = &mut be {
-            if b.loot_table.is_none() {
-                b.loot_table = take_pending_loot(pos, None);
-            }
+            let entry = if b.loot_table.is_none() { take_pending_loot(pos, None) } else { None };
+            apply_pending_loot(&mut b.loot_table, &mut b.loot_table_seed, entry);
             b.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
         }
         if let BlockEntity::Dispenser(d) = &mut be {
@@ -2865,14 +2898,13 @@ pub fn drop_at_with_meta(
             // table déjà portée par l'état ne laisse un doublon réutilisable.
             let pending = take_pending_loot(pos, None);
             if d.loot_table.is_none() {
-                d.loot_table = pending;
+                apply_pending_loot(&mut d.loot_table, &mut d.loot_table_seed, pending);
             }
             d.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
         }
         if let BlockEntity::ShulkerBox(s) = &mut be {
-            if s.loot_table.is_none() {
-                s.loot_table = take_pending_loot(pos, None);
-            }
+            let entry = if s.loot_table.is_none() { take_pending_loot(pos, None) } else { None };
+            apply_pending_loot(&mut s.loot_table, &mut s.loot_table_seed, entry);
             s.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
         }
         // `drain_with_meta` inclut les items cuits en attente d'un feu de camp
@@ -2888,7 +2920,8 @@ pub fn drop_at_with_meta(
     // est identique quel que soit le type du bloc cassé.
     clear_item_meta(pos);
     let mut state = ChestState::single();
-    state.loot_table = take_pending_loot(pos, None);
+    let entry = take_pending_loot(pos, None);
+    apply_pending_loot(&mut state.loot_table, &mut state.loot_table_seed, entry);
     state.unpack_loot_with_luck_at(Some(pos), 0.0, rng);
     let mut metas = crate::container::take_block_entity_meta(pos).unwrap_or_default();
     let mut dropped = drain_slots_with_meta(&mut state.slots, &mut metas);
@@ -3516,7 +3549,8 @@ mod tests {
 
     /// Coffre de structure : la table mise en attente est transférée à la
     /// **première ouverture** (`take_chest`), tirée une seule fois
-    /// (`unpack_loot`, bornes Vanilla de la pyramide : 1-9 piles) puis
+    /// (`unpack_loot`, `LootTable.fill` : piles découpées/mélangées sur 27
+    /// slots au plus) puis
     /// effacée ; rouvrir ne retire rien.
     #[test]
     fn structure_chest_loot_is_lazy_and_unpacked_once() {
@@ -3541,7 +3575,13 @@ mod tests {
         let filled = (0..CHEST_SLOTS)
             .filter(|&i| !state.slots[i].is_empty())
             .count();
-        assert!((1..=9).contains(&filled), "pyramide : 1-9 piles ({filled})");
+        // Vanilla `shuffleAndSplitItems` découpe les piles > 1 tant qu'il
+        // reste des cases libres : un coffre simple ne remplit que 0..27.
+        assert!((1..=CHEST_SLOTS).contains(&filled), "pyramide : piles ({filled})");
+        assert!(
+            state.slots[CHEST_SLOTS..].iter().all(|s| s.is_empty()),
+            "aucun butin hors des 27 slots accessibles"
+        );
         let snapshot = state;
         store_chest(pos, None, state);
 
@@ -3659,6 +3699,49 @@ mod tests {
             BlockEntity::Chest(c) => assert_eq!(c.loot_table, None),
             other => panic!("coffre attendu, obtenu {other:?}"),
         }
+    }
+
+    /// Graine de butin : `LootTableSeed` persiste, se transfère depuis la
+    /// carte d'attente et rend le tirage déterministe sans consommer le RNG
+    /// du monde (Vanilla `withOptionalRandomSeed`).
+    #[test]
+    fn loot_table_seed_persiste_transfere_et_rend_le_tirage_deterministe() {
+        let _guard = test_lock();
+        data();
+        let index = crate::minecraft_data::loot::index_of("chests/desert_pyramid").expect("table");
+        let seed = 0x1234_5678_9ABC_DEF0i64;
+        let mut c = ChestState::single();
+        c.loot_table = Some(index);
+        c.loot_table_seed = seed;
+        let saved = BlockEntity::Chest(c).to_saved((0, 64, 9001));
+        assert_eq!(saved.data.get("loot_table").copied(), Some(index as i64));
+        assert_eq!(saved.data.get("loot_table_seed").copied(), Some(seed));
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: crate::saves::SavedBlockEntity = serde_json::from_str(&json).unwrap();
+        let (_, be) = from_saved(&back).unwrap();
+        assert_eq!(be, BlockEntity::Chest(c));
+
+        // Même graine + RNG ambiant différent ⇒ même contenu ; RNG intact.
+        let unpack = |world_rng_seed: u32| {
+            let mut state = c;
+            let mut rng = world_rng_seed;
+            assert!(state.unpack_loot(&mut rng));
+            (state.slots, state.loot_table, state.loot_table_seed, rng)
+        };
+        let (slots_a, table_a, seed_a, rng_a) = unpack(11);
+        let (slots_b, table_b, seed_b, rng_b) = unpack(99);
+        assert_eq!(slots_a, slots_b, "tirage identique malgré un RNG monde différent");
+        assert_eq!((table_a, seed_a), (None, 0));
+        assert_eq!((rng_a, rng_b), (11, 99), "le RNG du monde n'est pas consommé");
+        assert!(slots_a.iter().any(|s| !s.is_empty()));
+
+        // Transfert depuis `pending_loot` (coffre de structure ou template).
+        let pos = (9002, 64, 9002);
+        set_pending_chest_loot_with_seed(pos, "chests/desert_pyramid", seed);
+        let state = take_chest(pos, None);
+        assert_eq!(state.loot_table, Some(index));
+        assert_eq!(state.loot_table_seed, seed);
+        assert_eq!(pending_chest_loot(pos), None);
     }
 
     // ─────────────── Panneaux, tonneaux, spawners, feux de camp ──────────────

@@ -311,6 +311,10 @@ pub struct DispenserState {
     /// Index **stable** de la table (`minecraft_data::loot`), tirée au premier
     /// déclenchement (`getRandomSlot` → `unpackLootTable`) puis effacée.
     pub loot_table: Option<u16>,
+    /// `RandomizableContainerBlockEntity.lootTableSeed` : graine du tirage
+    /// (`0` = RNG du monde ; non nulle → RNG dérivé déterministe, comme
+    /// `LootTable.getRandomItems(..., seed)`).
+    pub loot_table_seed: i64,
 }
 
 impl Default for DispenserState {
@@ -326,6 +330,7 @@ impl DispenserState {
             slots: [ItemStack::EMPTY; DISPENSER_SLOTS],
             dropper,
             loot_table: None,
+            loot_table_seed: 0,
         }
     }
 
@@ -389,14 +394,26 @@ impl DispenserState {
         if !self.is_empty() {
             return false;
         }
+        let seed = self.loot_table_seed;
+        self.loot_table_seed = 0;
         let mut ctx = crate::minecraft_data::loot::LootContext::bare()
             .with_luck(luck)
             .with_meta_functions();
         if let Some(resolver) = resolver {
             ctx = ctx.with_exploration_map(resolver);
         }
-        let drops = crate::minecraft_data::loot::roll_drops_index(index, &ctx, rng);
-        let metas = crate::minecraft_data::loot::fill_slots_drops(&mut self.slots, drops, rng);
+        // `withOptionalRandomSeed(seed)` : une graine non nulle crée un RNG
+        // dédié sans consommer celui du monde ; 0 garde le RNG ambiant.
+        let mut local = if seed != 0 {
+            crate::world::block_entity::brushable::seed_to_rng(seed)
+        } else {
+            *rng
+        };
+        let drops = crate::minecraft_data::loot::roll_drops_index(index, &ctx, &mut local);
+        let metas = crate::minecraft_data::loot::fill_slots_drops(&mut self.slots, drops, &mut local);
+        if seed == 0 {
+            *rng = local;
+        }
         if let Some(pos) = pos {
             crate::container::store_block_entity_meta(pos, metas);
         }
@@ -1409,7 +1426,10 @@ pub fn dispense_from(world: &mut World, pos: Pos, dirty: &mut Vec<ChunkKey>) -> 
             // Conteneur randomisable de structure : table en attente (même
             // carte que les coffres/tonneaux), tirée ici (`getRandomSlot` →
             // `unpackLootTable`).
-            d.loot_table = super::take_pending_chest_loot(pos);
+            if let Some(entry) = super::take_pending_chest_loot_entry(pos) {
+                d.loot_table = Some(entry.table);
+                d.loot_table_seed = entry.seed;
+            }
             d
         }
     };

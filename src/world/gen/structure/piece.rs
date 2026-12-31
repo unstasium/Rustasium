@@ -646,6 +646,20 @@ pub trait StructureWorld {
     fn set_chest_loot(&mut self, x: i32, y: i32, z: i32, table: &str) {
         let _ = (x, y, z, table);
     }
+    /// Variante avec `LootTableSeed` (`RandomizableContainerBlockEntity.
+    /// setLootTable(loot, random.nextLong())` / `placeInWorld`). Défaut :
+    /// ignore la graine (vues de test).
+    fn set_chest_loot_with_seed(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        table: &str,
+        seed: i64,
+    ) {
+        let _ = seed;
+        self.set_chest_loot(x, y, z, table);
+    }
     /// `StructureTemplateManager.getOrCreate` : template NBT par nom court
     /// (utilisé par le moteur jigsaw pour poser les `PoolElement`s). Défaut :
     /// `None` (vues de test sans gestionnaire de templates).

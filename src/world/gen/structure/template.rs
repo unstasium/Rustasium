@@ -49,10 +49,10 @@
 //! `front_text`/`back_text`, bannières, générateurs `SpawnData`/
 //! `SpawnPotentials`, `Items` des fourneaux/tonneaux/distributeurs, crânes
 //! `SkullOwner`, cloches, lits, juke-box, blocs de structure, bibliothèque
-//! sculptée, pot décoré, …). `LootTableSeed = random.nextLong()` reste
-//! consommé sur le RNG de `placeInWorld` pour tout
-//! `RandomizableContainerBlockEntity` avec NBT ; le tirage du butin reste
-//! paresseux. Les block entities hors registre `BlockEntity` :
+//! sculptée, pot décoré, …). Pour tout `RandomizableContainerBlockEntity`
+//! avec NBT, `LootTableSeed = random.nextLong()` est consommé sur le RNG de
+//! `placeInWorld`, écrit dans le compound transmis (`LootTableSeed`) et passé
+//! au coffre en attente ; le tirage du butin reste paresseux. Les block entities hors registre `BlockEntity` :
 //!   · **alambic** (`brewing_stand`) : capturé par `fillFromWorld`
 //!     (`BrewingStandBlockEntity.saveAdditional` : `Items`/`BrewTime`/`Fuel`)
 //!     et matérialisé dans `container::brewing` (`store_state`), y compris au
@@ -721,33 +721,46 @@ impl StructureTemplate {
             }
             let state = rotate_state(mirror_state(info.state, settings.mirror), settings.rotation);
             world.set_state(info.pos.0, info.pos.1, info.pos.2, state);
-            // `StructureTemplate.placeInWorld` : le `nbt` des blocs est
-            // transmis au block entity créé par `setBlock` puis `load(nbt)`
-            // (après avoir éventuellement posé `LootTableSeed`). La vue de
-            // worldgen met ce NBT en attente, matérialisé à l'insertion du
-            // chunk.
-            if let Some(nbt) = &info.nbt {
+            // `StructureTemplate.placeInWorld` : pour tout
+            // `RandomizableContainerBlockEntity` porteur de NBT, Java tire
+            // `seed = random.nextLong()` et l'écrit dans le compound
+            // (`LootTableSeed`) avant `blockentity.load(nbt)` — même sans
+            // `LootTable` (coffre/tonneau/distributeur/goutteur/hopper/shulker
+            // avec NBT). Le tirage consomme le RNG de `placeInWorld`.
+            let mut nbt_for_entity: Option<Tag> = info.nbt.clone();
+            let mut loot_seed = 0i64;
+            if info.nbt.is_some() && is_randomizable_container_state(state) {
+                let seed = if let Some(rng) = shared_rng.as_deref_mut() {
+                    rng.next_long()
+                } else if let Some(rng) = place_rng.as_deref_mut() {
+                    rng.next_long()
+                } else {
+                    0
+                };
+                loot_seed = seed;
+                if let Some(Tag::Compound(entries)) = nbt_for_entity.as_mut() {
+                    nbt_set(entries, "LootTableSeed", Tag::Long(seed));
+                }
+            }
+            // Le `nbt` (graine comprise) est transmis au block entity créé
+            // par `setBlock` puis `load(nbt)` ; la vue de worldgen le met en
+            // attente, matérialisé à l'insertion du chunk.
+            if let Some(nbt) = &nbt_for_entity {
                 world.set_block_entity(info.pos.0, info.pos.1, info.pos.2, nbt);
             }
             // Coffres du template portant leur table dans leur NBT
             // (`LootTable` du `ChestBlockEntity`, ex. `chests/ruined_portal`) :
-            // `StructureTemplate.placeInWorld` crée le block entity avec sa
-            // table — ici, elle est mise en attente pour le coffre posé.
+            // table + graine mise en attente pour le coffre posé.
             if let Some(table) = info.nbt.as_ref().and_then(|nbt| nbt.string("LootTable")) {
-                world.set_chest_loot(info.pos.0, info.pos.1, info.pos.2, table);
+                world.set_chest_loot_with_seed(
+                    info.pos.0,
+                    info.pos.1,
+                    info.pos.2,
+                    table,
+                    loot_seed,
+                );
             }
-            // `RandomizableContainerBlockEntity` : Java écrit
-            // `nbt.putLong("LootTableSeed", random.nextLong())` (consommation
-            // du `random` de `placeInWorld`, même sans table : coffre/tonneau/
-            // distributeur/goutteur/hopper/shulker avec NBT).
-            if info.nbt.is_some() && is_randomizable_container_state(state) {
-                if let Some(rng) = shared_rng.as_deref_mut() {
-                    rng.next_long();
-                } else if let Some(rng) = place_rng.as_deref_mut() {
-                    rng.next_long();
-                }
-            }
-            placed_infos.push((info.pos, info.nbt.clone()));
+            placed_infos.push((info.pos, nbt_for_entity));
             placed = true;
         }
         // `if (!settings.getKnownShape())` : jigsaw (`SinglePoolElement`) pose
@@ -2744,6 +2757,8 @@ mod tests {
         states: HashMap<(i32, i32, i32), u16>,
         height: i32,
         spawns: Vec<super::super::StructureEntitySpawn>,
+        block_entities: Vec<((i32, i32, i32), Tag)>,
+        chest_loot: Vec<((i32, i32, i32), String, i64)>,
     }
 
     impl TestWorld {
@@ -2752,6 +2767,8 @@ mod tests {
                 states: HashMap::new(),
                 height: 64,
                 spawns: Vec::new(),
+                block_entities: Vec::new(),
+                chest_loot: Vec::new(),
             }
         }
     }
@@ -2777,6 +2794,19 @@ mod tests {
         }
         fn spawn_template_entity(&mut self, spawn: super::super::StructureEntitySpawn) {
             self.spawns.push(spawn);
+        }
+        fn set_block_entity(&mut self, x: i32, y: i32, z: i32, nbt: &Tag) {
+            self.block_entities.push(((x, y, z), nbt.clone()));
+        }
+        fn set_chest_loot_with_seed(
+            &mut self,
+            x: i32,
+            y: i32,
+            z: i32,
+            table: &str,
+            seed: i64,
+        ) {
+            self.chest_loot.push(((x, y, z), table.to_string(), seed));
         }
     }
 
@@ -3545,9 +3575,18 @@ mod tests {
         let mut w = TestWorld::new();
         let mut rng_a = Rng::legacy_seed(99);
         let mut rng_b = Rng::legacy_seed(99);
-        let _ = rng_b.next_long();
+        let expected_seed = rng_b.next_long();
         assert!(chest_template.place_in_world(&mut w, (0, 0, 0), (0, 0, 0), &settings, &mut rng_a));
         assert_eq!(rng_a.next_long(), rng_b.next_long());
+        // La graine tirée est écrite dans le NBT (`LootTableSeed`) et
+        // transmise au coffre en attente.
+        let (_, nbt) = w.block_entities.last().expect("NBT de coffre transmis");
+        assert_eq!(nbt.long("LootTableSeed"), Some(expected_seed));
+        assert!(nbt.string("LootTable").is_some());
+        assert_eq!(
+            w.chest_loot.last().map(|(_, t, s)| (t.as_str(), *s)),
+            Some(("minecraft:chests/ruined_portal", expected_seed))
+        );
     }
 
     /// NBT des block entities de templates (`StructureBlockInfo.nbt`) :

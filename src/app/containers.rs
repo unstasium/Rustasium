@@ -1105,7 +1105,10 @@ impl App {
             None => BarrelState::single(),
         };
         if state.loot_table.is_none() {
-            state.loot_table = block_entity::take_pending_chest_loot(pos);
+            if let Some(entry) = block_entity::take_pending_chest_loot_entry(pos) {
+                state.loot_table = Some(entry.table);
+                state.loot_table_seed = entry.seed;
+            }
         }
         let loot_table = state
             .loot_table
@@ -1220,7 +1223,10 @@ impl App {
             None => ShulkerBoxState::new(),
         };
         if state.loot_table.is_none() {
-            state.loot_table = block_entity::take_pending_chest_loot(pos);
+            if let Some(entry) = block_entity::take_pending_chest_loot_entry(pos) {
+                state.loot_table = Some(entry.table);
+                state.loot_table_seed = entry.seed;
+            }
         }
         let loot_table = state
             .loot_table
@@ -1386,9 +1392,12 @@ impl App {
         // Toujours consommer l'attente de structure : un état déjà porteur
         // d'une table (enregistré par `World::register_pending_containers`) ne
         // doit pas laisser une seconde table réutilisable à la casse.
-        let pending = block_entity::take_pending_chest_loot(pos);
+        let pending = block_entity::take_pending_chest_loot_entry(pos);
         if state.loot_table.is_none() {
-            state.loot_table = pending;
+            if let Some(entry) = pending {
+                state.loot_table = Some(entry.table);
+                state.loot_table_seed = entry.seed;
+            }
         }
         let loot_table = state
             .loot_table
@@ -4738,7 +4747,10 @@ impl App {
             }
         };
         if state.loot_table.is_none() {
-            state.loot_table = block_entity::take_pending_chest_loot(pos);
+            if let Some(entry) = block_entity::take_pending_chest_loot_entry(pos) {
+                state.loot_table = Some(entry.table);
+                state.loot_table_seed = entry.seed;
+            }
         }
         let mut rng = self.rng;
         state.unpack_loot_with_luck_at(Some(pos), 0.0, &mut rng);
@@ -8393,9 +8405,15 @@ mod tests {
         assert_eq!(c.kind, ContainerKind::Chest);
         assert_eq!(c.chest.loot_table, None, "table tirée puis effacée");
         let filled = (0..27).filter(|&i| !c.chest.slots[i].is_empty()).count();
+        // Vanilla `shuffleAndSplitItems` découpe les piles > 1 tant qu'il
+        // reste des slots libres (jusqu'à 27 pour un coffre simple).
         assert!(
-            (1..=9).contains(&filled),
+            (1..=27).contains(&filled),
             "coffre de structure rempli ({filled})"
+        );
+        assert!(
+            c.chest.slots[27..].iter().all(|s| s.is_empty()),
+            "aucun butin hors des 27 slots du coffre simple"
         );
         let contents: Vec<ItemStack> = c.chest.slots[..27].to_vec();
 

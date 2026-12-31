@@ -296,6 +296,19 @@ fn merged_base(id: &str, original: Option<&Tag>, x: i32, world_y: i32, z: i32) -
     tag
 }
 
+/// `RandomizableContainerBlockEntity.trySaveLootTable` : `LootTable` (id
+/// complet) et, si non nulle, `LootTableSeed` (retiré s'il vaut 0).
+fn write_loot_fields(tag: &mut Tag, index: u16, seed: i64) {
+    if let Some(name) = crate::minecraft_data::loot::table_name(index) {
+        tag.set("LootTable", Tag::String(format!("minecraft:{name}")));
+    }
+    if seed != 0 {
+        tag.set("LootTableSeed", Tag::Long(seed));
+    } else {
+        tag.remove("LootTableSeed");
+    }
+}
+
 fn mob_name(kind: MobKind) -> String {
     let name = kind.name();
     if name.starts_with("minecraft:") {
@@ -605,21 +618,21 @@ fn block_entity_nbt_for(
                 "minecraft:chest"
             };
             if let Some(index) = state.loot_table {
-                // Coffre non ouvert : on conserve le NBT original **tel quel**
-                // (LootTable, LootTableSeed, CustomName…). Vanilla
-                // `trySaveLootTable` court-circuite `saveAllItems` : `Items`
-                // n'est pas réécrit tant que la table est en attente.
+                // Coffre non ouvert : `trySaveLootTable` court-circuite
+                // `saveAllItems` (`Items` n'est pas réécrit tant que la table
+                // est en attente). Le NBT original est conservé (CustomName et
+                // champs inconnus), mais `LootTable`/`LootTableSeed` reflètent
+                // l'état moteur.
                 if original_id == Some(chest_id) {
                     let mut tag = original
                         .cloned()
                         .unwrap_or_else(|| Tag::Compound(Vec::new()));
+                    write_loot_fields(&mut tag, index, state.loot_table_seed);
                     write_container_lock(&mut tag, pos, be);
                     return Some(tag);
                 }
                 let mut tag = base(chest_id);
-                if let Some(name) = crate::minecraft_data::loot::table_name(index) {
-                    tag.set("LootTable", Tag::String(format!("minecraft:{name}")));
-                }
+                write_loot_fields(&mut tag, index, state.loot_table_seed);
                 write_container_lock(&mut tag, pos, be);
                 return Some(tag);
             }
@@ -635,13 +648,12 @@ fn block_entity_nbt_for(
                     let mut tag = original
                         .cloned()
                         .unwrap_or_else(|| Tag::Compound(Vec::new()));
+                    write_loot_fields(&mut tag, index, state.loot_table_seed);
                     write_container_lock(&mut tag, pos, be);
                     return Some(tag);
                 }
                 let mut tag = base("minecraft:barrel");
-                if let Some(name) = crate::minecraft_data::loot::table_name(index) {
-                    tag.set("LootTable", Tag::String(format!("minecraft:{name}")));
-                }
+                write_loot_fields(&mut tag, index, state.loot_table_seed);
                 write_container_lock(&mut tag, pos, be);
                 return Some(tag);
             }
@@ -732,24 +744,8 @@ fn block_entity_nbt_for(
             let mut tag = base(id);
             if let Some(index) = state.loot_table {
                 // `DispenserBlockEntity.saveAdditional` : `trySaveLootTable`
-                // court-circuite `saveAllItems` ; `LootTableSeed` brut
-                // n'est conservé que si la table n'a pas changé.
-                let name = crate::minecraft_data::loot::table_name(index)
-                    .map(|name| format!("minecraft:{name}"));
-                if let Some(name) = &name {
-                    let same = original
-                        .and_then(|t| t.get("LootTable"))
-                        .and_then(Tag::as_str)
-                        == Some(name.as_str());
-                    if same {
-                        if let Some(seed) =
-                            original.and_then(|t| t.get("LootTableSeed")).cloned()
-                        {
-                            tag.set("LootTableSeed", seed);
-                        }
-                    }
-                    tag.set("LootTable", Tag::String(name.clone()));
-                }
+                // court-circuite `saveAllItems`.
+                write_loot_fields(&mut tag, index, state.loot_table_seed);
                 write_container_lock(&mut tag, pos, be);
                 Some(tag)
             } else {
@@ -1069,22 +1065,8 @@ fn block_entity_nbt_for(
         BlockEntity::ShulkerBox(state) => {
             let mut tag = base("minecraft:shulker_box");
             if let Some(index) = state.loot_table {
-                if let Some(name) = crate::minecraft_data::loot::table_name(index) {
-                    let full = format!("minecraft:{name}");
-                    // `LootTableSeed` non modélisé : préservé du brut si la
-                    // table n'a pas changé.
-                    let same = original
-                        .and_then(|t| t.get("LootTable"))
-                        .and_then(Tag::as_str)
-                        == Some(full.as_str());
-                    if same {
-                        if let Some(seed) =
-                            original.and_then(|t| t.get("LootTableSeed")).cloned()
-                        {
-                            tag.set("LootTableSeed", seed);
-                        }
-                    }
-                    tag.set("LootTable", Tag::String(full));
+                if crate::minecraft_data::loot::table_name(index).is_some() {
+                    write_loot_fields(&mut tag, index, state.loot_table_seed);
                 } else {
                     tag.set("Items", items_nbt(be.slots(), original, pos));
                 }
@@ -3448,9 +3430,12 @@ impl App {
                 }
             }
             let entity = match (&be.kind, be.id.as_str()) {
-                (JavaBeKind::Chest { items, loot_table, .. }, "minecraft:chest")
+                (
+                    JavaBeKind::Chest { items, loot_table, loot_table_seed, .. },
+                    "minecraft:chest",
+                )
                 | (
-                    JavaBeKind::TrappedChest { items, loot_table, .. },
+                    JavaBeKind::TrappedChest { items, loot_table, loot_table_seed, .. },
                     "minecraft:trapped_chest",
                 ) => {
                     let mut state = ChestState::single();
@@ -3467,9 +3452,14 @@ impl App {
                     state.loot_table = loot_table
                         .as_deref()
                         .and_then(crate::minecraft_data::loot::index_of);
+                    state.loot_table_seed =
+                        if state.loot_table.is_some() { *loot_table_seed } else { 0 };
                     BlockEntity::Chest(state)
                 }
-                (JavaBeKind::Chest { items, loot_table, .. }, "minecraft:barrel") => {
+                (
+                    JavaBeKind::Chest { items, loot_table, loot_table_seed, .. },
+                    "minecraft:barrel",
+                ) => {
                     let mut state = BarrelState::single();
                     if loot_table.is_none() {
                         fill_slots(&mut state.slots, items);
@@ -3481,6 +3471,8 @@ impl App {
                     state.loot_table = loot_table
                         .as_deref()
                         .and_then(crate::minecraft_data::loot::index_of);
+                    state.loot_table_seed =
+                        if state.loot_table.is_some() { *loot_table_seed } else { 0 };
                     BlockEntity::Barrel(state)
                 }
                 (
@@ -3554,7 +3546,10 @@ impl App {
                     );
                     BlockEntity::Furnace(state)
                 }
-                (JavaBeKind::Container { items, loot_table, .. }, "minecraft:dispenser" | "minecraft:dropper") => {
+                (
+                    JavaBeKind::Container { items, loot_table, loot_table_seed, .. },
+                    "minecraft:dispenser" | "minecraft:dropper",
+                ) => {
                     let mut state = DispenserState::new(be.id == "minecraft:dropper");
                     // `DispenserBlockEntity.load` : `LootTable` présent ⇒
                     // inventaire laissé vide jusqu'au tirage (`unpackLootTable`).
@@ -3568,6 +3563,8 @@ impl App {
                     state.loot_table = loot_table
                         .as_deref()
                         .and_then(crate::minecraft_data::loot::index_of);
+                    state.loot_table_seed =
+                        if state.loot_table.is_some() { *loot_table_seed } else { 0 };
                     BlockEntity::Dispenser(state)
                 }
                 (
@@ -3756,6 +3753,7 @@ impl App {
                     JavaBeKind::ShulkerBox {
                         items,
                         loot_table,
+                        loot_table_seed,
                         custom_name,
                         lock,
                     },
@@ -3773,6 +3771,8 @@ impl App {
                     state.loot_table = loot_table
                         .as_deref()
                         .and_then(crate::minecraft_data::loot::index_of);
+                    state.loot_table_seed =
+                        if state.loot_table.is_some() { *loot_table_seed } else { 0 };
                     state.custom_name = custom_name.clone();
                     state.lock = lock
                         .as_deref()
