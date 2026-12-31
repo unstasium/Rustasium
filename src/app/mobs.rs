@@ -2625,12 +2625,10 @@ impl App {
             for p in mob_particles {
                 match p.kind {
                     MobParticleKind::EntityEffect => {
-                        particles.spawn_with_velocity_colored(
-                            ParticleKind::EntityEffect,
-                            p.position,
-                            Vector3::new(0.0, 0.0, 0.0),
-                            p.color,
-                        );
+                        // `SpellcasterIllager.tick` : `ENTITY_EFFECT` avec la
+                        // couleur du sort passée en arguments de vitesse
+                        // (constructeur `SpellParticle`).
+                        particles.spawn_spell_particle(p.position, p.color, false);
                     }
                     MobParticleKind::Poof => {
                         // `ParticleTypes.POOF` = `ExplodeParticle`.
@@ -2641,12 +2639,8 @@ impl App {
                         );
                     }
                     MobParticleKind::Witch => {
-                        particles.spawn_with_velocity_colored(
-                            ParticleKind::EntityEffect,
-                            p.position,
-                            Vector3::new(0.0, 0.0, 0.0),
-                            0x80_00_80,
-                        );
+                        // `ParticleTypes.WITCH` (`spell_7..0`, teinte tirée).
+                        particles.spawn_witch_particle(p.position);
                     }
                     MobParticleKind::Heart => {
                         particles.spawn_with_velocity(

@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Rendu particules : constructeur `SpellParticle` exact (sorts, cloche, nuage) et particules `WITCH`
+- **`render/particles.rs`** :
+  - nouveau `ParticleKind::Witch` (`ParticleTypes.WITCH`,
+    `SpellParticle.WitchProvider`) : sprites `spell_7 → spell_0`, teinte
+    `(f, 0, f)` avec `f = rand × 0.5 + 0.35` tirée par particule ;
+  - `spawn_spell_particle(position, rgb, ambient)` et
+    `spawn_witch_particle` partagent le constructeur exact de
+    `SpellParticle` (`xd = 0.5 − rand`, `zd = 0.5 − rand`, `yd = g × 0.2`,
+    `xd/zd × 0.1` si `r == 0 && b == 0`, durée `8/(r·0.8+0.2)`, taille
+    `0.15..0.30`, gravité `-0.1`, friction `0.96`) précédemment dupliqué
+    dans `spawn_living_entity_effect_particle` ;
+  - les sorts de `SpellcasterIllager` (Evoker/Illusioner), les particules de
+    cloche (`BellBlockEntity.showBellParticles`) et le nuage d'effet
+    (`AreaEffectCloud`, `ENTITY_EFFECT` avec la couleur en arguments de
+    vitesse) utilisent désormais ce constructeur au lieu d'une vitesse nulle.
+- **`app/mobs.rs` / `app/frame.rs` / `app/containers.rs`** : câblage de
+  `spawn_spell_particle` / `spawn_witch_particle` pour ces émetteurs.
+- **Écarts documentés** : `ParticleTypes.EFFECT` / `INSTANT_EFFECT` (potions
+  jetées, `setColor` + `setPower`) restent approchées par `EntityEffect`
+  avec une vitesse explicite ; `WitchProvider` conserve le tirage xorshift
+  `ambient_rng`.
+- **Test** : `spell_particle_sorts_cloche_et_nuage` ; suite
+  `render::particles::tests` (60) verte.
+
 ### Gameplay/rendu : particules d'effets de statut autour des entités et sprites `effect_*`
 - **`entity/effect.rs`** : `living_entity_effect_color` (port de
   `PotionUtils.getColor(Collection<MobEffectInstance>)` utilisé par
@@ -32,10 +56,9 @@
   des effets visibles, mode ambiant et invisibilité).
 - **Écarts documentés** : le masquage des particules quand le joueur vise à
   moins de 3 blocs en première personne (`SpellParticle.isCloseToScopingPlayer`)
-  n'est pas modélisé ; les schémas `effect`/`instant_effect`/`witch`
-  conservent leurs sprites dédiés hors de cette vague (les sorts de mobs
-  passent par `EntityEffect`) ; les tirages utilisent le PRNG xorshift
-  `ambient_rng` au lieu du `RandomSource` client.
+  n'est pas modélisé ; les schémas `effect`/`instant_effect` restent sans
+  type dédié (voir la vague suivante) ; les tirages utilisent le PRNG
+  xorshift `ambient_rng` au lieu du `RandomSource` client.
 - **Tests** : `couleur_des_particules_d_effet_d_entite`,
   `particules_effet_d_entite_et_ambiant_fideles`,
   `particule_effet_entite_tirage_invisible_et_ambiant` ; suites

@@ -3875,11 +3875,12 @@ impl App {
         }
         if let Some(renderer) = &mut self.renderer {
             for (x, y, z, rgb) in particles {
-                renderer.particles_mut().spawn_with_velocity_colored(
-                    ParticleKind::EntityEffect,
+                // `BellBlockEntity.showBellParticles` : `ENTITY_EFFECT` avec
+                // la couleur passée en arguments de vitesse (`SpellParticle`).
+                renderer.particles_mut().spawn_spell_particle(
                     cgmath::Vector3::new(x, y, z),
-                    cgmath::Vector3::new(0.0, 0.0, 0.0),
                     rgb,
+                    false,
                 );
             }
         }

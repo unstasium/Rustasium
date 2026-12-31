@@ -227,6 +227,7 @@ fn particle_has_physics(kind: ParticleKind) -> bool {
             | SculkChargePop
             | EntityEffect // SpellParticle
             | AmbientEntityEffect
+            | Witch
             | CurrentDown // WaterCurrentDownParticle
             | SporeBlossomAir // SuspendedParticle
             | Glow
@@ -253,6 +254,7 @@ fn particle_speeds_up_when_y_blocked(kind: ParticleKind) -> bool {
             | DustColorTransition { .. }
             | EntityEffect
             | AmbientEntityEffect
+            | Witch
             | Glow
             | WaxOn
             | WaxOff
@@ -513,6 +515,9 @@ pub enum ParticleKind {
     /// géométrie que `EntityEffect`, alpha initial `0.15` (les particules
     /// ambiantes de potion/beacon remontent ensuite vers 1 par `tick`).
     AmbientEntityEffect,
+    /// `ParticleTypes.WITCH` (`SpellParticle.WitchProvider`) : teinte
+    /// `(f, 0, f)` avec `f = rand × 0.5 + 0.35`, sprites `spell_7 → spell_0`.
+    Witch,
     /// Indicateur de dégâts : `CritParticle.DamageIndicatorProvider`
     /// (`textures/particle/damage`).
     DamageIndicator,
@@ -1239,6 +1244,16 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             lifetime: (8, 40),
             size: (0.15, 0.3),
             color: [0.5, 0.2, 0.9, 0.15],
+            gravity: -0.1,
+            friction: 0.96,
+            curve: SizeCurve::Grow32,
+        },
+        // `SpellParticle.WitchProvider` : même base SpellParticle, couleur
+        // tirée par particule dans `spawn_witch_particle`.
+        Witch => KindSpec {
+            lifetime: (8, 40),
+            size: (0.15, 0.3),
+            color: [0.5, 0.0, 0.5, 1.0],
             gravity: -0.1,
             friction: 0.96,
             curve: SizeCurve::Grow32,
@@ -2384,6 +2399,82 @@ impl ParticleSystem {
         });
     }
 
+    /// Construit une particule `SpellParticle` (constructeur Java exact) à
+    /// partir de sa couleur : `xd = 0.5 − rand`, `zd = 0.5 − rand`,
+    /// `yd = g × 0.2`, puis `xd/zd ×= 0.1` si `r == 0 && b == 0` ; gravité
+    /// `-0.1`, friction `0.96`, `quadSize ×= 0.75`, durée
+    /// `8 / (rand·0.8 + 0.2)`, sans collision. Tirages sur `ambient_rng`.
+    fn push_spell_particle_at(&mut self, pos: Vector3<f32>, rgb: u32, kind: ParticleKind) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let next_f = |rng: &mut u32| (next_u32_state(rng) >> 8) as f32 / 16_777_216.0;
+        let r = ((rgb >> 16) & 255) as f32 / 255.0;
+        let g = ((rgb >> 8) & 255) as f32 / 255.0;
+        let b = (rgb & 255) as f32 / 255.0;
+        let mut vx = 0.5 - next_f(&mut self.ambient_rng);
+        let mut vz = 0.5 - next_f(&mut self.ambient_rng);
+        let mut vy = g;
+        vy *= 0.2;
+        if r == 0.0 && b == 0.0 {
+            vx *= 0.1;
+            vz *= 0.1;
+        }
+        let lifetime =
+            (8.0 / (next_f(&mut self.ambient_rng) * 0.8 + 0.2)).max(1.0) as i32;
+        let quad_size = 0.1 * (next_f(&mut self.ambient_rng) * 0.5 + 0.5) * 2.0;
+        let size = quad_size * 0.75 * 2.0;
+        let alpha = if kind == ParticleKind::AmbientEntityEffect {
+            0.15
+        } else {
+            1.0
+        };
+        self.particles.push(Particle {
+            kind,
+            position: pos,
+            start: pos,
+            velocity: Vector3::new(vx, vy, vz),
+            age: 0,
+            max_age: lifetime,
+            size,
+            color: [r, g, b, alpha],
+            gravity: -0.1,
+            friction: 0.96,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
+        });
+    }
+
+    /// `SpellParticle` (`ENTITY_EFFECT` / `AMBIENT_ENTITY_EFFECT`) à une
+    /// position et couleur imposées : sorts de lanceur (`SpellcasterIllager`),
+    /// cloche de village (`BellBlockEntity.showBellParticles`), nuage d'effet
+    /// (`AreaEffectCloud`, couleur passée en arguments de vitesse en Java).
+    /// `ambient` choisit `AMBIENT_ENTITY_EFFECT` (alpha initial `0.15`).
+    pub fn spawn_spell_particle(&mut self, position: Vector3<f32>, rgb: u32, ambient: bool) {
+        let kind = if ambient {
+            ParticleKind::AmbientEntityEffect
+        } else {
+            ParticleKind::EntityEffect
+        };
+        self.push_spell_particle_at(position, rgb, kind);
+    }
+
+    /// `ParticleTypes.WITCH` (`SpellParticle.WitchProvider`) : `f = rand ×
+    /// 0.5 + 0.35`, couleur `(f, 0, f)` et sprites `spell_7 → spell_0`.
+    pub fn spawn_witch_particle(&mut self, position: Vector3<f32>) {
+        let f = (next_u32_state(&mut self.ambient_rng) >> 8) as f32 / 16_777_216.0
+            * 0.5
+            + 0.35;
+        let channel = (f * 255.0) as u32;
+        let rgb = (channel << 16) | channel;
+        self.push_spell_particle_at(position, rgb, ParticleKind::Witch);
+    }
+
     /// `LivingEntity.tickEffects` côté client : particule d'effet de statut
     /// (`ENTITY_EFFECT` / `AMBIENT_ENTITY_EFFECT`) au-dessus d'une entité.
     ///
@@ -2395,15 +2486,10 @@ impl ParticleSystem {
     ///   · position `(x + (2d−1)·0.5·largeur, y + d·hauteur, z + (2d−1)·0.5·largeur)`
     ///     (`getRandomX(0.5)`, `getRandomY()`, `getRandomZ(0.5)`).
     ///
-    /// Le constructeur `SpellParticle` utilise la couleur passée comme
-    /// composantes de vitesse : `xd = 0.5 − rand`, `zd = 0.5 − rand`,
-    /// `yd = g × 0.2`, puis `xd/zd ×= 0.1` si `r == 0 && b == 0` ; gravité
-    /// `-0.1`, friction `0.96`, `quadSize ×= 0.75`, durée
-    /// `8 / (rand·0.8 + 0.2)`, sans collision. `AmbientMobProvider` pose alpha
-    /// `0.15` ; `MobProvider` garde alpha 1.
-    ///
-    /// Tous les tirages utilisent `ambient_rng` (flux visuel), sans toucher au
-    /// RNG de jeu. Renvoie vrai si une particule a été émise.
+    /// Le constructeur `SpellParticle` est partagé via
+    /// [`Self::push_spell_particle_at`]. Tous les tirages utilisent
+    /// `ambient_rng` (flux visuel), sans toucher au RNG de jeu. Renvoie vrai
+    /// si une particule a été émise.
     pub fn spawn_living_entity_effect_particle(
         &mut self,
         position: Vector3<f32>,
@@ -2434,45 +2520,12 @@ impl ParticleSystem {
             position.y + height * dy,
             position.z + width * dz * 0.5,
         );
-        let r = ((rgb >> 16) & 255) as f32 / 255.0;
-        let g = ((rgb >> 8) & 255) as f32 / 255.0;
-        let b = (rgb & 255) as f32 / 255.0;
-        let mut vx = 0.5 - next_f(&mut self.ambient_rng);
-        let mut vz = 0.5 - next_f(&mut self.ambient_rng);
-        let mut vy = g;
-        vy *= 0.2;
-        if r == 0.0 && b == 0.0 {
-            vx *= 0.1;
-            vz *= 0.1;
-        }
-        let lifetime =
-            (8.0 / (next_f(&mut self.ambient_rng) * 0.8 + 0.2)).max(1.0) as i32;
-        let quad_size = 0.1 * (next_f(&mut self.ambient_rng) * 0.5 + 0.5) * 2.0;
-        let size = quad_size * 0.75 * 2.0;
         let kind = if ambient {
             ParticleKind::AmbientEntityEffect
         } else {
             ParticleKind::EntityEffect
         };
-        self.particles.push(Particle {
-            kind,
-            position: pos,
-            start: pos,
-            velocity: Vector3::new(vx, vy, vz),
-            age: 0,
-            max_age: lifetime,
-            size,
-            color: [r, g, b, if ambient { 0.15 } else { 1.0 }],
-            gravity: -0.1,
-            friction: 0.96,
-            sprite: 0,
-            roll: 0.0,
-            spin: 0.0,
-            spin_accel: 0.0,
-            particle_random: 0.0,
-            on_ground: false,
-            stopped_by_collision: false,
-        });
+        self.push_spell_particle_at(pos, rgb, kind);
         true
     }
 
@@ -3963,7 +4016,9 @@ impl ParticleSystem {
                 // serveur/rendu hors portée : documenté dans l'en-tête).
                 if matches!(
                     p.kind,
-                    ParticleKind::EntityEffect | ParticleKind::AmbientEntityEffect
+                    ParticleKind::EntityEffect
+                        | ParticleKind::AmbientEntityEffect
+                        | ParticleKind::Witch
                 ) {
                     p.color[3] += (1.0 - p.color[3]) * 0.05;
                 }
@@ -4684,6 +4739,17 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
             "effect_2",
             "effect_1",
             "effect_0",
+        ],
+        // `witch.json` : `spell_7` → `spell_0` (`SpellParticle`).
+        Witch => &[
+            "spell_7",
+            "spell_6",
+            "spell_5",
+            "spell_4",
+            "spell_3",
+            "spell_2",
+            "spell_1",
+            "spell_0",
         ],
         DamageIndicator => &["damage"],
         // `ParticleTypes.EXPLOSION` (`HugeExplosionParticle`) : même atlas que
@@ -8153,5 +8219,51 @@ mod tests {
         // Probabilité 1/15 × 1/5 = 1/75 : ~4 émissions sur 300.
         assert!(emitted > 0, "au moins une émission sur 300 tirages");
         assert!(emitted < 60, "fréquence d'émission trop élevée : {emitted}");
+    }
+    /// `SpellcasterIllager`/cloche/nuage : `spawn_spell_particle` applique le
+    /// constructeur `SpellParticle` (vitesses dérivées de la couleur, `yd ×
+    /// 0.2`, `xd/zd × 0.1` si rouge et bleu nuls) sans tirage d'entité.
+    #[test]
+    fn spell_particle_sorts_cloche_et_nuage() {
+        let mut ps = ParticleSystem::new(11);
+        ps.spawn_spell_particle(
+            cgmath::Vector3::new(1.0, 2.0, 3.0),
+            0x33_66_99,
+            false,
+        );
+        let p = ps.particles.last().unwrap().clone();
+        assert_eq!(p.kind, ParticleKind::EntityEffect);
+        assert_eq!(ps.particles.len(), 1, "toujours émis (pas de tirage)");
+        assert!((p.position.x - 1.0).abs() < 1e-6);
+        assert!((p.color[0] - 0x33 as f32 / 255.0).abs() < 1e-4);
+        assert!((p.velocity.y - (0x66 as f32 / 255.0) * 0.2).abs() < 1e-5);
+        assert!(p.velocity.x.abs() <= 0.5 && p.velocity.z.abs() <= 0.5);
+        // Couleur noire : r == 0 && b == 0 → vitesses horizontales ×0.1.
+        ps.spawn_spell_particle(cgmath::Vector3::new(0.0, 0.0, 0.0), 0, false);
+        let black = ps.particles.last().unwrap();
+        assert!(black.velocity.x.abs() <= 0.05 + 1e-5);
+        assert!(black.velocity.z.abs() <= 0.05 + 1e-5);
+        assert_eq!(black.velocity.y, 0.0);
+        // Variante ambiante : alpha 0.15.
+        ps.spawn_spell_particle(cgmath::Vector3::new(0.0, 0.0, 0.0), 0xAB_CD_EF, true);
+        let a = ps.particles.last().unwrap();
+        assert_eq!(a.kind, ParticleKind::AmbientEntityEffect);
+        assert_eq!(a.color[3], 0.15);
+        // Witch : sprites `spell_7..0`, teinte `(f, 0, f)`, f dans 0.35..0.85.
+        assert_eq!(
+            kind_texture_frames(ParticleKind::Witch),
+            &[
+                "spell_7", "spell_6", "spell_5", "spell_4", "spell_3",
+                "spell_2", "spell_1", "spell_0",
+            ]
+        );
+        ps.spawn_witch_particle(cgmath::Vector3::new(0.0, 0.0, 0.0));
+        let w = ps.particles.last().unwrap();
+        assert_eq!(w.kind, ParticleKind::Witch);
+        assert!((w.color[0] - w.color[2]).abs() < 1e-3);
+        assert_eq!(w.color[1], 0.0);
+        assert!(w.color[0] >= 0.35 - 1e-3 && w.color[0] <= 0.85 + 1e-3);
+        assert_eq!(w.velocity.y, 0.0);
+        assert_eq!(w.color[3], 1.0);
     }
 }

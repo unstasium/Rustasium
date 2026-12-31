@@ -5154,11 +5154,20 @@ impl App {
         };
         let particles = renderer.particles_mut();
         for p in cloud_particles {
-            let kind = match p.particle {
-                CloudParticle::EntityEffect => ParticleKind::EntityEffect,
-                CloudParticle::DragonBreath => ParticleKind::DragonBreath,
-            };
-            particles.spawn_with_velocity_colored(kind, p.position, p.velocity, p.color);
+            match p.particle {
+                // `AreaEffectCloud.tick` (client) : `ENTITY_EFFECT` reçoit sa
+                // couleur en arguments de vitesse (`SpellParticle`).
+                CloudParticle::EntityEffect => {
+                    particles.spawn_spell_particle(p.position, p.color, false);
+                }
+                CloudParticle::DragonBreath => {
+                    particles.spawn_with_velocity(
+                        ParticleKind::DragonBreath,
+                        p.position,
+                        p.velocity,
+                    );
+                }
+            }
         }
         for pos in fireballs {
             particles.spawn_with_velocity(
