@@ -127,14 +127,19 @@
 //     `CRIT` (`hurt`, 15) émises via `ProjectileParticle` (paquets client,
 //     dispersions gaussiennes sur un flux visuel séparé `fx_rng`) ;
 //     `checkInsideBlocks` (portails, feu, etc.) et
-//     `doEnchantDamageEffects` non modélisés ; `destroy()` ne publie pas de
-//     `GameEvent.ENTITY_DAMAGE` ; `canHitEntity` exclut `noPhysics` côté
+//     `doEnchantDamageEffects` non modélisés ; `destroy()` publie
+//     `GameEvent.ENTITY_DAMAGE` via `take_shulker_destroyed` (émis par
+//     `app::mobs::update_projectiles`) et `hurt` est câblé à l'attaque
+//     joueur (`attack_shulker_bullets` → `App::attack_shulker_bullet_with_item`) ;
+//     `canHitEntity` exclut `noPhysics` côté
 //     Vanilla — sans objet pour le joueur/les mobs du moteur qui ne portent
 //     pas ce drapeau (aucun projectile n'est ciblé) ; les sons d'impact sont
 //     joués par l'app via `take_pending_sound` pitch 1.0 ;
 //     `hurt()` est exposé pour un futur câblage attaque joueur→projectile ;
-//   - `shotFromCrossbow` (seul le ramassage CREATIVE_ONLY des tirs latéraux
-//     est modélisé ; le son d'impact `crossbow.hit` n'est pas distingué) et
+//   - `shotFromCrossbow` : flèches d'arbalète marquées (`shot_from_crossbow`,
+//     remis à faux au plantage comme `onHitBlock` l. 404), son d'impact
+//     `item.crossbow.hit` distinct et `killed_by_crossbow` déclenché par
+//     l'app avec la liste cumulée `piercedAndKilledEntities` en percement ;
 //     explosions `Fireworks` portées (NBT `Fireworks` : vol, durée
 //     `10×(1+Flight)`, rayon/dégâts, particules et sons dans `app::mobs`) ;
 //   - **flèches — écarts** :
@@ -157,8 +162,9 @@
 //         joueur et des mobs, décroissance `LivingEntity.tick`) est porté et
 //         rendu par `ArrowLayer`/`StuckInBodyLayer` sur le joueur (comme
 //         Vanilla : seul `PlayerRenderer` ajoute ces couches) ;
-//         `piercedAndKilledEntities` (critère `KILLED_BY_CROSSBOW`) et le son
-//         `CROSSBOW_HIT` ne sont pas portés ;
+//         `piercedAndKilledEntities` (`killed_by_crossbow`) et le son
+//         `item.crossbow.hit` sont portés (`shot_from_crossbow`,
+//         `take_crossbow_kill_events`) ;
 //       · effets instantanés (`instant_damage`/`instant_health`/`saturation`)
 //         appliqués immédiatement à l'impact avec les montants de
 //         `MobEffect.applyEffectTick` (Vanilla ajoute un `MobEffectInstance`
@@ -868,6 +874,17 @@ pub struct Projectile {
     pub fireworks: Option<Fireworks>,
     /// `DATA_SHOT_AT_ANGLE` : tirée par une arbalète (pas d'élan vertical).
     pub shot_at_angle: bool,
+    /// `AbstractArrow.shotFromCrossbow` : flèche tirée par une arbalète
+    /// (`CrossbowItem.getArrow`) — remise à faux au plantage dans un bloc,
+    /// `AbstractArrow.onHitBlock` l. 404 ; sert au critère
+    /// `killed_by_crossbow` et au son d'impact `item.crossbow.hit`.
+    pub shot_from_crossbow: bool,
+    /// `piercedAndKilledEntities` : index des mobs tués par cette flèche
+    /// perceuse (cumulés jusqu'au plantage/rebond, `resetPiercedEntities`).
+    crossbow_killed_mobs: Vec<usize>,
+    /// Événements `KILLED_BY_CROSSBOW` en attente (index de mobs tués,
+    /// instantané cumulé comme `piercedAndKilledEntities`).
+    pending_crossbow_kill_events: Vec<Vec<usize>>,
     /// `isAttachedToEntity` : fusée d'élytre (suit le joueur, pas de rendu).
     pub attached_to_player: bool,
     /// Son de lancement dû ce tick (`life == 0`, `FIREWORK_ROCKET_LAUNCH`).
@@ -931,6 +948,9 @@ pub struct Projectile {
     /// (uid stable de `Mob::uid`) ; `None` = cible joueur (le joueur unique
     /// n'a pas d'uid). Permet au projectile de suivre un mob comme Vanilla.
     pub shulker_target_uid: Option<u64>,
+    /// `ShulkerBullet.destroy()` a émis `GameEvent.ENTITY_DAMAGE` (consommé
+    /// une fois par l'app).
+    shulker_destroyed: bool,
     /// Particules à injecter dans le `ParticleSystem` par l'app.
     pending_particles: Vec<ProjectileParticle>,
     /// Flux visuel séparé pour les dispersions gaussiennes des paquets
@@ -982,6 +1002,9 @@ impl Projectile {
             lifetime: 0,
             fireworks: None,
             shot_at_angle: false,
+            shot_from_crossbow: false,
+            crossbow_killed_mobs: Vec::new(),
+            pending_crossbow_kill_events: Vec::new(),
             attached_to_player: false,
             launch_sound_due: false,
             explosion: None,
@@ -1008,6 +1031,7 @@ impl Projectile {
             flight_steps: 0,
             target_delta: Vector3::new(0.0, 0.0, 0.0),
             shulker_target_uid: None,
+            shulker_destroyed: false,
             pending_particles: Vec::new(),
             fx_rng: if seed == 0 { 0x9E37_79B9 } else { seed ^ 0x85EB_CA6B },
             removed: false,
@@ -1387,6 +1411,7 @@ impl Projectile {
         };
         p.shoot_dir(dir, 3.15, 1.0, rng);
         p.crit = true;
+        p.shot_from_crossbow = true;
         p.inherit_shooter_velocity(shooter_velocity, shooter_on_ground);
         p
     }
@@ -1568,6 +1593,7 @@ impl Projectile {
             rng,
         );
         p.base_damage = ARROW_BASE_DAMAGE;
+        p.shot_from_crossbow = true;
         p
     }
 
@@ -1956,6 +1982,14 @@ impl Projectile {
     /// Son différé du projectile (crocs), consommé par l'app.
     pub fn take_pending_sound(&mut self) -> Option<&'static str> {
         self.pending_sound.take()
+    }
+
+    /// Événements `KILLED_BY_CROSSBOW` accumulés depuis le dernier appel :
+    /// chaque entrée est la liste cumulée des index de mobs tués par la flèche
+    /// (`piercedAndKilledEntities` pour une flèche perceuse, sinon la seule
+    /// victime), comme `CriteriaTriggers.KILLED_BY_CROSSBOW.trigger`.
+    pub fn take_crossbow_kill_events(&mut self) -> Vec<Vec<usize>> {
+        std::mem::take(&mut self.pending_crossbow_kill_events)
     }
 
     /// `Projectile.shootFromRotation` (l. 131-132) : hérite de la vitesse du
@@ -2687,11 +2721,9 @@ impl Projectile {
 
     /// `ShulkerBullet.hurt(DamageSource, float)` : projectile destructible —
     /// son `entity.shulker_bullet.hurt` (1.0, 1.0), 15 particules `CRIT`
-    /// (non modélisées) puis `destroy()`. Renvoie toujours vrai et ignore les
-    /// dégâts (`p_37339_`).
-    ///
-    /// Exposé pour un futur câblage attaque joueur→projectile (le registre
-    /// n'a pas encore de test de collision joueur→projectile).
+    /// (paquet à dispersion 0,2) puis `destroy()`. Renvoie toujours vrai et
+    /// ignore les dégâts (`p_37339_`). Câblé à l'attaque joueur via
+    /// [`attack_shulker_bullets`].
     pub fn hurt(&mut self) -> bool {
         self.pending_sound = Some("entity.shulker_bullet.hurt");
         let pos = self.position;
@@ -2707,14 +2739,21 @@ impl Projectile {
             0.2,
             0.0,
         );
-        self.removed = true;
+        self.shulker_destroy();
         true
     }
 
     /// `ShulkerBullet.destroy()` : `discard()` + `gameEvent(ENTITY_DAMAGE)`
-    /// (événement non modélisé).
+    /// au centre du projectile (`ShulkerBullet.java:288-291`).
     fn shulker_destroy(&mut self) {
         self.removed = true;
+        self.shulker_destroyed = true;
+    }
+
+    /// Le projectile de shulker vient d'être détruit par `destroy()` : vrai
+    /// une fois, pour que l'app émette `GameEvent.ENTITY_DAMAGE`.
+    pub fn take_shulker_destroyed(&mut self) -> bool {
+        std::mem::take(&mut self.shulker_destroyed)
     }
 
     /// `ShulkerBullet.selectNextMoveDirection(Direction.Axis)` (l. 105-180).
@@ -3196,6 +3235,8 @@ impl Projectile {
         self.pierce_level = 0;
         self.pierced_mobs.clear();
         self.pierced_player = false;
+        self.crossbow_killed_mobs.clear();
+        self.shot_from_crossbow = false;
     }
 
     /// `EnchantmentHelper.doPostHurtEffects(victime, tireur)` pour **Épines**
@@ -3386,6 +3427,28 @@ impl Projectile {
                         } else if self.arrow_potion.is_some() {
                             let effects = self.arrow_potion_effects();
                             apply_arrow_effects_to_mob(&mut mobs[i], &effects);
+                        }
+                        // `AbstractArrow.onHitEntity` (l. 357-368) :
+                        // - flèche perceuse : la victime morte entre dans
+                        //   `piercedAndKilledEntities` ;
+                        // - `shotFromCrossbow` du joueur : déclenche
+                        //   `KILLED_BY_CROSSBOW` avec la liste cumulée
+                        //   (`piercedAndKilledEntities`) ou la victime seule
+                        //   sans percement.
+                        if !mobs[i].is_alive() {
+                            if piercing {
+                                self.crossbow_killed_mobs.push(i);
+                            }
+                            if self.shot_from_crossbow
+                                && self.owner == ProjectileOwner::Player
+                            {
+                                let victims = if piercing {
+                                    self.crossbow_killed_mobs.clone()
+                                } else {
+                                    vec![i]
+                                };
+                                self.pending_crossbow_kill_events.push(victims);
+                            }
                         }
                         if !piercing {
                             // `AbstractArrow.onHitEntity` (l. 334-337) :
@@ -4454,6 +4517,74 @@ pub fn clear_projectiles() {
     TRIDENT_RETURNS.with(|slot| slot.borrow_mut().clear());
     CHANNELING_STRIKES.with(|slot| slot.borrow_mut().clear());
     PENDING_THORNS_ON_PLAYER.with(|slot| slot.borrow_mut().clear());
+}
+
+/// Attaque joueur d'un projectile de shulker (`ShulkerBullet.hurt`,
+/// `ShulkerBullet.java:302-310`) : `isPickable()` vrai, tout coup le détruit
+/// (son `entity.shulker_bullet.hurt`, 15 particules `CRIT`, `destroy()`).
+/// Parcourt le registre thread_local et frappe le projectile de shulker le
+/// plus proche dans le rayon ; retourne vrai si un projectile a été touché.
+pub fn attack_shulker_bullets(
+    eye: Point3<f32>,
+    dir: Vector3<f32>,
+    reach: f32,
+) -> bool {
+    fn ray_aabb(
+        eye: Point3<f32>,
+        dir: Vector3<f32>,
+        aabb: &crate::physics::collision::Aabb,
+        max_dist: f32,
+    ) -> Option<f32> {
+        let mut tmin = 0.0f32;
+        let mut tmax = max_dist;
+        for axis in 0..3 {
+            let (o, d) = match axis {
+                0 => (eye.x, dir.x),
+                1 => (eye.y, dir.y),
+                _ => (eye.z, dir.z),
+            };
+            let (lo, hi) = match axis {
+                0 => (aabb.min.x, aabb.max.x),
+                1 => (aabb.min.y, aabb.max.y),
+                _ => (aabb.min.z, aabb.max.z),
+            };
+            if d.abs() < 1e-6 {
+                if o < lo || o > hi {
+                    return None;
+                }
+            } else {
+                let inv = 1.0 / d;
+                let (mut t1, mut t2) = ((lo - o) * inv, (hi - o) * inv);
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                tmin = tmin.max(t1);
+                tmax = tmax.min(t2);
+                if tmin > tmax {
+                    return None;
+                }
+            }
+        }
+        Some(tmin)
+    }
+    PROJECTILES.with(|slot| {
+        let mut list = slot.borrow_mut();
+        let mut best: Option<(usize, f32)> = None;
+        for (i, p) in list.iter().enumerate() {
+            if p.removed || p.kind != ProjectileKind::ShulkerBullet {
+                continue;
+            }
+            if let Some(t) = ray_aabb(eye, dir, &p.aabb(), reach) {
+                if best.map_or(true, |(_, bt)| t < bt) {
+                    best = Some((i, t));
+                }
+            }
+        }
+        let Some((i, _)) = best else {
+            return false;
+        };
+        list[i].hurt()
+    })
 }
 
 /// Ajoute un projectile (tir joueur/mob, `Level.addFreshEntity`).
@@ -5986,6 +6117,108 @@ mod tests {
         assert_eq!(only[0].arrow_count, 1, "flèche sans percement plantée");
     }
 
+    /// `KILLED_BY_CROSSBOW` (`AbstractArrow.onHitEntity` l. 357-368) :
+    /// seule une flèche d'arbalète du joueur publie des événements, avec la
+    /// liste cumulée `piercedAndKilledEntities` en percement ; le plantage
+    /// dans un bloc remet `shotFromCrossbow` à faux (`onHitBlock` l. 404).
+    #[test]
+    fn fleche_d_arbalete_publie_les_victimes_tuees() {
+        let world = flat_world();
+        let mut rng = 131u32;
+        let mut mobs = vec![
+            Mob::new(MobKind::Zombie, Vector3::new(5.5, 300.0, 8.5), &mut rng),
+            Mob::new(MobKind::Zombie, Vector3::new(8.5, 300.0, 8.5), &mut rng),
+        ];
+        for m in &mut mobs {
+            m.health = 1.0;
+        }
+        let mut p = Projectile::crossbow_arrow_from_player(
+            Point3::new(2.5, 301.52, 8.5),
+            Vector3::new(1.0, 0.0, 0.0),
+            false,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        assert!(p.shot_from_crossbow);
+        p.position = Vector3::new(2.5, 300.6, 8.5);
+        p.velocity = Vector3::new(2.0, 0.0, 0.0);
+        p.crit = false;
+        p.base_damage = 10.0;
+        p.pierce_level = 1;
+        let mut events = Vec::new();
+        for _ in 0..10 {
+            let mut no_hit = |_d: f32, _k: Vector3<f32>, _f: bool| true;
+            p.tick(&world, None, &mut mobs, &mut no_hit);
+            events.extend(p.take_crossbow_kill_events());
+            if p.is_removed() {
+                break;
+            }
+        }
+        assert_eq!(events, vec![vec![0usize], vec![0usize, 1usize]]);
+        assert!(mobs[0].is_dead() && mobs[1].is_dead());
+
+        // Flèche d'arc ordinaire : aucun événement d'arbalète.
+        let mut rng = 133u32;
+        let mut only = vec![Mob::new(
+            MobKind::Zombie,
+            Vector3::new(5.5, 300.0, 8.5),
+            &mut rng,
+        )];
+        only[0].health = 1.0;
+        let mut bow = Projectile::arrow_from_player(
+            Point3::new(2.5, 301.52, 8.5),
+            Vector3::new(1.0, 0.0, 0.0),
+            1.0,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        assert!(!bow.shot_from_crossbow);
+        bow.position = Vector3::new(2.5, 300.6, 8.5);
+        bow.velocity = Vector3::new(2.0, 0.0, 0.0);
+        bow.crit = false;
+        bow.base_damage = 10.0;
+        for _ in 0..5 {
+            let mut no_hit = |_d: f32, _k: Vector3<f32>, _f: bool| true;
+            bow.tick(&world, None, &mut only, &mut no_hit);
+            assert!(bow.take_crossbow_kill_events().is_empty());
+            if bow.is_removed() {
+                break;
+            }
+        }
+        assert!(only[0].is_dead(), "la flèche d'arc tue bien la cible");
+
+        // Plantage dans un bloc : `shotFromCrossbow = false` et liste vidée.
+        let mut rng = 135u32;
+        let mut stuck = Projectile::crossbow_arrow_from_player(
+            Point3::new(2.5, 301.52, 8.5),
+            Vector3::new(1.0, 0.0, 0.0),
+            false,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        stuck.position = Vector3::new(2.5, 300.6, 8.5);
+        stuck.velocity = Vector3::new(2.0, -1.0, 0.0);
+        stuck.pierce_level = 1;
+        stuck.crossbow_killed_mobs.push(0);
+        for _ in 0..10 {
+            let mut no_hit = |_d: f32, _k: Vector3<f32>, _f: bool| true;
+            stuck.tick(&world, None, &mut [], &mut no_hit);
+            if stuck.in_ground {
+                break;
+            }
+        }
+        assert!(stuck.in_ground);
+        assert!(!stuck.shot_from_crossbow);
+        assert!(stuck.crossbow_killed_mobs.is_empty());
+        assert!(stuck.take_crossbow_kill_events().is_empty());
+    }
+
     /// Œil de l'Ender : cible à 12 blocs dans la direction du stronghold
     /// (`y + 8`) au-delà de 12 blocs, cible exacte en deçà ; vol sans
     /// collision, orientation lissée, mort à `life > 80` et événement de
@@ -6610,6 +6843,72 @@ mod tests {
         }
         assert!(mobs[2].effects.get("minecraft:glowing").is_none());
         assert_eq!(mobs[2].health, 20.0);
+    }
+
+    /// `ShulkerBullet.hurt` / `destroy` : attaque joueur (rayon), destruction
+    /// avec son + 15 `CRIT` et marqueur `GameEvent.ENTITY_DAMAGE`.
+    #[test]
+    fn projectile_shulker_detruit_par_attaque_et_signal_entity_damage() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        let mut rng = 201u32;
+        let shooter = Mob::new(MobKind::Shulker, Vector3::new(2.5, 300.0, 8.5), &mut rng);
+        let player = PlayerPhysics::new(Point3::new(2.5, 300.0, 10.5));
+        let mut bullet = Projectile::shulker_bullet_from_mob(
+            &world,
+            &shooter,
+            &player,
+            DirectionAxis::X,
+            &mut rng,
+        );
+        bullet.position = Vector3::new(2.5, 300.6, 10.5);
+        assert!(!bullet.take_shulker_destroyed());
+        clear_projectiles();
+        spawn_projectile(bullet);
+        // Rayon dans le vide : rien touché.
+        assert!(!attack_shulker_bullets(
+            Point3::new(-2.0, 300.6, 10.5),
+            Vector3::new(1.0, 0.0, 0.0),
+            3.0
+        ));
+        // Rayon vers le projectile : détruit, son et particules en attente.
+        assert!(attack_shulker_bullets(
+            Point3::new(2.5, 300.6, 10.5),
+            Vector3::new(0.0, 0.0, -1.0),
+            3.0
+        ));
+        with_projectiles(|list| {
+            assert_eq!(list.len(), 1);
+            assert!(list[0].is_removed());
+            assert!(list[0].take_shulker_destroyed());
+            assert!(!list[0].take_shulker_destroyed(), "signal unique");
+            assert_eq!(list[0].take_pending_sound(), Some("entity.shulker_bullet.hurt"));
+            let particles = list[0].take_particles();
+            assert_eq!(particles.len(), 15);
+            assert!(particles
+                .iter()
+                .all(|p| p.kind == ProjectileParticleKind::Crit));
+        });
+        clear_projectiles();
+
+        // Impact bloc : `onHit` → `destroy()` signale aussi ENTITY_DAMAGE.
+        world.set_block_world(4, 300, 8, BLOCK_STONE);
+        let mut rng = 203u32;
+        let mut hit = Projectile::shulker_bullet_from_mob(
+            &world,
+            &shooter,
+            &player,
+            DirectionAxis::X,
+            &mut rng,
+        );
+        hit.position = Vector3::new(3.2, 300.9, 8.5);
+        hit.velocity = Vector3::new(2.0, 0.0, 0.0);
+        hit.shulker_move_direction = None;
+        hit.flight_steps = 1000;
+        let mut no_hit = |_d: f32, _k: Vector3<f32>, _f: bool| true;
+        hit.tick(&world, Some(&player), &mut [], &mut no_hit);
+        assert!(hit.is_removed());
+        assert!(hit.take_shulker_destroyed(), "impact bloc → destroy → ENTITY_DAMAGE");
     }
 
     // ── Boule de neige du golem de neige (`SnowGolem.performRangedAttack`) ──

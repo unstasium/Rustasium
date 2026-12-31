@@ -3524,8 +3524,9 @@ impl App {
         // `ITEM` à la position d'impact).
         let mut egg_hits: Vec<Vector3<f32>> = Vec::new();
         let mut snowball_hits: Vec<Vector3<f32>> = Vec::new();
-        // Impacts de flèches du tick (`entity.arrow.hit`).
-        let mut arrow_hits: Vec<[f32; 3]> = Vec::new();
+        // Impacts de flèches du tick (`item.crossbow.hit` si arbalète,
+        // `entity.arrow.hit` sinon) : (position, tirée par arbalète).
+        let mut arrow_hits: Vec<([f32; 3], bool)> = Vec::new();
         // Impacts des projectiles (`GameEvent.PROJECTILE_LAND`, fréquence 2) :
         // la distinction bloc/entité de `Projectile.onHitBlock/onHitEntity`
         // n'est pas exposée par `TickOutcome::Hit` — écart documenté.
@@ -3569,6 +3570,14 @@ impl App {
         // les Épines du joueur ripostent contre eux après la boucle (le
         // registre des mobs est emprunté par `p.tick`).
         let mut pending_player_thorns_targets: Vec<u64> = Vec::new();
+        // `ShulkerBullet.destroy()` : `GameEvent.ENTITY_DAMAGE` à émettre une
+        // fois le verrou monde relâché.
+        let mut entity_damage_events: Vec<[f64; 3]> = Vec::new();
+        // `KILLED_BY_CROSSBOW` : instantanés des victimes tuées par une flèche
+        // d'arbalète du joueur, résolus après le verrou monde (les fonctions
+        // de récompense d'advancement peuvent relire le monde).
+        let mut crossbow_kill_events: Vec<Vec<crate::advancements::EntitySnapshotFull>> =
+            Vec::new();
 
         let world_arc = self.world.clone();
         let mut world_dimension = String::from("minecraft:overworld");
@@ -3705,6 +3714,40 @@ impl App {
                         applied
                     })
                 };
+                // `KILLED_BY_CROSSBOW` (AbstractArrow.onHitEntity) : les
+                // index désignent la slice `mobs` empruntée par `p.tick` ;
+                // l'instantané est pris tant que le cadavre y figure.
+                let kill_lists = p.take_crossbow_kill_events();
+                if !kill_lists.is_empty() {
+                    let reference = Some((
+                        player.position.x as f64,
+                        player.position.y as f64,
+                        player.position.z as f64,
+                    ));
+                    for indices in kill_lists {
+                        let victims: Vec<_> = indices
+                            .iter()
+                            .filter_map(|&idx| mobs.get(idx))
+                            .map(|mob| {
+                                Self::advancement_mob_snapshot_full(
+                                    mob,
+                                    reference,
+                                    &world_dimension,
+                                )
+                            })
+                            .collect();
+                        if !victims.is_empty() {
+                            crossbow_kill_events.push(victims);
+                        }
+                    }
+                }
+                if p.take_shulker_destroyed() {
+                    entity_damage_events.push([
+                        p.position.x as f64,
+                        p.position.y as f64,
+                        p.position.z as f64,
+                    ]);
+                }
                 projectile_particles.extend(p.take_particles());
                 if let Some(impact) = p.take_potion_impact() {
                     potion_impacts.push(impact);
@@ -3754,7 +3797,10 @@ impl App {
                     }
                 }
                 if outcome == TickOutcome::Hit && p.kind.is_arrow() {
-                    arrow_hits.push([p.position.x, p.position.y, p.position.z]);
+                    arrow_hits.push((
+                        [p.position.x, p.position.y, p.position.z],
+                        p.shot_from_crossbow,
+                    ));
                 }
                 if outcome == TickOutcome::Hit {
                     projected_landings.push([
@@ -3870,6 +3916,9 @@ impl App {
         }
         projectile::put_projectiles(list);
         self.mobs = mobs;
+        for victims in crossbow_kill_events {
+            self.advancement_killed_by_crossbow(victims);
+        }
         // `AbstractArrow`/`ThrownTrident.onHitEntity` → `doPostHurtEffects` :
         //   · flèche/trident de mob sur le joueur → Épines du joueur contre le
         //     tireur (`player_thorns_retaliate`) ;
@@ -4593,15 +4642,44 @@ impl App {
                 }
             }
         }
+        // `ShulkerBullet.destroy()` : `gameEvent(ENTITY_DAMAGE)` à la
+        // position du projectile (vibrations sculk comprises).
+        if !entity_damage_events.is_empty() {
+            if let Ok(mut world) = world_arc.lock() {
+                for pos in entity_damage_events {
+                    crate::world::game_event::emit(
+                        &mut world,
+                        crate::world::game_event::GameEvent::EntityDamage,
+                        pos,
+                        crate::world::game_event::GameEventContext::new(
+                            self.player.map(|p| p.sneaking).unwrap_or(false),
+                            None,
+                        ),
+                    );
+                }
+            }
+        }
         // Bouclier : `hurtCurrentlyUsedShield` + `item.shield.block` par
         // projectile bloqué (les flèches ne désactivent pas le bouclier).
         for (amount, source) in shield_blocks {
             self.try_block_damage(amount, source, false, false);
         }
-        // Impact de flèche spatialisé (Vanilla `entity.arrow.hit`).
+        // Impact de flèche spatialisé : `item.crossbow.hit` pour une flèche
+        // d'arbalète (`CrossbowItem.getArrow` → `setSoundEvent(CROSSBOW_HIT)`),
+        // `entity.arrow.hit` sinon.
         if let Some(a) = &mut self.audio {
-            for pos in arrow_hits {
-                a.play_at(crate::audio::SoundEvent::ArrowHit, pos);
+            for (pos, crossbow) in arrow_hits {
+                if crossbow {
+                    a.play_named(
+                        "item.crossbow.hit",
+                        crate::audio::SoundCategory::Player,
+                        pos,
+                        1.0,
+                        1.0,
+                    );
+                } else {
+                    a.play_at(crate::audio::SoundEvent::ArrowHit, pos);
+                }
             }
         }
         // Poussins d'œufs (`Chicken.setAge(-24000)` → bébé moteur).
@@ -8171,6 +8249,29 @@ impl App {
             .unwrap_or_default();
         self.apply_fight_events(events);
         true
+    }
+
+    /// Attaque joueur sur un projectile de shulker (`ShulkerBullet.hurt`,
+    /// `ShulkerBullet.java:302-310`) : même portée que les autres entités
+    /// (3 blocs, 5 en créatif) ; le premier projectile de shulker touché est
+    /// détruit (son `entity.shulker_bullet.hurt` et 15 `CRIT` au tick suivant).
+    pub fn attack_shulker_bullet_with_item(&mut self) -> bool {
+        let Some(player) = self.player else {
+            return false;
+        };
+        if !self.game_mode.can_interact() {
+            return false;
+        }
+        let reach = if self.game_mode.is_creative_like() {
+            5.0
+        } else {
+            3.0
+        };
+        projectile::attack_shulker_bullets(
+            player.eye_position(),
+            player.camera.forward_vector(),
+            reach,
+        )
     }
 
     /// `Raider.die` : Bad Omen appliqué au joueur qui tue un capitaine de
@@ -16035,6 +16136,134 @@ mod tests {
             app.advancement_done("adventure/hero_of_the_village"),
             "victoire de raid → advancement"
         );
+    }
+
+    /// Flèche d'arbalète du joueur : tuer deux phantoms d'affilée avec
+    /// PierceLevel 1 déclenche `killed_by_crossbow` (two_birds_one_arrow,
+    /// victimes cumulées) ; une flèche d'arc normale ne le déclenche pas.
+    #[test]
+    fn fleche_d_arbalete_du_joueur_tueuse_declenche_killed_by_crossbow() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 211u32;
+        for i in 0..2 {
+            let mut phantom = Mob::new(
+                MobKind::Phantom,
+                Vector3::new(p.x + 2.5 + i as f32 * 1.5, p.y, p.z),
+                &mut rng,
+            );
+            phantom.health = 1.0;
+            app.mobs.push(phantom);
+        }
+        let mut arrow = projectile::Projectile::crossbow_arrow_from_player(
+            Point3::new(p.x + 1.0, p.y + 0.6, p.z),
+            Vector3::new(1.0, 0.0, 0.0),
+            false,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        arrow.position = Vector3::new(p.x + 1.0, p.y + 0.6, p.z);
+        arrow.velocity = Vector3::new(1.5, 0.0, 0.0);
+        arrow.crit = false;
+        arrow.base_damage = 10.0;
+        arrow.pierce_level = 1;
+        projectile::spawn_projectile(arrow);
+        for _ in 0..30 {
+            app.update_projectiles();
+            if projectile::projectile_count() == 0 {
+                break;
+            }
+        }
+        assert!(app.mobs[0].is_dead() && app.mobs[1].is_dead(), "les deux phantoms périssent");
+        assert!(
+            app.advancement_done("adventure/two_birds_one_arrow"),
+            "death par flèche d'arbalète perceuse → killed_by_crossbow"
+        );
+        let entry = app
+            .worlds
+            .java_advancements
+            .iter()
+            .find(|entry| entry.id == "minecraft:adventure/two_birds_one_arrow")
+            .expect("entrée Java two_birds_one_arrow");
+        assert!(entry.done);
+        projectile::clear_projectiles();
+
+        // Flèche d'arc ordinaire : `adventure/whos_the_pillager_now` reste non obtenu.
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut pillager = Mob::new(
+            MobKind::Pillager,
+            Vector3::new(p.x + 2.5, p.y, p.z),
+            &mut rng,
+        );
+        pillager.health = 1.0;
+        app.mobs.push(pillager);
+        let mut bow_arrow = projectile::Projectile::arrow_from_player(
+            Point3::new(p.x + 1.0, p.y + 0.6, p.z),
+            Vector3::new(1.0, 0.0, 0.0),
+            1.0,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        bow_arrow.position = Vector3::new(p.x + 1.0, p.y + 0.6, p.z);
+        bow_arrow.velocity = Vector3::new(1.5, 0.0, 0.0);
+        bow_arrow.crit = false;
+        bow_arrow.base_damage = 10.0;
+        projectile::spawn_projectile(bow_arrow);
+        for _ in 0..30 {
+            app.update_projectiles();
+            if projectile::projectile_count() == 0 {
+                break;
+            }
+        }
+        assert!(app.mobs[0].is_dead());
+        assert!(
+            !app.advancement_done("adventure/whos_the_pillager_now"),
+            "une flèche d'arc ne déclenche pas killed_by_crossbow"
+        );
+        projectile::clear_projectiles();
+    }
+
+    /// Attaque joueur sur un projectile de shulker : rayon 3 blocs, le
+    /// projectile est marqué retiré (`ShulkerBullet.hurt`), puis
+    /// `update_projectiles` le purge du registre.
+    #[test]
+    fn attaque_joueur_detruit_projectile_shulker() {
+        let mut app = flat_app();
+        let p = *app.player.as_ref().unwrap();
+        let mut rng = 241u32;
+        let (mut bullet, dir) = {
+            let world = app.world.lock().unwrap();
+            let shooter = Mob::new(MobKind::Shulker, Vector3::new(p.position.x + 0.5, p.position.y, p.position.z), &mut rng);
+            let b = projectile::Projectile::shulker_bullet_from_mob(
+                &world,
+                &shooter,
+                &p,
+                projectile::DirectionAxis::X,
+                &mut rng,
+            );
+            (b, p.camera.forward_vector())
+        };
+        let eye = p.eye_position();
+        bullet.position = Vector3::new(
+            eye.x + dir.x,
+            eye.y + dir.y,
+            eye.z + dir.z,
+        );
+        bullet.velocity = Vector3::new(0.0, 0.0, 0.0);
+        projectile::clear_projectiles();
+        projectile::spawn_projectile(bullet);
+        assert!(app.attack_shulker_bullet_with_item(), "projectile à 1 bloc touché");
+        projectile::with_projectiles(|list| assert!(list[0].is_removed()));
+        app.update_projectiles();
+        assert_eq!(projectile::projectile_count(), 0, "projectile purgé");
+        // Vide : plus rien à frapper.
+        assert!(!app.attack_shulker_bullet_with_item());
+        projectile::clear_projectiles();
     }
 
     /// Mort d'un mob → `player_killed_entity` (`adventure/kill_a_mob`) et

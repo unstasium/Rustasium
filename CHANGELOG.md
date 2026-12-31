@@ -1,5 +1,47 @@
 ## [Unreleased]
 
+### Gameplay/projectiles : `killed_by_crossbow`, son `item.crossbow.hit` et destruction des projectiles de shulker
+- **`entity/projectile.rs`** :
+  - champ `Projectile::shot_from_crossbow` (`AbstractArrow.shotFromCrossbow`) :
+    marqué par `crossbow_arrow_from_player` et `crossbow_arrow_from_mob_at`
+    (`CrossbowItem.getArrow`), remis à faux au plantage dans un bloc
+    (`AbstractArrow.onHitBlock` l. 404) ;
+  - `piercedAndKilledEntities` (`crossbow_killed_mobs`) : les mobs tués par une
+    flèche perceuse sont cumulés jusqu'au plantage (`resetPiercedEntities`) et
+    publiés par `take_crossbow_kill_events` (liste cumulée `Vec<Vec<usize>>`,
+    victime seule sans percement) quand `shot_from_crossbow` appartient au
+    joueur ;
+  - `ShulkerBullet.destroy()` (impact bloc **et** `hurt`) publie désormais
+    `GameEvent.ENTITY_DAMAGE` via `take_shulker_destroyed` ; `hurt()` passe par
+    `shulker_destroy()` comme Vanilla ;
+  - `attack_shulker_bullets(eye, dir, reach)` : attaque joueur d'un projectile
+    de shulker le plus proche au rayon (rayon/AABB), `hurt()` → mort + son
+    `entity.shulker_bullet.hurt` + 15 particules `CRIT`.
+- **`app/mobs.rs` / `app/gameplay.rs`** :
+  - `update_projectiles` résout les événements `killed_by_crossbow` avec
+    l'instantané complet des victimes (`advancement_mob_snapshot_full`) puis
+    appelle `App::advancement_killed_by_crossbow` après relâchement du verrou
+    monde (pas de deadlock avec les récompenses/fonctions) ;
+  - impact de flèche d'arbalète joué en `item.crossbow.hit` (catégorie joueur)
+    au lieu d'`entity.arrow.hit` ;
+  - `App::attack_shulker_bullet_with_item` branché dans la chaîne d'attaque
+    au clic gauche (`update_mining_input`), portée 3 blocs / 5 en créatif ;
+  - `GameEvent::EntityDamage` émis à la position du projectile de shulker
+    détruit (vibrations sculk), une fois le verrou monde relâché.
+- **Écarts restants documentés** : le pitch d'impact de flèche reste 1.0 fixe
+  (Vanilla `1.2 / (rand × 0.2 + 0.9)`) ; `GameEvent.Context` d'`EntityDamage`
+  ne porte pas encore l'entité source projectile ; `ShulkerBullet.checkInsideBlocks`
+  (portails/feu) reste non modélisé.
+- **Tests** : `fleche_d_arbalete_publie_les_victimes_tuees` (événements
+  cumulés en percement, flèche d'arc sans événement, plantage qui remet
+  `shot_from_crossbow` à faux), `fleche_d_arbalete_du_joueur_tueuse_declenche_killed_by_crossbow`
+  (integration `two_birds_one_arrow` ; flèche d'arc ne déclenche pas
+  `whos_the_pillager_now`), `projectile_shulker_detruit_par_attaque_et_signal_entity_damage`
+  (rayon, son, 15 `CRIT`, signal unique, impact bloc),
+  `attaque_joueur_detruit_projectile_shulker` (chaîne app + purge) ;
+  suites `entity::mob::projectile::tests` (64) et `app::mobs::tests` (140)
+  vertes.
+
 ### Moteur mesher : cache d'apparence par quad, drapeaux de palette précalculés et masque sans `fill`
 - **`world/mesher/mod.rs`** : nouveau cache direct-mappé par appel de maillage
   (`QuadAppearance`, 64 entrées, clé `(état, face)`) : la couche de rendu, les

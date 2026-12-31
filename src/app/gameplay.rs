@@ -13430,6 +13430,7 @@ impl App {
         }
         if attack_just && !self.inventory.open && !self.chat_open && self.game_mode.can_interact() {
             let hit_mob = self.attack_end_crystal_with_item()
+                || self.attack_shulker_bullet_with_item()
                 || self.attack_mob_with_item()
                 || self.attack_armor_stand_with_item()
                 || self.attack_decoration_with_item()
