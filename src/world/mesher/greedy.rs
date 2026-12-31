@@ -1253,25 +1253,31 @@ impl MeshGrid {
                 | (u8::from(excl) << 2)
                 | (u8::from(extras) << 3)
         };
-        let mut pal_flags = [0u8; 256];
-        let mut pal_flags_dyn: Vec<u8> = Vec::new();
-        let flags: &[u8] = if pal_states.len() <= 256 {
-            for (p, (&st, &bl)) in pal_states.iter().zip(pal_blocks.iter()).enumerate() {
-                pal_flags[p] = palette_flag(st, bl);
-            }
-            &pal_flags[..pal_states.len()]
-        } else {
-            pal_flags_dyn.extend(
-                pal_states
-                    .iter()
-                    .zip(pal_blocks.iter())
-                    .map(|(&st, &bl)| palette_flag(st, bl)),
-            );
-            &pal_flags_dyn
-        };
         // `opaque` : bit 0 = occulte (AO), bit 1 = exclu du greedy,
         // bit 2 = nécessite la passe extras (fluid/waterlogged/non cubique).
         let opaque_flags = |fl: u8| ((fl >> 1) & 0b11) | (((fl >> 3) & 1) << 2);
+        let mut pal_flags = [0u8; 256];
+        let mut pal_opaque = [0u8; 256];
+        let mut pal_flags_dyn: Vec<u8> = Vec::new();
+        let mut pal_opaque_dyn: Vec<u8> = Vec::new();
+        let (flags, opaques): (&[u8], &[u8]) = if pal_states.len() <= 256 {
+            for (p, (&st, &bl)) in pal_states.iter().zip(pal_blocks.iter()).enumerate() {
+                let fl = palette_flag(st, bl);
+                pal_flags[p] = fl;
+                pal_opaque[p] = opaque_flags(fl);
+            }
+            (
+                &pal_flags[..pal_states.len()],
+                &pal_opaque[..pal_states.len()],
+            )
+        } else {
+            for (&st, &bl) in pal_states.iter().zip(pal_blocks.iter()) {
+                let fl = palette_flag(st, bl);
+                pal_flags_dyn.push(fl);
+                pal_opaque_dyn.push(opaque_flags(fl));
+            }
+            (&pal_flags_dyn, &pal_opaque_dyn)
+        };
 
         for gy in 0..rows {
             let y = scan_start as i32 - 1 + gy as i32;
@@ -1315,39 +1321,45 @@ impl MeshGrid {
                 if uniform {
                     let st = pal_states[0];
                     let bl = pal_blocks[0];
-                    let fl = flags[0];
-                    let full = fl & 1 != 0;
-                    let op = opaque_flags(fl);
-                    for gx in 1..GRID_DIM_X - 1 {
-                        let i = base + gx - 1;
-                        let lc = if full { FULL_BRIGHT } else { light_slice[i] };
-                        let idx = row + gx;
-                        states[idx] = st;
-                        blocks[idx] = bl;
-                        light[idx] = lc;
-                        opaque[idx] = op;
+                    let full = flags[0] & 1 != 0;
+                    let op = opaques[0];
+                    if full {
+                        for gx in 1..GRID_DIM_X - 1 {
+                            let idx = row + gx;
+                            states[idx] = st;
+                            blocks[idx] = bl;
+                            light[idx] = FULL_BRIGHT;
+                            opaque[idx] = op;
+                        }
+                    } else {
+                        for gx in 1..GRID_DIM_X - 1 {
+                            let i = base + gx - 1;
+                            let idx = row + gx;
+                            states[idx] = st;
+                            blocks[idx] = bl;
+                            light[idx] = light_slice[i];
+                            opaque[idx] = op;
+                        }
                     }
                 } else if let Some(indices16) = indices16 {
                     for gx in 1..GRID_DIM_X - 1 {
                         let i = base + gx - 1;
                         let p = indices16[i] as usize;
-                        let fl = flags[p];
                         let idx = row + gx;
                         states[idx] = pal_states[p];
                         blocks[idx] = pal_blocks[p];
-                        light[idx] = if fl & 1 != 0 { FULL_BRIGHT } else { light_slice[i] };
-                        opaque[idx] = opaque_flags(fl);
+                        light[idx] = if flags[p] & 1 != 0 { FULL_BRIGHT } else { light_slice[i] };
+                        opaque[idx] = opaques[p];
                     }
                 } else {
                     for gx in 1..GRID_DIM_X - 1 {
                         let i = base + gx - 1;
                         let p = indices8[i] as usize;
-                        let fl = flags[p];
                         let idx = row + gx;
                         states[idx] = pal_states[p];
                         blocks[idx] = pal_blocks[p];
-                        light[idx] = if fl & 1 != 0 { FULL_BRIGHT } else { light_slice[i] };
-                        opaque[idx] = opaque_flags(fl);
+                        light[idx] = if flags[p] & 1 != 0 { FULL_BRIGHT } else { light_slice[i] };
+                        opaque[idx] = opaques[p];
                     }
                 }
             }
@@ -1723,14 +1735,20 @@ impl GreedyMesher {
             if scratch.mask.len() < needed {
                 scratch.mask.resize(needed, EMPTY_MASK_CELL);
             }
+            // Invariant : la boucle de fusion de chaque tranche efface
+            // intégralement les cellules non vides qu'elle a posées (chaque
+            // run est marqué `EMPTY_MASK_CELL`), donc le masque ressort
+            // **vide** de `greedy_2d_slice` et le scratch réutilisé est déjà
+            // initialisé à `EMPTY_MASK_CELL` (seules les cellules ajoutées
+            // par un `resize` le sont). Aucun `fill` par face n'est donc
+            // nécessaire : l'ancien `fill` réécrivait jusqu'à 16 × 65 cellules
+            // de 16 octets à chaque face et chaque fenêtre.
             let mask = &mut scratch.mask[..needed];
-            // Le masque est remis à zéro **une seule fois** par appel : la
-            // boucle de fusion de chaque tranche efface intégralement les
-            // cellules non vides qu'elle a posées (chaque run est marqué
-            // `EMPTY_MASK_CELL`), donc le masque ressort vide de
-            // `greedy_2d_slice`. L'ancien `fill` par tranche réécrivait
-            // 16 × la taille du masque par face et par fenêtre.
-            mask.fill(EMPTY_MASK_CELL);
+#[cfg(debug_assertions)]
+            debug_assert!(
+                mask.iter().all(|&c| c == EMPTY_MASK_CELL),
+                "le masque greedy doit ressortir vide de chaque extraction"
+            );
 
             // Pour chaque tranche perpendiculaire à la face normale :
             // North/South : normale selon Z -> tranches Z constantes, plan (X, Y)

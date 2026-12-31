@@ -413,6 +413,7 @@ impl GreedyMesher {
         };
         let mut quads = greedy::take_quads_scratch();
         let grid = greedy::MeshGrid::build(&ctx, scan_start, scan_end);
+        let mut appearance_cache = [QuadAppearance::EMPTY; QUAD_APPEARANCE_SLOTS];
         for &face in &Face::ALL {
             Self::extract_quads(
                 &grid, face, tints, &mut quads, scan_start, scan_end, scan_start, scan_end,
@@ -423,7 +424,7 @@ impl GreedyMesher {
                 if qy >= scan_start && qy < scan_end && section >= sy_first {
                     let rel = section - sy_first;
                     if let Some(b) = bufs.get_mut(rel).and_then(|b| b.as_mut()) {
-                        b.push_greedy_quad(chunk, face, quad);
+                        b.push_greedy_quad(chunk, face, quad, &mut appearance_cache);
                     }
                 }
             }
@@ -624,12 +625,13 @@ impl GreedyMesher {
         // la fin de la boucle : leur capacité est conservée d'un chunk à l'autre.
         let mut quads = greedy::take_quads_scratch();
         let grid = greedy::MeshGrid::build(&ctx, scan_start, scan_end);
+        let mut appearance_cache = [QuadAppearance::EMPTY; QUAD_APPEARANCE_SLOTS];
         for &face in &Face::ALL {
             Self::extract_quads(
                 &grid, face, &tints, &mut quads, scan_start, scan_end, emit_start, emit_end,
             );
             for quad in &quads {
-                buffers.push_greedy_quad(chunk, face, quad);
+                buffers.push_greedy_quad(chunk, face, quad, &mut appearance_cache);
             }
         }
         greedy::return_quads_scratch(quads);
@@ -638,6 +640,45 @@ impl GreedyMesher {
         }
         buffers.finish()
     }
+}
+
+/// Cache direct-mappé par appel de maillage de l'apparence d'un quad
+/// `(état, face)` : couche de rendu, UV d'atlas, couche GPU déjà enregistrée et
+/// test d'alpha. Toutes ces résolutions (registre, variantes tournées, atlas,
+/// `register_atlas_layer` TLS) étaient refaites par quad ; un même état/face
+/// revient des centaines de fois par fenêtre (pierre, terre, herbe…).
+#[derive(Clone, Copy)]
+struct QuadAppearance {
+    state: u16,
+    face: u8,
+    layer: crate::registry::RenderLayer,
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
+    vertex_layer: u16,
+    alpha_test: bool,
+}
+
+impl QuadAppearance {
+    const EMPTY: Self = Self {
+        state: u16::MAX,
+        face: 0,
+        layer: crate::registry::RenderLayer::Solid,
+        uv_min: [0.0; 2],
+        uv_max: [0.0; 2],
+        vertex_layer: 0,
+        alpha_test: false,
+    };
+}
+
+/// Taille du cache d'apparence par appel de maillage (puissance de deux).
+const QUAD_APPEARANCE_SLOTS: usize = 64;
+
+#[inline]
+fn quad_appearance_slot(state: u16, face: Face) -> usize {
+    let h = (state as u32)
+        .wrapping_mul(0x9E37_79B1)
+        ^ ((face as u32 + 1).wrapping_mul(0x85EB_CA6B));
+    (h ^ (h >> 16)) as usize & (QUAD_APPEARANCE_SLOTS - 1)
 }
 
 /// Tampons de sortie d'**une** section (`origin` = coin monde de la section).
@@ -708,26 +749,60 @@ impl MeshBuffers {
         chunk: &Chunk,
         face: Face,
         quad: &greedy::GreedyQuad,
+        appearance_cache: &mut [QuadAppearance; QUAD_APPEARANCE_SLOTS],
     ) {
         let (x, y, z, w, h, state, block_id, tint, ao_corners, light_corners) = *quad;
 
-        // Couche Vanilla (`ItemBlockRenderTypes`) : cutout sans mips,
-        // cutout mipped/opaque avec mips, translucide trié.
-        let layer = render_layer(block_id);
+        let slot = quad_appearance_slot(state, face);
+        let cached = &mut appearance_cache[slot];
+        let (layer, atlas_uv_min, atlas_uv_max, vertex_layer, alpha_test) =
+            if cached.state == state && cached.face == face as u8 {
+                (
+                    cached.layer,
+                    cached.uv_min,
+                    cached.uv_max,
+                    cached.vertex_layer,
+                    cached.alpha_test,
+                )
+            } else {
+                // Couche Vanilla (`ItemBlockRenderTypes`) : cutout sans mips,
+                // cutout mipped/opaque avec mips, translucide trié.
+                let layer = render_layer(block_id);
 
-        // Obtenir les UVs pour ce bloc et cette face (vraies textures depuis l'atlas).
-        // Les blocs dont les variantes sont **tournées** (bûches `axis=x/z`,
-        // fourneaux `facing`…) remappent leurs textures par état ; les
-        // autres gardent strictement les faces du bloc (aucun changement).
-        let face_name = face_to_atlas_name(face);
-        let uvs = if state != default_state(block_id)
-            && models::block_has_rotated_variants(block_id)
-        {
-            state_face_uv(state, face).or_else(|| block_atlas_uv(block_id, face_name))
-        } else {
-            block_atlas_uv(block_id, face_name)
-        }
-        .unwrap_or_else(|| UvRect::new(0, 0, 16, 16, 4096, 4096));
+                // Obtenir les UVs pour ce bloc et cette face (vraies textures
+                // depuis l'atlas). Les blocs dont les variantes sont
+                // **tournées** (bûches `axis=x/z`, fourneaux `facing`…)
+                // remappent leurs textures par état ; les autres gardent
+                // strictement les faces du bloc (aucun changement).
+                let face_name = face_to_atlas_name(face);
+                let uvs = if state != default_state(block_id)
+                    && models::block_has_rotated_variants(block_id)
+                {
+                    state_face_uv(state, face).or_else(|| block_atlas_uv(block_id, face_name))
+                } else {
+                    block_atlas_uv(block_id, face_name)
+                }
+                .unwrap_or_else(|| UvRect::new(0, 0, 16, 16, 4096, 4096));
+                let atlas_uv_min = [uvs.u_min, uvs.v_min];
+                let atlas_uv_max = [uvs.u_max, uvs.v_max];
+                let alpha_test = !matches!(
+                    layer,
+                    crate::registry::RenderLayer::Solid
+                        | crate::registry::RenderLayer::Translucent
+                );
+                let vertex_layer =
+                    greedy::register_atlas_layer(block_id, atlas_uv_min, atlas_uv_max);
+                *cached = QuadAppearance {
+                    state,
+                    face: face as u8,
+                    layer,
+                    uv_min: atlas_uv_min,
+                    uv_max: atlas_uv_max,
+                    vertex_layer,
+                    alpha_test,
+                };
+                (layer, atlas_uv_min, atlas_uv_max, vertex_layer, alpha_test)
+            };
 
         // Calculer les 4 coins du quad selon la face avec offset monde du chunk
         let (v0, v1, v2, v3) = GreedyMesher::quad_corners(chunk, face, x, y, z, w, h);
@@ -740,10 +815,6 @@ impl MeshBuffers {
             [0.0, 0.0], // v3 - coin haut-gauche
         ];
 
-        // Données pour l'atlas et le tiling dans le shader
-        let atlas_uv_min = [uvs.u_min, uvs.v_min];
-        let atlas_uv_max = [uvs.u_max, uvs.v_max];
-
         // Choix de la diagonale de triangulation pour éviter l'anisotropie de l'AO
         let (tri_a, tri_b, tri_c, tri_d) =
             if ao_corners[0] + ao_corners[2] > ao_corners[1] + ao_corners[3] {
@@ -755,16 +826,6 @@ impl MeshBuffers {
             };
 
         let corners = [v0, v1, v2, v3];
-        // `RenderType` Java : le test d'alpha n'existe que pour
-        // `cutout`/`cutout_mipped`. `solid` (feuilles en Fast) écrit
-        // tous les texels, sans seuil.
-        let alpha_test = !matches!(
-            layer,
-            crate::registry::RenderLayer::Solid | crate::registry::RenderLayer::Translucent
-        );
-        // Couche d'atlas résolue une seule fois pour les 4 sommets du quad.
-        let vertex_layer =
-            greedy::register_atlas_layer(block_id, atlas_uv_min, atlas_uv_max);
         let tint_bits = greedy::pack_tint_rgb(tint);
         let add_quad = |vertices: &mut Vec<GreedyVertex>, indices: &mut Vec<u32>, base: u32| {
             for (k, corner) in corners.iter().enumerate() {

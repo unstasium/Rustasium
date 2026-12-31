@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+### Moteur mesher : cache d'apparence par quad, drapeaux de palette précalculés et masque sans `fill`
+- **`world/mesher/mod.rs`** : nouveau cache direct-mappé par appel de maillage
+  (`QuadAppearance`, 64 entrées, clé `(état, face)`) : la couche de rendu, les
+  UV d'atlas (variantes tournées comprises), la couche GPU
+  (`register_atlas_layer`) et le test d'alpha sont résolus une fois par
+  couple état/face au lieu de l'être à chaque quad (pierre/terre/herbe… se
+  répètent des centaines de fois par fenêtre). `push_greedy_quad` prend le
+  cache ; les deux chemins (`mesh_range_with_tints`, `mesh_window_sections`)
+  l'instancient.
+- **`world/mesher/greedy.rs` (`MeshGrid::build_impl`)** : les drapeaux
+  `opaque` par entrée de palette sont précalculés (`pal_opaque`) une fois par
+  fenêtre au lieu d'être recalculés par voxel des boucles intérieures ; la
+  boucle uniforme est scindée selon l'émission (constante hissée hors boucle).
+  Le `mask.fill(EMPTY_MASK_CELL)` par face est supprimé : `greedy_2d_slice`
+  efface intégralement les runs consommés (invariant vérifié par
+  `debug_assert!` en debug et par les tests de non-régression fenêtre vs
+  sections).
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, `#[ignore]`,
+  16 colonnes, 84 717 quads) : **29,00 ms → 26,84–27,25 ms** (1,81 → 1,68–1,70
+  ms/colonne, gain ≈ ×1,07).
+- **Tests** : suite `world::mesher::tests::` (13 verts, dont
+  `mesh_window_with_borders_identique_aux_sections_isolees`,
+  `mesh_column_sections_identique_aux_sections_isolees`,
+  `determinisme_du_maillage_par_section`,
+  `extras_fluides_et_modeles_en_un_seul_balayage`,
+  `routeur_de_couche_des_feuilles_fancy_vs_fast`),
+  `world::mesher::greedy::tests` inchangée ; `cargo check --bin minecraft_rs
+  --profile test`.
+
 ### Gameplay/advancements : ramasseurs de mobs → `thrown_item_picked_up_by_entity`
 - **`app/mobs.rs`** : `Allay.pickUpItem` (`allay_pickup_items`), `Panda.pickUpItem`
   (`panda_pickup_items`), `Fox.pickUpItem` (`fox_pickup_items`, pile d'un
