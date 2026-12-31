@@ -1213,6 +1213,12 @@ fn wrap_degrees(degrees: f32) -> f32 {
     f
 }
 
+/// `WitherBoss.rotlerp` (`Mth.wrapDegrees` puis borne `±max_delta`).
+fn rot_lerp(from: f32, to: f32, max_delta: f32) -> f32 {
+    let delta = wrap_degrees(to - from).clamp(-max_delta, max_delta);
+    from + delta
+}
+
 /// `Vec3.normalize()` : vecteur nul si la norme est `< 1.0E-4`.
 fn normalize_or_zero(v: Vector3<f32>) -> Vector3<f32> {
     let len = v.magnitude();
@@ -4209,6 +4215,17 @@ pub struct Wither {
     destroy_blocks_ticks: i32,
     dead: bool,
     death_event_emitted: bool,
+    /// `WitherBoss.yRotHeads` / `xRotHeads` : lacet/tangage **absolus** des
+    /// deux têtes latérales (convention Java : lacet 0 = +Z ; le lacet du
+    /// corps Java vaut `self.yaw + 180°`).
+    y_rot_heads: [f32; 2],
+    x_rot_heads: [f32; 2],
+    /// `WitherBoss.yRotOHeads` / `xRotOHeads` (tick précédent).
+    y_rot_o_heads: [f32; 2],
+    x_rot_o_heads: [f32; 2],
+    /// `Mob.yHeadRot` / `getXRot` de la tête centrale (convention Java).
+    center_head_yaw: f32,
+    center_head_pitch: f32,
 }
 
 impl Wither {
@@ -4233,6 +4250,12 @@ impl Wither {
             destroy_blocks_ticks: 0,
             dead: false,
             death_event_emitted: false,
+            y_rot_heads: [180.0, 180.0],
+            x_rot_heads: [0.0, 0.0],
+            y_rot_o_heads: [180.0, 180.0],
+            x_rot_o_heads: [0.0, 0.0],
+            center_head_yaw: 180.0,
+            center_head_pitch: 0.0,
         }
     }
 
@@ -4295,9 +4318,41 @@ impl Wither {
         self.velocity
     }
 
-    /// Lacet en degrés.
+    /// Lacet en degrés (convention Vanilla décalée : 0 = −Z, 90 = +X).
     pub fn yaw(&self) -> f32 {
         self.yaw
+    }
+
+    /// Lacet **relatif au corps** des deux têtes latérales
+    /// (`getHeadYRot(i) - yBodyRot`, degrés, dans `[-180, 180)`), pour
+    /// `WitherBossModel.setupAnim` (`prepareMobModel`).
+    pub fn head_yaws(&self) -> [f32; 2] {
+        let body = self.java_body_yaw();
+        [
+            wrap_degrees(self.y_rot_heads[0] - body),
+            wrap_degrees(self.y_rot_heads[1] - body),
+        ]
+    }
+
+    /// Tangage absolu des deux têtes latérales (`getHeadXRot(i)`, degrés).
+    pub fn head_pitches(&self) -> [f32; 2] {
+        self.x_rot_heads
+    }
+
+    /// Lacet absolu de la tête centrale (`Mob.yHeadRot`, convention Java).
+    pub fn center_head_yaw(&self) -> f32 {
+        self.center_head_yaw
+    }
+
+    /// Tangage de la tête centrale (`Mob.getXRot`, convention Java).
+    pub fn center_head_pitch(&self) -> f32 {
+        self.center_head_pitch
+    }
+
+    /// `Entity.yBodyRot` en convention Java : le lacet moteur vaut 0 = −Z et
+    /// le lacet Java 0 = +Z, soit +180°.
+    fn java_body_yaw(&self) -> f32 {
+        self.yaw + 180.0
     }
 
     /// Cible mémorisée.
@@ -4365,14 +4420,19 @@ impl Wither {
 
     /// Position d'une tête : 0 = tête centrale, 1/2 = têtes latérales.
     pub fn head_position(&self, index: usize) -> Vector3<f32> {
-        let r = {
-            let rad = self.yaw.to_radians();
-            Vector3::new(rad.cos(), 0.0, rad.sin())
-        };
+        let body = self.java_body_yaw();
         match index % 3 {
             0 => self.position + Vector3::new(0.0, 3.0, 0.0),
-            1 => self.position + r * 1.3 + Vector3::new(0.0, 2.2, 0.0),
-            _ => self.position - r * 1.3 + Vector3::new(0.0, 2.2, 0.0),
+            1 => {
+                let rad = (body).to_radians();
+                self.position
+                    + Vector3::new(rad.cos() * 1.3, 2.2, rad.sin() * 1.3)
+            }
+            _ => {
+                let rad = (body + 180.0).to_radians();
+                self.position
+                    + Vector3::new(rad.cos() * 1.3, 2.2, rad.sin() * 1.3)
+            }
         }
     }
 
@@ -4442,6 +4502,7 @@ impl Wither {
 
         if self.invulnerable_ticks > 0 {
             self.tick_invulnerable(&mut events);
+            self.tick_head_rotations(ctx);
             return events;
         }
 
@@ -4482,7 +4543,59 @@ impl Wither {
                 phase: BossPhase::Wither(self.phase),
             });
         }
+        self.tick_head_rotations(ctx);
         events
+    }
+
+    /// `WitherBoss.aiStep` : âge des têtes, puis têtes latérales vers la cible
+    /// (ou le corps), tête centrale via le contrôle du regard
+    /// (`RangedAttackGoal.getLookControl().setLookAt(target, 30, 30)` quand la
+    /// cible est à portée d'attaque, retour au corps sinon).
+    ///
+    /// Écart documenté : les cibles alternatives indépendantes des têtes
+    /// latérales (`getAlternativeTarget(1/2)` / `idleHeadUpdates`) ne sont pas
+    /// modélisées ; les deux têtes latérales suivent la cible principale
+    /// lorsqu'elle existe.
+    fn tick_head_rotations(&mut self, ctx: &BossContext) {
+        self.y_rot_o_heads = self.y_rot_heads;
+        self.x_rot_o_heads = self.x_rot_heads;
+        let body = self.java_body_yaw();
+        for j in 0..2 {
+            if let Some(target) = ctx.target {
+                let index = j + 1;
+                let hx = self.head_position(index);
+                let dx = target.position.x - hx.x;
+                let dy = target.position.y - hx.y;
+                let dz = target.position.z - hx.z;
+                let horiz = (dx * dx + dz * dz).sqrt();
+                let yaw = dz.atan2(dx).to_degrees() - 90.0;
+                let pitch = -(dy.atan2(horiz).to_degrees());
+                self.y_rot_heads[j] = rot_lerp(self.y_rot_heads[j], yaw, 10.0);
+                self.x_rot_heads[j] = rot_lerp(self.x_rot_heads[j], pitch, 40.0);
+            } else {
+                self.y_rot_heads[j] = rot_lerp(self.y_rot_heads[j], body, 10.0);
+            }
+        }
+        // Tête centrale : `LookControl` (rotation max 30°/tick en regardant la
+        // cible à portée d'attaque, retour au corps à 10°/tick, tangage remis
+        // à zéro sans cible).
+        let in_attack_range = ctx
+            .target
+            .is_some_and(|target| distance(target.position, self.position) <= WITHER_TARGET_RANGE);
+        if in_attack_range {
+            let target = ctx.target.unwrap();
+            let dx = target.position.x - self.position.x;
+            let dy = target.eye_position.y - self.eye_position().y;
+            let dz = target.position.z - self.position.z;
+            let horiz = (dx * dx + dz * dz).sqrt();
+            let yaw = dz.atan2(dx).to_degrees() - 90.0;
+            let pitch = -(dy.atan2(horiz).to_degrees());
+            self.center_head_yaw = rot_lerp(self.center_head_yaw, yaw, 30.0);
+            self.center_head_pitch = rot_lerp(self.center_head_pitch, pitch, 30.0);
+        } else {
+            self.center_head_yaw = rot_lerp(self.center_head_yaw, body, 10.0);
+            self.center_head_pitch = 0.0;
+        }
     }
 
     fn tick_invulnerable(&mut self, events: &mut Vec<BossEvent>) {
@@ -4738,6 +4851,14 @@ impl Boss {
         match self {
             Boss::Dragon(dragon) => dragon.velocity(),
             Boss::Wither(wither) => wither.velocity(),
+        }
+    }
+
+    /// Lacet courant (degrés, convention `entity::boss` : 0 = −Z, 90 = +X).
+    pub fn yaw(&self) -> f32 {
+        match self {
+            Boss::Dragon(dragon) => dragon.yaw(),
+            Boss::Wither(wither) => wither.yaw(),
         }
     }
 
@@ -7653,6 +7774,43 @@ mod tests {
             assert_eq!(p.velocity, Vector3::new(0.0, 0.0, 0.0));
             assert_eq!(p.color, 0);
         }
+    }
+
+    #[test]
+    fn wither_heads_track_target_and_return_to_body() {
+        let mut wither = wither();
+        let target = BossTarget::new(v(10.0, 100.0, 0.0));
+        let ctx = BossContext::with_target(target);
+        // Invulnérable : position et lacet du corps restent fixes, seules les
+        // rotations de tête évoluent (comme `WitherBoss.aiStep`).
+        let before = wither.head_yaws();
+        assert_eq!(before, [0.0, 0.0], "têtes alignées sur le corps au repos");
+        wither.tick(&ctx);
+        let after = wither.head_yaws();
+        assert!(after[0] > 0.0 && after[0] <= 10.0 + 1e-3, "lacet tête 1 = {}", after[0]);
+        assert!(after[1] > 0.0 && after[1] <= 10.0 + 1e-3, "lacet tête 2 = {}", after[1]);
+        assert!(
+            wither.head_pitches()[0] > 0.0,
+            "tangage vers la cible sous la tête : {:?}",
+            wither.head_pitches()
+        );
+        assert!(
+            (wither.center_head_yaw() - 210.0).abs() < 1e-3,
+            "tête centrale : 30°/tick vers -90° (270°) depuis 180° : {}",
+            wither.center_head_yaw()
+        );
+
+        // Sans cible : les têtes latérales reviennent au corps à 10°/tick et
+        // la tête centrale remet son tangage à zéro.
+        let idle = BossContext::default();
+        for _ in 0..40 {
+            wither.tick(&idle);
+        }
+        let rest = wither.head_yaws();
+        assert!(rest[0].abs() < 1e-3 && rest[1].abs() < 1e-3, "retour au corps : {rest:?}");
+        assert_eq!(wither.center_head_pitch(), 0.0);
+        let rel_center = wrap_degrees(wither.center_head_yaw() - wither.java_body_yaw());
+        assert!(rel_center.abs() < 1e-3, "tête centrale revenue au corps : {rel_center}");
     }
 
     #[test]

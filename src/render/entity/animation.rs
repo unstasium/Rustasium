@@ -72,6 +72,12 @@ pub struct EntityAnimationState {
     /// Creeper chargé par la foudre (`Creeper.isPowered`) : couche
     /// `CreeperPowerLayer` (`creeper_armor.png`, EnergySwirl).
     pub creeper_powered: bool,
+    /// `WitherBoss.isPowered()` (`health <= maxHealth / 2`) : couche
+    /// `WitherArmorLayer` (`wither_armor.png`, EnergySwirl).
+    pub wither_powered: bool,
+    /// `WitherBoss.getInvulnerableTicks()` : clignotement
+    /// `wither_invulnerable.png` et croissance à l'apparition.
+    pub wither_invulnerable_ticks: i32,
     /// Ouverture du shulker (`getClientPeekAmount`, 0..1).
     pub shulker_peek: f32,
     /// Nage (`isVisuallySwimming`/`isInWater`).
@@ -374,6 +380,8 @@ impl Default for EntityAnimationState {
             using_item: false,
             creeper_swell: 0.0,
             creeper_powered: false,
+            wither_powered: false,
+            wither_invulnerable_ticks: 0,
             shulker_peek: 0.0,
             swimming: false,
             elytra_flying: false,
@@ -646,6 +654,8 @@ impl EntityAnimationState {
             && self.witch_nose_tick_factor == 0.0
             && self.wither_head_yaw == [0.0; 2]
             && self.wither_head_pitch == [0.0; 2]
+            && !self.wither_powered
+            && self.wither_invulnerable_ticks == 0
             && self.swim_amount <= 0.0
             && self.right_arm_pose == HumanoidArmPose::Empty
             && self.left_arm_pose == HumanoidArmPose::Empty

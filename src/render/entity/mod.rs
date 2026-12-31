@@ -645,6 +645,14 @@ pub fn iron_golem_crack_texture(crackiness: u8) -> Option<&'static str> {
     })
 }
 
+/// `WitherBossRenderer.getTextureLocation` : la texture d'invulnérabilité
+/// (`wither_invulnerable.png`) clignote pendant `Invul` ticks de naissance
+/// (`Invul > 0 && (Invul > 80 || Invul / 5 % 2 != 1)`).
+pub fn wither_uses_invulnerable_texture(invulnerable_ticks: i32) -> bool {
+    invulnerable_ticks > 0
+        && (invulnerable_ticks > 80 || invulnerable_ticks / 5 % 2 != 1)
+}
+
 /// Couches étendues d'une entité : modèle de base (variante de texture),
 /// overlay de variante (laine, profession, motif…) et équipement (armures,
 /// objets tenus). Chaque couche porte sa texture ; l'app peut les lier dans
@@ -715,7 +723,11 @@ fn prepare_entity(data: &EntityRenderData, visuals: &EntityVisualData) -> Prepar
     } else {
         None
     };
-    let base_path = if shaken.model == ModelKind::Strider
+    let base_path = if shaken.model == ModelKind::Wither
+        && wither_uses_invulnerable_texture(visuals.animation.wither_invulnerable_ticks)
+    {
+        "minecraft/textures/entity/wither/wither_invulnerable.png"
+    } else if shaken.model == ModelKind::Strider
         && visuals.animation.strider_suffocating
     {
         // `StriderRenderer.getTextureLocation` : `strider_cold.png` quand
@@ -1013,17 +1025,50 @@ fn visit_entity_layers_scratch<F>(
 
     // `CreeperPowerLayer` (`CreeperRenderer.java:29-33`) : un creeper chargé
     // superpose `creeper_armor.png` (`EnergySwirlLayer`, décalage UV
-    // `age × 0.01`). Le moteur n'a pas de shader EnergySwirl : la couche est
-    // dessinée avec la géométrie de base et sa texture, sans le swirl animé
-    // (écart documenté).
+    // `age × 0.01`, couleur `(0,5, 0,5, 0,5, 1)`). Le moteur n'a pas de shader
+    // EnergySwirl : la couche est dessinée avec la géométrie de base et sa
+    // texture, sans le swirl animé (écart documenté).
+    const ENERGY_SWIRL_TINT: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
     if d.model == ModelKind::Creeper && visuals.animation.creeper_powered {
         emit(
             "minecraft/textures/entity/creeper/creeper_armor.png",
-            variants::NO_TINT,
+            ENERGY_SWIRL_TINT,
             false,
             false,
             base_v,
             base_i,
+        );
+    }
+
+    // `WitherArmorLayer` (`WitherBossRenderer.java:24-26`,
+    // `EnergySwirlLayer` sur `ModelLayers.WITHER_ARMOR` : géométrie gonflée de
+    // 0,5, texture `wither_armor.png`, couleur `(0,5, 0,5, 0,5, 1)`) dès que
+    // `WitherBoss.isPowered()` (`health <= maxHealth / 2`). Même écart que le
+    // creeper : pas de swirl animé (shader EnergySwirl absent).
+    if d.model == ModelKind::Wither && visuals.animation.wither_powered {
+        temp_v.clear();
+        temp_i.clear();
+        model::render_posed_extended_indices(
+            models::wither_armor_template(),
+            models::wither_armor_tex_size(),
+            prepared.transform,
+            &pose,
+            temp_v,
+            temp_i,
+        );
+        apply_visual_transforms(
+            temp_v,
+            d,
+            visuals,
+            prepared.panda_transform.as_ref(),
+        );
+        emit(
+            "minecraft/textures/entity/wither/wither_armor.png",
+            ENERGY_SWIRL_TINT,
+            false,
+            false,
+            temp_v,
+            temp_i,
         );
     }
 
@@ -2313,6 +2358,58 @@ mod tests {
             assert_eq!(batches[0].texture_path, kind.texture_path());
             assert_eq!(batches[0].index_count as usize, old_i.len());
         }
+    }
+
+    /// `WitherArmorLayer` + clignotement `wither_invulnerable.png` :
+    /// énergie swirl à ≤ 50 % PV (géométrie gonflée 0,5, teinte 0,5), et
+    /// texture d'invulnérabilité selon `Invul / 5 % 2` (seuil 80).
+    #[test]
+    fn couche_armure_et_texture_invulnerable_du_wither() {
+        let base = data(ModelKind::Wither);
+        let plain = entity_layers_ext(&base, &EntityVisualData::default());
+        assert_eq!(plain.len(), 1);
+        assert_eq!(
+            plain[0].texture_path,
+            "minecraft/textures/entity/wither/wither.png"
+        );
+
+        let mut visuals = EntityVisualData::default();
+        visuals.animation.wither_powered = true;
+        let armored = entity_layers_ext(&base, &visuals);
+        assert_eq!(armored.len(), 2);
+        assert_eq!(
+            armored[1].texture_path,
+            "minecraft/textures/entity/wither/wither_armor.png"
+        );
+        assert_eq!(armored[1].tint, [0.5, 0.5, 0.5, 1.0]);
+        assert_ne!(armored[1].vertices, armored[0].vertices, "CubeDeformation(0.5)");
+        assert_eq!(armored[1].indices.len(), armored[0].indices.len());
+
+        for (ticks, invulnerable) in [
+            (0, false),
+            (100, true),
+            (81, true),
+            (80, true),
+            (75, false),
+            (70, true),
+            (65, false),
+            (60, true),
+            (10, true),
+            (5, false),
+        ] {
+            assert_eq!(
+                wither_uses_invulnerable_texture(ticks),
+                invulnerable,
+                "Invul = {ticks}"
+            );
+        }
+        let mut invuln = EntityVisualData::default();
+        invuln.animation.wither_invulnerable_ticks = 100;
+        let layers = entity_layers_ext(&base, &invuln);
+        assert_eq!(
+            layers[0].texture_path,
+            "minecraft/textures/entity/wither/wither_invulnerable.png"
+        );
     }
 
     /// Couches de rendu manquantes : `PhantomEyesLayer`/`SpiderEyesLayer`

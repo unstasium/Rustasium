@@ -5001,6 +5001,15 @@ pub struct Mob {
     /// Boss runtime associé (`WorldsUi::bosses`), pour les dragons/withers.
     /// `None` pour tout autre mob et pour un boss pas encore attaché.
     pub boss_id: Option<u32>,
+    /// Miroir runtime du Wither (`WitherBoss.getInvulnerableTicks()`) pour le
+    /// rendu : texture `wither_invulnerable.png` et croissance
+    /// `WitherBossRenderer.scale` (`2 − (ticks − partial)/220 × 0,5`).
+    pub boss_invulnerable_ticks: i32,
+    /// `WitherBoss.getHeadYRot(i) - yBodyRot` des deux têtes latérales
+    /// (valeurs relatives, degrés) — miroir runtime pour le rendu.
+    pub boss_head_yaw: [f32; 2],
+    /// `WitherBoss.getHeadXRot(i)` des deux têtes latérales (degrés).
+    pub boss_head_pitch: [f32; 2],
     /// Membre d'une vague de raid : survit à la purge `doMobSpawning=false`.
     pub raid: bool,
     /// `Raider.hasActiveRaid()` (`getCurrentRaid() != null && isActive()`) :
@@ -8398,6 +8407,9 @@ impl Mob {
             absorption_effect_amplifier: None,
             pending_villager_converted: false,
             boss_id: None,
+            boss_invulnerable_ticks: 0,
+            boss_head_yaw: [0.0; 2],
+            boss_head_pitch: [0.0; 2],
             raid: false,
             raid_active: false,
             raid_center: None,
@@ -35288,6 +35300,13 @@ impl Mob {
             let age = self.age_ticks.max(0) as f32 + a;
             data.position[1] += (age * 0.05).cos() * 0.08;
         }
+        // `WitherBossRenderer.scale` : `f = 2` ; pendant l'invulnérabilité de
+        // naissance (`Invul > 0`), `f -= (Invul − partial) / 220 × 0,5`.
+        if self.kind == MobKind::Wither && self.boss_invulnerable_ticks > 0 {
+            let f = 2.0
+                - ((self.boss_invulnerable_ticks as f32 - a) / 220.0) * 0.5;
+            data.renderer_scale = [f, f, f];
+        }
         data
     }
 
@@ -35503,8 +35522,8 @@ impl Mob {
     /// - `SlimeRenderer` / `MagmaCubeRenderer` 0.999 × facteur anisotrope
     ///   `f3`/`1/f3` de `squish` (`[0,999·f3, 0,999/f3, 0,999·f3]`) ;
     /// - `WitherBossRenderer` 2.0 (la croissance pendant l'invulnérabilité de
-    ///   naissance `2 − (ticks − partial)/220 × 0.5` n'est pas transmise au
-    ///   rendu des mobs : écart documenté).
+    ///   naissance `2 − (ticks − partial)/220 × 0.5` est appliquée dans
+    ///   [`Mob::render_data_at`] depuis `boss_invulnerable_ticks`).
     ///
     /// `GiantMobRenderer` (6.0) est porté par `scale` (comme l'ancien
     /// `render_data().scale`), `CreeperRenderer` (gonflement) par
@@ -36191,6 +36210,12 @@ impl Mob {
             0.0
         };
         animation.creeper_powered = self.is_powered();
+        if self.kind == MobKind::Wither {
+            animation.wither_powered = self.health <= self.max_health() / 2.0;
+            animation.wither_invulnerable_ticks = self.boss_invulnerable_ticks;
+            animation.wither_head_yaw = self.boss_head_yaw;
+            animation.wither_head_pitch = self.boss_head_pitch;
+        }
 
         // Priorité au villageois : `VillagerState` est la source historique,
         // les champs de variante (import NBT) la surchargent.
@@ -37668,6 +37693,34 @@ mod tests {
         // (`!isAlive()`), donc membres figés.
         assert_eq!(mob.render_data().limb_swing_amount, 0.0);
         assert_eq!(mob.render_visuals().animation.death_time, 1.0);
+    }
+
+    /// `WitherBossRenderer.scale` (croissance pendant l'invulnérabilité de
+    /// naissance) et état de rendu du Wither (`wither_powered`, têtes).
+    #[test]
+    fn rendu_wither_invulnerabilite_croissance_et_armure() {
+        let mut wither = spawn(MobKind::Wither, 0.0, 100.0, 0.0);
+        wither.boss_invulnerable_ticks = 220;
+        let rd = wither.render_data_at(0.0);
+        assert!((rd.renderer_scale[0] - 1.5).abs() < 1e-5, "{:?}", rd.renderer_scale);
+        assert_eq!(wither.renderer_scale(), [2.0; 3]);
+        let rd = wither.render_data_at(0.5);
+        let expected = 2.0 - (219.5 / 220.0) * 0.5;
+        assert!((rd.renderer_scale[0] - expected).abs() < 1e-5, "{:?}", rd.renderer_scale);
+        wither.boss_invulnerable_ticks = 0;
+        assert_eq!(wither.render_data_at(0.5).renderer_scale, [2.0; 3]);
+
+        let visuals = wither.render_visuals();
+        assert!(!visuals.animation.wither_powered);
+        wither.health = 100.0;
+        wither.boss_invulnerable_ticks = 30;
+        wither.boss_head_yaw = [10.0, -5.0];
+        wither.boss_head_pitch = [5.0, -10.0];
+        let visuals = wither.render_visuals();
+        assert!(visuals.animation.wither_powered);
+        assert_eq!(visuals.animation.wither_invulnerable_ticks, 30);
+        assert_eq!(visuals.animation.wither_head_yaw, [10.0, -5.0]);
+        assert_eq!(visuals.animation.wither_head_pitch, [5.0, -10.0]);
     }
 
     /// Échelles des renderers Vanilla (`XxxRenderer.scale`) : table par

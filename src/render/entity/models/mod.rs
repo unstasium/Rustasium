@@ -560,6 +560,20 @@ pub fn llama_decor_tex_size() -> [u32; 2] {
     llama::tex_size()
 }
 
+/// Modèle de la couche d'armure du Wither (`WitherArmorLayer` /
+/// `LayerDefinitions.WITHER_ARMOR` : `WitherBossModel.createBodyLayer(
+/// CubeDeformation(0.5F))`, même chose que
+/// `LayerDefinitions.INNER_ARMOR_DEFORMATION`).
+pub fn wither_armor_template() -> &'static ModelPart {
+    static ARMOR: OnceLock<ModelPart> = OnceLock::new();
+    ARMOR.get_or_init(|| wither_boss::build_deformed(0.5))
+}
+
+/// Taille de texture de l'armure du Wither (`WITHER_ARMOR`, PNG 64x64).
+pub fn wither_armor_tex_size() -> [u32; 2] {
+    wither_boss::tex_size()
+}
+
 /// Taille de texture utilisée pour les UV (`LayerDefinition.create(mesh, w, h)`) :
 /// maximum entre le PNG réel et la taille canonique du builder réutilisé.
 pub fn tex_size(kind: ModelKind) -> [u32; 2] {

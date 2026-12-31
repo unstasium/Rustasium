@@ -7269,10 +7269,30 @@ impl App {
                 }
             }
 
-            // Modèle → mob rendu (position, vitesse, PV).
+            // Modèle → mob rendu (position, vitesse, PV, orientation).
             if let Some(mob) = self.mobs.iter_mut().find(|m| m.boss_id == Some(runtime.id)) {
                 mob.position = runtime.boss.position();
                 mob.velocity = runtime.boss.velocity();
+                // Lacet du modèle de boss (0 = −Z, 90 = +X) → convention
+                // `Mob::yaw` (0 = +X, 90 = +Z) : `yaw − 90°`. `prev_yaw` a été
+                // mémorisé par `begin_render_tick` en tête de tick.
+                mob.yaw = (runtime.boss.yaw() - 90.0).rem_euclid(360.0);
+                match &runtime.boss {
+                    Boss::Wither(wither) => {
+                        mob.head_yaw = (wither.center_head_yaw() + 90.0).rem_euclid(360.0);
+                        mob.head_pitch = wither.center_head_pitch();
+                        mob.boss_invulnerable_ticks = wither.invulnerable_ticks();
+                        mob.boss_head_yaw = wither.head_yaws();
+                        mob.boss_head_pitch = wither.head_pitches();
+                    }
+                    Boss::Dragon(_) => {
+                        mob.head_yaw = mob.yaw;
+                        mob.head_pitch = 0.0;
+                        mob.boss_invulnerable_ticks = 0;
+                        mob.boss_head_yaw = [0.0; 2];
+                        mob.boss_head_pitch = [0.0; 2];
+                    }
+                }
                 if runtime.boss.is_dead() {
                     mob.health = 0.0;
                     // Le boss porte sa propre animation de mort (`runtime`) :
@@ -14376,6 +14396,34 @@ mod tests {
         ));
         app.update_mobs();
         assert_eq!(app.worlds.bosses.len(), 2, "un runtime par boss");
+        // Modèle → mob rendu : orientation et état d'invulnérabilité du Wither
+        // synchronisés (texture d'invulnérabilité, croissance, armure).
+        let wither_idx = app
+            .mobs
+            .iter()
+            .position(|m| m.kind == MobKind::Wither)
+            .unwrap();
+        let wither_boss = app
+            .worlds
+            .bosses
+            .iter()
+            .find_map(|r| match &r.boss {
+                Boss::Wither(w) => Some(w.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let mob = &app.mobs[wither_idx];
+        assert_eq!(mob.boss_invulnerable_ticks, wither_boss.invulnerable_ticks());
+        assert!(mob.boss_invulnerable_ticks > 0);
+        let expected_yaw = (wither_boss.yaw() - 90.0).rem_euclid(360.0);
+        assert!(
+            (mob.yaw - expected_yaw).abs() < 1e-4,
+            "yaw mob {} vs boss {}",
+            mob.yaw,
+            expected_yaw
+        );
+        assert_eq!(mob.boss_head_yaw, wither_boss.head_yaws());
+        assert_eq!(mob.boss_head_pitch, wither_boss.head_pitches());
         let bars = app.boss_health_bars();
         assert_eq!(bars.len(), 2);
         assert!(bars.iter().any(|(name, hp, max)| name == "Ender Dragon"

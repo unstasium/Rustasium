@@ -1,5 +1,43 @@
 ## [Unreleased]
 
+### Rendu Wither et orientation des boss : armure, invulnérabilité, têtes et croissance
+- **`render/entity/models/wither_boss.rs` + `models/mod.rs`** :
+  `build_deformed(deform)` porte `WitherBossModel.createBodyLayer(
+  CubeDeformation)` ; `wither_armor_template()` reproduit
+  `LayerDefinitions.WITHER_ARMOR` (gonflement 0,5, 64×64).
+- **`render/entity/mod.rs`** : `WitherArmorLayer` (`wither_armor.png`, teinte
+  EnergySwirl 0,5 comme `EnergySwirlLayer.render`) émise dès que
+  `WitherBoss.isPowered()` (`health <= maxHealth / 2`) ; la couche creeper
+  reçoit aussi la teinte 0,5 (écart documenté conservé : pas de shader
+  EnergySwirl, donc pas de swirl animé ni de transparence additive) ;
+  `WitherBossRenderer.getTextureLocation` : `wither_invulnerable.png` pendant
+  l'invulnérabilité de naissance (`Invul > 0 && (Invul > 80 || Invul / 5 % 2
+  != 1)`).
+- **`entity/boss.rs`** : `Wither` porte les rotations des têtes
+  (`yRotHeads`/`xRotHeads` absolus + `O`, `rotlerp` 10°/40° comme
+  `WitherBoss.aiStep`, tête centrale via le contrôle du regard à 30°/tick vers
+  la cible à portée d'attaque puis retour au corps), accesseurs `head_yaws()`
+  (relatif au corps, attendu par `WitherBossModel`), `head_pitches()`,
+  `center_head_yaw()`/`center_head_pitch()` ; `head_position` utilise le lacet
+  Java exact (`yBodyRot = yaw + 180°`). **Écart documenté** : les cibles
+  alternatives indépendantes `getAlternativeTarget(1/2)`/`idleHeadUpdates` ne
+  sont pas modélisées, les deux têtes latérales suivent la cible principale.
+- **`entity/mob.rs`** : miroir runtime `boss_invulnerable_ticks`,
+  `boss_head_yaw`/`boss_head_pitch` ; `render_data_at` applique
+  `WitherBossRenderer.scale` (`2 − (Invul − partial)/220 × 0,5`) ;
+  `render_visuals` alimente `wither_powered`, `wither_invulnerable_ticks` et
+  `wither_head_yaw`/`wither_head_pitch`.
+- **`app/mobs.rs`** : `tick_bosses` synchronise le lacet du modèle de boss vers
+  `Mob::yaw` (convention `yaw − 90°`, dragon et wither) et l'état Wither
+  (têtes, invulnérabilité) pour que le rendu interpole l'orientation sans
+  dérive.
+- **`render/entity/animation.rs`** : champs `wither_powered` et
+  `wither_invulnerable_ticks` (neutralité mise à jour).
+- **Tests** : `wither_heads_track_target_and_return_to_body`,
+  `couche_armure_et_texture_invulnerable_du_wither`,
+  `rendu_wither_invulnerabilite_croissance_et_armure`, assertions ajoutées à
+  `boss_runtime_tick_from_summoned_dragon_and_wither`.
+
 ### Gameplay : laisses entre mobs — lamas marchands liés et défense du marchand errant
 - **`entity/leash.rs`** : nouveau support [`LeashHolder::Mob`] (`uid` moteur
   stable + `uuid` Java éventuel) pour les laisses attachées à une autre

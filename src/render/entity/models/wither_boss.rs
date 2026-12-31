@@ -36,19 +36,32 @@ fn mth_sin(v: f32) -> f32 {
 
 /// `WitherBossModel.createBodyLayer(CubeDeformation.NONE)`.
 pub fn build() -> ModelPart {
+    build_deformed(0.0)
+}
+
+/// `WitherBossModel.createBodyLayer(CubeDeformation(grow))` :
+/// `LayerDefinitions.WITHER` (0.0) et `LayerDefinitions.WITHER_ARMOR`
+/// (`INNER_ARMOR_DEFORMATION` = 0.5, couche `WitherArmorLayer`).
+pub fn build_deformed(deform: f32) -> ModelPart {
+    let grow = deform;
     ModelPart::new([0.0, 0.0, 0.0])
         .child(
             "shoulders",
-            ModelPart::new([0.0, 0.0, 0.0]).add_box([0, 16], [-10.0, 3.9, -0.5], [20.0, 3.0, 3.0]),
+            ModelPart::new([0.0, 0.0, 0.0]).add_box_inflated(
+                [0, 16],
+                [-10.0, 3.9, -0.5],
+                [20.0, 3.0, 3.0],
+                grow,
+            ),
         )
         .child(
             "ribcage",
             ModelPart::new([-2.0, 6.9, -0.5])
                 .rotated([0.20420352f32.to_degrees(), 0.0, 0.0])
-                .add_box([0, 22], [0.0, 0.0, 0.0], [3.0, 10.0, 3.0])
-                .add_box([24, 22], [-4.0, 1.5, 0.5], [11.0, 2.0, 2.0])
-                .add_box([24, 22], [-4.0, 4.0, 0.5], [11.0, 2.0, 2.0])
-                .add_box([24, 22], [-4.0, 6.5, 0.5], [11.0, 2.0, 2.0]),
+                .add_box_inflated([0, 22], [0.0, 0.0, 0.0], [3.0, 10.0, 3.0], grow)
+                .add_box_inflated([24, 22], [-4.0, 1.5, 0.5], [11.0, 2.0, 2.0], grow)
+                .add_box_inflated([24, 22], [-4.0, 4.0, 0.5], [11.0, 2.0, 2.0], grow)
+                .add_box_inflated([24, 22], [-4.0, 6.5, 0.5], [11.0, 2.0, 2.0], grow),
         )
         .child(
             "tail",
@@ -58,19 +71,34 @@ pub fn build() -> ModelPart {
                 -0.5 + mth_sin(0.20420352) * 10.0,
             ])
             .rotated([0.83252203f32.to_degrees(), 0.0, 0.0])
-            .add_box([12, 22], [0.0, 0.0, 0.0], [3.0, 6.0, 3.0]),
+            .add_box_inflated([12, 22], [0.0, 0.0, 0.0], [3.0, 6.0, 3.0], grow),
         )
         .child(
             "center_head",
-            ModelPart::new([0.0, 0.0, 0.0]).add_box([0, 0], [-4.0, -4.0, -4.0], [8.0, 8.0, 8.0]),
+            ModelPart::new([0.0, 0.0, 0.0]).add_box_inflated(
+                [0, 0],
+                [-4.0, -4.0, -4.0],
+                [8.0, 8.0, 8.0],
+                grow,
+            ),
         )
         .child(
             "right_head",
-            ModelPart::new([-8.0, 4.0, 0.0]).add_box([32, 0], [-4.0, -4.0, -4.0], [6.0, 6.0, 6.0]),
+            ModelPart::new([-8.0, 4.0, 0.0]).add_box_inflated(
+                [32, 0],
+                [-4.0, -4.0, -4.0],
+                [6.0, 6.0, 6.0],
+                grow,
+            ),
         )
         .child(
             "left_head",
-            ModelPart::new([10.0, 4.0, 0.0]).add_box([32, 0], [-4.0, -4.0, -4.0], [6.0, 6.0, 6.0]),
+            ModelPart::new([10.0, 4.0, 0.0]).add_box_inflated(
+                [32, 0],
+                [-4.0, -4.0, -4.0],
+                [6.0, 6.0, 6.0],
+                grow,
+            ),
         )
 }
 
