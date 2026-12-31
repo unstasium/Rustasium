@@ -23,7 +23,7 @@
 //     précipitation `RAIN` du biome (`Biome.getPrecipitationAt`, la neige et
 //     les biomes secs ne comptent pas ; repli « pluie + ciel visible » sans
 //     worldgen) ;
-//   - **difficulté** : `Difficulty.NORMAL` (id 2, défaut Vanilla) ;
+//   - **difficulté** : `world.difficulty` réel (0 Paix … 3 Difficile) ;
 //   - **biome** `BiomeTags.INCREASED_FIRE_BURNOUT` : `k = -50` (délais
 //     `checkBurnOut` 300/250 → 250/200, chance d'allumage alentour divisée par
 //     2) ; tag résolu via `environment::biome_at` (mêmes biomes que
@@ -31,9 +31,15 @@
 //   - `TntBlock` : le TNT consumé par le feu est amorcé via [`edit_world`]
 //     (`TntBlock.explode`, fuse 80) puis retiré ;
 //   - **allumage autour de la lave** : `LavaFluid.randomTick` est porté ici
-//     ([`random_tick_lava`]) ; la propriété `ignitedByLava` des blocs n'est pas
-//     dans les données Prismarine, `isFlammable` est approché par la table de
-//     combustibilité du feu ([`can_burn`], documenté) ;
+//     ([`random_tick_lava`]) ; `isFlammable` utilise la table exacte
+//     `ignitedByLava` de `Blocks.java` ([`ignited_by_lava`], 264 blocs, bûches/
+//     feuilles/lits inclus via leurs fabriques `log`/`leaves`/`bed`) ;
+//   - **updateShape** : `neighbor_update` (`FireBlock.updateShape` /
+//     `SoulFireBlock.updateShape`) retire immédiatement le feu sans support et
+//     réévalue son état (`getStateWithAge` → `BaseFireBlock.getState`, qui
+//     produit `soul_fire` sur sable/terre des âmes) en replanifiant un tick
+//     (`onPlace`) ; le feu retiré par `!canSurvive` dans `tick` poursuit le
+//     tick comme Vanilla (pas de retour anticipé, RNG conservé) ;
 //   - la fumée/les particules et `onPlace` (portail) sont hors périmètre.
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -55,10 +61,6 @@ pub const MAX_AGE: u32 = 15;
 
 /// `getFireTickDelay(random)` = `30 + random.nextInt(10)`.
 const FIRE_TICK_DELAY_BASE: u32 = 30;
-
-/// `Difficulty.NORMAL.getId()` : le moteur n'a pas de réglage de difficulté,
-/// la difficulté Vanilla par défaut est utilisée (`+ difficulty * 7`).
-const DIFFICULTY_NORMAL: i32 = 2;
 
 /// Bloc `fire` (0 si les données ne sont pas chargées : `is_fire` est faux).
 pub fn fire_block() -> u16 {
@@ -272,6 +274,70 @@ pub fn can_burn(state: u16) -> bool {
     ignite_odds(state) > 0
 }
 
+/// Table `ignitedByLava` de `Blocks.java` (1.20.1) : blocs que la lave peut
+/// enflammer (`BlockBehaviour.Properties.ignitedByLava()`), dense par ID de
+/// bloc comme `flammability()`. Inclut les bûches/planches/feuilles/lits via
+/// leurs fabriques `log`/`leaves`/`bed`.
+fn ignited_by_lava_table() -> &'static [bool] {
+    static TABLE: OnceLock<Vec<bool>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        const NAMES: &[&str] = &[
+            "oak_planks", "spruce_planks", "birch_planks", "jungle_planks", "acacia_planks", "cherry_planks", "dark_oak_planks", "mangrove_planks",
+            "bamboo_planks", "bamboo_mosaic", "oak_log", "spruce_log", "birch_log", "jungle_log", "acacia_log", "cherry_log",
+            "dark_oak_log", "mangrove_log", "mangrove_roots", "bamboo_block", "stripped_spruce_log", "stripped_birch_log", "stripped_jungle_log", "stripped_acacia_log",
+            "stripped_cherry_log", "stripped_dark_oak_log", "stripped_oak_log", "stripped_mangrove_log", "stripped_bamboo_block", "oak_wood", "spruce_wood", "birch_wood",
+            "jungle_wood", "acacia_wood", "cherry_wood", "dark_oak_wood", "mangrove_wood", "stripped_oak_wood", "stripped_spruce_wood", "stripped_birch_wood",
+            "stripped_jungle_wood", "stripped_acacia_wood", "stripped_cherry_wood", "stripped_dark_oak_wood", "stripped_mangrove_wood", "oak_leaves", "spruce_leaves", "birch_leaves",
+            "jungle_leaves", "acacia_leaves", "cherry_leaves", "dark_oak_leaves", "mangrove_leaves", "azalea_leaves", "flowering_azalea_leaves", "note_block",
+            "white_bed", "orange_bed", "magenta_bed", "light_blue_bed", "yellow_bed", "lime_bed", "pink_bed", "gray_bed",
+            "light_gray_bed", "cyan_bed", "purple_bed", "blue_bed", "brown_bed", "green_bed", "red_bed", "black_bed",
+            "grass", "fern", "dead_bush", "white_wool", "orange_wool", "magenta_wool", "light_blue_wool", "yellow_wool",
+            "lime_wool", "pink_wool", "gray_wool", "light_gray_wool", "cyan_wool", "purple_wool", "blue_wool", "brown_wool",
+            "green_wool", "red_wool", "black_wool", "tnt", "bookshelf", "chiseled_bookshelf", "chest", "crafting_table",
+            "oak_sign", "spruce_sign", "birch_sign", "acacia_sign", "cherry_sign", "jungle_sign", "dark_oak_sign", "mangrove_sign",
+            "bamboo_sign", "oak_door", "oak_wall_sign", "spruce_wall_sign", "birch_wall_sign", "acacia_wall_sign", "cherry_wall_sign", "jungle_wall_sign",
+            "dark_oak_wall_sign", "mangrove_wall_sign", "bamboo_wall_sign", "oak_hanging_sign", "spruce_hanging_sign", "birch_hanging_sign", "acacia_hanging_sign", "cherry_hanging_sign",
+            "jungle_hanging_sign", "dark_oak_hanging_sign", "mangrove_hanging_sign", "bamboo_hanging_sign", "oak_wall_hanging_sign", "spruce_wall_hanging_sign", "birch_wall_hanging_sign", "acacia_wall_hanging_sign",
+            "cherry_wall_hanging_sign", "jungle_wall_hanging_sign", "dark_oak_wall_hanging_sign", "mangrove_wall_hanging_sign", "bamboo_wall_hanging_sign", "oak_pressure_plate", "spruce_pressure_plate", "birch_pressure_plate",
+            "jungle_pressure_plate", "acacia_pressure_plate", "cherry_pressure_plate", "dark_oak_pressure_plate", "mangrove_pressure_plate", "bamboo_pressure_plate", "jukebox", "oak_fence",
+            "oak_trapdoor", "spruce_trapdoor", "birch_trapdoor", "jungle_trapdoor", "acacia_trapdoor", "cherry_trapdoor", "dark_oak_trapdoor", "mangrove_trapdoor",
+            "bamboo_trapdoor", "brown_mushroom_block", "red_mushroom_block", "mushroom_stem", "vine", "glow_lichen", "oak_fence_gate", "trapped_chest",
+            "daylight_detector", "white_carpet", "orange_carpet", "magenta_carpet", "light_blue_carpet", "yellow_carpet", "lime_carpet", "pink_carpet",
+            "gray_carpet", "light_gray_carpet", "cyan_carpet", "purple_carpet", "blue_carpet", "brown_carpet", "green_carpet", "red_carpet",
+            "black_carpet", "sunflower", "lilac", "rose_bush", "peony", "tall_grass", "large_fern", "white_banner",
+            "orange_banner", "magenta_banner", "light_blue_banner", "yellow_banner", "lime_banner", "pink_banner", "gray_banner", "light_gray_banner",
+            "cyan_banner", "purple_banner", "blue_banner", "brown_banner", "green_banner", "red_banner", "black_banner", "white_wall_banner",
+            "orange_wall_banner", "magenta_wall_banner", "light_blue_wall_banner", "yellow_wall_banner", "lime_wall_banner", "pink_wall_banner", "gray_wall_banner", "light_gray_wall_banner",
+            "cyan_wall_banner", "purple_wall_banner", "blue_wall_banner", "brown_wall_banner", "green_wall_banner", "red_wall_banner", "black_wall_banner", "oak_slab",
+            "spruce_slab", "birch_slab", "jungle_slab", "acacia_slab", "cherry_slab", "dark_oak_slab", "mangrove_slab", "bamboo_slab",
+            "bamboo_mosaic_slab", "spruce_fence_gate", "birch_fence_gate", "jungle_fence_gate", "acacia_fence_gate", "cherry_fence_gate", "dark_oak_fence_gate", "mangrove_fence_gate",
+            "bamboo_fence_gate", "spruce_fence", "birch_fence", "jungle_fence", "acacia_fence", "cherry_fence", "dark_oak_fence", "mangrove_fence",
+            "bamboo_fence", "spruce_door", "birch_door", "jungle_door", "acacia_door", "cherry_door", "dark_oak_door", "mangrove_door",
+            "bamboo_door", "pitcher_plant", "bamboo_sapling", "bamboo", "loom", "barrel", "cartography_table", "fletching_table",
+            "lectern", "smithing_table", "campfire", "soul_campfire", "composter", "bee_nest", "beehive", "hanging_roots",
+        ];
+        let max_id = crate::minecraft_data::block_count().max(1);
+        let mut dense = vec![false; max_id];
+        for name in NAMES {
+            if let Some(id) = crate::minecraft_data::id_by_name(name) {
+                if (id as usize) < dense.len() {
+                    dense[id as usize] = true;
+                }
+            }
+        }
+        dense
+    })
+}
+
+/// `BlockState.ignitedByLava()` : vrai si le bloc porte la propriété
+/// `ignitedByLava` (table `Blocks.java`), quel que soit l'état.
+pub fn ignited_by_lava(state: u16) -> bool {
+    ignited_by_lava_table()
+        .get(block_of_state(state) as usize)
+        .copied()
+        .unwrap_or(false)
+}
+
 // ──────────────────────────── États du feu ───────────────────────────────────
 
 /// `getFireTickDelay(random)`.
@@ -315,16 +381,44 @@ pub fn burnout_delay_offset(increased: bool) -> i32 {
     }
 }
 
+/// Bloc `soul_fire` (0 si données absentes).
+pub fn soul_fire_block() -> u16 {
+    static ID: OnceLock<u16> = OnceLock::new();
+    *ID.get_or_init(|| crate::minecraft_data::id_by_name("soul_fire").unwrap_or(0))
+}
+
+/// Vrai si `block` est `soul_fire` (`SoulFireBlock`).
+pub fn is_soul_fire(block: u16) -> bool {
+    let soul = soul_fire_block();
+    soul != 0 && block == soul
+}
+
+/// `BlockTags.SOUL_FIRE_BASE_BLOCKS` (1.20.1) : `soul_sand`, `soul_soil`.
+pub fn is_soul_fire_base(state: u16) -> bool {
+    matches!(
+        crate::minecraft_data::block_name(block_of_state(state)),
+        "soul_sand" | "soul_soil"
+    )
+}
+
 /// État d'un bloc au niveau monde.
 fn state_at(world: &World, pos: Pos) -> u16 {
     world.get_state_world(pos.0, pos.1, pos.2)
 }
 
-/// `getStateForPlacement(level, pos)` : propriétés directionnelles marquées
-/// quand le voisin peut brûler, si le sol n'est ni inflammable ni solide.
+/// `BaseFireBlock.getState(BlockGetter, BlockPos)` : `soul_fire` sur
+/// `#soul_fire_base_blocks`, sinon `FireBlock.getStateForPlacement`
+/// (propriétés directionnelles marquées quand le voisin peut brûler, si le
+/// sol n'est ni inflammable ni solide).
 fn placement_state(world: &World, pos: Pos) -> u16 {
     let fire = fire_block();
     let below = state_at(world, (pos.0, pos.1 - 1, pos.2));
+    if is_soul_fire_base(below) {
+        let soul = soul_fire_block();
+        if soul != 0 {
+            return default_state(soul);
+        }
+    }
     if can_burn(below) || Chunk::is_solid(block_of_state(below)) {
         return default_state(fire);
     }
@@ -373,6 +467,54 @@ fn is_valid_fire_location(world: &World, pos: Pos) -> bool {
 fn can_survive(world: &World, pos: Pos) -> bool {
     let below = state_at(world, (pos.0, pos.1 - 1, pos.2));
     Chunk::is_solid(block_of_state(below)) || is_valid_fire_location(world, pos)
+}
+
+/// `SoulFireBlock.canSurvive` : le bloc du dessous appartient à
+/// `#soul_fire_base_blocks`.
+fn can_survive_soul(world: &World, pos: Pos) -> bool {
+    is_soul_fire_base(state_at(world, (pos.0, pos.1 - 1, pos.2)))
+}
+
+/// `FireBlock.updateShape` / `SoulFireBlock.updateShape` (`updateShape`
+/// approché par le hook de voisinage) : un feu dont le support ou les voisins
+/// inflammables disparaissent est retiré immédiatement ; sinon son état est
+/// réévalué avec le même âge (`FireBlock.updateShape` →
+/// `getStateWithAge` → `BaseFireBlock.getState`). L'écriture d'un feu passe
+/// par `onPlace` : un tick est planifié (délai `30 + rand(10)`) comme
+/// `FireBlock.onPlace`, en consommant le RNG du monde.
+pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let mut dirty: Vec<ChunkKey> = Vec::new();
+    let state = state_at(world, pos);
+    let block = block_of_state(state);
+    if is_fire(block) {
+        if !can_survive(world, pos) {
+            edit_world(world, pos, BLOCK_AIR, &mut dirty);
+            return dirty;
+        }
+        let age = property(state, "age")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0);
+        let next = fire_state_with_age(world, pos, age);
+        if next != state {
+            edit_world(world, pos, next, &mut dirty);
+            if block_of_state(next) == fire_block() {
+                let mut rng = world.random_tick_rng;
+                let delay = tick_delay(&mut rng);
+                world.random_tick_rng = rng;
+                world.schedule_block_tick(pos, fire_block(), delay, TickPriority::Normal);
+            }
+        }
+    } else if is_soul_fire(block) {
+        if !can_survive_soul(world, pos) {
+            edit_world(world, pos, BLOCK_AIR, &mut dirty);
+        } else {
+            let next = default_state(soul_fire_block());
+            if next != state {
+                edit_world(world, pos, next, &mut dirty);
+            }
+        }
+    }
+    dirty
 }
 
 /// `getIgniteOdds(LevelReader, pos)` : 0 si la position n'est pas vide, sinon
@@ -424,9 +566,41 @@ fn is_near_rain(world: &World, pos: Pos) -> bool {
         || is_raining_at(world, (pos.0, pos.1, pos.2 + 1))
 }
 
+/// Chance d'allumage du feu alentour (`FireBlock.tick` :
+/// `(odds + 40 + difficulty * 7) / (age + 30)`, divisée par 2 en biome
+/// `increased_fire_burnout`). Retourne un entier, seuil de comparaison de
+/// `random.nextInt(bound) <= chance`.
+pub fn ignite_chance(odds: u32, difficulty: u8, age: i32, increased_burnout: bool) -> i32 {
+    let mut chance = (odds as i32 + 40 + i32::from(difficulty.min(3)) * 7) / (age + 30);
+    if increased_burnout {
+        chance /= 2;
+    }
+    chance
+}
+
+/// Écrit un état de feu puis applique `FireBlock.onPlace` : si l'état écrit
+/// est bien `fire` (et non `soul_fire`/air), planifie un tick dans
+/// `30 + rand(10)` ticks en consommant `rng` (`scheduleTick` de `onPlace`).
+/// L'ordre `setBlock` → `onPlace` est celui de `Level.setBlock` ; la file du
+/// monde déduplique `(pos, bloc)` sans consommer d'autre aléa.
+fn write_fire_with_on_place(
+    world: &mut World,
+    pos: Pos,
+    state: u16,
+    rng: &mut u32,
+    dirty: &mut Vec<ChunkKey>,
+) {
+    edit_world(world, pos, state, dirty);
+    if block_of_state(state) == fire_block() {
+        let delay = tick_delay(rng);
+        world.schedule_block_tick(pos, fire_block(), delay, TickPriority::Normal);
+    }
+}
+
 /// `checkBurnOut` : chance `1/delay` (pondérée par `burnOdds`) d'incendier le
 /// voisin (âge `age + rand(5)/4`, si le feu ne s'éteint pas d'abord) ou de le
-/// consommer.
+/// consommer. Un TNT touché est amorcé dans les deux branches (`TntBlock.
+/// explode`) ; un feu posé déclenche `onPlace` (tick planifié + RNG).
 fn check_burn_out(
     world: &mut World,
     target: Pos,
@@ -440,10 +614,20 @@ fn check_burn_out(
     if odds == 0 || rand_int(rng, delay as u32) >= odds {
         return;
     }
+    let was_tnt = crate::world::block_entity::tnt::is_tnt_block(block_of_state(state));
     if rand_int(rng, (age + 10) as u32) < 5 && !is_raining_at(world, target) {
         let new_age = (age + rand_int(rng, 5) as i32 / 4).min(MAX_AGE as i32);
-        let state = fire_state_with_age(world, target, new_age);
-        edit_world(world, target, state, dirty);
+        let next = fire_state_with_age(world, target, new_age);
+        write_fire_with_on_place(world, target, next, rng, dirty);
+        if was_tnt {
+            // `edit_world` n'amorce le TNT que sur écriture d'air ; ici le feu
+            // remplace le TNT, `TntBlock.explode` l'amorce quand même.
+            crate::world::block_entity::tnt::prime_at(
+                world,
+                target,
+                crate::world::block_entity::tnt::TntTrigger::Fire,
+            );
+        }
     } else {
         edit_world(world, target, BLOCK_AIR, dirty);
     }
@@ -475,135 +659,143 @@ pub fn tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         .and_then(|v| v.parse::<i32>().ok())
         .unwrap_or(0);
 
+    // `if (!state.canSurvive(level, pos)) level.removeBlock(pos, false);` —
+    // Vanilla **poursuit** ensuite le tick (l'ancien état `state` reste lu pour
+    // l'âge et la suite ; un feu re-posé par la branche d'âge est retiré plus
+    // bas par `!isValidFireLocation`). Ne pas retourner ici : les tirages RNG
+    // suivants (`nextInt(3)`, pluie, combustion) font partie de la séquence.
     if !can_survive(world, pos) {
-        // Vanilla retire le bloc ; le reste du tick est court-circuité
-        // (simplification : plus rien à faire sur un bloc retiré).
-        world.random_tick_rng = rng;
         edit_world(world, pos, BLOCK_AIR, &mut dirty);
-        return dirty;
     }
 
     let below = state_at(world, (pos.0, pos.1 - 1, pos.2));
     let infiniburn = is_infiniburn(world.dimension, block_of_state(below));
 
-    // `isRaining() && isNearRain(pos) && random < 0.2 + age * 0.03` → retiré.
+    // `isRaining() && isNearRain(pos) && random < 0.2 + age * 0.03` → retiré,
+    // et la branche `else` (âge, combustion, allumage) est sautée.
     if !infiniburn
         && is_raining()
         && is_near_rain(world, pos)
         && rand01(&mut rng) < 0.2 + age as f32 * 0.03
     {
-        world.random_tick_rng = rng;
         edit_world(world, pos, BLOCK_AIR, &mut dirty);
-        return dirty;
-    }
-
-    let new_age = (age + rand_int(&mut rng, 3) as i32 / 2).min(MAX_AGE as i32);
-    if new_age != age {
-        let next = fire_state_with_age(world, pos, new_age);
-        edit_world(world, pos, next, &mut dirty);
-    }
-    // Vanilla conserve `i` (âge **avant** le tirage) pour les tests suivants :
-    // `i > 3`, `i == 15`, `checkBurnOut(..., i)` et `min(15, i + rand(5)/4)`.
-    // Seul l'état écrit utilise `j` (`new_age`).
-
-    if !infiniburn {
-        if !is_valid_fire_location(world, pos) {
-            // `!isFaceSturdy(below) || age > 3` → retiré, puis retour.
-            if !Chunk::is_solid(block_of_state(below)) || age > 3 {
-                edit_world(world, pos, BLOCK_AIR, &mut dirty);
+    } else {
+        let new_age = (age + rand_int(&mut rng, 3) as i32 / 2).min(MAX_AGE as i32);
+        if new_age != age {
+            let next = fire_state_with_age(world, pos, new_age);
+            // `setBlock(pos, agedState, 4)` → `onPlace` (FireBlock) planifie un
+            // tick et consomme le délai RNG (dédupliqué dans la file).
+            write_fire_with_on_place(world, pos, next, &mut rng, &mut dirty);
+        }
+        // Vanilla conserve `i` (âge **avant** le tirage) pour les tests
+        // suivants : `i > 3`, `i == 15`, `checkBurnOut(..., i)` et
+        // `min(15, i + rand(5)/4)`. Seul l'état écrit utilise `j`.
+        if !infiniburn {
+            if !is_valid_fire_location(world, pos) {
+                // `!below.isFaceSturdy(UP) || age > 3` → retiré, puis retour.
+                if !Chunk::is_solid(block_of_state(below)) || age > 3 {
+                    edit_world(world, pos, BLOCK_AIR, &mut dirty);
+                }
+                world.random_tick_rng = rng;
+                return dirty;
             }
-            world.random_tick_rng = rng;
-            return dirty;
+            // Feu à l'âge maximal sans combustible au sol : 1 chance sur 4 de
+            // s'éteindre par tick.
+            if age == MAX_AGE as i32 && rand_int(&mut rng, 4) == 0 && !can_burn(below) {
+                world.random_tick_rng = rng;
+                edit_world(world, pos, BLOCK_AIR, &mut dirty);
+                return dirty;
+            }
         }
-        // Feu à l'âge maximal sans combustible au sol : 1 chance sur 4 de
-        // s'éteindre par tick.
-        if age == MAX_AGE as i32 && rand_int(&mut rng, 4) == 0 && !can_burn(below) {
-            world.random_tick_rng = rng;
-            edit_world(world, pos, BLOCK_AIR, &mut dirty);
-            return dirty;
-        }
-    }
 
-    // `boolean flag1 = getBiome(pos).is(INCREASED_FIRE_BURNOUT); int k = flag1 ? -50 : 0;`
-    let increased_burnout = has_increased_fire_burnout(world, pos);
-    let k = burnout_delay_offset(increased_burnout);
+        // `boolean flag1 = getBiome(pos).is(INCREASED_FIRE_BURNOUT); int k = flag1 ? -50 : 0;`
+        let increased_burnout = has_increased_fire_burnout(world, pos);
+        let k = burnout_delay_offset(increased_burnout);
 
-    // `checkBurnOut` : east/west/north/south à 300 + k, down/up à 250 + k.
-    check_burn_out(
-        world,
-        (pos.0 + 1, pos.1, pos.2),
-        300 + k,
-        age,
-        &mut rng,
-        &mut dirty,
-    );
-    check_burn_out(
-        world,
-        (pos.0 - 1, pos.1, pos.2),
-        300 + k,
-        age,
-        &mut rng,
-        &mut dirty,
-    );
-    check_burn_out(
-        world,
-        (pos.0, pos.1 - 1, pos.2),
-        250 + k,
-        age,
-        &mut rng,
-        &mut dirty,
-    );
-    check_burn_out(
-        world,
-        (pos.0, pos.1 + 1, pos.2),
-        250 + k,
-        age,
-        &mut rng,
-        &mut dirty,
-    );
-    check_burn_out(
-        world,
-        (pos.0, pos.1, pos.2 - 1),
-        300 + k,
-        age,
-        &mut rng,
-        &mut dirty,
-    );
-    check_burn_out(
-        world,
-        (pos.0, pos.1, pos.2 + 1),
-        300 + k,
-        age,
-        &mut rng,
-        &mut dirty,
-    );
+        // `checkBurnOut` : east/west/north/south à 300 + k, down/up à 250 + k.
+        check_burn_out(
+            world,
+            (pos.0 + 1, pos.1, pos.2),
+            300 + k,
+            age,
+            &mut rng,
+            &mut dirty,
+        );
+        check_burn_out(
+            world,
+            (pos.0 - 1, pos.1, pos.2),
+            300 + k,
+            age,
+            &mut rng,
+            &mut dirty,
+        );
+        check_burn_out(
+            world,
+            (pos.0, pos.1 - 1, pos.2),
+            250 + k,
+            age,
+            &mut rng,
+            &mut dirty,
+        );
+        check_burn_out(
+            world,
+            (pos.0, pos.1 + 1, pos.2),
+            250 + k,
+            age,
+            &mut rng,
+            &mut dirty,
+        );
+        check_burn_out(
+            world,
+            (pos.0, pos.1, pos.2 - 1),
+            300 + k,
+            age,
+            &mut rng,
+            &mut dirty,
+        );
+        check_burn_out(
+            world,
+            (pos.0, pos.1, pos.2 + 1),
+            300 + k,
+            age,
+            &mut rng,
+            &mut dirty,
+        );
 
-    // Allumage alentour : `for l (x) -1..=1, i1 (z) -1..=1, j1 (y) -1..=4`
-    // (ordre Vanilla, pour un flux d'aléa identique).
-    for dx in -1..=1 {
-        for dz in -1..=1 {
-            for dy in -1..=4 {
-                if dx == 0 && dy == 0 && dz == 0 {
-                    continue;
-                }
-                let mut bound = 100;
-                if dy > 1 {
-                    bound += (dy - 1) * 100;
-                }
-                let target = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
-                let odds = ignite_odds_at(world, target);
-                if odds > 0 {
-                    let mut chance = (odds as i32 + 40 + DIFFICULTY_NORMAL * 7) / (age + 30);
-                    if increased_burnout {
-                        chance /= 2;
+        // Allumage alentour : `for l (x) -1..=1, i1 (z) -1..=1, j1 (y) -1..=4`
+        // (ordre Vanilla, pour un flux d'aléa identique).
+        // `(l1 + 40 + difficulty * 7) / (age + 30)` : difficulté réelle du
+        // monde (`Level.getDifficulty().getId()`), Paix 0 … Difficile 3.
+        let difficulty = world.difficulty.min(3);
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                for dy in -1..=4 {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
                     }
-                    if chance > 0
-                        && rand_int(&mut rng, bound as u32) as i32 <= chance
-                        && (!is_raining() || !is_near_rain(world, target))
-                    {
-                        let new_age = (age + rand_int(&mut rng, 5) as i32 / 4).min(MAX_AGE as i32);
-                        let state = fire_state_with_age(world, target, new_age);
-                        edit_world(world, target, state, &mut dirty);
+                    let mut bound = 100;
+                    if dy > 1 {
+                        bound += (dy - 1) * 100;
+                    }
+                    let target = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
+                    let odds = ignite_odds_at(world, target);
+                    if odds > 0 {
+                        let chance = ignite_chance(odds, difficulty, age, increased_burnout);
+                        if chance > 0
+                            && rand_int(&mut rng, bound as u32) as i32 <= chance
+                            && (!is_raining() || !is_near_rain(world, target))
+                        {
+                            let new_age =
+                                (age + rand_int(&mut rng, 5) as i32 / 4).min(MAX_AGE as i32);
+                            let next = fire_state_with_age(world, target, new_age);
+                            write_fire_with_on_place(
+                                world,
+                                target,
+                                next,
+                                &mut rng,
+                                &mut dirty,
+                            );
+                        }
                     }
                 }
             }
@@ -624,8 +816,7 @@ pub fn random_tick(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<ChunkKey> 
 }
 
 /// `LavaFluid.isFlammable(level, pos)` : dans les bornes, chunk chargé et
-/// `state.isFlammable(...)` — approché par [`can_burn`] (`ignitedByLava`
-/// n'est pas dans les données Prismarine, documenté).
+/// `state.ignitedByLava()` (table `Blocks.java`, cf. [`ignited_by_lava`]).
 fn is_flammable(world: &World, pos: Pos) -> bool {
     if pos.1 < 0 || pos.1 >= crate::world::chunk::CHUNK_SIZE_Y as i32 {
         return false;
@@ -639,7 +830,7 @@ fn is_flammable(world: &World, pos: Pos) -> bool {
     {
         return false;
     }
-    can_burn(state_at(world, pos))
+    ignited_by_lava(state_at(world, pos))
 }
 
 /// `LavaFluid.hasFlammableNeighbours` : un des 6 voisins est inflammable.
@@ -693,7 +884,7 @@ pub fn random_tick_lava(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<Chunk
             if is_air_state(state) {
                 if has_flammable_neighbours(world, p) {
                     let fire = placement_state(world, p);
-                    edit_world(world, p, fire, &mut dirty);
+                    write_fire_with_on_place(world, p, fire, rng, &mut dirty);
                     return dirty;
                 }
             } else if Chunk::is_solid(block_of_state(state)) {
@@ -717,7 +908,7 @@ pub fn random_tick_lava(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<Chunk
             let above = (p.0, p.1 + 1, p.2);
             if is_air_state(state_at(world, above)) && is_flammable(world, p) {
                 let fire = placement_state(world, p);
-                edit_world(world, above, fire, &mut dirty);
+                write_fire_with_on_place(world, above, fire, rng, &mut dirty);
             }
         }
     }
@@ -779,7 +970,10 @@ mod tests {
         let mut world = empty_world(1);
         let pos = (8, 300, 8);
         let state = state_with(fire_block(), &[("age", "0")]).unwrap();
-        world.set_state_world(pos.0, pos.1, pos.2, state);
+        // Écriture directe (sans `updateShape`/`onPlace` synchrone) pour isoler
+        // le tick planifié : `set_state_world` retirerait le feu immédiatement
+        // (`BaseFireBlock.onPlace` → `canSurvive` faux).
+        world.set_state_world_no_update(pos.0, pos.1, pos.2, state);
         world.schedule_block_tick(pos, fire_block(), 0, TickPriority::Normal);
         let dirty = tick(&mut world, pos);
         assert_eq!(world.get_block_world(8, 300, 8), BLOCK_AIR, "feu retiré");
@@ -1010,7 +1204,7 @@ mod tests {
         let mut world = empty_world(10);
         let pos = (8, 300, 8);
         let state = state_with(fire_block(), &[("age", "0")]).unwrap();
-        world.set_state_world(8, 300, 8, state);
+        world.set_state_world_no_update(8, 300, 8, state);
         world.schedule_block_tick(pos, fire_block(), 0, TickPriority::Normal);
         let dirty = world.tick();
         assert_eq!(world.get_block_world(8, 300, 8), BLOCK_AIR);
@@ -1123,5 +1317,113 @@ mod tests {
             has_increased_fire_burnout(&world, (8, 300, 8)),
             expected.unwrap_or(false)
         );
+    }
+
+    /// `ignitedByLava` : table exacte de `Blocks.java` (planches, bûches,
+    /// feuilles, lits, panneaux, coffres… oui ; pierre, terre, pousse non).
+    #[test]
+    fn table_ignited_by_lava_vanilla() {
+        data();
+        for yes in [
+            "oak_planks",
+            "oak_log",
+            "stripped_oak_log",
+            "oak_leaves",
+            "white_bed",
+            "oak_sign",
+            "oak_hanging_sign",
+            "chest",
+            "trapped_chest",
+            "bookshelf",
+            "white_wool",
+            "tnt",
+            "bamboo",
+            "soul_campfire",
+            "composter",
+            "beehive",
+        ] {
+            let id = crate::minecraft_data::id_by_name(yes)
+                .unwrap_or_else(|| panic!("bloc absent : {yes}"));
+            assert!(
+                ignited_by_lava(crate::world::block::default_state(id)),
+                "{yes} est ignitedByLava"
+            );
+        }
+        for no in [
+            "stone",
+            "dirt",
+            "oak_sapling",
+            "glass",
+            "iron_block",
+            "netherrack",
+            "obsidian",
+        ] {
+            let id = crate::minecraft_data::id_by_name(no).unwrap();
+            assert!(
+                !ignited_by_lava(crate::world::block::default_state(id)),
+                "{no} n'est pas ignitedByLava"
+            );
+        }
+    }
+
+    /// `FireBlock.updateShape` / `SoulFireBlock.updateShape` : retrait
+    /// immédiat du feu dont le support disparaît, conversion en `soul_fire`
+    /// sur sable/terre des âmes, retrait du feu d'âme sans base.
+    #[test]
+    fn update_shape_feu_et_feu_d_ame() {
+        data();
+        let mut world = empty_world(21);
+        let pos = (8, 300, 8);
+        world.set_state_world(8, 299, 8, crate::world::block::default_state(BLOCK_STONE));
+        let fire = state_with(fire_block(), &[("age", "4")]).unwrap();
+        world.set_state_world(pos.0, pos.1, pos.2, fire);
+        assert_eq!(world.get_block_world(8, 300, 8), fire_block());
+
+        // Support retiré → updateShape retire le feu immédiatement (sans
+        // attendre son tick planifié).
+        world.set_state_world(8, 299, 8, BLOCK_AIR);
+        assert_eq!(
+            world.get_block_world(8, 300, 8),
+            BLOCK_AIR,
+            "feu retiré dès la perte du support"
+        );
+
+        // Sable des âmes sous un feu → `updateShape` le convertit en
+        // `soul_fire` (`BaseFireBlock.getState`).
+        let soul_sand = crate::minecraft_data::id_by_name("soul_sand").unwrap();
+        world.set_state_world(8, 299, 8, crate::world::block::default_state(BLOCK_STONE));
+        world.set_state_world(9, 300, 8, BLOCK_AIR);
+        let fire = state_with(fire_block(), &[("age", "2")]).unwrap();
+        world.set_state_world_no_update(pos.0, pos.1, pos.2, fire);
+        world.set_state_world(8, 299, 8, crate::world::block::default_state(soul_sand));
+        assert_eq!(
+            world.get_block_world(8, 300, 8),
+            soul_fire_block(),
+            "feu → feu d'âme sur sable des âmes"
+        );
+        // Base du feu d'âme retirée → retiré immédiatement.
+        world.set_state_world(8, 299, 8, BLOCK_AIR);
+        assert_eq!(world.get_block_world(8, 300, 8), BLOCK_AIR);
+
+        // `place_fire_at` sur sable des âmes pose `soul_fire` sans planifier de
+        // tick de feu ordinaire (SoulFireBlock n'a pas d'`onPlace` FireBlock).
+        world.set_state_world(8, 299, 8, crate::world::block::default_state(soul_sand));
+        let before_ticks = world.ticks.len();
+        assert!(crate::world::block::place_fire_at(&mut world, pos));
+        assert_eq!(world.get_block_world(8, 300, 8), soul_fire_block());
+        assert_eq!(world.ticks.len(), before_ticks, "aucun tick de feu ordinaire");
+    }
+
+    /// Chance d'allumage : difficulté réelle (0..3) et biome à combustion
+    /// accrue (`increased_fire_burnout` divise par deux).
+    #[test]
+    fn chance_allumage_difficulte() {
+        assert_eq!(ignite_chance(5, 0, 0, false), 45 / 30);
+        assert_eq!(ignite_chance(5, 2, 0, false), 59 / 30);
+        assert_eq!(ignite_chance(5, 3, 0, false), 66 / 30);
+        assert_eq!(ignite_chance(5, 3, 15, false), 66 / 45);
+        assert_eq!(ignite_chance(5, 3, 15, true), (66 / 45) / 2);
+        // Difficulté au-delà de 3 bornée.
+        assert_eq!(ignite_chance(5, 9, 0, false), ignite_chance(5, 3, 0, false));
     }
 }

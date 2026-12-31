@@ -421,6 +421,10 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
 ///   - feuilles (`LeavesBlock.updateShape`) : planification d'un tick de
 ///     recalcul de distance à 1 tick (cascade de décomposition), eau si
 ///     `waterlogged` ;
+///   - feu / feu d'âme (`FireBlock.updateShape` / `SoulFireBlock.updateShape`) :
+///     retrait immédiat si le support ou les voisins inflammables manquent,
+///     réévaluation de l'état (`BaseFireBlock.getState` : `soul_fire` sur
+///     sable/terre des âmes) et replanification du tick (`FireBlock.onPlace`) ;
 ///   - `sponge` : `SpongeBlock.onPlace`/`neighborChanged` → absorption de
 ///     l'eau (`maxDepth` 6, max 64 blocs) et passage en `wet_sponge` ;
 ///   - `wet_sponge` : `WetSpongeBlock.onPlace` → séchage en `sponge` en
@@ -451,6 +455,7 @@ enum NeighborKind {
     Environment,
     BubbleColumn,
     Leaves,
+    Fire,
 }
 
 fn neighbor_kind_slow(block: u16) -> NeighborKind {
@@ -512,6 +517,8 @@ fn neighbor_kind_slow(block: u16) -> NeighborKind {
         || bubble_column::is_magma_block(block)
     {
         NeighborKind::BubbleColumn
+    } else if fire::is_fire(block) || fire::is_soul_fire(block) {
+        NeighborKind::Fire
     } else {
         NeighborKind::None
     }
@@ -573,6 +580,7 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         NeighborKind::Environment => environment::neighbor_update(world, pos),
         NeighborKind::BubbleColumn => bubble_column::neighbor_update(world, pos),
         NeighborKind::Leaves => leaves::neighbor_update(world, pos),
+        NeighborKind::Fire => fire::neighbor_update(world, pos),
     }
 }
 
@@ -767,11 +775,15 @@ pub fn place_fire_at(world: &mut World, pos: Pos) -> bool {
         }
     }
     world.set_state_world(pos.0, pos.1, pos.2, state);
-    // Vanilla `FireBlock.onPlace` : premier tick dans 30 + rand(10) ticks.
-    let mut rng = world.random_tick_rng;
-    let delay = fire::tick_delay(&mut rng);
-    world.random_tick_rng = rng;
-    world.schedule_block_tick(pos, fire::fire_block(), delay, TickPriority::Normal);
+    // Vanilla `FireBlock.onPlace` (feu ordinaire uniquement ; `SoulFireBlock`
+    // n'hérite que de `BaseFireBlock.onPlace` et ne planifie aucun tick) :
+    // premier tick dans 30 + rand(10) ticks, RNG consommé une fois.
+    if block_of_state(state) == fire::fire_block() {
+        let mut rng = world.random_tick_rng;
+        let delay = fire::tick_delay(&mut rng);
+        world.random_tick_rng = rng;
+        world.schedule_block_tick(pos, fire::fire_block(), delay, TickPriority::Normal);
+    }
     true
 }
 

@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Gameplay/blocs : feu et feu d'âme fidèles (difficulté, combustion, `updateShape`, `ignitedByLava`)
+- **`world/block/fire.rs`** :
+  - `FireBlock.tick` suit exactement le flux Java : un feu qui ne survit plus
+    est retiré (`removeBlock`) mais le tick **poursuit** (âge, pluie, combustion,
+    allumage) au lieu de retourner tôt, ce qui restaure la séquence d'aléa ;
+    la chance d'allumage utilise `world.difficulty` réel (`0..3`) et non plus
+    `Difficulty.NORMAL` codé en dur ; les écritures de feu (vieillissement,
+    `checkBurnOut`, allumage autour) déclenchent `FireBlock.onPlace` : tick
+    replanifié à `30 + rand(10)` et tirage RNG consommé à chaque écriture,
+    comme `Level.setBlock` ; un TNT consumé par le feu est amorcé même quand
+    la branche `age` le remplace par du feu.
+  - `neighbor_update` porte `FireBlock.updateShape` / `SoulFireBlock.updateShape`
+    (hook `NeighborKind::Fire` dans `world/block/mod.rs`) : retrait immédiat du
+    feu sans support, réévaluation de l'état avec conservation de l'âge et
+    conversion en `soul_fire` sur `#soul_fire_base_blocks` (`soul_sand`,
+    `soul_soil`) ; `BaseFireBlock.getState` est appliqué par `placement_state`
+    (feu d'âme sur sable/terre des âmes) et `place_fire_at` ne planifie plus de
+    tick de feu ordinaire pour un `soul_fire`.
+  - `is_flammable` (allumage par la lave) utilise la table exacte
+    `ignitedByLava` de `Blocks.java` (264 blocs : planches, bûches/bois,
+    feuilles, lits, panneaux, cloches, tapis, bannières…) au lieu de la table
+    de combustibilité du feu ; `ignite_chance` est exposé (formule testée).
+  - En-tête mis à jour (écarts restants : particules/sons `animateTick` déjà
+    couverts par `render::particles_ambient`, `getShape` du feu non modélisé).
+- **Tests** : `world::block::fire::` 18 tests dont `table_ignited_by_lava_vanilla`,
+  `update_shape_feu_et_feu_d_ame`, `chance_allumage_difficulte` ; les tests de
+  tick existants utilisent `set_state_world_no_update` pour isoler le tick
+  planifié (la pose `set_state_world` déclenche désormais `updateShape`/`onPlace`
+  comme Vanilla). Suite `world::block::` (262 passés, 10 ignorés) verte.
+
 ### Moteur/rendu : index O(1) de `chunk_data` (retraits de sections et mises à jour)
 - **`render/mod.rs` / `render/draw.rs`** : `Renderer` maintient un index
   `SectionKey → position` (`SectionValueMap<usize>`, `ChunkHasher`) synchronisé
