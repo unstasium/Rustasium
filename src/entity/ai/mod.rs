@@ -85,6 +85,7 @@
 //   | `Leap`              | `LeapAtTargetGoal.java:553`                      |
 //   | `SlimeJump`         | `Slime.Slime{Float,Attack,RandomDirection,KeepOnJumping}Goal` |
 //   | `FollowParent`      | `FollowParentGoal.java:332`                      |
+//   | `FollowFlockLeader` | `FollowFlockLeaderGoal.java` (bancs de poissons) |
 //   | `Swim`              | `AbstractFish.FishSwimGoal` / `RandomSwimmingGoal` / `Squid.SquidRandomMovementGoal` |
 //   | `Wander`            | `RandomStrollGoal.java:452` / `WaterAvoidingRandomStrollGoal.java:394` |
 //   | `FlyingWander`      | `WaterAvoidingRandomFlyingGoal.java:10` / `Parrot.ParrotWanderGoal` / `Bee.BeeWanderGoal` |
@@ -366,6 +367,12 @@ pub enum Goal {
     /// Vanilla `FollowParentGoal` (`FollowParentGoal.java:332`) — cible
     /// `ai.parent_pos`, remplie par [`assign_parents`].
     FollowParent,
+    /// Vanilla `FollowFlockLeaderGoal` (`FollowFlockLeaderGoal.java`) des
+    /// poissons à banc (Cod/Salmon/TropicalFish, `AbstractSchoolingFish`,
+    /// priorité 5) : suit le leader assigné par [`assign_fish_schools`]
+    /// (même espèce, à ≤ 11 blocs, `navigation.moveTo(leader, 1.0)` recalculé
+    /// tous les `adjustedTickDelay(10)` = 5 ticks). Aucun drapeau Java.
+    FollowFlockLeader,
     /// Vanilla `AbstractFish.FishSwimGoal` (`AbstractFish.java:186`),
     /// `RandomSwimmingGoal`, `Squid.SquidRandomMovementGoal`
     /// (`Squid.java:271`) : nage aléatoire en eau.
@@ -704,7 +711,7 @@ impl GoalMeta for Goal {
             Goal::EatBlock => GoalFlags::MOVE | GoalFlags::LOOK | GoalFlags::JUMP,
             Goal::Leap => GoalFlags::JUMP | GoalFlags::MOVE,
             Goal::SlimeJump => GoalFlags::MOVE | GoalFlags::LOOK | GoalFlags::JUMP,
-            Goal::FollowParent => GoalFlags::NONE,
+            Goal::FollowParent | Goal::FollowFlockLeader => GoalFlags::NONE,
             Goal::Swim => GoalFlags::MOVE,
             Goal::Wander => GoalFlags::MOVE,
             Goal::FlyingWander => GoalFlags::MOVE, // RandomStrollGoal.setFlags(MOVE)
@@ -2445,6 +2452,150 @@ pub fn assign_parents(mobs: &mut [Mob]) {
     }
 }
 
+/// `AbstractSchoolingFish` : banc de poissons (Cod/Salmon/TropicalFish) —
+/// même schéma que [`assign_parents`], appelé avant les ticks des mobs par
+/// l'app (`app::mobs::update_mobs`). Porte la formation `FollowFlockLeaderGoal.canUse`
+/// (`nextStartTick` = `reducedTickDelay(200 + nextInt(200) % 20)`, recherche
+/// des congénères de **même classe** dans l'AABB gonflée `(8, 8, 8)`,
+/// leader préféré `canBeFollowed` sinon soi-même, ajout des non-suiveurs
+/// limité à `getMaxSchoolSize()` : 5 pour le saumon, 4 sinon) et entretient
+/// `fish_school_size` (nombre de suiveurs vivants + 1) ainsi que les liens
+/// `fish_leader`. Les maillons morts ou d'une autre espèce sont rompus.
+pub fn assign_fish_schools(mobs: &mut [Mob]) {
+    use crate::entity::ai::entity_view::aabb_intersects;
+    use crate::entity::mob::is_schooling_fish;
+    use crate::entity::rand_int;
+    use cgmath::Point3;
+
+    let n = mobs.len();
+    let mut schooling = vec![false; n];
+    let mut any = false;
+    for (i, m) in mobs.iter().enumerate() {
+        if is_schooling_fish(m.kind) {
+            schooling[i] = true;
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    // Snapshot immuable (uid, espèce, boîte, vivant) et table uid → indice.
+    let mut uid_index: Vec<(u64, usize)> = Vec::new();
+    let mut boxes: Vec<Option<crate::physics::collision::Aabb>> = Vec::with_capacity(n);
+    let mut alive: Vec<bool> = Vec::with_capacity(n);
+    let mut kinds: Vec<MobKind> = Vec::with_capacity(n);
+    for (i, m) in mobs.iter().enumerate() {
+        uid_index.push((m.uid, i));
+        kinds.push(m.kind);
+        alive.push(m.is_alive() && !m.discarded);
+        boxes.push(Some(m.aabb()));
+    }
+    let find_index = |uid: u64| -> Option<usize> {
+        uid_index.iter().find(|(u, _)| *u == uid).map(|(_, i)| *i)
+    };
+    // 1) Valide les liens de suivi (leader vivant, même espèce, pas soi-même).
+    let mut follower = vec![false; n];
+    for i in 0..n {
+        if !schooling[i] {
+            continue;
+        }
+        if let Some(leader_id) = mobs[i].ai.fish_leader {
+            let ok = find_index(leader_id.0).is_some_and(|li| {
+                li != i && schooling[li] && alive[li] && kinds[li] == kinds[i]
+            });
+            if ok {
+                follower[i] = true;
+            } else {
+                mobs[i].ai.fish_leader = None;
+            }
+        }
+    }
+    // 2) Recalcule `school_size` de chaque poisson à partir des liens valides.
+    for i in 0..n {
+        if schooling[i] {
+            mobs[i].ai.fish_school_size = 1;
+        }
+    }
+    for i in 0..n {
+        if follower[i] {
+            if let Some(lid) = mobs[i].ai.fish_leader {
+                if let Some(li) = find_index(lid.0) {
+                    mobs[li].ai.fish_school_size =
+                        mobs[li].ai.fish_school_size.saturating_add(1);
+                }
+            }
+        }
+    }
+    // 3) Formation : un poisson sans suiveurs et non suiveur décompte son
+    //    minuteur ; à zéro il fonde/choisit un banc dans sa boîte gonflée de 8.
+    for i in 0..n {
+        if !schooling[i] || !alive[i] || follower[i] {
+            continue;
+        }
+        if mobs[i].ai.fish_school_size > 1 {
+            continue;
+        }
+        if mobs[i].ai.fish_next_start_tick > 0 {
+            mobs[i].ai.fish_next_start_tick -= 1;
+            continue;
+        }
+        let roll = rand_int(&mut mobs[i].rng, 200) as i32;
+        mobs[i].ai.fish_next_start_tick = reduced_tick_delay(200 + roll % 20);
+        let kmax = |idx: usize| -> i32 {
+            if kinds[idx] == MobKind::Salmon { 5 } else { 4 }
+        };
+        // Liste `getEntitiesOfClass(getClass(), bbox.inflate(8,8,8))`.
+        let b = boxes[i].expect("boîte");
+        let query = crate::physics::collision::Aabb {
+            min: Point3::new(b.min.x - 8.0, b.min.y - 8.0, b.min.z - 8.0),
+            max: Point3::new(b.max.x + 8.0, b.max.y + 8.0, b.max.z + 8.0),
+        };
+        let mut list: Vec<usize> = Vec::new();
+        for j in 0..n {
+            if !schooling[j] || !alive[j] || kinds[j] != kinds[i] {
+                continue;
+            }
+            let Some(bj) = boxes[j] else { continue };
+            if !aabb_intersects(&query, &bj) {
+                continue;
+            }
+            let can_be_followed = mobs[j].ai.fish_school_size > 1
+                && mobs[j].ai.fish_school_size < kmax(j);
+            if can_be_followed || !follower[j] {
+                list.push(j);
+            }
+        }
+        // `DataFixUtils.orElse(list.filter(canBeFollowed).findAny(), this)`.
+        let leader_idx = list
+            .iter()
+            .copied()
+            .find(|&j| {
+                mobs[j].ai.fish_school_size > 1 && mobs[j].ai.fish_school_size < kmax(j)
+            })
+            .unwrap_or(i);
+        let leader_uid = mobs[leader_idx].uid;
+        let room = (kmax(leader_idx) - mobs[leader_idx].ai.fish_school_size).max(0) as usize;
+        let mut added = 0usize;
+        let mut new_followers: Vec<usize> = Vec::new();
+        for &j in &list {
+            if added >= room {
+                break;
+            }
+            if j == leader_idx || follower[j] {
+                continue;
+            }
+            mobs[j].ai.fish_leader = Some(crate::entity::ai::EntityId::mob(leader_uid));
+            new_followers.push(j);
+            added += 1;
+        }
+        for j in new_followers {
+            follower[j] = true;
+            mobs[leader_idx].ai.fish_school_size =
+                mobs[leader_idx].ai.fish_school_size.saturating_add(1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2502,6 +2653,7 @@ mod tests {
                 true,
             ),
             (Goal::FollowParent, GoalFlags::NONE, false), // aucun setFlags Java
+            (Goal::FollowFlockLeader, GoalFlags::NONE, false), // aucun setFlags Java
             (Goal::Swim, GoalFlags::MOVE, false),
             (Goal::Wander, GoalFlags::MOVE, false),
             (Goal::FlyingWander, GoalFlags::MOVE, false),
@@ -2862,6 +3014,92 @@ mod tests {
         )];
         assign_parents(&mut alone);
         assert_eq!(alone[0].ai.parent_pos, None);
+    }
+
+    /// `AbstractSchoolingFish` / `FollowFlockLeaderGoal` : un poisson sans
+    /// banc fonde un banc avec ses congénères de même espèce dans la boîte
+    /// gonflée de 8 (jamais une autre espèce), plafonné à `getMaxSchoolSize`
+    /// (4 pour la morue, 5 pour le saumon), et un banc existant adopte un
+    /// nouveau venu tant qu'il reste de la place.
+    #[test]
+    fn assign_fish_schools_forme_et_complete_les_bancs() {
+        use crate::entity::ai::entity_view::snapshot_mob;
+        let mut rng = 7u32;
+        let mut cod_a = Mob::new(MobKind::Cod, Vector3::new(0.5, 300.0, 0.5), &mut rng);
+        let mut cod_b = Mob::new(MobKind::Cod, Vector3::new(1.5, 300.0, 0.5), &mut rng);
+        let mut cod_far = Mob::new(MobKind::Cod, Vector3::new(30.5, 300.0, 0.5), &mut rng);
+        let mut salmon = Mob::new(MobKind::Salmon, Vector3::new(1.0, 300.0, 0.5), &mut rng);
+        let mut puffer =
+            Mob::new(MobKind::Pufferfish, Vector3::new(1.0, 300.0, 1.0), &mut rng);
+        cod_a.ai.fish_next_start_tick = 0;
+        cod_far.ai.fish_next_start_tick = 10;
+        salmon.ai.fish_next_start_tick = 10;
+        puffer.ai.fish_next_start_tick = 10;
+        cod_b.ai.fish_next_start_tick = 50;
+        let mut mobs = vec![cod_a, cod_b, cod_far, salmon, puffer];
+        assign_fish_schools(&mut mobs);
+        // cod_a fonde le banc : cod_b le rejoint (même espèce dans la boîte).
+        assert_eq!(mobs[0].ai.fish_school_size, 2);
+        assert_eq!(mobs[1].ai.fish_leader, Some(EntityId::mob(mobs[0].uid)));
+        assert_eq!(mobs[0].ai.fish_leader, None);
+        assert!(
+            (100..=109).contains(&mobs[0].ai.fish_next_start_tick),
+            "minuteur = reducedTickDelay(200 + rand(200)%20) : {}",
+            mobs[0].ai.fish_next_start_tick
+        );
+        // Poisson hors de portée : son propre minuteur décrémente seulement.
+        assert_eq!(mobs[2].ai.fish_leader, None);
+        assert_eq!(mobs[2].ai.fish_next_start_tick, 9);
+        assert_eq!(mobs[3].ai.fish_leader, None, "espèce différente");
+        assert_eq!(mobs[3].ai.fish_next_start_tick, 9);
+        assert_eq!(mobs[4].ai.fish_leader, None, "poisson-globe sans banc");
+        assert_eq!(mobs[4].ai.fish_next_start_tick, 10);
+        assert!(mobs[0].fish_can_be_followed());
+        assert!(!mobs[1].fish_can_be_followed());
+
+        let view = EntityView::new(
+            mobs.iter()
+                .enumerate()
+                .map(|(i, m)| snapshot_mob(m, Some(i), None))
+                .collect(),
+            2,
+        );
+        assert!(mobs[1].fish_is_follower(&view));
+        assert!(mobs[1].fish_in_range_of_leader(&view));
+        assert!(!mobs[0].fish_is_follower(&view));
+
+        // Un nouveau venu à portée est adopté par le banc existant
+        // (`canBeFollowed` prioritaire sur soi-même) : 2 → 3.
+        let mut cod_new = Mob::new(MobKind::Cod, Vector3::new(2.5, 300.0, 0.5), &mut rng);
+        cod_new.ai.fish_next_start_tick = 0;
+        mobs.push(cod_new);
+        let new_uid = mobs[5].uid;
+        assign_fish_schools(&mut mobs);
+        assert_eq!(mobs[0].ai.fish_school_size, 3);
+        assert_eq!(mobs[5].ai.fish_leader, Some(EntityId::mob(mobs[0].uid)));
+        let _ = new_uid;
+
+        // Lien vers un leader mort ou disparu : rompu.
+        mobs[5].ai.fish_leader = Some(EntityId::mob(999_999));
+        assign_fish_schools(&mut mobs);
+        assert_eq!(mobs[5].ai.fish_leader, None);
+
+        // Plafond du saumon (5) : un banc de 5 saumons (chef + 4) est plein.
+        let mut s: Vec<_> = (0..5)
+            .map(|i| {
+                let mut m = Mob::new(
+                    MobKind::Salmon,
+                    Vector3::new(i as f32, 300.0, 0.0),
+                    &mut rng,
+                );
+                m.ai.fish_next_start_tick = if i == 0 { 0 } else { 10 };
+                m
+            })
+            .collect();
+        assign_fish_schools(&mut s);
+        assert_eq!(s[0].ai.fish_school_size, 5);
+        assert!(!s[0].fish_can_be_followed(), "banc plein à 5");
+        assert!(s[1..].iter().all(|m| m.ai.fish_leader == Some(EntityId::mob(s[0].uid))));
     }
 
     /// `PatrollingMonster.LongDistancePatrolGoal` : priorité 4 héritée par

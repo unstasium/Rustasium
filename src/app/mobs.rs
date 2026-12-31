@@ -823,6 +823,8 @@ impl App {
         breeding::assign_mates(&mut self.mobs);
         // Parents → enfants (`FollowParentGoal`), comme `assign_mates`.
         crate::entity::ai::assign_parents(&mut self.mobs);
+        // Bancs de poissons (`FollowFlockLeaderGoal`, Cod/Salmon/TropicalFish).
+        crate::entity::ai::assign_fish_schools(&mut self.mobs);
 
         let mut damage = 0.0f32;
         let mut player_knockback: Option<Vector3<f32>> = None;

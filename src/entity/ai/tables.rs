@@ -652,9 +652,17 @@ const DOLPHIN: &[GoalSpec] = &[
 ];
 
 /// AbstractFish.java:85-90 (Cod, Salmon, TropicalFish, Tadpole).
-/// Non portables : FollowFlockLeaderGoal 5 (AbstractSchoolingFish.java:24,
-/// banc inter-entités), bucket.
+/// `Tadpole` (AbstractFish direct) n'a pas `FollowFlockLeaderGoal`.
 const FISH: &[GoalSpec] = &[g(0, Goal::Panic), g(2, Goal::Avoid), g(4, Goal::Swim)];
+
+/// AbstractSchoolingFish.java:24 : Cod, Salmon, TropicalFish ajoutent
+/// `FollowFlockLeaderGoal` en priorité 5 (`canRandomSwim = !isFollower`).
+const SCHOOLING_FISH: &[GoalSpec] = &[
+    g(0, Goal::Panic),
+    g(2, Goal::Avoid),
+    g(4, Goal::Swim),
+    g(5, Goal::FollowFlockLeader),
+];
 
 /// Pufferfish.java:85-88 : buts d'`AbstractFish` + `PufferfishPuffGoal`
 /// priorité 1 (`registerGoals` : super puis addGoal(1)).
@@ -1063,7 +1071,7 @@ pub fn goals_for(kind: MobKind) -> &'static [GoalSpec] {
         MobKind::Cat => CAT,
         MobKind::CaveSpider => SPIDER,
         MobKind::Chicken => GRAZER,
-        MobKind::Cod => FISH,
+        MobKind::Cod => SCHOOLING_FISH,
         MobKind::Cow => GRAZER,
         MobKind::Creeper => CREEPER,
         MobKind::Dolphin => DOLPHIN,
@@ -1102,7 +1110,7 @@ pub fn goals_for(kind: MobKind) -> &'static [GoalSpec] {
         MobKind::Pufferfish => PUFFERFISH,
         MobKind::Rabbit => RABBIT,
         MobKind::Ravager => RAVAGER,
-        MobKind::Salmon => FISH,
+        MobKind::Salmon => SCHOOLING_FISH,
         MobKind::Sheep => SHEEP,
         MobKind::Shulker => SHULKER,
         MobKind::Silverfish => SILVERFISH,
@@ -1117,7 +1125,7 @@ pub fn goals_for(kind: MobKind) -> &'static [GoalSpec] {
         MobKind::Strider => STRIDER,
         MobKind::Tadpole => FISH,
         MobKind::TraderLlama => TRADER_LLAMA,
-        MobKind::TropicalFish => FISH,
+        MobKind::TropicalFish => SCHOOLING_FISH,
         MobKind::Turtle => TURTLE,
         MobKind::Vex => VEX,
         MobKind::Villager => VILLAGER,

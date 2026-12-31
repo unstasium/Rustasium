@@ -3127,6 +3127,17 @@ pub struct AiState {
     pub breed_love_time: i32,
     /// `FollowParentGoal.timeToRecalcPath` (`adjustedTickDelay(10)`).
     pub follow_parent_recalc: i32,
+    /// `AbstractSchoolingFish.leader` : uid du leader de banc (lien entretenu
+    /// par `entity::ai::assign_fish_schools`, validé vivant/même espèce).
+    pub fish_leader: Option<EntityId>,
+    /// `AbstractSchoolingFish.schoolSize` (1 + suiveurs vivants, plafonné par
+    /// `getMaxSchoolSize` : 5 saumon, 4 autre).
+    pub fish_school_size: i32,
+    /// `FollowFlockLeaderGoal.nextStartTick` (`reducedTickDelay(200 +
+    /// nextInt(200) % 20)`).
+    pub fish_next_start_tick: i32,
+    /// `FollowFlockLeaderGoal.timeToRecalcPath` (`adjustedTickDelay(10)` = 5).
+    pub fish_follow_recalc: i32,
     /// `FollowOwnerGoal.timeToRecalcPath` (`adjustedTickDelay(10)` = 5).
     pub follow_owner_recalc: i32,
     /// `FollowMobGoal.followingMob` (cible stable) et `timeToRecalcPath`
@@ -3450,6 +3461,10 @@ impl AiState {
             tempt_p_rot_y: 0.0,
             breed_love_time: 0,
             follow_parent_recalc: 0,
+            fish_leader: None,
+            fish_school_size: 1,
+            fish_next_start_tick: 0,
+            fish_follow_recalc: 0,
             follow_owner_recalc: 0,
             follow_mob_target: None,
             follow_mob_recalc: 0,
@@ -6619,6 +6634,13 @@ pub fn sun_sensitive_kind(kind: MobKind) -> bool {
 
 /// Espèces à inventaire de cheval (`AbstractHorse` : selle + armure + coffre
 /// optionnel). Les lamas partagent `AbstractChestedHorse` (15 slots).
+/// `AbstractSchoolingFish` (1.20.1) : poissons à banc (Cod, Salmon,
+/// TropicalFish). Le têtard et le poisson-globe héritent directement
+/// d'`AbstractFish` et n'ont ni banc ni `FollowFlockLeaderGoal`.
+pub fn is_schooling_fish(kind: MobKind) -> bool {
+    matches!(kind, MobKind::Cod | MobKind::Salmon | MobKind::TropicalFish)
+}
+
 pub fn is_horse_like(kind: MobKind) -> bool {
     matches!(
         kind,
@@ -8706,6 +8728,13 @@ impl Mob {
             more_carrot_ticks: 0,
         };
         mob.ai.target_rng = seed.wrapping_mul(0x9E37_79B9).max(1);
+        // `FollowFlockLeaderGoal` constructeur (`AbstractSchoolingFish` :
+        // `nextStartTick = reducedTickDelay(200 + random.nextInt(200) % 20)`),
+        // tiré sur le flux propre de l'entité (`mob.rng`).
+        if is_schooling_fish(kind) {
+            let roll = rand_int(&mut mob.rng, 200) as i32;
+            mob.ai.fish_next_start_tick = ai::reduced_tick_delay(200 + roll % 20);
+        }
         // `Shulker` naît fermé (`DATA_PEEK_ID = 0`) : le modificateur d'armure
         // couvert (`Covered armor bonus` +20) est posé dès la construction.
         if kind == MobKind::Shulker {
@@ -9887,6 +9916,77 @@ impl Mob {
                 | MobKind::Pufferfish
                 | MobKind::Tadpole
         )
+    }
+
+    /// `AbstractSchoolingFish.getMaxSchoolSize` : 5 pour le saumon
+    /// (`Salmon.java:16`), 4 par défaut (`Mob.getMaxSpawnClusterSize`).
+    pub fn fish_max_school_size(&self) -> i32 {
+        if self.kind == MobKind::Salmon { 5 } else { 4 }
+    }
+
+    /// `AbstractSchoolingFish.isFollower` : `leader != null && leader.isAlive()`.
+    pub fn fish_is_follower(&self, view: &EntityView) -> bool {
+        if !is_schooling_fish(self.kind) {
+            return false;
+        }
+        self.ai
+            .fish_leader
+            .and_then(|id| view.find(id))
+            .is_some_and(|l| l.alive)
+    }
+
+    /// `AbstractSchoolingFish.hasFollowers` : `schoolSize > 1`.
+    pub fn fish_has_followers(&self) -> bool {
+        is_schooling_fish(self.kind) && self.ai.fish_school_size > 1
+    }
+
+    /// `AbstractSchoolingFish.canBeFollowed` : `hasFollowers() &&
+    /// schoolSize < getMaxSchoolSize()`.
+    pub fn fish_can_be_followed(&self) -> bool {
+        self.fish_has_followers() && self.ai.fish_school_size < self.fish_max_school_size()
+    }
+
+    /// `AbstractSchoolingFish.inRangeOfLeader` : `distanceToSqr(leader) <= 121`.
+    pub fn fish_in_range_of_leader(&self, view: &EntityView) -> bool {
+        self.ai
+            .fish_leader
+            .and_then(|id| view.find(id))
+            .filter(|l| l.alive)
+            .is_some_and(|l| (l.position - self.position).magnitude2() <= 121.0)
+    }
+
+    /// `AbstractSchoolingFish.tick` : avec des suiveurs, tirage
+    /// `random.nextInt(200) == 1` ; si le comptage des congénères vivants
+    /// (même classe, AABB gonflée 8) est ≤ 1, `schoolSize = 1`.
+    fn tick_fish_school_prune(&mut self, view: Option<&EntityView>) {
+        if !is_schooling_fish(self.kind) || self.ai.fish_school_size <= 1 {
+            return;
+        }
+        if rand_int(&mut self.rng, 200) != 1 {
+            return;
+        }
+        let count = match view {
+            Some(v) => {
+                let a = self.aabb();
+                let query = crate::physics::collision::Aabb {
+                    min: cgmath::Point3::new(a.min.x - 8.0, a.min.y - 8.0, a.min.z - 8.0),
+                    max: cgmath::Point3::new(a.max.x + 8.0, a.max.y + 8.0, a.max.z + 8.0),
+                };
+                let kind = self.kind;
+                let mut count = 0usize;
+                v.for_each_in_aabb(&query, |e| {
+                    if e.alive && e.kind == Some(kind) {
+                        count += 1;
+                    }
+                    true
+                });
+                count
+            }
+            None => 1,
+        };
+        if count <= 1 {
+            self.ai.fish_school_size = 1;
+        }
     }
 
     /// Mob dont les cibles de fuite/nage doivent rester **dans l'eau**
@@ -12529,6 +12629,7 @@ impl Mob {
         if self.kind == MobKind::Pufferfish && self.health > 0.0 {
             self.tick_pufferfish();
         }
+        self.tick_fish_school_prune(view);
         // `Tadpole.aiStep` (Tadpole.java:88-92) : serveur, `setAge(age + 1)` ;
         // à 24 000 ticks, conversion en grenouille (variante du biome courant).
         if self.kind == MobKind::Tadpole && !self.is_dead() && self.tick_tadpole_growth(world) {
@@ -29633,6 +29734,7 @@ impl Mob {
                 ) == 0
             }
             Goal::SlimeJump => self.is_slime(),
+            Goal::FollowFlockLeader => self.fish_is_follower(view),
             Goal::FollowParent => {
                 // `FollowParentGoal.canUse` (FollowParentGoal.java:43-60) :
                 // bébé, parent (pré-assigné) à ≥ 3 blocs (d² ≥ 9) dans la
@@ -29649,9 +29751,13 @@ impl Mob {
             }
             Goal::Swim => {
                 // `RandomSwimmingGoal.canUse` (RandomStrollGoal.java:40-55 +
-                // AbstractFish.FishSwimGoal) : dans l'eau, tirage
+                // AbstractFish.FishSwimGoal) : `canRandomSwim()` (faux pour un
+                // suiveur d'`AbstractSchoolingFish`), dans l'eau, tirage
                 // `nextInt(reducedTickDelay(interval)) == 0` puis position
                 // d'eau atteignable (10 blocs ±7).
+                if is_schooling_fish(self.kind) && self.fish_is_follower(view) {
+                    return false;
+                }
                 if !in_water {
                     return false;
                 }
@@ -30743,6 +30849,11 @@ impl Mob {
             Goal::EatBlock => self.ai.eat_ticks > 0,
             Goal::Leap => !self.on_ground,
             Goal::SlimeJump => self.is_slime(),
+            Goal::FollowFlockLeader => {
+                // `FollowFlockLeaderGoal.canContinueToUse` : `isFollower() &&
+                // inRangeOfLeader()` (leader vivant, d² ≤ 121).
+                self.fish_is_follower(view) && self.fish_in_range_of_leader(view)
+            }
             Goal::FollowParent => {
                 if self.kind == MobKind::Fox && self.fox_is_defending() {
                     return false;
@@ -31237,6 +31348,10 @@ impl Mob {
                 // `FollowMobGoal.start` : `timeToRecalcPath = 0`.
                 self.ai.follow_mob_recalc = 0;
             }
+            Goal::FollowFlockLeader => {
+                // `FollowFlockLeaderGoal.start` : `timeToRecalcPath = 0`.
+                self.ai.fish_follow_recalc = 0;
+            }
             Goal::FollowParent => {
                 // `FollowParentGoal.start` (l. 62-64) ; `FoxFollowParentGoal`
                 // remet les états du renard à faux.
@@ -31716,6 +31831,15 @@ impl Mob {
                 // `EatBlockGoal.stop` (l. 94-96) : eatAnimationTick = 0.
                 self.ai.eat_ticks = 0;
             }
+            Goal::FollowFlockLeader => {
+                // `FollowFlockLeaderGoal.stop` → `stopFollowing()` : retire le
+                // lien (`schoolSize` du leader est recalculé par
+                // `assign_fish_schools` au tick suivant), arrête la navigation.
+                self.ai.fish_leader = None;
+                self.ai.fish_follow_recalc = 0;
+                self.ai.nav.stop();
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
             Goal::FollowParent => {
                 self.ai.follow_parent_recalc = 0;
                 self.ai.nav.stop();
@@ -32122,6 +32246,11 @@ impl Mob {
             // `LeapAtTargetGoal` n'a pas de `tick` : tout est dans `start`.
             Goal::Leap => None,
             Goal::SlimeJump => self.run_slime_jump(in_water, player, view),
+            Goal::FollowFlockLeader => {
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                self.run_follow_flock_leader(world, view);
+                None
+            }
             Goal::FollowParent => {
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
                 self.run_follow_parent(world);
@@ -33939,6 +34068,37 @@ impl Mob {
         // `decreaseSquish` : magma cube 0,9, slime 0,6.
         st.target_squish *= if magma { 0.9 } else { 0.6 };
         self.slime = Some(st);
+    }
+
+    /// `FollowFlockLeaderGoal.tick` : `if (--timeToRecalcPath <= 0)
+    /// timeToRecalcPath = adjustedTickDelay(10); pathToLeader()` —
+    /// `navigation.moveTo(leader, 1.0)`. Le compteur est tenu pour la parité ;
+    /// comme `FollowParent`, le `PathNavigation` du moteur n'a pas de tick
+    /// séparé et `follow_target` (vitesse `kind.speed() × 1.0`) est appelé à
+    /// chaque tick du but.
+    fn run_follow_flock_leader(&mut self, world: &World, view: &EntityView) {
+        self.ai.fish_follow_recalc -= 1;
+        if self.ai.fish_follow_recalc <= 0 {
+            self.ai.fish_follow_recalc = ai::adjusted_tick_delay(
+                Goal::FollowFlockLeader.requires_update_every_tick(),
+                10,
+            );
+        }
+        if !self.fish_is_follower(view) {
+            return;
+        }
+        let Some(leader) = self
+            .ai
+            .fish_leader
+            .and_then(|id| view.find(id))
+            .filter(|l| l.alive)
+        else {
+            return;
+        };
+        let target = leader.position;
+        let speed = self.kind.speed();
+        // `pathToLeader()` : rien si aucun chemin (pas de steering direct).
+        let _ = self.follow_target(world, target, speed);
     }
 
     /// `FollowParentGoal.tick` (FollowParentGoal.java:380-385) : rejoint
@@ -44100,6 +44260,119 @@ mod tests {
             creeper.ai.swell, 3,
             "tick partiel : Swell (requiresUpdateEveryTick) ticke quand même"
         );
+    }
+
+    /// `FollowFlockLeaderGoal` : un suiveur (leader vivant dans la vue) active
+    /// le but, continue tant que d² ≤ 121, ticke tous les 5 ticks, et
+    /// `Swim` est bloqué par `AbstractSchoolingFish.canRandomSwim = !isFollower`.
+    #[test]
+    fn follow_flock_leader_can_use_tick_et_swim_bloque() {
+        let mut world = flat_world();
+        let mut leader = spawn(MobKind::Cod, 8.5, 300.0, 8.5);
+        let mut follower = spawn(MobKind::Cod, 10.5, 300.0, 8.5);
+        follower.ai.fish_leader = Some(crate::entity::ai::EntityId::mob(leader.uid));
+        let view = EntityView::new(
+            vec![
+                crate::entity::ai::entity_view::snapshot_mob(&leader, None, Some(&world)),
+                crate::entity::ai::entity_view::snapshot_mob(&follower, None, Some(&world)),
+            ],
+            2,
+        );
+        assert!(follower.fish_is_follower(&view));
+        assert!(follower.goal_can_use(
+            &world,
+            Goal::FollowFlockLeader,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+        assert!(follower.goal_can_continue(
+            &world,
+            Goal::FollowFlockLeader,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+        // `FishSwimGoal.canUse` = canRandomSwim() && super.canUse().
+        assert!(!follower.goal_can_use(
+            &world,
+            Goal::Swim,
+            true,
+            None,
+            false,
+            &view,
+            2
+        ));
+        // Chef sans banc : canUse faux (aucun suiveur, aucun leader).
+        assert!(!leader.goal_can_use(
+            &world,
+            Goal::FollowFlockLeader,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+
+        follower.goal_start(&mut world, Goal::FollowFlockLeader, None, false, &view);
+        assert_eq!(follower.ai.fish_follow_recalc, 0);
+        follower.goal_tick(
+            &mut world,
+            Goal::FollowFlockLeader,
+            None,
+            false,
+            false,
+            2,
+            &view,
+        );
+        assert_eq!(follower.ai.fish_follow_recalc, 5);
+        assert_eq!(follower.ai.fish_follow_recalc, ai::adjusted_tick_delay(false, 10));
+
+        // Hors de portée (> 11 blocs, d² > 121) : canContinueToUse faux.
+        leader.position = Vector3::new(25.5, 300.0, 8.5);
+        let far = EntityView::new(
+            vec![
+                crate::entity::ai::entity_view::snapshot_mob(&leader, None, Some(&world)),
+                crate::entity::ai::entity_view::snapshot_mob(&follower, None, Some(&world)),
+            ],
+            2,
+        );
+        assert!(!follower.goal_can_continue(
+            &world,
+            Goal::FollowFlockLeader,
+            false,
+            None,
+            false,
+            &far,
+            2
+        ));
+        // Leader mort : isFollower faux, canUse faux.
+        leader.health = 0.0;
+        let dead = EntityView::new(
+            vec![
+                crate::entity::ai::entity_view::snapshot_mob(&leader, None, Some(&world)),
+                crate::entity::ai::entity_view::snapshot_mob(&follower, None, Some(&world)),
+            ],
+            2,
+        );
+        assert!(!follower.fish_is_follower(&dead));
+        assert!(!follower.goal_can_use(
+            &world,
+            Goal::FollowFlockLeader,
+            false,
+            None,
+            false,
+            &dead,
+            2
+        ));
+        // `stop` → stopFollowing : lien effacé, navigation arrêtée.
+        follower.goal_stop(Goal::FollowFlockLeader);
+        assert_eq!(follower.ai.fish_leader, None);
+        assert_eq!(follower.ai.fish_follow_recalc, 0);
     }
 
     /// `adjustedTickDelay` appliqué aux compteurs des buts (Goal.java:45-51) :

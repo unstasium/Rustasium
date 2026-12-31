@@ -1,5 +1,43 @@
 ## [Unreleased]
 
+### Gameplay/IA : bancs de poissons (`FollowFlockLeaderGoal`, Cod/Salmon/TropicalFish)
+- **`entity/ai/mod.rs` / `entity/ai/tables.rs`** : nouveau but Vanilla
+  `Goal::FollowFlockLeader` (priorité 5 d'`AbstractSchoolingFish`, aucun
+  drapeau, sans `requiresUpdateEveryTick`) pour Cod, Salmon et TropicalFish
+  (le Têtard garde la table `FISH` sans banc, le poisson-globe sans banc comme
+  Vanilla). `assign_fish_schools` (appelé par `app::mobs::update_mobs` avant
+  les ticks, comme `assign_parents`) porte `FollowFlockLeaderGoal.canUse` :
+  minuteur `reducedTickDelay(200 + nextInt(200) % 20)`, recherche des
+  congénères de même espèce dans l'AABB gonflée `(8, 8, 8)`, chef préféré
+  `canBeFollowed` sinon soi-même, ajout des non-suiveurs dans la limite de
+  `getMaxSchoolSize` (5 pour le saumon, 4 pour les autres), validation/rupture
+  des liens morts ou d'une autre espèce et entretien de `school_size`.
+- **`entity/mob.rs`** : champs `fish_leader`/`fish_school_size`/
+  `fish_next_start_tick`/`fish_follow_recalc`, helpers `fish_is_follower`,
+  `fish_has_followers`, `fish_can_be_followed`, `fish_in_range_of_leader`,
+  `fish_max_school_size` ; `Goal::FollowFlockLeader`
+  (`canUse`/`canContinueToUse` d² ≤ 121/`start`/`stop`/`tick` :
+  `adjustedTickDelay(10)` puis `navigation.moveTo(leader, 1.0)` via
+  `follow_target`) ; `AbstractSchoolingFish.canRandomSwim = !isFollower`
+  bloque `Goal::Swim` pour un suiveur ; `AbstractSchoolingFish.tick` :
+  compteur `schoolSize` remis à 1 si le tirage `nextInt(200) == 1` ne trouve
+  plus qu'un seul congénère vivant dans la boîte gonflée de 8.
+- **Écarts documentés** : `AbstractSchoolingFish.finalizeSpawn` (données de
+  groupe `SchoolSpawnGroupData`) n'est pas branché à la création d'entité :
+  les poissons d'un même banc se regroupent au tick suivant via
+  `assign_fish_schools` (≤ 1 tick de décalage) ; `stopFollowing` efface le
+  lien côté suiveur et le `schoolSize` du chef est recalculé au passage
+  suivant d'`assign_fish_schools` (au tick suivant) ; le compteur de chemin
+  est tenu mais `follow_target` est appelé chaque tick du but comme
+  `FollowParent` (pas de tick de navigation séparé dans le moteur).
+- **Tests** : `assign_fish_schools_forme_et_complete_les_bancs` (formation
+  d'un banc de morues, espèce différente ignorée, minuteur, adoption d'un
+  nouveau venu, lien cassé, plafond saumon 5), `follow_flock_leader_can_use_tick_et_swim_bloque`
+  (canUse/canContinue/tick 5 ticks/hors portée/leader mort/stop, blocage de
+  `Swim`) ; suites `entity::ai::` (38 passés, 2 ignorés), filtres `poisson`
+  (12 passés), `flags_et_requires_every_tick_vanilla` et
+  `tables_couvrent_les_79_mobs` vertes.
+
 ### Moteur/rendu : cache de géométrie statique des block entities (scènes mixtes ×3,00)
 - **`render/block_entity.rs`** : `BlockEntityRenderer::prepare` re-maillait
   toutes les block entities dès qu'une seule espèce animée (table
