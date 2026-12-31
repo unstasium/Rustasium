@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Moteur/rendu : cache de géométrie statique des block entities (scènes mixtes ×3,00)
+- **`render/block_entity.rs`** : `BlockEntityRenderer::prepare` re-maillait
+  toutes les block entities dès qu'une seule espèce animée (table
+  d'enchantement, bannière, beacon, conduit, shulker, portail/passerelle de
+  l'End) était présente dans la scène, y compris les centaines de panneaux,
+  coffres, crânes, lits et feux de camp statiques. Nouveau
+  `BlockEntityStaticCache` (aligné sur `instances`, clé = instance convertie
+  complète position/yaw/lumière/état) : seules les instances animées ou
+  modifiées sont maillées ; les instances statiques inchangées sont recopiées
+  depuis leur géométrie en cache (indices décalés de la base, auxiliaires
+  portail recopiés). Toute modification d'un panneau (texte, position,
+  lumière…) invalide sa seule entrée ; l'ordre de sortie reste identique.
+  Nouveaux accesseurs `static_cache_hit_count()` /
+  `BlockEntityStaticCache::hit_count()` (diagnostic).
+- **Mesure reproductible** (profil test, machine au repos,
+  `--test-threads=1`) : `bench_cache_statique_block_entities` — scène mixte
+  200 panneaux + 100 coffres statiques + 50 tables d'enchantement animées sur
+  60 frames : construction complète **59,32 ms → 19,76 ms (×3,00)**.
+  Commande : `cargo test --bin minecraft_rs --profile test bench_cache_statique_block_entities -- --ignored --nocapture`.
+- **Tests** : `cache_statique_geometrie_identique_et_reutilisee` (sortie
+  identique octets pour octets à `build_block_entity_mesh_into`, 2
+  réutilisations/frame sur 4 instances, invalidation ciblée sur position et
+  texte) ; suite `render::block_entity::tests` (42 passés, 3 ignorés) verte.
+
 ### Tests : fixtures adaptées aux hooks `onPlace`/`updateShape` du feu
 - **`entity/mob.rs`** : `lave_feu_et_soleil_blessent_les_mobs` place désormais
   du sable des âmes sous le feu d'âme testé : `SoulFireBlock.canSurvive`

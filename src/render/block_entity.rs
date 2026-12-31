@@ -4639,6 +4639,140 @@ pub fn block_entity_kind_animates_with_time(kind: &BlockEntityKind) -> bool {
     )
 }
 
+/// Même test que [`block_entity_kind_animates_with_time`] sur une instance
+/// convertie : seules ces espèces sont reconstruites à chaque frame ; les
+/// autres (panneaux, coffres, crânes, lits, feux de camp, pot décoré, …)
+/// peuvent réutiliser leur géométrie en cache dès que l'instance n'a pas changé.
+pub fn block_entity_instance_animates_with_time(kind: &BlockEntityInstanceKind) -> bool {
+    matches!(
+        kind,
+        BlockEntityInstanceKind::Banner { .. }
+            | BlockEntityInstanceKind::Beacon { .. }
+            | BlockEntityInstanceKind::Conduit { .. }
+            | BlockEntityInstanceKind::Book { .. }
+            | BlockEntityInstanceKind::Shulker { .. }
+            | BlockEntityInstanceKind::EndPortal
+            | BlockEntityInstanceKind::EndGateway { .. }
+    )
+}
+
+/// Géométrie mise en cache d'une instance statique (indices locaux 0-based,
+/// auxiliaires alignés sur les sommets). La clé est l'instance convertie
+/// complète (position, yaw, lumière, état) : toute modification la reconstruit.
+struct CachedInstanceGeometry {
+    instance: BlockEntityInstance,
+    vertices: Vec<BlockEntityVertex>,
+    indices: Vec<u32>,
+    aux: Vec<EndPortalAuxVertex>,
+}
+
+/// Cache par instance statique, partagé entre le renderer GPU et les tests
+/// purs (sans wgpu). Aligné sur la liste d'instances fournie.
+#[derive(Default)]
+pub struct BlockEntityStaticCache {
+    entries: Vec<Option<CachedInstanceGeometry>>,
+    scratch_vertices: Vec<BlockEntityVertex>,
+    scratch_indices: Vec<u32>,
+    scratch_aux: Vec<EndPortalAuxVertex>,
+    hits: u64,
+}
+
+impl BlockEntityStaticCache {
+    /// Construit la géométrie de toutes les instances dans les tampons
+    /// fournis (vidés d'abord) : les espèces animées et les instances
+    /// statiques nouvelles ou modifiées sont maillées ; les instances
+    /// statiques inchangées sont recopiées depuis le cache. Renvoie le nombre
+    /// de réutilisations de cette frame.
+    pub fn build_mesh_into(
+        &mut self,
+        instances: &[BlockEntityInstance],
+        uvs: &UvMap,
+        time: f32,
+        game_time: f32,
+        vertices: &mut Vec<BlockEntityVertex>,
+        indices: &mut Vec<u32>,
+        aux: &mut Vec<EndPortalAuxVertex>,
+    ) -> u64 {
+        vertices.clear();
+        indices.clear();
+        aux.clear();
+        if self.entries.len() > instances.len() {
+            self.entries.truncate(instances.len());
+        }
+        self.entries.resize_with(instances.len(), || None);
+        let mut frame_hits = 0u64;
+        for i in 0..instances.len() {
+            let animated = block_entity_instance_animates_with_time(&instances[i].kind);
+            if !animated {
+                if let Some(cached) = &self.entries[i] {
+                    if cached.instance == instances[i] {
+                        let base = vertices.len() as u32;
+                        vertices.extend_from_slice(&cached.vertices);
+                        indices.extend(cached.indices.iter().map(|index| index + base));
+                        aux.extend_from_slice(&cached.aux);
+                        frame_hits += 1;
+                        continue;
+                    }
+                }
+            }
+            if animated {
+                block_entity_vertices_into(
+                    &instances[i],
+                    uvs,
+                    time,
+                    game_time,
+                    vertices,
+                    indices,
+                    aux,
+                );
+            } else {
+                let mut sv = std::mem::take(&mut self.scratch_vertices);
+                let mut si = std::mem::take(&mut self.scratch_indices);
+                let mut sa = std::mem::take(&mut self.scratch_aux);
+                sv.clear();
+                si.clear();
+                sa.clear();
+                block_entity_vertices_into(
+                    &instances[i],
+                    uvs,
+                    time,
+                    game_time,
+                    &mut sv,
+                    &mut si,
+                    &mut sa,
+                );
+                let base = vertices.len() as u32;
+                vertices.extend_from_slice(&sv);
+                indices.extend(si.iter().map(|index| index + base));
+                aux.extend_from_slice(&sa);
+                self.entries[i] = Some(CachedInstanceGeometry {
+                    instance: instances[i].clone(),
+                    vertices: sv,
+                    indices: si,
+                    aux: sa,
+                });
+            }
+        }
+        self.hits = self.hits.saturating_add(frame_hits);
+        debug_assert_eq!(aux.len(), vertices.len());
+        frame_hits
+    }
+
+    /// Total des réutilisations depuis la création (diagnostic).
+    pub fn hit_count(&self) -> u64 {
+        self.hits
+    }
+
+    /// Oublie tout le cache (changement d'atlas par exemple).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.scratch_vertices.clear();
+        self.scratch_indices.clear();
+        self.scratch_aux.clear();
+        self.hits = 0;
+    }
+}
+
 /// Vrai si la géométrie d'une décoration dépend de l'horloge de rendu
 /// (`EndCrystalRenderer` : flottement/rotation/faisceau) ; cadres et tableaux
 /// sont statiques (le reflet d'enchantement du cadre est animé par shader).
@@ -4715,6 +4849,11 @@ pub struct BlockEntityRenderer {
     /// Nombre de `prepare` ayant réellement reconstruit la géométrie
     /// (diagnostic/tests de perf sans GPU).
     geometry_rebuilds: u64,
+    /// Cache par instance statique, utilisé quand une block entity animée
+    /// force une reconstruction de la frame : seules les instances animées ou
+    /// modifiées sont maillées, les panneaux/coffres statiques sont recopiés
+    /// depuis leur géométrie déjà construite.
+    static_cache: BlockEntityStaticCache,
 }
 
 impl BlockEntityRenderer {
@@ -4783,6 +4922,7 @@ impl BlockEntityRenderer {
             data_dirty: false,
             decorations_dirty: false,
             geometry_rebuilds: 0,
+            static_cache: BlockEntityStaticCache::default(),
         }
     }
 
@@ -4870,8 +5010,11 @@ impl BlockEntityRenderer {
             return;
         }
         // Maillage des block entities écrit directement dans les tampons
-        // réutilisés du renderer (aucun `Vec` temporaire par instance).
-        build_block_entity_mesh_into(
+        // réutilisés du renderer (aucun `Vec` temporaire par instance). Les
+        // instances statiques inchangées sont recopiées depuis leur cache :
+        // une seule table d'enchantement ou bannière animée ne force plus le
+        // re-maillage de tous les panneaux/coffres de la scène.
+        self.static_cache.build_mesh_into(
             &self.instances,
             &self.uvs,
             time,
@@ -4969,6 +5112,11 @@ impl BlockEntityRenderer {
     /// Nombre de préparations ayant reconstruit la géométrie (diagnostic).
     pub fn geometry_rebuild_count(&self) -> u64 {
         self.geometry_rebuilds
+    }
+
+    /// Nombre de réutilisations du cache de géométrie statique (diagnostic).
+    pub fn static_cache_hit_count(&self) -> u64 {
+        self.static_cache.hit_count()
     }
 
     pub fn pipeline(&self) -> &wgpu::RenderPipeline {
@@ -7270,6 +7418,204 @@ mod tests {
         build_block_entity_mesh_into(&instances2, &map, 0.5, 0.125, &mut v, &mut i, &mut a);
         assert_eq!((v.capacity(), i.capacity(), a.capacity()), caps);
         assert_eq!(v, expected.vertices);
+    }
+
+    /// Cache de géométrie statique : dans une scène mixte (panneaux/coffres
+    /// statiques + table d'enchantement animée), seules les instances animées
+    /// sont re-maillées chaque frame ; la sortie reste identique octet pour
+    /// octet à la construction complète de référence.
+    #[test]
+    fn cache_statique_geometrie_identique_et_reutilisee() {
+        let map = uvs();
+        let mut sign = SignText::default();
+        sign.lines[0] = "Panneau 1".to_string();
+        let mut data = vec![
+            data_at(
+                BlockEntityKind::EnchantingTableBook {
+                    time: 0,
+                    rot: 0.2,
+                    o_rot: 0.1,
+                    flip: 0.3,
+                    o_flip: 0.2,
+                    open: 0.5,
+                    o_open: 0.4,
+                },
+                [0.0, 64.0, 0.0],
+            ),
+            data_at(
+                BlockEntityKind::Chest {
+                    variant: ChestVariant::Normal,
+                    lid_open: 0.25,
+                },
+                [2.0, 64.0, 0.0],
+            ),
+            data_at(
+                BlockEntityKind::Sign {
+                    wood: SignWood::Oak,
+                    front: sign.clone(),
+                    back: SignText::default(),
+                },
+                [4.0, 64.0, 0.0],
+            ),
+            data_at(
+                BlockEntityKind::EndPortal { layers: 15 },
+                [6.0, 64.0, 0.0],
+            ),
+        ];
+        let static_count = 2usize; // coffre + panneau
+        let mut cache = BlockEntityStaticCache::default();
+        let mut prev_hits = 0;
+        for frame in 0..4 {
+            let time = frame as f32 / 20.0;
+            // Anime la table et le portail comme le fait l'app.
+            if let BlockEntityKind::EnchantingTableBook { time: t, .. } = &mut data[0].kind {
+                *t = frame;
+            }
+            let instances = block_entity_instances(&data, time);
+            let (mut rv, mut ri, mut ra) = (Vec::new(), Vec::new(), Vec::new());
+            build_block_entity_mesh_into(&instances, &map, time, 0.125, &mut rv, &mut ri, &mut ra);
+            let (mut cv, mut ci, mut ca) = (Vec::new(), Vec::new(), Vec::new());
+            let hits = cache.build_mesh_into(
+                &instances,
+                &map,
+                time,
+                0.125,
+                &mut cv,
+                &mut ci,
+                &mut ca,
+            );
+            assert_eq!(cv, rv, "sommets identiques frame {frame}");
+            assert_eq!(ci, ri, "indices identiques frame {frame}");
+            assert_eq!(ca.len(), ra.len());
+            for (x, y) in ca.iter().zip(&ra) {
+                assert_eq!(x.sky_rect, y.sky_rect);
+                assert_eq!(x.portal_rect, y.portal_rect);
+                assert_eq!(x.layers, y.layers);
+                assert_eq!(x.game_time, y.game_time);
+            }
+            if frame == 0 {
+                assert_eq!(hits, 0);
+            } else {
+                assert_eq!(hits, static_count as u64);
+            }
+            prev_hits += hits;
+        }
+        assert_eq!(cache.hit_count(), prev_hits);
+
+        // Un panneau déplacé est le seul à être re-maillé.
+        data[2].position = [8.0, 64.0, 0.0];
+        let instances = block_entity_instances(&data, 0.2);
+        let hits = cache.build_mesh_into(
+            &instances,
+            &map,
+            0.2,
+            0.125,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert_eq!(hits, (static_count - 1) as u64);
+
+        // Tout changement du panneau (texte) invalide son entrée.
+        if let BlockEntityKind::Sign { front, .. } = &mut data[2].kind {
+            front.lines[1] = "Modifié".to_string();
+        }
+        let instances = block_entity_instances(&data, 0.3);
+        let hits = cache.build_mesh_into(
+            &instances,
+            &map,
+            0.3,
+            0.125,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert_eq!(hits, (static_count - 1) as u64);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : scène mixte de 200 panneaux +
+    /// 100 coffres statiques et de 50 tables d'enchantement animées,
+    /// reconstruite à chaque frame ; compare la construction complète
+    /// (`build_block_entity_mesh_into`) au cache statique.
+    /// `cargo test --bin minecraft_rs --profile test bench_cache_statique_block_entities -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_cache_statique_block_entities() {
+        use std::time::Instant;
+        let map = uvs();
+        let mut sign = SignText::default();
+        sign.lines[0] = "Bonjour le monde".to_string();
+        sign.lines[1] = "Minecraft 1.20.1".to_string();
+        let mut data = Vec::new();
+        for i in 0..100 {
+            data.push(data_at(
+                BlockEntityKind::Chest {
+                    variant: ChestVariant::Normal,
+                    lid_open: 0.0,
+                },
+                [i as f32, 64.0, 0.0],
+            ));
+        }
+        for i in 0..200 {
+            data.push(data_at(
+                BlockEntityKind::Sign {
+                    wood: SignWood::Oak,
+                    front: sign.clone(),
+                    back: SignText::default(),
+                },
+                [i as f32, 65.0, 0.0],
+            ));
+        }
+        for i in 0..50 {
+            data.push(data_at(
+                BlockEntityKind::EnchantingTableBook {
+                    time: i,
+                    rot: 0.2,
+                    o_rot: 0.1,
+                    flip: 0.3,
+                    o_flip: 0.2,
+                    open: 0.5,
+                    o_open: 0.4,
+                },
+                [i as f32, 66.0, 0.0],
+            ));
+        }
+        let frames = 60usize;
+        let mut best_before = f64::MAX;
+        let mut best_after = f64::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            for frame in 0..frames {
+                let time = frame as f32 / 20.0;
+                let instances = block_entity_instances(&data, time);
+                let (mut v, mut i, mut a) = (Vec::new(), Vec::new(), Vec::new());
+                build_block_entity_mesh_into(
+                    &instances,
+                    &map,
+                    time,
+                    0.0,
+                    &mut v,
+                    &mut i,
+                    &mut a,
+                );
+            }
+            best_before = best_before.min(start.elapsed().as_secs_f64() * 1000.0);
+
+            let mut cache = BlockEntityStaticCache::default();
+            let start = Instant::now();
+            let mut instances = Vec::new();
+            let (mut v, mut i, mut a) = (Vec::new(), Vec::new(), Vec::new());
+            for frame in 0..frames {
+                let time = frame as f32 / 20.0;
+                block_entity_instances_with_camera_into(&data, time, [0.0, 0.0], &mut instances);
+                cache.build_mesh_into(&instances, &map, time, 0.0, &mut v, &mut i, &mut a);
+            }
+            best_after = best_after.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "[bench cache statique block entities] 350 entités (300 statiques + 50 animées) × {frames} frames : avant {best_before:.3} ms, après {best_after:.3} ms (×{:.2})",
+            best_before / best_after.max(1e-9)
+        );
     }
 
     /// **Mesure reproductible** (`#[ignore]`) : préparation de 300 block
