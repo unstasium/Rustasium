@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Rendu entités : shader « énergie swirl » (creeper chargé, armure du Wither) et teintes de couches
+- **`render/entity/energy_swirl.wgsl`, `render/pipelines.rs`,
+  `render/passes.rs`, `render/mod.rs`** : port de `RenderType.energySwirl`
+  (`ADDITIVE_TRANSPARENCY` `ONE/ONE`, sans culling, `depth_compare` `LessEqual`
+  sans écriture de profondeur, sans lightmap, `alpha < 0,1` rejeté,
+  `linear_fog_fade`) ; pipeline `entity_swirl_pipeline` dédié avec sampler
+  `Repeat` (`render/entity/texture.rs`) et bind groups en cache `"swirl:…"`.
+- **`render/entity/mod.rs`** : `EnergySwirlLayer.render` / `CreeperPowerLayer` /
+  `WitherArmorLayer` : `energy_swirl_uv_offset` (`f = tickCount + partialTick`,
+  creeper `f × 0,01`, wither `cos(f × 0,02) × 3`, `y = f × 0,01`, modulo 1) et
+  `shift_uv` cuits dans les UV des sommets ; nouvelle catégorie
+  `EntityTextureBatch::energy_swirl` (lots séparés des couches opaques et
+  émissives, y compris dans `EntityBatchScratch` et `batch_entity_layers`). Les
+  anciens écarts « pas de swirl animé » du creeper et du Wither sont retirés.
+- **Correctif de fidélité** : les teintes de couche (`RenderLayer.renderToBuffer`
+  / `emit(..., tint, ...)`) sont désormais appliquées aux sommets des lots :
+  `multiply_tint` sur la couche de base (`base_tint`), les overlays de variante
+  (laine de mouton colorée, `jeb_`, colliers, marques/professions…) et les
+  cinq couches émissives du Warden (alpha des pulsations/tentacules/cœur). Les
+  couches d'équipement/objets tenus, déjà pré-teintées, ne sont pas teintées
+  deux fois ; `EntityLayer::energy_swirl` est propagé par `entity_layers_ext`.
+- **Tests** : `couche_energy_swirl_creeper_et_wither` (formule des décalages,
+  lots `energy_swirl`, UV modulo 1, teinte 0,5), `teintes_des_couches_appliquees_aux_sommets`
+  (laine rouge, alpha Warden), + suites `render::entity::tests` (33),
+  `render::entity::` (450), `render::models::tests` (39),
+  `render::passes::tests` (3), `shader_validation` (18 shaders WGSL).
+
 ### Gameplay/audio : sons de blessure et de mort du joueur par type de dégâts
 - **`entity/damage_source.rs`** : `DamageEffects` complet (`Hurt`, `Thorns`,
   `Drowning`, `Burning`, `Poking`, `Freezing`, noms Vanilla) et
