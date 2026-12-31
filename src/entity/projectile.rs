@@ -177,7 +177,9 @@
 //       · `Arrow.tick` : la décroissance à 600 ticks plantée efface
 //         `Potion` + effets personnalisés seulement si `CustomPotionEffects`
 //         est non vide (`!this.effects.isEmpty()` en 1.20.1), comme Vanilla ;
-//         pas de NBT de projectile persisté (registre runtime `thread_local`) ;
+//         les projectiles vivants sont persistés dans `entities.json`
+//         (`SavedProjectile`, champs Vanilla par espèce ; les files transitoires
+//         de particules/impacts d'un tick ne le sont pas) ;
 //       · **distributeur** (`world/block_entity/dispenser.rs`) :
 //         `Behavior::Arrow` appelle `Projectile::apply_arrow_item(nom_item,
 //         meta)` après `arrow_from_player` (`tipped_arrow`/`spectral_arrow`
@@ -4453,6 +4455,247 @@ fn clip_segment(from: Point3<f32>, to: Point3<f32>, b: &Aabb) -> Option<f32> {
         }
     }
     Some(tmin)
+}
+
+// ── Persistance native (`entities.json`) ────────────────────────────────────
+
+fn projectile_kind_save_name(kind: ProjectileKind) -> &'static str {
+    match kind {
+        ProjectileKind::Arrow => "arrow",
+        ProjectileKind::Trident => "trident",
+        ProjectileKind::SpectralArrow => "spectral_arrow",
+        ProjectileKind::Snowball => "snowball",
+        ProjectileKind::Egg => "egg",
+        ProjectileKind::EnderPearl => "ender_pearl",
+        ProjectileKind::Potion => "potion",
+        ProjectileKind::ExperienceBottle => "experience_bottle",
+        ProjectileKind::EyeOfEnder => "eye_of_ender",
+        ProjectileKind::EvokerFangs => "evoker_fangs",
+        ProjectileKind::Fireball => "fireball",
+        ProjectileKind::SmallFireball => "small_fireball",
+        ProjectileKind::DragonFireball => "dragon_fireball",
+        ProjectileKind::ShulkerBullet => "shulker_bullet",
+        ProjectileKind::WitherSkull => "wither_skull",
+        ProjectileKind::WitherSkullDangerous => "wither_skull_dangerous",
+        ProjectileKind::LlamaSpit => "llama_spit",
+        ProjectileKind::FireworkRocket => "firework_rocket",
+    }
+}
+
+fn projectile_kind_from_save_name(name: &str) -> Option<ProjectileKind> {
+    Some(match name.strip_prefix("minecraft:").unwrap_or(name) {
+        "arrow" => ProjectileKind::Arrow,
+        "trident" => ProjectileKind::Trident,
+        "spectral_arrow" => ProjectileKind::SpectralArrow,
+        "snowball" => ProjectileKind::Snowball,
+        "egg" => ProjectileKind::Egg,
+        "ender_pearl" => ProjectileKind::EnderPearl,
+        "potion" => ProjectileKind::Potion,
+        "experience_bottle" => ProjectileKind::ExperienceBottle,
+        "eye_of_ender" => ProjectileKind::EyeOfEnder,
+        "evoker_fangs" => ProjectileKind::EvokerFangs,
+        "fireball" => ProjectileKind::Fireball,
+        "small_fireball" => ProjectileKind::SmallFireball,
+        "dragon_fireball" => ProjectileKind::DragonFireball,
+        "shulker_bullet" => ProjectileKind::ShulkerBullet,
+        "wither_skull" => ProjectileKind::WitherSkull,
+        "wither_skull_dangerous" => ProjectileKind::WitherSkullDangerous,
+        "llama_spit" => ProjectileKind::LlamaSpit,
+        "firework_rocket" => ProjectileKind::FireworkRocket,
+        _ => return None,
+    })
+}
+
+fn face_save_name(face: Face) -> &'static str {
+    match face {
+        Face::North => "north",
+        Face::South => "south",
+        Face::West => "west",
+        Face::East => "east",
+        Face::Down => "down",
+        Face::Up => "up",
+    }
+}
+
+fn face_from_save_name(name: &str) -> Option<Face> {
+    Some(match name {
+        "north" => Face::North,
+        "south" => Face::South,
+        "west" => Face::West,
+        "east" => Face::East,
+        "down" => Face::Down,
+        "up" => Face::Up,
+        _ => return None,
+    })
+}
+
+impl crate::saves::SavedProjectile {
+    pub fn from_projectile(p: &Projectile) -> Self {
+        Self {
+            kind: projectile_kind_save_name(p.kind).to_string(),
+            owner: match p.owner {
+                ProjectileOwner::Player => "player".to_string(),
+                ProjectileOwner::Mob => "mob".to_string(),
+            },
+            pickup: match p.pickup {
+                Pickup::Disallowed => "disallowed".to_string(),
+                Pickup::Allowed => "allowed".to_string(),
+                Pickup::CreativeOnly => "creative_only".to_string(),
+            },
+            position: crate::saves::SavedVec3::from_vec(p.position),
+            velocity: crate::saves::SavedVec3::from_vec(p.velocity),
+            yaw: p.yaw,
+            pitch: p.pitch,
+            owner_pos: crate::saves::SavedVec3::from_vec(p.owner_pos),
+            owner_index: p.owner_index,
+            owner_kind: p.owner_kind.map(|k| k.name().to_string()),
+            in_ground: p.in_ground,
+            in_ground_time: p.in_ground_time,
+            shake_time: p.shake_time,
+            life: p.life,
+            base_damage: p.base_damage,
+            knockback: p.knockback,
+            fire_ticks: p.fire_ticks,
+            pierce_level: p.pierce_level,
+            crit: p.crit,
+            age: p.age,
+            last_block_state: p.last_block_state,
+            rng: p.rng,
+            loyalty: p.loyalty,
+            impaling: p.impaling,
+            channeling: p.channeling,
+            dealt_damage: p.dealt_damage,
+            no_physics: p.no_physics,
+            trident_item_id: p.trident_item_id,
+            return_ticks: p.return_ticks,
+            lifetime: p.lifetime,
+            fireworks: p
+                .fireworks
+                .as_ref()
+                .map(crate::saves::SavedFireworks::from_fireworks),
+            shot_at_angle: p.shot_at_angle,
+            shot_from_crossbow: p.shot_from_crossbow,
+            attached_to_player: p.attached_to_player,
+            potion: p
+                .potion
+                .as_ref()
+                .map(crate::saves::SavedPotionContents::from_contents),
+            arrow_potion: p
+                .arrow_potion
+                .as_ref()
+                .map(crate::saves::SavedPotionContents::from_contents),
+            spectral_duration: p.spectral_duration,
+            warmup: p.warmup,
+            fang_spike_sent: p.fang_spike_sent,
+            eye_target_x: p.eye_target.x,
+            eye_target_y: p.eye_target.y,
+            eye_target_z: p.eye_target.z,
+            eye_survive: p.eye_survive,
+            eye_item_meta: p
+                .eye_item_meta
+                .as_ref()
+                .map(crate::saves::SavedItemMeta::from_meta),
+            fireball_power: crate::saves::SavedVec3::from_vec(p.fireball_power),
+            explosion_power: p.explosion_power,
+            shulker_move_direction: p.shulker_move_direction.map(face_save_name).map(str::to_string),
+            flight_steps: p.flight_steps,
+            target_delta: crate::saves::SavedVec3::from_vec(p.target_delta),
+            shulker_target_uid: p.shulker_target_uid,
+            fx_rng: p.fx_rng,
+            extra: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn to_projectile(&self) -> Option<Projectile> {
+        let kind = projectile_kind_from_save_name(&self.kind)?;
+        let owner = match self.owner.as_str() {
+            "mob" => ProjectileOwner::Mob,
+            _ => ProjectileOwner::Player,
+        };
+        let pickup = match self.pickup.as_str() {
+            "allowed" => Pickup::Allowed,
+            "creative_only" => Pickup::CreativeOnly,
+            _ => Pickup::Disallowed,
+        };
+        let mut seed = if self.rng == 0 { 1 } else { self.rng };
+        let mut p = Projectile::new(kind, owner, &mut seed);
+        p.pickup = pickup;
+        p.position = self.position.to_vec();
+        p.prev_position = p.position;
+        p.velocity = self.velocity.to_vec();
+        p.yaw = self.yaw;
+        p.prev_yaw = self.yaw;
+        p.pitch = self.pitch;
+        p.prev_pitch = self.pitch;
+        p.owner_pos = self.owner_pos.to_vec();
+        p.owner_index = self.owner_index;
+        p.owner_kind = self.owner_kind.as_deref().and_then(MobKind::from_name);
+        p.in_ground = self.in_ground;
+        p.in_ground_time = self.in_ground_time;
+        p.shake_time = self.shake_time;
+        p.life = self.life;
+        p.base_damage = self.base_damage;
+        p.knockback = self.knockback;
+        p.fire_ticks = self.fire_ticks;
+        p.pierce_level = self.pierce_level;
+        p.crit = self.crit;
+        p.age = self.age;
+        p.last_block_state = self.last_block_state;
+        p.rng = if self.rng == 0 { 1 } else { self.rng };
+        p.loyalty = self.loyalty;
+        p.impaling = self.impaling;
+        p.channeling = self.channeling;
+        p.dealt_damage = self.dealt_damage;
+        p.no_physics = self.no_physics;
+        p.trident_item_id = self.trident_item_id;
+        p.return_ticks = self.return_ticks;
+        p.lifetime = self.lifetime;
+        p.fireworks = self.fireworks.as_ref().map(crate::saves::SavedFireworks::to_fireworks);
+        p.shot_at_angle = self.shot_at_angle;
+        p.shot_from_crossbow = self.shot_from_crossbow;
+        p.attached_to_player = self.attached_to_player;
+        p.potion = self.potion.as_ref().map(crate::saves::SavedPotionContents::to_contents);
+        p.arrow_potion = self
+            .arrow_potion
+            .as_ref()
+            .map(crate::saves::SavedPotionContents::to_contents);
+        p.spectral_duration = self.spectral_duration;
+        p.warmup = self.warmup;
+        p.fang_spike_sent = self.fang_spike_sent;
+        p.eye_target = Vector3::new(self.eye_target_x, self.eye_target_y, self.eye_target_z);
+        p.eye_survive = self.eye_survive;
+        p.eye_item_meta = self.eye_item_meta.as_ref().map(|m| m.to_meta());
+        p.fireball_power = self.fireball_power.to_vec();
+        p.explosion_power = self.explosion_power;
+        p.shulker_move_direction = self
+            .shulker_move_direction
+            .as_deref()
+            .and_then(face_from_save_name);
+        p.flight_steps = self.flight_steps;
+        p.target_delta = self.target_delta.to_vec();
+        p.shulker_target_uid = self.shulker_target_uid;
+        p.fx_rng = if self.fx_rng == 0 { 0x9E37_79B9 } else { self.fx_rng };
+        // Files transitoires : jamais persistées.
+        p.pierced_mobs.clear();
+        p.pierced_player = false;
+        p.crossbow_killed_mobs.clear();
+        p.pending_crossbow_kill_events.clear();
+        p.launch_sound_due = false;
+        p.explosion = None;
+        p.player_arrow_effects = None;
+        p.ender_pearl_hit = None;
+        p.experience_bottle_hit = None;
+        p.potion_impact = None;
+        p.block_hit = None;
+        p.pending_sound = None;
+        p.eye_death = None;
+        p.fireball_explosion = None;
+        p.fireball_block_fire = None;
+        p.shulker_destroyed = false;
+        p.pending_particles.clear();
+        p.removed = false;
+        Some(p)
+    }
 }
 
 // ── Registre (thread_local) ──────────────────────────────────────────────────

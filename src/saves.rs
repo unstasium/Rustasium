@@ -52,6 +52,10 @@
 //   y compris par advancement identifié par `id`) : un fichier d'une version
 //   future n'est pas amputé. Les mondes Java n'ont jamais ces sidecars
 //   (import/export Anvil et `stats/`/`advancements/` inchangés).
+//   `entities.json` porte aussi les projectiles vivants (`SavedProjectile` :
+//   flèches/tridents/potions/boules de feu/… et leurs champs Vanilla par
+//   espèce ; les files transitoires d'un tick ne sont pas persistées, comme
+//   les paquets client d'un redémarrage serveur).
 //   Écarts résiduels : `XpSeed` n'existe pas dans `entity::experience` (le
 //   champ `xp_seed` est conservé tel quel), `ItemUse` en cours et les
 //   `EffectTimers` (Poison/Wither/Régénération) ne sont pas persistés, le
@@ -3593,6 +3597,272 @@ impl SavedAreaEffectCloud {
     }
 }
 
+/// Effet de potion d'un projectile persisté.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedPotionEffectInstance {
+    pub effect_id: i32,
+    pub amplifier: i32,
+    pub duration: i32,
+    pub ambient: bool,
+    pub show_particles: bool,
+    pub show_icon: bool,
+}
+
+impl SavedPotionEffectInstance {
+    pub fn from_effect(e: &crate::minecraft_data::PotionEffectInstance) -> Self {
+        Self {
+            effect_id: e.effect_id,
+            amplifier: e.amplifier,
+            duration: e.duration,
+            ambient: e.ambient,
+            show_particles: e.show_particles,
+            show_icon: e.show_icon,
+        }
+    }
+
+    pub fn to_effect(&self) -> crate::minecraft_data::PotionEffectInstance {
+        crate::minecraft_data::PotionEffectInstance {
+            effect_id: self.effect_id,
+            amplifier: self.amplifier,
+            duration: self.duration,
+            ambient: self.ambient,
+            show_particles: self.show_particles,
+            show_icon: self.show_icon,
+        }
+    }
+}
+
+/// Contenu de potion d'un projectile (`ThrownPotion.getItem` / flèche trempée).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedPotionContents {
+    pub potion: String,
+    pub custom_effects: Vec<SavedPotionEffectInstance>,
+    pub custom_color: Option<i32>,
+    pub lingering: bool,
+}
+
+impl SavedPotionContents {
+    pub fn from_contents(c: &crate::entity::mob::projectile::PotionContents) -> Self {
+        Self {
+            potion: c.potion.clone(),
+            custom_effects: c
+                .custom_effects
+                .iter()
+                .map(SavedPotionEffectInstance::from_effect)
+                .collect(),
+            custom_color: c.custom_color,
+            lingering: c.lingering,
+        }
+    }
+
+    pub fn to_contents(&self) -> crate::entity::mob::projectile::PotionContents {
+        crate::entity::mob::projectile::PotionContents {
+            potion: self.potion.clone(),
+            custom_effects: self
+                .custom_effects
+                .iter()
+                .map(SavedPotionEffectInstance::to_effect)
+                .collect(),
+            custom_color: self.custom_color,
+            lingering: self.lingering,
+        }
+    }
+}
+
+/// Explosion d'un feu d'artifice persisté (`FireworkExplosion`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedFireworkExplosion {
+    pub shape: u8,
+    pub colors: Vec<i32>,
+    pub fade_colors: Vec<i32>,
+    pub trail: bool,
+    pub flicker: bool,
+}
+
+impl SavedFireworkExplosion {
+    pub fn from_explosion(e: &crate::minecraft_data::FireworkExplosion) -> Self {
+        Self {
+            shape: e.shape,
+            colors: e.colors.clone(),
+            fade_colors: e.fade_colors.clone(),
+            trail: e.trail,
+            flicker: e.flicker,
+        }
+    }
+
+    pub fn to_explosion(&self) -> crate::minecraft_data::FireworkExplosion {
+        crate::minecraft_data::FireworkExplosion {
+            shape: self.shape,
+            colors: self.colors.clone(),
+            fade_colors: self.fade_colors.clone(),
+            trail: self.trail,
+            flicker: self.flicker,
+        }
+    }
+}
+
+/// Feux d'artifice d'une `FireworkRocket` persistée (`Fireworks`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedFireworks {
+    pub flight: i8,
+    pub explosions: Vec<SavedFireworkExplosion>,
+}
+
+impl SavedFireworks {
+    pub fn from_fireworks(f: &crate::minecraft_data::Fireworks) -> Self {
+        Self {
+            flight: f.flight,
+            explosions: f
+                .explosions
+                .iter()
+                .map(SavedFireworkExplosion::from_explosion)
+                .collect(),
+        }
+    }
+
+    pub fn to_fireworks(&self) -> crate::minecraft_data::Fireworks {
+        crate::minecraft_data::Fireworks {
+            flight: self.flight,
+            explosions: self
+                .explosions
+                .iter()
+                .map(SavedFireworkExplosion::to_explosion)
+                .collect(),
+        }
+    }
+}
+
+/// Projectile vivant persisté (`entities.json` natif).
+///
+/// Champs communs `Projectile`/`Entity` (`Pos`, `Motion`, `Rotation`,
+/// `Owner`, `Pickup`, `life`, `inGround`, `shake`, `crit`, `PierceLevel`,
+/// `Fire`, `damage`, `knockback`, `ShotFromCrossbow`, `shotAtAngle`,
+/// `lifeTime`, `loyalty`, `impaling`, `dealtDamage`, `noPhysics`, etc.) et
+/// champs propres à chaque `ProjectileKind`. Les files transitoires
+/// (`ProjectileParticle`, impacts d'un tick, événements en attente) ne sont
+/// jamais persistées : elles sont perdues au rechargement comme les paquets
+/// client d'un redémarrage de serveur Vanilla.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct SavedProjectile {
+    pub kind: String,
+    pub owner: String,
+    pub pickup: String,
+    pub position: SavedVec3,
+    pub velocity: SavedVec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub owner_pos: SavedVec3,
+    pub owner_index: Option<usize>,
+    pub owner_kind: Option<String>,
+    pub in_ground: bool,
+    pub in_ground_time: i32,
+    pub shake_time: i32,
+    pub life: i32,
+    pub base_damage: f32,
+    pub knockback: i32,
+    pub fire_ticks: i32,
+    pub pierce_level: i32,
+    pub crit: bool,
+    pub age: i32,
+    pub last_block_state: Option<u16>,
+    pub rng: u32,
+    pub loyalty: i32,
+    pub impaling: i32,
+    pub channeling: bool,
+    pub dealt_damage: bool,
+    pub no_physics: bool,
+    pub trident_item_id: u16,
+    pub return_ticks: i32,
+    pub lifetime: i32,
+    pub fireworks: Option<SavedFireworks>,
+    pub shot_at_angle: bool,
+    pub shot_from_crossbow: bool,
+    pub attached_to_player: bool,
+    pub potion: Option<SavedPotionContents>,
+    pub arrow_potion: Option<SavedPotionContents>,
+    pub spectral_duration: i32,
+    pub warmup: i32,
+    pub fang_spike_sent: bool,
+    pub eye_target_x: f64,
+    pub eye_target_y: f64,
+    pub eye_target_z: f64,
+    pub eye_survive: bool,
+    pub eye_item_meta: Option<SavedItemMeta>,
+    pub fireball_power: SavedVec3,
+    pub explosion_power: i32,
+    pub shulker_move_direction: Option<String>,
+    pub flight_steps: i32,
+    pub target_delta: SavedVec3,
+    pub shulker_target_uid: Option<u64>,
+    pub fx_rng: u32,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl Default for SavedProjectile {
+    fn default() -> Self {
+        Self {
+            kind: "arrow".to_string(),
+            owner: "player".to_string(),
+            pickup: "disallowed".to_string(),
+            position: SavedVec3::default(),
+            velocity: SavedVec3::default(),
+            yaw: 0.0,
+            pitch: 0.0,
+            owner_pos: SavedVec3::default(),
+            owner_index: None,
+            owner_kind: None,
+            in_ground: false,
+            in_ground_time: 0,
+            shake_time: 0,
+            life: 0,
+            base_damage: crate::entity::mob::projectile::ARROW_BASE_DAMAGE,
+            knockback: 0,
+            fire_ticks: 0,
+            pierce_level: 0,
+            crit: false,
+            age: 0,
+            last_block_state: None,
+            rng: 1,
+            loyalty: 0,
+            impaling: 0,
+            channeling: false,
+            dealt_damage: false,
+            no_physics: false,
+            trident_item_id: 0,
+            return_ticks: 0,
+            lifetime: 0,
+            fireworks: None,
+            shot_at_angle: false,
+            shot_from_crossbow: false,
+            attached_to_player: false,
+            potion: None,
+            arrow_potion: None,
+            spectral_duration: crate::entity::mob::projectile::SPECTRAL_ARROW_GLOWING_DURATION,
+            warmup: 0,
+            fang_spike_sent: false,
+            eye_target_x: 0.0,
+            eye_target_y: 0.0,
+            eye_target_z: 0.0,
+            eye_survive: false,
+            eye_item_meta: None,
+            fireball_power: SavedVec3::default(),
+            explosion_power: 0,
+            shulker_move_direction: None,
+            flight_steps: 0,
+            target_delta: SavedVec3::default(),
+            shulker_target_uid: None,
+            fx_rng: 1,
+            extra: HashMap::new(),
+        }
+    }
+}
+
 /// État dynamique complet d'une dimension native (`entities.json`).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -3610,6 +3880,8 @@ pub struct SavedEntities {
     pub falling_blocks: Vec<SavedFallingBlock>,
     /// Nuages d'effet vivants (`AreaEffectCloud` du registre thread-local).
     pub area_effect_clouds: Vec<SavedAreaEffectCloud>,
+    /// Projectiles vivants (`entity::projectile`, registre historique).
+    pub projectiles: Vec<SavedProjectile>,
     pub bosses: Vec<SavedBoss>,
     pub next_boss_id: u32,
     pub raids: SavedRaidState,
@@ -7290,6 +7562,7 @@ mod tests {
             xp_orbs: Vec::new(),
             falling_blocks: Vec::new(),
             area_effect_clouds: Vec::new(),
+            projectiles: Vec::new(),
             next_boss_id: 4,
             raids: SavedRaidState {
                 bad_omen: 3,
@@ -9369,6 +9642,168 @@ mod tests {
         })
         .unwrap();
         assert_eq!(legacy.more_carrot_ticks, 0);
+    }
+
+    /// Projectiles vivants : aller-retour JSON natif (`SavedProjectile`),
+    /// champs par espèce (flèche trempée, trident Loyalty, potion persistante,
+    /// fusée de feu d'artifice, projectile de shulker, œil de l'Ender) et
+    /// rejet d'une espèce inconnue sans panique.
+    #[test]
+    fn projectiles_persistes_roundtrip_natif() {
+        use crate::entity::mob::projectile::{
+            PotionContents, Projectile, ProjectileKind, ProjectileOwner,
+        };
+        use crate::minecraft_data::{FireworkExplosion, Fireworks, PotionEffectInstance};
+        let mut rng = 0x1234_5678u32;
+        let eye = cgmath::Point3::new(1.0, 65.0, 2.0);
+        let mut arrow = Projectile::arrow_from_player(
+            eye,
+            cgmath::Vector3::new(0.0, 0.1, 1.0),
+            0.85,
+            false,
+            cgmath::Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        arrow.arrow_potion = Some(PotionContents {
+            potion: "poison".to_string(),
+            custom_effects: vec![PotionEffectInstance::new(19, 300, 1, false, true)],
+            custom_color: Some(0x123456),
+            lingering: false,
+        });
+        arrow.fire_ticks = 2000;
+        arrow.pierce_level = 2;
+        arrow.crit = true;
+        arrow.shot_from_crossbow = true;
+        arrow.in_ground = true;
+        arrow.in_ground_time = 7;
+
+        let mut trident = Projectile::trident_from_player(
+            eye,
+            cgmath::Vector3::new(1.0, 0.0, 0.0),
+            false,
+            cgmath::Vector3::new(0.0, 0.0, 0.0),
+            true,
+            3,
+            2,
+            true,
+            4242,
+            &mut rng,
+        );
+        trident.dealt_damage = true;
+        trident.no_physics = true;
+
+        let mut rocket = arrow.clone();
+        rocket.kind = ProjectileKind::FireworkRocket;
+        rocket.fireworks = Some(Fireworks::new(
+            2,
+            vec![FireworkExplosion::new(
+                crate::minecraft_data::FireworkShape::Star,
+                vec![0xFF0000, 0x00FF00],
+                vec![0x0000FF],
+                true,
+                true,
+            )],
+        ));
+        rocket.lifetime = 31;
+        rocket.attached_to_player = true;
+
+        let mut shulker = arrow.clone();
+        shulker.kind = ProjectileKind::ShulkerBullet;
+        shulker.shulker_move_direction = Some(crate::world::chunk::Face::East);
+        shulker.flight_steps = 30;
+        shulker.target_delta = cgmath::Vector3::new(0.15, -0.1, 0.05);
+        shulker.shulker_target_uid = Some(99);
+
+        let eye = Projectile::eye_of_ender(
+            cgmath::Vector3::new(1.0, 65.5, 2.5),
+            (1200, 70, -800),
+            None,
+            &mut rng,
+        );
+
+        let mut potion = arrow.clone();
+        potion.kind = ProjectileKind::Potion;
+        potion.potion = Some(PotionContents {
+            potion: "healing".to_string(),
+            custom_effects: Vec::new(),
+            custom_color: None,
+            lingering: true,
+        });
+
+        let mut dangerous = arrow.clone();
+        dangerous.kind = ProjectileKind::WitherSkullDangerous;
+        dangerous.explosion_power = 2;
+        dangerous.fireball_power = cgmath::Vector3::new(0.1, 0.0, -0.1);
+        dangerous.owner = ProjectileOwner::Mob;
+
+        let all = [arrow, trident, rocket, shulker, eye, potion, dangerous];
+        let saved: Vec<SavedProjectile> = all
+            .iter()
+            .map(SavedProjectile::from_projectile)
+            .collect();
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: Vec<SavedProjectile> = serde_json::from_str(&json).unwrap();
+        let restored: Vec<Projectile> = parsed
+            .iter()
+            .map(|s| s.to_projectile().expect("projectile relu"))
+            .collect();
+        assert_eq!(restored.len(), all.len());
+        for (i, (orig, back)) in all.iter().zip(restored.iter()).enumerate() {
+            assert_eq!(back.kind, orig.kind, "espèce {i}");
+            assert_eq!(back.position, orig.position, "position {i}");
+            assert_eq!(back.velocity, orig.velocity, "vitesse {i}");
+            assert_eq!(back.yaw, orig.yaw, "lacet {i}");
+            assert_eq!(back.pitch, orig.pitch, "tangage {i}");
+            assert_eq!(back.rng, orig.rng, "rng {i}");
+            assert_eq!(saved[i].fx_rng, parsed[i].fx_rng, "fx_rng {i}");
+            assert_eq!(back.in_ground, orig.in_ground);
+            assert_eq!(back.in_ground_time, orig.in_ground_time);
+            assert!(!back.is_removed());
+        }
+        let r_arrow = &restored[0];
+        assert_eq!(r_arrow.arrow_potion, all[0].arrow_potion);
+        assert_eq!(r_arrow.fire_ticks, 2000);
+        assert_eq!(r_arrow.pierce_level, 2);
+        assert!(r_arrow.shot_from_crossbow);
+        assert!(r_arrow.crit);
+        let r_trident = &restored[1];
+        assert_eq!(r_trident.loyalty, 3);
+        assert_eq!(r_trident.impaling, 2);
+        assert!(r_trident.channeling);
+        assert!(r_trident.dealt_damage && r_trident.no_physics);
+        assert_eq!(r_trident.trident_item_id, 4242);
+        let r_rocket = &restored[2];
+        assert_eq!(r_rocket.fireworks, all[2].fireworks);
+        assert_eq!(r_rocket.lifetime, 31);
+        assert!(r_rocket.attached_to_player);
+        let r_shulker = &restored[3];
+        assert_eq!(
+            r_shulker.shulker_move_direction,
+            Some(crate::world::chunk::Face::East)
+        );
+        assert_eq!(r_shulker.flight_steps, 30);
+        assert_eq!(r_shulker.target_delta, all[3].target_delta);
+        assert_eq!(r_shulker.shulker_target_uid, Some(99));
+        let r_eye = &restored[4];
+        assert_eq!(r_eye.eye_target, all[4].eye_target);
+        assert_eq!(parsed[4].eye_survive, saved[4].eye_survive);
+        let r_potion = &restored[5];
+        assert_eq!(r_potion.potion, all[5].potion);
+        assert!(r_potion.potion.as_ref().unwrap().lingering);
+        let r_dangerous = &restored[6];
+        assert_eq!(r_dangerous.kind, ProjectileKind::WitherSkullDangerous);
+        assert_eq!(r_dangerous.explosion_power, 2);
+        assert_eq!(r_dangerous.fireball_power, all[6].fireball_power);
+        assert_eq!(r_dangerous.owner, ProjectileOwner::Mob);
+
+        // Espèce inconnue : ignorée au chargement (aucun panic).
+        let mut bad = parsed[0].clone();
+        bad.kind = "minecraft:unknown_projectile".to_string();
+        assert!(bad.to_projectile().is_none());
+        // Ancien fichier sans champ `projectiles` : liste vide par défaut.
+        let empty: SavedEntities = serde_json::from_str("{}").unwrap();
+        assert!(empty.projectiles.is_empty());
     }
 
 }

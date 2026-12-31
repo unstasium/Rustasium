@@ -1,5 +1,58 @@
 ## [Unreleased]
 
+### Commandes/rendu : `/particle` couvre tous les types simples portés
+- **`command/commands.rs` (`particle_kind`)** : résolution complète des noms
+  de `ParticleTypes` 1.20.1 sans option vers leur `ParticleKind` exact :
+  `spit`, `end_rod`, `fishing`, `sneeze`, `cloud`, `composter`,
+  `bubble_column_up`, `current_down`, `cherry_leaves`, `mycelium`,
+  `egg_crack`, `sonic_boom`, `sculk_charge_pop`, `spore_blossom_air`,
+  gouttes/chutes/impacts (`dripping_*`, `falling_*`, `landing_*`,
+  `falling_spore_blossom`).
+- **Corrections de fidélité** : `reverse_portal` produisait `Portal` au lieu
+  de `ReversePortal` ; `dripping_dripstone_water` retombait sur
+  `DrippingWater` au lieu de `DrippingDripstoneWater` ; `dripping_lava`/
+  `dripping_dripstone_lava` sont désormais résolus.
+- **Écarts documentés** : les types à options (`vibration`, `shriek`,
+  `sculk_charge`, `firework`, `block`, `dust`, `item` — portés par
+  `ParticleArg`) et les types sans équivalent moteur (`poof`,
+  `enchanted_hit`, `nautilus`, `glow_squid_ink`, `warped_spore`, `scrape`…)
+  restent refusés explicitement, sans particule inventée.
+- **Test** : `particle_kind_couvre_les_types_portes_et_distingue_les_variantes`.
+
+### Persistance moteur : projectiles vivants dans `entities.json`
+- **`saves.rs`** : nouveau `SavedProjectile` (flèches, trident, flèche
+  spectrale, œuf, boule de neige, perle de l'Ender, potion, bouteille d'XP,
+  œil de l'Ender, crocs d'Évoker, boules de feu, projectile/boule de feu de
+  dragon, projectile de shulker, crâne du Wither, crachat de lama, fusée de
+  feu d'artifice) avec les champs Vanilla de `Projectile`/`Entity` et les
+  données par espèce (`PotionContents`, `Fireworks`, `ItemMeta` de l'œil,
+  `Loyalty`/`Impaling`/`Channeling`, `shotFromCrossbow`, `pierce_level`,
+  cible et delta du projectile de shulker, cible de l'œil de l'Ender,
+  puissance des boules de feu…), plus les sous-structures sérialisées
+  (`SavedPotionContents`, `SavedFireworks`, `SavedFireworkExplosion`,
+  `SavedPotionEffectInstance`). `SavedEntities::projectiles` est
+  `serde(default)` : les anciens `entities.json` restent lisibles.
+- **`entity/projectile.rs`** : conversions `SavedProjectile::from_projectile`
+  / `to_projectile` (accès aux champs privés, `Face` et `MobKind` par nom,
+  espèces inconnues ignorées sans panic) ; les files transitoires
+  (particules, impacts/événements d'un tick, entités percées par index,
+  `launch_sound_due`, `removed`) sont remises à zéro, `rng`/`fx_rng`,
+  `prev_position`/`prev_yaw`/`prev_pitch` et les compteurs sont restaurés.
+- **`app/mobs.rs`** : `native_entities_snapshot` capture les projectiles non
+  retirés, `restore_native_entities` remplace le registre par les projectiles
+  relus, et `reset_native_dynamic_state` vide désormais aussi le registre de
+  projectiles au changement de monde.
+- **Écarts documentés** : `owner_index` reste un index de la slice `mobs` au
+  moment de la sauvegarde (aligné sur l'ordre restauré des mobs vivants) ;
+  `pierced_mobs`/`crossbow_killed_mobs` (index transitoires) ne sont pas
+  persistés ; les projectiles de boss (`Arrow`/`WitherSkull` hors registre)
+  gardent leur persistance propre.
+- **Tests** : `saves::tests::projectiles_persistes_roundtrip_natif` (toutes
+  les données par espèce, JSON, espèce inconnue, ancien fichier sans clé),
+  `app::mobs::tests::projectiles_vivants_traversent_entities_json`
+  (snapshot → JSON → reset → restauration).
+
+
 ### Rendu particules : constructeur `SpellParticle` exact (sorts, cloche, nuage) et particules `WITCH`
 - **`render/particles.rs`** :
   - nouveau `ParticleKind::Witch` (`ParticleTypes.WITCH`,

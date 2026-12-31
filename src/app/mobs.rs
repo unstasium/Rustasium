@@ -11127,6 +11127,12 @@ impl App {
                     .map(saves::SavedAreaEffectCloud::from_cloud)
                     .collect()
             }),
+            projectiles: crate::entity::mob::projectile::with_projectiles(|list| {
+                list.iter()
+                    .filter(|p| !p.is_removed())
+                    .map(saves::SavedProjectile::from_projectile)
+                    .collect()
+            }),
             bosses: self
                 .worlds
                 .bosses
@@ -11212,6 +11218,15 @@ impl App {
         crate::entity::boss::clear_area_effect_clouds();
         for saved in &data.area_effect_clouds {
             crate::entity::boss::push_area_effect_cloud(saved.to_cloud());
+        }
+        crate::entity::mob::projectile::clear_projectiles();
+        {
+            let restored: Vec<_> = data
+                .projectiles
+                .iter()
+                .filter_map(|saved| saved.to_projectile())
+                .collect();
+            crate::entity::mob::projectile::with_projectiles(|list| list.extend(restored));
         }
         self.worlds.bosses = data
             .bosses
@@ -11356,6 +11371,7 @@ impl App {
         crate::world::block_entity::tnt::clear_pending_fx();
         crate::entity::xp_orb::clear_xp_orbs();
         crate::entity::falling_block::clear_falling_blocks();
+        crate::entity::mob::projectile::clear_projectiles();
         self.worlds.decorations.clear();
         self.worlds.armor_stands.clear();
         self.worlds.vehicle_events.clear();
@@ -20433,4 +20449,52 @@ mod tests {
             );
         }
     }
+    /// Les projectiles vivants du registre traversent `entities.json` natif :
+    /// snapshot → JSON → reset → restauration, et le reset de monde les vide.
+    #[test]
+    fn projectiles_vivants_traversent_entities_json() {
+        use crate::entity::mob::projectile::{self, Projectile};
+        let mut app = flat_app();
+        projectile::clear_projectiles();
+        let mut rng = 77u32;
+        let eye = Point3::new(8.5, 70.0, 8.5);
+        let mut arrow = Projectile::arrow_from_player(
+            eye,
+            Vector3::new(0.0, 0.05, 1.0),
+            0.9,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        arrow.in_ground = true;
+        arrow.in_ground_time = 12;
+        arrow.life = 34;
+        arrow.owner_index = None;
+        projectile::spawn_projectile(arrow.clone());
+
+        let snapshot = app.native_entities_snapshot();
+        assert_eq!(snapshot.projectiles.len(), 1);
+        assert_eq!(snapshot.projectiles[0].kind, "arrow");
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let reread: crate::saves::SavedEntities = serde_json::from_str(&json).unwrap();
+        assert_eq!(reread.projectiles.len(), 1);
+
+        app.reset_native_dynamic_state();
+        assert_eq!(projectile::projectile_count(), 0, "reset vide les projectiles");
+        app.restore_native_entities(&reread);
+        assert_eq!(projectile::projectile_count(), 1);
+        projectile::with_projectiles(|list| {
+            let p = &list[0];
+            assert_eq!(p.kind, arrow.kind);
+            assert_eq!(p.position, arrow.position);
+            assert_eq!(p.velocity, arrow.velocity);
+            assert!(p.in_ground);
+            assert_eq!(p.in_ground_time, 12);
+            assert_eq!(p.life, 34);
+            assert_eq!(p.owner_kind, arrow.owner_kind);
+        });
+        projectile::clear_projectiles();
+    }
+
 }
