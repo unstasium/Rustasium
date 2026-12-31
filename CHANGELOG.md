@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Gameplay/physique : contour d'interaction du feu et allumage des portails par `onPlace`
+- **`physics/collision.rs`** : `interaction_outline_for_state` porte
+  `FireBlock.calculateShape` (plaques de 1 px `up/north/south/east/west`,
+  `DOWN_AABB` au sol si aucune face, âge ignoré comme `shapesCache`) et
+  `SoulFireBlock.getShape` (`DOWN_AABB`) : le feu et le feu d'âme, à collision
+  vide, redeviennent ciblables par le raycast/minage comme dans Vanilla.
+  Formes en cache 32 masques (`OnceLock`), aucun calcul par frame.
+- **`world/block/portal.rs` / `world/block/fire.rs` / `world/block/mod.rs`** :
+  `BaseFireBlock.onPlace` allume un cadre d'obsidienne dès qu'un feu y est posé
+  (`try_ignite_portal_from_fire`, accepte `fire`/`soul_fire` comme
+  `findEmptyPortalShape`) ; branché sur `write_fire_with_on_place` (propagation,
+  `checkBurnOut`, lave, vieillissement n'écrase pas un portail) et sur
+  `place_fire_at` (briquet/charge/distributeur). `try_ignite_portal` (clic)
+  garde son exigence d'air.
+- **Tests** : `contours_interaction_feu_et_feu_d_ame`,
+  `ignition_depuis_un_feu_pose_dans_le_cadre` ; suites `physics::collision::`
+  (25 passés, 3 ignorés), `world::block::portal::` (18), `world::block::fire::`
+  (18) et `world::block::tests::` (9, 2 ignorés) vertes.
+
 ### Moteur/worldgen : `Heightmaps::prime` saute les sections vides (décoration ×3,1)
 - **`world/gen/chunk_gen.rs`** : `Heightmaps::prime` bornait sa boucle descendante
   au sommet du monde (`min_y + 384`) pour chaque colonne, relisant ~15 sections

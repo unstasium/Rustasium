@@ -40,6 +40,12 @@
 //     produit `soul_fire` sur sable/terre des âmes) en replanifiant un tick
 //     (`onPlace`) ; le feu retiré par `!canSurvive` dans `tick` poursuit le
 //     tick comme Vanilla (pas de retour anticipé, RNG conservé) ;
+//   - **onPlace** : toute pose de feu sur un autre bloc tente aussi
+//     `BaseFireBlock.onPlace` (allumage d'un cadre d'obsidienne) ;
+//   - **contour** : `FireBlock.calculateShape` / `SoulFireBlock.getShape`
+//     (plaques 1 px / `DOWN_AABB`) sont portés par
+//     `physics::collision::interaction_outline_for_state`, donc ciblables au
+//     raycast comme les autres blocs à collision vide ;
 //   - la fumée/les particules et `onPlace` (portail) sont hors périmètre.
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -590,8 +596,15 @@ fn write_fire_with_on_place(
     rng: &mut u32,
     dirty: &mut Vec<ChunkKey>,
 ) {
+    let old_block = block_of_state(state_at(world, pos));
+    let new_block = block_of_state(state);
     edit_world(world, pos, state, dirty);
-    if block_of_state(state) == fire_block() {
+    // `BaseFireBlock.onPlace` : un feu posé sur un autre bloc (pas un simple
+    // vieillissement de feu) tente d'allumer un cadre d'obsidienne.
+    if old_block != new_block && (is_fire(new_block) || is_soul_fire(new_block)) {
+        let _ = crate::world::block::portal::try_ignite_portal_from_fire(world, pos);
+    }
+    if new_block == fire_block() {
         let delay = tick_delay(rng);
         world.schedule_block_tick(pos, fire_block(), delay, TickPriority::Normal);
     }

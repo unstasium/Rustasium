@@ -434,10 +434,70 @@ fn multiface_outline(state: u16, with_down: bool) -> &'static [[f32; 6]] {
     }
 }
 
+/// `FireBlock.calculateShape` : une plaque de 1 px sur chaque face marquée
+/// `up/north/south/east/west` (propriétés directionnelles de l'état, âge
+/// ignoré comme `shapesCache`), `DOWN_AABB` (plaque au sol) si aucune face.
+/// `SoulFireBlock.getShape` est toujours `DOWN_AABB`.
+fn fire_outline(state: u16, soul: bool) -> &'static [[f32; 6]] {
+    static FIRE_DOWN: [[f32; 6]; 1] = [b(0.0, 0.0, 0.0, 16.0, 1.0, 16.0)];
+    if soul {
+        return &FIRE_DOWN;
+    }
+    static FIRE_CACHE: std::sync::OnceLock<Vec<&'static [[f32; 6]]>> =
+        std::sync::OnceLock::new();
+    const FACES: [([f32; 6], u8); 5] = [
+        (b(0.0, 15.0, 0.0, 16.0, 16.0, 16.0), 0), // up
+        (b(0.0, 0.0, 0.0, 16.0, 16.0, 1.0), 1),   // north
+        (b(0.0, 0.0, 15.0, 16.0, 16.0, 16.0), 2), // south
+        (b(15.0, 0.0, 0.0, 16.0, 16.0, 16.0), 3), // east
+        (b(0.0, 0.0, 0.0, 1.0, 16.0, 16.0), 4),   // west
+    ];
+    let table = FIRE_CACHE.get_or_init(|| {
+        (0..32usize)
+            .map(|mask| {
+                let mut boxes = Vec::new();
+                for &(shape, bit) in &FACES {
+                    if mask & (1 << bit) != 0 {
+                        boxes.push(shape);
+                    }
+                }
+                if boxes.is_empty() {
+                    boxes.push(b(0.0, 0.0, 0.0, 16.0, 1.0, 16.0));
+                }
+                &*Box::leak(boxes.into_boxed_slice())
+            })
+            .collect::<Vec<&'static [[f32; 6]]>>()
+    });
+    let prop = |name: &str| crate::world::block::property(state, name) == Some("true");
+    let mut mask = 0usize;
+    if prop("up") {
+        mask |= 1;
+    }
+    if prop("north") {
+        mask |= 1 << 1;
+    }
+    if prop("south") {
+        mask |= 1 << 2;
+    }
+    if prop("east") {
+        mask |= 1 << 3;
+    }
+    if prop("west") {
+        mask |= 1 << 4;
+    }
+    table[mask]
+}
+
 /// Calcul direct du contour d'interaction d'un état (sans la table dense).
 fn interaction_outline_for_state_raw(state: u16) -> Option<&'static [[f32; 6]]> {
     let block = crate::world::block::block_of_state(state);
     let name = crate::minecraft_data::block_name(block);
+    if name == "fire" {
+        return Some(fire_outline(state, false));
+    }
+    if name == "soul_fire" {
+        return Some(fire_outline(state, true));
+    }
     // Torches murales d'abord (leur nom se termine aussi par `torch`).
     if name.ends_with("wall_torch") {
         return Some(facing_shape(
@@ -630,7 +690,8 @@ static STATE_INTERACTION_OUTLINES: std::sync::OnceLock<Vec<Option<&'static [[f32
 
 /// Contour d'interaction d'un **état** de bloc : `Some` pour les blocs
 /// cliquables à collision vide (torche murale/sol, plaque de pression, bouton,
-/// levier), `None` sinon (le rayon utilise alors la collision, ou traverse).
+/// levier, feu/feu d'âme), `None` sinon (le rayon utilise alors la collision,
+/// ou traverse).
 #[inline]
 pub fn interaction_outline_for_state(state: u16) -> Option<&'static [[f32; 6]]> {
     if let Some(table) = STATE_INTERACTION_OUTLINES.get() {
@@ -2261,6 +2322,49 @@ mod tests {
             interaction_outline_for_state(default_state(BLOCK_STONE)),
             None,
             "pierre : aucun contour"
+        );
+    }
+
+    /// Feu et feu d'âme : `FireBlock.calculateShape` (plaques de 1 px par face
+    /// marquée, `DOWN_AABB` si aucune) et `SoulFireBlock` (`DOWN_AABB`).
+    #[test]
+    fn contours_interaction_feu_et_feu_d_ame() {
+        data();
+        use crate::world::block::{default_state, state_with};
+        let id = |name: &str| crate::minecraft_data::id_by_name(name).unwrap();
+        let fire = id("fire");
+        let bottom = b(0.0, 0.0, 0.0, 16.0, 1.0, 16.0);
+        let default_fire = default_state(fire);
+        assert!(
+            interaction_outline_for_state(default_fire)
+                .is_some_and(|o| o == &[bottom]),
+            "feu par défaut : DOWN_AABB"
+        );
+        let up = state_with(fire, &[("up", "true")]).unwrap();
+        assert_eq!(
+            interaction_outline_for_state(up),
+            Some(&[b(0.0, 15.0, 0.0, 16.0, 16.0, 16.0)][..])
+        );
+        let north_east = state_with(
+            fire,
+            &[("north", "true"), ("east", "true"), ("age", "12")],
+        )
+        .unwrap();
+        assert_eq!(
+            interaction_outline_for_state(north_east),
+            Some(
+                &[
+                    b(0.0, 0.0, 0.0, 16.0, 16.0, 1.0),
+                    b(15.0, 0.0, 0.0, 16.0, 16.0, 16.0),
+                ][..]
+            ),
+            "âge ignoré comme shapesCache"
+        );
+        let soul = default_state(id("soul_fire"));
+        assert_eq!(
+            interaction_outline_for_state(soul),
+            Some(&[bottom][..]),
+            "feu d'âme : DOWN_AABB"
         );
     }
 

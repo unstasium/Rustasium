@@ -17,7 +17,9 @@
 //!
 //! L'API est exposée pour le câblage côté app :
 //! - activation : `try_ignite_portal(world, pos)` (pos = position du feu, le
-//!   bloc d'air devant l'obsidienne cliquée) ou
+//!   bloc d'air devant l'obsidienne cliquée),
+//!   `try_ignite_portal_from_fire(world, pos)` (`BaseFireBlock.onPlace` :
+//!   feu/feu d'âme déjà posé dans le cadre, propagation ou lave) ou
 //!   `try_ignite_portal_click(world, clicked, face)` (pos = bloc cliqué) ;
 //! - voyage : `portal_travel(&mut state, &mut from, &mut to, pos)` avec
 //!   `PortalTravelState` (cooldown 300 ticks) ; le joueur est déplacé par
@@ -472,13 +474,36 @@ pub fn find_empty_portal_shape(
 /// Vanilla exige un bloc d'air à `pos` ; aucun feu n'est posé hors cadre
 /// (l'API ne porte que les portails, comportement documenté).
 pub fn try_ignite_portal(world: &mut World, pos: (i32, i32, i32)) -> bool {
+    try_ignite_portal_at(world, pos, true)
+}
+
+/// Variante appelée par `BaseFireBlock.onPlace` : le feu vient d'être écrit
+/// à `pos`, qui contient donc désormais `fire` ou `soul_fire` (et non plus de
+/// l'air). `PortalShape.findEmptyPortalShape` accepte feu/feu d'âme comme
+/// remplaçables (`is_empty`), exactement comme `BaseFireBlock.onPlace` qui
+/// allume le cadre dès qu'un feu y est posé (propagation, lave, briquet).
+pub fn try_ignite_portal_from_fire(world: &mut World, pos: (i32, i32, i32)) -> bool {
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    let block = crate::world::block::block_of_state(state);
+    if !(crate::world::block::is_air_state(state)
+        || crate::world::block::fire::is_fire(block)
+        || crate::world::block::fire::is_soul_fire(block))
+    {
+        return false;
+    }
+    try_ignite_portal_at(world, pos, false)
+}
+
+fn try_ignite_portal_at(world: &mut World, pos: (i32, i32, i32), require_air: bool) -> bool {
     use crate::world::gen::dimension::Dimension;
     // `BaseFireBlock.inPortalDimension` : seul l'Overworld et le Nether
     // allument un portail d'obsidienne (aucun portail dans l'End).
     if !matches!(world.dimension, Dimension::Overworld | Dimension::Nether) {
         return false;
     }
-    if !crate::world::block::is_air_state(world.get_state_world(pos.0, pos.1, pos.2)) {
+    if require_air
+        && !crate::world::block::is_air_state(world.get_state_world(pos.0, pos.1, pos.2))
+    {
         return false;
     }
     // `BaseFireBlock.canBePlacedAt` → `isPortal` : au moins une obsidienne
@@ -1353,6 +1378,50 @@ mod tests {
 
     fn data() {
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
+    }
+
+    /// `BaseFireBlock.onPlace` : un feu déjà posé dans le cadre (propagation,
+    /// lave, briquet) allume le portail via `try_ignite_portal_from_fire` et
+    /// remplace le feu par les blocs de portail.
+    #[test]
+    fn ignition_depuis_un_feu_pose_dans_le_cadre() {
+        data();
+        let mut world = World::with_seed_and_dimension(1, Dimension::Overworld);
+        world.get_or_create_chunk(0, 0);
+        for y in 60..=64 {
+            world.set_block_world(4, y, 4, portal_frame_block());
+            world.set_block_world(7, y, 4, portal_frame_block());
+        }
+        for x in 4..=7 {
+            world.set_block_world(x, 60, 4, portal_frame_block());
+            world.set_block_world(x, 64, 4, portal_frame_block());
+        }
+        for y in 61..=63 {
+            for x in 5..=6 {
+                world.set_block_world(x, y, 4, crate::world::chunk::BLOCK_AIR);
+            }
+        }
+        // Feu posé en bas du cadre (ex. propagation) : `onPlace` l'allume.
+        let fire = crate::world::block::fire::fire_block();
+        let pos = (5, 61, 4);
+        let info = crate::physics::collision::interaction_outline_for_state(
+            crate::world::block::default_state(fire),
+        );
+        assert!(info.is_some(), "contour du feu présent");
+        let fire_state = crate::world::block::state_with(fire, &[("age", "0")]).unwrap();
+        world.set_state_world_no_update(pos.0, pos.1, pos.2, fire_state);
+        assert!(
+            try_ignite_portal_from_fire(&mut world, pos),
+            "le feu dans le cadre allume le portail"
+        );
+        for y in 61..=63 {
+            for x in 5..=6 {
+                assert!(
+                    is_portal_state(world.get_state_world(x, y, 4)),
+                    "portail en ({x},{y},4)"
+                );
+            }
+        }
     }
 
     /// Un cadre d'obsidienne 2×3 allumé à la main : `try_ignite_portal`

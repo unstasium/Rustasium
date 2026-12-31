@@ -775,6 +775,9 @@ pub fn place_fire_at(world: &mut World, pos: Pos) -> bool {
         }
     }
     world.set_state_world(pos.0, pos.1, pos.2, state);
+    // `BaseFireBlock.onPlace` : un feu posé dans un cadre d'obsidienne
+    // l'allume (`findEmptyPortalShape`).
+    let _ = portal::try_ignite_portal_from_fire(world, pos);
     // Vanilla `FireBlock.onPlace` (feu ordinaire uniquement ; `SoulFireBlock`
     // n'hérite que de `BaseFireBlock.onPlace` et ne planifie aucun tick) :
     // premier tick dans 30 + rand(10) ticks, RNG consommé une fois.
