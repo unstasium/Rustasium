@@ -420,13 +420,28 @@ impl Heightmaps {
             min_y,
             heights: std::array::from_fn(|_| Box::new([min_y; 256])),
         };
+        // Borne haute serrée : les sections 16³ entièrement vides au-dessus du
+        // terrain (`section_non_air`) ne peuvent remplir aucune heightmap.
+        // Sans cette borne, `prime` relit ~15 sections d'air (≈ 240 blocs) par
+        // colonne, soit ~60 000 états par chunk et ~2 ms pour 9 chunks de
+        // décoration. Les heightmaps étant les premières lues par les features
+        // (ex. `ore_dirt`), ce coût était payé au milieu de la décoration.
+        let top_local_exclusive = (0..CHUNK_SIZE_Y / 16)
+            .rev()
+            .find(|&sy| !chunk.section_is_empty(sy))
+            .map(|sy| ((sy + 1) * 16).min(CHUNK_SIZE_Y))
+            .unwrap_or(0);
+        if top_local_exclusive == 0 {
+            return hm;
+        }
+        let top_y = min_y + top_local_exclusive as i32;
         for x in 0..CHUNK_SIZE_X {
             for z in 0..CHUNK_SIZE_Z {
                 let idx = x + z * CHUNK_SIZE_X;
                 // Bits : 0 WORLD_SURFACE_WG, 1 OCEAN_FLOOR_WG, 2 WORLD_SURFACE,
                 // 3 OCEAN_FLOOR, 4 MOTION_BLOCKING, 5 MOTION_BLOCKING_NO_LEAVES.
                 let mut mask: u8 = 0b11_1111;
-                for y in (min_y..min_y + CHUNK_SIZE_Y as i32).rev() {
+                for y in (min_y..top_y).rev() {
                     if mask == 0 {
                         break;
                     }

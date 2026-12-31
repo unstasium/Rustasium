@@ -1142,6 +1142,79 @@ fn startup_terrain_plus_decoration_performance() {
     );
 }
 
+/// `Heightmaps::prime` saute les sections vides au-dessus du terrain sans
+/// changer aucune des six hauteurs : chunk vide (min_y partout), solide sous
+/// des feuilles (océan/écoulement plus bas que la surface), eau au-dessus.
+#[test]
+fn heightmaps_prime_saute_sections_vides_et_garde_les_six_types() {
+    use super::chunk_gen::{HeightmapKind, Heightmaps};
+    assert!(crate::minecraft_data::init(), "données Prismarine requises");
+    let min_y = -64i32;
+    let empty = Chunk::new(0, 0);
+    let hm = Heightmaps::prime(&empty, min_y);
+    for kind in [
+        HeightmapKind::WorldSurfaceWg,
+        HeightmapKind::OceanFloorWg,
+        HeightmapKind::WorldSurface,
+        HeightmapKind::OceanFloor,
+        HeightmapKind::MotionBlocking,
+        HeightmapKind::MotionBlockingNoLeaves,
+    ] {
+        for x in 0..16 {
+            for z in 0..16 {
+                assert_eq!(hm.get_first_available(kind, x, z), min_y, "{kind:?} vide");
+            }
+        }
+    }
+
+    let mut chunk = Chunk::new(0, 0);
+    let stone = crate::world::block::default_state(BLOCK_STONE);
+    let leaves = crate::world::block::default_state(crate::world::chunk::BLOCK_OAK_LEAVES);
+    let water = crate::world::block::default_state(BLOCK_WATER);
+    // Colonne (3,5) : pierre locale y=100 (monde 36) et eau y=130.
+    chunk.set_state(3, 100, 5, stone);
+    chunk.set_state(3, 130, 5, water);
+    // Colonne (4,5) : pierre y=100 et feuilles y=120 (exclues de
+    // `MotionBlockingNoLeaves` mais bloquantes pour `OceanFloor`).
+    chunk.set_state(4, 100, 5, stone);
+    chunk.set_state(4, 120, 5, leaves);
+    // Colonne (9,9) : pierre locale y=3 (monde -61) seulement.
+    chunk.set_state(9, 3, 9, stone);
+    let hm = Heightmaps::prime(&chunk, min_y);
+    let ground = min_y + 101;
+    assert_eq!(hm.get_first_available(HeightmapKind::WorldSurfaceWg, 3, 5), min_y + 131);
+    assert_eq!(hm.get_first_available(HeightmapKind::OceanFloorWg, 3, 5), ground);
+    assert_eq!(hm.get_first_available(HeightmapKind::WorldSurface, 3, 5), min_y + 131);
+    assert_eq!(hm.get_first_available(HeightmapKind::OceanFloor, 3, 5), ground);
+    assert_eq!(hm.get_first_available(HeightmapKind::MotionBlocking, 3, 5), min_y + 131);
+    assert_eq!(hm.get_first_available(HeightmapKind::MotionBlockingNoLeaves, 3, 5), min_y + 131);
+    for kind in [
+        HeightmapKind::WorldSurfaceWg,
+        HeightmapKind::OceanFloorWg,
+        HeightmapKind::WorldSurface,
+        HeightmapKind::OceanFloor,
+        HeightmapKind::MotionBlocking,
+    ] {
+        assert_eq!(hm.get_first_available(kind, 4, 5), min_y + 121, "{kind:?} feuilles");
+    }
+    assert_eq!(
+        hm.get_first_available(HeightmapKind::MotionBlockingNoLeaves, 4, 5),
+        ground,
+        "feuilles exclues de MOTION_BLOCKING_NO_LEAVES"
+    );
+    let low = min_y + 4;
+    for kind in [
+        HeightmapKind::WorldSurfaceWg,
+        HeightmapKind::OceanFloorWg,
+        HeightmapKind::WorldSurface,
+        HeightmapKind::OceanFloor,
+        HeightmapKind::MotionBlocking,
+        HeightmapKind::MotionBlockingNoLeaves,
+    ] {
+        assert_eq!(hm.get_first_available(kind, 9, 9), low, "{kind:?} basse");
+    }
+}
+
 /// Performance : `Heightmaps::prime` et `region_biomes` (diagnostic).
 #[test]
 fn decoration_substep_performance() {

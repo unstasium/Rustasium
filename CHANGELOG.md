@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur/worldgen : `Heightmaps::prime` saute les sections vides (décoration ×3,1)
+- **`world/gen/chunk_gen.rs`** : `Heightmaps::prime` bornait sa boucle descendante
+  au sommet du monde (`min_y + 384`) pour chaque colonne, relisant ~15 sections
+  d'air au-dessus du relief (≈ 60 000 états par chunk) ; le coût était payé au
+  milieu de la décoration (premier `get_height` d'`ore_dirt` : ~2 ms des 3,2 ms
+  du chunk). La borne haute est désormais la dernière section non vide
+  (`Chunk::section_non_air` via `section_is_empty`), sans changer aucune des six
+  hauteurs (mêmes prédicats et même convention `first_available`).
+- **Mesure reproductible** (profil test, machine au repos, `--test-threads=1`) :
+  `decoration_substep_performance` -> `prime` **0,29 ms → 0,03 ms** (×9,7) ;
+  `decoration_performance` -> décoration d'un chunk **3,24 ms → 1,05 ms** (×3,1).
+  Commandes : `cargo test --bin minecraft_rs --profile test decoration_substep_performance -- --nocapture --test-threads=1`
+  et `... decoration_performance -- --nocapture --test-threads=1`.
+- **Tests** : `heightmaps_prime_saute_sections_vides_et_garde_les_six_types`
+  (chunk vide, pierre + eau, pierre + feuilles avec distinction
+  `MotionBlockingNoLeaves`, colonne basse) ; suites `world::gen::tests_features::`
+  (30 passés, 4 ignorés) et `world::gen::tests_golden::` (4 passés) vertes.
+
 ### Gameplay/blocs : feu et feu d'âme fidèles (difficulté, combustion, `updateShape`, `ignitedByLava`)
 - **`world/block/fire.rs`** :
   - `FireBlock.tick` suit exactement le flux Java : un feu qui ne survit plus
