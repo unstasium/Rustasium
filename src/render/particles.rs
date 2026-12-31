@@ -28,7 +28,14 @@
 //   `BubbleColumnUpParticle`, `WaterCurrentDownParticle`, `SuspendedParticle`
 //   (spore en suspension), `CherryParticle`, `SuspendedTownParticle`
 //   (mycélium, `EGG_CRACK`), `SculkChargeParticle`,
-//   `SculkChargePopParticle`, `SonicBoomParticle`.
+//   `SculkChargePopParticle`, `SonicBoomParticle`, `WhiteAshParticle`,
+//   `ExplodeParticle.Provider` (`POOF`), `CritParticle.MagicProvider`
+//   (`ENCHANTED_HIT`), `EnchantmentTableParticle.NautilusProvider`,
+//   `SpellParticle.InstantProvider`, `BubblePopParticle`,
+//   `SuspendedParticle` (`UNDERWATER`, `CRIMSON_SPORE`, `WARPED_SPORE`),
+//   `DripParticle.createNectarFallParticle`, `SquidInkParticle.GlowInkProvider`,
+//   `GlowParticle.ScrapeProvider` et
+//   `SuspendedTownParticle.DolphinSpeedProvider`.
 //
 // Les intervalles de durée/taille et les constantes `gravity`/`friction`
 // ci-dessous sont dérivés des constructeurs Java (formules `random.nextFloat()`
@@ -179,12 +186,12 @@ pub fn particle_light_color(kind: ParticleKind, age01: f32, base: u8) -> u8 {
         Shriek | Vibration | SculkSoul | DrippingObsidianTear | FallingObsidianTear
         | LandingObsidianTear | SculkCharge { .. } | SculkChargePop => pack_light(0, 15),
         Lava => pack_light(sky as u8, 15),
-        Flame | SmallFlame | SoulFlame | Glow | WaxOn | WaxOff | ElectricSpark => {
+        Flame | SmallFlame | SoulFlame | Glow | WaxOn | WaxOff | ElectricSpark | Scrape => {
             // `j += (int)(f * 15.0F * 16.0F)` sur l'octet 0..240, plafonné 240.
             let b = (block * 16 + (f * 15.0 * 16.0) as u32).min(240);
             pack_light(sky as u8, (b / 16) as u8)
         }
-        Enchantment | Portal | ReversePortal => {
+        Enchantment | Nautilus | Portal | ReversePortal => {
             // `f *= f; f *= f; k += (int)(f * 15.0F * 16.0F)` sur l'octet ciel.
             let q = f * f * f * f;
             let s = (sky * 16 + (q * 15.0 * 16.0) as u32).min(240);
@@ -216,9 +223,18 @@ fn particle_has_physics(kind: ParticleKind) -> bool {
     !matches!(
         kind,
         CriticalHit
-            | DamageIndicator // CritParticle (+ DamageIndicatorProvider)
+            | DamageIndicator
+            | EnchantedHit // CritParticle (+ DamageIndicator/Magic)
             | DragonBreath
-            | Enchantment // EnchantmentTableParticle
+            | Enchantment
+            | Nautilus // EnchantmentTableParticle (+ Nautilus)
+            | InstantEffect // SpellParticle.InstantProvider
+            | Underwater
+            | CrimsonSpore
+            | WarpedSpore
+            | WhiteAsh // SuspendedParticle / WhiteAshParticle
+            | Dolphin // SuspendedTownParticle
+            | Scrape // GlowParticle
             | Heart
             | AngryVillager // HeartParticle (+ AngryVillagerProvider)
             | Sneeze // PlayerCloudParticle
@@ -246,7 +262,8 @@ fn particle_speeds_up_when_y_blocked(kind: ParticleKind) -> bool {
         kind,
         Smoke
             | LargeSmoke
-            | Ash // BaseAshSmokeParticle (+ WhiteAsh)
+            | Ash
+            | WhiteAsh // BaseAshSmokeParticle (+ WhiteAsh)
             | Heart
             | AngryVillager
             | Note
@@ -254,11 +271,13 @@ fn particle_speeds_up_when_y_blocked(kind: ParticleKind) -> bool {
             | DustColorTransition { .. }
             | EntityEffect
             | AmbientEntityEffect
+            | InstantEffect
             | Witch
             | Glow
             | WaxOn
             | WaxOff
             | ElectricSpark
+            | Scrape
     )
 }
 
@@ -270,8 +289,9 @@ fn particle_bb_size(kind: ParticleKind, size: f32) -> f32 {
         Rain | Fishing | DrippingWater | DrippingDripstoneWater | DrippingDripstoneLava
         | DrippingHoney | DrippingObsidianTear | FallingWater | FallingLava
         | FallingDripstoneWater | FallingDripstoneLava | FallingHoney | FallingObsidianTear
-        | LandingLava | LandingHoney | LandingObsidianTear | FallingSporeBlossom => 0.01,
-        Bubble | BubbleColumnUp | HappyVillager | Composter | Mycelium | EggCrack => 0.02,
+        | LandingLava | LandingHoney | LandingObsidianTear | FallingSporeBlossom
+        | FallingNectar | Underwater | CrimsonSpore | WarpedSpore => 0.01,
+        Bubble | BubbleColumnUp | HappyVillager | Composter | Mycelium | EggCrack | Dolphin => 0.02,
         CampfireSmoke | CampfireSignalSmoke => 0.25,
         CherryLeaves => (size * 0.5).max(0.0),
         _ => 0.2,
@@ -471,6 +491,35 @@ pub enum ParticleKind {
     Snowflake,
     /// Cendre : `AshParticle`.
     Ash,
+    /// Cendre blanche (`WhiteAshParticle`, biomes `basalt_deltas`).
+    WhiteAsh,
+    /// Souffle (`ParticleTypes.POOF`, `ExplodeParticle.Provider`, sprites
+    /// `poof.json` generic_7..0).
+    Poof,
+    /// Coup enchanté : `CritParticle.MagicProvider` (`enchanted_hit`).
+    EnchantedHit,
+    /// Coquillage : `EnchantmentTableParticle.NautilusProvider` (`nautilus`).
+    Nautilus,
+    /// Effet instantané (`ParticleTypes.INSTANT_EFFECT`,
+    /// `SpellParticle.InstantProvider`) : `spell_7..0`.
+    InstantEffect,
+    /// Bulle qui éclate (`BubblePopParticle`, `bubble_pop_0..4`).
+    BubblePop,
+    /// Particule sous-marine en suspension (`SuspendedParticle.UnderwaterProvider`).
+    Underwater,
+    /// Spore cramoisie (`SuspendedParticle.CrimsonSporeProvider`).
+    CrimsonSpore,
+    /// Spore biscornue (`SuspendedParticle.WarpedSporeProvider`).
+    WarpedSpore,
+    /// Goutte de nectar qui tombe (`DripParticle.createNectarFallParticle`).
+    FallingNectar,
+    /// Encre de calmar lumineux (`SquidInkParticle.GlowInkProvider`, teinte
+    /// `(204, 31, 102)`).
+    GlowSquidInk,
+    /// Écaillage de cire (`GlowParticle.ScrapeProvider`, sprite `glow`).
+    Scrape,
+    /// Sillage de vitesse du dauphin (`SuspendedTownParticle.DolphinSpeedProvider`).
+    Dolphin,
     /// Âme (sable des âmes, feu d'âme) : `SoulParticle`.
     Soul,
     /// Lichen lumineux : `GlowParticle`.
@@ -1064,15 +1113,150 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             friction: 1.0,
             curve: SizeCurve::Constant,
         },
-        // `AshParticle` : BaseAsh scale 0.5, `gravity 0.1`, `lifetime
-        // 20/(r·0.8+0.2)·0.5`, couleur grise `r·0.5`.
+        // `AshParticle` : `BaseAshSmokeParticle` avec `scale = 1.0`,
+        // `colorMul = 0.5`, `gravity 0.1`, `friction 0.96` ; durée
+        // `max((int)(20/(r·0.8+0.2)), 1)` (20..100), largeur
+        // `0.2..0.4 × 0.75` (0.15..0.3), gris `r·0.5` par particule.
         Ash => KindSpec {
-            lifetime: (10, 50),
-            size: (0.075, 0.15),
+            lifetime: (20, 100),
+            size: (0.15, 0.3),
             color: gray(0.25),
             gravity: 0.1,
             friction: 0.96,
             curve: SizeCurve::Grow32,
+        },
+        // `WhiteAshParticle` (BaseAshSmokeParticle `scale = 1.0`, `fuel = 0.5`,
+        // `gravity = 0.0125`) : couleur fixe (0.729, 0.694, 0.761), durée
+        // `max((int)(20/(r·0.8+0.2)), 1)`, largeur `0.2..0.4 × 0.75`.
+        WhiteAsh => KindSpec {
+            lifetime: (20, 100),
+            size: (0.15, 0.3),
+            color: [0.729_411_8, 0.694_117_67, 0.760_784_3, 1.0],
+            gravity: 0.0125,
+            friction: 0.96,
+            curve: SizeCurve::Grow32,
+        },
+        // `ExplodeParticle.Provider` (`POOF`) : `gravity -0.1`, `friction 0.9`,
+        // durée 18..82, largeur `0.2·(r·r·6 + 1)` (0.2..1.4).
+        Poof => KindSpec {
+            lifetime: (18, 82),
+            size: (0.2, 1.4),
+            color: gray(0.85),
+            gravity: -0.1,
+            friction: 0.9,
+            curve: SizeCurve::Constant,
+        },
+        // `CritParticle.MagicProvider` : même `CritParticle` que `CriticalHit`,
+        // teinte `(0.3f, 0.8f, f)` avec `f = r·0.3 + 0.6`.
+        EnchantedHit => KindSpec {
+            lifetime: (4, 10),
+            size: (0.15, 0.3),
+            color: gray(0.75),
+            gravity: 0.5,
+            friction: 0.7,
+            curve: SizeCurve::Grow32,
+        },
+        // `EnchantmentTableParticle.NautilusProvider` : même constructeur que
+        // `EnchantmentTableParticle` (`quadSize` 0.04..0.14, durée 30..39).
+        Nautilus => KindSpec {
+            lifetime: (30, 40),
+            size: (0.04, 0.14),
+            color: [0.63, 0.63, 0.70, 1.0],
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `SpellParticle.InstantProvider` : constructeur `SpellParticle`
+        // (gravité -0.1, friction 0.96, largeur 0.15..0.3, durée 8..40),
+        // couleur blanche et alpha 1.
+        InstantEffect => KindSpec {
+            lifetime: (8, 40),
+            size: (0.15, 0.3),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: -0.1,
+            friction: 0.96,
+            curve: SizeCurve::Grow32,
+        },
+        // `BubblePopParticle` : durée 4, gravité directe 0.008 (`tick` dédié),
+        // friction 1.0, largeur par défaut 0.2..0.4.
+        BubblePop => KindSpec {
+            lifetime: (4, 4),
+            size: (0.2, 0.4),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 1.0,
+            curve: SizeCurve::Constant,
+        },
+        // `SuspendedParticle` (3-arg, `UnderwaterProvider`) : durée 16..80,
+        // friction 1, gravité 0, largeur `0.2..0.4 × (r·0.6+0.2)`.
+        Underwater => KindSpec {
+            lifetime: (16, 80),
+            size: (0.04, 0.32),
+            color: [0.4, 0.4, 0.7, 1.0],
+            gravity: 0.0,
+            friction: 1.0,
+            curve: SizeCurve::Constant,
+        },
+        // `SuspendedParticle` (6-arg, `CrimsonSporeProvider`) : largeur
+        // `0.2..0.4 × (r·0.6+0.6)` = 0.12..0.48.
+        CrimsonSpore => KindSpec {
+            lifetime: (16, 80),
+            size: (0.12, 0.48),
+            color: [0.9, 0.4, 0.5, 1.0],
+            gravity: 0.0,
+            friction: 1.0,
+            curve: SizeCurve::Constant,
+        },
+        // `SuspendedParticle` (6-arg, `WarpedSporeProvider`) : même géométrie
+        // que `CrimsonSpore`, couleur (0.1, 0.1, 0.3).
+        WarpedSpore => KindSpec {
+            lifetime: (16, 80),
+            size: (0.12, 0.48),
+            color: [0.1, 0.1, 0.3, 1.0],
+            gravity: 0.0,
+            friction: 1.0,
+            curve: SizeCurve::Constant,
+        },
+        // `DripParticle.createNectarFallParticle` : `FallingParticle` avec
+        // gravité 0.007, friction 0.98, durée 16..80, couleur (0.92, 0.782, 0.72).
+        FallingNectar => KindSpec {
+            lifetime: (16, 80),
+            size: (0.2, 0.4),
+            color: [0.92, 0.782, 0.72, 1.0],
+            gravity: 0.175,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `SquidInkParticle.GlowInkProvider` : `quadSize = 0.5` (largeur 1.0),
+        // `friction 0.92`, teinte fixe (204, 31, 102), même tick que SquidInk.
+        GlowSquidInk => KindSpec {
+            lifetime: (6, 30),
+            size: (1.0, 1.0),
+            color: [204.0 / 255.0, 31.0 / 255.0, 102.0 / 255.0, 1.0],
+            gravity: 0.0,
+            friction: 0.92,
+            curve: SizeCurve::Constant,
+        },
+        // `GlowParticle.ScrapeProvider` : `friction 0.96`, largeur 0.15..0.3,
+        // durée `nextInt(30) + 10` (10..39), couleur tirée par particule.
+        Scrape => KindSpec {
+            lifetime: (10, 39),
+            size: (0.15, 0.3),
+            color: [0.43, 0.77, 0.62, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Constant,
+        },
+        // `SuspendedTownParticle.DolphinSpeedProvider` : durée 10..50, friction
+        // 0.99, largeur `0.2..0.4 × (r·0.6+0.5)` = 0.1..0.44, couleur
+        // (0.3, 0.5, 1.0), alpha `1 − rand·0.7`.
+        Dolphin => KindSpec {
+            lifetime: (10, 50),
+            size: (0.1, 0.44),
+            color: [0.3, 0.5, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.99,
+            curve: SizeCurve::Constant,
         },
         // `SoulParticle` : RisingParticle `scale(1.5)`, gravité 0,
         // `friction 0.96`, `lifetime 8/(r·0.8+0.2)+4``.
@@ -1576,6 +1760,70 @@ impl ParticleSystem {
         (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
     }
 
+    /// Vitesse initiale exacte du constructeur/provider pour les types dont
+    /// `kind_spec` ne suffit pas (jitter de `ExplodeParticle`, `×0.4` de
+    /// `CritParticle`, formules des `SuspendedParticle`/`SuspendedTown`,
+    /// `×0.01` de `Scrape`, `SpellParticle.InstantProvider`). Renvoie `input`
+    /// inchangé pour tous les autres types.
+    fn initial_velocity_for(&mut self, kind: ParticleKind, input: Vector3<f32>) -> Vector3<f32> {
+        use ParticleKind::*;
+        match kind {
+            Poof => {
+                let j = |rng: &mut Self| (rng.next_f32() * 2.0 - 1.0) * 0.05;
+                let jx = j(self);
+                let jy = j(self);
+                let jz = j(self);
+                input + Vector3::new(jx, jy, jz)
+            }
+            EnchantedHit => input * 0.4,
+            InstantEffect => {
+                // `SpellParticle` : `xd = 0.5 - RANDOM.nextDouble()`,
+                // `zd = 0.5 - RANDOM.nextDouble()`, `yd = input.y`; puis
+                // `yd *= 0.2`; si l'argument `xd`/`zd` entrant est nul,
+                // `xd/zd *= 0.1`.
+                let mut xd = 0.5 - self.next_f32() as f64 as f32;
+                let mut zd = 0.5 - self.next_f32() as f64 as f32;
+                let mut yd = input.y;
+                yd *= 0.2;
+                if input.x == 0.0 && input.z == 0.0 {
+                    xd *= 0.1;
+                    zd *= 0.1;
+                }
+                Vector3::new(xd, yd, zd)
+            }
+            Underwater => Vector3::new(0.0, 0.0, 0.0),
+            CrimsonSpore => Vector3::new(
+                self.next_gaussian() * 1.0e-6,
+                self.next_gaussian() * 1.0e-4,
+                self.next_gaussian() * 1.0e-6,
+            ),
+            WarpedSpore => {
+                let vy = self.next_f32() * -1.9 * self.next_f32() * 0.1;
+                Vector3::new(0.0, vy, 0.0)
+            }
+            WhiteAsh => {
+                let vx = self.next_f32() * -1.9 * self.next_f32() * 0.1;
+                let vy = self.next_f32() * -0.5 * self.next_f32() * 0.1 * 5.0;
+                let vz = self.next_f32() * -1.9 * self.next_f32() * 0.1;
+                Vector3::new(vx, vy, vz)
+            }
+            Dolphin => input * 0.02,
+            Scrape => input * 0.01,
+            _ => input,
+        }
+    }
+
+    /// Décalage vertical du constructeur (`SuspendedParticle` :
+    /// `super(..., y - 0.125, ...)`).
+    fn offset_spawn_position(kind: ParticleKind, pos: Vector3<f32>) -> Vector3<f32> {
+        match kind {
+            ParticleKind::Underwater
+            | ParticleKind::CrimsonSpore
+            | ParticleKind::WarpedSpore => Vector3::new(pos.x, pos.y - 0.125, pos.z),
+            _ => pos,
+        }
+    }
+
     /// Couleur vive pseudo-aléatoire d'une note (`NoteParticle`).
     fn next_note_color(&mut self) -> [f32; 4] {
         // Teinte répartie sur le cercle chromatique, saturation/luminosité
@@ -1627,6 +1875,44 @@ impl ParticleSystem {
             ParticleKind::Cloud => {
                 let f = 1.0 - self.next_f32() * 0.3;
                 [f, f, f, 1.0]
+            }
+            // `EnchantmentTableParticle.NautilusProvider` : même `f` que
+            // `Enchantment`, `(0.9f, 0.9f, f)`.
+            ParticleKind::Nautilus => {
+                let f = self.next_f32() * 0.6 + 0.4;
+                [f * 0.9, f * 0.9, f, 1.0]
+            }
+            // `AshParticle` (`BaseAshSmokeParticle` colorMul 0.5) : gris
+            // `r·0.5`.
+            ParticleKind::Ash => {
+                let c = self.next_f32() * 0.5;
+                [c, c, c, 1.0]
+            }
+            // `ExplodeParticle` (`POOF`) : gris `r·0.3 + 0.7`.
+            ParticleKind::Poof => {
+                let f = self.next_f32() * 0.3 + 0.7;
+                [f, f, f, 1.0]
+            }
+            // `CritParticle.MagicProvider` : gris `f = r·0.3+0.6`, puis
+            // `r *= 0.3`, `g *= 0.8`.
+            ParticleKind::EnchantedHit => {
+                let f = self.next_f32() * 0.3 + 0.6;
+                [f * 0.3, f * 0.8, f, 1.0]
+            }
+            // `GlowParticle.ScrapeProvider` : `nextBoolean()` →
+            // (0.29, 0.58, 0.51) ou (0.43, 0.77, 0.62).
+            ParticleKind::Scrape => {
+                if self.next_u32() & 1 == 0 {
+                    [0.29, 0.58, 0.51, 1.0]
+                } else {
+                    [0.43, 0.77, 0.62, 1.0]
+                }
+            }
+            // `SuspendedTownParticle.DolphinSpeedProvider` : couleur
+            // (0.3, 0.5, 1.0), alpha `1 − rand·0.7`.
+            ParticleKind::Dolphin => {
+                let a = 1.0 - self.next_f32() * 0.7;
+                [0.3, 0.5, 1.0, a]
             }
             _ => return None,
         })
@@ -1716,7 +2002,7 @@ impl ParticleSystem {
             );
             let direction = self.next_direction();
             let speed_scale = self.next_f32_range(0.5, 1.0);
-            let velocity = direction * (speed * speed_scale);
+            let velocity = self.initial_velocity_for(kind, direction * (speed * speed_scale));
 
             let color = match kind {
                 ParticleKind::Note => self.next_note_color(),
@@ -1731,10 +2017,11 @@ impl ParticleSystem {
             let (sprite, spin, spin_accel, particle_random) =
                 self.initial_sprite_state(kind);
 
+            let position = Self::offset_spawn_position(kind, pos + offset);
             self.particles.push(Particle {
                 kind,
-                position: pos + offset,
-                start: pos + offset,
+                position,
+                start: position,
                 velocity,
                 age: 0,
                 max_age: max_age.max(1),
@@ -1798,11 +2085,13 @@ impl ParticleSystem {
             };
             let (sprite, spin, spin_accel, particle_random) =
                 self.initial_sprite_state(kind);
+            let velocity = self.initial_velocity_for(kind, dist * max_speed);
+            let position = Self::offset_spawn_position(kind, pos);
             self.particles.push(Particle {
                 kind,
-                position: pos,
-                start: pos,
-                velocity: dist * max_speed,
+                position,
+                start: position,
+                velocity,
                 age: 0,
                 max_age: max_age.max(1),
                 size,
@@ -1846,7 +2135,8 @@ impl ParticleSystem {
             };
             let (sprite, spin, spin_accel, particle_random) =
                 self.initial_sprite_state(kind);
-            let position = pos + offset;
+            let velocity = self.initial_velocity_for(kind, velocity);
+            let position = Self::offset_spawn_position(kind, pos + offset);
             self.particles.push(Particle {
                 kind,
                 position,
@@ -2378,10 +2668,12 @@ impl ParticleSystem {
         };
         let (sprite, spin, spin_accel, particle_random) =
             self.initial_sprite_state(kind);
+        let velocity = self.initial_velocity_for(kind, velocity);
+        let position = Self::offset_spawn_position(kind, pos);
         self.particles.push(Particle {
             kind,
-            position: pos,
-            start: pos,
+            position,
+            start: position,
             velocity,
             age: 0,
             max_age,
@@ -2587,6 +2879,129 @@ impl ParticleSystem {
             size,
             color,
             gravity: spec.gravity,
+            friction: spec.friction,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
+        });
+    }
+
+    /// Particule d'ambiance d'un biome (`ClientLevel.doAnimateTick` :
+    /// `Biome.getAmbientParticle()` → `AmbientParticleSettings.getOptions()`).
+    /// Construit la particule avec sa formule de provider exacte sur le RNG
+    /// d'ambiance fourni par l'appelant (`particles_ambient`), sans toucher au
+    /// flux `self.rng` :
+    ///   · `Ash` : `AshParticle` (`BaseAshSmokeParticle` scale 0.5, gravité
+    ///     0.1, couleur grise `r·0.5`, durée `20/(r·0.8+0.2)·0.5`) ;
+    ///   · `WhiteAsh` : `WhiteAshParticle` (`BaseAshSmokeParticle` scale 1,
+    ///     gravité 0.0125, couleur fixe, vitesses `-1.9·r·r·0.1` / `-0.5·r·r·0.5`) ;
+    ///   · `CrimsonSpore` : `SuspendedParticle` 6-arg (`y - 0.125`,
+    ///     vitesses gaussiennes `1e-6`/`1e-4`/`1e-6`, couleur 0.9/0.4/0.5) ;
+    ///   · `WarpedSpore` : `SuspendedParticle` 6-arg (`y - 0.125`,
+    ///     `yd = r·-1.9·r·0.1`, couleur 0.1/0.1/0.3).
+    /// Les autres types ne sont pas utilisés par les biomes Vanilla 1.20.1
+    /// (un datapack les ignorant est documenté dans l'en-tête).
+    pub fn spawn_biome_ambient(
+        &mut self,
+        kind: ParticleKind,
+        position: Vector3<f32>,
+        rng: &mut u32,
+    ) {
+        use ParticleKind::*;
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let mut next_f = |rng: &mut u32| (next_u32_state(rng) >> 8) as f32 / 16_777_216.0;
+        let mut gauss = |rng: &mut u32| {
+            let u1 = next_f(rng).max(1.0e-7);
+            let u2 = next_f(rng);
+            (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+        };
+        let spec = kind_spec(kind);
+        let (start, velocity, max_age, size, color, gravity) = match kind {
+            Ash => {
+                let r_size = next_f(rng);
+                // `quadSize = 0.1·(r·0.5+0.5)` puis `*= 0.75` ; largeur ×2.
+                let size = 0.4 * (r_size * 0.5 + 0.5) * 0.75;
+                let r_color = next_f(rng);
+                let c = r_color * 0.5;
+                let r_life = next_f(rng);
+                let life = (20.0 / (r_life * 0.8 + 0.2)) as i32;
+                (
+                    position,
+                    Vector3::new(0.0, 0.0, 0.0),
+                    life.max(1),
+                    size,
+                    [c, c, c, 1.0],
+                    spec.gravity,
+                )
+            }
+            WhiteAsh => {
+                let r_size = next_f(rng);
+                let size = 0.4 * (r_size * 0.5 + 0.5) * 0.75;
+                let r_life = next_f(rng);
+                let life = (20.0 / (r_life * 0.8 + 0.2)) as i32;
+                let vx = next_f(rng) * -1.9 * next_f(rng) * 0.1;
+                let vy = next_f(rng) * -0.5 * next_f(rng) * 0.1 * 5.0;
+                let vz = next_f(rng) * -1.9 * next_f(rng) * 0.1;
+                (
+                    position,
+                    Vector3::new(vx, vy, vz),
+                    life.max(1),
+                    size,
+                    [0.729_411_8, 0.694_117_67, 0.760_784_3, 1.0],
+                    spec.gravity,
+                )
+            }
+            CrimsonSpore => {
+                let r_size = next_f(rng);
+                let size = 0.4 * (r_size * 0.5 + 0.5) * (next_f(rng) * 0.6 + 0.6);
+                let r_life = next_f(rng);
+                let life = (16.0 / (r_life * 0.8 + 0.2)) as i32;
+                let vx = gauss(rng) * 1.0e-6;
+                let vy = gauss(rng) * 1.0e-4;
+                let vz = gauss(rng) * 1.0e-6;
+                (
+                    Vector3::new(position.x, position.y - 0.125, position.z),
+                    Vector3::new(vx, vy, vz),
+                    life.max(1),
+                    size,
+                    [0.9, 0.4, 0.5, 1.0],
+                    spec.gravity,
+                )
+            }
+            WarpedSpore => {
+                let r_size = next_f(rng);
+                let size = 0.4 * (r_size * 0.5 + 0.5) * (next_f(rng) * 0.6 + 0.6);
+                let r_life = next_f(rng);
+                let life = (16.0 / (r_life * 0.8 + 0.2)) as i32;
+                let vy = next_f(rng) * -1.9 * next_f(rng) * 0.1;
+                (
+                    Vector3::new(position.x, position.y - 0.125, position.z),
+                    Vector3::new(0.0, vy, 0.0),
+                    life.max(1),
+                    size,
+                    [0.1, 0.1, 0.3, 1.0],
+                    spec.gravity,
+                )
+            }
+            _ => return,
+        };
+        let _ = &mut next_f;
+        self.particles.push(Particle {
+            kind,
+            position: start,
+            start,
+            velocity,
+            age: 0,
+            max_age,
+            size,
+            color,
+            gravity,
             friction: spec.friction,
             sprite: 0,
             roll: 0.0,
@@ -3850,14 +4265,16 @@ impl ParticleSystem {
                     }
                     // `EnchantmentTableParticle.tick` : position depuis
                     // l'origine, dérive `(1-f)^4 · 1.2` vers le bas.
-                    ParticleKind::Enchantment => {
+                    ParticleKind::Enchantment | ParticleKind::Nautilus => {
                         let t = p.age as f32 / p.max_age.max(1) as f32;
                         let f = (1.0 - t).max(0.0);
                         let f1 = t * t * t * t;
                         p.position = p.start + p.velocity * f
                             - Vector3::new(0.0, f1 * 1.2, 0.0);
                     }
-                    ParticleKind::CriticalHit | ParticleKind::DamageIndicator => {
+                    ParticleKind::CriticalHit
+                    | ParticleKind::DamageIndicator
+                    | ParticleKind::EnchantedHit => {
                         // `CritParticle.tick` : gravité/friction standard puis
                         // assombrissement `gCol *= 0.96`, `bCol *= 0.9`.
                         if p.gravity != 0.0 && p.gravity.is_finite() {
@@ -3969,12 +4386,18 @@ impl ParticleSystem {
                             p.velocity *= p.friction;
                         }
                     }
+                    // `BubblePopParticle.tick` : `yd -= 0.008` direct, `move`,
+                    // puis `setSpriteFromAge` (aucune friction).
+                    ParticleKind::BubblePop => {
+                        p.velocity.y -= 0.008;
+                        let _ = particle_move(p, world);
+                    }
                     // `SquidInkParticle.tick` : `super.tick()` (déplacement
                     // sans collision car `hasPhysics = false`, friction 0,92)
                     // puis gravité `yd -= 0.0074` si le bloc courant est de
                     // l'air, et alpha `1 − (age − lifetime/2) / lifetime`
                     // après la moitié de vie.
-                    ParticleKind::SquidInk => {
+                    ParticleKind::SquidInk | ParticleKind::GlowSquidInk => {
                         p.position += p.velocity;
                         p.velocity *= p.friction;
                         if p.age > p.max_age / 2 {
@@ -4018,6 +4441,7 @@ impl ParticleSystem {
                     p.kind,
                     ParticleKind::EntityEffect
                         | ParticleKind::AmbientEntityEffect
+                        | ParticleKind::InstantEffect
                         | ParticleKind::Witch
                 ) {
                     p.color[3] += (1.0 - p.color[3]) * 0.05;
@@ -4654,6 +5078,35 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
             "generic_0",
         ],
         Ash => &["generic_0"],
+        // `white_ash.json` / `crimson_spore.json` / `warped_spore.json` /
+        // `underwater.json` / `dolphin.json` : generic_0.
+        WhiteAsh | CrimsonSpore | WarpedSpore | Underwater | Dolphin => &["generic_0"],
+        // `poof.json` : generic_7 → generic_0.
+        Poof => &[
+            "generic_7", "generic_6", "generic_5", "generic_4", "generic_3",
+            "generic_2", "generic_1", "generic_0",
+        ],
+        EnchantedHit => &["enchanted_hit"],
+        Nautilus => &["nautilus"],
+        // `instant_effect.json` : spell_7 → spell_0.
+        InstantEffect => &[
+            "spell_7", "spell_6", "spell_5", "spell_4", "spell_3", "spell_2",
+            "spell_1", "spell_0",
+        ],
+        // `bubble_pop.json` : bubble_pop_0..4.
+        BubblePop => &[
+            "bubble_pop_0", "bubble_pop_1", "bubble_pop_2", "bubble_pop_3",
+            "bubble_pop_4",
+        ],
+        // `falling_nectar.json` : drip_fall.
+        FallingNectar => &["drip_fall"],
+        // `glow_squid_ink.json` : generic_7 → generic_0.
+        GlowSquidInk => &[
+            "generic_7", "generic_6", "generic_5", "generic_4", "generic_3",
+            "generic_2", "generic_1", "generic_0",
+        ],
+        // `scrape.json` : glow.
+        Scrape => &["glow"],
         Soul => &[
             "soul_0", "soul_1", "soul_2", "soul_3", "soul_4", "soul_5", "soul_6", "soul_7",
             "soul_8", "soul_9", "soul_10",
@@ -8266,4 +8719,166 @@ mod tests {
         assert_eq!(w.velocity.y, 0.0);
         assert_eq!(w.color[3], 1.0);
     }
+    /// Nouvelles particules simples 1.20.1 : sprites conformes à
+    /// `assets/minecraft/particles/*.json`, specs de constructeurs et
+    /// comportements clés.
+    #[test]
+    fn particules_simples_complementaires_1_20_1() {
+        let kinds: &[(&str, ParticleKind)] = &[
+            ("poof", ParticleKind::Poof),
+            ("enchanted_hit", ParticleKind::EnchantedHit),
+            ("nautilus", ParticleKind::Nautilus),
+            ("instant_effect", ParticleKind::InstantEffect),
+            ("bubble_pop", ParticleKind::BubblePop),
+            ("underwater", ParticleKind::Underwater),
+            ("crimson_spore", ParticleKind::CrimsonSpore),
+            ("warped_spore", ParticleKind::WarpedSpore),
+            ("white_ash", ParticleKind::WhiteAsh),
+            ("falling_nectar", ParticleKind::FallingNectar),
+            ("glow_squid_ink", ParticleKind::GlowSquidInk),
+            ("scrape", ParticleKind::Scrape),
+            ("dolphin", ParticleKind::Dolphin),
+        ];
+        for (name, kind) in kinds {
+            let json: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(format!(
+                    "assets/minecraft/particles/{name}.json"
+                ))
+                .unwrap_or_else(|_| panic!("json manquant {name}")),
+            )
+            .unwrap();
+            let names: Vec<String> = json["textures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .unwrap()
+                        .trim_start_matches("minecraft:")
+                        .to_string()
+                })
+                .collect();
+            let frames: Vec<String> =
+                kind_texture_frames(*kind).iter().map(|s| s.to_string()).collect();
+            assert_eq!(frames, names, "frames {name}");
+            for frame in &frames {
+                assert!(
+                    std::path::Path::new("assets/minecraft/textures/particle")
+                        .join(format!("{frame}.png"))
+                        .is_file(),
+                    "texture manquante {frame} ({name})"
+                );
+            }
+        }
+        // Constantes de constructeur (formules Java exactes).
+        assert_eq!(kind_spec(ParticleKind::Poof).lifetime, (18, 82));
+        assert_eq!(kind_spec(ParticleKind::Poof).gravity, -0.1);
+        assert_eq!(kind_spec(ParticleKind::Poof).friction, 0.9);
+        assert_eq!(kind_spec(ParticleKind::BubblePop).lifetime, (4, 4));
+        assert_eq!(kind_spec(ParticleKind::FallingNectar).gravity, 0.175);
+        assert_eq!(kind_spec(ParticleKind::GlowSquidInk).size, (1.0, 1.0));
+        assert!(!particle_has_physics(ParticleKind::WhiteAsh));
+        assert!(!particle_has_physics(ParticleKind::CrimsonSpore));
+        assert!(!particle_has_physics(ParticleKind::InstantEffect));
+        // EnchantedHit : `(0.3f, 0.8f, f)`, f ∈ [0.6, 0.9].
+        let mut ps = ParticleSystem::new(3);
+        ps.spawn(ParticleKind::EnchantedHit, v(0.0, 64.0, 0.0), 1, 0.0, 0.0);
+        let p = &ps.particles[0];
+        assert_eq!(p.kind, ParticleKind::EnchantedHit);
+        let f = p.color[2];
+        assert!(f >= 0.6 - 1e-5 && f <= 0.9 + 1e-5);
+        assert!((p.color[0] - f * 0.3).abs() < 1e-5);
+        assert!((p.color[1] - f * 0.8).abs() < 1e-5);
+        // BubblePop : `yd -= 0.008` direct chaque tick, sans friction.
+        let mut bp = ParticleSystem::new(5);
+        bp.spawn(ParticleKind::BubblePop, v(0.0, 64.0, 0.0), 1, 0.0, 0.0);
+        bp.tick(1);
+        let p = &bp.particles[0];
+        assert!((p.velocity.y + 0.008).abs() < 1e-6, "vy {}", p.velocity.y);
+        // InstantEffect : vitesse `xd = 0.5 - RANDOM`, `yd = input.y × 0.2`.
+        let mut ie = ParticleSystem::new(9);
+        ie.spawn_with_velocity(
+            ParticleKind::InstantEffect,
+            v(0.0, 64.0, 0.0),
+            v(0.0, 1.0, 0.0),
+        );
+        let p = &ie.particles[0];
+        assert!((p.velocity.y - 0.2).abs() < 1e-6);
+        assert!(p.velocity.x >= -0.5 && p.velocity.x <= 0.5);
+        // GlowSquidInk : teinte (204, 31, 102), même tick que SquidInk.
+        let mut gi = ParticleSystem::new(11);
+        gi.spawn(ParticleKind::GlowSquidInk, v(0.0, 64.0, 0.0), 1, 0.0, 0.0);
+        let p = &gi.particles[0];
+        assert!((p.color[0] - 204.0 / 255.0).abs() < 1e-5);
+        assert!((p.color[1] - 31.0 / 255.0).abs() < 1e-5);
+        assert!((p.color[2] - 102.0 / 255.0).abs() < 1e-5);
+        assert!((p.friction - 0.92).abs() < 1e-6);
+        // Scrape : vitesse ×0.01, couleur parmi les deux teintes Vanilla.
+        let mut sc = ParticleSystem::new(13);
+        sc.spawn_with_velocity(
+            ParticleKind::Scrape,
+            v(0.0, 64.0, 0.0),
+            v(1.0, 0.0, 0.0),
+        );
+        let p = &sc.particles[0];
+        assert!((p.velocity.x - 0.01).abs() < 1e-6);
+        assert!(
+            ((p.color[0] - 0.29).abs() < 1e-5 && (p.color[1] - 0.58).abs() < 1e-5)
+                || ((p.color[0] - 0.43).abs() < 1e-5 && (p.color[1] - 0.77).abs() < 1e-5)
+        );
+        // SuspendedParticle : `y - 0.125`.
+        let mut sp = ParticleSystem::new(15);
+        sp.spawn_with_velocity(
+            ParticleKind::WarpedSpore,
+            v(0.0, 64.0, 0.0),
+            v(0.0, 0.0, 0.0),
+        );
+        assert!((sp.particles[0].position.y - 63.875).abs() < 1e-6);
+        assert!(sp.particles[0].velocity.y <= 0.0);
+    }
+
+    /// Particules d'ambiance de biome : `Ash`, `WhiteAsh`, `CrimsonSpore`,
+    /// `WarpedSpore` — formules de provider exactes sur le RNG fourni.
+    #[test]
+    fn particules_ambiance_biome_formules() {
+        let mut ps = ParticleSystem::new(17);
+        let rng_before = ps.rng;
+        let mut rng = 0x1234_5678u32;
+        ps.spawn_biome_ambient(ParticleKind::CrimsonSpore, v(1.0, 64.0, 2.0), &mut rng);
+        ps.spawn_biome_ambient(ParticleKind::WarpedSpore, v(1.0, 64.0, 2.0), &mut rng);
+        ps.spawn_biome_ambient(ParticleKind::WhiteAsh, v(1.0, 64.0, 2.0), &mut rng);
+        ps.spawn_biome_ambient(ParticleKind::Ash, v(1.0, 64.0, 2.0), &mut rng);
+        assert_eq!(ps.rng, rng_before, "le flux self.rng reste intact");
+        assert_eq!(ps.particles.len(), 4);
+        let crimson = &ps.particles[0];
+        assert_eq!(crimson.kind, ParticleKind::CrimsonSpore);
+        assert!((crimson.position.y - (64.0 - 0.125)).abs() < 1e-6);
+        assert!(crimson.velocity.x.abs() <= 1.0e-4);
+        assert!(crimson.velocity.y.abs() <= 1.0e-3);
+        assert_eq!(crimson.color[..3], [0.9, 0.4, 0.5][..]);
+        assert!(crimson.size >= 0.12 - 1e-5 && crimson.size <= 0.48 + 1e-5);
+        assert!(crimson.max_age >= 16 && crimson.max_age <= 80);
+        assert_eq!(crimson.friction, 1.0);
+        let warped = &ps.particles[1];
+        assert!((warped.position.y - (64.0 - 0.125)).abs() < 1e-6);
+        assert_eq!(warped.velocity.x, 0.0);
+        assert_eq!(warped.velocity.z, 0.0);
+        assert!(warped.velocity.y <= 0.0 && warped.velocity.y > -0.19);
+        assert_eq!(warped.color[..3], [0.1, 0.1, 0.3][..]);
+        let white = &ps.particles[2];
+        assert_eq!(white.kind, ParticleKind::WhiteAsh);
+        assert!((white.position.y - 64.0).abs() < 1e-6, "WhiteAsh non décalée");
+        assert!((white.color[0] - 0.729_411_8).abs() < 1e-5);
+        assert!(white.size >= 0.15 - 1e-5 && white.size <= 0.3 + 1e-5);
+        assert_eq!(white.gravity, 0.0125);
+        assert!(white.velocity.y <= 0.0 && white.velocity.y >= -0.5);
+        let ash = &ps.particles[3];
+        assert_eq!(ash.kind, ParticleKind::Ash);
+        assert_eq!(ash.velocity, Vector3::new(0.0, 0.0, 0.0));
+        assert_eq!(ash.color[0], ash.color[1]);
+        assert!(ash.color[0] <= 0.5);
+        assert!(ash.size >= 0.15 - 1e-5 && ash.size <= 0.3 + 1e-5);
+        assert!(ash.max_age >= 20 && ash.max_age <= 100);
+    }
+
 }

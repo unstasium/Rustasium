@@ -2036,6 +2036,24 @@ const SHATTERED_BIOMES: BiomeTable = table(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BiomeId(pub u16);
 
+/// `AmbientParticleSettings` (1.20.1) : particule d'ambiance d'un biome
+/// (`effects.particle` de `worldgen/biome/*.json`). `option` est le nom court
+/// du type (`white_ash`, `crimson_spore`, `warped_spore`, `ash`…) et
+/// `probability` le seuil `nextFloat() <= probability`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AmbientParticleSettings {
+    pub option: String,
+    pub probability: f32,
+}
+
+impl AmbientParticleSettings {
+    /// `AmbientParticleSettings.canSpawn(RandomSource)` : `r < probability`
+    /// avec `r` dans `[0, 1)` (`nextFloat() <= probability`, bord inclus).
+    pub fn can_spawn(&self, roll: f32) -> bool {
+        roll <= self.probability
+    }
+}
+
 /// Effets visuels d'un biome (`BiomeSpecialEffects`).
 #[derive(Clone, Debug)]
 pub struct BiomeEffects {
@@ -2050,6 +2068,9 @@ pub struct BiomeEffects {
     pub mood_sound: Option<Value>,
     pub additions_sound: Option<Value>,
     pub music: Option<Value>,
+    /// `BiomeSpecialEffects.ambientParticleSettings`
+    /// (`effects.particle` : `{ options: { type }, probability }`).
+    pub ambient_particle: Option<AmbientParticleSettings>,
 }
 
 /// `Biome.Precipitation` (1.20.1) : résultat de `Biome.getPrecipitationAt`.
@@ -2285,6 +2306,27 @@ fn parse_biome(key: &'static str, json: &Value) -> Result<Biome, String> {
         mood_sound: effects_json.get("mood_sound").cloned(),
         additions_sound: effects_json.get("additions_sound").cloned(),
         music: effects_json.get("music").cloned(),
+        ambient_particle: effects_json
+            .get("particle")
+            .and_then(|p| {
+                let option = p
+                    .get("options")
+                    .and_then(|o| o.get("type"))
+                    .and_then(|v| v.as_str())?
+                    .strip_prefix("minecraft:")
+                    .unwrap_or(
+                        p.get("options")
+                            .and_then(|o| o.get("type"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                    )
+                    .to_string();
+                let probability = p.get("probability").and_then(|v| v.as_f64())? as f32;
+                if option.is_empty() || !probability.is_finite() {
+                    return None;
+                }
+                Some(AmbientParticleSettings { option, probability })
+            }),
     };
     let music_event = effects
         .music
@@ -3081,6 +3123,41 @@ mod tests {
         assert!(!plays_underwater_music(id("minecraft:plains")));
         assert!(!plays_underwater_music(id("minecraft:swamp")));
         assert!(!plays_underwater_music(id("minecraft:desert")));
+    }
+
+    /// `BiomeSpecialEffects.ambientParticleSettings` (`effects.particle`) :
+    /// types et probabilités Vanilla des quatre biomes du Nether.
+    #[test]
+    fn particules_ambiance_des_biomes_vanilla() {
+        let reg = biome_registry().expect("registre des biomes");
+        let id = |key: &str| reg.id(key).unwrap_or_else(|| panic!("biome {key}"));
+        let settings = |key: &str| {
+            biome(id(key))
+                .and_then(|b| b.effects.ambient_particle.clone())
+                .unwrap_or_else(|| panic!("particule d'ambiance {key}"))
+        };
+        let ash = settings("minecraft:soul_sand_valley");
+        assert_eq!(ash.option, "ash");
+        assert!((ash.probability - 0.00625).abs() < 1e-6);
+        let white = settings("minecraft:basalt_deltas");
+        assert_eq!(white.option, "white_ash");
+        assert!((white.probability - 0.118093334).abs() < 1e-6);
+        let crimson = settings("minecraft:crimson_forest");
+        assert_eq!(crimson.option, "crimson_spore");
+        assert!((crimson.probability - 0.025).abs() < 1e-6);
+        let warped = settings("minecraft:warped_forest");
+        assert_eq!(warped.option, "warped_spore");
+        assert!((warped.probability - 0.01428).abs() < 1e-6);
+        // `canSpawn` : `roll <= probability` (bord inclus).
+        assert!(crimson.can_spawn(0.02));
+        assert!(!crimson.can_spawn(0.03));
+        assert!(crimson.can_spawn(0.025));
+        // Biome sans particule d'ambiance.
+        assert!(biome(id("minecraft:plains"))
+            .unwrap()
+            .effects
+            .ambient_particle
+            .is_none());
     }
 
 }

@@ -1,5 +1,44 @@
 ## [Unreleased]
 
+### Rendu/particules : particules d'ambiance de biome et types simples restants
+- **`world/gen/biome.rs`** : `BiomeEffects.ambient_particle`
+  (`AmbientParticleSettings` : `option`, `probability`, `can_spawn`) lu depuis
+  `effects.particle` des JSON de biome ; les quatre biomes du Nether Vanilla
+  (`soul_sand_valley` ash, `basalt_deltas` white_ash, `crimson_forest`
+  crimson_spore, `warped_forest` warped_spore) exposent leurs seuils exacts.
+- **`render/particles.rs`** : nouveaux `ParticleKind` et constructeurs fidèles
+  `Poof` (`ExplodeParticle`, sprites `poof.json`), `EnchantedHit`
+  (`CritParticle.MagicProvider`), `Nautilus` (`EnchantmentTableParticle`),
+  `InstantEffect` (`SpellParticle.InstantProvider`), `BubblePop`
+  (`BubblePopParticle`, `yd -= 0.008` direct), `Underwater`/`CrimsonSpore`/
+  `WarpedSpore` (`SuspendedParticle`, `y - 0.125`), `WhiteAsh`
+  (`WhiteAshParticle`), `FallingNectar` (`DripParticle`), `GlowSquidInk`
+  (`SquidInkParticle.GlowInkProvider`), `Scrape` et `Dolphin`
+  (`SuspendedTownParticle`). Correction au passage de `Ash` (`BaseAshSmokeParticle`
+  `scale = 1.0`, durée 20..100, largeur 0.15..0.3, gris `r·0.5`).
+  `ParticleSystem::spawn_biome_ambient` construit les particules d'ambiance
+  sur le RNG d'ambiance fourni, sans toucher au flux `rng` des spawns.
+- **`render/particles_ambient.rs`** : `ClientLevel.doAnimateTick` émet la
+  particule d'ambiance du biome (`nextFloat() <= probability`, position
+  `bloc + (nextDouble, nextDouble, nextDouble)`) sauf si l'état a une forme de
+  collision pleine (`block_collision_boxes_for_state`, exacte en headless).
+- **`command/commands.rs`** : `/particle` résout désormais tous les types
+  simples de `ParticleTypes` ajoutés (`poof`, `enchanted_hit`, `nautilus`,
+  `instant_effect`, `bubble_pop`, `underwater`, `crimson_spore`,
+  `warped_spore`, `white_ash`, `falling_nectar`, `glow_squid_ink`, `scrape`,
+  `dolphin`).
+- **Écarts documentés** : un type d'ambiance de datapack hors des quatre noms
+  Vanilla est ignoré ; les RNG restent les xorshift déterministes du moteur ;
+  `SpellParticle` hors champ de vision (lunette) n'est pas modélisé comme
+  auparavant ; `Scrape`/`EnchantedHit` via `/particle` gardent les tirages
+  propres du moteur.
+- **Tests** : `particules_simples_complementaires_1_20_1`,
+  `particules_ambiance_biome_formules`,
+  `biome_ambient_emet_les_particules_du_biome`,
+  `biome_ambient_respecte_la_forme_pleine`,
+  `particules_ambiance_des_biomes_vanilla`, `particle_kind_couvre_...` ;
+  suites `render::particles` (94 passés) et `world::gen::biome` vertes.
+
 ### Commandes/rendu : `/particle` couvre tous les types simples portés
 - **`command/commands.rs` (`particle_kind`)** : résolution complète des noms
   de `ParticleTypes` 1.20.1 sans option vers leur `ParticleKind` exact :

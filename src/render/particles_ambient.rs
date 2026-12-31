@@ -54,11 +54,21 @@
 //   · `LeavesBlock` (pluie), `PointedDripstoneBlock` (stalactite qui goutte),
 //     `EndGatewayBlock` (`getParticleAmount`, particules `PORTAL` du cube)
 //     depuis la 3e passe.
+//   · **particules d'ambiance de biome** (`ClientLevel.doAnimateTick`) :
+//     `Biome.getAmbientParticle()` (`AmbientParticleSettings`) après chaque
+//     `doAnimateTick`, si l'état du bloc n'est pas une forme de collision
+//     pleine ; tirage `nextFloat() <= probability` puis position
+//     `(x + nextDouble, y + nextDouble, z + nextDouble)` et constructeur
+//     provider exact (`ash`, `white_ash`, `crimson_spore`, `warped_spore`) via
+//     `ParticleSystem::spawn_biome_ambient` sur le RNG d'ambiance. Écart
+//     documenté : un type d'ambiance de datapack hors de ces quatre noms est
+//     ignoré.
 //
 // Écarts restants documentés (aucune invention) :
 // - les sons locaux de `RespawnAnchorBlock` (`RESPAWN_ANCHOR_AMBIENT`) et
-//   `BubbleColumnBlock` (`BUBBLE_COLUMN_*_AMBIENT`) ne sont pas émis par ce
-//   module (pas de variante `AmbientSound`/piste audio dédiée) ;
+//   `BubbleColumnBlock` (`BUBBLE_COLUMN_*_AMBIENT`) sont portés par
+//   `AmbientSound::RespawnAnchorAmbient`/`BubbleColumnUpwardsAmbient`/
+//   `BubbleColumnWhirlpoolAmbient` et mappés dans `app/frame.rs` ;
 // - `LeavesBlock` : `canOcclude` est approché par `is_full_cube` ;
 //   `PointedDripstoneBlock` : offset de forme supposé nul ; les enfants
 //   `FALLING_*`/`LANDING_*` et les sons locaux sont portés par le tick de
@@ -298,6 +308,51 @@ fn do_animate_tick(
     let z = base[2] + next_int(rng, range) - next_int(rng, range);
     let state = world.get_state_world(x, y, z);
     animate_tick_with_weather(world, particles, rng, state, (x, y, z), sounds, weather);
+    spawn_biome_ambient_particle(world, particles, rng, state, (x, y, z));
+}
+
+/// `ClientLevel.doAnimateTick` (l.401-408) : si l'état du bloc n'est pas une
+/// forme de collision pleine, lit `Biome.getAmbientParticle()` et tire
+/// `nextFloat() <= probability` ; en cas de succès, émet la particule à
+/// `(x + nextDouble, y + nextDouble, z + nextDouble)` avec vitesse nulle.
+/// Les quatre types d'ambiance Vanilla 1.20.1 (`ash`, `white_ash`,
+/// `crimson_spore`, `warped_spore`) sont portés ; un datapack référençant un
+/// autre type est ignoré (écart documenté).
+fn spawn_biome_ambient_particle(
+    world: &World,
+    particles: &mut ParticleSystem,
+    rng: &mut u32,
+    state: u16,
+    pos: (i32, i32, i32),
+) {
+    if state_collision_shape_full(state) {
+        return;
+    }
+    let Some(biome) = world
+        .biome_id_at(pos.0, pos.1, pos.2)
+        .and_then(crate::world::gen::biome::biome)
+    else {
+        return;
+    };
+    let Some(settings) = biome.effects.ambient_particle.as_ref() else {
+        return;
+    };
+    if !settings.can_spawn(next_f32(rng)) {
+        return;
+    }
+    let kind = match settings.option.as_str() {
+        "ash" => crate::render::particles::ParticleKind::Ash,
+        "white_ash" => crate::render::particles::ParticleKind::WhiteAsh,
+        "crimson_spore" => crate::render::particles::ParticleKind::CrimsonSpore,
+        "warped_spore" => crate::render::particles::ParticleKind::WarpedSpore,
+        _ => return,
+    };
+    let position = Vector3::new(
+        pos.0 as f32 + next_f64(rng) as f32,
+        pos.1 as f32 + next_f64(rng) as f32,
+        pos.2 as f32 + next_f64(rng) as f32,
+    );
+    particles.spawn_biome_ambient(kind, position, rng);
 }
 
 /// Un bloc a-t-il vocation à exécuter `Block.animateTick`/`Fluid.animateTick`
@@ -1664,6 +1719,21 @@ fn is_full_collision_block(state: u16) -> bool {
     crate::world::chunk::is_full_cube(block)
 }
 
+/// `BlockState.isCollisionShapeFullBlock` : forme de collision exacte de
+/// l'état courant (`Shapes.block()`), via les boîtes précompilées de la
+/// physique (indépendant du registre de rendu, donc valable en headless).
+fn state_collision_shape_full(state: u16) -> bool {
+    let boxes = crate::physics::collision::block_collision_boxes_for_state(state);
+    const EPS: f32 = 1.0e-4;
+    boxes.len() == 1
+        && boxes[0][0].abs() <= EPS
+        && boxes[0][1].abs() <= EPS
+        && boxes[0][2].abs() <= EPS
+        && (boxes[0][3] - 1.0).abs() <= EPS
+        && (boxes[0][4] - 1.0).abs() <= EPS
+        && (boxes[0][5] - 1.0).abs() <= EPS
+}
+
 /// `RedStoneWireBlock.spawnParticlesAlongLine` : poussière rouge le long d'un
 /// segment `base + f2·side` (`f2 ∈ [start, end]`), avec probabilité
 /// `0.2 · (end − start)`.
@@ -1799,6 +1869,97 @@ mod tests {
         // Valeur hors 1..4 : repli sur une bougie (`defaultReturnValue` vide
         // dans Vanilla, mais les états n'ont que 1..4).
         assert_eq!(candle_particle_offsets(0), candle_particle_offsets(1));
+    }
+
+    /// `ClientLevel.doAnimateTick` : les particules d'ambiance de biome
+    /// (`Biome.getAmbientParticle`) sont émises dans un biome du Nether
+    /// (probabilité `crimson_spore` / `warped_spore`), avec un état de bloc
+    /// non plein et un tirage `nextFloat() <= probability`.
+    #[test]
+    fn biome_ambient_emet_les_particules_du_biome() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let world = World::with_seed_and_dimension(7, crate::world::gen::dimension::Dimension::Nether);
+        // Repère une colonne dont le biome porte une particule d'ambiance
+        // (warped_forest ou crimson_forest) via le générateur du monde.
+        let mut located: Option<((i32, i32, i32), &'static str)> = None;
+        'search: for z in (-512..=512).step_by(64) {
+            for x in (-512..=512).step_by(64) {
+                let y = 200;
+                let Some(id) = world.biome_id_at(x, y, z) else { continue };
+                let Some(biome) = crate::world::gen::biome::biome(id) else { continue };
+                if let Some(p) = &biome.effects.ambient_particle {
+                    if p.option == "warped_spore" || p.option == "crimson_spore" {
+                        located = Some(((x, y, z), if p.option == "warped_spore" {
+                            "warped_spore"
+                        } else {
+                            "crimson_spore"
+                        }));
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let Some((pos, expected)) = located else {
+            panic!("aucun biome à particules trouvé");
+        };
+        let mut ps = ParticleSystem::new(21);
+        let mut rng = ps.ambient_rng;
+        let state = crate::world::block::default_state(crate::world::chunk::BLOCK_AIR);
+        for _ in 0..2000 {
+            spawn_biome_ambient_particle(&world, &mut ps, &mut rng, state, pos);
+            if !ps.is_empty() {
+                break;
+            }
+        }
+        assert!(!ps.is_empty(), "aucune particule d'ambiance émise");
+        let p = &ps.particles[0];
+        let expected_kind = if expected == "warped_spore" {
+            crate::render::particles::ParticleKind::WarpedSpore
+        } else {
+            crate::render::particles::ParticleKind::CrimsonSpore
+        };
+        assert_eq!(p.kind, expected_kind);
+        // Position dans le bloc `[x, x+1[ × [y-0.125, y+0.875[ × [z, z+1[`.
+        assert!(p.position.x >= pos.0 as f32 && p.position.x < pos.0 as f32 + 1.0);
+        assert!(p.position.z >= pos.2 as f32 && p.position.z < pos.2 as f32 + 1.0);
+        assert!(
+            p.position.y >= pos.1 as f32 - 0.125
+                && p.position.y < pos.1 as f32 + 0.875
+        );
+        ps.ambient_rng = rng;
+    }
+
+    /// Un bloc plein (`isCollisionShapeFullBlock`) supprime les particules
+    /// d'ambiance ; un bloc non plein les laisse passer.
+    #[test]
+    fn biome_ambient_respecte_la_forme_pleine() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let world = World::with_seed_and_dimension(7, crate::world::gen::dimension::Dimension::Nether);
+        let mut located = None;
+        'search2: for z in (-512..=512).step_by(64) {
+            for x in (-512..=512).step_by(64) {
+                let y = 200;
+                let Some(id) = world.biome_id_at(x, y, z) else { continue };
+                let Some(biome) = crate::world::gen::biome::biome(id) else { continue };
+                if biome
+                    .effects
+                    .ambient_particle
+                    .as_ref()
+                    .is_some_and(|p| p.option == "crimson_spore" || p.option == "warped_spore")
+                {
+                    located = Some((x, y, z));
+                    break 'search2;
+                }
+            }
+        }
+        let Some(pos) = located else { panic!("aucun biome à particules trouvé") };
+        let stone = crate::world::block::default_state(crate::world::chunk::BLOCK_STONE);
+        let mut ps = ParticleSystem::new(23);
+        let mut rng = ps.ambient_rng;
+        for _ in 0..2000 {
+            spawn_biome_ambient_particle(&world, &mut ps, &mut rng, stone, pos);
+        }
+        assert!(ps.is_empty(), "un bloc plein bloque les particules d'ambiance");
     }
 
     /// Aucun bloc émetteur dans un monde vide : le balayage ne crée aucune

@@ -362,9 +362,13 @@
 // Les couleurs flottantes `0..1` sont quantifiées en 8 bits par canal
 // (`rgb_to_rgba`/`u32`), comme les autres particules du moteur. Les noms sans
 // `ParticleKind` correspondant échouent avec `commands.particle.failed`
-// (aucun client ne les affiche). Les options des particules non portées
-// (`sculk_charge`, `vibration`…) ne sont pas consommées : elles échouent de
-// toute façon faute de rendu. La distribution `pos ± delta` / `count` suit la
+// (aucun client ne les affiche). Les options des particules à paramètres non
+// résolues (`sculk_charge`, `vibration`, `shriek`…) ne sont pas consommées et
+// échouent faute de rendu ; tous les types simples de `ParticleTypes` sont
+// désormais résolus (dont `poof`, `enchanted_hit`, `nautilus`,
+// `instant_effect`, `bubble_pop`, `underwater`, `crimson_spore`,
+// `warped_spore`, `white_ash`, `falling_nectar`, `glow_squid_ink`, `scrape`,
+// `dolphin`). La distribution `pos ± delta` / `count` suit la
 // convention du moteur (`ParticleSystem::spawn`, pas de tirage gaussien).
 // `normal`/`force` sont acceptés : le moteur n'a pas de culling par distance
 // (les deux modes émettent identiquement), `viewers` se limite au joueur local.
@@ -4632,8 +4636,21 @@ fn particle_kind(name: &str) -> Option<crate::render::particles::ParticleKind> {
         "ambient_entity_effect" => K::AmbientEntityEffect,
         "entity_effect" => K::EntityEffect,
         "angry_villager" => K::AngryVillager,
-        "ash" | "white_ash" => K::Ash,
+        "ash" => K::Ash,
+        "white_ash" => K::WhiteAsh,
         "bubble" => K::Bubble,
+        "bubble_pop" => K::BubblePop,
+        "crimson_spore" => K::CrimsonSpore,
+        "dolphin" => K::Dolphin,
+        "enchanted_hit" => K::EnchantedHit,
+        "falling_nectar" => K::FallingNectar,
+        "glow_squid_ink" => K::GlowSquidInk,
+        "instant_effect" => K::InstantEffect,
+        "nautilus" => K::Nautilus,
+        "poof" => K::Poof,
+        "scrape" => K::Scrape,
+        "underwater" => K::Underwater,
+        "warped_spore" => K::WarpedSpore,
         "bubble_column_up" => K::BubbleColumnUp,
         "campfire_cosy_smoke" => K::CampfireSmoke,
         "campfire_signal_smoke" => K::CampfireSignalSmoke,
@@ -4697,9 +4714,8 @@ fn particle_kind(name: &str) -> Option<crate::render::particles::ParticleKind> {
         "wax_off" => K::WaxOff,
         "wax_on" => K::WaxOn,
         // Types à options (`vibration`, `shriek`, `sculk_charge`, `firework`,
-        // `block`, `dust`, `item`, …) ou sans équivalent moteur (`poof`,
-        // `enchanted_hit`, `nautilus`, `glow_squid_ink`…) : refus explicite,
-        // aucune particule inventée.
+        // `block`, `dust`, `item`, …) : refus explicite sans option résolue
+        // (aucune particule inventée).
         _ => return None,
     })
 }
@@ -20259,6 +20275,19 @@ mod tests {
             ("falling_spore_blossom", K::FallingSporeBlossom),
             ("dripping_honey", K::DrippingHoney),
             ("dripping_obsidian_tear", K::DrippingObsidianTear),
+            ("poof", K::Poof),
+            ("enchanted_hit", K::EnchantedHit),
+            ("nautilus", K::Nautilus),
+            ("instant_effect", K::InstantEffect),
+            ("bubble_pop", K::BubblePop),
+            ("underwater", K::Underwater),
+            ("crimson_spore", K::CrimsonSpore),
+            ("warped_spore", K::WarpedSpore),
+            ("white_ash", K::WhiteAsh),
+            ("falling_nectar", K::FallingNectar),
+            ("glow_squid_ink", K::GlowSquidInk),
+            ("scrape", K::Scrape),
+            ("dolphin", K::Dolphin),
         ];
         for (name, expected) in cases {
             assert_eq!(
