@@ -179,8 +179,8 @@ impl DesertPyramidPiece {
         // DESERT_PYRAMID)` : table tirée à la première ouverture ; le tirage
         // de graine Vanilla (`random.nextLong()`) reste consommé pour la
         // séquence d'aléa de génération.
-        world.set_chest_loot(pos.0, pos.1, pos.2, "chests/desert_pyramid");
-        rng.next_long();
+        let seed = rng.next_long();
+        world.set_chest_loot_with_seed(pos.0, pos.1, pos.2, "chests/desert_pyramid", seed);
         true
     }
 

@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Butin : graines des coffres de structures procédurales (sans changer la séquence d'aléa)
+- **`desert_pyramid`, `jungle_temple` (coffre + distributeur), `nether_fortress`,
+  `stronghold`, `ocean_ruin`** : le `rng.next_long()` déjà consommé par le
+  worldgen est désormais capturé et transmis via
+  `set_chest_loot_with_seed` (au lieu d'être jeté), donc le conteneur reçoit son
+  `LootTableSeed` Java. La consommation RNG reste **identique** (même nombre
+  d'appels, même ordre) : aucun golden de worldgen n'est décalé.
+- **Écarts restants documentés** : les marqueurs de données des pièces à
+  template (`igloo`, `shipwreck`, `end_city`, `woodland_mansion`), le coffre
+  enterré et les coffres génériques `LayoutPiece::post_process` ne consomment
+  pas encore de graine (tirage au RNG du monde, graine 0) ; `register_pending`
+  garde donc 0 pour ces sites.
+
 ### Butin : `LootTableSeed` des conteneurs aléatoires (graine Java, templates, persistance, import/export)
 - **États conteneurs** (`chest.rs`, `barrel.rs`, `dispenser.rs`, `shulker_box.rs`) :
   nouveau champ `loot_table_seed` (`RandomizableContainerBlockEntity.lootTableSeed`).

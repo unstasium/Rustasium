@@ -234,8 +234,8 @@ impl JungleTemplePiece {
         }
         let state = reorient_chest(world, pos, block);
         world.set_state(pos.0, pos.1, pos.2, state);
-        world.set_chest_loot(pos.0, pos.1, pos.2, CHEST_LOOT);
-        rng.next_long();
+        let seed = rng.next_long();
+        world.set_chest_loot_with_seed(pos.0, pos.1, pos.2, CHEST_LOOT, seed);
         true
     }
 
@@ -261,8 +261,8 @@ impl JungleTemplePiece {
         let state =
             state_with(block, &[("facing", facing)]).unwrap_or_else(|| default_state(block));
         self.base.place_block(world, writable, state, lx, ly, lz);
-        world.set_chest_loot(pos.0, pos.1, pos.2, DISPENSER_LOOT);
-        rng.next_long();
+        let seed = rng.next_long();
+        world.set_chest_loot_with_seed(pos.0, pos.1, pos.2, DISPENSER_LOOT, seed);
         true
     }
 

@@ -367,8 +367,8 @@ impl StrongholdPiece {
             return;
         }
         world.set_state(pos.0, pos.1, pos.2, default_state(b.chest));
-        world.set_chest_loot(pos.0, pos.1, pos.2, table);
-        let _ = rng.next_long();
+        let seed = rng.next_long();
+        world.set_chest_loot_with_seed(pos.0, pos.1, pos.2, table, seed);
     }
 
     /// `Straight.postProcess`.

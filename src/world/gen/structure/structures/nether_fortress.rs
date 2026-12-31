@@ -191,9 +191,10 @@ impl NetherFortressPiece {
             return;
         }
         world.set_state(pos.0, pos.1, pos.2, default_state(chest));
-        world.set_chest_loot(pos.0, pos.1, pos.2, "chests/nether_bridge");
-        // `ChestBlockEntity.setLootTable` consomme `random.nextLong()`.
-        let _ = rng.next_long();
+        // `ChestBlockEntity.setLootTable` consomme `random.nextLong()` et
+        // utilise cette graine pour `LootTableSeed`.
+        let seed = rng.next_long();
+        world.set_chest_loot_with_seed(pos.0, pos.1, pos.2, "chests/nether_bridge", seed);
     }
 
     /// `BridgeCrossing.postProcess` (aussi `StartPiece`).

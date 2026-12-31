@@ -238,7 +238,8 @@ impl OceanRuinPiece {
                     // `ChestBlockEntity.setLootTable(…, UNDERWATER_RUIN_BIG/
                     // SMALL)` : table tirée à l'ouverture ; le tirage de
                     // graine Vanilla (`nextLong`) reste consommé.
-                    world.set_chest_loot(
+                    let seed = rng.next_long();
+                    world.set_chest_loot_with_seed(
                         pos.0,
                         pos.1,
                         pos.2,
@@ -247,8 +248,8 @@ impl OceanRuinPiece {
                         } else {
                             "chests/underwater_ruin_small"
                         },
+                        seed,
                     );
-                    rng.next_long();
                 }
                 "drowned" => {
                     let sea_level = 63;

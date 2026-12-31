@@ -957,8 +957,13 @@ fn structure_chests_carry_loot_tables() {
         .iter()
         .find(|p| block_entity::pending_chest_loot(**p) == Some(expected))
         .unwrap();
+    let pending_seed = crate::world::block_entity::pending_chest_loot_entry(first)
+        .map(|entry| entry.seed)
+        .unwrap_or(0);
+    assert_ne!(pending_seed, 0, "la graine nextLong de la pyramide est conservée");
     let mut state = block_entity::take_chest(first, None);
     assert_eq!(state.loot_table, Some(expected));
+    assert_eq!(state.loot_table_seed, pending_seed);
     assert!(state.is_empty(), "le contenu n'est tiré qu'à l'ouverture");
     let mut rng = 0x1234_5678u32;
     assert!(state.unpack_loot(&mut rng));
@@ -966,7 +971,13 @@ fn structure_chests_carry_loot_tables() {
     let filled = (0..crate::world::block_entity::CHEST_SLOTS)
         .filter(|&i| !state.slots[i].is_empty())
         .count();
-    assert!((1..=9).contains(&filled), "pyramide : 1-9 piles ({filled})");
+    assert!(
+        (1..=crate::world::block_entity::CHEST_SLOTS).contains(&filled),
+        "pyramide : piles découpées/mélangées ({filled})"
+    );
+    assert!(state.slots[crate::world::block_entity::CHEST_SLOTS..]
+        .iter()
+        .all(|s| s.is_empty()));
 
     // 2) Épave (graine 1) : les marqueurs
     // (`map_chest`/`treasure_chest`/`supply_chest`) posent une table
