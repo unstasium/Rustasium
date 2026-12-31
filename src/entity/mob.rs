@@ -254,8 +254,13 @@
 //     (`BreakDoorGoal`, 240 ticks) et les villageois/vindicators l'ouvrent
 //     (`OpenDoorGoal`) — le pathfinding considère toute porte fermée comme
 //     bloquante et une porte ouverte comme franchissable ;
-//   - **calmar** : `SquidFleeGoal` (priorité 1) fuit le joueur **dans l'eau**
-//     (cible aquatique, vitesse ×3) ;
+//   - **calmar** : `SquidRandomMovementGoal` et `SquidFleeGoal` (blessé dans
+//     l'eau à d² < 100, vecteur fuit à `3/20` atténué au-delà de 5 blocs,
+//     bulle tous les 10 ticks) pilotés par `tick_squid_dedicated` avec
+//     `Squid.aiStep`/`Squid.travel` exacts (vitesse `tx/ty/tz × speed`,
+//     rotations `xBodyRot`/`yBodyRot`) ; `Squid.hurt` émet le son
+//     `entity.squid.squirt` et 30 particules d'encre (blanche ou
+//     `(204, 31, 102)` pour le calmar lumineux) ;
 //   - **mouton** : broute l'herbe (`EatBlockGoal.java:63-129`, 1/1000 par tick,
 //     1/50 bébé ; herbe → terre sous `mobGriefing` ; `Mob::ate` émet
 //     `GameEvent.EAT`, `Sheep.ate` retire le `Sheared` et fait grandir le bébé
@@ -2793,6 +2798,13 @@ pub enum MobParticleKind {
     /// `ParticleTypes.CLOUD` (`Illusioner.aiStep` côté client : 16 nuages lors
     /// du déplacement des illusions, `PlayerCloudParticle`).
     Cloud,
+    /// `ParticleTypes.SQUID_INK` / `GLOW_SQUID_INK` (`Squid.spawnInk`) : la
+    /// teinte RGB est portée par `MobParticle::color` (blanc pour le calmar,
+    /// `(204, 31, 102)` pour le calmar lumineux).
+    SquidInk,
+    /// `ParticleTypes.BUBBLE` (`SquidFleeGoal.tick` : `fleeTicks % 10 == 5`,
+    /// particule unique à la position du calmar, vitesse nulle).
+    Bubble,
 }
 
 /// Une particule différée du tick (position + éventuelle couleur RGB).
@@ -4620,6 +4632,19 @@ pub struct SquidState {
     pub tentacle_speed: f32,
     pub speed: f32,
     pub rotate_speed: f32,
+    /// `Squid.tx`/`ty`/`tz` (`setMovementVector`).
+    pub tx: f32,
+    pub ty: f32,
+    pub tz: f32,
+    /// `Squid.xBodyRot`/`oXBodyRot`/`yBodyRot`/`oYBodyRot` (degrés Java).
+    pub x_body_rot: f32,
+    pub o_x_body_rot: f32,
+    pub y_body_rot: f32,
+    pub o_y_body_rot: f32,
+    /// `SquidFleeGoal.fleeTicks`, actif et dernier état dans l'eau.
+    pub flee_ticks: i32,
+    pub flee_active: bool,
+    pub was_touching_water: bool,
 }
 
 impl Default for SquidState {
@@ -4633,6 +4658,16 @@ impl Default for SquidState {
             tentacle_speed: 0.1,
             speed: 0.0,
             rotate_speed: 0.0,
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.0,
+            x_body_rot: 0.0,
+            o_x_body_rot: 0.0,
+            y_body_rot: 0.0,
+            o_y_body_rot: 0.0,
+            flee_ticks: 0,
+            flee_active: false,
+            was_touching_water: false,
         }
     }
 }
@@ -11506,6 +11541,19 @@ impl Mob {
             .iron_golem
             .map(|_| iron_golem_crackiness(self.health, self.max_health()));
         self.health -= amount;
+        // `Squid.hurt` (Squid.java:139-149) : après `super.hurt` réussi, si
+        // `getLastHurtByMob() != null` (source portée par une entité vivante :
+        // joueur, créature, projectile de joueur/créature), le calmar joue
+        // `getSquirtSound` et émet 30 particules d'encre. En 1.20.1 l'encre est
+        // aussi libérée sur le coup fatal.
+        if matches!(self.kind, MobKind::Squid | MobKind::GlowSquid)
+            && (matches!(
+                kind,
+                DamageKind::Player | DamageKind::Projectile | DamageKind::Mob
+            ) || attacker.is_some())
+        {
+            self.squid_spawn_ink();
+        }
         // `Villager.setLastHurtByMob` : blessé vivant par un joueur →
         // `broadcastEntityEvent(13)` (`ANGRY_VILLAGER`, résolu au tick de
         // l'IA villageoise via `pending_particle_events`).
@@ -12658,6 +12706,17 @@ impl Mob {
         if self.age_ticks % 5 == 0 {
             self.update_control_flags();
         }
+        // Calmar / calmar lumineux : `Squid.aiStep` + `Squid.travel` dédiés
+        // (`SquidRandomMovementGoal`, `SquidFleeGoal`, vecteur de mouvement
+        // `tx/ty/tz` et rotation `xBodyRot`/`yBodyRot`). Le `travel` Vanilla
+        // du calmar se réduit à `move(SELF, getDeltaMovement())`, sans
+        // `LivingEntity.travel` (pas de friction de bloc ni de gravité
+        // aquatique générique) : la physique dédiée ci-dessous applique
+        // exactement ce déplacement.
+        if matches!(self.kind, MobKind::Squid | MobKind::GlowSquid) {
+            self.tick_squid_dedicated(world, player, view, in_water);
+            return None;
+        }
         // `Mob.isNoAi()` : `LivingEntity.aiStep` saute `serverAiStep`
         // (`isEffectiveAi()` faux) mais conserve le déplacement/la gravité/la
         // friction (`travel`) et les animations de tête. Aucun but, Brain ou
@@ -12675,9 +12734,6 @@ impl Mob {
                 self.apply_flying_control_physics(world, in_water);
             } else {
                 self.apply_physics(world, in_water);
-            }
-            if matches!(self.kind, MobKind::Squid | MobKind::GlowSquid) {
-                self.tick_squid(in_water);
             }
             if self.kind == MobKind::Rabbit {
                 self.tick_rabbit_anim();
@@ -13110,9 +13166,6 @@ impl Mob {
         }
         // Animations des espèces hors Brain/sélecteur : calmar, renard,
         // lapin, ours polaire et équidés/chameau (`AbstractHorse`).
-        if matches!(self.kind, MobKind::Squid | MobKind::GlowSquid) {
-            self.tick_squid(in_water);
-        }
         if self.kind == MobKind::Fox {
             self.tick_fox(world);
         }
@@ -25544,13 +25597,162 @@ impl Mob {
         self.horse_anim = Some(st);
     }
 
-    /// `Squid.aiStep` (partie animation) : avance `tentacleMovement`, gère
-    /// le bouclage `2π` (retirage de `tentacleSpeed` 1/10) et calcule
-    /// `tentacleAngle` dans l'eau / hors de l'eau.
-    fn tick_squid(&mut self, in_water: bool) {
+    /// `Squid.spawnInk` (Squid.java:178-189) : joue `entity.squid.squirt`
+    /// (volume 0,4, pitch `getVoicePitch`) et émet 30 particules
+    /// `SQUID_INK`/`GLOW_SQUID_INK` tournées par `xBodyRotO`/`yBodyRotO`.
+    fn squid_spawn_ink(&mut self) {
+        let r1 = rand01(&mut self.rng);
+        let r2 = rand01(&mut self.rng);
+        let pitch = (r1 - r2) * 0.2 + 1.0;
+        self.push_sound_event("entity.squid.squirt", 0.4, pitch);
+        let (x_rot, y_rot) = self
+            .squid
+            .as_ref()
+            .map(|st| (st.o_x_body_rot, st.o_y_body_rot))
+            .unwrap_or((0.0, 0.0));
+        let rotate = |v: Vector3<f32>| -> Vector3<f32> {
+            // `Vec3.xRot(xBodyRotO * π/180).yRot(-yBodyRotO * π/180)`.
+            let xr = x_rot.to_radians();
+            let (sx, cx) = (xr.sin(), xr.cos());
+            let y1 = v.y * cx + v.z * sx;
+            let z1 = v.z * cx - v.y * sx;
+            let yr = (-y_rot).to_radians();
+            let (sy, cy) = (yr.sin(), yr.cos());
+            Vector3::new(v.x * cy + z1 * sy, y1, z1 * cy - v.x * sy)
+        };
+        let origin = rotate(Vector3::new(0.0, -1.0, 0.0)) + self.position;
+        let color = if self.kind == MobKind::GlowSquid {
+            0xCC1F66
+        } else {
+            0xFFFFFF
+        };
+        for _ in 0..30 {
+            let vx = rand01(&mut self.rng) as f32 * 0.6 - 0.3;
+            let vz = rand01(&mut self.rng) as f32 * 0.6 - 0.3;
+            let scale = 0.3 + rand01(&mut self.rng) as f32 * 2.0;
+            let vel = rotate(Vector3::new(vx, -1.0, vz)) * scale;
+            self.pending_particles.push(MobParticle {
+                kind: MobParticleKind::SquidInk,
+                position: Vector3::new(origin.x, origin.y + 0.5, origin.z),
+                color,
+                velocity: vel * 0.1,
+            });
+        }
+    }
+
+    /// `Squid.aiStep`/`Squid.travel` + `SquidRandomMovementGoal` +
+    /// `SquidFleeGoal` (Squid.java:76-142, 212-294).
+    ///
+    /// Ordre Vanilla : déplacement avec le delta du tick précédent
+    /// (`Squid.travel` = `move(SELF, getDeltaMovement())`), buts (aléatoire
+    /// priorité 0 puis fuite priorité 1), animation des tentacules, puis
+    /// nouveau delta (`tx/ty/tz × speed` dans l'eau, vertical seul hors de
+    /// l'eau) et rotations `yBodyRot`/`xBodyRot`.
+    ///
+    /// Écarts documentés : `getLastHurtByMob()` hors joueur est résolu via
+    /// l'`EntityView` du tick (`None` sans vue) ; le PRNG reste celui du
+    /// moteur ; le déplacement passe par `move_and_collide` (pas de
+    /// `stepUp` utile dans l'eau, `Entity.move` identique).
+    fn tick_squid_dedicated(
+        &mut self,
+        world: &World,
+        player: Option<&PlayerPhysics>,
+        view: Option<&EntityView>,
+        in_water: bool,
+    ) {
+        // `super.aiStep()` → `serverAiStep` (buts) puis `travel(vec3)` ;
+        // `Squid.travel` ignore `vec3` et déplace du delta courant.
+        self.move_and_collide(world);
+        let moved_delta_y = self.velocity.y;
+
         let Some(mut st) = self.squid.take() else {
             return;
         };
+        // ── Buts (`SquidRandomMovementGoal` 0 puis `SquidFleeGoal` 1) ──────
+        if !self.no_ai {
+            // `SquidRandomMovementGoal.tick` (l. 280-292).
+            if self.no_action_time > 100 {
+                st.tx = 0.0;
+                st.ty = 0.0;
+                st.tz = 0.0;
+            } else if rand_int(&mut self.rng, 25) == 0
+                || !in_water
+                || !(st.tx != 0.0 || st.ty != 0.0 || st.tz != 0.0)
+            {
+                let f = rand01(&mut self.rng) as f32 * std::f32::consts::TAU;
+                let f1 = f.cos() * 0.2;
+                let f2 = -0.1 + rand01(&mut self.rng) as f32 * 0.2;
+                let f3 = f.sin() * 0.2;
+                st.tx = f1;
+                st.ty = f2;
+                st.tz = f3;
+            }
+
+            // `SquidFleeGoal.canUse` : dans l'eau + `getLastHurtByMob() !=
+            // null` + distance² < 100.
+            let threat_pos = self.ai.last_hurt_by_mob.and_then(|id| {
+                if id.is_player() {
+                    player.map(|p| {
+                        Vector3::new(p.position.x, p.position.y, p.position.z)
+                    })
+                } else {
+                    view.and_then(|v| v.find(id)).map(|s| s.position)
+                }
+            });
+            let flee = in_water
+                && threat_pos.is_some_and(|t| (self.position - t).magnitude2() < 100.0);
+            if !flee {
+                st.flee_active = false;
+            } else {
+                if !st.flee_active {
+                    st.flee_active = true;
+                    st.flee_ticks = 0;
+                }
+                st.flee_ticks += 1;
+                let threat = threat_pos.unwrap();
+                let mut vec3 = self.position - threat;
+                let probe = self.position + vec3;
+                let bx = probe.x.floor() as i32;
+                let by = probe.y.floor() as i32;
+                let bz = probe.z.floor() as i32;
+                let probe_state = world.get_state_world(bx, by, bz);
+                let fluid_water = crate::world::fluid::fluid_of_state_or_waterlogged(
+                    probe_state,
+                ) == Some(crate::world::fluid::FluidKind::Water);
+                let block_air = crate::world::block::is_air_state(probe_state);
+                if fluid_water || block_air {
+                    let d0 = vec3.magnitude();
+                    if d0 > 0.0 {
+                        vec3 /= d0;
+                        let mut d1 = 3.0f32;
+                        if d0 > 5.0 {
+                            d1 -= (d0 - 5.0) / 5.0;
+                        }
+                        if d1 > 0.0 {
+                            vec3 *= d1;
+                        }
+                    }
+                    if block_air {
+                        vec3.y = 0.0;
+                    }
+                    st.tx = vec3.x / 20.0;
+                    st.ty = vec3.y / 20.0;
+                    st.tz = vec3.z / 20.0;
+                }
+                if st.flee_ticks % 10 == 5 {
+                    self.pending_particles.push(MobParticle {
+                        kind: MobParticleKind::Bubble,
+                        position: self.position,
+                        color: 0,
+                        velocity: Vector3::new(0.0, 0.0, 0.0),
+                    });
+                }
+            }
+        }
+
+        // ── `Squid.aiStep` : animation des tentacules + nouveau delta ──────
+        st.o_x_body_rot = st.x_body_rot;
+        st.o_y_body_rot = st.y_body_rot;
         st.old_tentacle_angle = st.tentacle_angle;
         st.tentacle_movement += st.tentacle_speed;
         if st.tentacle_movement as f64 > std::f64::consts::PI * 2.0 {
@@ -25575,9 +25777,27 @@ impl Mob {
                 st.speed *= 0.9;
                 st.rotate_speed *= 0.99;
             }
+            let vel = Vector3::new(st.tx * st.speed, st.ty * st.speed, st.tz * st.speed);
+            let horiz = (vel.x * vel.x + vel.z * vel.z).sqrt();
+            let target_y = -vel.x.atan2(vel.z).to_degrees();
+            st.y_body_rot += (target_y - st.y_body_rot) * 0.1;
+            let target_x = -horiz.atan2(vel.y).to_degrees();
+            st.x_body_rot += (target_x - st.x_body_rot) * 0.1;
+            self.yaw = (st.y_body_rot + 90.0).rem_euclid(360.0);
+            self.head_yaw = self.yaw;
+            self.head_pitch = 0.0;
+            self.velocity = vel;
         } else {
             st.tentacle_angle =
                 st.tentacle_movement.sin().abs() * std::f32::consts::PI * 0.25;
+            let mut d1 = moved_delta_y;
+            if let Some(effect) = self.effects.get("minecraft:levitation") {
+                d1 = 0.05 * (effect.amplifier.max(0) + 1) as f32;
+            } else if !self.no_gravity {
+                d1 -= 0.08;
+            }
+            self.velocity = Vector3::new(0.0, d1 * 0.98, 0.0);
+            st.x_body_rot += (-90.0 - st.x_body_rot) * 0.02;
         }
         self.squid = Some(st);
     }
@@ -29122,14 +29342,29 @@ impl Mob {
                 // l'opposé (16,7) plus loin que le mob, chemin atteignable
                 // (A* dans `pick_random_target_away`).
                 if self.kind == MobKind::Squid || self.kind == MobKind::GlowSquid {
-                    // `SquidFleeGoal` (Squid.java:51-54) : joueur dans l'eau,
-                    // fuite aquatique vitesse ×3.
-                    let Some(p) = player else { return false };
-                    if self.distance_to_player(p) > ai::avoid_range(self.kind) {
+                    // `SquidFleeGoal.canUse` (Squid.java:218-226) : dans l'eau,
+                    // `getLastHurtByMob() != null` et portée d² < 100. Le
+                    // mouvement exact est porté par `tick_squid_dedicated` ;
+                    // ce prédicat garde l'entrée de but cohérente.
+                    if !in_water {
                         return false;
                     }
-                    let threat_pos =
-                        Vector3::new(p.position.x, p.position.y, p.position.z);
+                    let Some(target_id) = self.ai.last_hurt_by_mob else {
+                        return false;
+                    };
+                    let threat_pos = if target_id.is_player() {
+                        player.map(|p| {
+                            Vector3::new(p.position.x, p.position.y, p.position.z)
+                        })
+                    } else {
+                        view.find(target_id).map(|s| s.position)
+                    };
+                    let Some(threat_pos) = threat_pos else {
+                        return false;
+                    };
+                    if (self.position - threat_pos).magnitude2() >= 100.0 {
+                        return false;
+                    }
                     let speeds = ai::avoid_speeds(self.kind);
                     match behaviors::pick_random_target_away(
                         world,
@@ -40846,6 +41081,8 @@ mod tests {
         }
         let mut mob = spawn(MobKind::Squid, 12.5, 300.0, 12.5);
         let player = player_at(13.5, 300.0, 12.5);
+        // `SquidFleeGoal.canUse` exige `getLastHurtByMob() != null`.
+        assert!(mob.hurt_from_player(1.0), "coup du joueur accepté");
         let d0 = mob.distance_to_player(&player);
         for _ in 0..60 {
             mob.tick(&mut world, Some(&player));
@@ -40859,6 +41096,131 @@ mod tests {
             }),
             "SquidFleeGoal porté par Avoid priorité 1"
         );
+    }
+
+    /// `Squid.hurt` (Squid.java:139-149) : blessure par entité →
+    /// `entity.squid.squirt` (volume 0,4, pitch voix) et 30 particules
+    /// `SQUID_INK` (blanc) ou `GLOW_SQUID_INK` (`(204, 31, 102)`), teintées et
+    /// orientées ; blessure environnementale sans encre.
+    #[test]
+    fn calmar_encre_blessure_et_couleurs() {
+        let mut squid = spawn(MobKind::Squid, 8.5, 300.0, 8.5);
+        assert!(squid.hurt_from_player(1.0));
+        let sounds = squid.take_sound_events();
+        let squirt = sounds
+            .iter()
+            .find(|s| s.name == "entity.squid.squirt")
+            .expect("son de jet d'encre");
+        assert!((squirt.volume - 0.4).abs() < 1e-6);
+        assert!((0.8..=1.2).contains(&squirt.pitch), "pitch {}", squirt.pitch);
+        let particles = squid.take_pending_particles();
+        assert_eq!(particles.len(), 30, "30 particules d'encre");
+        for p in &particles {
+            assert_eq!(p.kind, MobParticleKind::SquidInk);
+            assert_eq!(p.color, 0xFFFFFF);
+            assert!((p.position.y - (300.0 - 0.5)).abs() < 1e-5, "y {:?}", p.position);
+            assert!(p.velocity.magnitude() > 0.0);
+        }
+
+        let mut glow = spawn(MobKind::GlowSquid, 8.5, 300.0, 8.5);
+        assert!(glow.hurt_from_player(1.0));
+        let glow_particles = glow.take_pending_particles();
+        assert_eq!(glow_particles.len(), 30);
+        assert!(glow_particles.iter().all(|p| p.kind == MobParticleKind::SquidInk));
+        assert!(glow_particles.iter().all(|p| p.color == 0xCC1F66));
+
+        // Dégâts sans entité (`DamageKind::Generic`) : pas de `lastHurtByMob`.
+        let mut env = spawn(MobKind::Squid, 8.5, 300.0, 8.5);
+        assert!(env.hurt_kind(1.0, DamageKind::Generic));
+        assert!(env.take_pending_particles().is_empty());
+        assert!(env
+            .take_sound_events()
+            .iter()
+            .all(|s| s.name != "entity.squid.squirt"));
+    }
+
+    /// `SquidRandomMovementGoal`, `SquidFleeGoal` et `Squid.aiStep` :
+    /// - sans blessure, pas de fuite : le vecteur de mouvement vient du but
+    ///   aléatoire (borné à 0,2 / 20) et le calmar dérive ;
+    /// - blessé dans l'eau à moins de 10 blocs, le vecteur fuit à
+    ///   `3 / 20` (atténué au-delà de 5 blocs) et une bulle sort tous les
+    ///   10 ticks (`fleeTicks % 10 == 5`) ;
+    /// - hors de l'eau : vitesse horizontale nulle, gravité verticale et
+    ///   `xBodyRot → -90°`.
+    #[test]
+    fn calmar_deplacement_aleatoire_fuite_et_hors_eau() {
+        let mut world = flat_world();
+        for x in 4..48 {
+            for z in 4..48 {
+                for y in 299..=303 {
+                    world.set_block_world(x, y, z, BLOCK_WATER);
+                }
+            }
+        }
+        let far = player_at(40.5, 300.0, 40.5);
+        let mut calm = spawn(MobKind::Squid, 8.5, 300.0, 8.5);
+        let start = calm.position;
+        for _ in 0..35 {
+            calm.tick(&mut world, Some(&far));
+        }
+        let st = calm.squid.as_ref().unwrap();
+        assert!(!st.flee_active, "aucune blessure : pas de fuite");
+        assert!(calm.position != start, "le calmar dérive en nage aléatoire");
+        // `SquidRandomMovementGoal` : `(cos·0,2, -0,1+rand·0,2, sin·0,2)`
+        // puis delta `= vecteur × speed` (speed ≤ 1).
+        assert!(
+            calm.velocity.x.abs() <= 0.2 + 1e-5
+                && calm.velocity.z.abs() <= 0.2 + 1e-5
+                && calm.velocity.y.abs() <= 0.1 + 1e-5,
+            "vitesse aléatoire bornée : {:?}",
+            calm.velocity
+        );
+
+        // Fuite : joueur à 8 blocs (d² = 64 < 100).
+        let prey = player_at(16.5, 300.0, 8.5);
+        let mut hunter = spawn(MobKind::Squid, 8.5, 300.0, 8.5);
+        assert!(hunter.hurt_from_player(1.0));
+        let _ = hunter.take_pending_particles();
+        let before = hunter.position;
+        let mut bubbles = 0usize;
+        for i in 1..=40 {
+            hunter.tick(&mut world, Some(&prey));
+            let n = hunter
+                .take_pending_particles()
+                .into_iter()
+                .filter(|p| p.kind == MobParticleKind::Bubble)
+                .count();
+            if i % 10 == 5 {
+                assert_eq!(n, 1, "bulle au tick de fuite {i}");
+            } else {
+                assert_eq!(n, 0, "pas de bulle au tick {i}");
+            }
+            bubbles += n;
+        }
+        assert!(bubbles >= 3, "bulles de fuite : {bubbles}");
+        let dx = (hunter.position.x - before.x).abs();
+        assert!(dx > 0.05, "la fuite éloigne le calmar : {dx}");
+        assert!(hunter.position.x < before.x, "fuite à l'opposé du joueur (+x)");
+        let flee_state = hunter.squid.as_ref().unwrap();
+        assert!(flee_state.flee_active);
+        let dist = ((hunter.position.x - prey.position.x) as f32).abs();
+        let expected_tx = -(3.0 - (dist - 5.0).max(0.0) / 5.0) / 20.0;
+        assert!(
+            (flee_state.tx - expected_tx).abs() < 1e-3,
+            "vecteur de fuite atténué : {} (attendu {expected_tx}, d={dist})",
+            flee_state.tx
+        );
+        assert!(hunter.velocity.x < 0.0, "delta de fuite vers -x");
+
+        // Hors de l'eau : gravité verticale seule, regard vers le bas.
+        let mut dry_world = flat_world();
+        let mut dry = spawn(MobKind::Squid, 8.5, 302.0, 8.5);
+        dry.velocity = Vector3::new(0.5, 0.0, -0.5);
+        dry.tick(&mut dry_world, None);
+        assert_eq!(dry.velocity.x, 0.0);
+        assert_eq!(dry.velocity.z, 0.0);
+        assert!(dry.velocity.y < 0.0, "gravité hors de l'eau : {:?}", dry.velocity);
+        assert!(dry.squid.as_ref().unwrap().x_body_rot < 0.0);
     }
 
     // ── Enderman / Piglin (portage 1.20.1) ─────────────────────────────────

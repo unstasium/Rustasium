@@ -369,6 +369,10 @@ pub enum ParticleKind {
     Splash,
     /// Bulle d'eau : `BubbleParticle`.
     Bubble,
+    /// Encre de calmar : `SquidInkParticle` (`ParticleTypes.SQUID_INK` /
+    /// `GLOW_SQUID_INK`), sprites `generic_7..0`, gravité conditionnelle
+    /// (`yd -= 0.0074` dans l'air), alpha qui décroît après la moitié de vie.
+    SquidInk,
     /// Sillage de pêche : `WakeParticle` (`ParticleTypes.FISHING`).
     Fishing,
     /// Crachat de lama : `SpitParticle` (`ParticleTypes.SPIT`), `ExplodeParticle`
@@ -662,6 +666,18 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             color: [1.0, 1.0, 1.0, 1.0],
             gravity: -0.05, // +0.002/tick via -0.04·(-0.05)
             friction: 0.85,
+            curve: SizeCurve::Constant,
+        },
+        // `SquidInkParticle` (`SimpleAnimatedParticle`) : `friction = 0.92`,
+        // `quadSize = 0.5` (largeur 1.0), durée exacte
+        // `(int)(6 / (rand·0.8 + 0.2))` calculée dans `spawn_squid_ink`,
+        // gravité conditionnelle et alpha dans le tick dédié.
+        SquidInk => KindSpec {
+            lifetime: (6, 30),
+            size: (1.0, 1.0),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.92,
             curve: SizeCurve::Constant,
         },
         // `WakeParticle` (`ParticleTypes.FISHING`) : vitesse passée reprise
@@ -2420,6 +2436,43 @@ impl ParticleSystem {
         });
     }
 
+    /// Encre de calmar (`Squid.spawnInk` → `ParticleTypes.SQUID_INK` /
+    /// `GLOW_SQUID_INK`). `rgb` est la teinte `0xRRGGBB` (blanc pour le
+    /// calmar, `(204, 31, 102)` pour le calmar lumineux). La durée est
+    /// `(int)(quadSize · 12 / (rand·0.8 + 0.2))` avec `quadSize = 0.5`.
+    pub fn spawn_squid_ink(
+        &mut self,
+        pos: Vector3<f32>,
+        velocity: Vector3<f32>,
+        rgb: u32,
+    ) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let r = self.next_f32();
+        let lifetime = (6.0 / (r * 0.8 + 0.2)) as i32;
+        let color = rgb_to_rgba(rgb);
+        self.particles.push(Particle {
+            kind: ParticleKind::SquidInk,
+            position: pos,
+            start: pos,
+            velocity,
+            age: 0,
+            max_age: lifetime.max(1),
+            size: 1.0,
+            color,
+            gravity: 0.0,
+            friction: 0.92,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
+        });
+    }
+
     /// Note de bloc (`NoteBlock.triggerEvent`) : `NoteParticle` avec la couleur
     /// exacte dérivée de la note. Vanilla passe `xd = note / 24.0` et calcule
     /// `r = max(0, sin(note/24·2π)·0.65 + 0.35)`, idem pour g/b décalés de
@@ -3754,6 +3807,36 @@ impl ParticleSystem {
                             p.velocity *= p.friction;
                         }
                     }
+                    // `SquidInkParticle.tick` : `super.tick()` (déplacement
+                    // sans collision car `hasPhysics = false`, friction 0,92)
+                    // puis gravité `yd -= 0.0074` si le bloc courant est de
+                    // l'air, et alpha `1 − (age − lifetime/2) / lifetime`
+                    // après la moitié de vie.
+                    ParticleKind::SquidInk => {
+                        p.position += p.velocity;
+                        p.velocity *= p.friction;
+                        if p.age > p.max_age / 2 {
+                            let t = (p.age - p.max_age / 2) as f32
+                                / p.max_age.max(1) as f32;
+                            p.color[3] = (1.0 - t).max(0.0);
+                        }
+                        let in_air = match world {
+                            Some(w) => {
+                                let bx = p.position.x.floor() as i32;
+                                let by = p.position.y.floor() as i32;
+                                let bz = p.position.z.floor() as i32;
+                                by >= 0
+                                    && by < crate::world::chunk::CHUNK_SIZE_Y as i32
+                                    && crate::world::block::is_air_state(
+                                        w.get_state_world(bx, by, bz),
+                                    )
+                            }
+                            None => true,
+                        };
+                        if in_air {
+                            p.velocity.y -= 0.0074;
+                        }
+                    }
                     _ => {
                         if p.gravity != 0.0 && p.gravity.is_finite() {
                             p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
@@ -4278,6 +4361,17 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         ExplosionEmitter => &["explosion_0"],
         Splash => &["splash_0"],
         Bubble => &["bubble"],
+        // `squid_ink.json` / `glow_squid_ink.json` : generic_7 → generic_0.
+        SquidInk => &[
+            "generic_7",
+            "generic_6",
+            "generic_5",
+            "generic_4",
+            "generic_3",
+            "generic_2",
+            "generic_1",
+            "generic_0",
+        ],
         // `fishing.json` : splash_0..splash_3 (`setSpriteFromAge`).
         Fishing => &["splash_0", "splash_1", "splash_2", "splash_3"],
         // `spit.json` : generic_7 → generic_0.
@@ -5855,6 +5949,7 @@ mod tests {
             ParticleKind::Explosion,
             ParticleKind::Splash,
             ParticleKind::Bubble,
+            ParticleKind::SquidInk,
             ParticleKind::Fishing,
             ParticleKind::Spit,
             ParticleKind::EndRod,
@@ -5901,6 +5996,56 @@ mod tests {
             let path = dir.join(format!("{name}.png"));
             assert!(path.is_file(), "texture manquante pour {kind:?} : {name}");
         }
+    }
+
+    /// `SquidInkParticle` (`ParticleTypes.SQUID_INK` / `GLOW_SQUID_INK`) :
+    /// sprites `generic_7..0`, `quadSize = 0.5` (largeur 1.0), friction 0.92,
+    /// durée `6 / (rand·0.8 + 0.2)` dans `[6, 30]`, teinte passée en RGB,
+    /// déplacement sans collision puis gravité `-0.0074` dans l'air, alpha
+    /// décroissant après la moitié de vie.
+    #[test]
+    fn particule_encre_calmar_fidele() {
+        assert_eq!(
+            kind_texture_frames(ParticleKind::SquidInk),
+            &[
+                "generic_7", "generic_6", "generic_5", "generic_4",
+                "generic_3", "generic_2", "generic_1", "generic_0",
+            ],
+        );
+        assert!(kind_texture_name(ParticleKind::SquidInk) == "generic_7");
+        assert!(kind_texture_name_at(ParticleKind::SquidInk, 1.0) == "generic_0");
+
+        let mut ps = ParticleSystem::new(7);
+        ps.spawn_squid_ink(v(0.0, 64.0, 0.0), v(1.0, 0.0, 0.0), 0xCC1F66);
+        assert_eq!(ps.len(), 1);
+        let p0 = &ps.particles[0];
+        assert_eq!(p0.kind, ParticleKind::SquidInk);
+        assert!((p0.size - 1.0).abs() < 1e-6, "largeur 2×quadSize : {}", p0.size);
+        assert!((p0.friction - 0.92).abs() < 1e-6);
+        assert!((6..=30).contains(&p0.max_age), "durée {}", p0.max_age);
+        assert!((p0.color[0] - 204.0 / 255.0).abs() < 1e-5);
+        assert!((p0.color[1] - 31.0 / 255.0).abs() < 1e-5);
+        assert!((p0.color[2] - 102.0 / 255.0).abs() < 1e-5);
+        assert!((p0.color[3] - 1.0).abs() < 1e-6);
+        // Sans monde lié : `isAir` est vrai → la gravité s'applique.
+        ps.tick(1);
+        let p1 = &ps.particles[0];
+        assert!((p1.position.x - 1.0).abs() < 1e-5, "move : {:?}", p1.position);
+        assert!((p1.velocity.x - 0.92).abs() < 1e-5, "friction : {:?}", p1.velocity);
+        assert!(
+            (p1.velocity.y + 0.0074).abs() < 1e-6,
+            "gravité air : {:?}",
+            p1.velocity
+        );
+        // Alpha après la moitié de vie.
+        let half = ps.particles[0].max_age / 2;
+        ps.particles[0].age = half;
+        ps.tick(1);
+        let p2 = &ps.particles[0];
+        assert!(p2.color[3] < 1.0 && p2.color[3] > 0.0, "alpha {}", p2.color[3]);
+        let data = ps.render_data();
+        assert_eq!(data[0].kind, ParticleKind::SquidInk);
+        assert!((data[0].size - 1.0).abs() < 1e-6);
     }
 
     /// `ParticleTypes.CLOUD` (`cloud.json` : generic_7 → generic_0,

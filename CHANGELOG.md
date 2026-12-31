@@ -1,5 +1,47 @@
 ## [Unreleased]
 
+### Gameplay/mobs/rendu : calmar — nage vectorielle, fuite, encre et clameur
+- **`entity/mob.rs` (`SquidState`, `tick_squid_dedicated`)** :
+  - portage exact de `Squid.aiStep`/`Squid.travel` : déplacement avec le delta
+    du tick (`move(SELF, getDeltaMovement())`, sans friction de bloc ni gravité
+    aquatique générique), vecteur de mouvement `tx/ty/tz`, `speed`/`rotateSpeed`
+    du cycle des tentacules, rotations `xBodyRot`/`yBodyRot` (`o_` compris)
+    et `jump`/gravité hors de l'eau (Lévitation comprise) ;
+  - `SquidRandomMovementGoal` (priorité 0) : vecteur aléatoire
+    `(cos f·0.2, -0.1 + rand·0.2, sin f·0.2)` tiré 1/25 ticks (ou hors eau/sans
+    vecteur), arrêt au-delà de `noActionTime > 100` ;
+  - `SquidFleeGoal` (priorité 1) : uniquement **blessé** (dernier attaquant
+    vivant), dans l'eau, à d² < 100 ; sonde `air`/eau, vector fuyant à
+    `3.0/20` atténué au-delà de 5 blocs, `y = 0` si air, particule `BUBBLE`
+    tous les 10 ticks (`fleeTicks % 10 == 5`) ; l'attaquant peut être le
+    joueur ou un mob résolu par l'`EntityView` ;
+  - `Squid.hurt` : sur blessure par une entité (joueur, créature, projectile),
+    `squid_spawn_ink` joue `entity.squid.squirt` (volume 0.4, pitch voix) et
+    émet 30 particules `SquidInk` tournées par `xBodyRotO`/`yBodyRotO`
+    (blanches pour le calmar, `(204, 31, 102)` pour le calmar lumineux),
+    y compris sur le coup fatal ; aucune encre pour les dégâts sans entité ;
+  - `SquidFleeGoal.canUse` dans `Goal::Avoid` aligné sur la condition Vanilla
+    (dans l'eau, blessé, d² < 100).
+- **`render/particles.rs`** : nouveau `ParticleKind::SquidInk` +
+  `ParticleSystem::spawn_squid_ink` : sprites `generic_7..0`, largeur 1.0
+  (`quadSize 0.5`), friction 0.92, durée exacte `6 / (rand·0.8 + 0.2)`,
+  déplacement sans collision puis `yd -= 0.0074` dans l'air, alpha
+  `1 − (age − lifetime/2) / lifetime` après la moitié de vie ; commande
+  `/particle squid_ink` reconnue.
+- **`app/mobs.rs`** : conversion des événements `MobParticleKind::SquidInk`
+  (couleur portée) et `Bubble` (bulles de fuite) vers le système de
+  particules.
+- **Écarts documentés** : PRNG xorshift du moteur à la place du `RandomSource`
+  Java ; la sonde de fuite lit le bloc à `floor(pos + vec)` (pas de
+  `FluidState` waterloggé distinct de l'état de bloc, comme le reste du
+  moteur) ; `move_and_collide` garde le facteur de vitesse de bloc du moteur
+  (négligeable en eau) ; l'attaquant mob hors `EntityView` n'est pas résolu.
+- **Tests** : `calmar_encre_blessure_et_couleurs`,
+  `calmar_deplacement_aleatoire_fuite_et_hors_eau`,
+  `calmar_fuit_le_joueur_dans_l_eau` (blessure requise),
+  `particule_encre_calmar_fidele` ; suites `render::particles::tests` (57),
+  `app::mobs::tests` (140) et tests calmar verts.
+
 ### Gameplay/mobs : `entityInside` des mobs (rosier, chaudrons, grande dripleaf)
 - **`entity/mob.rs` (`Mob::refresh_inside_blocks`)** :
   - `WitherRoseBlock.entityInside` (l.43-53) : un mob vivant non invulnérable

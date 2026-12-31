@@ -2675,6 +2675,16 @@ impl App {
                             p.velocity,
                         );
                     }
+                    MobParticleKind::SquidInk => {
+                        particles.spawn_squid_ink(p.position, p.velocity, p.color);
+                    }
+                    MobParticleKind::Bubble => {
+                        particles.spawn_with_velocity(
+                            ParticleKind::Bubble,
+                            p.position,
+                            p.velocity,
+                        );
+                    }
                     MobParticleKind::BlockBreak => {
                         // `levelEvent(2001)` : état de bloc stocké dans `color`.
                         let state = p.color as u16;

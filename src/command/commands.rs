@@ -4661,6 +4661,7 @@ fn particle_kind(name: &str) -> Option<crate::render::particles::ParticleKind> {
         "soul" => K::Soul,
         "soul_fire_flame" => K::SoulFlame,
         "splash" => K::Splash,
+        "squid_ink" => K::SquidInk,
         "sweep_attack" => K::SweepAttack,
         "totem_of_undying" => K::Totem,
         "wax_off" => K::WaxOff,

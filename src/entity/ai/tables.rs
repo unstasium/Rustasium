@@ -628,8 +628,10 @@ const WANDERING_TRADER: &[GoalSpec] = &[
 ];
 
 /// Squid.java:51-54 (aussi GlowSquid, extends Squid) : `SquidRandomMovement`
-/// 0 et `SquidFleeGoal` 1, porté par `Goal::Avoid` (fuite **dans l'eau**,
-/// vitesse ×3, portée 8) ; le jet à 3.0 blocs/tick n'est pas modélisé.
+/// 0 et `SquidFleeGoal` 1. Le tick dédié (`Mob::tick_squid_dedicated`) porte
+/// les deux buts et le jet exact (vecteur `3/20` atténué, bulle tous les 10
+/// ticks, portée d² < 100 après blessure dans l'eau) ; la table garde les
+/// entrées `Swim`/`Avoid` pour les tests de priorités Vanilla.
 const SQUID: &[GoalSpec] = &[g(0, Goal::Swim), g(1, Goal::Avoid)];
 
 /// Dolphin.java:146-163. Les objectifs prioritaires 0/1/2/5
