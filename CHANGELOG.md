@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Gameplay pêche : arrêt de la ligne sur propriétaire absent ou mort
+- **`world/fishing.rs`** : `shouldStopFishing` complété comme
+  `FishingHook.shouldStopFishing(Player)` : la ligne est remontée
+  silencieusement (sans son ni usure) si `getPlayerOwner() == null`
+  (`owner == None`) ou si le propriétaire n'est plus vivant
+  (`!isRemoved() && isAlive()`, nouvelle variante
+  `should_stop_fishing_alive` / `tick_with_owner_and_rod_alive`, les anciennes
+  API restant compatibles). `FishingState::tick` (physique pure de test)
+  suppose un propriétaire vivant au bouchon.
+- **`app/mobs.rs`** : `tick_fishing` transmet `alive = !self.dead &&
+  player_health.health > 0.0` ; à la mort du joueur, le bouchon et l'état de
+  touche sont réinitialisés au tick suivant.
+- **Tests** : `proprietaire_absent_ou_mort_remonte_la_ligne` ; suite
+  `world::fishing::` (24 passés) et tests applicatifs `peche` (8 passés) verts.
+
+## [Unreleased]
+
 ### Moteur mesher : couche d'atlas résolue une fois par quad (gain ×1,04)
 - **`world/mesher/greedy.rs`** : nouveau `GreedyVertex::new_packed_light_layer_at`
   (couche d'atlas déjà résolue) ; `new_packed_light_at` reste l'enveloppe

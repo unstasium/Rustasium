@@ -44,10 +44,12 @@
 // tirage supplémentaire sur le PRNG de jeu) ; `app::mobs::tick_fishing` les
 // injecte dans le `ParticleSystem`.
 //
-// Écarts restants documentés : `shouldStopFishing` vérifie la canne en main
-// ou en seconde main via l'appelant (`tick_with_owner_and_rod`), mais l'état
-// « joueur retiré/mort » n'est pas représenté par ce module ; la file de
-// particules et le pitch de touche ne sont pas persistés dans `entities.json`.
+// `shouldStopFishing` est complet : propriétaire absent (`owner == None`,
+// `getPlayerOwner() == null`), propriétaire mort/retiré (`alive == false` via
+// `tick_with_owner_and_rod_alive`), canne absente de la main principale et de
+// la seconde main (`has_rod`), ou distance > 32 blocs. Écarts restants
+// documentés : la file de particules et le pitch de touche ne sont pas
+// persistés dans `entities.json`.
 // L'accroche est balayée le long du déplacement réel du bouchon
 // (`bobber_prev_pos` → `bobber_pos`, AABB gonflée de 0,3) ; Vanilla teste le
 // vecteur `position → position + deltaMovement` avant gravité et déplacement
@@ -578,7 +580,10 @@ impl FishingState {
     /// dessous est de l'eau (comme un bouchon qui flotte à la surface). L'eau
     /// libre est calculée sur une zone 5×5 (condition Vanilla du trésor).
     pub fn tick(&mut self, world: &World) -> Vec<FishingEvent> {
-        self.tick_with_owner(world, None)
+        // Sans propriétaire fourni : le bouchon est traité comme tenu par un
+        // pêcheur vivant à sa position (physique/particules pures de test).
+        let owner = Some(self.bobber_pos);
+        self.tick_with_owner(world, owner)
     }
 
     /// Un tick avec lecture du monde et contrôle de distance au propriétaire.
@@ -605,10 +610,23 @@ impl FishingState {
         owner: Option<Vector3<f32>>,
         has_rod: bool,
     ) -> Vec<FishingEvent> {
+        self.tick_with_owner_and_rod_alive(world, owner, has_rod, true)
+    }
+
+    /// Comme [`Self::tick_with_owner_and_rod`], avec `alive` = `Player.isAlive()`
+    /// (`!isRemoved() && isAlive()` dans `FishingHook.shouldStopFishing`) : un
+    /// propriétaire mort/retiré fait remonter la ligne silencieusement.
+    pub fn tick_with_owner_and_rod_alive(
+        &mut self,
+        world: &World,
+        owner: Option<Vector3<f32>>,
+        has_rod: bool,
+        alive: bool,
+    ) -> Vec<FishingEvent> {
         if !self.cast {
             return Vec::new();
         }
-        if self.should_stop_fishing(owner, has_rod) {
+        if self.should_stop_fishing_alive(owner, has_rod, alive) {
             self.reset_line();
             return Vec::new();
         }
@@ -635,20 +653,29 @@ impl FishingState {
     }
 
     /// `FishingHook.shouldStopFishing` : la ligne doit être remontée si le
-    /// propriétaire est absent, s'éloigne de plus de 32 blocs
-    /// (`distanceToSqr > 1024`) ou ne tient plus de canne (`has_rod` faux).
-    /// L'état « joueur retiré/mort » est évalué par l'appelant.
+    /// propriétaire est absent (`getPlayerOwner() == null`), s'éloigne de plus
+    /// de 32 blocs (`distanceToSqr > 1024`) ou ne tient plus de canne
+    /// (`has_rod` faux). Variante historique : propriétaire réputé vivant.
     pub fn should_stop_fishing(&self, owner: Option<Vector3<f32>>, has_rod: bool) -> bool {
-        if !has_rod {
+        self.should_stop_fishing_alive(owner, has_rod, true)
+    }
+
+    /// Variante complète de `FishingHook.shouldStopFishing(Player)` incluant
+    /// `!player.isRemoved() && player.isAlive()`.
+    pub fn should_stop_fishing_alive(
+        &self,
+        owner: Option<Vector3<f32>>,
+        has_rod: bool,
+        alive: bool,
+    ) -> bool {
+        let Some(owner) = owner else {
+            return true;
+        };
+        if !alive || !has_rod {
             return true;
         }
-        if let Some(owner) = owner {
-            let d = owner - self.bobber_pos;
-            if d.magnitude2() > MAX_OWNER_DISTANCE * MAX_OWNER_DISTANCE {
-                return true;
-            }
-        }
-        false
+        let d = owner - self.bobber_pos;
+        d.magnitude2() > MAX_OWNER_DISTANCE * MAX_OWNER_DISTANCE
     }
 
     /// Physique d'un tick (`FishingHook.tick`). Renvoie `true` si le bouchon
@@ -1920,7 +1947,8 @@ mod tests {
         f.start_cast(Vector3::new(10.5, 70.5, 10.5));
         f.wait_ticks = 0;
         f.bite_ticks = 2;
-        f.tick_with_owner(&world, None);
+        let bobber = f.bobber_pos;
+        f.tick_with_owner(&world, Some(bobber));
         assert!(f.take_particles().is_empty());
 
         // Même tick avec l'eau sous le bouchon : deux `FISHING`.
@@ -1935,7 +1963,8 @@ mod tests {
         g.start_cast(Vector3::new(15.5, 70.5, 15.5));
         g.wait_ticks = 0;
         g.bite_ticks = 2;
-        g.tick_with_owner(&world, None);
+        let bobber = g.bobber_pos;
+        g.tick_with_owner(&world, Some(bobber));
         assert_eq!(
             g.take_particles()
                 .iter()
@@ -2255,6 +2284,29 @@ mod tests {
         assert!(g.cast);
         assert_eq!(g.wait_ticks, 3, "ligne conservée : compteur inchangé hors eau");
         let _ = wait_before;
+    }
+
+    /// `FishingHook.tick` / `shouldStopFishing` : propriétaire absent
+    /// (`getPlayerOwner() == null`) ou mort/retiré → la ligne est remontée
+    /// silencieusement sans usure.
+    #[test]
+    fn proprietaire_absent_ou_mort_remonte_la_ligne() {
+        data();
+        let world = empty_world();
+        let owner = Vector3::new(0.5, 64.0, 0.5);
+        let mut f = FishingState::new(0, 0, 5);
+        assert!(f.start_cast_from_player(owner, 0.0, 90.0));
+        assert!(f.should_stop_fishing(None, true), "propriétaire absent");
+        assert!(f.should_stop_fishing_alive(Some(owner), true, false));
+        assert!(!f.should_stop_fishing_alive(Some(owner), true, true));
+        let events = f.tick_with_owner_and_rod_alive(&world, Some(owner), true, false);
+        assert!(events.is_empty());
+        assert!(!f.cast, "ligne remontée à la mort du propriétaire");
+        assert_eq!(f.rod_damage, 0, "aucune usure");
+        let mut g = FishingState::new(0, 0, 5);
+        assert!(g.start_cast_from_player(owner, 0.0, 90.0));
+        g.tick_with_owner_and_rod(&world, None, true);
+        assert!(!g.cast, "owner None remonte aussi la ligne");
     }
 
     /// Accroche balayée : un bouchon rapide qui traverse l'AABB entre deux

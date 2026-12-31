@@ -10358,12 +10358,13 @@ impl App {
         };
         let has_rod = is_fishing_rod(&self.inventory.selected_stack())
             || is_fishing_rod(&self.inventory.slots[crate::inventory::OFFHAND_SLOT]);
+        // `Player.isAlive()` : `!isRemoved() && isAlive()` (mort ou retiré).
+        let alive = !self.dead && self.player_health.health > 0.0;
         let mut events = Vec::new();
         if let Ok(world) = self.world.lock() {
-            events = self
-                .worlds
-                .fishing
-                .tick_with_owner_and_rod(&world, owner, has_rod);
+            events = self.worlds.fishing.tick_with_owner_and_rod_alive(
+                &world, owner, has_rod, alive,
+            );
         }
         // Accroche en vol : `FishingHook.checkCollision` (état `FLYING`
         // seulement, avant l'entrée dans l'eau).
