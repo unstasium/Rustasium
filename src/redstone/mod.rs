@@ -452,6 +452,14 @@ pub trait RedstoneWorld {
         let _ = pos;
     }
 
+    /// `PistonBaseBlock.triggerEvent` : son `block.piston.extend` /
+    /// `block.piston.contract` (volume 0,5, pitch `rand×0.25+0,6` /
+    /// `rand×0.15+0,6`) émis à la base du piston après un mouvement réussi.
+    /// Défaut : aucun effet (monde de test).
+    fn piston_sound(&mut self, pos: Pos, extending: bool) {
+        let _ = (pos, extending);
+    }
+
     /// Entités intersectant `area` (`Level.getEntities(null, bounds)` sans
     /// prédicat : le noyau applique ensuite `NO_SPECTATORS` et
     /// `!isIgnoringBlockTriggers()`). Utilisé par les plaques de pression

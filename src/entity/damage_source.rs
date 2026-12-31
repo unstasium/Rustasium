@@ -58,6 +58,32 @@
 // porté par `PlayerHealth::combat_tracker` (et `last_damage_source` conservé
 // comme miroir de la dernière entrée).
 
+/// `DamageEffects` (1.20.1, `DamageEffects.java`) : effet sonore d'une
+/// blessure (`Player.getHurtSound` → `damageSource.type().effects().sound()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DamageEffects {
+    Hurt,
+    Thorns,
+    Drowning,
+    Burning,
+    Poking,
+    Freezing,
+}
+
+impl DamageEffects {
+    /// `DamageEffects.getSerializedName`.
+    pub const fn id(self) -> &'static str {
+        match self {
+            DamageEffects::Hurt => "hurt",
+            DamageEffects::Thorns => "thorns",
+            DamageEffects::Drowning => "drowning",
+            DamageEffects::Burning => "burning",
+            DamageEffects::Poking => "poking",
+            DamageEffects::Freezing => "freezing",
+        }
+    }
+}
+
 /// `FallLocation` (1.20.1) : identifiants des messages
 /// `death.fell.accident.<id>`.
 pub const FALL_LOCATION_GENERIC: &str = "generic";
@@ -491,6 +517,24 @@ impl DamageCause {
             DamageCause::OutsideBorder => "outsideBorder",
             DamageCause::LightningBolt => "lightningBolt",
             DamageCause::GenericKill => "genericKill",
+        }
+    }
+
+    /// `DamageTypes.bootstrap` : `DamageType.effects` (`DamageEffects`).
+    /// Les types sans effet explicite retombent sur `DamageEffects.HURT`
+    /// (`DamageType` constructeur par défaut).
+    pub const fn effects(self) -> DamageEffects {
+        match self {
+            DamageCause::InFire
+            | DamageCause::OnFire
+            | DamageCause::Lava
+            | DamageCause::HotFloor
+            | DamageCause::Fireball => DamageEffects::Burning,
+            DamageCause::Drown => DamageEffects::Drowning,
+            DamageCause::SweetBerryBush => DamageEffects::Poking,
+            DamageCause::Freeze => DamageEffects::Freezing,
+            DamageCause::Thorns => DamageEffects::Thorns,
+            _ => DamageEffects::Hurt,
         }
     }
 
@@ -1210,5 +1254,70 @@ mod tests {
                 "type /damage non résolu : {id}"
             );
         }
+    }
+
+    #[test]
+    fn effets_de_degats_vanilla_1_20_1() {
+        use super::DamageCause;
+        use super::DamageEffects;
+        // `DamageTypes.bootstrap` : seuls ces types portent un effet explicite.
+        for cause in [
+            DamageCause::InFire,
+            DamageCause::OnFire,
+            DamageCause::Lava,
+            DamageCause::HotFloor,
+            DamageCause::Fireball,
+        ] {
+            assert_eq!(cause.effects(), DamageEffects::Burning, "{cause:?}");
+        }
+        assert_eq!(
+            DamageCause::Drown.effects(),
+            DamageEffects::Drowning
+        );
+        assert_eq!(
+            DamageCause::SweetBerryBush.effects(),
+            DamageEffects::Poking
+        );
+        assert_eq!(DamageCause::Freeze.effects(), DamageEffects::Freezing);
+        assert_eq!(DamageCause::Thorns.effects(), DamageEffects::Thorns);
+        for cause in [
+            DamageCause::Generic,
+            DamageCause::InWall,
+            DamageCause::Cramming,
+            DamageCause::Starve,
+            DamageCause::Cactus,
+            DamageCause::Fall,
+            DamageCause::FlyIntoWall,
+            DamageCause::OutOfWorld,
+            DamageCause::Magic,
+            DamageCause::Wither,
+            DamageCause::DragonBreath,
+            DamageCause::DryOut,
+            DamageCause::Stalagmite,
+            DamageCause::FallingBlock,
+            DamageCause::Anvil,
+            DamageCause::FallingStalactite,
+            DamageCause::Sting,
+            DamageCause::Mob,
+            DamageCause::Player,
+            DamageCause::Arrow,
+            DamageCause::Trident,
+            DamageCause::Fireworks,
+            DamageCause::WitherSkull,
+            DamageCause::Thrown,
+            DamageCause::IndirectMagic,
+            DamageCause::Explosion,
+            DamageCause::PlayerExplosion,
+            DamageCause::SonicBoom,
+            DamageCause::BadRespawnPoint,
+            DamageCause::OutsideBorder,
+            DamageCause::LightningBolt,
+            DamageCause::GenericKill,
+        ] {
+            assert_eq!(cause.effects(), DamageEffects::Hurt, "{cause:?}");
+        }
+        assert_eq!(DamageEffects::Thorns.id(), "thorns");
+        assert_eq!(DamageEffects::Drowning.id(), "drowning");
+        assert_eq!(DamageEffects::Hurt.id(), "hurt");
     }
 }

@@ -1476,6 +1476,10 @@ impl App {
                     let dz = p.position.z - p.prev_position.z;
                     self.player_walk.update((dx * dx + dz * dz).sqrt());
                 }
+                // `LivingEntity.hurt` : compare le compteur de coups encaissés
+                // avant les dégâts environnementaux pour émettre le son de
+                // blessure (ou de mort via `check_player_death`) du bon type.
+                let prev_hurt_events = self.player_health.hurt_events;
                 // Dégâts environnementaux + air/noyade (`LivingEntity.baseTick`
                 // + `Entity.checkInsideBlocks`) : chute, feu, lave, cactus,
                 // vide, apnée — armure/résistance et règles de jeu incluses.
@@ -1590,7 +1594,8 @@ impl App {
                 }
                 // `LivingEntity.checkTotemDeathProtection` : un totem en main
                 // (principale ou secondaire) annule la mort et relève à 1 PV.
-                if self.check_totem_death_protection() {
+                let totem_saved = self.check_totem_death_protection();
+                if totem_saved {
                     // `ClientPacketListener.handleEntityEvent(35)` →
                     // `GameRenderer.displayItemActivation(totem)` (40 ticks).
                     if let Some(renderer) = &mut self.renderer {
@@ -1603,6 +1608,15 @@ impl App {
                 }
                 let was_dead = self.dead;
                 self.check_player_death(); // 0 PV → écran de mort (comme /kill)
+                // `LivingEntity.hurt` : `playHurtSound` seulement si le joueur
+                // survit (le totem supprime le son, `check_player_death` joue
+                // `entity.player.death` pour les coups mortels).
+                if self.player_health.hurt_events != prev_hurt_events
+                    && !self.dead
+                    && !totem_saved
+                {
+                    self.play_player_hurt_sound();
+                }
                 if !was_dead && self.dead {
                     // `ServerPlayer.die` : message de mort filtré par
                     // `Team.deathMessageVisibility`.
@@ -1714,6 +1728,7 @@ impl App {
                     f32,
                     f32,
                 )> = Vec::new();
+                let mut piston_sounds: Vec<((i32, i32, i32), bool)> = Vec::new();
                 let mut dispenser_mobs: Vec<((i32, i32, i32), crate::entity::mob::Mob)> =
                     Vec::new();
                 let mut dispenser_egg_mobs: Vec<crate::entity::mob::Mob> = Vec::new();
@@ -1871,6 +1886,7 @@ impl App {
                     let custom_notes = world.take_note_block_custom_events();
                     let bells = world.take_bell_events();
                     scheduled_block_sounds = world.take_block_sounds();
+                    piston_sounds = world.take_piston_events();
                     // Distributeurs/goutteurs : sons (`levelEvent` 1000/1001/
                     // 1002, cire, ruche, ancre) et abeilles libérées.
                     dispenser_sounds = world.take_dispenser_sounds();
@@ -2256,6 +2272,23 @@ impl App {
                                 ],
                                 volume,
                                 pitch,
+                            );
+                        }
+                        // `PistonBaseBlock.triggerEvent` : `block.piston.extend`
+                        // (pitch 0.6..0.85) / `block.piston.contract` (0.6..0.75),
+                        // volume 0.5, à la base du piston.
+                        for (pos, extending) in piston_sounds.drain(..) {
+                            a.play_at(
+                                if extending {
+                                    crate::audio::SoundEvent::PistonExtend
+                                } else {
+                                    crate::audio::SoundEvent::PistonRetract
+                                },
+                                [
+                                    pos.0 as f32 + 0.5,
+                                    pos.1 as f32 + 0.5,
+                                    pos.2 as f32 + 0.5,
+                                ],
                             );
                         }
                         // `levelEvent` 2001 : son de casse du `SoundType`

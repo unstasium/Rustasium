@@ -866,6 +866,8 @@ pub struct World {
     pub pending_fluid_fizz: Vec<(i32, i32, i32)>,
     /// Cloches frappées pendant la phase redstone (`BellBlock.attemptToRing`).
     pub pending_bells: Vec<(i32, i32, i32)>,
+    /// Sons de piston (`PistonBaseBlock.triggerEvent`) : `(base, extension)`.
+    pub pending_piston_events: Vec<((i32, i32, i32), bool)>,
     /// Sons de blocs ponctuels émis par les ticks planifiés (ex. bascule de
     /// `big_dripleaf`) : `(pos, nom d'événement, volume, pitch)`, drainés par
     /// `app/frame.rs` (`play_named`).
@@ -1362,6 +1364,7 @@ impl World {
             pending_leaf_drops: Vec::new(),
             pending_fluid_fizz: Vec::new(),
             pending_bells: Vec::new(),
+            pending_piston_events: Vec::new(),
             pending_block_sounds: Vec::new(),
             pending_composter_fills: Vec::new(),
             pending_composter_ready: Vec::new(),
@@ -2096,6 +2099,11 @@ impl World {
     /// Draine les coups de cloche (`BellBlock.attemptToRing`).
     pub fn take_bell_events(&mut self) -> Vec<(i32, i32, i32)> {
         std::mem::take(&mut self.pending_bells)
+    }
+
+    /// Draine les sons de piston (`(base, extension)`).
+    pub fn take_piston_events(&mut self) -> Vec<((i32, i32, i32), bool)> {
+        std::mem::take(&mut self.pending_piston_events)
     }
 
     /// Draine les sons de blocs ponctuels des ticks planifiés

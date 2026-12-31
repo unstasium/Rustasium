@@ -514,6 +514,9 @@ fn extend(
     if let Some(next) = with_bool(state, "extended", true) {
         set_state_notify(world, pending, pos, next);
     }
+    // `PistonBaseBlock.triggerEvent` : `PISTON_EXTEND` après `moveBlocks`
+    // réussi.
+    world.piston_sound(pos, true);
     true
 }
 
@@ -589,6 +592,9 @@ fn retract(
     if let Some(next) = with_bool(state, "extended", false) {
         set_state_notify(world, pending, pos, next);
     }
+    // `PistonBaseBlock.triggerEvent` (contraction) : `PISTON_CONTRACT` émis
+    // dans tous les cas de la branche (avec ou sans traction).
+    world.piston_sound(pos, false);
 }
 
 /// `PistonBaseBlock.triggerEvent` (contraction, collant) : le bloc au-delà de

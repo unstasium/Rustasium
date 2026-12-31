@@ -8248,6 +8248,25 @@ impl App {
         Self::stack_item_name(stack) == Some("totem_of_undying")
     }
 
+    /// `LivingEntity.playHurtSound` → `Player.getHurtSound(DamageSource)` :
+    /// joue `DamageEffects.sound()` de la dernière source encaissée
+    /// (`entity.player.hurt`, `.hurt_drown`, `.hurt_on_fire`,
+    /// `.hurt_sweet_berry_bush`, `.hurt_freeze` ou `enchant.thorns.hit`).
+    pub(crate) fn play_player_hurt_sound(&mut self) {
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
+        let pos = [
+            player.position.x,
+            player.position.y + 1.0,
+            player.position.z,
+        ];
+        let effects = self.player_health.last_damage_source.cause.effects();
+        if let Some(a) = &mut self.audio {
+            a.play_at(crate::audio::player_hurt_sound(effects), pos);
+        }
+    }
+
     /// Applique un dégât d'environnement : règle de jeu + invulnérabilité,
     /// absorption d'armure + protections enchantées (`final_damage` :
     /// `CombatRules.getDamageAfterAbsorb` puis EPF `/25` plafonné à 20) et
@@ -12890,6 +12909,21 @@ impl App {
             );
         }
         let (kind, mob_pos, mob_height, dead) = (mob.kind, mob.position, mob.height(), mob.is_dead());
+        // `Player.attack` (l.1183-1186) : `if (f5 > 2.0F)` envoie
+        // `count = (int)(f5 × 0.5)` particules `DAMAGE_INDICATOR` autour de
+        // `getY(0.5)`, dispersion `(0.1, 0, 0.1)`, vitesse `0.2`.
+        if dealt > 2.0 {
+            let count = (dealt * 0.5) as usize;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.particles_mut().spawn_packet_particles(
+                    crate::render::particles::ParticleKind::DamageIndicator,
+                    cgmath::Vector3::new(mob_pos.x, mob_pos.y + mob_height * 0.5, mob_pos.z),
+                    count,
+                    cgmath::Vector3::new(0.1, 0.0, 0.1),
+                    0.2,
+                );
+            }
+        }
         // `Player.attack` → `EnchantmentHelper.doPostHurtEffects(target, player)` :
         // les Épines de l'armure du mob blessé ripostent contre le joueur.
         self.apply_mob_thorns_to_player(index);

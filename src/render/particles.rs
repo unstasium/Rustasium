@@ -1705,6 +1705,122 @@ impl ParticleSystem {
         }
     }
 
+    /// `ClientPacketListener.handleParticleEvent` : `count > 0` tire pour
+    /// chaque particule un décalage gaussien de position `dist` par axe et une
+    /// vitesse gaussienne `max_speed` par axe (`nextGaussian`) ; `count == 0`
+    /// émet une seule particule à `pos` avec la vitesse fixe
+    /// `max_speed × dist` (aucun tirage de position). Sert aux `sendParticles`
+    /// Vanilla (indicateur de dégâts, impacts de projectiles, événements de
+    /// niveau).
+    pub fn spawn_packet_particles(
+        &mut self,
+        kind: ParticleKind,
+        pos: Vector3<f32>,
+        count: usize,
+        dist: Vector3<f32>,
+        max_speed: f32,
+    ) {
+        let dist = Vector3::new(
+            if dist.x.is_finite() { dist.x } else { 0.0 },
+            if dist.y.is_finite() { dist.y } else { 0.0 },
+            if dist.z.is_finite() { dist.z } else { 0.0 },
+        );
+        let max_speed = if max_speed.is_finite() {
+            max_speed.abs()
+        } else {
+            0.0
+        };
+        let room = MAX_PARTICLES.saturating_sub(self.particles.len());
+        if count == 0 {
+            if room == 0 {
+                return;
+            }
+            let spec = kind_spec(kind);
+            let max_age = self.next_i32_range(spec.lifetime.0, spec.lifetime.1);
+            let size = self.next_f32_range(spec.size.0, spec.size.1).max(0.0);
+            let color = match kind {
+                ParticleKind::Note => self.next_note_color(),
+                ParticleKind::BlockBreak { block_id, .. }
+                | ParticleKind::BlockDust { block_id } => block_break_color(block_id),
+                ParticleKind::FallingDust { block_id } => {
+                    rgb_to_rgba(falling_dust_color(block_id))
+                }
+                ParticleKind::DustColorTransition { from, .. } => rgb_to_rgba(from),
+                _ => self.next_particle_color(kind).unwrap_or(spec.color),
+            };
+            let (sprite, spin, spin_accel, particle_random) =
+                self.initial_sprite_state(kind);
+            self.particles.push(Particle {
+                kind,
+                position: pos,
+                start: pos,
+                velocity: dist * max_speed,
+                age: 0,
+                max_age: max_age.max(1),
+                size,
+                color,
+                gravity: spec.gravity,
+                friction: spec.friction,
+                sprite,
+                roll: 0.0,
+                spin,
+                spin_accel,
+                particle_random,
+                on_ground: false,
+                stopped_by_collision: false,
+            });
+            return;
+        }
+        let count = count.min(MAX_SPAWN_PER_CALL).min(room);
+        for _ in 0..count {
+            let offset = Vector3::new(
+                self.next_gaussian() * dist.x,
+                self.next_gaussian() * dist.y,
+                self.next_gaussian() * dist.z,
+            );
+            let velocity = Vector3::new(
+                self.next_gaussian() * max_speed,
+                self.next_gaussian() * max_speed,
+                self.next_gaussian() * max_speed,
+            );
+            let spec = kind_spec(kind);
+            let max_age = self.next_i32_range(spec.lifetime.0, spec.lifetime.1);
+            let size = self.next_f32_range(spec.size.0, spec.size.1).max(0.0);
+            let color = match kind {
+                ParticleKind::Note => self.next_note_color(),
+                ParticleKind::BlockBreak { block_id, .. }
+                | ParticleKind::BlockDust { block_id } => block_break_color(block_id),
+                ParticleKind::FallingDust { block_id } => {
+                    rgb_to_rgba(falling_dust_color(block_id))
+                }
+                ParticleKind::DustColorTransition { from, .. } => rgb_to_rgba(from),
+                _ => self.next_particle_color(kind).unwrap_or(spec.color),
+            };
+            let (sprite, spin, spin_accel, particle_random) =
+                self.initial_sprite_state(kind);
+            let position = pos + offset;
+            self.particles.push(Particle {
+                kind,
+                position,
+                start: position,
+                velocity,
+                age: 0,
+                max_age: max_age.max(1),
+                size,
+                color,
+                gravity: spec.gravity,
+                friction: spec.friction,
+                sprite,
+                roll: 0.0,
+                spin,
+                spin_accel,
+                particle_random,
+                on_ground: false,
+                stopped_by_collision: false,
+            });
+        }
+    }
+
     /// `VibrationSignalParticle` : signal émis à `from`, voyageant vers `to`
     /// en `arrival_ticks` ticks (durée = temps de trajet Vanilla).
     ///
@@ -2757,6 +2873,126 @@ impl ParticleSystem {
             let speed_scale = self.next_f32_range(0.5, 1.0);
             let velocity = direction * (speed * speed_scale * 0.1);
             self.spawn_item_particle(item_id, pos + offset, velocity);
+        }
+    }
+
+    /// `ThrownEgg.handleEntityEvent(3)` / `Snowball.handleEntityEvent(3)` :
+    /// `count` éclats `ITEM` du projectile à sa position. L'œuf ajoute une
+    /// vitesse aléatoire `(nextFloat − 0.5) × jitter` par axe (`0.08`), la
+    /// boule de neige aucune vitesse (`jitter = 0`).
+    pub fn spawn_thrown_item_break(
+        &mut self,
+        item_id: u16,
+        pos: Vector3<f32>,
+        count: usize,
+        jitter: f32,
+    ) {
+        let jitter = if jitter.is_finite() { jitter.abs() } else { 0.0 };
+        let room = MAX_PARTICLES.saturating_sub(self.particles.len());
+        let count = count.min(MAX_SPAWN_PER_CALL).min(room);
+        for _ in 0..count {
+            let velocity = if jitter > 0.0 {
+                Vector3::new(
+                    (self.next_f32() - 0.5) * jitter,
+                    (self.next_f32() - 0.5) * jitter,
+                    (self.next_f32() - 0.5) * jitter,
+                )
+            } else {
+                Vector3::new(0.0, 0.0, 0.0)
+            };
+            self.spawn_item_particle(item_id, pos, velocity);
+        }
+    }
+
+    /// `ThrownEnderpearl.onHit` : 32 particules `PORTAL` à `(x, y + rand×2, z)`
+    /// avec vitesse `(nextGaussian, 0, nextGaussian)`.
+    pub fn spawn_ender_pearl_teleport(&mut self, pos: Vector3<f32>) {
+        for _ in 0..32 {
+            if self.particles.len() >= MAX_PARTICLES {
+                return;
+            }
+            let y = pos.y + self.next_f32() * 2.0;
+            let velocity = Vector3::new(self.next_gaussian(), 0.0, self.next_gaussian());
+            self.spawn_with_velocity(
+                ParticleKind::Portal,
+                Vector3::new(pos.x, y, pos.z),
+                velocity,
+            );
+        }
+    }
+
+    /// Événement de niveau 2002 (`ThrownExperienceBottle.onHit` /
+    /// `PotionUtils.getColor(Potions.WATER)` = `0x385DC6`) porté par
+    /// `LevelRenderer.doLevelEvent` : 8 éclats `ITEM` de `splash_potion` au
+    /// centre bas du bloc puis 100 particules `ENTITY_EFFECT` en éventail,
+    /// chacune teintée `couleur × (0.75 + rand×0.25)` et vitesses transformées
+    /// par `SpellParticle` (`yd × 0.2`, perturbation `0.5 − rand` en x/z,
+    /// `×0.1` si vitesse horizontale nulle).
+    pub fn spawn_experience_bottle_break(&mut self, pos: Vector3<f32>) {
+        const WATER_RGB: u32 = 0x38_5D_C6;
+        let vec3 = Vector3::new(
+            pos.x.floor() + 0.5,
+            pos.y.floor(),
+            pos.z.floor() + 0.5,
+        );
+        if let Some(splash_item) =
+            crate::minecraft_data::item_id_by_name("splash_potion").and_then(|id| u16::try_from(id).ok())
+        {
+            let room = MAX_PARTICLES.saturating_sub(self.particles.len());
+            let count = 8usize.min(room);
+            for _ in 0..count {
+                let velocity = Vector3::new(
+                    self.next_gaussian() * 0.15,
+                    self.next_f32() * 0.2,
+                    self.next_gaussian() * 0.15,
+                );
+                self.spawn_item_particle(splash_item, vec3, velocity);
+            }
+        }
+        for _ in 0..100 {
+            if self.particles.len() >= MAX_PARTICLES {
+                return;
+            }
+            let distance = self.next_f32() * 4.0;
+            let angle = self.next_f32() * std::f32::consts::TAU;
+            let d25 = angle.cos() * distance;
+            let d30 = 0.01 + self.next_f32() * 0.5;
+            let d31 = angle.sin() * distance;
+            let position =
+                Vector3::new(vec3.x + d25 * 0.1, vec3.y + 0.3, vec3.z + d31 * 0.1);
+            let mut vx = d25 + (self.next_f32() - 0.5);
+            let mut vz = d31 + (self.next_f32() - 0.5);
+            let vy = d30 * 0.2;
+            if d25 == 0.0 && d31 == 0.0 {
+                vx *= 0.1;
+                vz *= 0.1;
+            }
+            let f2 = 0.75 + self.next_f32() * 0.25;
+            let r = ((WATER_RGB >> 16) & 255) as f32 / 255.0 * f2;
+            let g = ((WATER_RGB >> 8) & 255) as f32 / 255.0 * f2;
+            let b = (WATER_RGB & 255) as f32 / 255.0 * f2;
+            let spec = kind_spec(ParticleKind::EntityEffect);
+            let max_age = ((8.0 / (self.next_f32() * 0.8 + 0.2)) as i32).max(1);
+            let size = self.next_f32_range(spec.size.0, spec.size.1).max(0.0);
+            self.particles.push(Particle {
+                kind: ParticleKind::EntityEffect,
+                position,
+                start: position,
+                velocity: Vector3::new(vx, vy, vz),
+                age: 0,
+                max_age,
+                size,
+                color: [r, g, b, 1.0],
+                gravity: spec.gravity,
+                friction: spec.friction,
+                sprite: 0,
+                roll: 0.0,
+                spin: 0.0,
+                spin_accel: 0.0,
+                particle_random: 0.0,
+                on_ground: false,
+                stopped_by_collision: false,
+            });
         }
     }
 
@@ -7439,6 +7675,107 @@ mod tests {
             assert_eq!(p.kind, ParticleKind::FallingDust { block_id: 1 });
             assert_eq!(p.velocity, v(0.0, 0.0, 0.0));
             assert!((p.size >= 0.135 && p.size <= 0.27), "size = {}", p.size);
+        }
+    }
+
+    #[test]
+    fn particules_paquet_gaussiennes_et_count_zero() {
+        // `count == 0` : une particule à la position exacte, vitesse fixe
+        // `max_speed × dist` (aucun tirage de position).
+        let mut ps = ParticleSystem::new(7);
+        ps.spawn_packet_particles(
+            ParticleKind::Portal,
+            v(1.0, 2.0, 3.0),
+            0,
+            v(0.1, 0.2, 0.3),
+            0.5,
+        );
+        assert_eq!(ps.len(), 1);
+        let p = ps.iter().next().unwrap();
+        assert_eq!(p.kind, ParticleKind::Portal);
+        assert_eq!(p.position, v(1.0, 2.0, 3.0));
+        assert_eq!(p.velocity, v(0.05, 0.1, 0.15));
+
+        // `count > 0` : `count` particules autour de `pos`, dispersion et
+        // vitesse gaussiennes (`DAMAGE_INDICATOR` : 0.1,0,0.1 / 0.2).
+        let mut ps = ParticleSystem::new(11);
+        ps.spawn_packet_particles(
+            ParticleKind::DamageIndicator,
+            v(5.0, 6.0, 7.0),
+            20,
+            v(0.1, 0.0, 0.1),
+            0.2,
+        );
+        assert_eq!(ps.len(), 20);
+        let mut saw_offset = false;
+        for p in ps.iter() {
+            assert_eq!(p.kind, ParticleKind::DamageIndicator);
+            // y n'a aucune dispersion : la position Y reste exacte.
+            assert_eq!(p.position.y, 6.0);
+            if (p.position.x - 5.0).abs() > 1e-6 || (p.position.z - 7.0).abs() > 1e-6 {
+                saw_offset = true;
+            }
+            assert!(p.velocity.magnitude() < 2.0);
+        }
+        assert!(saw_offset, "les décalages gaussiens doivent varier");
+    }
+
+    #[test]
+    fn impacts_de_projectiles_jetables() {
+        // Œuf : 8 éclats `ITEM` d'œuf, vitesse dans ±0.04 ; boule de neige :
+        // 8 éclats sans vitesse.
+        let mut ps = ParticleSystem::new(13);
+        ps.spawn_thrown_item_break(7, v(1.0, 2.0, 3.0), 8, 0.08);
+        assert_eq!(ps.len(), 8);
+        for p in ps.iter() {
+            assert!(matches!(p.kind, ParticleKind::Item { item_id: 7, .. }));
+            assert_eq!(p.position, v(1.0, 2.0, 3.0));
+            assert!(p.velocity.x.abs() <= 0.04 + 1e-6);
+            assert!(p.velocity.y.abs() <= 0.04 + 1e-6);
+            assert!(p.velocity.z.abs() <= 0.04 + 1e-6);
+        }
+        let mut ps = ParticleSystem::new(13);
+        ps.spawn_thrown_item_break(8, v(4.0, 5.0, 6.0), 8, 0.0);
+        assert_eq!(ps.len(), 8);
+        for p in ps.iter() {
+            assert!(matches!(p.kind, ParticleKind::Item { item_id: 8, .. }));
+            assert_eq!(p.velocity, v(0.0, 0.0, 0.0));
+        }
+
+        // Perle de l'Ender : 32 `PORTAL`, y dans [y, y+2], vy nul.
+        let mut ps = ParticleSystem::new(17);
+        ps.spawn_ender_pearl_teleport(v(2.0, 10.0, -3.0));
+        assert_eq!(ps.len(), 32);
+        for p in ps.iter() {
+            assert_eq!(p.kind, ParticleKind::Portal);
+            assert_eq!(p.position.x, 2.0);
+            assert_eq!(p.position.z, -3.0);
+            assert!(p.position.y >= 10.0 && p.position.y < 12.0);
+            assert_eq!(p.velocity.y, 0.0);
+        }
+
+        // Bouteille d'expérience : 100 `ENTITY_EFFECT` (+ 8 éclats de potion
+        // si le registre d'items est initialisé) autour du centre bas du bloc.
+        let mut ps = ParticleSystem::new(19);
+        ps.spawn_experience_bottle_break(v(1.3, 5.7, -2.2));
+        let effects: Vec<_> = ps
+            .iter()
+            .filter(|p| p.kind == ParticleKind::EntityEffect)
+            .collect();
+        assert_eq!(effects.len(), 100);
+        for p in effects {
+            assert!((p.position.y - 5.3).abs() < 1e-5);
+            assert!(p.position.x >= 1.5 - 0.4 && p.position.x <= 1.5 + 0.4);
+            assert!(p.velocity.y > 0.0 && p.velocity.y < 0.102);
+        }
+        assert!(ps.len() == 100 || ps.len() == 108);
+        if ps.len() == 108 {
+            assert_eq!(
+                ps.iter()
+                    .filter(|p| matches!(p.kind, ParticleKind::Item { .. }))
+                    .count(),
+                8
+            );
         }
     }
 

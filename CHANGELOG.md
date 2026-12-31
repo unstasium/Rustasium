@@ -1,5 +1,60 @@
 ## [Unreleased]
 
+### Gameplay/audio : sons de blessure et de mort du joueur par type de dégâts
+- **`entity/damage_source.rs`** : `DamageEffects` complet (`Hurt`, `Thorns`,
+  `Drowning`, `Burning`, `Poking`, `Freezing`, noms Vanilla) et
+  `DamageCause::effects()` reproduisant `DamageTypes.bootstrap` (feu/lave/
+  boule de feu → `Burning`, noyade → `Drowning`, baies → `Poking`, gel →
+  `Freezing`, Épines → `Thorns`, reste → `Hurt`).
+- **`audio/footsteps.rs`** : nouveaux `SoundEvent` `PlayerHurtDrown`,
+  `PlayerHurtFreeze`, `PlayerHurtOnFire`, `PlayerHurtSweetBerryBush`,
+  `ThornsHit` (fichiers `sounds.json` réels, volume 1.0, pitch voix 0.9..1.1,
+  catégorie `Player`), helper `player_hurt_sound(DamageEffects)`.
+- **`app/frame.rs`, `app/gameplay.rs`, `app/mod.rs`, `app/mobs.rs`** :
+  `Player.getHurtSound` émis de façon centralisée d'après la source encaissée
+  (`last_damage_source`) quand le joueur survit ; le coup mortel joue
+  `entity.player.death` dans `check_player_death` ; le totem supprime le son
+  de blessure ; l'ancien son `PlayerHurt` générique codé en dur sur la mêlée
+  est retiré (les dégâts environnementaux/mobs/projectiles utilisent enfin
+  leur variante). Écart documenté : l'émission suit le tick fixe (une touche
+  appliquée hors tick joue au tick suivant).
+- **Gameplay/rendu : indicateur de dégâts** — `ParticleSystem::
+  spawn_packet_particles` porte `ClientPacketListener.handleParticleEvent`
+  (tirage gaussien position/vitesse pour `count > 0`, position exacte +
+  vitesse fixe `max_speed × dist` pour `count == 0`) ; `Player.attack` émet
+  `DAMAGE_INDICATOR` (`count = (int)(dealt × 0.5)`, dispersion `(0.1,0,0.1)`,
+  vitesse `0.2`, `getY(0.5)`) dès que les dégâts effectifs dépassent 2.0.
+- **Tests** : `effets_de_degats_vanilla_1_20_1`,
+  `variations_vanilla_des_evenements` (variantes de blessure),
+  `particules_paquet_gaussiennes_et_count_zero`.
+
+### Gameplay/rendu : particules d'impact des projectiles jetables
+- **`render/particles.rs`** : `spawn_thrown_item_break` (éclats `ITEM` avec
+  jitter `(nextFloat−0.5)×jitter`), `spawn_ender_pearl_teleport` (32 `PORTAL`
+  à `y + rand×2`, vitesse `(gauss,0,gauss)`) et `spawn_experience_bottle_break`
+  (événement de niveau 2002 : 8 éclats de potion au centre bas du bloc + 100
+  `ENTITY_EFFECT` couleur eau `0x385DC6 × (0.75 + rand×0.25)`, vitesse et
+  gravité `SpellParticle`).
+- **`app/mobs.rs`** : œuf (8 éclats d'œuf, jitter 0.08), boule de neige
+  (8 éclats, vitesse nulle), perle de l'Ender (anneau `PORTAL` avant
+  téléportation) et bouteille d'expérience (particules 2002) câblés dans
+  `update_projectiles` ; l'éclaboussure de potions 2002 existante reste
+  inchangée.
+- **Tests** : `impacts_de_projectiles_jetables` (compte/positions/vitesses des
+  quatre impacts).
+
+### Gameplay/audio : sons d'extension et de rétraction des pistons
+- **`redstone/mod.rs`, `redstone/piston.rs`** : hook `RedstoneWorld::piston_sound`
+  appelé dans `extend` après un mouvement réussi et dans `retract` (branche
+  contraction), conformément à `PistonBaseBlock.triggerEvent`.
+- **`world/world.rs`, `redstone/integration.rs`, `app/frame.rs`** : file
+  `World::pending_piston_events` (`take_piston_events`) alimentée par
+  l'adaptateur et drainée au tick ; `SoundEvent::PistonExtend`/`PistonRetract`
+  (volume 0.5, plages de pitch Vanilla 0.6..0.85 / 0.6..0.75, catégorie
+  `Blocks`) joués à la base du piston.
+- **Tests** : `piston_bornes_et_butin_dans_le_monde_reel` couvre la file des
+  sons en plus du butin.
+
 ### Moteur entités : fusion des piles d'objets par grille spatiale
 - **`entity/mod.rs` (`ItemEntity::merge_with_neighbours`)** : au-delà de
   `MERGE_GRID_THRESHOLD` (32 piles), les candidates de fusion sont indexées dans

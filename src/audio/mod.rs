@@ -71,6 +71,7 @@ pub use ambient::{
 
 pub use footsteps::{
     break_pitch, break_volume, fall_pitch, fall_volume, fluid, hit_pitch, hit_volume,
+    player_hurt_sound,
     jukebox_disc_key, mob_event, place_pitch, place_volume, step_pitch, step_volume,
     water_transition, Fluid, MobSound, MobSoundAction, SoundEvent, SoundName, SoundSpec,
 };

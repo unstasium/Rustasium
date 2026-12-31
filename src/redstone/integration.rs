@@ -253,6 +253,10 @@ impl<'a> RedstoneWorld for WorldRedstone<'a> {
         self.world.pending_piston_drops.push((pos, state));
     }
 
+    fn piston_sound(&mut self, pos: Pos, extending: bool) {
+        self.world.pending_piston_events.push((pos, extending));
+    }
+
     fn set_state(&mut self, pos: Pos, state: u16) -> bool {
         self.world.set_state_world(pos.0, pos.1, pos.2, state);
         self.mark(pos);
@@ -1077,11 +1081,18 @@ mod tests {
             assert_eq!(adapter.min_build_y(), 0);
             assert_eq!(adapter.max_build_y(), adapter.world.dimension.height() - 1);
             adapter.piston_drop_block((2000, 65, 2000), torch_state);
+            adapter.piston_sound((2000, 65, 2000), true);
+            adapter.piston_sound((2001, 65, 2000), false);
             ((2000, 65, 2000), torch_state)
         };
         let drops = world.take_piston_drops();
         assert_eq!(drops, vec![(pos, state)]);
         assert!(world.take_piston_drops().is_empty());
+        assert_eq!(
+            world.take_piston_events(),
+            vec![(pos, true), ((2001, 65, 2000), false)]
+        );
+        assert!(world.take_piston_events().is_empty());
     }
     /// `ComparatorBlock.getItemFrame` : l'adaptateur expose les cadres d'objet
     /// publiés par l'app (un seul cadre de la direction demandée dans la

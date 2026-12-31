@@ -421,6 +421,21 @@ impl App {
         }
         self.dead = true;
         self.death_ticks = 0;
+        // `LivingEntity.hurt` : `getDeathSound()` (`entity.player.death`) joué
+        // une fois quand le joueur meurt (les coups mortels ne jouent pas
+        // `playHurtSound`).
+        if let Some(a) = &mut self.audio {
+            if let Some(player) = self.player.as_ref() {
+                a.play_at(
+                    crate::audio::SoundEvent::PlayerDeath,
+                    [
+                        player.position.x,
+                        player.position.y + 1.0,
+                        player.position.z,
+                    ],
+                );
+            }
+        }
         // `Player.die` (l.593) : `setLastDeathLocation(GlobalPos.of(dimension,
         // blockPosition()))` — cible de la boussole de récupération. La
         // position est convertie en bloc moteur (y déjà moteur).

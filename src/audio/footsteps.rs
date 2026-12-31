@@ -420,8 +420,19 @@ pub enum SoundEvent {
     ArrowHit,
 
     // ── Entités génériques ───────────────────────────────────────────────────
-    /// Joueur blessé (`entity.player.hurt`).
+    /// Joueur blessé (`entity.player.hurt`, `DamageEffects.HURT`).
     PlayerHurt,
+    /// Joueur qui se noie (`entity.player.hurt_drown`, `DamageEffects.DROWNING`).
+    PlayerHurtDrown,
+    /// Joueur gelé (`entity.player.hurt_freeze`, `DamageEffects.FREEZING`).
+    PlayerHurtFreeze,
+    /// Joueur brûlé (`entity.player.hurt_on_fire`, `DamageEffects.BURNING`).
+    PlayerHurtOnFire,
+    /// Joueur piqué par un buisson à baies (`entity.player.hurt_sweet_berry_bush`,
+    /// `DamageEffects.POKING`).
+    PlayerHurtSweetBerryBush,
+    /// Riposte d'Épines (`enchant.thorns.hit`, `DamageEffects.THORNS`).
+    ThornsHit,
     /// Chute du joueur > 4 dégâts (`entity.player.big_fall`, son `damage/fallbig`).
     PlayerBigFall,
     /// Chute du joueur ≤ 4 dégâts (`entity.player.small_fall`).
@@ -1383,6 +1394,20 @@ pub fn hit_volume(ty: SoundType) -> f32 {
 /// (`MultiPlayerGameMode.continueDestroyBlock`).
 pub fn hit_pitch(ty: SoundType) -> f32 {
     ty.pitch * 0.5
+}
+
+/// `Player.getHurtSound(DamageSource)` : `DamageEffects.sound()` de la source
+/// (`DamageEffects.java`), joué à la place du son générique de blessure.
+pub fn player_hurt_sound(effects: crate::entity::damage_source::DamageEffects) -> SoundEvent {
+    use crate::entity::damage_source::DamageEffects;
+    match effects {
+        DamageEffects::Hurt => SoundEvent::PlayerHurt,
+        DamageEffects::Thorns => SoundEvent::ThornsHit,
+        DamageEffects::Drowning => SoundEvent::PlayerHurtDrown,
+        DamageEffects::Burning => SoundEvent::PlayerHurtOnFire,
+        DamageEffects::Poking => SoundEvent::PlayerHurtSweetBerryBush,
+        DamageEffects::Freezing => SoundEvent::PlayerHurtFreeze,
+    }
 }
 
 /// Nom `sounds.json` exact d'une action de bloc.
@@ -3815,6 +3840,84 @@ impl SoundEvent {
                 Synth::block(Material::Cloth, Action::Break),
             )
             .with_pitch_range(0.9, 1.1),
+            SoundEvent::PlayerHurtDrown => sound(
+                SoundName("entity.player.hurt_drown", ""),
+                &[
+                    "entity/player/hurt/drown1",
+                    "entity/player/hurt/drown2",
+                    "entity/player/hurt/drown3",
+                    "entity/player/hurt/drown4",
+                ],
+                SoundCategory::Player,
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Cloth, Action::Break),
+            )
+            .with_pitch_range(0.9, 1.1),
+            SoundEvent::PlayerHurtFreeze => sound(
+                SoundName("entity.player.hurt_freeze", ""),
+                &[
+                    "entity/player/hurt/freeze_hurt1",
+                    "entity/player/hurt/freeze_hurt2",
+                    "entity/player/hurt/freeze_hurt3",
+                    "entity/player/hurt/freeze_hurt4",
+                    "entity/player/hurt/freeze_hurt5",
+                ],
+                SoundCategory::Player,
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Cloth, Action::Break),
+            )
+            .with_pitch_range(0.9, 1.1),
+            SoundEvent::PlayerHurtOnFire => sound(
+                SoundName("entity.player.hurt_on_fire", ""),
+                &[
+                    "entity/player/hurt/fire_hurt1",
+                    "entity/player/hurt/fire_hurt2",
+                    "entity/player/hurt/fire_hurt3",
+                ],
+                SoundCategory::Player,
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Cloth, Action::Break),
+            )
+            .with_pitch_range(0.9, 1.1),
+            SoundEvent::PlayerHurtSweetBerryBush => sound(
+                SoundName("entity.player.hurt_sweet_berry_bush", ""),
+                &[
+                    "entity/player/hurt/berrybush_hurt1",
+                    "entity/player/hurt/berrybush_hurt2",
+                ],
+                SoundCategory::Player,
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Cloth, Action::Break),
+            )
+            .with_pitch_range(0.9, 1.1),
+            SoundEvent::ThornsHit => sound(
+                SoundName("enchant.thorns.hit", ""),
+                &[
+                    "enchant/thorns/hit1",
+                    "enchant/thorns/hit2",
+                    "enchant/thorns/hit3",
+                    "enchant/thorns/hit4",
+                ],
+                SoundCategory::Player,
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Cloth, Action::Break),
+            )
+            .with_pitch_range(0.9, 1.1),
             SoundEvent::PlayerBigFall => sound(
                 SoundName("entity.player.big_fall", ""),
                 &["damage/fallbig"],
@@ -4985,6 +5088,47 @@ mod tests {
         assert_eq!(explosion.pitch_range, (0.56, 0.84));
         // Voix (`getVoicePitch`) : 1.0 ± 0.1.
         assert_eq!(SoundEvent::PlayerHurt.spec().pitch_range, (0.9, 1.1));
+        // `Player.getHurtSound` → `DamageEffects.sound()` : chaque effet a sa
+        // variante (volume 1.0, pitch voix 0.9..1.1, catégorie Players).
+        for (effects, ev, name) in [
+            (
+                crate::entity::damage_source::DamageEffects::Hurt,
+                SoundEvent::PlayerHurt,
+                "entity.player.hurt",
+            ),
+            (
+                crate::entity::damage_source::DamageEffects::Thorns,
+                SoundEvent::ThornsHit,
+                "enchant.thorns.hit",
+            ),
+            (
+                crate::entity::damage_source::DamageEffects::Drowning,
+                SoundEvent::PlayerHurtDrown,
+                "entity.player.hurt_drown",
+            ),
+            (
+                crate::entity::damage_source::DamageEffects::Burning,
+                SoundEvent::PlayerHurtOnFire,
+                "entity.player.hurt_on_fire",
+            ),
+            (
+                crate::entity::damage_source::DamageEffects::Poking,
+                SoundEvent::PlayerHurtSweetBerryBush,
+                "entity.player.hurt_sweet_berry_bush",
+            ),
+            (
+                crate::entity::damage_source::DamageEffects::Freezing,
+                SoundEvent::PlayerHurtFreeze,
+                "entity.player.hurt_freeze",
+            ),
+        ] {
+            assert_eq!(player_hurt_sound(effects), ev);
+            let spec = ev.spec();
+            assert_eq!(spec.name.0, name, "{ev:?}");
+            assert_eq!(spec.category, SoundCategory::Player);
+            assert_eq!(spec.volume, 1.0);
+            assert_eq!(spec.pitch_range, (0.9, 1.1));
+        }
         assert_eq!(SoundEvent::ItemEat.spec().pitch_range, (0.8, 1.2));
         assert_eq!(SoundEvent::MobHurt.spec().pitch_range, (0.9, 1.1));
         // Portes / coffres / trappes : `rand × 0.1 + 0.9`.

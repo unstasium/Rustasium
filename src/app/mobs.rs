@@ -3450,16 +3450,9 @@ impl App {
                     pl.velocity = kb;
                 }
             }
-            if let Some(a) = &mut self.audio {
-                a.play_at(
-                    crate::audio::SoundEvent::PlayerHurt,
-                    [
-                        player.position.x,
-                        player.position.y + 1.0,
-                        player.position.z,
-                    ],
-                );
-            }
+            // `Player.getHurtSound` est émis de façon centralisée par
+            // `app/frame.rs` (`play_player_hurt_sound`) selon la source
+            // réellement enregistrée (`pending_mob_damage_source`).
             Some(damage)
         } else {
             None
@@ -3503,6 +3496,10 @@ impl App {
         let mut mobs = std::mem::take(&mut self.mobs);
         let mut applied_damage = 0.0f32;
         let mut hatched: Vec<Vector3<f32>> = Vec::new();
+        // Impacts des œufs/boules de neige (`handleEntityEvent(3)` : éclats
+        // `ITEM` à la position d'impact).
+        let mut egg_hits: Vec<Vector3<f32>> = Vec::new();
+        let mut snowball_hits: Vec<Vector3<f32>> = Vec::new();
         // Impacts de flèches du tick (`entity.arrow.hit`).
         let mut arrow_hits: Vec<[f32; 3]> = Vec::new();
         // Impacts des projectiles (`GameEvent.PROJECTILE_LAND`, fréquence 2) :
@@ -3742,10 +3739,17 @@ impl App {
                         p.position.z as f64,
                     ]);
                 }
-                if outcome == TickOutcome::Hit && p.kind == ProjectileKind::Egg {
-                    // `ThrownEgg.onHit` (ThrownEgg.java:43-66) : 1/8 poussin.
-                    for _ in 0..projectile::egg_hatch_count(rng) {
-                        hatched.push(p.position);
+                if outcome == TickOutcome::Hit {
+                    match p.kind {
+                        ProjectileKind::Egg => {
+                            egg_hits.push(p.position);
+                            // `ThrownEgg.onHit` (ThrownEgg.java:43-66) : 1/8 poussin.
+                            for _ in 0..projectile::egg_hatch_count(rng) {
+                                hatched.push(p.position);
+                            }
+                        }
+                        ProjectileKind::Snowball => snowball_hits.push(p.position),
+                        _ => {}
                     }
                 }
                 if p.is_removed() {
@@ -4108,6 +4112,13 @@ impl App {
             let mut pearl_rng = self.rng;
             let mut mites: Vec<Mob> = Vec::new();
             for pos in pearl_hits {
+                // `ThrownEnderpearl.onHit` : 32 particules `PORTAL` à la
+                // position d'impact (avant la téléportation).
+                if let Some(renderer) = &mut self.renderer {
+                    renderer
+                        .particles_mut()
+                        .spawn_ender_pearl_teleport(pos);
+                }
                 let old = self.player.map(|p| {
                     Vector3::new(p.position.x, p.position.y, p.position.z)
                 });
@@ -4152,6 +4163,13 @@ impl App {
         if !bottle_hits.is_empty() {
             let mut orb_rng = self.rng;
             for pos in bottle_hits {
+                // `ThrownExperienceBottle.onHit` → `levelEvent(2002,
+                // blockPosition, PotionUtils.getColor(WATER))`.
+                if let Some(renderer) = &mut self.renderer {
+                    renderer
+                        .particles_mut()
+                        .spawn_experience_bottle_break(pos);
+                }
                 let value = 3
                     + crate::entity::rand_int(&mut orb_rng, 5) as i32
                     + crate::entity::rand_int(&mut orb_rng, 5) as i32;
@@ -4489,6 +4507,21 @@ impl App {
                     projectile::ProjectileParticleKind::Explosion => ParticleKind::Explosion,
                 };
                 particles.spawn_with_velocity(kind, p.position, p.velocity);
+            }
+            // `ThrownEgg`/`Snowball.handleEntityEvent(3)` : 8 éclats d'item.
+            if let Some(egg_item) = crate::minecraft_data::item_id_by_name("egg")
+                .and_then(|id| u16::try_from(id).ok())
+            {
+                for pos in &egg_hits {
+                    particles.spawn_thrown_item_break(egg_item, *pos, 8, 0.08);
+                }
+            }
+            if let Some(snowball_item) = crate::minecraft_data::item_id_by_name("snowball")
+                .and_then(|id| u16::try_from(id).ok())
+            {
+                for pos in &snowball_hits {
+                    particles.spawn_thrown_item_break(snowball_item, *pos, 8, 0.0);
+                }
             }
             for pos in &firework_trails {
                 particles.spawn_with_velocity(
