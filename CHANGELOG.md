@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+### Moteur éditions de blocs : bornage et décalages binaires dans `set_state_world_no_update`
+- **`world/world.rs`** : `set_state_world_no_update` rejette tôt les `y` hors
+  monde, remplace `div_euclid`/`rem_euclid` par les décalages/masques binaires
+  (`x >> 4`, `x & 15`, équivalents exacts pour 16, coordonnées négatives
+  comprises) et lit l'ancien état via `Chunk::state_in_bounds` (plus de
+  rebouclage de bornes sur le chemin chaud des éditions de blocs).
+- **Mesure reproductible** (`bench_set_state_world`, 200 000 éditions
+  intérieures) : 59 → 58 ns/édition (11,75 → 11,52 ms, **gain ×1,02**) ; bords
+  de chunk stables (~138 ns/édition, dominés par le marquage des voisins).
+- **Tests** : `world::world::tests::` (53 passés, 9 ignorés) verts.
+
+
 ### Gameplay/moteur : vibrations Vanilla manquantes (note, atterrissage, élytre, interaction)
 - **`redstone/integration.rs`** : `WorldRedstone::note_block_play` émet
   `GameEvent.NOTE_BLOCK_PLAY` au centre du bloc avant `triggerEvent`, comme

@@ -3158,21 +3158,27 @@ impl World {
     /// Renvoie `true` si l'écriture a eu lieu (chunk chargé **et ordonnée dans
     /// les bornes** — une écriture hors monde ne salit ni révision ni voisins).
     pub fn set_state_world_no_update(&mut self, x: i32, y: i32, z: i32, state: u16) -> bool {
-        let chunk_x = x.div_euclid(CHUNK_SIZE_X as i32);
-        let chunk_z = z.div_euclid(CHUNK_SIZE_Z as i32);
-        let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
-        let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return false;
+        }
+        // Taille 16 = puissance de deux : mêmes résultats que
+        // `div_euclid`/`rem_euclid` pour x/z négatifs, sans division.
+        let chunk_x = x >> 4;
+        let chunk_z = z >> 4;
+        let lx = (x & 15) as usize;
+        let lz = (z & 15) as usize;
+        let ly = y as usize;
 
         let mut old_state = 0u16;
         let mut light_ready = false;
         let edited = match self.chunks.get(&(chunk_x, chunk_z)) {
             Some(chunk_arc) => match chunk_arc.lock() {
                 Ok(mut chunk) => {
-                    old_state = chunk.get_state(lx, y as usize, lz);
+                    old_state = chunk.state_in_bounds(lx, ly, lz);
                     // Mise à jour incrémentale possible seulement si la lumière
                     // du chunk est déjà exacte (initialisée et non périmée).
                     light_ready = chunk.light_init() && !chunk.light_stale();
-                    chunk.set_state(lx, y as usize, lz, state)
+                    chunk.set_state(lx, ly, lz, state)
                 }
                 Err(_) => false,
             },
