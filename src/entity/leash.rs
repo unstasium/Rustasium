@@ -22,6 +22,13 @@
 // tout `world::java_entity`. `LeashHolder::Player { uuid: None }` (mob attaché
 // au joueur natif) n'est pas persisté : le moteur ne connaît pas l'UUID du
 // joueur local (écart documenté). Un UUID importé est conservé tel quel.
+//
+// Support **entité mobile** (`LeashHolder::Mob`) : un mob peut être attaché à
+// un autre mob (`WanderingTrader` → `TraderLlama`, `setLeashedTo(trader)`),
+// référencé par son `uid` moteur stable et, si connue, son UUID Java (écrit
+// dans `Leash.UUID` à l'export ; lu puis résolu vers l'`uid` du mob importé
+// par `App::resolve_mob_leash_holders`). Le nœud et le joueur restent les
+// deux autres supports Vanilla.
 
 use cgmath::Vector3;
 use mc_anvil::nbt::Tag;
@@ -34,6 +41,9 @@ const WORLD_Y_OFFSET: i32 = 64;
 pub enum LeashHolder {
     /// Joueur (UUID Java si importé ; `None` pour une attache native).
     Player { uuid: Option<[i32; 4]> },
+    /// Entité mobile (`uid` moteur du mob support, UUID Java éventuel pour
+    /// l'export/import Anvil ; `WanderingTrader` pour les lamas marchands).
+    Mob { uid: u64, uuid: Option<[i32; 4]> },
     /// Nœud sur une clôture, **coordonnées moteur** du bloc (`Y` 0..383).
     Knot { x: i32, y: i32, z: i32 },
 }
@@ -46,6 +56,9 @@ impl LeashHolder {
     pub fn anchor(&self, player: Option<Vector3<f32>>) -> Option<Vector3<f32>> {
         match self {
             LeashHolder::Player { .. } => player,
+            // La position du mob support est résolue par l'appelant (vue
+            // d'entités du tick) : `anchor` sans vue ne peut pas la fournir.
+            LeashHolder::Mob { .. } => None,
             LeashHolder::Knot { x, y, z } => Some(Vector3::new(
                 *x as f32 + 0.5,
                 *y as f32 + KNOT_OFFSET_Y,
@@ -60,6 +73,7 @@ impl LeashHolder {
     pub fn rope_hold(&self, player: Option<Vector3<f32>>) -> Option<Vector3<f32>> {
         match self {
             LeashHolder::Player { .. } => player,
+            LeashHolder::Mob { .. } => None,
             LeashHolder::Knot { .. } => self.anchor(player).map(|p| p + Vector3::new(0.0, 0.2, 0.0)),
         }
     }
@@ -130,11 +144,14 @@ pub fn read_nbt(tag: &Tag) -> Option<LeashHolder> {
 /// Écrit le compound `Leash` Vanilla, ou retire la clé si la laisse n'est pas
 /// persistable.
 ///
-/// `Player { uuid: None }` (joueur local natif) ne peut pas être sauvegardé
-/// sans inventer un UUID : la clé est retirée, comme pour une laisse absente.
+/// `Player { uuid: None }` (joueur local natif) et `Mob { uuid: None }`
+/// (mob natif sans UUID Java) ne peuvent pas être sauvegardés sans inventer
+/// d'UUID : la clé est retirée, comme pour une laisse absente (la persistance
+/// native conserve `uid`/`uuid` séparément dans `SavedLeash`).
 pub fn write_nbt(nbt: &mut Tag, holder: Option<&LeashHolder>) {
     match holder {
-        Some(LeashHolder::Player { uuid: Some(uuid) }) => {
+        Some(LeashHolder::Player { uuid: Some(uuid) })
+        | Some(LeashHolder::Mob { uuid: Some(uuid), .. }) => {
             nbt.set(
                 "Leash",
                 Tag::Compound(vec![("UUID".to_string(), Tag::IntArray(uuid.to_vec()))]),
@@ -206,6 +223,24 @@ mod tests {
         write_nbt(&mut nbt, Some(&LeashHolder::Player { uuid: Some(uuid) }));
         assert_eq!(nbt.get("Leash").and_then(read_nbt), Some(LeashHolder::Player { uuid: Some(uuid) }));
         write_nbt(&mut nbt, None);
+        assert!(nbt.get("Leash").is_none());
+    }
+
+    #[test]
+    fn mob_holder_nbt_and_anchor() {
+        let uuid = [1, 2, 3, 4];
+        let holder = LeashHolder::Mob { uid: 17, uuid: Some(uuid) };
+        let mut nbt = Tag::Compound(vec![]);
+        write_nbt(&mut nbt, Some(&holder));
+        assert_eq!(
+            nbt.get("Leash").and_then(read_nbt),
+            Some(LeashHolder::Player { uuid: Some(uuid) }),
+            "Leash.UUID seul ne distingue pas joueur/mob (résolu par l'app)"
+        );
+        assert!(holder.anchor(Some(Vector3::new(1.0, 2.0, 3.0))).is_none());
+        assert!(holder.rope_hold(None).is_none());
+        let native = LeashHolder::Mob { uid: 17, uuid: None };
+        write_nbt(&mut nbt, Some(&native));
         assert!(nbt.get("Leash").is_none());
     }
 

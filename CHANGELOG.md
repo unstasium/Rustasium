@@ -1,5 +1,55 @@
 ## [Unreleased]
 
+### Gameplay : laisses entre mobs — lamas marchands liés et défense du marchand errant
+- **`entity/leash.rs`** : nouveau support [`LeashHolder::Mob`] (`uid` moteur
+  stable + `uuid` Java éventuel) pour les laisses attachées à une autre
+  entité (`TraderLlama.setLeashedTo(WanderingTrader)`), en plus du joueur et
+  du nœud de clôture. `write_nbt` écrit `Leash.UUID` depuis l'UUID Java du
+  support (omis si inconnu, comme pour un joueur natif).
+- **`entity/mob.rs`** : `tick_leash` résout le support `Mob` dans la vue
+  d'entités du tick (rupture > 10 blocs, tirage > 6, laisse lâchée avec item
+  si le support est absent/mort, comme `Mob.tickLeash`/`PathfinderMob`) ;
+  `TraderLlamaDefendWanderingTraderGoal` porté (`TargetGoalKind::
+  DefendWanderingTrader`, table `T_TRADER_LLAMA` priorité 1) : un lama en
+  laisse vers un `WanderingTrader` cible le dernier mob ayant blessé le
+  marchand (`getLastHurtByMob` + horodatage, `TargetingConditions.DEFAULT`) ;
+  `tick_trader_llama_despawn_with_view` applique exactement
+  `maybeDespawn` (`isLeashedToWanderingTrader` → recopie
+  `trader.DespawnDelay - 1`, sinon décrément ; lâche la laisse sans item et
+  se retire à ≤ 0).
+- **`entity/ai/entity_view.rs` + `targeting.rs`** : snapshot enrichi
+  (`last_hurt_by_mob`, `last_hurt_by_mob_timestamp`, `despawn_delay`) et
+  `reserve_mob_uid` pour des uid stables après rechargement.
+- **`app/mobs.rs`** : le spawner du marchand errant attache ses deux lamas
+  marchands au marchand (`LeashHolder::Mob`) ; le tick transmet la vue
+  d'entités ; `resolve_mob_leash_holders` convertit les `Leash.UUID` Java
+  importés en `LeashHolder::Mob` quand l'UUID est celui d'un mob chargé (et
+  pas du joueur) et met à jour l'UUID Java des supports natifs d'un monde
+  Java ; `assign_java_uuids_to_new_mobs` rafraîchit ces UUID.
+- **`saves.rs`** : `SavedMob.uid` (uid moteur persistant) et
+  `SavedLeash.mob_uid`/`uuid` : une laisse lama → marchand survit au
+  rechargement natif (`reserve_mob_uid` évite toute collision d'uid).
+- **`app/mobs.rs` (monte)** : `TraderLlama.doPlayerRide` — un lama marchand
+  en laisse vers le `WanderingTrader` consomme l'interaction de monte sans
+  placer le joueur sur le lama (`try_interact_nearest_mob` et
+  `interact_nearest_horse`), puis redevient montable une fois la laisse
+  lâchée.
+- **`app/frame.rs`** : corde rendue vers la position interpolée du mob
+  support (`AbstractVillager.getRopeHoldPosition`, offset `(0, hauteur − 1,
+  0,2)` tourné par le lacet) ; **`command/dispatcher.rs`** : `@e[...]`
+  `LeashHolder::Mob` résolu en entité source.
+- **Écart documenté** : l'offset de corde du marchand applique le lacet
+  interpolé mais pas l'arrondi d'interpolation Vanilla de la position du
+  support.
+- **Tests** : `lama_marchand_defend_le_marchand_et_synchronise_son_despawn`,
+  `lama_marchand_en_laisse_ne_se_monte_pas`,
+  `import_java_laisse_lama_vers_marchand_errant`,
+  `mob_holder_nbt_and_anchor`, `saved_mob_persistance_etendue` (uid +
+  laisse Mob), `marchand_errant_spawn_et_etat_persistant` (lamas attachés) ;
+  suites `entity::leash::`, `entity::ai::`, `entity::mob::tests::brain`,
+  `saves::tests::`, `command::dispatcher::tests::` et `app::mobs::tests::`
+  (210 tests ciblés) vertes.
+
 ### Moteur lumière : BFS incrémental par index linéaire et tables hissées
 - **`world/chunk.rs`** : nouveaux accesseurs chauds `state_and_light_at_index`
   (état + lumière sans lire `palette_blocks`), `set_light_at_index_in_bounds`

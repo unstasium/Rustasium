@@ -2499,12 +2499,16 @@ pub struct SavedShulker {
     pub color: Option<String>,
 }
 
-/// Laisse persistée (`Mob.leash`, NBT `Leash` : UUID joueur ou nœud).
+/// Laisse persistée (`Mob.leash`, NBT `Leash` : UUID joueur/mob ou nœud).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 #[serde(default)]
 pub struct SavedLeash {
-    /// `Leash.UUID` (UUID Java en quatre entiers) si le support est un joueur.
+    /// `Leash.UUID` (UUID Java en quatre entiers) pour un joueur ou un mob.
     pub uuid: Option<[i32; 4]>,
+    /// Uid moteur du mob support (`Some` = `LeashHolder::Mob`, `None` +
+    /// `uuid` = joueur).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mob_uid: Option<u64>,
     /// `Leash.X/Y/Z` en coordonnées **moteur** (`Y` monde + 64) si c'est un
     /// nœud de clôture.
     pub pos: Option<[i32; 3]>,
@@ -2569,6 +2573,11 @@ pub struct SavedMob {
     pub trusting: bool,
     /// `AbstractHorse.Temper`.
     pub horse_temper: i32,
+    /// Uid moteur stable (`Mob::uid`) : persisté pour que les laisses entre
+    /// mobs (`LeashHolder::Mob`) survivent au rechargement ; absent des
+    /// anciennes sauvegardes (nouvel uid alloué).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u64>,
     pub java_uuid: Option<[i32; 4]>,
     /// `Entity`/`Mob` : `CustomName`, `CustomNameVisible`, `Silent`,
     /// `LeftHanded`, `NoAI`.
@@ -4243,10 +4252,17 @@ fn saved_leash(holder: Option<&crate::entity::leash::LeashHolder>) -> Option<Sav
     match holder {
         Some(crate::entity::leash::LeashHolder::Player { uuid: Some(uuid) }) => Some(SavedLeash {
             uuid: Some(*uuid),
+            mob_uid: None,
+            pos: None,
+        }),
+        Some(crate::entity::leash::LeashHolder::Mob { uid, uuid }) => Some(SavedLeash {
+            uuid: *uuid,
+            mob_uid: Some(*uid),
             pos: None,
         }),
         Some(crate::entity::leash::LeashHolder::Knot { x, y, z }) => Some(SavedLeash {
             uuid: None,
+            mob_uid: None,
             pos: Some([*x, *y, *z]),
         }),
         // `Player { uuid: None }` n'est pas persistable sans inventer d'UUID.
@@ -4255,7 +4271,12 @@ fn saved_leash(holder: Option<&crate::entity::leash::LeashHolder>) -> Option<Sav
 }
 
 fn leash_from_saved(saved: &SavedLeash) -> Option<crate::entity::leash::LeashHolder> {
-    if let Some(uuid) = saved.uuid {
+    if let Some(uid) = saved.mob_uid {
+        Some(crate::entity::leash::LeashHolder::Mob {
+            uid,
+            uuid: saved.uuid,
+        })
+    } else if let Some(uuid) = saved.uuid {
         Some(crate::entity::leash::LeashHolder::Player { uuid: Some(uuid) })
     } else {
         saved.pos.map(|[x, y, z]| crate::entity::leash::LeashHolder::Knot { x, y, z })
@@ -4331,6 +4352,7 @@ impl SavedMob {
             sitting: mob.sitting,
             trusting: mob.trusting,
             horse_temper: mob.horse_temper,
+            uid: (mob.uid != 0).then_some(mob.uid),
             java_uuid: mob.java_uuid,
             custom_name: mob.custom_name.clone(),
             is_johnny: mob.is_johnny,
@@ -4448,6 +4470,10 @@ impl SavedMob {
         use crate::entity::registry::MobKind;
         let kind = MobKind::from_name(&self.kind)?;
         let mut mob = Mob::new(kind, self.position.to_vec(), rng);
+        if let Some(uid) = self.uid {
+            mob.uid = uid;
+            crate::entity::ai::entity_view::reserve_mob_uid(uid);
+        }
         mob.velocity = self.velocity.to_vec();
         mob.yaw = self.yaw;
         mob.head_yaw = self.head_yaw;
@@ -8111,6 +8137,7 @@ mod tests {
 
         let saved = SavedMob::from_mob(&mob);
         assert_eq!(saved.leash.as_ref().and_then(|l| l.pos), Some([5, 70, -2]));
+        assert_eq!(saved.uid, Some(mob.uid), "uid moteur persisté");
         assert!(saved.active_effects_nbt.is_some());
         assert!(saved.goal_nbt.is_some());
         assert_eq!(saved.equipment.len(), 6);
@@ -8154,6 +8181,7 @@ mod tests {
         let mut player_leash = saved.clone();
         player_leash.leash = Some(SavedLeash {
             uuid: Some([1, 2, 3, 4]),
+            mob_uid: None,
             pos: None,
         });
         let back = player_leash.to_mob(&mut rng).unwrap();
@@ -8161,6 +8189,23 @@ mod tests {
             back.leash,
             Some(LeashHolder::Player {
                 uuid: Some([1, 2, 3, 4])
+            })
+        );
+        assert_eq!(back.uid, mob.uid, "uid restauré à l'identique");
+
+        // Laisse vers un mob support (lama marchand → marchand errant).
+        let mut mob_leash = saved.clone();
+        mob_leash.leash = Some(SavedLeash {
+            uuid: Some([9, 8, 7, 6]),
+            mob_uid: Some(4242),
+            pos: None,
+        });
+        let back = mob_leash.to_mob(&mut rng).unwrap();
+        assert_eq!(
+            back.leash,
+            Some(LeashHolder::Mob {
+                uid: 4242,
+                uuid: Some([9, 8, 7, 6])
             })
         );
     }

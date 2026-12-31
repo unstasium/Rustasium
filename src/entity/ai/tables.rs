@@ -126,8 +126,8 @@ const LLAMA: &[GoalSpec] = &[
 /// TraderLlama.java:51-55 : super (Llama) + PanicGoal(2.0) priorité 1 — les
 /// deux PanicGoal Vanilla (1 et 3) fusionnent en un seul but moteur ;
 /// `RangedAttackGoal` 3 hérité de Llama est conservé. Sélecteurs de cible :
-/// `T_LLAMA` (TraderLlamaDefendWanderingTraderGoal non portable, cf.
-/// `targeting.rs`).
+/// `T_TRADER_LLAMA` = `T_LLAMA` + `TraderLlamaDefendWanderingTraderGoal`
+/// (priorité 1, ajouté après `LlamaHurtByTargetGoal`).
 const TRADER_LLAMA: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(1, Goal::Panic),
@@ -1809,8 +1809,7 @@ const T_PANDA: &[TargetGoalSpec] = &[tg(1, TargetGoalKind::HurtBy(hurt_alert()))
 ///     !isTame ; suivi ×0.25 → portée 40 × 0.25 = 10). Le crachat vise le
 ///     joueur en riposte ou le loup non apprivoisé (`Projectile::
 ///     llama_spit_from_mob_at`, `owner_index` du lama) ; `didSpit` remet la
-///     riposte à zéro. `TraderLlamaDefendWanderingTraderGoal` (TraderLlama)
-///     dépend du marchand errant et n'est pas porté.
+///     riposte à zéro.
 const T_LLAMA: &[TargetGoalSpec] = &[
     tg(1, TargetGoalKind::HurtBy(hurt_plain())),
     tg(
@@ -1818,6 +1817,25 @@ const T_LLAMA: &[TargetGoalSpec] = &[
         TargetGoalKind::Nearest(
             NearestSpec::new(TargetClass::Wolf)
                 .interval(8) // reducedTickDelay(16)
+                .must_see(false)
+                .must_reach(true)
+                .follow_factor(0.25)
+                .predicate(TargetPredicate::UntamedWolf),
+        ),
+    ),
+];
+
+/// TraderLlama.java:53 : `super.registerGoals()` (les deux buts de `T_LLAMA`)
+/// puis `targetSelector.addGoal(1, new TraderLlamaDefendWanderingTraderGoal)`
+/// (même priorité 1, inséré après `LlamaHurtByTargetGoal`).
+const T_TRADER_LLAMA: &[TargetGoalSpec] = &[
+    tg(1, TargetGoalKind::HurtBy(hurt_plain())),
+    tg(1, TargetGoalKind::DefendWanderingTrader),
+    tg(
+        2,
+        TargetGoalKind::Nearest(
+            NearestSpec::new(TargetClass::Wolf)
+                .interval(8)
                 .must_see(false)
                 .must_reach(true)
                 .follow_factor(0.25)
@@ -1972,6 +1990,7 @@ pub fn target_goals_for(kind: MobKind) -> &'static [TargetGoalSpec] {
         MobKind::Illusioner => T_ILLUSIONER,
         MobKind::IronGolem => T_IRON_GOLEM,
         MobKind::Llama => T_LLAMA,
+        MobKind::TraderLlama => T_TRADER_LLAMA,
         MobKind::MagmaCube => T_SLIME,
         MobKind::Ocelot => T_OCELOT,
         MobKind::Panda => T_PANDA,

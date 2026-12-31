@@ -4217,6 +4217,16 @@ impl App {
             // corde du support (`getRopeHoldPosition`). Positions de mobs et
             // du joueur interpolées par `partialTick`.
             let mut leash_data: Vec<crate::render::entity::leash::LeashRenderData> = Vec::new();
+            // Supports mobiles (`LeashHolder::Mob`, lama marchand → marchand
+            // errant) : position/rendu du mob support indexés par uid.
+            let mob_leash_holders: std::collections::HashMap<u64, ([f32; 3], f32)> = self
+                .mobs
+                .iter()
+                .map(|m| {
+                    let data = m.render_data_at(partial);
+                    (m.uid, (data.position, m.height()))
+                })
+                .collect();
             for mob in &self.mobs {
                 let Some(holder) = mob.leash.as_ref() else {
                     continue;
@@ -4239,6 +4249,30 @@ impl App {
                                 feet.x + d0 * c + d6 * s,
                                 feet.y + d5,
                                 feet.z - d0 * s + d6 * c,
+                            ],
+                            false,
+                        )
+                    }
+                    crate::entity::leash::LeashHolder::Mob { uid, .. } => {
+                        // `AbstractVillager.getRopeHoldPosition` (marchand
+                        // errant) : `(0, bbHeight - 1, 0.2)` tourné par le
+                        // lacet du corps.
+                        let Some(&(pos, height)) = mob_leash_holders.get(uid) else {
+                            continue;
+                        };
+                        let Some(holder_mob) = self.mobs.iter().find(|m| m.uid == *uid) else {
+                            continue;
+                        };
+                        let (s, c) = holder_mob
+                            .render_data_at(partial)
+                            .yaw
+                            .to_radians()
+                            .sin_cos();
+                        (
+                            [
+                                pos[0] + 0.2 * s,
+                                pos[1] + (height - 1.0).max(0.0),
+                                pos[2] + 0.2 * c,
                             ],
                             false,
                         )

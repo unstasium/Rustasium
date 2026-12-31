@@ -683,8 +683,11 @@ impl App {
         // puis `restrictTo(blockpos1, 16)`.
         trader.ai.wander_target = Some([pos.0, pos.1, pos.2]);
         trader.restrict_to([pos.0, pos.1, pos.2], wt::TRADER_RESTRICT_RADIUS);
+        let trader_uid = trader.uid;
+        let trader_uuid = trader.java_uuid;
         self.mobs.push(trader);
-        // `tryToSpawnLlamaFor(level, trader, 4)` × 2 : `TraderLlama.spawn`.
+        // `tryToSpawnLlamaFor(level, trader, 4)` × 2 : `TraderLlama.spawn`
+        // puis `traderllama.setLeashedTo(trader, true)`.
         for _ in 0..wt::TRADER_LLAMA_COUNT {
             let llama_pos = {
                 let Ok(world) = self.world.lock() else {
@@ -698,7 +701,12 @@ impl App {
                 )
             };
             if let Some(lp) = llama_pos {
-                let llama = Mob::new(MobKind::TraderLlama, wt::spawn_feet(lp), &mut self.rng);
+                let mut llama =
+                    Mob::new(MobKind::TraderLlama, wt::spawn_feet(lp), &mut self.rng);
+                llama.set_leashed_to(LeashHolder::Mob {
+                    uid: trader_uid,
+                    uuid: trader_uuid,
+                });
                 self.mobs.push(llama);
             }
         }
@@ -1252,7 +1260,10 @@ impl App {
                 // est `Level.random` (`World::random_tick_rng`).
                 // `TraderLlama.aiStep` → `maybeDespawn` (TraderLlama.java:61-79).
                 if mob.kind == MobKind::TraderLlama {
-                    mob.tick_trader_llama_despawn(ridden_here);
+                    mob.tick_trader_llama_despawn_with_view(
+                        ridden_here,
+                        Some(&entity_view),
+                    );
                 }
                 let egg_requests = mob.take_turtle_egg_break_requests();
                 if !egg_requests.is_empty() {
@@ -5468,6 +5479,24 @@ impl App {
         }
     }
 
+    /// `TraderLlama.isLeashedToWanderingTrader()` : lama marchand dont la
+    /// laisse est tenue par un `WanderingTrader` vivant (support
+    /// `LeashHolder::Mob` résolu dans `self.mobs`).
+    fn is_trader_llama_leashed_to_wandering_trader(&self, index: usize) -> bool {
+        let Some(mob) = self.mobs.get(index) else {
+            return false;
+        };
+        if mob.kind != MobKind::TraderLlama {
+            return false;
+        }
+        let Some(LeashHolder::Mob { uid, .. }) = mob.leash else {
+            return false;
+        };
+        self.mobs
+            .iter()
+            .any(|m| m.uid == uid && m.kind == MobKind::WanderingTrader && m.is_alive())
+    }
+
     pub fn try_interact_nearest_mob(&mut self) -> bool {
         if !self.game_mode.can_interact() {
             return false;
@@ -5544,6 +5573,14 @@ impl App {
             // vide) : monter un équidé sauvage pour le dompter par ruades
             // (`RunAroundLikeCrazyGoal`, Tick dans `tick_vehicles`).
             if original.is_empty() && !sneaking {
+                // `TraderLlama.doPlayerRide` (TraderLlama.java:57-63) : si la
+                // laisse est tenue par le `WanderingTrader`, `super.doPlayerRide`
+                // n'est pas appelé → la monte consomme l'interaction sans
+                // placer le joueur sur le lama.
+                if self.is_trader_llama_leashed_to_wandering_trader(i) {
+                    self.emit_mob_interact_event(i, sneaking);
+                    return true;
+                }
                 let mob = &self.mobs[i];
                 let mountable = matches!(
                     mob.kind,
@@ -6512,6 +6549,7 @@ impl App {
                 }
             }
         }
+        self.resolve_mob_leash_holders();
         eprintln!(
             "[JAVA] entités instanciées : {} mobs, {} items",
             self.mobs.len() - mobs_before,
@@ -6529,6 +6567,54 @@ impl App {
             .iter()
             .any(|s| s.dir.as_str() == dir && s.is_java())
             || crate::saves::is_java_world(dir)
+    }
+
+    /// Résout les laisses de mobs vers des entités mobiles :
+    ///   · un `Leash.UUID` Java importé est d'abord lu comme
+    ///     `LeashHolder::Player { uuid }` (le tag NBT ne distingue pas le type
+    ///     du support) ; si l'UUID correspond au `java_uuid` d'un mob chargé
+    ///     (et pas à l'UUID du joueur importé), il devient
+    ///     `LeashHolder::Mob { uid, uuid }` (ex. lama marchand → marchand
+    ///     errant) ;
+    ///   · l'UUID Java d'un support `Mob` est mis à jour depuis le mob porteur
+    ///     quand il vient d'être attribué (`assign_java_uuids_to_new_mobs`),
+    ///     pour que l'export `Leash.UUID` soit exact.
+    pub(crate) fn resolve_mob_leash_holders(&mut self) {
+        use std::collections::HashMap;
+        let player_uuid = self.java_player_source.as_ref().and_then(|p| p.uuid);
+        let mut by_uuid: HashMap<[i32; 4], u64> = HashMap::new();
+        let mut by_uid: HashMap<u64, [i32; 4]> = HashMap::new();
+        for mob in &self.mobs {
+            if let Some(uuid) = mob.java_uuid {
+                by_uuid.entry(uuid).or_insert(mob.uid);
+                by_uid.insert(mob.uid, uuid);
+            }
+        }
+        for mob in &mut self.mobs {
+            if let Some(holder) = mob.leash {
+                match holder {
+                    LeashHolder::Player { uuid: Some(uuid) }
+                        if Some(uuid) != player_uuid =>
+                    {
+                        if let Some(&uid) = by_uuid.get(&uuid) {
+                            mob.leash = Some(LeashHolder::Mob {
+                                uid,
+                                uuid: Some(uuid),
+                            });
+                        }
+                    }
+                    LeashHolder::Mob { uid, uuid: None } => {
+                        if let Some(&uuid) = by_uid.get(&uid) {
+                            mob.leash = Some(LeashHolder::Mob {
+                                uid,
+                                uuid: Some(uuid),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Attribue un UUID Java + un template NBT aux mobs **natifs** apparus
@@ -6558,6 +6644,7 @@ impl App {
         for (uuid, nbt) in created {
             self.java_entity_raw.insert(uuid, nbt);
         }
+        self.resolve_mob_leash_holders();
     }
 }
 
@@ -9707,9 +9794,13 @@ impl App {
         }
 
         if self.mobs[i].horse_saddled || self.mobs[i].kind == MobKind::Camel {
-            // (`Player.isSecondaryUseActive` : accroupi traité plus haut.)
-            if let Some(p) = &mut self.player {
-                p.riding = Some(VehicleRef::Horse(i));
+            // (`Player.isSecondaryUseActive` : accroupi traité plus haut ;
+            // `TraderLlama.doPlayerRide` refuse la monte si la laisse est
+            // tenue par le marchand errant.)
+            if !self.is_trader_llama_leashed_to_wandering_trader(i) {
+                if let Some(p) = &mut self.player {
+                    p.riding = Some(VehicleRef::Horse(i));
+                }
             }
             return true;
         }
@@ -11928,6 +12019,209 @@ mod tests {
             "DespawnDelay persisté"
         );
         assert_eq!(restored.kind, crate::entity::registry::MobKind::WanderingTrader);
+        // `tryToSpawnLlamaFor` : chaque lama marchand est en laisse vers le
+        // marchand errant (`setLeashedTo(trader, true)`).
+        let trader_uid = trader.uid;
+        let trader_uuid = trader.java_uuid;
+        for llama in app.mobs.iter().filter(|m| m.kind == MobKind::TraderLlama) {
+            assert_eq!(
+                llama.leash,
+                Some(LeashHolder::Mob {
+                    uid: trader_uid,
+                    uuid: trader_uuid,
+                }),
+                "lama marchand attaché au marchand"
+            );
+        }
+    }
+
+    /// `TraderLlamaDefendWanderingTraderGoal` + `maybeDespawn` avec support
+    /// mobile : le lama en laisse vers le marchand errant (a) cible le dernier
+    /// mob qui a blessé le marchand (`getLastHurtByMob`, horodatage suivi) et
+    /// (b) recopie `trader.DespawnDelay - 1` chaque tick.
+    #[test]
+    fn lama_marchand_defend_le_marchand_et_synchronise_son_despawn() {
+        use crate::entity::ai::EntityId;
+        let mut app = flat_app();
+        app.game_rules.set("doMobSpawning", 0);
+        app.mob_spawning_purged = true;
+        app.mobs.clear();
+        let base = app.player.expect("joueur").position;
+        let mut rng = 0x0BAD_F00Du32;
+        let mut trader = Mob::new(
+            MobKind::WanderingTrader,
+            Vector3::new(base.x + 1.0, base.y, base.z),
+            &mut rng,
+        );
+        let mut llama = Mob::new(
+            MobKind::TraderLlama,
+            Vector3::new(base.x + 2.0, base.y, base.z),
+            &mut rng,
+        );
+        let zombie = Mob::new(
+            MobKind::Zombie,
+            Vector3::new(base.x - 2.0, base.y, base.z),
+            &mut rng,
+        );
+        let zombie_id = EntityId::mob(zombie.uid);
+        trader.ai.last_hurt_by_mob = Some(zombie_id);
+        trader.ai.last_hurt_by_mob_timestamp = 7;
+        trader.despawn_delay = 1234;
+        llama.despawn_delay = 47_999;
+        llama.set_leashed_to(LeashHolder::Mob {
+            uid: trader.uid,
+            uuid: Some([4, 3, 2, 1]),
+        });
+        app.mobs = vec![trader, llama, zombie];
+        app.update_mobs();
+        let llama = app
+            .mobs
+            .iter()
+            .find(|m| m.kind == MobKind::TraderLlama)
+            .expect("lama marchand");
+        assert_eq!(
+            llama.ai.target,
+            Some(zombie_id),
+            "le lama cible l'agresseur du marchand errant"
+        );
+        assert_eq!(
+            llama.despawn_delay, 1233,
+            "DespawnDelay = trader.DespawnDelay - 1"
+        );
+        // Le même horodatage ne redéclenche pas le but ; un nouvel
+        // agresseur (horodatage suivant) est bien pris pour cible.
+        let Some(goal) = llama
+            .ai
+            .target_selector
+            .get_available_goals()
+            .iter()
+            .find_map(|g| match &g.get_goal().kind {
+                crate::entity::ai::targeting::TargetGoalKind::DefendWanderingTrader => {
+                    Some(g.get_goal())
+                }
+                _ => None,
+            })
+        else {
+            panic!("but TraderLlamaDefendWanderingTrader enregistré");
+        };
+        assert_eq!(
+            goal.state.timestamp, 7,
+            "timestamp du dernier blessé du marchand"
+        );
+    }
+
+    /// Import Java : un `Leash.UUID` de lama marchand vers le marchand errant
+    /// (même UUID Java) est résolu en `LeashHolder::Mob` (uid du mob importé),
+    /// et l'export réécrit `Leash.UUID` depuis ce support.
+    #[test]
+    fn import_java_laisse_lama_vers_marchand_errant() {
+        use mc_anvil::nbt::Tag;
+        let mut app = flat_app();
+        app.mobs.clear();
+        let trader_uuid = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+        let trader_raw = Tag::Compound(vec![]);
+        let leash_uuid = Tag::Compound(vec![(
+            "UUID".to_string(),
+            Tag::IntArray(trader_uuid.to_vec()),
+        )]);
+        let llama_raw = Tag::Compound(vec![("Leash".to_string(), leash_uuid)]);
+        let entities = vec![
+            crate::world::java::JavaEntity {
+                id: "minecraft:wandering_trader".into(),
+                pos: cgmath::Point3::new(9.5, 70.0, 8.5),
+                health: Some(20.0),
+                item: None,
+                item_meta: None,
+                uuid: Some(trader_uuid),
+                raw: trader_raw,
+            },
+            crate::world::java::JavaEntity {
+                id: "minecraft:trader_llama".into(),
+                pos: cgmath::Point3::new(10.5, 70.0, 8.5),
+                health: Some(15.0),
+                item: None,
+                item_meta: None,
+                uuid: Some([9, 9, 9, 9]),
+                raw: llama_raw,
+            },
+        ];
+        app.spawn_java_entities(&entities);
+        let trader_uid = app
+            .mobs
+            .iter()
+            .find(|m| m.kind == MobKind::WanderingTrader)
+            .expect("marchand importé")
+            .uid;
+        let llama = app
+            .mobs
+            .iter()
+            .find(|m| m.kind == MobKind::TraderLlama)
+            .expect("lama importé");
+        assert_eq!(
+            llama.leash,
+            Some(LeashHolder::Mob {
+                uid: trader_uid,
+                uuid: Some(trader_uuid),
+            }),
+            "Leash.UUID résolu vers le mob marchand"
+        );
+        let mut nbt = Tag::Compound(vec![]);
+        llama.write_leash_nbt(&mut nbt);
+        // Le NBT Java ne porte que `Leash.UUID` (UUID du marchand errant) ;
+        // `read_nbt` le relit génériquement comme UUID de support.
+        assert_eq!(
+            crate::entity::leash::read_nbt(nbt.get("Leash").expect("Leash exporté")),
+            Some(LeashHolder::Player {
+                uuid: Some(trader_uuid)
+            }),
+            "Leash.UUID Java réécrit avec l'UUID du support"
+        );
+    }
+
+    /// `TraderLlama.doPlayerRide` : un lama marchand encore en laisse vers le
+    /// marchand errant ne se monte pas (l'interaction est consommée sans
+    /// placer le joueur sur le lama).
+    #[test]
+    fn lama_marchand_en_laisse_ne_se_monte_pas() {
+        let mut app = flat_app();
+        app.game_rules.set("doMobSpawning", 0);
+        app.mob_spawning_purged = true;
+        app.mobs.clear();
+        let base = app.player.expect("joueur").position;
+        let mut rng = 0x5151u32;
+        let mut trader = Mob::new(
+            MobKind::WanderingTrader,
+            Vector3::new(base.x + 3.0, base.y, base.z),
+            &mut rng,
+        );
+        trader.persistence_required = true;
+        let trader_uid = trader.uid;
+        let mut llama = Mob::new(
+            MobKind::TraderLlama,
+            Vector3::new(base.x + 1.0, base.y, base.z),
+            &mut rng,
+        );
+        llama.set_leashed_to(LeashHolder::Mob {
+            uid: trader_uid,
+            uuid: None,
+        });
+        app.mobs = vec![trader, llama];
+        assert!(
+            app.try_interact_nearest_mob(),
+            "l'interaction de monte est consommée"
+        );
+        assert!(
+            app.player.expect("joueur").riding.is_none(),
+            "TraderLlama.doPlayerRide ne monte pas si la laisse est au marchand"
+        );
+        // Une fois la laisse lâchée, la monte redevient possible.
+        app.mobs[1].drop_leash(false);
+        assert!(app.try_interact_nearest_mob());
+        assert_eq!(
+            app.player.expect("joueur").riding,
+            Some(VehicleRef::Horse(1)),
+            "lama libre monté"
+        );
     }
 
     /// `PatrolSpawner` câblé dans `tick_custom_spawners` : en jour ≥ 5 et

@@ -917,6 +917,11 @@ pub enum TargetGoalKind {
     /// elle passe `TargetingConditions.forNonCombat().ignoreLineOfSight()
     /// .ignoreInvisibilityTesting()`. Priorité 2 du `targetSelector` de Vex.
     VexCopyOwnerTarget,
+    /// `TraderLlama.TraderLlamaDefendWanderingTraderGoal` (TraderLlama.java:
+    /// 112-145) : un lama marchand en laisse vers un `WanderingTrader` prend
+    /// pour cible le dernier mob qui a blessé le marchand (`getLastHurtByMob`),
+    /// si son horodatage a changé et que `TargetingConditions.DEFAULT` passe.
+    DefendWanderingTrader,
 }
 
 /// État mutable d'un but de ciblage (champs Vanilla du but : `target`,
@@ -1049,6 +1054,9 @@ mod tests {
             invisible: false,
             player_created: false,
             target: None,
+            last_hurt_by_mob: None,
+            last_hurt_by_mob_timestamp: 0,
+            despawn_delay: 0,
             player_reputation: None,
             wants_golem: false,
             leashed: false,

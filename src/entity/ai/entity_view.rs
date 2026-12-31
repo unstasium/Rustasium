@@ -68,6 +68,12 @@ pub fn next_mob_uid() -> u64 {
     NEXT_MOB_UID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Réserve un uid déjà attribué (restauration d'une sauvegarde) : le
+/// compteur global ne réattribuera jamais cet uid ni un uid inférieur.
+pub fn reserve_mob_uid(uid: u64) {
+    NEXT_MOB_UID.fetch_max(uid.saturating_add(1), Ordering::Relaxed);
+}
+
 /// Snapshot d'une entité vivante (joueur ou mob) pour un tick.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntitySnapshot {
@@ -105,6 +111,14 @@ pub struct EntitySnapshot {
     pub player_created: bool,
     /// `Mob.getTarget()` au moment de la capture (vérification des alertes).
     pub target: Option<EntityId>,
+    /// `LivingEntity.getLastHurtByMob()` (`Mob.ai.last_hurt_by_mob`) : lu par
+    /// `TraderLlamaDefendWanderingTraderGoal` sur le marchand errant.
+    pub last_hurt_by_mob: Option<EntityId>,
+    /// `LivingEntity.getLastHurtByMobTimestamp()`.
+    pub last_hurt_by_mob_timestamp: i32,
+    /// `WanderingTrader.despawnDelay` (0 pour les autres espèces) :
+    /// `TraderLlama.maybeDespawn` recopie `trader.despawnDelay - 1`.
+    pub despawn_delay: i32,
     /// `Villager.getPlayerReputation` (uniquement pour un villageois).
     pub player_reputation: Option<i32>,
     /// `Villager.wantsToSpawnGolem(gameTime)` (uniquement pour un
@@ -208,6 +222,9 @@ pub fn snapshot_mob(mob: &crate::entity::mob::Mob, index: Option<usize>, world: 
         invisible: crate::entity::effect::is_invisible(&mob.effects),
         player_created: mob.is_player_created(),
         target: mob.ai.target,
+        last_hurt_by_mob: mob.ai.last_hurt_by_mob,
+        last_hurt_by_mob_timestamp: mob.ai.last_hurt_by_mob_timestamp,
+        despawn_delay: mob.despawn_delay,
         player_reputation: mob
             .villager
             .as_ref()
@@ -248,6 +265,9 @@ pub fn snapshot_player(player: &PlayerPhysics) -> EntitySnapshot {
         invisible: false,
         player_created: false,
         target: None,
+        last_hurt_by_mob: None,
+        last_hurt_by_mob_timestamp: 0,
+        despawn_delay: 0,
         player_reputation: None,
         wants_golem: false,
         leashed: false,
@@ -754,6 +774,9 @@ mod tests {
             invisible: false,
             player_created: false,
             target: None,
+            last_hurt_by_mob: None,
+            last_hurt_by_mob_timestamp: 0,
+            despawn_delay: 0,
             player_reputation: None,
             wants_golem: false,
             leashed: false,

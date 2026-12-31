@@ -94,8 +94,11 @@
 // coup de mêlée du joueur) et `OwnerHurtByTargetGoal` lit `owner_last_hurt_by`
 // (alimentée par `app/mobs.rs` après un coup au joueur) ;
 // `AiState::target_rng` est un flux PRNG dédié au `targetSelector` (écart
-// documenté dans `targeting.rs`) ; **lama** : `TraderLlamaDefendWanderingTraderGoal`
-// reste non porté, la caravane est portée par `Goal::LlamaFollowCaravan`
+// documenté dans `targeting.rs`) ; **lama** :
+// `TraderLlamaDefendWanderingTraderGoal` est porté par le `targetSelector`
+// (`T_TRADER_LLAMA`, laisse `LeashHolder::Mob` vers le `WanderingTrader`,
+// cible = `getLastHurtByMob` du marchand), la caravane est portée par
+// `Goal::LlamaFollowCaravan`
 // (`AiState::caravan_head`/`caravan_speed`/`caravan_dist_check`),
 // `LlamaAttackWolfGoal` utilise le `targetSelector` et
 // `llama_spit_from_mob_at` (le projectile de mob peut toucher les loups grâce
@@ -7733,6 +7736,42 @@ impl Mob {
                 goal.state.target = Some(target_id);
                 true
             }
+            TargetGoalKind::DefendWanderingTrader => {
+                // `TraderLlama.TraderLlamaDefendWanderingTraderGoal.canUse`
+                // (TraderLlama.java:119-130) : lama en laisse vers un
+                // `WanderingTrader`, horodatage du dernier blessé du marchand
+                // différent du dernier vu, cible attaquable par
+                // `TargetingConditions.DEFAULT` (`forCombat()`).
+                if self.kind != MobKind::TraderLlama {
+                    return false;
+                }
+                let Some(super::leash::LeashHolder::Mob { uid, .. }) = self.leash else {
+                    return false;
+                };
+                let Some(trader) = view.find(EntityId::mob(uid)) else {
+                    return false;
+                };
+                if trader.kind != Some(MobKind::WanderingTrader) || !trader.alive {
+                    return false;
+                }
+                let Some(target_id) = trader.last_hurt_by_mob else {
+                    return false;
+                };
+                if trader.last_hurt_by_mob_timestamp == goal.state.timestamp {
+                    return false;
+                }
+                let Some(target) = view.find(target_id).cloned() else {
+                    return false;
+                };
+                let conditions = TargetingConditions::default_combat();
+                if !self.target_conditions_test(
+                    &conditions, &target, world, player, view, difficulty,
+                ) {
+                    return false;
+                }
+                goal.state.target = Some(target_id);
+                true
+            }
             TargetGoalKind::OwnerHurtBy | TargetGoalKind::OwnerHurtTarget => {
                 // `TamableAnimal.isTame() && !isOrderedToSit()`
                 if !(self.tame && !self.sitting) {
@@ -7941,6 +7980,12 @@ impl Mob {
                     goal, true, follow, world, player, view, difficulty,
                 )
             }
+            TargetGoalKind::DefendWanderingTrader => {
+                let follow = self.follow_range() as f64;
+                self.target_goal_base_continue(
+                    goal, false, follow, world, player, view, difficulty,
+                )
+            }
             TargetGoalKind::OwnerHurtBy | TargetGoalKind::OwnerHurtTarget => {
                 let follow = self.follow_range() as f64;
                 self.target_goal_base_continue(
@@ -8020,6 +8065,27 @@ impl Mob {
                 } else if spec.alert_others {
                     self.hurt_by_alert_others(&spec, victim, view, world);
                 }
+            }
+            TargetGoalKind::DefendWanderingTrader => {
+                // `TraderLlamaDefendWanderingTraderGoal.start` (l.132-142) :
+                // `setTarget(trader.getLastHurtByMob())`, puis
+                // `timestamp = trader.getLastHurtByMobTimestamp()`.
+                let mut target = goal.state.target;
+                let mut timestamp = goal.state.timestamp;
+                if let Some(super::leash::LeashHolder::Mob { uid, .. }) = self.leash {
+                    if let Some(trader) = view.find(EntityId::mob(uid)) {
+                        if trader.kind == Some(MobKind::WanderingTrader) {
+                            if trader.last_hurt_by_mob.is_some() {
+                                target = trader.last_hurt_by_mob;
+                            }
+                            timestamp = trader.last_hurt_by_mob_timestamp;
+                        }
+                    }
+                }
+                self.ai.target = target;
+                goal.state.target = target;
+                goal.state.timestamp = timestamp;
+                self.target_goal_base_start(goal);
             }
             TargetGoalKind::OwnerHurtBy | TargetGoalKind::OwnerHurtTarget => {
                 let memory = if matches!(goal.kind, TargetGoalKind::OwnerHurtBy) {
@@ -9907,15 +9973,36 @@ impl Mob {
         std::mem::take(&mut self.pending_lead_drop)
     }
 
-    /// Tick serveur de la laisse (`PathfinderMob.tickLeash`) : rupture à
-    /// `distance > 10`, tirage à `distance > 6`, sinon rien. `player` est la
-    /// position des pieds du joueur pour un support [`LeashHolder::Player`].
-    fn tick_leash(&mut self, player_pos: Option<Vector3<f32>>) {
-        let Some(anchor) = self
-            .leash
-            .as_ref()
-            .and_then(|holder| holder.anchor(player_pos))
-        else {
+    /// Tick serveur de la laisse (`PathfinderMob.tickLeash` + `Mob.tickLeash` :
+    /// `!isAlive() || !leashHolder.isAlive()` → `dropLeash(true, true)`) :
+    /// rupture à `distance > 10`, tirage à `distance > 6`, sinon rien.
+    /// `player_pos` est la position des pieds du joueur pour
+    /// [`LeashHolder::Player`] ; un support [`LeashHolder::Mob`] est résolu
+    /// dans la vue d'entités du tick (`view`), absent ou mort → laisse lâchée
+    /// avec l'item (comme Vanilla quand le support n'est plus vivant).
+    fn tick_leash(&mut self, player_pos: Option<Vector3<f32>>, view: Option<&EntityView>) {
+        let Some(holder) = self.leash else {
+            return;
+        };
+        let anchor = match holder {
+            super::leash::LeashHolder::Player { .. } => holder.anchor(player_pos),
+            super::leash::LeashHolder::Knot { .. } => holder.anchor(None),
+            super::leash::LeashHolder::Mob { uid, .. } => {
+                let Some(view) = view else {
+                    return;
+                };
+                let Some(holder_snap) = view.find(EntityId::mob(uid)) else {
+                    self.drop_leash(true);
+                    return;
+                };
+                if !holder_snap.alive {
+                    self.drop_leash(true);
+                    return;
+                }
+                Some(holder_snap.position)
+            }
+        };
+        let Some(anchor) = anchor else {
             return;
         };
         let delta = anchor - self.position;
@@ -12483,7 +12570,10 @@ impl Mob {
 
         let in_water = self.in_water(world);
         // `PathfinderMob.tickLeash` : rupture / tirage avant les buts.
-        self.tick_leash(player.map(|p| Vector3::new(p.position.x, p.position.y, p.position.z)));
+        self.tick_leash(
+            player.map(|p| Vector3::new(p.position.x, p.position.y, p.position.z)),
+            view,
+        );
         // `Mob.tick` (Mob.java:332-336) : `updateControlFlags` tous les 5
         // ticks (`tickCount % 5 == 0`).
         if self.age_ticks % 5 == 0 {
@@ -12995,31 +13085,52 @@ impl Mob {
         damage
     }
 
-    /// `TraderLlama.maybeDespawn` (TraderLlama.java:67-79) : un lama marchand
-    /// non apprivoisé, sans passager joueur et non attaché à autre chose que
-    /// le marchand errant perd 1 tick de `DespawnDelay` par tick ; à 0 il
-    /// lâche sa laisse (`dropLeash(true, false)`) et est retiré (`discard`).
+    /// `TraderLlama.maybeDespawn` (TraderLlama.java:67-79) :
+    /// `canDespawn()` = non apprivoisé, sans passager joueur, et non attaché à
+    /// autre chose que le marchand errant ; `despawnDelay = isLeashedToWanderingTrader()
+    /// ? trader.getDespawnDelay() - 1 : despawnDelay - 1` ; à ≤ 0,
+    /// `dropLeash(true, false)` puis `discard`.
     ///
-    /// Écart documenté : la laisse vers le `WanderingTrader` n'étant pas
-    /// représentée par [`super::leash::LeashHolder`], le compte à rebours du
-    /// lama avance indépendamment (même échéance 47 999 ticks que le marchand
-    /// 48 000) au lieu de recopier `trader.despawnDelay - 1` chaque tick ; une
-    /// pause de commerce du marchand ne suspend donc pas le lama.
-    pub fn tick_trader_llama_despawn(&mut self, ridden_by_player: bool) {
-        if self.kind != MobKind::TraderLlama
-            || self.horse_tamed
-            || ridden_by_player
-            || self.leash.is_some()
-        {
+    /// Variante avec la vue d'entités du tick (`view`) pour résoudre le
+    /// marchand errant porteur de la laisse ([`LeashHolder::Mob`]) et lire
+    /// son `DespawnDelay` (une pause de commerce du marchand suspend donc le
+    /// lama, comme Vanilla).
+    pub fn tick_trader_llama_despawn_with_view(
+        &mut self,
+        ridden_by_player: bool,
+        view: Option<&EntityView>,
+    ) {
+        if self.kind != MobKind::TraderLlama || self.horse_tamed || ridden_by_player {
             return;
         }
-        if self.despawn_delay > 0 {
-            self.despawn_delay -= 1;
-            if self.despawn_delay == 0 {
-                self.drop_leash(true);
-                self.discarded = true;
+        let trader_despawn_delay = match self.leash {
+            None => None,
+            Some(super::leash::LeashHolder::Mob { uid, .. }) => {
+                let Some(view) = view else { return };
+                match view.find(EntityId::mob(uid)) {
+                    Some(holder) if holder.kind == Some(MobKind::WanderingTrader) => {
+                        Some(holder.despawn_delay)
+                    }
+                    // `isLeashedToSomethingOtherThanTheWanderingTrader()`.
+                    _ => return,
+                }
             }
+            Some(_) => return,
+        };
+        if let Some(trader_delay) = trader_despawn_delay {
+            self.despawn_delay = trader_delay.saturating_sub(1);
+        } else if self.despawn_delay > 0 {
+            self.despawn_delay -= 1;
         }
+        if self.despawn_delay <= 0 {
+            self.drop_leash(false);
+            self.discarded = true;
+        }
+    }
+
+    /// Variante historique sans vue d'entités (tests/mobs isolés).
+    pub fn tick_trader_llama_despawn(&mut self, ridden_by_player: bool) {
+        self.tick_trader_llama_despawn_with_view(ridden_by_player, None);
     }
 
     /// `Panda.tick` (Panda.java:322-379) : inquiétude/orage, compteurs

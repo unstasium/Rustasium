@@ -2499,6 +2499,14 @@ fn resolve_relation(
                     .player
                     .as_ref()
                     .map(|_| SourceEntity::Player(app.player_name.clone())),
+                crate::entity::leash::LeashHolder::Mob { uid, .. } => app
+                    .mobs
+                    .iter()
+                    .position(|m| m.uid == *uid)
+                    .map(|index| SourceEntity::Mob {
+                        index,
+                        kind: app.mobs[index].kind,
+                    }),
                 crate::entity::leash::LeashHolder::Knot { .. } => None,
             }),
             Relation::Passengers => {
@@ -2721,6 +2729,13 @@ fn vehicle_leasher(
         crate::entity::leash::LeashHolder::Player { .. } => {
             app.player.as_ref()?;
             Some(SourceEntity::Player(app.player_name.clone()))
+        }
+        crate::entity::leash::LeashHolder::Mob { uid, .. } => {
+            let index = app.mobs.iter().position(|m| m.uid == *uid)?;
+            Some(SourceEntity::Mob {
+                index,
+                kind: app.mobs[index].kind,
+            })
         }
         crate::entity::leash::LeashHolder::Knot { .. } => None,
     }
