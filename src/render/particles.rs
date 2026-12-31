@@ -226,6 +226,7 @@ fn particle_has_physics(kind: ParticleKind) -> bool {
             | SculkCharge { .. }
             | SculkChargePop
             | EntityEffect // SpellParticle
+            | AmbientEntityEffect
             | CurrentDown // WaterCurrentDownParticle
             | SporeBlossomAir // SuspendedParticle
             | Glow
@@ -251,6 +252,7 @@ fn particle_speeds_up_when_y_blocked(kind: ParticleKind) -> bool {
             | Dust { .. }
             | DustColorTransition { .. }
             | EntityEffect
+            | AmbientEntityEffect
             | Glow
             | WaxOn
             | WaxOff
@@ -507,6 +509,10 @@ pub enum ParticleKind {
     /// Effet d'entité : `ParticleTypes.ENTITY_EFFECT` (`SpellParticle.MobProvider`,
     /// `EntityEffect`/nuage de potion) — teinté par la couleur passée au spawn.
     EntityEffect,
+    /// `AMBIENT_ENTITY_EFFECT` (`SpellParticle.AmbientMobProvider`) : même
+    /// géométrie que `EntityEffect`, alpha initial `0.15` (les particules
+    /// ambiantes de potion/beacon remontent ensuite vers 1 par `tick`).
+    AmbientEntityEffect,
     /// Indicateur de dégâts : `CritParticle.DamageIndicatorProvider`
     /// (`textures/particle/damage`).
     DamageIndicator,
@@ -1222,6 +1228,17 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             lifetime: (8, 40),
             size: (0.15, 0.3),
             color: [0.5, 0.2, 0.9, 1.0],
+            gravity: -0.1,
+            friction: 0.96,
+            curve: SizeCurve::Grow32,
+        },
+        // `SpellParticle.AmbientMobProvider` : `setAlpha(0.15)` puis
+        // `setColor(r, g, b)` ; même constructeur/friction/gravité que
+        // `EntityEffect` (l'alpha est remonté à 1 par `Math.lerp(0.05)`).
+        AmbientEntityEffect => KindSpec {
+            lifetime: (8, 40),
+            size: (0.15, 0.3),
+            color: [0.5, 0.2, 0.9, 0.15],
             gravity: -0.1,
             friction: 0.96,
             curve: SizeCurve::Grow32,
@@ -2365,6 +2382,98 @@ impl ParticleSystem {
             on_ground: false,
             stopped_by_collision: false,
         });
+    }
+
+    /// `LivingEntity.tickEffects` côté client : particule d'effet de statut
+    /// (`ENTITY_EFFECT` / `AMBIENT_ENTITY_EFFECT`) au-dessus d'une entité.
+    ///
+    /// Reproduit exactement le tirage de `LivingEntity.tickEffects` :
+    ///   · `flag = isInvisible ? random.nextInt(15) == 0 : random.nextBoolean()` ;
+    ///   · si tous les effets visibles sont ambiants (`ambient`), `flag &=
+    ///     random.nextInt(5) == 0` (le tirage est consommé même si `flag` est
+    ///     déjà faux, comme le `&=` Java) ;
+    ///   · position `(x + (2d−1)·0.5·largeur, y + d·hauteur, z + (2d−1)·0.5·largeur)`
+    ///     (`getRandomX(0.5)`, `getRandomY()`, `getRandomZ(0.5)`).
+    ///
+    /// Le constructeur `SpellParticle` utilise la couleur passée comme
+    /// composantes de vitesse : `xd = 0.5 − rand`, `zd = 0.5 − rand`,
+    /// `yd = g × 0.2`, puis `xd/zd ×= 0.1` si `r == 0 && b == 0` ; gravité
+    /// `-0.1`, friction `0.96`, `quadSize ×= 0.75`, durée
+    /// `8 / (rand·0.8 + 0.2)`, sans collision. `AmbientMobProvider` pose alpha
+    /// `0.15` ; `MobProvider` garde alpha 1.
+    ///
+    /// Tous les tirages utilisent `ambient_rng` (flux visuel), sans toucher au
+    /// RNG de jeu. Renvoie vrai si une particule a été émise.
+    pub fn spawn_living_entity_effect_particle(
+        &mut self,
+        position: Vector3<f32>,
+        width: f32,
+        height: f32,
+        rgb: u32,
+        ambient: bool,
+        invisible: bool,
+    ) -> bool {
+        let next_f = |rng: &mut u32| (next_u32_state(rng) >> 8) as f32 / 16_777_216.0;
+        let roll = if invisible {
+            next_u32_state(&mut self.ambient_rng) % 15 == 0
+        } else {
+            (next_u32_state(&mut self.ambient_rng) >> 31) != 0
+        };
+        let mut flag = roll;
+        if ambient {
+            flag &= next_u32_state(&mut self.ambient_rng) % 5 == 0;
+        }
+        if !flag || self.particles.len() >= MAX_PARTICLES {
+            return false;
+        }
+        let dx = 2.0 * next_f(&mut self.ambient_rng) - 1.0;
+        let dy = next_f(&mut self.ambient_rng);
+        let dz = 2.0 * next_f(&mut self.ambient_rng) - 1.0;
+        let pos = Vector3::new(
+            position.x + width * dx * 0.5,
+            position.y + height * dy,
+            position.z + width * dz * 0.5,
+        );
+        let r = ((rgb >> 16) & 255) as f32 / 255.0;
+        let g = ((rgb >> 8) & 255) as f32 / 255.0;
+        let b = (rgb & 255) as f32 / 255.0;
+        let mut vx = 0.5 - next_f(&mut self.ambient_rng);
+        let mut vz = 0.5 - next_f(&mut self.ambient_rng);
+        let mut vy = g;
+        vy *= 0.2;
+        if r == 0.0 && b == 0.0 {
+            vx *= 0.1;
+            vz *= 0.1;
+        }
+        let lifetime =
+            (8.0 / (next_f(&mut self.ambient_rng) * 0.8 + 0.2)).max(1.0) as i32;
+        let quad_size = 0.1 * (next_f(&mut self.ambient_rng) * 0.5 + 0.5) * 2.0;
+        let size = quad_size * 0.75 * 2.0;
+        let kind = if ambient {
+            ParticleKind::AmbientEntityEffect
+        } else {
+            ParticleKind::EntityEffect
+        };
+        self.particles.push(Particle {
+            kind,
+            position: pos,
+            start: pos,
+            velocity: Vector3::new(vx, vy, vz),
+            age: 0,
+            max_age: lifetime,
+            size,
+            color: [r, g, b, if ambient { 0.15 } else { 1.0 }],
+            gravity: -0.1,
+            friction: 0.96,
+            sprite: 0,
+            roll: 0.0,
+            spin: 0.0,
+            spin_accel: 0.0,
+            particle_random: 0.0,
+            on_ground: false,
+            stopped_by_collision: false,
+        });
+        true
     }
 
     /// `PowderSnowBlock.entityInside` côté client (1.20.1) : une entité qui
@@ -3849,6 +3958,15 @@ impl ParticleSystem {
                         }
                     }
                 }
+                // `SpellParticle.tick` : `setAlpha(Mth.lerp(0.05F, alpha, 1.0F))`
+                // (hors joueur en visée à moins de 3 blocs, non modélisé côté
+                // serveur/rendu hors portée : documenté dans l'en-tête).
+                if matches!(
+                    p.kind,
+                    ParticleKind::EntityEffect | ParticleKind::AmbientEntityEffect
+                ) {
+                    p.color[3] += (1.0 - p.color[3]) * 0.05;
+                }
                 // `SimpleAnimatedParticle.tick` : alpha et `FadeColors` après
                 // la moitié de la vie.
                 if let ParticleKind::Firework { fade, .. } = p.kind {
@@ -4555,16 +4673,17 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         ],
         // `dragon_breath.json` : generic_5..generic_7.
         DragonBreath => &["generic_5", "generic_6", "generic_7"],
-        // `entity_effect.json` : generic_0..generic_7 (SpellParticle).
-        EntityEffect => &[
-            "generic_0",
-            "generic_1",
-            "generic_2",
-            "generic_3",
-            "generic_4",
-            "generic_5",
-            "generic_6",
-            "generic_7",
+        // `entity_effect.json` / `ambient_entity_effect.json` :
+        // `effect_7` → `effect_0` (SpellParticle, 8 frames par âge).
+        EntityEffect | AmbientEntityEffect => &[
+            "effect_7",
+            "effect_6",
+            "effect_5",
+            "effect_4",
+            "effect_3",
+            "effect_2",
+            "effect_1",
+            "effect_0",
         ],
         DamageIndicator => &["damage"],
         // `ParticleTypes.EXPLOSION` (`HugeExplosionParticle`) : même atlas que
@@ -7924,4 +8043,115 @@ mod tests {
         }
     }
 
+    /// `SpellParticle` : sprites `effect_7..0` (et non `generic_*`), alpha
+    /// ambiant `0.15` remonté par `tick` (`lerp 0.05`), constructeur exact
+    /// (vitesses issues de la couleur, `yd × 0.2`, gravité -0.1, friction
+    /// 0.96, durée `8/(r·0.8+0.2)`).
+    #[test]
+    fn particules_effet_d_entite_et_ambiant_fideles() {
+        assert_eq!(
+            kind_texture_frames(ParticleKind::EntityEffect),
+            &[
+                "effect_7", "effect_6", "effect_5", "effect_4", "effect_3",
+                "effect_2", "effect_1", "effect_0",
+            ]
+        );
+        assert_eq!(
+            kind_texture_frames(ParticleKind::AmbientEntityEffect),
+            kind_texture_frames(ParticleKind::EntityEffect)
+        );
+        assert_eq!(kind_spec(ParticleKind::AmbientEntityEffect).color[3], 0.15);
+        assert!(!particle_has_physics(ParticleKind::AmbientEntityEffect));
+        assert!(particle_speeds_up_when_y_blocked(
+            ParticleKind::AmbientEntityEffect
+        ));
+
+        let mut ps = ParticleSystem::new(7);
+        let mut spawned = None;
+        for _ in 0..64 {
+            if ps.spawn_living_entity_effect_particle(
+                cgmath::Vector3::new(10.0, 64.0, -2.0),
+                0.6,
+                1.8,
+                0x11_22_33,
+                false,
+                false,
+            ) {
+                spawned = ps.particles.last().cloned();
+                break;
+            }
+        }
+        let p = spawned.expect("une particule non ambiante finit par être tirée");
+        assert_eq!(p.kind, ParticleKind::EntityEffect);
+        assert!((p.color[0] - 0x11 as f32 / 255.0).abs() < 1e-4);
+        assert!((p.color[1] - 0x22 as f32 / 255.0).abs() < 1e-4);
+        assert!((p.color[2] - 0x33 as f32 / 255.0).abs() < 1e-4);
+        assert_eq!(p.color[3], 1.0);
+        assert!((p.velocity.y - (0x22 as f32 / 255.0) * 0.2).abs() < 1e-5);
+        assert!(p.velocity.x.abs() <= 0.5 && p.velocity.z.abs() <= 0.5);
+        assert!(p.size >= 0.15 - 1e-4 && p.size <= 0.3 + 1e-4, "taille {}", p.size);
+        assert!(p.max_age >= 8 && p.max_age <= 40, "durée {}", p.max_age);
+        assert_eq!(p.gravity, -0.1);
+        assert_eq!(p.friction, 0.96);
+        // Position dans l'AABB de l'entité (largeur 0.6, hauteur 1.8).
+        assert!(p.position.x >= 9.7 - 1e-4 && p.position.x <= 10.3 + 1e-4);
+        assert!(p.position.y >= 64.0 - 1e-4 && p.position.y <= 65.8 + 1e-4);
+        assert!(p.position.z >= -2.3 - 1e-4 && p.position.z <= -1.7 + 1e-4);
+
+        let mut amb = None;
+        for _ in 0..512 {
+            if ps.spawn_living_entity_effect_particle(
+                cgmath::Vector3::new(0.0, 64.0, 0.0),
+                0.6,
+                1.8,
+                0xFF_00_80,
+                true,
+                false,
+            ) {
+                amb = ps.particles.last().cloned();
+                break;
+            }
+        }
+        let a = amb.expect("une particule ambiante finit par être tirée");
+        assert_eq!(a.kind, ParticleKind::AmbientEntityEffect);
+        assert_eq!(a.color[3], 0.15);
+        // `SpellParticle.tick` : `alpha += (1 - alpha) * 0.05`.
+        ps.tick(1);
+        let after = ps
+            .particles
+            .iter()
+            .find(|p| p.kind == ParticleKind::AmbientEntityEffect)
+            .expect("particule ambiante toujours en vie");
+        assert!((after.color[3] - (0.15 + 0.85 * 0.05)).abs() < 1e-5);
+    }
+
+    /// Tirage `LivingEntity.tickEffects` : invisible → `nextInt(15) == 0`,
+    /// ambiant → `nextInt(5) == 0` en plus ; `ambient_rng` est bien consommé.
+    #[test]
+    fn particule_effet_entite_tirage_invisible_et_ambiant() {
+        let mut ps = ParticleSystem::new(99);
+        let before = ps.ambient_rng;
+        let mut emitted = 0usize;
+        for _ in 0..300 {
+            if ps.spawn_living_entity_effect_particle(
+                cgmath::Vector3::new(0.0, 0.0, 0.0),
+                0.6,
+                1.8,
+                0x00_00_00,
+                true,
+                true,
+            ) {
+                emitted += 1;
+                let p = ps.particles.last().unwrap();
+                // Couleur noire : `r == 0 && b == 0` → vitesses ×0.1, yd nul.
+                assert!(p.velocity.x.abs() <= 0.05 + 1e-5);
+                assert!(p.velocity.z.abs() <= 0.05 + 1e-5);
+                assert_eq!(p.velocity.y, 0.0);
+            }
+        }
+        assert!(ps.ambient_rng != before);
+        // Probabilité 1/15 × 1/5 = 1/75 : ~4 émissions sur 300.
+        assert!(emitted > 0, "au moins une émission sur 300 tirages");
+        assert!(emitted < 60, "fréquence d'émission trop élevée : {emitted}");
+    }
 }

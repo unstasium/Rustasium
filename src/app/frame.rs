@@ -1565,6 +1565,32 @@ impl App {
                 );
                 self.player_health.tick_effects(&self.worlds.effects);
                 self.worlds.effects.tick();
+                // `LivingEntity.tickEffects` (côté client) : particule
+                // `ENTITY_EFFECT` / `AMBIENT_ENTITY_EFFECT` autour du joueur,
+                // couleur moyennée des effets visibles et mode ambiant.
+                {
+                    let color = entity::effect::living_entity_effect_color(&self.worlds.effects);
+                    if color != 0 {
+                        if let Some(p) = &self.player {
+                            let ambient = entity::effect::all_effects_ambient(&self.worlds.effects);
+                            let invisible = entity::effect::is_invisible(&self.worlds.effects);
+                            let pos = cgmath::Vector3::new(p.position.x, p.position.y, p.position.z);
+                            let height = p.player_height();
+                            if let Some(renderer) = &mut self.renderer {
+                                renderer
+                                    .particles_mut()
+                                    .spawn_living_entity_effect_particle(
+                                        pos,
+                                        physics::PLAYER_WIDTH,
+                                        height,
+                                        color,
+                                        ambient,
+                                        invisible,
+                                    );
+                            }
+                        }
+                    }
+                }
                 // `LivingEntity.tickEffects` : un effet expiré dans
                 // `MobEffectInstance.tick` déclenche `onEffectRemoved` au même
                 // tick (retrait de l'absorption d'`AbsoptionMobEffect`).

@@ -4629,7 +4629,8 @@ fn condition_count(app: &App, ctx: &Context, kind: &ConditionKind) -> Option<i32
 fn particle_kind(name: &str) -> Option<crate::render::particles::ParticleKind> {
     use crate::render::particles::ParticleKind as K;
     Some(match name.strip_prefix("minecraft:").unwrap_or(name) {
-        "ambient_entity_effect" | "entity_effect" => K::Glow,
+        "ambient_entity_effect" => K::AmbientEntityEffect,
+        "entity_effect" => K::EntityEffect,
         "angry_villager" => K::AngryVillager,
         "ash" | "white_ash" => K::Ash,
         "bubble" => K::Bubble,

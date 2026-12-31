@@ -2586,6 +2586,26 @@ impl App {
             })
             .map(|m| (m.position, m.position.y.floor() as i32))
             .collect();
+        // `LivingEntity.tickEffects` (côté client) : particules d'effet de
+        // statut autour des mobs vivants (couleur/ambiance des effets visibles).
+        let ambient_effect_mobs: Vec<(Vector3<f32>, f32, f32, u32, bool, bool)> = self
+            .mobs
+            .iter()
+            .filter(|m| !m.is_dead())
+            .filter_map(|m| {
+                let color = crate::entity::effect::living_entity_effect_color(&m.effects);
+                (color != 0).then(|| {
+                    (
+                        m.position,
+                        m.width(),
+                        m.height(),
+                        color,
+                        crate::entity::effect::all_effects_ambient(&m.effects),
+                        crate::entity::effect::is_invisible(&m.effects),
+                    )
+                })
+            })
+            .collect();
         if let Some(renderer) = &mut self.renderer {
             // Verrou du monde en `try_lock` (jamais bloquant : si l'appelant
             // tient déjà le monde, la teinte de biome retombe sur le blanc
@@ -2594,6 +2614,11 @@ impl App {
             use crate::entity::mob::MobParticleKind;
             use crate::render::particles::ParticleKind;
             let particles = renderer.particles_mut();
+            for (pos, width, height, color, ambient, invisible) in ambient_effect_mobs {
+                particles.spawn_living_entity_effect_particle(
+                    pos, width, height, color, ambient, invisible,
+                );
+            }
             for (pos, block_y) in powder_snow_mobs {
                 particles.spawn_powder_snow_snowflake(pos.x, block_y, pos.z);
             }

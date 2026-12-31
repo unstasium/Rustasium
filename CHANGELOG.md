@@ -1,5 +1,47 @@
 ## [Unreleased]
 
+### Gameplay/rendu : particules d'effets de statut autour des entités et sprites `effect_*`
+- **`entity/effect.rs`** : `living_entity_effect_color` (port de
+  `PotionUtils.getColor(Collection<MobEffectInstance>)` utilisé par
+  `LivingEntity.updateInvisibilityStatus` : moyenne pondérée par
+  `amplifier + 1` des couleurs des effets **visibles**, `0` si aucun effet
+  visible) et `all_effects_ambient` (`areAllEffectsAmbient` : tous les effets
+  visibles ambiants, effets sans particules ignorés).
+- **`render/particles.rs`** :
+  - nouveau `ParticleKind::AmbientEntityEffect` (`AMBIENT_ENTITY_EFFECT`,
+    `SpellParticle.AmbientMobProvider`) : alpha initial `0.15`, gravité
+    `-0.1`, friction `0.96`, taille `0.15..0.30`, durée
+    `8 / (r·0.8 + 0.2)`, sans collision, sprites `effect_7 → effect_0` ;
+  - `EntityEffect` corrigé vers `effect_7 → effect_0` (les assets 1.20.1
+    `entity_effect.json`/`ambient_entity_effect.json` référencent
+    `effect_*`, pas `generic_*`) ;
+  - `tick` : `SpellParticle.tick` remonte l'alpha vers 1 par
+    `alpha += (1 − alpha) × 0.05` pour `EntityEffect` et
+    `AmbientEntityEffect` ;
+  - `spawn_living_entity_effect_particle` reproduit le tirage client de
+    `LivingEntity.tickEffects` (invisible → `nextInt(15) == 0`, sinon
+    `nextBoolean` ; ambiant → `& nextInt(5) == 0`, tirage toujours consommé)
+    et le constructeur `SpellParticle` (vitesses issues des canaux de couleur,
+    `yd × 0.2`, `xd/zd × 0.1` si rouge et bleu nuls, position
+    `getRandomX(0.5)`/`getRandomY()`/`getRandomZ(0.5)`) sur le flux visuel
+    `ambient_rng` ;
+  - `/particle ambient_entity_effect|entity_effect` mappés sur leurs types
+    réels au lieu de `Glow`.
+- **`app/frame.rs` / `app/mobs.rs`** : émission par tick des particules
+  d'effets de statut autour du joueur et des mobs vivants (couleur moyennée
+  des effets visibles, mode ambiant et invisibilité).
+- **Écarts documentés** : le masquage des particules quand le joueur vise à
+  moins de 3 blocs en première personne (`SpellParticle.isCloseToScopingPlayer`)
+  n'est pas modélisé ; les schémas `effect`/`instant_effect`/`witch`
+  conservent leurs sprites dédiés hors de cette vague (les sorts de mobs
+  passent par `EntityEffect`) ; les tirages utilisent le PRNG xorshift
+  `ambient_rng` au lieu du `RandomSource` client.
+- **Tests** : `couleur_des_particules_d_effet_d_entite`,
+  `particules_effet_d_entite_et_ambiant_fideles`,
+  `particule_effet_entite_tirage_invisible_et_ambiant` ; suites
+  `render::particles::tests` (59), `entity::effect::tests` (25) et
+  `particle` (93) vertes.
+
 ### Gameplay/mobs/rendu : calmar — nage vectorielle, fuite, encre et clameur
 - **`entity/mob.rs` (`SquidState`, `tick_squid_dedicated`)** :
   - portage exact de `Squid.aiStep`/`Squid.travel` : déplacement avec le delta

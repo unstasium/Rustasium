@@ -805,6 +805,52 @@ pub fn luck_modifier(effects: &ActiveEffects) -> f64 {
     modifier
 }
 
+/// `PotionUtils.getColor(Collection<MobEffectInstance>)` pour les effets
+/// actifs d'une entité (`LivingEntity.updateInvisibilityStatus` →
+/// `DATA_EFFECT_COLOR_ID`) : moyenne pondérée par `amplifier + 1` des couleurs
+/// des effets **visibles** (`show_particles`). Sans effet actif ou sans effet
+/// visible, renvoie `0` (aucune particule, cf. `removeEffectParticles`).
+pub fn living_entity_effect_color(effects: &ActiveEffects) -> u32 {
+    if effects.iter().next().is_none() {
+        return 0;
+    }
+    let mut r = 0.0f32;
+    let mut g = 0.0f32;
+    let mut b = 0.0f32;
+    let mut weight = 0i32;
+    for effect in effects.iter() {
+        if !effect.show_particles {
+            continue;
+        }
+        let Some(id) = crate::minecraft_data::mob_effect_id(&effect.id) else {
+            continue;
+        };
+        let color = crate::minecraft_data::mob_effect_color(id);
+        let level = effect.amplifier.max(0) + 1;
+        r += (level * ((color >> 16) & 255) as i32) as f32 / 255.0;
+        g += (level * ((color >> 8) & 255) as i32) as f32 / 255.0;
+        b += (level * (color & 255) as i32) as f32 / 255.0;
+        weight += level;
+    }
+    if weight == 0 {
+        return 0;
+    }
+    let r = (r / weight as f32 * 255.0) as i32;
+    let g = (g / weight as f32 * 255.0) as i32;
+    let b = (b / weight as f32 * 255.0) as i32;
+    ((r << 16) | (g << 8) | b) as u32
+}
+
+/// `LivingEntity.areAllEffectsAmbient(Collection)` : vrai si tous les effets
+/// **visibles** sont ambiants (un effet invisible n'empêche pas le mode
+/// ambiant). Une liste vide renvoie vrai, comme la boucle Java.
+pub fn all_effects_ambient(effects: &ActiveEffects) -> bool {
+    effects
+        .iter()
+        .filter(|effect| effect.show_particles)
+        .all(|effect| effect.ambient)
+}
+
 /// `MobEffect.applyEffectTick` (HUNGER) : `0,005 × (amp + 1)` d'exhaustion par
 /// tick ; 0 sans effet.
 pub fn hunger_exhaustion_per_tick(effects: &ActiveEffects) -> f32 {
@@ -1555,5 +1601,60 @@ mod tests {
         let parsed = ActiveEffects::from_nbt(&bare);
         assert!(parsed.get(DARKNESS_EFFECT_ID).is_some());
         assert!(parsed.darkness_factor_data().is_none());
+    }
+
+    /// `LivingEntity.updateInvisibilityStatus` : couleur moyenne pondérée des
+    /// effets visibles, effets sans particules ignorés, aucun visible → 0.
+    #[test]
+    fn couleur_des_particules_d_effet_d_entite() {
+        let mut effects = ActiveEffects::default();
+        assert_eq!(living_entity_effect_color(&effects), 0);
+        assert!(all_effects_ambient(&effects));
+        effects.add(effect("minecraft:speed", 0, 200));
+        assert_eq!(living_entity_effect_color(&effects), 3_402_751);
+        assert!(!all_effects_ambient(&effects));
+        // Deux effets visibles : moyenne pondérée par (amp + 1).
+        effects.add(effect("minecraft:poison", 1, 200));
+        let c_speed = crate::minecraft_data::mob_effect_color(1);
+        let c_poison = crate::minecraft_data::mob_effect_color(19);
+        let r = (((c_speed >> 16) & 255) as f32 * 1.0
+            + ((c_poison >> 16) & 255) as f32 * 2.0)
+            / 3.0;
+        let g = (((c_speed >> 8) & 255) as f32
+            + ((c_poison >> 8) & 255) as f32 * 2.0)
+            / 3.0;
+        let b = (((c_speed & 255) as f32)
+            + ((c_poison & 255) as f32 * 2.0))
+            / 3.0;
+        let expected = ((r as i32) << 16) | ((g as i32) << 8) | (b as i32);
+        assert_eq!(living_entity_effect_color(&effects), expected as u32);
+        // Un effet ambiant seul passe en mode ambiant ; un visible non ambiant
+        // le désactive.
+        let mut beacon = ActiveEffects::default();
+        beacon.add(ActiveEffect {
+            ambient: true,
+            ..effect("minecraft:haste", 0, 200)
+        });
+        assert!(all_effects_ambient(&beacon));
+        beacon.add(effect("minecraft:speed", 0, 200));
+        assert!(!all_effects_ambient(&beacon));
+        // Effet sans particules : ignoré dans la couleur et dans l'ambiance.
+        let mut hidden = ActiveEffects::default();
+        hidden.add(ActiveEffect {
+            show_particles: false,
+            ambient: false,
+            ..effect("minecraft:haste", 2, 200)
+        });
+        assert_eq!(living_entity_effect_color(&hidden), 0);
+        assert!(all_effects_ambient(&hidden));
+        hidden.add(ActiveEffect {
+            ambient: true,
+            ..effect("minecraft:speed", 0, 200)
+        });
+        assert_eq!(
+            living_entity_effect_color(&hidden),
+            crate::minecraft_data::mob_effect_color(1)
+        );
+        assert!(all_effects_ambient(&hidden));
     }
 }
