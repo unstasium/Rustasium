@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Butin : répartition `LootTable.fill` fidèle (mélange des cases, découpage des piles)
+- **`minecraft_data/loot.rs`** : `fill_slots_drops` prend désormais le RNG et
+  reproduit `LootTable.fill` / `getAvailableSlots` / `shuffleAndSplitItems` :
+  mélange `Util.shuffle` des cases vides disponibles, découpage aléatoire des
+  piles > 1 (`nextInt(0, size-1)`, `split(nextInt(1, count/2))`, arbitrage
+  `nextBoolean` sur chaque moitié, arrêt dès qu'il n'y a plus de place), puis
+  mélange final des piles et affectation par `list.remove(list.size()-1)`.
+  Les métadonnées (`ItemMeta`) suivent chaque moitié découpée. Le générateur
+  reste le RNG déterministe du moteur (écart documenté avec le LCG Java).
+- **Coffres / tonneaux / distributeurs / boîtes de shulker** : le tirage
+  passe le RNG du tirage à `fill_slots_drops` (les cases occupées restent
+  intactes).
+- **Tests** : `fill_slots_decoupe_melange_et_repartit_comme_vanilla`,
+  `fill_slots_respecte_les_slots_occupes` ; suite `minecraft_data::loot::tests`.
+
 ### Gameplay/règles : `forgiveDeadPlayers`, `maxCommandChainLength` et `globalSoundEvents` câblées
 - **`entity/mob.rs`** : `Mob::on_player_died()` reproduit `NeutralMob.playerDied`
   pour les six espèces `NeutralMob` 1.20.1 (`Wolf`, `EnderMan`, `IronGolem`,

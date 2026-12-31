@@ -920,68 +920,87 @@ pub fn roll_with(table: &str, ctx: &LootContext<'_>, rng: &mut u32) -> Vec<ItemS
         .collect()
 }
 
-/// Répartit des drops (piles + métadonnées) dans les slots d'un conteneur
-/// (`LootTable.fill` simplifié) et retourne la table latérale des métadonnées
-/// par slot (même longueur que `slots`).
+/// `Util.shuffle(list, random)` : Fisher-Yates décroissant (`i` de `n` à 2,
+/// `j = nextInt(i)`, échange `i-1` et `j`). Le RNG du moteur (`u32` xorshift)
+/// remplace le `RandomSource` Java (écart documenté, comme le reste du loot).
+fn shuffle_with_rng<T>(list: &mut [T], rng: &mut u32) {
+    let mut i = list.len();
+    while i > 1 {
+        let j = crate::entity::rand_int(rng, i as u32) as usize;
+        list.swap(i - 1, j);
+        i -= 1;
+    }
+}
+
+/// `LootTable.fill` : tire déjà effectué, répartit `drops` dans `slots` en
+/// reproduisant exactement `getAvailableSlots` (mélange des cases vides),
+/// `shuffleAndSplitItems` (découpage aléatoire des piles > 1 tant qu'il reste
+/// de la place, puis mélange) et l'affectation `list.remove(list.size()-1)`.
 ///
-/// Une pile **avec métadonnées** n'est jamais fusionnée dans une pile
-/// existante (Vanilla exige `isSameItemSameTags`) : elle occupe la première
-/// case vide (découpée en piles de `MAX_STACK`, métadonnées recopiées). Une
-/// pile sans métadonnées garde la fusion historique sur les piles nues de même
-/// type, puis remplit les cases vides.
+/// Les piles **avec métadonnées** restent indivises tant que leur `count` ne
+/// change pas ; lors d'un découpage, chaque moitié conserve ses métadonnées
+/// (`ItemStack.split` copie le `tag`). Le RNG `rng` est consommé dans le même
+/// ordre que Vanilla (cases disponibles, découpages, mélange final), seul le
+/// générateur sous-jacent diffère.
 pub fn fill_slots_drops(
     slots: &mut [ItemStack],
     drops: Vec<LootDrop>,
+    rng: &mut u32,
 ) -> Vec<Option<ItemMeta>> {
     let n = slots.len();
     let mut metas: Vec<Option<ItemMeta>> = vec![None; n];
+    // `getAvailableSlots` + `Util.shuffle(availableSlots, random)` : Vanilla
+    // appelle ce mélange **avant** `shuffleAndSplitItems`.
+    let mut available: Vec<usize> = (0..n).filter(|&i| slots[i].is_empty()).collect();
+    shuffle_with_rng(&mut available, rng);
+    let available_count = available.len();
+
+    // `shuffleAndSplitItems` : retire les vides, isole les piles > 1, puis les
+    // coupe au hasard (montant `1..=count/2`) tant que de la place reste.
+    let mut out: Vec<LootDrop> = Vec::new();
+    let mut multi: Vec<LootDrop> = Vec::new();
     for drop in drops {
         if drop.stack.is_empty() {
             continue;
         }
-        let stack = drop.stack;
-        if drop.meta.is_some() {
-            let meta = drop.meta;
-            let mut remaining = stack.count as u32;
-            while remaining > 0 {
-                let Some(slot) = (0..n).find(|&i| slots[i].is_empty()) else {
-                    break;
-                };
-                let moved = remaining.min(crate::inventory::MAX_STACK as u32);
-                let mut piece = stack;
-                piece.count = moved as u8;
-                slots[slot] = piece;
-                metas[slot] = meta.clone();
-                remaining -= moved;
-            }
-            continue;
+        if drop.stack.count > 1 {
+            multi.push(drop);
+        } else {
+            out.push(drop);
         }
-        let mut remaining = stack.count as u32;
-        for i in 0..n {
-            if remaining == 0 {
-                break;
-            }
-            if metas[i].is_some() {
-                continue;
-            }
-            let slot = &mut slots[i];
-            if slot.same_kind(stack) && slot.count < crate::inventory::MAX_STACK {
-                let space = (crate::inventory::MAX_STACK - slot.count) as u32;
-                let moved = remaining.min(space);
-                slot.count += moved as u8;
-                remaining -= moved;
-            }
+    }
+    while available_count as i64 - out.len() as i64 - multi.len() as i64 > 0 && !multi.is_empty() {
+        let idx = crate::entity::rand_int(rng, multi.len() as u32) as usize;
+        let mut stack = multi.remove(idx);
+        let max_split = (stack.stack.count / 2).max(1) as u32;
+        let amount = 1 + crate::entity::rand_int(rng, max_split) as u8;
+        let mut piece = stack.clone();
+        piece.stack.count = amount;
+        stack.stack.count -= amount;
+        let keep_big = stack.stack.count > 1 && crate::entity::rand_int(rng, 2) != 0;
+        if keep_big {
+            multi.push(stack);
+        } else {
+            out.push(stack);
         }
-        let mut stack = stack;
-        while remaining > 0 {
-            let Some(slot) = (0..n).find(|&i| slots[i].is_empty()) else {
-                break;
-            };
-            let moved = remaining.min(crate::inventory::MAX_STACK as u32);
-            stack.count = moved as u8;
-            slots[slot] = stack;
-            remaining -= moved;
+        let keep_piece = piece.stack.count > 1 && crate::entity::rand_int(rng, 2) != 0;
+        if keep_piece {
+            multi.push(piece);
+        } else {
+            out.push(piece);
         }
+    }
+    out.extend(multi);
+    shuffle_with_rng(&mut out, rng);
+
+    // `list.remove(list.size() - 1)` : les drops mélangés écrasent les cases
+    // depuis la fin du tableau mélangé.
+    for drop in out {
+        let Some(slot) = available.pop() else {
+            break;
+        };
+        slots[slot] = drop.stack;
+        metas[slot] = drop.meta;
     }
     metas
 }
@@ -3030,4 +3049,78 @@ mod tests {
         assert_eq!(stack_name(&out[0].stack), "map");
         assert!(out[0].meta.is_none());
     }
+
+    /// `LootTable.fill` : les piles > 1 sont découpées tant que de la place
+    /// reste, puis mélangées ; la somme des comptes et les métadonnées sont
+    /// conservées et le résultat est déterministe pour un même RNG.
+    #[test]
+    fn fill_slots_decoupe_melange_et_repartit_comme_vanilla() {
+        data();
+        let stone = crate::minecraft_data::id_by_name("stone").expect("stone");
+        let drop = LootDrop {
+            stack: ItemStack::new_item(stone, 17),
+            meta: Some(ItemMeta {
+                custom_name: Some("Test".to_string()),
+                ..ItemMeta::default()
+            }),
+        };
+        let fill = |seed: u32| {
+            let mut slots = [ItemStack::EMPTY; 27];
+            let mut rng = seed;
+            let metas = fill_slots_drops(&mut slots, vec![drop.clone()], &mut rng);
+            (slots, metas, rng)
+        };
+        let (slots_a, metas_a, rng_a) = fill(7);
+        let (slots_b, metas_b, rng_b) = fill(7);
+        assert_eq!(slots_a, slots_b, "déterminisme à graine égale");
+        assert_eq!(rng_a, rng_b);
+        let used: Vec<usize> = slots_a
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        assert!(used.len() > 1, "la pile de 17 a été découpée sur plusieurs cases");
+        let total: u32 = slots_a.iter().map(|s| s.count as u32).sum();
+        assert_eq!(total, 17, "aucun item perdu au découpage");
+        for &i in &used {
+            assert_eq!(
+                metas_a[i].as_ref().and_then(|m| m.custom_name.as_deref()),
+                Some("Test"),
+                "métadonnées recopiées sur chaque moitié"
+            );
+        }
+        assert!(metas_b.iter().all(|m| m.is_none() || m.as_ref().unwrap().custom_name.is_some()));
+    }
+
+    /// `fill_slots_drops` ne touche pas aux cases déjà occupées et remplit
+    /// les cases vides dans l'ordre déterminé par le mélange.
+    #[test]
+    fn fill_slots_respecte_les_slots_occupes() {
+        data();
+        let stone = crate::minecraft_data::id_by_name("stone").expect("stone");
+        let dirt = crate::minecraft_data::id_by_name("dirt").expect("dirt");
+        let mut slots = [ItemStack::EMPTY; 9];
+        slots[4] = ItemStack::new_item(dirt, 3);
+        let mut rng = 11u32;
+        let metas = fill_slots_drops(
+            &mut slots,
+            vec![LootDrop::stack_only(ItemStack::new_item(stone, 2))],
+            &mut rng,
+        );
+        assert_eq!(slots[4].count, 3, "case occupée intacte");
+        assert_eq!(metas[4], None);
+        let placed: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| *i != 4 && !s.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        // Vanilla `shuffleAndSplitItems` coupe une pile de 2 en 1 + 1 dès
+        // qu'une case libre existe (`nextInt(1, count/2)` = 1).
+        assert_eq!(placed.len(), 2, "pile de 2 découpée en deux cases vides");
+        assert!(placed.iter().all(|&i| slots[i].count == 1));
+        assert!(metas.iter().all(|m| m.is_none()));
+    }
+
 }

@@ -141,7 +141,7 @@ impl BarrelState {
             ctx = ctx.with_exploration_map(resolver);
         }
         let drops = crate::minecraft_data::loot::roll_drops_index(index, &ctx, rng);
-        let metas = crate::minecraft_data::loot::fill_slots_drops(&mut self.slots, drops);
+        let metas = crate::minecraft_data::loot::fill_slots_drops(&mut self.slots, drops, rng);
         if let Some(pos) = pos {
             crate::container::store_block_entity_meta(pos, metas);
         }
