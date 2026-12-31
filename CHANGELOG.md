@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Worldgen/blocs : bambou fidèle (`growBamboo` rétrograde les feuilles des deux blocs dessous)
+- **`world/block/growth.rs`** : `bamboo_plan` reproduit les écritures
+  `BAMBOO_LEAVES` de `BambooStalkBlock.growBamboo` : quand le bloc du dessous
+  est un bambou déjà feuillé, la nouvelle pousse est `leaves=large` et, si le
+  bloc à −2 est aussi du bambou, celui du dessous passe à `leaves=small` et
+  celui à −2 à `leaves=none`, dans l'ordre des `setBlock` Java (champs
+  `age`/`stage` conservés). En-tête mis à jour (`doVinesSpread` alimentée par
+  l'app, dégâts de cactus des mobs portés).
+- **Tests** :
+  `bambou_pousse_retrograde_les_feuilles_des_deux_blocs_dessous` (3 écritures
+  ordonnées, cas sans feuilles → 1 seule pousse) ; suite
+  `world::block::growth::` (20 tests) verte.
+
+
 ### Moteur/perf : déduplication O(1) des chunks sales, explosions et registres sculk
 - **`world/tick.rs`** : nouveau `DirtyChunks` (`Vec` ordonné + `ChunkSet` à
   hachage rapide) remplaçant `extend_unique`/`Vec::contains` dans tout le tick

@@ -29,16 +29,15 @@
 //     faces vers `pos.above()`), pousse vers le bas (`copyRandomFaces`), et
 //     `canSpread` (moins de 5 vignes dans le cube 9×3×9). La règle de jeu
 //     `doVinesSpread` est portée par un état thread-local
-//     ([`set_do_vines_spread`], vrai par défaut comme Vanilla) ; l'app ne
-//     l'alimente pas encore (`app/**` hors périmètre).
+//     ([`set_do_vines_spread`], vrai par défaut comme Vanilla) et alimentée par
+//     l'app depuis la règle de jeu (`app/frame.rs`).
 //
 // Simplifications documentées :
 //   - la canne à sucre et le cactus avancent leur `age` à **chaque** random
 //     tick (Vanilla 1.20.1 fait de même) ; le random tick lui-même est déjà le
 //     tirage probabiliste ;
-//   - le bambou suit `growBamboo` pour l'âge/l'épaisseur et `stage`, mais les
-//     mises à jour `leaves` des deux blocs **sous** la pousse ne sont pas
-//     répliquées (seul le nouveau bloc reçoit ses feuilles) ;
+//   - le bambou suit `growBamboo` pour l'âge/l'épaisseur, `stage` et les mises
+//     à jour `leaves` des deux blocs **sous** la pousse (comme Vanilla) ;
 //   - le varech et les lianes du Nether n'ont pas de limite de hauteur dans
 //     Vanilla autre que la hauteur du monde ; la limite d'âge 25 borne de
 //     fait une colonne à 26 têtes ([`GROWING_PLANT_MAX_HEIGHT`]), utilisée
@@ -48,9 +47,8 @@
 //     `water`/`lava`) ;
 //   - le cactus ne propage pas les dégâts d'entité ici : `CactusBlock.
 //     entityInside` (1,0 dégât `cactus`, 0,1 d'exhaustion) est appliqué au
-//     joueur par `app::gameplay::update_environment` ; les mobs ne reçoivent
-//     pas encore ces dégâts (leur `hurt` n'a pas la fenêtre d'invulnérabilité
-//     de 10 ticks).
+//     joueur par `app::gameplay::update_environment` et aux mobs par leur
+//     `tick` (`entity::mob`, fenêtre d'invulnérabilité de 10 ticks).
 use std::cell::Cell;
 use std::sync::OnceLock;
 
@@ -577,9 +575,32 @@ fn bamboo_plan<V: GrowthView + ?Sized>(
             "1"
         };
     let below_state = view.state_at(below(pos));
+    let below2 = offset(pos, 0, -2, 0);
+    let below2_state = view.state_at(below2);
+    // `bambooleaves` : LARGE si le bloc du dessous est un bambou déjà feuillu,
+    // sinon SMALL. Dans le cas LARGE, si le bloc à −2 est aussi du bambou,
+    // `growBamboo` rétrograde ses feuilles : dessous → SMALL, −2 → NONE
+    // (écrits avant la nouvelle pousse, comme les `setBlock(..., 3)` Java).
+    let mut updates: Vec<BlockUpdate> = Vec::with_capacity(3);
     let leaves = if block_of_state(below_state) == bamboo
         && property(below_state, "leaves") != Some("none")
     {
+        if block_of_state(below2_state) == bamboo {
+            if let Some(small) = state_with_over(below_state, &[("leaves", "small")]) {
+                updates.push(BlockUpdate {
+                    pos: below(pos),
+                    state: small,
+                });
+                if let Some(none_state) =
+                    state_with_over(below2_state, &[("leaves", "none")])
+                {
+                    updates.push(BlockUpdate {
+                        pos: below2,
+                        state: none_state,
+                    });
+                }
+            }
+        }
         "large"
     } else {
         "small"
@@ -598,10 +619,11 @@ fn bamboo_plan<V: GrowthView + ?Sized>(
     ) else {
         return Vec::new();
     };
-    vec![BlockUpdate {
+    updates.push(BlockUpdate {
         pos: target,
         state: new_state,
-    }]
+    });
+    updates
 }
 
 // ─────────────────────────────── Varech ─────────────────────────────────────
@@ -1512,6 +1534,59 @@ mod tests {
         stone.set_block((0, 63, 0), "stone");
         let bamboo = stone.set_block((0, 64, 0), "bamboo");
         assert!(plan_eventually(&stone, (0, 64, 0), bamboo, 200).is_empty());
+    }
+
+    /// `BambooStalkBlock.growBamboo` : quand le bloc du dessous est un bambou
+    /// déjà feuillé (`leaves != none`) et que celui à −2 est aussi du bambou,
+    /// la pousse dégrade les feuilles : dessous → `small`, −2 → `none`, puis
+    /// pose la nouvelle pousse `leaves=large` (et `age=1` puisque −2 est du
+    /// bambou). L'ordre des écritures reproduit les `setBlock` Java.
+    #[test]
+    fn bambou_pousse_retrograde_les_feuilles_des_deux_blocs_dessous() {
+        data();
+        let mut view = TestView::new();
+        view.set_block((0, 63, 0), "dirt");
+        let b = id("bamboo");
+        let low = state_with(
+            b,
+            &[("age", "1"), ("leaves", "small"), ("stage", "1")],
+        )
+        .unwrap();
+        let mid = state_with(
+            b,
+            &[("age", "1"), ("leaves", "large"), ("stage", "1")],
+        )
+        .unwrap();
+        let top = state_with(
+            b,
+            &[("age", "1"), ("leaves", "none"), ("stage", "0")],
+        )
+        .unwrap();
+        view.set_state((0, 64, 0), low);
+        view.set_state((0, 65, 0), mid);
+        view.set_state((0, 66, 0), top);
+        let plan = plan_eventually(&view, (0, 66, 0), top, 200);
+        assert_eq!(plan.len(), 3, "dessous + −2 + nouvelle pousse");
+        assert_eq!(plan[0].pos, (0, 65, 0));
+        assert_eq!(property(plan[0].state, "leaves"), Some("small"));
+        assert_eq!(property(plan[0].state, "age"), Some("1"), "champs conservés");
+        assert_eq!(property(plan[0].state, "stage"), Some("1"));
+        assert_eq!(plan[1].pos, (0, 64, 0));
+        assert_eq!(property(plan[1].state, "leaves"), Some("none"));
+        assert_eq!(property(plan[1].state, "age"), Some("1"));
+        assert_eq!(property(plan[1].state, "stage"), Some("1"));
+        assert_eq!(plan[2].pos, (0, 67, 0));
+        assert_eq!(property(plan[2].state, "leaves"), Some("large"));
+        assert_eq!(property(plan[2].state, "age"), Some("1"));
+        assert_eq!(property(plan[2].state, "stage"), Some("0"));
+
+        // Dessous sans feuilles : simple pousse `small`, aucune écriture aux
+        // blocs inférieurs.
+        view.set_state((0, 65, 0), top);
+        let plan = plan_eventually(&view, (0, 66, 0), top, 200);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].pos, (0, 67, 0));
+        assert_eq!(property(plan[0].state, "leaves"), Some("small"));
     }
 
     /// `BambooSaplingBlock.randomTick` : 1/3, air au-dessus et lumière ≥ 9 →
