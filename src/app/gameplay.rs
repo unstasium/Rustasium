@@ -10167,6 +10167,13 @@ impl App {
                                 target.1,
                                 target.2,
                             ));
+                            // `destroyBlock(pos, true)` : `levelEvent(2001)`
+                            // (particules/son de casse du bloc remplacé).
+                            crate::world::block_entity::dispenser::emit_block_break_level_event(
+                                &mut world,
+                                target,
+                                target_state,
+                            );
                         }
                         world.set_state_world(
                             target.0,
@@ -30850,6 +30857,53 @@ mod tests {
                 BLOCK_POWDER_SNOW
             );
         }
+    }
+
+    /// Seau d'eau sur un bloc remplaçable non liquide : remplacement par la
+    /// source, butin lâché (`destroyBlock(pos, true)`) et `levelEvent 2001`.
+    #[test]
+    fn seau_d_eau_remplace_un_bloc_remplacable_avec_casse() {
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 200.0, 0.5)));
+        let eye_y = app.player.as_ref().unwrap().eye_position().y;
+        let by = eye_y.floor() as i32;
+        let world_arc = app.world.clone();
+        let grass = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("grass").unwrap(),
+        );
+        {
+            let mut w = world_arc.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            let dirt = crate::minecraft_data::id_by_name("dirt").unwrap();
+            w.set_block_world(1, by - 1, 0, dirt);
+            w.set_state_world(1, by, 0, grass);
+            w.set_block_world(2, by, 0, crate::world::chunk::BLOCK_STONE);
+            w.pending_piston_drops.clear();
+        }
+        crate::world::block_entity::dispenser::clear_dispenser_level_events();
+        hold_clean(&mut app, "water_bucket", 1);
+        assert!(app.try_use_item(), "clic seau consommé");
+        assert_eq!(held_item_name(&app), Some("bucket"));
+        {
+            let w = world_arc.lock().unwrap();
+            assert_eq!(
+                crate::world::fluid::fluid_of_state(w.get_state_world(1, by, 0)),
+                Some(crate::world::fluid::FluidKind::Water)
+            );
+        }
+        let events = crate::world::block_entity::dispenser::take_dispenser_level_events();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                crate::world::block_entity::dispenser::DispenserLevelEvent::BlockBreak {
+                    pos: (1, y, 0),
+                    state,
+                } if *y == by && *state == grass
+            )),
+            "levelEvent 2001 de casse : {events:?}"
+        );
     }
 
     /// Seau d'eau dans le **Nether** (`DimensionType.ultraWarm`) : l'eau

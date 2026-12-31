@@ -233,9 +233,12 @@
 //     collision ; `levelEvent 2005` n'est émis en 1.20.1 que par `Bee`/
 //     `TurtleEgg` (pas par le distributeur) ; la tonte par cisailles
 //     n'émet pas l'événement `EXPLOSION` client ;
-//   · **blocs non liquides remplacés par un seau** : les drops
-//     (`destroyBlock(pos, true)`) ne sont pas émis ; `SimpleWaterloggedBlock`
-//     dont le bloc ne survit plus après `waterlogged=false` n'est pas cassé ;
+//   · **blocs non liquides remplacés par un seau** : `BucketItem.emptyContents`
+//     `destroyBlock(pos, true)` émet bien le butin (`pending_piston_drops` →
+//     `spawn_drops_state`) et l'événement 2001 (`BlockBreak`) comme Vanilla ;
+//     `SimpleWaterloggedBlock.pickupBlock` vérifie `canSurvive` après
+//     `waterlogged=false` : aucun bloc `SimpleWaterloggedBlock` 1.20.1 ne fait
+//     dépendre `canSurvive` de `waterlogged`, l'écart est donc sans effet ;
 //   · **tonte manuelle par le joueur** (cisailles en main, hors distributeur) :
 //     portée par `App::try_shear_nearest_sheep` (mouton, vache champignon,
 //     golem de neige) ; les catégories audio du distributeur restent `Blocks`
@@ -2764,8 +2767,20 @@ fn place_fluid(world: &mut World, target: Pos, kind: FluidKind, dirty: &mut Vec<
     if !can_replace {
         return false;
     }
-    // Note : `destroyBlock(pos, true)` (drops du bloc non liquide remplacé)
-    // n'est pas émis — écart documenté dans l'en-tête.
+    // `BucketItem.emptyContents` : `if (flag && !blockstate.liquid())
+    // destroyBlock(pos, true)` → butin du bloc non liquide remplacé
+    // (`pending_piston_drops` → `spawn_drops_state`) + levelEvent 2001
+    // (`BlockBreak` : particules/son de casse).
+    if !crate::world::block::is_air_state(state) && fluid_of_state(state).is_none() {
+        world.pending_piston_drops.push((target, state));
+        queue_level_event(
+            world,
+            DispenserLevelEvent::BlockBreak {
+                pos: target,
+                state,
+            },
+        );
+    }
     world.set_state_world(target.0, target.1, target.2, fluid_source_state(kind));
     if !dirty.contains(&chunk_key_of(target)) {
         dirty.push(chunk_key_of(target));
@@ -5381,6 +5396,54 @@ mod tests {
         assert_eq!(
             fluid_of_state(world.get_state_world(pos.0, pos.1 + 1, pos.2)),
             Some(FluidKind::Lava)
+        );
+        super::super::forget(pos);
+    }
+
+    /// Seau d'eau sur un bloc remplaçable non liquide : le bloc est remplacé
+    /// par de l'eau, son butin est mis en file (`destroyBlock(pos, true)`) et
+    /// la casse émet `levelEvent 2001` (`DispenserLevelEvent::BlockBreak`).
+    #[test]
+    fn dispenser_water_bucket_replaces_replaceable_block_with_drop() {
+        data();
+        let _guard = super::super::test_lock();
+        clear_dispenser_level_events();
+        let mut world = empty_world(5);
+        let pos = (2, 300, 2);
+        let front = (2, 300, 3);
+        let grass = state_of("grass");
+        world.set_state_world(front.0, front.1 - 1, front.2, state_of("dirt"));
+        world.set_state_world(front.0, front.1, front.2, grass);
+        world.pending_piston_drops.clear();
+        let mut be = DispenserState::new(false);
+        be.slots[0] = ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("water_bucket").unwrap(),
+            1,
+        );
+        place_dispenser(&mut world, pos, "south", false, be);
+
+        let mut dirty = Vec::new();
+        assert!(dispense_from(&mut world, pos, &mut dirty));
+        assert_eq!(
+            fluid_of_state(world.get_state_world(front.0, front.1, front.2)),
+            Some(FluidKind::Water),
+            "la source remplace l'herbe"
+        );
+        assert!(
+            world
+                .pending_piston_drops
+                .iter()
+                .any(|(p, st)| *p == front && *st == grass),
+            "butin du bloc remplacé mis en file : {:?}",
+            world.pending_piston_drops
+        );
+        let events = take_dispenser_level_events();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                DispenserLevelEvent::BlockBreak { pos: p, state } if *p == front && *state == grass
+            )),
+            "levelEvent 2001 de casse : {events:?}"
         );
         super::super::forget(pos);
     }

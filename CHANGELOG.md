@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Worldgen/structures : manoir de bois sombre fidèle (`WoodlandMansionPieces` + templates NBT)
+- **`world/gen/structure/structures/woodland_mansion.rs`** : remplacement du
+  constructeur autonome simplifié par le port 1:1 de `WoodlandMansionPieces`
+  (1.20.1) sur les 73 templates `woodland_mansion/*.nbt` :
+  `SimpleGrid`/`MansionGrid` (grille 11×11, `recursiveCorridor` avec
+  `Direction.from2DDataValue` et court-circuit `nextBoolean` sur `EAST`,
+  `cleanEdges`, `setupThirdFloor`, `identifyRooms` avec `Util.shuffle` et
+  drapeaux `ROOM_*`), `MansionPiecePlacer` (`createMansion`, entrée, murs
+  extérieurs `traverseOuterWalls`/`traverseTurn`/`traverseInnerTurn`/
+  `traverseWallPiece`, toits `createRoof`, tapis, murs intérieurs, portes,
+  `addRoom1x1`, `addRoom1x2` avec miroirs, `addRoom2x2`, `addRoom2x2Secret`)
+  et l'ordre exact des tirages. Chaque pièce est une `WoodlandMansionPiece`
+  `TemplateStructurePiece` (`Mirror`+`Rotation`, `ignoreEntities`,
+  `BlockIgnoreProcessor.STRUCTURE_BLOCK`, NBT `Template`/`Rot`/`Mi`).
+- **Marqueurs et `afterPlace`** : `Chest*` → coffre orienté par
+  `rotation.rotate(facing)` avec table `chests/woodland_mansion` ;
+  `Mage` → évocateur, `Warrior` → vindicateur, `Group of Allays` →
+  `1..=3` allays (`nextInt(3) + 1`), marqueur remis à l'air ;
+  `WoodlandMansionStructure.afterPlace` (piliers de cobblestone sous le
+  manoir) branché dans `manager.rs` pour le chunk courant.
+- **Écarts documentés** : entités exposées via `spawned_entities` (canal
+  worldgen moteur, comme les autres structures) ; les coffres des templates
+  portent `{Items:[]}` et restent vides, seuls les marqueurs `Chest*`
+  reçoivent la table de butin (fidèle aux NBT 1.20.1).
+- **Tests** : `grille_manoir_dimensions_et_entree`,
+  `grille_simple_bornes_et_edges`, `zero_position_transform_et_rotations`,
+  `generate_mansion_deterministe_et_templates_valides`,
+  `settings_ignore_structure_block_et_entites`,
+  `marqueurs_et_chests_du_manoir`, test d'intégration
+  `woodland_mansion_generates_rooms_and_illagers` adapté (multi-pièces,
+  bounds réels 79×31×61 pour la graine 42, coffres/évocateurs/vindicateurs) ;
+  suites `world::gen::structure::` (56) et `woodland_mansion` (7) vertes.
+
 ### Rendu/particules : paratonnerre orageux (`LightningRodBlock.animateTick`)
 - **`render/particles_ambient.rs`** : port de l'`animateTick` du paratonnerre :
   sous orage seulement (`isThundering`), tirage `nextInt(200) <=
