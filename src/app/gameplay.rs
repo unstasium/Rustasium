@@ -6761,25 +6761,152 @@ impl App {
             .unwrap_or(0)
     }
 
-    /// Jet d'Épines contre un attaquant : `Some(dégâts)` si l'armure riposte
-    /// (`thorns_trigger` puis `thorns_damage`). Le PRNG de l'app est avancé
-    /// une seule fois par appel ; aucun mob n'est touché ici (le propriétaire
-    /// du chemin de dégâts de mob choisit la cible).
+    /// Niveaux d'Épines du joueur dans l'ordre `getAllSlots()` :
+    /// mains `[slot sélectionné, main secondaire]` puis armure
+    /// `[pieds, jambes, torse, tête]` (index 36..=39).
+    pub(crate) fn player_thorns_levels(&self) -> ([i32; 2], [i32; 4]) {
+        (
+            [
+                self.inventory
+                    .slot_enchant_level(self.inventory.hotbar_selected, "thorns"),
+                self.inventory
+                    .slot_enchant_level(crate::inventory::OFFHAND_SLOT, "thorns"),
+            ],
+            std::array::from_fn(|i| self.inventory.armor_enchant_level(i, "thorns")),
+        )
+    }
+
+    /// `EnchantmentHelper.doPostHurtEffects(hurt=joueur, attacker)` pour
+    /// **Épines** : joue `ThornsEnchantment.doPostHurt` pour chaque
+    /// emplacement porteur (RNG `self.rng`, ordre `getAllSlots()`), en
+    /// renvoyant les ripostes `(pièce d'armure ciblée, dégâts)`. Aucun tirage
+    /// sans Épines équipées.
+    pub(crate) fn roll_player_thorns(
+        &mut self,
+    ) -> Vec<crate::entity::enchant_effects::ThornsProc> {
+        let (hands, armor) = self.player_thorns_levels();
+        if hands.iter().chain(armor.iter()).all(|&level| level <= 0) {
+            return Vec::new();
+        }
+        let mut rng = self.rng;
+        let procs = crate::entity::enchant_effects::thorns_post_hurt(hands, armor, &mut rng);
+        self.rng = rng;
+        procs
+    }
+
+    /// Applique `ItemStack.hurtAndBreak(2)` à la pièce d'armure choisie pour
+    /// chaque déclenchement d'Épines (Solidité comprise ; ignoré en créatif
+    /// comme `hurtAndBreak` avec `instabuild`).
+    pub(crate) fn damage_player_thorns_armor(
+        &mut self,
+        procs: &[crate::entity::enchant_effects::ThornsProc],
+    ) {
+        if self.game_mode.is_creative_like() {
+            return;
+        }
+        let mut rng = self.rng;
+        for proc in procs {
+            if let Some(armor_index) = proc.armor_slot {
+                self.inventory.damage_slot_unbreaking(
+                    crate::inventory::Inventory::armor_slot(armor_index),
+                    2,
+                    &mut rng,
+                );
+            }
+        }
+        self.rng = rng;
+    }
+
+    /// Riposte d'**Épines** du joueur contre l'attaquant mob `attacker_uid`
+    /// (`ThornsEnchantment.doPostHurt` : `attacker.hurt(thorns(player))` puis
+    /// `hurtAndBreak(2)` sur la pièce d'armure tirée). Utilisé quand un mob
+    /// blesse le joueur au corps à corps ou par projectile.
+    pub(crate) fn player_thorns_retaliate(&mut self, attacker_uid: u64) {
+        let procs = self.roll_player_thorns();
+        if procs.is_empty() {
+            return;
+        }
+        for proc in &procs {
+            if proc.damage > 0 {
+                if let Some(mob) = self.mobs.iter_mut().find(|m| m.uid == attacker_uid) {
+                    mob.hurt_from_player(proc.damage as f32);
+                }
+            }
+        }
+        self.damage_player_thorns_armor(&procs);
+    }
+
+    /// Applique les **Épines** de l'armure du mob `mob_index` au joueur qui
+    /// vient de le frapper (`Player.attack` → `doPostHurtEffects(target,
+    /// player)`). La source `thorns` porte le mob comme entité source ; les
+    /// dégâts passent par l'armure et les enchantements du joueur (Épines
+    /// n'est pas dans `bypasses_armor`), puis la pièce d'armure du mob tirée
+    /// par `getRandomItemWith` subit `hurtAndBreak(2)`.
+    pub(crate) fn apply_mob_thorns_to_player(&mut self, mob_index: usize) {
+        let procs = match self.mobs.get_mut(mob_index) {
+            Some(mob) => mob.thorns_post_hurt(),
+            None => return,
+        };
+        if procs.is_empty() {
+            return;
+        }
+        let attacker_name = self
+            .mobs
+            .get(mob_index)
+            .map(|mob| {
+                mob.custom_name
+                    .clone()
+                    .unwrap_or_else(|| mob.kind.display_name().to_string())
+            })
+            .unwrap_or_else(|| "Thorns".to_string());
+        for proc in &procs {
+            if proc.damage > 0 {
+                self.apply_thorns_damage_to_player(proc.damage as f32, &attacker_name);
+            }
+        }
+        for proc in &procs {
+            if let Some(armor_index) = proc.armor_slot {
+                if let Some(mob) = self.mobs.get_mut(mob_index) {
+                    mob.damage_thorns_armor(armor_index);
+                }
+            }
+        }
+    }
+
+    /// Applique au joueur des dégâts d'**Épines** (`damageSources().thorns` :
+    /// exhaustion 0,1, source attribuée au mob attaquant, armure/protections
+    /// du joueur appliquées — `thorns` n'est pas dans `bypasses_armor`).
+    pub(crate) fn apply_thorns_damage_to_player(&mut self, damage: f32, attacker_name: &str) {
+        if damage <= 0.0 {
+            return;
+        }
+        let source = crate::entity::damage_source::DamageSource::new(
+            crate::entity::damage_source::DamageCause::Thorns,
+        )
+        .with_attacker(attacker_name.to_string());
+        self.apply_environment_damage_with_helmet_cause(
+            damage,
+            0.1,
+            true,
+            false,
+            false,
+            crate::entity::enchant_effects::DamageType::Generic,
+            false,
+            source,
+        );
+    }
+
+    /// Jet d'Épines simplifié (tests/API historique) : premier déclenchement
+    /// de `thorns_post_hurt` sur les pièces d'armure (mains ignorées).
     pub fn roll_thorns(&mut self) -> Option<i32> {
-        let level = self.thorns_level();
-        if level <= 0 {
+        let (_, armor) = self.player_thorns_levels();
+        if armor.iter().all(|&level| level <= 0) {
             return None;
         }
         let mut rng = self.rng;
-        let damage = if crate::entity::enchant_effects::thorns_trigger(level, &mut rng) {
-            Some(crate::entity::enchant_effects::thorns_damage(
-                level, &mut rng,
-            ))
-        } else {
-            None
-        };
+        let procs = crate::entity::enchant_effects::thorns_post_hurt([0, 0], armor, &mut rng);
         self.rng = rng;
-        damage
+        procs.first().map(|proc| proc.damage)
     }
 
     /// `LocalPlayer.handleNetherPortalClient` : avance une fois par tick
@@ -12763,6 +12890,9 @@ impl App {
             );
         }
         let (kind, mob_pos, mob_height, dead) = (mob.kind, mob.position, mob.height(), mob.is_dead());
+        // `Player.attack` → `EnchantmentHelper.doPostHurtEffects(target, player)` :
+        // les Épines de l'armure du mob blessé ripostent contre le joueur.
+        self.apply_mob_thorns_to_player(index);
         // `Player.attack` → `setLastHurtMob(target)` : les animaux apprivoisés
         // mémorisent la dernière cible blessée par le propriétaire
         // (`OwnerHurtTargetGoal`, miroir `AiState::owner_last_hurt_mob`).
@@ -27543,6 +27673,124 @@ mod tests {
             }
         }
         assert!((380..=520).contains(&hits), "Épines III : {hits}/1000");
+    }
+
+    fn graine_epines(armor: [i32; 4]) -> u32 {
+        for candidate in 1..100_000u32 {
+            let mut rng = candidate;
+            if !crate::entity::enchant_effects::thorns_post_hurt([0, 0], armor, &mut rng)
+                .is_empty()
+            {
+                return candidate;
+            }
+        }
+        panic!("aucune graine ne déclenche Épines");
+    }
+
+    /// Les **Épines** de l'armure d'un mob blessé au corps à corps blessent le
+    /// joueur (source `thorns`, armure/protections du joueur appliquées) et
+    /// usent la pièce d'armure tirée par `getRandomItemWith` de 2 points
+    /// (`hurtAndBreak(2)`).
+    #[test]
+    fn epines_du_mob_blessent_le_joueur_et_usent_la_piece_tiree() {
+        let _ = data();
+        let mut app = App::new();
+        app.audio = None;
+        app.player_health.health = 20.0;
+        app.player_health.invulnerable = 0;
+        let mut mob = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Zombie,
+            cgmath::Vector3::new(4.0, 300.0, 4.0),
+            &mut app.rng,
+        );
+        let chest = crate::minecraft_data::item_id_by_name("diamond_chestplate").unwrap() as u16;
+        mob.equipment.chest.stack = ItemStack::new_item(chest, 1);
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        assert!(meta.add("thorns", 3));
+        mob.equipment.chest.meta = Some(meta);
+        mob.rng = graine_epines([0, 0, 3, 0]);
+        let armor_before = mob.equipment.chest.stack.damage;
+        app.mobs.push(mob);
+        app.apply_mob_thorns_to_player(0);
+        assert!(
+            app.player_health.health < 20.0,
+            "le joueur doit être blessé par les Épines : {}",
+            app.player_health.health
+        );
+        assert_eq!(
+            app.mobs[0].equipment.chest.stack.damage,
+            armor_before + 2,
+            "hurtAndBreak(2) sur la pièce tirée"
+        );
+        assert_eq!(
+            app.mobs[0].equipment.chest.meta.as_ref().map(|m| m.damage),
+            Some((armor_before + 2) as i32)
+        );
+        // La source de dégâts enregistrée est `thorns`, attribuée au mob.
+        assert_eq!(
+            app.player_health.last_damage_source.cause,
+            crate::entity::damage_source::DamageCause::Thorns
+        );
+
+        // Sans Épines : aucun tirage, aucun dégât, aucune usure.
+        let mut app = App::new();
+        app.audio = None;
+        app.player_health.health = 20.0;
+        let mut mob = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Zombie,
+            cgmath::Vector3::new(4.0, 300.0, 4.0),
+            &mut app.rng,
+        );
+        mob.rng = 0x1234_5678;
+        let rng_before = mob.rng;
+        app.mobs.push(mob);
+        app.apply_mob_thorns_to_player(0);
+        assert_eq!(app.player_health.health, 20.0);
+        assert_eq!(app.mobs[0].rng, rng_before, "aucun tirage sans Épines");
+    }
+
+    /// Les **Épines** de l'armure du joueur ripostent contre le mob attaquant :
+    /// dégâts `thorns(player)` au mob, puis `hurtAndBreak(2)` sur la pièce
+    /// d'armure tirée du joueur.
+    #[test]
+    fn epines_du_joueur_blessent_le_mob_attaquant_et_usent_l_armure() {
+        let _ = data();
+        let mut app = App::new();
+        app.audio = None;
+        app.mobs.clear();
+        let chest = crate::minecraft_data::item_id_by_name("diamond_chestplate").unwrap() as u16;
+        app.inventory.slots[crate::inventory::Inventory::armor_slot(2)] =
+            ItemStack::new_item(chest, 1);
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        assert!(meta.add("thorns", 3));
+        app.inventory
+            .set_meta(crate::inventory::Inventory::armor_slot(2), Some(meta));
+        let mut mob = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Zombie,
+            cgmath::Vector3::new(4.0, 300.0, 4.0),
+            &mut app.rng,
+        );
+        app.rng = graine_epines([0, 0, 3, 0]);
+        let uid = mob.uid;
+        let health_before = mob.health;
+        app.mobs.push(mob);
+        let armor_before = app.inventory.slots[crate::inventory::Inventory::armor_slot(2)].damage;
+        app.player_thorns_retaliate(uid);
+        assert!(
+            app.mobs[0].health < health_before,
+            "le zombie doit être blessé par les Épines"
+        );
+        assert!(app.mobs[0].hurt_by_player, "source thorns attribuée au joueur");
+        assert_eq!(
+            app.inventory.slots[crate::inventory::Inventory::armor_slot(2)].damage,
+            armor_before + 2
+        );
+        assert_eq!(
+            app.inventory
+                .meta(crate::inventory::Inventory::armor_slot(2))
+                .map(|m| m.damage),
+            Some((armor_before + 2) as i32)
+        );
     }
 
     /// **Mending** depuis une orbe : `playerTouch` répare l'outil de Mending

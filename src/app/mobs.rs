@@ -829,6 +829,7 @@ impl App {
         // Dégâts de mêlée du tick et dernier attaquant : source position pour
         // `isDamageSourceBlocked` + hache (`canDisableShield`).
         let mut melee_damage = 0.0f32;
+        let mut melee_landed = false;
         let mut melee_source: Option<[f32; 3]> = None;
         let mut melee_axe = false;
         // Dernière source de dégâts du tick (message de mort) : la mêlée
@@ -984,6 +985,7 @@ impl App {
                 mob.tick_offer_flower(&villager_positions, daytime);
             }
         }
+        let mut player_hurt_by_uid: Option<u64> = None;
         if let Ok(mut world) = self.world.lock() {
             // `BellBlockEntity.updateEntities` : HEARD_BELL_TIME (cloche en
             // train de sonner, ≤ 32 blocs, 1 fois / 60 ticks).
@@ -1029,7 +1031,6 @@ impl App {
                 Some(&world),
                 difficulty,
             );
-            let mut player_hurt_by_uid: Option<u64> = None;
             let world_tick = world.ticks.now() as i32;
             // Centres des raids actifs : `PathfindToRaidGoal` lit
             // `Raid.getCenter()` (`mob.raid_center`), et les demandes de
@@ -1154,6 +1155,7 @@ impl App {
                                 mob,
                                 crate::entity::damage_source::DamageCause::Mob,
                             ));
+                            player_hurt_by_uid = Some(mob.uid);
                         }
                         damage += dmg;
                         melee_damage += dmg;
@@ -2281,6 +2283,14 @@ impl App {
         // posés par le tick, puis appliqués ici (le mob ne peut pas emprunter
         // `self.mobs` pendant la boucle). Un coup par mob et par tick.
         let mut mob_attacks = Vec::new();
+        // Ripostes d'Épines inter-mobs (`Mob.doHurtTarget` →
+        // `doEnchantDamageEffects`) : calculées pendant l'application du coup,
+        // résolues après la boucle (emprunts croisés `attaquant`/`victime`).
+        let mut thorns_events: Vec<(
+            usize,
+            usize,
+            Vec<crate::entity::enchant_effects::ThornsProc>,
+        )> = Vec::new();
         for (i, mob) in self.mobs.iter_mut().enumerate() {
             if let Some(attack) = mob.take_pending_mob_attack() {
                 mob_attacks.push((i, attack));
@@ -2349,6 +2359,56 @@ impl App {
                                 1.0,
                             ));
                         }
+                    }
+                    // `doEnchantDamageEffects(this, victim)` : les Épines de
+                    // l'équipement de la victime blessent l'attaquant.
+                    if applied && attacker != attack.target {
+                        let procs = victim.thorns_post_hurt();
+                        if !procs.is_empty() {
+                            thorns_events.push((attack.target, attacker, procs));
+                        }
+                    }
+                }
+            }
+        }
+        // Résolution des ripostes d'Épines entre mobs : l'attaquant encaisse
+        // `thorns(victime)` (source = mob blessé), puis la pièce d'armure
+        // tirée de la victime subit `hurtAndBreak(2)` (Solidité comprise).
+        for (victim_idx, attacker_idx, procs) in thorns_events {
+            let victim_kind = self
+                .mobs
+                .get(victim_idx)
+                .map(|mob| mob.kind)
+                .unwrap_or(MobKind::Zombie);
+            let victim_uid = self.mobs.get(victim_idx).map(|mob| mob.uid);
+            for proc in &procs {
+                if proc.damage <= 0 {
+                    continue;
+                }
+                if let Some(attacker_mob) = self.mobs.get_mut(attacker_idx) {
+                    match victim_uid {
+                        Some(uid) => {
+                            attacker_mob.hurt_from_mob_entity(
+                                proc.damage as f32,
+                                victim_kind,
+                                victim_idx,
+                                crate::entity::ai::EntityId::mob(uid),
+                            );
+                        }
+                        None => {
+                            attacker_mob.hurt_from_mob_index(
+                                proc.damage as f32,
+                                victim_kind,
+                                victim_idx,
+                            );
+                        }
+                    }
+                }
+            }
+            for proc in &procs {
+                if let Some(armor_index) = proc.armor_slot {
+                    if let Some(victim) = self.mobs.get_mut(victim_idx) {
+                        victim.damage_thorns_armor(armor_index);
                     }
                 }
             }
@@ -3301,9 +3361,11 @@ impl App {
         // à la hache). Les dégâts environnementaux du même tick (éclair)
         // restent appliqués.
         if melee_damage > 0.0 && !invulnerable {
+            melee_landed = true;
             if let Some(source) = melee_source {
                 if self.try_block_damage(melee_damage, source, false, melee_axe) {
                     damage = (damage - melee_damage).max(0.0);
+                    melee_landed = false;
                     player_knockback = None;
                     // `LivingEntity.blockedByShield` :
                     // `attacker.knockback(0.5, attacker.x − player.x,
@@ -3358,6 +3420,20 @@ impl App {
                         }
                     }
                 }
+            }
+        }
+        // `Mob.doHurtTarget` → `doEnchantDamageEffects(this, player)` : les
+        // Épines de l'armure du joueur blessent l'attaquant après un coup de
+        // mêlée non bloqué. La douleur effective est appliquée par
+        // `app/frame.rs` (`PlayerHealth::apply_damage`) : on ne déclenche que si
+        // le joueur peut encaisser (pas d'invulnérabilité en cours, vivant).
+        if melee_landed
+            && damage > 0.0
+            && self.player_health.invulnerable <= 0
+            && !self.player_health.is_dead()
+        {
+            if let Some(uid) = player_hurt_by_uid {
+                self.player_thorns_retaliate(uid);
             }
         }
         if damage > 0.0 && !invulnerable {
@@ -3468,6 +3544,10 @@ impl App {
             bool,
             Option<crate::world::block_entity::tnt::TntOwner>,
         )> = Vec::new();
+        // Tireurs mobs des flèches/tridents qui viennent de blesser le joueur :
+        // les Épines du joueur ripostent contre eux après la boucle (le
+        // registre des mobs est emprunté par `p.tick`).
+        let mut pending_player_thorns_targets: Vec<u64> = Vec::new();
 
         let world_arc = self.world.clone();
         let mut world_dimension = String::from("minecraft:overworld");
@@ -3520,6 +3600,14 @@ impl App {
                         false,
                     );
                 let projectile_source = projectile_damage_source(&p, &self.player_name);
+                // `AbstractArrow.onHitEntity` / `ThrownTrident.onHitEntity` :
+                // `doPostHurtEffects(joueur, tireur)` ne concerne que flèches
+                // et tridents (les lancés/potions n'ont pas cet appel).
+                let owner_mob_uid =
+                    p.owner_index.and_then(|oi| mobs.get(oi).map(|m| m.uid));
+                let thorns_projectile_on_player = p.owner
+                    == projectile::ProjectileOwner::Mob
+                    && (p.kind.is_arrow() || p.kind == ProjectileKind::Trident);
                 // `AbstractArrow.onHitEntity` (l. 334-337) : une flèche ou
                 // flèche spectrale sans PierceLevel touche le joueur →
                 // `setArrowCount(+1)` si `hurt` réussit (`ArrowLayer`).
@@ -3565,6 +3653,11 @@ impl App {
                         };
                         if applied {
                             applied_damage += dmg;
+                            if thorns_projectile_on_player {
+                                if let Some(uid) = owner_mob_uid {
+                                    pending_player_thorns_targets.push(uid);
+                                }
+                            }
                             if sticks_in_player {
                                 health.arrow_count += 1;
                             }
@@ -3749,6 +3842,18 @@ impl App {
         }
         projectile::put_projectiles(list);
         self.mobs = mobs;
+        // `AbstractArrow`/`ThrownTrident.onHitEntity` → `doPostHurtEffects` :
+        //   · flèche/trident de mob sur le joueur → Épines du joueur contre le
+        //     tireur (`player_thorns_retaliate`) ;
+        //   · flèche/trident du joueur sur un mob → Épines du mob contre le
+        //     joueur (`take_pending_thorns_on_player`, source `thorns`).
+        for uid in pending_player_thorns_targets {
+            self.player_thorns_retaliate(uid);
+        }
+        for (damage, kind) in projectile::take_pending_thorns_on_player() {
+            let name = kind.display_name();
+            self.apply_thorns_damage_to_player(damage, &name);
+        }
         // `Projectile.onHitBlock` : `TntBlock.onProjectileHit` (amorce le TNT
         // avec le tireur vivant comme propriétaire) et
         // `CampfireBlock.onProjectileHit` (rallume un feu de camp éteint non
@@ -12875,6 +12980,45 @@ mod tests {
         assert!(total >= 2.0, "le zombie doit infliger des dégâts : {total}");
     }
 
+    /// **Épines du joueur** : un zombie qui frappe au corps à corps encaisse la
+    /// riposte (`thorns`) et l'armure enchantée du joueur s'use de 2 points.
+    #[test]
+    fn update_mobs_epines_du_joueur_blessent_le_zombie_attaquant() {
+        let _ = crate::minecraft_data::init();
+        let mut app = flat_app();
+        app.audio = None;
+        app.world_time = 18000; // nuit : pas de brûlure solaire du zombie
+        let chest =
+            crate::minecraft_data::item_id_by_name("diamond_chestplate").unwrap() as u16;
+        let slot = crate::inventory::Inventory::armor_slot(2);
+        app.inventory.slots[slot] = crate::inventory::ItemStack::new_item(chest, 1);
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        assert!(meta.add("thorns", 3));
+        app.inventory.set_meta(slot, Some(meta));
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 7u32;
+        let zombie = Mob::new(
+            MobKind::Zombie,
+            Vector3::new(p.x + 0.9, p.y, p.z),
+            &mut rng,
+        );
+        let health_before = zombie.health;
+        app.mobs.push(zombie);
+        let mut retaliated = false;
+        for _ in 0..400 {
+            app.update_mobs();
+            if app.mobs[0].health < health_before {
+                retaliated = true;
+                break;
+            }
+        }
+        assert!(retaliated, "les Épines doivent blesser le zombie attaquant");
+        assert_eq!(
+            app.inventory.slots[slot].damage, 2,
+            "hurtAndBreak(2) sur le plastron enchanté"
+        );
+    }
+
     /// `DolphinSwimWithPlayerGoal` → `App` ajoute `DOLPHINS_GRACE` (100 ticks)
     /// aux effets du joueur quand un dauphin nage avec lui.
     #[test]
@@ -13686,6 +13830,140 @@ mod tests {
         assert_eq!(app.count_arrows(), 1, "1 flèche ajoutée");
         let left = projectile::with_projectiles(|l| l[0].position.x);
         assert!(left > p.x + 9.0, "la flèche lointaine reste au sol");
+        projectile::clear_projectiles();
+    }
+
+    fn graine_epines_mobs_test(armor: [i32; 4]) -> u32 {
+        for candidate in 1..100_000u32 {
+            let mut rng = candidate;
+            if !crate::entity::enchant_effects::thorns_post_hurt([0, 0], armor, &mut rng)
+                .is_empty()
+            {
+                return candidate;
+            }
+        }
+        panic!("aucune graine ne déclenche Épines");
+    }
+
+    /// Flèche du joueur → mob équipé d'**Épines** : `update_projectiles` publie
+    /// la riposte et la résout sur `PlayerHealth` (source `thorns`), tandis que
+    /// l'armure du mob subit `hurtAndBreak(2)`.
+    #[test]
+    fn update_projectiles_fleche_du_joueur_riposte_epines_du_mob() {
+        let mut app = flat_app();
+        app.audio = None;
+        app.player_health.health = 20.0;
+        app.player_health.invulnerable = 0;
+        projectile::clear_projectiles();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 31u32;
+        let mut mob = Mob::new(
+            MobKind::Zombie,
+            Vector3::new(p.x + 3.0, p.y, p.z),
+            &mut rng,
+        );
+        mob.health = 100.0;
+        mob.ai.anger_ticks = 1000; // pas de tirage d'anger avant Épines
+        let chest =
+            crate::minecraft_data::item_id_by_name("diamond_chestplate").unwrap() as u16;
+        mob.equipment.chest.stack = crate::inventory::ItemStack::new_item(chest, 1);
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        assert!(meta.add("thorns", 3));
+        mob.equipment.chest.meta = Some(meta);
+        mob.rng = graine_epines_mobs_test([0, 0, 3, 0]);
+        app.mobs.push(mob);
+        let mut arrow = projectile::Projectile::arrow_from_player(
+            Point3::new(p.x + 1.5, p.y + 0.6, p.z),
+            Vector3::new(1.0, 0.0, 0.0),
+            1.0,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        arrow.velocity = Vector3::new(1.5, 0.0, 0.0);
+        arrow.crit = false;
+        arrow.base_damage = 2.0;
+        projectile::spawn_projectile(arrow);
+        for _ in 0..10 {
+            app.update_projectiles();
+            if projectile::projectile_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(projectile::projectile_count(), 0, "flèche retirée");
+        assert!(
+            app.player_health.health < 20.0,
+            "Épines du mob : le joueur est blessé ({})",
+            app.player_health.health
+        );
+        assert_eq!(
+            app.player_health.last_damage_source.cause,
+            crate::entity::damage_source::DamageCause::Thorns
+        );
+        assert_eq!(app.mobs[0].equipment.chest.stack.damage, 2);
+        projectile::clear_projectiles();
+    }
+
+    /// Flèche de mob → joueur équipé d'**Épines** : le tireur mob encaisse la
+    /// riposte et l'armure du joueur s'use de 2 points.
+    #[test]
+    fn update_projectiles_fleche_de_mob_riposte_epines_du_joueur() {
+        let mut app = flat_app();
+        app.audio = None;
+        app.world_time = 18000;
+        projectile::clear_projectiles();
+        let chest =
+            crate::minecraft_data::item_id_by_name("diamond_chestplate").unwrap() as u16;
+        let slot = crate::inventory::Inventory::armor_slot(2);
+        app.inventory.slots[slot] = crate::inventory::ItemStack::new_item(chest, 1);
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        assert!(meta.add("thorns", 3));
+        app.inventory.set_meta(slot, Some(meta));
+        app.rng = graine_epines_mobs_test([0, 0, 3, 0]);
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 37u32;
+        let mut skeleton = Mob::new(
+            MobKind::Skeleton,
+            Vector3::new(p.x + 4.0, p.y, p.z),
+            &mut rng,
+        );
+        skeleton.health = 20.0;
+        let uid = skeleton.uid;
+        app.mobs.push(skeleton);
+        let target = crate::physics::PlayerPhysics::new(p);
+        let mut arrow = projectile::Projectile::arrow_from_mob(
+            &crate::entity::mob::Mob::new(
+                MobKind::Skeleton,
+                Vector3::new(p.x + 4.0, p.y, p.z),
+                &mut rng,
+            ),
+            &target,
+            2,
+            &mut rng,
+        );
+        arrow.owner = projectile::ProjectileOwner::Mob;
+        arrow.owner_kind = Some(MobKind::Skeleton);
+        arrow.owner_index = Some(0);
+        arrow.position = Vector3::new(p.x + 1.0, p.y + 0.6, p.z);
+        arrow.velocity = Vector3::new(-1.5, 0.0, 0.0);
+        arrow.crit = false;
+        arrow.base_damage = 2.0;
+        let _ = uid;
+        projectile::spawn_projectile(arrow);
+        for _ in 0..10 {
+            app.update_projectiles();
+            if projectile::projectile_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(projectile::projectile_count(), 0, "flèche retirée");
+        assert!(
+            app.mobs[0].health < 20.0,
+            "le squelette tireur encaisse les Épines ({})",
+            app.mobs[0].health
+        );
+        assert_eq!(app.inventory.slots[slot].damage, 2);
         projectile::clear_projectiles();
     }
 

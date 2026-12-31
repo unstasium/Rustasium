@@ -3198,6 +3198,55 @@ impl Projectile {
         self.pierced_player = false;
     }
 
+    /// `EnchantmentHelper.doPostHurtEffects(victime, tireur)` pour **Épines**
+    /// après qu'une flèche ou un trident a blessé un mob (uniquement si
+    /// `hurt` a réussi, comme `AbstractArrow.onHitEntity` l. 334-337) :
+    ///   · tireur `Mob` identifié (`owner_index`) → riposte `thorns(victime)`
+    ///     sur le tireur via `hurt_from_mob_entity` ;
+    ///   · tireur `Player` → la blessure au joueur (source `thorns`, entité
+    ///     victime) est publiée dans [`take_pending_thorns_on_player`] car
+    ///     `PlayerHealth` vit dans l'app ; la pièce d'armure tirée de la
+    ///     victime subit `hurtAndBreak(2)` dans tous les cas.
+    fn mob_thorns_after_projectile_hit(&mut self, mobs: &mut [Mob], victim: usize) {
+        if !matches!(self.owner, ProjectileOwner::Player | ProjectileOwner::Mob) {
+            return;
+        }
+        let procs = mobs[victim].thorns_post_hurt();
+        if procs.is_empty() {
+            return;
+        }
+        let victim_kind = mobs[victim].kind;
+        let victim_uid = mobs[victim].uid;
+        for proc in &procs {
+            if proc.damage <= 0 {
+                continue;
+            }
+            match (self.owner, self.owner_index) {
+                (ProjectileOwner::Mob, Some(oi)) if oi != victim => {
+                    if let Some(attacker) = mobs.get_mut(oi) {
+                        attacker.hurt_from_mob_entity(
+                            proc.damage as f32,
+                            victim_kind,
+                            victim,
+                            EntityId::mob(victim_uid),
+                        );
+                    }
+                }
+                (ProjectileOwner::Player, _) => {
+                    PENDING_THORNS_ON_PLAYER.with(|slot| {
+                        slot.borrow_mut().push((proc.damage as f32, victim_kind))
+                    });
+                }
+                _ => {}
+            }
+        }
+        for proc in &procs {
+            if let Some(armor_index) = proc.armor_slot {
+                mobs[victim].damage_thorns_armor(armor_index);
+            }
+        }
+    }
+
     /// `AbstractArrow.onHitEntity` (l. 284-389) : dégâts `hit_damage`, recul
     /// `LivingEntity.knockback(0.4)` depuis le tireur, `push` si `knockback > 0`,
     /// percement (entités ignorées via `pierced_mobs`/`pierced_player`,
@@ -3247,8 +3296,8 @@ impl Projectile {
                         });
                     }
                     let blocked = mobs[i].kind == MobKind::Shulker && mobs[i].is_shulker_closed();
-                    if !blocked {
-                        hurt_mob_by_projectile(
+                    let hurt_ok = !blocked
+                        && hurt_mob_by_projectile(
                             mobs,
                             i,
                             damage,
@@ -3256,6 +3305,8 @@ impl Projectile {
                             self.owner_kind,
                             self.owner_index,
                         );
+                    if hurt_ok {
+                        self.mob_thorns_after_projectile_hit(mobs, i);
                     }
                     let v = knockback_velocity_with_resistance(
                         mobs[i].velocity,
@@ -3310,6 +3361,7 @@ impl Projectile {
                             self.owner_index,
                         );
                     if hurt_ok {
+                        self.mob_thorns_after_projectile_hit(mobs, i);
                         let v = knockback_velocity_with_resistance(
                             mobs[i].velocity,
                             mobs[i].on_ground,
@@ -4349,6 +4401,11 @@ thread_local! {
     /// l'app qui seule connaît la météo (`isThundering`) et les éclairs.
     static CHANNELING_STRIKES: std::cell::RefCell<Vec<[f32; 3]>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Ripostes d'Épines de mobs blessés par un projectile **du joueur** :
+    /// `(dégâts, espèce de la victime)`, appliquées au joueur par l'app
+    /// (`App::apply_thorns_damage_to_player`) qui possède `PlayerHealth`.
+    static PENDING_THORNS_ON_PLAYER: std::cell::RefCell<Vec<(f32, MobKind)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Tridents à rendre à l'inventaire :
@@ -4360,6 +4417,12 @@ pub fn take_trident_returns() -> Vec<(u16, bool, i32, i32, bool)> {
 /// Positions des victimes frappées par un trident Channeling.
 pub fn take_channeling_strikes() -> Vec<[f32; 3]> {
     CHANNELING_STRIKES.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+}
+
+/// Ripostes d'Épines d'un mob blessé par un projectile du joueur, à appliquer
+/// au joueur : `(dégâts, espèce du mob blessé)`.
+pub fn take_pending_thorns_on_player() -> Vec<(f32, MobKind)> {
+    PENDING_THORNS_ON_PLAYER.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
 }
 
 fn queue_trident_return(
@@ -4390,6 +4453,7 @@ pub fn clear_projectiles() {
     PROJECTILES.with(|slot| slot.borrow_mut().clear());
     TRIDENT_RETURNS.with(|slot| slot.borrow_mut().clear());
     CHANNELING_STRIKES.with(|slot| slot.borrow_mut().clear());
+    PENDING_THORNS_ON_PLAYER.with(|slot| slot.borrow_mut().clear());
 }
 
 /// Ajoute un projectile (tir joueur/mob, `Level.addFreshEntity`).
@@ -4624,6 +4688,111 @@ mod tests {
         assert!(mobs[0].velocity.x > 0.2, "recul : {:?}", mobs[0].velocity);
         // `AbstractArrow.onHitEntity` : +1 flèche plantée sans percement.
         assert_eq!(mobs[0].arrow_count, 1, "flèche plantée comptée");
+    }
+
+    fn graine_epines_projectile(armor: [i32; 4]) -> u32 {
+        for candidate in 1..100_000u32 {
+            let mut rng = candidate;
+            if !crate::entity::enchant_effects::thorns_post_hurt([0, 0], armor, &mut rng)
+                .is_empty()
+            {
+                return candidate;
+            }
+        }
+        panic!("aucune graine ne déclenche Épines");
+    }
+
+    /// Flèche de mob → mob avec **Épines** : la victime riposte contre le
+    /// tireur (`thorns(victime)`), et sa pièce d'armure tirée subit 2 points
+    /// d'usure.
+    #[test]
+    fn fleche_de_mob_contre_epines_blesse_le_tireur() {
+        clear_projectiles();
+        let world = flat_world();
+        let mut rng = 21u32;
+        let mut shooter = Mob::new(MobKind::Skeleton, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        shooter.health = 20.0;
+        let mut victim = Mob::new(MobKind::Zombie, Vector3::new(12.5, 300.0, 8.5), &mut rng);
+        victim.health = 20.0;
+        victim.ai.anger_ticks = 1000; // pas de tirage d'anger avant Épines
+        let chest = crate::minecraft_data::item_id_by_name("diamond_chestplate").unwrap() as u16;
+        victim.equipment.chest.stack = crate::inventory::ItemStack::new_item(chest, 1);
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        assert!(meta.add("thorns", 3));
+        victim.equipment.chest.meta = Some(meta);
+        victim.rng = graine_epines_projectile([0, 0, 3, 0]);
+        let player = PlayerPhysics::new(Point3::new(4.5, 300.0, 8.5));
+        let mut p = Projectile::arrow_from_mob(&shooter, &player, 2, &mut rng);
+        p.owner_index = Some(0);
+        p.position = Vector3::new(10.5, 300.6, 8.5);
+        p.velocity = Vector3::new(1.6, 0.0, 0.0);
+        p.crit = false;
+        p.base_damage = 2.0;
+        let mut mobs = vec![shooter, victim];
+        let mut no_hit = |_dmg: f32, _kb: Vector3<f32>, _on_fire: bool| true;
+        for _ in 0..40 {
+            if p.is_removed() {
+                break;
+            }
+            p.tick(&world, None, &mut mobs, &mut no_hit);
+        }
+        assert!(p.is_removed(), "flèche retirée à l'impact");
+        assert!(mobs[1].health < 20.0, "victime blessée");
+        assert!(
+            mobs[0].health < 20.0,
+            "tireur blessé par les Épines : {}",
+            mobs[0].health
+        );
+        assert_eq!(mobs[1].equipment.chest.stack.damage, 2);
+        assert!(take_pending_thorns_on_player().is_empty());
+        clear_projectiles();
+    }
+
+    /// Flèche du joueur → mob avec **Épines** : la riposte destinée au joueur
+    /// est publiée (`take_pending_thorns_on_player`) avec les dégâts et
+    /// l'espèce de la victime, et l'armure du mob s'use de 2.
+    #[test]
+    fn fleche_du_joueur_contre_epines_publie_la_riposte() {
+        clear_projectiles();
+        let world = flat_world();
+        let mut rng = 23u32;
+        let mut mob = Mob::new(MobKind::Zombie, Vector3::new(12.5, 300.0, 8.5), &mut rng);
+        mob.health = 20.0;
+        mob.ai.anger_ticks = 1000; // pas de tirage d'anger avant Épines
+        let chest = crate::minecraft_data::item_id_by_name("diamond_chestplate").unwrap() as u16;
+        mob.equipment.chest.stack = crate::inventory::ItemStack::new_item(chest, 1);
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        assert!(meta.add("thorns", 3));
+        mob.equipment.chest.meta = Some(meta);
+        mob.rng = graine_epines_projectile([0, 0, 3, 0]);
+        let mut p = Projectile::arrow_from_player(
+            Point3::new(8.5, 301.52, 8.5),
+            Vector3::new(1.0, 0.0, 0.0),
+            1.0,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        p.velocity = Vector3::new(1.5, 0.0, 0.0);
+        p.position.y = 300.6;
+        p.crit = false;
+        let mut mobs = vec![mob];
+        let mut no_hit = |_dmg: f32, _kb: Vector3<f32>, _on_fire: bool| true;
+        for _ in 0..40 {
+            if p.is_removed() {
+                break;
+            }
+            p.tick(&world, None, &mut mobs, &mut no_hit);
+        }
+        assert!(p.is_removed());
+        assert_eq!(mobs[0].equipment.chest.stack.damage, 2);
+        let pending = take_pending_thorns_on_player();
+        assert_eq!(pending.len(), 1, "une riposte publiée pour le joueur");
+        let (damage, kind) = pending[0];
+        assert!((1.0..=4.0).contains(&damage), "dégâts {:?}", damage);
+        assert_eq!(kind, MobKind::Zombie);
+        clear_projectiles();
     }
 
     /// Flèche de mob → joueur : le callback reçoit les dégâts et le recul ;

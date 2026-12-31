@@ -1,5 +1,45 @@
 ## [Unreleased]
 
+### Gameplay : Épines (Thorns) câblées au combat (mêlée et projectiles)
+- **`entity/enchant_effects.rs`** : `thorns_post_hurt` porte exactement
+  `EnchantmentHelper.doPostHurtEffects` + `ThornsEnchantment.doPostHurt` :
+  parcours `getAllSlots()` (mains puis pieds/jambes/torse/tête), tirage
+  `getRandomItemWith(THORNS, hurt)` dans l'ordre des pièces d'armure **avant**
+  le jet de chance (`nextFloat < 0,15 × niveau`), dégâts `1..=4` (ou
+  `niveau − 10` au-delà de 10), résultat `ThornsProc { armor_slot, damage }` ;
+  aucun tirage sans Épines. `THORNS_CHANCE_PER_LEVEL` public.
+- **`entity/mob.rs`** : `Mob::thorns_post_hurt` (niveaux des 6 emplacements
+  dans l'ordre Vanilla, RNG du mob), `Mob::damage_thorns_armor` et
+  `EquippedItem::damage_unbreaking` (`hurtAndBreak(2)` avec Solidité,
+  `Unbreakable`, casse effaçant pile/méta/NBT brut).
+- **`app/gameplay.rs`** : `player_thorns_levels`, `roll_player_thorns`,
+  `damage_player_thorns_armor`, `player_thorns_retaliate` (riposte contre le
+  mob attaquant, dégâts `thorns(player)`), `apply_mob_thorns_to_player` et
+  `apply_thorns_damage_to_player` (dégâts `thorns` subis par le joueur via
+  l'armure/EPF, exhaustion 0,1, source attribuée au mob) ; `roll_thorns`
+  réutilise le helper pur. `attack_mob_with_item` déclenche les Épines de
+  l'armure du mob touché et use la pièce tirée de 2 points.
+- **`app/mobs.rs`** : ripostes d'Épines inter-mobs après un coup de mêlée
+  réussi (`Mob.doHurtTarget` → `doEnchantDamageEffects`) ; Épines du joueur
+  contre un mob qui le blesse au corps à corps (blocage bouclier exclu,
+  invulnérabilité/jeu créatif respectés, y compris les passagers
+  `tick_rider`) ; flèches/tridents du joueur blessant un mob → riposte
+  publiée par `take_pending_thorns_on_player` puis appliquée au joueur ;
+  flèches/tridents de mob blessant le joueur → Épines du joueur contre le
+  tireur.
+- **`entity/projectile.rs`** : `mob_thorns_after_projectile_hit` sur
+  `AbstractArrow.onHitEntity`/`ThrownTrident.onHitEntity` (uniquement si le
+  `hurt` réussit) : tireur mob → `hurt_from_mob_entity`, tireur joueur →
+  événement différé `(dégâts, espèce)` + `hurtAndBreak(2)` immédiat sur la
+  pièce tirée de la victime.
+- **Écarts documentés** : son `enchant.thorns.hit` non émis ; attaques
+  spéciales hors mêlée/flèche/trident non câblées ; plusieurs déclenchements
+  simultanés suivent l'invulnérabilité simple de `PlayerHealth`.
+- **Tests** : `thorns_post_hurt_*` (ordre des tirages, mains seules, niveau
+  > 10), `epines_du_mob_*` / `epines_du_joueur_*`,
+  `update_mobs_epines_du_joueur_*`, `fleche_*_epines_*`,
+  `update_projectiles_fleche_*_epines_*` (9 tests verts).
+
 ### Moteur ticks/chaudrons : positions de pluie réutilisées et sections sales sans allocation
 - **`world/block/mod.rs` (`precipitation_tick`)** : les positions monde des
   chaudrons d'un chunk sont copiées dans un tampon `TickScratch` réutilisé

@@ -3889,6 +3889,44 @@ impl EquippedItem {
         self.stack.is_empty() && self.raw.is_none()
     }
 
+    /// `ItemStack.hurtAndBreak(amount, mob, …)` sur une pièce d'équipement de
+    /// mob : règle Solidité, `Unbreakable`, casse à `max_damage` (pile, méta
+    /// et NBT brut effacés). Renvoie vrai si la pièce a cassé.
+    pub fn damage_unbreaking(&mut self, amount: u16, rng: &mut u32) -> bool {
+        if amount == 0
+            || !self.stack.is_damageable()
+            || self
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.unbreakable)
+        {
+            return false;
+        }
+        let level = self
+            .meta
+            .as_ref()
+            .map_or(0, |meta| crate::entity::enchant_effects::level_of(meta, "unbreaking"));
+        let actual = crate::entity::enchant_effects::unbreaking_damage_for(
+            amount as u32,
+            level,
+            true,
+            rng,
+        ) as u16;
+        if actual == 0 {
+            return false;
+        }
+        self.stack.damage = self.stack.damage.saturating_add(actual);
+        let broken = self.stack.damage >= self.stack.max_damage();
+        if broken {
+            self.stack = ItemStack::EMPTY;
+            self.meta = None;
+            self.raw = None;
+        } else if let Some(meta) = self.meta.as_mut() {
+            meta.damage = self.stack.damage as i32;
+        }
+        broken
+    }
+
     /// Id d'item moteur (`0` si inconnu/vide) — commodité pour le rendu.
     pub fn item_id(&self) -> u16 {
         if self.stack.is_empty() {
@@ -13921,6 +13959,53 @@ impl Mob {
             }
         }
         resistance.clamp(0.0, 1.0)
+    }
+
+    /// Niveaux d'Épines de l'équipement dans l'ordre `getAllSlots()` :
+    /// mains `[principale, secondaire]` puis armure
+    /// `[pieds, jambes, torse, tête]`.
+    pub fn thorns_levels(&self) -> ([i32; 2], [i32; 4]) {
+        let level = |slot: &EquippedItem| {
+            slot.meta
+                .as_ref()
+                .map_or(0, |meta| crate::entity::enchant_effects::level_of(meta, "thorns"))
+        };
+        (
+            [
+                level(&self.equipment.main_hand),
+                level(&self.equipment.off_hand),
+            ],
+            [
+                level(&self.equipment.feet),
+                level(&self.equipment.legs),
+                level(&self.equipment.chest),
+                level(&self.equipment.head),
+            ],
+        )
+    }
+
+    /// `EnchantmentHelper.doPostHurtEffects(hurt, attacker)` pour **Épines**
+    /// sur un mob blessé : joue `ThornsEnchantment.doPostHurt` pour chaque
+    /// emplacement porteur (RNG `self.rng`) et renvoie les ripostes à infliger.
+    pub fn thorns_post_hurt(&mut self) -> Vec<crate::entity::enchant_effects::ThornsProc> {
+        let (hands, armor) = self.thorns_levels();
+        if hands.iter().chain(armor.iter()).all(|&level| level <= 0) {
+            return Vec::new();
+        }
+        crate::entity::enchant_effects::thorns_post_hurt(hands, armor, &mut self.rng)
+    }
+
+    /// `ItemStack.hurtAndBreak(2, mob)` sur la pièce d'armure choisie par
+    /// `getRandomItemWith(THORNS, mob)` (`0` = pieds … `3` = tête).
+    pub fn damage_thorns_armor(&mut self, armor_index: usize) -> bool {
+        let (slot, rng) = match armor_index {
+            0 => (&mut self.equipment.feet, &mut self.rng),
+            1 => (&mut self.equipment.legs, &mut self.rng),
+            2 => (&mut self.equipment.chest, &mut self.rng),
+            3 => (&mut self.equipment.head, &mut self.rng),
+            _ => return false,
+        };
+        slot.damage_unbreaking(2, rng)
     }
 
     /// `EnchantmentHelper.getEnchantmentLevel(ench, LivingEntity)` : niveau

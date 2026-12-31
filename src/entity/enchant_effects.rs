@@ -16,10 +16,23 @@
 //     prennent un PRNG xorshift `&mut u32` (cf. `entity::rand01`/`rand_int`) ;
 //     aucun appel à `rand` n'est fait ici.
 //
-// ── Points de branchement (aucune intégration faite ici) ────────────────────
+// ── Points de branchement ───────────────────────────────────────────────────
 //   - `entity/mob.rs::Mob::hurt` / `app::mobs` : dégâts finaux avec
-//     [`final_damage`] (armure + toughness + EPF), [`thorns_trigger`],
-//     [`thorns_damage`], [`knockback_strength`], [`fire_aspect_ticks`] ;
+//     [`final_damage`] (armure + toughness + EPF), [`knockback_strength`],
+//     [`fire_aspect_ticks`] ; **Épines** : [`thorns_post_hurt`] est le port
+//     exact de `EnchantmentHelper.doPostHurtEffects` + `ThornsEnchantment`
+//     (tirage de la pièce d'armure, jet de chance, dégâts, `hurtAndBreak(2)`).
+//     Câblé dans `app/gameplay.rs` (`attack_mob_with_item`,
+//     `player_thorns_retaliate`, `apply_mob_thorns_to_player`), `app/mobs.rs`
+//     (mêlée mob↔mob et projectile↔joueur) et `entity/projectile.rs`
+//     (flèches/tridents sur mob). Écarts documentés restants :
+//     `DamageEffects.THORNS` (`enchant.thorns.hit`) n'est pas joué ; les
+//     déclenchements par attaques spéciales hors mêlée/flèche/trident
+//     (boules de feu, crânes du Wither, projectile de Shulker, Slime, dragon,
+//     loup/abeille…) ne sont pas câblés ; plusieurs ripostes dans le même
+//     `doPostHurtEffects` suivent l'invulnérabilité simple de `PlayerHealth`
+//     (la comparaison `amount > lastHurt` de `LivingEntity.hurt` n'est pas
+//     rejouée) ;
 //   - `entity/drops.rs` : [`looting_bonus`], [`looting_roll`],
 //     [`looting_chance`], [`fortune_ore_multiplier`], [`silk_touch`] ;
 //   - `inventory`/`UserAction` d'usure : [`unbreaking_damage`] (outils),
@@ -675,9 +688,12 @@ pub fn swift_sneak_speed(level: i32) -> f32 {
 
 // ──────────────────────────────── Épines ────────────────────────────────────
 
+/// Épines : chance par niveau (`ThornsEnchantment.CHANCE_PER_LEVEL` = 0,15).
+pub const THORNS_CHANCE_PER_LEVEL: f32 = 0.15;
+
 /// Épines : chance de riposte (`0.15 * niveau`, plafonnée à 1).
 pub fn thorns_chance(level: i32) -> f32 {
-    (0.15 * level.max(0) as f32).clamp(0.0, 1.0)
+    (THORNS_CHANCE_PER_LEVEL * level.max(0) as f32).clamp(0.0, 1.0)
 }
 
 /// Épines : dégâts renvoyés (`1..=4`, ou `niveau - 10` au-delà de 10).
@@ -694,6 +710,74 @@ pub fn thorns_damage(level: i32, rng: &mut u32) -> i32 {
 /// Épines : jet de riposte (vrai si l'attaquant est touché).
 pub fn thorns_trigger(level: i32, rng: &mut u32) -> bool {
     level > 0 && rand01(rng) < thorns_chance(level)
+}
+
+/// Résultat d'un déclenchement d'Épines (`ThornsEnchantment.doPostHurt`) :
+/// dégâts à infliger à l'attaquant et emplacement d'armure (0 = pieds,
+/// 1 = jambes, 2 = torse, 3 = tête) choisi par `getRandomItemWith` pour subir
+/// `hurtAndBreak(2, hurtEntity)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThornsProc {
+    /// Index d'armure `0..=3` (`pieds, jambes, torse, tête`) de l'item choisi
+    /// par `EnchantmentHelper.getRandomItemWith(THORNS, hurt)` ; `None` si
+    /// l'entité blessée ne porte aucune pièce d'armure avec Épines.
+    pub armor_slot: Option<usize>,
+    /// Dégâts renvoyés (`getDamage(level, random)`).
+    pub damage: i32,
+}
+
+/// Joue `EnchantmentHelper.doPostHurtEffects(hurt, attacker)` pour les
+/// enchantements **Épines** de l'entité blessée.
+///
+/// `hand_levels` = niveaux d'Épines des mains `[principale, secondaire]` et
+/// `armor_levels` = niveaux des quatre pièces `[pieds, jambes, torse, tête]`
+/// (ordre `getAllSlots()` de Vanilla : mains puis armure `ArmorItems`).
+///
+/// Pour chaque emplacement portant Épines (dans l'ordre de `getAllSlots()`),
+/// `ThornsEnchantment.doPostHurt` :
+///   1. tire d'abord l'item d'armure ciblé par `getRandomItemWith(THORNS,
+///      hurt)` (`nextInt(nombre)` parmi les pièces d'armure portant Épines,
+///      ordre `feet, legs, chest, head` — même tirage même quand le jet de
+///      chance échoue, comme Java) ;
+///   2. teste `shouldHit(level, random)` (`nextFloat() < 0,15 × niveau`) ;
+///   3. en cas de succès, tire `getDamage(level, random)` (`1..=4`, ou
+///      `niveau − 10` au-delà de 10) et renvoie un [`ThornsProc`].
+///
+/// Les niveaux `<= 0` sont ignorés sans tirage. Chaque déclenchement réussi
+/// laisse `hurtAndBreak(2)` sur l'item choisi (même pièce à chaque fois) et
+/// `attacker.hurt(damageSources().thorns(hurt), dégâts)`.
+pub fn thorns_post_hurt(
+    hand_levels: [i32; 2],
+    armor_levels: [i32; 4],
+    rng: &mut u32,
+) -> Vec<ThornsProc> {
+    let mut out = Vec::new();
+    let mut candidates = [0usize; 4];
+    let mut candidate_count = 0usize;
+    for (i, &level) in armor_levels.iter().enumerate() {
+        if level > 0 {
+            candidates[candidate_count] = i;
+            candidate_count += 1;
+        }
+    }
+    for level in hand_levels.into_iter().chain(armor_levels) {
+        if level <= 0 {
+            continue;
+        }
+        let armor_slot = if candidate_count == 0 {
+            None
+        } else {
+            let pick = rand_int(rng, candidate_count as u32) as usize;
+            Some(candidates[pick])
+        };
+        if thorns_trigger(level, rng) {
+            out.push(ThornsProc {
+                armor_slot,
+                damage: thorns_damage(level, rng),
+            });
+        }
+    }
+    out
 }
 
 // ──────────────────────────── Recul / embrasement ───────────────────────────
@@ -1126,6 +1210,99 @@ mod tests {
         // Le jet de riposte suit la chance (45 % au niveau III).
         let hits = (0..10_000).filter(|_| thorns_trigger(3, &mut rng)).count();
         assert!((4300..=4700).contains(&hits), "ripostes {hits} hors plage");
+    }
+
+    #[test]
+    fn thorns_post_hurt_aucun_tirage_sans_epines() {
+        let mut rng = 0x1234_5678u32;
+        let before = rng;
+        assert!(thorns_post_hurt([0, 0], [0, 0, 0, 0], &mut rng).is_empty());
+        assert_eq!(rng, before, "aucun tirage sans Épines");
+    }
+
+    #[test]
+    fn thorns_post_hurt_choisit_une_piece_et_applique_le_jet() {
+        // Une seule pièce : `rand_int(1)` consomme un tirage, puis le jet de
+        // chance et éventuellement les dégâts. On reproduit la séquence
+        // attendue avec les mêmes primitives pour vérifier l'ordre exact.
+        let armor = [0, 0, 3, 0];
+        let mut seed_hit = None;
+        for candidate in 1..10_000u32 {
+            let mut r = candidate;
+            if !thorns_post_hurt([0, 0], armor, &mut r).is_empty() {
+                seed_hit = Some(candidate);
+                break;
+            }
+        }
+        let seed = seed_hit.expect("au moins un déclenchement");
+        let mut expected_rng = seed;
+        let _pick = rand_int(&mut expected_rng, 1);
+        let mut expected = Vec::new();
+        if thorns_trigger(3, &mut expected_rng) {
+            expected.push(ThornsProc {
+                armor_slot: Some(2),
+                damage: thorns_damage(3, &mut expected_rng),
+            });
+        }
+        let mut rng = seed;
+        let got = thorns_post_hurt([0, 0], armor, &mut rng);
+        assert_eq!(got, expected);
+        assert_eq!(rng, expected_rng);
+    }
+
+    #[test]
+    fn thorns_post_hurt_plusieurs_pieces_et_mains() {
+        // Deux pièces d'armure avec Épines : la pièce tirée est toujours dans
+        // l'ensemble {0, 2}, et les deux emplacements sont visités dans
+        // l'ordre pieds/torse (chacun fait son propre jet).
+        let mut rng = 0xDEAD_BEEFu32;
+        let mut seen_zero = false;
+        let mut seen_two = false;
+        let mut procs_total = 0usize;
+        for _ in 0..4000 {
+            let procs = thorns_post_hurt([0, 0], [3, 0, 3, 0], &mut rng);
+            for proc in procs {
+                procs_total += 1;
+                match proc.armor_slot {
+                    Some(0) => seen_zero = true,
+                    Some(2) => seen_two = true,
+                    other => panic!("pièce inattendue : {other:?}"),
+                }
+                assert!((1..=4).contains(&proc.damage));
+            }
+        }
+        assert!(seen_zero && seen_two, "les deux pièces doivent être tirées");
+        // Deux jets à 45 % par appel, sur 4000 appels.
+        assert!((3200..=4000).contains(&procs_total), "déclenchements {procs_total}");
+        // Épines uniquement sur la main principale : aucune pièce d'armure
+        // n'est ciblée (`getRandomItemWith` vide) mais la riposte peut partir.
+        let mut hand_hit = None;
+        for candidate in 1..10_000u32 {
+            let mut r = candidate;
+            let procs = thorns_post_hurt([3, 0], [0, 0, 0, 0], &mut r);
+            if !procs.is_empty() {
+                hand_hit = Some((procs, r));
+                break;
+            }
+        }
+        let (procs, _) = hand_hit.expect("Épines en main déclenche");
+        assert_eq!(procs[0].armor_slot, None);
+        // Niveau > 10 : dégâts fixes sans tirage supplémentaire.
+        let mut seed_12 = None;
+        for candidate in 1..10_000u32 {
+            let mut r = candidate;
+            if !thorns_post_hurt([0, 0], [12, 0, 0, 0], &mut r).is_empty() {
+                seed_12 = Some(candidate);
+                break;
+            }
+        }
+        let mut rng = seed_12.expect("niveau 12 : au moins un déclenchement");
+        let mut expected_rng = rng;
+        let _pick = rand_int(&mut expected_rng, 1);
+        assert!(thorns_trigger(12, &mut expected_rng));
+        let procs = thorns_post_hurt([0, 0], [12, 0, 0, 0], &mut rng);
+        assert_eq!(rng, expected_rng, "niveau > 10 : pas de tirage de dégâts");
+        assert_eq!(procs.first().map(|p| p.damage), Some(2));
     }
 
     #[test]
