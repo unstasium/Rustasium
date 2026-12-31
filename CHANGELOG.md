@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Moteur/perf : déduplication O(1) des chunks sales, explosions et registres sculk
+- **`world/tick.rs`** : nouveau `DirtyChunks` (`Vec` ordonné + `ChunkSet` à
+  hachage rapide) remplaçant `extend_unique`/`Vec::contains` dans tout le tick
+  de monde (phases 1 à 7, ticks servis, neighbor updates, bureau de lecture,
+  random ticks) : l'ordre d'insertion et le dédoublonnage sont identiques,
+  sans coût quadratique quand un tick touche des centaines de chunks.
+- **`world/block_entity/explosion.rs`** : `collect_blocks` déduplique les
+  positions touchées via `PosSet` en conservant exactement l'ordre d'insertion
+  Vanilla (plus de `Vec::contains` linéaire sur la coquille 16³).
+- **`world/block_entity/sculk_{sensor,shrieker,catalyst}.rs`** : fusion des
+  positions du cache monde et du registre par `extend` + `sort`/`dedup` au
+  lieu d'un `contains` linéaire par entrée.
+- **Mesure** (`bench_dirty_chunks_vs_vec_contains`, ignoré) : 768 clés,
+  `Vec::contains` 0,1079 ms → `DirtyChunks` 0,0111 ms (×9,7).
+- **Tests** : `dirty_chunks_meme_ordre_que_vec_contains` ; suites
+  `world::tick::` (26), `world::block_entity::` (359) et `sculk_` (53) vertes.
+
 ### Moteur/LOD : itération du périmètre d'anneau en O(8r)` (streaming et colonnes lointaines)
 - **`world/streaming.rs`** : `ring_columns` ne balaie plus le carré complet
   `(2r+1)²` pour filtrer le périmètre à chaque anneau (somme en O(R³) sur un

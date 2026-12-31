@@ -360,13 +360,11 @@ pub fn tick_world(world: &mut World) -> Vec<ChunkKey> {
     let mut dirty: Vec<ChunkKey> = Vec::new();
     let mut positions: Vec<Pos> = world.sculk_shriekers.keys().copied().collect();
     // États restaurés depuis `block_entities.json` : adoptés au premier tick.
-    for pos in crate::world::block_entity::positions_of(
+    // Fusion O(n log n) : `extend` puis `sort`/`dedup` au lieu d'un
+    // `Vec::contains` linéaire par entrée du registre.
+    positions.extend(crate::world::block_entity::positions_of(
         crate::world::block_entity::BlockEntityKind::SculkShrieker,
-    ) {
-        if !positions.contains(&pos) {
-            positions.push(pos);
-        }
-    }
+    ));
     positions.sort_unstable();
     positions.dedup();
     let now = world.ticks.now();

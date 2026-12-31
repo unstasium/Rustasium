@@ -69,7 +69,7 @@ use crate::physics::collision::block_collision_boxes_for_state_at;
 use crate::world::block::{block_of_state, is_air_state};
 use crate::world::chunk::{BLOCK_AIR, CHUNK_SIZE_Y};
 use crate::world::fluid::fluid_of_state;
-use crate::world::world::{ChunkKey, World};
+use crate::world::world::{ChunkKey, PosSet, World};
 
 use super::Pos;
 
@@ -495,6 +495,11 @@ fn collect_blocks(
     dangerous_wither_skull: bool,
 ) -> Vec<Pos> {
     let mut out: Vec<Pos> = Vec::new();
+    // Déduplication O(1) des positions (même ordre d'insertion que le
+    // `ObjectArrayList.contains` Vanilla) : sur une explosion de rayon 4+ la
+    // coquille 16³ croise des centaines de blocs et le `Vec::contains` linéaire
+    // devenait quadratique.
+    let mut seen: PosSet = PosSet::default();
     for j in 0..RAY_GRID {
         for k in 0..RAY_GRID {
             for l in 0..RAY_GRID {
@@ -540,7 +545,7 @@ fn collect_blocks(
                         f -= (resistance + 0.3) * RAY_BLOCK_DECAY;
                     }
                     // `shouldBlockExplode` (défaut : true) : collecté si `f > 0`.
-                    if f > 0.0 && !is_air_state(state) && !out.contains(&pos) {
+                    if f > 0.0 && !is_air_state(state) && seen.insert(pos) {
                         out.push(pos);
                     }
                     x += dx * RAY_STEP as f64;

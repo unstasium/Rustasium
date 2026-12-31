@@ -53,7 +53,7 @@ use crate::world::block::{block_of_state, is_installed};
 use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
 use crate::world::command_block::CommandSource;
 use crate::world::fluid::FluidKind;
-use crate::world::world::{ChunkHasher, ChunkKey, World};
+use crate::world::world::{ChunkHasher, ChunkKey, ChunkSet, World};
 
 /// Ensemble de `(position, nature)` de ticks planifiés à hachage rapide
 /// (`ChunkHasher`, style FxHash) : `schedule` insère et
@@ -122,13 +122,48 @@ pub(crate) fn collect_tick_chunk_keys(world: &World, out: &mut Vec<ChunkKey>) {
     }
 }
 
-/// Ajoute `src` à `dst` en dédupliquant (listes de chunks sales par tick :
-/// parcours linéaire suffisant).
-fn extend_unique(dst: &mut Vec<ChunkKey>, src: impl IntoIterator<Item = ChunkKey>) {
-    for key in src {
-        if !dst.contains(&key) {
-            dst.push(key);
+/// Accumulateur de chunks sales à déduplication **O(1)** (`ChunkSet`, même
+/// hachage rapide que le reste du monde) tout en conservant l'**ordre
+/// d'insertion** historique du `Vec` : remplacer `Vec::contains` linéaire par
+/// une table de hachage évite un coût quadratique quand un tick touche des
+/// centaines de chunks (neighbor updates en cascade, fluides, random ticks).
+///
+/// L'ordre des clés renvoyées est identique à l'ancien `extend_unique` (première
+/// apparition seulement), donc les listes de chunks sales transmises au maillage
+/// restent déterministes et inchangées.
+pub(crate) struct DirtyChunks {
+    keys: Vec<ChunkKey>,
+    seen: ChunkSet,
+}
+
+impl DirtyChunks {
+    pub(crate) fn new() -> Self {
+        Self {
+            keys: Vec::new(),
+            seen: ChunkSet::default(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, key: ChunkKey) -> bool {
+        if self.seen.insert(key) {
+            self.keys.push(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) fn extend(&mut self, src: impl IntoIterator<Item = ChunkKey>) {
+        for key in src {
+            self.insert(key);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(self) -> Vec<ChunkKey> {
+        self.keys
     }
 }
 
@@ -432,7 +467,7 @@ impl World {
     fn tick_inner(&mut self) -> Vec<ChunkKey> {
         self.phase_log.clear();
         self.last_served_ticks.clear();
-        let mut dirty: Vec<ChunkKey> = Vec::new();
+        let mut dirty = DirtyChunks::new();
 
         // Un pas d'horloge par tick de monde : blocs et fluides la partagent.
         self.ticks.advance();
@@ -445,18 +480,18 @@ impl World {
         // de cette phase sont **groupées** et traitées par la phase 2.
         self.phase_log.push(TickPhase::Scheduled);
         self.defer_neighbor_updates = true;
-        extend_unique(&mut dirty, self.serve_due_block_ticks());
+        dirty.extend(self.serve_due_block_ticks());
 
         // Phase 2 : neighbor updates (éditions groupées, dédupliquées).
         self.phase_log.push(TickPhase::NeighborUpdates);
-        extend_unique(&mut dirty, self.flush_neighbor_updates());
+        dirty.extend(self.flush_neighbor_updates());
 
         // Phase 3 : random ticks, puis précipitation (un échantillon par
         // section de 16³ : chaudrons à ciel ouvert).
         self.phase_log.push(TickPhase::RandomTicks);
-        extend_unique(&mut dirty, self.tick_random());
-        extend_unique(&mut dirty, self.tick_precipitation());
-        extend_unique(&mut dirty, self.tick_ice_and_snow());
+        dirty.extend(self.tick_random());
+        dirty.extend(self.tick_precipitation());
+        dirty.extend(self.tick_ice_and_snow());
 
         // Les phases fluides/redstone/TNT notifient immédiatement (comportement
         // historique : une eau qui s'écoule planifie son successeur sans
@@ -465,42 +500,39 @@ impl World {
 
         // Phase 4 : fluides (ticks de fluides échus de la file unifiée).
         self.phase_log.push(TickPhase::Fluids);
-        extend_unique(&mut dirty, self.drain_due_fluid_ticks());
+        dirty.extend(self.drain_due_fluid_ticks());
 
         // Phase 5 : redstone (file `RedstoneTicks` du monde).
         self.phase_log.push(TickPhase::Redstone);
-        extend_unique(&mut dirty, self.tick_redstone());
+        dirty.extend(self.tick_redstone());
 
         // Phase 5b : capteurs sculk (`VibrationSystem.Ticker` + ticks de phase).
         self.phase_log.push(TickPhase::SculkSensors);
-        extend_unique(
-            &mut dirty,
+        dirty.extend(
             crate::world::block_entity::sculk_sensor::tick_world(self),
         );
         // Phase 5c : hurleurs sculk (`SculkShriekerBlockEntity` + tracker).
-        extend_unique(
-            &mut dirty,
+        dirty.extend(
             crate::world::block_entity::sculk_shrieker::tick_world(self),
         );
         // Phase 5c' : catalyseurs sculk (`SculkCatalystBlockEntity.serverTick`
         // → `SculkSpreader.updateCursors`).
-        extend_unique(
-            &mut dirty,
+        dirty.extend(
             crate::world::block_entity::sculk_catalyst::tick_world(self),
         );
 
         // Phase 6 : TNT amorcé (entités — `PrimedTnt.tick`, explosions
         // comprises : blocs détruits + drops en attente pour l'app).
         self.phase_log.push(TickPhase::Tnt);
-        extend_unique(&mut dirty, crate::world::block_entity::tnt::tick_all(self));
+        dirty.extend(crate::world::block_entity::tnt::tick_all(self));
 
         // Phase 7 : Blocs de commande (impulse, chain, repeating).
         // Les repeating s'activent à chaque tick ; les chain/impulse via la
         // file d'exécution remplie par le système redstone.
         self.phase_log.push(TickPhase::CommandBlocks);
-        extend_unique(&mut dirty, self.tick_command_blocks());
+        dirty.extend(self.tick_command_blocks());
 
-        dirty
+        dirty.into_vec()
     }
 
     /// Tick des blocs de commande (appelé à 20 Hz).
@@ -667,7 +699,7 @@ impl World {
     /// Chaque tick servi est tracé dans [`World::last_served_ticks`] ; les
     /// ticks orphelins (chunk déchargé, bloc remplacé depuis) sont ignorés.
     fn serve_due_block_ticks(&mut self) -> Vec<ChunkKey> {
-        let mut dirty: Vec<ChunkKey> = Vec::new();
+        let mut dirty = DirtyChunks::new();
         // Réutilise `last_served_ticks` comme tampon de service (vidé par
         // `tick_inner`) : plus d'allocation du Vec `served` à chaque tick.
         let mut served = std::mem::take(&mut self.last_served_ticks);
@@ -690,14 +722,13 @@ impl World {
             }
             // Comportement planifié du bloc (Vanilla `Block.tick`), puis
             // notification de son voisinage (Vanilla `neighborChanged`).
-            extend_unique(
-                &mut dirty,
+            dirty.extend(
                 crate::world::block::scheduled_tick(self, tick.pos, block),
             );
             self.queue_neighbor_update(tick.pos);
         }
         self.last_served_ticks = served;
-        dirty
+        dirty.into_vec()
     }
 
     /// Sert les ticks planifiés du **bureau de lecture** lorsque son écran
@@ -712,7 +743,7 @@ impl World {
         if block_id == 0 {
             return Vec::new();
         }
-        let mut dirty: Vec<ChunkKey> = Vec::new();
+        let mut dirty = DirtyChunks::new();
         self.ticks.advance();
         let served = self
             .ticks
@@ -731,14 +762,13 @@ impl World {
             if block_of_state(state) != block {
                 continue;
             }
-            extend_unique(
-                &mut dirty,
+            dirty.extend(
                 crate::world::block::lectern::scheduled_tick(self, tick.pos),
             );
             self.queue_neighbor_update(tick.pos);
         }
-        extend_unique(&mut dirty, self.flush_neighbor_updates());
-        dirty
+        dirty.extend(self.flush_neighbor_updates());
+        dirty.into_vec()
     }
 
     /// Enfile la notification de voisinage d'une **édition** à `pos` (Vanilla
@@ -770,7 +800,7 @@ impl World {
     /// traité au drain suivant (pas de boucle infinie possible : chaque drain
     /// en consomme au moins une).
     pub fn flush_neighbor_updates(&mut self) -> Vec<ChunkKey> {
-        let mut dirty: Vec<ChunkKey> = Vec::new();
+        let mut dirty = DirtyChunks::new();
         let mut processed = 0usize;
         while processed < MAX_NEIGHBOR_UPDATES_PER_FLUSH {
             let Some(pos) = self.neighbor_updates.pop() else {
@@ -778,9 +808,9 @@ impl World {
             };
             processed += 1;
             self.neighbor_updates.processed += 1;
-            extend_unique(&mut dirty, self.on_neighbor_changed(pos));
+            dirty.extend(self.on_neighbor_changed(pos));
         }
-        dirty
+        dirty.into_vec()
     }
 
     /// `ChunkAccess.getInhabitedTime()` du chunk contenant `(x, z)` (`0` si
@@ -899,9 +929,9 @@ impl World {
     /// consomment ni tirages RNG ni lectures) ; [`World::random_tick_samples`]
     /// compte les positions réellement tirées (diagnostic et tests de taux).
     pub(crate) fn random_tick_pass(&mut self, rng: &mut u32, crop_only: bool) -> Vec<ChunkKey> {
-        let mut dirty: Vec<ChunkKey> = Vec::new();
+        let mut dirty = DirtyChunks::new();
         if !is_installed() || self.random_tick_speed == 0 {
-            return dirty;
+            return dirty.into_vec();
         }
         let candidates: &[u16] = if crop_only {
             crate::world::block::crops::crop_blocks()
@@ -1037,25 +1067,20 @@ impl World {
                     ly as i32,
                     key.1 * CHUNK_SIZE_Z as i32 + lz as i32,
                 );
-                extend_unique(
-                    &mut dirty,
-                    crate::world::block::random_tick_world(self, pos, rng),
-                );
+                dirty.extend(crate::world::block::random_tick_world(self, pos, rng));
             }
             if changed {
                 // Le chunk devient sale pour l'AsyncMesher ; la clé est aussi
                 // renvoyée à l'appelant (`World::tick`) qui demandera le
                 // re-maillage.
                 self.touch_chunk_dirty(key);
-                if !dirty.contains(&key) {
-                    dirty.push(key);
-                }
+                dirty.insert(key);
             }
         }
         self.tick_scratch.keys = keys;
         self.tick_scratch.world_ticks = world_ticks;
         self.tick_scratch.in_place = in_place_changes;
-        dirty
+        dirty.into_vec()
     }
 
     /// Vrai si `key` reçoit des random ticks : dans le rayon
@@ -2471,6 +2496,75 @@ mod tests {
         }
         println!(
             "neighbor queue : SipHash {old:.2} ms → ChunkHasher {new:.2} ms (×{:.2})",
+            old / new.max(1e-9)
+        );
+        assert!(new < old);
+    }
+
+    /// `DirtyChunks` : déduplication et ordre d'insertion identiques à
+    /// l'ancien `Vec::contains` + `push` (première apparition), y compris sur
+    /// un flux mêlant doublons proches et chunks distincts.
+    #[test]
+    fn dirty_chunks_meme_ordre_que_vec_contains() {
+        let flux = [
+            (0, 0), (1, 0), (0, 0), (2, 0), (1, 0), (-3, 4), (2, 0), (0, 0),
+            (-3, 4), (7, -2), (7, -2), (5, 5),
+        ];
+        let mut reference: Vec<ChunkKey> = Vec::new();
+        let mut new = DirtyChunks::new();
+        for key in flux {
+            if !reference.contains(&key) {
+                reference.push(key);
+            }
+            new.insert(key);
+        }
+        assert_eq!(new.into_vec(), reference);
+        assert_eq!(reference, vec![(0, 0), (1, 0), (2, 0), (-3, 4), (7, -2), (5, 5)]);
+    }
+
+    /// Mesure reproductible (ignorée) : fusion de `N` listes de `K` clés
+    /// distinctes, ancien `Vec::contains` (O(n²)) contre `DirtyChunks`
+    /// (`ChunkSet`, O(n)). `cargo test ... -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_dirty_chunks_vs_vec_contains() {
+        const LISTES: usize = 64;
+        const PAR_LISTE: usize = 12;
+        let run_old = || -> usize {
+            let mut dst: Vec<ChunkKey> = Vec::new();
+            for l in 0..LISTES {
+                for k in 0..PAR_LISTE {
+                    let key = (l as i32, k as i32);
+                    if !dst.contains(&key) {
+                        dst.push(key);
+                    }
+                }
+            }
+            dst.len()
+        };
+        let run_new = || -> usize {
+            let mut dst = DirtyChunks::new();
+            for l in 0..LISTES {
+                for k in 0..PAR_LISTE {
+                    dst.insert((l as i32, k as i32));
+                }
+            }
+            dst.into_vec().len()
+        };
+        assert_eq!(run_old(), run_new());
+        let mut old = f64::MAX;
+        let mut new = f64::MAX;
+        for _ in 0..50 {
+            let t = std::time::Instant::now();
+            std::hint::black_box(run_old());
+            old = old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            std::hint::black_box(run_new());
+            new = new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "dirty chunks {} clés : Vec::contains {old:.4} ms → DirtyChunks {new:.4} ms (×{:.1})",
+            LISTES * PAR_LISTE,
             old / new.max(1e-9)
         );
         assert!(new < old);

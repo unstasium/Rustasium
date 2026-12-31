@@ -1954,11 +1954,9 @@ pub fn server_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
 pub fn tick_world(world: &mut World) -> Vec<ChunkKey> {
     let mut dirty: Vec<ChunkKey> = Vec::new();
     let mut positions: Vec<Pos> = world.sculk_catalysts.keys().copied().collect();
-    for pos in block_entity::positions_of(BlockEntityKind::SculkCatalyst) {
-        if !positions.contains(&pos) {
-            positions.push(pos);
-        }
-    }
+    // Fusion O(n log n) : `extend` puis `sort`/`dedup` au lieu d'un
+    // `Vec::contains` linéaire par entrée du registre.
+    positions.extend(block_entity::positions_of(BlockEntityKind::SculkCatalyst));
     positions.sort_unstable();
     positions.dedup();
 
