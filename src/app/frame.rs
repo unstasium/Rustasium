@@ -5035,10 +5035,15 @@ impl App {
         let mut sounds = Vec::new();
         if let Ok(world) = self.world.lock() {
             if let Some(renderer) = &mut self.renderer {
-                sounds = crate::render::particles_ambient::tick(
+                let weather = crate::render::particles_ambient::AmbientWeather {
+                    thundering: self.weather >= 2,
+                    game_time: world.ticks.now() as i64,
+                };
+                sounds = crate::render::particles_ambient::tick_with_weather(
                     &world,
                     renderer.particles_mut(),
                     camera,
+                    weather,
                 );
             }
             // `EnderChestBlock.animateTick` : balayage `ClientLevel.animateTick`

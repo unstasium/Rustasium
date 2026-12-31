@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Rendu/particules : paratonnerre orageux (`LightningRodBlock.animateTick`)
+- **`render/particles_ambient.rs`** : port de l'`animateTick` du paratonnerre :
+  sous orage seulement (`isThundering`), tirage `nextInt(200) <=
+  getGameTime() % 200` (le tirage est court-circuité hors orage), position
+  requise au sommet de la heightmap `WORLD_SURFACE` (`world_surface_y - 1`),
+  puis `ParticleUtils.spawnParticlesAlongAxis` : 1 ou 2 `ELECTRIC_SPARK`
+  (`UniformInt.of(1,2)`) réparties le long de l'axe de `facing` (`±0,5` sur
+  l'axe, `±0,125` sur les autres, vitesse ±1 sur l'axe seulement, ordre exact
+  des tirages). `block_may_animate_slow` classe `lightning_rod`.
+- **`render/particles_ambient.rs` (`AmbientWeather`, `tick_with_weather`)** :
+  nouveau contexte météo/horloge (`thundering`, `game_time`) ; `tick` conserve
+  son comportement par défaut (pas d'orage) pour les appels existants ;
+  **`app/frame.rs`** publie `self.weather >= 2` et `world.ticks.now()`.
+- **Tests** : `paratonnerre_emet_sous_orage_au_sommet` (court-circuit du RNG
+  sans orage, 1–2 étincelles bornées sur l'axe Y, rejet hors sommet),
+  `table_dense_des_blocs_animes` étendu ; suite
+  `render::particles_ambient::tests` (30 verts).
+
 ### Moteur lumière : filtre par état pour dalles doubles et neige pleine
 - **`world/light.rs`** : le filtre de lumière par état (`state_light_filter`,
   table dense `(filtre, émission)`) ne suivait que `filterLight` par bloc de

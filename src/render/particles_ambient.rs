@@ -32,6 +32,8 @@
 //   3 au-dessus d'un sol solide, `FIRE_AMBIENT` 1/24) ;
 // - `RedstoneTorchBlock.animateTick` : `DustParticle` rouge
 //   (`DustParticleOptions.REDSTONE`, `±0.1` aléatoire autour du centre) ;
+// - `LightningRodBlock.animateTick` : sous orage, `ELECTRIC_SPARK` le long de
+//   l'axe de `facing` si le paratonnerre est au sommet de la heightmap ;
 // - `LanternBlock` / `SoulLanternBlock` : **aucun** `animateTick` Vanilla →
 //   rien n'est émis (la lumière reste portée par le maillage/lightmap) ;
 // - `NoteBlock.triggerEvent` (particule `NOTE`) est émis côté app, au moment
@@ -152,6 +154,18 @@ impl AmbientSoundEvent {
     }
 }
 
+/// Contexte météo/horloge de `ClientLevel.animateTick` : utilisé par les
+/// `animateTick` qui interrogent `Level.isThundering()` /
+/// `Level.getGameTime()` (paratonnerre). Valeurs par défaut : pas d'orage,
+/// horloge 0 — les tests et appels historiques gardent le même comportement.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AmbientWeather {
+    /// `Level.isThundering()`.
+    pub thundering: bool,
+    /// `Level.getGameTime()` (ticks de jeu).
+    pub game_time: i64,
+}
+
 /// `NoteBlockInstrument.isTunable()` : seuls les instruments `BASE_BLOCK`
 /// jouent une `NoteParticle` (`NoteBlock.triggerEvent`).
 pub fn note_block_is_tunable(instrument: &str) -> bool {
@@ -224,6 +238,17 @@ pub fn tick(
     particles: &mut ParticleSystem,
     camera: Vector3<f32>,
 ) -> Vec<AmbientSoundEvent> {
+    tick_with_weather(world, particles, camera, AmbientWeather::default())
+}
+
+/// Variante de [`tick`] avec le contexte météo/horloge (`isThundering`,
+/// `getGameTime`) pour les blocs dont l'`animateTick` en dépend (paratonnerre).
+pub fn tick_with_weather(
+    world: &World,
+    particles: &mut ParticleSystem,
+    camera: Vector3<f32>,
+    weather: AmbientWeather,
+) -> Vec<AmbientSoundEvent> {
     let mut sounds = Vec::new();
     let base = [
         camera.x.floor() as i32,
@@ -232,8 +257,24 @@ pub fn tick(
     ];
     let mut rng = particles.ambient_rng;
     for _ in 0..ATTEMPTS {
-        do_animate_tick(world, particles, &mut rng, base, RANGE_NEAR, &mut sounds);
-        do_animate_tick(world, particles, &mut rng, base, RANGE_FAR, &mut sounds);
+        do_animate_tick(
+            world,
+            particles,
+            &mut rng,
+            base,
+            RANGE_NEAR,
+            &mut sounds,
+            weather,
+        );
+        do_animate_tick(
+            world,
+            particles,
+            &mut rng,
+            base,
+            RANGE_FAR,
+            &mut sounds,
+            weather,
+        );
     }
     tick_campfire_block_entities(world, particles, &mut rng, camera, &mut sounds);
     particles.ambient_rng = rng;
@@ -242,6 +283,7 @@ pub fn tick(
 
 /// `ClientLevel.doAnimateTick` : position aléatoire dans `±range`, état du
 /// bloc puis `Block.animateTick` et fluide.
+#[allow(clippy::too_many_arguments)]
 fn do_animate_tick(
     world: &World,
     particles: &mut ParticleSystem,
@@ -249,12 +291,13 @@ fn do_animate_tick(
     base: [i32; 3],
     range: i32,
     sounds: &mut Vec<AmbientSoundEvent>,
+    weather: AmbientWeather,
 ) {
     let x = base[0] + next_int(rng, range) - next_int(rng, range);
     let y = base[1] + next_int(rng, range) - next_int(rng, range);
     let z = base[2] + next_int(rng, range) - next_int(rng, range);
     let state = world.get_state_world(x, y, z);
-    animate_tick(world, particles, rng, state, (x, y, z), sounds);
+    animate_tick_with_weather(world, particles, rng, state, (x, y, z), sounds, weather);
 }
 
 /// Un bloc a-t-il vocation à exécuter `Block.animateTick`/`Fluid.animateTick`
@@ -320,6 +363,7 @@ fn block_may_animate_slow(block: u16) -> bool {
             | "beehive"
             | "bee_nest"
             | "bubble_column"
+            | "lightning_rod"
     )
 }
 
@@ -343,7 +387,8 @@ fn block_may_animate(block: u16) -> bool {
     table.get(block as usize).copied().unwrap_or(0) != 0
 }
 
-/// Réplique les `animateTick` de blocs/fluides retenus.
+/// Réplique les `animateTick` de blocs/fluides retenus (contexte météo par
+/// défaut : pas d'orage).
 fn animate_tick(
     world: &World,
     particles: &mut ParticleSystem,
@@ -351,6 +396,29 @@ fn animate_tick(
     state: u16,
     pos: (i32, i32, i32),
     sounds: &mut Vec<AmbientSoundEvent>,
+) {
+    animate_tick_with_weather(
+        world,
+        particles,
+        rng,
+        state,
+        pos,
+        sounds,
+        AmbientWeather::default(),
+    );
+}
+
+/// Réplique les `animateTick` de blocs/fluides retenus avec le contexte
+/// météo/horloge du client.
+#[allow(clippy::too_many_arguments)]
+fn animate_tick_with_weather(
+    world: &World,
+    particles: &mut ParticleSystem,
+    rng: &mut u32,
+    state: u16,
+    pos: (i32, i32, i32),
+    sounds: &mut Vec<AmbientSoundEvent>,
+    weather: AmbientWeather,
 ) {
     if is_air_state(state) {
         return;
@@ -562,6 +630,61 @@ fn animate_tick(
             let center = Vector3::new(fx + 0.5 + ox, fy + 0.7 + oy, fz + 0.5 + oz);
             particles.spawn_with_velocity(ParticleKind::Smoke, center, Vector3::new(0.0, 0.0, 0.0));
             particles.spawn_with_velocity(ParticleKind::Flame, center, Vector3::new(0.0, 0.0, 0.0));
+        }
+        // `LightningRodBlock.animateTick` : sous orage, si
+        // `nextInt(200) <= gameTime % 200` et que le paratonnerre est au
+        // sommet de la heightmap `WORLD_SURFACE` (`world_surface_y - 1`),
+        // `ParticleUtils.spawnParticlesAlongAxis` émet 1 ou 2
+        // `ELECTRIC_SPARK` le long de l'axe de `facing` (`±0.5` sur l'axe,
+        // `±0.125` sur les autres, vitesse ±1 sur l'axe seulement).
+        "lightning_rod" => {
+            if weather.thundering {
+                let roll = next_int(rng, 200) as i64;
+                if roll <= weather.game_time.rem_euclid(200) {
+                    let top = crate::world::wandering_trader::world_surface_y(world, x, z) - 1;
+                    if y == top {
+                        let facing = property(state, "facing").unwrap_or("north");
+                        let axis = if facing == "east" || facing == "west" {
+                            0u8
+                        } else if facing == "up" || facing == "down" {
+                            1u8
+                        } else {
+                            2u8
+                        };
+                        let count = next_int(rng, 2) + 1;
+                        let center = [fx as f64 + 0.5, fy as f64 + 0.5, fz as f64 + 0.5];
+                        for _ in 0..count {
+                            let mut spread = |a: u8, v: f64| -> f64 {
+                                let half = if a == axis { 0.5 } else { 0.125 };
+                                v + (next_f64(rng) * 2.0 - 1.0) * half
+                            };
+                            let d0 = spread(0, center[0]);
+                            let d1 = spread(1, center[1]);
+                            let d2 = spread(2, center[2]);
+                            let d3 = if axis == 0 {
+                                next_f64(rng) * 2.0 - 1.0
+                            } else {
+                                0.0
+                            };
+                            let d4 = if axis == 1 {
+                                next_f64(rng) * 2.0 - 1.0
+                            } else {
+                                0.0
+                            };
+                            let d5 = if axis == 2 {
+                                next_f64(rng) * 2.0 - 1.0
+                            } else {
+                                0.0
+                            };
+                            particles.spawn_with_velocity(
+                                ParticleKind::ElectricSpark,
+                                Vector3::new(d0 as f32, d1 as f32, d2 as f32),
+                                Vector3::new(d3 as f32, d4 as f32, d5 as f32),
+                            );
+                        }
+                    }
+                }
+            }
         }
         // `RedstoneTorchBlock.animateTick` (héritée par
         // `RedstoneWallTorchBlock`) : si `lit`, une `DustParticle` rouge
@@ -2191,6 +2314,89 @@ mod tests {
         );
     }
 
+    /// `LightningRodBlock.animateTick` : sous orage uniquement, tirage
+    /// `nextInt(200) <= gameTime % 200`, sommet de la heightmap requis,
+    /// `ELECTRIC_SPARK` le long de l'axe de `facing` (1 ou 2 particules).
+    #[test]
+    fn paratonnerre_emet_sous_orage_au_sommet() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = World::with_seed(56);
+        world.get_or_create_chunk(0, 0);
+        let top = crate::world::wandering_trader::world_surface_y(&world, 4, 4) - 1;
+        let rod = etat_de("lightning_rod", &[("facing", "up")]);
+        world.set_state_world(4, top, 4, rod);
+
+        // Pas d'orage : rien, et le RNG n'est pas consommé.
+        let mut ps = ParticleSystem::new(56);
+        let mut rng = 56u32;
+        let before = rng;
+        let weather = AmbientWeather {
+            thundering: false,
+            game_time: 199,
+        };
+        for _ in 0..20 {
+            animate_tick_with_weather(
+                &world,
+                &mut ps,
+                &mut rng,
+                rod,
+                (4, top, 4),
+                &mut Vec::new(),
+                weather,
+            );
+        }
+        assert!(ps.is_empty(), "sans orage : aucune étincelle");
+        assert_eq!(rng, before, "le tirage nextInt(200) est court-circuité");
+
+        // Orage et gameTime % 200 = 199 : le tirage est toujours accepté.
+        let mut ps = ParticleSystem::new(57);
+        let mut rng = 57u32;
+        animate_tick_with_weather(
+            &world,
+            &mut ps,
+            &mut rng,
+            rod,
+            (4, top, 4),
+            &mut Vec::new(),
+            AmbientWeather {
+                thundering: true,
+                game_time: 199,
+            },
+        );
+        assert!(
+            ps.particles.len() == 1 || ps.particles.len() == 2,
+            "UniformInt.of(1,2) : {} particules",
+            ps.particles.len()
+        );
+        for p in &ps.particles {
+            assert_eq!(p.kind, ParticleKind::ElectricSpark);
+            // Axe Y : ±0.5 en y, ±0.125 en x/z.
+            assert!((p.position.x - 4.5).abs() <= 0.125 + 1e-4);
+            assert!((p.position.z - 4.5).abs() <= 0.125 + 1e-4);
+            assert!((p.position.y - (top as f32 + 0.5)).abs() <= 0.5 + 1e-4);
+            assert_eq!(p.velocity.x, 0.0);
+            assert_eq!(p.velocity.z, 0.0);
+            assert!(p.velocity.y.abs() <= 1.0 + 1e-5);
+        }
+
+        // Hors sommet (un bloc au-dessus) : rien.
+        let mut ps = ParticleSystem::new(58);
+        let mut rng = 58u32;
+        animate_tick_with_weather(
+            &world,
+            &mut ps,
+            &mut rng,
+            rod,
+            (4, top + 1, 4),
+            &mut Vec::new(),
+            AmbientWeather {
+                thundering: true,
+                game_time: 199,
+            },
+        );
+        assert!(ps.is_empty(), "hors sommet : aucune étincelle");
+    }
+
     /// `SculkSensorBlock.animateTick` : en phase active, direction horizontale
     /// tirée par `nextInt(6)` (UP/DOWN écartés), `DUST_COLOR_TRANSITION`
     /// `SCULK_TO_REDSTONE` à `y + 0.25` avec `yd = nextFloat·0.04`.
@@ -2418,6 +2624,7 @@ mod tests {
             "beehive",
             "bee_nest",
             "bubble_column",
+            "lightning_rod",
             "pointed_dripstone",
             "end_gateway",
             "sand",
