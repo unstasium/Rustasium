@@ -1,4 +1,28 @@
 ## [Unreleased]
+### Moteur/LOD : table dense de surface par biome, biomes en cache et murs précalculés
+- **`world/lod.rs`** : la palette de surface des colonnes lointaines passe par
+  une table dense `biome_id → [Overworld, Nether, End]` construite une fois
+  (`distant_material_table`) au lieu de refaire par cellule une
+  `to_ascii_lowercase` (allocation), une dizaine de `contains` et des
+  `id_by_name` ; les biomes sont échantillonnés via `biome_at_quart_cached`
+  (même valeur que `biome_at`, cache thread-local partagé entre cellules et
+  colonnes voisines).
+- **`world/lod.rs`** : `build_mesh_from_grid` précalcule une fois par
+  direction les murs candidats dans un tampon réutilisé (`LodScratch.walls`)
+  au lieu de rappeler `wall_for` (accès cellule/voisine + ombrage) à chaque
+  comparaison de la fusion gloutonne.
+- **Mesure reproductible** : `bench_lod_colonne_accidentee` (`#[ignore]`) —
+  stride 1 : **0,0507 ms → 0,0407 ms (×1,25)** ; stride 2 : **0,0135 ms →
+  0,0111 ms (×1,22)** ; stride 4 : **0,0038 ms → 0,0031 ms (×1,23)** ;
+  stride 8 : **0,0014 ms → 0,0012 ms (×1,17)** ; stride 16 : **0,0008 ms →
+  0,0006 ms (×1,33)**. `bench_lod_colonne_lointaine` (nouveau, 9 colonnes
+  worldgen) — stride 2 : **5,220 ms → 5,085 ms/colonne (×1,03)** ; stride 4 :
+  **4,273 ms → 4,191 ms/colonne (×1,02)** (le coût reste dominé par
+  `NoiseChunk`). Commandes : `cargo test --bin minecraft_rs --profile test
+  bench_lod_colonne_accidentee -- --ignored --nocapture --test-threads=1` et
+  `bench_lod_colonne_lointaine`.
+- **Tests** : `world::lod::tests` (18 passés, 8 ignorés), `render::lod_render::tests`
+  (13 passés).
 ### Moteur/LOD : échantillonnage de surface accéléré par table dense de blocs (×1,41)
 - **`world/lod.rs`** : `lod_block_class` (table dense `u16 → u8` construite une
   seule fois : air, eau, lave, solide, feuilles, neige/poudreuse, ignoré)

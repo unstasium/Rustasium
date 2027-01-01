@@ -249,10 +249,14 @@ struct LodCell {
 /// (grille de cellules, masque de fusion, points et hauteurs worldgen).
 /// Le mesh final garde son propre `Vec` déplacé (pas de copie) et compacté
 /// une seule fois par `shrink_to_fit`, comme avant.
+/// Mur vertical candidat précalculé : `(top_y, bottom_y, rgb ombré, lumière)`.
+type LodWall = (f32, f32, [u8; 3], u8);
+
 #[derive(Default)]
 struct LodScratch {
     grid: Vec<Option<LodCell>>,
     used: Vec<bool>,
+    walls: Vec<Option<LodWall>>,
     points: Vec<(i32, i32)>,
     heights: Vec<i32>,
     height_cells: Vec<Vec<crate::world::gen::chunk_gen::HeightBatchedPending>>,
@@ -600,6 +604,7 @@ fn build_mesh_from_grid(
     stride: u8,
     revision: u64,
     used: &mut Vec<bool>,
+    walls: &mut Vec<Option<LodWall>>,
 ) -> LodMesh {
     let at = |gx: usize, gz: usize| -> Option<LodCell> { grid[gx + gz * n] };
 
@@ -668,7 +673,7 @@ fn build_mesh_from_grid(
     ];
 
     // Mur vertical candidat : `(top_y, bottom_y, rgb ombré, lumière)`.
-    let wall_for = |gx: usize, gz: usize, dx: i32, dz: i32, shade_f: f32| -> Option<(f32, f32, [u8; 3], u8)> {
+    let wall_for = |gx: usize, gz: usize, dx: i32, dz: i32, shade_f: f32| -> Option<LodWall> {
         let cell = at(gx, gz)?;
         let nx = gx as i32 + dx;
         let nz = gz as i32 + dz;
@@ -687,7 +692,7 @@ fn build_mesh_from_grid(
         Some((cell.top_y, neighbor_y, shade(cell.rgb, shade_f), cell.light))
     };
 
-    let wall_key = |w: &(f32, f32, [u8; 3], u8)| -> u64 {
+    let wall_key = |w: &LodWall| -> u64 {
         (w.0.to_bits() as u64) << 32
             ^ (w.1.to_bits() as u64).rotate_left(17)
             ^ ((w.2[0] as u64) << 16)
@@ -696,7 +701,17 @@ fn build_mesh_from_grid(
             ^ ((w.3 as u64) << 40)
     };
 
+    walls.clear();
+    walls.resize(n * n, None);
     for (dx, dz, shade_f) in dirs {
+        // Précalcul unique des murs candidats de la direction : la fusion
+        // gloutonne relisait sinon `wall_for` (accès option + ombrage) à
+        // chaque comparaison de bordure.
+        for gz in 0..n {
+            for gx in 0..n {
+                walls[gx + gz * n] = wall_for(gx, gz, dx, dz, shade_f);
+            }
+        }
         if dx == 0 {
             // Murs dont le plan est z constant : balayer les rangées z, et
             // fusionner le long de x.
@@ -704,14 +719,14 @@ fn build_mesh_from_grid(
                 let plane_z = if dz < 0 { (gz * s) as f32 } else { ((gz + 1) * s) as f32 };
                 let mut gx = 0;
                 while gx < n {
-                    let Some(w0) = wall_for(gx, gz, dx, dz, shade_f) else {
+                    let Some(w0) = walls[gx + gz * n] else {
                         gx += 1;
                         continue;
                     };
                     let k = wall_key(&w0);
                     let mut w = 1;
                     while gx + w < n
-                        && wall_for(gx + w, gz, dx, dz, shade_f)
+                        && walls[gx + w + gz * n]
                             .is_some_and(|ww| wall_key(&ww) == k)
                     {
                         w += 1;
@@ -751,14 +766,14 @@ fn build_mesh_from_grid(
                 let plane_x = if dx < 0 { (gx * s) as f32 } else { ((gx + 1) * s) as f32 };
                 let mut gz = 0;
                 while gz < n {
-                    let Some(w0) = wall_for(gx, gz, dx, dz, shade_f) else {
+                    let Some(w0) = walls[gx + gz * n] else {
                         gz += 1;
                         continue;
                     };
                     let k = wall_key(&w0);
                     let mut w = 1;
                     while gz + w < n
-                        && wall_for(gx, gz + w, dx, dz, shade_f)
+                        && walls[gx + (gz + w) * n]
                             .is_some_and(|ww| wall_key(&ww) == k)
                     {
                         w += 1;
@@ -875,9 +890,95 @@ pub fn build_column_lod_for_dimension_seed(
                     sample_cell(chunk, lx, lz, max_y_exclusive, Some(&tints));
             }
         }
-        let LodScratch { grid, used, .. } = scratch;
-        build_mesh_from_grid(grid, n, s, stride, revision, used)
+        let LodScratch { grid, used, walls, .. } = scratch;
+        build_mesh_from_grid(grid, n, s, stride, revision, used, walls)
     })
+}
+
+/// Matière de surface lointaine d'un biome par dimension (0 = Overworld,
+/// 1 = Nether, 2 = End), à partir de sa clé de registre.
+fn distant_material_for_key(
+    dimension: crate::world::gen::dimension::Dimension,
+    biome_key: &str,
+) -> u16 {
+    use crate::world::gen::dimension::Dimension;
+    match dimension {
+        Dimension::End => crate::minecraft_data::id_by_name("end_stone").unwrap_or(BLOCK_STONE),
+        Dimension::Nether => {
+            crate::minecraft_data::id_by_name("netherrack").unwrap_or(BLOCK_STONE)
+        }
+        Dimension::Overworld => {
+            let short = biome_key.strip_prefix("minecraft:").unwrap_or(biome_key);
+            let lower = short.to_ascii_lowercase();
+            if lower.contains("desert")
+                || lower.contains("beach")
+                || lower.contains("badlands")
+                || lower.contains("dunes")
+            {
+                if lower.contains("badlands") {
+                    crate::minecraft_data::id_by_name("terracotta").unwrap_or(BLOCK_STONE)
+                } else {
+                    BLOCK_SAND
+                }
+            } else if lower.contains("snowy")
+                || lower.contains("frozen")
+                || lower.contains("ice")
+                || lower.contains("snow")
+                || lower.contains("grove")
+                || lower.contains("jagged_peaks")
+            {
+                BLOCK_SNOW_BLOCK
+            } else if lower.contains("peaks") || lower.contains("stony") {
+                BLOCK_STONE
+            } else if lower.contains("mushroom") {
+                crate::minecraft_data::id_by_name("mycelium").unwrap_or(BLOCK_GRASS_BLOCK)
+            } else {
+                BLOCK_GRASS_BLOCK
+            }
+        }
+    }
+}
+
+/// Table dense `[biome_id][dimension] → id de bloc de surface` construite
+/// une fois : `distant_surface_cell` est appelé pour chaque cellule d'une
+/// colonne lointaine (64 à stride 2) et refaisait sinon `to_ascii_lowercase`
+/// (allocation) + une dizaine de `contains` + `id_by_name` par cellule.
+fn distant_material_table() -> &'static [[u16; 3]] {
+    use crate::world::gen::dimension::Dimension;
+    static TABLE: std::sync::OnceLock<Vec<[u16; 3]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let Ok(reg) = crate::world::gen::biome::biome_registry() else {
+            return Vec::new();
+        };
+        (0..reg.len())
+            .map(|i| {
+                let id = crate::world::gen::biome::BiomeId(i as u16);
+                let key = crate::world::gen::biome::biome_key(id);
+                [
+                    distant_material_for_key(Dimension::Overworld, key),
+                    distant_material_for_key(Dimension::Nether, key),
+                    distant_material_for_key(Dimension::End, key),
+                ]
+            })
+            .collect()
+    })
+}
+
+#[inline]
+fn distant_material_for_id(
+    dimension: crate::world::gen::dimension::Dimension,
+    biome_id: crate::world::gen::biome::BiomeId,
+) -> u16 {
+    use crate::world::gen::dimension::Dimension;
+    let dim_idx = match dimension {
+        Dimension::Overworld => 0,
+        Dimension::Nether => 1,
+        Dimension::End => 2,
+    };
+    if let Some(row) = distant_material_table().get(biome_id.0 as usize) {
+        return row[dim_idx];
+    }
+    distant_material_for_key(dimension, crate::world::gen::biome::biome_key(biome_id))
 }
 
 /// Cellule LOD lointaine à partir de la hauteur de worldgen et du biome.
@@ -899,9 +1000,24 @@ fn distant_surface_cell(
     top_local: i32,
     sea_local: i32,
 ) -> LodCell {
+    let state_id = distant_material_for_key(dimension, biome_key);
+    distant_surface_cell_with_material(
+        dimension, state_id, biome, wx, wz, top_local, sea_local,
+    )
+}
+
+/// Variante interne avec la matière de surface déjà résolue par la table
+/// dense `biome_id → bloc` (chemin chaud de [`build_worldgen_column_lod`]).
+fn distant_surface_cell_with_material(
+    dimension: crate::world::gen::dimension::Dimension,
+    state_id: u16,
+    biome: Option<&'static crate::world::gen::biome::Biome>,
+    wx: i32,
+    wz: i32,
+    top_local: i32,
+    sea_local: i32,
+) -> LodCell {
     use crate::world::gen::dimension::Dimension;
-    let short = biome_key.strip_prefix("minecraft:").unwrap_or(biome_key);
-    let lower = short.to_ascii_lowercase();
     // Teinte de biome Vanilla pour l'eau et l'herbe (comme le mesher) ;
     // sans biome résolu ou sans colormap, repli sur la couleur de carte.
     let tinted = |state: u16, tint: Option<u32>| -> [u8; 3] {
@@ -933,37 +1049,6 @@ fn distant_surface_cell(
             light: crate::world::chunk::light::FULL_SKY,
         };
     }
-    let state_id = match dimension {
-        Dimension::End => crate::minecraft_data::id_by_name("end_stone").unwrap_or(BLOCK_STONE),
-        Dimension::Nether => crate::minecraft_data::id_by_name("netherrack").unwrap_or(BLOCK_STONE),
-        Dimension::Overworld => {
-            if lower.contains("desert")
-                || lower.contains("beach")
-                || lower.contains("badlands")
-                || lower.contains("dunes")
-            {
-                if lower.contains("badlands") {
-                    crate::minecraft_data::id_by_name("terracotta").unwrap_or(BLOCK_STONE)
-                } else {
-                    BLOCK_SAND
-                }
-            } else if lower.contains("snowy")
-                || lower.contains("frozen")
-                || lower.contains("ice")
-                || lower.contains("snow")
-                || lower.contains("grove")
-                || lower.contains("jagged_peaks")
-            {
-                BLOCK_SNOW_BLOCK
-            } else if lower.contains("peaks") || lower.contains("stony") {
-                BLOCK_STONE
-            } else if lower.contains("mushroom") {
-                crate::minecraft_data::id_by_name("mycelium").unwrap_or(BLOCK_GRASS_BLOCK)
-            } else {
-                BLOCK_GRASS_BLOCK
-            }
-        }
-    };
     let state = default_state(state_id);
     let grass = if state_id == BLOCK_GRASS_BLOCK {
         biome.and_then(|b| grass_color_of(b, wx, wz))
@@ -1089,11 +1174,15 @@ pub fn build_worldgen_column_lod_cancelled(
                     let base_y = heights[index];
                     let top_local = base_y - 1 - g.settings.min_y;
                     let vanilla_y = base_y - 1;
-                    let biome_id = g.biome_at(wx, vanilla_y, wz);
-                    let biome_key = crate::world::gen::biome::biome_key(biome_id);
+                    // `biome_at(x, y, z)` = `biome_at_quart(x >> 2, y >> 2,
+                    // z >> 2)` : même valeur, mais le cache thread-local
+                    // partage les quarts entre cellules et colonnes voisines.
+                    let biome_id =
+                        g.biome_at_quart_cached(wx >> 2, vanilla_y >> 2, wz >> 2);
                     let biome = crate::world::gen::biome::biome(biome_id);
-                    grid[index] = Some(distant_surface_cell(
-                        dimension, biome_key, biome, wx, wz, top_local, sea_local,
+                    let material = distant_material_for_id(dimension, biome_id);
+                    grid[index] = Some(distant_surface_cell_with_material(
+                        dimension, material, biome, wx, wz, top_local, sea_local,
                     ));
                 }
                 Some(())
@@ -1103,8 +1192,8 @@ pub fn build_worldgen_column_lod_cancelled(
         if built.is_none() || cancelled() {
             return None;
         }
-        let LodScratch { grid, used, .. } = scratch;
-        Some(build_mesh_from_grid(grid, n, s, stride, revision, used))
+        let LodScratch { grid, used, walls, .. } = scratch;
+        Some(build_mesh_from_grid(grid, n, s, stride, revision, used, walls))
     })
 }
 
@@ -2612,5 +2701,45 @@ mod tests {
             "[LOD-RGB] {n} résolutions : direct {best_slow:.3} ms → table dense {best_fast:.3} ms (×{:.2})",
             best_slow / best_fast.max(1e-9)
         );
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : coût complet d'une colonne
+    /// LOD **lointaine** (`build_worldgen_column_lod` : hauteurs + biomes +
+    /// palette de surface + maillage) sur 9 colonnes d'un patch 3×3, strides
+    /// 2 et 4. `cargo test --bin minecraft_rs --profile test
+    /// bench_lod_colonne_lointaine -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore]
+    fn bench_lod_colonne_lointaine() {
+        data();
+        use crate::world::gen::dimension::Dimension;
+        for stride in [2u8, 4] {
+            let iterations = if stride == 2 { 4 } else { 10 };
+            let mut best = f64::MAX;
+            let mut quads = 0usize;
+            for _ in 0..iterations {
+                let t = std::time::Instant::now();
+                let mut acc = 0usize;
+                for cz in -1..=1 {
+                    for cx in -1..=1 {
+                        let mesh = build_worldgen_column_lod(
+                            42,
+                            Dimension::Overworld,
+                            (cx, cz),
+                            stride,
+                            1,
+                        )
+                        .expect("colonne lointaine");
+                        acc += mesh.quad_count();
+                    }
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+                quads = acc;
+            }
+            println!(
+                "[LOD-LOINTAIN] stride {stride} : 9 colonnes ({quads} quads) en {best:.3} ms ({:.3} ms/colonne)",
+                best / 9.0
+            );
+        }
     }
 }
