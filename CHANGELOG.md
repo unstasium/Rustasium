@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+### Rendu/entités : particules `EXPLOSION` de `EnderDragon.checkWalls` (`levelEvent 2008`)
+- **`app/mobs.rs`** : `dragon_check_walls` retourne la position tirée par
+  `EnderDragon.checkWalls` (l. 452-454 : `minX + nextInt(maxX - minX + 1)`,
+  idem Y/Z, uniquement si au moins un bloc a été détruit sous `mobGriefing`) ;
+  le tick des boss publie ces positions et émet `ParticleKind::Explosion`
+  (`ParticleTypes.EXPLOSION` → `ExplodeParticle`, `LevelRenderer.levelEvent`
+  2008 : particule à `(x + 0.5, y + 0.5, z + 0.5)`, vitesse nulle), au lieu
+  d'ignorer l'événement.
+- **Tests** : `app::mobs::tests::dragon_check_walls_tags_and_griefing` vérifie
+  la position de l'événement (`Some((2, 100, 2))` pour le bloc de pierre cassé,
+  `None` sans casse) ; suites `dragon_death*` (4 passés).
+
 ### Rendu/entités : passes de mort de l'Ender Dragon (`EnderDragonRenderer.render`)
 - **`render/entity/mod.rs`** : `dragonDeathTime > 0` remplace le corps par les
   deux passes Vanilla (`EnderDragonRenderer.java:44-67`) :

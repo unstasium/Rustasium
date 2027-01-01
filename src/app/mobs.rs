@@ -7582,6 +7582,9 @@ impl App {
         let mut projectiles = std::mem::take(&mut self.worlds.boss_projectiles);
         let mut sounds: Vec<(BossSound, Vector3<f32>)> = Vec::new();
         let mut boss_particles: Vec<(BossParticleKind, Vector3<f32>, Vector3<f32>)> = Vec::new();
+    // `EnderDragon.checkWalls` → `levelEvent(2008, pos, 0)` : particules
+    // `EXPLOSION` (`ExplodeParticle`) aux positions tirées pendant la casse.
+    let mut dragon_wall_explosions: Vec<Vector3<f32>> = Vec::new();
         let mut xp_drops: Vec<(i32, Vector3<f32>)> = Vec::new();
         let mut item_drops: Vec<(BossItem, Vector3<f32>)> = Vec::new();
         let mut explosions: Vec<(Vector3<f32>, f32)> = Vec::new();
@@ -7672,12 +7675,16 @@ impl App {
                     ];
                     let mut blocked = false;
                     for aabb in &boxes {
-                        let (flag, flag1) =
+                        let (flag, _flag1, event_pos) =
                             dragon_check_walls(&mut world, aabb, mob_griefing, &mut rng);
                         blocked |= flag;
-                        // `levelEvent(2008, pos)` : particule `EXPLOSION`
-                        // cliente uniquement (pas de bus de level events ici).
-                        let _ = flag1;
+                        if let Some((x, y, z)) = event_pos {
+                            dragon_wall_explosions.push(Vector3::new(
+                                x as f32 + 0.5,
+                                y as f32 + 0.5,
+                                z as f32 + 0.5,
+                            ));
+                        }
                     }
                     dragon.set_in_wall(blocked);
                 }
@@ -7900,7 +7907,7 @@ impl App {
                 }
             }
         }
-        if !boss_particles.is_empty() {
+        if !boss_particles.is_empty() || !dragon_wall_explosions.is_empty() {
             if let Some(renderer) = &mut self.renderer {
                 use crate::render::particles::ParticleKind;
                 let particles = renderer.particles_mut();
@@ -7911,6 +7918,13 @@ impl App {
                         BossParticleKind::ExplosionEmitter => ParticleKind::ExplosionEmitter,
                     };
                     particles.spawn_with_velocity(kind, position, velocity);
+                }
+                for position in dragon_wall_explosions {
+                    particles.spawn_with_velocity(
+                        ParticleKind::Explosion,
+                        position,
+                        Vector3::new(0.0, 0.0, 0.0),
+                    );
                 }
             }
         }
@@ -12340,7 +12354,7 @@ fn dragon_check_walls(
     aabb: &crate::physics::Aabb,
     mob_griefing: bool,
     rng: &mut u32,
-) -> (bool, bool) {
+) -> (bool, bool, Option<(i32, i32, i32)>) {
     let min_x = aabb.min.x.floor() as i32;
     let min_y = aabb.min.y.floor() as i32;
     let min_z = aabb.min.z.floor() as i32;
@@ -12372,18 +12386,22 @@ fn dragon_check_walls(
             }
         }
     }
-    if flag1 {
-        // Position aléatoire dans l'AABB pour `levelEvent(2008, pos, 0)`.
+    let event_pos = if flag1 {
+        // Position aléatoire dans l'AABB pour `levelEvent(2008, pos, 0)` :
+        // `new BlockPos(minX + nextInt(maxX - minX + 1), minY + nextInt(...),
+        // minZ + nextInt(...))` (`EnderDragon.checkWalls` l. 452-454).
         let nx = (max_x - min_x + 1).max(1) as u32;
         let ny = (max_y - min_y + 1).max(1) as u32;
         let nz = (max_z - min_z + 1).max(1) as u32;
-        let _event_pos = (
+        Some((
             min_x + crate::entity::rand_int(rng, nx) as i32,
             min_y + crate::entity::rand_int(rng, ny) as i32,
             min_z + crate::entity::rand_int(rng, nz) as i32,
-        );
-    }
-    (flag, flag1)
+        ))
+    } else {
+        None
+    };
+    (flag, flag1, event_pos)
 }
 
 /// `EndPodiumFeature.place` (actif : `end_portal` au centre, inactif : air).
@@ -16114,30 +16132,34 @@ mod tests {
 
         // Pierre + mobGriefing : cassée, `inWall` faux.
         world.set_block_world(2, 100, 2, stone);
-        let (flag, flag1) =
+        let (flag, flag1, event_pos) =
             dragon_check_walls(&mut world, &box_at(2.0, 100.0, 2.0), true, &mut rng);
         assert!(!flag && flag1);
+        assert_eq!(event_pos, Some((2, 100, 2)), "levelEvent(2008) sur le bloc cassé");
         assert_eq!(world.get_block_world(2, 100, 2), 0);
 
         // Obsidienne (`dragon_immune`) : jamais cassée, bloc bloquant.
         world.set_block_world(3, 100, 2, obsidian);
-        let (flag, flag1) =
+        let (flag, flag1, event_pos) =
             dragon_check_walls(&mut world, &box_at(3.0, 100.0, 2.0), true, &mut rng);
         assert!(flag && !flag1);
+        assert_eq!(event_pos, None);
         assert_eq!(world.get_block_world(3, 100, 2), obsidian);
 
         // Feu (`dragon_transparent`) : ignoré.
         world.set_block_world(4, 100, 2, fire);
-        let (flag, flag1) =
+        let (flag, flag1, event_pos) =
             dragon_check_walls(&mut world, &box_at(4.0, 100.0, 2.0), true, &mut rng);
         assert!(!flag && !flag1);
+        assert_eq!(event_pos, None);
         assert_eq!(world.get_block_world(4, 100, 2), fire);
 
         // Pierre sans mobGriefing : conservée, bloc bloquant.
         world.set_block_world(5, 100, 2, stone);
-        let (flag, flag1) =
+        let (flag, flag1, event_pos) =
             dragon_check_walls(&mut world, &box_at(5.0, 100.0, 2.0), false, &mut rng);
         assert!(flag && !flag1);
+        assert_eq!(event_pos, None);
         assert_eq!(world.get_block_world(5, 100, 2), stone);
     }
 
