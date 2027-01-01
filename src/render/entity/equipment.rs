@@ -517,6 +517,11 @@ pub struct HeldItem {
     pub foil: bool,
     /// Bouclier décoré (`ShieldItem` : `BlockEntityTag.Base` + `Patterns`).
     pub shield: Option<ShieldDecoration>,
+    /// Teinte `ItemColors` figée depuis les métadonnées de la pile tenue
+    /// (`ItemTintContext::from_meta` : cuir `display.color`, potion…), composantes
+    /// flottantes en bits (`f32::to_bits`). `None` = teinte par défaut recalculée
+    /// depuis l'id (cuir par défaut, œuf de spawn).
+    pub tint_override: Option<[u32; 4]>,
 }
 
 impl HeldItem {
@@ -541,6 +546,7 @@ impl HeldItem {
             item_id,
             foil: crate::render::entity::glint::is_foil(name, None),
             shield: None,
+            tint_override: None,
         }
     }
 
@@ -551,6 +557,13 @@ impl HeldItem {
         held.foil = crate::render::entity::glint::is_foil(name, meta);
         if name == Some("shield") {
             held.shield = ShieldDecoration::from_meta(meta);
+        }
+        let ctx = crate::render::item_tint::ItemTintContext::from_meta(meta);
+        if let Some(tint) = crate::render::item_tint::drawable_icon_tint(
+            ItemStack::new_item(held.item_id, 1),
+            &ctx,
+        ) {
+            held.tint_override = Some(tint.map(f32::to_bits));
         }
         held
     }
@@ -568,11 +581,16 @@ impl HeldItem {
         if self.is_empty() {
             return None;
         }
-        let tint = crate::render::item_tint::drawable_icon_tint(
-            ItemStack::new_item(self.item_id, 1),
-            &crate::render::item_tint::ItemTintContext::new(),
-        )
-        .unwrap_or([1.0; 4]);
+        let tint = self
+            .tint_override
+            .map(|bits| bits.map(f32::from_bits))
+            .or_else(|| {
+                crate::render::item_tint::drawable_icon_tint(
+                    ItemStack::new_item(self.item_id, 1),
+                    &crate::render::item_tint::ItemTintContext::new(),
+                )
+            })
+            .unwrap_or([1.0; 4]);
         crate::render::item_atlas::item_icon_candidates(self.item_id)
             .into_iter()
             .next()
@@ -2893,6 +2911,27 @@ mod tests {
         let diamond = crate::minecraft_data::item_id_by_name("diamond").unwrap() as u16;
         let (_, white) = (HeldItem { item_id: diamond, foil: false, ..HeldItem::default() }).icon().unwrap();
         assert_eq!(white, [1.0; 4]);
+    }
+
+    /// Cuir teinté par `display.color` : la couche tenue reflète la couleur
+    /// persistée dans `ItemMeta`, pas seulement le cuir par défaut.
+    #[test]
+    fn objet_tenu_cuir_teinte_depuis_meta() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::minecraft_data::ItemMeta;
+        use crate::render::item_tint::argb;
+        let boots = crate::minecraft_data::item_id_by_name("leather_boots").unwrap() as u16;
+        let mut meta = ItemMeta::default();
+        meta.display_color = Some(0x12_3456);
+        let item = HeldItem::from_stack_with_meta(
+            crate::inventory::ItemStack::new_item(boots, 1),
+            Some(&meta),
+        );
+        let (_, tint) = item.icon().unwrap();
+        assert_eq!(tint, argb(0x12_3456));
+        let layer = held_item_layer(&data(ModelKind::Zombie), EquipmentHand::Main, item)
+            .unwrap();
+        assert_eq!(layer.tint, argb(0x12_3456));
     }
 
     /// Détection `Items.ELYTRA` / crânes depuis les piles `ArmorItems`, et

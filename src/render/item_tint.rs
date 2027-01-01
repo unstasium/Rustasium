@@ -102,6 +102,29 @@ impl ItemTintContext {
         self.map_color = Some(color);
         self
     }
+
+    /// Contexte de teinte d'une pile depuis ses métadonnées NBT (`ItemMeta`) :
+    /// cuir `display.color`, couleur de potion/flèche trempée
+    /// (`PotionUtils.getColor` : `CustomPotionColor`, potion vide, effets
+    /// visibles pondérés) et couleurs d'étoile de feu d'artifice
+    /// (`Explosion.Colors`). `None` (pas de métadonnées) conserve les défauts
+    /// Vanilla de [`ItemTintContext::new`].
+    pub fn from_meta(meta: Option<&crate::minecraft_data::ItemMeta>) -> Self {
+        let Some(meta) = meta else {
+            return Self::new();
+        };
+        let mut ctx = Self::new();
+        ctx.leather_color = meta.display_color;
+        // `ItemMeta::potion_color` porte exactement `PotionUtils.getColor`
+        // (custom → potion vide → moyenne pondérée des effets) ; on le fige
+        // dans `custom_potion_color` pour rester identique sans reconstruire
+        // la liste d'effets colorés.
+        ctx.custom_potion_color = Some(meta.potion_color());
+        if let Some(exp) = &meta.firework_explosion {
+            ctx.firework_colors = exp.colors.clone();
+        }
+        ctx
+    }
 }
 
 /// `argb_to_rgb` : composantes 0..255 d'une couleur 0xRRGGBB → teinte
@@ -580,4 +603,46 @@ mod tests {
         assert_eq!(drawable_icon_tint(item("diamond"), &ctx), None);
         assert_eq!(drawable_icon_tint(ItemStack::EMPTY, &ctx), None);
     }
+
+    /// `ItemTintContext::from_meta` : cuir teinté, potion (effets visibles),
+    /// étoile de feu d'artifice ; sans métadonnées = défauts Vanilla.
+    #[test]
+    fn contexte_de_teinte_depuis_item_meta() {
+        use crate::minecraft_data::{FireworkExplosion, FireworkShape, ItemMeta, PotionEffectInstance};
+        let none = ItemTintContext::from_meta(None);
+        assert_eq!(leather_color(&none), DEFAULT_LEATHER_COLOR);
+        assert_eq!(potion_color(&none), EMPTY_EFFECT_POTION_COLOR);
+        assert!(none.firework_colors.is_empty());
+
+        let mut meta = ItemMeta::default();
+        meta.display_color = Some(0x12_3456);
+        meta.custom_potion_color = Some(0xAB_CDEF);
+        meta.firework_explosion = Some(FireworkExplosion::new(
+            FireworkShape::Star,
+            vec![0x112233, 0x445566],
+            Vec::new(),
+            false,
+            false,
+        ));
+        let ctx = ItemTintContext::from_meta(Some(&meta));
+        assert_eq!(leather_color(&ctx), 0x12_3456);
+        assert_eq!(potion_color(&ctx), 0xAB_CDEF);
+        assert_eq!(ctx.firework_colors, vec![0x112233, 0x445566]);
+        assert_eq!(firework_star_color(&ctx.firework_colors), 0x2A_3B4C);
+
+        // Potion sans CustomPotionColor : `PotionUtils.getColor` via effets.
+        let mut potion = ItemMeta::default();
+        potion.potion = Some("water".to_string());
+        let ctx = ItemTintContext::from_meta(Some(&potion));
+        assert_eq!(potion_color(&ctx), potion.potion_color());
+        let mut speed = ItemMeta::default();
+        speed.potion = Some("swiftness".to_string());
+        let ctx = ItemTintContext::from_meta(Some(&speed));
+        assert_eq!(potion_color(&ctx), speed.potion_color());
+        let mut custom = ItemMeta::default();
+        custom.custom_potion_effects.push(PotionEffectInstance::new(1, 200, 0, false, true));
+        let ctx = ItemTintContext::from_meta(Some(&custom));
+        assert_eq!(potion_color(&ctx), custom.potion_color());
+    }
+
 }

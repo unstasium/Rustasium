@@ -1,4 +1,28 @@
 ## [Unreleased]
+### Rendu/teintes : teinte `ItemColors` depuis `ItemMeta` (cuir, potion, feu d'artifice) en GUI et en jeu
+- **`render/item_tint.rs`** : `ItemTintContext::from_meta` construit le contexte
+  Vanilla depuis `ItemMeta` — `display.color` (cuir), `potion_color()`
+  (`CustomPotionColor` / potion vide / moyenne pondérée des effets visibles) et
+  `FireworkExplosion.Colors` ; `None` conserve les défauts.
+- **`render/gui/shapes.rs`** : `GuiRenderer::draw_item_layers_ctx` et
+  `GuiRenderer::draw_stack_icon` composent les icônes multi-couches
+  (`item/generated`, `item_layers:<id>`) avec le contexte de la pile, au lieu
+  du contexte vide précédent ; `draw_item_layers` reste compatible (défauts).
+- **`ui/container.rs`, `ui/hud.rs`** : `draw_stack_meta` et la hotbar passent
+  par `draw_stack_icon` ; `resolved_stack_icon_meta` utilise
+  `ItemTintContext::from_meta` — les armures en cuir teintées, potions et
+  étoiles de feu d'artifice affichent leur vraie couleur.
+- **`render/models.rs`** : `item_render_faces` (entités item au sol) teinte
+  depuis `it.meta`.
+- **`render/entity/equipment.rs`** : `HeldItem` mémorise la teinte
+  `ItemColors` calculée dans `from_stack_with_meta` (`tint_override`, aucune
+  régression pour `from_stack`) : objets tenus/couches portent la couleur du
+  cuir teinté.
+- **Tests** : `contexte_de_teinte_depuis_item_meta`,
+  `objet_tenu_cuir_teinte_depuis_meta` verts ; suites `render::item_tint::` (8),
+  `render::entity::equipment::` (23), `render::item_atlas::` (26),
+  `render::entity::` (455) et `ui::` (236) vertes.
+
 ### Moteur/tick : les block entities des chunks déchargés ne tickent plus (×62)
 - **`world/block_entity/mod.rs`** : `tick_filtered` filtre les entités
   sélectionnées (et le voisinage des hoppers) sur les chunks réellement chargés

@@ -186,13 +186,26 @@ impl GuiRenderer {
     /// + liseré de cuir, liquide + bouteille…), au lieu de teinter l'icône
     /// entière.
     pub fn draw_item_layers(&mut self, dst: [f32; 4], item_id: u16, color: [f32; 4]) {
+        let ctx = crate::render::item_tint::ItemTintContext::new();
+        self.draw_item_layers_ctx(dst, item_id, color, &ctx);
+    }
+
+    /// Variante de [`GuiRenderer::draw_item_layers`] avec le contexte de teinte
+    /// de la pile (couche 0 teintée par `ItemColors` : cuir `display.color`,
+    /// potion/`PotionUtils.getColor`, carte, étoile de feu d'artifice…).
+    pub fn draw_item_layers_ctx(
+        &mut self,
+        dst: [f32; 4],
+        item_id: u16,
+        color: [f32; 4],
+        ctx: &crate::render::item_tint::ItemTintContext,
+    ) {
         let Some(layers) = crate::render::item_atlas::item_icon_layers(item_id) else {
             return;
         };
         let Some(name) = crate::minecraft_data::item_name_by_id(item_id as u32) else {
             return;
         };
-        let ctx = crate::render::item_tint::ItemTintContext::new();
         for layer in layers.iter() {
             let tint = crate::render::item_tint::rgb(
                 crate::render::item_tint::item_color_by_name(name, layer.tint_index, &ctx),
@@ -211,6 +224,52 @@ impl GuiRenderer {
                     color[3],
                 ],
             );
+        }
+    }
+
+    /// Dessine l'icône d'une **pile** en appliquant sa teinte `ItemColors`
+    /// complète (`ItemTintContext::from_meta` : cuir teinté, potion, carte,
+    /// étoile de feu d'artifice…). Les items multi-couches (`item/generated`)
+    /// sont composés couche par couche avec le contexte ; sinon la première
+    /// texture résolue est dessinée. Retourne `true` si une icône a été émise.
+    pub fn draw_stack_icon(
+        &mut self,
+        dst: [f32; 4],
+        stack: crate::inventory::ItemStack,
+        meta: Option<&crate::minecraft_data::ItemMeta>,
+        alpha: f32,
+    ) -> bool {
+        if stack.is_empty() {
+            return false;
+        }
+        let ctx = crate::render::item_tint::ItemTintContext::from_meta(meta);
+        // Icône multi-couches : toutes les couches présentes dans l'atlas.
+        if stack.item
+            && crate::render::item_atlas::item_icon_layers(stack.id).is_some_and(|layers| {
+                layers.iter().all(|l| self.has_region(&l.texture))
+            })
+        {
+            self.draw_item_layers_ctx(dst, stack.id, [1.0, 1.0, 1.0, alpha], &ctx);
+            return true;
+        }
+        let candidates =
+            crate::render::item_atlas::stack_icon_candidates_layered_meta(stack, meta, &ctx);
+        if let Some((name, tint)) = crate::render::item_atlas::first_present(&candidates, |n| {
+            self.has_region(n)
+        }) {
+            if let Some(id) = crate::render::item_atlas::item_layers_id(&name) {
+                self.draw_item_layers_ctx(dst, id, [1.0, 1.0, 1.0, alpha], &ctx);
+            } else {
+                self.draw_region(
+                    &name,
+                    dst,
+                    [0.0, 0.0, 16.0, 16.0],
+                    [tint[0], tint[1], tint[2], tint[3] * alpha],
+                );
+            }
+            true
+        } else {
+            false
         }
     }
 

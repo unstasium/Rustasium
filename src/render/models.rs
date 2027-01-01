@@ -4141,7 +4141,7 @@ fn item_render_faces(
             let stack = crate::inventory::ItemStack::new_item(it.item_id, 1);
             let tint = crate::render::item_tint::drawable_icon_tint(
                 stack,
-                &crate::render::item_tint::ItemTintContext::new(),
+                &crate::render::item_tint::ItemTintContext::from_meta(it.meta.as_ref()),
             )
             .map(|t| [t[0], t[1], t[2]])
             .unwrap_or([1.0; 3]);

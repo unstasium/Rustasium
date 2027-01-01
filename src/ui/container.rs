@@ -2791,10 +2791,7 @@ pub fn draw_stack_meta(
     if stack.is_empty() {
         return;
     }
-    let (tex, tint) = resolved_stack_icon_meta(gui, stack, meta);
-    if let Some(tex) = tex {
-        gui.draw_region(&tex, rect, [0.0, 0.0, 16.0, 16.0], tint);
-    }
+    gui.draw_stack_icon(rect, stack, meta, 1.0);
     if stack.count > 1 {
         draw_stack_count(gui, scale, rect, stack.count);
     }
@@ -2838,7 +2835,7 @@ pub fn resolved_stack_icon_meta(
     let candidates = crate::render::item_atlas::stack_icon_candidates_layered_meta(
         stack,
         meta,
-        &crate::render::item_tint::ItemTintContext::new(),
+        &crate::render::item_tint::ItemTintContext::from_meta(meta),
     );
     match crate::render::item_atlas::first_present(&candidates, |n| gui.has_region(n)) {
         Some((name, tint)) => (Some(name), tint),

@@ -691,11 +691,8 @@ pub fn draw_hud(
             s,
             s,
         ];
-        let (tex, tint) =
-            crate::ui::container::resolved_stack_icon_meta(gui, stack, inv.meta(i));
-        if let Some(tex) = tex {
-            gui.draw_region(&tex, icon_rect, [0.0, 0.0, 16.0, 16.0], tint);
-        } else {
+        let icon_meta = inv.meta(i).cloned();
+        if !gui.draw_stack_icon(icon_rect, stack, icon_meta.as_ref(), 1.0) {
             let c = block_color(stack.id);
             let s2 = 12.0 * scale;
             let cx = icon_rect[0] + 8.0 * scale;
