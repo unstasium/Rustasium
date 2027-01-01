@@ -300,9 +300,9 @@ use crate::entity::registry::MobKind;
 use crate::render::entity::variants::SheepColor;
 
 pub use behaviors::{
-    avoid_range, avoid_speeds, breed_speed, follow_parent_speed, follow_range,
+    avoid_range, avoid_speeds, breed_speed, follow_parent_speed, follow_range, head_rot_speed,
     look_at_player_only_horizontal, look_at_player_probability, look_at_player_range,
-    panic_speed, tempt_speed,
+    max_head_yaw, panic_speed, tempt_speed,
 };
 
 /// Buts d'IA portés depuis `net.minecraft.world.entity.ai.goal` (1.20.1).

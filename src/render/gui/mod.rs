@@ -98,6 +98,12 @@ pub struct GuiRenderer {
     /// Table dense `0..128` dérivée de `font_glyphs` (repli `?` inclus) :
     /// évite un hachage par caractère pour le texte ASCII (GUI, HUD, chat).
     ascii_glyphs: text::AsciiGlyphs,
+    /// Régions d'atlas résolues des trois planches de police (ASCII,
+    /// accentuée, non-latin européen) : un texte n'a plus à refaire un hachage
+    /// `regions.get(nom)` par glyphe.
+    font_region_ascii: Option<AtlasRegion>,
+    font_region_accented: Option<AtlasRegion>,
+    font_region_nonlatin: Option<AtlasRegion>,
     pub enabled: bool,
 }
 
@@ -232,6 +238,9 @@ impl GuiRenderer {
 
         let font_glyphs = text::load_font_glyphs();
         let ascii_glyphs = text::build_ascii_glyph_table(&font_glyphs);
+        let font_region_ascii = atlas_region_map.get(text::REGION_ASCII).copied();
+        let font_region_accented = atlas_region_map.get(text::REGION_ACCENTED).copied();
+        let font_region_nonlatin = atlas_region_map.get(text::REGION_NONLATIN).copied();
         Self {
             pipeline,
             uniform_buffer,
@@ -246,6 +255,9 @@ impl GuiRenderer {
             font_widths_sga: compute_sga_font_widths(),
             font_glyphs,
             ascii_glyphs,
+            font_region_ascii,
+            font_region_accented,
+            font_region_nonlatin,
             enabled: true,
         }
     }

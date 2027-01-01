@@ -36,8 +36,9 @@ struct Uniforms {
 @group(1) @binding(1) var lightmap_sampler: sampler;
 
 // Échelle des teintes biome stockées sur 8 bits côté vertex (cf. greedy.rs) :
-// les teintes du registre dépassent 1.0 (herbe/feuilles : vert = 1.35), on
-// décode donc `tint_ao.rgb * TINT_SCALE` (blanc [1,1,1] → 170/255 × 1.5 = 1.0).
+// `tint_ao.rgb * TINT_SCALE` (blanc [1,1,1] → 170/255 × 1.5 = 1.0). Ces teintes
+// sont des multiplicateurs d'affichage Vanilla, décodés sRGB dans le vertex
+// shader avant multiplication avec l'albédo linéaire.
 const TINT_SCALE: f32 = 1.5;
 /// Taille de l'atlas dynamique (pixels) : sert à échantillonner le **centre**
 /// des texels pour éviter le repli d'un bord de sprite sur l'autre à chaque
@@ -75,6 +76,28 @@ struct VertexOutput {
     @location(11) alpha_test: f32,
 }
 
+// Conversion affichage → linéaire (sRGB exacte) des facteurs de couleur
+// Vanilla : AO, teinte biome, ombrage directionnel et lightmap sont multipliés
+// en espace gamma par Vanilla. La swapchain et l'atlas étant sRGB (décodage de
+// l'albédo en linéaire), il faut décoder aussi ces facteurs pour retrouver le
+// contraste et les couleurs réelles (sinon tout est lavé : AO 0.25 → 0.53,
+// lumière 0 → 0.35, teinte herbe pâle).
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let x = max(c, 0.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_channel(c.x),
+        srgb_to_linear_channel(c.y),
+        srgb_to_linear_channel(c.z),
+    );
+}
+
 @vertex
 fn vs_main(model: VertexInput, @builtin(instance_index) instance: u32) -> VertexOutput {
     var output: VertexOutput;
@@ -99,7 +122,9 @@ fn vs_main(model: VertexInput, @builtin(instance_index) instance: u32) -> Vertex
     let atlas_uv_max = rect.zw;
 
     let face_id = (model.uv_ao.z >> 2u) & 7u;
-    let ao = 0.25 + 0.25 * f32(model.uv_ao.z & 3u);
+    // AO Vanilla (0.25..1.0) est un facteur d'affichage appliqué en espace
+    // gamma par le shader GL ; on le décode en linéaire pour la swapchain sRGB.
+    let ao = srgb_to_linear_channel(0.25 + 0.25 * f32(model.uv_ao.z & 3u));
     // Lumière par coin (`skylight << 4 | blocklight`) → deux varyings f32
     // interpolés. Le centre des texels [0.5/16, 15.5/16] reproduit le filtrage
     // `LightTexture` (les extrémités ne sont jamais échantillonnées à cheval).
@@ -118,11 +143,12 @@ fn vs_main(model: VertexInput, @builtin(instance_index) instance: u32) -> Vertex
     let tint_bits = model.tint_packed.x
         | (model.tint_packed.y << 8u)
         | (model.tint_packed.z << 16u);
-    let tint = vec3<f32>(
+    let tint_display = vec3<f32>(
         f32(tint_bits & 127u),
         f32((tint_bits >> 7u) & 127u),
         f32((tint_bits >> 14u) & 127u),
     ) * (TINT_SCALE / 127.0);
+    let tint = srgb_to_linear(tint_display);
 
     output.clip_position = uniforms.mvp * vec4<f32>(world_pos, 1.0);
     output.tex_coords = tex_coords;
@@ -239,10 +265,12 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // up 1.0, down 0.5, north/south 0.8, east/west 0.6.
     // `no_shade` (elements[].shade = false) force 1.0.
     let shade_dir = vanilla_face_shade(input.face_id);
-    let shade = mix(shade_dir, 1.0, input.no_shade);
+    // Même conversion que l'AO/teinte : ombrage Vanilla décodé en linéaire.
+    let shade = mix(srgb_to_linear_channel(shade_dir), 1.0, input.no_shade);
 
     // Appliquer AO, teinte biome (par sommet), lightmap 16×16 (skylight +
-    // blocklight interpolés) et face shading.
+    // blocklight interpolés) et face shading. Tous ces facteurs sont linéaires
+    // (lightmap Rgba8UnormSrgb décodée par `textureSample`).
     let light = textureSample(
         lightmap_tex,
         lightmap_sampler,

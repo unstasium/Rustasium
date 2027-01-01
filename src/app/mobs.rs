@@ -2678,9 +2678,11 @@ impl App {
                         particles.spawn_spell_particle(p.position, p.color, false);
                     }
                     MobParticleKind::Poof => {
-                        // `ParticleTypes.POOF` = `ExplodeParticle`.
+                        // `ParticleTypes.POOF` = `ExplodeParticle` (sprites
+                        // `poof.json` generic_7..0, jitter ±0,05, teinte
+                        // grise aléatoire, gravité -0,1, friction 0,9).
                         particles.spawn_with_velocity(
-                            ParticleKind::Explosion,
+                            ParticleKind::Poof,
                             p.position,
                             p.velocity,
                         );

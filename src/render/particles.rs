@@ -8818,6 +8818,110 @@ mod tests {
         assert_eq!(w.velocity.y, 0.0);
         assert_eq!(w.color[3], 1.0);
     }
+    /// Particules `POOF` de `LivingEntity.makePoofParticles` (20 à la mort
+    /// d'un mob) : sprites `poof.json` generic_7 → generic_0, specs
+    /// d'`ExplodeParticle` (durée 18..82, taille 0.2..1.4, gravité -0.1,
+    /// friction 0.9, vitesse jitter ±0.05, teinte grise r·0.3+0.7, alpha 1)
+    /// et montée `yd += 0.004` par tick (gravité négative).
+    #[test]
+    fn poof_de_mort_20_particules_sprites_et_specs() {
+        let json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string("assets/minecraft/particles/poof.json")
+                .expect("poof.json"),
+        )
+        .unwrap();
+        let names: Vec<String> = json["textures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .unwrap()
+                    .trim_start_matches("minecraft:")
+                    .to_string()
+            })
+            .collect();
+        let frames: Vec<String> = kind_texture_frames(ParticleKind::Poof)
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(frames, names);
+        assert_eq!(frames.first().unwrap(), "generic_7");
+        assert_eq!(frames.last().unwrap(), "generic_0");
+        for frame in &frames {
+            assert!(
+                std::path::Path::new("assets/minecraft/textures/particle")
+                    .join(format!("{frame}.png"))
+                    .is_file(),
+                "texture manquante {frame}"
+            );
+        }
+        let spec = kind_spec(ParticleKind::Poof);
+        assert_eq!(spec.lifetime, (18, 82));
+        assert_eq!(spec.size, (0.2, 1.4));
+        assert_eq!(spec.gravity, -0.1);
+        assert_eq!(spec.friction, 0.9);
+
+        let mut ps = ParticleSystem::new(0x51_4F_4F);
+        let input = v(0.1, -0.02, 0.05);
+        for i in 0..20 {
+            ps.spawn_with_velocity(
+                ParticleKind::Poof,
+                v(8.5 + (i % 5) as f32 * 0.05, 300.0, 8.5),
+                input,
+            );
+        }
+        assert_eq!(ps.len(), 20, "20 POOF à la mort d'un mob");
+        let mut initials = Vec::with_capacity(20);
+        let mut before = Vec::with_capacity(20);
+        for p in ps.iter() {
+            assert_eq!(p.kind, ParticleKind::Poof);
+            assert!((18..=82).contains(&p.max_age), "durée {}", p.max_age);
+            assert!(
+                p.size >= 0.2 - 1e-6 && p.size <= 1.4 + 1e-6,
+                "taille {}",
+                p.size
+            );
+            assert!((p.gravity + 0.1).abs() < 1e-6);
+            assert!((p.friction - 0.9).abs() < 1e-6);
+            let f = p.color[0];
+            assert!(f >= 0.7 - 1e-5 && f <= 1.0 + 1e-5, "teinte {f}");
+            assert_eq!((p.color[1], p.color[2]), (f, f));
+            assert_eq!(p.color[3], 1.0);
+            assert!((p.velocity.x - input.x).abs() <= 0.05 + 1e-5);
+            assert!((p.velocity.y - input.y).abs() <= 0.05 + 1e-5);
+            assert!((p.velocity.z - input.z).abs() <= 0.05 + 1e-5);
+            initials.push(p.velocity);
+            before.push(p.position);
+        }
+        let data = ps.render_data();
+        assert_eq!(data.len(), 20);
+        for d in &data {
+            assert_eq!(d.kind, ParticleKind::Poof);
+            assert_eq!(
+                kind_texture_name_at_sprite(d.kind, d.age01, d.sprite),
+                "generic_7"
+            );
+            assert!((d.color[3] - 1.0).abs() < 1e-6, "alpha plein");
+        }
+        ps.tick(1);
+        for ((p, init), b) in ps.iter().zip(initials).zip(before) {
+            // `Particle.tick` : gravité avant déplacement, friction après.
+            let expected_v = v(init.x, init.y + 0.004, init.z) * 0.9;
+            assert!((p.velocity - expected_v).magnitude() < 1e-5);
+            assert!((p.position.y - (b.y + init.y + 0.004)).abs() < 1e-5);
+        }
+        // Dernière frame : generic_0, pas de fondu d'alpha générique.
+        let last_age = ps.particles[0].max_age;
+        ps.iter_mut().next().unwrap().age = last_age;
+        let data = ps.render_data();
+        assert_eq!(
+            kind_texture_name_at_sprite(data[0].kind, data[0].age01, data[0].sprite),
+            "generic_0"
+        );
+        assert!((data[0].color[3] - 1.0).abs() < 1e-6);
+    }
+
     /// Nouvelles particules simples 1.20.1 : sprites conformes à
     /// `assets/minecraft/particles/*.json`, specs de constructeurs et
     /// comportements clés.

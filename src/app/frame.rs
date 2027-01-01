@@ -3179,16 +3179,19 @@ impl App {
         // écran de conteneur. L'XP importée est affichée telle quelle.
         if self.game_state == GameState::Playing {
             let xp = self.worlds.experience;
-            let effects = self.worlds.effects.clone();
             // Barres personnalisées (`/bossbar`) : diffusées au joueur local
             // s'il est dans `players` et que la barre est visible.
             let custom_bars = self
                 .world
                 .lock()
                 .map(|world| {
-                    world
-                        .custom_bossbars
-                        .states_for_player(&self.player_name)
+                    if world.custom_bossbars.is_empty() {
+                        Vec::new()
+                    } else {
+                        world
+                            .custom_bossbars
+                            .states_for_player(&self.player_name)
+                    }
                 })
                 .unwrap_or_default();
             let player_pos = self.player.as_ref().map(|p| {
@@ -3209,7 +3212,13 @@ impl App {
                 {
                     crate::ui::hud::draw_xp_bar(&mut renderer.gui, scale, &xp);
                 }
-                crate::ui::hud::draw_active_effects(&mut renderer.gui, scale, &effects);
+                // Effets empruntés directement (aucun clone de la liste à
+                // chaque frame).
+                crate::ui::hud::draw_active_effects(
+                    &mut renderer.gui,
+                    scale,
+                    &self.worlds.effects,
+                );
                 crate::ui::hud::draw_boss_bars(&mut renderer.gui, scale, &boss_bars);
             }
         }
@@ -3457,6 +3466,8 @@ impl App {
                                 first_person: false,
                                 holding_item,
                                 using_shield: self.player_health.is_using_shield(),
+                                using_item: self.player_health.use_item.is_some(),
+                                riding: p.riding.is_some(),
                                 // `getFallFlyingTicks() + partialTick`, drapeau 7
                                 // et `getDeltaMovement()` pour la pose de vol.
                                 fall_flying: p.fall_flying,
@@ -3492,6 +3503,8 @@ impl App {
                                 first_person: true,
                                 holding_item,
                                 using_shield: self.player_health.is_using_shield(),
+                                using_item: self.player_health.use_item.is_some(),
+                                riding: p.riding.is_some(),
                                 fall_flying: p.fall_flying,
                                 fall_fly_ticks: p.fall_fly_ticks as f32 + partial,
                                 delta_movement: [p.velocity.x, p.velocity.y, p.velocity.z],
@@ -4866,7 +4879,13 @@ impl App {
         let custom_bars = self
             .world
             .lock()
-            .map(|world| world.custom_bossbars.states_for_player(&self.player_name))
+            .map(|world| {
+                if world.custom_bossbars.is_empty() {
+                    Vec::new()
+                } else {
+                    world.custom_bossbars.states_for_player(&self.player_name)
+                }
+            })
             .unwrap_or_default();
         collect_hud_boss_bars(
             player_pos,

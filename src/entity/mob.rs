@@ -287,9 +287,12 @@
 //
 // La tête suit le joueur chaque tick quand un but de regard est actif (et à
 // l'arrêt, comme le `LookControl` Vanilla), la direction de marche sinon, ou
-// la direction tirée par `RandomLookAroundGoal` ; rotation bornée à 30°/tick
-// (borne élargie documentée : Vanilla tourne à ~10°/tick, 30°/tick reste
-// lisible à 20 Hz).
+// la direction tirée par `RandomLookAroundGoal` ; rotation à la vitesse
+// Vanilla (`getHeadRotSpeed` 10°/tick par défaut, 35 pour la grenouille, 30/90/
+// 180 pour les buts qui l'explicitent comme `MeleeAttack`/`RangedAttack`/
+// `GuardianAttack`/`ShulkerAttack`), tête écrêtée à ±`getMaxHeadYRot` (75° par
+// défaut) autour du corps et corps tourné progressivement à l'arrêt par
+// `BodyRotationControl` (comme `Mob.tickHeadTurn`).
 //
 // `Mob::tick` retourne les **dégâts à infliger au joueur** (`Option<f32>`) —
 // mêlée (2-3), contact du slime (taille) — que `app::mobs::update_mobs` somme ;
@@ -375,8 +378,6 @@ pub const ATTACK_DAMAGE_MAX: f32 = 3.0;
 /// Multiplicateur de vitesse du `TemptGoal` par défaut (Vanilla 1.25) ; les
 /// valeurs par mob passent par `ai::tempt_speed`.
 pub const TEMPT_SPEED_MULTIPLIER: f32 = 1.25;
-/// Rotation maximale de la tête par tick (degrés) — cf. doc de module.
-const HEAD_TURN_PER_TICK: f32 = 30.0;
 /// Poussée de nage vers la surface (Vanilla `jumpInLiquid`).
 const WATER_UP_PUSH: f32 = 0.04;
 /// `FloatGoal.tick` / `Swim.tick` : probabilité `nextFloat() < 0.8F` de
@@ -4885,6 +4886,16 @@ pub struct Mob {
     pub head_yaw: f32,
     /// `LivingEntity.yHeadRotO` : lacet de tête au tick précédent.
     pub prev_head_yaw: f32,
+    /// `BodyRotationControl.headStableTime` : ticks écoulés sans mouvement de
+    /// tête > 15° (mob immobile) ; au-delà de 10, le corps revient vers
+    /// l'avant (`rotateHeadTowardsFront`).
+    pub head_stable_time: i32,
+    /// `BodyRotationControl.lastStableYHeadRot` : dernier `yHeadRot` stable
+    /// servant de référence au test `|yHeadRot − lastStable| > 15°`.
+    pub last_stable_head_yaw: f32,
+    /// Position horizontale au dernier `update_head` (équivalent moteur de
+    /// `Entity.xo`/`zo` pour `BodyRotationControl.isMoving`).
+    pub head_turn_prev_position: Vector3<f32>,
     /// Inclinaison de la tête en degrés (positif = regarde en bas).
     pub head_pitch: f32,
     /// `Entity.xRotO` : tangage de tête au tick précédent.
@@ -8538,6 +8549,9 @@ impl Mob {
             prev_yaw: yaw,
             head_yaw: yaw,
             prev_head_yaw: yaw,
+            head_stable_time: 0,
+            last_stable_head_yaw: yaw,
+            head_turn_prev_position: position,
             head_pitch: 0.0,
             prev_head_pitch: 0.0,
             health,
@@ -36237,9 +36251,24 @@ impl Mob {
         Some(up + fwd + down)
     }
 
-    /// Regard : joueur si un but de regard est actif (ou à l'arrêt à portée),
-    /// direction du `RandomLookAroundGoal`, sinon direction de marche.
-    /// Rotation bornée par tick.
+    /// Regard (`LookControl.tick`) + rotation du corps
+    /// (`BodyRotationControl.clientTick`, appelé par `Mob.tickHeadTurn`) :
+    ///   - `head_yaw` (yHeadRot) tourne vers la cible du but actif à la vitesse
+    ///     `yMaxRotSpeed` (10°/tick par défaut = `Mob.getHeadRotSpeed`,
+    ///     `Frog` 35, buts explicites 30/90/180) ; sans cible il revient vers
+    ///     le corps à 10°/tick (`LookControl.tick` branche `else`) ;
+    ///   - `head_yaw` est écrêté à ±`max_head_yaw` (`Mob.getMaxHeadYRot`,
+    ///     75° par défaut, valeurs par espèce) autour de `yaw` quand la
+    ///     navigation est active (`LookControl.clampHeadRotationToBody`) ;
+    ///   - à l'arrêt, `yaw` (yBodyRot de rendu) suit `head_yaw` selon
+    ///     `BodyRotationControl` : rotation du corps si la tête a bougé de
+    ///     plus de 15° (`rotateBodyIfNecessary`, bornée à `max_head_yaw`),
+    ///     puis retour vers l'avant après 10 ticks stables
+    ///     (`rotateHeadTowardsFront`) ; en déplacement le corps est déjà
+    ///     aligné sur le lacet de marche et la tête est écrêtée autour de lui.
+    ///   - `Shulker` utilise `ShulkerBodyRotationControl` (vide) et
+    ///     `ShulkerLookControl.clampHeadRotationToBody` (vide, max 180°) :
+    ///     ni rotation du corps ni écrêtage.
     fn update_head(&mut self, player: Option<&PlayerPhysics>) {
         // Le tir (`RangedBowAttackGoal`, `RangedAttackGoal`,
         // `LookControl.setLookAt`) vise la cible en priorité
@@ -36267,8 +36296,10 @@ impl Mob {
                 && player
                     .map(|p| self.distance_to_player(p) <= ai::look_at_player_range(self.kind))
                     .unwrap_or(false));
+        let default_head_speed = ai::head_rot_speed(self.kind);
+        let mut explicit_look = true;
 
-        let (target_yaw, target_pitch) = if let Some(t) = self
+        let (target_yaw, target_pitch, target_speed) = if let Some(t) = self
             .ai
             .snow_golem_target
             .filter(|_| self.ai.ranged.engaged)
@@ -36276,7 +36307,11 @@ impl Mob {
             // `RangedAttackGoal.tick` : `LookControl.setLookAt(target, 30, 30)`.
             let eye = self.eye_position();
             let target_eye = Vector3::new(t.position.x, t.position.y + t.eye_height, t.position.z);
-            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+            (
+                yaw_between(eye, target_eye),
+                pitch_between(eye, target_eye),
+                30.0,
+            )
         } else if let Some(target_eye) = self
             .ai
             .ranged
@@ -36287,28 +36322,40 @@ impl Mob {
             // (cible joueur ou monstre : lama, golem de neige via le
             // `targetSelector`).
             let eye = self.eye_position();
-            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+            (
+                yaw_between(eye, target_eye),
+                pitch_between(eye, target_eye),
+                30.0,
+            )
         } else if let Some(target_eye) = self
             .shulker
             .as_ref()
             .and_then(|st| st.look_target)
             .filter(|_| self.ai.goal_is_active(Goal::ShulkerAttack))
         {
-            // `ShulkerAttackGoal.tick` : `lookAt(target, 180, 180)` (le
+            // `ShulkerAttackGoal.tick` : `setLookAt(target, 180, 180)` (le
             // `ShulkerLookControl` Vanilla projette le lacet sur l'axe de la
             // face d'attache ; le cap moteur garde le regard tête standard,
             // écart documenté).
             let eye = self.eye_position();
-            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+            (
+                yaw_between(eye, target_eye),
+                pitch_between(eye, target_eye),
+                180.0,
+            )
         } else if let Some(target_eye) = self
             .guardian
             .as_ref()
             .and_then(|st| st.look_target)
             .filter(|_| self.ai.goal_is_active(Goal::GuardianAttack))
         {
-            // `GuardianAttackGoal.tick` : `lookAt(target, 90, 90)`.
+            // `GuardianAttackGoal.tick` : `setLookAt(target, 90, 90)`.
             let eye = self.eye_position();
-            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+            (
+                yaw_between(eye, target_eye),
+                pitch_between(eye, target_eye),
+                90.0,
+            )
         } else if let Some(t) = self
             .ai
             .iron_golem_target
@@ -36317,7 +36364,11 @@ impl Mob {
             // `MeleeAttackGoal.tick` : `LookControl.setLookAt(target, 30, 30)`.
             let eye = self.eye_position();
             let target_eye = Vector3::new(t.position.x, t.position.y + t.eye_height, t.position.z);
-            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+            (
+                yaw_between(eye, target_eye),
+                pitch_between(eye, target_eye),
+                30.0,
+            )
         } else if let Some(target_eye) = self
             .ai
             .follow_mob_pos
@@ -36326,7 +36377,11 @@ impl Mob {
             // `FollowMobGoal.tick` : `lookControl.setLookAt(followingMob, 10,
             // maxHeadXRot)`.
             let eye = self.eye_position();
-            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+            (
+                yaw_between(eye, target_eye),
+                pitch_between(eye, target_eye),
+                10.0,
+            )
         } else if let Some(target_eye) = self
             .raid_garden_look
             .filter(|_| self.ai.goal_is_active(Goal::RaidGarden))
@@ -36334,7 +36389,11 @@ impl Mob {
             // `Rabbit.RaidGardenGoal.tick` :
             // `getLookControl().setLookAt(blockPos.above(), 10, maxHeadXRot)`.
             let eye = self.eye_position();
-            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+            (
+                yaw_between(eye, target_eye),
+                pitch_between(eye, target_eye),
+                10.0,
+            )
         } else if let Some(target_eye) = self
             .ai
             .hold_ground_look
@@ -36343,16 +36402,25 @@ impl Mob {
             // `Raider.HoldGroundAttackGoal.tick` :
             // `LookControl.setLookAt(target, 30, 30)`.
             let eye = self.eye_position();
-            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+            (
+                yaw_between(eye, target_eye),
+                pitch_between(eye, target_eye),
+                30.0,
+            )
         } else if let Some(target_eye) = self
             .ai
             .look_at_target_eye
             .filter(|_| self.ai.goal_is_active(Goal::LookAtMob))
         {
             // `LookAtPlayerGoal.tick` (branche `Mob`, onlyHorizontal faux) :
-            // `setLookAt(lookAt.x, lookAt.getEyeY(), lookAt.z)`.
+            // `setLookAt(lookAt.x, lookAt.getEyeY(), lookAt.getZ())` (vitesse
+            // par défaut `getHeadRotSpeed`).
             let eye = self.eye_position();
-            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+            (
+                yaw_between(eye, target_eye),
+                pitch_between(eye, target_eye),
+                default_head_speed,
+            )
         } else if look_at_player {
             let p = player.unwrap();
             let eye = self.eye_position();
@@ -36364,7 +36432,15 @@ impl Mob {
                 p.position.y + p.eye_height()
             };
             let pe = Vector3::new(p.position.x, target_y, p.position.z);
-            (yaw_between(eye, pe), pitch_between(eye, pe))
+            // `MeleeAttackGoal` passe `(30, 30)` ; `LookAtPlayerGoal`,
+            // `FollowOwnerGoal`, `BegGoal`, `LookAtTradingPlayerGoal` et le
+            // regard au repos utilisent la vitesse par défaut.
+            let speed = if self.ai.goal_is_active(Goal::MeleeAttack) {
+                30.0
+            } else {
+                default_head_speed
+            };
+            (yaw_between(eye, pe), pitch_between(eye, pe), speed)
         } else if self.ai.goal_is_active(Goal::RandomLookAround) {
             // `RandomLookAroundGoal.tick` (RandomLookAroundGoal.java:624-627) :
             // regarde `(x + relX, œil, z + relZ)`.
@@ -36374,15 +36450,81 @@ impl Mob {
                 eye.y,
                 self.position.z + self.ai.look_dir.z,
             );
-            (yaw_between(eye, target), 0.0)
-        } else if self.ai.desired.magnitude2() > 1.0e-6 {
-            (self.yaw, 0.0)
+            (
+                yaw_between(eye, target),
+                0.0,
+                default_head_speed,
+            )
         } else {
-            (self.head_yaw, self.head_pitch)
+            // `LookControl.tick` sans cible (`lookAtCooldown <= 0`) :
+            // `yHeadRot = rotateTowards(yHeadRot, yBodyRot, 10)` et tangage
+            // remis vers 0 (`resetXRotOnTick`). La direction de marche a déjà
+            // mis `yaw` à jour. Pas de rotation du corps vers une tête en
+            // train de rentrer (évite qu'un `yaw` réorienté par l'IA/physics
+            // soit entraîné par l'ancien `yHeadRot`).
+            explicit_look = false;
+            (self.yaw, 0.0, 10.0)
         };
 
-        self.head_yaw = approach_angle(self.head_yaw, target_yaw, HEAD_TURN_PER_TICK);
-        self.head_pitch = approach_linear(self.head_pitch, target_pitch, HEAD_TURN_PER_TICK);
+        self.head_yaw = approach_angle(self.head_yaw, target_yaw, target_speed);
+        self.head_pitch = approach_linear(self.head_pitch, target_pitch, target_speed);
+
+        let max_head = ai::max_head_yaw(self.kind);
+        let shulker_look = self.kind == MobKind::Shulker;
+        // `LookControl.clampHeadRotationToBody` : tant que la navigation
+        // n'est pas terminée, la tête reste dans ±max_head du corps.
+        let nav_done = self
+            .ai
+            .nav
+            .path
+            .as_ref()
+            .map_or(true, |path| path.is_done());
+        if !shulker_look && !nav_done {
+            self.head_yaw = rotate_if_necessary_angle(self.head_yaw, self.yaw, max_head);
+        }
+
+        // `BodyRotationControl.isMoving` : déplacement horizontal réel depuis
+        // le dernier tick (l'équivalent de `getX() - xo` / `getZ() - zo`).
+        let dx = self.position.x - self.head_turn_prev_position.x;
+        let dz = self.position.z - self.head_turn_prev_position.z;
+        let moving = dx * dx + dz * dz > 2.500_000_3e-7;
+        if !shulker_look {
+            if moving {
+                // `if (isMoving()) { yBodyRot = getYRot(); rotateHeadIfNecessary(); }`
+                // `yaw` est déjà le lacet de déplacement (MoveControl/IA).
+                self.head_yaw = rotate_if_necessary_angle(self.head_yaw, self.yaw, max_head);
+                self.last_stable_head_yaw = self.head_yaw;
+                self.head_stable_time = 0;
+            } else if explicit_look && self.ai.ravager_rider.is_none() {
+                // `notCarryingMobPassengers()` : la rotation de corps à
+                // l'arrêt est suspendue quand un mob monte le mob.
+                let diff = wrap_degrees_180(self.head_yaw - self.last_stable_head_yaw).abs();
+                if diff > 15.0 {
+                    self.head_stable_time = 0;
+                    self.last_stable_head_yaw = self.head_yaw;
+                    // `rotateBodyIfNecessary`.
+                    self.yaw =
+                        rotate_if_necessary_angle(self.yaw, self.head_yaw, max_head);
+                } else {
+                    self.head_stable_time += 1;
+                    if self.head_stable_time > 10 {
+                        // `rotateHeadTowardsFront` : f1 = max × (1 − i/10)
+                        // ramène le corps vers la tête en 10 ticks.
+                        let i = self.head_stable_time - 10;
+                        let f = (i as f32 / 10.0).clamp(0.0, 1.0);
+                        let f1 = max_head * (1.0 - f);
+                        self.yaw =
+                            rotate_if_necessary_angle(self.yaw, self.head_yaw, f1);
+                    }
+                }
+                // `BodyRotationControl.rotateBodyIfNecessary` : à l'arrêt,
+                // c'est le corps qui se cale dans ±max_head de la tête (la
+                // tête n'est jamais tirée en arrière). Appliqué chaque tick
+                // pour que le lacet relatif rendu reste borné sans saut.
+                self.yaw = rotate_if_necessary_angle(self.yaw, self.head_yaw, max_head);
+            }
+        }
+        self.head_turn_prev_position = self.position;
     }
 
     /// `Entity.getId()` : alloue l'ID runtime global au premier passage dans
@@ -36399,6 +36541,7 @@ impl Mob {
     /// tick. À appeler une fois par tick, avant toute IA/déplacement.
     pub fn begin_render_tick(&mut self) {
         self.prev_position = self.position;
+        self.head_turn_prev_position = self.position;
         self.prev_yaw = self.yaw;
         self.prev_head_yaw = self.head_yaw;
         self.prev_head_pitch = self.head_pitch;
@@ -36457,8 +36600,10 @@ impl Mob {
     }
 
     /// Variante interpolée de [`Mob::render_visuals`] : `tickCount +
-    /// partialTick`, `hurtTime − partialTick` et `deathTime + partialTick`
-    /// suivent `EntityRenderDispatcher` / `LivingEntityRenderer`.
+    /// partialTick`, et `hurtTime − partialTick` / `deathTime + partialTick`
+    /// suivent `EntityRenderDispatcher` / `LivingEntityRenderer` uniquement
+    /// quand l'entier correspondant est > 0 (la teinte rouge reste pilotée
+    /// par `damage_overlay` = `hurtTime > 0 || deathTime > 0`).
     /// `RandomSource` client propre à `EndermanRenderer` (un seul par
     /// renderer, avancé par entité rendue et par frame) : xorshift thread-local.
     pub fn enderman_render_offset_for_test(rng: &mut u32) -> [f32; 3] {
@@ -36472,14 +36617,23 @@ impl Mob {
         let a = partial.clamp(0.0, 1.0);
         visual.animation.partial_tick = a;
         visual.animation.age_in_ticks = self.age_ticks.max(0) as f32 + a;
-        visual.animation.hurt_time = if HURT_DURATION > 0 {
+        // `LivingEntityRenderer.render` : `hurtTime − partialTick` et
+        // `deathTime + partialTick − 1` ne sont utilisés que si l'entier
+        // correspondant est > 0 (l'overlay rouge, lui, se base sur les
+        // entiers `hurtTime > 0 || deathTime > 0`). Un mob vivant garde donc
+        // `death_time = 0` même avec `partialTick > 0`.
+        visual.animation.hurt_time = if self.hurt_time > 0 && HURT_DURATION > 0 {
             ((self.hurt_time as f32 - a) / HURT_DURATION as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
         visual.animation.attack_ticks = self.attack_anim_at(a);
-        visual.animation.death_time =
-            ((self.death_time as f32 + a) / DEATH_TICKS as f32).clamp(0.0, 1.0);
+        visual.animation.death_time = if self.death_time > 0 {
+            ((self.death_time as f32 + a) / DEATH_TICKS as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        visual.animation.damage_overlay = self.hurt_time > 0 || self.death_time > 0;
         visual.sheep_fur_tint = self.sheep_rainbow_tint(a);
         if let Some(st) = self.slime.as_ref() {
             visual.animation.squish = st.o_squish + (st.squish - st.o_squish) * a;
@@ -36630,8 +36784,10 @@ impl Mob {
     /// Conversions de conventions vers l'interface gelée de `render/entity` :
     ///   - `yaw` : convention Vanilla (0 = +Z, 90 = −X) alors que le moteur
     ///     utilise 0 = +X, 90 = +Z → `yaw − 90°` ;
-    ///   - `head_yaw` : **relatif au corps** (le modèle l'écrête à ±90°),
-    ///     différence la plus courte entre tête et corps ;
+    ///   - `head_yaw` : **relatif au corps**, différence la plus courte entre
+    ///     tête et corps (déjà écrêtée à ±`getMaxHeadYRot` par `update_head`,
+    ///     comme `LookControl`/`BodyRotationControl` ; le modèle applique la
+    ///     valeur telle quelle, `LivingEntityRenderer` n'écrêtant pas) ;
     ///   - `limb_swing` : phase 0..1 d'un cycle complet ; Vanilla utilise
     ///     `cos(position × 0.6662)`, d'où `position × 0.6662 / 2π` modulo 1 ;
     ///   - `scale` : échelle d'âge/espèce (1.0 adulte, 0.5 bébé ; slime/magma
@@ -36940,6 +37096,7 @@ impl Mob {
         animation.hurt_time = self.hurt_time as f32 / HURT_DURATION as f32;
         animation.attack_ticks = self.attack_anim;
         animation.death_time = self.death_time as f32 / DEATH_TICKS as f32;
+        animation.damage_overlay = self.hurt_time > 0 || self.death_time > 0;
         animation.sitting = self.in_sitting_pose;
         animation.eating = self.ai.eat_ticks > 0;
         // `Sheep.eatAnimationTick` : le but porte le compte à rebours exact
@@ -37693,6 +37850,14 @@ fn approach_linear(current: f32, target: f32, max_step: f32) -> f32 {
 /// Différence d'angle la plus courte, dans ]−180, 180].
 fn wrap_degrees_180(deg: f32) -> f32 {
     ((deg + 180.0).rem_euclid(360.0)) - 180.0
+}
+
+/// `Mth.rotateIfNecessary(current, target, max_angle)` : ramène `target` dans
+/// ±`max_angle` de `current` (retourne l'angle corrigé, normalisé [0, 360)).
+fn rotate_if_necessary_angle(current: f32, target: f32, max_angle: f32) -> f32 {
+    let f = wrap_degrees_180(target - current);
+    let f1 = f.clamp(-max_angle, max_angle);
+    (target - f1).rem_euclid(360.0)
 }
 
 #[cfg(test)]
@@ -44216,6 +44381,231 @@ mod tests {
         mobs[0].health = 0.0;
         Mob::sync_mob_riders(&mut mobs);
         assert!(mobs[1].ai.riding.is_none(), "véhicule mort → détaché");
+    }
+
+    /// Overlay rouge et bascule de mort fidèles à `LivingEntityRenderer` :
+    /// un mob intact garde `death_time = 0` même avec `partialTick > 0`
+    /// (aucune teinte rouge), un mob blessé ou mourant est rouge ; l'overlay
+    /// reste actif à `partialTick = 1` tant que `hurtTime > 0` (entier).
+    #[test]
+    fn rendu_mob_sain_sans_rouge_blesse_et_mourant_rouges() {
+        let mut cow = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
+        let factor = 1.0 - 178.0 / 255.0;
+        cow.hurt_time = 0;
+        cow.death_time = 0;
+        for partial in [0.0, 0.5, 1.0] {
+            let visual = cow.render_visuals_at(partial);
+            assert_eq!(visual.animation.death_time, 0.0, "mob vivant partial={partial}");
+            assert_eq!(visual.animation.hurt_time, 0.0);
+            assert!(!visual.animation.damage_overlay);
+            let data = cow.render_data_at(partial);
+            let (v, _) =
+                crate::render::entity::entity_vertices_ext(&data, &visual);
+            assert!(
+                v.iter().all(|s| s.tint == [1.0; 4]),
+                "mob vivant teinté rouge à partial={partial}"
+            );
+        }
+
+        // Blessé : rouge, y compris à la fin de l'interpolation.
+        cow.hurt_time = HURT_DURATION;
+        for partial in [0.0, 0.5, 1.0] {
+            let visual = cow.render_visuals_at(partial);
+            assert!(visual.animation.damage_overlay);
+            let data = cow.render_data_at(partial);
+            let (v, _) =
+                crate::render::entity::entity_vertices_ext(&data, &visual);
+            assert!(
+                v.iter().all(|s| (s.tint[1] - factor).abs() < 1e-6
+                    && (s.tint[2] - factor).abs() < 1e-6),
+                "mob blessé non rouge à partial={partial}"
+            );
+        }
+        // Dernière frame de blessure (`hurtTime == 1`, partial = 1) : la
+        // fraction retombe à 0 mais l'overlay entier `hurtTime > 0` reste actif.
+        cow.hurt_time = 1;
+        let visual = cow.render_visuals_at(1.0);
+        assert_eq!(visual.animation.hurt_time, 0.0);
+        assert!(visual.animation.damage_overlay);
+        let data = cow.render_data_at(1.0);
+        let (v, _) = crate::render::entity::entity_vertices_ext(&data, &visual);
+        assert!(v.iter().all(|s| (s.tint[1] - factor).abs() < 1e-6
+            && (s.tint[2] - factor).abs() < 1e-6));
+
+        // Mourant : rouge + inclinaison de mort (`deathTime > 0`).
+        cow.hurt_time = 0;
+        cow.death_time = 1;
+        let visual = cow.render_visuals_at(0.5);
+        assert!(visual.animation.death_time > 0.0);
+        assert!(visual.animation.damage_overlay);
+        assert!(
+            crate::render::entity::death_tilt_degrees(visual.animation.death_time * 20.0)
+                > 0.0
+        );
+        let data = cow.render_data_at(0.5);
+        let (v, _) = crate::render::entity::entity_vertices_ext(&data, &visual);
+        assert!(v.iter().all(|s| (s.tint[1] - factor).abs() < 1e-6
+            && (s.tint[2] - factor).abs() < 1e-6));
+
+        // Retour vivant : plus de rouge ni de bascule.
+        cow.death_time = 0;
+        let visual = cow.render_visuals_at(0.5);
+        assert_eq!(visual.animation.death_time, 0.0);
+        assert!(!visual.animation.damage_overlay);
+        let data = cow.render_data_at(0.5);
+        let (v, _) = crate::render::entity::entity_vertices_ext(&data, &visual);
+        assert!(v.iter().all(|s| s.tint == [1.0; 4]));
+    }
+
+    /// `Mob.getMaxHeadYRot` / `Mob.getHeadRotSpeed` : valeurs Vanilla par
+    /// espèce (défauts 75° / 10°/tick).
+    #[test]
+    fn valeurs_max_head_yaw_et_vitesse_par_espece() {
+        for kind in [MobKind::Cow, MobKind::Pig, MobKind::Sheep, MobKind::Zombie] {
+            assert_eq!(crate::entity::ai::max_head_yaw(kind), 75.0, "{kind:?}");
+            assert_eq!(crate::entity::ai::head_rot_speed(kind), 10.0, "{kind:?}");
+        }
+        for (kind, max) in [
+            (MobKind::Ravager, 45.0),
+            (MobKind::Shulker, 180.0),
+            (MobKind::Frog, 5.0),
+            (MobKind::Camel, 30.0),
+            (MobKind::Axolotl, 1.0),
+            (MobKind::Sniffer, 50.0),
+            (MobKind::Goat, 15.0),
+            (MobKind::Dolphin, 1.0),
+        ] {
+            assert_eq!(crate::entity::ai::max_head_yaw(kind), max, "{kind:?}");
+        }
+        assert_eq!(crate::entity::ai::head_rot_speed(MobKind::Frog), 35.0);
+    }
+
+    /// Mouton : joueur derrière → la tête est écrêtée à ±75° autour du corps
+    /// (jamais 180°), le corps tourne progressivement sans saut brusque, et
+    /// les rotations interpolées de rendu restent continues.
+    #[test]
+    fn mouton_regard_derriere_tete_bornee_et_corps_tourne() {
+        let mut sheep = spawn(MobKind::Sheep, 8.5, 300.0, 8.5);
+        sheep.yaw = 0.0;
+        sheep.prev_yaw = 0.0;
+        sheep.head_yaw = 0.0;
+        sheep.prev_head_yaw = 0.0;
+        sheep.last_stable_head_yaw = 0.0;
+        sheep.head_stable_time = 0;
+        sheep.head_turn_prev_position = sheep.position;
+        sheep.ai.active = Some(Goal::LookAtPlayer);
+        sheep.ai.look_at_time = 1000;
+        let player = player_at(5.5, 300.0, 8.5); // à l'ouest : cible 180°
+        let max = crate::entity::ai::max_head_yaw(MobKind::Sheep);
+        let mut prev_head = sheep.head_yaw;
+        let mut prev_yaw = sheep.yaw;
+        let mut prev_render_head = sheep.render_data_at(0.0).head_yaw;
+        let mut body_moved = false;
+        for _ in 0..80 {
+            sheep.begin_render_tick();
+            sheep.update_head(Some(&player));
+            let rel = wrap_degrees_180(sheep.head_yaw - sheep.yaw);
+            assert!(rel.abs() <= max + 1e-3, "relatif tête/corps {rel} > {max}");
+            let dhead = wrap_degrees_180(sheep.head_yaw - prev_head).abs();
+            let dbody = wrap_degrees_180(sheep.yaw - prev_yaw).abs();
+            assert!(dhead <= 10.5, "saut de tête {dhead}");
+            assert!(dbody <= 20.5, "saut de corps {dbody}");
+            let render = sheep.render_data_at(0.5);
+            assert!(
+                render.head_yaw.abs() <= max + 1e-3,
+                "tête relative rendue {}",
+                render.head_yaw
+            );
+            assert!(
+                (render.head_yaw - prev_render_head).abs() < 20.0,
+                "saut rendu {} → {}",
+                prev_render_head,
+                render.head_yaw
+            );
+            if sheep.yaw.abs() > 1e-3 {
+                body_moved = true;
+            }
+            prev_head = sheep.head_yaw;
+            prev_yaw = sheep.yaw;
+            prev_render_head = render.head_yaw;
+        }
+        assert!(body_moved, "le corps doit tourner progressivement");
+        assert!(
+            wrap_degrees_180(sheep.head_yaw - 180.0).abs() < 2.0,
+            "tête vers la cible: {}",
+            sheep.head_yaw
+        );
+        assert!(
+            wrap_degrees_180(sheep.yaw - 180.0).abs() < 2.0,
+            "corps stabilisé vers la cible: {}",
+            sheep.yaw
+        );
+    }
+
+    /// Quadrupèdes et espèces à `getMaxHeadYRot` réduit : cible derrière →
+    /// le lacet relatif reste toujours borné par le maximum de l'espèce et
+    /// aucun saut brusque n'apparaît.
+    #[test]
+    fn quadrupedes_et_especes_tete_bornee_sans_saut() {
+        for kind in [
+            MobKind::Cow,
+            MobKind::Pig,
+            MobKind::Sheep,
+            MobKind::Chicken,
+            MobKind::Goat,
+            MobKind::Camel,
+            MobKind::Axolotl,
+            MobKind::Frog,
+        ] {
+            let mut mob = spawn(kind, 8.5, 300.0, 8.5);
+            mob.yaw = 0.0;
+            mob.prev_yaw = 0.0;
+            mob.head_yaw = 0.0;
+            mob.prev_head_yaw = 0.0;
+            mob.last_stable_head_yaw = 0.0;
+            mob.head_stable_time = 0;
+            mob.head_turn_prev_position = mob.position;
+            mob.ai.active = Some(Goal::LookAtPlayer);
+            mob.ai.look_at_time = 1000;
+            let player = player_at(5.5, 300.0, 8.5);
+            let max = crate::entity::ai::max_head_yaw(kind);
+            let step = crate::entity::ai::head_rot_speed(kind);
+            let mut prev_head = mob.head_yaw;
+            let mut prev_yaw = mob.yaw;
+            for tick in 0..80 {
+                mob.begin_render_tick();
+                mob.update_head(Some(&player));
+                let rel = wrap_degrees_180(mob.head_yaw - mob.yaw);
+                assert!(
+                    rel.abs() <= max + 1e-3,
+                    "{kind:?} tick {tick}: relatif {rel} > {max}"
+                );
+                let dhead = wrap_degrees_180(mob.head_yaw - prev_head).abs();
+                let dbody = wrap_degrees_180(mob.yaw - prev_yaw).abs();
+                assert!(
+                    dhead <= step + 1.0,
+                    "{kind:?} saut tête {dhead} (tick {tick})"
+                );
+                assert!(
+                    dbody <= step + 1.0,
+                    "{kind:?} saut corps {dbody} (tick {tick})"
+                );
+                let render = mob.render_data_at(0.5);
+                assert!(
+                    render.head_yaw.abs() <= max + 1e-3,
+                    "{kind:?} relatif rendu {} > {max}",
+                    render.head_yaw
+                );
+                prev_head = mob.head_yaw;
+                prev_yaw = mob.yaw;
+            }
+            // Le corps a fini par suivre la cible (derrière → 180°).
+            assert!(
+                wrap_degrees_180(mob.yaw - 180.0).abs() < 5.0,
+                "{kind:?} corps non aligné: {}",
+                mob.yaw
+            );
+        }
     }
 
     /// Interpolation de rendu des mobs (`Entity.getPosition(partialTick)` +

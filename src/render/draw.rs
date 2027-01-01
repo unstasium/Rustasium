@@ -2395,9 +2395,16 @@ impl Renderer {
     /// - origine de chaque section, indexée par la position dans `chunk_data`
     ///   (donc par `instance_index` des draws).
     pub(crate) fn sync_vertex_metadata(&mut self) {
-        let generation =
-            crate::world::mesher::greedy::snapshot_atlas_layers(&mut self.atlas_layers_scratch);
+        // Chemin chaud : la génération de la table d'atlas ne change que
+        // lorsqu'un nouveau couple `(bloc, rectangle UV)` est enregistré par le
+        // mesher. Vérifier la génération (atomique) avant de verrouiller la
+        // table et de recopier tous les rectangles évite un verrou + memcpy
+        // par frame quand rien n'a changé.
+        let generation = crate::world::mesher::greedy::atlas_layer_generation();
         if generation != self.atlas_layers_generation {
+            let generation = crate::world::mesher::greedy::snapshot_atlas_layers(
+                &mut self.atlas_layers_scratch,
+            );
             if self.atlas_layers_scratch.len() as u64 > super::init::MAX_ATLAS_LAYERS {
                 eprintln!(
                     "[RENDU] table d'atlas tronquée : {} couches (max {})",
@@ -4950,6 +4957,62 @@ mod translucent_sort_tests {
             best_old,
             best_new,
             best_old / best_new
+        );
+    }
+}
+
+#[cfg(test)]
+mod bench_sync_atlas_metadata {
+    use crate::world::mesher::greedy::{
+        atlas_layer_generation, register_atlas_layer, snapshot_atlas_layers,
+    };
+
+    /// **Mesure reproductible** (`#[ignore]`) : coût par frame de
+    /// `sync_vertex_metadata` avant/après le saut par génération. L'ancien
+    /// chemin verrouillait la table globale et recopiait tous les rectangles à
+    /// chaque frame ; le nouveau lit une génération atomique et ne recopie que
+    /// si le mesher a ajouté une couche.
+    /// `cargo test --bin minecraft_rs --profile test bench_sync_atlas_metadata -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_sync_atlas_metadata() {
+        // Table réaliste : 1 024 rectangles (blocs/faces/états variés).
+        for i in 0..1024u32 {
+            register_atlas_layer(
+                60_000 + (i % 64) as u16,
+                [i as f32 * 0.0001, 0.0],
+                [i as f32 * 0.0001 + 0.01, 0.01],
+            );
+        }
+        let mut scratch = Vec::new();
+        let _ = snapshot_atlas_layers(&mut scratch);
+        let layers = scratch.len();
+        let iterations = 100_000usize;
+
+        let t = std::time::Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..iterations {
+            let g = snapshot_atlas_layers(&mut scratch);
+            acc ^= g as usize ^ scratch.len();
+        }
+        let old_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        let t = std::time::Instant::now();
+        let mut acc2 = 0usize;
+        let mut current = 0u64;
+        for _ in 0..iterations {
+            let g = atlas_layer_generation();
+            if g != current {
+                current = snapshot_atlas_layers(&mut scratch);
+                acc2 ^= scratch.len();
+            }
+        }
+        let new_ms = t.elapsed().as_secs_f64() * 1000.0;
+        std::hint::black_box((acc, acc2, current));
+        assert!(new_ms > 0.0);
+        println!(
+            "[RENDU] sync_vertex_metadata ({layers} couches, {iterations} frames) : snapshot à chaque frame {old_ms:.2} ms → saut par génération {new_ms:.2} ms (×{:.1})",
+            old_ms / new_ms.max(1e-6)
         );
     }
 }

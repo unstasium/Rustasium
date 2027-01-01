@@ -61,10 +61,26 @@ fn compute_fog(dist: f32) -> f32 {
     return clamp(f, 0.0, 1.0);
 }
 
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let x = max(c, 0.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_channel(c.x),
+        srgb_to_linear_channel(c.y),
+        srgb_to_linear_channel(c.z),
+    );
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let tex_color = textureSample(texture, tex_sampler, input.uv);
-    let color = tex_color * input.tint;
+    let color = tex_color * vec4<f32>(srgb_to_linear(input.tint.rgb), input.tint.a);
     if (color.a < 0.1) {
         discard;
     }

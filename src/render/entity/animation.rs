@@ -59,6 +59,12 @@ pub struct EntityAnimationState {
     pub hurt_time: f32,
     /// Progression de la mort (`deathTime / 20`, 0 = vivant).
     pub death_time: f32,
+    /// `LivingEntityRenderer.getOverlayCoords` : `hurtTime > 0 || deathTime > 0`
+    /// sur les **entiers** du tick, indépendamment du `partialTick` (la teinte
+    /// rouge reste active pendant toute la dernière frame où `hurtTime` vaut
+    /// encore 1, même si la fraction interpolée retombe à 0). Distinct de
+    /// `hurt_time`/`death_time` qui servent aux animations.
+    pub damage_overlay: bool,
     /// Assis (`isSitting` : loup, chat, perroquet, renard…).
     pub sitting: bool,
     /// Endormi (`isSleeping` : renard, chat).
@@ -374,6 +380,7 @@ impl Default for EntityAnimationState {
             attack_ticks: 0.0,
             hurt_time: 0.0,
             death_time: 0.0,
+            damage_overlay: false,
             sitting: false,
             sleeping: false,
             eating: false,
@@ -576,6 +583,7 @@ impl EntityAnimationState {
         self.attack_ticks <= 0.0
             && self.hurt_time <= 0.0
             && self.death_time <= 0.0
+            && !self.damage_overlay
             && !self.sitting
             && !self.sleeping
             && !self.eating

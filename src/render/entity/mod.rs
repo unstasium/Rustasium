@@ -881,7 +881,15 @@ fn apply_visual_transforms(
             v.position = [p.x, p.y, p.z];
         }
     }
-    if visuals.animation.hurt_time > 0.0 || visuals.animation.death_time > 0.0 {
+    // `LivingEntityRenderer.getOverlayCoords` : overlay rouge si
+    // `hurtTime > 0 || deathTime > 0` (entiers). `damage_overlay` porte cette
+    // condition exacte depuis `Mob::render_visuals_at` ; les valeurs
+    // fractionnaires restent acceptées pour les appelants directs/tests qui
+    // ne renseignent que `hurt_time`/`death_time`.
+    if visuals.animation.damage_overlay
+        || visuals.animation.hurt_time > 0.0
+        || visuals.animation.death_time > 0.0
+    {
         const RED_OVERLAY_FACTOR: f32 = 1.0 - 178.0 / 255.0;
         for v in vertices.iter_mut() {
             v.tint[1] *= RED_OVERLAY_FACTOR;

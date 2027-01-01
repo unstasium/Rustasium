@@ -221,7 +221,7 @@ impl Cube {
             [x0, y1, z1],
         ];
         let (order, (u0, u1, v0, v1)) = match face {
-            Face::Down => ([4usize, 3, 0, 1], self.uv_bounds(Face::Down)),
+            Face::Down => ([5, 4, 0, 1], self.uv_bounds(Face::Down)),
             Face::Up => ([2, 3, 7, 6], self.uv_bounds(Face::Up)),
             Face::West => ([0, 4, 7, 3], self.uv_bounds(Face::West)),
             Face::North => ([1, 0, 3, 2], self.uv_bounds(Face::North)),

@@ -67,7 +67,7 @@ impl Vertex {
 // son interrupteur `PlayerModelPart` (`Options.modelPart_*` : Skin
 // Customization), `hat` compris ; `cape` est stocké mais la couche de cape
 // n'est pas câblée par l'app (aucune cape chargée, écart documenté).
-use crate::render::entity::model::{model_vertices, model_vertices_ext, Mat4, ModelPart};
+use crate::render::entity::model::{Mat4, ModelPart};
 use crate::render::entity::EntityVertex;
 use cgmath::Matrix4;
 
@@ -333,6 +333,13 @@ pub struct PlayerRenderData {
     /// Bouclier en cours d'utilisation (`PlayerRenderer.getArmPose` :
     /// `UseAnim.BLOCK` → `ArmPose.BLOCK`, bras devant le torse).
     pub using_shield: bool,
+    /// `LivingEntity.isUsingItem()` : la branche nage de `HumanoidModel`
+    /// n'écrase pas les bras tant qu'un item est utilisé
+    /// (`if (!entity.isUsingItem())`).
+    pub using_item: bool,
+    /// `Entity.isPassenger()` (`HumanoidModel.setupAnim` branche `riding`) :
+    /// bras portés vers l'avant (−π/5), jambes fléchies/écartées.
+    pub riding: bool,
     /// `LivingEntity.isFallFlying()` (drapeau partagé 7) : vol en élytre.
     /// Pilote `ElytraModel.setupAnim` et la branche de vol de
     /// `PlayerRenderer.setupRotations`.
@@ -382,6 +389,8 @@ impl Default for PlayerRenderData {
             first_person: false,
             holding_item: false,
             using_shield: false,
+            using_item: false,
+            riding: false,
             fall_flying: false,
             fall_fly_ticks: 0.0,
             delta_movement: [0.0; 3],
@@ -555,6 +564,35 @@ fn build_player_model(crouching: bool, slim: bool) -> ModelPart {
         )
 }
 
+/// `HumanoidModel.setupAnim` : `head.xRot` effectif (tangage courant, −π/4 en
+/// vol plané, ou `rotlerpRad(swimAmount, …)` pendant la nage). Utilisé par la
+/// tête **et** par `setupAttackAnimation` (`f2 = sin(attackTime·π) ·
+/// −(head.xRot − 0,7) · 0,75`).
+fn player_head_x_rot(data: &PlayerRenderData, swim: f32, fall_flying: bool) -> f32 {
+    let pitch = data.head_pitch.to_radians();
+    if fall_flying {
+        -std::f32::consts::FRAC_PI_4
+    } else if swim > 0.0 {
+        // Vanilla (l.91-100) : si `swimAmount > 0`, `rotlerpRad(
+        // swimAmount, head.xRot précédent, cible)`. Sans état de frame, la
+        // valeur de départ est la cible du régime précédent : tangage debout
+        // en entrant en nage, −π/4 en sortie (même courbe `Mth.lerp`).
+        let target = if data.visually_swimming {
+            -std::f32::consts::FRAC_PI_4
+        } else {
+            pitch
+        };
+        let from = if data.visually_swimming {
+            pitch
+        } else {
+            -std::f32::consts::FRAC_PI_4
+        };
+        rotlerp_rad(swim, from, target)
+    } else {
+        pitch
+    }
+}
+
 /// Pose exacte d'une partie du joueur : port de `HumanoidModel.setupAnim`
 /// (1.20.1, lignes 85-231) + `setupAttackAnimation` (321-348).
 ///
@@ -596,29 +634,7 @@ pub fn player_part_pose(
         // (`HumanoidModel.setupAnim` : `if (flag) head.xRot = -π/4` prime sur
         // la nage) ; `hat.copyFrom(head)`.
         "head" | "hat" => {
-            let pitch = data.head_pitch.to_radians();
-            let pitch = if fall_flying {
-                -std::f32::consts::FRAC_PI_4
-            } else if swim > 0.0 {
-                // Vanilla (l.91-100) : si `swimAmount > 0`, `rotlerpRad(
-                // swimAmount, head.xRot précédent, cible)`. Sans état de frame,
-                // la valeur de départ est la cible du régime précédent :
-                // tangage debout en entrant en nage, −π/4 en sortie (même
-                // courbe `Mth.lerp`).
-                let target = if data.visually_swimming {
-                    -std::f32::consts::FRAC_PI_4
-                } else {
-                    pitch
-                };
-                let from = if data.visually_swimming {
-                    pitch
-                } else {
-                    -std::f32::consts::FRAC_PI_4
-                };
-                rotlerp_rad(swim, from, target)
-            } else {
-                pitch
-            };
+            let pitch = player_head_x_rot(data, swim, fall_flying);
             // `HumanoidModel.setupAnim` : `head.yRot = netHeadYaw * π/180`,
             // sans écrêtage (le lacet relatif est déjà fourni par l'appelant).
             let yaw = data.head_yaw.to_radians();
@@ -647,6 +663,12 @@ pub fn player_part_pose(
             let mut x = (phase + if right { PI } else { 0.0 }).cos() * 2.0 * amount * 0.5 / flight_scale;
             let mut y = 0.0;
             let mut z = 0.0;
+            // `HumanoidModel.setupAnim` : `if (this.riding) { rightArm.xRot +=
+            // -π/5; leftArm.xRot += -π/5; }` avant `poseRight/LeftArm` (donc
+            // avant la division par 2 de `ArmPose.ITEM/BLOCK`).
+            if data.riding {
+                x -= PI / 5.0;
+            }
 
             // `poseRightArm(BLOCK)` (main droite) : `xRot = xRot*0.5 −
             // 0.9424779`, `yRot = −π/6` (HumanoidModel.java l.238-240,
@@ -662,14 +684,21 @@ pub fn player_part_pose(
                 y = 0.0;
             }
 
-            // `setupAttackAnimation` : le bras principal (droit) descend, le
-            // corps pivote et les épaules se décalent de ±5 unités.
+            // `setupAttackAnimation` : le corps pivote et **assigne** les
+            // positions absolues des bras :
+            //   rightArm.x = -cos(bodyYaw)·5, rightArm.z = sin(bodyYaw)·5,
+            //   leftArm.x  =  cos(bodyYaw)·5, leftArm.z  = -sin(bodyYaw)·5.
+            // `pose.offset` est AJOUTÉ à l'origine du modèle (±5, arm_y, 0) :
+            // il faut donc porter l'écart à la base et non la position absolue
+            // (sinon chaque coup poussait les bras de 5 unités hors du corps,
+            // d'où des bras « écartés »/détachés du joueur).
             if attack > 0.0 {
                 let body_yaw = (attack.sqrt() * TAU).sin() * 0.2;
+                let (cos_b, sin_b) = (body_yaw.cos(), body_yaw.sin());
                 pose.offset = if right {
-                    [-body_yaw.cos() * 5.0, 0.0, body_yaw.sin() * 5.0]
+                    [5.0 * (1.0 - cos_b), 0.0, 5.0 * sin_b]
                 } else {
-                    [body_yaw.cos() * 5.0, 0.0, -body_yaw.sin() * 5.0]
+                    [5.0 * (cos_b - 1.0), 0.0, -5.0 * sin_b]
                 };
                 y += body_yaw;
                 if !right {
@@ -681,7 +710,10 @@ pub fn player_part_pose(
                     f *= f;
                     f = 1.0 - f;
                     let f1 = (f * PI).sin();
-                    let f2 = (attack * PI).sin() * -(data.head_pitch.to_radians() - 0.7) * 0.75;
+                    // `this.head.xRot` est la pose de tête calculée plus haut
+                    // (nage / vol plané compris), pas le pitch brut.
+                    let head_x_rot = player_head_x_rot(data, swim, fall_flying);
+                    let f2 = (attack * PI).sin() * -(head_x_rot - 0.7) * 0.75;
                     x -= f1 * 1.2 + f2;
                     y += body_yaw * 2.0;
                     z += (attack * PI).sin() * -0.4;
@@ -701,7 +733,7 @@ pub fn player_part_pose(
             // pose des bras, chaque main pondérée par `f1`/`f2` — la main qui
             // attaque garde sa pose quand `attackTime > 0` (`getAttackArm`).
             // Le bras droit utilise `Mth.lerp`, le gauche `rotlerpRad`.
-            if swim > 0.0 {
+            if swim > 0.0 && !data.using_item {
                 let f5 = swing % 26.0;
                 let attack_arm_right = true; // main droite, `swingingArm = MAIN_HAND`
                 let f1 = if attack_arm_right && attack > 0.0 {
@@ -751,11 +783,17 @@ pub fn player_part_pose(
             // `cos(limbSwing·0.6662 + (gauche ? π : 0)) · 1.4 · amount` ; en vol
             // plané, division par `f` comme les bras.
             let mut x = (phase + if right { 0.0 } else { PI }).cos() * 1.4 * amount / flight_scale;
-            let (y, z) = if right {
+            let (mut y, mut z) = if right {
                 (0.005f32, 0.005f32)
             } else {
                 (-0.005f32, -0.005f32)
             };
+            if data.riding {
+                // `if (this.riding)` : jambes fléchies et légèrement écartées.
+                x = -1.413_716_7;
+                y = if right { PI / 10.0 } else { -PI / 10.0 };
+                z = if right { 0.078_539_82 } else { -0.078_539_82 };
+            }
             if swim > 0.0 {
                 // `Mth.lerp(swimAmount, xRot, 0.3F * cos(limbSwing * 0.33333334F + (right ? 0 : π)))`
                 let target = 0.3
@@ -948,6 +986,109 @@ fn first_person_arm_transform(data: &PlayerRenderData) -> Mat4 {
         * Matrix4::from_translation(cgmath::vec3(f * 5.6, 0.0, 0.0))
 }
 
+/// Face DOWN corrigée d'un cube du modèle joueur.
+///
+/// `render::entity::model::Cube::face_vertices` (hors périmètre de ce lot)
+/// émet la face DOWN dans l'ordre `[v3, v2, v7, v]` au lieu de
+/// `[v4, v3, v7, v]` (Vanilla `ModelPart.Cube`), ce qui transforme le dessous
+/// de chaque boîte en quadrilatère non plan (face manquante = « trous » dans
+/// le modèle du joueur). On reconstruit ici les 6 faces correctes pour le
+/// modèle du joueur sans modifier le module partagé.
+fn player_face_vertices(
+    cube: &crate::render::entity::model::Cube,
+    face: crate::render::entity::model::Face,
+    tex_size: [u32; 2],
+) -> [([f32; 3], [f32; 2]); 4] {
+    use crate::render::entity::model::Face;
+    if face != Face::Down {
+        return cube.face_vertices(face, tex_size);
+    }
+    let [gx, gy, gz] = cube.grow;
+    let (x0, x1) = if cube.mirror {
+        (cube.max[0] + gx, cube.min[0] - gx)
+    } else {
+        (cube.min[0] - gx, cube.max[0] + gx)
+    };
+    let (y0, y1) = (cube.min[1] - gy, cube.max[1] + gy);
+    let (z0, z1) = (cube.min[2] - gz, cube.max[2] + gz);
+    let (uv_min, uv_max) = cube.face_uv_rect(Face::Down, tex_size);
+    let (u0, u1) = (uv_min[0], uv_max[0]);
+    let (v0, v1) = (uv_min[1], uv_max[1]);
+    // Vanilla `ModelPart.Cube` : DOWN = {v4, v3, v7, v} avec le remap UV
+    // (u1,v0), (u0,v0), (u0,v1), (u1,v1).
+    let mut out = [
+        ([x1, y0, z1], [u1, v0]),
+        ([x0, y0, z1], [u0, v0]),
+        ([x0, y0, z0], [u0, v1]),
+        ([x1, y0, z0], [u1, v1]),
+    ];
+    if cube.mirror {
+        out.reverse();
+    }
+    out
+}
+
+/// Équivalent local de `model_vertices_ext` pour le joueur, avec la face DOWN
+/// corrigée (cf. [`player_face_vertices`]).
+fn player_model_vertices(
+    model: &ModelPart,
+    tex_size: [u32; 2],
+    transform: Mat4,
+    pose: &dyn Fn(&str, [f32; 3]) -> crate::render::entity::model::PartPose,
+) -> (Vec<EntityVertex>, Vec<u32>) {
+    use crate::render::entity::model::{Face, PartPose, UNITS_PER_BLOCK};
+    fn emit_cube(
+        cube: &crate::render::entity::model::Cube,
+        tex_size: [u32; 2],
+        transform: Mat4,
+        out: &mut Vec<EntityVertex>,
+    ) {
+        for face in Face::ALL {
+            for (position, uv) in player_face_vertices(cube, face, tex_size) {
+                let p = cgmath::Transform::transform_point(
+                    &transform,
+                    cgmath::Point3::new(
+                        position[0] / UNITS_PER_BLOCK,
+                        position[1] / UNITS_PER_BLOCK,
+                        position[2] / UNITS_PER_BLOCK,
+                    ),
+                );
+                out.push(EntityVertex {
+                    position: [p.x, p.y, p.z],
+                    uv,
+                    tint: [1.0; 4],
+                    light: [0.0, 15.0],
+                });
+            }
+        }
+    }
+    fn visit(
+        part: &ModelPart,
+        parent: Mat4,
+        pose: &dyn Fn(&str, [f32; 3]) -> PartPose,
+        name: &str,
+        tex_size: [u32; 2],
+        out: &mut Vec<EntityVertex>,
+    ) {
+        let base = part.rotation.map(f32::to_radians);
+        let p = pose(name, base);
+        if !p.visible {
+            return;
+        }
+        let t = part.local_transform_pose(parent, p);
+        for cube in &part.cubes {
+            emit_cube(cube, tex_size, t, out);
+        }
+        for (child_name, child) in &part.children {
+            visit(child, t, pose, child_name, tex_size, out);
+        }
+    }
+    let mut vertices = Vec::new();
+    visit(model, transform, pose, "", tex_size, &mut vertices);
+    let indices = crate::render::entity::model::quad_indices(vertices.len());
+    (vertices, indices)
+}
+
 /// Géométrie du joueur (sommets **monde** + indices) pour le pipeline joueur :
 /// modèle « wide » (ou accroupi), `setupAnim` puis transformation monde.
 /// En vue subjective, seule la boîte du bras droit est émise (espace caméra).
@@ -983,7 +1124,7 @@ pub fn player_vertices_with_config(
             visible: name != "right_sleeve" || sleeve_visible,
             ..crate::render::entity::model::PartPose::IDENTITY
         };
-        let (vertices, indices) = model_vertices_ext(
+        let (vertices, indices) = player_model_vertices(
             first_person_arm_model(skin.slim),
             PLAYER_TEX_SIZE,
             transform,
@@ -1020,7 +1161,7 @@ pub fn player_vertices_with_config(
         };
         p
     };
-    let (mut vertices, indices) = model_vertices_ext(model, PLAYER_TEX_SIZE, transform, &pose);
+    let (mut vertices, indices) = player_model_vertices(model, PLAYER_TEX_SIZE, transform, &pose);
     apply_hurt_tint(&mut vertices, data.hurt_time);
     (vertices, indices)
 }
@@ -5125,5 +5266,211 @@ mod items_into_tests {
         assert!(player_stuck_layers(&first).is_empty());
     }
 
+    /// Face DOWN du joueur : ordre Vanilla `{v4, v3, v7, v}` (et non
+    /// `[v3, v2, v7, v]` du module partagé), UV `(u1,v0),(u0,v0),(u0,v1),(u1,v1)`.
+    #[test]
+    fn face_down_joueur_ordre_vanilla() {
+        use crate::render::entity::model::{Cube, Face};
+        let cube = Cube::new([0, 0], [-4.0, -8.0, -4.0], [8.0, 8.0, 8.0]);
+        let v = player_face_vertices(&cube, Face::Down, [64, 64]);
+        assert_eq!(v[0].0, [4.0, -8.0, 4.0]);
+        assert_eq!(v[1].0, [-4.0, -8.0, 4.0]);
+        assert_eq!(v[2].0, [-4.0, -8.0, -4.0]);
+        assert_eq!(v[3].0, [4.0, -8.0, -4.0]);
+        assert_eq!(v[0].1, [16.0 / 64.0, 0.0]);
+        assert_eq!(v[1].1, [8.0 / 64.0, 0.0]);
+        assert_eq!(v[2].1, [8.0 / 64.0, 8.0 / 64.0]);
+        assert_eq!(v[3].1, [16.0 / 64.0, 8.0 / 64.0]);
+        // Toutes les autres faces passent par `face_vertices` inchangé.
+        for face in [Face::Up, Face::West, Face::North, Face::East, Face::South] {
+            assert_eq!(player_face_vertices(&cube, face, [64, 64]), cube.face_vertices(face, [64, 64]));
+        }
+    }
+
+    /// Toutes les faces émises par le modèle du joueur (wide, slim et bras
+    /// 1ʳᵉ personne) sont des quads plans non dégénérés, orientés vers
+    /// l'extérieur, UV dans [0,1] ; les faces des boîtes de base échantillonnent
+    /// uniquement des texels opaques du skin par défaut (aucun trou de cutout).
+    #[test]
+    fn modele_joueur_faces_valides_et_skin_opaque() {
+        use cgmath::{InnerSpace, Vector3};
+        for (slim, tex_path) in [
+            (false, PLAYER_TEXTURE),
+            (true, PLAYER_SLIM_TEXTURE),
+        ] {
+            let cfg = PlayerSkinConfig {
+                slim,
+                parts: PLAYER_PARTS_ALL,
+            };
+            let data = PlayerRenderData::default();
+            let (vertices, indices) = player_vertices_with_config(&data, cfg);
+            assert_eq!(vertices.len(), 12 * 24, "12 cubes × 6 faces × 4 sommets");
+            assert_eq!(indices.len(), 12 * 36);
+            assert!(indices.iter().all(|&i| (i as usize) < vertices.len()));
+            let image = image::open(std::path::Path::new("assets").join(tex_path))
+                .unwrap_or_else(|e| panic!("{tex_path}: {e}"))
+                .to_rgba8();
+            // Parties de base opaques (ordre des enfants de `build_player_model`) :
+            // head, body, right_arm, left_arm, right_leg, left_leg. `hat` et les
+            // couches externes sont volontairement transparents sur le skin Steve.
+            let base_cubes = [0usize, 2, 3, 4, 5, 6];
+            for cube_index in 0..12usize {
+                let base = cube_index * 24;
+                let mut center = Vector3::new(0.0f32, 0.0, 0.0);
+                for v in &vertices[base..base + 24] {
+                    center += Vector3::new(v.position[0], v.position[1], v.position[2]);
+                    assert!((0.0..=1.0).contains(&v.uv[0]), "u hors [0,1]");
+                    assert!((0.0..=1.0).contains(&v.uv[1]), "v hors [0,1]");
+                }
+                center /= 24.0;
+                for face in 0..6usize {
+                    let q = &vertices[base + face * 4..base + face * 4 + 4];
+                    let p0 = Vector3::new(q[0].position[0], q[0].position[1], q[0].position[2]);
+                    let p1 = Vector3::new(q[1].position[0], q[1].position[1], q[1].position[2]);
+                    let p2 = Vector3::new(q[2].position[0], q[2].position[1], q[2].position[2]);
+                    let p3 = Vector3::new(q[3].position[0], q[3].position[1], q[3].position[2]);
+                    let n = (p1 - p0).cross(p2 - p0);
+                    assert!(n.magnitude() > 1e-7, "face dégénérée cube {cube_index} face {face}");
+                    // Quad plan : le 4ᵉ sommet est dans le plan des 3 premiers.
+                    assert!(
+                        n.normalize().dot(p3 - p0).abs() < 1e-5,
+                        "quad non plan cube {cube_index} face {face}"
+                    );
+                    let center_face = (p0 + p1 + p2 + p3) / 4.0;
+                    assert!(
+                        n.normalize().dot(center_face - center) > 0.0,
+                        "face rentrante cube {cube_index} face {face}"
+                    );
+                    if base_cubes.contains(&cube_index) {
+                        let u0 = q.iter().map(|v| v.uv[0]).fold(f32::INFINITY, f32::min);
+                        let u1 = q.iter().map(|v| v.uv[0]).fold(f32::NEG_INFINITY, f32::max);
+                        let v0 = q.iter().map(|v| v.uv[1]).fold(f32::INFINITY, f32::min);
+                        let v1 = q.iter().map(|v| v.uv[1]).fold(f32::NEG_INFINITY, f32::max);
+                        let (px0, px1) = ((u0 * 64.0).round() as u32, (u1 * 64.0).round() as u32);
+                        let (py0, py1) = ((v0 * 64.0).round() as u32, (v1 * 64.0).round() as u32);
+                        for y in py0..py1 {
+                            for x in px0..px1 {
+                                assert!(
+                                    image.get_pixel(x, y)[3] >= 26,
+                                    "texel transparent ({x},{y}) cube {cube_index} face {face}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // Vue 1ʳᵉ personne : bras + manche, 2 cubes valides.
+            let first = PlayerRenderData {
+                first_person: true,
+                ..PlayerRenderData::default()
+            };
+            let (v, i) = player_vertices_with_config(&first, cfg);
+            assert_eq!(v.len(), 48);
+            assert_eq!(i.len(), 72);
+            for cube_index in 0..2usize {
+                let base = cube_index * 24;
+                for face in 0..6usize {
+                    let q = &v[base + face * 4..base + face * 4 + 4];
+                    let p0 = cgmath::vec3(q[0].position[0], q[0].position[1], q[0].position[2]);
+                    let p1 = cgmath::vec3(q[1].position[0], q[1].position[1], q[1].position[2]);
+                    let p2 = cgmath::vec3(q[2].position[0], q[2].position[1], q[2].position[2]);
+                    let p3 = cgmath::vec3(q[3].position[0], q[3].position[1], q[3].position[2]);
+                    let n = (p1 - p0).cross(p2 - p0);
+                    assert!(n.magnitude() > 1e-7);
+                    assert!(n.normalize().dot(p3 - p0).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    /// `HumanoidModel.setupAnim` branche `riding` : bras vers l'avant
+    /// (`xRot -= π/5`) et jambes fléchies/écartées (constantes Vanilla).
+    #[test]
+    fn pose_cavalier_vanilla() {
+        let d = PlayerRenderData {
+            riding: true,
+            ..Default::default()
+        };
+        let ra = player_part_rotation(&d, "right_arm", [0.0; 3]);
+        let la = player_part_rotation(&d, "left_arm", [0.0; 3]);
+        assert!((ra[0] + (std::f32::consts::PI / 5.0)).abs() < 1e-6);
+        assert!((la[0] + (std::f32::consts::PI / 5.0)).abs() < 1e-6);
+        let rl = player_part_rotation(&d, "right_leg", [0.0; 3]);
+        assert!((rl[0] + 1.413_716_7).abs() < 1e-6);
+        assert!((rl[1] - (std::f32::consts::PI / 10.0)).abs() < 1e-6);
+        assert!((rl[2] - 0.078_539_82).abs() < 1e-6);
+        let ll = player_part_rotation(&d, "left_leg", [0.0; 3]);
+        assert!((ll[1] + (std::f32::consts::PI / 10.0)).abs() < 1e-6);
+        assert!((ll[2] + 0.078_539_82).abs() < 1e-6);
+        // Hors monture : pose de marche inchangée.
+        let ground = player_part_rotation(&PlayerRenderData::default(), "right_leg", [0.0; 3]);
+        assert!(ground[0].abs() < 1e-6);
+    }
+
+    /// `HumanoidModel.setupAttackAnimation` : les positions des bras sont des
+    /// positions **absolues** (`rightArm.x = -cos(bodyYaw)·5`,
+    /// `z = sin(bodyYaw)·5`, etc.), pas des offsets ajoutés à ±5. Pendant un
+    /// coup, les bras restent donc attachés aux épaules (aucun décalage de
+    /// 5 unités vers l'extérieur).
+    #[test]
+    fn attaque_bras_attaches_aux_epaules() {
+        use cgmath::{InnerSpace, Point3, Transform, Vector3};
+        let model = player_model();
+        let right_origin = model.get("right_arm").unwrap().origin;
+        let left_origin = model.get("left_arm").unwrap().origin;
+        for attack in [0.1f32, 0.25, 0.5, 0.75, 1.0] {
+            let data = PlayerRenderData {
+                attack_time: attack,
+                ..PlayerRenderData::default()
+            };
+            let body_yaw = (attack.sqrt() * std::f32::consts::TAU).sin() * 0.2;
+            let (cos_b, sin_b) = (body_yaw.cos(), body_yaw.sin());
+            let pr = player_part_pose(&data, "right_arm", [0.0; 3]);
+            let pl = player_part_pose(&data, "left_arm", [0.0; 3]);
+            // Position absolue Vanilla : origine du modèle + offset.
+            assert!((right_origin[0] + pr.offset[0] - (-cos_b * 5.0)).abs() < 1e-5);
+            assert!((right_origin[2] + pr.offset[2] - sin_b * 5.0).abs() < 1e-5);
+            assert!((left_origin[0] + pl.offset[0] - cos_b * 5.0).abs() < 1e-5);
+            assert!((left_origin[2] + pl.offset[2] - (-sin_b * 5.0)).abs() < 1e-5);
+            // Offset par rapport à la pose de base : au plus ~1 unité modèle.
+            assert!(pr.offset[0].hypot(pr.offset[2]) <= 1.01, "{:?}", pr.offset);
+            assert!(pl.offset[0].hypot(pl.offset[2]) <= 1.01, "{:?}", pl.offset);
+            // Les sommets du bras (et de sa manche) restent à portée de l'épaule.
+            let (vertices, _) =
+                player_vertices_with_config(&data, PlayerSkinConfig::default());
+            let world = player_world_transform(&data);
+            let shoulder_r = world.transform_point(Point3::new(
+                (right_origin[0] + pr.offset[0]) / 16.0,
+                (right_origin[1] + pr.offset[1]) / 16.0,
+                (right_origin[2] + pr.offset[2]) / 16.0,
+            ));
+            let shoulder_l = world.transform_point(Point3::new(
+                (left_origin[0] + pl.offset[0]) / 16.0,
+                (left_origin[1] + pl.offset[1]) / 16.0,
+                (left_origin[2] + pl.offset[2]) / 16.0,
+            ));
+            let near = |range: std::ops::Range<usize>, pivot: Point3<f32>| -> f32 {
+                range
+                    .map(|i| {
+                        let v = vertices[i];
+                        Vector3::new(v.position[0] - pivot.x, v.position[1] - pivot.y, v.position[2] - pivot.z)
+                            .magnitude()
+                    })
+                    .fold(f32::INFINITY, f32::min)
+            };
+            // right_arm cube = 3, right_sleeve = 8, left_arm = 4, left_sleeve = 9.
+            let r_arm = near(3 * 24..4 * 24, shoulder_r);
+            let r_sleeve = near(8 * 24..9 * 24, shoulder_r);
+            let l_arm = near(4 * 24..5 * 24, shoulder_l);
+            let l_sleeve = near(9 * 24..10 * 24, shoulder_l);
+            // Distance minimale pivot→sommets d'un bras correct : 3/16×0.9375
+            // ≈ 0.176 bloc (manche gonflée : ≈ 0.200). L'ancien offset de ±5
+            // unités donnait ≈ 0.29 / 0.32.
+            assert!(r_arm < 0.21, "bras droit détaché (attack={attack}) : {r_arm}");
+            assert!(r_sleeve < 0.23, "manche droite détachée : {r_sleeve}");
+            assert!(l_arm < 0.21, "bras gauche détaché (attack={attack}) : {l_arm}");
+            assert!(l_sleeve < 0.23, "manche gauche détachée : {l_sleeve}");
+        }
+    }
 
 }

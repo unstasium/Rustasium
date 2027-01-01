@@ -51,9 +51,9 @@ pub const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
 /// Régions d'atlas des trois planches bitmap de la police par défaut 1.20.1
 /// (`font/default.json` → `include/default.json`).
-const REGION_NONLATIN: &str = "minecraft_textures_font_nonlatin_european";
-const REGION_ACCENTED: &str = "minecraft_textures_font_accented";
-const REGION_ASCII: &str = "minecraft_textures_font_ascii";
+pub(super) const REGION_NONLATIN: &str = "minecraft_textures_font_nonlatin_european";
+pub(super) const REGION_ACCENTED: &str = "minecraft_textures_font_accented";
+pub(super) const REGION_ASCII: &str = "minecraft_textures_font_ascii";
 
 /// Un glyphe de la police bitmap par défaut (équivalent de `BitmapProvider.Glyph`).
 #[derive(Clone, Copy, Debug)]
@@ -372,7 +372,35 @@ pub(super) fn cp437_code(c: char) -> u8 {
     }
 }
 
+/// UV d'atlas d'un glyphe dans sa planche (`draw_region` avec `src = g.src`).
+#[inline]
+fn glyph_atlas_uv(g: &FontGlyph, region: super::AtlasRegion) -> ([f32; 2], [f32; 2]) {
+    let tex_w = region.tex_w.max(1.0);
+    let tex_h = region.tex_h.max(1.0);
+    let s0 = [g.src[0] / tex_w, g.src[1] / tex_h];
+    let s1 = [(g.src[0] + g.src[2]) / tex_w, (g.src[1] + g.src[3]) / tex_h];
+    let lerp = |a: [f32; 2], b: [f32; 2], t: [f32; 2]| {
+        [a[0] + (b[0] - a[0]) * t[0], a[1] + (b[1] - a[1]) * t[1]]
+    };
+    (
+        lerp(region.uv_min, region.uv_max, s0),
+        lerp(region.uv_min, region.uv_max, s1),
+    )
+}
+
 impl GuiRenderer {
+    /// Région d'atlas d'une planche de police (sans hachage pour les trois
+    /// régions connues, résolues une fois à la construction du renderer).
+    #[inline]
+    fn font_atlas_region(&self, name: &'static str) -> Option<super::AtlasRegion> {
+        match name {
+            REGION_ASCII => self.font_region_ascii,
+            REGION_ACCENTED => self.font_region_accented,
+            REGION_NONLATIN => self.font_region_nonlatin,
+            other => self.regions.get(other).copied(),
+        }
+    }
+
     /// Dessine du texte incliné (pivot = centre du texte)
     pub fn draw_text_rotated(
         &mut self,
@@ -494,22 +522,30 @@ impl GuiRenderer {
         let y = y.round();
         let mut cx = x.round();
         let start = cx;
+        // Conversion sRGB → linéaire et régions d'atlas faites une seule fois
+        // pour toute la chaîne (au lieu d'un hachage + 3 `powf` par glyphe).
+        let linear = super::shapes::srgb_to_linear(color);
         for ch in text.chars() {
             let g = self.glyph_for(ch);
             if !g.region.is_empty() {
-                let gx = cx.round();
-                let gy = (y + g.y_offset * scale).round();
-                self.draw_region(
-                    g.region,
-                    [
-                        gx,
-                        gy,
-                        (g.size[0] * scale).round(),
-                        (g.size[1] * scale).round(),
-                    ],
-                    g.src,
-                    color,
-                );
+                if let Some(region) = self.font_atlas_region(g.region) {
+                    let gx = cx.round();
+                    let gy = (y + g.y_offset * scale).round();
+                    let (uv_min, uv_max) = glyph_atlas_uv(&g, region);
+                    self.push_quad_linear(
+                        [
+                            gx,
+                            gy,
+                            (g.size[0] * scale).round(),
+                            (g.size[1] * scale).round(),
+                        ],
+                        [0.0, 0.0],
+                        uv_min,
+                        uv_max,
+                        [1.0, 1.0],
+                        linear,
+                    );
+                }
             }
             cx += g.advance * scale;
         }
@@ -548,19 +584,33 @@ impl GuiRenderer {
         let y = y.round();
         let mut cx = x.round();
         let start = cx;
+        let Some(atlas) = self.regions.get(region).copied() else {
+            return 0.0;
+        };
+        let linear = super::shapes::srgb_to_linear(color);
+        let tex_w = atlas.tex_w.max(1.0);
+        let tex_h = atlas.tex_h.max(1.0);
         for ch in text.chars() {
             let code = cp437_code(ch) as u32;
             let col = code % 16;
             let row = code / 16;
             let w = widths[code as usize].max(1.0);
             let src = [(col * 8) as f32, (row * 8) as f32, 8.0, 8.0];
-            let clipped = [src[0], src[1], 8.0, 8.0];
+            let s0 = [src[0] / tex_w, src[1] / tex_h];
+            let s1 = [(src[0] + 8.0) / tex_w, (src[1] + 8.0) / tex_h];
+            let lerp = |a: [f32; 2], b: [f32; 2], t: [f32; 2]| {
+                [a[0] + (b[0] - a[0]) * t[0], a[1] + (b[1] - a[1]) * t[1]]
+            };
+            let uv_min = lerp(atlas.uv_min, atlas.uv_max, s0);
+            let uv_max = lerp(atlas.uv_min, atlas.uv_max, s1);
             let gx = cx.round();
-            self.draw_region(
-                region,
+            self.push_quad_linear(
                 [gx, y, (8.0 * scale).round(), (8.0 * scale).round()],
-                clipped,
-                color,
+                [0.0, 0.0],
+                uv_min,
+                uv_max,
+                [1.0, 1.0],
+                linear,
             );
             cx += (w + 1.0) * scale;
         }
@@ -776,6 +826,42 @@ mod tests {
     /// ASCII, `HashMap` (`font_glyphs.get`) contre table dense
     /// `ascii_glyphs`. `cargo test --bin minecraft_rs --profile test
     /// bench_lookup_glyphe_ascii -- --ignored --nocapture`.
+    /// Le chemin rapide texte (`glyph_atlas_uv` + quad direct) reproduit
+    /// exactement les UV de `draw_region` pour un glyphe et une région donnés.
+    #[test]
+    fn glyph_atlas_uv_identique_a_draw_region() {
+        let region = super::super::AtlasRegion {
+            uv_min: [0.125, 0.25],
+            uv_max: [0.5, 0.75],
+            tex_w: 128.0,
+            tex_h: 128.0,
+        };
+        let g = FontGlyph {
+            region: REGION_ASCII,
+            src: [16.0, 8.0, 8.0, 8.0],
+            size: [8.0, 8.0],
+            y_offset: 0.0,
+            advance: 6.0,
+            tex_size: [128.0, 128.0],
+        };
+        let (got_min, got_max) = glyph_atlas_uv(&g, region);
+        let s0 = [g.src[0] / region.tex_w, g.src[1] / region.tex_h];
+        let s1 = [
+            (g.src[0] + g.src[2]) / region.tex_w,
+            (g.src[1] + g.src[3]) / region.tex_h,
+        ];
+        let want_min = [
+            region.uv_min[0] + (region.uv_max[0] - region.uv_min[0]) * s0[0],
+            region.uv_min[1] + (region.uv_max[1] - region.uv_min[1]) * s0[1],
+        ];
+        let want_max = [
+            region.uv_min[0] + (region.uv_max[0] - region.uv_min[0]) * s1[0],
+            region.uv_min[1] + (region.uv_max[1] - region.uv_min[1]) * s1[1],
+        ];
+        assert_eq!(got_min, want_min);
+        assert_eq!(got_max, want_max);
+    }
+
     #[test]
     #[ignore]
     fn bench_lookup_glyphe_ascii() {

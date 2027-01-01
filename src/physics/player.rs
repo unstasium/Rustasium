@@ -960,6 +960,14 @@ pub struct PlayerPhysics {    /// Position des pieds (bas de l'AABB) — positio
     pub bob: f32,
     /// `Player.oBob` : valeur au tick précédent (`Player.aiStep`).
     pub prev_bob: f32,
+    /// `Camera.eyeHeight` (1.20.1) : hauteur des yeux **lissée** par
+    /// `Camera.tick()` (`eyeHeight += (entity.getEyeHeight() − eyeHeight) × 0,5`).
+    /// La caméra ne lit pas directement `Pose.eye_height` : un accroupissement
+    /// ou une nage ferait sauter la vue de 0,35 bloc en un tick.
+    pub camera_eye_height: f32,
+    /// `Camera.eyeHeightOld` : valeur au tick précédent, interpolée avec
+    /// `Camera.eyeHeight` par `Camera.setup(partialTick)`.
+    pub prev_camera_eye_height: f32,
     /// `LocalPlayer.spinningEffectIntensity` : intensité du warp nausée /
     /// portail, 0 = aucun effet (`handleNetherPortalClient`).
     pub spinning_effect_intensity: f32,
@@ -1116,6 +1124,8 @@ impl PlayerPhysics {
             prev_walk_dist: 0.0,
             bob: 0.0,
             prev_bob: 0.0,
+            camera_eye_height: PLAYER_EYE_HEIGHT,
+            prev_camera_eye_height: PLAYER_EYE_HEIGHT,
             spinning_effect_intensity: 0.0,
             o_spinning_effect_intensity: 0.0,
             render_tick: 0,
@@ -1245,10 +1255,17 @@ impl PlayerPhysics {
         self.pose = pose;
     }
 
-    /// Position des yeux interpolée (caméra)
+    /// Position des yeux interpolée (caméra) : `Camera.setup` (1.20.1) —
+    /// position des pieds interpolée (`Mth.lerp(partialTick, yo, getY())`) +
+    /// hauteur des yeux **lissée** interpolée (`Mth.lerp(partialTick,
+    /// eyeHeightOld, eyeHeight)`). Utiliser `eye_position()` pour la hauteur
+    /// instantanée de la pose (`Entity.getEyeY`).
     pub fn render_eye_position(&self, alpha: f32) -> Point3<f32> {
         let p = self.render_position(alpha);
-        Point3::new(p.x, p.y + self.eye_height(), p.z)
+        let a = alpha.clamp(0.0, 1.0);
+        let eye = self.prev_camera_eye_height
+            + (self.camera_eye_height - self.prev_camera_eye_height) * a;
+        Point3::new(p.x, p.y + eye, p.z)
     }
 
     /// `Entity.getViewYRot(partialTick)` : `Mth.lerp(partialTick, yRotO,
@@ -1287,6 +1304,11 @@ impl PlayerPhysics {
         self.prev_x_bob = self.x_bob;
         self.prev_y_bob = self.y_bob;
         self.o_spinning_effect_intensity = self.spinning_effect_intensity;
+        // `Camera.setup` après téléportation : la hauteur lissée repart de la
+        // pose courante pour ne pas balayer l'écart.
+        let eye = self.eye_height();
+        self.camera_eye_height = eye;
+        self.prev_camera_eye_height = eye;
     }
 
     /// Position des yeux (tick courant, pour le raycast)
@@ -1678,6 +1700,11 @@ impl PlayerPhysics {
     /// `Entity.move` : `walkDist += distance × 0,6`, puis `Player.aiStep` :
     /// cible `min(0,1 ; |vitesse horizontale|)` seulement **au sol**, hors nage.
     fn update_walk_bob(&mut self, horizontal_distance: f32) {
+        // `Player.aiStep` : `this.oBob = this.bob` **avant** le lissage. Sans
+        // ce report, `render_walk_bob(partial)` interpolait depuis 0 à chaque
+        // tick : l'amplitude du bobbing retombait à 0 à chaque frontière de
+        // tick (secousse verticale/rotation à 20 Hz).
+        self.prev_bob = self.bob;
         self.walk_dist += horizontal_distance * WALK_DIST_SCALE;
         let target = if self.on_ground && !self.swimming {
             (self.velocity.x * self.velocity.x + self.velocity.z * self.velocity.z)
@@ -1719,6 +1746,16 @@ impl PlayerPhysics {
         if self.hurt_time > 0 {
             self.hurt_time -= 1;
         }
+    }
+
+    /// `GameRenderer.tick` → `Camera.tick()` : lisse la hauteur des yeux vers
+    /// `Entity.getEyeHeight()` (`eyeHeightOld = eyeHeight; eyeHeight += (target
+    /// − eyeHeight) × 0,5`). Appelé une fois par tick client, après
+    /// `Player.updatePlayerPose`.
+    fn camera_tick_eye_height(&mut self) {
+        self.prev_camera_eye_height = self.camera_eye_height;
+        let target = self.eye_height();
+        self.camera_eye_height += (target - self.camera_eye_height) * 0.5;
     }
 
     /// `LivingEntity.updateSwimAmount` (l.2854-2861) : mémorise la valeur
@@ -2028,6 +2065,7 @@ impl PlayerPhysics {
             // `updateFallFlying` : `!this.isPassenger()` → drapeau faux.
             self.fall_flying = false;
             self.fall_fly_ticks = 0;
+            self.camera_tick_eye_height();
             return;
         }
         // `LivingEntity.tick` : `updateSwimAmount()` lit la pose du tick
@@ -2440,6 +2478,7 @@ impl PlayerPhysics {
             self.fall_distance = 0.0;
         }
         self.update_player_pose(world);
+        self.camera_tick_eye_height();
         self.end_render_tick();
     }
 
@@ -2460,6 +2499,7 @@ impl PlayerPhysics {
     pub fn tick_flying(&mut self, world: &World, input: &PlayerInput) {
         self.prev_position = self.position;
         self.begin_render_tick();
+        self.update_swim_amount();
         // `Player.travel`, branche `abilities.flying` : `setSharedFlag(7, false)`.
         self.fall_flying = false;
         self.fall_fly_ticks = 0;
@@ -2586,6 +2626,7 @@ impl PlayerPhysics {
         self.update_walk_bob(disp.x.hypot(disp.z));
         // `Player.tick` (l.279) : `updatePlayerPose()` en fin de tick.
         self.update_player_pose(world);
+        self.camera_tick_eye_height();
         self.end_render_tick();
     }
 
@@ -2595,6 +2636,7 @@ impl PlayerPhysics {
     pub fn tick_spectator(&mut self, input: &PlayerInput) {
         self.prev_position = self.position;
         self.begin_render_tick();
+        self.update_swim_amount();
         self.flying = true;
         self.on_ground = false;
         self.fall_flying = false;
@@ -2643,6 +2685,7 @@ impl PlayerPhysics {
         // Spectateur : `Player.isSwimming()` est faux et rien ne bloque la
         // pose préférée `STANDING` (pas de collision).
         self.pose = PlayerPose::Standing;
+        self.camera_tick_eye_height();
         self.end_render_tick();
     }
 
@@ -2745,7 +2788,7 @@ pub struct PlayerInput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::physics::{SNEAK_SPEED, SPRINT_SPEED, WALK_SPEED};
+    use crate::physics::{SNEAK_SPEED, SPRINT_SPEED, TICK_SECONDS, WALK_SPEED};
     use crate::world::chunk::{BLOCK_OAK_SLAB, BLOCK_STONE, BLOCK_WATER};
 
     /// Sol de pierre à y=299 pour une zone 32×16 (au-dessus du terrain généré),
@@ -5271,6 +5314,297 @@ mod tests {
         p.tick(&world, &input);
         assert_eq!(p.pose, PlayerPose::Crouching);
         assert!((p.player_height() - 1.5).abs() < 1e-6);
+    }
+
+    /// Simule une boucle de rendu à `fps` avec l'accumulateur de tick fixe
+    /// (20 Hz) et retourne, pour chaque frame, la position caméra interpolée et
+    /// le bobbing de vue.
+    fn frames_60(
+        p: &mut PlayerPhysics,
+        world: &World,
+        dt: f32,
+        frames: usize,
+        input: &PlayerInput,
+    ) -> Vec<(Point3<f32>, WalkBob)> {
+        let mut acc = 0.0f32;
+        let mut out = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            acc += dt;
+            while acc >= TICK_SECONDS {
+                p.tick(world, input);
+                acc -= TICK_SECONDS;
+            }
+            let partial = (acc / TICK_SECONDS).clamp(0.0, 1.0);
+            out.push((p.render_eye_position(partial), p.render_walk_bob(partial)));
+        }
+        out
+    }
+
+    /// **Continuité de la caméra à 60 fps** : en marche, la position des yeux
+    /// progresse de façon monotone et lisse (aucun aller-retour, aucun saut
+    /// entre deux frames) et le bobbing de vue ne retombe plus à 0 à chaque
+    /// frontière de tick (l'ancien `prev_bob` restait à 0 : secousse 20 Hz).
+    #[test]
+    fn camera_60fps_lisse_et_bob_sans_secousse() {
+        let world = flat_world();
+        let mut p = grounded(1.5, 8.5);
+        let input = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+        let frames = frames_60(&mut p, &world, 1.0 / 60.0, 120, &input);
+        let mut prev_x = frames[0].0.x;
+        let mut moved = false;
+        let mut steps = Vec::new();
+        let mut prev_bob: Option<WalkBob> = None;
+        for (cam, bob) in &frames {
+            let dx = cam.x - prev_x;
+            assert!(dx >= -1e-6, "retour arrière de la caméra : dx={dx}");
+            if dx > 1e-7 {
+                moved = true;
+            }
+            if moved {
+                assert!(dx > 0.0, "la caméra doit avancer à chaque frame (dx={dx})");
+                // En accélération, le pas par frame croît progressivement
+                // jusqu'à ~0.072 bloc (vitesse de marche / 3) ; aucun saut
+                // (téléportation, tick perdu) ne doit dépasser ce plafond.
+                assert!(dx < 0.08, "saut de caméra entre deux frames : dx={dx}");
+                steps.push(dx);
+            }
+            if let Some(prev) = prev_bob {
+                let dy = (bob.translate.y - prev.translate.y).abs();
+                let dx_b = (bob.translate.x - prev.translate.x).abs();
+                let dz = (bob.rotate_z - prev.rotate_z).abs();
+                let rx = (bob.rotate_x - prev.rotate_x).abs();
+                assert!(dy < 0.035, "saut vertical du bobbing : {dy}");
+                assert!(dx_b < 0.03, "saut latéral du bobbing : {dx_b}");
+                assert!(dz < 0.12, "saut de rotation Z du bobbing : {dz}");
+                assert!(rx < 0.25, "saut de rotation X du bobbing : {rx}");
+            }
+            prev_bob = Some(*bob);
+            prev_x = cam.x;
+        }
+        // Vitesse établie : les incréments par frame sont quasi constants.
+        let tail = &steps[steps.len() - 40..];
+        let min = tail.iter().cloned().fold(f32::INFINITY, f32::min);
+        let max = tail.iter().cloned().fold(0.0f32, f32::max);
+        assert!(
+            (max - min).abs() < 5e-4,
+            "vitesse caméra irrégulière : min={min} max={max}"
+        );
+    }
+
+    /// `prev_bob` est bien l'amplitude du tick précédent (comme `oBob` dans
+    /// `Player.aiStep`), pas une valeur nulle oubliée.
+    #[test]
+    fn prev_bob_est_le_bob_du_tick_precedent() {
+        let world = flat_world();
+        let mut p = grounded(1.5, 8.5);
+        let input = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            let before = p.bob;
+            p.tick(&world, &input);
+            assert!(
+                (p.prev_bob - before).abs() < 1e-7,
+                "prev_bob={} au lieu de {before}",
+                p.prev_bob
+            );
+        }
+        assert!(p.bob > 0.05);
+        let wb0 = p.render_walk_bob(0.0);
+        let expected0 = walk_bob(
+            p.walk_dist,
+            p.prev_walk_dist,
+            p.bob,
+            p.prev_bob,
+            0.0,
+        );
+        assert!((wb0.translate.y - expected0.translate.y).abs() < 1e-7);
+    }
+
+    /// Frames irrégulières : 0 pas (frame très courte), 1 ou 2 pas (frame
+    /// longue) — la position caméra reste monotone et bornée par la vitesse
+    /// réelle ; deux pas dans une frame ne réécrivent pas `prev_position`
+    /// avec la position de départ du tick précédent.
+    #[test]
+    fn frames_irregulieres_zero_ou_deux_pas_restent_lisses() {
+        let world = flat_world();
+        let mut p = grounded(1.5, 8.5);
+        let input = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+        // Établir une vitesse de croisière.
+        for _ in 0..20 {
+            p.tick(&world, &input);
+        }
+        let mut acc = 0.0f32;
+        let dts = [
+            1.0 / 60.0,
+            0.004,
+            0.004,
+            0.055,
+            1.0 / 60.0,
+            0.001,
+            0.12,
+            1.0 / 60.0,
+            0.105,
+            0.002,
+            1.0 / 60.0,
+            0.003,
+            0.11,
+        ];
+        let mut prev_cam = p.render_eye_position(0.0);
+        let mut total_dt = 0.0f32;
+        for &dt in &dts {
+            let start_pos = p.position;
+            let before_steps = p.position;
+            let mut steps = 0;
+            acc += dt;
+            while acc >= TICK_SECONDS {
+                let tick_start = p.position;
+                p.tick(&world, &input);
+                assert_eq!(p.prev_position, tick_start, "prev_position = début du tick");
+                steps += 1;
+                acc -= TICK_SECONDS;
+                if steps == 2 {
+                    assert_ne!(
+                        p.prev_position, start_pos,
+                        "2 ticks : prev_position doit être la position du 1er tick"
+                    );
+                }
+            }
+            let partial = (acc / TICK_SECONDS).clamp(0.0, 1.0);
+            let cam = p.render_eye_position(partial);
+            let dx = cam.x - prev_cam.x;
+            let max_step = 5.0 * dt + 1e-4;
+            assert!(dx >= -1e-5, "caméra en arrière : dx={dx} (dt={dt})");
+            assert!(dx <= max_step, "saut caméra dx={dx} > {max_step} (dt={dt})");
+            if steps == 0 && dt > 0.0 {
+                // Une frame sans tick avance quand même par interpolation.
+                assert!(dx >= 0.0);
+            }
+            assert!(before_steps.x <= p.position.x + 1e-6);
+            prev_cam = cam;
+            total_dt += dt;
+        }
+        assert!(total_dt > 0.4);
+    }
+
+    /// Accélération puis freinage : la caméra avance toujours dans le même
+    /// sens, les incréments par frame croissent puis décroissent sans à-coup,
+    /// et s'annulent proprement à l'arrêt (aucune oscillation).
+    #[test]
+    fn acceleration_et_freinage_sans_a_coup() {
+        let world = flat_world();
+        let mut p = grounded(1.5, 8.5);
+        let forward = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+        let idle = PlayerInput::default();
+        let mut acc = 0.0f32;
+        let mut prev = p.render_eye_position(0.0).x;
+        let mut steps = Vec::new();
+        for frame in 0..150 {
+            let dt = 1.0 / 60.0;
+            let input = if frame < 60 { &forward } else { &idle };
+            acc += dt;
+            while acc >= TICK_SECONDS {
+                p.tick(&world, input);
+                acc -= TICK_SECONDS;
+            }
+            let partial = (acc / TICK_SECONDS).clamp(0.0, 1.0);
+            let x = p.render_eye_position(partial).x;
+            steps.push(x - prev);
+            prev = x;
+        }
+        // Aucun recul.
+        for (i, &s) in steps.iter().enumerate() {
+            assert!(s >= -1e-5, "recul frame {i} : {s}");
+        }
+        // L'accélération est progressive : le max des incréments n'arrive pas
+        // d'un coup, et après le freinage l'écart par frame décroît vers 0.
+        let early_max = steps[..6].iter().cloned().fold(0.0f32, f32::max);
+        let cruise = steps[30..60].iter().cloned().fold(0.0f32, f32::max);
+        assert!(early_max < cruise * 0.7, "démarrage brutal : {early_max} vs {cruise}");
+        let brake_start = 61; // 60 frames = 20 ticks = 1 s → relâchement à 1 s
+        let still_moving = steps[brake_start..brake_start + 5]
+            .iter()
+            .cloned()
+            .fold(0.0f32, f32::max);
+        assert!(still_moving > 0.0, "l'inertie doit continuer après relâchement");
+        let tail = &steps[steps.len() - 10..];
+        assert!(
+            tail.iter().all(|&s| s < 1e-5),
+            "la caméra doit finir immobile : {tail:?}"
+        );
+        // Freinage monotone : plus d'augmentation après le pic.
+        let peak = steps
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
+        for pair in steps[peak..].windows(2) {
+            assert!(pair[1] <= pair[0] + 1e-4, "freinage non monotone : {pair:?}");
+        }
+    }
+
+    /// `Camera.tick()` : la hauteur des yeux de la caméra est lissée (0,5 par
+    /// tick) et interpolée par `partialTick` ; un accroupissement/rampement ne
+    /// produit plus de saut vertical de 0,35 bloc sur une frame.
+    #[test]
+    fn hauteur_yeux_camera_lissee_accroupi() {
+        let world = flat_world();
+        let mut p = grounded(1.5, 8.5);
+        p.tick(&world, &PlayerInput::default());
+        let stand_y = p.render_eye_position(0.0).y;
+        assert!((stand_y - (300.0 + 1.62)).abs() < 1e-5);
+        // Accroupi : la pose change immédiatement (eye_height instantané),
+        // mais la caméra descend lissée.
+        p.sneaking = true;
+        let input = PlayerInput {
+            sneak: true,
+            ..Default::default()
+        };
+        let mut acc = 0.0f32;
+        let mut prev_y = stand_y;
+        let mut ys = Vec::new();
+        for _ in 0..24 {
+            acc += 1.0 / 60.0;
+            while acc >= TICK_SECONDS {
+                p.tick(&world, &input);
+                acc -= TICK_SECONDS;
+            }
+            let partial = (acc / TICK_SECONDS).clamp(0.0, 1.0);
+            let y = p.render_eye_position(partial).y;
+            let dy = y - prev_y;
+            assert!(
+                dy <= 0.0 && dy > -0.07,
+                "saut vertical de caméra au passage accroupi : dy={dy}"
+            );
+            ys.push(y);
+            prev_y = y;
+        }
+        assert_eq!(p.pose, PlayerPose::Crouching);
+        assert!((p.eye_height() - 1.27).abs() < 1e-6);
+        let target = 300.0 + 1.27;
+        let last = *ys.last().unwrap();
+        assert!(
+            (last - target).abs() < 0.01,
+            "la caméra rejoint la hauteur accroupie : {last} vs {target}"
+        );
+        // Le tick de pose a bien modifié la cible instantanée sans que la
+        // caméra l'ait suivie intégralement en un tick : une frame intermédiaire
+        // existe strictement entre la hauteur debout et la cible accroupie.
+        assert!(
+            ys.iter().any(|&y| y < stand_y - 1e-4 && y > target + 1e-3),
+            "aucune interpolation de hauteur : {ys:?}"
+        );
     }
 
 }

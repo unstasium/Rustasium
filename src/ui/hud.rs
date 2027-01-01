@@ -259,13 +259,15 @@ pub const EFFECT_TEXTURE_SIZE: f32 = 18.0;
 /// Échelle du texte de durée : petit, comme Vanilla sur le badge.
 pub const EFFECT_DURATION_SCALE: f32 = 0.5;
 
-/// Remplissage de la barre d'XP : `Gui.renderExperienceBar` dessine le sprite
-/// `icons.png` (0,89,182,5) ; le rendu du moteur l'approxime par un aplat vert
-/// (aucune constante Vanilla pour cette couleur).
-const XP_GREEN: [f32; 4] = [0.31, 0.85, 0.06, 1.0];
+/// Sprites de la barre d'XP dans `assets/minecraft/textures/gui/icons.png`
+/// (`Gui.renderExperienceBar`, 1.20.1) : fond `(0, 64, 182, 5)`, remplissage
+/// `(0, 69, k, 5)` avec `k = floor(experienceProgress × 183)`.
+pub const XP_BAR_REGION: &str = "minecraft_textures_gui_icons";
+pub const XP_BAR_BG_SRC: [f32; 4] = [0.0, 64.0, 182.0, 5.0];
+pub const XP_BAR_FILL_Y: f32 = 69.0;
 /// Couleur du nombre de niveau (`drawString(..., 8453920)` = `0x80FF20`),
 /// identique quel que soit le niveau ou la progression.
-const XP_LEVEL_TEXT: [f32; 4] = [0x80 as f32 / 255.0, 1.0, 0x20 as f32 / 255.0, 1.0];
+pub const XP_LEVEL_TEXT: [f32; 4] = [0x80 as f32 / 255.0, 1.0, 0x20 as f32 / 255.0, 1.0];
 
 /// Type de cœur de `Gui.HeartType` (texture `icons.png`, 1.20.1).
 ///
@@ -691,8 +693,9 @@ pub fn draw_hud(
             s,
             s,
         ];
-        let icon_meta = inv.meta(i).cloned();
-        if !gui.draw_stack_icon(icon_rect, stack, icon_meta.as_ref(), 1.0) {
+        // Métadonnées empruntées (aucun clone par case et par frame).
+        let icon_meta = inv.meta(i);
+        if !gui.draw_stack_icon(icon_rect, stack, icon_meta, 1.0) {
             let c = block_color(stack.id);
             let s2 = 12.0 * scale;
             let cx = icon_rect[0] + 8.0 * scale;
@@ -1132,14 +1135,60 @@ pub fn draw_title_overlay(
 /// immédiatement au-dessus, largeur 182 px GUI.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct XpBarLayout {
-    /// Rectangle de la barre complète (fond sombre).
+    /// Rectangle écran du fond de la barre (`icons.png (0,64,182,5)`).
     pub bar: [f32; 4],
-    /// Largeur remplie en vert (0..=largeur de la barre).
+    /// Largeur écran remplie (`k × scale`), 0 si vide.
     pub fill_width: f32,
+    /// Largeur source du remplissage en pixels d'`icons.png` :
+    /// `k = floor(progress × 183)` (`Gui.renderExperienceBar`).
+    pub fill_src_width: f32,
     /// Abscisse centrale du nombre de niveau.
     pub level_center_x: f32,
-    /// Ordonnée du nombre de niveau (au-dessus de la barre, `y - 9` GUI).
+    /// Ordonnée du nombre de niveau (`screenHeight − 35` GUI, soit 6 px
+    /// au-dessus du haut de la barre).
     pub level_y: f32,
+}
+
+/// Quads de la barre d'XP (région + source + destination), sans GPU.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct XpBarQuads {
+    pub background_region: &'static str,
+    pub background_dst: [f32; 4],
+    pub background_src: [f32; 4],
+    pub fill_region: &'static str,
+    pub fill_dst: Option<[f32; 4]>,
+    pub fill_src: Option<[f32; 4]>,
+}
+
+/// Géométrie exacte des deux `blit` de `Gui.renderExperienceBar` : fond
+/// `(0,64,182,5)` puis remplissage `(0,69,k,5)` si `k > 0`.
+pub fn xp_bar_quads(layout: &XpBarLayout) -> XpBarQuads {
+    let fill = if layout.fill_src_width > 0.0 && layout.fill_width > 0.0 {
+        Some((
+            [
+                layout.bar[0],
+                layout.bar[1],
+                layout.fill_width,
+                layout.bar[3],
+            ],
+            [
+                0.0,
+                XP_BAR_FILL_Y,
+                layout.fill_src_width,
+                XP_BAR_BG_SRC[3],
+            ],
+        ))
+    } else {
+        None
+    };
+    XpBarQuads {
+        background_region: XP_BAR_REGION,
+        background_dst: layout.bar,
+        background_src: XP_BAR_BG_SRC,
+        fill_region: XP_BAR_REGION,
+        fill_dst: fill.map(|f| f.0),
+        fill_src: fill.map(|f| f.1),
+    }
 }
 
 /// `Gui.renderExperienceBar` : Vanilla dessine toujours la barre (même vide)
@@ -1164,9 +1213,14 @@ pub fn xp_bar_layout(screen_w: f32, screen_h: f32, scale: f32, xp: &Experience) 
     } else {
         0.0
     };
+    // `int k = (int)(experienceProgress * 183.0F)` : nombre entier de pixels
+    // source. La barre visible fait 182 px ; le 183ᵉ texel de la rangée 69 est
+    // transparent, on borne donc k à 182 (barre pleine).
+    let k = ((progress * 183.0).floor()).clamp(0.0, 182.0);
     XpBarLayout {
         bar: [x, y, width, height],
-        fill_width: (width * progress).max(0.0),
+        fill_width: k * scale,
+        fill_src_width: k,
         level_center_x: screen_w / 2.0,
         level_y: y - 6.0 * scale,
     }
@@ -1183,31 +1237,36 @@ pub fn draw_xp_bar(gui: &mut GuiRenderer, scale: f32, xp: &Experience) {
     }
     let (w, h) = gui.screen;
     let layout = xp_bar_layout(w, h, scale, xp);
-    // Fond (`Gui.renderExperienceBar` : barre noire translucide).
-    gui.draw_rect(layout.bar, [0.0, 0.0, 0.0, 0.60]);
-    if layout.fill_width > 0.0 {
-        gui.draw_rect(
-            [
-                layout.bar[0],
-                layout.bar[1],
-                layout.fill_width,
-                layout.bar[3],
-            ],
-            XP_GREEN,
-        );
+    let quads = xp_bar_quads(&layout);
+    // `blit(GUI_ICONS_LOCATION, i, l, 0, 64, 182, 5)` : sprite complet du fond.
+    gui.draw_region(
+        quads.background_region,
+        quads.background_dst,
+        quads.background_src,
+        WHITE,
+    );
+    // `blit(GUI_ICONS_LOCATION, i, l, 0, 69, k, 5)` : remplissage vert.
+    if let (Some(dst), Some(src)) = (quads.fill_dst, quads.fill_src) {
+        gui.draw_region(quads.fill_region, dst, src, WHITE);
     }
-    // Nombre de niveau centré (`experienceLevel > 0` uniquement), toujours
-    // `0x80FF20` (pas de variante jaune en 1.20.1).
+    // Nombre de niveau (`experienceLevel > 0`) : contour noir 4 directions
+    // sans ombre portée puis texte `0x80FF20` sans ombre (`drawString(...,
+    // 8453920, false)`), centré au-dessus de la barre.
     if xp.level > 0 {
         let text = xp.level.to_string();
         let tw = gui.text_width(&text, scale);
-        gui.draw_text(
-            &text,
-            layout.level_center_x - tw / 2.0,
-            layout.level_y,
-            scale,
-            XP_LEVEL_TEXT,
-        );
+        let x = layout.level_center_x - tw / 2.0;
+        let y = layout.level_y;
+        let black = [0.0, 0.0, 0.0, 1.0];
+        for (dx, dy) in [
+            (scale, 0.0),
+            (-scale, 0.0),
+            (0.0, scale),
+            (0.0, -scale),
+        ] {
+            gui.draw_text_no_shadow(&text, x + dx, y + dy, scale, black);
+        }
+        gui.draw_text_no_shadow(&text, x, y, scale, XP_LEVEL_TEXT);
     }
 }
 
@@ -1389,7 +1448,8 @@ where
 {
     let mut list = visible_effects_all(effects, has_texture);
     list.sort_by(|a, b| compare_effects(b, a).then_with(|| a.id.cmp(&b.id)));
-    list.into_iter().take(MAX_EFFECT_LINES).collect()
+    list.truncate(MAX_EFFECT_LINES);
+    list
 }
 
 /// Même filtre que [`visible_effects`] **sans plafond** : l'écran d'inventaire
@@ -1403,11 +1463,14 @@ pub fn visible_effects_all<'a, F>(
 where
     F: Fn(&str) -> bool,
 {
-    let mut list: Vec<&ActiveEffect> = effects.iter().filter(|e| e.show_icon).collect();
+    // Un seul Vec : filtre icône + texture avant le tri (l'ancien code
+    // allouait deux listes par frame de HUD).
+    let mut list: Vec<&ActiveEffect> = effects
+        .iter()
+        .filter(|e| e.show_icon && has_texture(&effect_icon_texture(&e.id)))
+        .collect();
     list.sort_by(|a, b| a.id.cmp(&b.id));
-    list.into_iter()
-        .filter(|effect| has_texture(&effect_icon_texture(&effect.id)))
-        .collect()
+    list
 }
 
 /// Couleur de `MobEffect.getColor()` (registre `MobEffects`, 1.20.1).
@@ -3399,6 +3462,7 @@ mod tests {
         let l = xp_bar_layout(320.0, 240.0, 1.0, &xp);
         assert_eq!(l.bar, [69.0, 211.0, 182.0, 5.0]);
         assert_eq!(l.fill_width, 91.0);
+        assert_eq!(l.fill_src_width, 91.0); // floor(0.5 × 183) = 91
         assert_eq!(l.level_center_x, 160.0);
         assert_eq!(l.level_y, 205.0);
         assert!(xp_bar_visible(&xp));
@@ -3407,8 +3471,29 @@ mod tests {
         let l2 = xp_bar_layout(320.0, 240.0, 2.0, &xp);
         assert_eq!(l2.bar, [-22.0, 182.0, 364.0, 10.0]);
         assert_eq!(l2.fill_width, 182.0);
+        assert_eq!(l2.fill_src_width, 91.0);
         assert_eq!(l2.level_center_x, 160.0);
         assert_eq!(l2.level_y, 170.0);
+
+        // `k = floor(progress × 183)` (troncature, pas proportionnel flottant).
+        let dixieme = Experience {
+            level: 0,
+            progress: 0.1,
+            total: 0,
+        };
+        let ld = xp_bar_layout(320.0, 240.0, 1.0, &dixieme);
+        assert_eq!(ld.fill_src_width, 18.0, "floor(0.1 × 183) = 18");
+        assert_eq!(ld.fill_width, 18.0);
+        let petit = Experience {
+            level: 0,
+            progress: 0.01,
+            total: 0,
+        };
+        assert_eq!(
+            xp_bar_layout(320.0, 240.0, 1.0, &petit).fill_src_width,
+            1.0,
+            "floor(0.01 × 183) = 1"
+        );
 
         // Progression bornée à [0, 1], y compris NaN.
         let plein = Experience {
@@ -3417,6 +3502,7 @@ mod tests {
             total: 20,
         };
         assert_eq!(xp_bar_layout(320.0, 240.0, 1.0, &plein).fill_width, 182.0);
+        assert_eq!(xp_bar_layout(320.0, 240.0, 1.0, &plein).fill_src_width, 182.0);
         let deborde = Experience {
             level: 3,
             progress: 2.5,
@@ -3435,6 +3521,76 @@ mod tests {
             total: 0,
         };
         assert_eq!(xp_bar_layout(320.0, 240.0, 1.0, &nan).fill_width, 0.0);
+    }
+
+    /// Sprites XP : `Gui.renderExperienceBar` blit `icons.png` (0,64,182,5)
+    /// pour le fond et (0,69,k,5) pour le remplissage, avec k = floor(p×183).
+    /// Vérifie aussi que l'image réelle contient bien ces deux bandes.
+    #[test]
+    fn xp_bar_sprites_icons_png() {
+        let xp = Experience {
+            level: 5,
+            progress: 0.5,
+            total: 100,
+        };
+        let layout = xp_bar_layout(320.0, 240.0, 1.0, &xp);
+        let quads = xp_bar_quads(&layout);
+        assert_eq!(quads.background_region, "minecraft_textures_gui_icons");
+        assert_eq!(quads.background_src, [0.0, 64.0, 182.0, 5.0]);
+        assert_eq!(quads.background_dst, [69.0, 211.0, 182.0, 5.0]);
+        assert_eq!(quads.fill_region, "minecraft_textures_gui_icons");
+        assert_eq!(quads.fill_src, Some([0.0, 69.0, 91.0, 5.0]));
+        assert_eq!(quads.fill_dst, Some([69.0, 211.0, 91.0, 5.0]));
+        // Barre vide : aucun blit de remplissage (k = 0).
+        let vide = Experience {
+            level: 0,
+            progress: 0.0,
+            total: 0,
+        };
+        let q0 = xp_bar_quads(&xp_bar_layout(320.0, 240.0, 1.0, &vide));
+        assert_eq!(q0.fill_dst, None);
+        assert_eq!(q0.fill_src, None);
+        assert_eq!(q0.background_src, [0.0, 64.0, 182.0, 5.0]);
+
+        // L'image `icons.png` fournit réellement les deux sprites.
+        let img = image::open("assets/minecraft/textures/gui/icons.png")
+            .expect("icons.png")
+            .to_rgba8();
+        let opaque_count = |x0: u32, x1: u32, y0: u32, y1: u32| -> u32 {
+            let mut n = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if img.get_pixel(x, y)[3] > 0 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        assert!(opaque_count(0, 182, 64, 69) > 150, "sprite fond absent");
+        assert!(opaque_count(0, 92, 69, 74) > 80, "sprite remplissage absent");
+        // Le remplissage est vert (canal G dominant le rouge/bleu).
+        let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+        for y in 70..73 {
+            for x in 10..80 {
+                let p = img.get_pixel(x, y);
+                if p[3] > 128 {
+                    r += p[0] as u32;
+                    g += p[1] as u32;
+                    b += p[2] as u32;
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 0);
+        assert!(
+            g > r && g * 2 > b * 3,
+            "remplissage non vert : {r}/{g}/{b} (n={n})"
+        );
+        // Couleur du nombre de niveau : 0x80FF20.
+        assert!((XP_LEVEL_TEXT[0] * 255.0 - 0x80 as f32).abs() < 0.5);
+        assert!((XP_LEVEL_TEXT[1] * 255.0 - 0xFF as f32).abs() < 0.5);
+        assert!((XP_LEVEL_TEXT[2] * 255.0 - 0x20 as f32).abs() < 0.5);
     }
 
     /// Vanilla dessine toujours la barre d'XP, même vide au niveau 0.

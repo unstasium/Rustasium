@@ -22,6 +22,15 @@ struct Uniforms {
     day_light: f32,
 }
 
+// Les couleurs Vanilla (couleur de carte / biome) sont des valeurs d'affichage
+// sRGB ; la swapchain est sRGB et la lightmap est décodée elle aussi : on
+// décode donc la couleur du sommet pour que le produit affiché soit fidèle.
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / vec3<f32>(12.92);
+    let hi = pow((c + vec3<f32>(0.055)) / vec3<f32>(1.055), vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> lod_origins: array<vec4<f32>>;
 // Lightmap 16×16 (`LightTexture`) : x = block_light, y = sky_light.
@@ -65,7 +74,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         lightmap_sampler,
         vec2<f32>((block_light + 0.5) / 16.0, (sky_light + 0.5) / 16.0),
     ).rgb;
-    let base_color = input.color.rgb * light;
+    let base_color = srgb_to_linear(input.color.rgb) * light;
     let dist = distance(input.world_pos, uniforms.camera_pos);
     let span = max(uniforms.fog_end - uniforms.fog_start, 1e-3);
     var f = clamp((dist - uniforms.fog_start) / span, 0.0, 1.0);

@@ -4,7 +4,7 @@ use super::{GuiRenderer, GuiVertex};
 
 /// Conversion sRGB → linéaire d'un canal (constantes GUI `0xRRGGBB`).
 #[inline]
-fn srgb_channel_to_linear(c: f32) -> f32 {
+fn srgb_channel_to_linear_slow(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -12,11 +12,50 @@ fn srgb_channel_to_linear(c: f32) -> f32 {
     }
 }
 
+/// Table des 256 niveaux sRGB 8 bits → linéaire. Les couleurs GUI étant
+/// presque toujours des constantes hexadécimales (`0xRRGGBB/255`), ce cache
+/// évite trois `powf(2.4)` par quad (texte, HUD, icônes) sans modifier un
+/// seul bit du résultat : l'entrée n'est utilisée que si le flottant est
+/// exactement `octet / 255.0`.
+fn srgb_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for (b, slot) in t.iter_mut().enumerate() {
+            *slot = srgb_channel_to_linear_slow(b as f32 / 255.0);
+        }
+        t
+    })
+}
+
+#[inline]
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    if c <= 0.0 {
+        return 0.0;
+    }
+    if c >= 1.0 {
+        return 1.0;
+    }
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    // Chemin rapide exact : niveau 8 bits (n/255) déjà tabulé.
+    let b = (c * 255.0).round();
+    if b >= 0.0 && b < 256.0 {
+        let byte = b as usize;
+        let exact = byte as f32 / 255.0;
+        if exact.to_bits() == c.to_bits() {
+            return srgb_lut()[byte];
+        }
+    }
+    ((c + 0.055) / 1.055).powf(2.4)
+}
+
 /// Les couleurs GUI sont écrites en sRGB (hex Vanilla). L'atlas est échantillonné
 /// en linéaire (texture sRGB) et la swapchain est sRGB : sans conversion, un
 /// gris `0x404040` ressortait à ~0x898989 (HUD/menus délavés).
 #[inline]
-fn srgb_to_linear(color: [f32; 4]) -> [f32; 4] {
+pub(super) fn srgb_to_linear(color: [f32; 4]) -> [f32; 4] {
     [
         srgb_channel_to_linear(color[0].clamp(0.0, 1.0)),
         srgb_channel_to_linear(color[1].clamp(0.0, 1.0)),
@@ -530,6 +569,37 @@ impl GuiRenderer {
         self.push_quad_rot(dst, uv0, uv_min, uv_max, repeat, color, 0.0, [0.0, 0.0]);
     }
 
+    /// Quad droit avec couleur **déjà** convertie en linéaire (chemins texte /
+    /// glyphes : la conversion est faite une fois par chaîne, pas par glyphe).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_quad_linear(
+        &mut self,
+        dst: [f32; 4],
+        uv0: [f32; 2],
+        uv_min: [f32; 2],
+        uv_max: [f32; 2],
+        repeat: [f32; 2],
+        color: [f32; 4],
+    ) {
+        let [x, y, w, h] = dst;
+        let mk = |pos: [f32; 2], uv: [f32; 2]| GuiVertex {
+            position: pos,
+            uv,
+            uv_min,
+            uv_max,
+            repeat,
+            color,
+        };
+        let v = [
+            mk([x, y], [uv0[0], uv0[1]]),
+            mk([x + w, y], [uv0[0] + 1.0, uv0[1]]),
+            mk([x + w, y + h], [uv0[0] + 1.0, uv0[1] + 1.0]),
+            mk([x, y + h], [uv0[0], uv0[1] + 1.0]),
+        ];
+        self.vertices
+            .extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
+    }
+
     pub(super) fn push_quad_rot(
         &mut self,
         dst: [f32; 4],
@@ -543,11 +613,14 @@ impl GuiRenderer {
     ) {
         let color = srgb_to_linear(color);
         let [x, y, w, h] = dst;
+        // La quasi-totalité des quads GUI ne sont pas tournés : éviter
+        // `sin_cos` et la branche de rotation (même résultat bit à bit).
+        if angle == 0.0 {
+            self.push_quad_linear(dst, uv0, uv_min, uv_max, repeat, color);
+            return;
+        }
         let (s, c) = angle.sin_cos();
         let rot = |p: [f32; 2]| -> [f32; 2] {
-            if angle == 0.0 {
-                return p;
-            }
             let dx = p[0] - pivot[0];
             let dy = p[1] - pivot[1];
             [pivot[0] + dx * c - dy * s, pivot[1] + dx * s + dy * c]
@@ -708,6 +781,71 @@ mod tests {
         // Le sprite survolé a un contour blanc, le normal un contour noir.
         assert_eq!(image.get_pixel(0, 86)[0], 255);
         assert_eq!(image.get_pixel(0, 66)[0], 0);
+    }
+
+    /// Le chemin rapide sRGB (table 8 bits) donne **exactement** les mêmes
+    /// bits que `powf(2.4)` pour les niveaux `n/255`, et les valeurs hors
+    /// grille retombent sur la formule lente.
+    #[test]
+    fn srgb_lut_exacte_et_repli() {
+        for b in 0..=255u16 {
+            let c = b as f32 / 255.0;
+            assert_eq!(
+                srgb_channel_to_linear(c).to_bits(),
+                srgb_channel_to_linear_slow(c).to_bits(),
+                "octet {b}"
+            );
+        }
+        for c in [0.0f32, 1.0, 0.25, 0.5, 0.123_456, 0.650_5, 0.04045, 0.999] {
+            assert_eq!(
+                srgb_channel_to_linear(c).to_bits(),
+                srgb_channel_to_linear_slow(c).to_bits(),
+                "c={c}"
+            );
+        }
+        let col = [0x80 as f32 / 255.0, 1.0, 0x20 as f32 / 255.0, 0.7];
+        let lin = srgb_to_linear(col);
+        assert_eq!(lin[0].to_bits(), srgb_channel_to_linear_slow(col[0]).to_bits());
+        assert_eq!(lin[1], 1.0);
+        assert_eq!(lin[2].to_bits(), srgb_channel_to_linear_slow(col[2]).to_bits());
+        assert_eq!(lin[3], 0.7);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : conversion sRGB → linéaire de
+    /// 400 000 canaux `n/255` par `powf(2.4)` contre la table 8 bits.
+    /// `cargo test --bin minecraft_rs --profile test bench_srgb -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_srgb_lut_vers_powf() {
+        use std::time::Instant;
+        const N: usize = 400_000;
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        let mut acc = 0u32;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let mut sum = 0.0f32;
+            for i in 0..N {
+                let b = (i % 255 + 1) as u8;
+                sum += srgb_channel_to_linear_slow(b as f32 / 255.0);
+            }
+            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
+            acc ^= sum.to_bits();
+            let t = Instant::now();
+            let mut sum = 0.0f32;
+            for i in 0..N {
+                let b = (i % 255 + 1) as u8;
+                sum += srgb_channel_to_linear(b as f32 / 255.0);
+            }
+            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
+            acc ^= sum.to_bits();
+        }
+        std::hint::black_box(acc);
+        println!(
+            "[bench_srgb] {N} canaux : powf {best_slow:.3} ms → table {best_fast:.3} ms (×{:.2})",
+            best_slow / best_fast.max(1e-9)
+        );
+        assert!(best_fast < best_slow);
     }
 
     /// La conversion des couleurs GUI vers le linéaire (atlas sRGB + swapchain

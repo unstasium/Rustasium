@@ -1635,6 +1635,103 @@ mod tests {
         assert!(!mesh.transparent_indices.is_empty());
     }
 
+    /// Herbes, fougères et lichen lumineux : le mesher émet bien des quads
+    /// non vides dans la couche `cutout` avec le bit `alpha_test` (la couche
+    /// est ensuite dessinée avec le test d'alpha, cf. `shader.wgsl`).
+    /// Avant le correctif de bind group (`cutout_bind_group` lié aux origines
+    /// auxiliaires), ces quads existaient mais étaient dessinés à l'origine du
+    /// monde, donc invisibles en jeu.
+    #[test]
+    fn plantes_et_lichen_emettent_des_quads_cutout_non_vides() {
+        data();
+        use crate::world::block::{block_of_state, default_state, state_with};
+        let id = |name: &str| crate::minecraft_data::id_by_name(name).expect(name);
+        let grass = default_state(id("grass"));
+        let tall = id("tall_grass");
+        let tall_low = default_state(tall);
+        let tall_up = state_with(tall, &[("half", "upper")]).unwrap();
+        let lichen = state_with(id("glow_lichen"), &[("north", "true")]).unwrap();
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(2, 64, 2, grass);
+        chunk.set_state(4, 64, 4, tall_low);
+        chunk.set_state(4, 65, 4, tall_up);
+        chunk.set_state(6, 64, 6, lichen);
+        let mesh = GreedyMesher::mesh_chunk_with_seed(&chunk, &NeighborBorders::default(), Some(1));
+        assert!(!mesh.cutout_indices.is_empty(), "indices cutout émis");
+        assert_eq!(mesh.cutout_indices.len() % 6, 0, "quads complets");
+        assert!(
+            mesh.opaque_vertices.is_empty() && mesh.transparent_vertices.is_empty(),
+            "aucun quad plante dans une autre couche"
+        );
+        for (name, state) in [
+            ("grass", grass),
+            ("tall_grass bas", tall_low),
+            ("tall_grass haut", tall_up),
+            ("glow_lichen", lichen),
+        ] {
+            let block = block_of_state(state);
+            let verts: Vec<_> = mesh
+                .cutout_vertices
+                .iter()
+                .filter(|v| v.block_id() == block)
+                .collect();
+            assert!(!verts.is_empty(), "{name} : aucun sommet cutout");
+            assert!(
+                verts.iter().all(|v| v.alpha_test()),
+                "{name} : bit alpha_test requis pour cutout"
+            );
+            // UV de modèle dans [0,1] (les coins haut/droit valent 255).
+            let spans_u = verts.iter().any(|v| v.tex_coords()[0] == 0.0)
+                && verts.iter().any(|v| v.tex_coords()[0] == 1.0);
+            let spans_v = verts.iter().any(|v| v.tex_coords()[1] == 0.0)
+                && verts.iter().any(|v| v.tex_coords()[1] == 1.0);
+            assert!(spans_u && spans_v, "{name} : UV du quad incomplets");
+        }
+        // Toutes les arêtes référencées sont dans les sommets cutout.
+        assert!(mesh
+            .cutout_indices
+            .iter()
+            .all(|&i| (i as usize) < mesh.cutout_vertices.len()));
+    }
+
+    /// Une torche dans une grotte (lumière stockée nulle) ne doit pas
+    /// injecter de `skylight` plein jour sur les faces voisines : le mesher
+    /// garde sky=0 et clampe seulement le blocklight à l'émission (14), comme
+    /// `LevelRenderer.getLightColor`. Avant ce correctif, toute cellule
+    /// émissive devenait `FULL_BRIGHT` (sky 15) et les blocs voisins
+    /// s'affichaient en plein jour.
+    #[test]
+    fn torche_en_grotte_garde_skylight_nul_sur_les_faces_voisines() {
+        data();
+        use crate::world::block::default_state;
+        use crate::world::chunk::light::FULL_SKY;
+        let stone = crate::world::chunk::BLOCK_STONE;
+        let torch = crate::world::chunk::BLOCK_TORCH;
+        let mut chunk = Chunk::new(0, 0);
+        for x in 7..=9 {
+            for y in 63..=66 {
+                for z in 7..=9 {
+                    chunk.set_light(x, y, z, 0);
+                }
+            }
+        }
+        chunk.set_state(8, 64, 8, default_state(torch));
+        chunk.set_state(9, 64, 8, default_state(stone));
+        let mesh = GreedyMesher::mesh_chunk_with_seed(&chunk, &NeighborBorders::default(), Some(1));
+        let west = Face::West as u8;
+        let face: Vec<_> = mesh
+            .opaque_vertices
+            .iter()
+            .filter(|v| v.face_id() == west && v.block_id() == stone)
+            .collect();
+        assert_eq!(face.len(), 4, "une face ouest de pierre");
+        for v in face {
+            assert_eq!(v.sky_light(), 0, "aucun skylight dans la grotte");
+            assert_eq!(v.block_light(), 14, "lumière de torche clampée à 14");
+            assert_ne!(v.light(), FULL_SKY, "jamais FULL_BRIGHT ici");
+        }
+    }
+
     /// Un cube plein waterloggé (`oak_leaves` waterlogged, traité comme cube
     /// plein par le greedy) garde son eau dans la passe extras : le drapeau
     /// `needs_extras` de la grille ne repose pas que sur `is_non_cube`.

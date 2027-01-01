@@ -1503,6 +1503,34 @@ pub const fn look_at_player_only_horizontal(kind: MobKind) -> bool {
     matches!(kind, MobKind::Shulker)
 }
 
+/// `Mob.getMaxHeadYRot()` (Mob.java:768, défaut 75°) : écart maximal entre
+/// `yHeadRot` et `yBodyRot` (degrés) appliqué par `LookControl`/
+/// `BodyRotationControl` (`Mth.rotateIfNecessary`).
+pub const fn max_head_yaw(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Ravager => 45.0,  // Ravager.java:111
+        MobKind::Shulker => 180.0, // Shulker.java:491
+        MobKind::Frog => 5.0,      // Frog.java:124
+        MobKind::Camel => 30.0,    // Camel.java:505
+        MobKind::Axolotl => 1.0,   // Axolotl.java:303
+        MobKind::Sniffer => 50.0,  // Sniffer.java:387
+        MobKind::Goat => 15.0,     // Goat.java:177
+        MobKind::Dolphin => 1.0,   // Dolphin.java:196
+        _ => 75.0,
+    }
+}
+
+/// `Mob.getHeadRotSpeed()` (Mob.java:772, défaut 10°/tick) : vitesse de
+/// rotation de `yHeadRot` vers la cible du `LookControl` quand un but ne
+/// fournit pas sa propre vitesse (`LookAtPlayerGoal`, `RandomLookAroundGoal`,
+/// `LookControl.setLookAt(x, y, z)`).
+pub const fn head_rot_speed(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Frog => 35.0, // Frog.java:120
+        _ => 10.0,
+    }
+}
+
 /// Portée du second `LookAtPlayerGoal(this, Mob.class, ...)` (Illagers,
 /// Vex, Ravager, marchand errant) et des variantes ciblant une sous-classe
 /// précise : 15 pour le Pillager (Pillager.java:72), 12 pour le Gardien

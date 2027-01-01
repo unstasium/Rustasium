@@ -4613,7 +4613,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         lightmap_sampler,
         vec2<f32>((input.light.x + 0.5) / 16.0, (input.light.y + 0.5) / 16.0),
     ).rgb;
-    let base_color = tex_color.rgb * input.tint.rgb * light;
+    let base_color = tex_color.rgb * srgb_to_linear(input.tint.rgb) * light;
     let fog_factor = compute_fog(distance(input.world_pos, uniforms.camera_pos));
     return vec4<f32>(mix(base_color, uniforms.fog_color.rgb, fog_factor), alpha);
 }

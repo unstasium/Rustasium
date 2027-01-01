@@ -206,7 +206,7 @@ pub fn layer_for_name(name: &str) -> RenderLayer {
         | "redstone_wall_torch" | "torch" | "wall_torch" | "soul_torch"
         | "soul_wall_torch" | "fire" | "soul_fire" | "campfire" | "soul_campfire"
         | "cactus" | "sugar_cane"
-        | "dead_bush" | "seagrass" | "tall_seagrass" | "grass" | "fern"
+        | "dead_bush" | "seagrass" | "tall_seagrass" | "grass" | "short_grass" | "fern"
         | "tall_grass" | "large_fern" | "sunflower" | "lilac" | "rose_bush" | "peony"
         | "wheat" | "carrots" | "potatoes" | "beetroots" | "kelp" | "kelp_plant"
         | "sweet_berry_bush" | "cave_vines" | "cave_vines_plant" | "hanging_roots"
@@ -260,5 +260,27 @@ mod tests {
         assert_eq!(layer_for_name("soul_campfire"), RenderLayer::Cutout);
         assert_eq!(layer_for_name("fire"), RenderLayer::Cutout);
         assert_eq!(layer_for_name("magma"), RenderLayer::Solid);
+    }
+
+    /// Herbes, fougères et lichen lumineux sont des modèles `cutout` Vanilla
+    /// (`ItemBlockRenderTypes` : alpha discard, pas de passe translucide).
+    #[test]
+    fn plantes_et_lichen_sont_en_cutout() {
+        for name in [
+            "grass",
+            "short_grass",
+            "fern",
+            "tall_grass",
+            "large_fern",
+            "glow_lichen",
+            "vine",
+            "moss_carpet",
+        ] {
+            assert_eq!(
+                layer_for_name(name),
+                RenderLayer::Cutout,
+                "{name} doit être en cutout"
+            );
+        }
     }
 }

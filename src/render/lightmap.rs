@@ -15,9 +15,12 @@
 // `GameRenderer.tick` : +0,05 / −0,0125 par tick, interpolé).
 //
 // Différences assumées et documentées :
-// - format **Rgba8Unorm** (et non sRGB) : la lightmap est une **table de
-//   multiplication linéaire** (Vanilla `NativeImage` non-sRGB) ; la décoder en
-//   sRGB assombrirait tous les niveaux intermédiaires ;
+// - format **Rgba8UnormSrgb** : la table Vanilla `LightTexture` contient des
+//   multiplicateurs exprimés en espace d'affichage (le shader GL de Vanilla
+//   multiplie texture et lightmap sans sRGB). Le moteur rend en linéaire sur
+//   une swapchain sRGB : la lightmap doit donc être décodée sRGB comme
+//   l'albédo, sinon les niveaux intermédiaires sont suréclairés (niveau 0 à
+//   ~0.35 au lieu de ~0.10 à l'écran, contraste divisé par ~3,5) ;
 // - le scintillement utilise un xorshift déterministe au lieu de `Math.random`
 //   (même amplitude, reproductible pour les tests).
 use std::f32::consts::PI;
@@ -26,6 +29,11 @@ use wgpu::util::DeviceExt;
 
 /// Taille de la lightmap Vanilla (16×16 texels).
 pub const LIGHTMAP_SIZE: u32 = 16;
+
+/// Format GPU de la lightmap : sRGB pour que les multiplicateurs d'affichage
+/// Vanilla soient décodés en linéaire avant la multiplication avec l'albédo
+/// (lui aussi décodé sRGB), puis ré-encodés par la swapchain sRGB.
+pub const LIGHTMAP_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 /// Paramètres d'entrée de `updateLightTexture`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -245,8 +253,8 @@ impl Lightmap {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                // Table de multiplication linéaire (cf. en-tête).
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                // Multiplicateurs d'affichage Vanilla décodés sRGB (cf. en-tête).
+                format: LIGHTMAP_TEXTURE_FORMAT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
@@ -597,6 +605,58 @@ mod tests {
             0.0,
         );
         assert_eq!(px(&gamma0, 8, 0), [93, 74, 51, 255], "gamma 0 block8 sky0");
+    }
+
+    /// Le format GPU sRGB est indispensable : la table Vanilla contient des
+    /// multiplicateurs d'affichage ; sans décodage sRGB (ancien `Rgba8Unorm`),
+    /// le niveau 0 (25/255) ressort à ~0.35 après encodage de la swapchain au
+    /// lieu de 0.098, ce qui lave tout l'écran et écrase le contraste.
+    #[test]
+    fn format_srgb_et_contraste_affiche_fidele_vanilla() {
+        assert!(
+            LIGHTMAP_TEXTURE_FORMAT.is_srgb(),
+            "la lightmap doit être décodée sRGB (Rgba8UnormSrgb)"
+        );
+        let decode = |v: u8| -> f32 {
+            let c = v as f32 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let noon = compute_pixels(&LightmapParams::default(), 0.0);
+        let level0 = px(&noon, 0, 0);
+        let sky15 = px(&noon, 0, 15);
+        // Table Vanilla : niveau 0 = 25/255, plein ciel = 251/255.
+        assert_eq!(level0[0], 25);
+        assert_eq!(sky15[0], 251);
+        let dark = decode(level0[0]);
+        let bright = decode(sky15[0]);
+        assert!(dark < 0.02, "niveau 0 décodé sombre ({dark})");
+        assert!(bright > 0.9, "plein ciel clair ({bright})");
+        assert!(
+            bright / dark > 50.0,
+            "contraste linéaire >= 50× ({bright}/{dark})"
+        );
+        // Sans le décodage sRGB, le multiplicateur perçu après encodage de la
+        // swapchain était 0.098^(1/2.2) ≈ 0.35 (écran lavé).
+        let raw = level0[0] as f32 / 255.0;
+        let washed = raw.powf(1.0 / 2.2);
+        assert!(
+            washed > 0.3,
+            "l'ancien format linéaire suréclairait le niveau 0 ({washed})"
+        );
+        // La courbe de gamma optionnelle reste appliquée avant compréhension
+        // sRGB : gamma=1 relève encore les niveaux sombres.
+        let bright_opt = compute_pixels(
+            &LightmapParams {
+                gamma: 1.0,
+                ..Default::default()
+            },
+            0.0,
+        );
+        assert!(px(&bright_opt, 0, 0)[0] > level0[0]);
     }
 
     /// `LightTexture.getBrightness` : `lerp(ambient, f/(4-3f), 1)`.

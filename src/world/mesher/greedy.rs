@@ -1030,6 +1030,7 @@ impl MeshCtx<'_> {
     /// les faces voisines qui les échantillonnent.
     #[inline]
     pub fn light_color(&self, x: i32, y: i32, z: i32) -> u8 {
+        use crate::world::chunk::light::light_color_for;
         if y >= 0 && y < CHUNK_SIZE_Y as i32 {
             let in_x = x >= 0 && x < CHUNK_SIZE_X as i32;
             let in_z = z >= 0 && z < CHUNK_SIZE_Z as i32;
@@ -1037,17 +1038,11 @@ impl MeshCtx<'_> {
                 let (state, light) =
                     self.chunk
                         .state_and_light_in_bounds(x as usize, y as usize, z as usize);
-                if state != 0 && crate::world::chunk::light::state_light_emission(state) > 0 {
-                    return crate::world::chunk::light::FULL_BRIGHT;
-                }
-                return light;
+                return light_color_for(state, light);
             }
         }
         let state = self.state(x, y, z);
-        if state != 0 && crate::world::chunk::light::state_light_emission(state) > 0 {
-            return crate::world::chunk::light::FULL_BRIGHT;
-        }
-        self.light(x, y, z)
+        light_color_for(state, self.light(x, y, z))
     }
 
     /// Même règle que `Chunk::should_render_face`, mais le voisin peut venir
@@ -1164,7 +1159,10 @@ impl MeshGrid {
         scan_end: usize,
         prezero: bool,
     ) -> Self {
-        use crate::world::chunk::light::{state_light_emission, FULL_BRIGHT, FULL_SKY};
+        use crate::world::chunk::light::{
+            block_light_of, light_color_for, state_emissive_rendering, state_light_emission,
+            with_block_light, FULL_BRIGHT, FULL_SKY,
+        };
         let height = scan_end.saturating_sub(scan_start);
         let rows = height + 2;
         let n = rows * GRID_DIM_X * GRID_DIM_Z;
@@ -1240,18 +1238,35 @@ impl MeshGrid {
         let uniform = pal_states.len() == 1;
         let indices8 = chunk.palette_indices8();
         let indices16 = chunk.palette_indices16();
-        let emissive = |st: u16, li: u8| -> u8 {
-            if st != 0 && state_light_emission(st) > 0 {
+        // Mode de lumière par état (0 = aucune correction, 1..=15 = composante
+        // bloc portée au moins à cette émission, 16 = `emissiveRendering`
+        // `FULL_BRIGHT`) : évite `state_emissive_rendering` + `getLightEmission`
+        // par voxel tout en gardant le skylight réel autour des torches.
+        let emissive_mode = |st: u16| -> u8 {
+            if st == 0 {
+                0
+            } else if state_emissive_rendering(st) {
+                16
+            } else {
+                state_light_emission(st)
+            }
+        };
+        let apply_mode = |mode: u8, li: u8| -> u8 {
+            if mode == 0 {
+                li
+            } else if mode >= 16 {
                 FULL_BRIGHT
+            } else if mode > block_light_of(li) {
+                with_block_light(li, mode)
             } else {
                 li
             }
         };
-        // Drapeaux par entrée de palette : bit 0 = émission (`FULL_BRIGHT`),
-        // bit 1 = occulte (AO), bit 2 = exclu du greedy (non cubique ou
-        // fluide), bit 3 = nécessite la passe extras (non cubique ou tout
-        // fluide, waterlogging compris). Calculés une fois par fenêtre
-        // (quelques dizaines d'entrées) au lieu d'un `state_light_emission` +
+        let emissive = |st: u16, li: u8| -> u8 { light_color_for(st, li) };
+        // Drapeaux par entrée de palette : bit 1 = occulte (AO), bit 2 = exclu
+        // du greedy (non cubique ou fluide), bit 3 = nécessite la passe extras
+        // (non cubique ou tout fluide, waterlogging compris). Calculés une fois
+        // par fenêtre (quelques dizaines d'entrées) au lieu d'un
         // `is_occluding` + `is_non_cube` + `FluidKind` par voxel et par face.
         // Palette 8 bits : ≤ 256 entrées, pile suffit.
         let palette_flag = |st: u16, bl: u16| -> u8 {
@@ -1259,8 +1274,7 @@ impl MeshGrid {
             let excl = non_cube || crate::world::fluid::FluidKind::of_block(bl).is_some();
             let extras = non_cube
                 || crate::world::fluid::fluid_of_state_or_waterlogged(st).is_some();
-            (u8::from(st != 0 && state_light_emission(st) > 0))
-                | (u8::from(crate::world::chunk::is_occluding(bl)) << 1)
+            (u8::from(crate::world::chunk::is_occluding(bl)) << 1)
                 | (u8::from(excl) << 2)
                 | (u8::from(extras) << 3)
         };
@@ -1269,25 +1283,30 @@ impl MeshGrid {
         let opaque_flags = |fl: u8| ((fl >> 1) & 0b11) | (((fl >> 3) & 1) << 2);
         let mut pal_flags = [0u8; 256];
         let mut pal_opaque = [0u8; 256];
+        let mut pal_mode = [0u8; 256];
         let mut pal_flags_dyn: Vec<u8> = Vec::new();
         let mut pal_opaque_dyn: Vec<u8> = Vec::new();
-        let (flags, opaques): (&[u8], &[u8]) = if pal_states.len() <= 256 {
+        let mut pal_mode_dyn: Vec<u8> = Vec::new();
+        let (_flags, opaques, modes): (&[u8], &[u8], &[u8]) = if pal_states.len() <= 256 {
             for (p, (&st, &bl)) in pal_states.iter().zip(pal_blocks.iter()).enumerate() {
                 let fl = palette_flag(st, bl);
                 pal_flags[p] = fl;
                 pal_opaque[p] = opaque_flags(fl);
+                pal_mode[p] = emissive_mode(st);
             }
             (
                 &pal_flags[..pal_states.len()],
                 &pal_opaque[..pal_states.len()],
+                &pal_mode[..pal_states.len()],
             )
         } else {
             for (&st, &bl) in pal_states.iter().zip(pal_blocks.iter()) {
                 let fl = palette_flag(st, bl);
                 pal_flags_dyn.push(fl);
                 pal_opaque_dyn.push(opaque_flags(fl));
+                pal_mode_dyn.push(emissive_mode(st));
             }
-            (&pal_flags_dyn, &pal_opaque_dyn)
+            (&pal_flags_dyn, &pal_opaque_dyn, &pal_mode_dyn)
         };
 
         for gy in 0..rows {
@@ -1333,15 +1352,24 @@ impl MeshGrid {
                 if uniform {
                     let st = pal_states[0];
                     let bl = pal_blocks[0];
-                    let full = flags[0] & 1 != 0;
+                    let mode = modes[0];
                     let op = opaques[0];
                     let mask: u16 = if op & 4 != 0 { 0xFFFF } else { 0 };
-                    if full {
+                    if mode >= 16 {
                         for gx in 1..GRID_DIM_X - 1 {
                             let idx = row + gx;
                             states[idx] = st;
                             blocks[idx] = bl;
                             light[idx] = FULL_BRIGHT;
+                            opaque[idx] = op;
+                        }
+                    } else if mode != 0 {
+                        for gx in 1..GRID_DIM_X - 1 {
+                            let i = base + gx - 1;
+                            let idx = row + gx;
+                            states[idx] = st;
+                            blocks[idx] = bl;
+                            light[idx] = apply_mode(mode, light_slice[i]);
                             opaque[idx] = op;
                         }
                     } else {
@@ -1364,7 +1392,7 @@ impl MeshGrid {
                         let op = opaques[p];
                         states[idx] = pal_states[p];
                         blocks[idx] = pal_blocks[p];
-                        light[idx] = if flags[p] & 1 != 0 { FULL_BRIGHT } else { light_slice[i] };
+                        light[idx] = apply_mode(modes[p], light_slice[i]);
                         opaque[idx] = op;
                         mask |= (((op >> 2) & 1) as u16) << (gx - 1);
                     }
@@ -1378,7 +1406,7 @@ impl MeshGrid {
                         let op = opaques[p];
                         states[idx] = pal_states[p];
                         blocks[idx] = pal_blocks[p];
-                        light[idx] = if flags[p] & 1 != 0 { FULL_BRIGHT } else { light_slice[i] };
+                        light[idx] = apply_mode(modes[p], light_slice[i]);
                         opaque[idx] = op;
                         mask |= (((op >> 2) & 1) as u16) << (gx - 1);
                     }
@@ -2143,6 +2171,33 @@ pub(crate) fn init_test_registry() {
                 icon: String::new(),
             },
         );
+    }
+    // Plantes / lichens additionnels présents dans les données Vanilla
+    // (noms 1.20.x) : le vrai registre les classe `Kind::Model` (modèle JSON
+    // sans boîte pleine), il faut donc les enregistrer pour les tests du
+    // mesher qui vérifient l'émission des quads cutout.
+    if crate::minecraft_data::block_count() > 0 {
+        for name in [
+            "grass",
+            "short_grass",
+            "fern",
+            "tall_grass",
+            "large_fern",
+            "glow_lichen",
+            "moss_carpet",
+            "vine",
+        ] {
+            if let Some(id) = crate::minecraft_data::id_by_name(name) {
+                map.entry(id).or_insert(Render {
+                    kind: Kind::Model,
+                    full_cube: false,
+                    opaque: false,
+                    transparent: false,
+                    tint: [[1.0, 1.0, 1.0]; 3],
+                    icon: String::new(),
+                });
+            }
+        }
     }
     crate::registry::set_registry(map);
 }

@@ -1010,6 +1010,14 @@ impl Renderer {
 
         // Couche `cutout` (LOD 0) : même texture d'atlas + UBO partagé, mais
         // sampler GUI nearest sans mip (Vanilla `RenderType.cutout`).
+        //
+        // Important : c'est une **couche de terrain** (comme la passe opaque).
+        // Ses sommets portent une position locale à la section et le shader
+        // ajoute `section_origins[instance_index]`. Utiliser
+        // `aux_origins_buffer` (réservé main/items, 4 slots) envoyait tous les
+        // cutouts (herbes, fougères, lichens, vitres, torches…) aux origines
+        // [-2,0,…] au lieu de leur section : ils étaient dessinés empilés au
+        // pied du monde, donc invisibles en jeu.
         let cutout_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Cutout Bind Group"),
             layout: &bind_group_layout,
@@ -1032,7 +1040,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: aux_origins_buffer.as_entire_binding(),
+                    resource: section_origins_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -1951,5 +1959,58 @@ mod hand_matrix_tests {
         let m = mat4_mul(&rz, &t);
         assert!((m[3][0] + 2.0).abs() < 1e-6, "x = {}", m[3][0]);
         assert!((m[3][1] - 1.0).abs() < 1e-6, "y = {}", m[3][1]);
+    }
+}
+
+#[cfg(test)]
+mod rendu_monde_regression_tests {
+    /// La couche `cutout` est une couche de **terrain** : elle doit lier
+    /// `section_origins_buffer` (origines des sections, indexées par
+    /// `instance_index` du chunk) et jamais `aux_origins_buffer` (main/items).
+    /// Ce bug envoyait toutes les plantes/vitraux/torches à l'origine du monde.
+    #[test]
+    fn cutout_lie_les_origines_de_section() {
+        let src = include_str!("mod.rs");
+        let start = src
+            .find("let cutout_bind_group =")
+            .expect("création du bind group cutout");
+        let rest = &src[start..];
+        let end = rest.find("});").expect("fin du bind group cutout");
+        let block = &rest[..end];
+        assert!(
+            block.contains("resource: section_origins_buffer.as_entire_binding()"),
+            "cutout : binding 4 doit être section_origins_buffer"
+        );
+        assert!(
+            !block.contains("aux_origins_buffer"),
+            "cutout : ne doit pas utiliser les origines auxiliaires"
+        );
+    }
+
+    /// Le shader monde reproduit la multiplication Vanilla en espace gamma :
+    /// AO, teinte biome, ombrage directionnel et lightmap sont décodés sRGB
+    /// (les trois premiers explicitement, la lightmap par son format sRGB)
+    /// pour ne pas laver les couleurs et le contraste.
+    #[test]
+    fn shader_decode_les_facteurs_d_affichage_vanilla() {
+        let src = include_str!("../shader.wgsl");
+        assert!(src.contains("fn srgb_to_linear_channel(c: f32) -> f32"));
+        assert!(
+            src.contains("srgb_to_linear_channel(0.25 + 0.25 * f32(model.uv_ao.z & 3u))"),
+            "AO décodé en linéaire"
+        );
+        assert!(
+            src.contains("let tint = srgb_to_linear(tint_display)"),
+            "teinte biome décodée en linéaire"
+        );
+        assert!(
+            src.contains("srgb_to_linear_channel(shade_dir)"),
+            "face shading décodé en linéaire"
+        );
+        let lod = include_str!("lod.wgsl");
+        assert!(
+            lod.contains("srgb_to_linear(input.color.rgb) * light"),
+            "couleur LOD décodée avant la lightmap"
+        );
     }
 }

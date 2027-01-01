@@ -360,14 +360,99 @@ fn state_light_emission_for(block: u16, state: u16, base: u8) -> u8 {
     }
 }
 
+/// Table dense par état de `BlockState.emissiveRendering` (0/1), construite
+/// une fois comme [`STATE_LIGHT_TABLES`].
+static STATE_EMISSIVE_TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// `BlockState.emissiveRendering(BlockGetter, BlockPos)` (1.20.1) : rend le
+/// `0xF000F0` Vanilla (`LevelRenderer.getLightColor`) indépendamment de la
+/// lumière stockée. Seuls `magma_block` (`Blocks.java:716`,
+/// `emissiveRendering(Blocks::always)`) et les capteurs sculk en phase
+/// `active` (`Blocks.java:1046`) l'activent. Les autres émetteurs (torche,
+/// glowstone, lave, fourneau…) ne sont **pas** `emissiveRendering` : leur
+/// éclairage garde la composante ciel réelle (nuit/grotte) et leur lumière de
+/// bloc est seulement clampée à leur émission (`LevelRenderer.getLightColor`).
+#[inline]
+pub fn state_emissive_rendering(state: u16) -> bool {
+    if let Some(table) = STATE_EMISSIVE_TABLE.get() {
+        if let Some(&v) = table.get(state as usize) {
+            return v != 0;
+        }
+    }
+    let count = crate::world::block::state_count();
+    if count > 0 {
+        let table = STATE_EMISSIVE_TABLE.get_or_init(|| {
+            (0..count)
+                .map(|s| u8::from(compute_state_emissive_rendering(s as u16)))
+                .collect()
+        });
+        if table.len() == count {
+            if let Some(&v) = table.get(state as usize) {
+                return v != 0;
+            }
+        }
+    }
+    compute_state_emissive_rendering(state)
+}
+
+fn compute_state_emissive_rendering(state: u16) -> bool {
+    if state == 0 {
+        return false;
+    }
+    let block = block_of_state(state);
+    match crate::minecraft_data::block_name(block) {
+        "magma_block" => true,
+        "sculk_sensor" | "calibrated_sculk_sensor" => {
+            property(state, "sculk_sensor_phase") == Some("active")
+        }
+        _ => false,
+    }
+}
+
+/// `LevelRenderer.getLightColor(level, state, pos)` pour une cellule :
+/// - `emissiveRendering` → `FULL_BRIGHT` (`0xF000F0`) ;
+/// - sinon lumière stockée, avec la composante bloc portée au moins à
+///   `state.getLightEmission()` (Vanilla `if (j < k) j = k`), sans toucher au
+///   skylight : une torche dans une grotte garde sky=0 (lumière chaude) et ne
+///   devient jamais « plein jour ».
+#[inline]
+pub fn light_color_for(state: u16, light: u8) -> u8 {
+    if state == 0 {
+        return light;
+    }
+    if state_emissive_rendering(state) {
+        return FULL_BRIGHT;
+    }
+    let emission = state_light_emission(state);
+    if emission > block_light_of(light) {
+        with_block_light(light, emission)
+    } else {
+        light
+    }
+}
+
 /// Deux états ont-ils des **propriétés de lumière** différentes ? (Vanilla
 /// `LightEngine.hasDifferentLightProperties` : `getLightBlock` ou
 /// `getLightEmission` changent.)
+///
+/// Chemin chaud de chaque `set_state` : une seule lecture de la table dense
+/// `(filtre, émission)` pour les deux états (au lieu de quatre appels
+/// `state_light_filter`/`state_light_emission`, chacun relisant le `OnceLock`).
 #[inline]
 pub fn light_props_differ(old_state: u16, new_state: u16) -> bool {
-    old_state != new_state
-        && (state_light_filter(old_state) != state_light_filter(new_state)
-            || state_light_emission(old_state) != state_light_emission(new_state))
+    if old_state == new_state {
+        return false;
+    }
+    if let Some(table) = state_light_tables() {
+        if let (Some(&old), Some(&new)) = (
+            table.get(old_state as usize),
+            table.get(new_state as usize),
+        ) {
+            return old != new;
+        }
+    }
+    state_light_filter(old_state) != state_light_filter(new_state)
+        || state_light_emission(old_state) != state_light_emission(new_state)
 }
 
 // ─────────────────────────── Moteur de propagation ──────────────────────────
@@ -3184,6 +3269,405 @@ mod tests {
         }
         assert_eq!(total, 6);
         assert!(world.light_pending_chunks().is_empty());
+    }
+
+    /// `light_props_differ` via la table combinée donne exactement le calcul
+    /// de référence (`state_light_filter`/`state_light_emission` séparés) sur
+    /// tous les états du registre et des paires ciblées.
+    #[test]
+    fn light_props_differ_equivaut_au_calcul_direct() {
+        data();
+        let count = crate::world::block::state_count().max(1) as u16;
+        let old_ref = |a: u16, b: u16| -> bool {
+            a != b
+                && (state_light_filter(a) != state_light_filter(b)
+                    || state_light_emission(a) != state_light_emission(b))
+        };
+        // Tous les états contre l'air et leur état par défaut, plus un
+        // balayage régulier de paires (couvre dalles, neige, bougies, feu…).
+        let air = 0u16;
+        for state in 0..count {
+            assert_eq!(
+                light_props_differ(air, state),
+                old_ref(air, state),
+                "paire (air, {state})"
+            );
+            assert_eq!(
+                light_props_differ(state, state),
+                false,
+                "état identique {state}"
+            );
+        }
+        let mut x = 0x1234_5678u32;
+        for _ in 0..20_000 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let a = (x >> 16) as u16 % count;
+            let b = (x & 0xFFFF) as u16 % count;
+            assert_eq!(light_props_differ(a, b), old_ref(a, b), "paire ({a}, {b})");
+        }
+        // Hors registre : repli identique.
+        assert_eq!(light_props_differ(u16::MAX, u16::MAX), false);
+        assert_eq!(
+            light_props_differ(u16::MAX, air),
+            old_ref(u16::MAX, air)
+        );
+    }
+
+    /// Maison fermée 5×5×4 en plein jour : aucun skylight ne doit fuiter à
+    /// l'intérieur (murs + toit + sol en pierre, filtre 15). Seul un trou dans
+    /// le toit laisse entrer le ciel.
+    #[test]
+    fn maison_5x5x4_fermee_skylight_nul_a_l_interieur() {
+        data();
+        let mut world = World::with_seed(21);
+        let arc = empty_chunk(&mut world, 0, 0);
+        {
+            let mut chunk = arc.lock().unwrap();
+            // Coque extérieure x,z ∈ [5,9] : sol y=64, murs y=65..68, toit y=69.
+            for x in 5..=9 {
+                for z in 5..=9 {
+                    chunk.set_block(x, 64, z, BLOCK_STONE);
+                    chunk.set_block(x, 69, z, BLOCK_STONE);
+                    if x == 5 || x == 9 || z == 5 || z == 9 {
+                        for y in 65..=68 {
+                            chunk.set_block(x, y, z, BLOCK_STONE);
+                        }
+                    }
+                }
+            }
+        }
+        world.flush_light();
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.sky_light(7, 70, 7), 15, "ciel au-dessus du toit");
+            assert_eq!(chunk.sky_light(15, 65, 15), 15, "air extérieur");
+            for y in 65..=68 {
+                for z in 6..=8 {
+                    for x in 6..=8 {
+                        assert_eq!(
+                            chunk.sky_light(x, y, z),
+                            0,
+                            "intérieur ({x},{y},{z}) doit être sombre"
+                        );
+                    }
+                }
+            }
+        }
+        // Trou d'un bloc dans le toit : la colonne ouverte redescend à 15 et
+        // la lumière diffuse latéralement avec une atténuation de 1/bloc
+        // (mise à jour incrémentale de colonne de ciel).
+        world.set_block_world(7, 69, 7, BLOCK_AIR);
+        let chunk = arc.lock().unwrap();
+        assert_eq!(chunk.sky_light(7, 68, 7), 15, "colonne sous le trou");
+        assert_eq!(chunk.sky_light(6, 68, 7), 14, "diffusion atténuée");
+        assert_eq!(chunk.sky_light(7, 68, 6), 14, "diffusion atténuée");
+    }
+
+    /// Torche dans une pièce fermée : éclairage bloc 14 qui décroît de 1 par
+    /// bloc, sans aucun skylight ; la casse retire toute la lumière dérivée.
+    #[test]
+    fn piece_fermee_torche_eclaire_14_sans_skylight() {
+        data();
+        let mut world = World::with_seed(22);
+        let arc = empty_chunk(&mut world, 0, 0);
+        {
+            let mut chunk = arc.lock().unwrap();
+            for x in 5..=9 {
+                for z in 5..=9 {
+                    chunk.set_block(x, 64, z, BLOCK_STONE);
+                    chunk.set_block(x, 69, z, BLOCK_STONE);
+                    if x == 5 || x == 9 || z == 5 || z == 9 {
+                        for y in 65..=68 {
+                            chunk.set_block(x, y, z, BLOCK_STONE);
+                        }
+                    }
+                }
+            }
+        }
+        world.flush_light();
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.sky_light(7, 65, 7), 0, "pièce sombre avant torche");
+            assert_eq!(chunk.block_light(7, 65, 7), 0);
+        }
+        world.set_block_world(7, 65, 7, BLOCK_TORCH);
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.block_light(7, 65, 7), 14, "torche = 14");
+            assert_eq!(chunk.block_light(8, 65, 7), 13, "un bloc = 13");
+            assert_eq!(chunk.block_light(7, 65, 8), 13, "un bloc = 13");
+            assert_eq!(chunk.block_light(8, 65, 8), 12, "deux pas = 12");
+            assert_eq!(chunk.sky_light(7, 65, 7), 0, "toujours aucun skylight");
+        }
+        world.set_block_world(7, 65, 7, BLOCK_AIR);
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.block_light(7, 65, 7), 0, "torche retirée");
+            assert_eq!(chunk.block_light(8, 65, 7), 0, "descendance retirée");
+            assert_eq!(chunk.block_light(8, 65, 8), 0);
+        }
+    }
+
+    /// Fourneau éteint → 0 ; allumé → 13 (Vanilla `litBlockEmission(13)`),
+    /// propagation à 12 au voisin, extinction incrémentale → 0.
+    #[test]
+    fn fourneau_eteint_zero_allume_13_propagation() {
+        data();
+        use crate::world::block::state_with;
+        let furnace = crate::minecraft_data::id_by_name("furnace").unwrap();
+        let off = state_with(furnace, &[("lit", "false")]).unwrap();
+        let on = state_with(furnace, &[("lit", "true")]).unwrap();
+        assert_eq!(state_light_emission(off), 0);
+        assert_eq!(state_light_emission(on), 13);
+
+        let mut world = World::with_seed(23);
+        let arc = empty_chunk(&mut world, 0, 0);
+        // Source en x=2 : le rayon de 13 tient dans le chunk (0..15).
+        world.set_state_world(2, 50, 8, off);
+        world.flush_light();
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.block_light(2, 50, 8), 0, "fourneau éteint");
+            assert_eq!(chunk.block_light(3, 50, 8), 0);
+        }
+        world.set_state_world(2, 50, 8, on);
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.block_light(2, 50, 8), 13, "fourneau allumé");
+            assert_eq!(chunk.block_light(3, 50, 8), 12, "propagation");
+            assert_eq!(chunk.block_light(14, 50, 8), 1, "fin du rayon 13");
+            assert_eq!(chunk.block_light(15, 50, 8), 0, "hors rayon");
+        }
+        world.set_state_world(2, 50, 8, off);
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.block_light(2, 50, 8), 0);
+            assert_eq!(chunk.block_light(3, 50, 8), 0);
+        }
+    }
+
+    /// Minerai de redstone éteint → 0, allumé → 9 ; lichen lumineux sans face
+    /// → 0, avec une face → 7. Aucun autre bloc n'est allumé par la pose.
+    #[test]
+    fn minerai_redstone_et_lichen_sans_face_n_emettent_pas() {
+        data();
+        use crate::world::block::state_with;
+        let id = |name: &str| crate::minecraft_data::id_by_name(name).expect(name);
+        let ore_off = state_with(id("redstone_ore"), &[("lit", "false")]).unwrap();
+        let ore_on = state_with(id("redstone_ore"), &[("lit", "true")]).unwrap();
+        assert_eq!(state_light_emission(ore_off), 0);
+        assert_eq!(state_light_emission(ore_on), 9);
+
+        let lichen = id("glow_lichen");
+        let no_faces = state_with(
+            lichen,
+            &[
+                ("down", "false"),
+                ("up", "false"),
+                ("north", "false"),
+                ("south", "false"),
+                ("east", "false"),
+                ("west", "false"),
+            ],
+        )
+        .unwrap();
+        let north = state_with(lichen, &[("north", "true")]).unwrap();
+        assert_eq!(state_light_emission(no_faces), 0);
+        assert_eq!(state_light_emission(north), 7);
+
+        let mut world = World::with_seed(24);
+        let arc = empty_chunk(&mut world, 0, 0);
+        // Support plein au nord du lichen (face `north=true`) pour que les
+        // neighbor updates ne le cassent pas ; hors du rayon de nos mesures.
+        world.set_state_world(12, 50, 7, BLOCK_STONE);
+        world.set_state_world(4, 50, 8, ore_off);
+        world.set_state_world(12, 50, 8, no_faces);
+        world.flush_light();
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.block_light(4, 50, 8), 0, "minerai éteint");
+            assert_eq!(chunk.block_light(5, 50, 8), 0);
+            assert_eq!(chunk.block_light(12, 50, 8), 0, "lichen sans face");
+            assert_eq!(chunk.block_light(13, 50, 8), 0);
+        }
+        world.set_state_world(4, 50, 8, ore_on);
+        world.set_state_world(12, 50, 8, north);
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.block_light(4, 50, 8), 9, "minerai allumé");
+            assert_eq!(chunk.block_light(5, 50, 8), 8);
+            assert_eq!(chunk.block_light(12, 50, 8), 7, "lichen face nord");
+            assert_eq!(chunk.block_light(13, 50, 8), 6);
+        }
+        world.set_state_world(4, 50, 8, ore_off);
+        world.set_state_world(12, 50, 8, no_faces);
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.block_light(4, 50, 8), 0);
+            assert_eq!(chunk.block_light(12, 50, 8), 0);
+            assert_eq!(chunk.block_light(13, 50, 8), 0);
+        }
+    }
+
+    /// `LevelRenderer.getLightColor` : seuls `magma_block` et les capteurs
+    /// sculk `active` sont `emissiveRendering` (0xF000F0). Une torche ou un
+    /// fourneau allumé gardent le skylight réel (nuit/grotte) et clampaient
+    /// seulement leur composante bloc à leur émission : sinon une torche dans
+    /// une grotte éclairait les blocs voisins comme en plein jour.
+    #[test]
+    fn light_color_respecte_emissive_rendering_et_le_skylight() {
+        data();
+        use crate::world::block::{default_state, state_with};
+        let id = |name: &str| crate::minecraft_data::id_by_name(name).expect(name);
+        let torch = default_state(id("torch"));
+        let lit_furnace = state_with(BLOCK_FURNACE, &[("lit", "true")]).unwrap();
+        let magma = default_state(id("magma_block"));
+        let sensor = id("sculk_sensor");
+        let active = state_with(sensor, &[("sculk_sensor_phase", "active")]).unwrap();
+        let inactive = state_with(sensor, &[("sculk_sensor_phase", "inactive")]).unwrap();
+
+        // Torche dans une grotte (sky = 0) : la composante ciel reste 0.
+        assert_eq!(
+            light_color_for(torch, pack_light(0, 14)),
+            pack_light(0, 14)
+        );
+        // Lumière stockée sous l'émission (bordure non éclairée) : clamp bloc.
+        assert_eq!(
+            light_color_for(torch, pack_light(7, 3)),
+            pack_light(7, 14)
+        );
+        assert_eq!(
+            light_color_for(lit_furnace, pack_light(0, 0)),
+            pack_light(0, 13)
+        );
+        // La nuit (sky = 4) n'est pas écrasée par le FULL_BRIGHT.
+        assert_eq!(
+            light_color_for(torch, pack_light(4, 12)),
+            pack_light(4, 14)
+        );
+        // Bloc non émetteur : lumière inchangée.
+        let stone = default_state(BLOCK_STONE);
+        assert_eq!(
+            light_color_for(stone, pack_light(9, 5)),
+            pack_light(9, 5)
+        );
+        // `emissiveRendering` : magma toujours, capteur sculk actif seulement.
+        assert_eq!(
+            light_color_for(magma, pack_light(0, 3)),
+            FULL_BRIGHT
+        );
+        assert_eq!(light_color_for(active, pack_light(0, 1)), FULL_BRIGHT);
+        assert_eq!(
+            light_color_for(inactive, pack_light(0, 1)),
+            pack_light(0, 1)
+        );
+    }
+
+    /// Toit continu sur **deux chunks** : le skylight 0 sous le toit ne fuite
+    /// pas par la bordure ; un trou dans le chunk gauche diffuse latéralement
+    /// au niveau 99 jusqu'au chunk voisin (atténuation 1/bloc), sans jamais
+    /// traverser le toit.
+    #[test]
+    fn skylight_sous_toit_sur_deux_chunks_et_diffusion_de_bordure() {
+        data();
+        let mut world = World::with_seed(25);
+        let left = empty_chunk(&mut world, 0, 0);
+        let right = empty_chunk(&mut world, 1, 0);
+        for arc in [&left, &right] {
+            let mut chunk = arc.lock().unwrap();
+            for x in 0..CHUNK_SIZE_X {
+                for z in 0..CHUNK_SIZE_Z {
+                    chunk.set_block(x, 100, z, BLOCK_STONE);
+                }
+            }
+        }
+        world.flush_light();
+        {
+            let l = left.lock().unwrap();
+            let r = right.lock().unwrap();
+            assert_eq!(l.sky_light(8, 101, 8), 15, "ciel au-dessus du toit");
+            assert_eq!(l.sky_light(15, 99, 8), 0, "bord est du chunk gauche");
+            assert_eq!(r.sky_light(0, 99, 8), 0, "bord ouest du chunk droit");
+            assert_eq!(r.sky_light(8, 99, 8), 0, "intérieur du chunk droit");
+        }
+        // Trou au-dessus du chunk gauche : diffusion horizontale sous le toit
+        // jusqu'au chunk droit (15 − distance).
+        world.set_block_world(8, 100, 8, BLOCK_AIR);
+        let l = left.lock().unwrap();
+        let r = right.lock().unwrap();
+        assert_eq!(l.sky_light(8, 99, 8), 15, "colonne sous le trou");
+        assert_eq!(l.sky_light(15, 99, 8), 8, "bord gauche (15−7)");
+        assert_eq!(r.sky_light(0, 99, 8), 7, "bord droit voisin (15−8)");
+        assert_eq!(r.sky_light(15, 99, 8), 0, "hors du rayon de 15");
+        assert_eq!(r.sky_light(0, 100, 8), 0, "le toit reste sombre");
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 1 000 000 de paires d'états
+    /// pour `light_props_differ`, ancien chemin (4 lectures table/OnceLock) vs
+    /// table combinée en une lecture. Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_light_props_differ -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_light_props_differ() {
+        data();
+        let count = crate::world::block::state_count().max(1) as u16;
+        let mut pairs = Vec::with_capacity(200_000);
+        let mut x = 0x9E37_79B9u32;
+        for _ in 0..200_000 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let a = (x >> 16) as u16 % count;
+            let b = (x & 0xFFFF) as u16 % count;
+            pairs.push((a, b));
+        }
+        let old = |pairs: &[(u16, u16)]| -> usize {
+            let mut acc = 0usize;
+            for &(a, b) in pairs {
+                if a != b
+                    && (state_light_filter(a) != state_light_filter(b)
+                        || state_light_emission(a) != state_light_emission(b))
+                {
+                    acc += 1;
+                }
+            }
+            acc
+        };
+        let new = |pairs: &[(u16, u16)]| -> usize {
+            let table = state_light_tables().unwrap();
+            let mut acc = 0usize;
+            for &(a, b) in pairs {
+                if a != b {
+                    if let (Some(&ea), Some(&eb)) =
+                        (table.get(a as usize), table.get(b as usize))
+                    {
+                        if ea != eb {
+                            acc += 1;
+                        }
+                    } else if state_light_filter(a) != state_light_filter(b)
+                        || state_light_emission(a) != state_light_emission(b)
+                    {
+                        acc += 1;
+                    }
+                }
+            }
+            acc
+        };
+        // Échauffement + contrôle d'équivalence (les compteurs coïncident).
+        assert_eq!(old(&pairs), new(&pairs));
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let a = old(&pairs);
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = new(&pairs);
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box((a, b));
+        }
+        eprintln!(
+            "[MEASURE] light_props_differ 200 000 paires : ancien {best_old:.3} ms → table combinée {best_new:.3} ms (×{:.2})",
+            best_old / best_new.max(1e-9)
+        );
     }
 
     /// **Mesure reproductible** (`#[ignore]` : dépend de la machine) du coût
