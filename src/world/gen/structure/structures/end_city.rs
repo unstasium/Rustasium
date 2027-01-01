@@ -30,9 +30,9 @@
 //!   - les entités/objets des marqueurs sont exposés par
 //!     `Piece::spawned_entities`/`spawned_items` (canal du worldgen moteur) :
 //!     le shulker est créé à `(x + 0.5, y, z + 0.5)` par `app::mobs` et le
-//!     cadre d'objet par défaut face au sud, sans conserver la rotation
-//!     `placeSettings.getRotation().rotate(Direction.SOUTH)` (même limite que
-//!     l'ancien canal `spawned_items`, à étendre si nécessaire) ;
+//!     cadre d'objet porte la direction `placeSettings.getRotation()
+//!     .rotate(Direction.SOUTH)` (troisième composante du tuple
+//!     `spawned_items`) ;
 //!   - `Level.isInSpawnableBounds` est appliqué aux positions des marqueurs
 //!     (`|x|,|z| < 30 000 000`, `-20 000 000 ≤ y < 20 000 000`).
 
@@ -94,7 +94,7 @@ pub struct EndCityPiece {
     /// `STRUCTURE_AND_AIR` (air ignoré).
     overwrite: bool,
     entities: Vec<((i32, i32, i32), &'static str)>,
-    items: Vec<((i32, i32, i32), &'static str)>,
+    items: Vec<((i32, i32, i32), &'static str, &'static str)>,
 }
 
 impl Clone for EndCityPiece {
@@ -190,7 +190,18 @@ impl EndCityPiece {
             if metadata.starts_with("Sentry") {
                 self.entities.push(((x, y, z), "shulker"));
             } else if metadata.starts_with("Elytra") {
-                self.items.push(((x, y, z), "elytra"));
+                // `placeSettings.getRotation().rotate(Direction.SOUTH)` :
+                // le cadre d'objet est orienté comme la pièce tournée.
+                let facing = match self
+                    .rotation
+                    .rotate_dir(crate::world::gen::block_predicate::Dir::South)
+                {
+                    crate::world::gen::block_predicate::Dir::North => "north",
+                    crate::world::gen::block_predicate::Dir::East => "east",
+                    crate::world::gen::block_predicate::Dir::West => "west",
+                    _ => "south",
+                };
+                self.items.push(((x, y, z), "elytra", facing));
             }
         }
     }
@@ -223,7 +234,7 @@ impl EndCityPiece {
         &self.entities
     }
 
-    pub fn spawned_items(&self) -> &[((i32, i32, i32), &'static str)] {
+    pub fn spawned_items(&self) -> &[((i32, i32, i32), &'static str, &'static str)] {
         &self.items
     }
 
@@ -915,6 +926,11 @@ mod tests {
             .expect("ship");
         assert_eq!(ship.spawned_items().len(), 1, "un marqueur Elytra");
         assert_eq!(ship.spawned_items()[0].1, "elytra");
+        assert_eq!(
+            ship.spawned_items()[0].2,
+            "south",
+            "rotation None : cadre face au sud"
+        );
         assert!(
             ship.spawned_entities().len() >= 1,
             "marqueurs Sentry du vaisseau"
@@ -929,6 +945,11 @@ mod tests {
             rotated.spawned_items()[0].0,
             ship.spawned_items()[0].0,
             "marqueur tourné"
+        );
+        assert_eq!(
+            rotated.spawned_items()[0].2,
+            "west",
+            "rotation 90° : Direction.SOUTH tourne vers l'ouest"
         );
     }
 }

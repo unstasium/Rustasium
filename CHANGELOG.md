@@ -1,4 +1,14 @@
 ## [Unreleased]
+### Gameplay/structures : orientation du cadre à élytre des cités de l'End
+- **`world/gen/structure/structures/end_city.rs`** : `handleDataMarker("Elytra")`
+  conserve désormais `placeSettings.getRotation().rotate(Direction.SOUTH)`
+  (nouvelle composante `facing` de `spawned_items`, propagée par le canal
+  `structure_item_spawns` / `pending_structure_item_spawns`).
+- **`app/mobs.rs`** : le cadre d'objet créé dans le vaisseau reçoit la
+  direction tournée (`north`/`east`/`south`/`west`) au lieu de « sud » fixe.
+- **Tests** : `marqueurs_sentry_et_elytra_collectes` vérifie le sud en
+  rotation nulle et l'ouest à 90° ; `structures_spawn_entites_et_elytre_depuis_les_chunks`
+  vérifie la direction du cadre instancié.
 ### Moteur/mesher : mélange des biomes entre chunks Java importés
 - **`world/chunk.rs`** : sections de biomes Anvil décodées une seule fois à
   l'import (`Chunk::set_java_data` → `java_biomes::parse_biomes`) et

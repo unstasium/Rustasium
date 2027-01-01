@@ -416,7 +416,7 @@ pub struct Chunk {
     /// l'insertion pour être instanciés par l'app.
     pub structure_entity_spawns: Vec<((i32, i32, i32), &'static str)>,
     /// Objets de structures (élytre des cités de l'End) à instancier.
-    pub structure_item_spawns: Vec<((i32, i32, i32), &'static str)>,
+    pub structure_item_spawns: Vec<((i32, i32, i32), &'static str, &'static str)>,
     /// Entités de templates de structures (villageois, animaux, piglins…) et
     /// wagonnets de butin, en coordonnées monde moteur (`y` local 0..384),
     /// produites avec ce chunk ; vidées par `World::collect_structure_spawns`

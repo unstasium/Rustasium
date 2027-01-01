@@ -6554,7 +6554,7 @@ impl App {
         }
         let elytra_id = crate::minecraft_data::item_id_by_name("elytra")
             .and_then(|id| u16::try_from(id).ok());
-        for ((x, y, z), item) in items {
+        for ((x, y, z), item, facing) in items {
             if item != "elytra" {
                 continue;
             }
@@ -6576,9 +6576,17 @@ impl App {
                 continue;
             }
             let uuid = Some(crate::entity::new_java_uuid(&mut rng));
+            // `EndCityPieces.handleDataMarker` : `ItemFrame` orienté par la
+            // rotation de la pièce (`Direction.SOUTH` tourné).
+            let face = match facing {
+                "north" => crate::world::chunk::Face::North,
+                "east" => crate::world::chunk::Face::East,
+                "west" => crate::world::chunk::Face::West,
+                _ => crate::world::chunk::Face::South,
+            };
             let mut frame = crate::entity::decoration::ItemFrame::new(
                 [x, y, z],
-                crate::world::chunk::Face::South,
+                face,
                 false,
                 uuid,
             );
@@ -17956,7 +17964,7 @@ mod tests {
         }
         chunk
             .structure_item_spawns
-            .push(((base.0 + 20, base.1, base.2), "elytra"));
+            .push(((base.0 + 20, base.1, base.2), "elytra", "west"));
         {
             let mut world = app.world.lock().unwrap();
             world.drain_pending_structure_entity_spawns();
@@ -17985,6 +17993,7 @@ mod tests {
                 dec,
                 crate::entity::decoration::Decoration::Frame(frame)
                     if frame.tile == [base.0 + 20, base.1, base.2]
+                        && frame.direction == crate::world::chunk::Face::West
                         && frame.item.item
                         && frame.item.id == elytra
             )),
@@ -18000,7 +18009,7 @@ mod tests {
         }
         again
             .structure_item_spawns
-            .push(((base.0 + 20, base.1, base.2), "elytra"));
+            .push(((base.0 + 20, base.1, base.2), "elytra", "west"));
         {
             let mut world = app.world.lock().unwrap();
             world.chunks.insert(key, Arc::new(Mutex::new(again)));

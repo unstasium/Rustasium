@@ -2634,7 +2634,7 @@ fn end_city_generates_tower_and_shulkers() {
         .pieces
         .iter()
         .flat_map(|p| p.spawned_items())
-        .filter(|(_, item)| *item == "elytra")
+        .filter(|(_, item, _)| *item == "elytra")
         .count();
     assert!(shulkers >= 4, "shulkers ({shulkers})");
     let has_ship = start.pieces.iter().any(|p| match p {
@@ -2682,7 +2682,7 @@ fn end_city_generates_tower_and_shulkers() {
         "shulkers capturés dans les chunks ({generated_entities:?})"
     );
     assert_eq!(
-        generated_items.iter().filter(|(_, item)| *item == "elytra").count(),
+        generated_items.iter().filter(|(_, item, _)| *item == "elytra").count(),
         usize::from(has_ship),
         "élytre capturée dans le chunk du vaisseau"
     );

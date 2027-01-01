@@ -764,7 +764,7 @@ impl OverworldGenerator {
                                 }
                             }
                         }
-                        for &((x, y, z), item) in piece.spawned_items() {
+                        for &((x, y, z), item, facing) in piece.spawned_items() {
                             let ly = y - min_y;
                             if x >= min_x
                                 && x < min_x + 16
@@ -772,7 +772,7 @@ impl OverworldGenerator {
                                 && z < min_z + 16
                                 && (0..self.settings.height).contains(&ly)
                             {
-                                let entry = ((x, ly, z), item);
+                                let entry = ((x, ly, z), item, facing);
                                 if !world.chunk.structure_item_spawns.contains(&entry) {
                                     world.chunk.structure_item_spawns.push(entry);
                                 }

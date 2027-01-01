@@ -1234,7 +1234,7 @@ pub struct World {
     /// gardiens…), en attente d'instanciation par l'app.
     pending_structure_entity_spawns: Vec<((i32, i32, i32), &'static str)>,
     /// Objets de structures (élytre des cités de l'End), en attente.
-    pending_structure_item_spawns: Vec<((i32, i32, i32), &'static str)>,
+    pending_structure_item_spawns: Vec<((i32, i32, i32), &'static str, &'static str)>,
     /// Entités de templates de structures / wagonnets de butin, en attente
     /// d'instanciation par l'app (NBT complet, position exacte, rotation).
     pending_structure_template_spawns:
@@ -2204,10 +2204,11 @@ impl World {
         std::mem::take(&mut self.pending_structure_entity_spawns)
     }
 
-    /// Retire et renvoie les objets de structures en attente (élytre).
+    /// Retire et renvoie les objets de structures en attente (élytre et
+    /// orientation du cadre d'objet : `((x, y, z), item, facing)`).
     pub fn drain_pending_structure_item_spawns(
         &mut self,
-    ) -> Vec<((i32, i32, i32), &'static str)> {
+    ) -> Vec<((i32, i32, i32), &'static str, &'static str)> {
         std::mem::take(&mut self.pending_structure_item_spawns)
     }
 

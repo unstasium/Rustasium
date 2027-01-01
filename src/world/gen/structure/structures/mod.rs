@@ -222,7 +222,7 @@ pub struct StandalonePiece {
     /// Spawns d'entités `(position, type)` (non persistés dans le chunk).
     pub entities: Vec<((i32, i32, i32), &'static str)>,
     /// Objets posés (élytre des cités de l'End), non persistés.
-    pub items: Vec<((i32, i32, i32), &'static str)>,
+    pub items: Vec<((i32, i32, i32), &'static str, &'static str)>,
 }
 
 impl StandalonePiece {
@@ -231,7 +231,7 @@ impl StandalonePiece {
         blocks: Vec<BlockUpdate>,
         chests: Vec<((i32, i32, i32), &'static str)>,
         entities: Vec<((i32, i32, i32), &'static str)>,
-        items: Vec<((i32, i32, i32), &'static str)>,
+        items: Vec<((i32, i32, i32), &'static str, &'static str)>,
     ) -> Self {
         Self {
             base: PieceBase::new(0, bounding_box),
@@ -383,7 +383,7 @@ impl Piece {
     }
 
     /// Objets repères de la pièce (élytre des cités de l'End).
-    pub fn spawned_items(&self) -> &[((i32, i32, i32), &'static str)] {
+    pub fn spawned_items(&self) -> &[((i32, i32, i32), &'static str, &'static str)] {
         match self {
             Piece::OceanMonument(p) => &p.items,
             Piece::EndCity(p) => p.spawned_items(),
