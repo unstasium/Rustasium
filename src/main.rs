@@ -447,6 +447,10 @@ struct App {
     mouse_grabbed: bool,
     /// Inventaire du joueur (remplace l'ancien selected_block)
     inventory: Inventory,
+    /// Barres d'action sauvegardées du créatif (`HotbarManager`, `hotbar.nbt`).
+    /// Encadré pour ne pas grossir `App` sur la pile des tests (9×9 piles +
+    /// `ItemMeta`).
+    creative_hotbars: Box<crate::container::creative_hotbars::HotbarManager>,
     last_rebuild_time: Instant,
     targeted_block: Option<(i32, i32, i32)>,
     targeted_face: Option<world::chunk::Face>,
@@ -899,6 +903,7 @@ async fn main() {
     // bonne valeur au démarrage.
     if std::env::var("MC_OPEN_WORLD").is_ok() || std::env::var("MC_OPEN_SAVE").is_ok() {
         app.opts.ensure_loaded();
+        app.ensure_creative_hotbars_loaded();
         app.apply_options();
     }
     event_loop

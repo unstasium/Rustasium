@@ -72,6 +72,9 @@ impl App {
             prev_input_state: InputState::new(),
             mouse_grabbed: false,
             inventory: Inventory::new(),
+            creative_hotbars: Box::new(
+                crate::container::creative_hotbars::HotbarManager::new(),
+            ),
             last_rebuild_time: Instant::now(),
             targeted_block: None,
             targeted_face: None,

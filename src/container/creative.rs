@@ -61,8 +61,14 @@
 //     `spawn_egg.png` teinté index 0, taches `spawn_egg_overlay.png` index 1,
 //     comme `ItemColors` / `ItemModelGenerator`), la table du module restant
 //     la référence de parité vérifiée par les tests ;
-//   · **Saved Hotbars** : grille vide (les barres sauvegardées ne sont pas
-//     persistées par ce moteur).
+//   · **Saved Hotbars** (`CreativeModeInventoryScreen.selectTab`, branche
+//     `CreativeModeTab.Type.HOTBAR`, l.460-481) : 9 groupes de 9 piles lus
+//     dans `HotbarManager` (`hotbar.nbt`, cf. `container::creative_hotbars`) ;
+//     un groupe vide affiche un papier verrouillé (`CustomCreativeLock`,
+//     `inventory.hotbarInfo`) sur la diagonale `(col == groupe)`. Les piles
+//     sauvegardées sont cliquables avec leur quantité et leur `ItemMeta`
+//     (enchantements, nom…), le papier verrouillé ne l'est pas
+//     (`CustomCreativeSlot.mayPickup`).
 //
 // Les données des onglets (taille de pile, bloc posable, icône) viennent du
 // registre d'items complet (`minecraft_data::items`).
@@ -102,8 +108,9 @@ pub enum CreativeTab {
     SpawnEggs,
     /// Onglet **Survival Inventory** (pas de grille d'items).
     Inventory,
-    /// Onglet **Saved Hotbars** Vanilla : grille vide (les barres sauvegardées
-    /// ne sont pas persistées par ce moteur).
+    /// Onglet **Saved Hotbars** Vanilla : 9 groupes de 9 piles sauvegardées
+    /// (`HotbarManager`, `hotbar.nbt`), papier verrouillé sur la diagonale
+    /// d'un groupe vide.
     Hotbar,
     /// Onglet **Operator Utilities** Vanilla (l.1554-1579), réservé aux
     /// opérateurs — tout le monde est opérateur en créatif solo.
@@ -866,6 +873,20 @@ pub struct CreativeState {
     /// Variante de la pile à la même position que `items` (`None` pour les
     /// items simples) : peintures presets, niveaux de `light`.
     variants: Vec<Option<CreativeVariant>>,
+    /// Barres sauvegardées (9 groupes × 9 piles) pour l'onglet Saved Hotbars,
+    /// synchronisées depuis `HotbarManager` à l'ouverture de l'onglet.
+    /// Encadré : `CreativeState` vit dans `Container` lui-même inline dans
+    /// `App`, que les tests construisent sur la pile (2 Mio).
+    saved_hotbars: Box<[crate::container::creative_hotbars::SavedHotbar; 9]>,
+}
+
+/// Cellule de la grille de l'onglet Saved Hotbars.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreativeHotbarCell {
+    pub stack: ItemStack,
+    pub meta: Option<crate::minecraft_data::ItemMeta>,
+    /// Papier verrouillé (`CustomCreativeLock`) : non prélevable.
+    pub locked: bool,
 }
 
 impl Default for CreativeState {
@@ -879,6 +900,9 @@ impl Default for CreativeState {
             cache_valid: false,
             items: Vec::new(),
             variants: Vec::new(),
+            saved_hotbars: Box::new(std::array::from_fn(|_| {
+                crate::container::creative_hotbars::SavedHotbar::default()
+            })),
         }
     }
 }
@@ -898,6 +922,69 @@ impl CreativeState {
             self.search.clear();
             self.search_focused = tab.is_search();
         }
+    }
+
+    /// Remplace l'instantané des barres sauvegardées affichées par l'onglet
+    /// Saved Hotbars (`CreativeModeInventoryScreen.selectTab`).
+    pub fn set_saved_hotbars(
+        &mut self,
+        hotbars: [crate::container::creative_hotbars::SavedHotbar; 9],
+    ) {
+        self.saved_hotbars = Box::new(hotbars);
+        self.cache_valid = false;
+    }
+
+    /// L'onglet Saved Hotbars est-il l'onglet courant (sans filtre de
+    /// recherche) ? Les onglets Hotbar/Inventory n'utilisent pas `items`.
+    fn hotbar_active(&self) -> bool {
+        self.tab == CreativeTab::Hotbar && self.search.trim().is_empty()
+    }
+
+    /// Cellule `flat` (`0..81`) de l'onglet Saved Hotbars :
+    ///   · groupe non vide → pile sauvegardée (ou `None` si slot vide) ;
+    ///   · groupe vide → papier verrouillé en diagonale `(ligne i, colonne i)`
+    ///     avec le nom `inventory.hotbarInfo` (`selectTab` l.466-477).
+    fn hotbar_cell(&self, flat: usize) -> Option<CreativeHotbarCell> {
+        if flat >= 81 {
+            return None;
+        }
+        let group = flat / 9;
+        let slot = flat % 9;
+        let bar = self.saved_hotbars.get(group)?;
+        if bar.is_empty() {
+            if slot != group {
+                return None;
+            }
+            let paper = crate::minecraft_data::item_id_by_name("paper")? as u16;
+            let mut meta = crate::minecraft_data::ItemMeta::new();
+            meta.custom_name =
+                Some(crate::container::creative_hotbars::hotbar_info_message(group));
+            return Some(CreativeHotbarCell {
+                stack: crate::container::creative::creative_stack(paper, 1),
+                meta: Some(meta),
+                locked: true,
+            });
+        }
+        let stack = bar.stacks[slot];
+        if stack.is_empty() {
+            return None;
+        }
+        Some(CreativeHotbarCell {
+            stack,
+            meta: bar.metas[slot].clone(),
+            locked: false,
+        })
+    }
+
+    /// Cellule `index` (`0..45`) de la grille visible sur l'onglet Saved
+    /// Hotbars.
+    fn hotbar_visible_cell(&self, index: usize) -> Option<CreativeHotbarCell> {
+        if index >= GRID_COLS * GRID_ROWS || !self.hotbar_active() {
+            return None;
+        }
+        let row = self.scroll_row + index / GRID_COLS;
+        let col = index % GRID_COLS;
+        self.hotbar_cell(row * GRID_COLS + col)
     }
 
     /// Remplace la recherche (`setValue` : remet la grille en tête). Une
@@ -1007,8 +1094,13 @@ impl CreativeState {
         }
     }
 
-    /// Nombre de lignes de la grille (`calculateRowCount`).
+    /// Nombre de lignes de la grille (`calculateRowCount`). L'onglet Saved
+    /// Hotbars a toujours 81 cellules (`9 × 9`), donc 9 lignes même si des
+    /// barres sont vides (`ItemPickerMenu.items` contient les `ItemStack.EMPTY`).
     pub fn row_count(&mut self) -> usize {
+        if self.hotbar_active() {
+            return crate::container::creative_hotbars::HOTBAR_GROUPS;
+        }
         let len = self.items().len();
         len.div_ceil(GRID_COLS)
     }
@@ -1046,6 +1138,9 @@ impl CreativeState {
         if index >= GRID_COLS * GRID_ROWS {
             return None;
         }
+        if self.hotbar_active() {
+            return self.hotbar_visible_cell(index).map(|c| c.stack.id);
+        }
         let row = self.scroll_row + index / GRID_COLS;
         let col = index % GRID_COLS;
         let flat = row * GRID_COLS + col;
@@ -1058,12 +1153,18 @@ impl CreativeState {
     /// liste. La métadonnée NBT correspondante est portée par
     /// [`CreativeVariant::item_meta`].
     pub fn item_variant(&mut self, index: usize) -> Option<CreativeVariant> {
+        if self.hotbar_active() {
+            return None;
+        }
         self.items();
         self.variants.get(index).copied().flatten()
     }
 
     /// Variante de la pile de la case `index` (0..45) de la grille visible.
     pub fn slot_variant(&mut self, index: usize) -> Option<CreativeVariant> {
+        if self.hotbar_active() {
+            return None;
+        }
         if index >= GRID_COLS * GRID_ROWS || self.items().is_empty() {
             return None;
         }
@@ -1073,15 +1174,71 @@ impl CreativeState {
         self.item_variant(flat)
     }
 
-    /// Pile complète de la case `index` (clic gauche), sans consommation.
+    /// Pile affichée par la case `index` (`0..45`) avec ses métadonnées :
+    /// item simple (un exemplaire), variante (peinture/light) ou pile
+    /// sauvegardée de l'onglet Saved Hotbars.
+    pub fn slot_display(&mut self, index: usize) -> Option<(ItemStack, Option<crate::minecraft_data::ItemMeta>)> {
+        if self.hotbar_active() {
+            let cell = self.hotbar_visible_cell(index)?;
+            return Some((cell.stack, cell.meta));
+        }
+        let id = self.slot_item(index)?;
+        let meta = self
+            .slot_variant(index)
+            .and_then(CreativeVariant::item_meta);
+        Some((creative_stack(id, 1), meta))
+    }
+
+    /// Métadonnées de la pile de la case `index` (variante ou pile
+    /// sauvegardée, papier verrouillé compris).
+    pub fn slot_meta(&mut self, index: usize) -> Option<crate::minecraft_data::ItemMeta> {
+        if self.hotbar_active() {
+            return self.hotbar_visible_cell(index).and_then(|c| c.meta);
+        }
+        self.slot_variant(index)
+            .and_then(CreativeVariant::item_meta)
+    }
+
+    /// La case `index` est-elle un papier verrouillé (`CustomCreativeLock`,
+    /// `mayPickup` faux) ? Toujours faux hors onglet Saved Hotbars.
+    pub fn slot_locked(&mut self, index: usize) -> bool {
+        self.hotbar_active()
+            && self
+                .hotbar_visible_cell(index)
+                .is_some_and(|c| c.locked)
+    }
+
+    /// Pile complète de la case `index` (clic gauche/shift), sans
+    /// consommation. Onglet Saved Hotbars : copie de la pile sauvegardée à sa
+    /// taille maximale (`copyWithCount(getMaxStackSize())`, `slotClicked`),
+    /// refusée pour un papier verrouillé.
     pub fn slot_stack(&mut self, index: usize) -> Option<ItemStack> {
+        if self.hotbar_active() {
+            let cell = self.hotbar_visible_cell(index)?;
+            if cell.locked {
+                return None;
+            }
+            return Some(ItemStack {
+                count: cell.stack.max_stack(),
+                ..cell.stack
+            });
+        }
         self.slot_item(index)
             .map(|id| full_stack(id, 1))
             .filter(|s| !s.is_empty())
     }
 
-    /// Pile d'**un** exemplaire (clic droit).
+    /// Pile d'**un** exemplaire (clic droit), ou pile sauvegardée telle
+    /// quelle sur l'onglet Saved Hotbars (`slotClicked` : `copyWithCount(
+    /// itemstack7.getCount())`), refusée pour un papier verrouillé.
     pub fn slot_single_stack(&mut self, index: usize) -> Option<ItemStack> {
+        if self.hotbar_active() {
+            let cell = self.hotbar_visible_cell(index)?;
+            if cell.locked {
+                return None;
+            }
+            return Some(cell.stack);
+        }
         self.slot_item(index)
             .map(|id| creative_stack(id, 1))
             .filter(|s| !s.is_empty())

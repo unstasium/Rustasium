@@ -2528,9 +2528,17 @@ impl App {
 
         match hit {
             Some(CreativeHit::Tab(tab)) => {
+                // `selectTab` : l'onglet Saved Hotbars reconstruit sa grille
+                // depuis `HotbarManager` (9 groupes × 9 piles + papiers
+                // verrouillés sur la diagonale des groupes vides).
+                let hotbar_snapshot = (tab == crate::container::CreativeTab::Hotbar)
+                    .then(|| self.creative_hotbars.snapshot());
                 if let Some(c) = self.container.as_mut() {
                     if let Some(state) = c.creative.as_mut() {
                         state.set_tab(tab);
+                        if let Some(snapshot) = hotbar_snapshot {
+                            state.set_saved_hotbars(snapshot);
+                        }
                     }
                 }
             }
@@ -2593,21 +2601,40 @@ impl App {
                 // 1 exemplaire (ou ±1 avec le même item porté), shift = pile
                 // maximale **sur le curseur** ; un curseur d'un autre item est
                 // vidé (gauche) ou décrémenté (droit).
-                let (single, full, item_meta) = {
+                let (single, full, item_meta, locked) = {
                     let Some(state) = self.container.as_mut().and_then(|c| c.creative.as_mut())
                     else {
                         return;
                     };
-                    let variant = state.slot_variant(i);
                     let single = state.slot_single_stack(i);
                     let full = state.slot_stack(i);
-                    (
-                        single,
-                        full,
-                        variant.and_then(crate::container::creative::CreativeVariant::item_meta),
-                    )
+                    let item_meta = state.slot_meta(i);
+                    let locked = state.slot_locked(i);
+                    (single, full, item_meta, locked)
                 };
-                let Some(single) = single else { return };
+                if locked {
+                    // `CustomCreativeSlot.mayPickup` : papier verrouillé.
+                    return;
+                }
+                let Some(single) = single else {
+                    // Case vide : clic gauche vide le curseur, clic droit en
+                    // retire un exemplaire (`slotClicked` branche `CONTAINER`).
+                    if let Some(c) = self.container.as_mut() {
+                        if !c.cursor.is_empty() {
+                            if right {
+                                c.cursor.count = c.cursor.count.saturating_sub(1);
+                                if c.cursor.count == 0 {
+                                    c.cursor = ItemStack::EMPTY;
+                                    c.cursor_meta = None;
+                                }
+                            } else {
+                                c.cursor = ItemStack::EMPTY;
+                                c.cursor_meta = None;
+                            }
+                        }
+                    }
+                    return;
+                };
                 let Some(c) = self.container.as_mut() else {
                     return;
                 };
@@ -2662,6 +2689,57 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    // ─────────────────────── Barres créatives sauvegardées ───────────────────
+
+    /// Touche `key.hotbar.<i>` en jeu (`Minecraft.handleKeybinds` l.1834-1848) :
+    ///   · créatif, hors écran (`screen == null`), avec la touche
+    ///     `key.loadToolbarActivator` ou `key.saveToolbarActivator` maintenue →
+    ///     `CreativeModeInventoryScreen.handleHotbarLoadOrSave` ;
+    ///   · sinon (ou spectateur) → sélection du slot `i`
+    ///     (`player.getInventory().selected = i`).
+    ///
+    /// En spectateur, `Minecraft.handleKeybinds` route vers le menu
+    /// spectateur (`SpectatorGui.onHotbarSelected`) avant la sélection ; ce
+    /// cas est laissé à l'appelant historique de `Action::HotbarSlot`.
+    pub fn on_hotbar_slot_action(&mut self, i: usize) {
+        let creative_in_game = self.game_mode == crate::gamerules::GameMode::Creative
+            && self.game_state == GameState::Playing
+            && self.container.is_none()
+            && !self.dead
+            && self.worlds.loading.is_none();
+        if creative_in_game {
+            let save = crate::input::bind_held("key.saveToolbarActivator", &self.input_state);
+            let load = crate::input::bind_held("key.loadToolbarActivator", &self.input_state);
+            if save || load {
+                self.handle_hotbar_load_or_save(i, load, save);
+                return;
+            }
+        }
+        self.inventory.select_slot(i);
+    }
+
+    /// `CreativeModeInventoryScreen.handleHotbarLoadOrSave` (l.738-762) :
+    ///   · `load` : recopie le groupe `i` dans les 9 slots de la barre
+    ///     d'action (métadonnées comprises) ;
+    ///   · `save` : recopie les 9 slots de la barre dans le groupe `i`, écrit
+    ///     `hotbar.nbt` et affiche `inventory.hotbarSaved` en action bar.
+    pub fn handle_hotbar_load_or_save(&mut self, i: usize, load: bool, save: bool) {
+        if i >= crate::container::creative_hotbars::HOTBAR_GROUPS {
+            return;
+        }
+        if load {
+            self.creative_hotbars.ensure_loaded();
+            self.creative_hotbars.apply_to_inventory(i, &mut self.inventory);
+        } else if save {
+            self.creative_hotbars.ensure_loaded();
+            self.creative_hotbars.store_inventory(i, &self.inventory);
+            self.creative_hotbars.save();
+            let message = crate::container::creative_hotbars::hotbar_saved_message(i);
+            self.title_display
+                .set_actionbar(vec![crate::command::TextSegment::plain(message)]);
         }
     }
 
@@ -6311,9 +6389,7 @@ impl App {
                         .as_mut()
                         .and_then(|c| c.creative.as_mut())
                         .and_then(|state| {
-                            let meta = state
-                                .slot_variant(index)
-                                .and_then(crate::container::creative::CreativeVariant::item_meta);
+                            let meta = state.slot_meta(index);
                             state.slot_stack(index).map(|stack| (stack, meta))
                         });
                     if let (Some((stack, meta)), Some(c)) = (picked, self.container.as_mut()) {
@@ -13471,5 +13547,94 @@ mod tests {
             .craft_overflow
             .is_empty());
         app.close_container();
+    }
+
+    /// Barres sauvegardées du créatif : onglet Saved Hotbars (papier
+    /// verrouillé en diagonale d'un groupe vide, non prélevable), puis
+    /// sauvegarde/chargement `C+1` / `X+1` en jeu (`handleHotbarLoadOrSave`).
+    #[test]
+    fn saved_hotbars_onglet_puis_sauvegarde_et_chargement() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        crate::data::binds::reset_keys();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::container::creative_hotbars::HOTBAR_FILE);
+        app.creative_hotbars.load_from(&path);
+        app.game_mode = crate::gamerules::GameMode::Creative;
+        app.game_state = GameState::Playing;
+
+        // Onglet Saved Hotbars : 9 lignes, papier verrouillé en (0, 0).
+        app.open_creative_picker();
+        let tab_rect = {
+            let layout = picker_layout(&mut app);
+            layout.tab_hits[CreativeTab::Hotbar.index()]
+        };
+        let (tx, ty) = center(tab_rect);
+        app.on_container_click_full(tx, ty, false, false);
+        {
+            let state = app.container.as_mut().unwrap().creative.as_mut().unwrap();
+            assert_eq!(state.tab, CreativeTab::Hotbar);
+            assert_eq!(state.row_count(), 9);
+            assert!(state.slot_locked(0), "groupe 0 vide → papier verrouillé (0,0)");
+            assert!(!state.slot_locked(1), "hors diagonale : case vide");
+            let (stack, meta) = state.slot_display(0).expect("papier affiché");
+            assert_eq!(
+                crate::minecraft_data::item_registry_name(stack.id).map(str::to_string),
+                Some("paper".to_string())
+            );
+            assert!(meta
+                .and_then(|m| m.custom_name)
+                .is_some_and(|n| n.contains("Save hotbar with")));
+            assert!(state.slot_single_stack(0).is_none(), "papier non prélevable");
+        }
+        // Clic sur le papier verrouillé : aucun effet.
+        let locked_rect = {
+            let layout = picker_layout(&mut app);
+            layout
+                .slots
+                .iter()
+                .find(|s| s.slot == CreativeSlotRef::Grid(0))
+                .unwrap()
+                .rect
+        };
+        let (lx, ly) = center(locked_rect);
+        app.on_container_click_full(lx, ly, false, false);
+        assert!(app.container.as_ref().unwrap().cursor.is_empty());
+        app.close_container();
+
+        // Sauvegarde en jeu : C + 1 (slot hotbar 0).
+        for s in app.inventory.slots.iter_mut() {
+            *s = ItemStack::EMPTY;
+        }
+        let stone_id = crate::minecraft_data::id_by_name("stone").unwrap();
+        app.inventory.slots[0] = ItemStack::new(stone_id, 12);
+        app.inventory.slots[8] = ItemStack::new(BLOCK_DIRT, 5);
+        app.input_state.pressed_keys.insert(KeyCode::KeyC);
+        app.on_hotbar_slot_action(0);
+        assert!(path.is_file(), "hotbar.nbt écrit par C+1");
+        let bar = app
+            .title_display
+            .actionbar
+            .as_ref()
+            .expect("message inventory.hotbarSaved");
+        let text: String = bar.iter().map(|s| s.text.as_str()).collect();
+        assert!(text.contains("saved") || text.contains("sauvegard"), "{text}");
+
+        // Chargement : X + 1 remplace les 9 slots de la barre.
+        app.input_state.pressed_keys.clear();
+        app.inventory.slots[0] = ItemStack::new(BLOCK_DIRT, 3);
+        app.inventory.slots[8] = ItemStack::EMPTY;
+        app.input_state.pressed_keys.insert(KeyCode::KeyX);
+        app.on_hotbar_slot_action(0);
+        assert_eq!(app.inventory.slots[0].id, stone_id);
+        assert_eq!(app.inventory.slots[0].count, 12);
+        assert_eq!(app.inventory.slots[8].id, BLOCK_DIRT);
+        assert_eq!(app.inventory.slots[8].count, 5);
+
+        // Sans modificateur : la touche sélectionne simplement le slot.
+        app.input_state.pressed_keys.clear();
+        app.on_hotbar_slot_action(4);
+        assert_eq!(app.inventory.hotbar_selected, 4);
+        crate::data::binds::reset_keys();
     }
 }

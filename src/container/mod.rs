@@ -27,6 +27,7 @@ pub mod brewing;
 pub mod bundle;
 pub mod cartography;
 pub mod creative;
+pub mod creative_hotbars;
 pub mod decorated_pot;
 pub mod enchanting;
 pub mod furnace;
@@ -43,6 +44,7 @@ pub mod stonecutter;
 pub mod suspicious_stew;
 
 pub use creative::{CreativeState, CreativeTab, CREATIVE_TAB_COUNT, GRID_COLS, GRID_ROWS};
+pub use creative_hotbars::{HotbarManager, SavedHotbar};
 pub use beacon::BeaconMenuState;
 pub use furnace::{FurnaceKind, FurnaceState, SLOT_FUEL, SLOT_INPUT, SLOT_RESULT};
 pub use merchant::{MerchantState, MERCHANT_TEXTURE, VISIBLE_TRADES};

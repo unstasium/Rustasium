@@ -387,10 +387,11 @@ pub fn draw_creative(
         let (gw, gh) = (gui.screen.0 / scale, gui.screen.1 / scale);
         let search_active = !state.search.is_empty();
         let layout = creative_layout(state.tab, search_active, gw, gh, scale);
-        let mut grid: Vec<(usize, ItemStack)> = Vec::new();
+        let mut grid: Vec<(usize, ItemStack, Option<crate::minecraft_data::ItemMeta>)> =
+            Vec::new();
         for i in 0..GRID_COLS * GRID_ROWS {
-            if let Some(id) = state.slot_item(i) {
-                grid.push((i, crate::container::creative::creative_stack(id, 1)));
+            if let Some((stack, meta)) = state.slot_display(i) {
+                grid.push((i, stack, meta));
             }
         }
         (
@@ -487,12 +488,13 @@ pub fn draw_creative(
                 if hovered {
                     gui.draw_rect(slot.rect, crate::ui::container::SLOT_HIGHLIGHT);
                 }
-                let Some((_, stack)) = grid.iter().find(|(index, _)| *index == i) else {
+                let Some((_, stack, meta)) = grid.iter().find(|(index, _, _)| *index == i)
+                else {
                     continue;
                 };
                 draw_stack(gui, scale, slot.rect, *stack);
                 if hovered && !carrying {
-                    tooltip = Some(tooltip_lines_meta(*stack, None));
+                    tooltip = Some(tooltip_lines_meta(*stack, meta.as_ref()));
                 }
             }
             CreativeSlotRef::Player(index) => {

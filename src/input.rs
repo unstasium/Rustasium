@@ -102,6 +102,11 @@ pub fn handle_scroll(state: &mut InputState, delta: f32) {
 }
 
 /// Touche liée au bind `id` est-elle maintenue ?
+pub fn bind_held(id: &str, state: &InputState) -> bool {
+    held(id, state)
+}
+
+/// Touche liée au bind `id` est-elle maintenue ? (implémentation interne)
 fn held(id: &str, state: &InputState) -> bool {
     match binds::bind_index(id).map(binds::bound_key) {
         Some(BoundKey::Keyboard(code)) => {

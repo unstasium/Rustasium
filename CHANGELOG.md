@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### Gameplay/créatif : barres d'action sauvegardées (`hotbar.nbt`, onglet Saved Hotbars)
+- **`container/creative_hotbars.rs`** (nouveau) : portage de `HotbarManager` /
+  `Hotbar` / `CreativeModeInventoryScreen.handleHotbarLoadOrSave` (1.20.1) —
+  9 groupes de 9 piles + `ItemMeta`, lecture/écriture NBT `hotbar.nbt` à côté
+  d'`options.txt` (`DataVersion: 3465`, clés `"0"`..`"8"` en listes de 9
+  compounds `ItemStack.save`, conversion bloc/item fidèle au registre),
+  `inventory.hotbarInfo` / `inventory.hotbarSaved` formatés avec les touches
+  liées (`key.saveToolbarActivator` / `key.loadToolbarActivator` /
+  `key.hotbar.<n>`).
+- **`container/creative.rs` + `ui/creative.rs` + `app/containers.rs`** :
+  l'onglet **Saved Hotbars** affiche les 9 groupes (9 lignes, défilement
+  Vanilla) ; un groupe vide montre le papier verrouillé `CustomCreativeLock`
+  (`mayPickup` faux, nom « Save hotbar with … ») en diagonale ; les piles
+  sauvegardées sont prélevables avec leur quantité et leurs métadonnées
+  (enchantements, nom…), shift/molette donnent la pile maximale, clic sur
+  case vide vide/réduit le curseur comme `slotClicked`.
+- **`app/frame.rs` + `app/containers.rs` + `input.rs`** : en jeu créatif hors
+  écran, `key.hotbar.<n>` avec `Ctrl`/`X` maintenu exécute
+  `handleHotbarLoadOrSave` (chargement dans les 9 slots de la barre ou
+  sauvegarde + message d'action bar 60 ticks) ; sans modificateur, sélection
+  simple du slot. `HotbarManager` est chargé une fois avec `options.txt`
+  (`app/settings.rs`, `main.rs`), et encadré (`Box`) pour ne pas alourdir
+  `App` sur la pile des tests.
+- **Écarts documentés** : `DataVersion` non migré (`DataFixer` absent),
+  `isItemEnabled` toujours vrai (pas de `FeatureFlagSet`), pas de synthèse
+  vocale ni de `broadcastChanges` réseau (mono-joueur).
+- **Tests** : `container::creative_hotbars::tests` (NBT aller-retour Vanilla,
+  persistance fichier, messages) ; `saved_hotbars_onglet_puis_sauvegarde_et_chargement`
+  (onglet, papier verrouillé, `C+1`/`X+1`, sélection sans modificateur) ;
+  filtre `creative` (41 tests) et `app::containers::tests` (109 tests) verts.
+
 ### Moteur/biomes : lecture des surcharges `/fillbiome` sans verrou de chunk (×1,47)
 - **`world/chunk.rs` + `world/world.rs`** : compteur atomique global des
   `Chunk` vivants portant au moins une surcharge de biome

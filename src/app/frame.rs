@@ -1485,7 +1485,7 @@ impl App {
         for action in &actions {
             match action {
                 Action::HotbarSlot(i) => {
-                    self.inventory.select_slot(*i);
+                    self.on_hotbar_slot_action(*i);
                 }
                 // L'ouverture de l'inventaire (E) est gérée dans les événements clavier.
                 _ => {}

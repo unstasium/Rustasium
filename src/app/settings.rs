@@ -62,6 +62,19 @@
 use crate::*;
 
 impl App {
+    /// Charge `hotbar.nbt` depuis le dossier d'`options.txt` (une seule fois),
+    /// comme `Minecraft.getHotbarManager().get(i)` lit `hotbar.nbt` à côté
+    /// d'`options.txt`. Sans effet si déjà chargé ou hors fichier.
+    pub fn ensure_creative_hotbars_loaded(&mut self) {
+        if !self.creative_hotbars.is_loaded() {
+            let path = self
+                .opts
+                .options_path()
+                .with_file_name(crate::container::creative_hotbars::HOTBAR_FILE);
+            self.creative_hotbars.load_from(path);
+        }
+    }
+
     /// Applique les options des menus au moteur (souris, rendu, GUI, plein écran).
     pub fn apply_options(&mut self) {
         // Persistance `options.txt` (une seule fois pour le chargement ; écriture
@@ -72,6 +85,7 @@ impl App {
             // c'est déjà la langue active.
             crate::minecraft_data::set_locale(self.opts.language());
             self.opts.save_if_dirty();
+            self.ensure_creative_hotbars_loaded();
         }
         // `Options.advancedItemTooltips` → drapeau lu par le rendu des
         // tooltips (`ui::tooltip::item_lines`), basculé par `F3+H`.
