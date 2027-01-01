@@ -553,30 +553,38 @@ impl World {
         // `facing`/`conditional`, remplace l'état si la variante change, ou
         // retire l'entrée si le bloc n'est plus un bloc de commande. Les
         // chunks déchargés sont laissés intacts (non tickés).
-        let positions: Vec<Pos> = self.command_blocks.blocks.keys().copied().collect();
-        for pos in positions {
-            let key = (pos.0.div_euclid(16), pos.2.div_euclid(16));
-            if !self.chunks.contains_key(&key) {
-                continue;
-            }
-            let state = self.get_state_world(pos.0, pos.1, pos.2);
-            match crate::world::command_block::data_for_state(state) {
-                Some(live) => {
-                    let same_mode = self
-                        .command_blocks
-                        .get(&pos)
-                        .is_some_and(|data| data.mode == live.mode);
-                    if same_mode {
-                        if let Some(data) = self.command_blocks.get_mut(&pos) {
-                            data.facing = live.facing;
-                            data.conditional = live.conditional;
-                        }
-                    } else {
-                        // Nouvelle variante : `newBlockEntity` recrée l'état.
-                        self.command_blocks.register(pos, live);
-                    }
+        //
+        // Ce balayage n'a lieu que si une édition d'état de bloc de commande a
+        // eu lieu (`set_state_world_no_update` lève `command_blocks_dirty`) :
+        // dans un monde sans modification, le tick ne relit plus l'état de
+        // chaque bloc de commande enregistré (O(N) verrous de chunk par tick).
+        if self.command_blocks_dirty {
+            self.command_blocks_dirty = false;
+            let positions: Vec<Pos> = self.command_blocks.blocks.keys().copied().collect();
+            for pos in positions {
+                let key = (pos.0.div_euclid(16), pos.2.div_euclid(16));
+                if !self.chunks.contains_key(&key) {
+                    continue;
                 }
-                None => self.command_blocks.unregister(&pos),
+                let state = self.get_state_world(pos.0, pos.1, pos.2);
+                match crate::world::command_block::data_for_state(state) {
+                    Some(live) => {
+                        let same_mode = self
+                            .command_blocks
+                            .get(&pos)
+                            .is_some_and(|data| data.mode == live.mode);
+                        if same_mode {
+                            if let Some(data) = self.command_blocks.get_mut(&pos) {
+                                data.facing = live.facing;
+                                data.conditional = live.conditional;
+                            }
+                        } else {
+                            // Nouvelle variante : `newBlockEntity` recrée l'état.
+                            self.command_blocks.register(pos, live);
+                        }
+                    }
+                    None => self.command_blocks.unregister(&pos),
+                }
             }
         }
 
@@ -2000,6 +2008,66 @@ mod tests {
         assert!(none.drain_pending_commands(8).is_empty());
     }
 
+    /// La resynchronisation registre ↔ monde n'a lieu que lorsqu'un état de
+    /// bloc de commande est édité (`command_blocks_dirty`), et le drapeau est
+    /// consommé par le tick suivant.
+    #[test]
+    fn tick_command_blocks_ne_resynchronise_que_sur_edition() {
+        data();
+        use crate::world::block::state_with;
+        use crate::world::command_block::{CommandBlockData, DIRECTION_EAST};
+        let mut world = World::with_seed(8);
+        world.set_random_tick_speed(0);
+        world.get_or_create_chunk(0, 0);
+        let pos = (2, 64, 2);
+        let impulse = crate::minecraft_data::id_by_name("command_block").unwrap();
+        world.set_state_world_no_update(
+            pos.0,
+            pos.1,
+            pos.2,
+            state_with(impulse, &[("facing", "east")]).unwrap(),
+        );
+        world.command_blocks.register(
+            pos,
+            CommandBlockData {
+                command: "say x".into(),
+                ..Default::default()
+            },
+        );
+        // Édition en attente → le premier tick resynchronise puis consomme.
+        world.tick();
+        assert!(!world.command_blocks_dirty);
+        assert_eq!(
+            world.command_blocks.get(&pos).map(|d| d.facing),
+            Some(DIRECTION_EAST)
+        );
+
+        // Édition d'un bloc ordinaire : aucun balayage de blocs de commande.
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        world.set_state_world_no_update(5, 70, 5, crate::world::block::default_state(stone));
+        assert!(!world.command_blocks_dirty);
+        world.tick();
+        assert!(!world.command_blocks_dirty);
+
+        // Édition de l'état d'un bloc de commande : resynchronisation au tick.
+        world.set_state_world_no_update(
+            pos.0,
+            pos.1,
+            pos.2,
+            state_with(
+                impulse,
+                &[("facing", "south"), ("conditional", "true")],
+            )
+            .unwrap(),
+        );
+        assert!(world.command_blocks_dirty);
+        world.tick();
+        assert!(!world.command_blocks_dirty);
+        let data = world.command_blocks.get(&pos).expect("toujours enregistré");
+        assert_eq!(data.facing, crate::world::command_block::DIRECTION_SOUTH);
+        assert!(data.conditional);
+    }
+
     #[test]
     fn chaine_de_blocs_de_commande_propage_le_succes() {
         data();
@@ -2569,5 +2637,105 @@ mod tests {
         );
         assert!(new < old);
     }
+
+    /// **Mesure reproductible** (`#[ignore]`) : coût par tick de la phase
+    /// `CommandBlocks` avec 400 blocs de commande enregistrés dans 3 chunks
+    /// chargés (dont 1 repeating Always Active), sans édition entre les ticks.
+    /// Ancien chemin : balayage de tous les blocs (lecture d'état sous verrou
+    /// de chunk) + `due_executions` balayant tous les blocs et triant les
+    /// repeating. Nouveau : resynchronisation sautée (`command_blocks_dirty`),
+    /// `due_executions` limité à l'index trié `repeating`.
+    /// `cargo test --bin minecraft_rs --profile test bench_tick_command_blocks -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn bench_tick_command_blocks() {
+        data();
+        use crate::world::command_block::{CommandBlockData, CommandBlockMode};
+        let mut world = World::with_seed(11);
+        world.set_random_tick_speed(0);
+        let impulse = crate::minecraft_data::id_by_name("command_block").unwrap();
+        let repeating_id =
+            crate::minecraft_data::id_by_name("repeating_command_block").unwrap();
+        for cx in 0..3 {
+            world.get_or_create_chunk(cx, 0);
+        }
+        for i in 0..400 {
+            let pos = (i % 48, 100, (i / 48) * 4 + 2);
+            let repeating = i == 0;
+            let state = crate::world::block::default_state(if repeating {
+                repeating_id
+            } else {
+                impulse
+            });
+            world.set_state_world_no_update(pos.0, pos.1, pos.2, state);
+            world.command_blocks.register(
+                pos,
+                CommandBlockData {
+                    mode: if repeating {
+                        CommandBlockMode::Repeating
+                    } else {
+                        CommandBlockMode::Impulse
+                    },
+                    always_active: repeating,
+                    ..Default::default()
+                },
+            );
+        }
+        // Amène le monde à l'état stable (drapeau consommé, file vide).
+        world.tick();
+        let _ = world.drain_pending_commands(8);
+        assert!(!world.command_blocks_dirty);
+
+        let ticks = 2000usize;
+        // Ancien chemin reproduit : balayage complet + balayage/tri repeating.
+        let run_old = |world: &mut World| -> usize {
+            let mut acc = 0usize;
+            let positions: Vec<Pos> = world.command_blocks.blocks.keys().copied().collect();
+            for pos in positions {
+                let key = (pos.0.div_euclid(16), pos.2.div_euclid(16));
+                if !world.chunks.contains_key(&key) {
+                    continue;
+                }
+                let state = world.get_state_world(pos.0, pos.1, pos.2);
+                if crate::world::command_block::data_for_state(state).is_some() {
+                    acc += 1;
+                }
+            }
+            let mut repeating: Vec<Pos> = world
+                .command_blocks
+                .blocks
+                .iter()
+                .filter(|(_, d)| d.mode == CommandBlockMode::Repeating)
+                .map(|(p, _)| *p)
+                .collect();
+            repeating.sort();
+            acc += repeating.len();
+            acc
+        };
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        let mut acc = 0usize;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for _ in 0..ticks {
+                acc += run_old(&mut world);
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for _ in 0..ticks {
+                let _ = world.tick_command_blocks();
+                acc += 1;
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "[CMD] 400 blocs de commande, {ticks} ticks : ancien balayage {:.4} ms/tick → synchro paresseuse + index repeating {:.4} ms/tick (×{:.1}, acc={acc})",
+            best_old / ticks as f64,
+            best_new / ticks as f64,
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old, "le chemin paresseux doit être plus rapide");
+    }
+
 
 }

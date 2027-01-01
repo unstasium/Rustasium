@@ -1,5 +1,58 @@
 ## [Unreleased]
 
+### Tests : référence du mesher mise à jour (croix sans faces arrière dupliquées)
+- **`world/world.rs`** : `reference_chunk_vertex_counts_stable` attendait encore
+  `cutout_v=52` (avant `a45633e`, qui a supprimé les faces arrière dupliquées des
+  croix Vanilla déjà double-face) ; la référence est mise à jour vers les valeurs
+  réelles du mesher actuel (`cutout_v=36`, `cutout_i=54`, `cutout_tris=18`,
+  `total_v=248`, `total_tris=124`, `byte_size=248×16 + 372×4`) ; `quad_count`
+  reste 31 (les modèles de croix ne passent pas par le compteur greedy).
+- **Tests** : `reference_chunk_vertex_counts_stable` et
+  `reference_chunk_counts_are_coherent` verts ; suite `world::` (1 644 passés,
+  96 ignorés) vérifiée après correctif.
+
+### Moteur/tick : blocs de commande resynchronisés sur édition et index `repeating` trié
+- **`world/command_block.rs`** : `CommandBlockRegistry` maintient un index trié
+  `BTreeSet<Pos>` des seuls blocs `Repeating` (mis à jour par `register`,
+  `unregister`, `clear` et `apply_edit`) ; `due_executions` parcourt cet index
+  au lieu de balayer tous les blocs de commande et de trier une liste à chaque
+  tick, avec l'ordre `(x, y, z)` identique à l'ancien tri.
+- **`world/world.rs` + `world/tick.rs`** : `World::command_blocks_dirty`
+  (initialement vrai) est levé par `set_state_world_no_update` dès qu'une
+  édition touche un bloc de commande (pose/retrait, variante, `facing`,
+  `conditional`) ; `tick_command_blocks` ne resynchronise le registre sur les
+  états des chunks que lorsque ce drapeau est vrai, au lieu de relire l'état de
+  tous les blocs de commande enregistrés à chaque tick (O(N) verrous de chunk
+  par tick).
+- **Mesure reproductible** (`bench_tick_command_blocks`, `#[ignore]`) : 400
+  blocs de commande dans 3 chunks chargés, 2 000 ticks sans édition — ancien
+  balayage **0,0102 ms/tick → 0,0002 ms/tick (×63,5)**. Commande :
+  `cargo test --bin minecraft_rs --profile test bench_tick_command_blocks --
+  --ignored --nocapture --test-threads=1`.
+- **Tests** : `index_repeating_suit_register_edit_et_unregister`,
+  `tick_command_blocks_ne_resynchronise_que_sur_edition` ; suites
+  `world::command_block::tests` (10) et `world::tick::tests` (27) vertes.
+
+### Moteur/météo : index des chunks à chaudron pour la précipitation
+- **`world/world.rs`** : nouveaux ensembles `cauldron_chunks` /
+  `cauldron_chunks_scanned` (comme `portal_chunks`) alimentés à l'insertion
+  d'un chunk (`note_chunk_portals`, qui lit désormais aussi le cache
+  `cauldron_positions` du chunk), à la pose d'un chaudron
+  (`set_state_world_no_update`), et purgés au déchargement.
+- **`world/block/mod.rs`** : `precipitation_tick` ne verrouille plus chaque
+  chunk du carré de simulation à chaque tick de pluie : il filtre par l'index
+  `cauldron_chunks`, découvre une seule fois les chunks insérés directement
+  (`cauldron_chunks_scanned`) et retire un chunk dont la liste de chaudrons
+  devient vide. Ordre des clés et tirages RNG inchangés.
+- **Mesures reproductibles** (`#[ignore]`, `--ignored --nocapture
+  --test-threads=1`) : `bench_precipitation_index_chaudrons` — 961 chunks
+  simulés, 1 chaudron, 500 ticks : verrouillage par chunk **0,0119 ms/tick →
+  index + traitement 0,0066 ms/tick (×1,8)** ; `bench_meteo_simulation_carre`
+  — 65×65 chunks, carré de simulation 289 chunks : **0,006 ms/tick** contre
+  **0,211 ms/tick** en balayant tous les chunks (×37,9).
+- **Tests** : `index_chaudrons_suit_pose_insertion_et_retrait` ; suite
+  `world::block::environment::tests` (25 passés, 6 ignorés) verte.
+
 ### Rendu/entités : mémoire `LerpingModel` de l'axolotl et œil du gardien fidèles à Java
 - **`entity/mob.rs` + `render/entity/models/axolotl.rs` + `render/entity/models/mod.rs`** :
   la mémoire cliente `LerpingModel.getModelRotationValues()` de l'axolotl

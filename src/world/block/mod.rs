@@ -613,6 +613,28 @@ pub fn precipitation_tick(world: &mut World, rng: &mut u32) -> Vec<ChunkKey> {
     let mut positions =
         std::mem::take(&mut world.tick_scratch.cauldron_positions);
     for &key in &keys {
+        // Index des chunks à chaudron : seuls ceux-ci sont verrouillés chaque
+        // tick. Un chunk jamais examiné (insertion directe dans les tests ou
+        // monde hors `note_chunk_portals`) est contrôlé une première fois via
+        // le cache de palette, puis mémorisé dans `cauldron_chunks_scanned`.
+        if !world.cauldron_chunks.contains(&key) {
+            if world.cauldron_chunks_scanned.contains(&key) {
+                continue;
+            }
+            let has = match world.chunks.get(&key) {
+                Some(arc) => match arc.lock() {
+                    Ok(mut chunk) => !chunk.cauldron_positions().is_empty(),
+                    Err(_) => true,
+                },
+                None => continue,
+            };
+            world.cauldron_chunks_scanned.insert(key);
+            if !has {
+                continue;
+            }
+            world.cauldron_chunks.insert(key);
+        }
+        world.cauldron_chunks_scanned.insert(key);
         positions.clear();
         // Positions en cache dans le chunk (invalidées à chaque pose/retrait
         // de chaudron ; un chunk sans chaudron mémorise une liste vide après
@@ -632,6 +654,12 @@ pub fn precipitation_tick(world: &mut World, rng: &mut u32) -> Vec<ChunkKey> {
                     key.1 * CHUNK_SIZE_Z as i32 + z as i32,
                 ));
             }
+        }
+        // Tous les chaudrons ont disparu (cassés/remplacés) : le chunk sort de
+        // l'index jusqu'à la prochaine pose (`set_state_world_no_update`).
+        if positions.is_empty() {
+            world.cauldron_chunks.remove(&key);
+            continue;
         }
         for &pos in &positions {
             for changed_key in cauldron::handle_precipitation(world, pos, rng) {

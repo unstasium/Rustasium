@@ -226,6 +226,21 @@ struct SpecialBlockIds {
     end_gateway: u16,
     end_portal: u16,
     frosted_ice: u16,
+    command_block: u16,
+    chain_command_block: u16,
+    repeating_command_block: u16,
+}
+
+impl SpecialBlockIds {
+    /// Vrai pour les trois blocs de commande (`command_block`,
+    /// `chain_command_block`, `repeating_command_block`).
+    #[inline]
+    fn is_command_block(self, block: u16) -> bool {
+        block != u16::MAX
+            && (block == self.command_block
+                || block == self.chain_command_block
+                || block == self.repeating_command_block)
+    }
 }
 
 /// Résout (une seule fois, registre installé) les IDs de `lightning_rod`,
@@ -241,6 +256,14 @@ fn special_block_ids() -> SpecialBlockIds {
             end_gateway: crate::world::block::portal::end_gateway_block_id(),
             end_portal: crate::world::block::portal::end_portal_block_id(),
             frosted_ice: u16::MAX,
+            command_block: crate::minecraft_data::id_by_name("command_block")
+                .unwrap_or(u16::MAX),
+            chain_command_block: crate::minecraft_data::id_by_name("chain_command_block")
+                .unwrap_or(u16::MAX),
+            repeating_command_block: crate::minecraft_data::id_by_name(
+                "repeating_command_block",
+            )
+            .unwrap_or(u16::MAX),
         };
     }
     static IDS: std::sync::OnceLock<SpecialBlockIds> = std::sync::OnceLock::new();
@@ -252,6 +275,14 @@ fn special_block_ids() -> SpecialBlockIds {
         end_portal: crate::minecraft_data::id_by_name("end_portal")
             .unwrap_or(crate::world::gen::blocks::BLOCK_END_PORTAL),
         frosted_ice: crate::minecraft_data::id_by_name("frosted_ice").unwrap_or(u16::MAX),
+        command_block: crate::minecraft_data::id_by_name("command_block")
+            .unwrap_or(u16::MAX),
+        chain_command_block: crate::minecraft_data::id_by_name("chain_command_block")
+            .unwrap_or(u16::MAX),
+        repeating_command_block: crate::minecraft_data::id_by_name(
+            "repeating_command_block",
+        )
+        .unwrap_or(u16::MAX),
     })
 }
 
@@ -722,6 +753,15 @@ pub struct World {
     /// l'insertion/déchargement des chunks et sur les éditions de ces blocs
     /// (cf. [`World::note_chunk_portals`]).
     pub portal_chunks: ChunkSet,
+    /// Index des chunks dont la palette contient un chaudron (`precipitation_tick`
+    /// ne verrouille plus que ceux-ci au lieu de tous les chunks simulés à
+    /// chaque tick de pluie). Construit à l'insertion (`note_chunk_portals`)
+    /// ou paresseusement au premier tick de pluie pour les insertions directes,
+    /// et complété sur les éditions posant un chaudron.
+    pub(crate) cauldron_chunks: ChunkSet,
+    /// Chunks déjà examinés par l'index des chaudrons (évite de relire la
+    /// palette de chaque chunk sans chaudron à chaque tick).
+    pub(crate) cauldron_chunks_scanned: ChunkSet,
     pub meshes: ChunkValueMap<Arc<Mutex<Option<GreedyMesh>>>>,
     /// Dimension du monde (P7) : pilote les paramètres de génération
     /// (`noise_settings`), le stockage (`saves::dimension_path`) et les effets
@@ -1051,6 +1091,10 @@ pub struct World {
     pub redstone_ticks: crate::redstone::RedstoneTicks,
     /// Registre des blocs de commande (impulse, chain, repeating).
     pub command_blocks: crate::world::command_block::CommandBlockRegistry,
+    /// Une édition d'état de bloc de commande (ou de son voisinage) impose de
+    /// resynchroniser `command_blocks` sur les états courants au prochain
+    /// tick : `facing`/`conditional`, variante, retrait.
+    pub(crate) command_blocks_dirty: bool,
     /// Scoreboard du monde (objectifs, scores, équipes, affichage).
     pub scoreboard: crate::world::scoreboard::Scoreboard,
     /// Barres de boss personnalisées (`CustomBossEvents`, `/bossbar`) :
@@ -1313,6 +1357,8 @@ impl World {
             java_world: None,
             chunks: ChunkMap::default(),
             portal_chunks: ChunkSet::default(),
+            cauldron_chunks: ChunkSet::default(),
+            cauldron_chunks_scanned: ChunkSet::default(),
             meshes: ChunkValueMap::default(),
             mesh_revisions: ChunkValueMap::default(),
             section_meshes: SectionValueMap::default(),
@@ -1423,6 +1469,7 @@ impl World {
             last_served_ticks: Vec::new(),
             redstone_ticks: crate::redstone::RedstoneTicks::new(),
             command_blocks: crate::world::command_block::CommandBlockRegistry::default(),
+            command_blocks_dirty: true,
             scoreboard: crate::world::scoreboard::Scoreboard::default(),
             custom_bossbars: crate::world::bossbar::CustomBossBars::new(),
             structure_blocks: crate::world::structure_block::StructureBlockRegistry::default(),
@@ -2493,20 +2540,29 @@ impl World {
     pub fn note_chunk_portals(&mut self, key: ChunkKey) {
         let portal_id = crate::world::block::portal::end_portal_block_id();
         let gateway_id = crate::world::block::portal::end_gateway_block_id();
-        let has = match self.chunks.get(&key) {
+        let (has, has_cauldron) = match self.chunks.get(&key) {
             Some(arc) => match arc.lock() {
-                Ok(chunk) => chunk_has_end_portal_exact(&chunk, portal_id, gateway_id),
-                // Verrou empoisonné : on conserve la clé par prudence (le
-                // rendu saura ignorer le chunk).
-                Err(_) => true,
+                Ok(mut chunk) => (
+                    chunk_has_end_portal_exact(&chunk, portal_id, gateway_id),
+                    !chunk.cauldron_positions().is_empty(),
+                ),
+                // Verrou empoisonné : on conserve les clés par prudence (le
+                // rendu saura ignorer le chunk, la pluie relira sans paniquer).
+                Err(_) => (true, true),
             },
-            None => false,
+            None => (false, false),
         };
         if has {
             self.portal_chunks.insert(key);
         } else {
             self.portal_chunks.remove(&key);
         }
+        if has_cauldron {
+            self.cauldron_chunks.insert(key);
+        } else {
+            self.cauldron_chunks.remove(&key);
+        }
+        self.cauldron_chunks_scanned.insert(key);
     }
 
     fn note_chunk_loaded(&mut self, key: ChunkKey) {
@@ -3229,10 +3285,18 @@ impl World {
         if old_state != state {
             let old_block = crate::world::block::block_of_state(old_state);
             let new_block = crate::world::block::block_of_state(state);
+            let special = special_block_ids();
+            if special.is_command_block(old_block) || special.is_command_block(new_block) {
+                self.command_blocks_dirty = true;
+            }
             if old_block != new_block {
-                // IDs spéciaux résolus une seule fois (évite `id_by_name` et
-                // les comparaisons de noms `block_name` sur chaque édition).
-                let special = special_block_ids();
+                // Un chaudron posé (manuellement, par structure ou /setblock)
+                // entre dans l'index de précipitation ; son retrait est
+                // constaté par `precipitation_tick` quand la liste du chunk
+                // devient vide.
+                if crate::world::block::cauldron::is_cauldron(new_block) {
+                    self.cauldron_chunks.insert((chunk_x, chunk_z));
+                }
                 // `FrostedIceBlock.neighborChanged` reçoit l'ancien bloc
                 // (`Level.blockUpdated(pos, oldState.getBlock())`) : un départ
                 // de `frosted_ice` notifie les voisines givrées.
@@ -4342,6 +4406,8 @@ impl World {
                 self.chunks.remove(key);
                 self.lod_revisions.remove(key);
                 self.portal_chunks.remove(key);
+                self.cauldron_chunks.remove(key);
+                self.cauldron_chunks_scanned.remove(key);
                 self.meshes.remove(key);
                 self.mesh_revisions.remove(key);
                 self.meshed_chunks.remove(key);
@@ -6441,18 +6507,21 @@ mod tests {
         let mesh = GreedyMesher::mesh_chunk_with_seed(&chunk, &NeighborBorders::default(), None);
         // Constantes mesurées sur le moteur d'avant l'optimisation mémoire
         // (toute régression se voit ici) ; la couche transparente suit
-        // désormais `LiquidBlockRenderer` (faces latérales doubles + dessous) :
+        // `LiquidBlockRenderer` (faces latérales doubles + dessous) et la
+        // couche cutout ne duplique plus les faces arrière des croix
+        // (`models.rs` : les modèles Vanilla déclarent déjà leurs deux faces,
+        // comme `a45633e` — la plante de référence passe de 16 à 12 sommets) :
         //   [REF] opaque_v=172 opaque_i=258 opaque_tris=86
-        //         cutout_v=52 cutout_i=78 cutout_tris=26
+        //         cutout_v=36 cutout_i=54 cutout_tris=18
         //         transparent_v=40 transparent_i=60 transparent_tris=20
-        //         quads=31 total_v=264 total_tris=132
+        //         quads=31 total_v=248 total_tris=124
         // (verre/plante en couche `cutout` Vanilla, cf. ItemBlockRenderTypes)
         assert_eq!(mesh.opaque_vertex_count, 172, "opaque_vertex_count");
         assert_eq!(mesh.opaque_indices.len(), 258, "opaque_indices");
         assert_eq!(mesh.opaque_triangle_count, 86, "opaque_triangle_count");
-        assert_eq!(mesh.cutout_vertex_count, 52, "cutout_vertex_count");
-        assert_eq!(mesh.cutout_indices.len(), 78, "cutout_indices");
-        assert_eq!(mesh.cutout_triangle_count, 26, "cutout_triangle_count");
+        assert_eq!(mesh.cutout_vertex_count, 36, "cutout_vertex_count");
+        assert_eq!(mesh.cutout_indices.len(), 54, "cutout_indices");
+        assert_eq!(mesh.cutout_triangle_count, 18, "cutout_triangle_count");
         assert_eq!(
             mesh.transparent_vertex_count, 40,
             "transparent_vertex_count"
@@ -6463,13 +6532,13 @@ mod tests {
             "transparent_triangle_count"
         );
         assert_eq!(mesh.quad_count, 31, "quad_count");
-        assert_eq!(mesh.vertex_count, 264, "total sommets");
-        assert_eq!(mesh.triangle_count, 132, "total triangles");
-        // Taille CPU exacte du mesh : 264 sommets × 16 o + 396 indices × 4 o
+        assert_eq!(mesh.vertex_count, 248, "total sommets");
+        assert_eq!(mesh.triangle_count, 124, "total triangles");
+        // Taille CPU exacte du mesh : 248 sommets × 16 o + 372 indices × 4 o
         // (vertex compacté : méta/UV/teinte/AO/lumière packés).
         assert_eq!(
             mesh.byte_size(),
-            264 * 16 + 396 * 4,
+            248 * 16 + 372 * 4,
             "taille mémoire du mesh de référence"
         );
 
@@ -6486,7 +6555,7 @@ mod tests {
                 );
             }
             crate::render::draw::PackedIndices::U32(_) => {
-                panic!("264 sommets doivent tenir sur 16 bits")
+                panic!("248 sommets doivent tenir sur 16 bits")
             }
         }
     }

@@ -48,7 +48,7 @@
 
 use crate::world::tick::Pos;
 use mc_anvil::nbt::Tag;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Directions Vanilla (`Direction` : ordre des identifiants NBT `facing`).
 pub const DIRECTION_DOWN: u8 = 0;
@@ -331,11 +331,20 @@ pub struct CommandBlockRegistry {
     pub blocks: HashMap<Pos, CommandBlockData>,
     /// File d'exécution remplie par le système redstone (impulse).
     pub execution_queue: VecDeque<Pos>,
+    /// Index trié des positions de mode `Repeating` : `due_executions` ne
+    /// parcourt que ceux-ci au lieu de balayer tous les blocs de commande à
+    /// chaque tick (`BTreeSet` donne l'ordre déterministe sans tri).
+    repeating: BTreeSet<Pos>,
 }
 
 impl CommandBlockRegistry {
     /// Enregistre un bloc de commande à une position.
     pub fn register(&mut self, pos: Pos, data: CommandBlockData) {
+        if data.mode == CommandBlockMode::Repeating {
+            self.repeating.insert(pos);
+        } else {
+            self.repeating.remove(&pos);
+        }
         self.blocks.insert(pos, data);
     }
 
@@ -343,11 +352,13 @@ impl CommandBlockRegistry {
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.execution_queue.clear();
+        self.repeating.clear();
     }
 
     /// Retire un bloc de commande (cassé).
     pub fn unregister(&mut self, pos: &Pos) {
         self.blocks.remove(pos);
+        self.repeating.remove(pos);
     }
 
     /// Enregistre le bloc de commande posé d'après son état de bloc.
@@ -459,17 +470,15 @@ impl CommandBlockRegistry {
     pub fn due_executions(&mut self) -> Vec<Pos> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        let mut repeating: Vec<Pos> = self
-            .blocks
-            .iter()
-            .filter(|(_, data)| {
-                data.mode == CommandBlockMode::Repeating
-                    && (data.is_always_active() || data.powered)
-            })
-            .map(|(pos, _)| *pos)
-            .collect();
-        repeating.sort();
-        for pos in repeating {
+        // Index trié des seuls blocs `Repeating` : ordre `(x, y, z)` identique
+        // au tri de l'ancien balayage complet de `blocks`.
+        for &pos in &self.repeating {
+            let Some(data) = self.blocks.get(&pos) else {
+                continue;
+            };
+            if !(data.is_always_active() || data.powered) {
+                continue;
+            }
             if !self.condition_met(pos) {
                 if let Some(data) = self.blocks.get_mut(&pos) {
                     data.condition_met = false;
@@ -617,6 +626,13 @@ impl CommandBlockRegistry {
         data.conditional = edit.conditional;
         data.auto = edit.autoexec;
         data.always_active = edit.autoexec;
+        if old_mode != edit.mode {
+            if edit.mode == CommandBlockMode::Repeating {
+                self.repeating.insert(pos);
+            } else {
+                self.repeating.remove(&pos);
+            }
+        }
         Some(old_mode != edit.mode)
     }
 
@@ -1060,6 +1076,46 @@ mod tests {
         assert_eq!(reg.due_executions(), vec![(2, 0, 0)]);
         assert_eq!(reg.due_executions(), vec![(2, 0, 0)]);
         reg.neighbor_changed((2, 0, 0), false);
+        assert!(reg.due_executions().is_empty());
+    }
+
+    /// L'index `repeating` suit `register` (remplacement de mode),
+    /// `apply_edit` (changement de mode via l'écran) et `unregister`.
+    #[test]
+    fn index_repeating_suit_register_edit_et_unregister() {
+        let mut reg = CommandBlockRegistry::default();
+        let pos = (1, 2, 3);
+        reg.register(
+            pos,
+            CommandBlockData {
+                command: "say rep".into(),
+                mode: CommandBlockMode::Repeating,
+                auto: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(reg.due_executions(), vec![pos]);
+        // Remplacement par une variante impulse : l'index ne le liste plus.
+        reg.register(
+            pos,
+            CommandBlockData {
+                command: "say imp".into(),
+                ..Default::default()
+            },
+        );
+        assert!(reg.due_executions().is_empty());
+        // Édition vers repeating via `apply_edit` : de nouveau exécuté.
+        let edit = CommandBlockEdit {
+            command: "say edit".into(),
+            mode: CommandBlockMode::Repeating,
+            track_output: true,
+            conditional: false,
+            autoexec: true,
+        };
+        assert_eq!(reg.apply_edit(pos, &edit), Some(true));
+        assert_eq!(reg.due_executions(), vec![pos]);
+        // Retrait : plus aucune exécution.
+        reg.unregister(&pos);
         assert!(reg.due_executions().is_empty());
     }
 

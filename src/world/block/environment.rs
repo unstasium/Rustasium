@@ -2321,6 +2321,112 @@ mod tests {
         set_raining(false);
     }
 
+    /// Index des chunks à chaudron : mis à jour à la pose (`set_state_world`),
+    /// découvert au premier tick de pluie pour une insertion directe, et le
+    /// chunk est retiré de l'index quand son dernier chaudron disparaît.
+    #[test]
+    fn index_chaudrons_suit_pose_insertion_et_retrait() {
+        data();
+        set_raining(true);
+        let cauldron = default_state(
+            crate::minecraft_data::id_by_name("cauldron").unwrap(),
+        );
+        let mut world = World::with_seed(31);
+        world.set_random_tick_speed(0);
+        world.get_or_create_chunk(0, 0);
+        world.set_state_world_no_update(8, 100, 8, cauldron);
+        assert!(world.cauldron_chunks.contains(&(0, 0)), "pose indexée");
+        let mut rng = 7u32;
+        let _ = crate::world::block::precipitation_tick(&mut world, &mut rng);
+        assert!(world.cauldron_chunks.contains(&(0, 0)));
+
+        // Retrait : le tick de pluie constate la liste vide et désindexe.
+        world.set_state_world_no_update(8, 100, 8, crate::world::chunk::BLOCK_AIR);
+        let _ = crate::world::block::precipitation_tick(&mut world, &mut rng);
+        assert!(!world.cauldron_chunks.contains(&(0, 0)));
+        assert!(world.cauldron_chunks_scanned.contains(&(0, 0)));
+
+        // Insertion directe hors `note_chunk_portals` : découverte unique.
+        let mut chunk = Chunk::new(1, 0);
+        chunk.set_state(4, 100, 4, cauldron);
+        world.chunks.insert((1, 0), Arc::new(Mutex::new(chunk)));
+        assert!(!world.cauldron_chunks.contains(&(1, 0)));
+        let _ = crate::world::block::precipitation_tick(&mut world, &mut rng);
+        assert!(world.cauldron_chunks.contains(&(1, 0)));
+        set_raining(false);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 31×31 chunks simulés avec un
+    /// seul chaudron, 500 ticks de pluie : verrouillage de chaque chunk du
+    /// carré pour lire `cauldron_positions` (avant index) contre l'index
+    /// `cauldron_chunks` (un seul chunk verrouillé).
+    /// `cargo test --bin minecraft_rs --profile test bench_precipitation_index_chaudrons -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn bench_precipitation_index_chaudrons() {
+        data();
+        set_raining(true);
+        let cauldron = default_state(
+            crate::minecraft_data::id_by_name("cauldron").unwrap(),
+        );
+        let mut world = World::with_seed(37);
+        world.set_random_tick_speed(0);
+        world.local_player.simulation_center = Some((0, 0));
+        world.simulation_distance = 15;
+        for cx in -15..=15 {
+            for cz in -15..=15 {
+                let mut chunk = Chunk::new(cx, cz);
+                if cx == 0 && cz == 0 {
+                    chunk.set_state(8, 100, 8, cauldron);
+                }
+                world.chunks.insert((cx, cz), Arc::new(Mutex::new(chunk)));
+            }
+        }
+        let mut rng = 99u32;
+        // Premier tick : découverte unique de l'index.
+        let _ = crate::world::block::precipitation_tick(&mut world, &mut rng);
+        let ticks = 500usize;
+        let run_old = |world: &World| -> usize {
+            let mut keys = Vec::new();
+            crate::world::tick::collect_tick_chunk_keys(world, &mut keys);
+            let mut acc = 0usize;
+            for &key in &keys {
+                let Some(arc) = world.chunks.get(&key) else {
+                    continue;
+                };
+                let Ok(mut chunk) = arc.lock() else {
+                    continue;
+                };
+                acc += chunk.cauldron_positions().len();
+            }
+            acc
+        };
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        let mut acc = 0usize;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for _ in 0..ticks {
+                acc += run_old(&world);
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for _ in 0..ticks {
+                let _ = crate::world::block::precipitation_tick(&mut world, &mut rng);
+                acc += 1;
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        set_raining(false);
+        println!(
+            "[PLUIE-INDEX] 961 chunks, 1 chaudron, {ticks} ticks : verrou par chunk {:.4} ms/tick → index {:.4} ms/tick (×{:.1}, acc={acc})",
+            best_old / ticks as f64,
+            best_new / ticks as f64,
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
+    }
+
     /// **Mesure reproductible** (`#[ignore]`) : phases météo sur 65×65 chunks
     /// chargés (distance de rendu 32), centre de simulation à distance 8
     /// (17×17 = 289 chunks ticking) contre balayage de tous les chunks (ancien
