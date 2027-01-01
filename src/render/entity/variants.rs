@@ -1209,7 +1209,7 @@ impl EntityVariant {
 /// Données visuelles optionnelles d'une entité (tout a un `Default`) :
 /// variantes, équipement et état d'animation. L'app pourra remplir ce struct
 /// sans changer l'interface de [`super::EntityRenderData`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EntityVisualData {
     pub variant: EntityVariant,
     pub equipment: super::equipment::EntityEquipment,
@@ -1246,6 +1246,9 @@ pub struct EntityVisualData {
     /// par l'Enderman « creepy » (`EndermanRenderer.getRenderOffset` :
     /// `(nextGaussian()×0,02, 0, nextGaussian()×0,02)`). `[0; 3]` par défaut.
     pub render_offset: [f32; 3],
+    /// Ender Dragon : échantillons d'animation du runtime `EnderDragon`
+    /// (`None` = repli sur une animation neutre et la transformée générique).
+    pub dragon: Option<Box<super::animation::DragonRenderState>>,
 }
 
 impl EntityVisualData {

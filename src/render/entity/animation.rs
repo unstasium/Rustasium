@@ -372,21 +372,6 @@ pub struct EntityAnimationState {
     /// map vide, première frame). Miroir des rotations sauvegardées par
     /// `AxolotlModel.saveAnimationValues` (ordre des 10 parties).
     pub axolotl_rotation_values: Option<AxolotlRotationValues>,
-    /// Ender Dragon : échantillons `getLatencyPos(0..=23, partialTick)`
-    /// (`[yRot, y]`, `renderToBuffer` de `EnderDragonRenderer.DragonModel`).
-    /// Rempli par l'app depuis `EnderDragon::render_samples` quand
-    /// `dragon_render` est vrai ; les zéros correspondent à un dragon neuf
-    /// (`positions` initialisés à `yRot = 0, y = 0`).
-    pub dragon_latency: [[f32; 2]; 24],
-    /// `EnderDragon.getHeadPartYOffset(i, latency(6), latency(5-i))` pour
-    /// `i = 0..=4` puis `i = 6` (coudes du cou et tête).
-    pub dragon_head_y_offsets: [f32; 6],
-    /// `Mth.lerp(partialTick, oFlapTime, flapTime)`.
-    pub dragon_flap: f32,
-    /// Vrai si les échantillons du dragon proviennent du runtime `EnderDragon`
-    /// (transformée `EnderDragonRenderer.render` exacte, avec
-    /// `Ry(-latency(7)[0])` et `Rx((latency(5)[1]−latency(10)[1])×10°)`).
-    pub dragon_render: bool,
 }
 
 /// Rotations persistantes des 10 parties d'`AxolotlModel` (mémorisées par
@@ -542,10 +527,31 @@ impl Default for EntityAnimationState {
             axolotl_playing_dead: false,
             axolotl_turning: false,
             axolotl_rotation_values: None,
-            dragon_latency: [[0.0; 2]; 24],
-            dragon_head_y_offsets: [0.0; 6],
-            dragon_flap: 0.0,
-            dragon_render: false,
+        }
+    }
+}
+
+
+/// État de rendu de l'Ender Dragon (`EnderDragonRenderer.DragonModel`) :
+/// échantillons `getLatencyPos(0..=23, partialTick)` (`[yRot, y]`), les 6
+/// `getHeadPartYOffset` (`i = 0..=4` pour le cou puis `i = 6` pour la tête) et
+/// `Mth.lerp(partialTick, oFlapTime, flapTime)`.
+///
+/// Stocké en `Box` dans `EntityVisualData` : seuls les dragons le portent et
+/// `EntityVisualData` reste de petite taille (pile des tests/App).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DragonRenderState {
+    pub latency: [[f32; 2]; 24],
+    pub head_y_offsets: [f32; 6],
+    pub flap: f32,
+}
+
+impl Default for DragonRenderState {
+    fn default() -> Self {
+        Self {
+            latency: [[0.0; 2]; 24],
+            head_y_offsets: [0.0; 6],
+            flap: 0.0,
         }
     }
 }

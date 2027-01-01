@@ -482,14 +482,13 @@ pub fn entity_vertices(data: &EntityRenderData) -> (Vec<EntityVertex>, Vec<u32>)
     if data.model == ModelKind::EnderDragon {
         // `DragonModel.renderToBuffer` : animation complète (couleur/queue/
         // ailes) même hors `EntityVisualData` (échantillons par défaut).
-        let anim = EntityAnimationState::default();
-        let transform = models::ender_dragon::render_world_transform(data, &anim);
+        let transform = models::ender_dragon::render_world_transform(data, None);
         let mut vertices = Vec::new();
         models::ender_dragon::render_animated(
             model,
             models::tex_size(data.model),
             transform,
-            &anim,
+            None,
             &mut vertices,
         );
         let indices = model::quad_indices(vertices.len());
@@ -777,7 +776,7 @@ fn prepare_entity(data: &EntityRenderData, visuals: &EntityVisualData) -> Prepar
         // `EnderDragonRenderer.render` : transformée propre (pas de
         // `LivingEntityRenderer.setupRotations`), voir
         // `models::ender_dragon::render_world_transform`.
-        models::ender_dragon::render_world_transform(&shaken, &visuals.animation)
+        models::ender_dragon::render_world_transform(&shaken, visuals.dragon.as_deref())
     } else if visuals.upside_down {
         model::world_transform_upside_down(&shaken, visuals.upside_down_height)
     } else {
@@ -845,7 +844,7 @@ fn render_base_geometry(
             model,
             prepared.tex_size,
             prepared.transform,
-            &visuals.animation,
+            visuals.dragon.as_deref(),
             out_vertices,
         );
         model::append_quad_indices(start, out_vertices.len(), out_indices);
@@ -3259,8 +3258,8 @@ mod tests {
         };
         let mut scratch = EntityBatchScratch::default();
         for (entities, visuals) in [
-            (vec![a.clone(), b.clone()], vec![EntityVisualData::default(), sheep]),
-            (vec![b.clone()], vec![sheep]),
+            (vec![a.clone(), b.clone()], vec![EntityVisualData::default(), sheep.clone()]),
+            (vec![b.clone()], vec![sheep.clone()]),
             (vec![a.clone(), a.clone()], vec![EntityVisualData::default(); 2]),
         ] {
             let (rv, ri, rb) = entity_layer_batches(&entities, &visuals);
@@ -3637,7 +3636,7 @@ mod tests {
         let mut scratch = EntityBatchScratch::default();
         scratch.build_glowing(
             &[cow, pig],
-            &[cow_v, pig_v],
+            &[cow_v.clone(), pig_v.clone()],
         );
         assert!(!scratch.vertices.is_empty());
         assert!(!scratch.batches.is_empty());
@@ -3652,9 +3651,9 @@ mod tests {
         assert_eq!(scratch.vertices.len(), reference, "seule la vache lumineuse");
 
         // Deux couleurs distinctes dans le même tampon.
-        let mut pig_glow = pig_v;
+        let mut pig_glow = pig_v.clone();
         pig_glow.glowing = Some([0.0, 1.0, 0.0]);
-        scratch.build_glowing(&[cow, pig], &[cow_v, pig_glow]);
+        scratch.build_glowing(&[cow, pig], &[cow_v.clone(), pig_glow]);
         assert!(scratch
             .vertices
             .iter()

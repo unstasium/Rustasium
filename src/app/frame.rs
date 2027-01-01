@@ -4003,10 +4003,13 @@ impl App {
                     };
                     if let crate::entity::boss::Boss::Dragon(dragon) = &runtime.boss {
                         let samples = dragon.render_samples(partial.clamp(0.0, 1.0));
-                        visual.animation.dragon_latency = samples.latency;
-                        visual.animation.dragon_head_y_offsets = samples.head_y_offsets;
-                        visual.animation.dragon_flap = samples.flap;
-                        visual.animation.dragon_render = true;
+                        visual.dragon = Some(Box::new(
+                            crate::render::entity::animation::DragonRenderState {
+                                latency: samples.latency,
+                                head_y_offsets: samples.head_y_offsets,
+                                flap: samples.flap,
+                            },
+                        ));
                     }
                 }
                 // `GuardianModel.setupAnim` : sans cible d'attaque active,

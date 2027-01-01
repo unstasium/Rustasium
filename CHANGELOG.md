@@ -22,7 +22,10 @@
   `LivingEntityRenderer`), la couche d'yeux émissive `dragon_eyes.png`
   (`RenderType.eyes`) et les échantillons du runtime `EnderDragon` lié au mob
   à chaque frame ; `render_with_root_pose` permet de réutiliser les parties
-  (`neck`, `head`) avec pivots/rotations surchargés.
+  (`neck`, `head`) avec pivots/rotations surchargés. Les échantillons du
+  dragon vivent dans `EntityVisualData::dragon: Option<Box<DragonRenderState>>`
+  (hors `EntityAnimationState`) pour ne pas faire grossir les copies par entité
+  ni la pile d'`App` dans les tests.
 - **Écarts restants documentés** : les passes `dragon_exploding.png` (alpha
   `dragonDeathTime / 200`) et `DECAL` de la mort, ainsi que les éclairs de
   mort `RenderType.lightning()`, ne sont pas encore émises ; le podium de

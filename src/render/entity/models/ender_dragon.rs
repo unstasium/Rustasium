@@ -170,7 +170,7 @@ pub fn animate(model: &mut ModelPart, p: &AnimParams) {
 // queue, dans l'ordre exact de `renderToBuffer`.
 
 use cgmath::{Matrix4, Rad, Vector3};
-use crate::render::entity::animation::EntityAnimationState;
+use crate::render::entity::animation::DragonRenderState;
 use crate::render::entity::model::{world_transform, PartPose};
 use crate::render::entity::EntityRenderData;
 
@@ -179,12 +179,15 @@ use crate::render::entity::EntityRenderData;
 /// T(0,−1,501,0)`. Sans échantillons du runtime (`dragon_render == false`),
 /// repli sur la transformée générique `LivingEntityRenderer` (l'axe Y reste
 /// exact pour un yaw de mob ordinaire).
-pub fn render_world_transform(data: &EntityRenderData, anim: &EntityAnimationState) -> Matrix4<f32> {
-    if !anim.dragon_render {
+pub fn render_world_transform(
+    data: &EntityRenderData,
+    dragon: Option<&DragonRenderState>,
+) -> Matrix4<f32> {
+    let Some(anim) = dragon else {
         return world_transform(data);
-    }
-    let f = anim.dragon_latency[7][0];
-    let f1 = (anim.dragon_latency[5][1] - anim.dragon_latency[10][1]) * 10.0;
+    };
+    let f = anim.latency[7][0];
+    let f1 = (anim.latency[5][1] - anim.latency[10][1]) * 10.0;
     Matrix4::from_translation(Vector3::new(data.position[0], data.position[1], data.position[2]))
         * Matrix4::from_angle_y(Rad((-f).to_radians()))
         * Matrix4::from_angle_x(Rad(f1.to_radians()))
@@ -210,10 +213,12 @@ pub fn render_animated(
     model: &ModelPart,
     tex_size: [u32; 2],
     world: Matrix4<f32>,
-    anim: &EntityAnimationState,
+    dragon: Option<&DragonRenderState>,
     out: &mut Vec<crate::render::entity::EntityVertex>,
 ) {
-    let f = anim.dragon_flap;
+    let zero = DragonRenderState::default();
+    let anim = dragon.unwrap_or(&zero);
+    let f = anim.flap;
     let f2pi = f * std::f32::consts::TAU;
     let jaw_x = (f2pi.sin() + 1.0) * 0.2;
     let f1_raw = (f2pi - 1.0).sin() + 1.0;
@@ -222,7 +227,7 @@ pub fn render_animated(
         * Matrix4::from_translation(Vector3::new(0.0, f1 - 2.0, -3.0))
         * Matrix4::from_angle_x(Rad((f1 * 2.0).to_radians()));
 
-    let lat = |off: usize| anim.dragon_latency[off];
+    let lat = |off: usize| anim.latency[off];
     let adouble = lat(6);
     let f6 = wrap_degrees(lat(5)[0] - lat(10)[0]);
     let f7 = wrap_degrees(lat(5)[0] + f6 / 2.0);
@@ -264,7 +269,7 @@ pub fn render_animated(
         let a1 = lat(5 - i);
         let f9 = (i as f32 * 0.45 + f8).cos() * 0.15;
         let y_rot = wrap_degrees(a1[0] - adouble[0]) * deg * 1.5;
-        let x_rot = f9 + anim.dragon_head_y_offsets[i] * deg * 1.5 * 5.0;
+        let x_rot = f9 + anim.head_y_offsets[i] * deg * 1.5 * 5.0;
         let z_rot = -wrap_degrees(a1[0] - f7) * deg * 1.5;
         let pose = PartPose {
             rotation: [x_rot, y_rot, z_rot],
@@ -282,7 +287,7 @@ pub fn render_animated(
     // Tête (la mâchoire est son enfant `jaw`).
     let a0 = lat(0);
     let head_y_rot = wrap_degrees(a0[0] - adouble[0]) * deg;
-    let head_x_rot = wrap_degrees(anim.dragon_head_y_offsets[5]) * deg * 1.5 * 5.0;
+    let head_x_rot = wrap_degrees(anim.head_y_offsets[5]) * deg * 1.5 * 5.0;
     let head_z_rot = -wrap_degrees(a0[0] - f7) * deg;
     if let Some(head) = model.get("head") {
         let pose = PartPose {
@@ -493,11 +498,11 @@ mod tests {
     /// latency (ailes, cou, queue, tête).
     #[test]
     fn render_animated_emet_65_cubes_et_suit_les_echantillons() {
-        use crate::render::entity::animation::EntityAnimationState;
+        use crate::render::entity::animation::DragonRenderState;
         let model = build();
-        let mut a = EntityAnimationState::default();
+        let mut a = DragonRenderState::default();
         let mut v0 = Vec::new();
-        render_animated(&model, tex_size(), cgmath::Matrix4::from_scale(1.0), &a, &mut v0);
+        render_animated(&model, tex_size(), cgmath::Matrix4::from_scale(1.0), Some(&a), &mut v0);
         assert_eq!(v0.len(), 65 * 24, "sommets = 65 cubes × 24");
         let mut i0 = Vec::new();
         crate::render::entity::model::append_quad_indices(0, v0.len(), &mut i0);
@@ -505,9 +510,9 @@ mod tests {
         assert!(i0.iter().all(|&i| (i as usize) < v0.len()));
 
         // Battement d'ailes : les positions changent avec `dragon_flap`.
-        a.dragon_flap = 0.25;
+        a.flap = 0.25;
         let mut v1 = Vec::new();
-        render_animated(&model, tex_size(), cgmath::Matrix4::from_scale(1.0), &a, &mut v1);
+        render_animated(&model, tex_size(), cgmath::Matrix4::from_scale(1.0), Some(&a), &mut v1);
         assert_eq!(v1.len(), v0.len());
         assert!(
             v0.iter().zip(&v1).any(|(x, y)| {
@@ -519,13 +524,13 @@ mod tests {
         );
 
         // Latency yaw différent entre les segments : cou et queue s'incurvent.
-        let mut b = EntityAnimationState::default();
-        for (k, p) in b.dragon_latency.iter_mut().enumerate() {
+        let mut b = DragonRenderState::default();
+        for (k, p) in b.latency.iter_mut().enumerate() {
             p[0] = k as f32 * 4.0;
             p[1] = 64.0 + (k as f32) * 0.25;
         }
         let mut v2 = Vec::new();
-        render_animated(&model, tex_size(), cgmath::Matrix4::from_scale(1.0), &b, &mut v2);
+        render_animated(&model, tex_size(), cgmath::Matrix4::from_scale(1.0), Some(&b), &mut v2);
         assert_eq!(v2.len(), 65 * 24);
         let dist = |a: &[crate::render::entity::EntityVertex],
                     b: &[crate::render::entity::EntityVertex]| {
@@ -548,7 +553,7 @@ mod tests {
     /// S(−1,−1,1) · T(0,−1,501,0)` avec `dragon_render = true`.
     #[test]
     fn render_world_transform_fidele_enderdragonrenderer() {
-        use crate::render::entity::animation::EntityAnimationState;
+        use crate::render::entity::animation::DragonRenderState;
         use crate::render::entity::{EntityRenderData, ModelKind};
         use cgmath::Transform as _;
         let data = EntityRenderData {
@@ -562,21 +567,17 @@ mod tests {
             scale: 1.0,
             renderer_scale: [1.0; 3],
         };
-        let mut anim = EntityAnimationState {
-            dragon_render: true,
-            ..EntityAnimationState::default()
-        };
-        anim.dragon_latency[7][0] = 90.0;
-        let m = render_world_transform(&data, &anim);
+        let mut anim = DragonRenderState::default();
+        anim.latency[7][0] = 90.0;
+        let m = render_world_transform(&data, Some(&anim));
         let p = m.transform_point(cgmath::Point3::new(0.0, 0.0, 0.0));
         // T(0,−1.501,0) → S(−1,−1,1) → T(0,0,1) → Ry(−90°) : (−1, 1.501, 0).
         assert!((p.x + 1.0).abs() < 1e-4, "x = {}", p.x);
         assert!((p.y - 1.501).abs() < 1e-4, "y = {}", p.y);
         assert!(p.z.abs() < 1e-4, "z = {}", p.z);
         // Sans échantillons : repli générique identique à `world_transform`.
-        let fallback = EntityAnimationState::default();
         assert_eq!(
-            render_world_transform(&data, &fallback),
+            render_world_transform(&data, None),
             crate::render::entity::model::world_transform(&data)
         );
     }

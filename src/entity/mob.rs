@@ -37812,6 +37812,7 @@ impl Mob {
             snow_golem_pumpkin_removed,
             glowing,
             render_offset: [0.0; 3],
+            dragon: None,
         }
     }
 

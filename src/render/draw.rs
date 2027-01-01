@@ -3428,8 +3428,8 @@ fn entity_fingerprint(
 
         let visual = visuals
             .get(index)
-            .copied()
-            .unwrap_or(crate::render::entity::EntityVisualData::default());
+            .cloned()
+            .unwrap_or_default();
         // Variante : chemins de texture (avec repli sur `None`).
         match visual.variant.texture_path() {
             Some(path) => mix_str(&mut h, path),
