@@ -42,14 +42,17 @@
 //     `vehicle && saddled`) porté par `PartPose.visible`.
 // Le chemin historique `part_rotation` reste `CAMEL_WALK` (rotations seules).
 //
-// Écarts documentés : la phase 0..1 de l'API perd le nombre de cycles de marche
-// écoulés (temps absolu Vanilla non exposé). Les ticks d'état camel,
-// `saddled`/`vehicle` viennent désormais de `Mob::render_visuals` (le RNG
-// client de l'idle est un flux dédié dans `CamelState`).
+// `limbSwing` brut (non modulo) : `EntityAnimationState::limb_swing_raw`
+// alimenté par `Mob::render_visuals_at` ; `animateWalk` calcule ainsi
+// `(long)(limbSwing × 50 × speed)` ms modulo la durée, exactement comme
+// `HierarchicalModel.animateWalk`. Le chemin historique sans état
+// (`part_rotation`) reconstruit `limb_swing × 2π / 0.6662` modulo un cycle.
+// Les ticks d'état camel, `saddled`/`vehicle` viennent de `Mob::render_visuals`
+// (le RNG client de l'idle est un flux dédié dans `CamelState`).
 //
 // Convention du dépôt : `part_rotation` renvoie les valeurs de `setupAnim` en
 // **radians** (angles Java conservés).
-use super::{apply_pose, animation_defs as anim, AnimParams};
+use super::{apply_pose, animation_defs as anim, raw_limb_swing, AnimParams};
 use crate::render::entity::animation::{sample_bone, AnimationDef, EntityAnimationState};
 use crate::render::entity::model::{ModelPart, PartPose};
 use std::f32::consts::TAU;
@@ -301,12 +304,12 @@ fn sample(kfs: &[Keyframe], t: f32, scale: f32) -> [f32; 3] {
 }
 
 /// `HierarchicalModel.animateWalk` : `i = (long)(limbSwing · 50 · speed)` ms,
-/// temps `i/1000` s modulo la durée (définitions en boucle). `limbSwing` est
-/// reconstruit depuis la phase du dépôt (`limb_swing · 2π / 0.6662`, cf.
-/// `entity/mob.rs`) ; la phase 0..1 perd le nombre de cycles écoulés (écart
-/// inhérent à l'interface gelée : le temps absolu Vanilla n'est pas exposé).
-fn walk_elapsed(p: &AnimParams, speed: f32, length: f32) -> f32 {
-    let ms = (p.limb_swing * TAU / 0.6662 * 50.0 * speed) as i64;
+/// temps `i/1000` s modulo la durée (définitions en boucle). `limbSwing` brut
+/// vient de `EntityAnimationState::limb_swing_raw` (position non modulo) ; le
+/// chemin `part_rotation` sans état le reconstruit depuis la phase 0..1.
+fn walk_elapsed(p: &AnimParams, state: &EntityAnimationState, speed: f32, length: f32) -> f32 {
+    let limb_swing = raw_limb_swing(p, state.limb_swing_raw);
+    let ms = (limb_swing * 50.0 * speed) as i64;
     (ms as f32 / 1000.0) % length
 }
 
@@ -394,7 +397,11 @@ pub fn tex_size() -> [u32; 2] {
 /// `animateWalk(CAMEL_WALK)` ; la racine Java (« root ») est la racine du
 /// modèle, nommée `""` par `apply_pose`.
 pub fn part_rotation(name: &str, base: [f32; 3], p: &AnimParams) -> [f32; 3] {
-    let t = walk_elapsed(p, WALK_SPEED, WALK_LENGTH);
+    let state = EntityAnimationState {
+        limb_swing_raw: p.limb_swing * TAU / 0.6662,
+        ..EntityAnimationState::default()
+    };
+    let t = walk_elapsed(p, &state, WALK_SPEED, WALK_LENGTH);
     let scale = (p.limb_swing_amount * WALK_SCALE).min(1.0);
     let walk = |kfs: &[Keyframe]| sample(kfs, t, scale);
 
@@ -474,7 +481,7 @@ pub fn part_pose_ext(
     }
 
     // `animateWalk(CAMEL_WALK, ..., 2.0, 2.5)`.
-    let walk_t = walk_elapsed(p, WALK_SPEED, WALK_LENGTH);
+    let walk_t = walk_elapsed(p, state, WALK_SPEED, WALK_LENGTH);
     let walk_weight = (p.limb_swing_amount * WALK_SCALE).min(1.0);
     apply_def(&mut pose, name, &anim::CAMEL_WALK, walk_t, walk_weight, false);
 
@@ -771,4 +778,39 @@ mod tests {
         let tail = part_pose_ext("tail", [0.0; 3], &p, &dash_loop);
         assert!((tail.rotation[0] - 67.5f32.to_radians()).abs() < 1e-4);
     }
+
+    /// `animateWalk` : `(long)(limbSwing × 50 × speed)` ms modulo la durée ;
+    /// deux `limbSwing` de même phase mais de cycles différents donnent des
+    /// temps distincts (CamelModel / HierarchicalModel.animateWalk).
+    #[test]
+    fn camel_walk_elapsed_utilise_le_limb_swing_brut() {
+        let p = AnimParams {
+            limb_swing: 0.0,
+            limb_swing_amount: 1.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+        };
+        let raw = 3.5f32;
+        let s1 = EntityAnimationState {
+            limb_swing_raw: raw,
+            ..EntityAnimationState::default()
+        };
+        let cycle = TAU / 0.6662;
+        let s2 = EntityAnimationState {
+            limb_swing_raw: raw + cycle,
+            ..EntityAnimationState::default()
+        };
+        let expected = ((raw * 50.0 * WALK_SPEED) as i64 as f32 / 1000.0) % WALK_LENGTH;
+        assert!((walk_elapsed(&p, &s1, WALK_SPEED, WALK_LENGTH) - expected).abs() < 1e-6);
+        assert!(
+            (walk_elapsed(&p, &s2, WALK_SPEED, WALK_LENGTH) - expected).abs() > 1e-3,
+            "un cycle de plus doit décaler le temps de marche"
+        );
+        // Même phase 0..1 (p.limb_swing = 0) mais cycles différents : poses
+        // de patte différentes.
+        let a = part_pose_ext("right_front_leg", [0.0; 3], &p, &s1);
+        let b = part_pose_ext("right_front_leg", [0.0; 3], &p, &s2);
+        assert_ne!(a.rotation, b.rotation);
+    }
+
 }

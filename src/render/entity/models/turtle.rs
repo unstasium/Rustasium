@@ -21,12 +21,14 @@
 // `isLayingEgg`) ; `eggBelly.visible = !young && hasEgg`. Porté par
 // [`part_pose_ext`] via `EntityAnimationState::{in_water, on_ground,
 // turtle_laying_egg, turtle_has_egg, is_baby}` (alimentés par
-// `Mob::render_visuals` depuis `TurtleState`) ; le chemin historique
-// `part_rotation` garde l'approximation `limb_swing_amount > 0`.
+// `Mob::render_visuals` depuis `TurtleState`) ; les cosinus terrestres
+// `cos(limbSwing·5)` utilisent `EntityAnimationState::limb_swing_raw` brut
+// non modulo (le chemin historique `part_rotation` reconstruit depuis la
+// phase 0..1).
 //
 // Convention du dépôt : `part_rotation` renvoie les valeurs de `setupAnim` en
 // **radians** (angles Java conservés).
-use super::{apply_pose, AnimParams};
+use super::{apply_pose, raw_limb_swing, AnimParams};
 use crate::render::entity::animation::EntityAnimationState;
 use crate::render::entity::model::{ModelPart, PartPose};
 use std::f32::consts::{PI, TAU};
@@ -136,7 +138,7 @@ pub fn part_pose_ext(
     let phase = p.limb_swing * TAU;
     let amount = p.limb_swing_amount;
     let swim = phase * 0.6;
-    let limb_swing_5 = phase * (5.0 / 0.6662);
+    let limb_swing_5 = raw_limb_swing(p, state.limb_swing_raw) * 5.0;
     let mut pose = PartPose::rotation_only(base);
 
     match name {
@@ -380,4 +382,26 @@ mod tests {
         };
         assert!(!part_pose_ext("egg_belly", [0.0; 3], &p, &baby).visible);
     }
+
+    /// `TurtleModel.setupAnim` terrestre : `cos(limbSwing × 5 + π)` avec
+    /// `limbSwing` brut non modulo (et non la phase repliée).
+    #[test]
+    fn tortue_marche_utilise_le_limb_swing_brut() {
+        let p = AnimParams {
+            limb_swing: 0.0,
+            limb_swing_amount: 1.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+        };
+        let s = EntityAnimationState {
+            limb_swing_raw: 0.1,
+            in_water: false,
+            on_ground: true,
+            ..EntityAnimationState::default()
+        };
+        let leg = part_pose_ext("right_hind_leg", [0.0; 3], &p, &s);
+        let expected = (0.1f32 * 5.0 + PI).cos() * 3.0;
+        assert!((leg.rotation[1] - expected).abs() < 1e-5, "{:?}", leg.rotation);
+    }
+
 }

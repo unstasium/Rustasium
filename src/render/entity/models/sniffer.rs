@@ -25,16 +25,18 @@
 // `SNIFFER_SNIFFSNIFF` (scenting, bouclant) et `BABY_TRANSFORM` statique si
 // `is_baby`. Tous les canaux (rotation/position/échelle) sont lus par
 // `animation::sample_bone` ; le chemin historique `part_rotation` reste la
-// marche (rotations seules, sans états). La phase 0..1 perd le nombre de
-// cycles de marche écoulés.
+// marche (rotations seules, sans états).
 //
-// Écarts documentés : la phase 0..1 de l'API perd le nombre de cycles de
-// marche écoulés (temps absolu Vanilla non exposé) ; l'app doit alimenter
-// `EntityAnimationState` pour les états/ticks d'animation.
+// `limbSwing` brut (non modulo) : `EntityAnimationState::limb_swing_raw`
+// alimenté par `Mob::render_visuals_at` ; `animateWalk` calcule
+// `(long)(limbSwing × 50 × 9.0)` ms modulo la durée, exactement comme
+// `HierarchicalModel.animateWalk`. Le chemin historique sans état
+// (`part_rotation`) reconstruit `limb_swing × 2π / 0.6662` modulo un cycle.
+// L'app alimente `EntityAnimationState` pour les états/ticks d'animation.
 //
 // Convention du dépôt : `part_rotation` renvoie les valeurs de `setupAnim` en
 // **radians** (angles Java conservés).
-use super::{apply_pose, animation_defs as anim, AnimParams};
+use super::{apply_pose, animation_defs as anim, raw_limb_swing, AnimParams};
 use crate::render::entity::animation::{sample_bone, AnimationDef, EntityAnimationState};
 use crate::render::entity::model::{ModelPart, PartPose};
 use std::f32::consts::TAU;
@@ -408,11 +410,12 @@ fn sample(kfs: &[Keyframe], t: f32, scale: f32) -> [f32; 3] {
 }
 
 /// `HierarchicalModel.animateWalk` : `i = (long)(limbSwing · 50 · speed)` ms,
-/// temps `i/1000` s modulo la durée (définitions en boucle). La phase 0..1 du
-/// dépôt perd le nombre de cycles écoulés (écart inhérent à l'interface gelée :
-/// le temps absolu Vanilla n'est pas exposé).
-fn walk_elapsed(p: &AnimParams, speed: f32, length: f32) -> f32 {
-    let ms = (p.limb_swing * TAU / 0.6662 * 50.0 * speed) as i64;
+/// temps `i/1000` s modulo la durée (définitions en boucle). `limbSwing` brut
+/// vient de `EntityAnimationState::limb_swing_raw` (position non modulo) ; le
+/// chemin `part_rotation` sans état le reconstruit depuis la phase 0..1.
+fn walk_elapsed(p: &AnimParams, state: &EntityAnimationState, speed: f32, length: f32) -> f32 {
+    let limb_swing = raw_limb_swing(p, state.limb_swing_raw);
+    let ms = (limb_swing * 50.0 * speed) as i64;
     (ms as f32 / 1000.0) % length
 }
 
@@ -490,7 +493,11 @@ pub fn tex_size() -> [u32; 2] {
 /// `animateWalk(SNIFFER_WALK)` ; `part_pose_ext` choisit `SNIFFER_SNIFF_SEARCH`
 /// via `sniffer_searching` et ajoute les autres états.
 pub fn part_rotation(name: &str, base: [f32; 3], p: &AnimParams) -> [f32; 3] {
-    let t = walk_elapsed(p, WALK_SPEED, WALK_LENGTH);
+    let state = EntityAnimationState {
+        limb_swing_raw: p.limb_swing * TAU / 0.6662,
+        ..EntityAnimationState::default()
+    };
+    let t = walk_elapsed(p, &state, WALK_SPEED, WALK_LENGTH);
     let scale = (p.limb_swing_amount * WALK_SCALE).min(1.0);
     let walk = |kfs: &[Keyframe]| sample(kfs, t, scale);
 
@@ -557,7 +564,7 @@ pub fn part_pose_ext(
     }
 
     // `animateWalk(SNIFFER_WALK | SNIFFER_SNIFF_SEARCH, ..., 9.0, 100.0)`.
-    let t = walk_elapsed(p, WALK_SPEED, WALK_LENGTH);
+    let t = walk_elapsed(p, state, WALK_SPEED, WALK_LENGTH);
     let weight = (p.limb_swing_amount * WALK_SCALE).min(1.0);
     let walk_def = if state.sniffer_searching {
         &anim::SNIFFER_SNIFF_SEARCH
@@ -829,4 +836,34 @@ mod tests {
         let head_walk = part_pose_ext("head", [0.0; 3], &walk, &def);
         assert_eq!(head_walk.offset, [0.0, 0.0, 0.0]);
     }
+
+    /// `animateWalk` keyframé : le temps vient de `limbSwing` brut non modulo
+    /// (`EntityAnimationState::limb_swing_raw`).
+    #[test]
+    fn sniffer_walk_elapsed_utilise_le_limb_swing_brut() {
+        let p = AnimParams {
+            limb_swing: 0.0,
+            limb_swing_amount: 1.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+        };
+        let raw = 1.0f32;
+        let s1 = EntityAnimationState {
+            limb_swing_raw: raw,
+            ..EntityAnimationState::default()
+        };
+        let s2 = EntityAnimationState {
+            limb_swing_raw: raw + TAU / 0.6662,
+            ..EntityAnimationState::default()
+        };
+        let expected = ((raw * 50.0 * WALK_SPEED) as i64 as f32 / 1000.0) % WALK_LENGTH;
+        assert!((walk_elapsed(&p, &s1, WALK_SPEED, WALK_LENGTH) - expected).abs() < 1e-6);
+        assert!(
+            (walk_elapsed(&p, &s2, WALK_SPEED, WALK_LENGTH) - expected).abs() > 1e-3
+        );
+        let a = part_pose_ext("right_front_leg", [0.0; 3], &p, &s1);
+        let b = part_pose_ext("right_front_leg", [0.0; 3], &p, &s2);
+        assert_ne!(a.rotation, b.rotation);
+    }
+
 }

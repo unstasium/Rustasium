@@ -27,9 +27,11 @@
 // `root.y += cos(age·9°)·0.25·(1−f4)` (`PartPose.offset`) et la branche
 // dansante (root/head/bras) ; `part_rotation` garde le chemin historique.
 //
-// Écarts documentés : le terme `limbSwing` brut du Java est approché par la
-// phase `limb_swing × 2π` (l'interface ne porte pas le nombre de cycles).
-use super::{apply_pose, clamp_head_yaw, AnimParams};
+// `limbSwing` brut : `EntityAnimationState::limb_swing_raw` (position
+// `WalkAnimationState` non modulo) alimenté par `Mob::render_visuals_at` ; le
+// chemin historique sans état (`part_rotation`) reconstruit
+// `limb_swing × 2π / 0.6662` modulo un cycle.
+use super::{apply_pose, clamp_head_yaw, raw_limb_swing, AnimParams};
 use crate::render::entity::animation::EntityAnimationState;
 use crate::render::entity::model::{ModelPart, PartPose};
 use std::f32::consts::{PI, TAU};
@@ -93,16 +95,17 @@ pub fn tex_size() -> [u32; 2] {
 pub fn part_rotation(name: &str, base: [f32; 3], p: &AnimParams) -> [f32; 3] {
     // `ageInTicks` non exposé : la phase de marche 0..1 (2π) sert d'horloge
     // (elle remplace aussi le `limbSwing` brut additionné par Java).
-    let t = p.limb_swing * TAU;
+    let age = p.limb_swing * TAU / 0.6662;
+    let limb_swing = p.limb_swing * TAU / 0.6662;
     let amount = p.limb_swing_amount;
     let yaw = clamp_head_yaw(p.head_yaw).to_radians();
     let pitch = p.head_pitch.to_radians();
 
     // `f = age * 20° + limbSwing` ; `f1 = cos(f) * π * 0.15 + amount`.
-    let f = t * 20.0f32.to_radians() + t;
+    let f = age * 20.0f32.to_radians() + limb_swing;
     let f1 = f.cos() * PI * 0.15 + amount;
     // `f3 = age * 9°` ; `f4 = min(amount / 0.3, 1)` ; `f5 = 1 − f4` ; `f6 = 0`.
-    let f3 = t * 9.0f32.to_radians();
+    let f3 = age * 9.0f32.to_radians();
     let f4 = (amount / 0.3).min(1.0);
     let f5 = 1.0 - f4;
     // `f14` : ciseau des bras (`f13 = f5` car `f6 = 0`).
@@ -132,8 +135,7 @@ pub fn part_pose_ext(
 ) -> PartPose {
     let mut pose = PartPose::rotation_only(base);
     let age = state.age_in_ticks;
-    // `limbSwing` brut : le framework ne fournit que la phase 0..1.
-    let limb_swing = p.limb_swing * TAU;
+    let limb_swing = raw_limb_swing(p, state.limb_swing_raw);
     let amount = p.limb_swing_amount;
     let yaw = clamp_head_yaw(p.head_yaw).to_radians();
     let pitch = p.head_pitch.to_radians();
@@ -369,4 +371,28 @@ mod tests {
         let root = part_pose_ext("root", [0.0; 3], &p, &spinning);
         assert!((root.rotation[1] - 12.566371 * 0.5).abs() < 1e-5);
     }
+
+    /// `limbSwing` brut non modulo : même phase 0..1 mais cycles écoulés
+    /// différents → `cos(age·20° + limbSwing)` diffère (AllayModel.java).
+    #[test]
+    fn allay_limb_swing_brut_non_modulo() {
+        let p = AnimParams {
+            limb_swing: 0.0,
+            limb_swing_amount: 0.3,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+        };
+        let age = 5.0f32;
+        let raw = 2.0f32;
+        let state = EntityAnimationState {
+            age_in_ticks: age,
+            limb_swing_raw: raw,
+            ..EntityAnimationState::default()
+        };
+        let rw = part_pose_ext("right_wing", [0.0; 3], &p, &state);
+        let f = age * 20.0f32.to_radians() + raw;
+        let f1 = f.cos() * PI * 0.15 + 0.3;
+        assert!((rw.rotation[1] - (-PI / 4.0 + f1)).abs() < 1e-5);
+    }
+
 }

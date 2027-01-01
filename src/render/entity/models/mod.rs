@@ -147,6 +147,18 @@ impl From<&EntityRenderData> for AnimParams {
     }
 }
 
+/// `limbSwing` Vanilla brut (`WalkAnimationState.position(partialTick)` non
+/// modulo) porté par `EntityAnimationState::limb_swing_raw` ; repli sur la
+/// phase 0..1 (`limb_swing · 2π / 0.6662`, modulo un cycle) pour les appels
+/// historiques sans état (`part_rotation`, tests).
+pub fn raw_limb_swing(p: &AnimParams, raw: f32) -> f32 {
+    if raw == 0.0 && p.limb_swing != 0.0 {
+        p.limb_swing * std::f32::consts::TAU / 0.6662
+    } else {
+        raw
+    }
+}
+
 /// Applique `pose` aux rotations de toutes les parties d'un modèle cloné,
 /// exactement comme `ModelPart::render_posed` (racine nommée `""`).
 pub fn apply_pose(model: &mut ModelPart, pose: &dyn Fn(&str, [f32; 3]) -> [f32; 3]) {

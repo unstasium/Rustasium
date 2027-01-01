@@ -22,7 +22,9 @@
 // frog_idle_water_ticks, in_water}` (ticks écoulés, `Option` = état démarré ;
 // `in_water` tient lieu d'`isInWaterOrBubble`). Les canaux rotation/position/
 // échelle sont lus par `animation::sample_bone`. `part_rotation` reste `base`.
-use super::{apply_pose, animation_defs as anim, AnimParams};
+// `animateWalk` utilise `limbSwing` brut non modulo
+// (`EntityAnimationState::limb_swing_raw`, position `WalkAnimationState`).
+use super::{apply_pose, animation_defs as anim, raw_limb_swing, AnimParams};
 use crate::render::entity::animation::{sample_bone, AnimationDef, EntityAnimationState};
 use crate::render::entity::model::{ModelPart, PartPose};
 use std::f32::consts::TAU;
@@ -174,7 +176,8 @@ pub fn part_pose_ext(
 
     // `animateWalk(FROG_SWIM/FROG_WALK, limbSwing, amount, speed, 2.5)`.
     let speed = if state.in_water { 1.0 } else { 1.5 };
-    let ms = (p.limb_swing * TAU / 0.6662 * 50.0 * speed) as i64;
+    let limb_swing = raw_limb_swing(p, state.limb_swing_raw);
+    let ms = (limb_swing * 50.0 * speed) as i64;
     let walk_seconds = ms as f32 / 1000.0;
     let walk_weight = (p.limb_swing_amount * 2.5).min(1.0);
     if state.in_water {
@@ -386,4 +389,28 @@ mod tests {
         let walk0 = part_pose_ext("body", [0.1, 0.2, 0.3], &p, &EntityAnimationState::default());
         assert_eq!(walk0.rotation, [0.1, 0.2, 0.3]);
     }
+
+    /// `animateWalk(FROG_WALK …, 1.5, 2.5)` : temps `(long)(limbSwing × 50 ×
+    /// 1.5)` ms depuis `limb_swing_raw` ; deux cycles de même phase diffèrent.
+    #[test]
+    fn frog_marche_utilise_le_limb_swing_brut() {
+        let p = AnimParams {
+            limb_swing: 0.0,
+            limb_swing_amount: 1.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+        };
+        let s1 = EntityAnimationState {
+            limb_swing_raw: 0.1,
+            ..EntityAnimationState::default()
+        };
+        let s2 = EntityAnimationState {
+            limb_swing_raw: 0.1 + TAU / 0.6662,
+            ..EntityAnimationState::default()
+        };
+        let a = part_pose_ext("left_leg", [0.0; 3], &p, &s1);
+        let b = part_pose_ext("left_leg", [0.0; 3], &p, &s2);
+        assert_ne!(a.rotation, b.rotation);
+    }
+
 }

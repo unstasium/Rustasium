@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Rendu/entités : `limbSwing` brut non modulo pour les animations qui dépendent du nombre de cycles
+- **`render/entity/animation.rs` + `entity/mob.rs`** : `EntityAnimationState`
+  porte `limb_swing_raw`, la position **brute** `WalkAnimationState.position`
+  (non repliée en phase 0..1), interpolée par `render_visuals_at`
+  (`lerp(prev_limb_swing, limb_swing, partialTick)`) et exposée par
+  `render_visuals`. La phase `limb_swing` existante reste inchangée pour les
+  modèles `cos(limbSwing × 0.6662)`.
+- **Modèles corrigés** (référence Java citée dans chaque en-tête) :
+  - `AllayModel.setupAnim` : `f = ageInTicks·20° + limbSwing` avec le
+    `limbSwing` brut (et non `phase × 2π`) ;
+  - `CamelModel` / `SnifferModel` / `FrogModel` : `HierarchicalModel.animateWalk`
+    calcule `(long)(limbSwing × 50 × speed)` ms puis le temps modulo la durée
+    des keyframes ; les cycles de marche ne sont plus perdus (plus de saut de
+    phase entre cycles de même phase 0..1) ;
+  - `IronGolemModel` : `triangleWave(limbSwing, 13)` sur la position brute
+    exacte (jambes/bras) ;
+  - `TurtleModel` : `cos(limbSwing × 5)` terrestre sur la position brute.
+  - `models::raw_limb_swing` : repli documenté `phase × 2π / 0.6662` pour les
+    chemins historiques sans état (`part_rotation`, tests).
+- **Tests** : `render_visuals_exposent_le_limb_swing_brut_non_modulo`,
+  `allay_limb_swing_brut_non_modulo`, `camel_walk_elapsed_utilise_le_limb_swing_brut`,
+  `sniffer_walk_elapsed_utilise_le_limb_swing_brut`,
+  `frog_marche_utilise_le_limb_swing_brut`,
+  `iron_golem_triangle_wave_limb_swing_brut`,
+  `tortue_marche_utilise_le_limb_swing_brut` ; suite
+  `render::entity::models::` : 274 verts, `render::entity::animation::` : 5 verts.
+
 ### Commandes : `/execute` multi-entités (`fork` Brigadier complet)
 - **`command/dispatcher.rs`** : `resolve_sources` applique les `SourceOp` sur
   une **liste** de sources (`CommandSourceStack`) au lieu d'une seule :

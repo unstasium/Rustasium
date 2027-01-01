@@ -36659,6 +36659,8 @@ impl Mob {
         let a = partial.clamp(0.0, 1.0);
         visual.animation.partial_tick = a;
         visual.animation.age_in_ticks = self.age_ticks.max(0) as f32 + a;
+        visual.animation.limb_swing_raw =
+            self.prev_limb_swing + (self.limb_swing - self.prev_limb_swing) * a;
         // `LivingEntityRenderer.render` : `hurtTime − partialTick` et
         // `deathTime + partialTick − 1` ne sont utilisés que si l'entier
         // correspondant est > 0 (l'overlay rouge, lui, se base sur les
@@ -37136,6 +37138,7 @@ impl Mob {
 
         let mut animation = crate::render::entity::EntityAnimationState::default();
         animation.age_in_ticks = self.age_ticks.max(0) as f32;
+        animation.limb_swing_raw = self.limb_swing;
         animation.is_baby = self.baby;
         // `Mob.getMainArm()` : `LeftHanded` inverse la main principale.
         animation.main_arm_right = !self.left_handed;
@@ -53807,4 +53810,27 @@ mod brain_v3_tests {
         assert_eq!(wing.rotation[2], 0.0);
     }
 
+
+    /// `EntityAnimationState::limb_swing_raw` : position de marche Vanilla non
+    /// modulo, interpolée par `render_visuals_at` et exposée par
+    /// `render_visuals` (nécessaire aux `animateWalk` keyframés et à
+    /// `triangleWave` de l'IronGolem).
+    #[test]
+    fn render_visuals_exposent_le_limb_swing_brut_non_modulo() {
+        let mut mob = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
+        mob.prev_limb_swing = 10.0;
+        mob.limb_swing = 12.0;
+        assert!(
+            (mob.render_visuals().animation.limb_swing_raw - 12.0).abs() < 1e-5
+        );
+        let partial = mob.render_visuals_at(0.25);
+        assert!(
+            (partial.animation.limb_swing_raw - 10.5).abs() < 1e-5,
+            "raw interpolé = {}",
+            partial.animation.limb_swing_raw
+        );
+        // La phase 0..1 reste la conversion `raw × 0.6662 / 2π mod 1`.
+        let phase = (10.5f32 * 0.6662 / std::f32::consts::TAU).rem_euclid(1.0);
+        assert!((mob.render_data_at(0.25).limb_swing - phase).abs() < 1e-5);
+    }
 }

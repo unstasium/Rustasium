@@ -101,6 +101,15 @@ pub struct EntityAnimationState {
     pub delta_movement: [f32; 3],
     /// `tickCount` (balancement d'ailes, clignements).
     pub age_in_ticks: f32,
+    /// `WalkAnimationState.position(partialTick)` **non modulo** : position
+    /// brute de marche Vanilla (radians/ticks cumulés, `Mob::limb_swing`
+    /// interpolée). Contrairement à `AnimParams::limb_swing` (phase 0..1 =
+    /// `position × 0.6662 / 2π mod 1`), ce champ conserve le nombre de cycles,
+    /// nécessaire aux modèles qui utilisent `limbSwing` brut sans `×0.6662`
+    /// (`animateWalk` keyframé de Camel/Sniffer/Frog, `triangleWave` de
+    /// l'IronGolem, `cos(age·20° + limbSwing)` d'Allay, `cos(limbSwing×5)` de
+    /// Turtle).
+    pub limb_swing_raw: f32,
     /// `Entity.isPassenger()` (monture : bras/jambes repliés).
     pub riding: bool,
     /// `AgeableMob.isBaby()` ; dans `animation::part_pose_ext`, forcé à vrai si
@@ -401,6 +410,7 @@ impl Default for EntityAnimationState {
             eat_animation_ticks: 0.0,
             delta_movement: [0.0; 3],
             age_in_ticks: 0.0,
+            limb_swing_raw: 0.0,
             riding: false,
             is_baby: false,
             crouching: false,

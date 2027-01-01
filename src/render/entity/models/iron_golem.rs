@@ -26,10 +26,12 @@
 // Conversion de phase : `limbSwing · 0.6662 = limb_swing · 2π` (convention du
 // portage), d'où `limbSwing = limb_swing · 2π / 0.6662`.
 //
-// Écarts documentés : la reconstruction exacte de la position de marche
-// (modulo `2π/0.6662 ≈ 9.43`, période 13 du triangle) est hors de l'API de
-// phase 0..1.
-use super::{apply_pose, clamp_head_yaw, AnimParams};
+// `limbSwing` brut exact : `EntityAnimationState::limb_swing_raw`
+// (`WalkAnimationState.position` non modulo) alimenté par
+// `Mob::render_visuals_at`, donc `triangleWave(limbSwing, 13)` et la position
+// de marche ne sont plus repliés modulo `2π/0.6662`. Le chemin historique
+// `part_rotation` garde la reconstruction `limb_swing × 2π / 0.6662`.
+use super::{apply_pose, clamp_head_yaw, raw_limb_swing, AnimParams};
 use crate::render::entity::animation::EntityAnimationState;
 use crate::render::entity::model::{ModelPart, PartPose};
 use std::f32::consts::TAU;
@@ -122,7 +124,10 @@ pub fn part_pose_ext(
 ) -> PartPose {
     let mut pose = PartPose::rotation_only(part_rotation(name, base, p));
     let amount = p.limb_swing_amount;
-    let wave = triangle_wave(p.limb_swing * WALK_PER_PHASE, GOLEM_WAVE_PERIOD);
+    let wave = triangle_wave(
+        raw_limb_swing(p, state.limb_swing_raw),
+        GOLEM_WAVE_PERIOD,
+    );
     match name {
         "right_leg" => {
             pose.rotation[0] = -1.5 * wave * amount;
@@ -277,4 +282,28 @@ mod tests {
         let idle = part_pose_ext("right_arm", [0.0; 3], &p, &EntityAnimationState::default());
         assert!((idle.rotation[0] - 1.3).abs() < 1e-5);
     }
+
+    /// `triangleWave(limbSwing, 13)` avec `limbSwing` brut non modulo :
+    /// `limbSwing = 2` → `wave = (|2−6,5|−3,25)/3,25 = 5/13`.
+    #[test]
+    fn iron_golem_triangle_wave_limb_swing_brut() {
+        let p = AnimParams {
+            limb_swing: 0.0,
+            limb_swing_amount: 1.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+        };
+        let s = EntityAnimationState {
+            limb_swing_raw: 2.0,
+            ..EntityAnimationState::default()
+        };
+        let wave = 5.0f32 / 13.0f32;
+        let rl = part_pose_ext("right_leg", [0.0; 3], &p, &s);
+        let ll = part_pose_ext("left_leg", [0.0; 3], &p, &s);
+        assert!((rl.rotation[0] + 1.5 * wave).abs() < 1e-5, "right_leg = {:?}", rl.rotation);
+        assert!((ll.rotation[0] - 1.5 * wave).abs() < 1e-5, "left_leg = {:?}", ll.rotation);
+        let ra = part_pose_ext("right_arm", [0.0; 3], &p, &s);
+        assert!((ra.rotation[0] - (-0.2 + 1.5 * wave)).abs() < 1e-5);
+    }
+
 }
