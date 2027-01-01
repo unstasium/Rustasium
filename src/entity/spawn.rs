@@ -2737,6 +2737,12 @@ fn finalize_natural_spawn(
     existing_chicken: Option<usize>,
     current_index: usize,
 ) -> FinalizeExtras {
+    // `Mob.finalizeSpawn` (Mob.java:1029-1031) : bonus permanent de
+    // `FOLLOW_RANGE` (`triangle(0, 0.11485)`, `MULTIPLY_BASE`). Le tirage est
+    // fait avant les tirages propres à l'espèce (l'ordre de `super.finalizeSpawn`
+    // varie selon les sous-classes Vanilla — écart d'ordre RNG documenté, les
+    // valeurs restent dans la distribution Vanilla).
+    mob.apply_random_spawn_bonus(rng);
     let mut extras = FinalizeExtras::default();
     let kind = mob.kind;
     let spawn_x = mob.position.x.floor() as i32;
@@ -4987,14 +4993,22 @@ mod tests {
         assert_eq!(foxes[0].variants.fox, foxes[2].variants.fox);
 
         // Poule : 1ᵉʳ adulte, 5 % à partir du 2ᵉ ; on force un RNG bas/haut.
-        let mut low = 1u32;
-        while rand01(&mut low) > 0.05 {
-            low = low.wrapping_add(1).max(1);
-        }
-        let mut high = 1u32;
-        while rand01(&mut high) < 0.5 {
-            high = high.wrapping_add(1).max(1);
-        }
+        // Le bonus générique `Random spawn bonus` (`Mob.finalizeSpawn`)
+        // consomme deux tirages avant la chance de bébé.
+        let seed_after_bonus = |below: bool, threshold: f32| -> u32 {
+            let mut s = 1u32;
+            loop {
+                let mut probe = s;
+                let _ = crate::entity::mob::projectile::triangle(&mut probe, 0.0, 0.11485);
+                let r = rand01(&mut probe);
+                if (below && r <= threshold) || (!below && r > threshold) {
+                    return s;
+                }
+                s = s.wrapping_add(1).max(1);
+            }
+        };
+        let low = seed_after_bonus(true, 0.05);
+        let high = seed_after_bonus(false, 0.5);
         let mut group = Some(NaturalGroup {
             should_spawn_baby: true,
             baby_chance: 0.05,
@@ -5073,6 +5087,51 @@ mod tests {
         assert!(sizes.contains(&1) && sizes.contains(&4));
     }
 
+    /// `Mob.finalizeSpawn` : le modificateur permanent générique
+    /// `"Random spawn bonus"` (`triangle(0, 0.11485)`, `MultiplyBase`) est
+    /// appliqué à `FOLLOW_RANGE` pour toutes les espèces (absent auparavant).
+    #[test]
+    fn finalize_spawn_bonus_generique_de_portee_de_poursuite() {
+        let world = big_world();
+        let env = SpawnEnv {
+            difficulty: 2,
+            day_time: 1000,
+            ..Default::default()
+        };
+        let pos = Vector3::new(8.5, 200.0, 8.5);
+        let attr = crate::entity::attributes::Attribute::FollowRange;
+        for kind in [
+            MobKind::Sheep,
+            MobKind::Cow,
+            MobKind::Pig,
+            MobKind::Chicken,
+        ] {
+            let mut distinct = std::collections::HashSet::new();
+            for seed in 1..=200u32 {
+                let mut rng = seed.wrapping_mul(2_654_435_761).max(1);
+                let mut mob = Mob::new(kind, pos, &mut rng);
+                let base = mob.attribute_base(attr).expect("FOLLOW_RANGE fourni");
+                let mut group = None;
+                finalize_natural_spawn(
+                    &mut mob, &world, env, &mut group, &mut rng, None, 0,
+                );
+                let value = mob.attribute_value(attr).expect("valeur");
+                let lo = base * (1.0 - 0.11485) - 1e-3;
+                let hi = base * (1.0 + 0.11485) + 1e-3;
+                assert!(
+                    (lo..=hi).contains(&value),
+                    "{kind:?} : {value} hors de [{lo}, {hi}] (base {base})"
+                );
+                distinct.insert(value.to_bits());
+            }
+            assert!(
+                distinct.len() > 20,
+                "{kind:?} : le bonus doit varier ({})",
+                distinct.len()
+            );
+        }
+    }
+
     /// `Zombie.handleAttributes`, `Mob.populateDefaultEquipmentSlots` et
     /// `populateDefaultEquipmentEnchantments` : armure/arme aléatoires,
     /// enchantements d'objets, bonus d'attributs (recul, portée, chef) et
@@ -5114,7 +5173,12 @@ mod tests {
             let follow = z
                 .attribute_value(crate::entity::attributes::Attribute::FollowRange)
                 .unwrap();
-            assert!(follow >= 35.0, "portée de suivi {follow}");
+            // `FOLLOW_RANGE` 35 × bonus générique de spawn (`±11,485 %`) ×
+            // éventuel bonus zombie (`MultiplyTotal` positif).
+            assert!(
+                follow >= 35.0 * (1.0 - 0.11485) - 1e-3,
+                "portée de suivi {follow}"
+            );
             for slot in z.equipment.armor_slots() {
                 if let Some(name) = crate::entity::mob::stack_identity_name(&slot.stack) {
                     assert!(armor_names(name), "pièce d'armure inattendue : {name}");

@@ -125,12 +125,12 @@ use crate::world::vehicle::{
 ///   · `Cat.finalizeSpawn` : robe aléatoire (`DEFAULT_SPAWNS`, 10 robes) ;
 ///   · `Villager.finalizeSpawn` : `assignProfessionWhenSpawned = true` (géré
 ///     dans `spawn_pending_structure_entities`) ;
-///   · `Mob.finalizeSpawn` : `leftHanded` 5 % (`LEFT_HANDED_SPAWN_CHANCE`).
+///   · `Mob.finalizeSpawn` : `leftHanded` 5 % (`LEFT_HANDED_SPAWN_CHANCE`) et
+///     bonus permanent `FOLLOW_RANGE` (`AttributeModifier("Random spawn
+///     bonus", triangle(0, 0.11485), MULTIPLY_BASE)`, Mob.java:1029-1031 —
+///     appliqué ici via `Mob::apply_random_spawn_bonus`).
 ///
-/// Écarts documentés : le bonus permanent de `FOLLOW_RANGE`
-/// (`AttributeModifier("Random spawn bonus", triangle(0, 0.11485),
-/// MULTIPLY_BASE)`, Mob.java:1031) n'est pas modélisé par les attributs de
-/// mob ; `Cat` ignore `CATS_SPAWN_AS_BLACK` (hutte de sorcière) et
+/// Écarts documentés : `Cat` ignore `CATS_SPAWN_AS_BLACK` (hutte de sorcière) et
 /// `FULL_MOON_SPAWNS` (`all_black`) et `CATS_SPAWN_AS_BLACK` (hutte) sont
 /// désormais portés ; `Llama`/
 /// `AbstractHorse.randomizeAttributes` (attributs déjà tirés par `Mob::new`)
@@ -145,6 +145,8 @@ fn finalize_structure_mob(
         CatVariant, HorseColor, HorseMarking, SheepColor,
     };
     let _ = raw;
+    // `Mob.finalizeSpawn` : bonus générique de portée de poursuite.
+    mob.apply_random_spawn_bonus(rng);
     match mob.kind {
         MobKind::Horse => {
             let color =

@@ -3910,6 +3910,11 @@ const ZOMBIE_RANDOM_KNOCKBACK_UUID: [i32; 4] = [0x5A4D_4201, 0x9A11, 0x4001, 0x8
 const ZOMBIE_RANDOM_FOLLOW_RANGE_UUID: [i32; 4] = [0x5A4D_4202, 0x9A11, 0x4002, 0x8002];
 const ZOMBIE_LEADER_REINFORCE_UUID: [i32; 4] = [0x5A4D_4203, 0x9A11, 0x4003, 0x8003];
 const ZOMBIE_LEADER_HEALTH_UUID: [i32; 4] = [0x5A4D_4204, 0x9A11, 0x4004, 0x8004];
+/// `Mob.finalizeSpawn` : `AttributeModifier("Random spawn bonus", triangle(0,
+/// 0.11485), MULTIPLY_BASE)` sur `FOLLOW_RANGE` (Mob.java:1029-1031). Vanilla
+/// tire un UUID aléatoire par entité (`UUID.randomUUID()`) ; le moteur utilise
+/// un UUID fixe par rôle comme pour `Zombie.handleAttributes`.
+const RANDOM_SPAWN_BONUS_UUID: [i32; 4] = [0x5A4D_4205, 0x9A11, 0x4005, 0x8005];
 
 /// Un emplacement d'équipement d'un mob : pile moteur, métadonnées typées et
 /// compound `ItemStack` Java d'origine.
@@ -11146,6 +11151,25 @@ impl Mob {
             return false;
         };
         self.attributes.add_permanent_modifier(attr, default, modifier)
+    }
+
+    /// `Mob.finalizeSpawn` (Mob.java:1029-1031) : ajoute le modificateur
+    /// permanent générique `"Random spawn bonus"` sur `FOLLOW_RANGE`
+    /// (`triangle(0.0, 0.11485)`, `MultiplyBase`). Appelé par les chemins de
+    /// finalisation de spawn (naturel, structures) avant/avec les tirages
+    /// propres à l'espèce.
+    pub fn apply_random_spawn_bonus(&mut self, rng: &mut u32) {
+        let amount =
+            crate::entity::mob::projectile::triangle(rng, 0.0, 0.11485) as f64;
+        let _ = self.add_attribute_modifier(
+            Attribute::FollowRange,
+            AttributeModifier::new(
+                RANDOM_SPAWN_BONUS_UUID,
+                "Random spawn bonus",
+                amount,
+                attributes::Operation::MultiplyBase,
+            ),
+        );
     }
 
     /// `AttributeInstance.removePermanentModifier`.
