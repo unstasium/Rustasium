@@ -550,7 +550,16 @@ pub fn process_entity_triggers(world: &mut impl RedstoneWorld, ticks: &mut Redst
     if contacts.is_empty() {
         return;
     }
-    let mut positions: Vec<Pos> = Vec::new();
+    // Déduplication O(1) tout en gardant l'ordre de première apparition
+    // (les appels `entityInside` planifient des ticks dans cet ordre) : un
+    // `Vec::contains` quadratique coûtait O(entités × cellules × positions)
+    // dès que beaucoup de mobs partagent les mêmes blocs (fermes, villages).
+    let mut positions: Vec<Pos> = Vec::with_capacity(contacts.len());
+    let mut seen: crate::world::world::PosSet =
+        crate::world::world::PosSet::with_capacity_and_hasher(
+            contacts.len(),
+            Default::default(),
+        );
     for contact in &contacts {
         if contact.spectator || contact.ignoring_block_triggers {
             continue;
@@ -569,8 +578,9 @@ pub fn process_entity_triggers(world: &mut impl RedstoneWorld, ticks: &mut Redst
         for x in min_x..=max_x {
             for y in min_y..=max_y {
                 for z in min_z..=max_z {
-                    if !positions.contains(&(x, y, z)) {
-                        positions.push((x, y, z));
+                    let pos = (x, y, z);
+                    if seen.insert(pos) {
+                        positions.push(pos);
                     }
                 }
             }

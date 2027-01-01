@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur/redstone : déduplication O(1) des cellules de déclencheurs d'entités (×7,6)
+- **`redstone/mod.rs`** : `process_entity_triggers` remplace le
+  `positions.contains(&(x, y, z))` quadratique par un `PosSet`
+  (`HashSet` à hachage rapide du monde) tout en conservant le `Vec` dans
+  l'ordre exact de première apparition (les `entityInside` de plaques/fils
+  planifient des ticks dans cet ordre). Cas visé : beaucoup d'entités
+  partageant les mêmes cellules (fermes à mobs, villages) → auparavant
+  O(entités × cellules × positions uniques).
+- **Mesure reproductible** (`bench_process_entity_triggers_dedup`, `#[ignore]`) :
+  4 000 entités serrées sur une grille de 20×20 cellules —
+  **1,528 ms → 0,200 ms par appel (×7,6)**. Commande :
+  `cargo test --bin minecraft_rs --profile test bench_process_entity_triggers_dedup -- --ignored --nocapture --test-threads=1`.
+- **Tests** : `redstone::tests::process_entity_triggers_declenche_plaques_et_fils`
+  et suite `redstone::tests` ciblée.
+
+
 ### Rendu/particules : gouttes d'eau/lave sous plafond (`ClientLevel.trySpawnDripParticles`)
 - **`render/particles_ambient.rs`** : `doAnimateTick` porte désormais la
   logique de gouttes de fluide de `ClientLevel` (l. 382-391) et

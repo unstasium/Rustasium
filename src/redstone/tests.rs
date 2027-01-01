@@ -4441,3 +4441,43 @@ fn diodes_boutons_leviers_plaques_tombent_sans_support() {
         );
     }
 }
+
+/// **Mesure reproductible** (`#[ignore]`) : `process_entity_triggers` avec
+/// 4 000 entités réparties sur une grille serrée (beaucoup de cellules
+/// partagées, cas d'une ferme à mobs/village). La déduplication des cellules
+/// utilise un `PosSet` au lieu d'un `Vec::contains` quadratique ; l'ordre de
+/// première apparition est inchangé.
+#[test]
+#[ignore]
+fn bench_process_entity_triggers_dedup() {
+    setup();
+    let mut world = Grid::default();
+    let mut contacts = Vec::with_capacity(4000);
+    for i in 0..4000 {
+        let x = (i % 20) as f64 * 0.4;
+        let z = ((i / 20) % 20) as f64 * 0.4;
+        let y = (i / 400) as f64 * 0.4;
+        contacts.push(EntityContact::new(
+            EntityAabb::new([x, y, z], [x + 0.6, y + 1.8, z + 0.6]),
+            true,
+        ));
+    }
+    world.entities = Some(contacts);
+    let mut ticks = RedstoneTicks::new();
+    // Chauffe.
+    for _ in 0..20 {
+        process_entity_triggers(&mut world, &mut ticks);
+    }
+    let iterations = 300u32;
+    let start = std::time::Instant::now();
+    for _ in 0..iterations {
+        process_entity_triggers(&mut world, &mut ticks);
+    }
+    let elapsed = start.elapsed();
+    let per_call = elapsed.as_secs_f64() * 1000.0 / iterations as f64;
+    eprintln!(
+        "process_entity_triggers (4000 entités serrées) : {:.4} ms/appel",
+        per_call
+    );
+    assert!(per_call.is_finite());
+}
