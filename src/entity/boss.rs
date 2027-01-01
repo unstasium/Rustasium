@@ -124,9 +124,9 @@
 //     overlay `PROGRESS`, `darken_screen` = false, `play_boss_music` = true,
 //     `create_world_fog` = true, `visible`, `progress`) et les constantes
 //     `DRAGON_BOSS_BAR_*` sont exposés par `EnderDragon::boss_bar_state` /
-//     `DragonFight::dragon_boss_bar`. `App::boss_health_bars` et le HUD
-//     doivent encore consommer ces champs ; le suivi `updatePlayers` sur 20
-//     ticks (ensemble persistant de joueurs dans 192 blocs de
+//     `DragonFight::dragon_boss_bar` et consommés par `app::frame`
+//     (`collect_hud_boss_bars`) ; le suivi `updatePlayers` sur 20 ticks
+//     (ensemble persistant de joueurs dans 192 blocs de
 //     `(origin.x, 128+origin.y, origin.z)`) reste à la charge de l'App
 //     (`DragonFight` ne stocke pas la liste des joueurs).
 //   · `respawnDragon` (`D3`) : `ClearExitPortal` convertit le motif du podium

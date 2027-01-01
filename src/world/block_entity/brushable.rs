@@ -38,8 +38,9 @@
 //     travaille sur `&mut u32`) alors que Vanilla utilise `RandomSource` (LCG
 //     48 bits) : une même `LootTableSeed` donne un résultat **déterministe**
 //     dans le moteur mais pas forcément le même item que Java ;
-//   · `Player.getLuck()` n'est pas modélisé (pas d'attribut `generic.luck`) :
-//     `luck` vaut 0,0 ; `CriteriaTriggers.GENERATE_LOOT` n'est pas déclenché ;
+//   · `Player.getLuck()` est transmis par l'app (`App::player_luck()` →
+//     `brush_world` → `LootContext::with_luck`) ; `CriteriaTriggers.GENERATE_LOOT`
+//     n'est pas déclenché ;
 //   · le compteur/cooldown sont transitoires chez Vanilla (`saveAdditional`
 //     n'écrit que `LootTable`/`LootTableSeed` ou `item`). La sauvegarde native
 //     `block_entities.json` conserve aussi compteurs, `hit_direction` et seed

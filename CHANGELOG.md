@@ -18,6 +18,23 @@
   explicite multiple de 1200 ; suites `entity::mob::tests` (310),
   `entity::ai::` (39), `app::mobs::tests` (142) et `render::entity::vehicle`
   ciblées vertes.
+### Gameplay/IA : les loups épargnent les équidés apprivoisés + docs d'écarts à jour
+- **`entity/ai/entity_view.rs`** : `EntitySnapshot::horse_tamed` porte
+  `Mob::horse_tamed` (`AbstractHorse.isTamed()` : chevaux, ânes, mules, lamas,
+  chameaux) ; joueur et snapshots de test à `false`.
+- **`entity/ai/targeting.rs`** : `wants_to_attack` renvoie `false` pour toute
+  cible `horse_tamed` (parité `Wolf.wantsToAttack` : `instanceof AbstractHorse
+  && isTamed()`), au lieu de l'ancien écart qui rendait les équidés apprivoisés
+  attaquables.
+- **Docs d'écarts obsolètes corrigées** : `LUCK` lu par les tirages de butin et
+  la pêche (`entity/attributes.rs`), immunité d'attaque des familiers portée par
+  le ciblage (`entity/breeding.rs`), Depth Strider appliqué aux mobs
+  (`entity/mob.rs`), `Player.getLuck()` transmis au brossage
+  (`world/block_entity/brushable.rs`), barres de boss du dragon consommées par
+  `app::frame` (`entity/boss.rs`).
+- **Tests** : `loup_epargne_les_equides_apprives` vert ; suite `entity::ai::` (39)
+  verte.
+
 ### Moteur/rendu : snapshot partagé filtré aux types réellement rendus + brossage suivi
 - **`world/block_entity/mod.rs`** : `render_visible_kind` inclut désormais
   `Brushable` (oublié : la progression de brossage d'un bloc suspect ne

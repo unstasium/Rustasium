@@ -102,6 +102,9 @@ pub struct EntitySnapshot {
     pub baby: bool,
     pub in_water: bool,
     pub tame: bool,
+    /// `AbstractHorse.isTamed()` (`Horse`/`Donkey`/`Mule`/`Llama`/`Camel`…) :
+    /// lu par `Wolf.wantsToAttack` pour épargner les équidés apprivoisés.
+    pub horse_tamed: bool,
     pub sitting: bool,
     /// `Entity.isShiftKeyDown()` (joueur accroupi).
     pub sneaking: bool,
@@ -217,6 +220,7 @@ pub fn snapshot_mob(mob: &crate::entity::mob::Mob, index: Option<usize>, world: 
         baby: mob.baby,
         in_water,
         tame: mob.tame,
+        horse_tamed: mob.horse_tamed,
         sitting: mob.sitting,
         sneaking: false,
         invisible: crate::entity::effect::is_invisible(&mob.effects),
@@ -260,6 +264,7 @@ pub fn snapshot_player(player: &PlayerPhysics) -> EntitySnapshot {
         baby: false,
         in_water: player.in_water,
         tame: false,
+        horse_tamed: false,
         sitting: false,
         sneaking: player.is_crouching(),
         invisible: false,
@@ -769,6 +774,7 @@ mod tests {
             baby: false,
             in_water: false,
             tame: false,
+            horse_tamed: false,
             sitting: false,
             sneaking: false,
             invisible: false,

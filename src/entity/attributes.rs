@@ -38,8 +38,10 @@
 //   · côté joueur, `ATTACK_DAMAGE` et `ATTACK_SPEED` sont consommés (mêlée,
 //     véhicules, recharge/HUD : `App::player_attack_damage` /
 //     `player_attack_speed`), `MAX_HEALTH`/`MOVEMENT_SPEED`/`ARMOR`/
-//     `ARMOR_TOUGHNESS` via les chemins existants ; `LUCK` n'est pas encore
-//     lu par les tirages de butin ni la pêche.
+//     `ARMOR_TOUGHNESS` via les chemins existants ; `LUCK` est lu par
+//     `App::player_luck()` (base + `/attribute` + effets Luck/Unluck) et
+//     consommé par la pêche, les conteneurs à butin, le brossage et le butin
+//     d'avancement (`LootContext::with_luck`).
 
 use std::collections::BTreeMap;
 

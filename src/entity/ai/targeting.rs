@@ -492,23 +492,7 @@ pub fn wants_to_attack(attacker: &EntitySnapshot, target: &EntitySnapshot) -> bo
             // est attaquable.
             !target.tame
         }
-        Some(k)
-            if matches!(
-                k,
-                MobKind::Horse
-                    | MobKind::Donkey
-                    | MobKind::Mule
-                    | MobKind::SkeletonHorse
-                    | MobKind::ZombieHorse
-                    | MobKind::Llama
-                    | MobKind::TraderLlama
-            ) =>
-        {
-            // AbstractHorse tamed : `horse_tamed` n'est pas dans le snapshot ;
-            // `tame` couvre les TamableAnimal, les chevaux apprivoisés restent
-            // attaquables (écart documenté).
-            !target.tame
-        }
+        Some(_) if target.horse_tamed => false,
         Some(_) => !target.tame,
         None => {
             // Cible joueur : `owner.canHarmPlayer(player)` — même joueur →
@@ -1049,6 +1033,7 @@ mod tests {
             baby: false,
             in_water: false,
             tame: false,
+            horse_tamed: false,
             sitting: false,
             sneaking: false,
             invisible: false,
@@ -1254,5 +1239,23 @@ mod tests {
         let zombie = snap(3, Some(MobKind::Zombie), 1.0, 0.0, 0.0);
         assert!(is_allied_to(&pillager, &vindicator));
         assert!(!is_allied_to(&pillager, &zombie));
+    }
+
+    /// `Wolf.wantsToAttack` : `target instanceof AbstractHorse && isTamed()`
+    /// → `false` (loup épargne cheval/âne/llama/chameau apprivoisés, attaque
+    /// les sauvages).
+    #[test]
+    fn loup_epargne_les_equides_apprives() {
+        let wolf = snap(1, Some(MobKind::Wolf), 0.0, 0.0, 0.0);
+        let mut horse = snap(2, Some(MobKind::Horse), 2.0, 0.0, 0.0);
+        assert!(wants_to_attack(&wolf, &horse), "cheval sauvage attaquable");
+        horse.horse_tamed = true;
+        assert!(!wants_to_attack(&wolf, &horse), "cheval apprivoisé épargné");
+        let mut llama = snap(3, Some(MobKind::Llama), 2.0, 0.0, 0.0);
+        llama.horse_tamed = true;
+        assert!(!wants_to_attack(&wolf, &llama));
+        let mut camel = snap(4, Some(MobKind::Camel), 2.0, 0.0, 0.0);
+        camel.horse_tamed = true;
+        assert!(!wants_to_attack(&wolf, &camel));
     }
 }

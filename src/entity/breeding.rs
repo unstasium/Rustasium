@@ -134,8 +134,10 @@
 //     `OcelotAttackGoal` et `CatAvoidEntityGoal` sont portés par le sélecteur
 //     (`ai/tables.rs`/`mob.rs`) ; `FollowMobGoal` (perroquet, priorité 3) est
 //     porté par `Goal::FollowMob` et `LandOnOwnersShoulderGoal` par
-//     `entity::shoulder`/`app::mobs` ; reste non portée l'immunité d'attaque
-//     envers le propriétaire ;
+//     `entity::shoulder`/`app::mobs` ; l'immunité d'attaque envers le
+//     propriétaire et les alliés est portée par `ai::targeting`
+//     (`can_attack`, `is_allied_to`, `wants_to_attack` — équidés apprivoisés
+//     et loups apprivoisés épargnés) ;
 //   · variantes : la force du lama (`Strength` 1..=5, stockage
 //     `3 × force`, tirage 1..=max des parents + 3 % de bonus borné 5) est
 //     portée par `Mob::llama_strength`/`set_llama_strength` et `inherit_offspring`
