@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### Correctifs de rendu et gameplay (retours de test en jeu)
+- **Plantes/lichens invisibles** : `cutout_bind_group` lié au bon buffer
+  d'origines de sections (`section_origins`) — les quads cutout (herbes,
+  fleurs, lichens, vitres, torches, rails) s'affichent à leur position ;
+  `short_grass` classé `Cutout`.
+- **Éclairage** : lightmap en `Rgba8UnormSrgb` + décodage sRGB→linéaire de
+  l'AO, de la teinte biome, du face-shading et des teintes (entités,
+  particules, block entities, joueur, LOD) → contraste et couleurs fidèles ;
+  `emissiveRendering` limité à magma/capteurs sculk actifs et skylight réel
+  conservé autour des torches (fini le « plein jour partout » et les blocs
+  lumineux aléatoires) ; tests maison fermée, torche, fourneau, redstone ore,
+  glow lichen, bordures de chunks.
+- **Mobs rouges en permanence** : overlay de dégâts uniquement si
+  `hurtTime > 0` ou `deathTime > 0` (entiers) via `damage_overlay` ; plus de
+  teinte rouge pour un mob sain.
+- **Rotation tête/corps des mobs** : vitesses `getHeadRotSpeed`, écrêtage
+  `LookControl` ±`getMaxHeadYRot` (75° par défaut, valeurs par espèce),
+  `BodyRotationControl` à l'arrêt, plus de flip de 180° (moutons/quadrupèdes).
+- **Particules de mort** : `MobParticleKind::Poof` → `ParticleKind::Poof`
+  (sprites `generic_7..0`, gravité/friction/jitter Vanilla) et non `Explosion`.
+- **Modèle joueur / attaque** : `setupAttackAnimation` assigne les positions
+  absolues Vanilla (bras attachés au corps) ; face DOWN des cubes corrigée
+  globalement (`[5,4,0,1]`) → plus de trous ; pose cavalier/nage/vol plané.
+- **Mouvement/caméra** : `prev_bob` mis à jour par tick (fin du tremblement
+  20 Hz), hauteur des yeux lissée/interpolée (`Camera.tick`) ; tests de
+  continuité 60 fps, frames irrégulières, accélération, accroupi.
+- **Barre d'XP / lag** : vrais sprites `icons.png` (fond `(0,64,182,5)`,
+  remplissage `(0,69,k,5)`, niveau `0x80FF20` ombré) ; optimisations GUI
+  (glyphes), HUD (allocations), `frame.rs` (clones/verrous),
+  `sync_vertex_metadata` (×838).
+
 ### Rendu : fumée de feu de camp, Enderman creepy et contexte entité des boussoles/horloges
 - **`render/particles.rs`** : case dédiée au tick de `CampfireSmoke` et
   `CampfireSignalSmoke` (`CampfireSmokeParticle.tick`) : dérive horizontale
