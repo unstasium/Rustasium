@@ -1241,6 +1241,11 @@ pub struct EntityVisualData {
     /// couleur de l'équipe scoreboard sinon). `Some(rgb)` déclenche la passe
     /// silhouette lumineuse à travers les murs (`OutlineBufferSource`).
     pub glowing: Option<[f32; 3]>,
+    /// `EntityRenderer.getRenderOffset` en espace monde (blocs) : ajouté aux
+    /// sommets finaux de toutes les couches avant `render_transform`. Utilisé
+    /// par l'Enderman « creepy » (`EndermanRenderer.getRenderOffset` :
+    /// `(nextGaussian()×0,02, 0, nextGaussian()×0,02)`). `[0; 3]` par défaut.
+    pub render_offset: [f32; 3],
 }
 
 impl EntityVisualData {

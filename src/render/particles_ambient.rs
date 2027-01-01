@@ -101,7 +101,8 @@
 //   `block_entity::positions_of(Campfire)` : fumée principale **et** les 4
 //   colonnes de cuisson (`CampfireBlockEntity.particleTick`, 2ᵉ boucle) ; la
 //   dérive horizontale aléatoire de `CampfireSmokeParticle.tick`
-//   (`±1/5000` par axe) n'est pas simulée par le moteur de particules ;
+//   (`±1/5000` par axe) est simulée par le tick dédié de `render::particles`
+//   (gravité directe `3e-6` et absence de friction comprises) ;
 // - `CampfireSmokeParticle` « signal » est un type séparé pour sa durée
 //   (280-330 ticks) et conserve le même sprite `big_smoke_*`.
 

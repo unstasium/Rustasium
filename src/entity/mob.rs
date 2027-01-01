@@ -4859,6 +4859,12 @@ pub struct PolarBearState {
 /// `TraderLlama` sans `DespawnDelay` NBT garde ce compte à rebours.
 pub const TRADER_LLAMA_DESPAWN_DELAY: i32 = 47_999;
 
+// `EndermanRenderer.random` (rendu uniquement, jamais le PRNG de jeu).
+std::thread_local! {
+    static ENDERMAN_RENDER_OFFSET_RNG: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0x9E37_79B9) };
+}
+
 /// Un mob vivant (monstre ou créature) : physique + IA.
 #[derive(Clone, Debug)]
 pub struct Mob {
@@ -36453,6 +36459,14 @@ impl Mob {
     /// Variante interpolée de [`Mob::render_visuals`] : `tickCount +
     /// partialTick`, `hurtTime − partialTick` et `deathTime + partialTick`
     /// suivent `EntityRenderDispatcher` / `LivingEntityRenderer`.
+    /// `RandomSource` client propre à `EndermanRenderer` (un seul par
+    /// renderer, avancé par entité rendue et par frame) : xorshift thread-local.
+    pub fn enderman_render_offset_for_test(rng: &mut u32) -> [f32; 3] {
+        let ox = crate::entity::next_gaussian(rng) * 0.02;
+        let oz = crate::entity::next_gaussian(rng) * 0.02;
+        [ox as f32, 0.0, oz as f32]
+    }
+
     pub fn render_visuals_at(&self, partial: f32) -> EntityVisualData {
         let mut visual = self.render_visuals();
         let a = partial.clamp(0.0, 1.0);
@@ -36593,6 +36607,20 @@ impl Mob {
                     *t += a;
                 }
             }
+        }
+        if self.kind == MobKind::Enderman && self.is_creepy() {
+            // `EndermanRenderer.getRenderOffset` : un `RandomSource` propre au
+            // renderer (partagé entre endermans) tire deux gaussiennes ×0,02
+            // par frame de rendu. Ici un xorshift thread-local dédié au rendu
+            // (aucun tirage sur le PRNG de simulation).
+            let offset = ENDERMAN_RENDER_OFFSET_RNG.with(|cell| {
+                let mut rng = cell.get();
+                let ox = crate::entity::next_gaussian(&mut rng) * 0.02;
+                let oz = crate::entity::next_gaussian(&mut rng) * 0.02;
+                cell.set(rng);
+                [ox as f32, 0.0, oz as f32]
+            });
+            visual.render_offset = offset;
         }
         visual
     }
@@ -37509,6 +37537,7 @@ impl Mob {
             sheep_fur_tint,
             snow_golem_pumpkin_removed,
             glowing,
+            render_offset: [0.0; 3],
         }
     }
 
@@ -42193,8 +42222,23 @@ mod tests {
         let mut mob = spawn(MobKind::Enderman, 0.5, 300.0, 0.5);
         assert!(!mob.is_creepy());
         assert_eq!(mob.movement_speed(), 0.3);
+        assert_eq!(
+            mob.render_visuals_at(0.0).render_offset,
+            [0.0; 3],
+            "enderman calme : aucun getRenderOffset"
+        );
         mob.ai.stare_ticks = ENDERMAN_AGGRO_TICKS;
         assert!(mob.is_creepy(), "5 ticks de regard = creepy");
+        let creepy = mob.render_visuals_at(0.0).render_offset;
+        assert_eq!(creepy[1], 0.0, "offset vertical nul");
+        assert!(
+            creepy[0] != 0.0 || creepy[2] != 0.0,
+            "creepy : offset horizontal aléatoire non nul"
+        );
+        assert!(
+            creepy[0].abs() < 0.12 && creepy[2].abs() < 0.12,
+            "gaussienne ×0,02 bornée en pratique : {creepy:?}"
+        );
         assert!((mob.movement_speed() - 0.45).abs() < 1e-6, "+0.15");
         // Attaque du joueur (`Player`) → colère persistante ; des dégâts
         // d'environnement (eau/générique) ne doivent pas colérer un Enderman.

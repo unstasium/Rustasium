@@ -888,6 +888,15 @@ fn apply_visual_transforms(
             v.tint[2] *= RED_OVERLAY_FACTOR;
         }
     }
+    // `EntityRenderDispatcher.render` : `translate(pos + getRenderOffset)`
+    // avant le renderer (offset en espace monde, donc hors échelle/rotation).
+    if visuals.render_offset != [0.0; 3] {
+        for v in vertices.iter_mut() {
+            v.position[0] += visuals.render_offset[0];
+            v.position[1] += visuals.render_offset[1];
+            v.position[2] += visuals.render_offset[2];
+        }
+    }
     if let Some(m) = visuals.render_transform {
         for v in vertices.iter_mut() {
             let p = m
@@ -3271,6 +3280,31 @@ mod tests {
             assert!((b.position[1] - (a.position[1] * 0.5 + 64.0)).abs() < 1e-4);
             assert!((b.position[2] - (a.position[2] * 0.5 + 20.0)).abs() < 1e-4);
         }
+    }
+
+    /// `EntityVisualData::render_offset` (Enderman « creepy ») : translation
+    /// monde appliquée à toutes les couches, sans être tournée/échelle par
+    /// `world_transform`.
+    #[test]
+    fn render_offset_enderman_creepy_translation_monde() {
+        let d = data(ModelKind::Enderman);
+        let (v0, _) = entity_vertices_ext(&d, &EntityVisualData::default());
+        let vis = EntityVisualData {
+            render_offset: [0.015, 0.0, -0.025],
+            ..Default::default()
+        };
+        let (v1, _) = entity_vertices_ext(&d, &vis);
+        assert_eq!(v0.len(), v1.len());
+        for (a, b) in v0.iter().zip(v1.iter()) {
+            assert!((b.position[0] - (a.position[0] + 0.015)).abs() < 1e-4);
+            assert!((b.position[1] - a.position[1]).abs() < 1e-5);
+            assert!((b.position[2] - (a.position[2] - 0.025)).abs() < 1e-4);
+        }
+        // Nul : aucune modification (comparaison bit à bit des positions).
+        let plain = EntityVisualData::default();
+        assert_eq!(plain.render_offset, [0.0; 3]);
+        let (v2, _) = entity_vertices_ext(&d, &plain);
+        assert_eq!(v0, v2);
     }
 
     /// `LivingEntityRenderer.isEntityUpsideDown` : `Dinnerbone`/`Grumm`

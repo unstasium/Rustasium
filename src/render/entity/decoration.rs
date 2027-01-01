@@ -72,6 +72,9 @@ pub struct ItemFrameRenderData {
     pub rotation: u8,
     /// Item exposé (`ItemFrame.getItem()`), `None` si vide.
     pub item: Option<ItemStack>,
+    /// Métadonnées NBT de la pile exposée (`ItemFrame.item_raw`), pour les
+    /// propriétés d'items (`CompassItemPropertyFunction` : boussole magnétisée).
+    pub item_meta: Option<crate::minecraft_data::ItemMeta>,
     /// `ItemStack.hasFoil()` de la pile exposée : reflet d'enchantement sur
     /// l'item du cadre (`ItemRenderer.getFoilBufferDirect`).
     pub foil: bool,
@@ -543,11 +546,30 @@ fn frame_light(frame: &ItemFrameRenderData) -> [f32; 2] {
 /// Première texture d'item présente dans l'atlas (icône d'atlas GUI).
 fn item_atlas_entry(
     stack: ItemStack,
+    meta: Option<&crate::minecraft_data::ItemMeta>,
+    frame: &ItemFrameRenderData,
     uvs: &UvMap,
 ) -> Option<(String, [f32; 4])> {
-    crate::render::item_atlas::stack_icon_candidates(stack)
-        .into_iter()
-        .find(|(key, _)| uvs.contains_key(key))
+    // `ItemFrameRenderer` rend l'item avec l'entité `ItemFrame` comme porteuse
+    // (`ItemStack.getEntityRepresentation`) : une boussole/horloge pointe
+    // depuis la position et le lacet du cadre, pas depuis le joueur.
+    let yaw_deg = direction_angles(frame.direction).1;
+    let entity_override = crate::render::item_properties::EntityOverride {
+        position: [
+            frame.position[0] as f64,
+            frame.position[1] as f64,
+            frame.position[2] as f64,
+        ],
+        yaw_deg,
+        is_local_player: false,
+    };
+    crate::render::item_atlas::stack_icon_candidates_meta_ctx(
+        stack,
+        meta,
+        Some(entity_override),
+    )
+    .into_iter()
+    .find(|(key, _)| uvs.contains_key(key))
 }
 
 /// Repère du contenu de carte dans un cadre (`ItemFrameRenderer` pour une
@@ -667,9 +689,11 @@ fn push_frame_item(
             .map_texture
             .as_ref()
             .map(|key| (key.clone(), WHITE))
-            .or_else(|| item_atlas_entry(stack, uvs))
+            .or_else(|| {
+                item_atlas_entry(stack, frame.item_meta.as_ref(), frame, uvs)
+            })
     } else {
-        item_atlas_entry(stack, uvs)
+        item_atlas_entry(stack, frame.item_meta.as_ref(), frame, uvs)
     };
     let Some((key, tint)) = entry else {
         return;
@@ -746,7 +770,9 @@ fn push_frame_item_glint(
     let Some(stack) = frame.item else {
         return;
     };
-    if stack.is_empty() || item_atlas_entry(stack, uvs).is_none() {
+    if stack.is_empty()
+        || item_atlas_entry(stack, frame.item_meta.as_ref(), frame, uvs).is_none()
+    {
         return;
     }
     let Some(glint) = uvs.get(GLINT_ITEM_TEXTURE).copied() else {
@@ -1344,6 +1370,7 @@ mod tests {
                 item: true,
                 ..Default::default()
             }),
+            item_meta: None,
             foil: false,
             glow,
             map,

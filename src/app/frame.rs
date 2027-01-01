@@ -269,11 +269,13 @@ fn build_decoration_render_data(
                         .as_ref()
                         .map(|data| data.decorations.values().cloned().collect())
                         .unwrap_or_default();
+                    let item_meta = frame.item_meta();
                     rd::DecorationRenderData::Frame(rd::ItemFrameRenderData {
                         position: [position.x, position.y, position.z],
                         direction: frame.direction,
                         rotation: frame.rotation,
                         item,
+                        item_meta,
                         foil,
                         glow: frame.glow,
                         map,

@@ -4087,9 +4087,10 @@ mod tests {
     }
 }
 
-/// Cache des faces plates d'un item pur, indexé par id d'item et teinte
-/// `ItemColors` (les teintes dépendent de l'item : cuir, œuf de spawn).
-type IconFaceKey = (u16, u32);
+/// Cache des faces plates d'un item pur, indexé par id d'item, teinte
+/// `ItemColors` (cuir, œuf de spawn) et UV résolus (une boussole/horloge
+/// change de texture dynamique selon son entité porteuse).
+type IconFaceKey = (u16, u32, [u32; 4]);
 
 fn icon_face_cache(
 ) -> &'static Mutex<HashMap<IconFaceKey, ItemFaceMesh, BuildHasherDefault<ChunkHasher>>> {
@@ -4108,9 +4109,13 @@ thread_local! {
 
 #[inline]
 fn icon_face_tls_slot(key: IconFaceKey) -> usize {
-    let mixed = (key.0 as usize)
+    let mut mixed = (key.0 as usize)
         .wrapping_mul(0x9E37)
         ^ (key.1 as usize).wrapping_mul(0x85EB_CA6B);
+    for uv_bits in key.2 {
+        mixed = (mixed.rotate_left(7) ^ uv_bits as usize)
+            .wrapping_mul(0x9E37_79B9);
+    }
     (mixed ^ (mixed >> 13)) & (ICON_FACE_TLS_SLOTS - 1)
 }
 
@@ -4124,16 +4129,28 @@ fn item_render_faces(
         && crate::minecraft_data::item_block_item_of(it.item_id).is_none()
         && crate::minecraft_data::item_has_icon_texture(it.item_id)
     {
-        // `ItemProperties` (arbalète chargée : flèche/fusée) : un item au sol
-        // n'a pas d'entité utilisatrice, donc `pulling = 0`, mais `charged`
-        // lit bien le NBT de la pile.
-        let key = crate::render::item_atlas::item_icon_for_state(
+        // `ItemProperties` : un item au sol n'a pas d'entité utilisatrice
+        // (`pulling = 0`, mais `charged` lit le NBT de la pile) ; pour une
+        // boussole/horloge, `ItemStack.getEntityRepresentation()` est
+        // l'`ItemEntity` elle-même (position et lacet de l'entité).
+        let override_ctx = crate::render::item_properties::EntityOverride {
+            position: [
+                it.position.x as f64,
+                it.position.y as f64,
+                it.position.z as f64,
+            ],
+            yaw_deg: it.yaw,
+            is_local_player: false,
+        };
+        let key = crate::render::item_atlas::item_icon_for_state_ctx(
             it.item_id,
             it.meta.as_ref(),
             false,
             0,
             0,
             25,
+            Some(override_ctx),
+            0,
         );
         if let Some(uv) = lookup(&key) {
             // `ItemColors` de la texture dessinée (cuir par défaut, œuf de
@@ -4158,6 +4175,12 @@ fn icon_faces(item_id: u16, uv: crate::render::atlas_dynamic::UvRect, tint: [f32
         item_id,
         tint.iter()
             .fold(0u32, |acc, c| acc.rotate_left(8) ^ c.to_bits()),
+        [
+            uv.u_min.to_bits(),
+            uv.v_min.to_bits(),
+            uv.u_max.to_bits(),
+            uv.v_max.to_bits(),
+        ],
     );
     let slot = icon_face_tls_slot(key);
     let hit = ICON_FACE_TLS.with(|cell| {
@@ -4961,6 +4984,12 @@ mod items_into_tests {
         assert_eq!(i1.0.len(), 8);
         let i3 = icon_faces(coal, uv, [0.2, 0.2, 0.2]);
         assert_ne!(i1.0, i3.0, "teintes distinctes mises en cache séparément");
+        // Les UV font partie de la clé : une boussole/horloge dynamique change
+        // de texture sans réutiliser la géométrie de l'ancienne texture.
+        let uv2 = UvRect::new(16, 0, 32, 16, 4096, 4096);
+        let i4 = icon_faces(coal, uv2, [0.8, 0.6, 0.4]);
+        assert_ne!(i1.0, i4.0, "UV distincts : géométrie distincte");
+        assert_eq!(i4.0.len(), 8);
     }
 
     /// **Mesure reproductible** (`#[ignore]`) : 200 000 recherches de faces

@@ -4211,6 +4211,10 @@ impl ParticleSystem {
             drip_spawns.clear();
             let mut drip_sounds = std::mem::take(&mut self.drip_sounds_scratch);
             drip_sounds.clear();
+            // RNG visuel du tick (`CampfireSmokeParticle.tick` : dérive
+            // horizontale `±nextFloat()/5000`), pris localement le temps de
+            // la boucle qui emprunte `self.particles`.
+            let mut tick_rng = self.rng;
             for p in &mut self.particles {
                 p.age = p.age.saturating_add(1);
                 match p.kind {
@@ -4476,6 +4480,31 @@ impl ParticleSystem {
                             p.velocity.y -= 0.0074;
                         }
                     }
+                    // `CampfireSmokeParticle.tick` (cosy et signal) : dérive
+                    // horizontale `xd/zd += nextFloat()/5000 × ±1` (un
+                    // `nextBoolean` par axe, ordre Java), gravité **directe**
+                    // `yd -= 3e-6` (pas ×0,04) puis `move` sans friction.
+                    ParticleKind::CampfireSmoke | ParticleKind::CampfireSignalSmoke => {
+                        let mut next_f = |rng: &mut u32| {
+                            (next_u32_state(rng) >> 8) as f32 / 16_777_216.0
+                        };
+                        let drift_x = next_f(&mut tick_rng) / 5000.0
+                            * if next_u32_state(&mut tick_rng) & 1 == 0 {
+                                1.0
+                            } else {
+                                -1.0
+                            };
+                        let drift_z = next_f(&mut tick_rng) / 5000.0
+                            * if next_u32_state(&mut tick_rng) & 1 == 0 {
+                                1.0
+                            } else {
+                                -1.0
+                            };
+                        p.velocity.x += drift_x;
+                        p.velocity.z += drift_z;
+                        p.velocity.y -= p.gravity;
+                        let _ = particle_move(p, world);
+                    }
                     _ => {
                         if p.gravity != 0.0 && p.gravity.is_finite() {
                             p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
@@ -4525,6 +4554,7 @@ impl ParticleSystem {
                     p.color[3] = (0.6 - (p.age as f32 - 1.0) * 0.125).max(0.0);
                 }
             }
+            self.rng = tick_rng;
             for (kind, pos, velocity) in drip_spawns.drain(..) {
                 self.spawn_with_velocity(kind, pos, velocity);
             }
@@ -6990,6 +7020,49 @@ mod tests {
         let mut smoke = manual_particle(ParticleKind::Smoke, v(0.0, 0.0, 0.0));
         smoke.age = 99;
         assert_eq!(render_alpha(&smoke), smoke.color[3]);
+    }
+
+    /// `CampfireSmokeParticle.tick` : dérive horizontale bornée
+    /// `|Δvx|,|Δvz| ≤ 1/5000` par tick, gravité directe `3e-6` (sans le
+    /// facteur 0,04 générique) et aucune friction (vitesse conservée).
+    #[test]
+    fn fumee_feu_de_camp_derive_gravite_directe_sans_friction() {
+        let mut ps = ParticleSystem::new(0x1234_5678);
+        ps.spawn_with_velocity(
+            ParticleKind::CampfireSmoke,
+            v(0.0, 64.0, 0.0),
+            v(0.0, 0.07, 0.0),
+        );
+        let initial = ps.particles[0].velocity;
+        ps.tick(1);
+        let after = ps.particles[0].velocity;
+        let dx = after.x - initial.x;
+        let dz = after.z - initial.z;
+        assert!(dx != 0.0 || dz != 0.0, "la dérive x/z est appliquée");
+        assert!(dx.abs() <= 1.0 / 5000.0 + 1e-9, "Δvx={dx}");
+        assert!(dz.abs() <= 1.0 / 5000.0 + 1e-9, "Δvz={dz}");
+        assert!(
+            ((initial.y - after.y) - 3.0e-6).abs() < 1e-7,
+            "gravité directe 3e-6, obtenu {}",
+            initial.y - after.y
+        );
+        // Sans friction : la composante y ne subit pas ×0,96.
+        assert!((after.y - (0.07 - 3.0e-6)).abs() < 1e-6);
+        // 60 ticks : la dérive reste bornée à 60/5000 et la vitesse y à 60·3e-6.
+        let before_60 = ps.particles[0].velocity;
+        ps.tick(59);
+        let after_60 = ps.particles[0].velocity;
+        assert!((after_60.x - before_60.x).abs() <= 59.0 / 5000.0 + 1e-6);
+        assert!((after_60.y - before_60.y + 59.0 * 3.0e-6).abs() < 1e-6);
+        // Le signal suit le même tick (même géométrie, seule la durée diffère).
+        let mut signal = ParticleSystem::new(0x1234_5678);
+        signal.spawn_with_velocity(
+            ParticleKind::CampfireSignalSmoke,
+            v(0.0, 64.0, 0.0),
+            v(0.0, 0.07, 0.0),
+        );
+        signal.tick(1);
+        assert_eq!(signal.particles[0].velocity, after);
     }
 
     /// Totem : `TrackingEmitter` déterministe (même graine → mêmes particules),

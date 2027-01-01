@@ -472,6 +472,55 @@ mod tests {
     }
 
     #[test]
+    fn entity_override_ignore_le_contexte_joueur_pour_boussole() {
+        clear_context();
+        let mut c = ctx();
+        c.game_time = 1;
+        c.has_entity = true;
+        c.entity_x = 0.5;
+        c.entity_y = 64.0;
+        c.entity_z = 0.5;
+        c.entity_yaw_deg = 0.0;
+        c.is_local_player = false;
+        set_context(c.clone());
+        let player_key = texture_key_for_state("compass", None, 0, None).unwrap();
+
+        // Même position/lacet que le joueur, via l'entité porteuse explicite :
+        // formules directes identiques (non-locales).
+        let same_override = EntityOverride {
+            position: [0.5, 64.0, 0.5],
+            yaw_deg: 0.0,
+            is_local_player: false,
+        };
+        let override_key =
+            texture_key_for_state("compass", None, 0, Some(same_override)).unwrap();
+        assert_eq!(
+            player_key, override_key,
+            "même position/lacet → même cadre de texture"
+        );
+
+        // Déplacer le joueur ne change plus la texture d'une entité encadrée
+        // (le cadre utilise sa propre position, pas celle du joueur).
+        c.entity_x = 80.5;
+        c.entity_z = -40.5;
+        c.entity_yaw_deg = 180.0;
+        c.game_time = 2;
+        set_context(c);
+        let after_move =
+            texture_key_for_state("compass", None, 0, Some(same_override)).unwrap();
+        assert_eq!(
+            override_key, after_move,
+            "la boussole encadrée ignore le déplacement du joueur"
+        );
+        let moved_player = texture_key_for_state("compass", None, 0, None).unwrap();
+        assert_ne!(
+            moved_player, override_key,
+            "le joueur, lui, voit une direction différente"
+        );
+        clear_context();
+    }
+
+    #[test]
     fn recovery_compass_uses_last_death_location() {
         clear_context();
         let mut c = ctx();

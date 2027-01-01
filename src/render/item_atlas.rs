@@ -1143,6 +1143,18 @@ pub fn item_icon_candidates_tinted_meta(
     meta: Option<&crate::minecraft_data::ItemMeta>,
     ctx: &crate::render::item_tint::ItemTintContext,
 ) -> Vec<(String, [f32; 4])> {
+    item_icon_candidates_tinted_meta_ctx(item_id, meta, ctx, None)
+}
+
+/// Variante avec entité porteuse explicite (`ItemStack.getEntityRepresentation`
+/// pour une boussole/horloge au sol ou dans un cadre : position et rotation de
+/// l'entité, `CompassItemPropertyFunction`).
+pub fn item_icon_candidates_tinted_meta_ctx(
+    item_id: u16,
+    meta: Option<&crate::minecraft_data::ItemMeta>,
+    ctx: &crate::render::item_tint::ItemTintContext,
+    entity_override: Option<crate::render::item_properties::EntityOverride>,
+) -> Vec<(String, [f32; 4])> {
     let mut out: Vec<(String, [f32; 4])> = Vec::new();
     let name = crate::minecraft_data::item_name_by_id(item_id as u32).unwrap_or("");
     let stateful = matches!(
@@ -1150,7 +1162,16 @@ pub fn item_icon_candidates_tinted_meta(
         "crossbow" | "bow" | "bundle" | "clock" | "compass" | "recovery_compass"
     );
     let first = if stateful {
-        Some(item_icon_for_state(item_id, meta, false, 0, 0, 25))
+        Some(item_icon_for_state_ctx(
+            item_id,
+            meta,
+            false,
+            0,
+            0,
+            25,
+            entity_override,
+            0,
+        ))
     } else {
         crate::minecraft_data::item_icon_texture(item_id).map(str::to_string)
     };
@@ -1395,6 +1416,29 @@ pub fn stack_icon_candidates_tinted(
     }
     if stack.item {
         item_icon_candidates_tinted(stack.id, ctx)
+    } else {
+        block_icon_candidates(stack.id)
+    }
+}
+
+/// Variante de [`stack_icon_candidates`] avec les métadonnées NBT de la pile
+/// et une entité porteuse explicite (`ItemFrameRenderer` : cadre = entité
+/// `ItemFrame`, position et lacet du support).
+pub fn stack_icon_candidates_meta_ctx(
+    stack: ItemStack,
+    meta: Option<&crate::minecraft_data::ItemMeta>,
+    entity_override: Option<crate::render::item_properties::EntityOverride>,
+) -> Vec<(String, [f32; 4])> {
+    if stack.is_empty() {
+        return Vec::new();
+    }
+    if stack.item {
+        item_icon_candidates_tinted_meta_ctx(
+            stack.id,
+            meta,
+            &crate::render::item_tint::ItemTintContext::from_meta(meta),
+            entity_override,
+        )
     } else {
         block_icon_candidates(stack.id)
     }

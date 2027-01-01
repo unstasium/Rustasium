@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Rendu : fumée de feu de camp, Enderman creepy et contexte entité des boussoles/horloges
+- **`render/particles.rs`** : case dédiée au tick de `CampfireSmoke` et
+  `CampfireSignalSmoke` (`CampfireSmokeParticle.tick`) : dérive horizontale
+  `xd/zd += nextFloat()/5000 × ±1` (un `nextBoolean` par axe, ordre Java),
+  gravité **directe** `yd -= 3e-6` (et non `×0,04` du tick générique) et
+  **sans friction** (le tick Java ne rappelle pas `super.tick`). La dérive
+  consomme le RNG visuel du système (`ParticleSystem::rng`), de façon
+  déterministe. Écart documenté dans `render/particles_ambient.rs` retiré.
+- **`render/entity`** : `EndermanRenderer.getRenderOffset` (état `isCreepy` :
+  `(nextGaussian()×0,02, 0, nextGaussian()×0,02)`) est porté par
+  `EntityVisualData::render_offset`, rempli par `Mob::render_visuals_at`
+  depuis un xorshift dédié au rendu (`ENDERMAN_RENDER_OFFSET_RNG`, jamais le
+  PRNG de jeu) et ajouté aux sommets finaux par `apply_visual_transforms`
+  (translation espace monde, hors échelle/rotation, comme
+  `EntityRenderDispatcher.render`).
+- **`render/item_properties.rs` + `render/item_atlas.rs` + `render/models.rs` +
+  `render/entity/decoration.rs` + `app/frame.rs`** : les boussoles/horloges
+  au sol (`ItemEntity`) et dans les cadres (`ItemFrame`) résolvent leur texture
+  depuis l'entité porteuse (`ItemStack.getEntityRepresentation` :
+  position/lacet de l'`ItemEntity` ou de l'`ItemFrame`, métadonnées NBT du
+  cadre désormais transmises par `ItemFrameRenderData::item_meta`) au lieu du
+  contexte joueur. Le cache des faces d'icônes (`IconFaceKey`) inclut les UV
+  résolus pour ne pas réutiliser une texture dynamique périmée.
+- **Tests** : `fumee_feu_de_camp_derive_gravite_directe_sans_friction`,
+  `render_offset_enderman_creepy_translation_monde`,
+  `entity_override_ignore_le_contexte_joueur_pour_boussole`,
+  `enderman_colere_creepy_et_vitesse` (offset nul/creepy),
+  `caches_tls_faces_items_et_icones_identiques` (clé UV) ; suites `render::`
+  (921) et `render::entity::decoration` (14) vertes.
+
 ### Gameplay/mobs : argenté — `destroyBlock` (level event 2001 + `BLOCK_DESTROY`) et `spawnAnim`
 - **`entity/mob.rs`** : `silverfish_wake_friends_tick` émet désormais, sous
   `mobGriefing`, la particule de casse `MobParticleKind::BlockBreak` portant
