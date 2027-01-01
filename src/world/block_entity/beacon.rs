@@ -95,9 +95,9 @@ impl BeamSection {
 
 /// État d'une balise (`BeaconBlockEntity`).
 ///
-/// `beam_sections`/`last_check_y`/`effect_timer` sont **runtime** (non
-/// persistés, comme Vanilla : seuls `Levels`, `Primary` et `Secondary` sont
-/// écrits en NBT).
+/// `beam_sections`/`checking_beam_sections`/`last_check_y`/`effect_timer` sont
+/// **runtime** (non persistés, comme Vanilla : seuls `Levels`, `Primary` et
+/// `Secondary` sont écrits en NBT).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BeaconState {
     /// `levels` : 0 à 4.
@@ -106,12 +106,16 @@ pub struct BeaconState {
     pub primary: Option<i32>,
     /// Effet secondaire choisi (`secondaryPower`).
     pub secondary: Option<i32>,
-    /// Segments du faisceau (`beamSections`).
+    /// Segments du faisceau (`beamSections`), publiés au commit du balayage.
     pub beam_sections: Vec<BeamSection>,
-    /// Dernier Y vérifié (`lastCheckY`, balayage incrémental Vanilla). Ici le
-    /// balayage est refait d'un bloc à chaque rafraîchissement.
+    /// Segments en cours de balayage (`checkingBeamSections` côté Vanilla) :
+    /// construits par tranches de 10 blocs par tick avant d'être publiés.
+    pub checking_beam_sections: Vec<BeamSection>,
+    /// Dernier Y vérifié (`lastCheckY`, balayage incrémental Vanilla :
+    /// `min_build_height - 1` au démarrage/au commit).
     pub last_check_y: i32,
-    /// Compteur interne : prochain tick d'application des effets (80 ticks).
+    /// Compteur interne : ticks restants avant le prochain rafraîchissement
+    /// `gameTime % 80 == 0` (pyramide, effets, son d'ambiance).
     pub effect_timer: i32,
 }
 
@@ -122,10 +126,54 @@ impl Default for BeaconState {
             primary: None,
             secondary: None,
             beam_sections: Vec::new(),
+            checking_beam_sections: Vec::new(),
             last_check_y: i32::MIN,
             effect_timer: 0,
         }
     }
+}
+
+/// Sons émis par `BeaconBlockEntity.tick`/`playSound` (catégorie `BLOCKS`,
+/// volume 1, pitch 1, position du bloc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeaconSound {
+    /// `block.beacon.activate` (transition `levels > 0` au commit du faisceau).
+    Activate,
+    /// `block.beacon.deactivate` (transition inverse).
+    Deactivate,
+    /// `block.beacon.ambient` (toutes les 80 ticks quand la balise est active).
+    Ambient,
+    /// `block.beacon.power_select` (`ContainerData.set` d'un effet avec un
+    /// faisceau non vide).
+    PowerSelect,
+}
+
+impl BeaconSound {
+    /// Nom `sounds.json` du son.
+    pub fn sound_name(self) -> &'static str {
+        match self {
+            BeaconSound::Activate => "block.beacon.activate",
+            BeaconSound::Deactivate => "block.beacon.deactivate",
+            BeaconSound::Ambient => "block.beacon.ambient",
+            BeaconSound::PowerSelect => "block.beacon.power_select",
+        }
+    }
+}
+
+/// Résultat d'un tick de balise (consommé par l'app : sons, effets,
+/// advancement `construct_beacon`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BeaconTickOutcome {
+    /// Sons à jouer à la position de la balise, dans l'ordre de `tick`.
+    pub sounds: Vec<BeaconSound>,
+    /// Vrai si `gameTime % 80 == 0`, `levels > 0` et faisceau non vide :
+    /// l'app applique [`apply_effects`] aux joueurs dans la portée.
+    pub apply_effects: bool,
+    /// Niveau de la balise quand `CONSTRUCT_BEACON` doit être déclenché
+    /// (`!flag && flag1` au commit du faisceau), à condition qu'un joueur soit
+    /// dans l'AABB `inflate(10, 5, 10)` autour du bloc (`BeaconBlockEntity.tick`
+    /// l. 175).
+    pub construct_beacon: Option<i32>,
 }
 
 impl BeaconState {
@@ -314,6 +362,132 @@ where
         }
     }
     sections
+}
+
+/// `BeaconBlockEntity.tick` (1.20.1) : un tick de balise fidèle.
+///
+/// - **balayage incrémental du faisceau** (`checkingBeamSections`, 10 blocs par
+///   tick, `lastCheckY`), commit quand `lastCheckY >= world_surface_y` (remise
+///   à `min_y - 1`), sons `activate`/`deactivate` et déclenchement
+///   `construct_beacon` sur la transition `levels > 0` ;
+/// - **pyramide et effets toutes les 80 ticks** (`gameTime % 80 == 0`) : la
+///   pyramide n'est recalculée que si un faisceau est déjà publié (`!beamSections
+///   .isEmpty()`), puis `apply_effects` + son `ambient` si `levels > 0` et
+///   faisceau non vide ;
+/// - les blocs sont lus par **état** (`get_state`), le filtre de lumière utilise
+///   `BlockState.getLightBlock >= 15` (`state_light_filter`), borné au monde
+///   (`min_y`, `world_surface_y`).
+///
+/// Écart documenté : `beacon.playSound` est publié dans
+/// [`BeaconTickOutcome::sounds`] (l'app le joue via `AudioEngine::play_named`,
+/// catégorie `Blocks`, volume 1, pitch 1) ; `setRemoved` (son de désactivation
+/// à la casse du bloc) n'est pas émis ici.
+pub fn tick_beacon<F>(
+    state: &mut BeaconState,
+    game_time: i64,
+    get_state: &F,
+    x: i32,
+    y: i32,
+    z: i32,
+    world_surface_y: i32,
+    min_y: i32,
+) -> BeaconTickOutcome
+where
+    F: Fn(i32, i32, i32) -> u16,
+{
+    use crate::world::block::block_of_state;
+    use crate::world::chunk::light::state_light_filter;
+
+    let mut out = BeaconTickOutcome::default();
+    let mut checking = std::mem::take(&mut state.checking_beam_sections);
+    let mut last_check_y = state.last_check_y;
+    let mut by = if last_check_y < y {
+        checking.clear();
+        last_check_y = y - 1;
+        y
+    } else {
+        last_check_y + 1
+    };
+    let mut current = (!checking.is_empty()).then(|| checking.len() - 1);
+    // `for (i1 = 0; i1 < 10 && blockpos.getY() <= l; ++i1)`.
+    for _ in 0..10 {
+        if by > world_surface_y {
+            break;
+        }
+        let block_state = get_state(x, by, z);
+        let block = block_of_state(block_state);
+        let name = crate::minecraft_data::block_name(block);
+        if let Some(color) = beam_block_color(name) {
+            if checking.len() <= 1 {
+                checking.push(BeamSection::new(color));
+                current = Some(checking.len() - 1);
+            } else if let Some(idx) = current {
+                if checking[idx].color == color {
+                    checking[idx].increase();
+                } else {
+                    let last_color = checking[idx].color;
+                    let mixed = [
+                        (last_color[0] + color[0]) / 2.0,
+                        (last_color[1] + color[1]) / 2.0,
+                        (last_color[2] + color[2]) / 2.0,
+                    ];
+                    checking.push(BeamSection::new(mixed));
+                    current = Some(checking.len() - 1);
+                }
+            }
+        } else if current.is_none() || (state_light_filter(block_state) >= 15 && name != "bedrock")
+        {
+            checking.clear();
+            current = None;
+            last_check_y = world_surface_y;
+            break;
+        } else if let Some(idx) = current {
+            checking[idx].increase();
+        }
+        by += 1;
+        last_check_y += 1;
+    }
+
+    let previous_levels = state.levels;
+    if game_time.rem_euclid(80) == 0 {
+        if !state.beam_sections.is_empty() {
+            state.levels = update_base(
+                |bx, by, bz| block_of_state(get_state(bx, by, bz)),
+                x,
+                y,
+                z,
+                min_y,
+            );
+        }
+        if state.levels > 0 && !state.beam_sections.is_empty() {
+            out.apply_effects = true;
+            out.sounds.push(BeaconSound::Ambient);
+        }
+    }
+
+    if last_check_y >= world_surface_y {
+        last_check_y = min_y - 1;
+        let was_active = previous_levels > 0;
+        state.beam_sections = std::mem::take(&mut checking);
+        let is_active = state.levels > 0;
+        if !was_active && is_active {
+            out.sounds.push(BeaconSound::Activate);
+            out.construct_beacon = Some(state.levels);
+        } else if was_active && !is_active {
+            out.sounds.push(BeaconSound::Deactivate);
+        }
+    }
+    state.checking_beam_sections = checking;
+    state.last_check_y = last_check_y;
+    state.effect_timer = {
+        let rem = game_time.rem_euclid(80);
+        if rem == 0 {
+            80
+        } else {
+            (80 - rem) as i32
+        }
+    };
+    out
 }
 
 /// Portée des effets (`applyEffects` : `levels * 10 + 10`).
@@ -757,4 +931,222 @@ mod tests {
         assert!(player_in_range([0.5, -10.0, 0.5], (0, 10, 0), 1, 384));
         assert!(!player_in_range([0.5, -10.5, 0.5], (0, 10, 0), 1, 384));
     }
+    /// `tick_beacon` : balayage incrémental 10 blocs/tick, commit au sommet,
+    /// pyramide/effets sur `gameTime % 80 == 0`, sons activate/ambient.
+    #[test]
+    fn tick_incremental_beam_and_sounds() {
+        data();
+        use crate::minecraft_data::id_by_name;
+        let beacon = crate::world::block::default_state(id_by_name("beacon").unwrap());
+        let iron = crate::world::block::default_state(id_by_name("iron_block").unwrap());
+        let mut state = BeaconState::default();
+        // Pyramide niveau 1 sous (0, 10, 0) : fer à y=9.
+        let get_block = move |x: i32, y: i32, z: i32| -> u16 {
+            if x == 0 && z == 0 && y == 10 {
+                beacon
+            } else if y == 9 && (-1..=1).contains(&x) && (-1..=1).contains(&z) {
+                iron
+            } else {
+                0
+            }
+        };
+        // Faisceau long (surface 100) : blocs y=10..=100 (91 blocs) →
+        // 10 ticks de balayage (10 blocs/tick, le dernier n'en lit qu'un).
+        for t in 0..9i64 {
+            let out = tick_beacon(&mut state, t, &get_block, 0, 10, 0, 100, 0);
+            assert!(state.beam_sections.is_empty(), "pas encore commité t={t}");
+            assert!(out.sounds.is_empty());
+        }
+        assert_eq!(state.last_check_y, 99, "90 blocs inspectés");
+        let out = tick_beacon(&mut state, 9, &get_block, 0, 10, 0, 100, 0);
+        assert_eq!(state.last_check_y, -1, "remis à min_y - 1 après commit");
+        assert!(!state.beam_sections.is_empty());
+        assert_eq!(state.beam_sections[0].height, 91);
+        assert!(out.sounds.is_empty(), "levels encore 0");
+        assert_eq!(state.effect_timer, 71);
+        // Tick 80 (gameTime % 80 == 0) : pyramide calculée (1), effets + ambient.
+        let out = tick_beacon(&mut state, 80, &get_block, 0, 10, 0, 100, 0);
+        assert_eq!(state.levels, 1);
+        assert!(out.apply_effects);
+        assert_eq!(out.sounds, vec![BeaconSound::Ambient]);
+        // Commit de la rescan (tick 80 : 10 blocs depuis min_y-1 → pas commit)
+        // puis activation au commit suivant quand levels > 0 n'était pas actif?
+        // `was_active` = levels avant ce tick (=1) : pas de nouvelle activation.
+        // Test séparé d'activation : surface proche, commit + update même tick.
+        let mut quick = BeaconState::default();
+        let flat = move |x: i32, y: i32, z: i32| -> u16 {
+            if x == 0 && z == 0 && y == 10 {
+                beacon
+            } else if y == 9 && (-1..=1).contains(&x) && (-1..=1).contains(&z) {
+                iron
+            } else {
+                0
+            }
+        };
+        let _ = &flat;
+        // gameTime 0, surface 11 : balayage y=10..=11 (2 blocs) → commit.
+        // Le faisceau était vide : pas d'`apply_effects` ni de pyramide à t=0.
+        let out = tick_beacon(&mut quick, 0, &flat, 0, 10, 0, 11, 0);
+        assert!(!out.apply_effects);
+        assert!(out.sounds.is_empty());
+        assert_eq!(quick.levels, 0);
+        assert!(!quick.beam_sections.is_empty());
+        // Ticks 1..79 : rien (pas de multiple de 80).
+        for t in 1..80i64 {
+            let out = tick_beacon(&mut quick, t, &flat, 0, 10, 0, 11, 0);
+            assert!(out.sounds.is_empty(), "t={t}");
+            assert!(!out.apply_effects);
+        }
+        // gameTime 80 : updateBase (1) + applyEffects/ambient, puis commit :
+        // `was_active` = levels avant le tick (=0), flag1 = levels après (=1) :
+        // activate + construct_beacon (même tick, cas Vanilla du faisceau court).
+        let out = tick_beacon(&mut quick, 80, &flat, 0, 10, 0, 11, 0);
+        assert!(out.apply_effects);
+        assert_eq!(quick.levels, 1);
+        assert_eq!(
+            out.sounds,
+            vec![BeaconSound::Ambient, BeaconSound::Activate]
+        );
+        assert_eq!(out.construct_beacon, Some(1));
+        // Bloc opaque au-dessus : le faisceau est coupé au tick suivant.
+        let stone = crate::world::block::default_state(id_by_name("stone").unwrap());
+        let blocked = move |x: i32, y: i32, z: i32| -> u16 {
+            if x == 0 && z == 0 && y == 10 {
+                beacon
+            } else if y == 11 {
+                stone
+            } else if y == 9 && (-1..=1).contains(&x) && (-1..=1).contains(&z) {
+                iron
+            } else {
+                0
+            }
+        };
+        let out = tick_beacon(&mut quick, 81, &blocked, 0, 10, 0, 12, 0);
+        assert!(quick.beam_sections.is_empty());
+        // Vanilla ne sonne `deactivate` que sur la transition de `levels` au
+        // commit (`was_active`/`levels > 0`) : un faisceau coupé sans changement
+        // de `levels` ne joue rien (le niveau n'est recalculé qu'aux 80 ticks
+        // avec un faisceau déjà publié).
+        assert_eq!(out.sounds, Vec::<BeaconSound>::new());
+        // Pyramide détruite avec faisceau intact : à t=160, `updateBase` rend 0
+        // et le commit du même tick joue `deactivate` (`levels 1 → 0`).
+        let mut down = BeaconState::default();
+        let no_pyramid = move |x: i32, y: i32, z: i32| -> u16 {
+            if x == 0 && z == 0 && y == 10 {
+                beacon
+            } else {
+                0
+            }
+        };
+        let _ = tick_beacon(&mut down, 0, &flat, 0, 10, 0, 11, 0);
+        let _ = tick_beacon(&mut down, 80, &flat, 0, 10, 0, 11, 0);
+        assert_eq!(down.levels, 1);
+        let out = tick_beacon(&mut down, 160, &no_pyramid, 0, 10, 0, 11, 0);
+        assert_eq!(down.levels, 0);
+        assert_eq!(out.sounds, vec![BeaconSound::Deactivate]);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 64 balises à faisceau haut
+    /// (bord de verre jusqu'à y=300) sur 200 ticks — ancien balayage complet
+    /// par tick (`beam_sections` + `update_base`) contre
+    /// [`tick_beacon`] incrémental (10 blocs/tick, pyramide aux 80 ticks).
+    /// `cargo test --bin minecraft_rs --profile test bench_beacon_scan_incremental -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_beacon_scan_incremental() {
+        data();
+        use crate::minecraft_data::id_by_name;
+        let beacon = id_by_name("beacon").unwrap();
+        let glass = id_by_name("red_stained_glass").unwrap();
+        let get_block = |x: i32, y: i32, z: i32| -> u16 {
+            if x == 0 && z == 0 && y == 10 {
+                beacon
+            } else if x == 0 && z == 0 && y > 10 && y <= 300 {
+                glass
+            } else {
+                0
+            }
+        };
+        let get_state = |x: i32, y: i32, z: i32| -> u16 {
+            crate::world::block::default_state(get_block(x, y, z))
+        };
+        let n = 64usize;
+        let ticks = 200i64;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let mut state = BeaconState::default();
+                state.last_check_y = -1;
+                for tick in 0..ticks {
+                    let x = (i as i32) * 100;
+                    if tick.rem_euclid(80) == 0 {
+                        state.levels = update_base(
+                            |bx, by, bz| {
+                                let _ = (bx, bz);
+                                if by == 9 && (bx - x).abs() <= 1 && bz.abs() <= 1 {
+                                    crate::minecraft_data::id_by_name("iron_block").unwrap()
+                                } else {
+                                    0
+                                }
+                            },
+                            x,
+                            10,
+                            0,
+                            0,
+                        );
+                    }
+                    state.beam_sections = beam_sections(
+                        |bx, by, bz| {
+                            if bx == x && bz == 0 {
+                                get_block(0, by, 0)
+                            } else {
+                                0
+                            }
+                        },
+                        x,
+                        10,
+                        0,
+                        383,
+                    );
+                }
+                std::hint::black_box(state.beam_sections.len());
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let mut state = BeaconState::default();
+                for tick in 0..ticks {
+                    let x = (i as i32) * 100;
+                    let res = tick_beacon(
+                        &mut state,
+                        tick,
+                        &|bx, by, bz| {
+                            if bx == x && bz == 0 {
+                                get_state(0, by, 0)
+                            } else {
+                                0
+                            }
+                        },
+                        x,
+                        10,
+                        0,
+                        301,
+                        0,
+                    );
+                    std::hint::black_box(&res);
+                }
+                std::hint::black_box(state.beam_sections.len());
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "balises {n}×{ticks} ticks : balayage complet {best_old:.3} ms → incrémental {best_new:.3} ms (×{:.1})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
+    }
+
 }

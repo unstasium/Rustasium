@@ -2692,10 +2692,25 @@ impl App {
             Some(BlockEntity::Beacon(b)) => b,
             Some(_) | None => BeaconState::default(),
         };
+        // `BeaconBlockEntity` (`ContainerData.set` de `primaryPower`) :
+        // `BEACON_POWER_SELECT` quand un faisceau est déjà publié
+        // (`!beamSections.isEmpty()`).
+        let power_select = !state.beam_sections.is_empty();
         state.levels = levels;
         state.primary = primary;
         state.secondary = secondary;
         block_entity::store(pos, BlockEntity::Beacon(state));
+        if power_select {
+            if let Some(audio) = &mut self.audio {
+                audio.play_named(
+                    crate::world::block_entity::beacon::BeaconSound::PowerSelect.sound_name(),
+                    crate::audio::SoundCategory::Blocks,
+                    [pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5],
+                    1.0,
+                    1.0,
+                );
+            }
+        }
         self.close_container();
     }
 
@@ -3066,9 +3081,10 @@ impl App {
         }
     }
 
-    /// `BeaconBlockEntity.tick` côté monde : recalcule la pyramide
-    /// (`updateBase`), le faisceau (`beamSections`) et applique les effets
-    /// toutes les 80 ticks (`applyEffects`) aux joueurs dans la portée.
+    /// `BeaconBlockEntity.tick` côté monde : balayage incrémental du faisceau
+    /// (10 blocs/tick), pyramide (`updateBase`) et effets/son d'ambiance
+    /// toutes les 80 ticks (`gameTime % 80 == 0`), sons activate/deactivate et
+    /// advancement `construct_beacon`.
     ///
     /// Le registre est tické sans accès au monde : cette passe est appelée par
     /// [`App::tick_block_entity_step`] sous verrou.
@@ -3082,9 +3098,9 @@ impl App {
             return;
         };
         // Bornes **locales** du moteur (0..height) ; les Y Vanilla -64..319
-        // ne s'appliquent pas aux accès `get_block_world`.
-        let max_y = world.dimension.height() - 1;
+        // ne s'appliquent pas aux accès `get_state_world`.
         let world_height = world.dimension.height();
+        let game_time = world.ticks.now() as i64;
         let player = self.player.map(|p| {
             [
                 p.position.x as f64,
@@ -3093,26 +3109,33 @@ impl App {
             ]
         });
         let mut constructed_beacons: Vec<i32> = Vec::new();
+        let mut sounds: Vec<(
+            crate::world::block_entity::beacon::BeaconSound,
+            Pos,
+        )> = Vec::new();
         for pos in positions {
             let Some(block_entity::BlockEntity::Beacon(mut state)) =
                 block_entity::take(pos)
             else {
                 continue;
             };
-            let previous_levels = state.levels;
-            // `updateBase` : la pyramide n'est comptée qu'avec un faisceau
-            // existant côté Vanilla ; le coût est négligeable ici.
-            state.levels = beacon::update_base(
-                |x, y, z| world.get_block_world(x, y, z),
+            let surface =
+                crate::world::wandering_trader::world_surface_y(&world, pos.0, pos.2);
+            let min_y = 0;
+            let outcome = beacon::tick_beacon(
+                &mut state,
+                game_time,
+                &|x, y, z| world.get_state_world(x, y, z),
                 pos.0,
                 pos.1,
                 pos.2,
-                0,
+                surface,
+                min_y,
             );
-            // `BeaconBlockEntity.tick` : transition `levels == 0` → `> 0` avec
-            // un joueur dans l'AABB `inflate(10, 5, 10)` autour de la balise
-            // → `CONSTRUCT_BEACON.trigger(player, levels)`.
-            if previous_levels <= 0 && state.levels > 0 {
+            // `BeaconBlockEntity.tick` : `!flag && flag1` au commit du faisceau
+            // avec un joueur dans l'AABB `inflate(10, 5, 10)` autour de la
+            // balise → `CONSTRUCT_BEACON.trigger(player, levels)`.
+            if outcome.construct_beacon.is_some() {
                 if let Some(p) = player {
                     if (p[0] - pos.0 as f64).abs() <= 10.0
                         && (p[2] - pos.2 as f64).abs() <= 10.0
@@ -3123,37 +3146,36 @@ impl App {
                     }
                 }
             }
-            state.beam_sections = if state.levels > 0 {
-                beacon::beam_sections(
-                    |x, y, z| world.get_block_world(x, y, z),
-                    pos.0,
-                    pos.1,
-                    pos.2,
-                    max_y,
-                )
-            } else {
-                Vec::new()
-            };
-            // `getGameTime() % 80 == 0` : 80 ticks entre deux applications.
-            if state.effect_timer == 0 {
-                state.effect_timer = 80;
-                if state.levels > 0 && !state.beam_sections.is_empty() {
-                    if let Some(p) = player {
-                        if beacon::player_in_range(p, pos, state.levels, world_height) {
-                            for effect in
-                                beacon::apply_effects(state.levels, state.primary, state.secondary)
-                            {
-                                self.worlds.effects.add(effect);
-                                self.player_health
-                                    .sync_absorption_effect(&self.worlds.effects);
-                            }
+            if outcome.apply_effects {
+                if let Some(p) = player {
+                    if beacon::player_in_range(p, pos, state.levels, world_height) {
+                        for effect in
+                            beacon::apply_effects(state.levels, state.primary, state.secondary)
+                        {
+                            self.worlds.effects.add(effect);
+                            self.player_health
+                                .sync_absorption_effect(&self.worlds.effects);
                         }
                     }
                 }
             }
+            for sound in outcome.sounds {
+                sounds.push((sound, pos));
+            }
             block_entity::store(pos, block_entity::BlockEntity::Beacon(state));
         }
         drop(world);
+        if let Some(audio) = &mut self.audio {
+            for (sound, pos) in sounds {
+                audio.play_named(
+                    sound.sound_name(),
+                    crate::audio::SoundCategory::Blocks,
+                    [pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5],
+                    1.0,
+                    1.0,
+                );
+            }
+        }
         for level in constructed_beacons {
             self.advancement_construct_beacon(level);
         }

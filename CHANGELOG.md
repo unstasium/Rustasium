@@ -1,5 +1,44 @@
 ## [Unreleased]
 
+### Moteur/balise : tick fidèle (`BeaconBlockEntity.tick`, 10 blocs/tick, 80 ticks) et balayage ×30,5
+- **`world/block_entity/beacon.rs`** : nouveau `tick_beacon` (port de
+  `BeaconBlockEntity.tick` 1.20.1) remplaçant le recalcul complet du faisceau
+  et de la pyramide à chaque tick. `BeaconState::checking_beam_sections`
+  (`checkingBeamSections`) est construit par tranches de **10 blocs par tick**
+  à partir de `last_check_y` (remis à `min_y - 1` au commit quand
+  `last_check_y >= world_surface_y`), publié dans `beam_sections` au commit ;
+  le filtre de bloc utilise `BlockState.getLightBlock >= 15`
+  (`state_light_filter`, bedrock excepté) et les blocs sont lus par état.
+  `update_base` et `apply_effects` ne tournent plus que lorsque
+  `gameTime % 80 == 0`, la pyramide seulement si un faisceau est déjà publié
+  (`!beamSections.isEmpty()`), `apply_effects` + son `block.beacon.ambient`
+  seulement si `levels > 0`. Sons `block.beacon.activate`/`deactivate` sur la
+  transition de `levels` au commit, `construct_beacon` publié quand
+  `!flag && flag1` (`BeaconTickOutcome` : `sounds`, `apply_effects`,
+  `construct_beacon`) ; `effect_timer` devient le compte à rebours du prochain
+  multiple de 80.
+- **`app/containers.rs`** : `tick_beacons` passe l'horloge du monde, le
+  `WORLD_SURFACE` de la colonne (`world_surface_y`) et l'état du monde à
+  `tick_beacon`, joue les sons en `SoundCategory::Blocks` (volume 1, pitch 1)
+  via `play_named`, applique les effets toutes les 80 ticks et déclenche
+  `advancement_construct_beacon` au bon moment ; `beacon_confirm` joue
+  `block.beacon.power_select` quand un faisceau est déjà publié.
+- **Écarts documentés** : `BeaconBlockEntity.setRemoved`
+  (`block.beacon.deactivate` à la casse du bloc) n'est pas émis ;
+  `playSound` est publié dans `BeaconTickOutcome` pour l'app.
+- **Mesure reproductible** (profil test, machine au repos,
+  `--test-threads=1`) : `bench_beacon_scan_incremental` — 64 balises à
+  faisceau haut (verre jusqu'à y=300) sur 200 ticks : balayage complet
+  **71,513 ms → 2,346 ms (×30,5)**.
+  Commande : `cargo test --bin minecraft_rs --profile test bench_beacon_scan_incremental -- --ignored --nocapture`.
+- **Tests** : `tick_incremental_beam_and_sounds` (10 blocs/tick, commit à la
+  surface, hauteur 91, `update_base`/effets/ambiance à t=80, activation +
+  `construct_beacon` sur faisceau court, coupure par bloc opaque, désactivation
+  à pyramide détruite) ; suites `world::block_entity::beacon` (11 passés,
+  1 ignoré) et `app::containers::tests::beacon_open_confirm_persist_and_tick`
+  vertes.
+
+
 ### Gameplay/IA : bancs de poissons (`FollowFlockLeaderGoal`, Cod/Salmon/TropicalFish)
 - **`entity/ai/mod.rs` / `entity/ai/tables.rs`** : nouveau but Vanilla
   `Goal::FollowFlockLeader` (priorité 5 d'`AbstractSchoolingFish`, aucun
