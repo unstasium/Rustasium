@@ -1686,7 +1686,13 @@ pub fn write_blocks(dir: &str, blocks: &[[i64; 4]]) {
 /// Nom du fichier de cache de lumière dans le dossier d'une dimension.
 pub const LIGHT_CACHE_FILE: &str = "light.bin";
 const LIGHT_CACHE_MAGIC: &[u8; 8] = b"MCRLGT01";
-const LIGHT_CACHE_VERSION: u32 = 1;
+/// Version 1 : entrée d'index `{cx, cz, comp_len, raw_len}` (16 o).
+/// Version 2 : ajoute `revision u64` (24 o) pour réutiliser les blobs des
+/// chunks dont la lumière n'a pas changé (sauvegarde incrémentale).
+const LIGHT_CACHE_VERSION: u32 = 2;
+/// Version historique relue (révision 0 : aucun blob réutilisable mais le
+/// contenu reste valide).
+const LIGHT_CACHE_VERSION_V1: u32 = 1;
 
 /// FNV-1a 64 bits (stable, sans dépendance).
 fn fnv1a64(h: &mut u64, bytes: &[u8]) {
@@ -1727,7 +1733,8 @@ pub fn light_cache_fingerprint(
 pub struct LightCache {
     /// Empreinte de l'état du monde ayant produit le cache.
     pub fingerprint: u64,
-    index: HashMap<(i32, i32), (u32, u32)>,
+    /// `(offset, longueur compressée, révision de lumière du chunk)`.
+    index: HashMap<(i32, i32), (u32, u32, u64)>,
     data: Vec<u8>,
 }
 
@@ -1742,7 +1749,12 @@ impl LightCache {
     /// Lumière packée d'un chunk (98 304 octets), décompressée à la demande.
     /// `None` si absent ou corrompu (le chunk sera simplement recalculé).
     pub fn chunk(&self, key: (i32, i32)) -> Option<Vec<u8>> {
-        let &(off, comp_len) = self.index.get(&key)?;
+        self.chunk_with_revision(key).map(|(light, _)| light)
+    }
+    /// Comme [`LightCache::chunk`], avec la révision de lumière enregistrée
+    /// lors de l'écriture du cache.
+    pub fn chunk_with_revision(&self, key: (i32, i32)) -> Option<(Vec<u8>, u64)> {
+        let &(off, comp_len, revision) = self.index.get(&key)?;
         let start = off as usize;
         let end = start.checked_add(comp_len as usize)?;
         let slice = self.data.get(start..end)?;
@@ -1750,10 +1762,18 @@ impl LightCache {
         let mut dec = flate2::read::ZlibDecoder::new(slice);
         std::io::Read::read_to_end(&mut dec, &mut out).ok()?;
         if out.len() == crate::world::chunk::Chunk::block_count() {
-            Some(out)
+            Some((out, revision))
         } else {
             None
         }
+    }
+    /// Blob zlib brut d'un chunk (pour réutilisation sans recompression) et
+    /// sa révision de lumière.
+    pub fn compressed_chunk(&self, key: (i32, i32)) -> Option<(u64, &[u8])> {
+        let &(off, comp_len, revision) = self.index.get(&key)?;
+        let start = off as usize;
+        let end = start.checked_add(comp_len as usize)?;
+        self.data.get(start..end).map(|slice| (revision, slice))
     }
 }
 
@@ -1762,31 +1782,29 @@ pub fn light_cache_path_at(base: &Path) -> PathBuf {
     base.join(LIGHT_CACHE_FILE)
 }
 
-/// Lit et valide le cache de lumière d'un dossier de dimension. `None` si le
-/// fichier est absent, d'une autre version, ou si l'empreinte ne correspond
-/// pas au monde courant (cache invalidé).
-pub fn load_light_cache_at(base: &Path, fingerprint: u64) -> Option<LightCache> {
+/// Lit un cache de lumière sans vérifier l'empreinte (pour réutiliser les
+/// blobs des chunks inchangés lors d'une sauvegarde incrémentale). `None` si
+/// absent, d'une version inconnue ou mal formé.
+pub fn load_light_cache_unchecked_at(base: &Path) -> Option<LightCache> {
     let bytes = std::fs::read(light_cache_path_at(base)).ok()?;
     if bytes.len() < 24 || &bytes[..8] != LIGHT_CACHE_MAGIC {
         return None;
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-    if version != LIGHT_CACHE_VERSION {
+    if version != LIGHT_CACHE_VERSION && version != LIGHT_CACHE_VERSION_V1 {
         return None;
     }
     let fp = u64::from_le_bytes(bytes[12..20].try_into().ok()?);
-    if fp != fingerprint {
-        return None;
-    }
     let count = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
-    let index_end = 24usize.checked_add(count.checked_mul(16)?)?;
+    let entry_size = if version == LIGHT_CACHE_VERSION_V1 { 16 } else { 24 };
+    let index_end = 24usize.checked_add(count.checked_mul(entry_size)?)?;
     if index_end > bytes.len() {
         return None;
     }
     let mut index = HashMap::with_capacity(count);
     let mut off = 0u32;
     for i in 0..count {
-        let p = 24 + i * 16;
+        let p = 24 + i * entry_size;
         let cx = i32::from_le_bytes(bytes[p..p + 4].try_into().ok()?);
         let cz = i32::from_le_bytes(bytes[p + 4..p + 8].try_into().ok()?);
         let comp_len = u32::from_le_bytes(bytes[p + 8..p + 12].try_into().ok()?);
@@ -1794,7 +1812,12 @@ pub fn load_light_cache_at(base: &Path, fingerprint: u64) -> Option<LightCache> 
         if raw_len as usize != crate::world::chunk::Chunk::block_count() {
             return None;
         }
-        index.insert((cx, cz), (off, comp_len));
+        let revision = if version == LIGHT_CACHE_VERSION_V1 {
+            0
+        } else {
+            u64::from_le_bytes(bytes[p + 16..p + 24].try_into().ok()?)
+        };
+        index.insert((cx, cz), (off, comp_len, revision));
         off = off.checked_add(comp_len)?;
     }
     if index_end.checked_add(off as usize)? > bytes.len() {
@@ -1807,19 +1830,39 @@ pub fn load_light_cache_at(base: &Path, fingerprint: u64) -> Option<LightCache> 
     })
 }
 
+/// Lit et valide le cache de lumière d'un dossier de dimension. `None` si le
+/// fichier est absent, d'une autre version, ou si l'empreinte ne correspond
+/// pas au monde courant (cache invalidé).
+pub fn load_light_cache_at(base: &Path, fingerprint: u64) -> Option<LightCache> {
+    let cache = load_light_cache_unchecked_at(base)?;
+    if cache.fingerprint != fingerprint {
+        return None;
+    }
+    Some(cache)
+}
+
 /// Cache de lumière d'une dimension (`saves/<dir>/…`).
 pub fn load_light_cache(dir: &str, dim: Dimension, fingerprint: u64) -> Option<LightCache> {
     load_light_cache_at(&dimension_path(dir, dim), fingerprint)
+}
+
+/// Cache de lumière d'une dimension sans validation d'empreinte (réutilisation
+/// des blobs inchangés à la sauvegarde).
+pub fn load_light_cache_unchecked(dir: &str, dim: Dimension) -> Option<LightCache> {
+    load_light_cache_unchecked_at(&dimension_path(dir, dim))
 }
 
 /// Constructeur incrémental du cache : les chunks sont compressés au fil de
 /// l'eau (pas de copie globale des 600 Mo de lumière).
 pub struct LightCacheWriter {
     fingerprint: u64,
-    /// `(cx, cz, longueur_compressée)` — les blobs sont concaténés dans cet
-    /// ordre, l'offset est donc cumulatif (calculé à la lecture).
-    index: Vec<(i32, i32, u32)>,
+    /// `(cx, cz, longueur_compressée, révision)` — les blobs sont concaténés
+    /// dans cet ordre, l'offset est donc cumulatif (calculé à la lecture).
+    index: Vec<(i32, i32, u32, u64)>,
     data: Vec<u8>,
+    /// Blobs réutilisés tels quels (sans recompression) depuis le cache
+    /// précédent (diagnostic/tests).
+    reused: usize,
 }
 
 impl LightCacheWriter {
@@ -1828,11 +1871,19 @@ impl LightCacheWriter {
             fingerprint,
             index: Vec::new(),
             data: Vec::new(),
+            reused: 0,
         }
     }
 
-    /// Ajoute la lumière packée d'un chunk (`VOXEL_COUNT` octets).
+    /// Ajoute la lumière packée d'un chunk (`VOXEL_COUNT` octets) avec une
+    /// révision de lumière nulle.
     pub fn add(&mut self, key: (i32, i32), light: &[u8]) {
+        self.add_with_revision(key, light, 0);
+    }
+
+    /// Ajoute la lumière packée d'un chunk (`VOXEL_COUNT` octets) et sa
+    /// révision (`Chunk::light_revision`).
+    pub fn add_with_revision(&mut self, key: (i32, i32), light: &[u8], revision: u64) {
         if light.len() != crate::world::chunk::Chunk::block_count() {
             return;
         }
@@ -1843,7 +1894,24 @@ impl LightCacheWriter {
         let Ok(comp) = enc.finish() else { return };
         let comp_len = comp.len() as u32;
         self.data.extend_from_slice(&comp);
-        self.index.push((key.0, key.1, comp_len));
+        self.index.push((key.0, key.1, comp_len, revision));
+    }
+
+    /// Ajoute un blob zlib déjà compressé (réutilisation d'un chunk dont la
+    /// révision de lumière n'a pas changé : aucune recompression).
+    pub fn add_precompressed(&mut self, key: (i32, i32), comp: &[u8], revision: u64) {
+        if comp.is_empty() {
+            return;
+        }
+        let comp_len = comp.len() as u32;
+        self.data.extend_from_slice(comp);
+        self.index.push((key.0, key.1, comp_len, revision));
+        self.reused += 1;
+    }
+
+    /// Nombre de blobs réutilisés sans recompression.
+    pub fn reused(&self) -> usize {
+        self.reused
     }
 
     pub fn len(&self) -> usize {
@@ -1856,18 +1924,19 @@ impl LightCacheWriter {
     /// Sérialise (header + index + blobs) et écrit de façon atomique
     /// (`light.bin.tmp` puis rename). Renvoie la taille du fichier.
     pub fn write_at(self, base: &Path) -> std::io::Result<usize> {
-        let mut out = Vec::with_capacity(24 + self.index.len() * 16 + self.data.len());
+        let mut out = Vec::with_capacity(24 + self.index.len() * 24 + self.data.len());
         out.extend_from_slice(LIGHT_CACHE_MAGIC);
         out.extend_from_slice(&LIGHT_CACHE_VERSION.to_le_bytes());
         out.extend_from_slice(&self.fingerprint.to_le_bytes());
         out.extend_from_slice(&(self.index.len() as u32).to_le_bytes());
-        for &(cx, cz, comp_len) in &self.index {
+        for &(cx, cz, comp_len, revision) in &self.index {
             out.extend_from_slice(&cx.to_le_bytes());
             out.extend_from_slice(&cz.to_le_bytes());
             out.extend_from_slice(&comp_len.to_le_bytes());
             out.extend_from_slice(
                 &(crate::world::chunk::Chunk::block_count() as u32).to_le_bytes(),
             );
+            out.extend_from_slice(&revision.to_le_bytes());
         }
         out.extend_from_slice(&self.data);
         std::fs::create_dir_all(base)?;
@@ -8250,6 +8319,124 @@ mod tests {
         raw[8] = 0xFF;
         std::fs::write(&path, &raw).unwrap();
         assert!(load_light_cache_at(&base, fp).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Cache incrémental : un blob dont la révision de lumière n'a pas changé
+    /// est réutilisé tel quel (`add_precompressed`, aucune recompression) ; le
+    /// nouveau fichier porte la nouvelle empreinte et les révisions à jour.
+    #[test]
+    fn light_cache_incremental_reutilise_les_blobs_inchanges() {
+        let count = crate::world::chunk::Chunk::block_count();
+        let a = vec![0x11u8; count];
+        let b = vec![0x22u8; count];
+        let c = vec![0x33u8; count];
+        let base = tmp_root("lightcache_inc");
+
+        let fp1 = 0xABCDu64;
+        let mut w = LightCacheWriter::new(fp1);
+        w.add_with_revision((0, 0), &a, 7);
+        w.add_with_revision((1, 0), &b, 9);
+        assert_eq!(w.reused(), 0);
+        w.write_at(&base).unwrap();
+
+        let old = load_light_cache_unchecked_at(&base).expect("cache lisible");
+        let (rev_a, comp_a) = old.compressed_chunk((0, 0)).expect("blob A");
+        assert_eq!(rev_a, 7);
+        assert_eq!(old.chunk_with_revision((0, 0)).unwrap(), (a.clone(), 7));
+        assert_eq!(old.chunk_with_revision((1, 0)).unwrap(), (b.clone(), 9));
+
+        // Empreinte changée + B modifié : A est réutilisé sans recompression.
+        let fp2 = fp1 ^ 0xFF;
+        let mut w2 = LightCacheWriter::new(fp2);
+        w2.add_precompressed((0, 0), comp_a, rev_a);
+        w2.add_with_revision((1, 0), &c, 10);
+        assert_eq!(w2.reused(), 1);
+        w2.write_at(&base).unwrap();
+
+        let loaded = load_light_cache_at(&base, fp2).expect("nouvelle empreinte");
+        assert_eq!(loaded.fingerprint, fp2);
+        assert_eq!(loaded.chunk_with_revision((0, 0)).unwrap(), (a.clone(), 7));
+        assert_eq!(loaded.chunk_with_revision((1, 0)).unwrap(), (c, 10));
+        assert!(load_light_cache_at(&base, fp1).is_none());
+
+        // Ça reste lisible sans empreinte pour la sauvegarde suivante.
+        let raw = load_light_cache_unchecked_at(&base).expect("lecture brute");
+        assert_eq!(raw.fingerprint, fp2);
+        assert_eq!(raw.len(), 2);
+
+        // Format v1 (sans révision) : relu avec révision 0 (pas de réutilisation).
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(&super::LIGHT_CACHE_MAGIC[..]);
+        v1.extend_from_slice(&super::LIGHT_CACHE_VERSION_V1.to_le_bytes());
+        v1.extend_from_slice(&55u64.to_le_bytes());
+        v1.extend_from_slice(&1u32.to_le_bytes());
+        v1.extend_from_slice(&0i32.to_le_bytes());
+        v1.extend_from_slice(&0i32.to_le_bytes());
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut enc, &a).unwrap();
+        let comp = enc.finish().unwrap();
+        v1.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        v1.extend_from_slice(&(count as u32).to_le_bytes());
+        v1.extend_from_slice(&comp);
+        std::fs::write(light_cache_path_at(&base), &v1).unwrap();
+        let legacy = load_light_cache_unchecked_at(&base).expect("v1 lisible");
+        assert_eq!(legacy.chunk_with_revision((0, 0)).unwrap(), (a, 0));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : écriture complète vs incrémentale
+    /// d'un cache `light.bin` de 200 chunks (un seul chunk modifié).
+    #[test]
+    #[ignore = "benchmark long"]
+    fn bench_light_cache_incremental() {
+        use std::time::Instant;
+        let count = crate::world::chunk::Chunk::block_count();
+        let chunks: Vec<(i32, i32, Vec<u8>)> = (0..200)
+            .map(|i| {
+                let mut v = vec![0u8; count];
+                // Motif de lumière réaliste : ciel constant + quelques sources.
+                for y in 0..crate::world::chunk::CHUNK_SIZE_Y {
+                    let val = if y > 100 { (15u8 << 4) | 0x0F } else { 0x0F };
+                    let start = y * 256;
+                    v[start..start + 256].fill(val);
+                }
+                v[(i as usize * 977) % count] = (i as u8).wrapping_mul(13) | 1;
+                v
+            })
+            .map(|v| (i32::default(), 0, v))
+            .collect();
+
+        let full_start = Instant::now();
+        let mut full = LightCacheWriter::new(1);
+        for (i, (_, _, data)) in chunks.iter().enumerate() {
+            full.add_with_revision((i as i32, 0), data, 7);
+        }
+        let full_bytes: usize = full.data.iter().len();
+        let full_ms = full_start.elapsed().as_secs_f64() * 1e3;
+
+        // « Ancien » cache sérialisé en mémoire pour réutilisation.
+        let base = tmp_root("lightcache_bench");
+        full.write_at(&base).unwrap();
+        let old = load_light_cache_unchecked_at(&base).expect("cache");
+        let inc_start = Instant::now();
+        let mut inc = LightCacheWriter::new(2);
+        for (i, (_, _, data)) in chunks.iter().enumerate() {
+            let key = (i as i32, 0);
+            if i == 0 {
+                inc.add_with_revision(key, data, 8);
+            } else if let Some((rev, comp)) = old.compressed_chunk(key) {
+                inc.add_precompressed(key, comp, rev);
+            }
+        }
+        let inc_ms = inc_start.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(inc.reused(), 199);
+        assert_eq!(inc.len(), 200);
+        let _ = full_bytes;
+        eprintln!(
+            "[BENCH] light.bin 200 chunks : complet {full_ms:.2} ms vs incrémental (199 réutilisés) {inc_ms:.2} ms"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

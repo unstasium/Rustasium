@@ -1,4 +1,30 @@
 ## [Unreleased]
+### Moteur/persistance : cache de lumière `light.bin` incrémental (révisions par chunk)
+- **`world/chunk.rs`** : `Chunk::light_revision` (u64) incrémentée à chaque
+  écriture de lumière (`set_light*`, `reset_light`, `set_light_all`), lue par
+  `light_revision()` et restaurée depuis le cache (`restore_light_revision`).
+  Coût mémoire : 8 octets par chunk.
+- **`saves.rs`** : format `light.bin` v2 — chaque entrée d'index porte la
+  révision de lumière du chunk (24 o au lieu de 16 o) ; le lecteur relit
+  encore le format v1 (révision 0). Nouvelles API `LightCache::chunk_with_revision`,
+  `LightCache::compressed_chunk`, `LightCacheWriter::add_with_revision`,
+  `LightCacheWriter::add_precompressed`, `LightCacheWriter::reused`,
+  `load_light_cache_unchecked_at`/`load_light_cache_unchecked`.
+- **`world/light.rs`** : `World::write_light_cache` relit le cache précédent
+  sans validation d'empreinte et réutilise tel quel le blob zlib de chaque
+  chunk dont la révision de lumière n'a pas changé (même si d'autres chunks
+  ou les états du monde ont changé) ; seuls les chunks modifiés/nouveaux sont
+  recompressés. La restauration (`restore_light_from_cache`) réapplique la
+  révision enregistrée pour que l'autosave suivant sans édition ne recompresse
+  rien.
+- **Mesure reproductible** : `bench_light_cache_incremental` (`#[ignore]`,
+  200 chunks, 1 modifié) : compression de 200 chunks **5,78 ms** contre
+  **0,05 ms** en incrémental avec 199 blobs réutilisés (**×115** sur le CPU
+  de compression ; l'écriture disque reste proportionnelle au fichier).
+- **Tests** : `light_cache_incremental_reutilise_les_blobs_inchanges` (révision
+  réutilisée, nouvelle empreinte, format v1 relu) ; suites `light_cache` (2) et
+  `cache_light_restaure_sans_recalcul` vertes ; benchmark ignoré ci-dessus.
+
 ### Gameplay/blocs : butin sur perte de support (canne, cactus, bambou, tige de grande dripleaf) et `BLOCK_PLACE` du golem de neige
 - **`world/block/growth.rs`** : `scheduled_tick` des plantes hautes pousse
   désormais `(pos, état)` dans `World::pending_piston_drops` avant de retirer

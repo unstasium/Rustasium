@@ -348,6 +348,11 @@ pub struct Chunk {
     /// les états) : elle est recalculée au chargement/chargement de chunk
     /// (`World::flush_light`) et mise à jour à chaque édition.
     light: Box<[u8]>,
+    /// Révision des octets de lumière : incrémentée à chaque écriture de
+    /// lumière (`set_light*`/`reset_light`). Le cache disque `light.bin`
+    /// réutilise le blob compressé d'un chunk dont la révision n'a pas changé
+    /// (sauvegarde incrémentale, cf. `saves::LightCacheWriter`).
+    light_revision: u64,
     /// Bit `sy` à 1 si la section 16³ contient au moins un bloc non-air.
     /// Évite de scanner 98 304 voxels pour trouver les sections vides.
     section_non_air: u32,
@@ -456,6 +461,7 @@ impl Chunk {
             // lisible plutôt que noir) ; `light_init = false` force le
             // recalcul au premier `flush_light`.
             light: vec![FULL_SKY; VOXEL_COUNT].into_boxed_slice(),
+            light_revision: 0,
             section_non_air: 0,
             section_non_air_counts: [0; 32],
             rt_section_known: [0; 2],
@@ -617,6 +623,7 @@ impl Chunk {
                 rt_palette_len: usize::MAX,
                 rt_palette_found: 0,
                 light: vec![0u8; VOXEL_COUNT].into_boxed_slice(),
+                light_revision: 0,
                 light_init: false,
                 light_stale,
                 chunk_x,
@@ -1363,6 +1370,7 @@ impl Chunk {
     ) {
         debug_assert!(x < CHUNK_SIZE_X && y < CHUNK_SIZE_Y && z < CHUNK_SIZE_Z);
         self.light[Self::index(x, y, z)] = value;
+        self.light_revision = self.light_revision.wrapping_add(1);
     }
 
     /// Bloc d'un index linéaire (via le cache de palette), air hors bornes.
@@ -1483,6 +1491,7 @@ impl Chunk {
     pub fn set_light(&mut self, x: usize, y: usize, z: usize, value: u8) -> bool {
         if x < CHUNK_SIZE_X && y < CHUNK_SIZE_Y && z < CHUNK_SIZE_Z {
             self.light[Self::index(x, y, z)] = value;
+            self.light_revision = self.light_revision.wrapping_add(1);
             true
         } else {
             false
@@ -1504,6 +1513,7 @@ impl Chunk {
     pub fn set_light_at_index(&mut self, i: usize, value: u8) {
         if i < VOXEL_COUNT {
             self.light[i] = value;
+            self.light_revision = self.light_revision.wrapping_add(1);
         }
     }
 
@@ -1513,6 +1523,7 @@ impl Chunk {
     pub(crate) fn set_light_at_index_in_bounds(&mut self, i: usize, value: u8) {
         debug_assert!(i < VOXEL_COUNT);
         self.light[i] = value;
+        self.light_revision = self.light_revision.wrapping_add(1);
     }
 
     /// Skylight (nibble haut) à une position locale.
@@ -1566,15 +1577,30 @@ impl Chunk {
         &self.light
     }
 
+    /// Révision des octets de lumière (voir `saves::LightCacheWriter`).
+    #[inline]
+    pub fn light_revision(&self) -> u64 {
+        self.light_revision
+    }
+
+    /// Restaure la révision de lumière depuis le cache disque, après
+    /// [`Chunk::set_light_all`], pour que la sauvegarde suivante réutilise le
+    /// blob compressé inchangé.
+    pub(crate) fn restore_light_revision(&mut self, revision: u64) {
+        self.light_revision = revision;
+    }
+
     /// Remplace toute la lumière du chunk (recalcul complet).
     pub fn set_light_all(&mut self, light: &[u8]) {
         debug_assert_eq!(light.len(), VOXEL_COUNT);
         self.light.copy_from_slice(&light[..VOXEL_COUNT]);
+        self.light_revision = self.light_revision.wrapping_add(1);
     }
 
     /// Remet la lumière à zéro (base d'un recalcul complet).
     pub fn reset_light(&mut self) {
         self.light.fill(0);
+        self.light_revision = self.light_revision.wrapping_add(1);
     }
 
     /// États de la palette (index de palette → état).

@@ -1989,7 +1989,7 @@ impl World {
         };
         let mut restored_keys: Vec<ChunkKey> = Vec::new();
         pending.retain(|&key| {
-            let Some(data) = cache.chunk(key) else {
+            let Some((data, revision)) = cache.chunk_with_revision(key) else {
                 return true;
             };
             let Some(arc) = self.chunks.get(&key).cloned() else {
@@ -1999,6 +1999,7 @@ impl World {
                 return true;
             };
             chunk.set_light_all(&data);
+            chunk.restore_light_revision(revision);
             chunk.mark_light_initialized();
             restored_keys.push(key);
             false
@@ -2008,12 +2009,20 @@ impl World {
 
     /// Écrit le cache de lumière `light.bin` d'une dimension à partir des
     /// chunks **chargés et initialisés** (atomique tmp + rename).
+    ///
+    /// **Incrémental** : le cache précédent est relu sans validation
+    /// d'empreinte ; un chunk dont la révision de lumière
+    /// (`Chunk::light_revision`) n'a pas changé depuis l'écriture précédente
+    /// réutilise son blob zlib tel quel (aucune recompression), même si
+    /// d'autres chunks ou les états du monde ont changé. Seuls les chunks
+    /// réellement modifiés (ou nouveaux) sont recompressés.
     pub fn write_light_cache(
         &self,
         dir: &str,
         dim: crate::world::gen::dimension::Dimension,
         fingerprint: u64,
     ) -> Option<usize> {
+        let previous = crate::saves::load_light_cache_unchecked(dir, dim);
         let mut writer = crate::saves::LightCacheWriter::new(fingerprint);
         let mut keys: Vec<ChunkKey> = self.chunks.keys().copied().collect();
         keys.sort_unstable();
@@ -2022,10 +2031,22 @@ impl World {
                 continue;
             };
             let Ok(chunk) = arc.lock() else { continue };
-            if chunk.light_init() && !chunk.light_stale() {
-                writer.add(key, chunk.light_slice());
+            if !chunk.light_init() || chunk.light_stale() {
+                continue;
             }
+            let revision = chunk.light_revision();
+            if let Some((reused_rev, comp)) = previous
+                .as_ref()
+                .and_then(|cache| cache.compressed_chunk(key))
+            {
+                if reused_rev == revision {
+                    writer.add_precompressed(key, comp, revision);
+                    continue;
+                }
+            }
+            writer.add_with_revision(key, chunk.light_slice(), revision);
         }
+        let _reused = writer.reused();
         writer
             .write_at(&crate::saves::dimension_path(dir, dim))
             .ok()
