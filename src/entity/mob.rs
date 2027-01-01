@@ -70,13 +70,13 @@
 // sont portés par `LivingEntity.onChangedBlock` pour **Frost Walker**
 // (`apply_frost_walker`) et **Soul Speed** (modificateur transitoire
 // `soul_speed_boost` et `getBlockSpeedFactor` à 1,0 sur les blocs d'âmes) ;
-// **Depth Strider** n'est pas appliqué aux mobs (leur déplacement aquatique
-// simplifié ne lit pas `getWaterSlowDown`) ; l'air, la noyade générique
+// **Depth Strider** est appliqué aux mobs dans `water_travel_factors` (traînée
+// d'eau et accélération tirées des bottes, `getWaterSlowDown`) ; l'air, la noyade générique
 // (`Mob::air_supply`, 300/6000 axolotl/4800 dauphin), l'asphyxie hors de
 // l'eau des `WaterAnimal` et **Respiration** (casque) sont portés par
 // `Mob::tick_air_supply` ;
-// `Mob::entity_id` (pas de compteur global
-// d'IDs, 0 par défaut) ; `update_control_flags` ne connaît que le cavalier de
+// `Mob::entity_id` est alloué par le compteur global `Entity.ENTITY_COUNTER`
+// (`entity::next_entity_id`) ; `update_control_flags` ne connaît que le cavalier de
 // Ravager (pas de passager `Mob`/bateau générique) ; `Float` applique le
 // tirage 0,8 de `FloatGoal.tick`/`Swim.tick` (`float_jump`) ; `Panic` ne
 // modélise pas l'incendie/le gel ; `Avoid` ne modélise pas `canScare` de
@@ -5039,14 +5039,19 @@ pub struct Mob {
     /// `Level.skyDarken` (0..11) courant, posé par l'app avant le tick pour
     /// `Monster.updateNoActionTime` (`getLightLevelDependentMagicValue`).
     pub world_sky_darken: u8,
-    /// `Entity.getId()` pour la parité de cadence du `Mob.serverAiStep`
-    /// (`(tick du monde + id) % 2`, Mob.java:721-728). Le moteur n'a pas de
-    /// compteur global d'IDs d'entités : 0 par défaut (écart documenté) ;
-    /// l'app ou les tests peuvent poser une autre valeur.
+    /// `Entity.getId()` (`Entity.ENTITY_COUNTER`) : parité de cadence du
+    /// `Mob.serverAiStep` (`(tick du monde + id) % 2`, Mob.java:721-728),
+    /// gigue de rendu du phantom (`id × 3`), nez de la sorcière
+    /// (`0,01 × (id % 10)`), mouton `jeb_` et graines visuelles. `0` signifie
+    /// « pas encore entré dans un monde » : `Mob::ensure_entity_id` (appelé
+    /// par `App::update_mobs` sur chaque mob) alloue alors le prochain ID
+    /// global (`entity::next_entity_id`, non persisté comme Vanilla). Les
+    /// tests unitaires qui pilotent un `Mob` isolé gardent ainsi l'ID 0
+    /// déterministe, comme l'ancien comportement.
     pub entity_id: i32,
     /// Identifiant stable de ciblage (`EntityId::mob(uid)`), distinct de
-    /// `entity_id` (parité de cadence, 0 par défaut) : alloué globalement à la
-    /// construction par `entity::ai::entity_view::next_mob_uid()`.
+    /// `entity_id` : alloué globalement à la construction par
+    /// `entity::ai::entity_view::next_mob_uid()`.
     pub uid: u64,
     /// PRNG propre à l'entité (errance, dégâts 2-3, re-sélection) — champ
     /// ajouté à l'esquisse P5a pour rendre l'IA déterministe en test.
@@ -29196,10 +29201,9 @@ impl Mob {
     /// (`tickRunningGoals(false)`) sur les deux sélecteurs ; sinon `tick()`
     /// complet (cleanup + goalUpdate + tickRunningGoals(true)).
     ///
-    /// Écarts documentés : le tick du monde est `World.ticks.now()` (horloge
-    /// du planificateur de ticks) et l'identifiant d'entité est
-    /// `Mob::entity_id` (0 par défaut, le moteur n'ayant pas de compteur
-    /// global d'IDs). Retourne les dégâts infligés par les buts ce tick.
+    /// Le tick du monde est `World.ticks.now()` (horloge du planificateur) et
+    /// l'identifiant d'entité est `Mob::entity_id` (`Entity.getId()`, compteur
+    /// global `entity::next_entity_id`). Retourne les dégâts des buts ce tick.
     fn tick_goal_selectors(
         &mut self,
         world: &mut World,
@@ -36265,6 +36269,15 @@ impl Mob {
         self.head_pitch = approach_linear(self.head_pitch, target_pitch, HEAD_TURN_PER_TICK);
     }
 
+    /// `Entity.getId()` : alloue l'ID runtime global au premier passage dans
+    /// le monde (`0` → `entity::next_entity_id`, jamais 0). Sans effet si un
+    /// ID est déjà posé (import/tests).
+    pub fn ensure_entity_id(&mut self) {
+        if self.entity_id == 0 {
+            self.entity_id = super::next_entity_id();
+        }
+    }
+
     /// `ClientLevel.tickNonPassenger` → `Entity.setOldPosAndRot` +
     /// `LivingEntity.tick` (l. 426-429) : mémorise la pose de rendu avant le
     /// tick. À appeler une fois par tick, avant toute IA/déplacement.
@@ -36861,9 +36874,7 @@ impl Mob {
             animation.bat_resting = st.resting;
         }
         if self.kind == MobKind::Phantom {
-            // `Phantom.getUniqueFlapTickOffset()` = `getId() * 3` ; le moteur
-            // n'a pas de compteur global d'IDs, `entity_id` vaut 0 par défaut
-            // (écart hérité documenté sur `Mob::entity_id`).
+            // `Phantom.getUniqueFlapTickOffset()` = `getId() * 3`.
             animation.phantom_flap_tick_offset = self.entity_id.wrapping_mul(3) as f32;
         }
         if self.kind == MobKind::Goat {
@@ -37036,8 +37047,7 @@ impl Mob {
             animation.illager_hat_visible = true;
         }
         if self.kind == MobKind::Witch {
-            // `0.01F * (Witch.getId() % 10)` : `entity_id` vaut 0 par défaut
-            // (écart hérité sur les IDs d'entité).
+            // `0.01F * (Witch.getId() % 10)` (`Witch.getNoseTickFactor`).
             animation.witch_nose_tick_factor = (self.entity_id.rem_euclid(10)) as f32 * 0.01;
         }
         if let Some(st) = self.warden.as_ref() {

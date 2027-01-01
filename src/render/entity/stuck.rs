@@ -29,8 +29,9 @@
 //     différer, sans changer le nombre, la texture ni l'orientation ;
 //   · `PlayerModel.ear`/`cloak` sont conservés dans le tirage (comme
 //     `getAllParts` Java) bien que notre modèle ne les rende pas ;
-//   · l'id d'entité Java n'existe pas pour le joueur local (même écart que
-//     `Mob::entity_id`) : la graine est fournie par l'appelant (0 par défaut).
+//   · l'id d'entité Java n'existe pas pour le joueur local (les mobs et
+//     wagonnets utilisent `entity::next_entity_id`) : la graine est fournie
+//     par l'appelant (0 par défaut).
 
 use cgmath::{Matrix4, Point3, Transform};
 

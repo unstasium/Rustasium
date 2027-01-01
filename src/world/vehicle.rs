@@ -1415,16 +1415,17 @@ impl Minecart {
 
     /// Constructeur avec graine explicite (tests de déterminisme).
     pub fn with_rng(kind: MinecartKind, position: Vector3<f32>, rng: u32) -> Self {
-        use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_COMMAND_BLOCK_ID: AtomicU64 = AtomicU64::new(1);
-        static NEXT_ENTITY_ID: AtomicI64 = AtomicI64::new(1);
         let size = kind.inventory_size();
         let command_block_id = if kind == MinecartKind::CommandBlock {
             NEXT_COMMAND_BLOCK_ID.fetch_add(1, Ordering::Relaxed)
         } else {
             0
         };
-        let entity_id = NEXT_ENTITY_ID.fetch_add(1, Ordering::Relaxed);
+        // `Entity.getId()` : compteur global partagé avec les mobs
+        // (`entity::next_entity_id`, non persisté comme Vanilla).
+        let entity_id = i64::from(crate::entity::next_entity_id());
         Self {
             kind,
             position,

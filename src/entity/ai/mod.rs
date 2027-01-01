@@ -48,8 +48,9 @@
 //     petite priorité parmi les buts actifs du `goal_selector` (à égalité le
 //     premier inséré), ou choix manuel des Brains hors sélecteur.
 //
-// Écarts documentés du socle : `Mob::entity_id` n'est pas un compteur global
-// d'IDs d'entités (0 par défaut, modifiable) ; le moteur ne suit ni les
+// Écarts documentés du socle : `Mob::entity_id` est alloué par le compteur
+// global `Entity.ENTITY_COUNTER` (`entity::next_entity_id`, modifiable pour
+// les tests) ; le moteur ne suit ni les
 // passagers `Mob` génériques ni les véhicules `Boat` d'un mob, donc
 // `updateControlFlags` ne coupe MOVE/LOOK/JUMP/TARGET que pour le Ravager
 // (`ravager_rider` non raider) ; les drapeaux d'un but sont statiques

@@ -762,6 +762,14 @@ impl App {
         // Œufs de tortue et de sniffer éclos (`TurtleEggBlock`/`SnifferEggBlock`).
         self.spawn_pending_egg_spawns();
 
+        // `Entity.getId()` : les mobs entrant dans le monde (spawns naturels,
+        // structures, `summon`, sauvegarde) reçoivent le prochain ID runtime
+        // global (non persisté, comme Vanilla) — parité de cadence IA et
+        // gigues de rendu aléatoires par entité.
+        for mob in &mut self.mobs {
+            mob.ensure_entity_id();
+        }
+
         // ── Nouvelles mécaniques (boss / raids / véhicules / pêche) ─────────
         // Elles partagent le tick fixe 20 Hz de `update_mobs` : `frame.rs`
         // (hors périmètre) n'appelle que `update_mobs`, donc tous les systèmes
@@ -19573,6 +19581,9 @@ mod tests {
             &mut rng,
         );
         elder.age_ticks = 1199;
+        // `(tickCount + getId()) % 1200 == 0` : ID explicite multiple de 1200
+        // (l'App n'en alloue un que si `entity_id == 0`).
+        elder.entity_id = 1200;
         app.mobs.push(elder);
         app.update_mobs();
         let effect = app
@@ -19601,6 +19612,7 @@ mod tests {
             &mut rng,
         );
         elder2.age_ticks = 1199;
+        elder2.entity_id = 1200;
         app.mobs.push(elder2);
         app.update_mobs();
         assert!(app

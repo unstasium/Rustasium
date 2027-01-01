@@ -1,4 +1,23 @@
 ## [Unreleased]
+### Gameplay/entités : identifiants runtime `Entity.getId()` globaux (mobs et wagonnets)
+- **`entity/mod.rs`** : compteur global `Entity.ENTITY_COUNTER` (atomique,
+  strictement positif, `next_entity_id`/`reserve_entity_id`, non persisté
+  comme Vanilla).
+- **`entity/mob.rs`** : `Mob::ensure_entity_id` alloue l'ID au premier passage
+  dans le monde (`App::update_mobs` sur chaque mob, après les spawns) ; un
+  `Mob::new` isolé garde `0` pour les tests unitaires déterministes. L'ID
+  alimente désormais réellement la parité de cadence `serverAiStep`
+  (`(tick + id) % 2`), la gigue du phantom (`id × 3`), le nez de la sorcière
+  (`(id % 10) × 0,01`), le mouton `jeb_` et les graines visuelles.
+- **`world/vehicle.rs`** : les wagonnets partagent le même compteur global
+  (plus de compteur séparé).
+- **En-têtes** mis à jour (`entity/ai/mod.rs`, `render/entity/stuck.rs`).
+- **Tests** : `ids_entite_globaux_positifs_et_distincts` (IDs positifs,
+  distincts mobs/wagonnets, `reserve_entity_id`, gigues phantom/sorcière) et
+  `app_grand_gardien_applique_mining_fatigue_selon_mode` adapté à un ID
+  explicite multiple de 1200 ; suites `entity::mob::tests` (310),
+  `entity::ai::` (39), `app::mobs::tests` (142) et `render::entity::vehicle`
+  ciblées vertes.
 ### Moteur/rendu : snapshot partagé filtré aux types réellement rendus + brossage suivi
 - **`world/block_entity/mod.rs`** : `render_visible_kind` inclut désormais
   `Brushable` (oublié : la progression de brossage d'un bloc suspect ne

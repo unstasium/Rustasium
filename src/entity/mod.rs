@@ -91,6 +91,26 @@ pub mod xp_orb;
 
 pub use health::PlayerHealth;
 
+/// `Entity.ENTITY_COUNTER` (`Entity.java` 1.20.1) : compteur global d'IDs
+/// runtime d'entités. `Entity.getId()` renvoie `++ENTITY_COUNTER` (jamais 0,
+/// non persisté en NBT : réattribué à chaque chargement comme Vanilla).
+static NEXT_ENTITY_ID: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(1);
+
+/// Alloue l'ID runtime suivant (`Entity.getId()`), strictement positif.
+#[inline]
+pub fn next_entity_id() -> i32 {
+    NEXT_ENTITY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Réserve un ID déjà attribué (import/restauration) : le compteur global ne
+/// le réattribuera plus.
+pub fn reserve_entity_id(id: i32) {
+    if id > 0 {
+        NEXT_ENTITY_ID.fetch_max(id.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Dimensions Vanilla de l'entité item (`EntityType.ITEM`).
 pub const ITEM_WIDTH: f32 = 0.25;
 pub const ITEM_HEIGHT: f32 = 0.25;
@@ -932,6 +952,70 @@ impl MergeGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Entity.getId()` : compteur global positif, distinct entre mobs et
+    /// wagonnets, jamais réattribué après `reserve_entity_id`.
+    #[test]
+    fn ids_entite_globaux_positifs_et_distincts() {
+        let a = next_entity_id();
+        let b = next_entity_id();
+        assert!(a > 0 && b > a);
+        let mut rng = 7u32;
+        let mut m1 = mob::Mob::new(
+            registry::MobKind::Phantom,
+            cgmath::Vector3::new(0.0, 70.0, 0.0),
+            &mut rng,
+        );
+        let mut m2 = mob::Mob::new(
+            registry::MobKind::Witch,
+            cgmath::Vector3::new(1.0, 70.0, 0.0),
+            &mut rng,
+        );
+        assert_eq!((m1.entity_id, m2.entity_id), (0, 0), "pas d'ID avant le monde");
+        m1.ensure_entity_id();
+        m2.ensure_entity_id();
+        let c1 = crate::world::vehicle::Minecart::new(
+            crate::world::vehicle::MinecartKind::Rideable,
+            cgmath::Vector3::new(0.0, 70.0, 0.0),
+        );
+        let c2 = crate::world::vehicle::Minecart::new(
+            crate::world::vehicle::MinecartKind::Rideable,
+            cgmath::Vector3::new(0.0, 70.0, 0.0),
+        );
+        assert!(m1.entity_id > b && m2.entity_id > m1.entity_id);
+        assert!(c1.entity_id > i64::from(m2.entity_id));
+        assert!(c2.entity_id > c1.entity_id);
+        reserve_entity_id(m2.entity_id.saturating_add(500));
+        assert!(next_entity_id() > m2.entity_id.saturating_add(500));
+        // Un `Mob::new` isolé garde 0 ; `ensure_entity_id` (appelé par
+        // `App::update_mobs`) alloue un ID global unique, jamais réattribué.
+        let mut phantom = mob::Mob::new(
+            registry::MobKind::Phantom,
+            cgmath::Vector3::new(0.0, 70.0, 0.0),
+            &mut rng,
+        );
+        assert_eq!(phantom.entity_id, 0);
+        phantom.ensure_entity_id();
+        assert!(phantom.entity_id > 0);
+        let id = phantom.entity_id;
+        phantom.ensure_entity_id();
+        assert_eq!(phantom.entity_id, id, "ID stable");
+        assert_eq!(
+            phantom.render_visuals().animation.phantom_flap_tick_offset,
+            phantom.entity_id.wrapping_mul(3) as f32
+        );
+        let mut witch = mob::Mob::new(
+            registry::MobKind::Witch,
+            cgmath::Vector3::new(0.0, 70.0, 0.0),
+            &mut rng,
+        );
+        witch.ensure_entity_id();
+        assert_ne!(witch.entity_id, phantom.entity_id);
+        assert_eq!(
+            witch.render_visuals().animation.witch_nose_tick_factor,
+            (witch.entity_id.rem_euclid(10)) as f32 * 0.01
+        );
+    }
 
     #[test]
     fn spawn_matches_pop_resource_velocity() {
