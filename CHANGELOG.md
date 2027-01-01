@@ -23,6 +23,18 @@
   `rope_hold_villageois_et_joueur_vanilla` ; suites `leash::tests` (14 passés)
   et `camel` (9 passés) vertes.
 
+### Rendu/entités : gigue des wagonnets depuis `Entity.getId()` runtime
+- **`world/vehicle.rs`** : `Minecart::entity_id` (`i64`, compteur atomique
+  runtime non persisté comme l'id Vanilla) attribué à la construction.
+- **`render/entity/vehicle.rs`** : `MinecartRenderData::entity_id` transporté
+  depuis `Minecart`, `minecart_geometry` applique `minecart_jitter(entity_id)`
+  dans `minecart_transform`/`minecart_display_transform` (auparavant jitter
+  neutre documenté). Écart documenté : l'amplitude `0.004` reste plus fine
+  que la quantification `1/16` des sommets `GreedyVertex`.
+- **Tests** : `minecart_gigue_par_entity_id_runtime` (id attribué, transporté,
+  transformées distinctes pour deux ids) ; suite
+  `render::entity::vehicle::tests` (17 passés) verte.
+
 ### Persistance joueur : usage d'item, compteurs d'effets et `tickCount` de `Breath`
 - **`saves.rs`** : `SavedPlayerHealth` porte `use_item`
   (`Option<SavedItemUse>` : `item_id`/`is_item`/`remaining`/`duration`),

@@ -1388,6 +1388,11 @@ pub struct Minecart {
     /// retour d'exécution (`CommandSource::MinecartCommandBlock`). Non
     /// persisté : réattribué au chargement.
     pub command_block_id: u64,
+    /// `Entity.getId()` runtime : sert la gigue de rendu déterministe de
+    /// `MinecartRenderer` (`(id * 493286711)² * 4392167121 + id * 98761`).
+    /// Non persisté (comme Vanilla, un id n'est pas écrit en NBT) : réattribué
+    /// par le compteur atomique à la construction/au chargement.
+    pub entity_id: i64,
     /// `MinecartCommandBlock.commandBlock` (`BaseCommandBlock`) pour un
     /// wagonnet de bloc de commande ; `None` pour les autres types.
     pub command_block: Option<crate::world::command_block::CommandBlockData>,
@@ -1410,14 +1415,16 @@ impl Minecart {
 
     /// Constructeur avec graine explicite (tests de déterminisme).
     pub fn with_rng(kind: MinecartKind, position: Vector3<f32>, rng: u32) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
         static NEXT_COMMAND_BLOCK_ID: AtomicU64 = AtomicU64::new(1);
+        static NEXT_ENTITY_ID: AtomicI64 = AtomicI64::new(1);
         let size = kind.inventory_size();
         let command_block_id = if kind == MinecartKind::CommandBlock {
             NEXT_COMMAND_BLOCK_ID.fetch_add(1, Ordering::Relaxed)
         } else {
             0
         };
+        let entity_id = NEXT_ENTITY_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             kind,
             position,
@@ -1446,6 +1453,7 @@ impl Minecart {
             tick_count: 0,
             last_activated: 0,
             command_block_id,
+            entity_id,
             command_block: (kind == MinecartKind::CommandBlock)
                 .then(crate::world::command_block::CommandBlockData::default),
             spawner: (kind == MinecartKind::Spawner)

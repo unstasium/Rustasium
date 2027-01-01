@@ -26,9 +26,12 @@
 // (`minecraft_textures_entity_boat_*`, `..._minecart`, textures de bloc).
 //
 // Écarts documentés (aucune invention) :
-//   - `Minecart` ne porte pas l'id d'entité utilisé par la gigue
-//     `(id·493286711)²…` : aucun décalage n'est appliqué (au lieu d'une gigue
-//     inventée pour l'id 0) ;
+//   - la gigue déterministe `MinecartRenderer` consomme `Minecart::entity_id`
+//     (compteur atomique runtime du moteur, non persisté comme l'id Vanilla) ;
+//     son amplitude `0.004` est plus fine que la quantification `1/16` des
+//     sommets `GreedyVertex` : la translation est exacte dans
+//     `minecart_transform`/`minecart_display_transform`, mais arrondie au
+//     1/16 sur la géométrie packée ;
 //   - `Minecart` n'a pas d'état de bulle ni de rame ; `Boat` alimente
 //     désormais `hurt_time`/`hurt_dir`/`damage`/`paddle_state`,
 //     `paddle_positions` et l'angle de bulle depuis sa simulation ;
@@ -167,6 +170,8 @@ pub fn boat_kind_name(kind: BoatKind) -> &'static str {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MinecartRenderData {
     pub kind: MinecartKind,
+    /// `Entity.getId()` runtime : graine de la gigue `MinecartRenderer`.
+    pub entity_id: i64,
     pub position: [f32; 3],
     /// Lacet de rendu : 0 = +X, 90 = +Z (dérivé du rail ou de la vitesse).
     pub yaw: f32,
@@ -190,6 +195,7 @@ impl MinecartRenderData {
     pub fn from_minecart(cart: &Minecart) -> Self {
         Self {
             kind: cart.kind,
+            entity_id: cart.entity_id,
             position: [cart.position.x, cart.position.y, cart.position.z],
             yaw: minecart_yaw(cart),
             pitch: minecart_pitch(cart),
@@ -425,11 +431,8 @@ pub fn minecart_geometry(
     indices: &mut Vec<u32>,
 ) {
     // `MinecartRenderer` décale le modèle d'une gigue déterministe dérivée de
-    // `Entity.getId()`. `world::vehicle::Minecart` n'expose pas d'id d'entité :
-    // plutôt que d'inventer une gigue fixe (id 0), on n'applique aucun décalage
-    // (état neutre, écart documenté). `minecart_jitter` reste disponible pour
-    // l'app dès que l'id sera porté.
-    let jitter = [0.0; 3];
+    // `Entity.getId()` (`Minecart::entity_id`, compteur runtime non persisté).
+    let jitter = minecart_jitter(data.entity_id);
     let base = minecart_transform(data, jitter);
 
     // `MinecartRenderer` + `TntMinecartRenderer` : pulsation de la mèche.
@@ -1153,6 +1156,7 @@ mod tests {
     fn minecart_5_boites_et_orientation() {
         let mut data = MinecartRenderData {
             kind: MinecartKind::Rideable,
+            entity_id: 0,
             position: [0.0, 0.0, 0.0],
             yaw: 0.0,
             pitch: 0.0,
@@ -1180,6 +1184,54 @@ mod tests {
         minecart_geometry(&data, 0.0, &lookup, 0xF0, O, &mut v, &mut i);
         let (min, max) = bounds(&v, O);
         assert!((max[2] - min[2] - 1.25).abs() < 0.15, "lacet 90 → long en Z");
+    }
+
+    /// La gigue `MinecartRenderer` est appliquée depuis `entity_id` runtime :
+    /// `from_minecart` transporte l'id, et deux ids distincts donnent deux
+    /// translations de transformée distinctes (la quantification 1/16 des
+    /// sommets packés peut ensuite lisser l'écart, cf. en-tête).
+    #[test]
+    fn minecart_gigue_par_entity_id_runtime() {
+        use crate::world::vehicle::Minecart;
+        let cart = Minecart::new(MinecartKind::Rideable, Vector3::new(0.0, 0.0, 0.0));
+        assert!(cart.entity_id > 0, "id runtime attribué");
+        let data = MinecartRenderData::from_minecart(&cart);
+        assert_eq!(data.entity_id, cart.entity_id);
+        let other = Minecart::new(MinecartKind::Rideable, Vector3::new(0.0, 0.0, 0.0));
+        assert_ne!(cart.entity_id, other.entity_id);
+        let lookup = |name: &str| (name == MINECART_TEXTURE).then(uv);
+        let mut base = MinecartRenderData {
+            kind: MinecartKind::Rideable,
+            entity_id: 42,
+            position: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            hurt_time: 0.0,
+            hurt_dir: 0,
+            damage: 0.0,
+            fuse: None,
+            lit: false,
+        };
+        let m1 = minecart_transform(&base, minecart_jitter(base.entity_id));
+        base.entity_id = 43;
+        let m2 = minecart_transform(&base, minecart_jitter(base.entity_id));
+        let t1 = m1.w.truncate();
+        let t2 = m2.w.truncate();
+        assert!(
+            (t1.x - t2.x).abs() > 1e-6 || (t1.z - t2.z).abs() > 1e-6,
+            "ids distincts → gigues distinctes : {:?} vs {:?}",
+            t1,
+            t2
+        );
+        let mut v1 = Vec::new();
+        let mut i1 = Vec::new();
+        minecart_geometry(&base, 0.0, &lookup, 0xF0, O, &mut v1, &mut i1);
+        base.entity_id = 42;
+        let mut v2 = Vec::new();
+        let mut i2 = Vec::new();
+        minecart_geometry(&base, 0.0, &lookup, 0xF0, O, &mut v2, &mut i2);
+        assert_eq!(v1.len(), v2.len());
+        assert_eq!(i1.len(), i2.len());
     }
 
     #[test]
@@ -1221,6 +1273,7 @@ mod tests {
         assert!(crate::minecraft_data::init());
         let cart = |kind| MinecartRenderData {
             kind,
+            entity_id: 0,
             position: [0.0; 3],
             yaw: 0.0,
             pitch: 0.0,
@@ -1262,6 +1315,7 @@ mod tests {
         }
         let mut data = MinecartRenderData {
             kind: MinecartKind::Tnt,
+            entity_id: 0,
             position: [0.0, 0.0, 0.0],
             yaw: 0.0,
             pitch: 0.0,
