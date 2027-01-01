@@ -221,6 +221,9 @@ pub fn scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     let block = block_of_state(state);
     if is_big_dripleaf_stem(block) {
         if !stem_can_survive(world, pos) {
+            // `BigDripleafStemBlock.tick` → `destroyBlock(pos, true)` : la
+            // tige lâche son butin (équivalent `pending_piston_drops`).
+            world.pending_piston_drops.push((pos, state));
             crate::world::block::edit_world(
                 world,
                 pos,
@@ -563,9 +566,15 @@ mod tests {
         assert!(w.ticks.is_empty());
         neighbor_update(&mut w, (8, 300, 8));
         assert_eq!(w.ticks.len(), 1, "tick de support planifié");
+        let stem_state = w.get_state_world(8, 300, 8);
         let dirty = scheduled_tick(&mut w, (8, 300, 8));
         assert!(!dirty.is_empty());
         assert!(crate::world::block::is_air_state(w.get_state_world(8, 300, 8)));
+        assert_eq!(
+            w.pending_piston_drops.last().copied(),
+            Some(((8, 300, 8), stem_state)),
+            "tige arrachée : butin mis en file"
+        );
     }
 
 }

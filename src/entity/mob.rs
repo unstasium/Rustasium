@@ -25538,6 +25538,21 @@ impl Mob {
             }
             if snow_layer_can_survive(world, tx, ty, tz) {
                 world.set_state_world(tx, ty, tz, snow_state);
+                // `SnowGolem.aiStep` (SnowGolem.java:106-109) :
+                // `gameEvent(GameEvent.BLOCK_PLACE, blockpos,
+                // Context.of(this, blockstate))`.
+                crate::world::game_event::emit(
+                    world,
+                    crate::world::game_event::GameEvent::BlockPlace,
+                    [tx as f64 + 0.5, ty as f64 + 0.5, tz as f64 + 0.5],
+                    crate::world::game_event::GameEventContext::new(false, Some(snow_state))
+                        .with_entity(crate::world::game_event::GameEventEntity::living(
+                            Some("snow_golem"),
+                            false,
+                            true,
+                            0,
+                        )),
+                );
             }
         }
     }
@@ -46210,6 +46225,15 @@ mod tests {
                 world.get_block_world(x, 101, z),
                 snow,
                 "couche de neige posée en ({x},101,{z})"
+            );
+            assert!(
+                world.vibration_log.iter().any(|(_, event, src)| {
+                    *event == crate::world::game_event::GameEvent::BlockPlace
+                        && src[0] == x as f64 + 0.5
+                        && src[1] == 101.0 + 0.5
+                        && src[2] == z as f64 + 0.5
+                }),
+                "BLOCK_PLACE émis pour la neige posée en ({x},101,{z})"
             );
         }
     }

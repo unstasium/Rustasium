@@ -278,8 +278,9 @@ pub fn has_support_tick(block: u16) -> bool {
 }
 
 /// `Block.tick` des plantes hautes : `destroyBlock(pos, true)` si
-/// `canSurvive` est faux. Écart documenté (comme `coral`/`sapling`) : la casse
-/// retire le bloc sans émettre son butin (`edit_world`).
+/// `canSurvive` est faux. Le butin est mis en file dans
+/// `World::pending_piston_drops` (équivalent `destroyBlock(pos, true)`), comme
+/// pour `coral`/`sapling`/`crops`.
 pub fn scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     let mut dirty = Vec::new();
     if !super::is_installed() {
@@ -290,6 +291,7 @@ pub fn scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         return dirty;
     }
     if !can_survive(world, pos, state) {
+        world.pending_piston_drops.push((pos, state));
         edit_world(world, pos, crate::world::chunk::BLOCK_AIR, &mut dirty);
     }
     dirty
@@ -2093,7 +2095,12 @@ mod tests {
         let dirty = scheduled_tick(&mut w, (8, 300, 8));
         assert!(!dirty.is_empty());
         assert!(is_air_state(w.get_state_world(8, 300, 8)));
-        // Cactus sur sable : survit ; sans support : détruit.
+        assert_eq!(
+            w.pending_piston_drops.last().copied(),
+            Some(((8, 300, 8), cane)),
+            "canne à sucre arrachée : butin mis en file"
+        );
+        // Cactus sur sable : survit ; sans support : détruit avec butin.
         let cactus = state("cactus");
         let sand = id("sand");
         w.set_state_world_no_update(8, 299, 8, default_state(sand));
@@ -2103,6 +2110,11 @@ mod tests {
         neighbor_update(&mut w, (8, 300, 8));
         let _ = scheduled_tick(&mut w, (8, 300, 8));
         assert!(is_air_state(w.get_state_world(8, 300, 8)));
+        assert_eq!(
+            w.pending_piston_drops.last().copied(),
+            Some(((8, 300, 8), cactus)),
+            "cactus arraché : butin mis en file"
+        );
         // Bambou : support perdu → tick ; voisin au-dessus d'âge supérieur →
         // cycle de `AGE` (0 → 1).
         let bamboo = state("bamboo");
@@ -2123,8 +2135,14 @@ mod tests {
         );
         w.set_state_world_no_update(8, 298, 8, BLOCK_STONE);
         neighbor_update(&mut w, (8, 299, 8));
+        let bamboo_state = w.get_state_world(8, 299, 8);
         let _ = scheduled_tick(&mut w, (8, 299, 8));
         assert!(is_air_state(w.get_state_world(8, 299, 8)));
+        assert_eq!(
+            w.pending_piston_drops.last().copied(),
+            Some(((8, 299, 8), bamboo_state)),
+            "bambou arraché : butin mis en file"
+        );
     }
 
 }
