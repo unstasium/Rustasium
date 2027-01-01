@@ -2197,6 +2197,12 @@ pub(crate) fn init_test_registry() {
             "glow_lichen",
             "moss_carpet",
             "vine",
+            // Plantes aquatiques (`LiquidBlockContainer` à eau source) :
+            // modèles `cross` rendus en `cutout`.
+            "kelp",
+            "kelp_plant",
+            "seagrass",
+            "tall_seagrass",
         ] {
             if let Some(id) = crate::minecraft_data::id_by_name(name) {
                 map.entry(id).or_insert(Render {

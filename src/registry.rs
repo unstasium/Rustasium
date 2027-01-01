@@ -283,4 +283,19 @@ mod tests {
             );
         }
     }
+    /// `ItemBlockRenderTypes.java:188-189` : `kelp` et `kelp_plant` sont des
+    /// modèles `cross` rendus en `RenderType.cutout` (alpha discard, pas de
+    /// blending translucide) ; `seagrass`/`tall_seagrass` de même.
+    #[test]
+    fn kelp_et_plantes_aquatiques_sont_en_cutout() {
+        for name in ["kelp", "kelp_plant", "seagrass", "tall_seagrass"] {
+            assert_eq!(
+                layer_for_name(name),
+                RenderLayer::Cutout,
+                "{name} doit être en cutout"
+            );
+        }
+        assert_eq!(layer_for_name("dried_kelp_block"), RenderLayer::Solid);
+    }
+
 }

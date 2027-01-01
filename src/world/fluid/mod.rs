@@ -202,6 +202,27 @@ const FLUID_MASK: u8 = 0b11;
 const FLAG_WATERLOGGED: u8 = 1 << 2;
 /// L'état possède une propriété `waterlogged` (quelle que soit sa valeur).
 const FLAG_HAS_WATERLOGGED: u8 = 1 << 3;
+/// Bloc `LiquidBlockContainer` dont `getFluidState()` renvoie toujours une
+/// source d'eau (`kelp`, `kelp_plant`, `seagrass`, `tall_seagrass`,
+/// `bubble_column` — sans propriété `waterlogged`).
+const FLAG_WATER_CONTAINER: u8 = 1 << 4;
+
+/// Blocs `LiquidBlockContainer` Vanilla 1.20.1 dont `getFluidState` renvoie
+/// inconditionnellement `Fluids.WATER.getSource(false)` :
+/// `KelpBlock`, `KelpPlantBlock`, `SeagrassBlock`, `TallSeagrassBlock`,
+/// `BubbleColumnBlock` (`canPlaceLiquid` = false). Le bloc reste rendu par
+/// sa couche `ItemBlockRenderTypes` (cutout pour les plantes), tandis que
+/// l'eau de la case est rendue par `LiquidBlockRenderer` et compte comme
+/// fluide pour les voisins, la nage/le souffle et la simulation.
+pub fn is_water_source_container_block(block: u16) -> bool {
+    if crate::minecraft_data::block_count() == 0 {
+        return false;
+    }
+    matches!(
+        crate::minecraft_data::block_name(block),
+        "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass" | "bubble_column"
+    )
+}
 
 static STATE_FLUID_FLAGS: OnceLock<Vec<u8>> = OnceLock::new();
 
@@ -231,6 +252,9 @@ fn state_fluid_flags() -> Option<&'static [u8]> {
                     Some(_) => flags |= FLAG_HAS_WATERLOGGED,
                     None => {}
                 }
+                if is_water_source_container_block(block) {
+                    flags |= FLAG_WATER_CONTAINER;
+                }
                 flags
             })
             .collect()
@@ -247,7 +271,9 @@ fn fluid_kind_of_flags(flags: u8) -> Option<FluidKind> {
     match flags & FLUID_MASK {
         1 => Some(FluidKind::Water),
         2 => Some(FluidKind::Lava),
-        _ if flags & FLAG_WATERLOGGED != 0 => Some(FluidKind::Water),
+        _ if flags & (FLAG_WATERLOGGED | FLAG_WATER_CONTAINER) != 0 => {
+            Some(FluidKind::Water)
+        }
         _ => None,
     }
 }
@@ -285,19 +311,28 @@ pub fn has_waterlogged_property(state: u16) -> bool {
     property(state, "waterlogged").is_some()
 }
 
-/// `FluidState.getType` en tenant compte du waterlogging : un état
-/// `waterlogged=true` expose une **source d'eau** (`Fluids.WATER`, cf.
-/// `TrapDoorBlock.getFluidState`/`SlabBlock.getFluidState` :
-/// `waterlogged ? Fluids.WATER.getSource(false) : super.getFluidState()`).
+/// `FluidState.getType` en tenant compte du waterlogging et des
+/// `LiquidBlockContainer` à eau permanente : un état `waterlogged=true` ou
+/// une plante/colonne d'eau (`kelp`, `seagrass`…) expose une **source d'eau**
+/// (`Fluids.WATER`, cf. `TrapDoorBlock.getFluidState`/`KelpBlock.getFluidState`).
 pub fn fluid_of_state_or_waterlogged(state: u16) -> Option<FluidKind> {
     if let Some(&flags) = state_fluid_flags().and_then(|t| t.get(state as usize)) {
         return fluid_kind_of_flags(flags);
     }
     match fluid_of_state(state) {
         Some(kind) => Some(kind),
-        None if is_waterlogged(state) => Some(FluidKind::Water),
+        None if is_waterlogged(state) || is_water_source_container(state) => Some(FluidKind::Water),
         None => None,
     }
+}
+
+/// Vrai si l'état est un `LiquidBlockContainer` à eau permanente
+/// (`FLAG_WATER_CONTAINER`).
+pub fn is_water_source_container(state: u16) -> bool {
+    if let Some(&flags) = state_fluid_flags().and_then(|t| t.get(state as usize)) {
+        return flags & FLAG_WATER_CONTAINER != 0;
+    }
+    is_water_source_container_block(block_of_state(state))
 }
 
 /// Vrai si l'état est de l'eau (fluide `water` ou bloc `waterlogged=true`).
@@ -306,10 +341,11 @@ pub fn is_water_state(state: u16) -> bool {
     fluid_of_state_or_waterlogged(state) == Some(FluidKind::Water)
 }
 
-/// Hauteur **propre** de la surface d'eau d'un état, waterlogging compris :
-/// un bloc waterloggé est une source (`getOwnHeight` = 8/9).
+/// Hauteur **propre** de la surface d'eau d'un état, waterlogging et
+/// `LiquidBlockContainer` à eau compris : ces états sont des sources
+/// (`getOwnHeight` = 8/9).
 pub fn fluid_own_height_or_waterlogged(state: u16) -> f32 {
-    if is_waterlogged(state) {
+    if is_waterlogged(state) || is_water_source_container(state) {
         SOURCE_HEIGHT
     } else {
         fluid_own_height(state)
@@ -612,4 +648,39 @@ mod tests {
         assert!(is_liquid_state(fluid_source_state(FluidKind::Water)));
         assert!(!is_liquid_state(0));
     }
+    /// `KelpBlock`/`KelpPlantBlock`/`SeagrassBlock`/`TallSeagrassBlock`/
+    /// `BubbleColumnBlock` implémentent `LiquidBlockContainer` et leur
+    /// `getFluidState()` renvoie toujours `Fluids.WATER.getSource(false)` :
+    /// eau source exposée pour les voisins, la nage/le souffle et le mesher,
+    /// sans être un bloc liquide (`LiquidBlock`) ni un `SimpleWaterloggedBlock`.
+    #[test]
+    fn plantes_aquatiques_exposent_une_source_deau() {
+        data();
+        for name in ["kelp", "kelp_plant", "seagrass", "tall_seagrass", "bubble_column"] {
+            let block = crate::minecraft_data::id_by_name(name)
+                .unwrap_or_else(|| panic!("bloc {name}"));
+            let state = crate::world::block::default_state(block);
+            assert!(is_water_source_container(state), "{name}: conteneur d'eau");
+            assert_eq!(
+                fluid_of_state_or_waterlogged(state),
+                Some(FluidKind::Water),
+                "{name}: source d'eau Vanilla"
+            );
+            assert_eq!(
+                fluid_own_height_or_waterlogged(state),
+                SOURCE_HEIGHT,
+                "{name}: hauteur de source"
+            );
+            assert_eq!(state_amount(state), 8, "{name}: amount 8");
+            assert!(state_is_source(state), "{name}: source");
+            assert_eq!(
+                fluid_of_state(state),
+                None,
+                "{name}: pas un bloc liquide (LiquidBlock)"
+            );
+            assert!(!is_waterlogged(state), "{name}: pas SimpleWaterloggedBlock");
+            assert!(is_water_state(state), "{name}: isInWater Vanilla");
+        }
+    }
+
 }

@@ -736,6 +736,101 @@ impl AnimatedTexture {
     }
 }
 
+/// Collecte les PNG d'`assets_root` (hors miroirs plats, panorama du menu titre
+/// et `realms/`) avec leur clé d'atlas unique, triés par hauteur de frame
+/// décroissante puis par ordre de parcours stable. Sans GPU : testable.
+fn collect_texture_files(
+    assets_root: &Path,
+) -> Result<Vec<(PathBuf, PathBuf, String)>, String> {
+    let textures_dir = assets_root.join("minecraft/textures");
+    if !textures_dir.exists() {
+        return Err(format!(
+            "Dossier textures introuvable: {}",
+            textures_dir.display()
+        ));
+    }
+    // Collecter TOUS les PNG sous assets/ (minecraft + autres namespaces éventuels)
+    let mut entries: Vec<(std::path::PathBuf, std::path::PathBuf, String)> = Vec::new();
+    for entry in WalkDir::new(assets_root) {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.extension().map(|e| e == "png").unwrap_or(false) {
+            // Nom unique = chemin relatif à assets/ sans extension, '/' -> '_'
+            if let Ok(rel) = path.strip_prefix(assets_root) {
+                // **Doublons historiques** : l'extraction du jar recopie les
+                // textures en miroir plat (`assets/block/x.png`,
+                // `assets/item/x.png`, `assets/particle/x.png`) en plus de
+                // `assets/minecraft/textures/block/x.png`. On ne garde que
+                // la version namespacée (référencée par le code) — sans quoi
+                // ~4 900 PNG saturent l'atlas 4096² et **la plupart des
+                // textures (dont la police) ne sont plus chargées**.
+                let parts: Vec<String> = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                    .collect();
+                let flat_mirror = parts.len() >= 2
+                    && parts[0] != "minecraft"
+                    && parts[0] != "realms"
+                    && assets_root.join("minecraft/textures").join(rel).exists();
+                // `realms/` n'est référencé par aucun code (écrans Realms non
+                // implémentés).
+                //
+                // Les 6 faces du panorama du menu titre sont chargées
+                // directement par `render::panorama` (cubemap 512² dédiée) :
+                // les garder dans l'atlas gaspillerait 6 × 1024² (45 % de la
+                // surface) et empêcherait d'y réserver la gouttière de 8 px
+                // nécessaire aux mipmaps sans bleeding.
+                let panorama_face = parts.len() >= 6
+                    && parts[0] == "minecraft"
+                    && parts[1] == "textures"
+                    && parts[2] == "gui"
+                    && parts[3] == "title"
+                    && parts[4] == "background"
+                    && parts[5].starts_with("panorama_");
+                if flat_mirror || panorama_face || parts.first().is_some_and(|d| d == "realms") {
+                    continue;
+                }
+                let name = if rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .contains("/entity/shield/")
+                {
+                    // `textures/entity/shield/base.png` et
+                    // `textures/entity/shield_base.png` produiraient la même
+                    // clé plate (`minecraft_textures_entity_shield_base`).
+                    // Les motifs de bouclier (`Sheets.SHIELD_SHEET`) sont donc
+                    // préfixés pour rester distincts de la plaque.
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    format!("minecraft_textures_entity_shield_pattern_{stem}")
+                } else {
+                    rel.to_string_lossy()
+                        .replace(".png", "")
+                        .replace('\\', "/")
+                        .replace('/', "_")
+                };
+                entries.push((
+                    path.to_path_buf(),
+                    path.parent().unwrap_or(assets_root).to_path_buf(),
+                    name,
+                ));
+            }
+        }
+    }
+
+    // Tri par hauteur de frame décroissante → meilleur packing (grandes d'abord)
+    entries.sort_by_key(|(p, _, _)| {
+        let fh = image::image_dimensions(p)
+            .ok()
+            .map(|(w, h)| source_frame_size(w, h).1)
+            .unwrap_or(16);
+        std::cmp::Reverse(fh)
+    });
+    Ok(entries)
+}
+
 /// Atlas de textures dynamique (4096x4096) - charge depuis assets/minecraft/textures/
 pub struct DynamicTextureAtlas {
     pub texture: wgpu::Texture,
@@ -927,94 +1022,7 @@ impl DynamicTextureAtlas {
         queue: &wgpu::Queue,
         assets_root: &std::path::Path,
     ) -> Result<usize, String> {
-        let textures_dir = assets_root.join("minecraft/textures");
-        if !textures_dir.exists() {
-            return Err(format!(
-                "Dossier textures introuvable: {}",
-                textures_dir.display()
-            ));
-        }
-
-        // Collecter TOUS les PNG sous assets/ (minecraft + autres namespaces éventuels)
-        let mut entries: Vec<(std::path::PathBuf, std::path::PathBuf, String)> = Vec::new();
-        for entry in WalkDir::new(assets_root) {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            if path.extension().map(|e| e == "png").unwrap_or(false) {
-                // Nom unique = chemin relatif à assets/ sans extension, '/' -> '_'
-                if let Ok(rel) = path.strip_prefix(assets_root) {
-                    // **Doublons historiques** : l'extraction du jar recopie les
-                    // textures en miroir plat (`assets/block/x.png`,
-                    // `assets/item/x.png`, `assets/particle/x.png`) en plus de
-                    // `assets/minecraft/textures/block/x.png`. On ne garde que
-                    // la version namespacée (référencée par le code) — sans
-                    // quoi ~4 900 PNG saturent l'atlas 4096² et **la plupart des
-                    // textures (dont la police) ne sont plus chargées**.
-                    let parts: Vec<String> = rel
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().to_string())
-                        .collect();
-                    let flat_mirror = parts.len() >= 2
-                        && parts[0] != "minecraft"
-                        && parts[0] != "realms"
-                        && assets_root.join("minecraft/textures").join(rel).exists();
-                    // `realms/` n'est référencé par aucun code (écrans Realms
-                    // non implémentés).
-                    //
-                    // Les 6 faces du panorama du menu titre sont chargées
-                    // directement par `render::panorama` (cubemap 512² dédiée) :
-                    // les garder dans l'atlas gaspillerait 6 × 1024² (45 % de la
-                    // surface) et empêcherait d'y réserver la gouttière de 8 px
-                    // nécessaire aux mipmaps sans bleeding.
-                    let panorama_face = parts.len() >= 6
-                        && parts[0] == "minecraft"
-                        && parts[1] == "textures"
-                        && parts[2] == "gui"
-                        && parts[3] == "title"
-                        && parts[4] == "background"
-                        && parts[5].starts_with("panorama_");
-                    if flat_mirror || panorama_face || parts.first().is_some_and(|d| d == "realms")
-                    {
-                        continue;
-                    }
-                    let name = if rel
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                        .contains("/entity/shield/")
-                    {
-                        // `textures/entity/shield/base.png` et
-                        // `textures/entity/shield_base.png` produiraient la
-                        // même clé plate (`minecraft_textures_entity_shield_base`).
-                        // Les motifs de bouclier (`Sheets.SHIELD_SHEET`) sont
-                        // donc préfixés pour rester distincts de la plaque.
-                        let stem = path
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        format!("minecraft_textures_entity_shield_pattern_{stem}")
-                    } else {
-                        rel.to_string_lossy()
-                            .replace(".png", "")
-                            .replace('\\', "/")
-                            .replace('/', "_")
-                    };
-                    entries.push((
-                        path.to_path_buf(),
-                        path.parent().unwrap_or(assets_root).to_path_buf(),
-                        name,
-                    ));
-                }
-            }
-        }
-
-        // Tri par hauteur de frame décroissante → meilleur packing (grandes d'abord)
-        entries.sort_by_key(|(p, _, _)| {
-            let fh = image::image_dimensions(p)
-                .ok()
-                .map(|(w, h)| source_frame_size(w, h).1)
-                .unwrap_or(16);
-            std::cmp::Reverse(fh)
-        });
+        let entries = collect_texture_files(assets_root)?;
 
         let mut loaded = 0;
         let mut skipped = 0;
@@ -1050,12 +1058,6 @@ impl DynamicTextureAtlas {
         Ok(loaded)
     }
 
-    /// Charge une texture depuis un fichier et l'ajoute à l'atlas.
-    ///
-    /// Une texture animée (spritesheet verticale et/ou `.mcmeta` `animation`)
-    /// réserve la taille d'**une** frame : toutes les frames restent en CPU
-    /// (`AnimatedTexture`) et la frame courante est ré-uploadée par
-    /// `tick_animated`.
     pub fn add_texture(
         &mut self,
         _device: &wgpu::Device,
@@ -2002,4 +2004,104 @@ mod tests {
             "textures de modèles absentes de l'atlas : {missing:#?}"
         );
     }
+    /// **Kelp animé** : `block/kelp.png` et `block/kelp_plant.png` sont des
+    /// spritesheets verticales 16×320 (20 frames 16×16) avec `.mcmeta`
+    /// `frametime: 2`. La région réservée dans l'atlas doit être une frame
+    /// 16×16 (pas 16×320), la séquence 0..20, et l'horloge avancer d'une frame
+    /// tous les 2 ticks (50 ms).
+    #[test]
+    fn kelp_et_kelp_plant_animes_20_frames_16x16() {
+        for (file, name) in [
+            ("block/kelp.png", "kelp"),
+            ("block/kelp_plant.png", "kelp_plant"),
+        ] {
+            let sprite = load_sprite(&asset(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert!(sprite.is_animated(), "{name} doit être animée");
+            assert_eq!(
+                (sprite.width, sprite.height, sprite.sheet_frames),
+                (16, 320, 20),
+                "{name}: spritesheet 16×320 = 20 frames"
+            );
+            assert_eq!(sprite.frame_size(), (16, 16), "{name}: une frame 16×16");
+            assert_eq!(
+                sprite.frame_bytes(0).len(),
+                16 * 16 * 4,
+                "{name}: bytes de frame = 16×16 RGBA"
+            );
+            assert_eq!(
+                sprite.sequence,
+                (0..20).collect::<Vec<u32>>(),
+                "{name}: séquence 0..20"
+            );
+            let meta = sprite.meta.as_ref().expect("mcmeta animation");
+            assert_eq!(meta.frametime, 2, "{name}: frametime 2");
+
+            let mut anim = AnimatedTexture::new(
+                format!("minecraft_textures_block_{name}"),
+                0,
+                0,
+                16,
+                16,
+                sprite.sheet.clone(),
+                sprite.sequence.clone(),
+                meta.frame_times.clone(),
+                meta.frametime,
+            );
+            // Frametime 2 : 1 tick ne change rien, 2 ticks avancent d'une frame.
+            assert!(!anim.advance(0.05), "{name}: 1 tick < frametime 2");
+            assert_eq!(anim.frame_index(), 0);
+            assert!(anim.advance(0.05), "{name}: 2 ticks = frametime 2");
+            assert_eq!(anim.current, 1, "{name}: frame suivante");
+            assert_eq!(anim.frame_index(), 1);
+        }
+
+        // Modèle `block/kelp` : croix avec UV plein cadre 16×16 (une frame).
+        for (model_name, tex) in [
+            ("minecraft:block/kelp", "minecraft_textures_block_kelp"),
+            (
+                "minecraft:block/kelp_plant",
+                "minecraft_textures_block_kelp_plant",
+            ),
+        ] {
+            let model = crate::world::block_model::load_block_model(model_name)
+                .unwrap_or_else(|| panic!("{model_name}"));
+            let faces: Vec<_> = model
+                .boxes
+                .iter()
+                .flat_map(|b| b.faces.iter())
+                .filter(|f| f.texture == tex)
+                .collect();
+            assert_eq!(faces.len(), 4, "{model_name}: 2 plans × 2 faces");
+            assert!(
+                faces.iter().all(|f| f.uv == [0.0, 0.0, 16.0, 16.0]),
+                "{model_name}: UV 16×16 (frame unique)"
+            );
+        }
+    }
+
+    /// **Item kelp** : `textures/item/kelp.png` (16×16 statique) et
+    /// `textures/block/kelp.png` produisent des clés d'atlas distinctes ; les
+    /// miroirs plats `assets/item/kelp.png` / `assets/block/kelp.png` sont
+    /// ignorés et ne peuvent pas écraser la texture d'item.
+    #[test]
+    fn item_et_bloc_kelp_presents_dans_atlas_sans_collision() {
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let entries = collect_texture_files(&assets).expect("collecte des PNG d'assets");
+        let names: std::collections::HashSet<&str> =
+            entries.iter().map(|(_, _, name)| name.as_str()).collect();
+        assert!(
+            names.contains("minecraft_textures_item_kelp"),
+            "l'icône d'item kelp doit être chargée dans l'atlas"
+        );
+        assert!(names.contains("minecraft_textures_block_kelp"));
+        assert!(names.contains("minecraft_textures_block_kelp_plant"));
+        assert!(
+            !names.contains("item_kelp") && !names.contains("block_kelp"),
+            "les miroirs plats doivent être ignorés (anti-doublons)"
+        );
+        let item = load_sprite(&asset("item/kelp.png")).expect("item/kelp.png");
+        assert!(!item.is_animated(), "item/kelp.png statique");
+        assert_eq!(item.frame_size(), (16, 16));
+    }
+
 }

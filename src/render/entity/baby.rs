@@ -20,9 +20,15 @@
 // `real_head`…) héritent naturellement de la transformation de leur parent,
 // comme dans `ModelPart.render`.
 //
-// `EntityRenderData::scale` porte déjà l'échelle globale du renderer (0.5 pour
-// un bébé) ; le groupe est normalisé par cette valeur (`pre_scale = cible /
-// scale`) pour que le résultat monde soit exactement la transformation Java.
+// `EntityRenderData::scale` porte l'échelle d'âge/espèce (0.5 pour un bébé,
+// `1.0` adulte, `taille` slime, `6.0` géant) mais **pas** l'échelle globale du
+// renderer pour un bébé : `LivingEntityRenderer.render` n'applique aucune
+// échelle globale 0.5 aux `AgeableListModel` (les proportions bébé sont les
+// groupes `renderToBuffer` ci-dessus). Seuls `VillagerRenderer` et
+// `StriderRenderer` appellent `scale(0.5)` sur un bébé ; voir
+// [`renderer_baby_scale`]. Le groupe est donc appliqué tel quel
+// (`pre_scale = cible`, `pre_offset = offset`) après
+// `S(-1,-1,1) · scale(renderer) · T(0, -1.5, 0)`, exactement comme Java.
 use super::model::PartPose;
 use super::ModelKind;
 
@@ -378,50 +384,58 @@ pub fn part_transform(kind: ModelKind, part_name: &str) -> Option<BabyPartTransf
         })
 }
 
-/// Vrai si `render_scale` désigne un bébé : l'échelle globale du renderer vaut
-/// 1.0 pour un adulte et 0.5 pour un bébé (`Mob::scale`). Les modèles sans
-/// transformation bébé ignorent de toute façon [`groups`].
-pub fn is_baby(render_scale: f32) -> bool {
-    (render_scale - 1.0).abs() > 1e-6
+/// Vrai si `scale` porte le facteur d'âge bébé `0.5` de
+/// `EntityRenderData::scale`. (Les échelles d'espèce adultes — taille de
+/// slime, géant `6.0` — ne sont jamais confondues avec un bébé.)
+pub fn is_baby(scale: f32) -> bool {
+    (scale - 0.5).abs() < 1e-6
 }
 
-/// Applique la transformation bébé à `pose`, normalisée par l'échelle globale
-/// `render_scale` déjà portée par `world_transform`.
-pub fn apply(kind: ModelKind, part_name: &str, render_scale: f32, pose: &mut PartPose) {
-    if !is_baby(render_scale) {
+/// Échelle globale appliquée par `XxxRenderer.scale` à un bébé (en plus de
+/// `renderer_scale`). Vanilla n'a que deux renderers qui mettent un bébé à
+/// l'échelle 0.5 :
+///   - `VillagerRenderer.scale` : `f = 0.9375F; if (isBaby()) f *= 0.5F;`
+///     (`VillagerRenderer.java:29-38`) ;
+///   - `StriderRenderer.scale` : `if (isBaby()) scale(0.5F, 0.5F, 0.5F);`
+///     (`StriderRenderer.java:26-33`).
+/// Tous les autres bébés tiennent leur échelle des groupes
+/// `AgeableListModel`/`AgeableHierarchicalModel`/`renderToBuffer` ci-dessus
+/// (`TurtleRenderer` bébé ne réduit que `shadowRadius`, `WanderingTraderRenderer`
+/// ignore `isBaby()`, `Parrot`/`Frog` renvoient `isBaby() == false`).
+pub fn renderer_baby_scale(kind: ModelKind) -> f32 {
+    match kind {
+        ModelKind::Villager | ModelKind::Strider => 0.5,
+        _ => 1.0,
+    }
+}
+
+/// Applique la transformation bébé à `pose` : `PoseStack.scale` puis
+/// `PoseStack.translate` du groupe, dans l'espace du modèle Java (aucune
+/// normalisation par une échelle globale 0.5 qui n'existe pas dans
+/// `LivingEntityRenderer.render`).
+pub fn apply(kind: ModelKind, part_name: &str, baby: bool, pose: &mut PartPose) {
+    if !baby {
         return;
     }
     let Some(transform) = part_transform(kind, part_name) else {
         return;
     };
-    // `world = S(render_scale) · S(cible / render_scale) · T(offset)`, soit
-    // exactement `S(cible) · T(offset)` dans l'espace du modèle Java.
-    pose.pre_scale = [
-        transform.scale[0] / render_scale,
-        transform.scale[1] / render_scale,
-        transform.scale[2] / render_scale,
-    ];
+    pose.pre_scale = transform.scale;
     pose.pre_offset = transform.offset;
 }
 
-/// Ancien point d'entrée (facteur d'échelle locale d'une partie). Conservé
-/// pour les appelants historiques : renvoie `cible / render_scale` pour une
-/// partie transformée, `[1, 1, 1]` sinon.
-pub fn part_scale(kind: ModelKind, part_name: &str, render_scale: f32) -> [f32; 3] {
-    if !is_baby(render_scale) {
+/// Facteur d'échelle locale d'une partie bébé (`pre_scale` Java).
+pub fn part_scale(kind: ModelKind, part_name: &str, scale: f32) -> [f32; 3] {
+    if !is_baby(scale) {
         return [1.0; 3];
     }
     match part_transform(kind, part_name) {
-        Some(transform) => [
-            transform.scale[0] / render_scale,
-            transform.scale[1] / render_scale,
-            transform.scale[2] / render_scale,
-        ],
+        Some(transform) => transform.scale,
         None => [1.0; 3],
     }
 }
 
-/// Échelle globale d'un bébé (portée par le renderer, `0.5` Vanilla).
+/// Échelle d'âge/espèce portée par `EntityRenderData::scale` (inchangée).
 pub fn global_scale(scale: f32) -> f32 {
     scale
 }
@@ -576,8 +590,10 @@ mod tests {
         }
     }
 
-    /// La matrice effective (`S(global) · local_transform_pose`) reproduit
-    /// exactement `S(cible) · T(offset) · T(pivot)` de Java.
+    /// La matrice effective (`S(-1,-1,1) · T(0,-1.5,0) · local_transform_pose`)
+    /// reproduit exactement `S(-1,-1,1) · T(0,-1.5,0) · S(cible) · T(offset) ·
+    /// T(pivot)` de Java (aucune échelle globale 0.5 pour un bébé
+    /// `AgeableListModel`).
     #[test]
     fn matrice_groupe_equivalente_java() {
         use crate::render::entity::model::ModelPart;
@@ -585,17 +601,25 @@ mod tests {
 
         let origin = [1.5, 2.0, -3.0];
         let part = ModelPart::new(origin);
-        let global = Matrix4::from_scale(0.5_f32);
+        // `LivingEntityRenderer.render` pour un bébé sans `scale` renderer :
+        // `scale(-1,-1,1)` puis `translate(0, -1.5, 0)`.
+        let global = Matrix4::from_nonuniform_scale(-1.0_f32, -1.0, 1.0)
+            * Matrix4::from_translation(cgmath::vec3(0.0, -24.0 / 16.0, 0.0));
+
+        let pivot = Matrix4::from_translation(cgmath::vec3(
+            origin[0] / 16.0,
+            origin[1] / 16.0,
+            origin[2] / 16.0,
+        ));
 
         let mut head = PartPose::IDENTITY;
-        apply(ModelKind::Cow, "head", 0.5, &mut head);
+        apply(ModelKind::Cow, "head", true, &mut head);
         let total = global * part.local_transform_pose(Matrix4::from_scale(1.0), head);
-        let expected = Matrix4::from_translation(cgmath::vec3(0.0, 10.0 / 16.0, 4.0 / 16.0))
-            * Matrix4::from_translation(cgmath::vec3(
-                origin[0] / 16.0,
-                origin[1] / 16.0,
-                origin[2] / 16.0,
-            ));
+        // CowModel : (false, 10, 4, 2, 2, 24) → tête `S(1)` ·
+        // `T(0, 10/16, 4/16)`.
+        let expected = global
+            * Matrix4::from_translation(cgmath::vec3(0.0, 10.0 / 16.0, 4.0 / 16.0))
+            * pivot;
         for p in [
             cgmath::Point3::new(0.0_f32, 0.0, 0.0),
             cgmath::Point3::new(1.0, -2.0, 3.5),
@@ -607,38 +631,50 @@ mod tests {
         }
 
         let mut body = PartPose::IDENTITY;
-        apply(ModelKind::Cow, "body", 0.5, &mut body);
+        apply(ModelKind::Cow, "body", true, &mut body);
         let total = global * part.local_transform_pose(Matrix4::from_scale(1.0), body);
-        let expected = Matrix4::from_scale(0.5_f32)
+        // Corps : `S(0.5)` · `T(0, 24/16, 0)`.
+        let expected = global
+            * Matrix4::from_scale(0.5_f32)
             * Matrix4::from_translation(cgmath::vec3(0.0, 24.0 / 16.0, 0.0))
-            * Matrix4::from_translation(cgmath::vec3(
-                origin[0] / 16.0,
-                origin[1] / 16.0,
-                origin[2] / 16.0,
-            ));
+            * pivot;
         let a = total.transform_point(cgmath::Point3::new(1.0_f32, -2.0, 3.5));
         let b = expected.transform_point(cgmath::Point3::new(1.0_f32, -2.0, 3.5));
         assert!((a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6);
         assert!((a.z - b.z).abs() < 1e-6);
     }
 
-    /// L'application normale divise par l'échelle globale (0.5), et l'adulte
-    /// (échelle 1.0) n'est pas modifié.
+    /// L'application transmet les valeurs Java telles quelles (sans division
+    /// par 0.5) et l'adulte n'est pas modifié.
     #[test]
     fn application_et_non_regression_adulte() {
         let mut baby = PartPose::IDENTITY;
-        apply(ModelKind::Zombie, "head", 0.5, &mut baby);
-        assert_eq!(baby.pre_scale, [1.5; 3]);
+        apply(ModelKind::Zombie, "head", true, &mut baby);
+        // `HumanoidModel` : `(true, 16, 0, 2, 2, 24)`, `scaleHead` →
+        // `1.5 / 2 = 0.75`, puis `T(0, 16/16, 0)`.
+        assert_eq!(baby.pre_scale, [0.75; 3]);
         assert_eq!(baby.pre_offset, [0.0, 16.0, 0.0]);
 
         let mut adult = PartPose::IDENTITY;
-        apply(ModelKind::Zombie, "head", 1.0, &mut adult);
+        apply(ModelKind::Zombie, "head", false, &mut adult);
         assert_eq!(adult, PartPose::IDENTITY);
 
         // Partie non listée (enfant imbriqué) : la transformation vient du
         // parent, pas d'un second facteur.
         let mut nested = PartPose::IDENTITY;
-        apply(ModelKind::Zombie, "real_head", 0.5, &mut nested);
+        apply(ModelKind::Zombie, "real_head", true, &mut nested);
         assert_eq!(nested, PartPose::IDENTITY);
+
+        // Échelles globales bébé des renderers (`VillagerRenderer`,
+        // `StriderRenderer`) : 0.5 ; aucun autre modèle n'en a.
+        assert_eq!(renderer_baby_scale(ModelKind::Villager), 0.5);
+        assert_eq!(renderer_baby_scale(ModelKind::Strider), 0.5);
+        assert_eq!(renderer_baby_scale(ModelKind::WanderingTrader), 1.0);
+        assert_eq!(renderer_baby_scale(ModelKind::Turtle), 1.0);
+        assert_eq!(renderer_baby_scale(ModelKind::Cow), 1.0);
+        assert!(is_baby(0.5));
+        assert!(!is_baby(1.0));
+        assert!(!is_baby(4.0));
+        assert!(!is_baby(6.0));
     }
 }

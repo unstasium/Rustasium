@@ -719,8 +719,14 @@ pub fn model_vertices_ext(
 /// - `position` = pieds de l'entité : le modèle a les pieds à `y = 24` unités
 ///   (1.5 bloc), la translation les amène exactement sur `position` (Vanilla
 ///   utilise `−1.501` : les pieds reposent 0.001 au-dessus) ;
-/// - `S(−s, −s, s)` reproduit le `scale(-1, -1, 1)` de Vanilla (déterminant +1,
-///   donc le winding sortant des faces est conservé) puis l'échelle bébé ;
+/// - `S(−g, −g, g)` reproduit `scale(-1, -1, 1)` puis
+///   `XxxRenderer.scale(renderer_scale)` de Vanilla (déterminant +1, donc le
+///   winding sortant des faces est conservé). `g` est l'échelle globale du
+///   renderer : `data.scale` moins le facteur d'âge bébé 0.5 (les
+///   `AgeableListModel` appliquent leurs proportions bébé par groupes dans
+///   `renderToBuffer`, pas par une échelle globale), multipliée par
+///   `renderer_baby_scale` pour les seuls renderers qui mettent un bébé à
+///   l'échelle 0.5 (`VillagerRenderer`, `StriderRenderer`) ;
 /// - `Ry(180° − yaw)` place l'avant du modèle (`−Z` local, face NORTH) vers
 ///   l'avant monde de l'entité (yaw 0 = +Z comme Vanilla).
 pub fn world_transform(data: &super::EntityRenderData) -> Mat4 {
@@ -736,7 +742,20 @@ pub fn world_transform_upside_down(data: &super::EntityRenderData, bb_height: f3
 }
 
 fn world_transform_with_setup(data: &super::EntityRenderData, upside_down: Option<f32>) -> Mat4 {
-    let s = data.scale;
+    // `data.scale` = facteur d'âge (0.5 bébé) × échelle d'espèce (taille de
+    // slime, géant 6.0). Le facteur d'âge 0.5 n'est une échelle globale que
+    // pour `VillagerRenderer`/`StriderRenderer` ; pour les
+    // `AgeableListModel`/`AgeableHierarchicalModel`/`renderToBuffer` bébé, il
+    // est porté par les groupes du modèle (`baby::apply`) et l'échelle globale
+    // du renderer reste `renderer_scale` (× échelle d'espèce).
+    let baby = super::baby::is_baby(data.scale);
+    let species = data.scale / if baby { 0.5 } else { 1.0 };
+    let age_global = if baby {
+        super::baby::renderer_baby_scale(data.model)
+    } else {
+        1.0
+    };
+    let s = species * age_global;
     let [rx, ry, rz] = data.renderer_scale;
     let yaw = Rad((180.0 - data.yaw).to_radians());
     let position = Matrix4::from_translation(cgmath::vec3(
@@ -1018,15 +1037,36 @@ mod tests {
         assert!(west.x < base.position[0], "yaw 90 doit regarder −X");
         assert!((west.z - base.position[2]).abs() < 1e-6);
 
-        // L'échelle bébé (0.5) divise la hauteur par deux, pieds inchangés.
+        // Bébé `AgeableListModel` (zombie) : l'échelle 0.5 n'est pas globale
+        // (`HumanoidModel` applique tête 0.75 / corps 0.5 par groupes dans
+        // `renderToBuffer`) : `world_transform` est identique à l'adulte,
+        // pieds sur la position.
         let baby = world_transform(&EntityRenderData { scale: 0.5, ..base });
         let top = baby.transform_point(mp(0.0, -8.0, 0.0));
         assert!(
-            (top.y - (base.position[1] + 1.0)).abs() < 1e-6,
+            (top.y - (base.position[1] + 2.0)).abs() < 1e-6,
             "y = {}",
             top.y
         );
         let feet = baby.transform_point(mp(0.0, 24.0, 0.0));
+        assert!((feet.y - base.position[1]).abs() < 1e-6);
+
+        // `VillagerRenderer.scale` : `0.9375 × 0.5` pour un bébé, bien une
+        // échelle globale (VillagerModel n'a pas de groupe bébé) ; les pieds
+        // restent sur `position` car `T(0, -1.5)` est à droite de l'échelle.
+        let villager_baby = world_transform(&EntityRenderData {
+            model: ModelKind::Villager,
+            scale: 0.5,
+            renderer_scale: [0.9375; 3],
+            ..base
+        });
+        let top = villager_baby.transform_point(mp(0.0, -8.0, 0.0));
+        assert!(
+            (top.y - (base.position[1] + 2.0 * 0.5 * 0.9375)).abs() < 1e-6,
+            "y = {}",
+            top.y
+        );
+        let feet = villager_baby.transform_point(mp(0.0, 24.0, 0.0));
         assert!((feet.y - base.position[1]).abs() < 1e-6);
     }
 

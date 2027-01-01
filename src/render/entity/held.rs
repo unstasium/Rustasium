@@ -54,23 +54,22 @@ fn is_baby(data: &EntityRenderData, visuals: &EntityVisualData) -> bool {
     visuals.animation.is_baby || (data.scale - 0.5).abs() < 1e-6
 }
 
-/// Pile de pose d'une couche : transformation monde sans l'échelle globale
-/// `0.5` normalisée des modèles bébé, sauf `include_baby_scale` (renderers qui
-/// l'appliquent eux-mêmes : villageois). Conserve `renderer_scale`, le
-/// retournement `Dinnerbone`/`Grumm` et les transformations de `prepare_entity`.
+/// Pile de pose d'une couche : transformation `LivingEntityRenderer.render`
+/// exacte (échelle globale du renderer, sans les groupes bébé du modèle ;
+/// `VillagerRenderer`/`StriderRenderer` bébé appliquent leur 0.5 dans
+/// `world_transform`). Conserve le retournement `Dinnerbone`/`Grumm`.
+///
+/// `_include_baby_scale` est conservé pour compatibilité : l'âge est
+/// désormais entièrement porté par `data.scale` et `data.model`.
 fn layer_base(
     data: &EntityRenderData,
     visuals: &EntityVisualData,
-    include_baby_scale: bool,
+    _include_baby_scale: bool,
 ) -> Matrix4<f32> {
-    let mut d = *data;
-    if is_baby(data, visuals) && !include_baby_scale {
-        d.scale = data.scale / 0.5;
-    }
     if visuals.upside_down {
-        super::model::world_transform_upside_down(&d, visuals.upside_down_height)
+        super::model::world_transform_upside_down(data, visuals.upside_down_height)
     } else {
-        super::model::world_transform(&d)
+        super::model::world_transform(data)
     }
 }
 
@@ -455,14 +454,23 @@ mod tests {
             let v = visuals(emerald);
             let layers = special_held_layers(&d, &v);
             assert_eq!(layers.len(), 1, "{kind:?}");
-            // Bébé villageois : renderer 0.9375 × 0.5.
+            // Bébé villageois : `VillagerRenderer.scale` fait `0.9375 × 0.5`.
+            // Bébé marchand errant : `WanderingTraderRenderer.scale` reste
+            // `0.9375` (aucun test `isBaby()`), donc même hauteur que l'adulte.
             let mut db = d;
             db.scale = 0.5;
             let mut vb = visuals(emerald);
             vb.animation.is_baby = true;
             let baby = special_held_layers(&db, &vb);
             assert_eq!(baby.len(), 1);
-            assert!(center(&baby[0]).y < center(&layers[0]).y);
+            if kind == ModelKind::Villager {
+                assert!(center(&baby[0]).y < center(&layers[0]).y);
+            } else {
+                assert!(
+                    (center(&baby[0]).y - center(&layers[0]).y).abs() < 1e-5,
+                    "marchand errant : pas d'échelle bébé globale"
+                );
+            }
         }
         // Gaucher : `render_visuals` a croisé les mains ; l'objet d'origine en
         // main principale est dans `off_hand`.

@@ -515,4 +515,25 @@ mod tests {
         assert_eq!(item_icon(20_000), ITEM_ICON_FALLBACK);
         assert!(all_item_ids().contains(&0));
     }
+    /// **Kelp** (id 222) : l'icône de l'item est sa texture dédiée
+    /// `textures/item/kelp.png` (modèle `item/kelp` → `item/generated`,
+    /// `layer0 = minecraft:item/kelp`), jamais la texture animée du bloc
+    /// `textures/block/kelp.png` (16×320). `dried_kelp` suit la même règle.
+    #[test]
+    fn kelp_item_icon_is_item_texture() {
+        data();
+        assert_eq!(item_registry_name(222), Some("kelp"));
+        assert_eq!(
+            item_icon_texture(222),
+            Some("minecraft_textures_item_kelp")
+        );
+        assert_eq!(item_icon(222), "minecraft_textures_item_kelp");
+        assert_ne!(item_icon(222), "minecraft_textures_block_kelp");
+        assert_eq!(
+            item_icon(944),
+            "minecraft_textures_item_dried_kelp",
+            "dried_kelp : texture d'item dédiée"
+        );
+    }
+
 }

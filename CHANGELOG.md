@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Correctifs bébés + kelp (captures du 01/01)
+- **Bébés enfoncés dans le sol** : suppression de l'échelle globale 0.5
+  inventée (Vanilla n'a pas de scale bébé global pour les `AgeableListModel` ;
+  seule `T(0,-1.501,0)` est appliquée après `S(-1,-1,1)` et `renderer.scale`).
+  Les groupes `AgeableListModel`/`AgeableHierarchicalModel`/`Camel`/`Rabbit`/
+  `Llama` appliquent désormais leurs `S(cible)·T(offset)` exacts ;
+  `Villager`/`Strider` gardent leur `scale(0.5)` de renderer ; `renders_as_baby`
+  respecte `isBaby()` (Giant/Slime/Parrot/Frog exclus) ; équipement/élytre
+  bébé suivent la même transformation ; tests de bornes pieds/tête pour
+  mouton, vache, cochon, poulet, tortue, villageois, zombie, chameau, sniffer.
+- **Kelp sous l'eau** : `KelpBlock`/`KelpPlantBlock` (comme `Seagrass`) sont des
+  `LiquidBlockContainer` toujours source d'eau ; le moteur ne les considérait
+  pas comme eau → faces d'eau translucides dessinées contre les colonnes de
+  kelp (voiles bleus). `world::fluid` les traite comme source d'eau
+  (`FLAG_WATER_CONTAINER`) et le mesher fluide utilise la texture du fluide
+  hôte ; kelp/kelp_plant = `Cutout`, atlas 16×16 animé 20 frames (frametime 2).
+- **Icône item kelp** : vérifiée (`minecraft_textures_item_kelp`, 16×16,
+  distincte de `block/kelp.png`) + tests de non-régression.
+
 ### Rendu/entités : particules `EXPLOSION` de `EnderDragon.checkWalls` (`levelEvent 2008`)
 - **`app/mobs.rs`** : `dragon_check_walls` retourne la position tirée par
   `EnderDragon.checkWalls` (l. 452-454 : `minX + nextInt(maxX - minX + 1)`,

@@ -2726,4 +2726,30 @@ mod tests {
         assert!(best_cached < best_direct);
     }
 
+    /// Icône d'item **kelp** (222) : modèle `item/kelp` (`item/generated`,
+    /// `layer0 = minecraft:item/kelp`) mono-couche → première candidate
+    /// `minecraft_textures_item_kelp`, sans passer par les couches ni par
+    /// l'icône du bloc `kelp`.
+    #[test]
+    fn kelp_item_icon_uses_item_texture() {
+        data();
+        let kelp = crate::minecraft_data::item_id_by_name("kelp").unwrap() as u16;
+        assert_eq!(kelp, 222);
+        assert_eq!(
+            crate::minecraft_data::item_icon(kelp),
+            "minecraft_textures_item_kelp"
+        );
+        assert_eq!(
+            item_model_flat_icon(kelp).as_deref(),
+            Some("minecraft_textures_item_kelp")
+        );
+        assert!(item_icon_layers(kelp).is_none(), "kelp : une seule couche");
+        let stack = ItemStack::new_item(kelp, 64);
+        let tint = crate::render::item_tint::ItemTintContext::new();
+        let candidates = stack_icon_candidates_layered_meta(stack, None, &tint);
+        assert_eq!(candidates[0].0, "minecraft_textures_item_kelp");
+        assert_eq!(candidates[0].1, WHITE);
+        assert_eq!(item_icon_candidates(kelp)[0].0, "minecraft_textures_item_kelp");
+    }
+
 }

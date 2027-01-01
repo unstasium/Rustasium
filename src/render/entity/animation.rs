@@ -116,8 +116,9 @@ pub struct EntityAnimationState {
     pub limb_swing_raw: f32,
     /// `Entity.isPassenger()` (monture : bras/jambes repliés).
     pub riding: bool,
-    /// `AgeableMob.isBaby()` ; dans `animation::part_pose_ext`, forcé à vrai si
-    /// `EntityRenderData::scale < 1.0` (source d'âge déjà portée par le rendu).
+    /// `AgeableMob.isBaby()` / `Zombie.isBaby()`… ; dans
+    /// `animation::part_pose_ext`, forcé à vrai si `EntityRenderData::scale`
+    /// porte le facteur d'âge bébé 0.5 (source d'âge déjà portée par le rendu).
     pub is_baby: bool,
     /// `Entity.isCrouching()` (ocelot, renard, élytre).
     pub crouching: bool,
@@ -936,10 +937,11 @@ pub fn part_pose_ext(
     base: [f32; 3],
 ) -> PartPose {
     let p = AnimParams::from(data);
-    // L'échelle 0.5 porte déjà l'âge « bébé » : les modèles qui lisent
-    // `isBaby()` le retrouvent via `is_baby`.
+    // `EntityRenderData::scale == 0.5` porte l'âge « bébé » (les échelles
+    // d'espèce adultes — slime, géant — ne sont pas des bébés) : les modèles
+    // qui lisent `isBaby()` le retrouvent via `is_baby`.
     let mut state = *state;
-    if data.scale < 1.0 {
+    if super::baby::is_baby(data.scale) {
         state.is_baby = true;
     }
     let state = &state;
@@ -1031,8 +1033,10 @@ pub fn part_pose_ext(
     };
 
     // Proportions bébé (`AgeableListModel`/`AgeableHierarchicalModel` et
-    // `renderToBuffer` explicites), normalisées par l'échelle globale 0.5.
-    super::baby::apply(data.model, name, data.scale, &mut pose);
+    // `renderToBuffer` explicites) : `S(cible) · T(offset)` dans l'espace du
+    // modèle Java, appliqués tels quels (aucune échelle globale 0.5 côté
+    // `LivingEntityRenderer` pour ces modèles).
+    super::baby::apply(data.model, name, state.is_baby, &mut pose);
     pose
 }
 
@@ -1158,9 +1162,10 @@ mod tests {
         assert!((omin[1] - cmin[1]).abs() < 1e-5, "pieds fixes");
     }
 
-    /// Bébé : aucune correction par partie, l'échelle globale vaut 0.5.
-    /// Bébé humanoïde : 0.75 de tête / 0.5 de corps dans le modèle, compensés
-    /// par la normalisation de l'échelle globale 0.5.
+    /// Bébé humanoïde exactement comme `HumanoidModel` (`AgeableListModel`) :
+    /// tête `S(1.5/2 = 0.75)` · `T(0, 16/16, 0)`, corps/bras/chapeau
+    /// `S(0.5)` · `T(0, 24/16, 0)` ; aucune échelle globale 0.5 n'est
+    /// sous-entendue. Adulte : identité.
     #[test]
     fn proportions_bebe_dans_la_pose() {
         let adult = data(ModelKind::Zombie);
@@ -1172,11 +1177,14 @@ mod tests {
         let head = part_pose_ext(&baby, &state, "head", [0.0; 3]);
         let body = part_pose_ext(&baby, &state, "body", [0.0; 3]);
         let arm = part_pose_ext(&baby, &state, "right_arm", [0.0; 3]);
-        assert_eq!(head.pre_scale, [1.5; 3]);
+        let hat = part_pose_ext(&baby, &state, "hat", [0.0; 3]);
+        assert_eq!(head.pre_scale, [0.75; 3]);
         assert_eq!(head.pre_offset, [0.0, 16.0, 0.0]);
-        assert_eq!(body.pre_scale, [1.0; 3]);
+        assert_eq!(body.pre_scale, [0.5; 3]);
         assert_eq!(body.pre_offset, [0.0, 24.0, 0.0]);
-        assert_eq!(arm.pre_scale, [1.0; 3]);
+        assert_eq!(arm.pre_scale, [0.5; 3]);
+        assert_eq!(hat.pre_scale, [0.5; 3]);
+        assert_eq!(hat.pre_offset, [0.0, 24.0, 0.0]);
         // Adulte : aucune transformation bébé.
         assert_eq!(
             part_pose_ext(&adult, &state, "head", [0.0; 3]),

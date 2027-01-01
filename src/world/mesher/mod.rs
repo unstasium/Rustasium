@@ -1974,4 +1974,105 @@ mod tests {
         assert!(new < old);
     }
 
+    /// **Kelp sous l'eau** : `kelp`/`kelp_plant` sont des `LiquidBlockContainer`
+    /// Vanilla (`getFluidState = Fluids.WATER.getSource(false)`) rendus en
+    /// `cutout` (alpha test). Dans un bassin d'eau clos autour d'une colonne
+    /// de kelp, l'eau de la case kelp est le même fluide que les voisins :
+    /// aucune face d'eau translucide n'est émise autour du kelp (sinon des
+    /// voiles bleus semi-transparents recouvrent les algues), et le kelp
+    /// émet ses quads cutout avec UV de frame 16×16.
+    #[test]
+    fn kelp_cutout_sans_faces_deau_translucide_autour() {
+        data();
+        use crate::world::block::{default_state, state_with};
+        use crate::world::chunk::BLOCK_STONE;
+        use crate::world::fluid::{fluid_source_state, FluidKind};
+        let id = |name: &str| crate::minecraft_data::id_by_name(name).expect(name);
+        let kelp = state_with(id("kelp"), &[("age", "20")]).unwrap();
+        let kelp_plant = default_state(id("kelp_plant"));
+
+        let mut chunk = Chunk::new(0, 0);
+        // Bassin clos : coque de pierre et intérieur 3×3×3 rempli d'eau source,
+        // avec une colonne kelp_plant (y=10) + kelp (y=11) au centre.
+        for x in 6..=10usize {
+            for z in 6..=10usize {
+                chunk.set_block(x, 9, z, BLOCK_STONE);
+                chunk.set_block(x, 13, z, BLOCK_STONE);
+                for y in 10..=12usize {
+                    if x == 6 || x == 10 || z == 6 || z == 10 {
+                        chunk.set_block(x, y, z, BLOCK_STONE);
+                    } else {
+                        chunk.set_state(x, y, z, fluid_source_state(FluidKind::Water));
+                    }
+                }
+            }
+        }
+        chunk.set_state(8, 10, 8, kelp_plant);
+        chunk.set_state(8, 11, 8, kelp);
+        chunk.dirty = false;
+        let mesh = GreedyMesher::mesh_chunk_with_seed(&chunk, &NeighborBorders::default(), Some(1));
+
+        // Aucune face **latérale** d'eau translucide autour du kelp : l'eau des
+        // cases de kelp est le même fluide que les voisins (Vanilla
+        // `getFluidState`). Seules les faces du dessus de la nappe (y=12,
+        // hauteur 8/9 sous le plafond de pierre, non occultée par
+        // `Shapes.blockOccudes` à h < 1) subsistent.
+        let side_water: Vec<_> = mesh
+            .transparent_vertices
+            .iter()
+            .filter(|v| {
+                v.block_id() == crate::world::chunk::BLOCK_WATER
+                    && v.face_id() != Face::Up as u8
+                    && v.face_id() != Face::Down as u8
+            })
+            .collect();
+        assert!(
+            side_water.is_empty(),
+            "aucune face latérale d'eau translucide autour du kelp, {} sommets",
+            side_water.len()
+        );
+        assert!(
+            mesh.transparent_vertices.iter().all(|v| {
+                v.block_id() == crate::world::chunk::BLOCK_WATER && v.face_id() == Face::Up as u8
+            }),
+            "seule la surface de la nappe reste en translucide"
+        );
+
+        // Kelp et kelp_plant sont émis en cutout avec alpha test et UV 16×16.
+        for (name, state) in [("kelp", kelp), ("kelp_plant", kelp_plant)] {
+            let block = block_of_state(state);
+            let verts: Vec<_> = mesh
+                .cutout_vertices
+                .iter()
+                .filter(|v| v.block_id() == block)
+                .collect();
+            assert!(!verts.is_empty(), "{name}: aucun quad cutout");
+            assert!(verts.iter().all(|v| v.alpha_test()), "{name}: alpha test");
+            assert!(
+                verts.iter().all(|v| {
+                    let (min, max) = v.atlas_uv();
+                    ((max[0] - min[0]) - 16.0 / 4096.0).abs() < 1e-6
+                        && ((max[1] - min[1]) - 16.0 / 4096.0).abs() < 1e-6
+                }),
+                "{name}: région d'atlas d'une frame 16×16"
+            );
+            let spans_u = verts.iter().any(|v| v.tex_coords()[0] == 0.0)
+                && verts.iter().any(|v| v.tex_coords()[0] == 1.0);
+            let spans_v = verts.iter().any(|v| v.tex_coords()[1] == 0.0)
+                && verts.iter().any(|v| v.tex_coords()[1] == 1.0);
+            assert!(spans_u && spans_v, "{name}: UV locales 0..1 de la frame");
+            assert!(
+                mesh.opaque_vertices.iter().all(|v| v.block_id() != block)
+                    && mesh.transparent_vertices.iter().all(|v| v.block_id() != block),
+                "{name}: jamais en opaque/translucide"
+            );
+        }
+        // Tout kelp est en cutout, aucun quad dupliqué dans les autres couches.
+        assert!(mesh.cutout_indices.len() % 6 == 0);
+        assert!(mesh
+            .cutout_indices
+            .iter()
+            .all(|&i| (i as usize) < mesh.cutout_vertices.len()));
+    }
+
 }

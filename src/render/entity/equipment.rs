@@ -1416,21 +1416,31 @@ pub fn elytra_layer(
     // décalage `leftWing.y = f2` passe par `PartPose.offset`.
     let left = pose.left;
     let right = pose.right;
+    // `ElytraModel` étend `AgeableListModel` avec le constructeur par défaut
+    // `(false, 5, 2, 2, 2, 24)` : `bodyParts()` = ailes, donc pour un bébé
+    // `scale(0.5)` puis `translate(0, 24/16, 0)` s'appliquent aux deux ailes
+    // (`ElytraLayer` copie `young` via `copyPropertiesTo`).
+    let baby = super::baby::is_baby(data.scale);
+    let (wing_scale, wing_offset) = if baby {
+        ([0.5; 3], [0.0, 24.0, 0.0])
+    } else {
+        ([1.0; 3], [0.0; 3])
+    };
     let wing_pose = move |name: &str, _base: [f32; 3]| match name {
         "left_wing" => model::PartPose {
             rotation: left.rotation,
             offset: [0.0, left.offset_y, 0.0],
             scale: [1.0; 3],
-            pre_scale: [1.0; 3],
-            pre_offset: [0.0; 3],
+            pre_scale: wing_scale,
+            pre_offset: wing_offset,
             visible: true,
         },
         "right_wing" => model::PartPose {
             rotation: right.rotation,
             offset: [0.0, right.offset_y, 0.0],
             scale: [1.0; 3],
-            pre_scale: [1.0; 3],
-            pre_offset: [0.0; 3],
+            pre_scale: wing_scale,
+            pre_offset: wing_offset,
             visible: true,
         },
         _ => model::PartPose::IDENTITY,
@@ -1813,27 +1823,24 @@ pub fn armor_glint_mesh(
     mesh
 }
 
-/// Facteur d'échelle de base de la pile de pose d'une couche (`RenderLayer`)
-/// Java : `LivingEntityRenderer.render` applique `scale(renderer_scale)` puis
-/// `translate(0, -1.501, 0)`, sans l'échelle globale `0.5` que le moteur
-/// normalise dans `EntityRenderData::scale` pour les modèles bébé.
+/// Pile de pose de base d'une couche (`RenderLayer`) Java :
+/// `LivingEntityRenderer.render` applique `scale(-1,-1,1) ·
+/// XxxRenderer.scale · translate(0, -1.501, 0)`, **sans** les transformations
+/// de groupe bébé des `AgeableListModel.renderToBuffer` (celles-ci sont
+/// appliquées par le modèle de base seulement). `world_transform` calcule
+/// désormais exactement cette échelle globale (0.5 uniquement pour
+/// `VillagerRenderer`/`StriderRenderer` bébé via `baby::renderer_baby_scale`),
+/// donc aucune normalisation par `0.5` n'est nécessaire ici.
 ///
-/// `include_baby_scale` conserve cette échelle globale pour les renderers qui
-/// l'appliquent eux-mêmes (`VillagerRenderer`, `WanderingTraderRenderer` :
-/// `0.9375 × 0.5`) ; sinon un bébé (`scale == 0.5`) est ramené à `1.0` et la
-/// couche applique ses propres transformations (`ItemInHandLayer` bébé, ou
-/// `FoxHeldItemLayer`).
+/// Les paramètres `_animation` et `_include_baby_scale` sont conservés pour
+/// compatibilité des appelants : l'âge est déjà porté par `data.scale` et le
+/// renderer par `data.model`.
 pub fn layer_world_transform(
     data: &EntityRenderData,
-    animation: &super::EntityAnimationState,
-    include_baby_scale: bool,
+    _animation: &super::EntityAnimationState,
+    _include_baby_scale: bool,
 ) -> Mat4 {
-    let baby = animation.is_baby || (data.scale - 0.5).abs() < 1e-6;
-    let mut d = *data;
-    if baby && !include_baby_scale {
-        d.scale = data.scale / 0.5;
-    }
-    model::world_transform(&d)
+    model::world_transform(data)
 }
 
 /// Transformation d'une partie de modèle dans le repère d'une **couche**
@@ -2845,6 +2852,45 @@ mod tests {
             .vertices
             .iter()
             .all(|v| (v.scale - crate::render::entity::glint::GLINT_SCALE_ITEM).abs() < 1e-6));
+    }
+
+    /// Bébé humanoïde : l'armure copie `young` (`HumanoidArmorLayer` →
+    /// `copyPropertiesTo`) et le modèle d'armure `HumanoidModel` applique les
+    /// groupes bébé (`S(0.75)·T(16/16)` tête, `S(0.5)·T(24/16)` corps) sous le
+    /// `S(-1,-1,1)·T(0,-1.5,0)` global du renderer. Le casque bébé reste donc
+    /// sur la tête (~0.70..1.17 bloc au-dessus des pieds) et non 0.75 bloc
+    /// plus bas ; l'élytre bébé (`ElytraModel` `AgeableListModel` par défaut)
+    /// est réduite d'autant.
+    #[test]
+    fn armure_et_elytre_bebe_au_niveau_du_modele() {
+        let mut baby = data(ModelKind::Zombie);
+        baby.scale = 0.5;
+        let eq = EntityEquipment {
+            helmet: Some(ArmorPiece::new(ArmorMaterial::Diamond, ArmorSlot::Helmet)),
+            ..EntityEquipment::default()
+        };
+        let layers = equipment_layers(&baby, &eq);
+        assert_eq!(layers.len(), 1);
+        let (min_y, max_y) = layers[0].vertices.iter().fold(
+            (f32::INFINITY, f32::NEG_INFINITY),
+            |(mn, mx), v| (mn.min(v.position[1]), mx.max(v.position[1])),
+        );
+        assert!(min_y > 0.5 && min_y < 0.8, "casque bébé bas {min_y}");
+        assert!(max_y > 1.0 && max_y < 1.3, "casque bébé haut {max_y}");
+
+        let adult = elytra_layer(&data(ModelKind::Zombie), false, [0.0; 3], false);
+        let baby_elytra = elytra_layer(&baby, false, [0.0; 3], false);
+        let bounds = |layer: &EntityLayer| {
+            layer.vertices.iter().fold(
+                (f32::INFINITY, f32::NEG_INFINITY),
+                |(mn, mx), v| (mn.min(v.position[1]), mx.max(v.position[1])),
+            )
+        };
+        let (amin, amax) = bounds(&adult);
+        let (bmin, bmax) = bounds(&baby_elytra);
+        assert!(bmin > 0.0, "élytre bébé au-dessus des pieds : {bmin}");
+        assert!(bmax < amax, "élytre bébé plus petite ({bmax} < {amax})");
+        assert!(bmin < amin, "élytre bébé plus basse ({bmin} < {amin})");
     }
 
     /// `ElytraLayer` : deux ailes (48 sommets, 72 indices), texture Vanilla et

@@ -36835,6 +36835,36 @@ impl Mob {
         visual
     }
 
+    /// `LivingEntity.isBaby()` / `AgeableMob.isBaby()` / overrides
+    /// (`Zombie.java:155`, `Zoglin.java:204`, `Piglin.java:240`) : faux par
+    /// défaut ; seuls les `AgeableMob` (hors `Parrot.java:146` et
+    /// `Frog.java:218` qui le forcent à faux), les sous-classes de `Zombie`,
+    /// `Zoglin`, `Piglin`, `Villager` et `WanderingTrader` peuvent être bébés.
+    /// `Giant` et `Slime`/`MagmaCube` ne le sont jamais.
+    fn renders_as_baby(&self) -> bool {
+        if !self.baby {
+            return false;
+        }
+        (self.kind.is_ageable() && !matches!(self.kind, MobKind::Parrot | MobKind::Frog))
+            || matches!(
+                self.kind,
+                MobKind::Zombie
+                    | MobKind::Husk
+                    | MobKind::Drowned
+                    | MobKind::ZombieVillager
+                    | MobKind::ZombifiedPiglin
+                    | MobKind::Zoglin
+                    | MobKind::Piglin
+                    | MobKind::Villager
+                    | MobKind::WanderingTrader
+                    // `AgeableMob` (AbstractHorse) même si le moteur ne les
+                    // fait pas grandir (`is_ageable` limité aux reproductibles).
+                    | MobKind::Mule
+                    | MobKind::SkeletonHorse
+                    | MobKind::ZombieHorse
+            )
+    }
+
     /// Données de pose pour le rendu (`render::entity`), position = pieds.
     ///
     /// Conversions de conventions vers l'interface gelée de `render/entity` :
@@ -36852,8 +36882,16 @@ impl Mob {
     ///     géant `6.0` comme `GiantMobRenderer`) ; les échelles propres aux
     ///     renderers Vanilla vivent dans [`EntityRenderData::renderer_scale`]
     ///     (`Mob::renderer_scale`).
+    ///
+    /// Le facteur d'âge 0.5 n'est appliqué que si l'entité est réellement
+    /// `isBaby()` en Vanilla (`renders_as_baby`) : `Giant` et `Slime`/`MagmaCube`
+    /// n'héritent pas d'`AgeableMob` et ne redéfinissent pas `isBaby()`, et
+    /// `Parrot`/`Frog` le désactivent ; un drapeau `baby` forcé ne les
+    /// réduit donc pas (et `scale` d'espèce reste `6.0` / `taille`). Le bébé
+    /// `Villager`/`Strider` garde `scale = 0.5`, l'échelle globale `0.5` du
+    /// renderer étant appliquée dans `world_transform` (`baby::renderer_baby_scale`).
     pub fn render_data(&self) -> EntityRenderData {
-        let render_base = if self.baby { 0.5 } else { 1.0 }
+        let render_base = if self.renders_as_baby() { 0.5 } else { 1.0 }
             * if self.is_slime() {
                 // `Slime.getDimensions` (0.255·taille) est physique ;
                 // `SlimeRenderer.scale` rend le modèle 8 px × `taille`.
@@ -37194,7 +37232,7 @@ impl Mob {
         let mut animation = crate::render::entity::EntityAnimationState::default();
         animation.age_in_ticks = self.age_ticks.max(0) as f32;
         animation.limb_swing_raw = self.limb_swing;
-        animation.is_baby = self.baby;
+        animation.is_baby = self.renders_as_baby();
         // `Mob.getMainArm()` : `LeftHanded` inverse la main principale.
         animation.main_arm_right = !self.left_handed;
         // Flash de dégâts et bascule de mort (`LivingEntity.hurtTime` /
@@ -38738,6 +38776,48 @@ mod tests {
         }
         assert!(!baby.baby);
         assert_eq!(baby.scale(), 1.0);
+    }
+
+    /// Échelle de rendu bébé : seul un `isBaby()` Vanilla réduit le modèle.
+    /// `Giant`/`Slime`/`MagmaCube` (pas d'`AgeableMob`, pas d'override
+    /// `isBaby`) et `Parrot`/`Frog` (`isBaby()` forcé à faux,
+    /// `Parrot.java:146`, `Frog.java:218`) gardent leur échelle d'espèce même
+    /// si le drapeau `baby` du moteur est forcé ; les zombies/piglins bébés
+    /// restent à 0.5.
+    #[test]
+    fn echelle_bebe_rendu_respecte_isbaby_vanilla() {
+        let mut rng = 11u32;
+        let pos = Vector3::new(0.0, 300.0, 0.0);
+        let mut giant = Mob::new_baby(MobKind::Giant, pos, &mut rng);
+        giant.baby = true;
+        assert_eq!(giant.render_data().scale, 6.0);
+        assert!(!giant.render_visuals().animation.is_baby);
+
+        let mut slime = Mob::new_baby(MobKind::Slime, pos, &mut rng);
+        slime.baby = true;
+        slime.set_slime_size(4, true);
+        assert_eq!(slime.render_data().scale, 4.0);
+        assert!(!slime.render_visuals().animation.is_baby);
+
+        let mut parrot = Mob::new_baby(MobKind::Parrot, pos, &mut rng);
+        parrot.baby = true;
+        assert_eq!(parrot.render_data().scale, 1.0);
+        assert!(!parrot.render_visuals().animation.is_baby);
+
+        let mut frog = Mob::new_baby(MobKind::Frog, pos, &mut rng);
+        frog.baby = true;
+        assert_eq!(frog.render_data().scale, 1.0);
+        assert!(!frog.render_visuals().animation.is_baby);
+
+        let mut zombie = Mob::new_baby(MobKind::Zombie, pos, &mut rng);
+        zombie.baby = true;
+        assert_eq!(zombie.render_data().scale, 0.5);
+        assert!(zombie.render_visuals().animation.is_baby);
+
+        let mut piglin = Mob::new_baby(MobKind::Piglin, pos, &mut rng);
+        piglin.baby = true;
+        assert_eq!(piglin.render_data().scale, 0.5);
+        assert!(piglin.render_visuals().animation.is_baby);
     }
 
     /// Dégâts/mort : `hurt` réduit les PV, `is_dead` à 0 (butin géré par l'app)

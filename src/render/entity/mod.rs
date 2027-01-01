@@ -481,7 +481,10 @@ pub const DRAGON_EXPLODING_TEXTURE: &str =
     "minecraft/textures/entity/enderdragon/dragon_exploding.png";
 
 /// Géométrie d'une entité : modèle + animation (`setupAnim`) + transformation
-/// monde. Pure, testable sans GPU.
+/// monde. Chemin historique sans `EntityVisualData` (variantes/équipement) :
+/// rotations `animate::pose` seules, mais proportions bébé
+/// (`baby::apply` : `S(cible)·T(offset)` Java) comprises. Pure, testable sans
+/// GPU.
 pub fn entity_vertices(data: &EntityRenderData) -> (Vec<EntityVertex>, Vec<u32>) {
     let model = models::template(data.model);
     if data.model == ModelKind::EnderDragon {
@@ -500,8 +503,13 @@ pub fn entity_vertices(data: &EntityRenderData) -> (Vec<EntityVertex>, Vec<u32>)
         return (vertices, indices);
     }
     let transform = model::world_transform(data);
-    let pose = animate::pose(data);
-    model::model_vertices(model, models::tex_size(data.model), transform, &pose)
+    let baby = baby::is_baby(data.scale);
+    let pose = |name: &str, base: [f32; 3]| {
+        let mut p = model::PartPose::rotation_only(animate::part_rotation(data, name, base));
+        baby::apply(data.model, name, baby, &mut p);
+        p
+    };
+    model::model_vertices_ext(model, models::tex_size(data.model), transform, &pose)
 }
 
 /// Source WGSL de la silhouette lumineuse (`Glowing`, pass dédié).
@@ -2168,13 +2176,17 @@ mod tests {
         assert!((head_top - (64.0 + 2.0)).abs() < 1e-4);
         assert!((body_top - (64.0 + 1.5)).abs() < 1e-4);
 
-        // Bébé : moitié de la hauteur, pieds toujours sur la position.
+        // Bébé : `HumanoidModel` (`AgeableListModel`) tête `S(0.75)` ·
+        // `T(0, 16/16, 0)`, corps/chapeau `S(0.5)` · `T(0, 24/16, 0)` sous le
+        // `S(-1,-1,1)·T(0,-1.5,0)` commun. Pieds toujours sur la position ;
+        // sommet de tête : `(-8/16 + 1.0) * 0.75` → `1.5 - 0.375 = 1.125` bloc
+        // au-dessus des pieds (le chapeau du groupe corps culmine à
+        // `1.5 - (0.5/16 + 1.5)*0.5 = 0.734375`).
         let baby = EntityRenderData { scale: 0.5, ..d };
         let (v, _) = entity_vertices(&baby);
         let (min_y, max_y) = bounds(&v, 1);
         assert!((min_y - 64.0).abs() < 0.02, "pieds bébé : {min_y}");
-        // Tête à 65.0 + le chapeau gonflé (0.5 unité modèle), moitié de l'adulte.
-        let sommet = 65.0 + 0.5 / UNITS_PER_BLOCK * 0.5;
+        let sommet = 64.0 + 1.125;
         assert!((max_y - sommet).abs() < 1e-3, "bébé : {}", max_y);
     }
 
@@ -2548,6 +2560,78 @@ mod tests {
             (ratio - 2.0 / 3.0).abs() < 1e-4,
             "ratio tête bébé = {}",
             ratio
+        );
+    }
+
+    /// Bébés : la chaîne Java `LivingEntityRenderer.render` +
+    /// `AgeableListModel.renderToBuffer` / `renderToBuffer` explicites
+    /// (`S(-1,-1,1)·T(0,-1.5,0)·S(cible)·T(offset)`, sans échelle globale 0.5
+    /// pour ces modèles) laisse les pieds au niveau de `position.y` — ancienne
+    /// régression : l'échelle globale 0.5 inexistante multipliait
+    /// `T(0,-1.5,0)` et enterrait les bébés de 0.75 bloc.
+    #[test]
+    fn bebes_pieds_au_niveau_de_la_position_bornes_java() {
+        // (modèle, min_y attendu − position.y, max_y attendu − position.y).
+        // Les valeurs sont les bornes exactes des groupes Java :
+        //  - mouton/vache/cochon/poulet : groupe corps `S(0.5)·T(24/16,0)`,
+        //    pattes à y = 24 unités → pieds à 0 ; tête du mouton
+        //    `T(0, 8/16, 4/16)` → sommet `1.5 − (8 + 4)/16 = 0.875` ;
+        //  - tortue : `S(1/6)·T(120/16,0)` (corps), `S(1.5/9)` (tête) ;
+        //  - villageois : `VillagerRenderer.scale` `0.9375 × 0.5` ;
+        //  - zombie : `HumanoidModel` tête `S(0.75)·T(16/16,0)`, corps
+        //    `S(0.5)·T(24/16,0)` → sommet tête 1.125 ;
+        //  - chameau : `S(0.45)·T(29.35/16,0)` ;
+        //  - sniffer : `AgeableHierarchicalModel` `S(0.5)·T(24/16,0)`.
+        let attendu: [(ModelKind, f32, f32); 9] = [
+            (ModelKind::Sheep, 0.0, 0.875),
+            (ModelKind::Cow, 0.0, 0.9375),
+            (ModelKind::Pig, 0.0, 0.75),
+            (ModelKind::Chicken, 0.0, 0.625),
+            (ModelKind::Turtle, 0.0, 0.09375),
+            (ModelKind::Villager, 0.0, 1.0784375),
+            (ModelKind::Zombie, -0.00031, 1.125),
+            (ModelKind::Camel, -0.00047, 1.23702),
+            (ModelKind::Sniffer, -0.00938, 1.04688),
+        ];
+        for (kind, min_attendu, max_attendu) in attendu {
+            let d = EntityRenderData {
+                scale: 0.5,
+                position: [0.0, 64.0, 0.0],
+                ..data(kind)
+            };
+            let (v, _) = entity_vertices_ext(&d, &EntityVisualData::default());
+            let (min_y, max_y) = bounds(&v, 1);
+            let (min_rel, max_rel) = (min_y - 64.0, max_y - 64.0);
+            assert!(
+                (min_rel - min_attendu).abs() < 2e-3,
+                "{kind:?} : pieds {min_rel} ≠ {min_attendu} (enterré de {:.3})",
+                64.0 - min_y
+            );
+            assert!(
+                (max_rel - max_attendu).abs() < 2e-3,
+                "{kind:?} : sommet {max_rel} ≠ {max_attendu}"
+            );
+            // Aucun bébé ne doit être enfoncé dans le sol (≥ 0.75 bloc sous
+            // la position avant correction).
+            assert!(
+                min_rel > -0.06,
+                "{kind:?} : bébé enfoncé ({min_rel:.3} bloc)"
+            );
+        }
+
+        // Mouton : tête au-dessus du corps (le sommet des cubes de tête reste
+        // à 0.875 bloc au-dessus des pieds, comme `S(1)·T(8/16, 4/16)`).
+        let sheep = EntityRenderData {
+            scale: 0.5,
+            position: [0.0, 64.0, 0.0],
+            ..data(ModelKind::Sheep)
+        };
+        let (v, _) = entity_vertices_ext(&sheep, &EntityVisualData::default());
+        let (min_y, max_y) = bounds(&v, 1);
+        assert!((min_y - 64.0).abs() < 1e-4, "pieds mouton bébé {min_y}");
+        assert!(
+            (max_y - (64.0 + 0.875)).abs() < 1e-4,
+            "tête mouton bébé {max_y}"
         );
     }
 

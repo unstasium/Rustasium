@@ -63,8 +63,7 @@ use crate::render::atlas_dynamic::UvRect;
 use crate::world::block::block_of_state;
 use crate::world::chunk::{Face, BLOCK_WATER, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
 use crate::world::fluid::{
-    fluid_of_state_or_waterlogged, fluid_own_height_or_waterlogged, is_waterlogged, FluidKind,
-    MAX_FLUID_HEIGHT,
+    fluid_of_state_or_waterlogged, fluid_own_height_or_waterlogged, FluidKind, MAX_FLUID_HEIGHT,
 };
 
 /// Marge des faces latérales/du dessous (Vanilla `0.001F`).
@@ -113,13 +112,11 @@ impl GreedyMesher {
         let wy = by as f32;
         let wz = (ctx.chunk.chunk_z * CHUNK_SIZE_Z as i32 + bz) as f32;
         let is_lava = kind == FluidKind::Lava;
-        // Un bloc waterloggé est rendu avec la texture/l'identifiant de l'eau
-        // (le bloc hôte est rendu, lui, par la passe de blocs).
-        let id = if is_waterlogged(state) {
-            BLOCK_WATER
-        } else {
-            block_of_state(state)
-        };
+        // Le fluide porte toujours la texture/l'identifiant du fluide
+        // (`LiquidBlockRenderer` : sprites eau/lave), même si l'état hôte est
+        // un bloc waterloggé ou un `LiquidBlockContainer` (`kelp`, `seagrass`…,
+        // rendu lui-même par sa couche de bloc).
+        let id = kind.block();
 
         // États et fluides des 6 voisins (comme `LiquidBlockRenderer.tesselate`).
         let state_above = ctx.state(bx, by + 1, bz);
