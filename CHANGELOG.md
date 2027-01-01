@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Gameplay/commandes : `/execute on target|attacker` pour les mobs et `/item` `limit_count`/`copy_name`
+- **`command/dispatcher.rs`** : `resolve_relation` résout désormais `Relation::Target` et
+  `Relation::Attacker` pour une source mob depuis `Mob.ai.target` (`Mob.getTarget`) et
+  `Mob.ai.last_hurt_by_mob` (`LivingEntity.getLastAttacker` = `getLastHurtByMob`), via un
+  `EntityId` → `SourceEntity` (joueur local ou index de mob vivant ; cible/attaquant
+  disparu ou obsolète = fork vide, comme Vanilla). `origin` reste absent pour les mobs
+  (pas de `TraceableEntity` côté mob).
+- **`command/commands.rs`** : `apply_item_modifier_json` reçoit la source de commande et
+  implémente `minecraft:limit_count` (scalaire `IntRange.exact` ou `{min?, max?}` de
+  `NumberProvider`, ordre d'évaluation min puis max, bornage `Mth.clamp` puis `u8`) et
+  `minecraft:copy_name` (`source: this` : nom personnalisé `Mob.custom_name` du mob
+  source recopié dans `ItemMeta::custom_name` ; sans nom personnalisé la pile reste
+  inchangée). Écarts documentés : `copy_name` `killer`/`killer_player`/`block_entity`
+  absents du contexte de commande, nom personnalisé du joueur non modélisé.
+- **Tests** : `execute_on_mob_target_et_attacker`,
+  `item_modifiers_limit_count_et_copy_name` verts.
+
 ### Gameplay/blocs : effets de glissement du bloc de miel (`HoneyBlock.maybeDoSlideEffects`)
 - **`world/block/environment.rs`** : `honey_slide_effect_rolls` porte les deux
   tirages `RandomSource.nextInt(5)` indépendants de `maybeDoSlideEffects`

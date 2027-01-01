@@ -14893,13 +14893,15 @@ fn apply_item_modifier_arg(
     let Some(id) = arg_str(ctx, "modifier") else {
         return Ok(());
     };
-    apply_item_modifier_by_id(app, &id, value)
+    let source = ctx.source.as_ref().and_then(|s| s.entity.as_ref());
+    apply_item_modifier_by_id(app, &id, value, source)
 }
 
 fn apply_item_modifier_by_id(
     app: &mut App,
     id: &str,
     value: &mut SlotValue,
+    source: Option<&super::dispatcher::SourceEntity>,
 ) -> Result<(), CommandSyntaxException> {
     let normalized = crate::world::data_pack::normalize_function_id(id);
     let modifier = app
@@ -14914,7 +14916,7 @@ fn apply_item_modifier_by_id(
                 &[normalized.clone()],
             ))
         })?;
-    apply_item_modifier_json(app, &modifier, value)
+    apply_item_modifier_json(app, &modifier, value, source)
 }
 
 fn number_provider_float(app: &mut App, value: &serde_json::Value) -> Result<f32, CommandSyntaxException> {
@@ -14982,12 +14984,13 @@ fn apply_item_modifier_json(
     app: &mut App,
     modifier: &serde_json::Value,
     value: &mut SlotValue,
+    source: Option<&super::dispatcher::SourceEntity>,
 ) -> Result<(), CommandSyntaxException> {
     use serde_json::Value;
     match modifier {
         Value::Array(items) => {
             for item in items {
-                apply_item_modifier_json(app, item, value)?;
+                apply_item_modifier_json(app, item, value, source)?;
             }
             Ok(())
         }
@@ -15007,6 +15010,81 @@ fn apply_item_modifier_json(
                 .unwrap_or("");
             let short = function.strip_prefix("minecraft:").unwrap_or(function);
             match short {
+                // `LimitCount` + `IntRange` (`LimitCount.java`, `IntRange.java`) :
+                // `limit` est un scalaire (`exact`) ou `{min?, max?}` de
+                // `NumberProvider` ; `getInt = round(getFloat)`.
+                "limit_count" => {
+                    let limit = obj
+                        .get("limit")
+                        .ok_or_else(|| simple("Missing limit_count limit"))?;
+                    let (lo, hi) = match limit {
+                        Value::Number(n) => {
+                            let v = n.as_f64().unwrap_or(0.0) as i32;
+                            (Some(v), Some(v))
+                        }
+                        Value::Object(range) => {
+                            // Ordre d'évaluation `Mth.clamp(v, min.getInt, max.getInt)` :
+                            // min d'abord, max ensuite.
+                            let min = match range.get("min") {
+                                Some(v) => Some(
+                                    number_provider_float(app, v)?.round() as i32,
+                                ),
+                                None => None,
+                            };
+                            let max = match range.get("max") {
+                                Some(v) => Some(
+                                    number_provider_float(app, v)?.round() as i32,
+                                ),
+                                None => None,
+                            };
+                            (min, max)
+                        }
+                        _ => return Err(simple("Invalid limit_count limit")),
+                    };
+                    let count = i32::from(value.stack.count);
+                    let clamped = match (lo, hi) {
+                        (None, None) => count,
+                        (Some(min), None) => count.max(min),
+                        (None, Some(max)) => count.min(max),
+                        (Some(min), Some(max)) => {
+                            if count < min {
+                                min
+                            } else if count > max {
+                                max
+                            } else {
+                                count
+                            }
+                        }
+                    };
+                    let clamped = clamped.clamp(0, i32::from(u8::MAX)) as u8;
+                    value.stack.count = clamped;
+                    if clamped == 0 {
+                        value.meta = None;
+                    }
+                }
+                // `CopyNameFunction` : seule la source `this` (`THIS_ENTITY`)
+                // est fournie par `ItemCommands.applyModifier` (`ORIGIN` +
+                // `THIS_ENTITY`) ; seuls les mobs du moteur portent un nom
+                // personnalisé (`Mob.custom_name`, joueur non modélisable ici).
+                "copy_name" => {
+                    let from = obj
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("this");
+                    if from == "this" {
+                        if let Some(super::dispatcher::SourceEntity::Mob { index, .. }) = source {
+                            if let Some(name) = app
+                                .mobs
+                                .get(*index)
+                                .and_then(|mob| mob.custom_name.clone())
+                            {
+                                let mut meta = value.meta.clone().unwrap_or_default();
+                                meta.custom_name = Some(name);
+                                value.meta = Some(meta);
+                            }
+                        }
+                    }
+                }
                 "set_count" => {
                     let count = number_provider_float(
                         app,
@@ -15480,7 +15558,8 @@ fn exec_item_modify_block(app: &mut App, ctx: &mut Context) -> Result<i32, Comma
         stack: be.slots()[slot as usize],
         meta: crate::world::block_entity::item_meta_at(key, slot as usize),
     };
-    apply_item_modifier_by_id(app, &id, &mut value)?;
+    let source = ctx.source.as_ref().and_then(|s| s.entity.as_ref());
+    apply_item_modifier_by_id(app, &id, &mut value, source)?;
     let display = command_stack_display_name(&value);
     block_target_value(app, pos, slot, value)?;
     success(
@@ -15533,7 +15612,8 @@ fn exec_item_modify_entity(app: &mut App, ctx: &mut Context) -> Result<i32, Comm
         let Some(mut value) = command_slot_get(app, target) else {
             continue;
         };
-        apply_item_modifier_by_id(app, &id, &mut value)?;
+        let source = ctx.source.as_ref().and_then(|s| s.entity.as_ref());
+        apply_item_modifier_by_id(app, &id, &mut value, source)?;
         if command_slot_set(app, target, value.clone()) {
             accepted.push((entity, value));
         }
@@ -20083,6 +20163,83 @@ mod tests {
     }
 
     #[test]
+    fn execute_on_mob_target_et_attacker() {
+        use crate::entity::ai::EntityId;
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+
+        let mut app = test_app();
+        let mut rng = 7u32;
+        let zombie = Mob::new(
+            MobKind::Zombie,
+            Vector3::new(3.5, 100.0, 8.5),
+            &mut rng,
+        );
+        let skeleton = Mob::new(
+            MobKind::Skeleton,
+            Vector3::new(5.5, 100.0, 8.5),
+            &mut rng,
+        );
+        let skeleton_uid = skeleton.uid;
+        app.mobs.push(zombie);
+        app.mobs.push(skeleton);
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+
+        // `Mob.getTarget()` : `target` devient la source `@s` (squelette).
+        app.mobs[0].ai.target = Some(EntityId::mob(skeleton_uid));
+        let lines = run_command(
+            &mut app,
+            "/execute as @e[type=zombie] on target at @s run setblock ~ ~ ~ stone",
+        );
+        assert!(
+            text(&lines).contains("Changed the block"),
+            "{}",
+            text(&lines)
+        );
+        assert_eq!(app.world.lock().unwrap().get_block_world(5, 100, 8), stone);
+
+        // Cible absente (mob mort/retiré) : fork vide, aucune exécution.
+        app.mobs[0].ai.target = None;
+        let lines = run_command(
+            &mut app,
+            "/execute as @e[type=zombie] on target run setblock 6 100 8 stone",
+        );
+        assert_eq!(text(&lines), "");
+        assert_ne!(app.world.lock().unwrap().get_block_world(6, 100, 8), stone);
+
+        // `getLastAttacker()` = `getLastHurtByMob()` : joueur local.
+        app.mobs[0].ai.last_hurt_by_mob = Some(EntityId::PLAYER);
+        let lines = run_command(
+            &mut app,
+            "/execute as @e[type=zombie] on attacker run item replace entity @s hotbar.0 with stick",
+        );
+        assert!(
+            text(&lines).contains("on Player"),
+            "{}",
+            text(&lines)
+        );
+        let stick = crate::minecraft_data::item_id_by_name("stick").unwrap() as u16;
+        assert_eq!(app.inventory.slots[0].id, stick);
+
+        // Attaquant mob : la source devient le squelette.
+        app.mobs[0].ai.last_hurt_by_mob = Some(EntityId::mob(skeleton_uid));
+        let lines = run_command(
+            &mut app,
+            "/execute as @e[type=zombie] on attacker run item replace entity @s weapon.mainhand with dirt",
+        );
+        let dirt = crate::minecraft_data::id_by_name("dirt").unwrap();
+        assert_eq!(app.mobs[1].equipment.main_hand.stack.id, dirt);
+
+        // Identifiant d'attaquant obsolète (mob disparu) : relation absente.
+        app.mobs[0].ai.last_hurt_by_mob = Some(EntityId::mob(999_999));
+        let lines = run_command(
+            &mut app,
+            "/execute as @e[type=zombie] on attacker run seed",
+        );
+        assert_eq!(text(&lines), "");
+    }
+
+    #[test]
     fn execute_suggestions_et_erreurs() {
         let (_, cands) = suggestions_for_input("/execute ");
         for sub in ["as", "at", "positioned", "rotated", "facing", "align", "anchored", "in", "on", "if", "unless", "store", "run"] {
@@ -24267,6 +24424,91 @@ mod attribute_command_tests {
         run_command(&mut app, "/item replace entity @s hotbar.2 with diamond_chestplate");
         run_command(&mut app, "/item modify entity @s hotbar.2 test:levels");
         assert!(!app.inventory.meta(2).unwrap().enchantments.is_empty());
+        crate::world::block_entity::clear_registry();
+    }
+
+    /// `/item` : `limit_count` (`IntRange` scalaire / min / max) et `copy_name`
+    /// (`source: this` sur un mob nommé).
+    #[test]
+    fn item_modifiers_limit_count_et_copy_name() {
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+
+        let mut app = test_app();
+        {
+            let mut world = app.world.lock().unwrap();
+            world.data_packs.item_modifiers.insert(
+                "test:limit5".to_string(),
+                serde_json::json!({"function": "minecraft:limit_count", "limit": 5}),
+            );
+            world.data_packs.item_modifiers.insert(
+                "test:limit2_3".to_string(),
+                serde_json::json!({
+                    "function": "minecraft:limit_count",
+                    "limit": {"min": 2, "max": 3}
+                }),
+            );
+            world.data_packs.item_modifiers.insert(
+                "test:limit_min10".to_string(),
+                serde_json::json!({
+                    "function": "minecraft:limit_count",
+                    "limit": {"min": 10}
+                }),
+            );
+            world.data_packs.item_modifiers.insert(
+                "test:copy_name".to_string(),
+                serde_json::json!({"function": "minecraft:copy_name", "source": "this"}),
+            );
+        }
+
+        run_command(&mut app, "/item replace entity @s hotbar.0 with stone 1");
+        run_command(&mut app, "/item modify entity @s hotbar.0 test:limit5");
+        assert_eq!(app.inventory.slots[0].count, 5);
+
+        run_command(&mut app, "/item replace entity @s hotbar.0 with stone 1");
+        run_command(&mut app, "/item modify entity @s hotbar.0 test:limit2_3");
+        assert_eq!(app.inventory.slots[0].count, 2, "min 2 relève la pile de 1");
+
+        run_command(&mut app, "/item modify entity @s hotbar.0 test:limit_min10");
+        assert_eq!(app.inventory.slots[0].count, 10);
+
+        // `copy_name` sur un mob nommé : le nom personnalisé suit dans l'item.
+        let mut rng = 11u32;
+        let mut zombie = Mob::new(MobKind::Zombie, Vector3::new(3.5, 100.0, 8.5), &mut rng);
+        zombie.set_custom_name(Some("Boss".to_string()));
+        app.mobs.push(zombie);
+        run_command(
+            &mut app,
+            "/execute as @e[type=zombie] run item replace entity @s weapon.mainhand with stick",
+        );
+        run_command(
+            &mut app,
+            "/execute as @e[type=zombie] run item modify entity @s weapon.mainhand test:copy_name",
+        );
+        assert_eq!(
+            app.mobs[0]
+                .equipment
+                .main_hand
+                .meta
+                .as_ref()
+                .and_then(|m| m.custom_name.as_deref()),
+            Some("Boss")
+        );
+
+        // Sans nom personnalisé : la pile est inchangée (aucun nom inventé).
+        let mut rng = 12u32;
+        let mut skeleton = Mob::new(MobKind::Skeleton, Vector3::new(4.5, 100.0, 8.5), &mut rng);
+        skeleton.set_custom_name(None);
+        app.mobs.push(skeleton);
+        run_command(
+            &mut app,
+            "/execute as @e[type=skeleton] run item replace entity @s weapon.mainhand with stick",
+        );
+        run_command(
+            &mut app,
+            "/execute as @e[type=skeleton] run item modify entity @s weapon.mainhand test:copy_name",
+        );
+        assert!(app.mobs[1].equipment.main_hand.meta.is_none());
         crate::world::block_entity::clear_registry();
     }
 }

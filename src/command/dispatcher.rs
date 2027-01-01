@@ -2531,9 +2531,39 @@ fn resolve_relation(
                     None
                 }
             }
-            Relation::Attacker | Relation::Target | Relation::Origin => None,
+            Relation::Target => app
+                .mobs
+                .get(*index)
+                .and_then(|mob| mob.ai.target)
+                .and_then(|id| entity_id_to_source(app, id)),
+            Relation::Attacker => app
+                .mobs
+                .get(*index)
+                .and_then(|mob| mob.ai.last_hurt_by_mob)
+                .and_then(|id| entity_id_to_source(app, id)),
+            // `TraceableEntity.getOwner()` : un mob n'est pas une entité
+            // traçante en Vanilla (seuls projectiles/cristaux le sont).
+            Relation::Origin => None,
         },
     }
+}
+
+/// Résout un `EntityId` moteur (`Mob.getTarget`/`getLastAttacker`) vers la
+/// source de commande correspondante. Le joueur local n'existe que s'il est
+/// présent dans l'`App` (comme une entité Vanilla retirée) ; un mob disparu
+/// renvoie `None` (cible invalide).
+fn entity_id_to_source(app: &crate::App, id: crate::entity::ai::entity_view::EntityId) -> Option<SourceEntity> {
+    if id.is_player() {
+        return app
+            .player
+            .as_ref()
+            .map(|_| SourceEntity::Player(app.player_name.clone()));
+    }
+    let index = app.mobs.iter().position(|mob| mob.uid == id.0)?;
+    Some(SourceEntity::Mob {
+        index,
+        kind: app.mobs[index].kind,
+    })
 }
 
 /// UUID du joueur local (import Java sinon UUID natif [0;4]).
