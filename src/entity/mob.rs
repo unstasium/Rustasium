@@ -5208,6 +5208,18 @@ pub struct Mob {
     /// `Chicken.isChickenJockey` (NBT `IsChickenJockey`) : poule montée par un
     /// bébé zombie (elle ne pond plus et `removeWhenFarAway` vaut vrai).
     pub chicken_jockey: bool,
+    /// `Chicken.flap` / `flapSpeed` / `oFlap` / `oFlapSpeed` / `flapping`
+    /// (`Chicken.java:40-44`) : animation des ailes via
+    /// `ChickenRenderer.getBob` (`render_visuals` → `chicken_bob`).
+    pub chicken_flap: f32,
+    pub chicken_flap_speed: f32,
+    pub chicken_o_flap: f32,
+    pub chicken_o_flap_speed: f32,
+    pub chicken_flapping: f32,
+    /// Chunk d'origine d'une créature née par `ChunkStatus.SPAWN` (ou chunk
+    /// où une créature restaurée a été chargée) : empêche de rejouer le même
+    /// batch initial déterministe quand le chunk est déchargé puis régénéré.
+    pub initial_spawn_chunk: Option<(i32, i32)>,
     /// Chef de patrouille / capitaine de raid (`PatrollingMonster.patrolLeader`,
     /// `Raider.isPatrolLeader`) : porte la bannière funeste en tête.
     pub patrol_leader: bool,
@@ -8645,6 +8657,12 @@ impl Mob {
             raid_recruit_tick: 0,
             pending_raid_recruit: false,
             chicken_jockey: false,
+            chicken_flap: 0.0,
+            chicken_flap_speed: 0.0,
+            chicken_o_flap: 0.0,
+            chicken_o_flap_speed: 0.0,
+            chicken_flapping: 1.0,
+            initial_spawn_chunk: None,
             patrol_leader: false,
             patrolling: false,
             patrol_target: None,
@@ -13650,6 +13668,9 @@ impl Mob {
         }
         if self.kind == MobKind::Rabbit {
             self.tick_rabbit_anim();
+        }
+        if self.kind == MobKind::Chicken {
+            self.chicken_ai_step();
         }
         if self.kind == MobKind::Dolphin {
             self.dolphin_post_tick(world, in_water);
@@ -35554,6 +35575,27 @@ impl Mob {
         }
     }
 
+    /// `Chicken.aiStep` (Chicken.java:73-89) : `oFlap`/`oFlapSpeed` mémorisent
+    /// le tick précédent, `flapSpeed` monte en l'air (`+4 × 0.3`) et retombe
+    /// au sol (`−1 × 0.3`, borné 0..1), `flapping` décroît `× 0.9` (remis à 1
+    /// hors sol), la chute est amortie `vy × 0.6` et `flap` avance de
+    /// `flapping × 2`. `ChickenRenderer.getBob` en dérive l'angle des ailes
+    /// (0 au repos au sol).
+    fn chicken_ai_step(&mut self) {
+        self.chicken_o_flap = self.chicken_flap;
+        self.chicken_o_flap_speed = self.chicken_flap_speed;
+        self.chicken_flap_speed += if self.on_ground { -1.0 } else { 4.0 } * 0.3;
+        self.chicken_flap_speed = self.chicken_flap_speed.clamp(0.0, 1.0);
+        if !self.on_ground && self.chicken_flapping < 1.0 {
+            self.chicken_flapping = 1.0;
+        }
+        self.chicken_flapping *= 0.9;
+        if !self.on_ground && self.velocity.y < 0.0 {
+            self.velocity.y *= 0.6;
+        }
+        self.chicken_flap += self.chicken_flapping * 2.0;
+    }
+
     /// `FloatGoal.tick` / `Swim.tick` : décide si le saut de nage (+0.04)
     /// s'applique ce tick. `float_rolled` vrai si `Goal::Float` a été tické
     /// par le sélecteur ; sinon (Brain hors sélecteur) on fait le tirage 0.8
@@ -36672,6 +36714,13 @@ impl Mob {
                 visual.animation.squid_tentacle_angle =
                     lerp(st.old_tentacle_angle, st.tentacle_angle);
             }
+            if self.kind == MobKind::Chicken {
+                // `ChickenRenderer.getBob(entity, partialTick)` passé comme
+                // `ageInTicks` à `ChickenModel.setupAnim` (ailes).
+                let f = lerp(self.chicken_o_flap, self.chicken_flap);
+                let f1 = lerp(self.chicken_o_flap_speed, self.chicken_flap_speed);
+                visual.animation.chicken_bob = (f.sin() + 1.0) * f1;
+            }
             if let Some(st) = self.fox_anim.as_ref() {
                 visual.animation.fox_head_roll_angle =
                     lerp(st.interested_angle_o, st.interested_angle)
@@ -37113,6 +37162,11 @@ impl Mob {
         animation.vehicle = self.ai.ravager_rider.is_some();
         animation.aggressive = self.render_aggressive();
         animation.delta_movement = [self.velocity.x, self.velocity.y, self.velocity.z];
+        if self.kind == MobKind::Chicken {
+            // `ChickenRenderer.getBob` (sans partialTick) : angle des ailes.
+            animation.chicken_bob =
+                (self.chicken_flap.sin() + 1.0) * self.chicken_flap_speed;
+        }
         if let Some(st) = self.horse_anim.as_ref() {
             animation.horse_eat_animation = st.eat_anim;
             animation.horse_stand_animation = st.stand_anim;
@@ -53687,6 +53741,70 @@ mod brain_v3_tests {
         mob.effects.remove(crate::entity::effect::GLOWING_EFFECT);
         assert!(!mob.is_currently_glowing());
         assert_eq!(mob.render_visuals().glowing, None);
+    }
+
+    /// `Chicken.aiStep` / `ChickenRenderer.getBob` : ailes au repos (angle 0)
+    /// au sol, battement borné [0, 2] rad en chute, chute amortie ×0,6, et
+    /// `tickCount` n'influence pas l'angle des ailes.
+    #[test]
+    fn poulet_ailes_au_repos_et_bob_borne() {
+        let mut rng = 7u32;
+        let mut chicken = Mob::new(
+            MobKind::Chicken,
+            Vector3::new(8.5, 64.0, 8.5),
+            &mut rng,
+        );
+        chicken.on_ground = true;
+        for _ in 0..40 {
+            chicken.chicken_ai_step();
+        }
+        assert_eq!(chicken.chicken_flap_speed, 0.0, "flapSpeed au sol");
+        let grounded = chicken.render_visuals_at(0.5);
+        assert_eq!(
+            grounded.animation.chicken_bob, 0.0,
+            "au sol, getBob = 0 : ailes au repos"
+        );
+        // En chute : flapSpeed monte à 1, bob borné [0, 2].
+        chicken.on_ground = false;
+        for _ in 0..60 {
+            chicken.velocity = Vector3::new(0.0, -2.0, 0.0);
+            chicken.chicken_ai_step();
+            assert!(
+                chicken.velocity.y > -2.0,
+                "chute amortie ×0,6 : vy = {}",
+                chicken.velocity.y
+            );
+            let bob = (chicken.chicken_flap.sin() + 1.0) * chicken.chicken_flap_speed;
+            assert!((0.0..=2.0).contains(&bob), "bob borné : {bob}");
+        }
+        assert_eq!(chicken.chicken_flap_speed, 1.0);
+        let falling = chicken.render_visuals_at(0.5);
+        assert!(
+            (0.0..=2.0).contains(&falling.animation.chicken_bob),
+            "bob interpolé borné : {}",
+            falling.animation.chicken_bob
+        );
+        // Un âge (tickCount) énorme ne fait pas tourner les ailes.
+        chicken.age_ticks = 100_000;
+        chicken.chicken_o_flap = 0.0;
+        chicken.chicken_flap = 0.0;
+        chicken.chicken_o_flap_speed = 0.0;
+        chicken.chicken_flap_speed = 0.0;
+        let idle = chicken.render_visuals_at(0.0);
+        assert_eq!(idle.animation.chicken_bob, 0.0);
+        let p = crate::render::entity::models::AnimParams {
+            limb_swing: 0.0,
+            limb_swing_amount: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+        };
+        let wing = crate::render::entity::models::chicken::part_pose_ext(
+            "right_wing",
+            [0.0; 3],
+            &p,
+            &idle.animation,
+        );
+        assert_eq!(wing.rotation[2], 0.0);
     }
 
 }

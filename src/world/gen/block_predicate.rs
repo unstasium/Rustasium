@@ -358,7 +358,7 @@ pub fn parse_state(v: Option<&Value>) -> Result<u16, String> {
 enum SurviveKind {
     /// Aucune contrainte connue (repli documenté : `true`).
     Unknown,
-    /// `BushBlock.mayPlaceOn` : `#minecraft:dirt`.
+    /// `BushBlock.mayPlaceOn` : `#minecraft:dirt` (ou farmland).
     Dirt,
     /// `CactusBlock.canSurvive`.
     Cactus,
@@ -366,8 +366,24 @@ enum SurviveKind {
     SugarCane,
     /// `BambooStalkBlock.canSurvive`.
     Bamboo,
-    /// Plantes d'eau (`SeagrassBlock`/`KelpBlock` : toujours vrai ici).
-    WaterPlant,
+    /// `SeagrassBlock.canSurvive` : sol stable dessous, hors magma.
+    Seagrass,
+    /// `TallSeagrassBlock.canSurvive` (moitié basse, dans l'eau).
+    TallSeagrass,
+    /// `GrowingPlantBlock.canSurvive` (kelp) : attache en dessous, hors magma.
+    Kelp,
+    /// `DeadBushBlock.mayPlaceOn` (`#dead_bush_may_place_on`).
+    DeadBush,
+    /// `WaterlilyBlock.mayPlaceOn` : eau ou glace dessous, pas de fluide ici.
+    LilyPad,
+    /// `MushroomBlock.canSurvive` : support plein ou `#mushroom_grow_block`.
+    Mushroom,
+    /// `SporeBlossomBlock.canSurvive` : plafond porteur au-dessus, pas d'eau.
+    SporeBlossom,
+    /// `HangingRootsBlock.canSurvive` : plafond porteur au-dessus.
+    HangingRoots,
+    /// `CarpetBlock.canSurvive` : bloc non vide dessous.
+    Carpet,
     /// `RootsBlock.mayPlaceOn` / `NetherSproutsBlock.mayPlaceOn`.
     NetherRoots,
     /// `FungusBlock.canSurvive` : nylium cramoisi.
@@ -388,12 +404,20 @@ fn survive_kind_of_name(name: &str) -> SurviveKind {
         | "azure_bluet" | "red_tulip" | "orange_tulip" | "white_tulip" | "pink_tulip"
         | "oxeye_daisy" | "cornflower" | "lily_of_the_valley" | "wither_rose" | "torchflower"
         | "pink_petals" | "sunflower" | "lilac" | "rose_bush" | "peony" | "large_fern"
-        | "tall_grass" | "sweet_berry_bush" | "moss_carpet" | "melon_stem" | "pumpkin_stem"
-        | "big_dripleaf" => SurviveKind::Dirt,
+        | "tall_grass" | "sweet_berry_bush" | "melon_stem" | "pumpkin_stem"
+        | "big_dripleaf" | "azalea" | "flowering_azalea" => SurviveKind::Dirt,
         "cactus" => SurviveKind::Cactus,
         "sugar_cane" => SurviveKind::SugarCane,
         "bamboo" => SurviveKind::Bamboo,
-        "seagrass" | "kelp" | "kelp_plant" => SurviveKind::WaterPlant,
+        "seagrass" => SurviveKind::Seagrass,
+        "tall_seagrass" => SurviveKind::TallSeagrass,
+        "kelp" | "kelp_plant" => SurviveKind::Kelp,
+        "dead_bush" => SurviveKind::DeadBush,
+        "lily_pad" => SurviveKind::LilyPad,
+        "brown_mushroom" | "red_mushroom" => SurviveKind::Mushroom,
+        "spore_blossom" => SurviveKind::SporeBlossom,
+        "hanging_roots" => SurviveKind::HangingRoots,
+        "moss_carpet" => SurviveKind::Carpet,
         "crimson_roots" | "warped_roots" | "nether_sprouts" => SurviveKind::NetherRoots,
         "crimson_fungus" => SurviveKind::CrimsonFungus,
         "warped_fungus" => SurviveKind::WarpedFungus,
@@ -430,6 +454,23 @@ pub fn can_survive(state: u16, level: &impl BlockGetter, x: i32, y: i32, z: i32)
 }
 
 #[inline]
+fn state_name(state: u16) -> &'static str {
+    crate::minecraft_data::block_name(block_of_state(state))
+}
+
+/// `FluidState.getType() == Fluids.WATER` approché par le bloc (`water`).
+#[inline]
+fn is_water_state(state: u16) -> bool {
+    state_name(state) == "water"
+}
+
+/// `isWaterAt` / « position porteuse de fluide » (`water`, `lava`, colonne).
+#[inline]
+fn is_liquid_state(state: u16) -> bool {
+    matches!(state_name(state), "water" | "lava" | "bubble_column")
+}
+
+#[inline]
 fn can_survive_with_kind(
     kind: SurviveKind,
     block: u16,
@@ -438,10 +479,13 @@ fn can_survive_with_kind(
     y: i32,
     z: i32,
 ) -> bool {
-    if kind == SurviveKind::Unknown || kind == SurviveKind::WaterPlant {
+    if kind == SurviveKind::Unknown {
         return true;
     }
-    let below = block_of_state(level.get_state(x, y - 1, z));
+    let below_state = level.get_state(x, y - 1, z);
+    let below = block_of_state(below_state);
+    let below_name = crate::minecraft_data::block_name(below);
+    let sturdy_up = || super::shape_update::is_face_sturdy(below_state, Dir::Up);
     match kind {
         SurviveKind::Dirt => super::tags::is_in_tag("minecraft:dirt", below),
         // `CactusBlock.canSurvive` : sable/cactus dessous, pas de voisin solide
@@ -472,24 +516,74 @@ fn can_survive_with_kind(
             super::tags::is_in_tag("minecraft:bamboo_plantable_on", below)
                 || below == super::tags::block_id("minecraft:bamboo")
         }
+        // `SeagrassBlock` (BushBlock) : `mayPlaceOn` = face supérieure stable,
+        // hors bloc de magma.
+        SurviveKind::Seagrass => below_name != "magma_block" && sturdy_up(),
+        // `TallSeagrassBlock.canSurvive` moitié basse : eau source à la
+        // position + sol stable dessous (hors magma).
+        SurviveKind::TallSeagrass => {
+            below_name != "magma_block"
+                && sturdy_up()
+                && is_water_state(level.get_state(x, y, z))
+        }
+        // `GrowingPlantBlock.canSurvive` (kelp) : tête/segment kelp dessous, ou
+        // face stable, jamais du magma.
+        SurviveKind::Kelp => {
+            if below_name == "magma_block" {
+                return false;
+            }
+            matches!(below_name, "kelp" | "kelp_plant") || sturdy_up()
+        }
+        // `DeadBushBlock.mayPlaceOn` (`#dead_bush_may_place_on`).
+        SurviveKind::DeadBush => {
+            super::tags::is_in_tag("minecraft:sand", below)
+                || super::tags::is_in_tag("minecraft:terracotta", below)
+                || super::tags::is_in_tag("minecraft:dirt", below)
+        }
+        // `WaterlilyBlock.mayPlaceOn` : dessous = eau ou glace, position sans
+        // fluide (l'étang ne doit pas recouvrir le nénuphar).
+        SurviveKind::LilyPad => {
+            let below_ok = is_water_state(level.get_state(x, y - 1, z))
+                || matches!(below_name, "ice" | "packed_ice" | "blue_ice" | "frosted_ice");
+            below_ok && !is_liquid_state(level.get_state(x, y, z))
+        }
+        // `MushroomBlock.canSurvive` : `#mushroom_grow_block` ou support plein
+        // (`isSolidRender`) ; la condition de luminosité < 13 est sans objet
+        // dans la région de génération (pas de lumière calculée).
+        SurviveKind::Mushroom => {
+            super::tags::is_in_tag("minecraft:mushroom_grow_block", below)
+                || super::shape_update::is_solid_render_state(level.get_state(x, y - 1, z))
+        }
+        // `SporeBlossomBlock.canSurvive` : `canSupportCenter(above, DOWN)` et
+        // pas d'eau à la position.
+        SurviveKind::SporeBlossom => {
+            let above = level.get_state(x, y + 1, z);
+            super::shape_update::can_support_center_state(above, Dir::Down)
+                && !is_water_state(level.get_state(x, y, z))
+        }
+        // `HangingRootsBlock.canSurvive` : face inférieure stable au-dessus.
+        SurviveKind::HangingRoots => {
+            let above = level.get_state(x, y + 1, z);
+            super::shape_update::is_face_sturdy(above, Dir::Down)
+        }
+        // `CarpetBlock.canSurvive` : bloc non vide en dessous.
+        SurviveKind::Carpet => !crate::world::block::is_air_state(level.get_state(x, y - 1, z)),
         // `RootsBlock.mayPlaceOn` / `NetherSproutsBlock.mayPlaceOn` :
         // `#nylium` + `soul_soil` + `#dirt`.
         SurviveKind::NetherRoots => {
             super::tags::is_in_tag("minecraft:nylium", below)
-                || below == super::tags::block_id("minecraft:soul_soil")
+                || below_name == "soul_soil"
                 || super::tags::is_in_tag("minecraft:dirt", below)
         }
         // `FungusBlock.canSurvive` : le nylium du biome est exigé.
-        SurviveKind::CrimsonFungus => {
-            below == super::tags::block_id("minecraft:crimson_nylium")
-        }
-        SurviveKind::WarpedFungus => below == super::tags::block_id("minecraft:warped_nylium"),
+        SurviveKind::CrimsonFungus => below_name == "crimson_nylium",
+        SurviveKind::WarpedFungus => below_name == "warped_nylium",
         // `FireBlock.canSurvive` : base solide (`isFaceSturdy` approximé par
         // « bloc plein » ; les voisins inflammables ne sont pas simulés).
         SurviveKind::Fire => crate::world::chunk::Chunk::is_solid(below),
         // `SoulFireBlock.canSurviveOnBlock` : `#soul_fire_base_blocks`.
         SurviveKind::SoulFire => super::tags::is_in_tag("minecraft:soul_fire_base_blocks", below),
-        SurviveKind::Unknown | SurviveKind::WaterPlant => true,
+        SurviveKind::Unknown => true,
     }
 }
 
@@ -567,6 +661,100 @@ mod tests {
             let expected = survive_kind_of_name(crate::minecraft_data::block_name(block));
             assert_eq!(survive_kind(block), expected, "bloc {block}");
         }
+    }
+
+    /// **Survie des plantes de bord de lac** : les règles `canSurvive` des
+    /// blocs posés par `SimpleBlockFeature`/`Feature` ne sont pas `true` par
+    /// défaut. Sans elles, `patch_waterlily` (qui ne filtre que `air`) posait
+    /// des nénuphars sur la terre ferme autour des lacs/marais, et les
+    /// champignons/mort-bois pouvaient flotter sur l'eau.
+    #[test]
+    fn survie_des_plantes_de_bord_de_lac() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let id = |name: &str| resolve_block_name(name).unwrap();
+        let state = |name: &str| default_state(id(name));
+
+        let lily = state("lily_pad");
+        // Eau dessous, air au-dessus → OK ; sol ferme → refusé ; eau à la
+        // position (nénuphar immergé) → refusé ; glace dessous → OK.
+        let pond = FakeLevel(vec![(0, -1, 0, state("water"))]);
+        assert!(can_survive(lily, &pond, 0, 0, 0), "nénuphar sur l'eau");
+        let land = FakeLevel(vec![(0, -1, 0, state("grass_block"))]);
+        assert!(
+            !can_survive(lily, &land, 0, 0, 0),
+            "pas de nénuphar sur la terre ferme"
+        );
+        let submerged = FakeLevel(vec![
+            (0, -1, 0, state("water")),
+            (0, 0, 0, state("water")),
+        ]);
+        assert!(
+            !can_survive(lily, &submerged, 0, 0, 0),
+            "nénuphar uniquement dans un bloc sans fluide"
+        );
+        let ice = FakeLevel(vec![(0, -1, 0, state("ice"))]);
+        assert!(can_survive(lily, &ice, 0, 0, 0), "nénuphar sur glace");
+
+        let dead_bush = state("dead_bush");
+        let sand = FakeLevel(vec![(0, -1, 0, state("sand"))]);
+        let stone_ground = FakeLevel(vec![(0, -1, 0, state("stone"))]);
+        assert!(can_survive(dead_bush, &sand, 0, 0, 0));
+        assert!(
+            !can_survive(dead_bush, &stone_ground, 0, 0, 0),
+            "buisson mort : pas sur la pierre"
+        );
+
+        let seagrass = state("seagrass");
+        let water_above_sand = FakeLevel(vec![
+            (0, -1, 0, state("sand")),
+            (0, 0, 0, state("water")),
+        ]);
+        let water_above_magma = FakeLevel(vec![
+            (0, -1, 0, state("magma_block")),
+            (0, 0, 0, state("water")),
+        ]);
+        assert!(can_survive(seagrass, &water_above_sand, 0, 0, 0));
+        assert!(!can_survive(seagrass, &water_above_magma, 0, 0, 0));
+
+        let tall_seagrass = state("tall_seagrass");
+        assert!(can_survive(tall_seagrass, &water_above_sand, 0, 0, 0));
+        let dry_sand = FakeLevel(vec![(0, -1, 0, state("sand"))]);
+        assert!(
+            !can_survive(tall_seagrass, &dry_sand, 0, 0, 0),
+            "grande herbe marine : uniquement dans l'eau"
+        );
+
+        let kelp = state("kelp");
+        assert!(can_survive(kelp, &water_above_sand, 0, 0, 0));
+        assert!(!can_survive(kelp, &water_above_magma, 0, 0, 0));
+        let kelp_on_kelp = FakeLevel(vec![
+            (0, -1, 0, state("kelp_plant")),
+            (0, 0, 0, state("water")),
+        ]);
+        assert!(can_survive(kelp, &kelp_on_kelp, 0, 0, 0));
+
+        let mushroom = state("brown_mushroom");
+        let mushroom_dirt = FakeLevel(vec![(0, -1, 0, state("dirt"))]);
+        let mushroom_water = FakeLevel(vec![(0, -1, 0, state("water"))]);
+        assert!(can_survive(mushroom, &mushroom_dirt, 0, 0, 0));
+        assert!(
+            !can_survive(mushroom, &mushroom_water, 0, 0, 0),
+            "champignon : pas sur l'eau"
+        );
+
+        let spore = state("spore_blossom");
+        let ceiling = FakeLevel(vec![(0, 1, 0, state("stone"))]);
+        let no_ceiling = FakeLevel(vec![]);
+        assert!(can_survive(spore, &ceiling, 0, 0, 0));
+        assert!(!can_survive(spore, &no_ceiling, 0, 0, 0));
+
+        let roots = state("hanging_roots");
+        assert!(can_survive(roots, &ceiling, 0, 0, 0));
+        assert!(!can_survive(roots, &no_ceiling, 0, 0, 0));
+
+        let carpet = state("moss_carpet");
+        assert!(can_survive(carpet, &stone_ground, 0, 0, 0));
+        assert!(!can_survive(carpet, &no_ceiling, 0, 0, 0));
     }
 
     /// Divers blocs qui exercent toutes les branches de `can_survive` (sol

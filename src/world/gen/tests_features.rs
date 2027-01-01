@@ -1868,3 +1868,283 @@ fn void_start_platform_builds_platform_only_near_origin_chunk() {
         "aucun bloc hors rayon (air = 0)"
     );
 }
+
+
+/// Construit neuf chunks avec un sol plat : pierre sous `top`, `top_state` à
+/// `y = 63` (ou la fonction `surface`), air au-dessus.
+fn flat_region(
+    gen: &super::chunk_gen::OverworldGenerator,
+    surface: impl Fn(i32, i32) -> u16,
+) -> (Vec<Arc<Mutex<Chunk>>>, [(i32, i32); 9]) {
+    let (arcs, keys) = synthetic_chunks();
+    fill_world(&arcs, keys, gen, gen.settings.min_y, 100, |wx, y, wz| {
+        if y < 63 {
+            stone()
+        } else if y == 63 {
+            surface(wx, wz)
+        } else {
+            air()
+        }
+    });
+    (arcs, keys)
+}
+
+/// **Nénuphars** (`patch_waterlily`) : `WaterlilyBlock.mayPlaceOn` exige de
+/// l'eau (ou de la glace) sous le bloc. Sans cette règle `can_survive`
+/// retombait sur `true` et `random_patch` (qui ne filtre que `air`) posait des
+/// nénuphars sur toute la terre ferme autour des lacs/marais.
+#[test]
+fn patch_waterlily_ne_pose_que_sur_l_eau() {
+    let gen = generator(42);
+    let grass = block_state("grass_block");
+    let water = block_state("water");
+
+    // Tout en terre ferme : aucun nénuphar ne doit être posé.
+    let (arcs, keys) = flat_region(&gen, |_, _| grass);
+    assert!(
+        !run_configured(
+            &gen,
+            &arcs,
+            keys,
+            "minecraft:patch_waterlily",
+            7,
+            super::feature::Pos::new(8, 64, 8),
+        ),
+        "aucun nénuphar sur la terre ferme"
+    );
+    assert_eq!(count_all(&arcs, "lily_pad"), 0, "zéro nénuphar sur terre");
+
+    // Étang central (x,z ∈ 2..14 à y=63) entouré de terre : les nénuphars
+    // posés doivent tous surplomber de l'eau.
+    let pond = |wx: i32, wz: i32| -> u16 {
+        let lx = wx.rem_euclid(16);
+        let lz = wz.rem_euclid(16);
+        if (2..14).contains(&lx) && (2..14).contains(&lz) {
+            water
+        } else {
+            grass
+        }
+    };
+    let mut total = 0usize;
+    for seed in 0..12i64 {
+        let (arcs, keys) = flat_region(&gen, pond);
+        run_configured(
+            &gen,
+            &arcs,
+            keys,
+            "minecraft:patch_waterlily",
+            seed,
+            super::feature::Pos::new(8, 64, 8),
+        );
+        for (i, arc) in arcs.iter().enumerate() {
+            let chunk = arc.lock().unwrap();
+            let (cx, cz) = keys[i];
+            let id = crate::minecraft_data::id_by_name("lily_pad").unwrap();
+            for x in 0..CHUNK_SIZE_X {
+                for z in 0..CHUNK_SIZE_Z {
+                    for y in 0..CHUNK_SIZE_Y {
+                        if block_of_state(chunk.get_state(x, y, z)) == id {
+                            total += 1;
+                            let below = if y > 0 {
+                                chunk.get_state(x, y - 1, z)
+                            } else {
+                                0
+                            };
+                            assert_eq!(
+                                block_of_state(below),
+                                crate::world::chunk::BLOCK_WATER,
+                                "nénuphar sans eau dessous ({cx},{cz}) local ({x},{y},{z})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(total > 0, "des nénuphars dans l'étang");
+}
+
+/// **Buissons morts** (`patch_dead_bush`) : `DeadBushBlock.mayPlaceOn`
+/// (`#dead_bush_may_place_on`) refuse la pierre ; le sable l'accepte.
+#[test]
+fn patch_dead_bush_respecte_son_sol() {
+    let gen = generator(42);
+    let sand = block_state("sand");
+    let (arcs, keys) = flat_region(&gen, |_, _| stone());
+    assert!(!run_configured(
+        &gen,
+        &arcs,
+        keys,
+        "minecraft:patch_dead_bush",
+        7,
+        super::feature::Pos::new(8, 64, 8),
+    ));
+    assert_eq!(count_all(&arcs, "dead_bush"), 0, "pas de buisson mort sur pierre");
+
+    let mut placed = 0usize;
+    for seed in 0..16i64 {
+        let (arcs, keys) = flat_region(&gen, |_, _| sand);
+        if run_configured(
+            &gen,
+            &arcs,
+            keys,
+            "minecraft:patch_dead_bush",
+            seed,
+            super::feature::Pos::new(8, 64, 8),
+        ) {
+            placed += count_all(&arcs, "dead_bush");
+        }
+    }
+    assert!(placed > 0, "des buissons morts sur le sable");
+}
+
+/// **Herbes courtes et hautes** : les features ne se superposent jamais sur
+/// un même bloc. `SimpleBlockFeature` pour `tall_grass` refuse quand le bloc
+/// au-dessus est occupé, et un filtre `matching_blocks=air` empêche une
+/// seconde plante d'écraser l'existante. Vérifie aussi que des patchs réels
+/// `patch_grass` + `patch_tall_grass` produisent des paires bas/haut valides
+/// sans moitié orpheline.
+#[test]
+fn herbes_courtes_et_hautes_sans_superposition() {
+    use super::block_predicate::BlockPredicate;
+    use super::feature::{
+        place_inline, BlockStateProvider, ConfiguredFeature, InlineFeature, PlacementModifier,
+        SimpleBlockConfig,
+    };
+    use std::rc::Rc;
+    let gen = generator(42);
+    let grass = block_state("grass_block");
+    let short_grass = block_state("grass");
+    let tall = crate::minecraft_data::id_by_name("tall_grass").expect("tall_grass");
+    let tall_lower = crate::world::block::state_with(tall, &[("half", "lower")]).unwrap();
+    let tall_upper = crate::world::block::state_with(tall, &[("half", "upper")]).unwrap();
+    let air_id = crate::minecraft_data::id_by_name("air").unwrap();
+
+    let feature_with_air_predicate = |state: u16| -> InlineFeature {
+        InlineFeature {
+            feature: Rc::new(ConfiguredFeature::SimpleBlock(SimpleBlockConfig {
+                to_place: BlockStateProvider::Simple(state),
+            })),
+            placement: vec![PlacementModifier::BlockPredicateFilter(
+                BlockPredicate::MatchingBlocks {
+                    offset: [0, 0, 0],
+                    blocks: vec![air_id],
+                },
+            )],
+        }
+    };
+    let place = |arcs: &[Arc<Mutex<Chunk>>],
+                 keys: [(i32, i32); 9],
+                 inline: &InlineFeature,
+                 pos: super::feature::Pos|
+     -> bool {
+        let mask = CarvingMask::new(gen.settings.min_y, gen.settings.height);
+        let guards: Vec<_> = arcs.iter().map(|arc| arc.lock().unwrap()).collect();
+        let mut region = WorldGenRegion::new(guards, keys, (0, 0), &gen, &mask);
+        let mut rng = Rng::worldgen_seed(123);
+        place_inline(&mut region, &mut rng, pos, inline)
+    };
+
+    let short_inline = feature_with_air_predicate(short_grass);
+    let tall_inline = feature_with_air_predicate(tall_lower);
+    let min_y = gen.settings.min_y;
+    let ly64 = (64 - min_y) as usize;
+    let ly65 = (65 - min_y) as usize;
+
+    // 1) Bloc déjà occupé par de l'herbe courte : la grande herbe est refusée.
+    let (arcs, keys) = flat_region(&gen, |_, _| grass);
+    arcs[4].lock().unwrap().set_state(8, ly64, 8, short_grass);
+    assert!(!place(&arcs, keys, &tall_inline, super::feature::Pos::new(8, 64, 8)));
+    {
+        let c = arcs[4].lock().unwrap();
+        assert_eq!(c.get_state(8, ly64, 8), short_grass, "herbe courte conservée");
+        assert_eq!(c.get_state(8, ly65, 8), 0, "aucune moitié haute orpheline");
+    }
+
+    // 2) Bloc au-dessus occupé par de l'herbe courte : la grande herbe est
+    //    refusée et n'écrase pas l'herbe courte (DoublePlantBlock).
+    let (arcs, keys) = flat_region(&gen, |_, _| grass);
+    arcs[4].lock().unwrap().set_state(8, ly65, 8, short_grass);
+    assert!(!place(&arcs, keys, &tall_inline, super::feature::Pos::new(8, 64, 8)));
+    {
+        let c = arcs[4].lock().unwrap();
+        assert_eq!(c.get_state(8, ly64, 8), 0, "pas de moitié basse posée");
+        assert_eq!(c.get_state(8, ly65, 8), short_grass, "herbe courte intacte");
+    }
+
+    // 3) Pose normale : bas + haut corrects, puis herbe courte refusée sur les
+    //    deux cellules.
+    let (arcs, keys) = flat_region(&gen, |_, _| grass);
+    assert!(place(&arcs, keys, &tall_inline, super::feature::Pos::new(8, 64, 8)));
+    {
+        let c = arcs[4].lock().unwrap();
+        assert_eq!(c.get_state(8, ly64, 8), tall_lower, "moitié basse");
+        assert_eq!(c.get_state(8, ly65, 8), tall_upper, "moitié haute");
+    }
+    assert!(!place(&arcs, keys, &short_inline, super::feature::Pos::new(8, 64, 8)));
+    assert!(!place(&arcs, keys, &short_inline, super::feature::Pos::new(8, 65, 8)));
+    {
+        let c = arcs[4].lock().unwrap();
+        assert_eq!(c.get_state(8, ly64, 8), tall_lower, "grande herbe intacte (bas)");
+        assert_eq!(c.get_state(8, ly65, 8), tall_upper, "grande herbe intacte (haut)");
+    }
+
+    // 4) Patchs réels enchaînés sur un sol plat : toutes les grandes herbes
+    //    forment des paires bas/haut complètes, sans chevauchement.
+    for seed in 0..8i64 {
+        let (arcs, keys) = flat_region(&gen, |_, _| grass);
+        run_configured(
+            &gen,
+            &arcs,
+            keys,
+            "minecraft:patch_grass",
+            seed,
+            super::feature::Pos::new(8, 64, 8),
+        );
+        run_configured(
+            &gen,
+            &arcs,
+            keys,
+            "minecraft:patch_tall_grass",
+            seed + 100,
+            super::feature::Pos::new(8, 64, 8),
+        );
+        let mut halves = 0usize;
+        for arc in &arcs {
+            let c = arc.lock().unwrap();
+            for x in 0..CHUNK_SIZE_X {
+                for z in 0..CHUNK_SIZE_Z {
+                    for y in 0..CHUNK_SIZE_Y {
+                        let st = c.get_state(x, y, z);
+                        if block_of_state(st) != tall {
+                            continue;
+                        }
+                        let props = crate::world::block::state_properties(st);
+                        let half = props
+                            .iter()
+                            .find(|(k, _)| k == "half")
+                            .map(|(_, v)| v.as_str())
+                            .unwrap_or("");
+                        if half == "lower" {
+                            halves += 1;
+                            assert!(y + 1 < CHUNK_SIZE_Y);
+                            assert_eq!(
+                                c.get_state(x, y + 1, z),
+                                tall_upper,
+                                "tall_grass bas sans moitié haute"
+                            );
+                        } else {
+                            assert!(y > 0);
+                            assert_eq!(
+                                c.get_state(x, y - 1, z),
+                                tall_lower,
+                                "tall_grass haut sans moitié basse"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(halves > 0, "graine {seed} : des grandes herbes générées");
+    }
+}

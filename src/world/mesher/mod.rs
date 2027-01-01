@@ -1757,6 +1757,89 @@ mod tests {
         );
     }
 
+    /// **Feuillages** (`LeavesBlock` 1.20.1) : `skipRendering` n'est pas
+    /// surchargé → les faces entre deux blocs de feuilles sont rendues (la
+    /// canopée Fancy `cutout_mipped` garde ainsi ses faces internes visibles à
+    /// travers les trous). Le verre (`HalfTransparentBlock`), lui, saute bien
+    /// ses faces internes entre deux blocs identiques.
+    #[test]
+    fn feuilles_gardent_leurs_faces_internes_verre_non() {
+        data();
+        let leaves = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("oak_leaves").expect("oak_leaves"),
+        );
+        let glass = crate::world::block::default_state(crate::world::chunk::BLOCK_GLASS);
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(4, 64, 4, leaves);
+        chunk.set_state(5, 64, 4, leaves);
+        let mesh = GreedyMesher::mesh_chunk_with_seed(&chunk, &NeighborBorders::default(), Some(1));
+        let quads: Vec<&[GreedyVertex]> = mesh.opaque_vertices.chunks_exact(4).collect();
+        let internal_east = quads.iter().any(|q| {
+            q.iter().all(|v| v.face_id() == Face::East as u8)
+                && q.iter()
+                    .all(|v| (v.world_position([0.0; 3])[0] - 5.0).abs() < 1e-4)
+        });
+        let internal_west = quads.iter().any(|q| {
+            q.iter().all(|v| v.face_id() == Face::West as u8)
+                && q.iter()
+                    .all(|v| (v.world_position([0.0; 3])[0] - 5.0).abs() < 1e-4)
+        });
+        assert!(
+            internal_east && internal_west,
+            "feuilles : les deux faces internes x=5 doivent être émises ({} quads)",
+            quads.len()
+        );
+        assert!(quads.len() > 6, "plus que les 6 faces externes fusionnées");
+
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(4, 64, 4, glass);
+        chunk.set_state(5, 64, 4, glass);
+        let mesh = GreedyMesher::mesh_chunk_with_seed(&chunk, &NeighborBorders::default(), Some(1));
+        let all_glass: Vec<_> = mesh
+            .opaque_vertices
+            .iter()
+            .filter(|v| v.block_id() == crate::world::chunk::BLOCK_GLASS)
+            .chain(
+                mesh.cutout_vertices
+                    .iter()
+                    .filter(|v| v.block_id() == crate::world::chunk::BLOCK_GLASS),
+            )
+            .collect();
+        assert!(!all_glass.is_empty(), "verre maillé");
+        let internal = all_glass.iter().any(|v| {
+            (v.world_position([0.0; 3])[0] - 5.0).abs() < 1e-4
+        });
+        assert!(
+            !internal,
+            "verre : aucune face interne entre deux blocs identiques"
+        );
+    }
+
+    /// `Chunk::should_render_face` (utilisé par le LOD/rendu) suit la même
+    /// règle `Block.shouldRenderFace` : feuilles→feuilles visibles, verre→verre
+    /// et pierre→pierre cachés.
+    #[test]
+    fn chunk_should_render_face_feuilles_vs_verre() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let id = |n: &str| crate::minecraft_data::id_by_name(n).unwrap();
+        let mut chunk = Chunk::new(0, 0);
+        let leaves = crate::world::block::default_state(id("oak_leaves"));
+        chunk.set_state(4, 64, 4, leaves);
+        chunk.set_state(5, 64, 4, leaves);
+        assert!(
+            chunk.should_render_face(4, 64, 4, Face::East),
+            "feuille → feuille : face rendue"
+        );
+        let glass = crate::world::block::default_state(crate::world::chunk::BLOCK_GLASS);
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(4, 64, 4, glass);
+        chunk.set_state(5, 64, 4, glass);
+        assert!(
+            !chunk.should_render_face(4, 64, 4, Face::East),
+            "verre → verre : face sautée"
+        );
+    }
+
     /// Le shader ne jette l'alpha que lorsque la couche l'exige (bit 6 du
     /// vertex) : le chemin `solid` des feuilles en Fast n'a **aucun** seuil,
     /// et le seuil cutout reste 0.1 comme `RenderType.CUTOUT` (Java).

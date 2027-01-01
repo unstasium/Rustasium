@@ -305,7 +305,7 @@ pub struct Renderer {
     /// couche `cutout` Vanilla (verre, rails, portes, plantes).
     cutout_bind_group: wgpu::BindGroup,
     bind_group_layout: wgpu::BindGroupLayout,
-    depth_texture: wgpu::TextureView,
+    depth_texture: std::sync::Arc<wgpu::TextureView>,
     // Dynamic Texture Atlas (1024x1024)
     atlas: DynamicTextureAtlas,
     // Lightmap 16×16 (`LightTexture`) : table de lumière échantillonnée par
@@ -425,9 +425,10 @@ pub struct Renderer {
     // Frustum de la dernière frame (extrait de la MVP dans `update_uniforms`) :
     // sert au culling spatial des entités / block entities *avant* leur upload.
     view_frustum: Option<draw::Frustum>,
-    // Scratch du culling entités/BE (aucune allocation par frame).
-    entity_cull_scratch: Vec<crate::render::entity::EntityRenderData>,
-    entity_visual_cull_scratch: Vec<crate::render::entity::EntityVisualData>,
+    // Scratch du culling entités/BE (aucune allocation par frame). Le culling
+    // entités ne recopie que des indices : les données/visuels (gros structs)
+    // restent empruntés à l'appelant.
+    entity_cull_indices: Vec<usize>,
     block_entity_cull_scratch: Vec<crate::render::block_entity::BlockEntityRenderData>,
     // Nombre de chunks/entités/BE écartés au dernier culling (stats F3/PERF).
     culled_entities_last_frame: usize,
@@ -1161,7 +1162,7 @@ impl Renderer {
             uniform_bind_group,
             cutout_bind_group,
             bind_group_layout,
-            depth_texture: depth_texture_view,
+            depth_texture: std::sync::Arc::new(depth_texture_view),
             atlas,
             lightmap,
             brightness: 0.5,
@@ -1218,8 +1219,7 @@ impl Renderer {
             index_stats: draw::IndexPackingStats::default(),
             visible_chunks: Vec::new(),
             view_frustum: None,
-            entity_cull_scratch: Vec::new(),
-            entity_visual_cull_scratch: Vec::new(),
+            entity_cull_indices: Vec::new(),
             block_entity_cull_scratch: Vec::new(),
             culled_entities_last_frame: 0,
             culled_block_entities_last_frame: 0,
@@ -1900,7 +1900,7 @@ impl Renderer {
             culled_chunks: self.culled_chunks_last_frame,
             pending_uploads: self.pending_uploads.len(),
             uploads_last_frame: self.uploads_last_frame,
-            entities: self.entity_cull_scratch.len(),
+            entities: self.entity_cull_indices.len(),
             culled_entities: self.culled_entities_last_frame,
             particles: self.particles.len(),
             opaque_draws: self.opaque_draws_last_frame,

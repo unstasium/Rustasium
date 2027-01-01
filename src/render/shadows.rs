@@ -218,6 +218,35 @@ fn shadow_state_is_solid(state: u16) -> bool {
     shadow_state_is_solid_direct(state)
 }
 
+struct ShadowQuery {
+    bx: i32,
+    by: i32,
+    bz: i32,
+    pos_x: f32,
+    pos_y: f32,
+    pos_z: f32,
+    radius: f32,
+    f: f32,
+}
+
+/// Tampons réutilisables de [`build_shadow_quads_into`] : évite quatre
+/// allocations par frame (requêtes, positions, cellules lues, quads générés)
+/// quand beaucoup d'entités projettent une ombre.
+#[derive(Default)]
+pub struct ShadowScratch {
+    queries: Vec<ShadowQuery>,
+    positions: Vec<(i32, i32, i32)>,
+    cells: Vec<Option<(u16, u8)>>,
+    quads: Vec<ShadowQuad>,
+}
+
+impl ShadowScratch {
+    /// Quads construits par le dernier [`build_shadow_quads_into`].
+    pub fn quads(&self) -> &[ShadowQuad] {
+        &self.quads
+    }
+}
+
 /// Construit les quads d'ombre de toutes les entités pour `world`.
 ///
 /// Équivalent CPU de `EntityRenderDispatcher.renderShadow` /
@@ -229,6 +258,20 @@ pub fn build_shadow_quads(
     sky_darken: f32,
     casters: &[ShadowCaster],
 ) -> Vec<ShadowQuad> {
+    let mut scratch = ShadowScratch::default();
+    build_shadow_quads_into(world, camera, sky_darken, casters, &mut scratch);
+    scratch.quads
+}
+
+/// Variante sans allocation de [`build_shadow_quads`] : remplit `scratch`
+/// (tampons vidés puis réutilisés d'une frame à l'autre).
+pub fn build_shadow_quads_into(
+    world: &crate::world::world::World,
+    camera: [f32; 3],
+    sky_darken: f32,
+    casters: &[ShadowCaster],
+    scratch: &mut ShadowScratch,
+) {
     use crate::render::lightmap::get_brightness;
     // `DimensionType.ambientLight` (LightTexture) : 0.1 au Nether, 0.0 ailleurs
     // (distinct de `Dimension::ambient_light` du moteur, qui vaut 1.0 pour
@@ -237,20 +280,17 @@ pub fn build_shadow_quads(
         crate::world::gen::dimension::Dimension::Nether => 0.1,
         _ => 0.0,
     };
-    struct ShadowQuery {
-        bx: i32,
-        by: i32,
-        bz: i32,
-        pos_x: f32,
-        pos_y: f32,
-        pos_z: f32,
-        radius: f32,
-        f: f32,
-    }
+    let ShadowScratch {
+        queries,
+        positions,
+        cells,
+        quads,
+    } = scratch;
+    queries.clear();
+    positions.clear();
+    quads.clear();
     // Première passe : énumère les cellules des casters dans l'ordre Vanilla
     // z → x → y et les regroupe pour un verrou de chunk unique par chunk.
-    let mut queries: Vec<ShadowQuery> = Vec::new();
-    let mut positions: Vec<(i32, i32, i32)> = Vec::new();
     for caster in casters {
         let pos = caster.position;
         let dx = f64::from(pos[0] - camera[0]);
@@ -294,10 +334,9 @@ pub fn build_shadow_quads(
             }
         }
     }
-    let cells = world.shadow_cells_world_batch(&positions);
-    let mut quads = Vec::new();
-    for (q, cell) in queries.iter().zip(cells.into_iter()) {
-        let Some((state_below, light)) = cell else {
+    world.shadow_cells_world_batch_into(positions, cells);
+    for (q, cell) in queries.iter().zip(cells.iter()) {
+        let Some((state_below, light)) = *cell else {
             continue;
         };
         if !shadow_state_is_solid(state_below) {
@@ -336,7 +375,6 @@ pub fn build_shadow_quads(
             alpha,
         });
     }
-    quads
 }
 
 #[repr(C)]
@@ -974,4 +1012,76 @@ mod tests {
         assert_eq!(sky_darken_int(1.0), 0);
         assert_eq!(sky_darken_int(0.2), 8);
     }
+    /// La variante `_into` réutilise le scratch et produit exactement les
+    /// mêmes quads que `build_shadow_quads` (plus aucune allocation par frame
+    /// une fois les tampons chauds).
+    #[test]
+    fn build_shadow_quads_into_reutilise_et_equivaut() {
+        let world = flat_world();
+        let casters: Vec<ShadowCaster> = (0..32)
+            .map(|i| ShadowCaster {
+                position: [2.5 + (i % 8) as f32, 151.0, 2.5 + (i / 8) as f32],
+                radius: 0.8,
+                baby: i % 5 == 0,
+                strength: 1.0,
+            })
+            .collect();
+        let expected = build_shadow_quads(&world, [8.5, 151.0, 8.5], 1.0, &casters);
+        let mut scratch = ShadowScratch::default();
+        build_shadow_quads_into(&world, [8.5, 151.0, 8.5], 1.0, &casters, &mut scratch);
+        assert_eq!(scratch.quads(), expected.as_slice());
+        let cap = scratch.positions.capacity();
+        build_shadow_quads_into(&world, [8.5, 151.0, 8.5], 1.0, &casters, &mut scratch);
+        assert_eq!(scratch.quads(), expected.as_slice());
+        assert!(scratch.positions.capacity() >= cap);
+        build_shadow_quads_into(&world, [8.5, 151.0, 8.5], 0.2, &[], &mut scratch);
+        assert!(scratch.quads().is_empty());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 256 casters, 50 frames
+    /// successives — allocation d'un scratch par frame (`build_shadow_quads`)
+    /// contre réutilisation de `ShadowScratch`.
+    #[test]
+    #[ignore]
+    fn bench_shadow_quads_scratch_reuse() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let world = flat_world();
+        let camera = [8.5, 151.0, 8.5];
+        let casters: Vec<ShadowCaster> = (0..256)
+            .map(|i| {
+                let gx = (i % 16) as f32;
+                let gz = (i / 16) as f32;
+                ShadowCaster {
+                    position: [1.5 + gx * 0.8, 151.0, 1.5 + gz * 0.8],
+                    radius: 1.5,
+                    baby: i % 7 == 0,
+                    strength: 1.0,
+                }
+            })
+            .collect();
+        let frames = 50usize;
+        let mut best_alloc = f64::MAX;
+        let mut best_reuse = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for _ in 0..frames {
+                let q = build_shadow_quads(&world, camera, 1.0, &casters);
+                std::hint::black_box(&q);
+            }
+            best_alloc = best_alloc.min(t.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+            let mut scratch = ShadowScratch::default();
+            let t = std::time::Instant::now();
+            for _ in 0..frames {
+                build_shadow_quads_into(&world, camera, 1.0, &casters, &mut scratch);
+                std::hint::black_box(scratch.quads());
+            }
+            best_reuse = best_reuse.min(t.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+        }
+        println!(
+            "[OMBRES] 256 casters : scratch alloué {best_alloc:.3} ms/frame → réutilisé {best_reuse:.3} ms/frame (×{:.2})",
+            best_alloc / best_reuse.max(1e-9)
+        );
+        assert!(best_reuse < best_alloc);
+    }
+
 }

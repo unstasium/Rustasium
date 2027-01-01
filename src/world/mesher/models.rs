@@ -22,7 +22,7 @@ use super::greedy::{GreedyMesher, GreedyVertex, MeshCtx};
 use crate::render::atlas_dynamic::UvRect;
 use crate::world::block::{block_of_state, state_properties};
 use crate::world::block_model::{self, ResolvedModel};
-use crate::world::chunk::{is_cross, is_cutout, Face, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+use crate::world::chunk::{is_cutout, Face, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
 use super::atlas::texture_atlas_ready;
 use crate::world::world::ChunkHasher;
 
@@ -97,7 +97,7 @@ impl GreedyMesher {
 
     /// Émet une **partie** de modèle (une variante, ou une entrée multipart) :
     /// toutes ses boîtes/faces, tournées par la rotation de blockstate de la
-    /// partie. `double_sided` (croix) et l'AO dépendent du **bloc**.
+    /// partie. L'AO dépend du **bloc**.
     fn emit_model_part(
         ctx: &MeshCtx,
         x: usize,
@@ -115,7 +115,6 @@ impl GreedyMesher {
         let base_x = (ctx.chunk.chunk_x * CHUNK_SIZE_X as i32 + x as i32) as f32;
         let base_y = y as f32;
         let base_z = (ctx.chunk.chunk_z * CHUNK_SIZE_Z as i32 + z as i32) as f32;
-        let double_sided = is_cross(id);
         let cutout = is_cutout(id);
         // Décalage déterministe Vanilla des plantes (`OffsetType` XZ/XYZ) :
         // hash `Mth.getSeed(x, 0, z)`, identique pour toutes les faces et
@@ -270,35 +269,14 @@ impl GreedyMesher {
                 }
                 indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 
-                // Face arrière (double-face pour les croix, afin d'être visible des deux côtés)
-                if double_sided {
-                    let base = vertices.len() as u32;
-                    for i in [0usize, 3, 2, 1] {
-                        let mut v = GreedyVertex::new_packed_light_at(
-                            ctx.origin,
-                            world[i],
-                            corner_uv[i],
-                            min,
-                            max,
-                            tint,
-                            ao,
-                            light[i],
-                            id,
-                            world_dir_idx,
-                            [1, 1],
-                        );
-                        v.set_no_shade(!b.shade);
-                        vertices.push(v);
-                    }
-                    indices.extend_from_slice(&[
-                        base,
-                        base + 1,
-                        base + 2,
-                        base,
-                        base + 2,
-                        base + 3,
-                    ]);
-                }
+                // Pas de face arrière ajoutée ici : les modèles Vanilla des
+                // plantes (`cross`, `tinted_cross`, `template_seagrass`,
+                // `lily_pad`…) déclarent déjà leurs deux faces opposées
+                // (`north`/`south`, `east`/`west`, `up`/`down`) et la couche
+                // `cutout` est rendue avec backface culling comme Java
+                // (`RenderType.cutout` : cull par défaut). Rajouter une face
+                // arrière créait deux quads coplanaires par plan (z-fighting
+                // et textures superposées/miroir sur toutes les herbes).
             }
         }
     }
@@ -871,22 +849,37 @@ fn box_face_corners(from: [f32; 3], to: [f32; 3], face: Face) -> [[f32; 3]; 4] {
     }
 }
 
-/// Applique la rotation d'un élément de modèle (axe X/Y/Z, avec rescale optionnel).
+/// Applique la rotation d'un élément de modèle (`FaceBakery.applyElementRotation`) :
+/// rotation directe autour de l'axe, puis `rescale` **le long des axes
+/// perpendiculaires à l'axe uniquement** (jamais l'axe de rotation : une croix
+/// tournée de 45° autour de Y reste haute de 16/16, elle ne déborde pas en Y).
+/// Vanilla n'a que deux facteurs : `1/cos(22.5°)` pour un angle de ±22.5° et
+/// `1/cos(45°)` sinon (`RESCALE_22_5`/`RESCALE_45`).
 fn apply_rotation(p: [f32; 3], rot: &block_model::ModelRotation) -> [f32; 3] {
     let o = rot.origin;
-    let mut v = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
+    let v = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
     let a = rot.angle.to_radians();
     let (s, c) = a.sin_cos();
-    if rot.rescale {
-        let f = 1.0 / c.abs().max(1e-4);
-        v = [v[0] * f, v[1] * f, v[2] * f];
-    }
     let r = match rot.axis {
         0 => [v[0], v[1] * c - v[2] * s, v[1] * s + v[2] * c], // X
         2 => [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]], // Z
         _ => [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c], // Y
     };
-    [r[0] + o[0], r[1] + o[1], r[2] + o[2]]
+    let (sx, sy, sz) = if rot.rescale {
+        let f = if rot.angle.abs() == 22.5 {
+            1.0 / (std::f32::consts::PI / 8.0).cos()
+        } else {
+            1.0 / (std::f32::consts::PI / 4.0).cos()
+        };
+        match rot.axis {
+            0 => (1.0, f, f),
+            2 => (f, f, 1.0),
+            _ => (f, 1.0, f),
+        }
+    } else {
+        (1.0, 1.0, 1.0)
+    };
+    [r[0] * sx + o[0], r[1] * sy + o[1], r[2] * sz + o[2]]
 }
 
 #[cfg(test)]
@@ -2054,6 +2047,140 @@ mod tests {
             assert_eq!(model_mesh(default_state(shulker)).0.len(), 0, "shulker {color}");
         }
     }
+    /// **Plantes en croix sans faces dupliquées** : les modèles JSON Vanilla
+    /// (`tinted_cross`, `template_seagrass`, `lily_pad`…) déclarent déjà leurs
+    /// deux faces opposées et la couche `cutout` est rendue avec backface
+    /// culling. Le mesher ne doit donc pas rajouter de face arrière : cela
+    /// produisait deux quads coplanaires par plan (z-fighting et textures
+    /// miroir superposées sur toutes les herbes).
+    #[test]
+    fn plantes_croix_sans_faces_dupliquees() {
+        data();
+        use crate::world::block::{default_state, state_with};
+        let quad_key = |v: &[GreedyVertex], base: usize| -> (u8, Vec<[i32; 3]>) {
+            let mut pts: Vec<[i32; 3]> = v[base..base + 4]
+                .iter()
+                .map(|vert| {
+                    let p = vert.world_position([0.0; 3]);
+                    [
+                        (p[0] * 16.0).round() as i32,
+                        (p[1] * 16.0).round() as i32,
+                        (p[2] * 16.0).round() as i32,
+                    ]
+                })
+                .collect();
+            pts.sort_unstable();
+            (v[base].face_id(), pts)
+        };
+        let assert_unique = |v: &[GreedyVertex], name: &str| {
+            let mut seen = std::collections::HashSet::new();
+            for base in (0..v.len()).step_by(4) {
+                assert!(
+                    seen.insert(quad_key(v, base)),
+                    "{name} : quad dupliqué (face arrière superposée)"
+                );
+            }
+        };
+
+        let grass = id("grass");
+        let (v, i) = model_mesh(default_state(grass));
+        assert_eq!(v.len(), 4 * 4, "herbe : 2 plans × 2 faces = 4 quads");
+        assert_eq!(i.len(), 4 * 6, "herbe : 4 quads × 6 indices");
+        assert_unique(&v, "grass");
+
+        let tall = id("tall_grass");
+        let lower = state_with(tall, &[("half", "lower")]).unwrap();
+        let upper = state_with(tall, &[("half", "upper")]).unwrap();
+        let (vl, _) = model_mesh(lower);
+        let (vu, _) = model_mesh(upper);
+        assert_eq!(vl.len(), 16, "tall_grass bas : 4 quads");
+        assert_eq!(vu.len(), 16, "tall_grass haut : 4 quads");
+        assert_unique(&vl, "tall_grass bas");
+        assert_unique(&vu, "tall_grass haut");
+        // Variante de blockstate distincte : bottom vs top.
+        let tex = |state: u16| -> String {
+            let block = crate::world::block::block_of_state(state);
+            variant_entries(block, state)[0].model.boxes[0].faces[0]
+                .texture
+                .clone()
+        };
+        assert_eq!(tex(lower), "minecraft_textures_block_tall_grass_bottom");
+        assert_eq!(tex(upper), "minecraft_textures_block_tall_grass_top");
+
+        let seagrass = id("seagrass");
+        let (vs, _) = model_mesh(default_state(seagrass));
+        assert_eq!(vs.len(), 8 * 4, "seagrass : 4 plans × 2 faces = 8 quads");
+        assert_unique(&vs, "seagrass");
+
+        let lily = id("lily_pad");
+        let (vly, _) = model_mesh(default_state(lily));
+        assert_eq!(vly.len(), 2 * 4, "lily_pad : dessus + dessous = 2 quads");
+        assert_unique(&vly, "lily_pad");
+    }
+
+    /// **Offset `BlockBehaviour.OffsetType`** appliqué aux sommets du modèle :
+    /// centre X/Z décalé de `Mth.getSeed(x,0,z)`, Y dans [-maxV, 0] pour `grass`
+    /// (`XYZ`), nul en Y pour `tall_grass` (`XZ`), et **identique pour les deux
+    /// moitiés** d'une plante double (même x/z).
+    #[test]
+    fn offset_de_plante_applique_et_identique_sur_les_deux_moities() {
+        data();
+        use crate::world::block::{default_state, state_with};
+        let bounds = |state: u16| -> (f32, f32, f32, f32) {
+            let (v, _) = model_mesh(state);
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for vert in &v {
+                let p = vert.world_position([0.0; 3]);
+                min_x = min_x.min(p[0]);
+                max_x = max_x.max(p[0]);
+                min_y = min_y.min(p[1]);
+                max_y = max_y.max(p[1]);
+            }
+            ((min_x + max_x) * 0.5, (min_y + max_y) * 0.5, min_y, max_y)
+        };
+
+        let grass = id("grass");
+        let (cx, _, min_y, max_y) = bounds(default_state(grass));
+        let off = crate::world::block_model::plant_offset("grass", 8, 8);
+        assert!(
+            (cx - (8.5 + off[0])).abs() < 2e-2,
+            "offset X herbe : centre={cx} off={off:?}"
+        );
+        // Le plan en croix est symétrique : le centre Z vaut 8.5 + offset Z.
+        let (v, _) = model_mesh(default_state(grass));
+        let cz: f32 = {
+            let zs: Vec<f32> = v.iter().map(|vert| vert.world_position([0.0; 3])[2]).collect();
+            (zs.iter().cloned().fold(f32::INFINITY, f32::min)
+                + zs.iter().cloned().fold(f32::NEG_INFINITY, f32::max))
+                * 0.5
+        };
+        assert!((cz - (8.5 + off[2])).abs() < 2e-2, "offset Z herbe");
+        assert!(
+            (min_y - (10.0 + off[1])).abs() < 2e-2,
+            "offset Y bas herbe : min_y={min_y} off={off:?}"
+        );
+        assert!((max_y - (11.0 + off[1])).abs() < 2e-2, "offset Y haut herbe");
+
+        let tall = id("tall_grass");
+        let lower = state_with(tall, &[("half", "lower")]).unwrap();
+        let upper = state_with(tall, &[("half", "upper")]).unwrap();
+        let (cxl, _, min_yl, max_yl) = bounds(lower);
+        let (cxu, _, min_yu, max_yu) = bounds(upper);
+        let tall_off = crate::world::block_model::plant_offset("tall_grass", 8, 8);
+        assert_eq!(tall_off[1], 0.0, "tall_grass : offset horizontal seul (XZ)");
+        assert!((cxl - (8.5 + tall_off[0])).abs() < 2e-2);
+        assert!((cxu - (8.5 + tall_off[0])).abs() < 2e-2);
+        assert!(
+            (cxl - cxu).abs() < 2e-2,
+            "les deux moitiés partagent le même offset X/Z"
+        );
+        assert!((min_yl - 10.0).abs() < 2e-2 && (max_yl - 11.0).abs() < 2e-2);
+        assert!((min_yu - 10.0).abs() < 2e-2 && (max_yu - 11.0).abs() < 2e-2);
+    }
+
     /// **Mesure reproductible** (`#[ignore]`) : résolution répétée de variantes
     /// d'états non cubiques alternés (le cache mono-entrée `LAST_VARIANT` rate
     /// à chaque appel). Compare l'ancien chemin (verrou global + hachage +

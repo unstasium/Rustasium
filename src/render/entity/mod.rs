@@ -521,6 +521,12 @@ pub fn shift_uv(vertices: &mut [EntityVertex], du: f32, dv: f32) {
 /// `(0,5, 0,5, 0,5, 1)` d'`EnergySwirlLayer`). Les sommets des couches sont
 /// **pré-teintés** ; `EntityLayer::tint` reste la métadonnée de couche.
 pub fn multiply_tint(vertices: &mut [EntityVertex], tint: [f32; 4]) {
+    // Teinte blanche = aucune modification : la quasi-totalité des modèles
+    // n'a pas de teinte de variante. Évite un parcours mémoire de tous les
+    // sommets à chaque couche.
+    if tint == [1.0, 1.0, 1.0, 1.0] {
+        return;
+    }
     for vertex in vertices {
         for k in 0..4 {
             vertex.tint[k] *= tint[k];
@@ -863,16 +869,63 @@ fn apply_visual_transforms(
             v.position = [p.x, p.y, p.z];
         }
     }
-    if let Some(packed) = visuals.light {
-        let block = crate::world::chunk::light::block_light_of(packed) as f32;
-        let sky = crate::world::chunk::light::sky_light_of(packed) as f32;
+    let light = visuals.light.map(|packed| {
+        (
+            crate::world::chunk::light::block_light_of(packed) as f32,
+            crate::world::chunk::light::sky_light_of(packed) as f32,
+        )
+    });
+    let tilt = death_tilt_transform(data, visuals.animation.death_time * 20.0);
+    const RED_OVERLAY_FACTOR: f32 = 1.0 - 178.0 / 255.0;
+    // `LivingEntityRenderer.getOverlayCoords` : overlay rouge si
+    // `hurtTime > 0 || deathTime > 0` (entiers). `damage_overlay` porte cette
+    // condition exacte depuis `Mob::render_visuals_at` ; les valeurs
+    // fractionnaires restent acceptées pour les appelants directs/tests qui
+    // ne renseignent que `hurt_time`/`death_time`.
+    let damage = visuals.animation.damage_overlay
+        || visuals.animation.hurt_time > 0.0
+        || visuals.animation.death_time > 0.0;
+    let offset = visuals.render_offset;
+    let has_offset = offset != [0.0; 3];
+    let render_transform = visuals.render_transform;
+    // Cas courant (pas de bascule de mort ni de transformation block entity) :
+    // lumière, overlay rouge et offset sont appliqués en **un seul parcours**
+    // des sommets au lieu de trois.
+    if tilt.is_none() && render_transform.is_none() {
+        if light.is_none() && !damage && !has_offset {
+            return;
+        }
         for v in vertices.iter_mut() {
+            if let Some((block, sky)) = light {
+                v.light = [block, sky];
+            }
+            if damage {
+                v.tint[1] *= RED_OVERLAY_FACTOR;
+                v.tint[2] *= RED_OVERLAY_FACTOR;
+            }
+            if has_offset {
+                v.position[0] += offset[0];
+                v.position[1] += offset[1];
+                v.position[2] += offset[2];
+            }
+        }
+        return;
+    }
+    for v in vertices.iter_mut() {
+        if let Some((block, sky)) = light {
             v.light = [block, sky];
         }
-    }
-    if let Some(tilt) = death_tilt_transform(data, visuals.animation.death_time * 20.0) {
-        use cgmath::Transform as _;
-        for v in vertices.iter_mut() {
+        if damage {
+            v.tint[1] *= RED_OVERLAY_FACTOR;
+            v.tint[2] *= RED_OVERLAY_FACTOR;
+        }
+        if has_offset {
+            v.position[0] += offset[0];
+            v.position[1] += offset[1];
+            v.position[2] += offset[2];
+        }
+        if let Some(tilt) = &tilt {
+            use cgmath::Transform as _;
             let p = tilt.transform_point(cgmath::Point3::new(
                 v.position[0],
                 v.position[1],
@@ -880,33 +933,7 @@ fn apply_visual_transforms(
             ));
             v.position = [p.x, p.y, p.z];
         }
-    }
-    // `LivingEntityRenderer.getOverlayCoords` : overlay rouge si
-    // `hurtTime > 0 || deathTime > 0` (entiers). `damage_overlay` porte cette
-    // condition exacte depuis `Mob::render_visuals_at` ; les valeurs
-    // fractionnaires restent acceptées pour les appelants directs/tests qui
-    // ne renseignent que `hurt_time`/`death_time`.
-    if visuals.animation.damage_overlay
-        || visuals.animation.hurt_time > 0.0
-        || visuals.animation.death_time > 0.0
-    {
-        const RED_OVERLAY_FACTOR: f32 = 1.0 - 178.0 / 255.0;
-        for v in vertices.iter_mut() {
-            v.tint[1] *= RED_OVERLAY_FACTOR;
-            v.tint[2] *= RED_OVERLAY_FACTOR;
-        }
-    }
-    // `EntityRenderDispatcher.render` : `translate(pos + getRenderOffset)`
-    // avant le renderer (offset en espace monde, donc hors échelle/rotation).
-    if visuals.render_offset != [0.0; 3] {
-        for v in vertices.iter_mut() {
-            v.position[0] += visuals.render_offset[0];
-            v.position[1] += visuals.render_offset[1];
-            v.position[2] += visuals.render_offset[2];
-        }
-    }
-    if let Some(m) = visuals.render_transform {
-        for v in vertices.iter_mut() {
+        if let Some(m) = render_transform {
             let p = m
                 * cgmath::Vector4::new(
                     v.position[0],
@@ -1214,26 +1241,34 @@ fn visit_entity_layers_scratch<F>(
         }
     }
 
-    for mut layer in equipment::equipment_layers_with_animation(
-        d,
-        &visuals.equipment,
-        &visuals.animation,
-    ) {
-        apply_visual_transforms(
-            &mut layer.vertices,
+    let eq = &visuals.equipment;
+    if eq.has_armor()
+        || eq.has_items()
+        || eq.elytra
+        || eq.head_skull.is_some()
+        || eq.head_item.is_some()
+    {
+        for mut layer in equipment::equipment_layers_with_animation(
             d,
-            visuals,
-            prepared.panda_transform.as_ref(),
-        );
-        emit(
-            &layer.texture_path,
-            layer.tint,
-            layer.item_atlas,
-            layer.emissive,
-            false,
-            &layer.vertices,
-            &layer.indices,
-        );
+            eq,
+            &visuals.animation,
+        ) {
+            apply_visual_transforms(
+                &mut layer.vertices,
+                d,
+                visuals,
+                prepared.panda_transform.as_ref(),
+            );
+            emit(
+                &layer.texture_path,
+                layer.tint,
+                layer.item_atlas,
+                layer.emissive,
+                false,
+                &layer.vertices,
+                &layer.indices,
+            );
+        }
     }
 
     // Couches d'objets portés spécifiques (renard, panda, sorcière,
@@ -1485,7 +1520,19 @@ impl EntityBatchScratch {
     /// Reconstruit les lots groupés par texture dans ce scratch (les tampons
     /// de sortie sont vidés puis réutilisés).
     pub fn build(&mut self, entities: &[EntityRenderData], visuals: &[EntityVisualData]) {
-        self.build_filtered(entities, visuals, false);
+        self.build_filtered(entities, visuals, None, false);
+    }
+
+    /// Variante indexée : ne tesselle que les entités listées par `indices`
+    /// (culling sans recopier `EntityRenderData`/`EntityVisualData`, gros
+    /// structs, dans un scratch intermédiaire à chaque frame).
+    pub fn build_indices(
+        &mut self,
+        entities: &[EntityRenderData],
+        visuals: &[EntityVisualData],
+        indices: &[usize],
+    ) {
+        self.build_filtered(entities, visuals, Some(indices), false);
     }
 
     /// Variante « silhouette lumineuse » (`Glowing`) : ne garde que les
@@ -1493,13 +1540,24 @@ impl EntityBatchScratch {
     /// chaque sommet à cette couleur d'équipe (le shader `entity_glow.wgsl`
     /// n'utilise la texture que pour l'alpha-cutout).
     pub fn build_glowing(&mut self, entities: &[EntityRenderData], visuals: &[EntityVisualData]) {
-        self.build_filtered(entities, visuals, true);
+        self.build_filtered(entities, visuals, None, true);
+    }
+
+    /// Variante indexée de [`Self::build_glowing`].
+    pub fn build_glowing_indices(
+        &mut self,
+        entities: &[EntityRenderData],
+        visuals: &[EntityVisualData],
+        indices: &[usize],
+    ) {
+        self.build_filtered(entities, visuals, Some(indices), true);
     }
 
     fn build_filtered(
         &mut self,
         entities: &[EntityRenderData],
         visuals: &[EntityVisualData],
+        indices: Option<&[usize]>,
         glow_only: bool,
     ) {
         self.slab_v.clear();
@@ -1521,7 +1579,8 @@ impl EntityBatchScratch {
         self.temp_v.clear();
         self.temp_i.clear();
 
-        let estimate_v = entities.len().saturating_mul(256);
+        let count = indices.map_or(entities.len(), |list| list.len());
+        let estimate_v = count.saturating_mul(256);
         self.slab_v.reserve(estimate_v);
         self.slab_i.reserve(estimate_v * 3 / 2);
 
@@ -1541,14 +1600,19 @@ impl EntityBatchScratch {
             temp_i,
             ..
         } = self;
-        for (index, data) in entities.iter().enumerate() {
-            let visual = visuals.get(index).copied().unwrap_or_default();
+        let default_visual = EntityVisualData::default();
+        for slot in 0..count {
+            let index = indices.map_or(slot, |list| list[slot]);
+            let Some(data) = entities.get(index) else {
+                continue;
+            };
+            let visual = visuals.get(index).unwrap_or(&default_visual);
             if glow_only && visual.glowing.is_none() {
                 continue;
             }
             visit_entity_layers_scratch(
                 data,
-                &visual,
+                visual,
                 base_v,
                 base_i,
                 temp_v,
@@ -1736,12 +1800,13 @@ pub fn entities_vertices_ext(
 
     for kind in ModelKind::ALL {
         let first = indices.len() as u32;
+        let default_visual = EntityVisualData::default();
         for (index, data) in entities.iter().enumerate().filter(|(_, e)| e.model == kind) {
-            let visual = visuals.get(index).copied().unwrap_or_default();
-            let prepared = prepare_entity(data, &visual);
+            let visual = visuals.get(index).unwrap_or(&default_visual);
+            let prepared = prepare_entity(data, visual);
             base_v.clear();
             base_i.clear();
-            render_base_geometry(&prepared, &visual, &mut base_v, &mut base_i);
+            render_base_geometry(&prepared, visual, &mut base_v, &mut base_i);
             let base = vertices.len() as u32;
             vertices.extend_from_slice(&base_v);
             indices.extend(base_i.iter().map(|i| i + base));
@@ -3619,6 +3684,42 @@ mod tests {
         assert_eq!(warden_batches.len(), 2);
         assert!(warden_batches.iter().any(|b| !b.emissive));
         assert!(warden_batches.iter().any(|b| b.emissive));
+    }
+
+    /// `build_indices` limité à un sous-ensemble produit exactement les mêmes
+    /// lots que `build` sur les entités filtrées (culling par indices sans
+    /// recopier les gros `EntityVisualData`).
+    #[test]
+    fn build_indices_equivaut_a_build_sur_le_sous_ensemble() {
+        let kinds = [ModelKind::Zombie, ModelKind::Cow, ModelKind::Villager];
+        let mut entities = Vec::new();
+        let mut visuals = Vec::new();
+        for (i, kind) in kinds.iter().enumerate() {
+            let mut d = data(*kind);
+            d.position = [i as f32 * 2.0, 64.0, -(i as f32)];
+            let mut v = EntityVisualData::default();
+            v.animation.age_in_ticks = i as f32 * 3.0;
+            v.light = Some(((i as u8) + 1) * 16 + 7);
+            entities.push(d);
+            visuals.push(v);
+        }
+        let selected = [2usize, 0usize];
+        let mut indexed = EntityBatchScratch::default();
+        indexed.build_indices(&entities, &visuals, &selected);
+        let picked_e = vec![entities[2].clone(), entities[0].clone()];
+        let picked_v = vec![visuals[2].clone(), visuals[0].clone()];
+        let mut direct = EntityBatchScratch::default();
+        direct.build(&picked_e, &picked_v);
+        assert_eq!(indexed.vertices, direct.vertices);
+        assert_eq!(indexed.indices, direct.indices);
+        assert_eq!(indexed.batches.len(), direct.batches.len());
+        for (a, b) in indexed.batches.iter().zip(direct.batches.iter()) {
+            assert_eq!(a.texture_path, b.texture_path);
+            assert_eq!(a.first_vertex, b.first_vertex);
+            assert_eq!(a.vertex_count, b.vertex_count);
+            assert_eq!(a.first_index, b.first_index);
+            assert_eq!(a.index_count, b.index_count);
+        }
     }
 
 }

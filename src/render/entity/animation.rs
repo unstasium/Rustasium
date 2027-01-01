@@ -216,6 +216,11 @@ pub struct EntityAnimationState {
     /// `Mth.lerp(partialTick, oldTentacleAngle, tentacleAngle)` (radians,
     /// 0..π/4) — passé à `SquidModel.setupAnim` comme `ageInTicks`.
     pub squid_tentacle_angle: f32,
+    /// `ChickenRenderer.getBob(entity, partialTick)` :
+    /// `(sin(lerp(oFlap, flap)) + 1) × lerp(oFlapSpeed, flapSpeed)` (radians,
+    /// 0..2) — passé à `ChickenModel.setupAnim` comme `ageInTicks` (rotation
+    /// des ailes, nulle au repos au sol).
+    pub chicken_bob: f32,
     /// `Fox.getHeadRollAngle(partialTick)` (radians).
     pub fox_head_roll_angle: f32,
     /// `Fox.getCrouchAmount(partialTick)` (unités modèle).
@@ -447,6 +452,7 @@ impl Default for EntityAnimationState {
             phantom_flap_tick_offset: 0.0,
             puffer_puff_state: 2,
             squid_tentacle_angle: 0.0,
+            chicken_bob: 0.0,
             fox_head_roll_angle: 0.0,
             fox_crouch_amount: 0.0,
             fox_faceplanted: false,

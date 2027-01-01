@@ -2798,8 +2798,21 @@ impl World {
                     .all(|dx| (-1..=1).all(|dz| self.chunks.contains_key(&(k.0 + dx, k.1 + dz))))
             })
             .collect();
-        ready.sort_unstable();
-        ready.truncate(max);
+        // Priorité au joueur : les chunks proches passent avant la couronne
+        // lointaine. L'ancien tri lexicographique `(x, z)` faisait attendre les
+        // nouveaux chunks des directions +X/+Z derrière tout l'arriéré des
+        // coordonnées négatives (latence de plusieurs secondes en déplacement).
+        // Le tri reste total et déterministe (distance², x, z).
+        let center = self.last_center;
+        let order = |k: &ChunkKey| match center {
+            Some(c) => (crate::world::streaming::chunk_distance2(*k, c), k.0, k.1),
+            None => (0i64, k.0, k.1),
+        };
+        if ready.len() > max {
+            ready.select_nth_unstable_by_key(max - 1, order);
+            ready.truncate(max);
+        }
+        ready.sort_unstable_by_key(order);
         for key in &ready {
             self.decorate_in_flight.insert(*key);
         }
@@ -7240,6 +7253,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// La décoration asynchrone priorise les chunks les plus proches du
+    /// joueur (`last_center`) au lieu de l'ordre lexicographique `(x, z)` :
+    /// en déplacement, les nouveaux chunks à +X/+Z ne restent plus derrière
+    /// tout l'arriéré des coordonnées négatives.
+    #[test]
+    fn take_decorate_ready_prioritizes_nearest_to_player() {
+        let mut world = World::with_seed(95);
+        for cx in -2..=8 {
+            for cz in -2..=8 {
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(Mutex::new(Chunk::new(cx, cz))));
+            }
+        }
+        world.last_center = Some((3, 3));
+        let first = world.take_decorate_ready(1);
+        assert_eq!(first, vec![(3, 3)], "le chunk du joueur d'abord");
+        let second = world.take_decorate_ready(1);
+        assert_eq!(
+            second,
+            vec![(2, 3)],
+            "puis distance² 1, ordre (x, z) déterministe (et non lexicographique global)"
+        );
+        assert!(world.decorate_in_flight.contains(&(3, 3)));
+        assert!(world.decorate_in_flight.contains(&(2, 3)));
     }
 
     /// Superflat natif : les workers asynchrones posent directement les

@@ -104,11 +104,7 @@ impl App {
                 } else if menu::hit(l.report_bugs, mx, my) {
                     self.open_confirm_link("https://aka.ms/JavaBugReport", true);
                 } else if menu::hit(l.quit, mx, my) {
-                    self.save_world();
-                    if let Some(a) = &mut self.audio {
-                        a.stop_all();
-                    }
-                    self.game_state = GameState::MainMenu;
+                    self.leave_world_to_title();
                 }
             }
             _ => {}
@@ -186,14 +182,7 @@ impl App {
     /// (Vanilla `exitToTitleScreen`).
     pub fn death_confirm_yes(&mut self) {
         self.confirm_prev = None;
-        self.save_world();
-        if let Some(a) = &mut self.audio {
-            a.stop_all();
-        }
-        self.dead = false;
-        self.death_ticks = 0;
-        self.game_state = GameState::MainMenu;
-        self.release_mouse();
+        self.leave_world_to_title();
     }
 
     /// « Non » du confirm de mort : respawn (`minecraft.player.respawn(); setScreen(null)`).
@@ -331,6 +320,29 @@ mod tests {
         assert!(!app.dead);
         assert!(!app.death_confirm_open());
         assert_eq!(app.confirm_prev, None);
+    }
+
+    /// « Oui » du confirm de mort décharge aussi le monde/les entités (plus
+    /// d'entités visibles au menu titre, état propre pour un nouveau monde).
+    #[test]
+    fn death_confirm_yes_decharge_le_monde() {
+        let mut app = test_app();
+        app.game_state = GameState::Playing;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 65.0, 0.5)));
+        let mut rng = 11u32;
+        app.mobs.push(Mob::new(
+            crate::entity::registry::MobKind::Sheep,
+            Vector3::new(1.5, 65.0, 1.5),
+            &mut rng,
+        ));
+        app.dead = true;
+        app.open_death_title_confirm();
+        app.death_confirm_yes();
+        assert_eq!(app.game_state, GameState::MainMenu);
+        assert!(app.mobs.is_empty(), "entités du monde précédent retirées");
+        assert!(app.player.is_none());
+        assert!(!app.dead);
+        assert!(!app.death_confirm_open());
     }
 
     /// Une confirmation ordinaire (suppression de monde) n'est pas prise pour

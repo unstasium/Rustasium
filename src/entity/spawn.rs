@@ -5325,4 +5325,97 @@ mod tests {
         assert!(seen_pumpkin && seen_lantern);
     }
 
+    /// `spawnMobsForChunkGeneration` : sur un chunk plat d'herbe `plains`, la
+    /// boucle `while nextFloat() < creature_spawn_probability` (0,1) doit
+    /// peupler ~10 % des chunks (0 ou 1 groupe le plus souvent), soit ~0,44
+    /// créature par chunk en moyenne, sans emballement ni tirage à
+    /// probabilité nulle.
+    #[test]
+    fn creatures_initiales_frequence_vanilla_bornee() {
+        assert!(crate::minecraft_data::init(), "donnees requises");
+        let reg = crate::world::gen::biome::biome_registry().expect("registre biomes");
+        let plains_id = reg.id("minecraft:plains").expect("plains");
+        let plains = crate::world::gen::biome::biome(plains_id).unwrap();
+        assert!((plains.creature_spawn_probability - 0.1).abs() < 1e-6);
+        let grass_state =
+            crate::world::block::default_state(crate::world::chunk::BLOCK_GRASS_BLOCK);
+        let mut chunk = Chunk::new(3, -2);
+        for x in 0..CHUNK_SIZE_X {
+            for z in 0..CHUNK_SIZE_Z {
+                chunk.set_state(x, 64, z, grass_state);
+            }
+        }
+        let min_x = 3 * CHUNK_SIZE_X as i32;
+        let min_z = -2 * CHUNK_SIZE_Z as i32;
+        let allowed = parse_spawners(&plains.spawners, MobCategory::Creature);
+        assert!(!allowed.is_empty(), "spawners creature de plains");
+
+        let n = 4000i64;
+        let mut non_empty = 0usize;
+        let mut total = 0usize;
+        let mut max_mobs = 0usize;
+        let mut sample: Option<(i64, Vec<InitialMobSpawn>)> = None;
+        for seed in 0..n {
+            let spawns =
+                initial_mob_spawns_for_chunk(&chunk, seed, Dimension::Overworld, &plains);
+            if !spawns.is_empty() {
+                non_empty += 1;
+                if sample.is_none() {
+                    sample = Some((seed, spawns.clone()));
+                }
+            }
+            total += spawns.len();
+            max_mobs = max_mobs.max(spawns.len());
+        }
+        let fraction = non_empty as f64 / n as f64;
+        let mean = total as f64 / n as f64;
+        assert!(
+            (0.07..=0.14).contains(&fraction),
+            "fraction de chunks peuplés {fraction} ≠ probabilité 0,1"
+        );
+        assert!(
+            (0.25..=0.70).contains(&mean),
+            "moyenne créatures/chunk {mean} (Vanilla ≈ 0,44)"
+        );
+        assert!(
+            max_mobs <= 40,
+            "emballement du spawn initial : {max_mobs} créatures dans un chunk"
+        );
+
+        let (seed, spawns) = sample.expect("au moins une graine peuplée");
+        assert_eq!(
+            initial_mob_spawns_for_chunk(&chunk, seed, Dimension::Overworld, &plains),
+            spawns,
+            "déterminisme par graine"
+        );
+        for s in &spawns {
+            assert!(
+                allowed.iter().any(|d| d.kind == s.kind),
+                "espèce hors spawners.creature de plains : {:?}",
+                s.kind
+            );
+            assert!(
+                s.position.0 >= min_x as f32 && s.position.0 < min_x as f32 + 16.0,
+                "x dans le chunk : {}",
+                s.position.0
+            );
+            assert!(
+                s.position.2 >= min_z as f32 && s.position.2 < min_z as f32 + 16.0,
+                "z dans le chunk : {}",
+                s.position.2
+            );
+            assert_eq!(s.position.1, 65.0);
+        }
+
+        let mut empty = plains.clone();
+        empty.creature_spawn_probability = 0.0;
+        for seed in 0..100 {
+            assert!(
+                initial_mob_spawns_for_chunk(&chunk, seed, Dimension::Overworld, &empty)
+                    .is_empty(),
+                "probabilité nulle : aucun spawn"
+            );
+        }
+    }
+
 }

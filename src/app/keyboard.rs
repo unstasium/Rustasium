@@ -496,8 +496,7 @@ impl App {
                             self.settings_selected = 0;
                         }
                         2 => {
-                            self.save_world();
-                            self.game_state = GameState::MainMenu;
+                            self.leave_world_to_title();
                         }
                         _ => {}
                     }

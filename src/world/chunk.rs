@@ -267,6 +267,53 @@ pub fn is_cross(id: u16) -> bool {
     table.get(id as usize).copied().unwrap_or(false)
 }
 
+/// `BlockState.skipRendering(neighbor, dir)` quand le voisin est **le même
+/// bloc** : seuls `HalfTransparentBlock` (verre, glace, glace bleue, slime,
+/// miel), `PowderSnowBlock`, `MangroveRootsBlock` (axes Y) et les fluides
+/// sautent leurs faces internes. Les **feuilles** n'ont pas cette règle en
+/// 1.20.1 (`LeavesBlock` n'override pas `skipRendering`) : leurs faces entre
+/// deux blocs de feuilles sont rendues, sinon la canopée apparaît creuse en
+/// mode Fancy (`cutout_mipped`) vu à travers les trous de la texture.
+#[inline]
+pub fn same_block_skips_rendering(id: u16) -> bool {
+    if let Some(table) = SAME_BLOCK_SKIP_TABLE.get() {
+        return table.get(id as usize).copied().unwrap_or(false);
+    }
+    let count = crate::minecraft_data::block_count();
+    if count == 0 {
+        return same_block_skips_rendering_name(crate::minecraft_data::block_name(id));
+    }
+    let table = SAME_BLOCK_SKIP_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|b| same_block_skips_rendering_name(crate::minecraft_data::block_name(b as u16)))
+            .collect()
+    });
+    table
+        .get(id as usize)
+        .copied()
+        .unwrap_or_else(|| same_block_skips_rendering_name(crate::minecraft_data::block_name(id)))
+}
+
+#[inline]
+fn same_block_skips_rendering_name(name: &str) -> bool {
+    matches!(
+        name,
+        "glass"
+            | "tinted_glass"
+            | "ice"
+            | "frosted_ice"
+            | "blue_ice"
+            | "slime_block"
+            | "honey_block"
+            | "powder_snow"
+            | "mangrove_roots"
+            | "water"
+            | "lava"
+    ) || name.ends_with("_stained_glass")
+}
+
+static SAME_BLOCK_SKIP_TABLE: std::sync::OnceLock<Box<[bool]>> = std::sync::OnceLock::new();
+
 /// Face direction pour le greedy meshing
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Face {
@@ -2025,11 +2072,13 @@ impl Chunk {
 
         let neighbor_id = self.get_block(nx as usize, ny as usize, nz as usize);
 
-        // Règle de culling :
-        //  - même bloc           → face cachée
-        //  - voisin opaque plein → face cachée (il l'occulte)
-        //  - sinon (air, eau, feuilles, croix, modèle) → face visible
-        if neighbor_id == block_id {
+        // Règle de culling (`Block.shouldRenderFace`) :
+        //  - même bloc           → face cachée seulement si `skipRendering`
+        //                          (verre/glace/slime/miel/eau…), **pas** pour
+        //                          les feuilles ;
+        //  - voisin opaque plein → face cachée (il l'occulte) ;
+        //  - sinon (air, eau, feuilles, croix, modèle) → face visible.
+        if neighbor_id == block_id && same_block_skips_rendering(block_id) {
             return false;
         }
         if is_occluding(neighbor_id) {

@@ -1046,10 +1046,13 @@ impl MeshCtx<'_> {
     }
 
     /// Même règle que `Chunk::should_render_face`, mais le voisin peut venir
-    /// d'un chunk adjacent :
-    ///  - même bloc → face cachée ;
+    /// d'un chunk adjacent (`Block.shouldRenderFace`) :
+    ///  - même bloc + `skipRendering` (verre, glace, slime, miel, eau…) →
+    ///    face cachée ;
     ///  - voisin opaque plein → face cachée ;
     ///  - sinon (air, eau, verre, feuilles, croix, modèle) → face visible.
+    /// Les feuilles ne sautent **pas** leurs faces entre elles en 1.20.1 :
+    /// elles restent visibles à travers les trous de la texture.
     pub fn should_render_face(&self, x: i32, y: i32, z: i32, face: Face) -> bool {
         let block_id = self.block(x, y, z);
         self.should_render_face_for_block(x, y, z, block_id, face)
@@ -1072,7 +1075,9 @@ impl MeshCtx<'_> {
 
         let (dx, dy, dz) = face.normal();
         let neighbor_id = self.block(x + dx, y + dy, z + dz);
-        if neighbor_id == block_id {
+        if neighbor_id == block_id
+            && crate::world::chunk::same_block_skips_rendering(block_id)
+        {
             return false;
         }
         !crate::world::chunk::is_occluding(neighbor_id)
@@ -1941,10 +1946,16 @@ impl GreedyMesher {
                 if grid.opaque[base] & 2 != 0 {
                     continue;
                 }
-                // `should_render_face_for_block` : même bloc ou voisin opaque
-                // plein masque la face (grille déjà indexée).
+                // `should_render_face_for_block` : voisin opaque plein masque
+                // la face ; même bloc seulement s'il a `skipRendering` (verre,
+                // glace, slime, miel, eau…). Les feuilles entre elles gardent
+                // leurs faces internes (Vanilla `LeavesBlock` sans
+                // `skipRendering`).
                 let n_idx = (base as isize + n_off) as usize;
-                if grid.blocks[n_idx] == block_id || grid.opaque[n_idx] & 1 != 0 {
+                let occluded = grid.opaque[n_idx] & 1 != 0
+                    || (grid.blocks[n_idx] == block_id
+                        && crate::world::chunk::same_block_skips_rendering(block_id));
+                if occluded {
                     continue;
                 }
                 // Teinte de biome de la colonne (repli : teinte du registre).

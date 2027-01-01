@@ -103,7 +103,7 @@ pub const BLOCK_MODEL_ICON_PREFIX: &str = "block_model_icon:";
 
 /// Quad projeté d'une icône de modèle : quatre coins écran, sous-rectangle UV
 /// d'atlas et coordonnées locales (0..1) dans ce sous-rectangle.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlockIconQuad {
     pub positions: [[f32; 2]; 4],
     pub uv_min: [f32; 2],
@@ -826,9 +826,37 @@ pub fn block_model_icon_available(block_id: u16, has: impl Fn(&str) -> bool) -> 
     icon_model(block_id).is_some_and(|model| model.faces.iter().any(|f| has(&f.texture)))
 }
 
-/// Quads écran du modèle d'item d'un bloc, triés de l'arrière vers l'avant
-/// (peintre). Vide si le modèle est plat, absent, ou si l'atlas n'est pas prêt.
-pub fn block_model_icon_quads(block_id: u16, rect: [f32; 4]) -> Vec<BlockIconQuad> {
+/// Cache thread-local direct-mapped des quads d'icônes de blocs : la hotbar,
+/// l'inventaire et l'écran créatif redessinent les mêmes `(bloc, rect)` à
+/// chaque frame ; projeter/trier les faces et résoudre les UV à chaque appel
+/// était un coût CPU évitable. `rect` fait partie de la clé (la géométrie est
+/// projetée en pixels GUI). Les résultats vides ne sont pas mémorisés tant que
+/// l'atlas de textures n'est pas installé.
+const ICON_QUADS_TLS_SLOTS: usize = 128;
+
+struct IconQuadsCacheEntry {
+    block_id: u16,
+    rect: [u32; 4],
+    quads: Vec<BlockIconQuad>,
+}
+
+thread_local! {
+    static ICON_QUADS_TLS: RefCell<Vec<Option<IconQuadsCacheEntry>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn icon_quads_cache_index(block_id: u16, rect: [f32; 4]) -> usize {
+    let mut h = (block_id as usize).wrapping_mul(0x9E37_79B9);
+    for v in rect {
+        h ^= v.to_bits() as usize;
+        h = h.rotate_left(7).wrapping_mul(0x85EB_CA6B);
+    }
+    (h ^ (h >> 16)) & (ICON_QUADS_TLS_SLOTS - 1)
+}
+
+/// Calcul direct (sans cache) des quads écran d'un modèle d'item de bloc.
+fn block_model_icon_quads_uncached(block_id: u16, rect: [f32; 4]) -> Vec<BlockIconQuad> {
     let Some(model) = icon_model(block_id) else {
         return Vec::new();
     };
@@ -868,6 +896,49 @@ pub fn block_model_icon_quads(block_id: u16, rect: [f32; 4]) -> Vec<BlockIconQua
     // Caméra GUI à +Z : les faces lointaines (z petit) d'abord.
     quads.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     quads.into_iter().map(|(_, quad)| quad).collect()
+}
+
+/// Quads écran du modèle d'item d'un bloc, triés de l'arrière vers l'avant
+/// (peintre). Vide si le modèle est plat, absent, ou si l'atlas n'est pas prêt.
+///
+/// Mémoïsé par `(block_id, rect)` dans un cache thread-local direct-mapped :
+/// les appels répétés d'une frame à l'autre (HUD, inventaire) ne recalculent
+/// plus projections, UV et tri. La valeur retournée reste un `Vec` possédé
+/// (copie des quelques quads en cache).
+pub fn block_model_icon_quads(block_id: u16, rect: [f32; 4]) -> Vec<BlockIconQuad> {
+    let key_rect = [
+        rect[0].to_bits(),
+        rect[1].to_bits(),
+        rect[2].to_bits(),
+        rect[3].to_bits(),
+    ];
+    let hit = ICON_QUADS_TLS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.len() != ICON_QUADS_TLS_SLOTS {
+            slots.resize_with(ICON_QUADS_TLS_SLOTS, || None);
+        }
+        let index = icon_quads_cache_index(block_id, rect);
+        slots[index]
+            .as_ref()
+            .filter(|entry| entry.block_id == block_id && entry.rect == key_rect)
+            .map(|entry| entry.quads.clone())
+    });
+    if let Some(quads) = hit {
+        return quads;
+    }
+    let out = block_model_icon_quads_uncached(block_id, rect);
+    if !out.is_empty() && crate::world::mesher::atlas::texture_atlas_ready() {
+        ICON_QUADS_TLS.with(|cell| {
+            let mut slots = cell.borrow_mut();
+            let index = icon_quads_cache_index(block_id, rect);
+            slots[index] = Some(IconQuadsCacheEntry {
+                block_id,
+                rect: key_rect,
+                quads: out.clone(),
+            });
+        });
+    }
+    out
 }
 
 /// UV d'atlas + coordonnées locales `0..1` d'une face, avec `BlockFaceUV`
@@ -2558,4 +2629,101 @@ mod tests {
         let chest = crate::minecraft_data::id_by_name("chest").unwrap();
         assert!(block_item_faces(chest).is_none(), "coffre : builtin/entity");
     }
+    /// Le cache des quads d'icônes de blocs renvoie exactement le calcul direct
+    /// pour plusieurs blocs et rectangles, et se renouvelle quand le rectangle
+    /// change (mise à l'échelle GUI / redimensionnement).
+    #[test]
+    fn block_model_icon_quads_cache_equivaut_au_calcul_direct() {
+        data();
+        // Atteint y compris sans atlas installé (les deux chemins sont vides) :
+        // aucun résultat vide ne doit empoisonner le cache.
+        for id in [
+            crate::minecraft_data::id_by_name("stone").unwrap_or(u16::MAX),
+            u16::MAX,
+        ] {
+            for rect in [[0.0, 0.0, 16.0, 16.0], [10.0, 4.0, 32.0, 32.0]] {
+                let cached = block_model_icon_quads(id, rect);
+                let direct = block_model_icon_quads_uncached(id, rect);
+                assert_eq!(cached, direct, "id {id} rect {rect:?}");
+                let again = block_model_icon_quads(id, rect);
+                assert_eq!(again, direct);
+            }
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 54 icônes d'inventaire sur
+    /// 30 frames — recalcul direct contre cache thread-local. Installe un
+    /// atlas synthétique si nécessaire (processus du bench uniquement).
+    #[test]
+    #[ignore]
+    fn bench_block_model_icon_quads_cache() {
+        data();
+        let ids: Vec<u16> = [
+            "stone",
+            "dirt",
+            "grass_block",
+            "cobblestone",
+            "oak_planks",
+            "oak_log",
+            "sand",
+            "gravel",
+            "glass",
+            "bricks",
+        ]
+        .iter()
+        .filter_map(|n| crate::minecraft_data::id_by_name(n))
+        .collect();
+        assert!(!ids.is_empty());
+        if !crate::world::mesher::atlas::texture_atlas_ready() {
+            let mut map = crate::render::atlas_dynamic::UvMap::default();
+            for &id in &ids {
+                if let Some(model) = icon_model(id) {
+                    for face in &model.faces {
+                        map.entry(face.texture.clone())
+                            .or_insert(crate::render::atlas_dynamic::UvRect {
+                                u_min: 0.0,
+                                v_min: 0.0,
+                                u_max: 1.0 / 16.0,
+                                v_max: 1.0 / 16.0,
+                            });
+                    }
+                }
+            }
+            crate::world::mesher::set_texture_atlas(map);
+        }
+        let rects: Vec<[f32; 4]> = (0..54)
+            .map(|i| {
+                let x = (i % 9) as f32 * 18.0 + 4.0;
+                let y = (i / 9) as f32 * 18.0 + 4.0;
+                [x, y, 16.0, 16.0]
+            })
+            .collect();
+        let frames = 30usize;
+        let mut best_direct = f64::MAX;
+        let mut best_cached = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for _ in 0..frames {
+                for (slot, rect) in rects.iter().enumerate() {
+                    let q = block_model_icon_quads_uncached(ids[slot % ids.len()], *rect);
+                    std::hint::black_box(&q);
+                }
+            }
+            best_direct = best_direct.min(t.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+            let t = std::time::Instant::now();
+            for _ in 0..frames {
+                for (slot, rect) in rects.iter().enumerate() {
+                    let q = block_model_icon_quads(ids[slot % ids.len()], *rect);
+                    std::hint::black_box(&q);
+                }
+            }
+            best_cached = best_cached.min(t.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+        }
+        println!(
+            "[ICONES] 54 icônes/frame : direct {best_direct:.3} ms → cache {best_cached:.3} ms (×{:.2})",
+            best_direct / best_cached.max(1e-9)
+        );
+        assert!(best_cached < best_direct);
+    }
+
 }

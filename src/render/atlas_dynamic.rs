@@ -123,47 +123,135 @@ pub fn pad_sprite(
     out
 }
 
-/// Réduit une image RGBA de moitié (filtre boîte 2×2). La couleur est moyennée
-/// **pondérée par l'alpha** (pré-multipliée) pour éviter les halos noirs autour
-/// des cutouts (feuilles, plantes) ; l'alpha est moyenné simplement.
-pub fn downsample_mip(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+/// Seuil de coupure d'alpha de `MipmapGenerator.ALPHA_CUTOUT_CUTOFF` (1.20.1).
+const ALPHA_CUTOUT_CUTOFF: u8 = 96;
+
+/// Table `MipmapGenerator.POW22[i] = ((float)i / 255.0F)^2.2` (espace gamma).
+fn pow22_table() -> &'static [f32; 256] {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0.0f32; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let base = (i as f32 / 255.0f32) as f64;
+            *slot = base.powf(2.2) as f32;
+        }
+        table
+    })
+}
+
+/// `MipmapGenerator.hasTransparentPixel` : un pixel d'alpha 0 existe-t-il ?
+fn has_transparent_pixel(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).any(|p| p[3] == 0)
+}
+
+/// `MipmapGenerator.alphaBlend(..., true)` (sprite avec pixels transparents).
+///
+/// Reproduit fidèlement Vanilla 1.20.1 : seuls les pixels d'alpha non nul
+/// contribuent, la moyenne (divisée par 4, pas par le nombre de pixels
+/// opaques) est faite en espace gamma (`pow22`), puis reconvertie en sRGB ;
+/// l'alpha résultant est ramené à 0 sous 96 (`ALPHA_CUTOUT_CUTOFF`). Le
+/// résultat assombrit naturellement les bords des cutouts (feuilles/plantes)
+/// aux mips, au lieu du halo clair d'une moyenne pondérée par l'alpha.
+fn alpha_blend_cutout(p: [[u8; 4]; 4]) -> [u8; 4] {
+    let pow = pow22_table();
+    let mut f = 0.0f32;
+    let mut c = [0.0f32; 3];
+    for px in p {
+        if px[3] != 0 {
+            f += pow[px[3] as usize];
+            c[0] += pow[px[0] as usize];
+            c[1] += pow[px[1] as usize];
+            c[2] += pow[px[2] as usize];
+        }
+    }
+    f /= 4.0;
+    for v in &mut c {
+        *v /= 4.0;
+    }
+    let to_srgb = |v: f32| -> u8 {
+        ((v as f64).powf(0.45454545454545453) * 255.0)
+            .clamp(0.0, 255.0) as u8
+    };
+    let mut a = to_srgb(f);
+    if a < ALPHA_CUTOUT_CUTOFF {
+        a = 0;
+    }
+    [to_srgb(c[0]), to_srgb(c[1]), to_srgb(c[2]), a]
+}
+
+/// `MipmapGenerator.gammaBlend` par canal : moyenne gamma des 4 valeurs
+/// (`hasTransparentPixel == false`, texture opaque).
+fn gamma_blend_channel(v: [u8; 4]) -> u8 {
+    let pow = pow22_table();
+    let sum = pow[v[0] as usize] + pow[v[1] as usize] + pow[v[2] as usize] + pow[v[3] as usize];
+    // Java : `(double)(sum) * 0.25D` puis `Math.pow(..., 0.4545D)` en double,
+    // résultat casté en float avant `* 255.0D`.
+    let f4 = ((sum as f64) * 0.25).powf(0.45454545454545453) as f32;
+    ((f4 as f64) * 255.0).clamp(0.0, 255.0) as u8
+}
+
+fn blend_pixel(p: [[u8; 4]; 4], has_transparent: bool) -> [u8; 4] {
+    if has_transparent {
+        alpha_blend_cutout(p)
+    } else {
+        [
+            gamma_blend_channel([p[0][0], p[1][0], p[2][0], p[3][0]]),
+            gamma_blend_channel([p[0][1], p[1][1], p[2][1], p[3][1]]),
+            gamma_blend_channel([p[0][2], p[1][2], p[2][2], p[3][2]]),
+            gamma_blend_channel([p[0][3], p[1][3], p[2][3], p[3][3]]),
+        ]
+    }
+}
+
+/// Réduit une image RGBA de moitié (filtre boîte 2×2) avec l'algorithme de
+/// `MipmapGenerator` 1.20.1 ; `has_transparent` est déterminé sur l'image
+/// fournie (les niveaux suivants d'une même chaîne doivent conserver le
+/// drapeau calculé au niveau 0, cf. [`sprite_mip_chain`]).
+pub fn downsample_mip_with_transparent(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    has_transparent: bool,
+) -> Vec<u8> {
     debug_assert!(width >= 2 && height >= 2);
     let out_w = width / 2;
     let out_h = height / 2;
     let mut out = vec![0u8; (out_w * out_h * 4) as usize];
     for oy in 0..out_h {
         for ox in 0..out_w {
-            let mut sum_a = 0u32;
-            let mut sum_r = 0u32;
-            let mut sum_g = 0u32;
-            let mut sum_b = 0u32;
+            let mut p = [[0u8; 4]; 4];
             for dy in 0..2 {
                 for dx in 0..2 {
                     let src = (((oy * 2 + dy) * width + (ox * 2 + dx)) * 4) as usize;
-                    let a = rgba[src + 3] as u32;
-                    sum_a += a;
-                    sum_r += rgba[src] as u32 * a;
-                    sum_g += rgba[src + 1] as u32 * a;
-                    sum_b += rgba[src + 2] as u32 * a;
+                    p[(dy * 2 + dx) as usize] = [
+                        rgba[src],
+                        rgba[src + 1],
+                        rgba[src + 2],
+                        rgba[src + 3],
+                    ];
                 }
             }
+            let px = blend_pixel(p, has_transparent);
             let dst = ((oy * out_w + ox) * 4) as usize;
-            let alpha = (sum_a + 2) / 4;
-            if sum_a > 0 {
-                out[dst] = ((sum_r + sum_a / 2) / sum_a) as u8;
-                out[dst + 1] = ((sum_g + sum_a / 2) / sum_a) as u8;
-                out[dst + 2] = ((sum_b + sum_a / 2) / sum_a) as u8;
-            }
-            out[dst + 3] = alpha as u8;
+            out[dst..dst + 4].copy_from_slice(&px);
         }
     }
     out
 }
 
+/// Réduit une image RGBA de moitié (filtre boîte 2×2, équivalent Vanilla
+/// [`downsample_mip_with_transparent`] avec détection du drapeau transparent).
+pub fn downsample_mip(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let has_transparent = has_transparent_pixel(rgba);
+    downsample_mip_with_transparent(rgba, width, height, has_transparent)
+}
+
 /// Chaîne de mip d'un sprite *padded* : `levels` images `(largeur, hauteur,
 /// RGBA)`. Le niveau 0 est l'image padded telle quelle (avec gouttières), les
-/// suivants sont réduits par [`downsample_mip`] — donc la gouttière reste une
-/// copie du bord du sprite à chaque niveau.
+/// suivants sont réduits par [`downsample_mip_with_transparent`] avec le
+/// drapeau `hasTransparentPixel` figé d'après le niveau 0 (comme Java
+/// `MipmapGenerator.generateMipLevels`) — donc la gouttière reste une copie du
+/// bord du sprite à chaque niveau.
 pub fn sprite_mip_chain(
     padded: &[u8],
     width: u32,
@@ -175,12 +263,13 @@ pub fn sprite_mip_chain(
     let mut w = width;
     let mut h = height;
     let mut data = padded.to_vec();
+    let has_transparent = has_transparent_pixel(&data);
     chain.push((w, h, data.clone()));
     for _ in 1..levels {
         if w < 2 || h < 2 {
             break;
         }
-        data = downsample_mip(&data, w, h);
+        data = downsample_mip_with_transparent(&data, w, h, has_transparent);
         w /= 2;
         h /= 2;
         chain.push((w, h, data.clone()));
@@ -1519,6 +1608,53 @@ mod tests {
         for y in 0..ph {
             let sy = (y as i64 - MIP_GUTTER as i64).clamp(0, h as i64 - 1) as u32;
             assert_eq!(px(pw - 1, y), [(w - 1) as u8, sy as u8, 7, 255]);
+        }
+    }
+
+    /// **Mips Vanilla (`MipmapGenerator` 1.20.1)** : un sprite avec pixel
+    /// transparent utilise `alphaBlend` (moyenne gamma divisée par 4, seuil
+    /// alpha 96, canaux assombris près des cutouts) ; un sprite opaque utilise
+    /// `gammaBlend`. Valeurs de référence calculées depuis la formule Java.
+    #[test]
+    fn mips_vanilla_alpha_blend_et_gamma_blend() {
+        // 2×2 avec deux pixels opaques (rouge, bleu) et deux transparents.
+        let transparent = [
+            255, 0, 0, 255, // (0,0)
+            0, 0, 255, 255, // (1,0)
+            0, 0, 0, 0, // (0,1)
+            0, 0, 0, 0, // (1,1)
+        ];
+        assert_eq!(
+            downsample_mip(&transparent, 2, 2),
+            vec![135, 0, 135, 186],
+            "alphaBlend : canaux gamma /4 et alpha 186"
+        );
+        // Un seul pixel opaque : les canaux restent atténués (÷4 avant gamma),
+        // l'alpha reste > 0 (135 > seuil 96).
+        let one = [
+            255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(downsample_mip(&one, 2, 2), vec![135, 0, 0, 135]);
+        // Alpha résultant < 96 → ramené à 0 (ALPHA_CUTOUT_CUTOFF).
+        let cutoff = [
+            255, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            downsample_mip(&cutoff, 2, 2)[3],
+            0,
+            "alpha sous 96 coupé à 0"
+        );
+        // Sprite entièrement opaque : gammaBlend, alpha 255 conservé.
+        let opaque = [
+            255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+        ];
+        assert_eq!(downsample_mip(&opaque, 2, 2), vec![186, 135, 186, 255]);
+        // Le drapeau transparent est figé au niveau 0 pour toute la chaîne.
+        let (pw, ph) = padded_dimensions(2, 2);
+        let padded = pad_sprite(&one, 2, 2, pw, ph);
+        let chain = sprite_mip_chain(&padded, pw, ph, MAX_MIP_LEVELS);
+        for (_, _, data) in chain.iter().skip(1) {
+            assert!(data.chunks_exact(4).any(|p| p[3] == 0));
         }
     }
 

@@ -15,7 +15,9 @@
 // `ChickenModel.setupAnim` : tête (tangage + lacet, lacet direct par
 // convention du registre), bec et crête copiés sur la tête, pattes opposées
 // (`cos(limbSwing * 0.6662F) * 1.4F * limbSwingAmount`), ailes
-// `zRot = ±ageInTicks` (l'âge est porté par `EntityAnimationState`).
+// `zRot = ±pAgeInTicks`. Pour un poulet, `LivingEntityRenderer.render` passe
+// `ChickenRenderer.getBob` comme `pAgeInTicks` (`(sin(flap) + 1) * flapSpeed`,
+// borné à [0, 2] et nul au sol), porté par `state.chicken_bob`.
 use super::{apply_pose, clamp_head_yaw, swing, AnimParams, LEG_SWING};
 use crate::render::entity::animation::EntityAnimationState;
 use crate::render::entity::model::{ModelPart, PartPose};
@@ -70,8 +72,9 @@ pub fn tex_size() -> [u32; 2] {
 /// - `head` : `xRot = headPitch`, `yRot = netHeadYaw` (lacet direct) ;
 /// - `beak`/`red_thing` : copies de la tête (mêmes pivots) ;
 /// - `right_leg`/`left_leg` : `cos(phase) * 1.4 * amount` opposées ;
-/// - `right_wing`/`left_wing` : `zRot = ±ageInTicks` (état, cf.
-///   [`part_pose_ext`]) ; sans état elles gardent leur rotation de base.
+/// - `right_wing`/`left_wing` : rotation de base ici ; l'angle
+///   `zRot = ±chicken_bob` (dérivé de `ChickenRenderer.getBob`) est appliqué
+///   par [`part_pose_ext`].
 pub fn part_rotation(name: &str, base: [f32; 3], p: &AnimParams) -> [f32; 3] {
     let phase = p.limb_swing * TAU;
     let amount = p.limb_swing_amount;
@@ -94,11 +97,15 @@ pub fn animate(model: &mut ModelPart, p: &AnimParams) {
     apply_pose(model, &|name, base| part_rotation(name, base, p));
 }
 
-/// `ChickenModel.setupAnim` avec l'âge de l'entité :
-/// `rightWing.zRot = ageInTicks`, `leftWing.zRot = -ageInTicks` (radians).
+/// `ChickenModel.setupAnim` pour un poulet : `ChickenRenderer.getBob(entity,
+/// partialTick)` est passé comme `pAgeInTicks` par `LivingEntityRenderer.render` :
+/// `rightWing.zRot = bob`, `leftWing.zRot = -bob` (radians).
 ///
-/// MCP: `ChickenModel.setupAnim` (`this.rightWing.zRot = p_102395_`,
-/// `this.leftWing.zRot = -p_102395_`).
+/// MCP: `ChickenRenderer.getBob` (`(Mth.sin(lerp(oFlap, flap)) + 1) *
+/// lerp(oFlapSpeed, flapSpeed)`), `ChickenModel.setupAnim`
+/// (`this.rightWing.zRot = p_102395_`, `this.leftWing.zRot = -p_102395_`).
+/// L'angle reste borné à [0, 2] rad et vaut 0 au repos au sol (pas de rotation
+/// continue avec `tickCount`).
 pub fn part_pose_ext(
     name: &str,
     base: [f32; 3],
@@ -107,8 +114,8 @@ pub fn part_pose_ext(
 ) -> PartPose {
     let mut pose = PartPose::rotation_only(part_rotation(name, base, p));
     match name {
-        "right_wing" => pose.rotation[2] = state.age_in_ticks,
-        "left_wing" => pose.rotation[2] = -state.age_in_ticks,
+        "right_wing" => pose.rotation[2] = state.chicken_bob,
+        "left_wing" => pose.rotation[2] = -state.chicken_bob,
         _ => {}
     }
     pose
@@ -127,22 +134,43 @@ mod tests {
         }
     }
 
-    /// `ChickenModel.setupAnim` : `rightWing.zRot = ageInTicks`,
-    /// `leftWing.zRot = −ageInTicks` (radians, l'âge est brut).
+    /// `ChickenModel.setupAnim` : `rightWing.zRot = bob`,
+    /// `leftWing.zRot = −bob`, où `bob = ChickenRenderer.getBob` (0..2) ;
+    /// l'âge (`tickCount`) ne fait pas tourner les ailes.
     #[test]
-    fn ailes_animees_par_age() {
+    fn ailes_portees_par_le_bob_borne_et_repos() {
         let p = params();
         let state = EntityAnimationState {
-            age_in_ticks: 0.7,
+            age_in_ticks: 10_000.0,
+            chicken_bob: 0.7,
             ..EntityAnimationState::default()
         };
         let right = part_pose_ext("right_wing", [0.0; 3], &p, &state);
         let left = part_pose_ext("left_wing", [0.0; 3], &p, &state);
         assert!((right.rotation[2] - 0.7).abs() < 1e-6);
         assert!((left.rotation[2] + 0.7).abs() < 1e-6);
-        // Sans âge, les ailes restent au repos.
-        let idle = part_pose_ext("right_wing", [0.0; 3], &p, &EntityAnimationState::default());
+        // Au repos (getBob = 0, même avec un âge énorme) : ailes à 0.
+        let idle = part_pose_ext(
+            "right_wing",
+            [0.0; 3],
+            &p,
+            &EntityAnimationState {
+                age_in_ticks: 100_000.0,
+                ..EntityAnimationState::default()
+            },
+        );
         assert_eq!(idle.rotation[2], 0.0);
+        // Bob maximal getBob = (sin(flap) + 1) * flapSpeed ≤ 2 rad.
+        let max = part_pose_ext(
+            "left_wing",
+            [0.0; 3],
+            &p,
+            &EntityAnimationState {
+                chicken_bob: 2.0,
+                ..EntityAnimationState::default()
+            },
+        );
+        assert_eq!(max.rotation[2], -2.0);
     }
 
     /// 8 boîtes, une par partie, aux `texOffs`/pivots de `createBodyLayer`.

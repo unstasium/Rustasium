@@ -1,5 +1,41 @@
 ## [Unreleased]
 
+### Correctifs rendu/végétation/spawn/perf/menu titre (2e série de retours en jeu)
+- **Herbes/plantes** : suppression des faces arrière dupliquées des croix (les
+  modèles Vanilla ont déjà leurs deux faces ; `RenderType.cutout` avec
+  backface culling) ; rotation d'élément `rescale` fidèle à `FaceBakery`
+  (axes perpendiculaires seulement, facteurs 22,5°/45°) → plus de quads
+  coplanaires z-fight ni de croix à 1,414 bloc ; mipmaps réécrits selon
+  `MipmapGenerator` (POW22, alphaBlend/gammaBlend, cutoff 96).
+- **Feuillages** : faces entre blocs de feuilles rendues
+  (`same_block_skips_rendering` : seuls verre/glace/slime/miel/poudreuse/
+  racines/fluides se masquent, comme `skipRendering` Vanilla).
+- **Bords de lac** : `canSurvive` complété (`lily_pad` sur eau/glace,
+  `dead_bush`, champignons, `seagrass`/`kelp` sur sol stable, `spore_blossom`/
+  `hanging_roots` sous plafond, `moss_carpet` sur bloc plein) → plus de
+  nénuphars/champignons/buissons flottants.
+- **Surpopulation de mobs** : `self.mobs.clear()` au chargement, marqueur
+  `initial_spawn_chunk`, dédoublonnage des spawns initiaux et file vidée pour
+  un monde déjà sauvegardé (le `ChunkStatus.SPAWN` était rejoué à chaque
+  rechargement/régénération + mobs de l'ancienne session conservés).
+- **Poulets** : ailes pilotées par `ChickenRenderer.getBob`
+  (`(sin(lerp(oFlap, flap))+1)×lerp(oFlapSpeed, flapSpeed)`) et
+  `Chicken.aiStep` (flap/flapSpeed/chute) au lieu de `ageInTicks` → repos au
+  sol, battement en chute.
+- **Menu titre** : `unload_world_for_title()`/`leave_world_to_title()` (monde,
+  mobs, items, joueur, renderer vidés) sur les sorties vers le titre ; passes
+  monde gardées par `!panorama_visible`, buffers entités vidés au panorama,
+  plus de couches monde soumises en MainMenu.
+- **Perf/FPS** : fusion des 16 passes monde en 1 (19 → 4 passes/frame),
+  culling frustum/brouillard AVANT préparation des entités, tampons TLS
+  réutilisés, cache d'icônes de blocs, glint/équipement sautés si vide ;
+  mesures headless (entités ×1,23, icônes ×2,26).
+- **Chargement des chunks** : `preload_margin` ≥ 2/3 (au lieu de 0 pour
+  `rd < 16`, qui empêchait la décoration/maillage de toute la bordure
+  visible), tri `take_decorate_ready` par distance au joueur, budgets
+  d'insertion/maillage/upload relevés (4/frame, 24 req/frame,
+  24 sections/4 Mio/2 ms, 48 en vol).
+
 ### Correctifs de rendu et gameplay (retours de test en jeu)
 - **Plantes/lichens invisibles** : `cutout_bind_group` lié au bon buffer
   d'origines de sections (`section_origins`) — les quads cutout (herbes,

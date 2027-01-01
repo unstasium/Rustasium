@@ -18,6 +18,47 @@ fn env_stats() -> bool {
     *V.get_or_init(|| std::env::var("MC_STATS").is_ok())
 }
 
+thread_local! {
+    /// Tampons d'ombres portées réutilisés d'une frame à l'autre (évite les
+    /// allocations de requêtes/positions/quads à chaque frame).
+    static FRAME_SHADOW_SCRATCH: std::cell::RefCell<
+        crate::render::shadows::ShadowScratch,
+    > = std::cell::RefCell::new(crate::render::shadows::ShadowScratch::default());
+}
+
+/// Tampons de la préparation de rendu des entités réutilisés d'une frame à
+/// l'autre (capacités conservées : plus d'allocation de gros `Vec` par frame).
+#[derive(Default)]
+struct FrameRenderScratch {
+    shadow_casters: Vec<crate::render::shadows::ShadowCaster>,
+    visible_mobs: Vec<usize>,
+    render_instances: Vec<(usize, Option<[f32; 3]>)>,
+    entity_data: Vec<crate::render::entity::EntityRenderData>,
+    entity_visuals: Vec<crate::render::entity::EntityVisualData>,
+    carried_blocks: Vec<crate::render::entity::projectile::CarriedBlockRenderData>,
+    mooshrooms: Vec<crate::render::entity::projectile::MooshroomMushroomRenderData>,
+}
+
+thread_local! {
+    static FRAME_RENDER_SCRATCH: std::cell::RefCell<FrameRenderScratch> =
+        std::cell::RefCell::new(FrameRenderScratch::default());
+}
+
+fn take_frame_render_scratch() -> FrameRenderScratch {
+    FRAME_RENDER_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+fn restore_frame_render_scratch(scratch: FrameRenderScratch) {
+    FRAME_RENDER_SCRATCH.with(|cell| *cell.borrow_mut() = scratch);
+}
+
+/// Vrai si l'état de jeu affiche les entités/objets du monde (le menu
+/// d'accueil et l'onboarding n'affichent que le panorama : les entités du
+/// monde précédent ne doivent jamais y être soumises au rendu).
+fn game_shows_world_layers(game_state: GameState) -> bool {
+    !matches!(game_state, GameState::MainMenu | GameState::Onboarding)
+}
+
 /// Essence d'un panneau depuis le nom de bloc (`oak_sign`, `oak_wall_sign`,
 /// `oak_hanging_sign`, `oak_wall_hanging_sign`…).
 /// Inconnue → `Oak` (repli documenté, jamais de panic).
@@ -3042,11 +3083,12 @@ impl App {
                         .as_ref()
                         .map(|r| r.pending_uploads())
                         .unwrap_or(0);
-                    // Backpressure serrée (cible 144 Hz) : 32 sections en vol et
-                    // 32 en attente d'upload suffisent. À 512/256, un
+                    // Backpressure serrée (cible 144 Hz) : 48 sections en vol et
+                    // 48 en attente d'upload suffisent (aligné sur le budget
+                    // d'upload de 24 sections/frame). À 512/256, un
                     // téléport/déplacement rapide empilait des milliers de
                     // sections et faisait tomber le jeu à 10–30 FPS.
-                    if mesher.in_flight() < 32 && upload_backlog < 32 {
+                    if mesher.in_flight() < 48 && upload_backlog < 48 {
                         let center = world.streaming_center().unwrap_or((0, 0));
                         let mut budget = crate::world::streaming::MESH_REQUESTS_PER_FRAME;
                         for section in world.take_dirty_sections_prioritized(center, budget) {
@@ -3367,7 +3409,23 @@ impl App {
         };
         // Ombres portées des entités de la frame (`EntityRenderDispatcher`
         // `renderShadow`) : casters collectés puis résolus dans le monde.
-        let mut shadow_casters: Vec<crate::render::shadows::ShadowCaster> = Vec::new();
+        // Tous les gros tampons de préparation sont pris au scratch TLS et
+        // restitués en fin de frame (aucune allocation récurrente).
+        let mut frame_render_scratch = take_frame_render_scratch();
+        let mut shadow_casters = std::mem::take(&mut frame_render_scratch.shadow_casters);
+        let mut visible_mobs = std::mem::take(&mut frame_render_scratch.visible_mobs);
+        let mut render_instances = std::mem::take(&mut frame_render_scratch.render_instances);
+        let mut entity_data = std::mem::take(&mut frame_render_scratch.entity_data);
+        let mut entity_visuals = std::mem::take(&mut frame_render_scratch.entity_visuals);
+        let mut carried_blocks = std::mem::take(&mut frame_render_scratch.carried_blocks);
+        let mut mooshrooms = std::mem::take(&mut frame_render_scratch.mooshrooms);
+        shadow_casters.clear();
+        visible_mobs.clear();
+        render_instances.clear();
+        entity_data.clear();
+        entity_visuals.clear();
+        carried_blocks.clear();
+        mooshrooms.clear();
         // L'état du conteneur ouvert vit dans la fenêtre, pas dans le
         // registre : le replier avant le snapshot, sinon le bloc disparaît
         // dès l'ouverture (coffre, fourneau, tonneau, hopper, panneau).
@@ -3384,6 +3442,7 @@ impl App {
         // (`EntityRenderDispatcher.render` / `DebugRenderer.render`), les
         // bascules F3+B / F3+G restant mémorisées indépendamment.
         let reduced_info = self.show_only_reduced_info();
+        let show_world_layers = game_shows_world_layers(self.game_state);
         if let Some(renderer) = &mut self.renderer {
             renderer.set_partial_tick(partial);
             renderer.update_uniforms(&self.mvp_matrix, [camera_pos.x, camera_pos.y, camera_pos.z]);
@@ -3676,273 +3735,303 @@ impl App {
             // Entités d'items au sol (drops) — même fraction de tick que le joueur.
             // Lightmap : lumière du bloc à la position de chaque pile, lue par
             // lots (un verrou par chunk touché).
-            if let Ok(world) = self.world.lock() {
-                frame_positions.clear();
-                frame_positions.extend(self.items.iter().map(|it| {
-                    (
-                        it.position.x.floor() as i32,
-                        (it.position.y + 0.25).floor() as i32,
-                        it.position.z.floor() as i32,
-                    )
-                }));
-                world.get_light_world_batch_into(&frame_positions, &mut frame_lights);
-            } else {
-                frame_lights.clear();
-            }
-            renderer.set_items_lit(&self.items, partial, &frame_lights);
-            // `ItemEntityRenderer` : rayon 0.15, force 0.75.
-            for it in &self.items {
-                let p = crate::render::models::lerp_render_position(
-                    [it.prev_position.x, it.prev_position.y, it.prev_position.z],
-                    [it.position.x, it.position.y, it.position.z],
-                    partial,
-                );
-                shadow_casters.push(crate::render::shadows::ShadowCaster {
-                    position: p,
-                    radius: 0.15,
-                    baby: false,
-                    strength: 0.75,
-                });
-            }
-
-            // Mobs vivants (P5a) : pose du tick interpolée
-            // (`Entity.getPosition(partialTick)` + `Mth.rotLerp` de
-            // `LivingEntityRenderer`) → modèles (`render::entity`).
-            // `LivingEntityRenderer.isBodyVisible` : une entité invisible
-            // (`Entity.isInvisibleTo(joueur)`) est retirée de la passe modèles
-            // sauf si l'équipe du spectateur voit ses invisibles alliés
-            // (`Team.seeFriendlyInvisibles`, cf. `Scoreboard::entity_visible_to`).
-            // `IllusionerRenderer.isBodyVisible` renvoie toujours `true` : un
-            // Illusioner invisible est rendu en **quatre copies** aux offsets
-            // de `Illusioner.getIllusionOffsets(partialTick)` (son sort miroir).
-            let visible_mobs: Vec<usize> = {
-                let world = self.world.lock().ok();
-                self.mobs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, mob)| {
-                        let invisible =
-                            crate::entity::effect::is_invisible(&mob.effects);
-                        if !invisible {
-                            return true;
-                        }
-                        if mob.kind == crate::entity::registry::MobKind::Illusioner {
-                            return true;
-                        }
-                        match (world.as_deref(), mob.java_uuid) {
-                            (Some(world), Some(uuid)) => {
-                                let name =
-                                    crate::world::java_stats::java_uuid_string(uuid);
-                                world.scoreboard.entity_visible_to(
-                                    &name,
-                                    &self.player_name,
-                                    true,
-                                )
-                            }
-                            // Entité sans UUID/équipe : `isInvisibleTo` vrai.
-                            _ => false,
-                        }
-                    })
-                    .map(|(index, _)| index)
-                    .collect()
-            };
-            // Instances de rendu : `(index du mob, offset monde éventuel)`.
-            // Un Illusioner invisible produit 4 copies (offsets nulls avant le
-            // premier déplacement, comme Vanilla) ; tout autre mob une seule.
-            let mut render_instances: Vec<(usize, Option<[f32; 3]>)> =
-                Vec::with_capacity(visible_mobs.len());
-            for &mob_index in &visible_mobs {
-                let mob = &self.mobs[mob_index];
-                if mob.kind == crate::entity::registry::MobKind::Illusioner
-                    && crate::entity::effect::is_invisible(&mob.effects)
-                {
-                    let offsets = mob
-                        .illusioner_illusion_offsets(partial)
-                        .unwrap_or([[0.0; 3]; 4]);
-                    for offset in offsets {
-                        render_instances.push((mob_index, Some(offset)));
-                    }
+            if show_world_layers {
+                if let Ok(world) = self.world.lock() {
+                    frame_positions.clear();
+                    frame_positions.extend(self.items.iter().map(|it| {
+                        (
+                            it.position.x.floor() as i32,
+                            (it.position.y + 0.25).floor() as i32,
+                            it.position.z.floor() as i32,
+                        )
+                    }));
+                    world.get_light_world_batch_into(&frame_positions, &mut frame_lights);
                 } else {
-                    render_instances.push((mob_index, None));
+                    frame_lights.clear();
                 }
-            }
-            let mut entity_data: Vec<crate::render::entity::EntityRenderData> =
-                render_instances
-                    .iter()
-                    .map(|&(mob_index, offset)| {
-                        let mut data = self.mobs[mob_index].render_data_at(partial);
-                        if let Some(off) = offset {
-                            for k in 0..3 {
-                                data.position[k] += off[k];
-                            }
-                        }
-                        data
-                    })
-                    .collect();
-            for (slot, &(mob_index, _)) in render_instances.iter().enumerate() {
-                let mob = &self.mobs[mob_index];
-                let radius = crate::render::shadows::mob_shadow_radius(mob);
-                if radius > 0.0 {
+                renderer.set_items_lit(&self.items, partial, &frame_lights);
+                // `ItemEntityRenderer` : rayon 0.15, force 0.75.
+                for it in &self.items {
+                    let p = crate::render::models::lerp_render_position(
+                        [it.prev_position.x, it.prev_position.y, it.prev_position.z],
+                        [it.position.x, it.position.y, it.position.z],
+                        partial,
+                    );
                     shadow_casters.push(crate::render::shadows::ShadowCaster {
-                        position: entity_data[slot].position,
-                        radius,
-                        baby: mob.baby,
-                        strength: crate::render::shadows::DEFAULT_SHADOW_STRENGTH,
+                        position: p,
+                        radius: 0.15,
+                        baby: false,
+                        strength: 0.75,
                     });
                 }
+            } else {
+                renderer.set_items_lit(&[], partial, &[]);
             }
-            // Variantes/animation étendues (villageois, creeper, nage, repas…)
-            // sans changer `EntityRenderData` : `EntityVisualData::default()`
-            // reproduit exactement l'ancienne géométrie pour les autres mobs.
-            let mut entity_visuals: Vec<crate::render::entity::EntityVisualData> =
-                render_instances
-                    .iter()
-                    .map(|&(index, _)| self.mobs[index].render_visuals_at(partial))
-                    .collect();
-            // `Entity.isVehicle()` pour le rendu : un mob monté par le joueur
-            // local (équidés/chameau/cochon/strider via `PlayerPhysics.riding`)
-            // ou portant un cavalier mob (`Ravager`/`ai.ravager_rider`) est un
-            // véhicule (rênes du chameau, `vehicle` des animations).
-            for (visual, &(mob_index, _)) in
-                entity_visuals.iter_mut().zip(render_instances.iter())
-            {
-                let mob = &self.mobs[mob_index];
-                let player_rides = self
-                    .player
-                    .as_ref()
-                    .and_then(|p| p.riding)
-                    == Some(crate::world::vehicle::VehicleRef::Horse(mob_index));
-                if player_rides || mob.ai.ravager_rider.is_some() {
-                    visual.animation.vehicle = true;
+
+            if show_world_layers {
+                // Mobs vivants (P5a) : pose du tick interpolée
+                // (`Entity.getPosition(partialTick)` + `Mth.rotLerp` de
+                // `LivingEntityRenderer`) → modèles (`render::entity`).
+                // `LivingEntityRenderer.isBodyVisible` : une entité invisible
+                // (`Entity.isInvisibleTo(joueur)`) est retirée de la passe modèles
+                // sauf si l'équipe du spectateur voit ses invisibles alliés
+                // (`Team.seeFriendlyInvisibles`, cf. `Scoreboard::entity_visible_to`).
+                // `IllusionerRenderer.isBodyVisible` renvoie toujours `true` : un
+                // Illusioner invisible est rendu en **quatre copies** aux offsets
+                // de `Illusioner.getIllusionOffsets(partialTick)` (son sort miroir).
+                visible_mobs.clear();
+                {
+                    let world = self.world.lock().ok();
+                    visible_mobs.extend(
+                        self.mobs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, mob)| {
+                                // Culling précoce identique à celui de
+                                // `set_entities_layers` (sphère frustum/brouillard) :
+                                // une entité hors champ n'a ni données de pose, ni
+                                // visuels, ni échantillonnage de lumière, ni ombre.
+                                let cull_pos = crate::render::models::lerp_render_position(
+                                    [
+                                        mob.prev_position.x,
+                                        mob.prev_position.y,
+                                        mob.prev_position.z,
+                                    ],
+                                    [mob.position.x, mob.position.y, mob.position.z],
+                                    partial,
+                                );
+                                if !renderer.sphere_visible(
+                                    cull_pos,
+                                    crate::render::draw::ENTITY_CULL_RADIUS,
+                                ) {
+                                    return false;
+                                }
+                                let invisible =
+                                    crate::entity::effect::is_invisible(&mob.effects);
+                                if !invisible {
+                                    return true;
+                                }
+                                if mob.kind == crate::entity::registry::MobKind::Illusioner {
+                                    return true;
+                                }
+                                match (world.as_deref(), mob.java_uuid) {
+                                    (Some(world), Some(uuid)) => {
+                                        let name =
+                                            crate::world::java_stats::java_uuid_string(uuid);
+                                        world.scoreboard.entity_visible_to(
+                                            &name,
+                                            &self.player_name,
+                                            true,
+                                        )
+                                    }
+                                    // Entité sans UUID/équipe : `isInvisibleTo` vrai.
+                                    _ => false,
+                                }
+                            })
+                            .map(|(index, _)| index),
+                    );
                 }
-            }
-            // Lightmap : un échantillon par mob visible (corps, pas les pieds),
-            // à la position interpolée (`getLightProbePosition(partialTick)`),
-            // lu par lots (un verrou par chunk touché).
-            if let Ok(world) = self.world.lock() {
-                frame_positions.clear();
-                frame_positions.extend(entity_data.iter().map(|data| {
-                    let p = data.position;
-                    (
-                        p[0].floor() as i32,
-                        (p[1] + 1.0).floor() as i32,
-                        p[2].floor() as i32,
-                    )
+                // Instances de rendu : `(index du mob, offset monde éventuel)`.
+                // Un Illusioner invisible produit 4 copies (offsets nulls avant le
+                // premier déplacement, comme Vanilla) ; tout autre mob une seule.
+                render_instances.clear();
+                render_instances.reserve(visible_mobs.len());
+                for &mob_index in &visible_mobs {
+                    let mob = &self.mobs[mob_index];
+                    if mob.kind == crate::entity::registry::MobKind::Illusioner
+                        && crate::entity::effect::is_invisible(&mob.effects)
+                    {
+                        let offsets = mob
+                            .illusioner_illusion_offsets(partial)
+                            .unwrap_or([[0.0; 3]; 4]);
+                        for offset in offsets {
+                            render_instances.push((mob_index, Some(offset)));
+                        }
+                    } else {
+                        render_instances.push((mob_index, None));
+                    }
+                }
+                entity_data.clear();
+                entity_data.extend(render_instances.iter().map(|&(mob_index, offset)| {
+                    let mut data = self.mobs[mob_index].render_data_at(partial);
+                    if let Some(off) = offset {
+                        for k in 0..3 {
+                            data.position[k] += off[k];
+                        }
+                    }
+                    data
                 }));
-                world.get_light_world_batch_into(&frame_positions, &mut frame_lights);
-                for (visual, light) in entity_visuals.iter_mut().zip(frame_lights.iter().copied()) {
-                    visual.light = Some(light);
+                for (slot, &(mob_index, _)) in render_instances.iter().enumerate() {
+                    let mob = &self.mobs[mob_index];
+                    let radius = crate::render::shadows::mob_shadow_radius(mob);
+                    if radius > 0.0 {
+                        shadow_casters.push(crate::render::shadows::ShadowCaster {
+                            position: entity_data[slot].position,
+                            radius,
+                            baby: mob.baby,
+                            strength: crate::render::shadows::DEFAULT_SHADOW_STRENGTH,
+                        });
+                    }
                 }
-                // `Entity.getTeamColor()` : couleur de l'équipe scoreboard du
-                // mob (`getScoreboardName()` = UUID Java ; un mob natif sans
-                // UUID n'appartient à aucune équipe, écart documenté), blanc
-                // `16777215` par défaut comme Vanilla.
+                // Variantes/animation étendues (villageois, creeper, nage, repas…)
+                // sans changer `EntityRenderData` : `EntityVisualData::default()`
+                // reproduit exactement l'ancienne géométrie pour les autres mobs.
+                entity_visuals.clear();
+                entity_visuals.extend(
+                    render_instances
+                        .iter()
+                        .map(|&(index, _)| self.mobs[index].render_visuals_at(partial)),
+                );
+                // `Entity.isVehicle()` pour le rendu : un mob monté par le joueur
+                // local (équidés/chameau/cochon/strider via `PlayerPhysics.riding`)
+                // ou portant un cavalier mob (`Ravager`/`ai.ravager_rider`) est un
+                // véhicule (rênes du chameau, `vehicle` des animations).
                 for (visual, &(mob_index, _)) in
                     entity_visuals.iter_mut().zip(render_instances.iter())
                 {
-                    if visual.glowing.is_some() {
-                        let color = self.mobs[mob_index]
-                            .java_uuid
-                            .map(crate::world::java_stats::java_uuid_string)
-                            .and_then(|name| {
-                                world
-                                    .scoreboard
-                                    .player_team(&name)
-                                    .map(|team| team.color.as_str())
-                            })
-                            .map(crate::world::scoreboard::team_color_rgb)
-                            .unwrap_or([1.0, 1.0, 1.0]);
-                        visual.glowing = Some(color);
+                    let mob = &self.mobs[mob_index];
+                    let player_rides = self
+                        .player
+                        .as_ref()
+                        .and_then(|p| p.riding)
+                        == Some(crate::world::vehicle::VehicleRef::Horse(mob_index));
+                    if player_rides || mob.ai.ravager_rider.is_some() {
+                        visual.animation.vehicle = true;
                     }
                 }
-            }
-            // `CarriedBlockLayer` : bloc porté au-dessus de la tête des
-            // Endermans visibles (position/lacet interpolés, lumière du corps).
-            let carried_blocks: Vec<
-                crate::render::entity::projectile::CarriedBlockRenderData,
-            > = render_instances
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, &(mob_index, _))| {
-                    let mob = &self.mobs[mob_index];
-                    if mob.kind != crate::entity::registry::MobKind::Enderman {
-                        return None;
+                // Lightmap : un échantillon par mob visible (corps, pas les pieds),
+                // à la position interpolée (`getLightProbePosition(partialTick)`),
+                // lu par lots (un verrou par chunk touché).
+                if let Ok(world) = self.world.lock() {
+                    frame_positions.clear();
+                    frame_positions.extend(entity_data.iter().map(|data| {
+                        let p = data.position;
+                        (
+                            p[0].floor() as i32,
+                            (p[1] + 1.0).floor() as i32,
+                            p[2].floor() as i32,
+                        )
+                    }));
+                    world.get_light_world_batch_into(&frame_positions, &mut frame_lights);
+                    for (visual, light) in entity_visuals.iter_mut().zip(frame_lights.iter().copied()) {
+                        visual.light = Some(light);
                     }
-                    let block_id = mob.carried_block()?;
-                    let rd = &entity_data[slot];
-                    Some(
-                        crate::render::entity::projectile::CarriedBlockRenderData {
-                            position: rd.position,
-                            yaw: rd.yaw,
-                            scale: rd.scale * rd.renderer_scale[0],
-                            block_id,
-                            light: entity_visuals[slot]
-                                .light
-                                .unwrap_or(crate::world::chunk::light::FULL_SKY),
-                        },
-                    )
-                })
-                .collect();
-            // `MushroomCowMushroomLayer` : champignons des vaches champignon
-            // adultes visibles (position/lacet/tête interpolés, lumière du
-            // corps), texte rouge ou brun selon la variante.
-            let mooshrooms: Vec<
-                crate::render::entity::projectile::MooshroomMushroomRenderData,
-            > = render_instances
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, &(mob_index, _))| {
-                    let mob = &self.mobs[mob_index];
-                    if mob.kind != crate::entity::registry::MobKind::Mooshroom || mob.baby {
-                        return None;
+                    // `Entity.getTeamColor()` : couleur de l'équipe scoreboard du
+                    // mob (`getScoreboardName()` = UUID Java ; un mob natif sans
+                    // UUID n'appartient à aucune équipe, écart documenté), blanc
+                    // `16777215` par défaut comme Vanilla.
+                    for (visual, &(mob_index, _)) in
+                        entity_visuals.iter_mut().zip(render_instances.iter())
+                    {
+                        if visual.glowing.is_some() {
+                            let color = self.mobs[mob_index]
+                                .java_uuid
+                                .map(crate::world::java_stats::java_uuid_string)
+                                .and_then(|name| {
+                                    world
+                                        .scoreboard
+                                        .player_team(&name)
+                                        .map(|team| team.color.as_str())
+                                })
+                                .map(crate::world::scoreboard::team_color_rgb)
+                                .unwrap_or([1.0, 1.0, 1.0]);
+                            visual.glowing = Some(color);
+                        }
                     }
-                    let rd = &entity_data[slot];
-                    Some(
-                        crate::render::entity::projectile::MooshroomMushroomRenderData {
-                            position: rd.position,
-                            yaw: rd.yaw,
-                            scale: rd.scale,
-                            renderer_scale: rd.renderer_scale,
-                            brown: mob.variants.mooshroom.unwrap_or_default()
-                                == crate::entity::mob::MooshroomVariant::Brown,
-                            head_yaw: crate::render::entity::models::clamp_head_yaw(
-                                rd.head_yaw,
-                            ),
-                            head_pitch: rd.head_pitch,
-                            light: entity_visuals[slot]
-                                .light
-                                .unwrap_or(crate::world::chunk::light::FULL_SKY),
-                        },
+                }
+                // `CarriedBlockLayer` : bloc porté au-dessus de la tête des
+                // Endermans visibles (position/lacet interpolés, lumière du corps).
+                carried_blocks.clear();
+                carried_blocks.extend(
+                    render_instances
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, &(mob_index, _))| {
+                            let mob = &self.mobs[mob_index];
+                            if mob.kind != crate::entity::registry::MobKind::Enderman {
+                                return None;
+                            }
+                            let block_id = mob.carried_block()?;
+                            let rd = &entity_data[slot];
+                            Some(
+                                crate::render::entity::projectile::CarriedBlockRenderData {
+                                    position: rd.position,
+                                    yaw: rd.yaw,
+                                    scale: rd.scale * rd.renderer_scale[0],
+                                    block_id,
+                                    light: entity_visuals[slot]
+                                        .light
+                                        .unwrap_or(crate::world::chunk::light::FULL_SKY),
+                                },
+                            )
+                        }),
+                );
+                // `MushroomCowMushroomLayer` : champignons des vaches champignon
+                // adultes visibles (position/lacet/tête interpolés, lumière du
+                // corps), texte rouge ou brun selon la variante.
+                mooshrooms.clear();
+                mooshrooms.extend(
+                    render_instances
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, &(mob_index, _))| {
+                            let mob = &self.mobs[mob_index];
+                            if mob.kind != crate::entity::registry::MobKind::Mooshroom || mob.baby {
+                                return None;
+                            }
+                            let rd = &entity_data[slot];
+                            Some(
+                                crate::render::entity::projectile::MooshroomMushroomRenderData {
+                                    position: rd.position,
+                                    yaw: rd.yaw,
+                                    scale: rd.scale,
+                                    renderer_scale: rd.renderer_scale,
+                                    brown: mob.variants.mooshroom.unwrap_or_default()
+                                        == crate::entity::mob::MooshroomVariant::Brown,
+                                    head_yaw: crate::render::entity::models::clamp_head_yaw(
+                                        rd.head_yaw,
+                                    ),
+                                    head_pitch: rd.head_pitch,
+                                    light: entity_visuals[slot]
+                                        .light
+                                        .unwrap_or(crate::world::chunk::light::FULL_SKY),
+                                },
+                            )
+                        })
+                );
+                let armor_stand_data = {
+                    let world = self.world.lock().ok();
+                    build_armor_stand_render_data(
+                        &self.worlds.armor_stands,
+                        world.as_deref(),
+                        partial,
                     )
-                })
-                .collect();
-            let armor_stand_data = {
-                let world = self.world.lock().ok();
-                build_armor_stand_render_data(
-                    &self.worlds.armor_stands,
-                    world.as_deref(),
-                    partial,
-                )
-            };
-            renderer.set_armor_stands(&armor_stand_data);
-            // `SpawnerRenderer` : entités affichées des générateurs (même
-            // passe entités, transformation `render_transform`).
-            {
-                let world = self.world.lock().ok();
-                for (data, visual) in
-                    build_spawner_display_entities(partial, world.as_deref())
+                };
+                renderer.set_armor_stands(&armor_stand_data);
+                // `SpawnerRenderer` : entités affichées des générateurs (même
+                // passe entités, transformation `render_transform`).
                 {
-                    entity_data.push(data);
-                    entity_visuals.push(visual);
+                    let world = self.world.lock().ok();
+                    for (data, visual) in
+                        build_spawner_display_entities(partial, world.as_deref())
+                    {
+                        entity_data.push(data);
+                        entity_visuals.push(visual);
+                    }
                 }
+                renderer.set_entities_layers(&entity_data, &entity_visuals);
+            } else {
+                renderer.set_armor_stands(&[]);
+                renderer.set_entities_layers(&[], &[]);
             }
-            renderer.set_entities_layers(&entity_data, &entity_visuals);
 
             // Aides de débogage F3 : hitboxes (F3+B) et bordures de chunks
             // (F3+G). Géométrie en coordonnées monde ; construite uniquement
             // quand le toggle correspondant est actif.
-            let show_hitboxes = !reduced_info && renderer.debug_hitboxes_enabled();
-            let show_chunk_borders = !reduced_info && renderer.debug_chunk_borders_enabled();
+            let show_hitboxes =
+                show_world_layers && !reduced_info && renderer.debug_hitboxes_enabled();
+            let show_chunk_borders =
+                show_world_layers && !reduced_info && renderer.debug_chunk_borders_enabled();
             if show_hitboxes || show_chunk_borders {
                 let mut hitboxes: Vec<crate::render::debug::EntityHitbox> = Vec::new();
                 if show_hitboxes {
@@ -4005,139 +4094,147 @@ impl App {
             // Block entities dynamiques : snapshot lecture seule du registre
             // (coffres, panneaux, feux de camp, générateurs). Le verrou du monde
             // n'est pris que pour lire l'état/orientation des blocs.
-            let block_entities = crate::world::block_entity::snapshot_all_shared();
-            let mut block_entity_data = {
-                let world = self.world.lock().ok();
-                let mut data = Vec::new();
-                build_block_entity_render_data_partial_into(
-                    block_entities.as_slice(),
-                    world.as_deref(),
-                    partial,
-                    &mut data,
-                    &mut frame_positions,
-                    &mut frame_block_rows,
-                );
-                // Blocs déplacés par piston : même passe (atlas dynamique),
-                // position interpolée par `partialTick`.
-                if let Some(world) = world.as_deref() {
-                    data.extend(build_piston_render_data(world, partial));
-                    // Coffre de l'Ender : `EnderChestBlockEntity.getOpenNess`
-                    // (couvercle suivi hors registre, cf. `ender_chest.rs`).
-                    for pos in crate::world::block_entity::ender_chest::lid_positions() {
-                        let (id, state, light) =
-                            world.block_state_light_world(pos.0, pos.1, pos.2);
-                        if !crate::world::block_entity::ender_chest::is_ender_chest_block(id)
-                        {
-                            continue;
-                        }
-                        let lid_open =
-                            crate::world::block_entity::ender_chest::lid_open_at(pos, partial);
-                        let yaw = facing_yaw_degrees(
-                            crate::world::block::property(state, "facing").unwrap_or("north"),
-                        );
-                        let position = [pos.0 as f32, pos.1 as f32, pos.2 as f32];
-                        if let Some(existing) =
-                            data.iter_mut().find(|d| d.position == position)
-                        {
-                            match &mut existing.kind {
-                                crate::render::block_entity::BlockEntityKind::Chest {
-                                    lid_open: l,
-                                    ..
-                                }
-                                | crate::render::block_entity::BlockEntityKind::DoubleChest {
-                                    lid_open: l,
-                                    ..
-                                } => *l = lid_open,
-                                _ => {}
+            if show_world_layers {
+                let block_entities = crate::world::block_entity::snapshot_all_shared();
+                let mut block_entity_data = {
+                    let world = self.world.lock().ok();
+                    let mut data = Vec::new();
+                    build_block_entity_render_data_partial_into(
+                        block_entities.as_slice(),
+                        world.as_deref(),
+                        partial,
+                        &mut data,
+                        &mut frame_positions,
+                        &mut frame_block_rows,
+                    );
+                    // Blocs déplacés par piston : même passe (atlas dynamique),
+                    // position interpolée par `partialTick`.
+                    if let Some(world) = world.as_deref() {
+                        data.extend(build_piston_render_data(world, partial));
+                        // Coffre de l'Ender : `EnderChestBlockEntity.getOpenNess`
+                        // (couvercle suivi hors registre, cf. `ender_chest.rs`).
+                        for pos in crate::world::block_entity::ender_chest::lid_positions() {
+                            let (id, state, light) =
+                                world.block_state_light_world(pos.0, pos.1, pos.2);
+                            if !crate::world::block_entity::ender_chest::is_ender_chest_block(id)
+                            {
+                                continue;
                             }
-                            continue;
+                            let lid_open =
+                                crate::world::block_entity::ender_chest::lid_open_at(pos, partial);
+                            let yaw = facing_yaw_degrees(
+                                crate::world::block::property(state, "facing").unwrap_or("north"),
+                            );
+                            let position = [pos.0 as f32, pos.1 as f32, pos.2 as f32];
+                            if let Some(existing) =
+                                data.iter_mut().find(|d| d.position == position)
+                            {
+                                match &mut existing.kind {
+                                    crate::render::block_entity::BlockEntityKind::Chest {
+                                        lid_open: l,
+                                        ..
+                                    }
+                                    | crate::render::block_entity::BlockEntityKind::DoubleChest {
+                                        lid_open: l,
+                                        ..
+                                    } => *l = lid_open,
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                            data.push(crate::render::block_entity::BlockEntityRenderData {
+                                kind: crate::render::block_entity::BlockEntityKind::Chest {
+                                    variant: crate::render::block_entity::ChestVariant::Ender,
+                                    lid_open,
+                                },
+                                position,
+                                yaw,
+                                light,
+                            });
                         }
-                        data.push(crate::render::block_entity::BlockEntityRenderData {
-                            kind: crate::render::block_entity::BlockEntityKind::Chest {
-                                variant: crate::render::block_entity::ChestVariant::Ender,
-                                lid_open,
-                            },
-                            position,
-                            yaw,
-                            light,
-                        });
                     }
-                }
-                data
-            };
-            renderer.set_block_entities(&block_entity_data);
+                    data
+                };
+                renderer.set_block_entities(&block_entity_data);
+            } else {
+                renderer.set_block_entities(&[]);
+            }
 
             // Cadres d'objet et tableaux (état monde `WorldsUi`) : même passe
             // que les block entities, lumière échantillonnée à leur position.
-            let mut decoration_data = {
-                let world = self.world.lock().ok();
-                build_decoration_render_data(&self.worlds.decorations, world.as_deref())
-            };
-            // Cristaux de l'End (`EndCrystalRenderer` + faisceau) : état du
-            // combat (`WorldsUi::end_fight`), rendu via la passe décorative.
-            if let Some(fight) = &self.worlds.end_fight {
-                if let Ok(world) = self.world.lock() {
-                    for crystal in fight.crystals.iter().filter(|c| c.alive) {
-                        let light = world.get_light_world(
-                            crystal.position.x.floor() as i32,
-                            (crystal.position.y + 1.0).floor() as i32,
-                            crystal.position.z.floor() as i32,
-                        );
-                        decoration_data.push(
-                            crate::render::entity::decoration::DecorationRenderData::EndCrystal(
-                                crate::render::entity::decoration::EndCrystalRenderData {
-                                    position: [
-                                        crystal.position.x,
-                                        crystal.position.y,
-                                        crystal.position.z,
-                                    ],
-                                    beam_target: crystal.beam_target.map(|b| {
-                                        [b[0] as f32 + 0.5, b[1] as f32 + 0.5, b[2] as f32 + 0.5]
-                                    }),
-                                    show_bottom: crystal.show_bottom,
-                                    time: crystal.time,
-                                    light,
-                                },
-                            ),
-                        );
-                    }
-                    // `EnderDragonRenderer` : faisceau du dragon vers son
-                    // `nearestCrystal` (distinct du `BeamTarget` du cristal).
-                    for runtime in &self.worlds.bosses {
-                        let crate::entity::boss::Boss::Dragon(_) = &runtime.boss else {
-                            continue;
-                        };
-                        let dragon_pos = runtime.boss.position();
-                        let Some(index) = fight.nearest_crystal(dragon_pos) else {
-                            continue;
-                        };
-                        let crystal = &fight.crystals[index];
-                        let light = world.get_light_world(
-                            dragon_pos.x.floor() as i32,
-                            (dragon_pos.y + 2.0).floor() as i32,
-                            dragon_pos.z.floor() as i32,
-                        );
-                        decoration_data.push(
-                            crate::render::entity::decoration::DecorationRenderData::EndCrystalBeam(
-                                crate::render::entity::decoration::EndCrystalBeamRenderData {
-                                    start: [dragon_pos.x, dragon_pos.y + 2.0, dragon_pos.z],
-                                    end: [
-                                        crystal.position.x,
-                                        crystal.position.y
-                                            + crate::render::entity::decoration::end_crystal_y(
-                                                crystal.time as f32,
-                                            ),
-                                        crystal.position.z,
-                                    ],
-                                    time: crystal.time as f32,
-                                    light,
-                                },
-                            ),
-                        );
+            if show_world_layers {
+                let mut decoration_data = {
+                    let world = self.world.lock().ok();
+                    build_decoration_render_data(&self.worlds.decorations, world.as_deref())
+                };
+                // Cristaux de l'End (`EndCrystalRenderer` + faisceau) : état du
+                // combat (`WorldsUi::end_fight`), rendu via la passe décorative.
+                if let Some(fight) = &self.worlds.end_fight {
+                    if let Ok(world) = self.world.lock() {
+                        for crystal in fight.crystals.iter().filter(|c| c.alive) {
+                            let light = world.get_light_world(
+                                crystal.position.x.floor() as i32,
+                                (crystal.position.y + 1.0).floor() as i32,
+                                crystal.position.z.floor() as i32,
+                            );
+                            decoration_data.push(
+                                crate::render::entity::decoration::DecorationRenderData::EndCrystal(
+                                    crate::render::entity::decoration::EndCrystalRenderData {
+                                        position: [
+                                            crystal.position.x,
+                                            crystal.position.y,
+                                            crystal.position.z,
+                                        ],
+                                        beam_target: crystal.beam_target.map(|b| {
+                                            [b[0] as f32 + 0.5, b[1] as f32 + 0.5, b[2] as f32 + 0.5]
+                                        }),
+                                        show_bottom: crystal.show_bottom,
+                                        time: crystal.time,
+                                        light,
+                                    },
+                                ),
+                            );
+                        }
+                        // `EnderDragonRenderer` : faisceau du dragon vers son
+                        // `nearestCrystal` (distinct du `BeamTarget` du cristal).
+                        for runtime in &self.worlds.bosses {
+                            let crate::entity::boss::Boss::Dragon(_) = &runtime.boss else {
+                                continue;
+                            };
+                            let dragon_pos = runtime.boss.position();
+                            let Some(index) = fight.nearest_crystal(dragon_pos) else {
+                                continue;
+                            };
+                            let crystal = &fight.crystals[index];
+                            let light = world.get_light_world(
+                                dragon_pos.x.floor() as i32,
+                                (dragon_pos.y + 2.0).floor() as i32,
+                                dragon_pos.z.floor() as i32,
+                            );
+                            decoration_data.push(
+                                crate::render::entity::decoration::DecorationRenderData::EndCrystalBeam(
+                                    crate::render::entity::decoration::EndCrystalBeamRenderData {
+                                        start: [dragon_pos.x, dragon_pos.y + 2.0, dragon_pos.z],
+                                        end: [
+                                            crystal.position.x,
+                                            crystal.position.y
+                                                + crate::render::entity::decoration::end_crystal_y(
+                                                    crystal.time as f32,
+                                                ),
+                                            crystal.position.z,
+                                        ],
+                                        time: crystal.time as f32,
+                                        light,
+                                    },
+                                ),
+                            );
+                        }
                     }
                 }
+                renderer.set_decorations(&decoration_data);
+            } else {
+                renderer.set_decorations(&[]);
             }
-            renderer.set_decorations(&decoration_data);
 
             // Entités non-vivantes : projectiles (flèches/spectrales, œufs,
             // boules de neige, perles, potions…), TNT amorcé et blocs tombants.
@@ -4561,43 +4658,78 @@ impl App {
             }
             // Géométrie des ombres (option `entityShadows`, atténuation
             // distance/lumière, projection sur les blocs pleins).
-            let shadow_quads = if renderer.entity_shadows_enabled() && !shadow_casters.is_empty() {
+            if show_world_layers
+                && renderer.entity_shadows_enabled()
+                && !shadow_casters.is_empty()
+            {
                 match self.world.lock() {
-                    Ok(world) => crate::render::shadows::build_shadow_quads(
-                        &world,
-                        [camera_pos.x, camera_pos.y, camera_pos.z],
-                        renderer.sky_darken(),
-                        &shadow_casters,
-                    ),
-                    Err(_) => Vec::new(),
+                    Ok(world) => {
+                        FRAME_SHADOW_SCRATCH.with(|cell| {
+                            let mut scratch = cell.borrow_mut();
+                            crate::render::shadows::build_shadow_quads_into(
+                                &world,
+                                [camera_pos.x, camera_pos.y, camera_pos.z],
+                                renderer.sky_darken(),
+                                &shadow_casters,
+                                &mut scratch,
+                            );
+                            renderer.set_entity_shadows(scratch.quads());
+                        });
+                    }
+                    Err(_) => renderer.set_entity_shadows(&[]),
                 }
             } else {
-                Vec::new()
-            };
-            renderer.set_entity_shadows(&shadow_quads);
-            renderer.set_projectiles(
-                &crate::render::entity::projectile::ProjectileFrame {
-                    projectiles: &projectile_data,
-                    primed_tnt: &primed_tnt,
-                    falling_blocks: &falling_blocks,
-                    experience_orbs: &xp_orbs,
-                    projectile_lights: &projectile_lights,
-                    tnt_lights: &tnt_lights,
-                    falling_lights: &falling_lights,
-                    carried_blocks: &carried_blocks,
-                    mooshrooms: &mooshrooms,
-                    xp_orb_lights: &xp_orb_lights,
-                    boats: &self.worlds.boats,
-                    boat_lights: &boat_lights,
-                    minecarts: &self.worlds.minecarts,
-                    minecart_lights: &minecart_lights,
-                    fishing: fishing_data,
-                    leashes: &leash_data,
-                    guardian_beams: &guardian_beams,
-                    partial,
-                    camera,
-                },
-            );
+                renderer.set_entity_shadows(&[]);
+            }
+            if show_world_layers {
+                renderer.set_projectiles(
+                    &crate::render::entity::projectile::ProjectileFrame {
+                        projectiles: &projectile_data,
+                        primed_tnt: &primed_tnt,
+                        falling_blocks: &falling_blocks,
+                        experience_orbs: &xp_orbs,
+                        projectile_lights: &projectile_lights,
+                        tnt_lights: &tnt_lights,
+                        falling_lights: &falling_lights,
+                        carried_blocks: &carried_blocks,
+                        mooshrooms: &mooshrooms,
+                        xp_orb_lights: &xp_orb_lights,
+                        boats: &self.worlds.boats,
+                        boat_lights: &boat_lights,
+                        minecarts: &self.worlds.minecarts,
+                        minecart_lights: &minecart_lights,
+                        fishing: fishing_data,
+                        leashes: &leash_data,
+                        guardian_beams: &guardian_beams,
+                        partial,
+                        camera,
+                    },
+                );
+            } else {
+                renderer.set_projectiles(
+                    &crate::render::entity::projectile::ProjectileFrame {
+                        projectiles: &[],
+                        primed_tnt: &[],
+                        falling_blocks: &[],
+                        experience_orbs: &[],
+                        projectile_lights: &[],
+                        tnt_lights: &[],
+                        falling_lights: &[],
+                        carried_blocks: &[],
+                        mooshrooms: &[],
+                        xp_orb_lights: &[],
+                        boats: &[],
+                        boat_lights: &[],
+                        minecarts: &[],
+                        minecart_lights: &[],
+                        fishing: None,
+                        leashes: &[],
+                        guardian_beams: &[],
+                        partial,
+                        camera,
+                    },
+                );
+            }
 
             // Fond panorama dans le menu principal
             renderer.set_panorama(matches!(
@@ -4824,6 +4956,14 @@ impl App {
                 }
             }
         }
+        frame_render_scratch.shadow_casters = shadow_casters;
+        frame_render_scratch.visible_mobs = visible_mobs;
+        frame_render_scratch.render_instances = render_instances;
+        frame_render_scratch.entity_data = entity_data;
+        frame_render_scratch.entity_visuals = entity_visuals;
+        frame_render_scratch.carried_blocks = carried_blocks;
+        frame_render_scratch.mooshrooms = mooshrooms;
+        restore_frame_render_scratch(frame_render_scratch);
         self.frame_scratch_positions = frame_positions;
         self.frame_scratch_lights = frame_lights;
         self.frame_scratch_block_rows = frame_block_rows;
@@ -6817,4 +6957,24 @@ mod block_entity_batch_lookup_tests {
         );
         assert!(best_batch < best_sep);
     }
+    /// Le menu d'accueil et l'onboarding ne soumettent aucune entité/objet du
+    /// monde au renderer : les entités du monde précédent ne peuvent plus y
+    /// apparaître, seul le panorama est dessiné.
+    #[test]
+    fn menu_doit_masquer_les_couches_du_monde() {
+        use super::game_shows_world_layers;
+        use crate::GameState;
+        assert!(!game_shows_world_layers(GameState::MainMenu));
+        assert!(!game_shows_world_layers(GameState::Onboarding));
+        for state in [
+            GameState::Playing,
+            GameState::Inventory,
+            GameState::Crafting,
+            GameState::Furnace,
+            GameState::Paused,
+        ] {
+            assert!(game_shows_world_layers(state), "état {state:?}");
+        }
+    }
+
 }

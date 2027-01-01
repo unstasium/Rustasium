@@ -274,6 +274,17 @@ fn projectile_damage_source(
     source
 }
 
+/// Chunk moteur `(x, z)` d'une position monde (mêmes coordonnées que
+/// `World::spawn_initial_mobs_for_chunk`).
+fn mob_chunk_key(position: Vector3<f32>) -> (i32, i32) {
+    (
+        (position.x.floor() as i32)
+            .div_euclid(crate::world::chunk::CHUNK_SIZE_X as i32),
+        (position.z.floor() as i32)
+            .div_euclid(crate::world::chunk::CHUNK_SIZE_Z as i32),
+    )
+}
+
 impl App {
     /// `SkeletonTrapGoal.canUse`/`tick` : détecte les chevaux-squelettes
     /// piégés à portée du joueur et déclenche l'embuscade.
@@ -6466,6 +6477,15 @@ impl App {
     /// retire la file du monde et crée chaque `Mob` avec sa position, son lacet,
     /// son âge (`AgeableMob` bébé 5 %, lapin/renard) et sa variante de biome.
     /// Indépendant de `doMobSpawning` (comme la génération Vanilla).
+    ///
+    /// `World::spawn_initial_mobs_for_chunk` étant déterministe (graine +
+    /// coordonnées du chunk), il est rejoué à l'identique quand un chunk est
+    /// déchargé puis régénéré ou redécoré (et à chaque rechargement de
+    /// sauvegarde native). Pour ne jamais doubler les troupeaux :
+    ///   · un chunk déjà peuplé (mob vivant dans le chunk, ou portant
+    ///     `initial_spawn_chunk == chunk`) ne reçoit pas un second batch ;
+    ///   · les entrées strictement identiques d'un même drain (double
+    ///     décoration avant le tick) sont fusionnées.
     pub fn spawn_pending_initial_mobs(&mut self) -> usize {
         let spawns = match self.world.lock() {
             Ok(mut world) => world.drain_pending_initial_mob_spawns(),
@@ -6474,15 +6494,52 @@ impl App {
         if spawns.is_empty() {
             return 0;
         }
+        let mut populated_chunks: std::collections::HashSet<(i32, i32)> =
+            std::collections::HashSet::new();
+        for mob in &self.mobs {
+            if mob.discarded || mob.health <= 0.0 {
+                continue;
+            }
+            if let Some(chunk) = mob.initial_spawn_chunk {
+                populated_chunks.insert(chunk);
+            }
+            populated_chunks.insert(mob_chunk_key(mob.position));
+        }
+        let mut seen_entries: std::collections::HashSet<(
+            usize,
+            u32,
+            u32,
+            u32,
+            u32,
+        )> = std::collections::HashSet::new();
         let mut rng = self.rng;
         let mut spawned = 0usize;
         for s in spawns {
+            let chunk = (
+                (s.position.0.floor() as i32).div_euclid(
+                    crate::world::chunk::CHUNK_SIZE_X as i32,
+                ),
+                (s.position.2.floor() as i32).div_euclid(
+                    crate::world::chunk::CHUNK_SIZE_Z as i32,
+                ),
+            );
+            let entry_key = (
+                s.kind as usize,
+                s.position.0.to_bits(),
+                s.position.1.to_bits(),
+                s.position.2.to_bits(),
+                s.yaw.to_bits(),
+            );
+            if populated_chunks.contains(&chunk) || !seen_entries.insert(entry_key) {
+                continue;
+            }
             let position = Vector3::new(s.position.0, s.position.1, s.position.2);
             let mut mob = Mob::new(s.kind, position, &mut rng);
             mob.yaw = s.yaw;
             mob.prev_yaw = s.yaw;
             mob.head_yaw = s.yaw;
             mob.prev_head_yaw = s.yaw;
+            mob.initial_spawn_chunk = Some(chunk);
             if s.baby {
                 mob.set_baby(true);
             }
@@ -11375,7 +11432,10 @@ impl App {
     pub fn restore_native_entities(&mut self, data: &saves::SavedEntities) {
         let mut rng = self.rng;
         for saved in &data.mobs {
-            if let Some(mob) = saved.to_mob(&mut rng) {
+            if let Some(mut mob) = saved.to_mob(&mut rng) {
+                // Chunk déjà peuplé avant le rechargement : ne pas y rejouer
+                // le batch initial déterministe (doublon au retour au monde).
+                mob.initial_spawn_chunk = Some(mob_chunk_key(mob.position));
                 self.mobs.push(mob);
             }
         }
@@ -20759,6 +20819,134 @@ mod tests {
         assert_eq!(fox.variants.fox, Some(FoxVariant::Snow));
         let frog = app.mobs.iter().find(|m| m.kind == MobKind::Frog).unwrap();
         assert_eq!(frog.frog.as_ref().map(|f| f.variant), Some(FrogVariant::Warm));
+    }
+
+    /// Spawn initial idempotent : les entrées dupliquées d'un même drain
+    /// (double décoration) sont fusionnées et un chunk déjà peuplé (même si
+    /// ses mobs ont migré dans un autre chunk) ne rejoue pas son batch
+    /// déterministe ; un chunk neuf reçoit le sien.
+    #[test]
+    fn spawn_initial_sans_doublon_au_rechargement_du_chunk() {
+        use crate::entity::registry::MobKind;
+        use crate::entity::spawn::InitialMobSpawn;
+        assert!(crate::minecraft_data::init(), "données requises");
+        let spawn = |kind, x: f32, y: f32, z: f32, yaw: f32| InitialMobSpawn {
+            kind,
+            position: (x, y, z),
+            yaw,
+            baby: false,
+            rabbit_variant: None,
+            fox_variant: None,
+            frog_variant: None,
+        };
+        let mut app = App::new();
+        app.audio = None;
+        {
+            let mut world = app.world.lock().unwrap();
+            world.push_initial_mob_spawn_for_test(spawn(
+                MobKind::Sheep,
+                2.0,
+                65.0,
+                2.0,
+                10.0,
+            ));
+            world.push_initial_mob_spawn_for_test(spawn(
+                MobKind::Sheep,
+                2.0,
+                65.0,
+                2.0,
+                10.0,
+            ));
+            world.push_initial_mob_spawn_for_test(spawn(
+                MobKind::Cow,
+                4.0,
+                65.0,
+                2.0,
+                20.0,
+            ));
+        }
+        assert_eq!(
+            app.spawn_pending_initial_mobs(),
+            2,
+            "entrée identique dupliquée fusionnée"
+        );
+        assert_eq!(app.mobs[0].initial_spawn_chunk, Some((0, 0)));
+        // Les mobs s'éloignent : le chunk d'origine reste marqué.
+        for mob in &mut app.mobs {
+            mob.position.x += 500.0;
+        }
+        {
+            let mut world = app.world.lock().unwrap();
+            world.push_initial_mob_spawn_for_test(spawn(
+                MobKind::Sheep,
+                3.0,
+                65.0,
+                3.0,
+                30.0,
+            ));
+            world.push_initial_mob_spawn_for_test(spawn(
+                MobKind::Pig,
+                6.0,
+                65.0,
+                6.0,
+                40.0,
+            ));
+            world.push_initial_mob_spawn_for_test(spawn(
+                MobKind::Sheep,
+                18.0,
+                65.0,
+                2.0,
+                50.0,
+            ));
+        }
+        assert_eq!(
+            app.spawn_pending_initial_mobs(),
+            1,
+            "chunk (0,0) déjà peuplé, seul le chunk neuf (1,0) spawn"
+        );
+        assert_eq!(app.mobs.len(), 3);
+        assert_eq!(app.mobs[2].initial_spawn_chunk, Some((1, 0)));
+        // File drainée : aucun respawn au tick suivant.
+        assert_eq!(app.spawn_pending_initial_mobs(), 0);
+    }
+
+    /// `restore_native_entities` marque le chunk de chaque mob restauré : le
+    /// batch initial de ce chunk (calculé pendant le préchargement) est ignoré
+    /// au premier tick (pas de troupeaux doublés au rechargement).
+    #[test]
+    fn mobs_restaures_marquent_le_chunk_et_bloquent_le_spawn_initial() {
+        use crate::entity::registry::MobKind;
+        use crate::entity::spawn::InitialMobSpawn;
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut app = App::new();
+        app.audio = None;
+        let mut rng = 3u32;
+        let cow = Mob::new(MobKind::Cow, Vector3::new(20.5, 65.0, -10.5), &mut rng);
+        let saved = crate::saves::SavedMob::from_mob(&cow);
+        let data = crate::saves::SavedEntities {
+            mobs: vec![saved],
+            ..Default::default()
+        };
+        app.restore_native_entities(&data);
+        assert_eq!(app.mobs.len(), 1);
+        assert_eq!(app.mobs[0].initial_spawn_chunk, Some((1, -1)));
+        {
+            let mut world = app.world.lock().unwrap();
+            world.push_initial_mob_spawn_for_test(InitialMobSpawn {
+                kind: MobKind::Sheep,
+                position: (18.0, 65.0, -12.0),
+                yaw: 0.0,
+                baby: false,
+                rabbit_variant: None,
+                fox_variant: None,
+                frog_variant: None,
+            });
+        }
+        assert_eq!(
+            app.spawn_pending_initial_mobs(),
+            0,
+            "chunk déjà peuplé par les mobs restaurés"
+        );
     }
 
 

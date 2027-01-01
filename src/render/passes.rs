@@ -255,15 +255,15 @@ impl Renderer {
         // Culling spatial **avant** l'upload : une entité hors frustum ou
         // entièrement au-delà du brouillard n'ajoute aucun sommet, n'étend pas
         // les buffers et ne coûte aucun draw. Rayon conservateur (aucun pop).
+        // On ne mémorise que les indices retenus : les gros `EntityVisualData`
+        // ne sont plus recopiés dans un scratch intermédiaire chaque frame.
         let (_, fog_end, fog_kind, _) = self.fog_parameters();
         let fog_cut = fog_kind != 1;
         let frustum = self.view_frustum;
         let cam = self.camera_pos;
-        self.entity_cull_scratch.clear();
-        self.entity_visual_cull_scratch.clear();
+        self.entity_cull_indices.clear();
         let mut culled = 0usize;
         for (index, entity) in entities.iter().enumerate() {
-            let visual = visuals.get(index).copied().unwrap_or_default();
             if crate::render::draw::sphere_culled(
                 frustum.as_ref(),
                 entity.position,
@@ -275,13 +275,15 @@ impl Renderer {
                 culled += 1;
                 continue;
             }
-            self.entity_cull_scratch.push(*entity);
-            self.entity_visual_cull_scratch.push(visual);
+            self.entity_cull_indices.push(index);
         }
         self.culled_entities_last_frame = culled;
 
-        let fingerprint =
-            entity_layers_fingerprint(&self.entity_cull_scratch, &self.entity_visual_cull_scratch);
+        let fingerprint = entity_layers_fingerprint(
+            entities,
+            visuals,
+            &self.entity_cull_indices,
+        );
         if fingerprint == self.entity_layer_fingerprint
             && self.armor_stands.is_empty()
             && !self.armor_stands_rendered
@@ -308,28 +310,35 @@ impl Renderer {
                 register(crate::render::entity::glint::GLINT_ENTITY_TEXTURE);
             let item_layer = register(crate::render::entity::glint::GLINT_ITEM_TEXTURE);
             let mut mesh = crate::render::entity::glint::GlintMesh::default();
-            for (data, visual) in self
-                .entity_cull_scratch
-                .iter()
-                .zip(self.entity_visual_cull_scratch.iter())
-            {
-                if let Some(layer) = entity_layer {
-                    mesh.append(
-                        &crate::render::entity::equipment::armor_glint_mesh(
-                            data,
-                            &visual.equipment,
-                            layer,
-                        ),
-                    );
+            let default_visual = crate::render::entity::EntityVisualData::default();
+            for &index in &self.entity_cull_indices {
+                let Some(data) = entities.get(index) else {
+                    continue;
+                };
+                let visual = visuals.get(index).unwrap_or(&default_visual);
+                // Sans armure/objet tenu, les deux constructeurs de reflet
+                // calculaient une pose et une matrice monde pour rien.
+                if visual.equipment.has_armor() {
+                    if let Some(layer) = entity_layer {
+                        mesh.append(
+                            &crate::render::entity::equipment::armor_glint_mesh(
+                                data,
+                                &visual.equipment,
+                                layer,
+                            ),
+                        );
+                    }
                 }
-                if let Some(layer) = item_layer {
-                    mesh.append(
-                        &crate::render::entity::equipment::held_items_glint_mesh(
-                            data,
-                            &visual.equipment,
-                            layer,
-                        ),
-                    );
+                if visual.equipment.has_items() {
+                    if let Some(layer) = item_layer {
+                        mesh.append(
+                            &crate::render::entity::equipment::held_items_glint_mesh(
+                                data,
+                                &visual.equipment,
+                                layer,
+                            ),
+                        );
+                    }
                 }
             }
             // Reflet des armures et objets tenus des armor stands
@@ -353,8 +362,11 @@ impl Renderer {
         self.glint
             .set_armor(&self.device, &self.queue, &armor_glint);
 
-        self.entity_batch_scratch
-            .build(&self.entity_cull_scratch, &self.entity_visual_cull_scratch);
+        self.entity_batch_scratch.build_indices(
+            entities,
+            visuals,
+            &self.entity_cull_indices,
+        );
 
         // Armor stands : couches construites à part (poses 6 parties), puis
         // concaténées aux lots d'entités avec le même atlas/pipeline.
@@ -396,8 +408,11 @@ impl Renderer {
         // Silhouette lumineuse (`Glowing`) : mêmes couches que les entités,
         // filtrées sur `visual.glowing` et teintées de la couleur d'équipe
         // (UV d'atlas remappées comme les lots ordinaires pour l'alpha-cutout).
-        self.entity_glow_scratch
-            .build_glowing(&self.entity_cull_scratch, &self.entity_visual_cull_scratch);
+        self.entity_glow_scratch.build_glowing_indices(
+            entities,
+            visuals,
+            &self.entity_cull_indices,
+        );
         for batch in &self.entity_glow_scratch.batches {
             if !batch.item_atlas {
                 continue;
@@ -1060,10 +1075,22 @@ impl Renderer {
             encoder.write_timestamp(q, 0);
         }
 
+        // Géométrie de l'overlay de minage et du contour : préparée avant
+        // l'ouverture de la passe unifiée (les mises à jour de buffers ne
+        // doivent pas avoir lieu pendant que la passe emprunte les ressources
+        // du renderer).
+        self.sync_outline_geometry();
+        self.sync_destroy_geometry();
+
         // Pass 1: Chunks 3D - Opaque (le ciel est dessiné dans la même passe,
         // avant le terrain, comme `LevelRenderer.renderLevel`).
         let terrain_pass_start = std::time::Instant::now();
-        {
+        // Copie du handle de la texture de profondeur : la passe de rendu
+        // unifiée (monde 3D) ne doit pas emprunter `self`, sinon les mises à
+        // jour de diagnostics et les préparations (`glint`, outline…) pendant
+        // la passe seraient refusées par l'emprunt.
+        let depth_view = self.depth_texture.clone();
+        let mut transparent_draws_here = 0usize;
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Chunk Render Pass (Opaque)"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1082,7 +1109,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
+                    view: depth_view.as_ref(),
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1264,38 +1291,16 @@ impl Renderer {
                     }
                 }
             }
-        }
         terrain_encode += terrain_pass_start.elapsed();
 
         // Pass 1b: Entités d'items au sol (drops), cubes texturés en espace monde
         let entity_pass_start = std::time::Instant::now();
-        if self.item_index_count > 0 {
+        if !self.panorama_visible && self.item_index_count > 0 {
             // Structure complète (MVP + brouillard + caméra + lumière) : un
             // write du seul MVP laissait fog_start/fog_end à 0 → items noirs.
             let uniforms = self.scene_uniforms(mvp);
             self.queue
                 .write_buffer(&self.item_ubo, 0, bytemuck::bytes_of(&uniforms));
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Item Entity Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
             render_pass.set_pipeline(&self.render_pipeline);
             render_pass.set_bind_group(0, &self.item_bind_group, &[]);
             render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
@@ -1313,31 +1318,10 @@ impl Renderer {
 
         // Pass 1b2: Entités non-vivantes (flèches, items lancés, TNT, blocs
         // tombants). Même pipeline/atlas/UBO que les items, origine auxiliaire 2.
-        if self.projectile_index_count > 0 {
+        if !self.panorama_visible && self.projectile_index_count > 0 {
             let uniforms = self.scene_uniforms(mvp);
             self.queue
                 .write_buffer(&self.item_ubo, 0, bytemuck::bytes_of(&uniforms));
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Projectile Entity Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
             render_pass.set_pipeline(&self.render_pipeline);
             render_pass.set_bind_group(0, &self.item_bind_group, &[]);
             render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
@@ -1365,28 +1349,7 @@ impl Renderer {
             .filter(|batch| batch.index_count > 0)
             .map(|batch| batch.index_count)
             .sum();
-        if glow_index_total > 0 {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Entity Glow Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
+        if !self.panorama_visible && glow_index_total > 0 {
             render_pass.set_pipeline(&self.entity_glow_pipeline);
             render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
             render_pass.set_vertex_buffer(0, self.entity_glow_vertex_buffer.slice(..));
@@ -1425,31 +1388,10 @@ impl Renderer {
             .filter(|batch| batch.index_count > 0)
             .map(|batch| batch.index_count)
             .sum();
-        if entity_index_total > 0 {
+        if !self.panorama_visible && entity_index_total > 0 {
             // Bind groups déjà garantis par `set_entities_layers` (créés
             // uniquement quand les lots changent) : aucun clone ni mutation du
             // cache par frame.
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Entity Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
             render_pass.set_pipeline(&self.entity_pipeline);
             render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
             render_pass.set_vertex_buffer(0, self.entity_vertex_buffer.slice(..));
@@ -1541,27 +1483,6 @@ impl Renderer {
         // spawner, portail de l'End). Même UBO caméra/brouillard et même atlas
         // que les chunks ; mélange alpha pour les plans translucides.
         if !self.panorama_visible && self.block_entities.index_count() > 0 {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Block Entity Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
             render_pass.set_pipeline(self.block_entities.pipeline());
             render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
             render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
@@ -1580,28 +1501,11 @@ impl Renderer {
         // autres entités. Géométrie monde reconstruite chaque frame par
         // `set_player_pose` ; le bind group porte le skin et l'UBO
         // caméra/brouillard partagé avec les chunks.
-        if self.player_visible && !self.player_first_person && self.player_index_count > 0 {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Player Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
+        if !self.panorama_visible
+            && self.player_visible
+            && !self.player_first_person
+            && self.player_index_count > 0
+        {
             render_pass.set_pipeline(&self.player_pipeline);
             render_pass.set_bind_group(0, &self.player_bind_group, &[]);
             render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
@@ -1645,85 +1549,23 @@ impl Renderer {
 
         // Reflet de l'armure du joueur : seconde passe additive sur la même
         // profondeur (`armorEntityGlint`), après le modèle et l'équipement.
-        if self.player_visible
+        if !self.panorama_visible
+            && self.player_visible
             && !self.player_first_person
             && self.player_index_count > 0
             && self.glint.player_index_count() > 0
         {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Player Glint Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
             self.glint.draw_player(&mut render_pass);
         }
 
         // Pass 1b3a2: Ombres portées des entités (`misc/shadow.png`) — quads au
         // sol, test de profondeur actif, pas d'écriture (décalque).
         if !self.panorama_visible && self.shadows.count() > 0 {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Entity Shadow Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
             self.shadows.draw(&mut render_pass);
         }
 
         // Pass 1b3a3: Particules (quads instanciés, `ParticleSystem::render_data`).
         if !self.panorama_visible && self.particle_renderer.count() > 0 {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Particle Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
             render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
             self.particle_renderer.draw(&mut render_pass);
         }
@@ -1736,27 +1578,6 @@ impl Renderer {
         // derrière une entité est rejetée, l'eau devant la teinte.
         let transparent_pass_start = std::time::Instant::now();
         if !self.panorama_visible && std::env::var("MC_NO_TERRAIN").is_err() {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Chunk Render Pass (Transparent)"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
 
             render_pass.set_pipeline(&self.transparent_pipeline);
             render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
@@ -1787,12 +1608,7 @@ impl Renderer {
                     }
                 }
             }
-            self.transparent_draws_last_frame = tdraws;
-            self.transparent_sections_last_frame = self
-                .chunk_data
-                .iter()
-                .filter(|c| c.transparent_index_count > 0)
-                .count();
+            transparent_draws_here = tdraws;
         }
         terrain_encode += transparent_pass_start.elapsed();
 
@@ -1803,27 +1619,6 @@ impl Renderer {
             && self.dimension == crate::world::gen::dimension::Dimension::Overworld
             && self.clouds.mode() != super::clouds::CLOUD_OFF
         {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Clouds Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
             self.clouds.draw(&mut render_pass);
         }
 
@@ -1833,27 +1628,6 @@ impl Renderer {
             && self.dimension == crate::world::gen::dimension::Dimension::Overworld
             && self.sky.levels().0 > 0.0
         {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Weather Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
             render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
             self.weather.draw(&mut render_pass);
         }
@@ -1862,27 +1636,6 @@ impl Renderer {
         // juste après la pluie/neige, sans écriture de profondeur, en toutes
         // dimensions (`prepare` a vidé la géométrie si la caméra est loin).
         if !self.panorama_visible && self.world_border.quad_count() > 0 {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("World Border Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
             self.world_border.draw(&mut render_pass);
         }
 
@@ -1892,27 +1645,6 @@ impl Renderer {
             && self.dimension == crate::world::gen::dimension::Dimension::Overworld
             && self.lightning.bolt_count() > 0
         {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Lightning Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
             self.lightning.draw(&mut render_pass);
         }
 
@@ -1925,14 +1657,12 @@ impl Renderer {
         // Ordre : overlay de fissures AVANT le contour. C'est l'ordre Vanilla :
         // les quads `RenderType.crumbling` sont dessinés avec les chunks, puis
         // `LevelRenderer.renderHitOutline` passe par-dessus.
-        self.sync_outline_geometry();
-        self.sync_destroy_geometry();
         let draw_outline = self.targeted_block.is_some() && self.outline_vertex_count > 0;
         let draw_destroy = self.destroy_vertex_count > 0 && self.destroy_index_count > 0;
         // Aides F3 (hitboxes / bordures de chunks) : lignes monde, même MVP
         // caméra. Aucun sommet si les toggles sont désactivés.
         let draw_debug = self.debug_lines.vertex_count() > 0;
-        if draw_outline || draw_destroy || draw_debug {
+        if !self.panorama_visible && (draw_outline || draw_destroy || draw_debug) {
             // MVP caméra tel quel (les sommets sont déjà en espace monde) :
             // une seule écriture de chaque UBO par frame.
             if draw_outline {
@@ -1955,27 +1685,6 @@ impl Renderer {
                     .write_buffer(&self.destroy_ubo, 0, bytemuck::bytes_of(&uniforms));
             }
 
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Block Overlay Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
 
             // Fissures du minage d'abord (sous le contour, cf. Vanilla).
             if draw_destroy {
@@ -2003,6 +1712,14 @@ impl Renderer {
             }
         }
 
+
+        drop(render_pass);
+        self.transparent_draws_last_frame = transparent_draws_here;
+        self.transparent_sections_last_frame = self
+            .chunk_data
+            .iter()
+            .filter(|c| c.transparent_index_count > 0)
+            .count();
         // Pass 1e: Bloc tenu en main (vue 1ère personne, espace caméra, profondeur réinitialisée)
         // + objet d'activation (totem) : même passe, MVP GUI séparé.
         let activation = self.item_activation_mvp();
@@ -2011,7 +1728,7 @@ impl Renderer {
             && self.player_first_person
             && self.player_index_count > 0;
         let has_hand = self.hand_visible && self.hand_index_count > 0;
-        if has_arm || has_hand || activation.is_some() {
+        if !self.panorama_visible && (has_arm || has_hand || activation.is_some()) {
             // Même correctif que les items : UBO complet, sans brouillard et
             // en pleine lumière (la main vit dans l'espace caméra). La pose
             // d'animation (`hand_transform`) est appliquée avant la projection.
@@ -2045,7 +1762,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
+                    view: depth_view.as_ref(),
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -2106,7 +1823,7 @@ impl Renderer {
         }
 
         // Pass 2: Crosshair (2D, no depth)
-        if self.crosshair_visible {
+        if !self.panorama_visible && self.crosshair_visible {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Crosshair Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2318,6 +2035,7 @@ impl Renderer {
 fn entity_layers_fingerprint(
     entities: &[crate::render::entity::EntityRenderData],
     visuals: &[crate::render::entity::EntityVisualData],
+    indices: &[usize],
 ) -> u64 {
     use std::hash::{Hash, Hasher};
 
@@ -2334,8 +2052,12 @@ fn entity_layers_fingerprint(
     }
 
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    mix(&mut h, entities.len() as u64);
-    for (index, entity) in entities.iter().enumerate() {
+    mix(&mut h, indices.len() as u64);
+    let default_visual = crate::render::entity::EntityVisualData::default();
+    for &entity_index in indices {
+        let Some(entity) = entities.get(entity_index) else {
+            continue;
+        };
         mix(&mut h, entity.model.index() as u64);
         for value in entity.position {
             mix(&mut h, value.to_bits() as u64);
@@ -2354,7 +2076,7 @@ fn entity_layers_fingerprint(
             mix(&mut h, value.to_bits() as u64);
         }
 
-        let visual = visuals.get(index).copied().unwrap_or_default();
+        let visual = visuals.get(entity_index).unwrap_or(&default_visual);
         if let Some(path) = visual.variant.texture_path() {
             mix_str(&mut h, path);
         }
@@ -2368,7 +2090,7 @@ fn entity_layers_fingerprint(
         visual.equipment.hash(&mut equipment);
         mix(&mut h, equipment.finish());
 
-        let animation = visual.animation;
+        let animation = &visual.animation;
         for value in [
             animation.attack_ticks,
             animation.hurt_time,

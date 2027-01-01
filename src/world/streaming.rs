@@ -374,9 +374,11 @@ impl AsyncGenerator {
 /// comptage est plus grand : borne aussi le coût de la lumière/du maillage
 /// déclenché par l'insertion (les workers peuvent produire plus vite que le
 /// thread principal ne doit consommer).
-// 4 chunks/frame : à 144 Hz cela fait déjà ~576 chunks/s, largement au-dessus
-// de ce que le maillage/upload peut absorber sans saturer le CPU.
-pub const ASYNC_MAX_INSERTS_PER_FRAME: usize = 2;
+// 4 chunks/frame : à 144 Hz cela fait ~576 chunks/s, de quoi rattraper une
+// rangée de 29 chunks en ~8 frames lors d'un déplacement rapide. Le budget
+// temps `DEFAULT_GENERATION_BUDGET_MS` borne toujours la dépense d'insertion
+// (décoration/lumière restent hors frame ou budgétées séparément).
+pub const ASYNC_MAX_INSERTS_PER_FRAME: usize = 4;
 
 /// Nombre maximal de chunks décorés par frame en mode streaming asynchrone :
 /// étale la décoration (et le recalcul de lumière qu'elle déclenche) au lieu
@@ -388,11 +390,11 @@ pub const ASYNC_DECORATE_PER_FRAME: usize = 1;
 /// Ce n'est pas une valeur de gameplay : c'est le débit d'entrée de
 /// l'`AsyncMesher` côté thread principal. Il est aligné sur les autres budgets
 /// par frame du pipeline (`DEFAULT_CHUNK_BUDGET` = 16 insertions,
-/// `DEFAULT_UPLOAD_BUDGET` = 16 uploads GPU) : produire plus vite que l'upload
+/// `DEFAULT_UPLOAD_BUDGET` = 24 uploads GPU) : produire plus vite que l'upload
 /// ne ferait qu'accumuler des meshes CPU. Les sections **sales** (édition,
 /// décoration, lumière) sont demandées en premier, puis les sections jamais
 /// maillées, les plus proches du joueur d'abord.
-pub const MESH_REQUESTS_PER_FRAME: usize = 16;
+pub const MESH_REQUESTS_PER_FRAME: usize = 24;
 
 /// Nombre maximal de chunks qu'un monde **au repos** peut retenir pour une
 /// distance de rendu et une marge données.
@@ -416,7 +418,18 @@ pub fn max_retained_chunks(render_distance: i32, stream_margin: i32) -> usize {
 /// Marge de chunks préchargés/décorés au-delà de la distance de rendu. Elle est
 /// générée et conservée pour que le streaming se produise hors champ, mais
 /// n'est ni maillée ni dessinée avant d'entrer dans la distance de rendu.
-pub fn preload_margin(render_distance: i32) -> i32 {    if render_distance >= 16 {
+///
+/// **Minimum 2** : la décoration (`ChunkStatus.FEATURES`) exige les 8 voisins
+/// chargés. Avec une marge de 1, les chunks de la couronne visible à distance
+/// `render_distance` ont leur voisin extérieur à `render_distance + 1` chargé,
+/// mais ce voisin n'a pas encore les siens : la bordure visible ne peut être
+/// décorée qu'après le déplacement du joueur (les chunks de l'anneau extérieur
+/// restaient invisibles/retardés). Avec 2, l'anneau `render_distance + 1` est
+/// pré-décoré et toute la couronne visible est prête avant d'entrer dans le
+/// champ, tout en restant hors du maillage/rendu. Pour les grandes distances
+/// (≥ 16), 3 chunks masquent le streaming d'un déplacement rapide.
+pub fn preload_margin(render_distance: i32) -> i32 {
+    if render_distance >= 16 {
         // 3 chunks de marge suffisent à masquer le streaming quand le joueur
         // avance à vitesse normale. L'ancienne marge de 8 portait le préchargement
         // d'un rayon 32 à 81×81 = 6 561 chunks (dont ~2 300 jamais visibles),
@@ -425,7 +438,7 @@ pub fn preload_margin(render_distance: i32) -> i32 {    if render_distance >= 16
         // visible (65×65), et la couronne reste préchargée hors champ.
         3
     } else {
-        0
+        2
     }
 }
 
@@ -738,6 +751,43 @@ mod tests {
                 assert_eq!(fast, reference, "centre {center:?}, anneau {ring}");
             }
         }
+    }
+
+    /// La marge de préchargement couvre toujours les 8 voisins de chaque
+    /// chunk visible : sans cela la décoration (qui exige le voisinage 3×3)
+    /// ne peut jamais traiter la bordure de la distance de rendu, qui reste
+    /// absente jusqu'au déplacement du joueur.
+    #[test]
+    fn preload_margin_covers_visible_border_neighbors() {
+        for rd in 0..=32 {
+            let margin = preload_margin(rd);
+            assert!(
+                margin >= 1,
+                "rd {rd} : marge {margin} ne charge pas les voisins 3×3 de la bordure"
+            );
+            // Distance par défaut du jeu : 2 chunks de marge (l'anneau
+            // `rd + 1` est pré-décoré avant d'entrer dans le champ).
+            if rd < 16 {
+                assert!(margin >= 2, "rd {rd} : marge {margin} < 2");
+            }
+            let r = rd + margin;
+            for cx in -rd..=rd {
+                for cz in -rd..=rd {
+                    for dx in -1..=1 {
+                        for dz in -1..=1 {
+                            let nx = cx + dx;
+                            let nz = cz + dz;
+                            assert!(
+                                nx.abs() <= r && nz.abs() <= r,
+                                "rd {rd} marge {margin} : voisin ({nx},{nz}) du visible ({cx},{cz}) hors zone"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(preload_margin(12), 2, "distance de rendu par défaut");
+        assert_eq!(preload_margin(20), 3);
     }
 
     /// La borne de rétention est `(2 × (distance + marge + 2) + 1)²` : le

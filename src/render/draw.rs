@@ -127,16 +127,20 @@ pub(crate) struct UploadBudget {
     pub max_ms: u32,
 }
 
-/// Budget par défaut : 64 chunks, 8 Mio ou 4 ms par frame (le premier chunk est
-/// toujours accepté, même s'il dépasse à lui seul un des budgets : sinon la file
-/// ne progresserait jamais). Le temps borne réellement la frame ; les octets et
-/// le nombre de chunks bornent la mémoire et la taille du staging.
+/// Budget par défaut : 24 chunks, 4 Mio ou 2 ms par frame (le premier chunk
+/// est toujours accepté, même s'il dépasse à lui seul un des budgets : sinon
+/// la file ne progresserait jamais). Le temps borne réellement la frame ; les
+/// octets et le nombre de chunks bornent la mémoire et la taille du staging.
+///
+/// Le reliquat reste dans `pending_uploads` (aucune perte). Passer de 16
+/// sections / 1 ms à 24 / 2 ms double le débit d'upload lors d'un déplacement
+/// rapide (une rangée de chunks = ~150 sections) tout en restant borné à 2 ms
+/// sur une frame de 6,9 ms (144 Hz) ; au-delà, 4 ms + streaming faisait
+/// tomber le jeu à 30–60 FPS.
 pub(crate) const DEFAULT_UPLOAD_BUDGET: UploadBudget = UploadBudget {
-    // Cible 144 Hz (VSync) : 2 ms d'upload laissent ~4,9 ms au rendu. À 4 ms
-    // + streaming, la frame dépassait 6,9 ms et le jeu tombait à 30–60 FPS.
-    max_chunks: 16,
-    max_bytes: 2 * 1024 * 1024,
-    max_ms: 1,
+    max_chunks: 24,
+    max_bytes: 4 * 1024 * 1024,
+    max_ms: 2,
 };
 
 impl UploadBudget {
@@ -2196,9 +2200,10 @@ impl Renderer {
             self.config.width = new_size.width;
             self.config.height = new_size.height;
             self.surface.configure(&self.device, &self.config);
-            self.depth_texture =
+            self.depth_texture = std::sync::Arc::new(
                 Self::create_depth_texture(&self.device, &self.config, "Depth Texture")
-                    .create_view(&wgpu::TextureViewDescriptor::default());
+                    .create_view(&wgpu::TextureViewDescriptor::default()),
+            );
             self.gui
                 .set_screen(&self.queue, new_size.width, new_size.height);
         }
@@ -2464,6 +2469,23 @@ impl Renderer {
             slot as u64 * 16,
             bytemuck::bytes_of(&value),
         );
+    }
+
+    /// Vrai si une sphère monde `(center, radius)` est visible cette frame
+    /// (intersection du frustum courant et pas entièrement au-delà du
+    /// brouillard). Reprend exactement le critère du culling des entités
+    /// (`set_entities_layers`) pour que l'app puisse écarter les entités
+    /// lointaines **avant** de construire leurs données/visuels coûteux.
+    pub fn sphere_visible(&self, center: [f32; 3], radius: f32) -> bool {
+        let (_, fog_end, fog_kind, _) = self.fog_parameters();
+        !sphere_culled(
+            self.view_frustum.as_ref(),
+            center,
+            radius,
+            self.camera_pos,
+            fog_end,
+            fog_kind != 1,
+        )
     }
 
     pub fn update_uniforms(&mut self, mvp: &[[f32; 4]; 4], camera_pos: [f32; 3]) {
@@ -3176,7 +3198,30 @@ impl Renderer {
     }
 
     /// Active/désactive le fond panorama (menu principal).
+    ///
+    /// En entrant dans le panorama (retour au menu), les lots d'entités du
+    /// monde précédent sont vidés : ils ne peuvent plus être dessinés par
+    /// erreur et la prochaine partie repart d'un fingerprint neuf.
     pub fn set_panorama(&mut self, visible: bool) {
+        if visible && !self.panorama_visible {
+            self.entity_layer_batches.clear();
+            self.entity_glow_batches.clear();
+            self.entity_layer_fingerprint = 0;
+            self.armor_stands.clear();
+            self.armor_stands_rendered = false;
+            self.player_visible = false;
+            self.player_index_count = 0;
+            self.glint.set_armor(
+                &self.device,
+                &self.queue,
+                &crate::render::entity::glint::GlintMesh::default(),
+            );
+            self.glint.set_player(
+                &self.device,
+                &self.queue,
+                &crate::render::entity::glint::GlintMesh::default(),
+            );
+        }
         self.panorama_visible = visible;
     }
 

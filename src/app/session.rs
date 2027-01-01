@@ -379,6 +379,12 @@ impl App {
         // Un nouveau monde ne doit jamais hériter des boss/raids/véhicules de
         // la session précédente (les mobs/items sont vidés plus bas).
         self.reset_native_dynamic_state();
+        // `Minecraft.clearLevel` : les mobs du monde précédent ne doivent
+        // jamais s'ajouter à ceux restaurés/créés dans le nouveau monde (sinon
+        // chaque retour au titre puis « Rejouer » doublerait la population).
+        // Vidé avant `spawn_autoplay_mobs`, la restauration native/Java et les
+        // spawns de structures/villages ci-dessous.
+        self.mobs.clear();
 
         // Mode de jeu de la sauvegarde (`level.json`, `GameType.getId()` :
         // 0 survie … 3 spectateur) : détermine la portée du raycast (4.5/5.0),
@@ -569,6 +575,18 @@ impl App {
                 saves::restore_pois(world.pois_mut(), saved_pois);
             }
             self.restore_native_entities(entities);
+            // Monde déjà sauvegardé (`entities.json` présent) : les chunks
+            // préchargés autour du spawn ont déjà reçu leur population
+            // initiale (`ChunkStatus.SPAWN`) lors d'une session précédente.
+            // Ne pas rejouer le batch déterministe par-dessus les mobs
+            // restaurés (sinon chaque rechargement double les troupeaux).
+            let entities_file =
+                saves::dimension_path(&save.dir, loaded_dimension).join("entities.json");
+            if entities_file.is_file() {
+                if let Ok(mut world) = self.world.lock() {
+                    let _ = world.drain_pending_initial_mob_spawns();
+                }
+            }
         }
         // Monde Java : `Data.DragonFight` de `level.dat` est lu (jamais écrit).
         self.install_java_dragon_fight(&save, loaded_dimension);
@@ -911,6 +929,15 @@ impl App {
             }
             let native = saves::load_entities_dim(&loaded.save.dir, portal.target_dim);
             self.restore_native_entities(&native);
+            // Dimension native déjà visitée/sauvegardée : ne pas rejouer le
+            // spawn initial déterministe des chunks préchargés (doublons).
+            let entities_file = saves::dimension_path(&loaded.save.dir, portal.target_dim)
+                .join("entities.json");
+            if entities_file.is_file() {
+                if let Ok(mut world) = self.world.lock() {
+                    let _ = world.drain_pending_initial_mob_spawns();
+                }
+            }
         }
         // `Data.DragonFight` d'un monde Java (lecture seule) : état du combat
         // relu à l'entrée dans l'End, sans jamais écrire dans `level.dat`.
@@ -2145,6 +2172,66 @@ fn bedrock_id() -> u16 {
     crate::minecraft_data::id_by_name("bedrock").unwrap_or(31)
 }
 
+/// Retire le monde courant et tout son état dynamique au retour à l'écran
+/// titre (`Minecraft.clearLevel` / `disconnect`, « Save and Quit to Title » et
+/// `DeathScreen.handleExitToTitleScreen`).
+///
+/// L'appelant sauvegarde d'abord (`save_world`) ; ce nettoyage vide ensuite
+/// entités, items, état dynamique (boss/raids/véhicules/projectiles/TNT…),
+/// block entities, joueur, monde (remplacé par un monde vide) et buffers de
+/// rendu des entités, pour qu'aucune entité du monde précédent ne reste
+/// visible derrière le panorama du menu et qu'un monde rechargé reparte d'un
+/// état propre (`self.mobs` ne se cumule pas avec les mobs restaurés).
+impl App {
+    pub fn unload_world_for_title(&mut self) {
+        if let Some(a) = &mut self.audio {
+            a.stop_all();
+        }
+        self.mobs.clear();
+        self.items.clear();
+        self.reset_native_dynamic_state();
+        // Registre global des block entities (coffres, panneaux, générateurs,
+        // commandes, ruches, passerelles) : remplacé par un registre vide.
+        self.restore_block_entities(&[]);
+        self.player = None;
+        self.world = Arc::new(Mutex::new(World::new()));
+        self.mesher = None;
+        self.decorator = None;
+        self.world_dir = None;
+        self.modified_blocks.clear();
+        self.java_entity_raw.clear();
+        self.java_block_entity_raw.clear();
+        self.java_player_source = None;
+        self.pending_mob_damage_source = None;
+        self.dead = false;
+        self.death_ticks = 0;
+        self.confirm_prev = None;
+        self.targeted_block = None;
+        self.mining_target = None;
+        self.container = None;
+        self.chat_open = false;
+        // Sparse les buffers GPU tout de suite : même si la frame suivante
+        // court-circuite le rendu des entités, aucun lot du monde précédent ne
+        // subsiste dans le renderer.
+        if let Some(r) = &mut self.renderer {
+            r.set_entities_layers(&[], &[]);
+            r.set_armor_stands(&[]);
+            r.set_items_lit(&[], 0.0, &[]);
+            r.set_block_entities(&[]);
+        }
+        self.game_state = GameState::MainMenu;
+        self.release_mouse();
+    }
+
+    /// Retour au menu principal depuis une partie en cours : sauvegarde puis
+    /// déchargement complet du monde (`Vanilla`: `Minecraft.clearLevel`).
+    pub fn leave_world_to_title(&mut self) {
+        self.save_world();
+        self.unload_world_for_title();
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2154,6 +2241,57 @@ mod tests {
         let mut app = App::new();
         app.audio = None;
         app
+    }
+
+    /// Retour au titre : le monde, les entités, le joueur et l'état dynamique
+    /// sont déchargés (plus d'entités visibles au menu, aucun cumul au
+    /// prochain chargement de monde).
+    #[test]
+    fn retour_au_titre_decharge_monde_entites_et_joueur() {
+        use crate::entity::registry::MobKind;
+        let mut app = test_app();
+        app.game_state = GameState::Playing;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 65.0, 0.5)));
+        let mut rng = 5u32;
+        app.mobs.push(Mob::new(
+            MobKind::Sheep,
+            Vector3::new(1.5, 65.0, 1.5),
+            &mut rng,
+        ));
+        app.world = Arc::new(Mutex::new(World::with_seed(9)));
+        if let Ok(mut world) = app.world.lock() {
+            world.get_or_create_chunk(0, 0);
+            assert!(world.loaded_chunk_count() > 0);
+        }
+        app.dead = true;
+        app.death_ticks = 3;
+        app.confirm_prev = Some(GameState::Playing);
+        app.world_dir = Some("__test_decharge".to_string());
+        app.modified_blocks.insert((1, 2, 3), 1);
+
+        app.unload_world_for_title();
+
+        assert_eq!(app.game_state, GameState::MainMenu);
+        assert!(app.mobs.is_empty(), "mobs du monde précédent vidés");
+        assert!(app.items.is_empty());
+        assert!(app.player.is_none(), "joueur déchargé");
+        assert!(app.world_dir.is_none(), "plus de monde à sauvegarder");
+        assert!(app.modified_blocks.is_empty());
+        assert!(!app.dead);
+        assert_eq!(app.death_ticks, 0);
+        assert_eq!(app.confirm_prev, None);
+        assert_eq!(
+            app.world.lock().unwrap().loaded_chunk_count(),
+            0,
+            "monde remplacé par un monde vide"
+        );
+        // Un nouveau monde repart d'une liste de mobs vide.
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(0.5, 65.0, 0.5),
+            &mut rng,
+        ));
+        assert!(app.mobs.iter().all(|m| m.initial_spawn_chunk.is_none()));
     }
 
     /// Dossier de sauvegarde temporaire sous `./saves` (le worker relit les
@@ -2441,12 +2579,14 @@ mod tests {
         };
         let dir = temp_world("flat", &mut save);
         let loaded = load_world_blocking(save, 3);
-        // Rayon de préchargement 3 → 7×7 chunks (au lieu du seul 5×5).
-        assert_eq!(loaded.world.chunks.len(), 49, "7×7 chunks préchargés");
+        // Rayon de préchargement 3 + marge 2 (`preload_margin`) → 5 → 11×11
+        // chunks (la marge couvre les 8 voisins 3×3 de la couronne visible,
+        // seul le rayon visible 3 est maillé : 7×7 sections).
+        assert_eq!(loaded.world.chunks.len(), 121, "11×11 chunks préchargés");
         assert_eq!(
             loaded.world.section_meshes.len(),
             49,
-            "maillage initial complet (une section par colonne plate)"
+            "maillage initial de la couronne visible (7×7 sections plates)"
         );
         // Spawn au-dessus de l'herbe (y local 3 → 4) au centre (0,0).
         assert_eq!(loaded.spawn_pos, Point3::new(0.5, 4.0, 0.5));
