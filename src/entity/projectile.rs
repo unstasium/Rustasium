@@ -2482,11 +2482,19 @@ impl Projectile {
                     if small {
                         let previous_fire = mobs[i].fire_ticks;
                         mobs[i].set_seconds_on_fire(5);
-                        if !mobs[i].hurt_from_projectile(damage) {
+                        let hurt_ok = mobs[i].hurt_from_projectile(damage);
+                        if !hurt_ok {
                             mobs[i].fire_ticks = previous_fire;
+                        } else {
+                            // `SmallFireball.onHitEntity` : `doEnchantDamageEffects`
+                            // (Épines de la victime) seulement si `hurt` réussit.
+                            self.mob_thorns_after_projectile_hit(mobs, i);
                         }
                     } else {
+                        // `LargeFireball.onHitEntity` appelle `doEnchantDamageEffects`
+                        // sans conditionner à la réussite de `hurt`.
                         mobs[i].hurt_from_projectile(damage);
+                        self.mob_thorns_after_projectile_hit(mobs, i);
                         self.fireball_explosion = Some(FireballExplosionEvent {
                             position: self.position,
                             power: self.explosion_power.max(1),
@@ -3096,8 +3104,10 @@ impl Projectile {
                             }
                         }
                     }
-                    // `doEnchantDamageEffects(livingentity, entity)` non
-                    // modélisé (aucun enchantement d'arme sur le shulker).
+                    // `ShulkerBullet.onHitEntity` : `doEnchantDamageEffects`
+                    // après un `hurt` réussi (Épines de la victime contre le
+                    // shulker tireur).
+                    self.mob_thorns_after_projectile_hit(mobs, i);
                     mobs[i].velocity = knockback_velocity_with_resistance(
                         mobs[i].velocity,
                         mobs[i].on_ground,
@@ -5159,6 +5169,56 @@ mod tests {
         );
         assert_eq!(mobs[1].equipment.chest.stack.damage, 2);
         assert!(take_pending_thorns_on_player().is_empty());
+        clear_projectiles();
+    }
+
+    /// Boule de feu (Blaze) → mob avec **Épines** : `SmallFireball.onHitEntity`
+    /// appelle `doEnchantDamageEffects` quand `hurt` réussit, la victime
+    /// riposte donc contre le tireur (`thorns`) et son plastron s'use de 2.
+    #[test]
+    fn petite_boule_de_feu_contre_epines_blesse_le_tireur() {
+        clear_projectiles();
+        let world = flat_world();
+        let mut rng = 29u32;
+        let mut shooter = Mob::new(MobKind::Blaze, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        shooter.health = 20.0;
+        let mut victim = Mob::new(MobKind::Zombie, Vector3::new(12.5, 300.0, 8.5), &mut rng);
+        victim.health = 100.0;
+        victim.ai.anger_ticks = 1000;
+        let chest = crate::minecraft_data::item_id_by_name("diamond_chestplate").unwrap() as u16;
+        victim.equipment.chest.stack = crate::inventory::ItemStack::new_item(chest, 1);
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        assert!(meta.add("thorns", 3));
+        victim.equipment.chest.meta = Some(meta);
+        victim.rng = graine_epines_projectile([0, 0, 3, 0]);
+        let mut p = Projectile::small_fireball_from_mob(
+            Vector3::new(4.5, 300.6, 8.5),
+            1.0,
+            0.0,
+            0.0,
+            &mut rng,
+        );
+        p.owner_index = Some(0);
+        p.owner_kind = Some(MobKind::Blaze);
+        p.fireball_power = Vector3::new(0.0, 0.0, 0.0);
+        p.position = Vector3::new(11.6, 300.6, 8.5);
+        p.velocity = Vector3::new(0.5, 0.0, 0.0);
+        let mut mobs = vec![shooter, victim];
+        let mut no_hit = |_dmg: f32, _kb: Vector3<f32>, _on_fire: bool| true;
+        for _ in 0..20 {
+            if p.is_removed() {
+                break;
+            }
+            p.tick(&world, None, &mut mobs, &mut no_hit);
+        }
+        assert!(p.is_removed(), "boule de feu retirée à l'impact");
+        assert!(mobs[1].health < 100.0, "victime blessée par la boule de feu");
+        assert!(
+            mobs[0].health < 20.0,
+            "Blaze blessé par les Épines : {}",
+            mobs[0].health
+        );
+        assert_eq!(mobs[1].equipment.chest.stack.damage, 2);
         clear_projectiles();
     }
 

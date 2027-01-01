@@ -3716,9 +3716,23 @@ impl App {
                 // et tridents (les lancés/potions n'ont pas cet appel).
                 let owner_mob_uid =
                     p.owner_index.and_then(|oi| mobs.get(oi).map(|m| m.uid));
+                // `doEnchantDamageEffects` (Épines du joueur) est appelé sur
+                // un impact direct de flèche/trident, ainsi que par
+                // `SmallFireball`/`LargeFireball`, `ShulkerBullet` et
+                // `WitherSkull` (jamais par les explosions ni les potions).
                 let thorns_projectile_on_player = p.owner
                     == projectile::ProjectileOwner::Mob
-                    && (p.kind.is_arrow() || p.kind == ProjectileKind::Trident);
+                    && matches!(
+                        p.kind,
+                        ProjectileKind::Arrow
+                            | ProjectileKind::SpectralArrow
+                            | ProjectileKind::Trident
+                            | ProjectileKind::Fireball
+                            | ProjectileKind::SmallFireball
+                            | ProjectileKind::ShulkerBullet
+                            | ProjectileKind::WitherSkull
+                            | ProjectileKind::WitherSkullDangerous
+                    );
                 // `AbstractArrow.onHitEntity` (l. 334-337) : une flèche ou
                 // flèche spectrale sans PierceLevel touche le joueur →
                 // `setArrowCount(+1)` si `hurt` réussit (`ArrowLayer`).
@@ -7657,6 +7671,21 @@ impl App {
                                     )
                                     .with_attacker(MobKind::EnderDragon.display_name()),
                                 );
+                                // `EnderDragon.knockBack`/`hurt` :
+                                // `doEnchantDamageEffects(this, player)` →
+                                // Épines du joueur contre le dragon attaquant.
+                                if !self.player_health.is_dead() {
+                                    if let Some(uid) = self
+                                        .mobs
+                                        .iter()
+                                        .find(|m| {
+                                            m.kind == MobKind::EnderDragon && !m.is_dead()
+                                        })
+                                        .map(|m| m.uid)
+                                    {
+                                        self.player_thorns_retaliate(uid);
+                                    }
+                                }
                             }
                         }
                     }
@@ -7936,6 +7965,19 @@ impl App {
                                 )
                                 .with_attacker(MobKind::Wither.display_name()),
                             );
+                            // `WitherSkull.onHitEntity` :
+                            // `doEnchantDamageEffects(wither, joueur)` si le
+                            // joueur est encore vivant → Épines du joueur.
+                            if !self.player_health.is_dead() {
+                                if let Some(uid) = self
+                                    .mobs
+                                    .iter()
+                                    .find(|m| m.kind == MobKind::Wither && !m.is_dead())
+                                    .map(|m| m.uid)
+                                {
+                                    self.player_thorns_retaliate(uid);
+                                }
+                            }
                         }
                         let ticks = p.kind.wither_ticks();
                         if ticks > 0 && self.worlds.difficulty >= 2 {
@@ -14395,6 +14437,64 @@ mod tests {
             }
         }
         panic!("aucune graine ne déclenche Épines");
+    }
+
+    /// Boule de feu de mob → joueur équipé d'**Épines** :
+    /// `SmallFireball` (impact direct) déclenche la riposte du joueur
+    /// (`thorns`) contre le tireur et use son plastron de 2 points.
+    #[test]
+    fn update_projectiles_boule_de_feu_de_mob_riposte_epines_du_joueur() {
+        let mut app = flat_app();
+        app.audio = None;
+        app.world_time = 18000;
+        app.player_health.health = 20.0;
+        app.player_health.invulnerable = 0;
+        projectile::clear_projectiles();
+        let chest =
+            crate::minecraft_data::item_id_by_name("diamond_chestplate").unwrap() as u16;
+        let slot = crate::inventory::Inventory::armor_slot(2);
+        app.inventory.slots[slot] = crate::inventory::ItemStack::new_item(chest, 1);
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        assert!(meta.add("thorns", 3));
+        app.inventory.set_meta(slot, Some(meta));
+        app.rng = graine_epines_mobs_test([0, 0, 3, 0]);
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 41u32;
+        let mut blaze = Mob::new(
+            MobKind::Blaze,
+            Vector3::new(p.x - 4.0, p.y, p.z),
+            &mut rng,
+        );
+        blaze.health = 20.0;
+        blaze.ai.anger_ticks = 1000;
+        app.mobs.push(blaze);
+        let mut fireball = projectile::Projectile::small_fireball_from_mob(
+            Vector3::new(p.x - 4.0, p.y + 1.0, p.z),
+            1.0,
+            0.0,
+            0.0,
+            &mut rng,
+        );
+        fireball.owner_index = Some(0);
+        fireball.owner_kind = Some(MobKind::Blaze);
+        fireball.fireball_power = Vector3::new(0.0, 0.0, 0.0);
+        fireball.position = Vector3::new(p.x - 1.1, p.y + 0.8, p.z);
+        fireball.velocity = Vector3::new(0.5, 0.0, 0.0);
+        projectile::spawn_projectile(fireball);
+        for _ in 0..10 {
+            app.update_projectiles();
+            if projectile::projectile_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(projectile::projectile_count(), 0, "boule de feu retirée");
+        assert!(
+            app.mobs[0].health < 20.0,
+            "le Blaze encaisse les Épines du joueur ({})",
+            app.mobs[0].health
+        );
+        assert_eq!(app.inventory.slots[slot].damage, 2);
+        projectile::clear_projectiles();
     }
 
     /// Flèche du joueur → mob équipé d'**Épines** : `update_projectiles` publie

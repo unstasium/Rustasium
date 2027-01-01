@@ -24,12 +24,15 @@
 //     (tirage de la pièce d'armure, jet de chance, dégâts, `hurtAndBreak(2)`).
 //     Câblé dans `app/gameplay.rs` (`attack_mob_with_item`,
 //     `player_thorns_retaliate`, `apply_mob_thorns_to_player`), `app/mobs.rs`
-//     (mêlée mob↔mob et projectile↔joueur) et `entity/projectile.rs`
-//     (flèches/tridents sur mob). Écarts documentés restants :
-//     `DamageEffects.THORNS` (`enchant.thorns.hit`) n'est pas joué ; les
-//     déclenchements par attaques spéciales hors mêlée/flèche/trident
-//     (boules de feu, crânes du Wither, projectile de Shulker, Slime, dragon,
-//     loup/abeille…) ne sont pas câblés ; plusieurs ripostes dans le même
+//     (mêlée mob↔mob, projectiles directs flèche/trident/boule de feu/
+//     projectile de shulker contre le joueur, crâne du Wither et collision du
+//     dragon) et `entity/projectile.rs` (flèches/tridents/boules de feu/
+//     projectiles de shulker sur mob). `DamageEffects.THORNS`
+//     (`enchant.thorns.hit`) est joué par `play_player_hurt_sound` à partir de
+//     la source enregistrée. Écarts documentés restants :
+//     les déclenchements par d'autres attaques spéciales hors
+//     mêlée/projectiles directs/collision du dragon (Slime, loup/abeille…)
+//     restent à vérifier ; plusieurs ripostes dans le même
 //     `doPostHurtEffects` suivent l'invulnérabilité simple de `PlayerHealth`
 //     (la comparaison `amount > lastHurt` de `LivingEntity.hurt` n'est pas
 //     rejouée) ;

@@ -14,6 +14,24 @@
 - **Tests** : `snapshot_partage_filtre_les_types_non_rendus_et_suit_le_brossage`
   vert (fourneau absent, bloc suspect présent, brossage → nouvel instantané,
   `snapshot_all` exhaustif) ; suite `snapshot_` (8 tests) verte.
+### Gameplay/combat : Épines sur les attaques spéciales (boules de feu, projectile de shulker, crâne du Wither, dragon)
+- **`entity/projectile.rs`** : `SmallFireball` sur mob appelle
+  `mob_thorns_after_projectile_hit` quand `hurt` réussit (comme
+  `SmallFireball.onHitEntity`), `LargeFireball` l'appelle sans condition
+  (`LargeFireball.onHitEntity`), et `ShulkerBullet` après un impact réussi
+  (`ShulkerBullet.onHitEntity`).
+- **`app/mobs.rs`** : les impacts **directs** de `Fireball`/`SmallFireball`/
+  `ShulkerBullet`/`WitherSkull` de mob sur le joueur déclenchent
+  `player_thorns_retaliate` comme les flèches/tridents ; `BossEvent::
+  CollisionDamage` (dragon `knockBack`/`hurt`) et le crâne du Wither blessant
+  le joueur ripostent aussi par les Épines du joueur (joueur encore vivant).
+  Les explosions et potions ne déclenchent pas Épines, comme Vanilla.
+- **En-tête** `entity/enchant_effects.rs` mis à jour (source sonore
+  `enchant.thorns.hit` déjà jouée via `play_player_hurt_sound`, liste des
+  attaques spéciales câblées).
+- **Tests** : `petite_boule_de_feu_contre_epines_blesse_le_tireur`,
+  `update_projectiles_boule_de_feu_de_mob_riposte_epines_du_joueur` verts ;
+  suite `epines` (11 tests) verte.
 ### Gameplay/véhicules : nom personnalisé des wagonnets posés par le joueur
 - **`app/gameplay.rs`** (`MinecartItem.useOn`) : un wagonnet posé depuis un
   item renommé reprend le nom personnalisé de la pile
