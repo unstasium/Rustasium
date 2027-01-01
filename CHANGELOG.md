@@ -31,6 +31,22 @@
   joueur poussé puis arrêté à `x = 19,3` au lieu de traverser à `18,5`) et
   suite `shulker` (59 tests) verte.
 
+### Gameplay/entités : IDs runtime `Entity.getId()` pour le Warden et les cadres de carte
+- **`entity/mob.rs`** : `Warden.applyDarknessAround` utilise
+  `(tickCount + Mob::entity_id) % 120 == 0` (ID runtime global) au lieu de
+  `tickCount % 120`, ce qui désynchronise les Wardens comme Vanilla.
+- **`entity/decoration.rs`** : `ItemFrame::entity_id` (`Entity.getId()`
+  runtime, non persisté) alloué par `ItemFrame::ensure_entity_id` à l'entrée
+  dans le monde ; `app/gameplay.rs` l'alloue à la pose et à chaque cadre
+  chargé/importé (`tick_decorations`), et `frame_marker_entity_id` l'utilise
+  en priorité pour `MapItemSavedData.frameMarkers` / `MapFrame.entityId`
+  (repli UUID/position conservé pour les tests hors monde). Les cadres des
+  structures (élytre des cités de l'End) reçoivent aussi leur ID.
+- **Tests** : `warden_darkness_toutes_les_120_ticks_et_rayon_20` étendu au
+  décalage par ID (`(100 + 20) % 120`), `id_runtime_de_cadre`,
+  `identifiant_marqueur_cadre_utilise_id_runtime` ; suites `decoration`,
+  `saved_decoration`, `cadres_tableaux` vertes.
+
 ### Gameplay/commandes : source positionnée des `run_command` de panneaux
 - **`command/dispatcher.rs`** : `Context::source_override` (source initiale
   imposée) pris en compte par `resolve_source` avant les modificateurs

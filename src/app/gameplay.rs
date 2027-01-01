@@ -15215,7 +15215,8 @@ impl App {
                 return false;
             }
             let uuid = Some(crate::entity::new_java_uuid(&mut self.rng));
-            let frame = ItemFrame::new(tile, hit.face, glow, uuid);
+            let mut frame = ItemFrame::new(tile, hit.face, glow, uuid);
+            frame.ensure_entity_id();
             let position = frame.position();
             self.worlds.decorations.push(Decoration::Frame(frame));
             // `HangingEntityItem.useOn` (sidedSuccess) via `ItemStack.useOn` :
@@ -15340,11 +15341,15 @@ impl App {
         removed.len()
     }
 
-    /// Identifiant stable d'un cadre pour `MapItemSavedData.frameMarkers`
-    /// (`ItemFrame.getId()` côté Vanilla). Le moteur n'a pas de compteur
-    /// d'entités global : l'UUID Java du cadre s'il existe, sinon un hachage
-    /// déterministe de sa position (documenté comme écart).
+    /// Identifiant d'un cadre pour `MapItemSavedData.frameMarkers`
+    /// (`ItemFrame.getId()` côté Vanilla) : l'ID runtime global
+    /// [`ItemFrame::entity_id`] dès que le cadre est dans le monde. Repli
+    /// déterministe (UUID Java puis position) pour les cadres hors monde des
+    /// tests purs, sans consommer l'ID global.
     fn frame_marker_entity_id(frame: &crate::entity::decoration::ItemFrame) -> i32 {
+        if frame.entity_id != 0 {
+            return frame.entity_id;
+        }
         if let Some(uuid) = frame.uuid {
             return uuid[0] ^ uuid[1].rotate_left(7) ^ uuid[2].rotate_left(13) ^ uuid[3].rotate_left(21);
         }
@@ -15371,6 +15376,13 @@ impl App {
             }
         }
         drop(world);
+        // Cadres importés/rechargés : `Entity.getId()` est alloué à l'entrée
+        // dans le monde (non persisté en Vanilla).
+        for decoration in &mut self.worlds.decorations {
+            if let crate::entity::decoration::Decoration::Frame(frame) = decoration {
+                frame.ensure_entity_id();
+            }
+        }
         // `MapItemSavedData.tickCarriedBy` côté cadre : une carte exposée met
         // à jour sa décoration `FRAME` (et `frameMarkers`) à chaque tick.
         for decoration in &self.worlds.decorations {
@@ -30389,6 +30401,20 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first.iter().map(|o| o.value).sum::<i32>(), 700);
         assert_eq!(first[0].value, 617, "palier Vanilla");
+    }
+
+    /// Le marqueur de carte d'un cadre dans le monde utilise
+    /// `ItemFrame.getId()` (ID runtime global), pas le repli UUID/position.
+    #[test]
+    fn identifiant_marqueur_cadre_utilise_id_runtime() {
+        use crate::entity::decoration::ItemFrame;
+        use crate::world::chunk::Face;
+        data();
+        let mut frame = ItemFrame::new([2, 64, 3], Face::South, false, Some([1, 2, 3, 4]));
+        assert_ne!(App::frame_marker_entity_id(&frame), 0, "repli hors monde");
+        frame.ensure_entity_id();
+        assert!(frame.entity_id > 0);
+        assert_eq!(App::frame_marker_entity_id(&frame), frame.entity_id);
     }
 
     /// **Cadres/tableaux** : pose sur une face pleine, orientation, insertion,

@@ -184,6 +184,10 @@ pub struct ItemFrame {
     pub invisible: bool,
     pub fixed: bool,
     pub uuid: Option<[i32; 4]>,
+    /// `Entity.getId()` runtime (`MapItemSavedData.frameMarkers` /
+    /// `MapFrame.entityId`). Non persisté comme Vanilla : `0` tant que le
+    /// cadre n'est pas entré dans le monde, alloué par [`Self::ensure_entity_id`].
+    pub entity_id: i32,
     /// NBT `Item` d'origine (métadonnées inconnues préservées à l'export).
     pub item_raw: Option<mc_anvil::nbt::Tag>,
 }
@@ -200,7 +204,16 @@ impl ItemFrame {
             invisible: false,
             fixed: false,
             uuid,
+            entity_id: 0,
             item_raw: None,
+        }
+    }
+
+    /// Alloue l'ID runtime global (`Entity.getId()`) au premier passage dans
+    /// le monde, comme `Mob::ensure_entity_id` ; sans effet s'il est déjà posé.
+    pub fn ensure_entity_id(&mut self) {
+        if self.entity_id == 0 {
+            self.entity_id = crate::entity::next_entity_id();
         }
     }
 
@@ -833,6 +846,21 @@ mod tests {
 
     /// NB : la sérialisation NBT aller-retour est testée dans
     /// `world::java_entity::tests` (le module monde ne dépend pas d'Anvil).
+    /// `ItemFrame.getId()` : ID runtime positif, stable, distinct entre cadres.
+    #[test]
+    fn id_runtime_de_cadre() {
+        let mut a = frame(Face::South);
+        let mut b = frame(Face::North);
+        assert_eq!(a.entity_id, 0, "pas d'ID hors monde");
+        a.ensure_entity_id();
+        b.ensure_entity_id();
+        assert!(a.entity_id > 0 && b.entity_id > 0);
+        assert_ne!(a.entity_id, b.entity_id);
+        let id = a.entity_id;
+        a.ensure_entity_id();
+        assert_eq!(a.entity_id, id, "ID stable");
+    }
+
     #[test]
     fn identifiants_java() {
         let frame = ItemFrame::new([0, 0, 0], Face::South, true, None);
