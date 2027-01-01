@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+### Moteur/rendu : échantillonnage gaussien du ciel et du brouillard en une passe (×2,00)
+- **`render/sky.rs`** : `gaussian_sample3_pair` évalue le noyau gaussien 6³ en un
+  seul parcours (poids `wx`/`wy`/`wz` précalculés hors boucles, un appel `fetch`
+  par point) et accumule simultanément la couleur de ciel et de brouillard ;
+  `update_biome` l'utilise pour `ClientLevel.getSkyColor` + `FogRenderer.setupColor`
+  (216 évaluations `biome_at_quart` au lieu de 432, résultat bit à bit identique).
+- **Mesure reproductible** (`bench_update_biome_gaussien`, `#[ignore]`, 200 positions
+  caméra) : **194,61 ms → 97,51 ms (×2,00)** ; tests `render::sky::tests` :
+  20 passés, 1 ignoré (nouveau test d'équivalence exacte inclus).
+
 ### Moteur/redstone : lectures d'état dédupliquées et propriétés entières sans allocation (×1,5 sur les props, ×1,2 sur `received_power`)
 - **`redstone/props.rs`** : `with_u8` utilise une table statique `LazyLock<[String; 256]>`
   (plus de `value.to_string()` alloué à chaque écriture de `power`/`delay`) et `prop_u8`

@@ -175,6 +175,66 @@ pub fn gaussian_sample3(
     [acc[0] * inv, acc[1] * inv, acc[2] * inv]
 }
 
+/// Variante de [`gaussian_sample3`] pour **deux** couleurs partageant les
+/// mêmes coordonnées (`ClientLevel.getSkyColor` + `FogRenderer.setupColor`) :
+/// un seul appel à `fetch` par point (6³ = 216 au lieu de 2 × 216) et poids
+/// `wx`/`wy`/`wz` précalculés hors des boucles. Même noyau, même ordre
+/// d'accumulation (résultat identique bit à bit à deux appels séparés).
+pub fn gaussian_sample3_pair(
+    pos: [f64; 3],
+    fetch: &dyn Fn(i32, i32, i32) -> ([f32; 3], [f32; 3]),
+) -> ([f32; 3], [f32; 3]) {
+    const K: [f64; 7] = [0.0, 1.0, 4.0, 6.0, 4.0, 1.0, 0.0];
+    let i = pos[0].floor() as i32;
+    let j = pos[1].floor() as i32;
+    let k = pos[2].floor() as i32;
+    let fx = pos[0] - i as f64;
+    let fy = pos[1] - j as f64;
+    let fz = pos[2] - k as f64;
+    let lerp = |t: f64, a: f64, b: f64| a + t * (b - a);
+    let mut wx = [0.0f64; 6];
+    let mut wy = [0.0f64; 6];
+    let mut wz = [0.0f64; 6];
+    for l in 0..6 {
+        wx[l] = lerp(fx, K[l + 1], K[l]);
+        wy[l] = lerp(fy, K[l + 1], K[l]);
+        wz[l] = lerp(fz, K[l + 1], K[l]);
+    }
+    let mut total = 0.0f64;
+    let mut acc_a = [0.0f32; 3];
+    let mut acc_b = [0.0f32; 3];
+    for l in 0..6 {
+        let qx = i - 2 + l as i32;
+        let wxl = wx[l];
+        for m in 0..6 {
+            let qy = j - 2 + m as i32;
+            let wxy = wxl * wy[m];
+            for n in 0..6 {
+                let qz = k - 2 + n as i32;
+                let w = wxy * wz[n];
+                total += w;
+                let (a, b) = fetch(qx, qy, qz);
+                let wf = w as f32;
+                acc_a[0] += a[0] * wf;
+                acc_a[1] += a[1] * wf;
+                acc_a[2] += a[2] * wf;
+                acc_b[0] += b[0] * wf;
+                acc_b[1] += b[1] * wf;
+                acc_b[2] += b[2] * wf;
+            }
+        }
+    }
+    let inv = if total.abs() > 1e-12 {
+        (1.0 / total) as f32
+    } else {
+        0.0
+    };
+    (
+        [acc_a[0] * inv, acc_a[1] * inv, acc_a[2] * inv],
+        [acc_b[0] * inv, acc_b[1] * inv, acc_b[2] * inv],
+    )
+}
+
 /// `ClientLevel.getSkyColor` : couleur du ciel = couleur du biome × facteur
 /// horaire, puis assombrie par la pluie (`×5/16`), l'orage et enfin éclaircie
 /// par le flash d'éclair (`getSkyFlashTime`, `0.45` vers `(0.8, 0.8, 1.0)`).
@@ -1500,22 +1560,19 @@ impl SkyRenderer {
         let (sky, fog) = crate::world::gen::with_world_gen(seed, |g| {
             // `ClientLevel.getSkyColor` et `FogRenderer.setupColor` utilisent le
             // **même** noyau gaussien sur `getNoiseBiomeAtQuart` ; la teinte de
-            // luminosité du brouillard est appliquée après (linéaire).
-            let sky = gaussian_sample3(base, &|qx, qy, qz| {
+            // luminosité du brouillard est appliquée après (linéaire). Un seul
+            // échantillonnage par point sert les deux couleurs (216 évaluations
+            // de biome au lieu de 432).
+            gaussian_sample3_pair(base, &|qx, qy, qz| {
                 let id = g.biome_at_quart(qx, qy, qz);
                 match crate::world::gen::biome::biome(id) {
-                    Some(b) => rgb24(b.effects.sky_color),
-                    None => PLAINS_SKY_COLOR,
+                    Some(b) => (
+                        rgb24(b.effects.sky_color),
+                        rgb24(b.effects.fog_color),
+                    ),
+                    None => (PLAINS_SKY_COLOR, PLAINS_FOG_COLOR),
                 }
-            });
-            let fog = gaussian_sample3(base, &|qx, qy, qz| {
-                let id = g.biome_at_quart(qx, qy, qz);
-                match crate::world::gen::biome::biome(id) {
-                    Some(b) => rgb24(b.effects.fog_color),
-                    None => PLAINS_FOG_COLOR,
-                }
-            });
-            (sky, fog)
+            })
         })
         .unwrap_or((PLAINS_SKY_COLOR, PLAINS_FOG_COLOR));
         if sky != self.biome_sky || fog != self.biome_fog {
@@ -1782,6 +1839,113 @@ mod tests {
         // échantillons et suit le centre (noyau symétrique).
         let l = gaussian_sample3([10.0, 0.0, 0.0], &|x, _, _| [x as f32, 0.0, 0.0]);
         assert!(l[0] > 6.0 && l[0] < 14.0, "moyenne locale {l:?}");
+    }
+
+    /// La variante à deux sorties est strictement identique à deux appels de
+    /// `gaussian_sample3` (même noyau, même ordre d'accumulation).
+    #[test]
+    fn echantillonnage_gaussien_du_ciel_pair_equivaut_a_deux_appels() {
+        let fetch_a = |x: i32, y: i32, z: i32| {
+            [
+                (x as f32) * 0.13 + 0.2,
+                (y as f32) * -0.07 + 1.1,
+                (z as f32) * 0.05 - 0.3,
+            ]
+        };
+        let fetch_b = |x: i32, y: i32, z: i32| {
+            [
+                ((x + z) as f32) * 0.011 + 0.7,
+                (y as f32 * 0.3).sin(),
+                (x as f32 * 0.2).cos(),
+            ]
+        };
+        for pos in [
+            [0.3, 0.7, 1.2],
+            [-4.6, 12.25, 33.9],
+            [100.0, -64.5, 7.75],
+        ] {
+            let a = gaussian_sample3(pos, &fetch_a);
+            let b = gaussian_sample3(pos, &fetch_b);
+            let (pa, pb) = gaussian_sample3_pair(pos, &|x, y, z| {
+                (fetch_a(x, y, z), fetch_b(x, y, z))
+            });
+            assert_eq!(a, pa, "ciel identique pour {pos:?}");
+            assert_eq!(b, pb, "brouillard identique pour {pos:?}");
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : `update_biome` (216 évaluations
+    /// de biome) — deux `gaussian_sample3` (ancien) contre
+    /// `gaussian_sample3_pair` (nouveau), 200 positions caméra.
+    /// `cargo test --bin minecraft_rs --profile test bench_update_biome_gaussien -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_update_biome_gaussien() {
+        use std::time::Instant;
+        assert!(crate::minecraft_data::init());
+        let seed = 42i64;
+        let base_positions: Vec<[f64; 3]> = (0..200)
+            .map(|i| {
+                let f = i as f64;
+                [
+                    (f * 37.0 - 2.0) * 0.25,
+                    (f * 1.7 % 40.0 - 2.0) * 0.25,
+                    (f * 19.0 % 300.0 - 2.0) * 0.25,
+                ]
+            })
+            .collect();
+        let round = |pair: bool| {
+            crate::world::gen::with_world_gen(seed, |g| {
+                let mut acc = 0.0f32;
+                for &base in &base_positions {
+                    if pair {
+                        let (sky, fog) = gaussian_sample3_pair(base, &|qx, qy, qz| {
+                            let id = g.biome_at_quart(qx, qy, qz);
+                            match crate::world::gen::biome::biome(id) {
+                                Some(b) => (
+                                    rgb24(b.effects.sky_color),
+                                    rgb24(b.effects.fog_color),
+                                ),
+                                None => (PLAINS_SKY_COLOR, PLAINS_FOG_COLOR),
+                            }
+                        });
+                        acc += sky[0] + fog[1];
+                    } else {
+                        let sky = gaussian_sample3(base, &|qx, qy, qz| {
+                            let id = g.biome_at_quart(qx, qy, qz);
+                            match crate::world::gen::biome::biome(id) {
+                                Some(b) => rgb24(b.effects.sky_color),
+                                None => PLAINS_SKY_COLOR,
+                            }
+                        });
+                        let fog = gaussian_sample3(base, &|qx, qy, qz| {
+                            let id = g.biome_at_quart(qx, qy, qz);
+                            match crate::world::gen::biome::biome(id) {
+                                Some(b) => rgb24(b.effects.fog_color),
+                                None => PLAINS_FOG_COLOR,
+                            }
+                        });
+                        acc += sky[0] + fog[1];
+                    }
+                }
+                std::hint::black_box(acc);
+            })
+            .expect("worldgen");
+        };
+        let mut best_old = f64::INFINITY;
+        let mut best_new = f64::INFINITY;
+        for _ in 0..3 {
+            let t = Instant::now();
+            round(false);
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = Instant::now();
+            round(true);
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "bench_update_biome_gaussien (200 positions) : deux passes {best_old:.2} ms → passe unique {best_new:.2} ms (×{:.2})",
+            best_old / best_new.max(1e-9)
+        );
     }
 
     #[test]
