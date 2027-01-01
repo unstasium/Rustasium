@@ -10102,10 +10102,12 @@ impl Mob {
         }
     }
 
-    /// Position des yeux (pour le regard) : 85 % de la hauteur ; le Phantom
-    /// utilise `getStandingEyeHeight = height × 0.35` (Phantom.java:91-93).
-    pub fn eye_position(&self) -> Vector3<f32> {
-        let eye = if self.kind == MobKind::Phantom {
+    /// Hauteur des yeux (`Entity.getEyeHeight()` / `getStandingEyeHeight`) :
+    /// 85 % de la hauteur, avec les surcharges Vanilla connues (Phantom 0.35,
+    /// Piglin 1.79 / bébé −0.82, SnowGolem 1.7, Shulker 0.5, Guardian ×0.5,
+    /// PiglinBrute 1.79, Camel `dimensions.height − 0.1` assis/debout).
+    pub fn eye_height(&self) -> f32 {
+        if self.kind == MobKind::Phantom {
             self.height() * 0.35
         } else if self.kind == MobKind::Piglin {
             // `Piglin.getStandingEyeHeight` (Piglin.java:219-222) :
@@ -10126,9 +10128,24 @@ impl Mob {
             self.height() * 0.5
         } else if self.kind == MobKind::PiglinBrute {
             PIGLIN_EYE_HEIGHT
+        } else if self.kind == MobKind::Camel {
+            // `Camel.getStandingEyeHeight` : `dimensions.height − 0.1`, avec
+            // `SITTING_DIMENSIONS = hauteur − 1.43` assis (Camel.java:74,133).
+            let dim = if self.camel.as_ref().is_some_and(CamelState::is_sitting) {
+                (self.kind.height() - 1.43) * self.scale()
+            } else {
+                self.height()
+            };
+            (dim - 0.1).max(0.0)
         } else {
             self.height() * 0.85
-        };
+        }
+    }
+
+    /// Position des yeux (pour le regard) : [`Self::eye_height`] au-dessus
+    /// des pieds.
+    pub fn eye_position(&self) -> Vector3<f32> {
+        let eye = self.eye_height();
         Vector3::new(self.position.x, self.position.y + eye, self.position.z)
     }
 
@@ -10137,10 +10154,10 @@ impl Mob {
     /// espèces courantes (`Pig`/`Wolf`/`Rabbit` 0.6·eye, `Ocelot`/`Parrot`
     /// 0.5·eye, `Fox` 0.55·eye, `SnowGolem` 0.75·eye, `Bee` 0.5·eye et
     /// 0.2·width, `Allay` 0.6·eye et 0.1·width, `IronGolem` 0.875·eye,
-    /// `Llama`/`TraderLlama` 0.75·eye et 0.5·width). Le Camel (ancre animée)
-    /// garde l'offset générique (écart documenté).
+    /// `Llama`/`TraderLlama` 0.75·eye et 0.5·width). Le Camel utilise sa
+    /// surcharge animée via [`Self::leash_offset_at`].
     pub fn leash_offset(&self) -> Vector3<f32> {
-        let eye = self.height() * 0.85;
+        let eye = self.eye_height();
         let width = self.width();
         let (y, z) = match self.kind {
             MobKind::Pig | MobKind::Wolf | MobKind::Rabbit | MobKind::Strider => {
@@ -10158,16 +10175,48 @@ impl Mob {
         Vector3::new(0.0, y, z)
     }
 
-    /// Point d'attache de la corde en coordonnées monde : offset local tourné
-    /// par le lacet du corps (`MobRenderer.renderLeash`, l. 52-58).
+    /// `Entity.getLeashOffset(float partialTick)` : délègue à
+    /// [`Self::leash_offset`], sauf le Camel dont l'ancre suit l'animation
+    /// assise/debout (`Camel.getLeashOffset(float)` → `getLeashOffset()`).
+    pub fn leash_offset_at(&self, partial: f32) -> Vector3<f32> {
+        if self.kind == MobKind::Camel {
+            if self.camel.is_some() {
+                let y = self.camel_body_anchor_y_offset(true, partial)
+                    - 0.2 * self.scale();
+                return Vector3::new(0.0, y, self.width() * 0.56);
+            }
+        }
+        self.leash_offset()
+    }
+
+    /// Point d'attache de la corde en coordonnées monde au tick courant
+    /// (`MobRenderer.renderLeash` : `yBodyRot` courant, position courante).
     pub fn leash_attached_position(&self) -> Vector3<f32> {
-        let o = self.leash_offset();
-        let (s, c) = self.yaw.to_radians().sin_cos();
-        Vector3::new(
-            self.position.x + c * o.z,
-            self.position.y + o.y,
-            self.position.z + s * o.z,
-        )
+        let o = self.leash_offset_at(0.0);
+        let p = crate::render::entity::leash::mob_leash_attach(
+            [o.x, o.y, o.z],
+            [self.prev_position.x, self.prev_position.y, self.prev_position.z],
+            [self.position.x, self.position.y, self.position.z],
+            self.prev_yaw,
+            self.yaw,
+            1.0,
+        );
+        Vector3::new(p[0], p[1], p[2])
+    }
+
+    /// Point d'attache interpolé (`MobRenderer.renderLeash` +
+    /// `getLeashOffset(partialTick)`) : position et `yBodyRot` interpolées.
+    pub fn leash_attached_position_at(&self, partial: f32) -> Vector3<f32> {
+        let o = self.leash_offset_at(partial);
+        let p = crate::render::entity::leash::mob_leash_attach(
+            [o.x, o.y, o.z],
+            [self.prev_position.x, self.prev_position.y, self.prev_position.z],
+            [self.position.x, self.position.y, self.position.z],
+            self.prev_yaw,
+            self.yaw,
+            partial,
+        );
+        Vector3::new(p[0], p[1], p[2])
     }
 
     /// `Mob.canBeLeashed` : `!isLeashed() && !(this instanceof Enemy)`.

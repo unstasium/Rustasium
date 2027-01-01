@@ -1,4 +1,27 @@
 ## [Unreleased]
+### Rendu/entités : laisses fidèles (rotation `yBodyRot`, interpolation, Camel animé)
+- **`render/entity/leash.rs`** : helpers purs de `Vec3.xRot/yRot/zRot`,
+  `mob_leash_attach` (`MobRenderer.renderLeash` : offset local tourné par
+  `yBodyRot` interpolé, position interpolée), `villager_rope_hold`
+  (`AbstractVillager.getRopeHoldPosition`), `player_rope_hold`
+  (`Player.getRopeHoldPosition` complet + branche première personne
+  `LocalPlayer` : nage visuelle, accroupi, vol plané/riptide avec angle
+  `signum(d4)·acos(d3)` et vue interpolée). Corrige la rotation historique des
+  offsets (signe/angle erronés hors yaw 0).
+- **`entity/mob.rs`** : `Mob::eye_height` extrait (surcharges Vanilla connues
+  + Camel `dimensions.height − 0.1`, assis `− 1,43`), `leash_offset` l'utilise,
+  `leash_offset_at(partial)` porte l'ancre animée du Camel
+  (`getBodyAnchorAnimationYOffset`), `leash_attached_position_at(partial)`.
+- **`app/frame.rs`** : laisses construites avec les helpers interpolés (plus
+  d'allocation `HashMap` de supports mobiles) ; support joueur en première
+  personne et supports mobiles interpolés.
+- **Écarts documentés** : préférence gaucher du joueur non modélisée
+  (`getMainArm()` supposé `RIGHT`) ; éclairage de corde échantillonné une fois
+  par support puis interpolé.
+- **Tests** : `rotations_vec3_vanilla`,
+  `attache_mob_tourne_par_y_body_rot_et_interpole`,
+  `rope_hold_villageois_et_joueur_vanilla` ; suites `leash::tests` (14 passés)
+  et `camel` (9 passés) vertes.
 
 ### Persistance joueur : usage d'item, compteurs d'effets et `tickCount` de `Breath`
 - **`saves.rs`** : `SavedPlayerHealth` porte `use_item`

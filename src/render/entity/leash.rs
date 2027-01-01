@@ -19,11 +19,10 @@
 // comme `render/entity/projectile.rs`.
 //
 // Écarts documentés :
-//   - les positions des mobs ne sont pas interpolées (le registre ne conserve
-//     pas la position du tick précédent) ; `partial` sert au point de corde du
-//     joueur ;
 //   - l'éclairage du support est échantillonné une fois (pas de `LightLayer`
-//     séparé) et interpolé le long de la corde.
+//     séparé) et interpolé le long de la corde ;
+//   - le joueur n'a pas de préférence « main gauche » persistée dans le moteur :
+//     `getMainArm()` est supposé `RIGHT` (`d0 = -0.22`), comme avant.
 
 use crate::render::atlas_dynamic::UvRect;
 use crate::render::entity::projectile::quad_vertex;
@@ -51,6 +50,181 @@ pub struct LeashRenderData {
     /// Lightmap packée à l'entité / au support.
     pub light_attached: u8,
     pub light_holder: u8,
+}
+
+// ────────────────────── Calculs Vanilla des points de corde ─────────────────
+
+/// `Vec3.xRot(angle)` (JOML/Minecraft, angle en degrés) : rotation autour de X.
+pub fn vec_x_rot(v: [f32; 3], deg: f32) -> [f32; 3] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [v[0], v[1] * c + v[2] * s, v[2] * c - v[1] * s]
+}
+
+/// `Vec3.yRot(angle)` (angle en degrés) : rotation autour de Y.
+pub fn vec_y_rot(v: [f32; 3], deg: f32) -> [f32; 3] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [v[0] * c + v[2] * s, v[1], v[2] * c - v[0] * s]
+}
+
+/// `Vec3.zRot(angle)` (angle en degrés) : rotation autour de Z.
+pub fn vec_z_rot(v: [f32; 3], deg: f32) -> [f32; 3] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [v[0] * c + v[1] * s, v[1] * c - v[0] * s, v[2]]
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+fn lerp_angle_deg(a: f32, b: f32, t: f32) -> f32 {
+    crate::render::models::lerp_render_yaw(a, b, t)
+}
+
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+/// `MobRenderer.renderLeash` (l. 51-61) : point d'attache d'un mob, offset
+/// local `getLeashOffset(partial)` tourné par `yBodyRot` interpolé et ajouté à
+/// la position interpolée (`Mth.lerp(partial, xo, getX())`).
+///
+/// `body_yaw` est le lacet Java du corps (0 = +Z, 90 = −X), comme `Mob.yaw`.
+pub fn mob_leash_attach(
+    offset: [f32; 3],
+    prev_position: [f32; 3],
+    position: [f32; 3],
+    prev_body_yaw: f32,
+    body_yaw: f32,
+    partial: f32,
+) -> [f32; 3] {
+    let a = partial.clamp(0.0, 1.0);
+    let body = lerp_angle_deg(prev_body_yaw, body_yaw, a);
+    // Java : `d0 = lerp(yBodyRotO, yBodyRot) * rad + PI/2`,
+    // `d1 = cos(d0) * z + sin(d0) * x`, `d2 = sin(d0) * z - cos(d0) * x`.
+    let d0 = body.to_radians() + std::f32::consts::FRAC_PI_2;
+    let (s, c) = d0.sin_cos();
+    let d1 = c * offset[2] + s * offset[0];
+    let d2 = s * offset[2] - c * offset[0];
+    let p = lerp3(prev_position, position, a);
+    [p[0] + d1, p[1] + offset[1], p[2] + d2]
+}
+
+/// `AbstractVillager.getRopeHoldPosition(partial)` : point de corde d'un
+/// support mobile villageois (`(0, bbHeight − 1, 0.2)` tourné par `yBodyRot`
+/// interpolé).
+pub fn villager_rope_hold(
+    prev_position: [f32; 3],
+    position: [f32; 3],
+    prev_body_yaw: f32,
+    body_yaw: f32,
+    height: f32,
+    partial: f32,
+) -> [f32; 3] {
+    let a = partial.clamp(0.0, 1.0);
+    let body = lerp_angle_deg(prev_body_yaw, body_yaw, a);
+    let p = lerp3(prev_position, position, a);
+    let v = vec_y_rot([0.0, height - 1.0, 0.2], -body);
+    add3(p, v)
+}
+
+/// Entrées de `Player.getRopeHoldPosition(partial)` / `LocalPlayer`.
+///
+/// Les lacets sont dans la convention du moteur (`0 = +X`, `90 = +Z`) : la
+/// conversion Vanilla (`−90°`) est faite dans la fonction, comme le reste du
+/// rendu (`body_yaw − 90`). `yaw`/`prev_yaw` sont ceux de la caméra (vue),
+/// `body_yaw`/`prev_body_yaw` ceux du corps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerRopeInput {
+    pub prev_position: [f32; 3],
+    pub position: [f32; 3],
+    pub prev_yaw: f32,
+    pub yaw: f32,
+    pub prev_pitch: f32,
+    pub pitch: f32,
+    pub prev_body_yaw: f32,
+    pub body_yaw: f32,
+    /// Hauteur d'AABB de la pose (`getBoundingBox().getYsize()`).
+    pub height: f32,
+    /// `getEyeHeight()` de la pose.
+    pub eye_height: f32,
+    pub crouching: bool,
+    pub visually_swimming: bool,
+    pub fall_flying: bool,
+    pub auto_spin_attack: bool,
+    pub velocity: [f32; 3],
+    pub first_person: bool,
+    pub partial: f32,
+}
+
+/// `Player.getRopeHoldPosition(partial)` (l. 1961-1980) avec la branche
+/// `LocalPlayer` en première personne (l. 1039-1048) et le vol plané / la
+/// nage visuelle / la riptide.
+pub fn player_rope_hold(input: &PlayerRopeInput) -> [f32; 3] {
+    let p = input.partial;
+    let a = p.clamp(0.0, 1.0);
+    // Java : `d0 = 0.22 * (getMainArm() == RIGHT ? -1 : 1)`.
+    let d0 = -0.22f32;
+    // `Mth.lerp(p * 0.5F, getXRot(), xRotO)` (tangage : courant → précédent).
+    let f_half = input.pitch + (input.prev_pitch - input.pitch) * (p * 0.5);
+    // `Mth.lerp(p, yRotO, getYRot())` pour la vue, `yBodyRot` pour le corps.
+    let view_yaw = lerp_angle_deg(input.prev_yaw, input.yaw, a) - 90.0;
+    let body_yaw = lerp_angle_deg(input.prev_body_yaw, input.body_yaw, a) - 90.0;
+    let pos = lerp3(input.prev_position, input.position, a);
+    if input.first_person {
+        // `LocalPlayer.getRopeHoldPosition` :
+        // `d0 = RIGHT ? -1 : 1`, `Vec3(0.39*d0, -0.6, 0.3).xRot(-f1).yRot(-f)`
+        // où `f = lerp(p*0.5, getYRot(), yRotO)`, `f1 = lerp(p*0.5, xRot, xRotO)`.
+        let yaw_cur = input.yaw - 90.0;
+        let yaw_prev = input.prev_yaw - 90.0;
+        let f = yaw_cur + (yaw_prev - yaw_cur) * (p * 0.5);
+        let v = vec_x_rot([0.39 * d0, -0.6, 0.3], -f_half);
+        let v = vec_y_rot(v, -f);
+        let eye = [pos[0], pos[1] + input.eye_height, pos[2]];
+        return add3(eye, v);
+    }
+    if !input.fall_flying && !input.auto_spin_attack {
+        if input.visually_swimming {
+            let v = vec_x_rot([d0, 0.2, -0.15], -f_half);
+            let v = vec_y_rot(v, -body_yaw);
+            return add3(pos, v);
+        }
+        let d5 = input.height - 1.0;
+        let d6 = if input.crouching { -0.2 } else { 0.07 };
+        let v = vec_y_rot([d0, d5, d6], -body_yaw);
+        return add3(pos, v);
+    }
+    // Vol plané / riptide : `getViewVector(partial)` + `deltaMovement`.
+    let view_pitch = input.prev_pitch + (input.pitch - input.prev_pitch) * a;
+    let pr = view_pitch.to_radians();
+    let yr = -view_yaw.to_radians();
+    let (sy, cy) = yr.sin_cos();
+    let (sp, cp) = pr.sin_cos();
+    let view = [sy * cp, -sp, cy * cp];
+    let delta = input.velocity;
+    let d1 = delta[0] * delta[0] + delta[2] * delta[2];
+    let d2 = view[0] * view[0] + view[2] * view[2];
+    let f2 = if d1 > 0.0 && d2 > 0.0 {
+        let d3 = (delta[0] * view[0] + delta[2] * view[2]) / (d1 * d2).sqrt();
+        let d4 = delta[0] * view[2] - delta[2] * view[0];
+        let sign = if d4 > 0.0 {
+            1.0
+        } else if d4 < 0.0 {
+            -1.0
+        } else {
+            0.0
+        };
+        sign * d3.clamp(-1.0, 1.0).acos().to_degrees()
+    } else {
+        0.0
+    };
+    let v = vec_z_rot([d0, -0.11, 0.85], -f2);
+    let v = vec_x_rot(v, -f_half);
+    let v = vec_y_rot(v, -body_yaw);
+    add3(pos, v)
 }
 
 /// Courbe Vanilla de `addVertexPair` (sans le ruban), `steps + 1` points.
@@ -234,6 +408,111 @@ pub const FULL_LIGHT: u8 = light::FULL_SKY;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotations_vec3_vanilla() {
+        // `Vec3.yRot(-90°)` : (x, y, z) → (-z, y, x).
+        let r = vec_y_rot([1.0, 2.0, 3.0], -90.0);
+        assert!((r[0] + 3.0).abs() < 1e-5, "{r:?}");
+        assert!((r[1] - 2.0).abs() < 1e-5);
+        assert!((r[2] - 1.0).abs() < 1e-5);
+        // `Vec3.xRot(-90°)` : (x, y, z) → (x, -z, y).
+        let r = vec_x_rot([1.0, 2.0, 3.0], -90.0);
+        assert!((r[1] + 3.0).abs() < 1e-5, "{r:?}");
+        assert!((r[2] - 2.0).abs() < 1e-5);
+        // `Vec3.zRot(-90°)` : (x, y, z) → (-y, x, z).
+        let r = vec_z_rot([1.0, 2.0, 3.0], -90.0);
+        assert!((r[0] + 2.0).abs() < 1e-5, "{r:?}");
+        assert!((r[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn attache_mob_tourne_par_y_body_rot_et_interpole() {
+        let off = [0.0, 1.0, 2.0];
+        // yaw 0 (regarde +Z) : offset devant (+Z).
+        let p = mob_leash_attach(off, [0.0; 3], [0.0; 3], 0.0, 0.0, 0.0);
+        assert!((p[0]).abs() < 1e-5 && (p[1] - 1.0).abs() < 1e-5 && (p[2] - 2.0).abs() < 1e-5, "{p:?}");
+        // yaw 90 (regarde -X) : offset devant = -X (et non +X).
+        let p = mob_leash_attach(off, [0.0; 3], [0.0; 3], 90.0, 90.0, 0.0);
+        assert!((p[0] + 2.0).abs() < 1e-5 && p[2].abs() < 1e-5, "{p:?}");
+        // Interpolation position + yaw (0 → 90, moitié = 45°).
+        let p = mob_leash_attach(
+            off,
+            [0.0, 0.0, 0.0],
+            [4.0, 2.0, 0.0],
+            0.0,
+            90.0,
+            0.5,
+        );
+        let d = 2.0 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((p[0] - (2.0 - d)).abs() < 1e-4, "{p:?}");
+        assert!((p[1] - 2.0).abs() < 1e-5);
+        assert!((p[2] - d).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rope_hold_villageois_et_joueur_vanilla() {
+        // Villageois yaw 90 : (0, h-1, 0.2).yRot(-90°) = (-0.2, h-1, 0).
+        let p = villager_rope_hold(
+            [0.0; 3],
+            [1.0, 2.0, 3.0],
+            90.0,
+            90.0,
+            2.0,
+            1.0,
+        );
+        assert!((p[0] - (1.0 - 0.2)).abs() < 1e-5, "{p:?}");
+        assert!((p[1] - 3.0).abs() < 1e-5);
+        assert!((p[2] - 3.0).abs() < 1e-5);
+        // Joueur debout main droite, body yaw Rust 90 (= Java 0, +Z) et
+        // yaw caméra 90 : offset (d0=-0.22, d5=0.8, d6=0.07) yRot(0).
+        let base = PlayerRopeInput {
+            prev_position: [0.0; 3],
+            position: [0.0; 3],
+            prev_yaw: 90.0,
+            yaw: 90.0,
+            prev_pitch: 0.0,
+            pitch: 0.0,
+            prev_body_yaw: 90.0,
+            body_yaw: 90.0,
+            height: 1.8,
+            eye_height: 1.62,
+            crouching: false,
+            visually_swimming: false,
+            fall_flying: false,
+            auto_spin_attack: false,
+            velocity: [0.0; 3],
+            first_person: false,
+            partial: 0.0,
+        };
+        let p = player_rope_hold(&base);
+        assert!((p[0] + 0.22).abs() < 1e-5, "{p:?}");
+        assert!((p[1] - 0.8).abs() < 1e-5);
+        assert!((p[2] - 0.07).abs() < 1e-5);
+        // Body yaw Rust 180 (= Java 90, regarde -X) : droite = -Z.
+        let rot = PlayerRopeInput {
+            body_yaw: 180.0,
+            prev_body_yaw: 180.0,
+            ..base
+        };
+        let p = player_rope_hold(&rot);
+        // (d0, 0.8, d6).yRot(-90°) = (−d6, 0.8, d0) = (−0.07, 0.8, −0.22).
+        assert!((p[0] + 0.07).abs() < 1e-5, "{p:?}");
+        assert!((p[2] + 0.22).abs() < 1e-5);
+        // Nage visuelle : (d0, 0.2, -0.15).yRot(-90°) = (-0.15, 0.2, -d0?).
+        let swim = PlayerRopeInput {
+            prev_body_yaw: 180.0,
+            body_yaw: 180.0,
+            visually_swimming: true,
+            ..base
+        };
+        let p = player_rope_hold(&swim);
+        // yRot(-90°): x' = z*(-1) = 0.15 ; z' = -x*(-1)? calcul direct :
+        // x' = x*0 + z*(-1) = 0.15, z' = z*0 - x*(-1) = -0.22.
+        assert!((p[0] - 0.15).abs() < 1e-5, "{p:?}");
+        assert!((p[1] - 0.2).abs() < 1e-5);
+        assert!((p[2] + 0.22).abs() < 1e-5);
+    }
 
     #[test]
     fn curve_matches_add_vertex_pair() {

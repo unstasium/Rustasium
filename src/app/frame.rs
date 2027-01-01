@@ -4291,20 +4291,11 @@ impl App {
             let mut xp_orb_lights = Vec::with_capacity(xp_orbs.len());
             let mut boat_lights = Vec::with_capacity(self.worlds.boats.len());
             let mut minecart_lights = Vec::with_capacity(self.worlds.minecarts.len());
-            // Laisses : corde depuis `leashOffset` du mob vers le point de
-            // corde du support (`getRopeHoldPosition`). Positions de mobs et
-            // du joueur interpolées par `partialTick`.
+            // Laisses : corde depuis `leashOffset(partial)` du mob tourné par
+            // le `yBodyRot` interpolé vers le point de corde du support
+            // (`getRopeHoldPosition`). Positions de mobs et du joueur
+            // interpolées par `partialTick`.
             let mut leash_data: Vec<crate::render::entity::leash::LeashRenderData> = Vec::new();
-            // Supports mobiles (`LeashHolder::Mob`, lama marchand → marchand
-            // errant) : position/rendu du mob support indexés par uid.
-            let mob_leash_holders: std::collections::HashMap<u64, ([f32; 3], f32)> = self
-                .mobs
-                .iter()
-                .map(|m| {
-                    let data = m.render_data_at(partial);
-                    (m.uid, (data.position, m.height()))
-                })
-                .collect();
             for mob in &self.mobs {
                 let Some(holder) = mob.leash.as_ref() else {
                     continue;
@@ -4314,44 +4305,49 @@ impl App {
                         let Some(p) = self.player.as_ref() else {
                             continue;
                         };
-                        let feet = p.render_position(partial);
-                        // `Player.getRopeHoldPosition` (l. 1961-1980), bras
-                        // droit (`d0 = -0.22`), pas de vol plané/nage.
-                        let body = (p.render_body_yaw(partial) - 90.0).to_radians();
-                        let (s, c) = body.sin_cos();
-                        let d0 = -0.22;
-                        let d5 = (if p.sneaking { 1.5 } else { 1.8 }) - 1.0;
-                        let d6 = if p.sneaking { -0.2 } else { 0.07 };
-                        (
-                            [
-                                feet.x + d0 * c + d6 * s,
-                                feet.y + d5,
-                                feet.z - d0 * s + d6 * c,
+                        let input = crate::render::entity::leash::PlayerRopeInput {
+                            prev_position: [
+                                p.prev_position.x,
+                                p.prev_position.y,
+                                p.prev_position.z,
                             ],
-                            false,
-                        )
+                            position: [p.position.x, p.position.y, p.position.z],
+                            prev_yaw: p.prev_yaw,
+                            yaw: p.camera.yaw,
+                            prev_pitch: p.prev_pitch,
+                            pitch: p.camera.pitch,
+                            prev_body_yaw: p.prev_body_yaw,
+                            body_yaw: p.body_yaw,
+                            height: p.player_height(),
+                            eye_height: p.eye_height(),
+                            crouching: p.is_crouching(),
+                            visually_swimming: p.is_visually_swimming(),
+                            fall_flying: p.fall_flying,
+                            auto_spin_attack: p.auto_spin_attack,
+                            velocity: [p.velocity.x, p.velocity.y, p.velocity.z],
+                            first_person: camera_mode == 0,
+                            partial,
+                        };
+                        (crate::render::entity::leash::player_rope_hold(&input), false)
                     }
                     crate::entity::leash::LeashHolder::Mob { uid, .. } => {
                         // `AbstractVillager.getRopeHoldPosition` (marchand
                         // errant) : `(0, bbHeight - 1, 0.2)` tourné par le
-                        // lacet du corps.
-                        let Some(&(pos, height)) = mob_leash_holders.get(uid) else {
-                            continue;
-                        };
+                        // lacet du corps interpolé.
                         let Some(holder_mob) = self.mobs.iter().find(|m| m.uid == *uid) else {
                             continue;
                         };
-                        let (s, c) = holder_mob
-                            .render_data_at(partial)
-                            .yaw
-                            .to_radians()
-                            .sin_cos();
+                        let lp = holder_mob.prev_position;
+                        let cp = holder_mob.position;
                         (
-                            [
-                                pos[0] + 0.2 * s,
-                                pos[1] + (height - 1.0).max(0.0),
-                                pos[2] + 0.2 * c,
-                            ],
+                            crate::render::entity::leash::villager_rope_hold(
+                                [lp.x, lp.y, lp.z],
+                                [cp.x, cp.y, cp.z],
+                                holder_mob.prev_yaw,
+                                holder_mob.yaw,
+                                holder_mob.height(),
+                                partial,
+                            ),
                             false,
                         )
                     }
@@ -4362,13 +4358,7 @@ impl App {
                         ([anchor.x, anchor.y, anchor.z], true)
                     }
                 };
-                // Point d'attache relatif au mob (`leashOffset`), reporté sur
-                // la position interpolée du tick (`getPosition(partialTick)`).
-                let attached = {
-                    let offset = mob.leash_attached_position() - mob.position;
-                    let p = mob.render_data_at(partial).position;
-                    cgmath::Vector3::new(p[0], p[1], p[2]) + offset
-                };
+                let attached = mob.leash_attached_position_at(partial);
                 leash_data.push(crate::render::entity::leash::LeashRenderData {
                     attached: [attached.x, attached.y, attached.z],
                     holder: holder_pos,
