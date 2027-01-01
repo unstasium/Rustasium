@@ -2053,6 +2053,7 @@ mod tests {
         assert!(crate::minecraft_data::init());
         let tnt = PrimedTnt {
             position: cgmath::Vector3::new(2.0, 64.0, 3.0),
+            prev_position: cgmath::Vector3::new(2.0, 64.0, 3.0),
             velocity: cgmath::Vector3::new(0.0, 0.0, 0.0),
             fuse: 80,
             on_ground: true,

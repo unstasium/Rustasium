@@ -4250,8 +4250,18 @@ impl App {
                 None
             };
             // TNT amorcé (`TntRenderer`) : registre lecture seule (`World::tick`).
+            // Position interpolée par `partialTick` (`xOld/yOld/zOld` →
+            // position, `LevelRenderer.renderEntity`).
             let primed_tnt: Vec<crate::world::block_entity::tnt::PrimedTnt> =
-                crate::world::block_entity::tnt::with_primed(|list| list.to_vec());
+                crate::world::block_entity::tnt::with_primed(|list| {
+                    list.iter()
+                        .cloned()
+                        .map(|mut tnt| {
+                            tnt.position = tnt.render_position(partial);
+                            tnt
+                        })
+                        .collect()
+                });
             // Blocs tombants (`FallingBlockRenderer`) : registre tické par
             // `app::gameplay::update_falling_blocks`.
             let falling_blocks: Vec<crate::entity::falling_block::FallingBlock> =
@@ -4430,18 +4440,36 @@ impl App {
             }
             let boat_light_start = frame_positions.len();
             for boat in &self.worlds.boats {
+                let p = crate::render::models::lerp_render_position(
+                    [
+                        boat.prev_position.x,
+                        boat.prev_position.y,
+                        boat.prev_position.z,
+                    ],
+                    [boat.position.x, boat.position.y, boat.position.z],
+                    partial,
+                );
                 frame_positions.push((
-                    boat.position.x.floor() as i32,
-                    (boat.position.y + 0.5).floor() as i32,
-                    boat.position.z.floor() as i32,
+                    p[0].floor() as i32,
+                    (p[1] + 0.5).floor() as i32,
+                    p[2].floor() as i32,
                 ));
             }
             let cart_light_start = frame_positions.len();
             for cart in &self.worlds.minecarts {
+                let p = crate::render::models::lerp_render_position(
+                    [
+                        cart.prev_position.x,
+                        cart.prev_position.y,
+                        cart.prev_position.z,
+                    ],
+                    [cart.position.x, cart.position.y, cart.position.z],
+                    partial,
+                );
                 frame_positions.push((
-                    cart.position.x.floor() as i32,
-                    (cart.position.y + 0.5).floor() as i32,
-                    cart.position.z.floor() as i32,
+                    p[0].floor() as i32,
+                    (p[1] + 0.5).floor() as i32,
+                    p[2].floor() as i32,
                 ));
             }
             if let Ok(world) = self.world.lock() {
@@ -4498,16 +4526,34 @@ impl App {
                 });
             }
             for boat in &self.worlds.boats {
+                let p = crate::render::models::lerp_render_position(
+                    [
+                        boat.prev_position.x,
+                        boat.prev_position.y,
+                        boat.prev_position.z,
+                    ],
+                    [boat.position.x, boat.position.y, boat.position.z],
+                    partial,
+                );
                 shadow_casters.push(crate::render::shadows::ShadowCaster {
-                    position: [boat.position.x, boat.position.y, boat.position.z],
+                    position: p,
                     radius: crate::render::entity::vehicle::BOAT_SHADOW_RADIUS,
                     baby: false,
                     strength: crate::render::shadows::DEFAULT_SHADOW_STRENGTH,
                 });
             }
             for cart in &self.worlds.minecarts {
+                let p = crate::render::models::lerp_render_position(
+                    [
+                        cart.prev_position.x,
+                        cart.prev_position.y,
+                        cart.prev_position.z,
+                    ],
+                    [cart.position.x, cart.position.y, cart.position.z],
+                    partial,
+                );
                 shadow_casters.push(crate::render::shadows::ShadowCaster {
-                    position: [cart.position.x, cart.position.y, cart.position.z],
+                    position: p,
                     radius: crate::render::entity::vehicle::MINECART_SHADOW_RADIUS,
                     baby: false,
                     strength: crate::render::shadows::DEFAULT_SHADOW_STRENGTH,

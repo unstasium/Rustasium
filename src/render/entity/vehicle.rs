@@ -125,6 +125,24 @@ impl BoatRenderData {
         }
     }
 
+    /// Pose interpolée par `partialTick` (`LevelRenderer.renderEntity` :
+    /// `Mth.lerp(partial, xOld, getX())`, `Mth.rotLerp(partial, yRotO,
+    /// getYRot())`).
+    pub fn from_boat_at(boat: &Boat, partial: f32) -> Self {
+        let mut data = Self::from_boat(boat);
+        data.position = crate::render::models::lerp_render_position(
+            [
+                boat.prev_position.x,
+                boat.prev_position.y,
+                boat.prev_position.z,
+            ],
+            [boat.position.x, boat.position.y, boat.position.z],
+            partial,
+        );
+        data.yaw = crate::render::models::lerp_render_yaw(boat.prev_yaw, boat.yaw, partial);
+        data
+    }
+
     /// `Boat.getRowingTime(seat, partial)` : interpolation entre la position
     /// précédente (`−π/8`) et la position courante quand la rame est active.
     pub fn rowing_time(&self, seat: usize, partial: f32) -> f32 {
@@ -205,6 +223,25 @@ impl MinecartRenderData {
             fuse: cart.fuse,
             lit: cart.has_fuel(),
         }
+    }
+
+    /// Pose interpolée par `partialTick` : position (`xOld` → position),
+    /// lacet (`Mth.rotLerp`) et tangage (`Mth.lerp`) depuis le tick précédent.
+    pub fn from_minecart_at(cart: &Minecart, partial: f32) -> Self {
+        let mut data = Self::from_minecart(cart);
+        data.position = crate::render::models::lerp_render_position(
+            [
+                cart.prev_position.x,
+                cart.prev_position.y,
+                cart.prev_position.z,
+            ],
+            [cart.position.x, cart.position.y, cart.position.z],
+            partial,
+        );
+        data.yaw = crate::render::models::lerp_render_yaw(cart.prev_yaw, data.yaw, partial);
+        let a = partial.clamp(0.0, 1.0);
+        data.pitch = cart.prev_pitch + (data.pitch - cart.prev_pitch) * a;
+        data
     }
 
     /// `true` si un bloc de display est rendu (`RenderShape != INVISIBLE`).
@@ -912,16 +949,16 @@ pub fn build_vehicle_geometry(
     let fallback_light = crate::world::chunk::light::FULL_SKY;
 
     for (index, boat) in boats.iter().enumerate() {
-        let rx = boat.position.x - origin[0];
-        let ry = boat.position.y - origin[1];
-        let rz = boat.position.z - origin[2];
+        let data = BoatRenderData::from_boat_at(boat, partial);
+        let rx = data.position[0] - origin[0];
+        let ry = data.position[1] - origin[1];
+        let rz = data.position[2] - origin[2];
         if !((0.0..32.0).contains(&rx)
             && (0.0..512.0).contains(&ry)
             && (0.0..32.0).contains(&rz))
         {
             continue; // hors fenêtre de packing : serait écrêté sur la caméra
         }
-        let data = BoatRenderData::from_boat(boat);
         let Some(uv) = lookup(&data.texture_name()) else {
             continue;
         };
@@ -938,16 +975,16 @@ pub fn build_vehicle_geometry(
     }
 
     for (index, cart) in minecarts.iter().enumerate() {
-        let rx = cart.position.x - origin[0];
-        let ry = cart.position.y - origin[1];
-        let rz = cart.position.z - origin[2];
+        let data = MinecartRenderData::from_minecart_at(cart, partial);
+        let rx = data.position[0] - origin[0];
+        let ry = data.position[1] - origin[1];
+        let rz = data.position[2] - origin[2];
         if !((0.0..32.0).contains(&rx)
             && (0.0..512.0).contains(&ry)
             && (0.0..32.0).contains(&rz))
         {
             continue;
         }
-        let data = MinecartRenderData::from_minecart(cart);
         let light = minecart_lights
             .get(index)
             .copied()
@@ -1414,5 +1451,66 @@ mod tests {
             (max_b[1] - min_b[1]) > (max_a[1] - min_a[1]) + 1e-3,
             "la secousse incline la coque"
         );
+    }
+
+    /// Interpolation de rendu des véhicules (`LevelRenderer.renderEntity` :
+    /// `Mth.lerp(partial, xOld, getX())`, `Mth.rotLerp(partial, yRotO,
+    /// getYRot())`) : la position et le lacet d'un bateau, la position, le
+    /// lacet et le tangage d'un wagonnet sont lissés entre deux ticks.
+    #[test]
+    fn vehicules_interpolent_position_et_rotation() {
+        let mut boat = Boat::new(BoatKind::Oak, Vector3::new(0.0, 64.0, 0.0));
+        boat.prev_position = Vector3::new(0.0, 64.0, 0.0);
+        boat.position = Vector3::new(1.0, 64.0, 0.0);
+        boat.prev_yaw = 350.0;
+        boat.yaw = 10.0;
+        let data = BoatRenderData::from_boat_at(&boat, 0.5);
+        assert!((data.position[0] - 0.5).abs() < 1e-6);
+        assert!((data.position[1] - 64.0).abs() < 1e-6);
+        assert!(
+            (crate::render::models::wrap_degrees(data.yaw) - 0.0).abs() < 1e-4,
+            "lacet interpolé par le plus court chemin : {}",
+            data.yaw
+        );
+        // `partial = 0` : pose du tick précédent ; `1` : pose courante.
+        let before = BoatRenderData::from_boat_at(&boat, 0.0);
+        assert_eq!(before.position, [0.0, 64.0, 0.0]);
+        assert!((before.yaw - 350.0).abs() < 1e-4);
+        let after = BoatRenderData::from_boat_at(&boat, 1.0);
+        assert_eq!(after.position, [1.0, 64.0, 0.0]);
+        assert_eq!(after.yaw, 10.0);
+
+        let mut cart = Minecart::new(MinecartKind::Rideable, Vector3::new(0.0, 64.0, 0.0));
+        cart.prev_position = Vector3::new(0.0, 64.0, 0.0);
+        cart.position = Vector3::new(0.0, 64.0, 2.0);
+        cart.prev_yaw = 0.0;
+        cart.prev_pitch = 0.0;
+        cart.on_rail = false;
+        // Vitesse +Z : `minecart_yaw` = 90° (atan2(z, x)).
+        cart.velocity = Vector3::new(0.0, 0.0, 1.0);
+        let half = MinecartRenderData::from_minecart_at(&cart, 0.5);
+        assert!((half.position[2] - 1.0).abs() < 1e-6);
+        assert!((half.yaw - 45.0).abs() < 1e-3, "yaw = {}", half.yaw);
+        let end = MinecartRenderData::from_minecart_at(&cart, 1.0);
+        assert!((end.yaw - 90.0).abs() < 1e-3, "yaw = {}", end.yaw);
+    }
+
+    /// `Boat::tick` et `Minecart::tick` mémorisent la pose du tick précédent
+    /// avant de déplacer le véhicule (sinon l'interpolation resterait figée).
+    #[test]
+    fn tick_des_vehicules_memorise_la_pose_precedente() {
+        use crate::world::world::World;
+        let world = World::with_seed(4);
+        let mut boat = Boat::new(BoatKind::Oak, Vector3::new(8.5, 100.0, 8.5));
+        boat.yaw = 30.0;
+        let _ = boat.tick(&world);
+        assert_eq!(boat.prev_position, Vector3::new(8.5, 100.0, 8.5));
+        assert_eq!(boat.prev_yaw, 30.0);
+
+        let mut cart = Minecart::new(MinecartKind::Rideable, Vector3::new(8.5, 100.0, 8.5));
+        cart.velocity = Vector3::new(0.0, 0.0, 0.4);
+        let _ = cart.tick(&world);
+        assert_eq!(cart.prev_position, Vector3::new(8.5, 100.0, 8.5));
+        assert!(cart.prev_yaw.is_finite());
     }
 }

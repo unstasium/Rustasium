@@ -553,9 +553,14 @@ impl BoatStatus {
 pub struct Boat {
     pub kind: BoatKind,
     pub position: Vector3<f32>,
+    /// Position du tick précédent (`Entity.xOld/yOld/zOld`) : interpolation
+    /// de rendu par `partialTick` (`LevelRenderer.renderEntity`).
+    pub prev_position: Vector3<f32>,
     pub velocity: Vector3<f32>,
     /// Lacet en degrés (0 = +X, 90 = +Z), comme le joueur.
     pub yaw: f32,
+    /// Lacet du tick précédent (`Entity.yRotO`), interpolé par `partialTick`.
+    pub prev_yaw: f32,
     /// Deux sièges (ids d'entité).
     pub passengers: [Option<PassengerId>; 2],
     /// Variante avec coffre (`*_chest_boat`).
@@ -630,8 +635,10 @@ impl Boat {
         Self {
             kind,
             position,
+            prev_position: position,
             velocity: Vector3::new(0.0, 0.0, 0.0),
             yaw: 0.0,
+            prev_yaw: 0.0,
             passengers: [None, None],
             chest: false,
             inventory: Vec::new(),
@@ -1083,6 +1090,8 @@ impl Boat {
     /// `controlBoat` → `move`.
     pub fn tick(&mut self, world: &World) -> Vec<VehicleEvent> {
         let from = self.position;
+        self.prev_position = self.position;
+        self.prev_yaw = self.yaw;
         let mut events = Vec::new();
 
         self.old_status = self.status;
@@ -1327,6 +1336,9 @@ fn is_support(block: u16) -> bool {
 pub struct Minecart {
     pub kind: MinecartKind,
     pub position: Vector3<f32>,
+    /// Position du tick précédent (`Entity.xOld/yOld/zOld`) : interpolation
+    /// de rendu par `partialTick` (`LevelRenderer.renderEntity`).
+    pub prev_position: Vector3<f32>,
     pub velocity: Vector3<f32>,
     /// Un rail a été trouvé sous le wagonnet à ce tick.
     pub on_rail: bool,
@@ -1393,6 +1405,10 @@ pub struct Minecart {
     /// Non persisté (comme Vanilla, un id n'est pas écrit en NBT) : réattribué
     /// par le compteur atomique à la construction/au chargement.
     pub entity_id: i64,
+    /// Lacet/tangage de rendu du tick précédent (`Entity.yRotO`/`xRotO`) :
+    /// interpolation par `partialTick` (`MinecartRenderer`).
+    pub prev_yaw: f32,
+    pub prev_pitch: f32,
     /// `MinecartCommandBlock.commandBlock` (`BaseCommandBlock`) pour un
     /// wagonnet de bloc de commande ; `None` pour les autres types.
     pub command_block: Option<crate::world::command_block::CommandBlockData>,
@@ -1429,6 +1445,7 @@ impl Minecart {
         Self {
             kind,
             position,
+            prev_position: position,
             velocity: Vector3::new(0.0, 0.0, 0.0),
             on_rail: false,
             passengers: [None],
@@ -1455,6 +1472,8 @@ impl Minecart {
             last_activated: 0,
             command_block_id,
             entity_id,
+            prev_yaw: 0.0,
+            prev_pitch: 0.0,
             command_block: (kind == MinecartKind::CommandBlock)
                 .then(crate::world::command_block::CommandBlockData::default),
             spawner: (kind == MinecartKind::Spawner)
@@ -1785,6 +1804,9 @@ impl Minecart {
     /// Un tick de physique sur/dans le monde.
     pub fn tick(&mut self, world: &World) -> Vec<VehicleEvent> {
         let from = self.position;
+        self.prev_position = self.position;
+        self.prev_yaw = crate::render::entity::vehicle::minecart_yaw(self);
+        self.prev_pitch = crate::render::entity::vehicle::minecart_pitch(self);
         let mut events = Vec::new();
 
         // `Entity.baseTick`/`AbstractMinecart.tick` : `tickCount++`.

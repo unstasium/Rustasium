@@ -2905,4 +2905,37 @@ mod tests {
         assert!(ps.is_empty() && sounds.is_empty());
         println!("[ANIMATE-TICK-ORDINAIRE] {n} appels : {ms:.3} ms");
     }
+
+    /// **Mesure reproductible** (`#[ignore]`) : un tick complet
+    /// `ClientLevel.animateTick` (1 334 positions, 3×3 chunks chargés autour
+    /// de la caméra) sur l'Overworld — borne le coût du balayage par tick.
+    /// `cargo test --bin minecraft_rs --profile test bench_animate_tick_tick_complet -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_animate_tick_tick_complet() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use std::sync::{Arc, Mutex};
+        let mut world = World::with_seed(1234);
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(Mutex::new(crate::world::chunk::Chunk::new(cx, cz))));
+            }
+        }
+        let camera = Vector3::new(8.0, 100.0, 8.0);
+        let ticks = 200usize;
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let mut ps = ParticleSystem::new(31);
+            let t = std::time::Instant::now();
+            for _ in 0..ticks {
+                let _ = tick_with_weather(&world, &mut ps, camera, AmbientWeather::default());
+                ps.particles.clear();
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / ticks as f64;
+            best = best.min(ms);
+        }
+        println!("[ANIMATE-TICK-COMPLET] {ticks} ticks : {best:.3} ms/tick");
+    }
 }

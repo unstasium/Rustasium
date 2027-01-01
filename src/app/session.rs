@@ -3917,6 +3917,7 @@ mod tests {
         crate::world::block_entity::tnt::restore_primed(vec![
             crate::world::block_entity::tnt::PrimedTnt {
                 position: cgmath::Vector3::new(4.5, 71.0, -2.5),
+                prev_position: cgmath::Vector3::new(4.5, 71.0, -2.5),
                 velocity: cgmath::Vector3::new(0.1, 0.2, -0.05),
                 fuse: 53,
                 on_ground: false,

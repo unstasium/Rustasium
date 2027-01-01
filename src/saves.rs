@@ -3369,6 +3369,7 @@ impl SavedPrimedTnt {
     pub fn to_primed(&self) -> crate::world::block_entity::tnt::PrimedTnt {
         crate::world::block_entity::tnt::PrimedTnt {
             position: self.position.to_vec(),
+            prev_position: self.position.to_vec(),
             velocity: self.velocity.to_vec(),
             fuse: self.fuse,
             on_ground: self.on_ground,

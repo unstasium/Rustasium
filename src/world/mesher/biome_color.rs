@@ -241,20 +241,25 @@ fn table_get(map: &[u32; 65536], temperature: f64, downfall: f64) -> Option<u32>
 // Couleurs d'un biome (`Biome.getGrassColor` / `getFoliageColor` / `getWaterColor`)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `Biome.getGrassColor(x, z)` : override JSON sinon table (température et
-/// downfall clampés), puis `GrassColorModifier` (`dark_forest`, `swamp`).
-/// `None` si le biome n'a pas d'override et que la table colormap manque.
-pub fn grass_color_of(biome: &Biome, x: i32, z: i32) -> Option<u32> {
-    let base = match biome.effects.grass_color {
-        Some(color) => color,
+/// Partie de `Biome.getGrassColor` indépendante de la position : override JSON
+/// sinon table colormap (température/downfall clampés). Le modificateur
+/// (`dark_forest`, `swamp`) est appliqué par
+/// [`apply_grass_color_modifier`], comme Java.
+pub fn grass_base_color(biome: &Biome) -> Option<u32> {
+    match biome.effects.grass_color {
+        Some(color) => Some(color),
         None => {
             let t = biome.temperature.clamp(0.0, 1.0) as f64;
             let d = biome.downfall.clamp(0.0, 1.0) as f64;
-            grass_color_from_table(t, d)?
+            grass_color_from_table(t, d)
         }
-    };
-    // `BiomeSpecialEffects.GrassColorModifier.modifyColor`.
-    Some(match biome.effects.grass_color_modifier.as_deref() {
+    }
+}
+
+/// `BiomeSpecialEffects.GrassColorModifier.modifyColor(base, x, z)`.
+#[inline]
+pub fn apply_grass_color_modifier(biome: &Biome, base: u32, x: i32, z: i32) -> u32 {
+    match biome.effects.grass_color_modifier.as_deref() {
         Some("dark_forest") => ((base & 0x00FE_FEFE) + 2_634_762) >> 1,
         Some("swamp") => {
             let n =
@@ -266,7 +271,15 @@ pub fn grass_color_of(biome: &Biome, x: i32, z: i32) -> Option<u32> {
             }
         }
         _ => base,
-    })
+    }
+}
+
+/// `Biome.getGrassColor(x, z)` : override JSON sinon table (température et
+/// downfall clampés), puis `GrassColorModifier` (`dark_forest`, `swamp`).
+/// `None` si le biome n'a pas d'override et que la table colormap manque.
+pub fn grass_color_of(biome: &Biome, x: i32, z: i32) -> Option<u32> {
+    let base = grass_base_color(biome)?;
+    Some(apply_grass_color_modifier(biome, base, x, z))
 }
 
 /// `Biome.getFoliageColor()` : override JSON sinon table colormap.
@@ -459,7 +472,22 @@ pub fn pack_tint_rgb_u8(tint: [f32; 3]) -> [u8; 3] {
 /// surface.
 /// Table de mémo des biomes par colonne, hachage rapide (les 25 échantillons
 /// du blending sont relus pour chaque colonne du chunk).
-type BiomeMemo = HashMap<(i32, i32, i32), Option<&'static Biome>, std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>>;
+type BiomeMemo = HashMap<
+    (i32, i32, i32),
+    Option<(biome::BiomeId, &'static Biome)>,
+    std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>,
+>;
+
+/// Couleurs de base d'un biome (indépendantes de la position : override JSON
+/// ou table colormap), mises en cache par `BiomeId` pour une colonne maillée.
+/// Le modificateur `swamp` (bruit dépendant de x/z) reste évalué par
+/// échantillon ; les autres modificateurs sont constants par biome.
+#[derive(Clone, Copy)]
+struct BiomeBaseColors {
+    grass: Option<u32>,
+    foliage: Option<u32>,
+    water: u32,
+}
 
 /// Sections de biomes Anvil des 3×3 chunks autour de la colonne maillée
 /// (index `(dz + 1) * 3 + (dx + 1)` avec `dx`/`dz` dans `-1..=1`).
@@ -537,7 +565,7 @@ fn java_biome_from_sections(
     x: usize,
     z: usize,
     local_y: usize,
-) -> Option<&'static Biome> {
+) -> Option<(biome::BiomeId, &'static Biome)> {
     let world_y = local_y as i32 + MIN_BUILD_HEIGHT;
     let section_y = world_y.div_euclid(16);
     let section = sections.iter().find(|s| s.section_y == section_y)?;
@@ -550,7 +578,7 @@ fn java_biome_from_sections(
     let id = registry
         .id(key)
         .or_else(|| registry.id(&format!("minecraft:{key}")))?;
-    registry.biome(id)
+    registry.biome(id).map(|b| (id, b))
 }
 
 pub struct ChunkBiomeTints<'a> {
@@ -565,6 +593,10 @@ pub struct ChunkBiomeTints<'a> {
     /// des colonnes voisines partagent la majorité de leurs 25 échantillons
     /// (et les trois teintes herbe/feuillage/eau réutilisent le même biome).
     biome_memo: std::cell::RefCell<BiomeMemo>,
+    /// Couleurs de base par `BiomeId` (remplies à la demande) : le blending
+    /// 5×5 relit le même biome des milliers de fois par chunk ; sans ce cache
+    /// chaque échantillon relisait les tables colormap (256 Kio chacune).
+    biome_colors: std::cell::RefCell<Vec<Option<BiomeBaseColors>>>,
     /// Générateur résolu une seule fois par chunk maillé (au lieu d'un
     /// `world_gen_rc` par échantillon de biome).
     worldgen: OnceCell<Option<std::rc::Rc<crate::world::gen::chunk_gen::OverworldGenerator>>>,
@@ -591,6 +623,7 @@ impl<'a> ChunkBiomeTints<'a> {
             columns: std::array::from_fn(|_| OnceCell::new()),
             packed_columns: std::array::from_fn(|_| OnceCell::new()),
             biome_memo: std::cell::RefCell::new(BiomeMemo::default()),
+            biome_colors: std::cell::RefCell::new(Vec::new()),
             worldgen: OnceCell::new(),
         }
     }
@@ -631,7 +664,8 @@ impl<'a> ChunkBiomeTints<'a> {
 
         // Données Java prioritaires (palette du chunk ou des voisins) ;
         // génération procédurale en repli.
-        let biome: &'static Biome = self.column_biome(local_y, wx, wz)?;
+        let (center_id, biome) = self.column_biome(local_y, wx, wz)?;
+        let _ = center_id;
         let java_center = self
             .java_neighborhood
             .has_chunk(self.chunk.chunk_x, self.chunk.chunk_z);
@@ -648,10 +682,12 @@ impl<'a> ChunkBiomeTints<'a> {
         // résultat est identique bit à bit à trois appels indépendants.
         let (grass_color, foliage_color, water_color) = if radius == 0 {
             // Rayon 0 : `getColor(getBiome(pos), x, z)`.
+            let base = self.base_colors(center_id, biome);
             (
-                grass_color_of(biome, wx, wz),
-                foliage_color_of(biome),
-                water_color_of(biome),
+                base.grass
+                    .map(|c| apply_grass_color_modifier(biome, c, wx, wz)),
+                base.foliage,
+                base.water,
             )
         } else {
             let r = radius.clamp(0, MAX_BIOME_BLEND_RADIUS);
@@ -667,13 +703,21 @@ impl<'a> ChunkBiomeTints<'a> {
                 for dx in -r..=r {
                     let (px, pz) = (wx + dx, wz + dz);
                     let sample = self.column_biome(local_y, px, pz);
-                    let Some(b) = sample.or(if java_center { Some(biome) } else { None }) else {
+                    let Some((bid, b)) = sample.or(if java_center {
+                        Some((center_id, biome))
+                    } else {
+                        None
+                    }) else {
                         grass_ok = false;
                         foliage_ok = false;
                         water_ok = false;
                         continue;
                     };
-                    match grass_color_of(b, px, pz) {
+                    let base = self.base_colors(bid, b);
+                    match base
+                        .grass
+                        .map(|c| apply_grass_color_modifier(b, c, px, pz))
+                    {
                         Some(c) => {
                             grass.0 += (c >> 16) & 0xFF;
                             grass.1 += (c >> 8) & 0xFF;
@@ -681,7 +725,7 @@ impl<'a> ChunkBiomeTints<'a> {
                         }
                         None => grass_ok = false,
                     }
-                    match foliage_color_of(b) {
+                    match base.foliage {
                         Some(c) => {
                             foliage.0 += (c >> 16) & 0xFF;
                             foliage.1 += (c >> 8) & 0xFF;
@@ -689,7 +733,7 @@ impl<'a> ChunkBiomeTints<'a> {
                         }
                         None => foliage_ok = false,
                     }
-                    let c = water_color_of(b);
+                    let c = base.water;
                     water.0 += (c >> 16) & 0xFF;
                     water.1 += (c >> 8) & 0xFF;
                     water.2 += c & 0xFF;
@@ -704,7 +748,7 @@ impl<'a> ChunkBiomeTints<'a> {
                 if water_ok {
                     avg(water)
                 } else {
-                    water_color_of(biome)
+                    self.base_colors(center_id, biome).water
                 },
             )
         };
@@ -723,7 +767,12 @@ impl<'a> ChunkBiomeTints<'a> {
     /// Biome d'une colonne monde `(wx, wz)` à `local_y` : surcharge
     /// `/fillbiome` du chunk courant, puis palette Anvil du chunk (ou d'un
     /// voisin de la couronne 3×3), puis génération procédurale.
-    fn column_biome(&self, local_y: usize, wx: i32, wz: i32) -> Option<&'static Biome> {
+    fn column_biome(
+        &self,
+        local_y: usize,
+        wx: i32,
+        wz: i32,
+    ) -> Option<(biome::BiomeId, &'static Biome)> {
         let key = (wx, local_y as i32, wz);
         if let Some(cached) = self.biome_memo.borrow().get(&key).copied() {
             return cached;
@@ -734,7 +783,7 @@ impl<'a> ChunkBiomeTints<'a> {
         let resolved = self
             .chunk
             .biome_override_world(wx, local_y as i32, wz)
-            .and_then(biome::biome)
+            .and_then(|id| biome::biome(id).map(|b| (id, b)))
             .or_else(|| {
                 self.java_neighborhood
                     .sections_for(ck.0, ck.1)
@@ -747,7 +796,12 @@ impl<'a> ChunkBiomeTints<'a> {
 
     /// Biome de génération procédurale (chunk natif ou repli Java), surcharges
     /// `/fillbiome` du chunk prioritaires.
-    fn worldgen_biome(&self, local_y: usize, wx: i32, wz: i32) -> Option<&'static Biome> {
+    fn worldgen_biome(
+        &self,
+        local_y: usize,
+        wx: i32,
+        wz: i32,
+    ) -> Option<(biome::BiomeId, &'static Biome)> {
         let key = (wx, local_y as i32, wz);
         if let Some(cached) = self.biome_memo.borrow().get(&key).copied() {
             return cached;
@@ -756,9 +810,9 @@ impl<'a> ChunkBiomeTints<'a> {
             .chunk
             .biome_override_world(wx, local_y as i32, wz)
         {
-            let biome = biome::biome(id);
-            self.biome_memo.borrow_mut().insert(key, biome);
-            return biome;
+            let resolved = biome::biome(id).map(|b| (id, b));
+            self.biome_memo.borrow_mut().insert(key, resolved);
+            return resolved;
         }
         let seed = self.seed?;
         // `biome_at_fiddled` attend un y **Vanilla** (-64..319) ; les chunks du
@@ -769,9 +823,31 @@ impl<'a> ChunkBiomeTints<'a> {
             .clone()?;
         let min_y = gen.settings.min_y;
         let biome_id = gen.biome_at_fiddled(wx, local_y as i32 + min_y, wz);
-        let biome = biome::biome(biome_id);
-        self.biome_memo.borrow_mut().insert(key, biome);
-        biome
+        let resolved = biome::biome(biome_id).map(|b| (biome_id, b));
+        self.biome_memo.borrow_mut().insert(key, resolved);
+        resolved
+    }
+
+    /// Couleurs de base du biome `id` (cache dense par `BiomeId`, étendu à la
+    /// demande). `foliage`/`water` sont constantes par biome ; `grass` est la
+    /// base avant `GrassColorModifier` (dépendant de la position pour `swamp`).
+    #[inline]
+    fn base_colors(&self, id: biome::BiomeId, biome: &'static Biome) -> BiomeBaseColors {
+        let idx = id.0 as usize;
+        if let Some(Some(colors)) = self.biome_colors.borrow().get(idx) {
+            return *colors;
+        }
+        let colors = BiomeBaseColors {
+            grass: grass_base_color(biome),
+            foliage: foliage_color_of(biome),
+            water: water_color_of(biome),
+        };
+        let mut cache = self.biome_colors.borrow_mut();
+        if cache.len() <= idx {
+            cache.resize(idx + 1, None);
+        }
+        cache[idx] = Some(colors);
+        colors
     }
 
     /// Teinte de biome d'une face de bloc, `None` = garder la teinte du
@@ -1199,6 +1275,7 @@ mod tests {
                                 pz as usize,
                                 local_y,
                             )
+                            .map(|(_, b)| b)
                             .unwrap_or(biome)
                         } else {
                             biome

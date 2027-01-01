@@ -239,6 +239,9 @@ impl TntOwner {
 pub struct PrimedTnt {
     /// Position des **pieds** (`Entity.getX/Y/Z`).
     pub position: Vector3<f32>,
+    /// Position du tick précédent (`Entity.xOld/yOld/zOld`) : interpolation
+    /// de rendu par `partialTick` (`LevelRenderer.renderEntity`).
+    pub prev_position: Vector3<f32>,
     /// Vélocité en blocs/tick (`getDeltaMovement`).
     pub velocity: Vector3<f32>,
     /// Ticks restants avant l'explosion (`getFuse`).
@@ -263,6 +266,21 @@ impl PrimedTnt {
     /// `PrimedTnt.getEyeHeight` (`0.15F`).
     pub fn eye_height(&self) -> f32 {
         TNT_EYE_HEIGHT
+    }
+
+    /// Position interpolée au `partialTick` de la frame
+    /// (`LevelRenderer.renderEntity` : `Mth.lerp(partial, xOld, getX())`).
+    pub fn render_position(&self, partial: f32) -> Vector3<f32> {
+        let p = crate::render::models::lerp_render_position(
+            [
+                self.prev_position.x,
+                self.prev_position.y,
+                self.prev_position.z,
+            ],
+            [self.position.x, self.position.y, self.position.z],
+            partial,
+        );
+        Vector3::new(p[0], p[1], p[2])
     }
 
     /// `PrimedTnt.isPickable` = `!isRemoved()` : un TNT du registre est vivant
@@ -295,6 +313,7 @@ impl PrimedTnt {
     /// Un tick (`PrimedTnt.tick`). À fuse 0 : explosion rayon 4 au centre du
     /// bloc, les chunks touchés sont ajoutés à `dirty`.
     pub fn tick(&mut self, world: &mut World, dirty: &mut Vec<ChunkKey>) {
+        self.prev_position = self.position;
         // Gravité (`if (!isNoGravity()) deltaY -= 0.04`).
         self.velocity.y -= TNT_GRAVITY;
 
@@ -507,6 +526,7 @@ pub fn prime_unchecked_by(
     PRIMED.with(|slot| {
         slot.borrow_mut().push(PrimedTnt {
             position,
+            prev_position: position,
             velocity: Vector3::new(
                 -(angle.sin() as f32) * 0.02,
                 0.2,
@@ -770,6 +790,7 @@ mod tests {
         PRIMED.with(|slot| {
             slot.borrow_mut().push(PrimedTnt {
                 position: Vector3::new(8.5, 300.0, 8.5),
+                prev_position: Vector3::new(8.5, 300.0, 8.5),
                 velocity: Vector3::new(0.0, 0.0, 0.0),
                 fuse: 2,
                 on_ground: false,
@@ -822,6 +843,7 @@ mod tests {
         PRIMED.with(|slot| {
             slot.borrow_mut().push(PrimedTnt {
                 position: Vector3::new(8.5, 302.0, 8.5),
+                prev_position: Vector3::new(8.5, 302.0, 8.5),
                 velocity: Vector3::new(0.0, 0.0, 0.0),
                 fuse: 200,
                 on_ground: false,
@@ -849,6 +871,7 @@ mod tests {
     fn flash_and_scale_follow_fuse() {
         let mut tnt = PrimedTnt {
             position: Vector3::new(0.0, 0.0, 0.0),
+            prev_position: Vector3::new(0.0, 0.0, 0.0),
             velocity: Vector3::new(0.0, 0.0, 0.0),
             fuse: 10,
             on_ground: false,
@@ -964,6 +987,7 @@ mod tests {
         PRIMED.with(|slot| {
             slot.borrow_mut().push(PrimedTnt {
                 position: Vector3::new(8.5, 301.0, 8.5),
+                prev_position: Vector3::new(8.5, 301.0, 8.5),
                 velocity: Vector3::new(0.0, 0.0, 0.0),
                 fuse: 1,
                 on_ground: false,
@@ -1004,6 +1028,7 @@ mod tests {
         PRIMED.with(|slot| {
             slot.borrow_mut().push(PrimedTnt {
                 position: Vector3::new(8.5, 300.0, 8.5),
+                prev_position: Vector3::new(8.5, 300.0, 8.5),
                 velocity: Vector3::new(0.0, 0.0, 0.0),
                 fuse: 200,
                 on_ground: false,
@@ -1054,6 +1079,7 @@ mod tests {
         PRIMED.with(|slot| {
             slot.borrow_mut().push(PrimedTnt {
                 position: Vector3::new(8.5, 300.0, 8.5),
+                prev_position: Vector3::new(8.5, 300.0, 8.5),
                 velocity: Vector3::new(0.0, 0.0, 0.0),
                 fuse: 2,
                 on_ground: false,
@@ -1222,6 +1248,7 @@ mod tests {
     fn primed_tnt_eye_height_pickable_and_gravity() {
         let tnt = PrimedTnt {
             position: Vector3::new(0.0, 0.0, 0.0),
+            prev_position: Vector3::new(0.0, 0.0, 0.0),
             velocity: Vector3::new(0.0, 0.0, 0.0),
             fuse: 5,
             on_ground: false,
@@ -1234,5 +1261,31 @@ mod tests {
         let mut removed = tnt;
         removed.fuse = 0;
         assert!(!removed.is_pickable(), "fuse échue = entité retirée");
+    }
+
+    /// Interpolation de rendu : `prev_position` conserve la position du tick
+    /// précédent (`xOld/yOld/zOld`) et `render_position(partial)` interpole
+    /// linéairement vers la position courante (saut de téléportation ignoré).
+    #[test]
+    fn primed_tnt_position_interpolee_entre_deux_ticks() {
+        let mut tnt = PrimedTnt {
+            position: Vector3::new(2.0, 64.0, 3.0),
+            prev_position: Vector3::new(2.0, 64.0, 3.0),
+            velocity: Vector3::new(0.0, 0.0, 0.0),
+            fuse: 80,
+            on_ground: false,
+            owner: None,
+        };
+        tnt.prev_position = tnt.position;
+        tnt.position = Vector3::new(2.5, 64.25, 3.0);
+        let half = tnt.render_position(0.5);
+        assert!((half.x - 2.25).abs() < 1e-6);
+        assert!((half.y - 64.125).abs() < 1e-6);
+        assert!((half.z - 3.0).abs() < 1e-6);
+        assert_eq!(tnt.render_position(1.0), tnt.position);
+        assert_eq!(tnt.render_position(0.0), tnt.prev_position);
+        // Saut > seuil (téléportation) : pose courante sans glissement.
+        tnt.prev_position = Vector3::new(100.0, 64.0, 100.0);
+        assert_eq!(tnt.render_position(0.5), tnt.position);
     }
 }
