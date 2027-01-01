@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur/blocs : table dense du random tick monde (feu, feuilles, herbe, cultures…)
+- **`world/block/mod.rs`** : la chaîne de prédicats de `random_tick_world`
+  (`crops::is_stem_block`, `fire`, `lava`, `leaves`, `copper`, `redstone_ore`,
+  `environment`, `frosted_ice`, `sapling`, `amethyst`, `dripstone`, `growth`,
+  `mushroom`, `pitcher`, `chorus`, `turtle_egg`, `portal`) est précalculée une
+  fois en table dense `bloc → WorldRandomTickKind` (octet par bloc, priorité
+  exacte de l'ancienne chaîne conservée) ; `random_tick_world` lit un octet au
+  lieu de relire le nom du bloc dans jusqu'à seize prédicats par random tick.
+  Le cas `portal` reste exact : `portal::is_portal_state(state)` ne dépend que
+  du bloc.
+- **Mesure reproductible** (`bench_dispatch_random_tick_world`, `#[ignore]`) :
+  200 000 classements de blocs représentatifs — chaîne de prédicats
+  **4,484 ms → table dense 0,340 ms (×13,2)**. Commande :
+  `cargo test --bin minecraft_rs --profile test bench_dispatch_random_tick_world -- --ignored --nocapture --test-threads=1`.
+- **Tests** : `table_random_tick_world_equivalente_a_la_chaine` (égalité sur
+  tous les blocs du registre) ; suites `world::tick::tests` (27 passés,
+  6 ignorés) et `world::block::tests` (10 passés, 3 ignorés) vertes.
+
 ### Moteur/IA : passes sociales villageoises indexées (`villager_social_tick`, potins)
 - **`entity/villager.rs`** : `villager_social_tick` et `villager_breeding_tick`
   précalculent une seule fois par tick la liste croissante des indices

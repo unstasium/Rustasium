@@ -230,47 +230,172 @@ pub fn random_tick_candidate_blocks() -> &'static [u16] {
 /// Appelé par le passage de random ticks **après** libération du verrou du
 /// chunk échantillonné (les comportements lisent/écrivent les chunks voisins,
 /// la colonne de ciel ou passent par le worldgen).
+/// Nature du random tick **monde** d'un bloc (chaîne historique de
+/// `random_tick_world`). Précalculée en table dense `bloc → nature` : chaque
+/// random tick monde (herbe, feuilles, farmland, pousses…) testait jusqu'à
+/// seize prédicats `is_*` qui relisaient le nom du bloc à chaque appel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorldRandomTickKind {
+    None,
+    Stem,
+    Fire,
+    Lava,
+    Leaves,
+    Copper,
+    RedstoneOre,
+    Environment,
+    FrostedIce,
+    Sapling,
+    Amethyst,
+    Dripstone,
+    Growth,
+    Mushroom,
+    Pitcher,
+    Chorus,
+    TurtleEgg,
+    Portal,
+}
+
+impl WorldRandomTickKind {
+    /// Code u8 compact pour la table dense (un octet par bloc).
+    #[inline]
+    fn code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Stem => 1,
+            Self::Fire => 2,
+            Self::Lava => 3,
+            Self::Leaves => 4,
+            Self::Copper => 5,
+            Self::RedstoneOre => 6,
+            Self::Environment => 7,
+            Self::FrostedIce => 8,
+            Self::Sapling => 9,
+            Self::Amethyst => 10,
+            Self::Dripstone => 11,
+            Self::Growth => 12,
+            Self::Mushroom => 13,
+            Self::Pitcher => 14,
+            Self::Chorus => 15,
+            Self::TurtleEgg => 16,
+            Self::Portal => 17,
+        }
+    }
+
+    #[inline]
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Stem,
+            2 => Self::Fire,
+            3 => Self::Lava,
+            4 => Self::Leaves,
+            5 => Self::Copper,
+            6 => Self::RedstoneOre,
+            7 => Self::Environment,
+            8 => Self::FrostedIce,
+            9 => Self::Sapling,
+            10 => Self::Amethyst,
+            11 => Self::Dripstone,
+            12 => Self::Growth,
+            13 => Self::Mushroom,
+            14 => Self::Pitcher,
+            15 => Self::Chorus,
+            16 => Self::TurtleEgg,
+            17 => Self::Portal,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Chaîne historique des prédicats (ordre de priorité exact conservé pour la
+/// construction de la table dense).
+fn world_random_tick_kind_slow(block: u16) -> WorldRandomTickKind {
+    if crops::is_stem_block(block) {
+        WorldRandomTickKind::Stem
+    } else if fire::is_fire(block) {
+        WorldRandomTickKind::Fire
+    } else if fire::is_lava(block) {
+        WorldRandomTickKind::Lava
+    } else if leaves::is_leaves(block) {
+        WorldRandomTickKind::Leaves
+    } else if copper::is_randomly_ticking(block) {
+        WorldRandomTickKind::Copper
+    } else if redstone_ore::is_block(block) {
+        WorldRandomTickKind::RedstoneOre
+    } else if environment::is_environment_block(block) {
+        WorldRandomTickKind::Environment
+    } else if frosted_ice::is_frosted_ice(block) {
+        WorldRandomTickKind::FrostedIce
+    } else if sapling::is_sapling(block) {
+        WorldRandomTickKind::Sapling
+    } else if amethyst::is_budding_amethyst(block) {
+        WorldRandomTickKind::Amethyst
+    } else if dripstone::is_pointed_dripstone(block) {
+        WorldRandomTickKind::Dripstone
+    } else if growth::is_growth_block(block) {
+        WorldRandomTickKind::Growth
+    } else if mushroom::is_mushroom_block(block) {
+        WorldRandomTickKind::Mushroom
+    } else if pitcher::is_pitcher_crop(block) {
+        WorldRandomTickKind::Pitcher
+    } else if chorus::is_chorus_flower(block) {
+        WorldRandomTickKind::Chorus
+    } else if turtle_egg::is_turtle_egg_block(block) {
+        WorldRandomTickKind::TurtleEgg
+    } else if portal::is_portal_state(crate::world::block::default_state(block)) {
+        // `portal::is_portal_state(state)` ne dépend que du bloc
+        // (`block_of_state(state) == portal_block_id()`), donc la table par
+        // bloc est exacte.
+        WorldRandomTickKind::Portal
+    } else {
+        WorldRandomTickKind::None
+    }
+}
+
+static WORLD_RANDOM_TICK_TABLE: std::sync::OnceLock<Box<[u8]>> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn world_random_tick_kind(block: u16) -> WorldRandomTickKind {
+    if is_installed() {
+        let table = WORLD_RANDOM_TICK_TABLE.get_or_init(|| {
+            (0..crate::minecraft_data::block_count())
+                .map(|b| world_random_tick_kind_slow(b as u16).code())
+                .collect()
+        });
+        if let Some(&code) = table.get(block as usize) {
+            return WorldRandomTickKind::from_code(code);
+        }
+    }
+    world_random_tick_kind_slow(block)
+}
+
 pub fn random_tick_world(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<ChunkKey> {
     let state = world.get_state_world(pos.0, pos.1, pos.2);
     let block = block_of_state(state);
-    if crops::is_stem_block(block) {
-        crops::random_tick_stem(world, pos, rng)
-    } else if fire::is_fire(block) {
-        fire::random_tick(world, pos, rng)
-    } else if fire::is_lava(block) {
+    match world_random_tick_kind(block) {
+        WorldRandomTickKind::None => Vec::new(),
+        WorldRandomTickKind::Stem => crops::random_tick_stem(world, pos, rng),
+        WorldRandomTickKind::Fire => fire::random_tick(world, pos, rng),
         // `LavaFluid.randomTick` : allumage autour de la lave.
-        fire::random_tick_lava(world, pos, rng)
-    } else if leaves::is_leaves(block) {
-        leaves::random_tick(world, pos)
-    } else if copper::is_randomly_ticking(block) {
-        copper::random_tick(world, pos, rng)
-    } else if redstone_ore::is_block(block) {
-        redstone_ore::random_tick(world, pos)
-    } else if environment::is_environment_block(block) {
-        environment::random_tick(world, pos, rng)
-    } else if frosted_ice::is_frosted_ice(block) {
-        frosted_ice::random_tick(world, pos, rng)
-    } else if sapling::is_sapling(block) {
-        sapling::random_tick(world, pos, rng)
-    } else if amethyst::is_budding_amethyst(block) {
-        amethyst::random_tick(world, pos, rng)
-    } else if dripstone::is_pointed_dripstone(block) {
-        dripstone::random_tick(world, pos, rng)
-    } else if growth::is_growth_block(block) {
-        growth::random_tick(world, pos, state, rng)
-    } else if mushroom::is_mushroom_block(block) {
-        mushroom::random_tick(world, pos, rng)
-    } else if pitcher::is_pitcher_crop(block) {
-        pitcher::random_tick(world, pos, rng)
-    } else if chorus::is_chorus_flower(block) {
-        chorus::random_tick(world, pos, rng)
-    } else if turtle_egg::is_turtle_egg_block(block) {
-        turtle_egg::random_tick(world, pos, rng)
-    } else if portal::is_portal_state(state) {
-        portal::random_tick(world, pos, rng);
-        Vec::new()
-    } else {
-        Vec::new()
+        WorldRandomTickKind::Lava => fire::random_tick_lava(world, pos, rng),
+        WorldRandomTickKind::Leaves => leaves::random_tick(world, pos),
+        WorldRandomTickKind::Copper => copper::random_tick(world, pos, rng),
+        WorldRandomTickKind::RedstoneOre => redstone_ore::random_tick(world, pos),
+        WorldRandomTickKind::Environment => environment::random_tick(world, pos, rng),
+        WorldRandomTickKind::FrostedIce => frosted_ice::random_tick(world, pos, rng),
+        WorldRandomTickKind::Sapling => sapling::random_tick(world, pos, rng),
+        WorldRandomTickKind::Amethyst => amethyst::random_tick(world, pos, rng),
+        WorldRandomTickKind::Dripstone => dripstone::random_tick(world, pos, rng),
+        WorldRandomTickKind::Growth => growth::random_tick(world, pos, state, rng),
+        WorldRandomTickKind::Mushroom => mushroom::random_tick(world, pos, rng),
+        WorldRandomTickKind::Pitcher => pitcher::random_tick(world, pos, rng),
+        WorldRandomTickKind::Chorus => chorus::random_tick(world, pos, rng),
+        WorldRandomTickKind::TurtleEgg => turtle_egg::random_tick(world, pos, rng),
+        WorldRandomTickKind::Portal => {
+            portal::random_tick(world, pos, rng);
+            Vec::new()
+        }
     }
 }
 
@@ -1381,4 +1506,73 @@ mod tests {
         );
     }
 
+    /// **Non-régression** : la table dense `bloc → random tick monde` donne
+    /// exactement la nature de la chaîne de prédicats historique pour tous les
+    /// blocs du registre (aucun bloc déplacé ou perdu par le précalcul).
+    #[test]
+    fn table_random_tick_world_equivalente_a_la_chaine() {
+        data();
+        let count = crate::minecraft_data::block_count();
+        assert!(count > 0);
+        for b in 0..count as u16 {
+            assert_eq!(
+                world_random_tick_kind(b),
+                world_random_tick_kind_slow(b),
+                "bloc {b} ({})",
+                crate::minecraft_data::block_name(b)
+            );
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 200 000 classements du random
+    /// tick monde (herbe, feuilles, terre, sable, pierre, cultures…) avant
+    /// (chaîne de prédicats `is_*`) et après (table dense par bloc).
+    /// `cargo test ... bench_dispatch_random_tick_world -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_dispatch_random_tick_world() {
+        data();
+        let id = |name: &str| crate::minecraft_data::id_by_name(name).unwrap();
+        let blocks: Vec<u16> = vec![
+            id("stone"),
+            id("dirt"),
+            id("grass_block"),
+            id("oak_leaves"),
+            id("farmland"),
+            id("sugar_cane"),
+            id("oak_sapling"),
+            id("copper_block"),
+            id("redstone_ore"),
+            id("ice"),
+            id("wheat"),
+            id("lava"),
+            id("fire"),
+            id("nether_portal"),
+        ];
+        let n = 200_000usize;
+        let mut acc_slow = 0u64;
+        let mut acc_fast = 0u64;
+        let mut best_slow = f64::MAX;
+        let mut best_fast = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let k = world_random_tick_kind_slow(blocks[i % blocks.len()]);
+                acc_slow += k.code() as u64 + 1;
+            }
+            best_slow = best_slow.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let k = world_random_tick_kind(blocks[i % blocks.len()]);
+                acc_fast += k.code() as u64 + 1;
+            }
+            best_fast = best_fast.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(acc_slow, acc_fast);
+        eprintln!(
+            "[WORLD-RT] {n} classements : chaîne de prédicats {best_slow:.3} ms → table dense {best_fast:.3} ms (×{:.1}, acc={acc_slow})",
+            best_slow / best_fast.max(1e-9)
+        );
+        assert!(best_fast < best_slow);
+    }
 }
