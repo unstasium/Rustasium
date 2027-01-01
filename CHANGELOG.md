@@ -1,4 +1,13 @@
 ## [Unreleased]
+### Gameplay/balise : son de désactivation à la casse (`BeaconBlockEntity.setRemoved`)
+- **`app/gameplay.rs`** : `block_entity_removed_sound` (son de retrait d'un
+  bloc à entité, `beacon` → `block.beacon.deactivate`) ; la casse d'une
+  balise joue `block.beacon.deactivate` (catégorie `BLOCKS`, volume 1,
+  pitch 1) à sa position comme `BeaconBlockEntity.setRemoved` (1.20.1), pour
+  tous les modes de jeu et sans dépendre de `doTileDrops`.
+- **Tests** : `son_de_retrait_de_block_entity` (balise → son, pierre/coffre →
+  aucun) ; suites `beacon` (17 passés, 1 ignoré) et `world::lod::tests`
+  vertes.
 ### Moteur/LOD : table dense de surface par biome, biomes en cache et murs précalculés
 - **`world/lod.rs`** : la palette de surface des colonnes lointaines passe par
   une table dense `biome_id → [Overworld, Nether, End]` construite une fois

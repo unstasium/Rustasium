@@ -435,6 +435,19 @@ pub fn block_mining_xp(block_name: &str) -> (i32, i32) {
     }
 }
 
+/// Son `BlockEntity.setRemoved` d'un bloc à entité retiré du monde.
+///
+/// En 1.20.1, `BeaconBlockEntity.setRemoved` joue
+/// `SoundEvents.BEACON_DEACTIVATE` (catégorie `BLOCKS`, volume 1, pitch 1) ;
+/// les autres block entities de ce moteur n'ont pas de son de retrait.
+pub(crate) fn block_entity_removed_sound(block_id: u16) -> Option<&'static str> {
+    if crate::world::block_entity::beacon::is_beacon_block(block_id) {
+        Some("block.beacon.deactivate")
+    } else {
+        None
+    }
+}
+
 /// Tirage uniforme inclusif `[min, max]` pour l'XP de minage.
 fn roll_mining_xp(min: i32, max: i32, rng: &mut u32) -> i32 {
     if max <= min {
@@ -13925,6 +13938,25 @@ impl App {
                     if !tile_drops && !is_jukebox {
                         self.items.truncate(items_before_drop);
                     }
+                    // `BlockEntity.setRemoved` : la balise joue
+                    // `block.beacon.deactivate` à sa disparition.
+                    if let Some(sound) =
+                        block_entity_removed_sound(id)
+                    {
+                        if let Some(a) = &mut self.audio {
+                            a.play_named(
+                                sound,
+                                crate::audio::SoundCategory::Blocks,
+                                [
+                                    bx as f32 + 0.5,
+                                    by as f32 + 0.5,
+                                    bz as f32 + 0.5,
+                                ],
+                                1.0,
+                                1.0,
+                            );
+                        }
+                    }
                     // Redstone : notifie la disparition du bloc (une poudre
                     // voisine perd son alimentation, une torche murale tombe…).
                     for key in world.redstone_neighbor_changed((bx, by, bz)) {
@@ -20373,6 +20405,22 @@ mod tests {
         // `requiresCorrectToolForDrops` : à mains nues, la pierre ne droppe
         // **rien** (pieux Vanilla) — la pioche est testée plus bas.
         assert!(app.items.is_empty(), "pierre main nue : aucun drop");
+    }
+
+    /// `BeaconBlockEntity.setRemoved` : seule la balise émet un son à la
+    /// disparition de son bloc à entité.
+    #[test]
+    fn son_de_retrait_de_block_entity() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let beacon = crate::minecraft_data::id_by_name("beacon").expect("beacon");
+        assert_eq!(
+            block_entity_removed_sound(beacon),
+            Some("block.beacon.deactivate")
+        );
+        let stone = crate::minecraft_data::id_by_name("stone").expect("stone");
+        assert_eq!(block_entity_removed_sound(stone), None);
+        let chest = crate::minecraft_data::id_by_name("chest").expect("chest");
+        assert_eq!(block_entity_removed_sound(chest), None);
     }
 
     /// **XP de minage** : valeurs Vanilla de `Block.getExpDrop`
