@@ -1,4 +1,20 @@
 ## [Unreleased]
+### Gameplay/commandes : source positionnée des `run_command` de panneaux
+- **`command/dispatcher.rs`** : `Context::source_override` (source initiale
+  imposée) pris en compte par `resolve_source` avant les modificateurs
+  `/execute`.
+- **`command/commands.rs`** : `run_command_outcome_with_source` (variante
+  publique appelée par les panneaux) ; `run_command_outcome` délègue à
+  `None`.
+- **`world/block_entity/sign.rs`**, **`app/gameplay.rs`** : la file des
+  commandes de panneaux transporte la position du panneau
+  (`Vec3.atCenterOf`) ; `App::run_pending_sign_commands` construit une
+  `CommandSource` au centre du panneau, rotation nulle, entité = joueur
+  (`SignBlockEntity.createCommandSourceStack`). Les coordonnées relatives
+  (`~ ~ ~`), `positioned` et `rotated` partent donc du panneau.
+- **Tests** : `panneau_click_event_run_command_source_au_panneau` vérifie
+  qu'un `/setblock ~ ~1 ~` de panneau agit au-dessus du panneau et non du
+  joueur ; test historique `/give @s` toujours vert.
 ### Gameplay/structures : orientation du cadre à élytre des cités de l'End
 - **`world/gen/structure/structures/end_city.rs`** : `handleDataMarker("Elytra")`
   conserve désormais `placeSettings.getRotation().rotate(Direction.SOUTH)`

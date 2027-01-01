@@ -16566,10 +16566,23 @@ pub fn run_command_silent(app: &mut App, input: &str) -> bool {
 
 /// Exécute une commande et renvoie `(compteur de succès, lignes de chat)`.
 pub fn run_command_outcome(app: &mut App, input: &str) -> (i32, Vec<ChatLine>) {
+    run_command_outcome_with_source(app, input, None)
+}
+
+/// Comme [`run_command_outcome`], avec une source initiale imposée
+/// (`SignBlockEntity.createCommandSourceStack` : centre du panneau, rotation
+/// nulle, entité = joueur). Les modificateurs `/execute` s'appliquent ensuite
+/// à partir de cette source.
+pub fn run_command_outcome_with_source(
+    app: &mut App,
+    input: &str,
+    source: Option<crate::command::dispatcher::CommandSource>,
+) -> (i32, Vec<ChatLine>) {
     let command = normalize_command(input);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let d = dispatcher();
         let mut parse = d.parse(&command);
+        parse.context.source_override = source;
         match d.execute(app, &mut parse) {
             Ok(count) => (
                 count,

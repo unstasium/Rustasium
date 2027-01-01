@@ -408,6 +408,11 @@ pub struct Context {
     pub stores: Vec<StoreKind>,
     /// Source effective, calculée par `CommandDispatcher::execute`.
     pub source: Option<CommandSource>,
+    /// Source initiale imposée par l'appelant (clic `run_command` d'un
+    /// panneau : `SignBlockEntity.createCommandSourceStack` remplace la pose
+    /// du joueur par le centre du panneau et une rotation nulle) ; `None` =
+    /// pose du joueur local.
+    pub source_override: Option<CommandSource>,
     /// Nœud terminal de condition nue (`/execute if block …` sans `run`) :
     /// l'exécuteur rapporte lui-même le résultat, sans passer par la
     /// vérification silencieuse des conditions.
@@ -431,6 +436,7 @@ impl Context {
             conditions: Vec::new(),
             stores: Vec::new(),
             source: None,
+            source_override: None,
             bare_condition: false,
         }
     }
@@ -2751,32 +2757,43 @@ fn resolve_source(
     app: &mut crate::App,
     ctx: &Context,
 ) -> Result<Option<CommandSource>, CommandSyntaxException> {
-    let (base_pos, base_yaw, base_pitch, base_entity, base_dimension) = match &app.player {
-        Some(p) => (
-            [
-                p.position.x as f64,
-                p.position.y as f64,
-                p.position.z as f64,
-            ],
-            p.camera.yaw,
-            p.camera.pitch,
-            Some(SourceEntity::Player(app.player_name.clone())),
-            app.world
-                .lock()
-                .map(|w| w.dimension)
-                .unwrap_or(crate::world::gen::dimension::Dimension::Overworld),
-        ),
-        None => (
-            [0.0, 0.0, 0.0],
-            0.0,
-            0.0,
-            None,
-            app.world
-                .lock()
-                .map(|w| w.dimension)
-                .unwrap_or(crate::world::gen::dimension::Dimension::Overworld),
-        ),
-    };
+    let (base_pos, base_yaw, base_pitch, base_entity, base_dimension) =
+        if let Some(src) = &ctx.source_override {
+            (
+                src.position,
+                src.yaw,
+                src.pitch,
+                src.entity.clone(),
+                src.dimension,
+            )
+        } else {
+            match &app.player {
+                Some(p) => (
+                    [
+                        p.position.x as f64,
+                        p.position.y as f64,
+                        p.position.z as f64,
+                    ],
+                    p.camera.yaw,
+                    p.camera.pitch,
+                    Some(SourceEntity::Player(app.player_name.clone())),
+                    app.world
+                        .lock()
+                        .map(|w| w.dimension)
+                        .unwrap_or(crate::world::gen::dimension::Dimension::Overworld),
+                ),
+                None => (
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                    0.0,
+                    None,
+                    app.world
+                        .lock()
+                        .map(|w| w.dimension)
+                        .unwrap_or(crate::world::gen::dimension::Dimension::Overworld),
+                ),
+            }
+        };
     let mut source = CommandSource {
         position: base_pos,
         yaw: base_yaw,

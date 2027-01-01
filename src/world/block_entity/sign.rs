@@ -381,20 +381,21 @@ impl SignState {
 // verrou : les commandes sont donc mises en file ici puis exécutées par l'app
 // dès le verrou relâché (`App::run_pending_sign_commands`).
 
-fn pending_commands() -> &'static Mutex<Vec<String>> {
-    static QUEUE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+fn pending_commands() -> &'static Mutex<Vec<(String, [f64; 3])>> {
+    static QUEUE: OnceLock<Mutex<Vec<(String, [f64; 3])>>> = OnceLock::new();
     QUEUE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Met une commande de panneau en file (ordre des lignes conservé).
-pub fn queue_click_command(command: impl Into<String>) {
+/// Met une commande de panneau en file (ordre des lignes conservé) avec la
+/// position de la source Vanilla (`Vec3.atCenterOf(pos)`).
+pub fn queue_click_command(command: impl Into<String>, source_pos: [f64; 3]) {
     if let Ok(mut q) = pending_commands().lock() {
-        q.push(command.into());
+        q.push((command.into(), source_pos));
     }
 }
 
-/// Draine les commandes de panneaux en attente.
-pub fn take_pending_click_commands() -> Vec<String> {
+/// Draine les commandes de panneaux en attente : `(commande, position source)`.
+pub fn take_pending_click_commands() -> Vec<(String, [f64; 3])> {
     pending_commands()
         .lock()
         .map(|mut q| std::mem::take(&mut *q))

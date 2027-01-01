@@ -16411,8 +16411,14 @@ impl App {
         // est tenu (`App::run_pending_sign_commands` les exécute après).
         let click_commands = sign_state.click_commands(front);
         let click_executed = !click_commands.is_empty();
+        // `SignBlockEntity.createCommandSourceStack` : `Vec3.atCenterOf(pos)`.
+        let command_source_pos = [
+            bx as f64 + 0.5,
+            by as f64 + 0.5,
+            bz as f64 + 0.5,
+        ];
         for command in click_commands {
-            sign::queue_click_command(command);
+            sign::queue_click_command(command, command_source_pos);
         }
         if sign_state.waxed {
             if let Some(a) = &mut self.audio {
@@ -16513,8 +16519,29 @@ impl App {
     /// par `use_sign` pendant que le verrou du monde était tenu
     /// (`SignBlockEntity.executeClickCommandsIfPresent`).
     pub fn run_pending_sign_commands(&mut self) {
-        for command in crate::world::block_entity::sign::take_pending_click_commands() {
-            let messages = crate::command::run_command(self, &command);
+        let dimension = self
+            .world
+            .lock()
+            .map(|w| w.dimension)
+            .unwrap_or(crate::world::gen::dimension::Dimension::Overworld);
+        for (command, source_pos) in
+            crate::world::block_entity::sign::take_pending_click_commands()
+        {
+            // `SignBlockEntity.createCommandSourceStack` : `CommandSource.NULL`,
+            // position du centre du panneau, rotation `Vec2.ZERO`, entité =
+            // joueur (pour `@s`), permission 2.
+            let source = crate::command::dispatcher::CommandSource {
+                position: source_pos,
+                yaw: 0.0,
+                pitch: 0.0,
+                eyes: false,
+                entity: Some(crate::command::dispatcher::SourceEntity::Player(
+                    self.player_name.clone(),
+                )),
+                dimension,
+            };
+            let messages =
+                crate::command::run_command_outcome_with_source(self, &command, Some(source)).1;
             self.chat_messages.extend(messages);
         }
     }
@@ -33534,6 +33561,54 @@ mod tests {
         assert_eq!(st.back[0], "Verso");
 
         crate::world::block_entity::forget(p_regular);
+    }
+
+    /// `SignBlockEntity.createCommandSourceStack` : les coordonnées relatives
+    /// d'un `run_command` de panneau partent du **centre du panneau** (rotation
+    /// nulle), pas de la position du joueur.
+    #[test]
+    fn panneau_click_event_run_command_source_au_panneau() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        crate::world::block_entity::clear_registry();
+        use crate::world::block::state_with;
+        use crate::world::block_entity::{BlockEntity, SignState};
+        let mut app = App::new();
+        app.audio = None;
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        let p = (30, 100, 10);
+        let oak_sign = crate::minecraft_data::id_by_name("oak_sign").unwrap();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(1, 0);
+            let st =
+                state_with(oak_sign, &[("rotation", "0"), ("waterlogged", "false")]).unwrap();
+            w.set_state_world(p.0, p.1, p.2, st);
+            w.set_state_world(p.0, p.1 + 1, p.2 + 2, 0);
+        }
+        app.player = Some(PlayerPhysics::new(Point3::new(30.5, 100.0, 12.5)));
+        let mut s = SignState::default();
+        s.set_click_event(
+            true,
+            0,
+            Some(crate::command::components::ClickEvent {
+                action: crate::command::components::ClickAction::RunCommand,
+                value: "/setblock ~ ~1 ~ gold_block".into(),
+            }),
+        );
+        crate::world::block_entity::store(p, BlockEntity::Sign(s));
+        let hit = hit_at(p, Face::North, Point3::new(30.5, 100.5, 10.0));
+        assert!(call_use_block(&mut app, &hit));
+        app.run_pending_sign_commands();
+        let gold = crate::minecraft_data::id_by_name("gold_block").unwrap();
+        let w = app.world.lock().unwrap();
+        let above_sign = crate::world::block::block_of_state(w.get_state_world(p.0, p.1 + 1, p.2));
+        let above_player =
+            crate::world::block::block_of_state(w.get_state_world(p.0, p.1 + 1, p.2 + 2));
+        assert_eq!(above_sign, gold, "bloc placé au-dessus du panneau");
+        assert_ne!(above_player, gold, "pas au-dessus du joueur");
+        drop(w);
+        crate::world::block_entity::forget(p);
     }
 
     fn agriculture_state(pos: &(i32, i32, i32)) -> crate::world::block_entity::SignState {

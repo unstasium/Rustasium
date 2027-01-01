@@ -24,8 +24,9 @@ pub mod spreadplayers;
 pub mod types;
 
 pub use commands::{
-    dispatcher, normalize_command, run_command, run_command_outcome, run_command_silent,
-    suggestions_for_app, suggestions_for_input,
+    dispatcher, normalize_command, run_command, run_command_outcome,
+    run_command_outcome_with_source, run_command_silent, suggestions_for_app,
+    suggestions_for_input,
 };
 pub use components::TextSegment;
 pub use dispatcher::{CommandDispatcher, CommandSyntaxException, Context};
