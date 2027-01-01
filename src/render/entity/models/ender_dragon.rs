@@ -33,8 +33,15 @@
 //
 // `DragonModel.setupAnim` est **vide** : toute l'animation du dragon
 // (ailes/battement/cou/queue/mâchoire) est faite dans `renderToBuffer` à partir
-// de l'état de l'entité (`oFlapTime`, `getLatencyPos`, …), hors de
-// l'interface `AnimParams` → `part_rotation` rend la pose de repos.
+// de l'état de l'entité (`oFlapTime`, `getLatencyPos`, `getHeadPartYOffset`).
+// `part_rotation` reste la pose de repos de `setupAnim` ; le chemin de rendu
+// (`render_animated` + `render_world_transform`) porte `renderToBuffer` ligne
+// à ligne (5 segments de cou, tête + mâchoire, corps, ailes/ailerons, pattes,
+// 12 segments de queue, 65 cubes émis).
+// Écarts restants documentés : les passes `dragon_exploding.png` (alpha de
+// mort `dragonDeathTime / 200`) et `DECAL` (`RenderType.entityDecal`) de
+// `EnderDragonRenderer.render` ne sont pas encore émises (la géométrie et la
+// couche d'yeux `dragon_eyes.png` le sont).
 use super::{apply_pose, AnimParams};
 use crate::render::entity::model::ModelPart;
 
@@ -140,8 +147,9 @@ pub fn tex_size() -> [u32; 2] {
     [256, 256]
 }
 
-/// Rotation d'une partie : `DragonModel.setupAnim` est vide (animation dans
-/// `renderToBuffer`, pilotée par l'état de l'entité) → pose de repos.
+/// Rotation d'une partie : `DragonModel.setupAnim` est vide ; l'animation est
+/// dans `renderToBuffer` (`render_animated`), donc `part_rotation` reste la
+/// pose de repos pour le chemin `setupAnim` historique.
 pub fn part_rotation(name: &str, base: [f32; 3], p: &AnimParams) -> [f32; 3] {
     let _ = (name, p);
     base
@@ -150,6 +158,216 @@ pub fn part_rotation(name: &str, base: [f32; 3], p: &AnimParams) -> [f32; 3] {
 /// `setupAnim` : applique `part_rotation` aux parties d'un modèle cloné.
 pub fn animate(model: &mut ModelPart, p: &AnimParams) {
     apply_pose(model, &|name, base| part_rotation(name, base, p));
+}
+
+// ─────────────────────────────── Rendu animé ────────────────────────────────
+//
+// `EnderDragonRenderer.DragonModel.setupAnim` est vide : l'animation complète
+// est produite dans `renderToBuffer` (l. 247-336 Java) à partir de l'état de
+// l'entité (`oFlapTime`/`flapTime`, `getLatencyPos`, `getHeadPartYOffset`).
+// Ce portage reproduit la chaîne de transformations et les 5 segments de cou,
+// la tête (+ mâchoire), le corps, les ailes/ailerons et les 12 segments de
+// queue, dans l'ordre exact de `renderToBuffer`.
+
+use cgmath::{Matrix4, Rad, Vector3};
+use crate::render::entity::animation::EntityAnimationState;
+use crate::render::entity::model::{world_transform, PartPose};
+use crate::render::entity::EntityRenderData;
+
+/// `EnderDragonRenderer.render` (l. 42-50) : `T(pos) · Ry(−latency(7)[0]) ·
+/// Rx((latency(5)[1] − latency(10)[1]) × 10°) · T(0,0,1) · S(−1,−1,1) ·
+/// T(0,−1,501,0)`. Sans échantillons du runtime (`dragon_render == false`),
+/// repli sur la transformée générique `LivingEntityRenderer` (l'axe Y reste
+/// exact pour un yaw de mob ordinaire).
+pub fn render_world_transform(data: &EntityRenderData, anim: &EntityAnimationState) -> Matrix4<f32> {
+    if !anim.dragon_render {
+        return world_transform(data);
+    }
+    let f = anim.dragon_latency[7][0];
+    let f1 = (anim.dragon_latency[5][1] - anim.dragon_latency[10][1]) * 10.0;
+    Matrix4::from_translation(Vector3::new(data.position[0], data.position[1], data.position[2]))
+        * Matrix4::from_angle_y(Rad((-f).to_radians()))
+        * Matrix4::from_angle_x(Rad(f1.to_radians()))
+        * Matrix4::from_translation(Vector3::new(0.0, 0.0, 1.0))
+        * Matrix4::from_nonuniform_scale(-1.0, -1.0, 1.0)
+        * Matrix4::from_translation(Vector3::new(0.0, -1.501, 0.0))
+}
+
+fn wrap_degrees(degrees: f32) -> f32 {
+    let mut f = degrees % 360.0;
+    if f >= 180.0 {
+        f -= 360.0;
+    }
+    if f < -180.0 {
+        f += 360.0;
+    }
+    f
+}
+
+/// Émet la géométrie complète de `DragonModel.renderToBuffer` (65 cubes :
+/// tête 7, cou ×17 = 34, corps 4, ailes 8, pattes 12) dans `out`.
+pub fn render_animated(
+    model: &ModelPart,
+    tex_size: [u32; 2],
+    world: Matrix4<f32>,
+    anim: &EntityAnimationState,
+    out: &mut Vec<crate::render::entity::EntityVertex>,
+) {
+    let f = anim.dragon_flap;
+    let f2pi = f * std::f32::consts::TAU;
+    let jaw_x = (f2pi.sin() + 1.0) * 0.2;
+    let f1_raw = (f2pi - 1.0).sin() + 1.0;
+    let f1 = (f1_raw * f1_raw + f1_raw * 2.0) * 0.05;
+    let base = world
+        * Matrix4::from_translation(Vector3::new(0.0, f1 - 2.0, -3.0))
+        * Matrix4::from_angle_x(Rad((f1 * 2.0).to_radians()));
+
+    let lat = |off: usize| anim.dragon_latency[off];
+    let adouble = lat(6);
+    let f6 = wrap_degrees(lat(5)[0] - lat(10)[0]);
+    let f7 = wrap_degrees(lat(5)[0] + f6 / 2.0);
+    let f8 = f2pi;
+
+    let lw_x = 0.125 - f2pi.cos() * 0.2;
+    let lw_y = -0.25;
+    let lw_z = -(f2pi.sin() + 0.125) * 0.8;
+    let lwt_z = ((f2pi + 2.0).sin() + 0.5) * 0.75;
+    let deg = std::f32::consts::PI / 180.0;
+    let front_main = 1.3 + f1 * 0.1;
+    let front_tip = -0.5 - f1 * 0.1;
+    let front_foot = 0.75 + f1 * 0.1;
+    let rear_main = 1.0 + f1 * 0.1;
+    let rear_tip = 0.5 + f1 * 0.1;
+    let rear_foot = 0.75 + f1 * 0.1;
+
+    let child_pose = |name: &str, base_rot: [f32; 3]| -> PartPose {
+        let rot = match name {
+            "jaw" => [jaw_x, 0.0, 0.0],
+            "left_wing_tip" => [0.0, 0.0, lwt_z],
+            "right_wing_tip" => [0.0, 0.0, -lwt_z],
+            "left_front_leg" | "right_front_leg" => [front_main, 0.0, 0.0],
+            "left_front_leg_tip" | "right_front_leg_tip" => [front_tip, 0.0, 0.0],
+            "left_front_foot" | "right_front_foot" => [front_foot, 0.0, 0.0],
+            "left_hind_leg" | "right_hind_leg" => [rear_main, 0.0, 0.0],
+            "left_hind_leg_tip" | "right_hind_leg_tip" => [rear_tip, 0.0, 0.0],
+            "left_hind_foot" | "right_hind_foot" => [rear_foot, 0.0, 0.0],
+            _ => base_rot,
+        };
+        PartPose::rotation_only(rot)
+    };
+
+    // Cou : 5 segments réutilisant la partie `neck`.
+    let mut nx = 0.0f32;
+    let mut ny = 20.0f32;
+    let mut nz = -12.0f32;
+    for i in 0..5 {
+        let a1 = lat(5 - i);
+        let f9 = (i as f32 * 0.45 + f8).cos() * 0.15;
+        let y_rot = wrap_degrees(a1[0] - adouble[0]) * deg * 1.5;
+        let x_rot = f9 + anim.dragon_head_y_offsets[i] * deg * 1.5 * 5.0;
+        let z_rot = -wrap_degrees(a1[0] - f7) * deg * 1.5;
+        let pose = PartPose {
+            rotation: [x_rot, y_rot, z_rot],
+            offset: [nx, ny, nz],
+            ..PartPose::IDENTITY
+        };
+        if let Some(neck) = model.get("neck") {
+            neck.render_with_root_pose(out, tex_size, base, pose, &child_pose);
+        }
+        ny += x_rot.sin() * 10.0;
+        nz -= y_rot.cos() * x_rot.cos() * 10.0;
+        nx -= y_rot.sin() * x_rot.cos() * 10.0;
+    }
+
+    // Tête (la mâchoire est son enfant `jaw`).
+    let a0 = lat(0);
+    let head_y_rot = wrap_degrees(a0[0] - adouble[0]) * deg;
+    let head_x_rot = wrap_degrees(anim.dragon_head_y_offsets[5]) * deg * 1.5 * 5.0;
+    let head_z_rot = -wrap_degrees(a0[0] - f7) * deg;
+    if let Some(head) = model.get("head") {
+        let pose = PartPose {
+            rotation: [head_x_rot, head_y_rot, head_z_rot],
+            offset: [nx, ny, nz],
+            ..PartPose::IDENTITY
+        };
+        head.render_with_root_pose(out, tex_size, base, pose, &child_pose);
+    }
+
+    // Corps : `push · T(0,1,0) · Rz(−f6·1,5°) · T(0,−1,0)`, `body.zRot = 0`.
+    let body_base = base
+        * Matrix4::from_translation(Vector3::new(0.0, 1.0, 0.0))
+        * Matrix4::from_angle_z(Rad((-f6 * 1.5).to_radians()))
+        * Matrix4::from_translation(Vector3::new(0.0, -1.0, 0.0));
+    if let Some(body) = model.get("body") {
+        body.render_with_root_pose(
+            out,
+            tex_size,
+            body_base,
+            PartPose::IDENTITY,
+            &child_pose,
+        );
+    }
+
+    // Ailes + pattes : `renderSide` gauche puis droite.
+    for left in [true, false] {
+        let (wing_name, front_name, rear_name) = if left {
+            ("left_wing", "left_front_leg", "left_hind_leg")
+        } else {
+            ("right_wing", "right_front_leg", "right_hind_leg")
+        };
+        if let Some(wing) = model.get(wing_name) {
+            let pose = PartPose::rotation_only(if left {
+                [lw_x, lw_y, lw_z]
+            } else {
+                [lw_x, -lw_y, -lw_z]
+            });
+            wing.render_with_root_pose(out, tex_size, base, pose, &child_pose);
+        }
+        if let Some(front) = model.get(front_name) {
+            front.render_with_root_pose(
+                out,
+                tex_size,
+                base,
+                PartPose::rotation_only([front_main, 0.0, 0.0]),
+                &child_pose,
+            );
+        }
+        if let Some(rear) = model.get(rear_name) {
+            rear.render_with_root_pose(
+                out,
+                tex_size,
+                base,
+                PartPose::rotation_only([rear_main, 0.0, 0.0]),
+                &child_pose,
+            );
+        }
+    }
+
+    // Queue : 12 segments réutilisant `neck`, base `T(0,10,60)`.
+    let mut f11 = 0.0f32;
+    let f8_tail = f * std::f32::consts::TAU;
+    let mut tx = 0.0f32;
+    let mut ty = 10.0f32;
+    let mut tz = 60.0f32;
+    let adouble_tail = lat(11);
+    for j in 0..12 {
+        let a2 = lat(12 + j);
+        f11 += (j as f32 * 0.45 + f8_tail).sin() * 0.05;
+        let y_rot = (wrap_degrees(a2[0] - adouble_tail[0]) * 1.5 + 180.0) * deg;
+        let x_rot = f11 + (a2[1] - adouble_tail[1]) * deg * 1.5 * 5.0;
+        let z_rot = wrap_degrees(a2[0] - f7) * deg * 1.5;
+        let pose = PartPose {
+            rotation: [x_rot, y_rot, z_rot],
+            offset: [tx, ty, tz],
+            ..PartPose::IDENTITY
+        };
+        if let Some(neck) = model.get("neck") {
+            neck.render_with_root_pose(out, tex_size, base, pose, &child_pose);
+        }
+        ty += x_rot.sin() * 10.0;
+        tz -= y_rot.cos() * x_rot.cos() * 10.0;
+        tx -= y_rot.sin() * x_rot.cos() * 10.0;
+    }
 }
 
 #[cfg(test)]
@@ -268,5 +486,98 @@ mod tests {
         ] {
             assert_eq!(part_rotation(name, [0.1, 0.2, 0.3], &p), [0.1, 0.2, 0.3]);
         }
+    }
+
+    /// `renderToBuffer` émet 65 cubes (tête 7 + cou 17×2 + corps 4 + ailes 8 +
+    /// pattes 12) et son animation dépend du battement et des échantillons de
+    /// latency (ailes, cou, queue, tête).
+    #[test]
+    fn render_animated_emet_65_cubes_et_suit_les_echantillons() {
+        use crate::render::entity::animation::EntityAnimationState;
+        let model = build();
+        let mut a = EntityAnimationState::default();
+        let mut v0 = Vec::new();
+        render_animated(&model, tex_size(), cgmath::Matrix4::from_scale(1.0), &a, &mut v0);
+        assert_eq!(v0.len(), 65 * 24, "sommets = 65 cubes × 24");
+        let mut i0 = Vec::new();
+        crate::render::entity::model::append_quad_indices(0, v0.len(), &mut i0);
+        assert_eq!(i0.len(), 65 * 36);
+        assert!(i0.iter().all(|&i| (i as usize) < v0.len()));
+
+        // Battement d'ailes : les positions changent avec `dragon_flap`.
+        a.dragon_flap = 0.25;
+        let mut v1 = Vec::new();
+        render_animated(&model, tex_size(), cgmath::Matrix4::from_scale(1.0), &a, &mut v1);
+        assert_eq!(v1.len(), v0.len());
+        assert!(
+            v0.iter().zip(&v1).any(|(x, y)| {
+                (x.position[0] - y.position[0]).abs() > 1e-3
+                    || (x.position[1] - y.position[1]).abs() > 1e-3
+                    || (x.position[2] - y.position[2]).abs() > 1e-3
+            }),
+            "le battement doit déplacer les ailes"
+        );
+
+        // Latency yaw différent entre les segments : cou et queue s'incurvent.
+        let mut b = EntityAnimationState::default();
+        for (k, p) in b.dragon_latency.iter_mut().enumerate() {
+            p[0] = k as f32 * 4.0;
+            p[1] = 64.0 + (k as f32) * 0.25;
+        }
+        let mut v2 = Vec::new();
+        render_animated(&model, tex_size(), cgmath::Matrix4::from_scale(1.0), &b, &mut v2);
+        assert_eq!(v2.len(), 65 * 24);
+        let dist = |a: &[crate::render::entity::EntityVertex],
+                    b: &[crate::render::entity::EntityVertex]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| {
+                    (x.position[0] - y.position[0]).abs()
+                        + (x.position[1] - y.position[1]).abs()
+                        + (x.position[2] - y.position[2]).abs()
+                })
+                .fold(0.0f32, f32::max)
+        };
+        assert!(
+            dist(&v0, &v2) > 1.0,
+            "les segments de cou/queue/tête doivent se déplacer"
+        );
+    }
+
+    /// `EnderDragonRenderer.render` : `Ry(−latency(7)[0]) · T(0,0,1) ·
+    /// S(−1,−1,1) · T(0,−1,501,0)` avec `dragon_render = true`.
+    #[test]
+    fn render_world_transform_fidele_enderdragonrenderer() {
+        use crate::render::entity::animation::EntityAnimationState;
+        use crate::render::entity::{EntityRenderData, ModelKind};
+        use cgmath::Transform as _;
+        let data = EntityRenderData {
+            model: ModelKind::EnderDragon,
+            position: [0.0; 3],
+            yaw: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            limb_swing: 0.0,
+            limb_swing_amount: 0.0,
+            scale: 1.0,
+            renderer_scale: [1.0; 3],
+        };
+        let mut anim = EntityAnimationState {
+            dragon_render: true,
+            ..EntityAnimationState::default()
+        };
+        anim.dragon_latency[7][0] = 90.0;
+        let m = render_world_transform(&data, &anim);
+        let p = m.transform_point(cgmath::Point3::new(0.0, 0.0, 0.0));
+        // T(0,−1.501,0) → S(−1,−1,1) → T(0,0,1) → Ry(−90°) : (−1, 1.501, 0).
+        assert!((p.x + 1.0).abs() < 1e-4, "x = {}", p.x);
+        assert!((p.y - 1.501).abs() < 1e-4, "y = {}", p.y);
+        assert!(p.z.abs() < 1e-4, "z = {}", p.z);
+        // Sans échantillons : repli générique identique à `world_transform`.
+        let fallback = EntityAnimationState::default();
+        assert_eq!(
+            render_world_transform(&data, &fallback),
+            crate::render::entity::model::world_transform(&data)
+        );
     }
 }

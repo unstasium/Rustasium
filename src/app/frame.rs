@@ -3985,6 +3985,30 @@ impl App {
                         visual.animation.vehicle = true;
                     }
                 }
+                // `EnderDragonRenderer` : échantillons d'animation
+                // (`getLatencyPos`, `getHeadPartYOffset`, lerp `oFlapTime` →
+                // `flapTime`) depuis le runtime `EnderDragon` du boss lié.
+                for (visual, &(mob_index, _)) in
+                    entity_visuals.iter_mut().zip(render_instances.iter())
+                {
+                    let mob = &self.mobs[mob_index];
+                    if mob.kind != crate::entity::registry::MobKind::EnderDragon {
+                        continue;
+                    }
+                    let Some(boss_id) = mob.boss_id else { continue };
+                    let Some(runtime) =
+                        self.worlds.bosses.iter().find(|rt| rt.id == boss_id)
+                    else {
+                        continue;
+                    };
+                    if let crate::entity::boss::Boss::Dragon(dragon) = &runtime.boss {
+                        let samples = dragon.render_samples(partial.clamp(0.0, 1.0));
+                        visual.animation.dragon_latency = samples.latency;
+                        visual.animation.dragon_head_y_offsets = samples.head_y_offsets;
+                        visual.animation.dragon_flap = samples.flap;
+                        visual.animation.dragon_render = true;
+                    }
+                }
                 // `GuardianModel.setupAnim` : sans cible d'attaque active,
                 // l'œil suit la caméra (`Minecraft.getCameraEntity()` = joueur
                 // local). `AxolotlModel.saveAnimationValues` : mémoire

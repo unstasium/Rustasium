@@ -1213,6 +1213,29 @@ fn wrap_degrees(degrees: f32) -> f32 {
     f
 }
 
+/// `Mth.wrapDegrees(double)` pour `getLatencyPos`.
+fn wrap_degrees_f64(degrees: f64) -> f64 {
+    let mut f = degrees % 360.0;
+    if f >= 180.0 {
+        f -= 360.0;
+    }
+    if f < -180.0 {
+        f += 360.0;
+    }
+    f
+}
+
+/// Échantillons de rendu du dragon (`EnderDragonRenderer.DragonModel`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DragonRenderSamples {
+    /// `Mth.lerp(partialTick, oFlapTime, flapTime)`.
+    pub flap: f32,
+    /// `[yRot, y]` de `getLatencyPos(0..=23, partialTick)`.
+    pub latency: [[f32; 2]; 24],
+    /// `getHeadPartYOffset` pour `i = 0..=4` (cou) puis `i = 6` (tête).
+    pub head_y_offsets: [f32; 6],
+}
+
 /// `WitherBoss.rotlerp` (`Mth.wrapDegrees` puis borne `±max_delta`).
 fn rot_lerp(from: f32, to: f32, max_delta: f32) -> f32 {
     let delta = wrap_degrees(to - from).clamp(-max_delta, max_delta);
@@ -1707,6 +1730,16 @@ pub struct EnderDragon {
     /// `EnderDragon.flapTime` / `oFlapTime` (animation des ailes, sons).
     flap_time: f32,
     o_flap_time: f32,
+    /// `EnderDragon.positions[64][3]` : historique `[yRot, y]` (la colonne z
+    /// reste 0 comme dans Java, où elle n'est jamais écrite ni lue par le
+    /// modèle). Rempli par `getLatencyPos` pour cou/queue/tête.
+    positions: [[f32; 2]; 64],
+    /// `EnderDragon.posPointer` (`-1` avant le premier tick).
+    pos_pointer: i32,
+    /// Dernier podium fourni par `BossContext::podium` (utilisé par
+    /// `getHeadPartYOffset` des phases `Landing`/`Takeoff`, qui mesure la
+    /// distance du dragon au podium `MOTION_BLOCKING_NO_LEAVES`).
+    podium: Option<Vector3<f32>>,
     /// `EnderDragon.growlTime` : compte à rebours du rugissement d'ambiance.
     growl_time: i32,
     /// Compteur client de `SittingFlamingPhase.flameTicks`.
@@ -1786,6 +1819,9 @@ impl EnderDragon {
             death_event_emitted: false,
             flap_time: 0.0,
             o_flap_time: 0.0,
+            positions: [[0.0; 2]; 64],
+            pos_pointer: -1,
+            podium: None,
             growl_time: 100,
             client_flame_ticks: 0,
             fx_rng: BossRng::new(seed ^ 0x9E37_79B9),
@@ -1898,6 +1934,85 @@ impl EnderDragon {
     /// `EnderDragon.yRotA` (vitesse angulaire lissée).
     pub fn y_rot_a(&self) -> f32 {
         self.y_rot_a
+    }
+
+    /// `EnderDragon.getLatencyPos(index, partialTick)` (1.20.1) : renvoie
+    /// `[yRot, y]` interpolés entre `positions[posPointer−index]` et
+    /// `positions[posPointer−index−1]` (bouclage `& 63`, `yRot` ramené dans
+    /// `[−180, 180)`), avec `partialTick` forcé à 0 quand le dragon est mort
+    /// (`isDeadOrDying() = getHealth() <= 0`).
+    pub fn get_latency_pos(&self, offset: i32, partial_tick: f32) -> [f64; 2] {
+        let mut a = if self.health <= 0.0 {
+            0.0f64
+        } else {
+            partial_tick as f64
+        };
+        // `EnderDragon.getLatencyPos` : `p_31103_ = 1.0F - p_31103_`.
+        a = 1.0 - a;
+        let i = ((self.pos_pointer - offset) & 63) as usize;
+        let j = ((self.pos_pointer - offset - 1) & 63) as usize;
+        let d0 = self.positions[i][0] as f64;
+        let d1 = wrap_degrees_f64(self.positions[j][0] as f64 - d0);
+        let yaw = d0 + d1 * a;
+        let y0 = self.positions[i][1] as f64;
+        let dy = self.positions[j][1] as f64 - y0;
+        [yaw, y0 + dy * a]
+    }
+
+    /// `EnderDragon.getHeadPartYOffset(offset, adouble, adouble1)` :
+    /// - phases `Landing`/`Takeoff` : `offset / max(distance(podium)/4, 1)` ;
+    /// - phase assise : `offset` ;
+    /// - `offset == 6` (tête) en vol : `0` ;
+    /// - sinon : `adouble1[1] − adouble[1]` (écart vertical de latency).
+    ///
+    /// Écart documenté : le podium est le `Vec3` `BossContext::podium`
+    /// (bas-centre `origin.y`), là où Java mesure `BlockPos.distToCenterSqr`
+    /// avec `y + 0.5` ; l'écart maximal est de 0,5 bloc sur `d1`.
+    pub fn head_part_y_offset(&self, offset: i32, adouble: [f64; 2], adouble1: [f64; 2]) -> f32 {
+        let d0 = if !matches!(self.phase, DragonPhase::Landing | DragonPhase::Takeoff) {
+            if self.phase.is_sitting() {
+                offset as f64
+            } else if offset == 6 {
+                0.0
+            } else {
+                adouble1[1] - adouble[1]
+            }
+        } else {
+            let podium = self.podium.unwrap_or(self.perch);
+            let dx = podium.x as f64 - self.position.x as f64;
+            let dy = podium.y as f64 - self.position.y as f64;
+            let dz = podium.z as f64 - self.position.z as f64;
+            let d1 = ((dx * dx + dy * dy + dz * dz).sqrt() / 4.0).max(1.0);
+            offset as f64 / d1
+        };
+        d0 as f32
+    }
+
+    /// Échantillons d'animation consommés par `EnderDragonRenderer` :
+    /// `flap = Mth.lerp(partialTick, oFlapTime, flapTime)`, les 24
+    /// `getLatencyPos` utiles (offsets 0..=23) et les 6 `getHeadPartYOffset`
+    /// (`i = 0..=4` pour le cou, `i = 6` pour la tête).
+    pub fn render_samples(&self, partial_tick: f32) -> DragonRenderSamples {
+        let a = partial_tick;
+        let flap = self.o_flap_time + (self.flap_time - self.o_flap_time) * a;
+        let mut latency = [[0.0f32; 2]; 24];
+        let mut full = [[0.0f64; 2]; 24];
+        for (offset, slot) in full.iter_mut().enumerate() {
+            let p = self.get_latency_pos(offset as i32, a);
+            *slot = p;
+            latency[offset] = [p[0] as f32, p[1] as f32];
+        }
+        let adouble = full[6];
+        let mut head_y_offsets = [0.0f32; 6];
+        for i in 0..5 {
+            head_y_offsets[i] = self.head_part_y_offset(i as i32, adouble, full[5 - i]);
+        }
+        head_y_offsets[5] = self.head_part_y_offset(6, adouble, full[0]);
+        DragonRenderSamples {
+            flap,
+            latency,
+            head_y_offsets,
+        }
     }
 
     /// Cible actuellement mémorisée (dernier contexte).
@@ -2387,6 +2502,21 @@ impl EnderDragon {
         self.target = ctx.target;
         // `EnderDragon.aiStep` : `setYRot(Mth.wrapDegrees(getYRot()))`.
         self.yaw = wrap_degrees(self.yaw);
+        if ctx.podium.is_some() {
+            self.podium = ctx.podium;
+        }
+        // `EnderDragon.aiStep` : historique `positions[posPointer] = [yRot, y]`
+        // enregistré avant `doServerTick`/déplacement, avec remplissage initial
+        // des 64 cases au premier tick. La branche morte ci-dessus n'y touche
+        // pas (`isDeadOrDying()`).
+        if self.pos_pointer < 0 {
+            for slot in &mut self.positions {
+                *slot = [self.yaw, self.position.y];
+            }
+        }
+        let next = self.pos_pointer + 1;
+        self.pos_pointer = if next == 64 { 0 } else { next };
+        self.positions[self.pos_pointer as usize] = [self.yaw, self.position.y];
         self.phase_ticks += 1;
 
         // `doServerTick`, puis re-dispatch de la nouvelle phase si elle a
@@ -7846,5 +7976,84 @@ mod tests {
         );
         clear_area_effect_clouds();
         assert_eq!(with_area_effect_clouds(|c| c.len()), 0);
+    }
+
+    /// `EnderDragon.getLatencyPos` : wrap du yaw, interpolation
+    /// `1 − partialTick`, bouclage `& 63`, gel de `partialTick` à la mort.
+    #[test]
+    fn dragon_latency_pos_et_wrap() {
+        let mut d = EnderDragon::new(v(0.0, 64.0, 0.0), 7);
+        d.positions[10] = [10.0, 120.0];
+        d.positions[9] = [30.0, 130.0];
+        d.pos_pointer = 10;
+        // offset 0, partial 0,5 : entre positions[10] et positions[9].
+        let p = d.get_latency_pos(0, 0.5);
+        assert!((p[0] - 20.0).abs() < 1e-4, "yaw = {}", p[0]);
+        assert!((p[1] - 125.0).abs() < 1e-4, "y = {}", p[1]);
+        // partialTick = 1 → positions[10].
+        let p1 = d.get_latency_pos(0, 1.0);
+        assert!((p1[0] - 10.0).abs() < 1e-4);
+        assert!((p1[1] - 120.0).abs() < 1e-4);
+        // Wrap : yaw 350 → -10 (même direction, pas de saut de 360°).
+        d.positions[10] = [350.0, 120.0];
+        d.positions[9] = [-10.0, 130.0];
+        let pw = d.get_latency_pos(0, 0.5);
+        assert!((pw[0] - 350.0).abs() < 1e-4 || (pw[0] + 10.0).abs() < 1e-4, "yaw = {}", pw[0]);
+        // partialTick = 0 → positions[9] (−10°, équivalent à 350° après wrap).
+        let p0 = d.get_latency_pos(0, 0.0);
+        assert!(
+            (p0[0] - 350.0).abs() < 1e-4 || (p0[0] + 10.0).abs() < 1e-4,
+            "yaw = {}",
+            p0[0]
+        );
+        d.positions[10] = [10.0, 120.0];
+        d.positions[9] = [30.0, 130.0];
+        // Bouclage : offset 100 → (10 - 100) & 63 = 38.
+        d.positions[38] = [42.0, 70.0];
+        d.positions[37] = [42.0, 70.0];
+        assert!((d.get_latency_pos(100, 0.25)[0] - 42.0).abs() < 1e-4);
+        // Mort (PV ≤ 0) : `partialTick` forcé à 0 → `1 - 0 = 1` interpole
+        // vers `positions[j]` (positions[9] : y = 130).
+        d.health = 0.0;
+        let dead = d.get_latency_pos(0, 1.0);
+        assert!((dead[1] - 130.0).abs() < 1e-4, "y = {}", dead[1]);
+    }
+
+    /// `EnderDragon.getHeadPartYOffset` : vol (différence latency), assise
+    /// (`offset`), tête en vol (`0`), `Landing`/`Takeoff` (distance podium).
+    #[test]
+    fn dragon_head_part_y_offset_par_phase() {
+        let mut d = EnderDragon::new(v(0.0, 64.0, 0.0), 3);
+        d.phase = DragonPhase::HoldingPattern;
+        assert_eq!(d.head_part_y_offset(2, [0.0, 64.0], [0.0, 67.0]), 3.0);
+        assert_eq!(d.head_part_y_offset(6, [0.0, 64.0], [0.0, 67.0]), 0.0);
+        d.phase = DragonPhase::SittingFlaming;
+        assert_eq!(d.head_part_y_offset(4, [0.0, 64.0], [0.0, 67.0]), 4.0);
+        d.phase = DragonPhase::Landing;
+        d.podium = Some(v(16.0, 64.0, 0.0));
+        // Distance 16 → d1 = max(4, 1) = 4 → offset 6 → 1,5.
+        let f = d.head_part_y_offset(6, [0.0, 64.0], [0.0, 67.0]);
+        assert!((f - 1.5).abs() < 1e-4, "offset = {}", f);
+        // Distance nulle → d1 = 1 → offset 6 → 6.
+        d.podium = Some(v(0.0, 64.0, 0.0));
+        assert!((d.head_part_y_offset(6, [0.0; 2], [0.0; 2]) - 6.0).abs() < 1e-4);
+    }
+
+    /// Les échantillons de rendu suivent l'historique enregistré au tick et
+    /// `Mth.lerp(partial, oFlapTime, flapTime)`.
+    #[test]
+    fn dragon_render_samples_suivent_le_tick() {
+        let mut d = EnderDragon::new(v(0.0, 64.0, 0.0), 11);
+        d.flap_time = 0.4;
+        d.o_flap_time = 0.2;
+        let s = d.render_samples(0.5);
+        assert!((s.flap - 0.3).abs() < 1e-5, "flap = {}", s.flap);
+        // Au moins un tick : posPointer avance et l'historique est rempli.
+        let _ = d.tick(&BossContext::default());
+        assert!(d.pos_pointer >= 0);
+        let s2 = d.render_samples(0.0);
+        assert_eq!(s2.latency.len(), 24);
+        assert_eq!(s2.head_y_offsets.len(), 6);
+        assert!(s2.latency.iter().all(|p| p[1].is_finite() && p[0].is_finite()));
     }
 }

@@ -479,6 +479,22 @@ impl EntityVertex {
 /// monde. Pure, testable sans GPU.
 pub fn entity_vertices(data: &EntityRenderData) -> (Vec<EntityVertex>, Vec<u32>) {
     let model = models::template(data.model);
+    if data.model == ModelKind::EnderDragon {
+        // `DragonModel.renderToBuffer` : animation complète (couleur/queue/
+        // ailes) même hors `EntityVisualData` (échantillons par défaut).
+        let anim = EntityAnimationState::default();
+        let transform = models::ender_dragon::render_world_transform(data, &anim);
+        let mut vertices = Vec::new();
+        models::ender_dragon::render_animated(
+            model,
+            models::tex_size(data.model),
+            transform,
+            &anim,
+            &mut vertices,
+        );
+        let indices = model::quad_indices(vertices.len());
+        return (vertices, indices);
+    }
     let transform = model::world_transform(data);
     let pose = animate::pose(data);
     model::model_vertices(model, models::tex_size(data.model), transform, &pose)
@@ -757,7 +773,12 @@ fn prepare_entity(data: &EntityRenderData, visuals: &EntityVisualData) -> Prepar
         shaken.head_pitch = -shaken.head_pitch;
         shaken.head_yaw = -shaken.head_yaw;
     }
-    let transform = if visuals.upside_down {
+    let transform = if shaken.model == ModelKind::EnderDragon {
+        // `EnderDragonRenderer.render` : transformée propre (pas de
+        // `LivingEntityRenderer.setupRotations`), voir
+        // `models::ender_dragon::render_world_transform`.
+        models::ender_dragon::render_world_transform(&shaken, &visuals.animation)
+    } else if visuals.upside_down {
         model::world_transform_upside_down(&shaken, visuals.upside_down_height)
     } else {
         model::world_transform(&shaken)
@@ -819,14 +840,25 @@ fn render_base_geometry(
     let model = base_model_template(prepared.data.model, visuals);
     let pose = animation::pose_ext(&prepared.data, &visuals.animation);
     let start = out_vertices.len();
-    model::render_posed_extended_indices(
-        model,
-        prepared.tex_size,
-        prepared.transform,
-        &pose,
-        out_vertices,
-        out_indices,
-    );
+    if prepared.data.model == ModelKind::EnderDragon {
+        models::ender_dragon::render_animated(
+            model,
+            prepared.tex_size,
+            prepared.transform,
+            &visuals.animation,
+            out_vertices,
+        );
+        model::append_quad_indices(start, out_vertices.len(), out_indices);
+    } else {
+        model::render_posed_extended_indices(
+            model,
+            prepared.tex_size,
+            prepared.transform,
+            &pose,
+            out_vertices,
+            out_indices,
+        );
+    }
     multiply_tint(&mut out_vertices[start..], prepared.base_tint);
     apply_visual_transforms(
         &mut out_vertices[start..],
@@ -875,7 +907,13 @@ fn apply_visual_transforms(
             crate::world::chunk::light::sky_light_of(packed) as f32,
         )
     });
-    let tilt = death_tilt_transform(data, visuals.animation.death_time * 20.0);
+    // `EnderDragonRenderer` étend `EntityRenderer` (pas de bascule de mort
+    // `LivingEntityRenderer.setupRotations`).
+    let tilt = if data.model == ModelKind::EnderDragon {
+        None
+    } else {
+        death_tilt_transform(data, visuals.animation.death_time * 20.0)
+    };
     const RED_OVERLAY_FACTOR: f32 = 1.0 - 178.0 / 255.0;
     // `LivingEntityRenderer.getOverlayCoords` : overlay rouge si
     // `hurtTime > 0 || deathTime > 0` (entiers). `damage_overlay` porte cette
@@ -1081,6 +1119,19 @@ fn visit_entity_layers_scratch<F>(
     if d.model == ModelKind::Enderman {
         emit(
             "minecraft/textures/entity/enderman/enderman_eyes.png",
+            variants::NO_TINT,
+            false,
+            true,
+            false,
+            base_v,
+            base_i,
+        );
+    }
+    if d.model == ModelKind::EnderDragon {
+        // `EnderDragonRenderer.render` : passe `EYES` (`dragon_eyes.png`,
+        // `RenderType.eyes` émissif) après le corps, même géométrie animée.
+        emit(
+            "minecraft/textures/entity/enderdragon/dragon_eyes.png",
             variants::NO_TINT,
             false,
             true,
@@ -1903,7 +1954,7 @@ mod tests {
             (ModelKind::Turtle, 8),
             (ModelKind::Frog, 16),
             (ModelKind::Warden, 10),
-            (ModelKind::EnderDragon, 33),
+            (ModelKind::EnderDragon, 65),
             (ModelKind::Wither, 9),
             (ModelKind::Silverfish, 10),
             (ModelKind::Endermite, 4),
@@ -2465,6 +2516,9 @@ mod tests {
                 ModelKind::Spider | ModelKind::CaveSpider => {
                     Some("minecraft/textures/entity/spider_eyes.png")
                 }
+                ModelKind::EnderDragon => {
+                    Some("minecraft/textures/entity/enderdragon/dragon_eyes.png")
+                }
                 _ => None,
             } {
                 let layers = entity_layers_ext(&d, &EntityVisualData::default());
@@ -2735,6 +2789,7 @@ mod tests {
             (ModelKind::Spider, "minecraft/textures/entity/spider_eyes.png"),
             (ModelKind::CaveSpider, "minecraft/textures/entity/spider_eyes.png"),
             (ModelKind::Enderman, "minecraft/textures/entity/enderman/enderman_eyes.png"),
+            (ModelKind::EnderDragon, "minecraft/textures/entity/enderdragon/dragon_eyes.png"),
         ] {
             let layers = entity_layers_ext(&data(kind), &EntityVisualData::default());
             assert_eq!(layers.len(), 2, "{kind:?}");

@@ -1,5 +1,39 @@
 ## [Unreleased]
 
+### Rendu/entités : animation complète de l'Ender Dragon (`DragonModel.renderToBuffer`)
+- **`render/entity/models/ender_dragon.rs`** : portage de
+  `EnderDragonRenderer.render` (l. 42-50) et `DragonModel.renderToBuffer`
+  (l. 247-336, 1.20.1) — transformation monde `T(pos) ·
+  Ry(−latency(7)[0]) · Rx((latency(5)[1] − latency(10)[1])×10°) · T(0,0,1) ·
+  S(−1,−1,1) · T(0,−1,501,0)`, battement interpolé
+  `Mth.lerp(partial, oFlapTime, flapTime)`, mâchoire, 5 segments de cou, tête,
+  corps (roulis `−f6×1,5°`), ailes/ailerons, pattes avant/arrière
+  (`renderSide`) et 12 segments de queue, soit **65 cubes** émis (au lieu de
+  la pose de repos statique 33 cubes), dans l'ordre exact de Java.
+- **`entity/boss.rs`** : `EnderDragon` maintient `positions[64][2]` /
+  `posPointer` comme `aiStep` (historique `[yRot, y]` enregistré avant le
+  déplacement, remplissage initial au premier tick, gel à la mort), et porte
+  `getLatencyPos(offset, partialTick)`, `getHeadPartYOffset` (vol, phases
+  assises, `Landing`/`Takeoff` via la distance au podium) et `render_samples`
+  (24 échantillons de latency + 6 offsets de tête + lerp du battement).
+- **`render/entity/mod.rs` + `animation.rs` + `app/frame.rs`** : l'état
+  d'animation porte les échantillons du dragon ; le rendu utilise la
+  transformée propre d'`EnderDragonRenderer` (pas de bascule de mort
+  `LivingEntityRenderer`), la couche d'yeux émissive `dragon_eyes.png`
+  (`RenderType.eyes`) et les échantillons du runtime `EnderDragon` lié au mob
+  à chaque frame ; `render_with_root_pose` permet de réutiliser les parties
+  (`neck`, `head`) avec pivots/rotations surchargés.
+- **Écarts restants documentés** : les passes `dragon_exploding.png` (alpha
+  `dragonDeathTime / 200`) et `DECAL` de la mort, ainsi que les éclairs de
+  mort `RenderType.lightning()`, ne sont pas encore émises ; le podium de
+  `getHeadPartYOffset` utilise le `Vec3` `BossContext::podium` (écart ≤ 0,5
+  bloc en y par rapport à `BlockPos.distToCenterSqr`).
+- **Tests** : `ender_dragon::tests` (65 cubes, animation ailes/cou/queue,
+  transformée monde) ; `entity::boss::tests` (latency/wrap/mort, head offset
+  par phase, échantillons par tick) ; suites `render::entity::tests`,
+  `entity::boss::tests`, `render::` (948 tests) et filtre `boss` (92 tests)
+  vertes.
+
 ### Gameplay/créatif : barres d'action sauvegardées (`hotbar.nbt`, onglet Saved Hotbars)
 - **`container/creative_hotbars.rs`** (nouveau) : portage de `HotbarManager` /
   `Hotbar` / `CreativeModeInventoryScreen.handleHotbarLoadOrSave` (1.20.1) —

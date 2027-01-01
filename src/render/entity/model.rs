@@ -532,6 +532,32 @@ impl ModelPart {
         self.render_named_extended(out, tex_size, transform, pose, "");
     }
 
+    /// Rend cette partie avec une pose racine explicite (rotation + décalage
+    /// du pivot + échelle), puis ses enfants avec `child_pose`. Sert aux
+    /// modèles dont `renderToBuffer` Java modifie directement `xRot/yRot/zRot`
+    /// et `x/y/z` d'une partie et la rend plusieurs fois (`DragonModel` :
+    /// 5 segments de cou en réutilisant `neck`, 12 segments de queue, tête à
+    /// pivot déplacé).
+    pub fn render_with_root_pose(
+        &self,
+        out: &mut Vec<EntityVertex>,
+        tex_size: [u32; 2],
+        parent: Mat4,
+        root_pose: PartPose,
+        child_pose: &dyn Fn(&str, [f32; 3]) -> PartPose,
+    ) {
+        if !root_pose.visible {
+            return;
+        }
+        let transform = self.local_transform_pose(parent, root_pose);
+        for cube in &self.cubes {
+            cube.emit(out, tex_size, transform);
+        }
+        for (child_name, child) in &self.children {
+            child.render_named_extended(out, tex_size, transform, child_pose, child_name);
+        }
+    }
+
     fn render_named_extended(
         &self,
         out: &mut Vec<EntityVertex>,
@@ -599,6 +625,19 @@ pub fn render_posed_extended_indices(
     let start = out_vertices.len();
     model.render_posed_extended(out_vertices, tex_size, transform, pose);
     let added = out_vertices.len() - start;
+    debug_assert_eq!(added % 4, 0, "un modèle émet des quads de 4 sommets");
+    let quads = added / 4;
+    out_indices.reserve(quads * 6);
+    for q in 0..quads {
+        let base = start as u32 + (q * 4) as u32;
+        out_indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+/// Ajoute les indices de quads pour les sommets émis dans
+/// `out_vertices[start..]` (4 sommets par face → 6 indices).
+pub fn append_quad_indices(start: usize, out_vertices_len: usize, out_indices: &mut Vec<u32>) {
+    let added = out_vertices_len.saturating_sub(start);
     debug_assert_eq!(added % 4, 0, "un modèle émet des quads de 4 sommets");
     let quads = added / 4;
     out_indices.reserve(quads * 6);
