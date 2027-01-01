@@ -1,5 +1,37 @@
 ## [Unreleased]
 
+### Rendu/particules : gouttes d'eau/lave sous plafond (`ClientLevel.trySpawnDripParticles`)
+- **`render/particles_ambient.rs`** : `doAnimateTick` porte désormais la
+  logique de gouttes de fluide de `ClientLevel` (l. 382-391) et
+  `trySpawnDripParticles` (l. 416-445) : pour tout état portant un fluide
+  (`water`/`lava`/`waterlogged=true`), tirage `nextInt(10) == 0`,
+  `Fluid.getDripParticle()` (`DrippingWater`/`DrippingLava`), test
+  `blockstate.isFaceSturdy(DOWN)` (forme de collision, `is_face_full`), puis
+  les trois branches Vanilla : forme du bloc dessous `maxY < 1` (goutte sous
+  le bloc si face inférieure pleine), forme `maxY >= 1` non `#impermeable`
+  (verre/verre teinté, `VanillaBlockTagsProvider` l.68) avec `minY > 0`
+  (goutte à `y + minY − 0.05`) ou `minY == 0` et bloc en dessous vide sans
+  fluide (goutte à `y − 0.05`), position `Mth.lerp(nextDouble, min, max)`
+  dans la boîte de collision (`spawnParticle`/`spawnFluidParticle`).
+- **`render/particles.rs`** : nouveau `ParticleKind::DrippingLava`
+  (`ParticleTypes.DRIPPING_LAVA`, `DripParticle.createLavaHangParticle` :
+  `CoolingDripHangParticle` `Fluids.LAVA` → enfant `FallingLava`, même
+  refroidissement `gCol = 16/(40-life+16)`, `bCol = 4/(40-life+8)`, durée 40,
+  gravité `0.06 × 0.02`, sprite `drip_hang`).
+- **`command/commands.rs`** : `/particle dripping_lava` résout désormais vers
+  `DrippingLava` (et non plus `DrippingDripstoneLava`).
+- **Écart documenté** : les deux tirages `ClientLevel.random` de Vanilla
+  (probabilité 1/10 et position) consomment le RNG d'ambiance déterministe du
+  moteur, comme le reste du balayage `animateTick`.
+- **Tests** : `gouttes_sous_plafond_lave_eau_et_verre_impermeable` (lave sous
+  plafond de pierre d'un bloc, dalle basse waterloggée, verre imperméable) ;
+  `gouttes_suspendues_relachent_leur_enfant_tombant` étendu à
+  `DrippingLava → FallingLava` ; suite
+  `render::particles_ambient::tests` (34 passés, 2 ignorés),
+  `render::particles::tests::gouttes*` et `command::commands::tests::particle_kind_couvre*`
+  vertes.
+
+
 ### Rendu/entités : animation complète de l'Ender Dragon (`DragonModel.renderToBuffer`)
 - **`render/entity/models/ender_dragon.rs`** : portage de
   `EnderDragonRenderer.render` (l. 42-50) et `DragonModel.renderToBuffer`

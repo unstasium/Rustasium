@@ -64,6 +64,16 @@
 //     documenté : un type d'ambiance de datapack hors de ces quatre noms est
 //     ignoré.
 //
+//   · **gouttes sous plafond du client** (`ClientLevel.doAnimateTick` l.
+//     382-391 + `trySpawnDripParticles` l. 416-445) : pour tout état portant un
+//     fluide (lave/eau ou bloc waterloggé), tirage 1/10 puis
+//     `Fluid.getDripParticle()` (`DrippingWater`/`DrippingLava`) ; le bloc
+//     dessous est testé (`getFluidState().isEmpty()`, forme de collision
+//     `maxY < 1`, `#impermeable` = verre/verre teinté) avec les trois cas
+//     Vanilla (sous le bloc, à `y + minY − 0.05`, ou sous un plafond plein à
+//     `y − 0.05` si le bloc en dessous est vide/sans fluide) et position
+//     `Mth.lerp(nextDouble, min, max)` dans la boîte de la forme.
+//
 // Écarts restants documentés (aucune invention) :
 // - les sons locaux de `RespawnAnchorBlock` (`RESPAWN_ANCHOR_AMBIENT`) et
 //   `BubbleColumnBlock` (`BUBBLE_COLUMN_*_AMBIENT`) sont portés par
@@ -309,7 +319,199 @@ fn do_animate_tick(
     let z = base[2] + next_int(rng, range) - next_int(rng, range);
     let state = world.get_state_world(x, y, z);
     animate_tick_with_weather(world, particles, rng, state, (x, y, z), sounds, weather);
+    // `ClientLevel.doAnimateTick` : après `FluidState.animateTick`, tirage
+    // `this.random.nextInt(10) == 0` puis `trySpawnDripParticles` sous le
+    // fluide (liquide ou bloc waterloggé). Écart documenté : les deux tirages
+    // `this.random` de Vanilla (probabilité et position) consomment ici le RNG
+    // d'ambiance déterministe, comme le reste du balayage.
+    spawn_fluid_drip_particles(world, particles, rng, state, (x, y, z));
     spawn_biome_ambient_particle(world, particles, rng, state, (x, y, z));
+}
+
+/// `ClientLevel.doAnimateTick` (l. 382-391) : si l'état porte un fluide
+/// (`water`/`lava`/`waterlogged=true`), tirage 1/10 ; la cible est
+/// `Fluid.getDripParticle()` (`DRIPPING_WATER`/`DRIPPING_LAVA`) et le test de
+/// solidité de la face inférieure `blockstate.isFaceSturdy(DOWN)`.
+fn spawn_fluid_drip_particles(
+    world: &World,
+    particles: &mut ParticleSystem,
+    rng: &mut u32,
+    state: u16,
+    pos: (i32, i32, i32),
+) {
+    let Some(fluid) = crate::world::fluid::fluid_of_state_or_waterlogged(state) else {
+        return;
+    };
+    if next_int(rng, 10) != 0 {
+        return;
+    }
+    let kind = match fluid {
+        crate::world::fluid::FluidKind::Lava => crate::render::particles::ParticleKind::DrippingLava,
+        crate::world::fluid::FluidKind::Water => {
+            crate::render::particles::ParticleKind::DrippingWater
+        }
+    };
+    // `blockstate.isFaceSturdy(this, pos, Direction.DOWN)` : forme de support
+    // = forme de collision (SupportType.FULL → `Block.isFaceFull`).
+    let boxes = crate::physics::collision::block_collision_boxes_for_state(state);
+    let flag = crate::world::block_model::is_face_full(&boxes, crate::world::chunk::Face::Down);
+    let below = (pos.0, pos.1 - 1, pos.2);
+    let below_state = world.get_state_world(below.0, below.1, below.2);
+    try_spawn_drip_particles(world, particles, rng, below, below_state, kind, flag);
+}
+
+/// Bornes Y `(min, max)` de la forme de collision (`VoxelShape.min/max(Y)`),
+/// `(0, 0)` pour une forme vide comme `Shapes.empty()`.
+fn shape_y_bounds(boxes: &[[f32; 6]]) -> (f32, f32) {
+    if boxes.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for b in boxes {
+        min_y = min_y.min(b[1]);
+        max_y = max_y.max(b[4]);
+    }
+    (min_y, max_y)
+}
+
+/// Bornes X/Z `(min_x, max_x, min_z, max_z)` de la forme de collision.
+fn shape_xz_bounds(boxes: &[[f32; 6]]) -> (f32, f32, f32, f32) {
+    if boxes.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for b in boxes {
+        min_x = min_x.min(b[0]);
+        max_x = max_x.max(b[3]);
+        min_z = min_z.min(b[2]);
+        max_z = max_z.max(b[5]);
+    }
+    (min_x, max_x, min_z, max_z)
+}
+
+/// `BlockTags.IMPERMEABLE` (`VanillaBlockTagsProvider` l.68) : verre et verre
+/// teinté, y compris `tinted_glass` (pas les vitres/pannes).
+fn is_impermeable_block_name(name: &str) -> bool {
+    name == "glass" || name == "tinted_glass" || name.ends_with("_stained_glass")
+}
+
+/// `ClientLevel.trySpawnDripParticles` (l. 416-445) : une goutte tombe sous
+/// le bloc `pos` si sa forme laisse passer, avec les cas Vanilla :
+///   - `getFluidState().isEmpty()` obligatoire ;
+///   - forme max Y < 1 : goutte sous le bloc si `flag` (face inférieure du
+///     fluide pleine) ;
+///   - forme max Y ≥ 1 et bloc non `#impermeable` :
+///       · `minY > 0` → goutte à `y + minY − 0.05` dans la boîte de la forme ;
+///       · sinon, si le bloc dessous a `maxY < 1` et pas de fluide → goutte à
+///         `y − 0.05` (dessous du plafond) dans la boîte de la forme.
+fn try_spawn_drip_particles(
+    world: &World,
+    particles: &mut ParticleSystem,
+    rng: &mut u32,
+    pos: (i32, i32, i32),
+    state: u16,
+    kind: crate::render::particles::ParticleKind,
+    flag: bool,
+) {
+    if crate::world::fluid::fluid_of_state_or_waterlogged(state).is_some() {
+        return;
+    }
+    let boxes = crate::physics::collision::block_collision_boxes_for_state(state);
+    let (_, max_y) = shape_y_bounds(&boxes);
+    if max_y < 1.0 {
+        if flag {
+            spawn_fluid_particle(
+                particles,
+                rng,
+                kind,
+                pos.0 as f64,
+                pos.0 as f64 + 1.0,
+                pos.2 as f64,
+                pos.2 as f64 + 1.0,
+                pos.1 as f64 + 1.0 - 0.05,
+            );
+        }
+    } else if !is_impermeable_block_name(crate::minecraft_data::block_name(
+        crate::world::block::block_of_state(state),
+    )) {
+        let (min_y, _) = shape_y_bounds(&boxes);
+        if min_y > 0.0 {
+            spawn_shape_particle(
+                particles,
+                rng,
+                kind,
+                pos,
+                &boxes,
+                pos.1 as f64 + min_y as f64 - 0.05,
+            );
+        } else {
+            let below = (pos.0, pos.1 - 1, pos.2);
+            let below_state = world.get_state_world(below.0, below.1, below.2);
+            let below_boxes =
+                crate::physics::collision::block_collision_boxes_for_state(below_state);
+            let (_, below_max_y) = shape_y_bounds(&below_boxes);
+            if below_max_y < 1.0
+                && crate::world::fluid::fluid_of_state_or_waterlogged(below_state).is_none()
+            {
+                spawn_shape_particle(
+                    particles,
+                    rng,
+                    kind,
+                    pos,
+                    &boxes,
+                    pos.1 as f64 - 0.05,
+                );
+            }
+        }
+    }
+}
+
+/// `ClientLevel.spawnParticle(BlockPos, ParticleOptions, VoxelShape, y)`.
+fn spawn_shape_particle(
+    particles: &mut ParticleSystem,
+    rng: &mut u32,
+    kind: crate::render::particles::ParticleKind,
+    pos: (i32, i32, i32),
+    boxes: &[[f32; 6]],
+    y: f64,
+) {
+    let (min_x, max_x, min_z, max_z) = shape_xz_bounds(boxes);
+    spawn_fluid_particle(
+        particles,
+        rng,
+        kind,
+        pos.0 as f64 + min_x as f64,
+        pos.0 as f64 + max_x as f64,
+        pos.2 as f64 + min_z as f64,
+        pos.2 as f64 + max_z as f64,
+        y,
+    );
+}
+
+/// `ClientLevel.spawnFluidParticle` : `Mth.lerp(nextDouble, min, max)` sur X
+/// et Z, Y fixé, vitesse nulle.
+#[allow(clippy::too_many_arguments)]
+fn spawn_fluid_particle(
+    particles: &mut ParticleSystem,
+    rng: &mut u32,
+    kind: crate::render::particles::ParticleKind,
+    min_x: f64,
+    max_x: f64,
+    min_z: f64,
+    max_z: f64,
+    y: f64,
+) {
+    let x = min_x + (max_x - min_x) * next_f64(rng);
+    let z = min_z + (max_z - min_z) * next_f64(rng);
+    particles.spawn_with_velocity(
+        kind,
+        Vector3::new(x as f32, y as f32, z as f32),
+        Vector3::new(0.0, 0.0, 0.0),
+    );
 }
 
 /// `ClientLevel.doAnimateTick` (l.401-408) : si l'état du bloc n'est pas une
@@ -2460,6 +2662,84 @@ mod tests {
         assert!((p.position.y - (200.0 - 0.05)).abs() < 1e-4);
         assert!((p.position.x - 2.0).abs() <= 1.0 + 1e-4);
         assert!((p.position.z - 2.0).abs() <= 1.0 + 1e-4);
+    }
+
+    /// `ClientLevel.doAnimateTick` → `trySpawnDripParticles` : goutte de lave
+    /// sous un plafond de pierre d'un bloc (air dessous), goutte d'eau sous
+    /// une dalle waterloggée, et aucun passage à travers le verre
+    /// (`BlockTags.IMPERMEABLE`).
+    #[test]
+    fn gouttes_sous_plafond_lave_eau_et_verre_impermeable() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = World::with_seed(57);
+        world.get_or_create_chunk(0, 0);
+        let lava = etat_de("lava", &[("level", "0")]);
+        let stone = etat_de("stone", &[]);
+        let air = crate::world::block::default_state(crate::world::chunk::BLOCK_AIR);
+        // Lave à y=100, plafond de pierre y=99, air y=98 : la goutte tombe
+        // sous la pierre (`below.y - 0.05` = 98.95).
+        world.set_state_world(2, 100, 2, lava);
+        world.set_state_world(2, 99, 2, stone);
+        world.set_state_world(2, 98, 2, air);
+        let mut ps = ParticleSystem::new(1);
+        let mut rng = 123u32;
+        let mut found = None;
+        for _ in 0..200 {
+            spawn_fluid_drip_particles(&world, &mut ps, &mut rng, lava, (2, 100, 2));
+            if let Some(p) = ps
+                .particles
+                .iter()
+                .find(|p| p.kind == ParticleKind::DrippingLava)
+            {
+                found = Some((p.position.x, p.position.y, p.position.z));
+                break;
+            }
+        }
+        let (px, py, pz) = found.expect("goutte de lave émise");
+        assert!((py - (99.0 - 0.05)).abs() < 1e-4, "y = {py}");
+        assert!(px >= 2.0 && px < 3.0, "x = {px}");
+        assert!(pz >= 2.0 && pz < 3.0, "z = {pz}");
+
+        // Dalle basse waterloggée : la face inférieure est pleine (`flag`) et
+        // le bloc dessous est vide → goutte d'eau à `slab.y - 0.05` = 99.95.
+        let slab = etat_de(
+            "oak_slab",
+            &[("type", "bottom"), ("waterlogged", "true")],
+        );
+        world.set_state_world(4, 100, 4, slab);
+        world.set_state_world(4, 99, 4, air);
+        let mut ps = ParticleSystem::new(2);
+        let mut rng = 456u32;
+        let mut found = None;
+        for _ in 0..200 {
+            spawn_fluid_drip_particles(&world, &mut ps, &mut rng, slab, (4, 100, 4));
+            if let Some(p) = ps
+                .particles
+                .iter()
+                .find(|p| p.kind == ParticleKind::DrippingWater)
+            {
+                found = Some(p.position.y);
+                break;
+            }
+        }
+        let py = found.expect("goutte d'eau émise");
+        assert!((py - (100.0 - 0.05)).abs() < 1e-4, "y = {py}");
+
+        // Verre imperméable (`BlockTags.IMPERMEABLE`) : aucune goutte.
+        let glass = etat_de("glass", &[]);
+        let water = etat_de("water", &[("level", "0")]);
+        world.set_state_world(6, 100, 6, water);
+        world.set_state_world(6, 99, 6, glass);
+        world.set_state_world(6, 98, 6, air);
+        let mut ps = ParticleSystem::new(3);
+        let mut rng = 789u32;
+        for _ in 0..200 {
+            spawn_fluid_drip_particles(&world, &mut ps, &mut rng, water, (6, 100, 6));
+        }
+        assert!(
+            ps.particles.is_empty(),
+            "le verre imperméable bloque les gouttes"
+        );
     }
 
     /// `FallingBlock.animateTick` : 1/16, uniquement si le bloc dessous est

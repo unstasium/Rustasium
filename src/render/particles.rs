@@ -289,7 +289,7 @@ fn particle_bb_size(kind: ParticleKind, size: f32) -> f32 {
     use ParticleKind::*;
     match kind {
         Rain | Fishing | DrippingWater | DrippingDripstoneWater | DrippingDripstoneLava
-        | DrippingHoney | DrippingObsidianTear | FallingWater | FallingLava
+        | DrippingLava | DrippingHoney | DrippingObsidianTear | FallingWater | FallingLava
         | FallingDripstoneWater | FallingDripstoneLava | FallingHoney | FallingObsidianTear
         | LandingLava | LandingHoney | LandingObsidianTear | FallingSporeBlossom
         | FallingNectar | Underwater | CrimsonSpore | WarpedSpore => 0.01,
@@ -445,6 +445,11 @@ pub enum ParticleKind {
     /// Goutte de dripstone en lave (`createDripstoneLavaHangParticle`,
     /// `CoolingDripHangParticle` : couleur qui refroidit avec l'âge).
     DrippingDripstoneLava,
+    /// Goutte de lave tombant d'un plafond (`ParticleTypes.DRIPPING_LAVA`,
+    /// `DripParticle.createLavaHangParticle` : `CoolingDripHangParticle`
+    /// `Fluids.LAVA` → enfant `FALLING_LAVA`, même refroidissement que la
+    /// goutte de stalactite en lave).
+    DrippingLava,
     /// Goutte de miel qui tombe (`DripParticle.createHoneyHangParticle`).
     DrippingHoney,
     /// Larme d'obsidienne qui tombe (`DripParticle.createObsidianTearHangParticle`).
@@ -927,7 +932,7 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
         // `DripParticle.CoolingDripHangParticle` : `DripHangParticle` (gravité
         // 0.06·0.02, durée 40) dont la couleur est recalculée au tick
         // (`gCol = 16/(40-lifetime+16)`, `bCol = 4/(40-lifetime+8)`).
-        DrippingDripstoneLava => KindSpec {
+        DrippingDripstoneLava | DrippingLava => KindSpec {
             lifetime: (40, 40),
             size: (0.2, 0.4),
             color: [1.0, 1.0, 0.5, 1.0],
@@ -4129,6 +4134,7 @@ impl ParticleSystem {
                 DrippingWater => FallingWater,
                 DrippingDripstoneWater => FallingDripstoneWater,
                 DrippingDripstoneLava => FallingDripstoneLava,
+                DrippingLava => FallingLava,
                 DrippingHoney => FallingHoney,
                 DrippingObsidianTear => FallingObsidianTear,
                 _ => return None,
@@ -4225,9 +4231,13 @@ impl ParticleSystem {
                     ParticleKind::DrippingWater
                     | ParticleKind::DrippingDripstoneWater
                     | ParticleKind::DrippingDripstoneLava
+                    | ParticleKind::DrippingLava
                     | ParticleKind::DrippingHoney
                     | ParticleKind::DrippingObsidianTear => {
-                        if p.kind == ParticleKind::DrippingDripstoneLava {
+                        if matches!(
+                            p.kind,
+                            ParticleKind::DrippingDripstoneLava | ParticleKind::DrippingLava
+                        ) {
                             // `CoolingDripHangParticle.preMoveUpdate` : couleur
                             // recalculée avant le décompte (`lifetime` courant =
                             // max_age - (age - 1)).
@@ -5050,6 +5060,7 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         DrippingWater
         | DrippingDripstoneWater
         | DrippingDripstoneLava
+        | DrippingLava
         | DrippingHoney
         | DrippingObsidianTear => &["drip_hang"],
         // `Falling*` / `FallingSporeBlossom` / `SPORE_BLOSSOM_AIR` : drip_fall.
@@ -7772,6 +7783,7 @@ mod tests {
             (DrippingWater, FallingWater, 40),
             (DrippingDripstoneWater, FallingDripstoneWater, 40),
             (DrippingDripstoneLava, FallingDripstoneLava, 40),
+            (DrippingLava, FallingLava, 40),
             (DrippingHoney, FallingHoney, 100),
             (DrippingObsidianTear, FallingObsidianTear, 100),
         ];
