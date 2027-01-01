@@ -37727,6 +37727,30 @@ impl Mob {
         if self.left_handed {
             std::mem::swap(&mut equipment.main_hand, &mut equipment.off_hand);
         }
+        // `ItemInHandLayer` des illagers (renderers 1.20.1) : la couche rend
+        // l'objet tenu uniquement dans certains états —
+        //   · `VindicatorRenderer` : `if (isAggressive())` ;
+        //   · `EvokerRenderer` : `if (isCastingSpell())` ;
+        //   · `IllusionerRenderer` : `if (isCastingSpell() || isAggressive())` ;
+        //   · `PillagerRenderer` : toujours.
+        // Les poses de bras Vanilla dérivent des mêmes prédicats
+        // (`getArmPose()`), donc la pose déjà calculée au-dessus porte l'état.
+        let illager_item_visible = match self.kind {
+            MobKind::Vindicator => animation.illager_arm_pose
+                == crate::render::entity::animation::IllagerArmPose::Attacking,
+            MobKind::Evoker => animation.illager_arm_pose
+                == crate::render::entity::animation::IllagerArmPose::Spellcasting,
+            MobKind::Illusioner => matches!(
+                animation.illager_arm_pose,
+                crate::render::entity::animation::IllagerArmPose::Spellcasting
+                    | crate::render::entity::animation::IllagerArmPose::BowAndArrow
+            ),
+            _ => true,
+        };
+        if !illager_item_visible {
+            equipment.main_hand = Default::default();
+            equipment.off_hand = Default::default();
+        }
         // `LivingEntityRenderer.isEntityUpsideDown` : `ChatFormatting.
         // stripFormatting(getName().getString())` vaut `Dinnerbone` ou
         // `Grumm` (mobs ; le joueur n'a pas de nom personnalisé ici).
@@ -39866,6 +39890,69 @@ mod tests {
         assert_eq!(a.warden_attack_ticks, (WARDEN_MELEE_ATTACK_COOLDOWN - 10) as f32);
         assert_eq!(a.warden_tendril_animation, 0.4);
         assert_eq!(a.warden_heart_animation, 0.2);
+    }
+
+    /// Objets tenus des illagers : `ItemInHandLayer` conditionnel des
+    /// renderers Vanilla (`VindicatorRenderer` `isAggressive`,
+    /// `EvokerRenderer` `isCastingSpell`, `IllusionerRenderer`
+    /// `isCastingSpell || isAggressive`, `PillagerRenderer` toujours).
+    #[test]
+    fn objets_tenus_des_illagers_conditionnels_au_renderer() {
+        use crate::render::entity::animation::IllagerArmPose;
+        assert!(crate::minecraft_data::init(), "minecraft_data_json absent");
+        let mut rng = 47u32;
+        let mut spawn = |kind| Mob::new(kind, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        let item = |name: &str| {
+            let id = crate::minecraft_data::item_id_by_name(name).unwrap() as u16;
+            ItemStack::new_item(id, 1)
+        };
+
+        // Vindicateur : hache masquée au repos (bras croisés), visible en
+        // attaque ; le reste de l'équipement (casque) n'est pas touché.
+        let mut vindicator = spawn(MobKind::Vindicator);
+        vindicator.equipment.main_hand.stack = item("iron_axe");
+        vindicator.equipment.head.stack = item("iron_helmet");
+        let v = vindicator.render_visuals();
+        assert!(v.animation.illager_arm_pose == IllagerArmPose::Crossed);
+        assert!(v.equipment.main_hand.is_empty(), "hache masquée au repos");
+        assert!(v.equipment.off_hand.is_empty());
+        assert!(v.equipment.helmet.is_some(), "casque toujours rendu");
+        vindicator.ai.target = Some(EntityId::PLAYER);
+        let v = vindicator.render_visuals();
+        assert!(v.animation.illager_arm_pose == IllagerArmPose::Attacking);
+        assert!(!v.equipment.main_hand.is_empty(), "hache visible en attaque");
+
+        // Évocateur : objet masqué hors incantation, visible pendant le sort.
+        let mut evoker = spawn(MobKind::Evoker);
+        evoker.equipment.main_hand.stack = item("gold_ingot");
+        let v = evoker.render_visuals();
+        assert!(v.equipment.main_hand.is_empty(), "évocateur au repos");
+        evoker.evoker.as_mut().unwrap().spell_ticks = 3;
+        let v = evoker.render_visuals();
+        assert!(v.animation.illager_arm_pose == IllagerArmPose::Spellcasting);
+        assert!(!v.equipment.main_hand.is_empty(), "évocateur en sort");
+
+        // Illusionniste : arc visible si agressif ou en sort.
+        let mut illusioner = spawn(MobKind::Illusioner);
+        illusioner.equipment.main_hand.stack = item("bow");
+        let v = illusioner.render_visuals();
+        assert!(v.equipment.main_hand.is_empty(), "illusionniste au repos");
+        illusioner.ai.target = Some(EntityId::PLAYER);
+        let v = illusioner.render_visuals();
+        assert!(v.animation.illager_arm_pose == IllagerArmPose::BowAndArrow);
+        assert!(!v.equipment.main_hand.is_empty(), "illusionniste agressif");
+        illusioner.ai.target = None;
+        illusioner.evoker.as_mut().unwrap().spell_ticks = 2;
+        let v = illusioner.render_visuals();
+        assert!(v.animation.illager_arm_pose == IllagerArmPose::Spellcasting);
+        assert!(!v.equipment.main_hand.is_empty(), "illusionniste en sort");
+
+        // Pillage : arbalète toujours rendue (même au repos).
+        let mut pillager = spawn(MobKind::Pillager);
+        pillager.equipment.main_hand.stack = item("crossbow");
+        let v = pillager.render_visuals();
+        assert!(v.animation.illager_arm_pose == IllagerArmPose::CrossbowHold);
+        assert!(!v.equipment.main_hand.is_empty(), "arbalète du pillage");
     }
 
     /// Données de variante Vanilla → `EntityVariant` : chaque famille mappée

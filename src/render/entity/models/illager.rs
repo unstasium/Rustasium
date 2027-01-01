@@ -35,8 +35,11 @@
 // chapeau (`hat.visible = false`, seul l'IllusionerRenderer le réaffiche via
 // `illager_hat_visible`).
 //
-// Écarts documentés : cape des vindicators/evokers = render layer séparé non
-// porté ; lacet de tête lacet direct (convention du portage).
+// Écarts documentés : lacet de tête direct (convention du portage). Les
+// renderers Vanilla `IllagerRenderer` n'ajoutent aucune cape (seulement
+// `CustomHeadLayer` + `ItemInHandLayer`, ce dernier conditionné par
+// `Mob::render_visuals` : vindicator `isAggressive`, evoker `isCastingSpell`,
+// illusioner `isCastingSpell || isAggressive`, pillager toujours).
 use super::{apply_pose, clamp_head_yaw, swing, AnimParams};
 use crate::render::entity::animation::{EntityAnimationState, IllagerArmPose};
 use crate::render::entity::model::{ModelPart, PartPose};
