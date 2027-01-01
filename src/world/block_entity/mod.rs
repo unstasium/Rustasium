@@ -2306,16 +2306,26 @@ fn block_entity_needs_tick(kind: BlockEntityKind) -> bool {
         BlockEntityKind::Chest
             | BlockEntityKind::Hopper
             | BlockEntityKind::Furnace
-            | BlockEntityKind::Barrel
             | BlockEntityKind::Spawner
             | BlockEntityKind::Campfire
-            | BlockEntityKind::Dispenser
-            | BlockEntityKind::Dropper
             | BlockEntityKind::Beacon
             | BlockEntityKind::ShulkerBox
             | BlockEntityKind::Jukebox
             | BlockEntityKind::Bell
     )
+}
+
+/// Vrai si le `tick` de cette entité ne modifierait rien à l'état courant
+/// (`ChestLidController.tickLid` au repos, `BellBlock.tickAnimation` sans
+/// balancement) : inutile de la cloner hors verrou et de la réécrire.
+fn block_entity_tick_noop(be: &BlockEntity) -> bool {
+    match be {
+        BlockEntity::Chest(c) => {
+            !c.lid.should_be_open && c.lid.openness == 0.0 && c.lid.o_openness == 0.0
+        }
+        BlockEntity::Bell(b) => !b.shaking && b.ticks == 0,
+        _ => false,
+    }
 }
 
 /// Conteneurs que `HopperBlockEntity.tick` lit/modifie via la carte voisine
@@ -2360,6 +2370,31 @@ fn tick_filtered(
         };
         let any_hopper = only.map_or(true, |k| k == BlockEntityKind::Hopper)
             && !reg.by_kind[BlockEntityKind::Hopper.index()].is_empty();
+        // Un hopper ne lit/modifie que les conteneurs des 6 cases voisines
+        // (`getContainerAt` en dessous / dans `facing`), avec la résolution
+        // double coffre `resolve_pos` à ±1 en X : inutile de cloner les
+        // centaines de conteneurs lointains quand un seul hopper tick.
+        let hopper_reach: PosSet = if any_hopper {
+            let mut set = PosSet::default();
+            for &p in &reg.by_kind[BlockEntityKind::Hopper.index()] {
+                for (dx, dy, dz) in [
+                    (1, 0, 0),
+                    (-1, 0, 0),
+                    (0, 1, 0),
+                    (0, -1, 0),
+                    (0, 0, 1),
+                    (0, 0, -1),
+                ] {
+                    let q = (p.0 + dx, p.1 + dy, p.2 + dz);
+                    set.insert(q);
+                    set.insert((q.0 - 1, q.1, q.2));
+                    set.insert((q.0 + 1, q.1, q.2));
+                }
+            }
+            set
+        } else {
+            PosSet::default()
+        };
         let mut map: PosMap<BlockEntity> = PosMap::default();
         let mut versions: PosMap<u64> = PosMap::default();
         let mut keys = Vec::new();
@@ -2369,12 +2404,17 @@ fn tick_filtered(
                             map: &mut PosMap<BlockEntity>,
                             versions: &mut PosMap<u64>,
                             keys: &mut Vec<Pos>| {
+            let neighbor = neighbor && hopper_reach.contains(&pos);
             if !selected_tick && !neighbor {
                 return;
             }
             let Some(be) = reg.entries.get(&pos) else {
                 return;
             };
+            let selected_tick = selected_tick && !block_entity_tick_noop(be);
+            if !selected_tick && !neighbor {
+                return;
+            }
             if selected_tick {
                 keys.push(pos);
             }
@@ -5417,6 +5457,142 @@ mod tests {
         println!(
             "bench positions_of (2000 panneaux + 40 coffres, 2000 appels) : {:.3} ms/appel, acc={acc}",
             best.as_secs_f64() * 1000.0 / 2000.0
+        );
+        clear_registry();
+    }
+
+    /// Le filtrage du tick ne change pas les comportements : un coffre
+    /// ouvert anime son couvercle, un hopper pousse toujours dans un coffre
+    /// double voisin (résolution `resolve_pos` à ±1 en X) et dans un tonneau
+    /// adjacent, tandis qu'un coffre au repos reste intact.
+    #[test]
+    fn tick_all_filtre_garde_couvercle_et_voisinage_hopper() {
+        use crate::inventory::ItemStack;
+        let _guard = test_lock();
+        data();
+        clear_registry();
+        // Coffre ouvert : le couvercle doit s'animer au tick.
+        store(
+            (0, 64, 0),
+            BlockEntity::Chest(crate::world::block_entity::chest::ChestState::single()),
+        );
+        with_entity_mut((0, 64, 0), |be| {
+            if let BlockEntity::Chest(c) = be {
+                c.lid.should_be_open(true);
+            }
+        });
+        // Coffre au repos : doit rester à 0.
+        store(
+            (10, 64, 0),
+            BlockEntity::Chest(crate::world::block_entity::chest::ChestState::single()),
+        );
+        tick_all();
+        match get((0, 64, 0)) {
+            Some(BlockEntity::Chest(c)) => {
+                assert!((c.lid.openness - 0.1).abs() < 1e-6, "couvercle {}", c.lid.openness);
+                assert!(c.lid.should_be_open);
+            }
+            other => panic!("coffre attendu : {other:?}"),
+        }
+        match get((10, 64, 0)) {
+            Some(BlockEntity::Chest(c)) => {
+                assert_eq!(c.lid.openness, 0.0);
+                assert_eq!(c.lid.o_openness, 0.0);
+            }
+            other => panic!("coffre attendu : {other:?}"),
+        }
+        // Hopper face à l'est (case (1,64,0) vide) vers un coffre double en
+        // (2,64,0) : la résolution `resolve_pos` doit toujours le trouver.
+        let diamond = crate::minecraft_data::item_id_by_name("diamond").unwrap() as u16;
+        let mut h = crate::world::block_entity::hopper::HopperState::default();
+        h.facing = crate::world::block_entity::hopper::Direction::East;
+        h.slots[0] = ItemStack::new_item(diamond, 3);
+        store((100, 64, 0), BlockEntity::Hopper(h));
+        store(
+            (102, 64, 0),
+            BlockEntity::Chest(crate::world::block_entity::chest::ChestState::double()),
+        );
+        tick_all();
+        match get((102, 64, 0)) {
+            Some(BlockEntity::Chest(c)) => {
+                assert_eq!(c.slots[0].id, diamond, "item poussé dans le coffre double");
+                assert_eq!(c.slots[0].count, 1, "un item par transfert");
+            }
+            other => panic!("coffre attendu : {other:?}"),
+        }
+        // Hopper poussant dans un tonneau adjacent (cloné comme voisin même
+        // s'il n'est plus tické).
+        store(
+            (102, 64, 0),
+            BlockEntity::Chest(crate::world::block_entity::chest::ChestState::single()),
+        );
+        let mut h2 = crate::world::block_entity::hopper::HopperState::default();
+        h2.facing = crate::world::block_entity::hopper::Direction::East;
+        h2.slots[0] = ItemStack::new_item(diamond, 2);
+        store((200, 64, 0), BlockEntity::Hopper(h2));
+        store(
+            (201, 64, 0),
+            BlockEntity::Barrel(crate::world::block_entity::barrel::BarrelState::single()),
+        );
+        tick_all();
+        match get((201, 64, 0)) {
+            Some(BlockEntity::Barrel(b)) => {
+                assert_eq!(b.slots[0].id, diamond);
+                assert_eq!(b.slots[0].count, 1, "un item par transfert");
+            }
+            other => panic!("tonneau attendu : {other:?}"),
+        }
+        clear_registry();
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : `tick_all` avec un seul
+    /// hopper, 400 coffres inactifs, 300 tonneaux et 1000 panneaux (grande
+    /// base) — clones inutiles des conteneurs non adjacents et des coffres au
+    /// repos contre filtrage par voisinage du hopper et repos du couvercle.
+    /// `cargo test --bin minecraft_rs --profile test bench_tick_grande_base -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn bench_tick_grande_base() {
+        data();
+        clear_registry();
+        for i in 0..1000 {
+            store(
+                (i, 64, 0),
+                BlockEntity::Sign(crate::world::block_entity::sign::SignState::default()),
+            );
+        }
+        for i in 0..400 {
+            store(
+                (i, 63, 0),
+                BlockEntity::Chest(crate::world::block_entity::chest::ChestState::single()),
+            );
+        }
+        for i in 0..300 {
+            store(
+                (i, 62, 0),
+                BlockEntity::Barrel(crate::world::block_entity::barrel::BarrelState::single()),
+            );
+        }
+        // Un hopper adjacent à un seul coffre (les 399 autres sont lointains).
+        store(
+            (1000, 64, 0),
+            BlockEntity::Hopper(crate::world::block_entity::hopper::HopperState::default()),
+        );
+        store(
+            (1001, 64, 0),
+            BlockEntity::Chest(crate::world::block_entity::chest::ChestState::single()),
+        );
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for _ in 0..100 {
+                tick_all();
+            }
+            best = best.min(t.elapsed());
+        }
+        println!(
+            "bench tick_all grande base (1 hopper + 401 coffres + 300 tonneaux + 1000 panneaux, 100 ticks) : {:.3} ms/tick",
+            best.as_secs_f64() * 1000.0 / 100.0
         );
         clear_registry();
     }

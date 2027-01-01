@@ -12765,7 +12765,7 @@ mod tests {
         block_entity::forget(pos);
 
         // `construct_beacon` : transition 0 → 4 au tick d'une balise.
-        let bpos = (600, 100, 600);
+        let bpos = (600, 300, 600);
         block_entity::forget(bpos);
         {
             let Ok(mut world) = app.world.lock() else {
@@ -12796,7 +12796,16 @@ mod tests {
             bpos,
             BlockEntity::Beacon(BeaconState::default()),
         );
-        app.tick_block_entities();
+        // `BeaconBlockEntity.tick` : le premier tick publie le faisceau
+        // (`beamSections`), `updateBase` ne s'exécute qu'au tick
+        // `gameTime % 80 == 0` (au deuxième tick ici, l'horloge du monde de
+        // test restant à 0), puis `construct_beacon` part au commit.
+        for _ in 0..80 {
+            app.tick_block_entities();
+            if app.advancement_done("nether/create_beacon") {
+                break;
+            }
+        }
         assert!(
             app.advancement_done("nether/create_beacon"),
             "construct_beacon niveau ≥ 1"

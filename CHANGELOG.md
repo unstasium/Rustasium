@@ -35,6 +35,33 @@
   transformées distinctes pour deux ids) ; suite
   `render::entity::vehicle::tests` (17 passés) verte.
 
+### Moteur/perf : tick des block entities — filtrage du voisinage des hoppers et repos du couvercle (×30)
+- **`world/block_entity/mod.rs`** : `tick_filtered` clonait tous les
+  conteneurs du registre dès qu'un seul hopper tickait (coffres, tonneaux,
+  fourneaux, distributeurs, boîtes de shulker, jukebox, bibliothèques
+  sculptées, même à des centaines de blocs) et clonait chaque coffre à chaque
+  tick même couvercle au repos ; `Barrel`/`Dispenser` (dont le `tick` est
+  vide) étaient aussi clonés. Désormais :
+  - ensemble `hopper_reach` des positions réellement accessibles par les
+    hoppers présents (6 voisines + résolution double coffre `resolve_pos` à
+    ±1 en X) : seuls ces voisins sont clonés ;
+  - `block_entity_tick_noop` : un coffre fermé au repos (`!should_be_open`,
+    `openness` et `o_openness` nuls) ou une cloche sans balancement n'est plus
+    cloné/tické ; les tonneaux et distributeurs/goutteurs sortent de
+    `block_entity_needs_tick` (aucun `serverTick` réel).
+- **Mesure reproductible** (profil test, machine au repos,
+  `--test-threads=1`) : `bench_tick_grande_base` — 1 hopper + 401 coffres au
+  repos + 300 tonneaux + 1000 panneaux sur 100 ticks : **0,212 ms/tick →
+  0,007 ms/tick (×30)**.
+  Commande : `cargo test --bin minecraft_rs --profile test bench_tick_grande_base -- --ignored --nocapture --test-threads=1`.
+- **Tests** : `tick_all_filtre_garde_couvercle_et_voisinage_hopper` (couvercle
+  animé, coffre au repos intact, transfert vers coffre double à ±1 en X et
+  vers tonneau adjacent) ; suite `world::block_entity::` (361 passés,
+  9 ignorés) verte.
+- Fixture `advancements_etendus_loot_coffre_et_balise` : balise placée à
+  Y=300 au-dessus du relief et tickée jusqu'au commit du faisceau
+  (`gameTime % 80 == 0`), conformément au tick fidèle.
+
 ### Persistance joueur : usage d'item, compteurs d'effets et `tickCount` de `Breath`
 - **`saves.rs`** : `SavedPlayerHealth` porte `use_item`
   (`Option<SavedItemUse>` : `item_id`/`is_item`/`remaining`/`duration`),
