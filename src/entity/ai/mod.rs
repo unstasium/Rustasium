@@ -161,8 +161,8 @@
 //     relayées par l'app) et `Goal::RaiderMoveThroughVillage`
 //     (`Raider.RaiderMoveThroughVillageGoal`) et
 //     `Goal::GolemRandomStroll` (`GolemRandomStrollInVillageGoal`) ;
-//     restent absents perroquet (`LandOnOwnersShoulderGoal`, porté côté
-//     `entity::shoulder`/app), lit,
+//     restent absents du sélecteur de buts : `LandOnOwnersShoulderGoal` du
+//     perroquet (porté hors sélecteur par `entity::shoulder`/app), lit,
 //     commerce générique, jardinage,
 //     œufs de tortue ; le transport de blocs de l'enderman
 //     (`TakeBlock`/`LeaveBlock`) est porté par `entity/mob.rs` ;

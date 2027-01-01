@@ -578,7 +578,8 @@ impl ShulkerBoxState {
     /// `BaseContainerBlockEntity.canUnlock(player, lockKey, displayName)` :
     /// un spectateur ouvre toujours ; sinon `lockKey.unlocksWith(mainHand)`.
     /// `main_hand_custom_name` = `Some(nom)` si la pile en main est renommée,
-    /// `None` sinon. (L'appel `canOpen` du menu reste à câbler côté app.)
+    /// `None` sinon. Côté app, `App::open_shulker_box` vérifie le verrou via
+    /// `can_unlock_container_at` (cadenas latéral du registre).
     pub fn can_open_with(&self, spectator: bool, main_hand_custom_name: Option<&str>) -> bool {
         spectator || self.lock.unlocks_with(main_hand_custom_name)
     }

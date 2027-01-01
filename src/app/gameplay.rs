@@ -7173,14 +7173,16 @@ impl App {
     /// passagers dans la boucle `j` de `pushEntities` est porté
     /// (`mob.ai.riding.is_none()`).
     ///
-    /// Restent non portés (documentés) :
-    ///   · particules de flocon de `PowderSnowBlock.entityInside` côté client :
-    ///     émises pour le joueur et les mobs en mouvement dans la poudreuse
-    ///     (`ParticleSystem::spawn_powder_snow_snowflake`, RNG visuel
-    ///     `ambient_rng`) ; pour un mob, la hauteur de bloc est approchée par
-    ///     `floor(position.y)` (pas de liste de cellules conservée) ;
+    /// Écart restant documenté :
     ///   · cramming des passagers de mobs (leur tick `rideTick` n'appelle pas
     ///     `aiStep` dans ce moteur).
+    ///
+    /// Les particules de flocon de `PowderSnowBlock.entityInside` (branche
+    /// cliente) sont émises pour le joueur (`app::gameplay`, section 4a) et
+    /// pour les mobs en mouvement dans la poudreuse (`app::mobs`,
+    /// `ParticleSystem::spawn_powder_snow_snowflake`, RNG visuel
+    /// `ambient_rng`) ; pour un mob, la hauteur de bloc est approchée par
+    /// `floor(position.y)` (pas de liste de cellules conservée).
     /// Applique les `Block.pushEntitiesUp` mis en file par le monde : le
     /// joueur et les mobs recouverts par la forme `new \ old` sont soulevés
     /// comme `Entity.teleportRelative(0, 1 + d0, 0)` (`Entity.moveTo` :

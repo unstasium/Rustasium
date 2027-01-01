@@ -43,12 +43,14 @@
 //   - `Item.getCraftingRemainingItem` (reste de **crafting**, ex. : seau
 //     vide dans une recette) n'est pas lié à la consommation : porté par le
 //     lot crafts ;
-//   - les sons de repas sont joués **une** fois à la fin de la consommation
-//     alors que Vanilla joue deux fois `getEatingSound`/`getDrinkingSound`
-//     (`completeUsingItem` → `triggerItemUseEffects(useItem, 16)` puis
-//     `LivingEntity.eat`) ; l'éclat de **16** particules de fin
-//     (`triggerItemUseEffects(useItem, 16)`, hors `spawnItemParticles` 5) est
-//     omis.
+//   - les sons de repas et les 16 éclats d'item de fin
+//     (`completeUsingItem` → `triggerItemUseEffects(useItem, 16)`, puis
+//     `LivingEntity.eat` et rot `Player.eat`) sont joués par
+//     `app::gameplay::finish_eating` : son de consommation à
+//     `completeUsingItem`, puis son de repas + rot à la fin ; les éclats de
+//     fin (16) s'ajoutent aux 5 éclats périodiques de `onUseTick`. Écart
+//     restant : l'éclat de 16 particules de fin n'est pas doublé d'un tirage
+//     de particules supplémentaire côté `spawnItemParticles` (mêmes bornes).
 
 /// Faim maximale (`FoodConstants.MAX_FOOD`).
 pub const MAX_FOOD: i32 = 20;

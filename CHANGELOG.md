@@ -1,4 +1,13 @@
 ## [Unreleased]
+### Docs : nettoyage des écarts obsolètes (faim, Glowing, poudreuse, advancements, livre de recettes)
+- En-têtes mis à jour pour refléter le code réellement câblé : sons/particules
+  de fin de consommation (`entity/hunger.rs`), contour `Glowing` et objectifs
+  d'apprivoisement perroquet (`entity/breeding.rs`, `entity/ai/mod.rs`),
+  particules de flocon de poudreuse joueur et mobs (`app/gameplay.rs`),
+  `PlayerLocatedFull`/`EntityKilledFull` (`advancements.rs`), réinitialisation
+  du livre de recettes (`app/containers.rs`), verrou de boîte de shulker
+  (`world/block_entity/shulker_box.rs`) et `EntityTag` des œufs de spawn au
+  distributeur (`world/block_entity/dispenser.rs`).
 ### Gameplay/objets : `EntityTag` des piles (œufs de spawn, armor stands, distributeur)
 - **`minecraft_data/item_meta.rs`** : `ItemMeta::entity_tag_nbt` conserve le
   compound `EntityTag` brut (hexadécimal) de toute pile — œufs de spawn

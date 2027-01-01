@@ -223,8 +223,11 @@
 //   · **noms personnalisés** : `ArmorStand::custom_name` et
 //     `Minecart::custom_name` sont persistés (`saves.rs`), lus/écrits en NBT
 //     Java (`armor_stand_nbt`/`armor_stand_from_java`) et affichés au HUD
-//     (étiquette du stand) ; `EntityTag` NBT des armor stands/wagonnets non
-//     appliqué ; `custom_name` des mobs issus de seaux/œufs non modélisé ;
+//     (étiquette du stand) ; `EntityTag` NBT d'un œuf de spawn (surtype `id`,
+//     nom, drapeaux, âge…) est appliqué par le distributeur
+//     (`apply_entity_tag_to_mob`) et les noms des mobs issus de seaux/œufs
+//     sont posés (`setCustomName`). Les wagonnets ne lisent pas d'`EntityTag`
+//     à la pose (Vanilla `MinecartItem.useOn` ne transmet que le nom) ;
 //   · **particules/événements différés** : [`take_dispenser_particles`] et
 //     [`take_dispenser_level_events`] doivent être drainés par l'app
 //     (`ParticleSystem`/audio) ; l'aléa visuel est local (Box-Muller au lieu

@@ -420,15 +420,16 @@ fn java_done(done: &HashMap<String, bool>, id: &str) -> bool {
 //   * `EntitySnapshot` reste l'instantané historique (littéraux externes de
 //     `app/gameplay.rs`, `app/mobs.rs`) ; les champs étendus sont portés par
 //     `EntitySnapshotFull` et les variantes `AdvancementTrigger::PlayerLocatedFull`
-//     / `EntityKilledFull`, prêtes mais pas encore appelées par le câblage app
-//     (`PlayerLocated` est appelé au tick, `EntityKilled(String)` depuis
-//     `app/mobs.rs` ; `ItemConsumedSnapshot` est appelé par la consommation) ;
+//     / `EntityKilledFull`, câblées par `app/gameplay.rs` (tick du joueur et
+//     coup mortel par le joueur ; `PlayerLocated`/`EntityKilled(String)`
+//     restent appelés pour les déclencheurs simples depuis `app/mobs.rs` ;
+//     `ItemConsumedSnapshot` est appelé par la consommation) ;
 //   * `LocationSnapshot.block_nbt` est rempli au tick par `app/gameplay.rs`
 //     (`block_nbt_in` = `saveWithFullMetadata`), mais un block entity non
 //     stocké par le moteur (ex. block entity non instancié) reste absent ;
-//   * `PlayerLocated`/`EntityKilled` ne fournissent toujours pas `effects`/
-//     `type_specific`/`vehicle`/`passenger`/`targeted_entity`/`team` (variantes
-//     `*Full` non câblées) ;
+//   * les variantes historiques `PlayerLocated`/`EntityKilled` ne portent pas
+//     `effects`/`type_specific`/`vehicle`/`passenger`/`targeted_entity`/`team`
+//     (ces champs passent par les variantes `*Full`) ;
 //   * `LocationPredicate.structure` 1.20.1 est une `ResourceKey<Structure>`
 //     exacte : `LocationPredicate.fromJson` n'accepte pas de tag `#…` (ni de
 //     tag de biome) dans cette version — vérifié dans la source Java ; les

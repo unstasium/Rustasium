@@ -6540,8 +6540,9 @@ impl App {
         true
     }
 
-    /// Réinitialise le livre de recettes (nouvelle session/monde) — à câbler
-    /// dans `App::finish_world_load`. L'état n'est **pas persisté**.
+    /// Réinitialise le livre de recettes (nouvelle session/monde). Appelé par
+    /// `app::session::finish_world_load` (qui restaure ensuite `progress.json`
+    /// via `recipe_book::load_saved`). L'état est persisté dans `progress.json`.
     pub fn recipe_book_reset(&mut self) {
         recipe_book::reset_session();
     }
@@ -6558,7 +6559,7 @@ impl App {
 
     /// Signale l'obtention d'une pile hors des chemins internes (ex. `/give`),
     /// ce qui débloque ses recettes ; retourne le nombre de recettes apprises.
-    /// (`/give` : `exec_give`, hors périmètre — à câbler.)
+    /// Appelé notamment par `exec_give` (`/give`).
     pub fn recipe_book_note_gained(&mut self, stack: ItemStack) -> usize {
         recipe_book::note_stack(stack)
     }

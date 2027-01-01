@@ -132,8 +132,9 @@
 //     `FollowOwnerGoal` (loup/chat/perroquet), `BegGoal` (loup),
 //     `CatRelaxOnOwnerGoal`, `CatLieOnBedGoal`, `CatSitOnBlockGoal`,
 //     `OcelotAttackGoal` et `CatAvoidEntityGoal` sont portés par le sélecteur
-//     (`ai/tables.rs`/`mob.rs`) ; restent non portés
-//     `LandOnOwnersShoulderGoal`, `FollowMobGoal` et l'immunité d'attaque
+//     (`ai/tables.rs`/`mob.rs`) ; `FollowMobGoal` (perroquet, priorité 3) est
+//     porté par `Goal::FollowMob` et `LandOnOwnersShoulderGoal` par
+//     `entity::shoulder`/`app::mobs` ; reste non portée l'immunité d'attaque
 //     envers le propriétaire ;
 //   · variantes : la force du lama (`Strength` 1..=5, stockage
 //     `3 × force`, tirage 1..=max des parents + 3 % de bonus borné 5) est
@@ -162,7 +163,8 @@
 //     `Glowing`, `Invulnerable` et le nom personnalisé (`setHoverName` →
 //     `ItemMeta::custom_name`, réappliqué au relâchement comme
 //     `EntityType.appendCustomNameConfig`) ; le contour lumineux de `Glowing`
-//     n'est pas encore dessiné côté rendu ;
+//     est dessiné par la passe dédiée `render::passes` (`build_glowing`,
+//     couleur d'équipe) ;
 //   · les bébés nourris (`AgeableMob.ageUp`) suivent exactement la bytecode
 //     1.20.1 : `forcedAge` accumule le delta et, si l'âge atteint 0 pendant un
 //     `ageUp`, `setAge(forcedAge)` s'applique (comportement Vanilla conservé) ;
