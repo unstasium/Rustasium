@@ -34671,11 +34671,9 @@ impl Mob {
     }
 
     /// `SilverfishMergeWithStoneGoal.start` (branche `doMerge`) : remplace le
-    /// bloc hôte visé par son état infesté, puis `discard()`.
-    ///
-    /// Écart documenté : `destroyBlock`/`spawnAnim` côté client (particule
-    /// `minecraft:poof`/animation d'apparition) ne sont pas émis ; la pose du
-    /// bloc infesté et le retrait du mob sont fidèles.
+    /// bloc hôte visé par son état infesté, émet `Mob.spawnAnim` (20 `POOF`
+    /// côté client, `broadcastEntityEvent(60)` → `spawnAnim` ici modélisé par
+    /// des particules différées) puis `discard()`.
     fn silverfish_merge_into_stone(&mut self, world: &mut World) {
         let Some(dir) = self.ai.silverfish_merge_dir else {
             return;
@@ -34689,7 +34687,34 @@ impl Mob {
             crate::world::block::infested::infested_state_by_host(state)
         {
             world.set_state_world(x, y, z, infested);
+            self.spawn_anim();
             self.discarded = true;
+        }
+    }
+
+    /// `Mob.spawnAnim` (`Mob.java:306-318`) : 20 particules `POOF`
+    /// (`ExplodeParticle`) à `getX(1) − d0·10`, `getRandomY() − d1·10`,
+    /// `getRandomZ(1) − d2·10`, vitesse `(d0, d1, d2)` avec
+    /// `d = nextGaussian() × 0.02`.
+    fn spawn_anim(&mut self) {
+        let aabb = self.aabb();
+        let width = (aabb.max.x - aabb.min.x).max(0.0);
+        let height = (aabb.max.y - aabb.min.y).max(0.0);
+        for _ in 0..20 {
+            let d0 = crate::entity::next_gaussian(&mut self.rng) * 0.02;
+            let d1 = crate::entity::next_gaussian(&mut self.rng) * 0.02;
+            let d2 = crate::entity::next_gaussian(&mut self.rng) * 0.02;
+            let x = self.position.x + width - d0 * 10.0;
+            let y = self.position.y + height * rand01(&mut self.rng) - d1 * 10.0;
+            let z = self.position.z
+                + width * (2.0 * rand01(&mut self.rng) - 1.0)
+                - d2 * 10.0;
+            self.pending_particles.push(MobParticle {
+                kind: MobParticleKind::Poof,
+                position: Vector3::new(x, y, z),
+                color: 0,
+                velocity: Vector3::new(d0, d1, d2),
+            });
         }
     }
 
@@ -34702,8 +34727,11 @@ impl Mob {
     ///
     /// Écarts documentés : `Level.destroyBlock(pos, true, silverfish)` ne
     /// laisse aucune ressource ici (la table de butin des blocs infestés
-    /// exige Silk Touch et l'outil est vide) ; l'événement de niveau 2001
-    /// (particules/son de casse) n'est pas émis par le tick du mob.
+    /// exige Silk Touch et l'outil est vide). L'événement de niveau 2001 est
+    /// modélisé par la file `MobParticleKind::BlockBreak` (particules de
+    /// casse, drainées par l'app) et `GameEvent.BLOCK_DESTROY` est émis comme
+    /// Vanilla ; la propagation voisine de `setBlock(..., 3)` reste celle de
+    /// `World::set_state_world`.
     fn silverfish_wake_friends_tick(&mut self, world: &mut World) {
         self.ai.silverfish_look_for_friends -= 1;
         if self.ai.silverfish_look_for_friends > 0 {
@@ -34725,7 +34753,38 @@ impl Mob {
                         crate::world::block::infested::host_state_by_infested(state)
                     {
                         if self.mob_griefing {
+                            // `Level.destroyBlock(pos, true, silverfish)` :
+                            // `levelEvent(2001, pos, Block.getId(state))`
+                            // (particules de casse) puis `setBlock` et
+                            // `gameEvent(BLOCK_DESTROY, pos, Context.of(...))`.
+                            self.pending_particles.push(MobParticle {
+                                kind: MobParticleKind::BlockBreak,
+                                position: Vector3::new(
+                                    px as f32 + 0.5,
+                                    py as f32 + 0.5,
+                                    pz as f32 + 0.5,
+                                ),
+                                color: state as u32,
+                                velocity: Vector3::new(0.0, 0.0, 0.0),
+                            });
                             world.set_state_world(px, py, pz, air_state);
+                            crate::world::game_event::emit(
+                                world,
+                                crate::world::game_event::GameEvent::BlockDestroy,
+                                [px as f64 + 0.5, py as f64 + 0.5, pz as f64 + 0.5],
+                                crate::world::game_event::GameEventContext::new(
+                                    false,
+                                    Some(state),
+                                )
+                                .with_entity(
+                                    crate::world::game_event::GameEventEntity::living(
+                                        Some("silverfish"),
+                                        false,
+                                        true,
+                                        0,
+                                    ),
+                                ),
+                            );
                         } else {
                             world.set_state_world(px, py, pz, host);
                         }
@@ -50054,6 +50113,7 @@ mod brain_v3_tests {
         // sans Silk Touch dans la table de butin des blocs infestés).
         let mut world = flat_world();
         world.set_block_world(7, 300, 8, infested_id);
+        let infested_state = world.get_state_world(7, 300, 8);
         let mut sf = spawn(MobKind::Silverfish, 8.5, 300.0, 8.5);
         assert!(sf.hurt_kind(1.0, DamageKind::Player));
         for _ in 0..10 {
@@ -50069,6 +50129,26 @@ mod brain_v3_tests {
         }
         assert_eq!(world.get_block_world(7, 300, 8), BLOCK_AIR);
         assert_eq!(sf.ai.silverfish_look_for_friends, 0);
+        // `Level.destroyBlock` → `levelEvent(2001)` : particule de casse avec
+        // l'état du bloc infesté (file drainée par l'app).
+        let breaks: Vec<_> = sf
+            .pending_particles
+            .iter()
+            .filter(|p| p.kind == MobParticleKind::BlockBreak)
+            .collect();
+        assert!(!breaks.is_empty(), "levelEvent 2001 BlockBreak émis");
+        assert!(
+            breaks.iter().all(|p| p.color as u16 == infested_state),
+            "l'état du bloc infesté cassé est porté par la particule"
+        );
+        // `GameEvent.BLOCK_DESTROY` : journal de vibrations (`destroyBlock`
+        // émet le game event avec le contexte de l'argenté et l'état cassé).
+        assert!(
+            world.vibration_log.iter().any(|(_, event, _)| {
+                *event == crate::world::game_event::GameEvent::BlockDestroy
+            }),
+            "game_event BLOCK_DESTROY émis"
+        );
 
         // Fusion : six directions compatibles ; le tirage 1/5 finit par
         // retenir doMerge, `start` remplace l'hôte par son état infesté et
@@ -50127,6 +50207,13 @@ mod brain_v3_tests {
             "l'hôte visé est remplacé par infested_stone"
         );
         assert!(sf.is_discarded(), "SilverfishMergeWithStoneGoal.start → discard()");
+        // `Mob.spawnAnim` : 20 particules `POOF` différées.
+        let poofs = sf
+            .pending_particles
+            .iter()
+            .filter(|p| p.kind == MobParticleKind::Poof)
+            .count();
+        assert_eq!(poofs, 20, "spawnAnim → 20 POOF");
     }
 
     /// **Équidés** : `RandomStandGoal` (cabrage aléatoire au repos) —

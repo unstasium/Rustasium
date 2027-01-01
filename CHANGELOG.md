@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Gameplay/mobs : argenté — `destroyBlock` (level event 2001 + `BLOCK_DESTROY`) et `spawnAnim`
+- **`entity/mob.rs`** : `silverfish_wake_friends_tick` émet désormais, sous
+  `mobGriefing`, la particule de casse `MobParticleKind::BlockBreak` portant
+  l'état du bloc infesté (`Level.destroyBlock` → `levelEvent(2001, pos,
+  Block.getId(state))`) et `GameEvent::BlockDestroy` avec le contexte de
+  l'argenté et l'état cassé (`GameEvent.Context.of(silverfish, state)`), dans
+  le même ordre que Vanilla (émission avant `setBlock`).
+- **`entity/mob.rs`** : `SilverfishMergeWithStoneGoal.start` appelle
+  `Mob::spawnAnim` — 20 particules `POOF` différées aux positions
+  `getX(1) − d0·10`, `getRandomY() − d1·10`, `getRandomZ(1) − d2·10` et
+  vitesses `d = nextGaussian() × 0,02` — puis `discard()`.
+- **Tests** : `silverfish_reveille_les_amis_et_fusionne_dans_la_pierre`
+  vérifie la particule `BlockBreak` (état conservé), le game event
+  `BLOCK_DESTROY` dans le journal de vibrations et les 20 `POOF` de fusion.
+
 ### Moteur/rendu : échantillonnage gaussien du ciel et du brouillard en une passe (×2,00)
 - **`render/sky.rs`** : `gaussian_sample3_pair` évalue le noyau gaussien 6³ en un
   seul parcours (poids `wx`/`wy`/`wz` précalculés hors boucles, un appel `fetch`
