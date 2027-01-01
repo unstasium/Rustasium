@@ -280,6 +280,28 @@ pub(super) fn load_font_glyphs() -> GlyphMap {
     glyphs
 }
 
+/// Table dense des glyphes ASCII (`0..128`) : miroir exact de
+/// [`GlyphMap`] avec le repli `?` déjà appliqué, pour éviter un hachage
+/// `HashMap` par caractère dans les chemins chauds (`text_width`,
+/// `draw_text_raw`, `glyph_for`) où l'immense majorité du texte est ASCII.
+pub(super) type AsciiGlyphs = [FontGlyph; 128];
+
+/// Construit la table dense ASCII depuis la table de glyphes : pour chaque
+/// code `0..128`, le glyphe déclaré ou, à défaut, le repli `?` (puis
+/// [`FontGlyph::fallback`]) — exactement la résolution de `glyph_for`.
+pub(super) fn build_ascii_glyph_table(map: &GlyphMap) -> AsciiGlyphs {
+    let fallback = map
+        .get(&'?')
+        .copied()
+        .unwrap_or_else(FontGlyph::fallback);
+    let mut table = [fallback; 128];
+    for (code, slot) in table.iter_mut().enumerate() {
+        let ch = char::from_u32(code as u32).unwrap_or('?');
+        *slot = map.get(&ch).copied().unwrap_or(fallback);
+    }
+    table
+}
+
 /// Table des glyphes partagée (chargée une seule fois) : utilisée par le GUI
 /// et par le texte des panneaux (`SignRenderer.renderSignText`).
 pub(crate) fn cached_font_glyphs() -> &'static GlyphMap {
@@ -379,7 +401,15 @@ impl GuiRenderer {
     }
 
     /// Glyphe d'un caractère avec repli `?` (jamais ignoré).
+    ///
+    /// Chemin rapide ASCII (`0..128`) par table dense sans hachage ; les
+    /// caractères non ASCII passent par la table complète (accents, nonlatin).
+    #[inline]
     pub(super) fn glyph_for(&self, ch: char) -> FontGlyph {
+        let cp = ch as u32;
+        if cp < 128 {
+            return self.ascii_glyphs[cp as usize];
+        }
         self.font_glyphs
             .get(&ch)
             .copied()
@@ -709,5 +739,93 @@ mod tests {
             .map(|c| widths[cp437_code(c) as usize].max(1.0) + 1.0)
             .sum();
         assert!(cut_width <= full_width - 1.0);
+    }
+
+    /// La table dense ASCII reproduit exactement la résolution de `glyph_for`
+    /// (glyphe déclaré, sinon repli `?`, sinon `FontGlyph::fallback`) pour
+    /// chaque code `0..128`, y compris dans une table partielle.
+    #[test]
+    fn table_ascii_equivalente_a_glyph_for() {
+        let old = |map: &GlyphMap, ch: char| {
+            map.get(&ch)
+                .copied()
+                .or_else(|| map.get(&'?').copied())
+                .unwrap_or_else(FontGlyph::fallback)
+        };
+        for map in [default_ascii_glyphs(), {
+            let mut partial: GlyphMap = GlyphMap::default();
+            partial.insert('?', FontGlyph::fallback());
+            partial.insert('A', FontGlyph::fallback());
+            partial
+        }] {
+            let table = build_ascii_glyph_table(&map);
+            for code in 0..128u32 {
+                let ch = char::from_u32(code).unwrap();
+                let a = table[code as usize];
+                let b = old(&map, ch);
+                assert_eq!(a.advance.to_bits(), b.advance.to_bits(), "code {code}");
+                assert_eq!(a.region, b.region, "code {code}");
+                assert_eq!(a.src, b.src, "code {code}");
+                assert_eq!(a.size, b.size, "code {code}");
+                assert_eq!(a.y_offset, b.y_offset, "code {code}");
+            }
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 400 000 résolutions de glyphe
+    /// ASCII, `HashMap` (`font_glyphs.get`) contre table dense
+    /// `ascii_glyphs`. `cargo test --bin minecraft_rs --profile test
+    /// bench_lookup_glyphe_ascii -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_lookup_glyphe_ascii() {
+        use std::time::Instant;
+        let map = default_ascii_glyphs();
+        let table = build_ascii_glyph_table(&map);
+        let text = "The quick brown fox jumps over the lazy dog 0123456789 - Editeur de monde";
+        let chars: Vec<char> = text.chars().collect();
+        let fallback = map
+            .get(&'?')
+            .copied()
+            .unwrap_or_else(FontGlyph::fallback);
+        const N: usize = 400_000;
+        let mut acc_bits = 0u32;
+        let mut best_hash = f64::MAX;
+        let mut best_table = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let mut acc = 0u32;
+            for i in 0..N {
+                let ch = chars[i % chars.len()];
+                let g = map
+                    .get(&ch)
+                    .copied()
+                    .or_else(|| map.get(&'?').copied())
+                    .unwrap_or_else(FontGlyph::fallback);
+                acc ^= g.advance.to_bits() ^ g.src[0].to_bits();
+            }
+            best_hash = best_hash.min(t.elapsed().as_secs_f64() * 1000.0);
+            acc_bits ^= acc;
+            let t = Instant::now();
+            let mut acc = 0u32;
+            for i in 0..N {
+                let ch = chars[i % chars.len()];
+                let cp = ch as u32;
+                let g = if cp < 128 {
+                    table[cp as usize]
+                } else {
+                    map.get(&ch).copied().unwrap_or(fallback)
+                };
+                acc ^= g.advance.to_bits() ^ g.src[0].to_bits();
+            }
+            best_table = best_table.min(t.elapsed().as_secs_f64() * 1000.0);
+            acc_bits ^= acc;
+        }
+        std::hint::black_box(acc_bits);
+        println!(
+            "[bench_glyphe_ascii] {N} résolutions : HashMap {best_hash:.3} ms → table dense {best_table:.3} ms (×{:.2})",
+            best_hash / best_table.max(1e-9)
+        );
+        assert!(best_table < best_hash);
     }
 }

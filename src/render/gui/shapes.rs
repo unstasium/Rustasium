@@ -289,18 +289,17 @@ impl GuiRenderer {
     ) {
         let uv_min = [uv_min_x, uv_min_y];
         let uv_max = [uv_max_x, uv_max_y];
-        let v: Vec<GuiVertex> = positions
-            .iter()
-            .zip(local)
-            .map(|(pos, uv)| GuiVertex {
-                position: *pos,
-                uv,
-                uv_min,
-                uv_max,
-                repeat: [1.0, 1.0],
-                color,
-            })
-            .collect();
+        // Quads isométriques des icônes de blocs : construits sur la pile
+        // (aucune `Vec` par quad, chemin chaud du rendu des listes/objets).
+        let mk = |i: usize| GuiVertex {
+            position: positions[i],
+            uv: local[i],
+            uv_min,
+            uv_max,
+            repeat: [1.0, 1.0],
+            color,
+        };
+        let v = [mk(0), mk(1), mk(2), mk(3)];
         self.vertices
             .extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
     }

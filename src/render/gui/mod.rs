@@ -95,6 +95,9 @@ pub struct GuiRenderer {
     font_widths_sga: [f32; 256],
     /// Table des glyphes de la police par défaut 1.20.1 (unicode + accents).
     font_glyphs: text::GlyphMap,
+    /// Table dense `0..128` dérivée de `font_glyphs` (repli `?` inclus) :
+    /// évite un hachage par caractère pour le texte ASCII (GUI, HUD, chat).
+    ascii_glyphs: text::AsciiGlyphs,
     pub enabled: bool,
 }
 
@@ -227,6 +230,8 @@ impl GuiRenderer {
             mapped_at_creation: false,
         });
 
+        let font_glyphs = text::load_font_glyphs();
+        let ascii_glyphs = text::build_ascii_glyph_table(&font_glyphs);
         Self {
             pipeline,
             uniform_buffer,
@@ -239,7 +244,8 @@ impl GuiRenderer {
             regions: atlas_region_map.clone(),
             font_widths: compute_font_widths(),
             font_widths_sga: compute_sga_font_widths(),
-            font_glyphs: text::load_font_glyphs(),
+            font_glyphs,
+            ascii_glyphs,
             enabled: true,
         }
     }

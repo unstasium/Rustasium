@@ -1,4 +1,19 @@
 ## [Unreleased]
+### Moteur/rendu : glyphes ASCII en table dense et quads d'icônes sans allocation
+- **`render/gui/text.rs`**, **`render/gui/mod.rs`** : table dense
+  `ascii_glyphs: [FontGlyph; 128]` dérivée de `font_glyphs` (repli `?`
+  identique à `glyph_for`) ; `glyph_for` sert le texte ASCII sans hachage
+  `HashMap` par caractère, les caractères non ASCII gardant la table complète.
+  Mesure reproductible (`bench_lookup_glyphe_ascii`, `#[ignore]`) :
+  400 000 résolutions **2,382 ms → 0,792 ms (×3,01)**. Commande :
+  `cargo test --bin minecraft_rs --profile test bench_lookup_glyphe_ascii --
+  --ignored --nocapture`.
+- **`render/gui/shapes.rs`** : `push_quad_uv` (icônes de blocs isométriques)
+  construit ses quatre sommets sur la pile au lieu d'allouer une `Vec` par
+  quad.
+- **Tests** : `table_ascii_equivalente_a_glyph_for` (équivalence exacte
+  glyphe par glyphe avec la table partielle et complète),
+  `render::gui::text::tests` (4 passés, 1 ignoré).
 ### UI/liens : écran `ConfirmLinkScreen` et liens cliquables du chat
 - **`confirm_link.rs`** (nouveau) : portage fidèle de `ConfirmLinkScreen`
   (1.20.1) — layout `ConfirmScreen` à trois boutons de 100×20
