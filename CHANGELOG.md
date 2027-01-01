@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Rendu/entités : objets tenus des illagers conditionnés au renderer Vanilla
+- **`entity/mob.rs`** : `Mob::render_visuals` masque l'objet tenu (main
+  principale et secondaire, ainsi que son reflet) selon `ItemInHandLayer`
+  des renderers 1.20.1 : `VindicatorRenderer` seulement si `isAggressive()`
+  (pose `Attacking`), `EvokerRenderer` seulement si `isCastingSpell()`
+  (pose `Spellcasting`), `IllusionerRenderer` seulement si
+  `isCastingSpell() || isAggressive()` (poses `Spellcasting`/`BowAndArrow`),
+  `PillagerRenderer` toujours. L'équipement d'armure et la pose des bras
+  (`IllagerModel.setupAnim`) restent inchangés.
+- **`render/entity/models/illager.rs`** : en-tête d'écarts corrigé
+  (`IllagerRenderer` n'ajoute aucune cape en Vanilla, seulement
+  `CustomHeadLayer` et `ItemInHandLayer` conditionnel).
+- **Tests** : `objets_tenus_des_illagers_conditionnels_au_renderer`
+  (vindicateur repos/attaque + casque conservé, évocateur repos/sort,
+  illusionniste repos/agression/sort, pillage toujours) ; suites
+  `render_visuals` (4) et `illager` (96) vertes.
+
 ### Rendu/entités : `limbSwing` brut non modulo pour les animations qui dépendent du nombre de cycles
 - **`render/entity/animation.rs` + `entity/mob.rs`** : `EntityAnimationState`
   porte `limb_swing_raw`, la position **brute** `WalkAnimationState.position`
