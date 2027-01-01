@@ -18,6 +18,19 @@
 - **Tests** : suites `world::lod::tests` (18 passés, 7 ignorés) et
   `render::lod_render::tests` (13) vertes.
 
+### Gameplay/entités : poussée du Shulker avec balayage de collision
+- **`app/mobs.rs`** : `Shulker.onPeekAmountChange` applique désormais la
+  poussée d'ouverture via `physics::collision::sweep_movement`
+  (`Entity.move(MoverType.SHULKER, delta)`), sous un verrou bref du monde,
+  pour les mobs (hors shulkers et Vex `noPhysics`) et le joueur, au lieu d'un
+  déplacement direct traversant les murs. La position précédente de rendu est
+  décalée du déplacement réellement autorisé.
+- **`entity/mob.rs`** : en-têtes d'écarts mis à jour (poussée balayée,
+  exemptions documentées).
+- **Tests** : `app_poussee_shulker_respecte_les_collisions` (mur à l'ouest,
+  joueur poussé puis arrêté à `x = 19,3` au lieu de traverser à `18,5`) et
+  suite `shulker` (59 tests) verte.
+
 ### Gameplay/commandes : source positionnée des `run_command` de panneaux
 - **`command/dispatcher.rs`** : `Context::source_override` (source initiale
   imposée) pris en compte par `resolve_source` avant les modificateurs

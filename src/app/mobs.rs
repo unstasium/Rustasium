@@ -2301,28 +2301,45 @@ impl App {
             }
         }
         // `Shulker.onPeekAmountChange` (Shulker.java:237-244) : à l'ouverture
-        // du couvercle, les entités de la tranche balayée (hors shulkers et
-        // passagers du même véhicule) sont poussées de `f2 × step(opposite)`.
-        // Écart documenté : déplacement direct sans balayage de collision.
+        // du couvercle, les entités de la tranche balayée (hors shulkers,
+        // `noPhysics` — Vex — et passagers du même véhicule) sont poussées de
+        // `f2 × step(opposite)` par `Entity.move(MoverType.SHULKER, delta)` :
+        // balayage de collision complet contre les blocs (`sweep_movement`).
         let shulker_pushes: Vec<crate::entity::mob::ShulkerPushEvent> = self
             .mobs
             .iter_mut()
             .filter_map(|mob| mob.take_shulker_push())
             .collect();
-        for push in shulker_pushes {
-            for mob in self.mobs.iter_mut() {
-                if mob.kind == MobKind::Shulker {
-                    continue;
-                }
-                if push.intersects_aabb(&mob.aabb()) {
-                    mob.position += push.delta;
-                    mob.prev_position += push.delta;
-                }
-            }
-            if let Some(player) = self.player.as_mut() {
-                if push.intersects_aabb(&player.aabb()) {
-                    player.position += push.delta;
-                    player.prev_position += push.delta;
+        if !shulker_pushes.is_empty() {
+            if let Ok(world) = self.world.lock() {
+                for push in shulker_pushes {
+                    for mob in self.mobs.iter_mut() {
+                        if mob.kind == MobKind::Shulker || mob.kind == MobKind::Vex {
+                            continue;
+                        }
+                        let aabb = mob.aabb();
+                        if push.intersects_aabb(&aabb) {
+                            let delta = crate::physics::collision::sweep_movement(
+                                &world,
+                                &aabb,
+                                push.delta,
+                            );
+                            mob.position += delta;
+                            mob.prev_position += delta;
+                        }
+                    }
+                    if let Some(player) = self.player.as_mut() {
+                        let aabb = player.aabb();
+                        if push.intersects_aabb(&aabb) {
+                            let delta = crate::physics::collision::sweep_movement(
+                                &world,
+                                &aabb,
+                                push.delta,
+                            );
+                            player.position += delta;
+                            player.prev_position += delta;
+                        }
+                    }
                 }
             }
         }
@@ -6596,6 +6613,7 @@ impl App {
                 item: true,
                 ..Default::default()
             });
+            frame.ensure_entity_id();
             self.worlds
                 .decorations
                 .push(crate::entity::decoration::Decoration::Frame(frame));
@@ -19629,6 +19647,46 @@ mod tests {
             .effects
             .get(crate::entity::effect::MINING_FATIGUE_EFFECT)
             .is_none());
+    }
+
+    /// `Shulker.onPeekAmountChange` → `Entity.move(MoverType.SHULKER)` :
+    /// l'ouverture pousse le joueur mais le balayage de collision l'arrête
+    /// contre un mur (pas de traversée).
+    #[test]
+    fn app_poussee_shulker_respecte_les_collisions() {
+        use crate::world::chunk::{Face, BLOCK_STONE};
+        let mut app = combat_app();
+        let y = app.player.as_ref().unwrap().position.y;
+        let yi = y as i32;
+        {
+            let mut world = app.world.lock().unwrap();
+            // Mur plein à l'ouest (x = 18) sur toute la hauteur du joueur.
+            for dy in 0..2 {
+                world.set_block_world(18, yi + dy, 20, BLOCK_STONE);
+            }
+            // Support du shulker attaché à l'est (x = 21).
+            world.set_block_world(21, yi, 20, BLOCK_STONE);
+        }
+        app.player = Some(PlayerPhysics::new(Point3::new(19.5, y, 20.5)));
+        let mut rng = 0x5B2Cu32;
+        let mut shulker =
+            Mob::new(MobKind::Shulker, Vector3::new(20.5, y, 20.5), &mut rng);
+        {
+            let st = shulker.shulker.as_mut().unwrap();
+            st.attach_face = Face::East;
+            st.current_peek = 0.0;
+            st.current_peek_old = 0.0;
+            st.raw_peek = 100;
+        }
+        app.mobs.push(shulker);
+        for _ in 0..24 {
+            app.update_mobs();
+        }
+        let p = app.player.as_ref().unwrap();
+        // Sans collision, 20 ticks × 0,05 = −1,0 → x = 18,5 (dans le mur).
+        // Le mur à x = 18 s'arrête à 19,0 ; la demi-largeur 0,3 borne x ≥ 19,3.
+        assert!(p.position.x >= 19.3 - 1e-3, "poussée arrêtée par le mur : {}", p.position.x);
+        assert!(p.position.x < 19.4, "le joueur a bien été poussé vers l'ouest : {}", p.position.x);
     }
 
     /// Clone de shulker (`Shulker.hitByShulkerBullet`) consommé par

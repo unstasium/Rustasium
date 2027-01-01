@@ -105,7 +105,7 @@
 // à `owner_index`) ; **shulker** : la téléportation/duplication de `hurt` est
 // différée au tick suivant avec le monde ; l'AABB dynamique
 // (`makeBoundingBox`), la poussée d'ouverture (`onPeekAmountChange`, appliquée
-// par `app::mobs` par déplacement direct sans balayage de collision), la
+// par `app::mobs` avec balayage de collision `sweep_movement`), la
 // couleur (`DATA_COLOR_ID`), l'armure couverte (`Covered armor bonus` +20
 // fermé), les `GameEvent.CONTAINER_OPEN/CLOSE/TELEPORT` et la copie de
 // couleur au clonage sont portés ; `ShulkerLookControl` reste approché par le
@@ -559,9 +559,10 @@ pub const SNOW_GOLEM_MELTS_BIOMES: [&str; 12] = [
     "minecraft:windswept_savanna",
     "minecraft:wooded_badlands",
 ];
-/// Écarts restants côté shulker : la poussée de `onPeekAmountChange` déplace
-/// les entités directement sans balayage de collision (Vanilla `Entity.move`
-/// avec collisions) ; la téléportation/duplication de `hurt` est différée
+/// Écarts restants côté shulker : la poussée de `onPeekAmountChange` est un
+/// balayage de collision (`sweep_movement`, `Entity.move(MoverType.SHULKER)`)
+/// appliqué par `app::mobs`, les Vex (`noPhysics`) et shulkers exemptés ; la
+/// téléportation/duplication de `hurt` est différée
 /// d'un tick (le `hurt` n'a pas accès au monde) ; `ShulkerLookControl` est
 /// approché par `look_target`. L'immunité aux flèches fermé est portée par
 /// `Mob::hurt_from_arrow`.
@@ -4103,8 +4104,8 @@ impl EquippedItems {
 //     source : une vibration proche du joueur est attribuée au joueur, sinon
 //     elle ne fait que fixer `disturbance` (pas de colère) ;
 //   · l'effet `DARKNESS` est appliqué par l'app (`applyDarknessAround` :
-//     rayon 20, toutes les 120 ticks) ; le `getId()` Vanilla n'existe pas,
-//     la phase vaut donc `tickCount % 120` (un seul Warden réel) ;
+//     rayon 20, toutes les `(tickCount + getId()) % 120 == 0`) ; `getId()` est
+//     l'ID runtime global `Mob::entity_id` (alloué dans le monde) ;
 //   · les animations (émergence, rugissement, reniflement, sonic boom) sont
 //     exposées en ticks (`pose_ticks`, `*_animation`) et consommées par
 //     `models/warden.rs` (`WardenAnimation` keyframées) ; les cinq couches
@@ -15525,9 +15526,8 @@ impl Mob {
 
     /// `Warden.applyDarknessAround` demandé ce tick (`(tickCount + getId()) %
     /// 120 == 0`, joueur à moins de 20 blocs) : l'app ajoute l'effet Darkness
-    /// au joueur. Vanilla utilise l'identifiant d'entité pour désynchroniser
-    /// les Wardens ; le moteur n'en porte pas, `getId()` vaut donc 0 (écart
-    /// documenté, sans effet à un seul Warden).
+    /// au joueur. `getId()` est `Mob::entity_id` (`Entity.getId()`, compteur
+    /// global runtime), comme le reste de la cadence `customServerAiStep`.
     pub fn take_pending_warden_darkness(&mut self) -> bool {
         match self.warden.as_mut() {
             Some(w) => std::mem::take(&mut w.pending_darkness),
@@ -15586,10 +15586,15 @@ impl Mob {
             }
         }
         // `Warden.customServerAiStep` : `if ((tickCount + getId()) % 120 == 0)
-        // applyDarknessAround(serverLevel, position(), this, 20)`. Le moteur
-        // n'a pas d'identifiant d'entité (`getId()` = 0) ; l'effet lui-même
-        // est appliqué par l'app, seule détentrice des effets du joueur.
-        if self.age_ticks % crate::entity::effect::WARDEN_DARKNESS_INTERVAL == 0 {
+        // applyDarknessAround(serverLevel, position(), this, 20)`. L'effet
+        // lui-même est appliqué par l'app, seule détentrice des effets du
+        // joueur ; `getId()` est l'ID runtime global (`Mob::entity_id`).
+        if self
+            .age_ticks
+            .wrapping_add(self.entity_id)
+            .rem_euclid(crate::entity::effect::WARDEN_DARKNESS_INTERVAL)
+            == 0
+        {
             if let Some(p) = player {
                 let dx = p.position.x - self.position.x;
                 let dy = p.position.y - self.position.y;
@@ -40772,6 +40777,19 @@ mod tests {
         mob.age_ticks = 359;
         mob.tick_ctx(&mut world, Some(&near), false, 2);
         assert!(mob.take_pending_warden_darkness());
+
+        // `getId()` désynchronise les Wardens : avec un ID runtime `id`, la
+        // condition est `(tickCount + id) % 120 == 0`.
+        mob.entity_id = 25;
+        mob.age_ticks = 94; // +1 au tick → 95 ; 95 + 25 = 120
+        mob.tick_ctx(&mut world, Some(&near), false, 2);
+        assert!(mob.take_pending_warden_darkness());
+        mob.age_ticks = 214; // → 215 ; 215 + 25 = 240
+        mob.tick_ctx(&mut world, Some(&near), false, 2);
+        assert!(mob.take_pending_warden_darkness());
+        mob.age_ticks = 119; // → 120 ; 120 + 25 = 145, pas multiple de 120
+        mob.tick_ctx(&mut world, Some(&near), false, 2);
+        assert!(!mob.take_pending_warden_darkness());
     }
 
     /// Émergence : 134 ticks (`Mth.ceil(133.59999F)`), sons agitation +
