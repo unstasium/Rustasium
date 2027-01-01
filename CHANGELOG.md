@@ -1,4 +1,22 @@
 ## [Unreleased]
+### Gameplay/blocs : butin sur perte de support (canne, cactus, bambou, tige de grande dripleaf) et `BLOCK_PLACE` du golem de neige
+- **`world/block/growth.rs`** : `scheduled_tick` des plantes hautes pousse
+  désormais `(pos, état)` dans `World::pending_piston_drops` avant de retirer
+  la canne à sucre, le cactus ou le bambou (`destroyBlock(pos, true)` de
+  `SugarCaneBlock.java:35-38`, `CactusBlock.java:35-38`,
+  `BambooStalkBlock.java:100-103`), au lieu d'une casse sans butin.
+- **`world/block/big_dripleaf.rs`** : la tige de grande dripleaf sans support
+  (`BigDripleafStemBlock.java:84-87`) lâche aussi son butin via la même file.
+- **`entity/mob.rs`** : le golem de neige émet `GameEvent.BLOCK_PLACE`
+  (`SnowGolem.java:106-109`, centre du bloc de neige, `affectedState` = état
+  posé, entité source `snow_golem` vivante) après chaque couche de neige posée
+  quand `mobGriefing` est actif.
+- **Tests** : `support_differe_des_plantes_hautes` (butin canne/cactus/bambou),
+  `tige_support_perdu_tick_planifie_et_destruction` (butin tige) et
+  `golem_de_neige_fond_en_biome_chaud_et_pose_sa_trainee` (vibrations
+  `BLOCK_PLACE` des 4 couches) ; suites `growth` (20), `big_dripleaf` (6) et
+  golem de neige (3) vertes.
+
 ### Gameplay/mobs : bonus générique de portée de poursuite au spawn (`Mob.finalizeSpawn`)
 - **`entity/mob.rs`** : `Mob::apply_random_spawn_bonus` porte le modificateur
   permanent générique `"Random spawn bonus"` de `Mob.finalizeSpawn`
