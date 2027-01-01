@@ -9,7 +9,7 @@
 //
 // Sans injection, toutes les lectures renvoient `None` et les écritures
 // échouent : le module devient inerte (cf. `ready()` dans `mod.rs`).
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use super::Dir;
 
@@ -92,10 +92,31 @@ pub fn prop_bool(state: u16, name: &str) -> Option<bool> {
     }
 }
 
-/// Propriété entière (`power`, `delay`…).
+/// Propriété entière (`power`, `delay`…) : analyse ASCII sans allocation ni
+/// `str::parse` générique (les valeurs Prismarine sont des suites de chiffres).
 pub fn prop_u8(state: u16, name: &str) -> Option<u8> {
-    prop(state, name)?.parse::<u8>().ok()
+    let text = prop(state, name)?;
+    let mut value = 0u32;
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u32::from(b - b'0');
+        if value > 255 {
+            return None;
+        }
+    }
+    Some(value as u8)
 }
+
+/// Chaînes statiques `"0"`..`"255"` pour [`with_u8`] : évite une allocation
+/// `value.to_string()` à chaque mise à jour de propriété redstone.
+static U8_TEXT: LazyLock<[String; 256]> =
+    LazyLock::new(|| std::array::from_fn(|i| i.to_string()));
 
 /// Propriété `facing`/`face` textuelle → [`Dir`].
 pub fn prop_dir(state: u16, name: &str) -> Option<Dir> {
@@ -112,10 +133,10 @@ pub fn with_bool(state: u16, name: &str, value: bool) -> Option<u16> {
     with_props(state, &[(name, if value { "true" } else { "false" })])
 }
 
-/// État dérivé avec une propriété entière surchargée.
+/// État dérivé avec une propriété entière surchargée (sans allocation :
+/// table statique des représentations décimales).
 pub fn with_u8(state: u16, name: &str, value: u8) -> Option<u16> {
-    let text = value.to_string();
-    with_props(state, &[(name, text.as_str())])
+    with_props(state, &[(name, U8_TEXT[value as usize].as_str())])
 }
 
 /// État dérivé avec une propriété textuelle surchargée.

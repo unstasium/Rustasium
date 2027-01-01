@@ -1161,6 +1161,71 @@ mod tests {
         clear_item_frame_probes();
     }
 
+    /// **Mesure reproductible** (`#[ignore]`) : micro-bench des accesseurs de
+    /// propriétés redstone (`with_u8`/`prop_u8`, 200 000 appels) et puissance
+    /// reçue par une poudre (`power::received_power`, 20 000 appels) sur un
+    /// monde réel avec torche, poudre et blocs conducteurs.
+    /// `cargo test --bin minecraft_rs --profile test bench_redstone_props_et_power -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_redstone_props_et_power() {
+        use std::time::Instant;
+        data();
+        let _guard = block_entity::test_lock();
+        let mut world = empty_world(99);
+        let name_id = |n: &str| crate::minecraft_data::id_by_name(n).unwrap();
+        let stone = crate::world::block::default_state(name_id("stone"));
+        let wire_state = crate::world::block::state_with_over(
+            crate::world::block::default_state(name_id("redstone_wire")),
+            &[("power", "7")],
+        )
+        .unwrap();
+        let torch = crate::world::block::default_state(name_id("redstone_torch"));
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                world.set_state_world(2000 + dx, 63, 2000 + dz, stone);
+            }
+        }
+        world.set_state_world(2000, 64, 2000, torch);
+        world.set_state_world(2001, 64, 2000, wire_state);
+
+        let rounds = 5usize;
+        let mut best_props = f64::INFINITY;
+        for _ in 0..rounds {
+            let t = Instant::now();
+            let mut acc = 0u32;
+            for i in 0..200_000u32 {
+                let s = super::super::props::with_u8(wire_state, "power", (i % 16) as u8)
+                    .unwrap_or(wire_state);
+                acc += u32::from(
+                    super::super::props::prop_u8(s, "power").unwrap_or(0),
+                );
+            }
+            std::hint::black_box(acc);
+            best_props = best_props.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let pos = (2001, 64, 2000);
+        let emitted = {
+            let adapter = WorldRedstone::new(&mut world);
+            super::super::power::received_power(&adapter, pos, true)
+        };
+        let mut best_power = f64::INFINITY;
+        for _ in 0..rounds {
+            let adapter = WorldRedstone::new(&mut world);
+            let t = Instant::now();
+            let mut acc = 0u32;
+            for _ in 0..20_000 {
+                acc += u32::from(super::super::power::received_power(&adapter, pos, true));
+            }
+            std::hint::black_box(acc);
+            best_power = best_power.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert!(emitted > 0);
+        println!(
+            "bench_redstone_props_et_power : props 200k = {best_props:.2} ms ; received_power 20k = {best_power:.2} ms (power={emitted})"
+        );
+    }
+
     /// `canSurvive` branché sur les formes réelles du monde : une torche posée
     /// sur de la pierre OU sur une barrière (support CENTER) survit, tombe avec
     /// son butin quand son support disparaît ; une poudre au-dessus d'un hopper

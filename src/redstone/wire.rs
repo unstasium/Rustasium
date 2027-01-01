@@ -55,8 +55,10 @@ pub(crate) fn neighbor_update(
     pos: Pos,
     state: u16,
 ) {
-    let shaped = shape(world, pos, state);
-    let target = target_power(world, pos);
+    // Un seul `get_state` du bloc au-dessus pour `shape` et `target_power`.
+    let above_solid = world.is_solid(world.get_state(offset(pos, Dir::Up)));
+    let shaped = shape(world, pos, state, above_solid);
+    let target = target_power(world, pos, above_solid);
     let mut next = shaped;
     if prop_u8(next, "power") != Some(target) {
         match with_u8(next, "power", target) {
@@ -75,10 +77,15 @@ pub(crate) fn neighbor_update(
 /// quatre côtés), donc une poudre sans voisin connecté garde des stubs : on
 /// applique **toujours** les stubs quand un axe est vide (l'état `none` pur
 /// n'existe que dans des cas limites de chargement, non modélisés).
-pub(crate) fn shape(world: &impl RedstoneWorld, pos: Pos, state: u16) -> u16 {
+pub(crate) fn shape(
+    world: &impl RedstoneWorld,
+    pos: Pos,
+    state: u16,
+    above_open: bool,
+) -> u16 {
     let mut out = state;
     for dir in Dir::HORIZONTAL {
-        let conn = render_connection(world, pos, dir);
+        let conn = render_connection(world, pos, dir, above_open);
         match with_str(out, dir.name(), conn.as_str()) {
             Some(s) => out = s,
             None => return state,
@@ -113,16 +120,17 @@ pub(crate) fn shape(world: &impl RedstoneWorld, pos: Pos, state: u16) -> u16 {
 }
 
 /// Puissance cible de la poudre (`getReceivedRedstonePower` + décroissance).
-pub(crate) fn target_power(world: &impl RedstoneWorld, pos: Pos) -> u8 {
+/// `above_solid` est l'état `is_solid` du bloc au-dessus, déjà lu par
+/// l'appelant (`shape` le réutilise).
+pub(crate) fn target_power(world: &impl RedstoneWorld, pos: Pos, above_solid: bool) -> u8 {
     // Les poudres n'émettent pas pendant ce calcul (pas de boucle).
     let direct = received_power(world, pos, false);
     let mut neighbor = 0u8;
     if direct < 15 {
-        let above_solid = world.is_solid(world.get_state(offset(pos, Dir::Up)));
         for dir in Dir::HORIZONTAL {
             let np = offset(pos, dir);
             let ns = world.get_state(np);
-            neighbor = neighbor.max(wire_power(world, np));
+            neighbor = neighbor.max(wire_power_of_state(world, ns));
             if world.is_solid(ns) {
                 // Voisin plein : une poudre posée dessus compte (marche).
                 if !above_solid {
@@ -138,8 +146,8 @@ pub(crate) fn target_power(world: &impl RedstoneWorld, pos: Pos) -> u8 {
 }
 
 /// `getRenderConnectionType` : connexion d'un côté (none/side/up).
-fn render_connection(world: &impl RedstoneWorld, pos: Pos, dir: Dir) -> Conn {
-    let above_open = !world.is_solid(world.get_state(offset(pos, Dir::Up)));
+/// `above_open` = `!is_solid(état au-dessus)`, calculé une fois par `shape`.
+fn render_connection(world: &impl RedstoneWorld, pos: Pos, dir: Dir, above_open: bool) -> Conn {
     let np = offset(pos, dir);
     let ns = world.get_state(np);
     if above_open {
@@ -181,14 +189,19 @@ fn can_run_on_top(world: &impl RedstoneWorld, state: u16) -> bool {
     world.is_solid(state) || world.block_id(state) == registry::hopper()
 }
 
-/// Puissance portée par une poudre (`0` si ce n'est pas une poudre).
-fn wire_power(world: &impl RedstoneWorld, pos: Pos) -> u8 {
-    let state = world.get_state(pos);
+/// Puissance portée par une poudre (`0` si ce n'est pas une poudre), à partir
+/// de l'état déjà lu.
+fn wire_power_of_state(world: &impl RedstoneWorld, state: u16) -> u8 {
     if registry::kind(world.block_id(state)) == Kind::Wire {
         prop_u8(state, "power").unwrap_or(0)
     } else {
         0
     }
+}
+
+/// Variante qui lit l'état d'un voisin (marches au-dessus/en dessous).
+fn wire_power(world: &impl RedstoneWorld, pos: Pos) -> u8 {
+    wire_power_of_state(world, world.get_state(pos))
 }
 
 fn connected(state: u16, dir: Dir) -> bool {

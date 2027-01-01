@@ -59,11 +59,24 @@ impl Drop for DepthGuard {
 /// `BlockState.getSignal` : signal **faible** émis par le bloc à `pos` vers
 /// `dir` (dir = récepteur → émetteur).
 pub(crate) fn weak_power(world: &impl RedstoneWorld, pos: Pos, dir: Dir, give: bool) -> u8 {
+    let state = world.get_state(pos);
+    weak_power_of_state(world, pos, state, dir, give)
+}
+
+/// Variante interne de [`weak_power`] quand l'état du bloc est déjà lu
+/// (`emitted_power`, `strong_power`) : évite un `get_state` (verrou de chunk +
+/// hachage) redondant par voisin.
+fn weak_power_of_state(
+    world: &impl RedstoneWorld,
+    pos: Pos,
+    state: u16,
+    dir: Dir,
+    give: bool,
+) -> u8 {
     let _guard = match DepthGuard::enter() {
         Some(g) => g,
         None => return 0,
     };
-    let state = world.get_state(pos);
     match registry::kind(world.block_id(state)) {
         Kind::Wire => {
             if !give || dir == Dir::Down {
@@ -201,18 +214,29 @@ fn gate_weak(state: u16, dir: Dir) -> u8 {
 /// levier/bouton alimentent fort le bloc qui les porte (`getDirection`) ; la
 /// plaque le bloc du dessous.
 pub(crate) fn strong_power(world: &impl RedstoneWorld, pos: Pos, dir: Dir, give: bool) -> u8 {
+    let state = world.get_state(pos);
+    strong_power_of_state(world, pos, state, dir, give)
+}
+
+/// Variante interne de [`strong_power`] avec état déjà lu.
+fn strong_power_of_state(
+    world: &impl RedstoneWorld,
+    pos: Pos,
+    state: u16,
+    dir: Dir,
+    give: bool,
+) -> u8 {
     let _guard = match DepthGuard::enter() {
         Some(g) => g,
         None => return 0,
     };
-    let state = world.get_state(pos);
     match registry::kind(world.block_id(state)) {
         Kind::Wire | Kind::Repeater | Kind::Comparator | Kind::Observer => {
-            weak_power(world, pos, dir, give)
+            weak_power_of_state(world, pos, state, dir, give)
         }
         Kind::Torch | Kind::WallTorch => {
             if dir == Dir::Down {
-                weak_power(world, pos, dir, give)
+                weak_power_of_state(world, pos, state, dir, give)
             } else {
                 0
             }
@@ -263,7 +287,7 @@ pub(crate) fn strong_power(world: &impl RedstoneWorld, pos: Pos, dir: Dir, give:
         // (récepteur sous le capteur ⇒ `dir == Up`, fort vers le bas).
         Kind::SculkSensor => {
             if dir == Dir::Up {
-                weak_power(world, pos, dir, give)
+                weak_power_of_state(world, pos, state, dir, give)
             } else {
                 0
             }
@@ -286,7 +310,7 @@ pub(crate) fn strong_power(world: &impl RedstoneWorld, pos: Pos, dir: Dir, give:
 /// forte reçue si le bloc est conducteur (cube plein opaque).
 pub(crate) fn emitted_power(world: &impl RedstoneWorld, pos: Pos, dir: Dir, give: bool) -> u8 {
     let state = world.get_state(pos);
-    let weak = weak_power(world, pos, dir, give);
+    let weak = weak_power_of_state(world, pos, state, dir, give);
     if world.is_solid(state) {
         weak.max(received_strong(world, pos, give))
     } else {
@@ -335,7 +359,7 @@ pub(crate) fn control_input(
     let kind = registry::kind(world.block_id(state));
     if gates_only {
         if matches!(kind, Kind::Repeater | Kind::Comparator) {
-            strong_power(world, pos, dir, give)
+            strong_power_of_state(world, pos, state, dir, give)
         } else {
             0
         }
@@ -344,7 +368,7 @@ pub(crate) fn control_input(
     } else if kind == Kind::Wire {
         prop_u8(state, "power").unwrap_or(0)
     } else if registry::emits(kind) {
-        strong_power(world, pos, dir, give)
+        strong_power_of_state(world, pos, state, dir, give)
     } else {
         0
     }

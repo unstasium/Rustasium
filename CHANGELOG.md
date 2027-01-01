@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur/redstone : lectures d'état dédupliquées et propriétés entières sans allocation (×1,5 sur les props, ×1,2 sur `received_power`)
+- **`redstone/props.rs`** : `with_u8` utilise une table statique `LazyLock<[String; 256]>`
+  (plus de `value.to_string()` alloué à chaque écriture de `power`/`delay`) et `prop_u8`
+  analyse les chiffres ASCII directement sans `str::parse` générique ; sémantique
+  inchangée (seules les suites de chiffres 0..=255 sont acceptées).
+- **`redstone/power.rs`** : variantes internes `weak_power_of_state` /
+  `strong_power_of_state` réutilisent l'état déjà lu par `emitted_power`,
+  `strong_power` et `control_input` (plus de second `get_state` — verrou de chunk +
+  hachage — sur la même cellule).
+- **`redstone/wire.rs`** : `neighbor_update` lit le bloc au-dessus une seule fois et
+  le passe à `shape` (les 4 `render_connection` ne relisent plus `Up`) et à
+  `target_power` ; la puissance d'une poudre voisine est lue depuis l'état déjà lu
+  (`wire_power_of_state`).
+- **Mesure reproductible** (`bench_redstone_props_et_power`, `#[ignore]`) :
+  `with_u8`+`prop_u8` 200 000 appels : **8,58 ms → 5,63 ms (×1,52)** ;
+  `received_power` 20 000 appels sur poudre adjacente à une torche :
+  **6,29 ms → 5,14 ms (×1,22)**. Suite `redstone::` : 109 passés, 3 ignorés.
+
 ### Gameplay/commandes : `/execute on target|attacker` pour les mobs et `/item` `limit_count`/`copy_name`
 - **`command/dispatcher.rs`** : `resolve_relation` résout désormais `Relation::Target` et
   `Relation::Attacker` pour une source mob depuis `Mob.ai.target` (`Mob.getTarget`) et
