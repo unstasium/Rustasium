@@ -1,4 +1,11 @@
 ## [Unreleased]
+### Gameplay/véhicules : nom personnalisé des wagonnets posés par le joueur
+- **`app/gameplay.rs`** (`MinecartItem.useOn`) : un wagonnet posé depuis un
+  item renommé reprend le nom personnalisé de la pile
+  (`hasCustomHoverName` → `setCustomName`) sur `Minecart::custom_name` —
+  parité avec le comportement déjà porté par le distributeur et l'export NBT.
+- **Tests** : `wagonnet_pose_conserve_le_nom_de_l_item` vert ; suite
+  `wagonnet` (14) verte.
 ### Docs : nettoyage des écarts obsolètes (faim, Glowing, poudreuse, advancements, livre de recettes)
 - En-têtes mis à jour pour refléter le code réellement câblé : sons/particules
   de fin de consommation (`entity/hunger.rs`), contour `Glowing` et objectifs

@@ -9313,7 +9313,16 @@ impl App {
         }
         if let Some(kind) = minecart_kind_for_item(held_name) {
             if let Some(pos) = self.vehicle_spawn_position() {
-                self.spawn_minecart_at(kind, pos);
+                let index = self.spawn_minecart_at(kind, pos);
+                // `MinecartItem.useOn` : `hasCustomHoverName()` →
+                // `setCustomName(stack.getHoverName())`.
+                if let Some(name) = self
+                    .inventory
+                    .held_meta()
+                    .and_then(|meta| meta.custom_name.clone())
+                {
+                    self.worlds.minecarts[index].custom_name = Some(name);
+                }
                 if !self.game_mode.is_creative_like() {
                     self.inventory.consume_held();
                 }
@@ -29567,6 +29576,28 @@ mod tests {
             stand.pose(crate::entity::armor_stand::PosePart::Head),
             crate::entity::armor_stand::Rotations::new(15.0, 0.0, 0.0)
         );
+    }
+
+    /// Wagonnet posé depuis un item renommé : `MinecartItem.useOn` copie le
+    /// nom personnalisé (`hasCustomHoverName` → `setCustomName`).
+    #[test]
+    fn wagonnet_pose_conserve_le_nom_de_l_item() {
+        use crate::minecraft_data::ItemMeta;
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 100.0, 0.5)));
+        hold_item(&mut app, "minecart", 1);
+        let mut meta = ItemMeta::default();
+        meta.custom_name = Some("Wagon nommé".to_string());
+        app.inventory.set_meta(0, Some(meta));
+        assert!(app.try_use_item());
+        assert_eq!(app.worlds.minecarts.len(), 1);
+        assert_eq!(
+            app.worlds.minecarts[0].custom_name.as_deref(),
+            Some("Wagon nommé")
+        );
+        assert_eq!(app.inventory.selected_stack().count, 0);
     }
 
     /// État d'un cadre de portail de l'End pour les tests de câblage.
