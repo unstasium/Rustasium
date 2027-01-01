@@ -2570,6 +2570,50 @@ impl ParticleSystem {
     /// `d = (l + 0.5)/4`, et la vitesse `(d4-0.5, d5-0.5, d6-0.5)` passe par
     /// le constructeur `Particle(x, y, z, xd, yd, zd)` (perturbation puis
     /// normalisation `·0.4` et `+0.1` en y).
+    /// `HoneyBlock.showParticles(entity, n)` : `n` particules
+    /// `BlockParticleOption(ParticleTypes.BLOCK, honey_block)` aux coordonnées
+    /// de l'entité, vitesse nulle (`Level.addParticle(..., 0, 0, 0)`).
+    pub fn spawn_block_particles(&mut self, block_id: u16, pos: Vector3<f32>, count: usize) {
+        let spec = kind_spec(ParticleKind::BlockBreak {
+            block_id,
+            u: 0,
+            v: 0,
+        });
+        let color = block_break_color(block_id);
+        for _ in 0..count {
+            if self.particles.len() >= MAX_PARTICLES {
+                return;
+            }
+            let max_age = self
+                .next_i32_range(spec.lifetime.0, spec.lifetime.1)
+                .max(1);
+            let size = self
+                .next_f32_range(spec.size.0, spec.size.1)
+                .max(0.0);
+            let u = (self.next_f32() * 4.0).floor().min(3.0) as u8;
+            let v = (self.next_f32() * 4.0).floor().min(3.0) as u8;
+            self.particles.push(Particle {
+                kind: ParticleKind::BlockBreak { block_id, u, v },
+                position: pos,
+                start: pos,
+                velocity: Vector3::new(0.0, 0.0, 0.0),
+                age: 0,
+                max_age,
+                size,
+                color,
+                gravity: spec.gravity,
+                friction: spec.friction,
+                sprite: 0,
+                roll: 0.0,
+                spin: 0.0,
+                spin_accel: 0.0,
+                particle_random: 0.0,
+                on_ground: false,
+                stopped_by_collision: false,
+            });
+        }
+    }
+
     pub fn spawn_block_break(&mut self, block_id: u16, pos: Vector3<f32>) {
         self.spawn_block_break_tinted(block_id, pos, [1.0, 1.0, 1.0]);
     }

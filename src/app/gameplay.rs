@@ -7703,6 +7703,39 @@ impl App {
                 );
                 fall_distance = 0.0;
             }
+            // `HoneyBlock.maybeDoSlideEffects` : le joueur est une
+            // `LivingEntity`, donc éligible ; deux tirages `nextInt(5)` dans
+            // l'ordre Java (son puis particules).
+            let sound_roll = crate::entity::rand_int(&mut self.rng, 5);
+            let particle_roll = crate::entity::rand_int(&mut self.rng, 5);
+            let (play_sound, spawn_particles) =
+                crate::world::block::environment::honey_slide_effect_rolls(
+                    sound_roll,
+                    particle_roll,
+                );
+            if play_sound {
+                self.play_named(
+                    "block.honey_block.slide",
+                    [player.position.x, player.position.y, player.position.z],
+                    1.0,
+                    1.0,
+                );
+            }
+            if spawn_particles {
+                if let Some(renderer) = &mut self.renderer {
+                    if let Some(block) = crate::minecraft_data::id_by_name("honey_block") {
+                        renderer.particles_mut().spawn_block_particles(
+                            block,
+                            cgmath::Vector3::new(
+                                player.position.x,
+                                player.position.y,
+                                player.position.z,
+                            ),
+                            5,
+                        );
+                    }
+                }
+            }
         }
 
         // `LivingEntity.onChangedBlock` : quand la `blockPosition()` des pieds
@@ -26998,6 +27031,35 @@ mod tests {
             assert_eq!(p.velocity.x, 0.4);
             assert_eq!(p.fall_distance, 5.0);
         }
+    }
+
+    /// `HoneyBlock.maybeDoSlideEffects` côté joueur : deux tirages
+    /// `nextInt(5)` sont consommés par tick de glissement (son puis
+    /// particules), dans cet ordre.
+    #[test]
+    fn glissement_bloc_miel_consomme_deux_tirages_effets() {
+        data();
+        let mut app = env_app(300.0);
+        {
+            let mut w = app.world.lock().unwrap();
+            let honey = crate::minecraft_data::id_by_name("honey_block").unwrap();
+            w.set_block_world(8, 300, 8, honey);
+        }
+        {
+            let p = app.player.as_mut().unwrap();
+            p.position.x = 7.75;
+            p.position.z = 8.5;
+            p.on_ground = false;
+            p.velocity = cgmath::Vector3::new(1.0, -0.5, -2.0);
+            p.fall_distance = 18.0;
+        }
+        let seed = 0x1234_5678u32;
+        let mut expected = seed;
+        let _sound_roll = crate::entity::rand_int(&mut expected, 5);
+        let _particle_roll = crate::entity::rand_int(&mut expected, 5);
+        app.rng = seed;
+        app.update_environment();
+        assert_eq!(app.rng, expected, "deux tirages nextInt(5) par tick de glissement");
     }
 
     /// **Colonnes de bulles** (`BubbleColumnBlock.entityInside`) : poussée

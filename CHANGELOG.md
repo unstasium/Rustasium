@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Gameplay/blocs : effets de glissement du bloc de miel (`HoneyBlock.maybeDoSlideEffects`)
+- **`world/block/environment.rs`** : `honey_slide_effect_rolls` porte les deux
+  tirages `RandomSource.nextInt(5)` indépendants de `maybeDoSlideEffects`
+  (d'abord le son `block.honey_block.slide` volume/pitch 1, puis l'événement
+  53 → `showParticles(entity, 5)`) ; la sérialisation avec
+  `doSlideMovement` est inchangée.
+- **`app/gameplay.rs`** (joueur) et **`entity/mob.rs` + `app/mobs.rs`** (mobs,
+  `LivingEntity` donc éligibles) : un glissement actif consomme exactement les
+  deux tirages dans l'ordre Java et émet le son / 5 particules `BLOCK` de miel
+  à la position de l'entité (nouvelle variante `MobParticleKind::HoneySlide`).
+- **`render/particles.rs`** : `ParticleSystem::spawn_block_particles` ajoute
+  `n` particules `BLOCK` à vitesse nulle (`Level.addParticle(..., 0, 0, 0)` de
+  `HoneyBlock.showParticles`), distinctes de la casse 4×4×4.
+- **Écarts restants documentés** : les entités non-`LivingEntity`
+  (`AbstractMinecart`, `PrimedTnt`, `Boat`) n'émettent pas encore ces effets ;
+  le PRNG est le xorshift déterministe du moteur.
+- **Tests** : `glissement_miel_tirages_effets_vanilla`,
+  `glissement_bloc_miel_consomme_deux_tirages_effets` ; suites
+  `entity::pathfinding` (28), `world::block::environment` (23), `miel` (13)
+  vertes.
+
 ### Moteur/pathfinding : tampons de recherche réutilisés et `NodeMap` générationnel (×1,7–×1,95)
 - **`entity/pathfinding.rs`** : les sondages budgétés `find_path_budget` /
   `find_swim_path_budget` (boucle de `pick_random_target` pour chaque candidat

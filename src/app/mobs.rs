@@ -2751,6 +2751,11 @@ impl App {
                             p.velocity,
                         );
                     }
+                    MobParticleKind::HoneySlide => {
+                        if let Some(block) = crate::minecraft_data::id_by_name("honey_block") {
+                            particles.spawn_block_particles(block, p.position, 5);
+                        }
+                    }
                     MobParticleKind::BlockBreak => {
                         // `levelEvent(2001)` : état de bloc stocké dans `color`.
                         let state = p.color as u16;

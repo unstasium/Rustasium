@@ -2835,6 +2835,10 @@ pub enum MobParticleKind {
     /// teinte RGB est portée par `MobParticle::color` (blanc pour le calmar,
     /// `(204, 31, 102)` pour le calmar lumineux).
     SquidInk,
+    /// `HoneyBlock.showSlideParticles` (`handleEntityEvent(53)`) : 5
+    /// particules `BLOCK` de `honey_block` aux coordonnées du mob, vitesse
+    /// nulle.
+    HoneySlide,
     /// `ParticleTypes.BUBBLE` (`SquidFleeGoal.tick` : `fleeTicks % 10 == 5`,
     /// particule unique à la position du calmar, vitesse nulle).
     Bubble,
@@ -36012,13 +36016,32 @@ impl Mob {
         }
         // `HoneyBlock.entityInside` → `doSlideMovement` (vitesse verticale
         // clampée à −0,05, horizontale réduite si `vy < −0,13`, chute remise
-        // à zéro). Les effets/son aléatoires de `maybeDoSlideEffects` restent
-        // hors de ce module (côté app).
+        // à zéro), puis `maybeDoSlideEffects` (deux tirages `nextInt(5)` :
+        // son `block.honey_block.slide` volume/pitch 1, puis événement 53 →
+        // 5 particules `BLOCK` de miel). Un mob est une `LivingEntity`, donc
+        // éligible (contrairement aux wagonnets/TNT/bateaux non traités ici).
         if honey_slide {
             crate::world::block::environment::honey_slide_movement(
                 &mut self.velocity,
                 &mut self.fall_distance,
             );
+            let sound_roll = rand_int(&mut self.rng, 5);
+            let particle_roll = rand_int(&mut self.rng, 5);
+            let (sound, particles) = crate::world::block::environment::honey_slide_effect_rolls(
+                sound_roll,
+                particle_roll,
+            );
+            if sound {
+                self.pending_sounds.push("block.honey_block.slide");
+            }
+            if particles {
+                self.pending_particles.push(MobParticle {
+                    kind: MobParticleKind::HoneySlide,
+                    position: self.position,
+                    color: 0,
+                    velocity: Vector3::new(0.0, 0.0, 0.0),
+                });
+            }
         }
         self.stuck_speed_multiplier =
             stuck.unwrap_or_else(|| Vector3::new(0.0, 0.0, 0.0));

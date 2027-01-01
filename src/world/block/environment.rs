@@ -61,8 +61,13 @@
 // `HoneyBlock.entityInside` (`honey_slide_is_sliding_down` /
 // `honey_slide_movement` : vitesse verticale clampée à −0,05, horizontale
 // réduite si `vy < −0,13`, `fallDistance` remise à 0), appliqué au joueur et
-// aux mobs. Écart documenté : les effets/son aléatoires
-// (`maybeDoSlideEffects`, 1/5) ne sont pas encore émis côté app.
+// aux mobs. `maybeDoSlideEffects` (1/5 son `block.honey_block.slide`, 1/5
+// 5 particules `BLOCK` de miel aux coordonnées de l'entité) est calculé par
+// [`honey_slide_effect_rolls`] (deux tirages `nextInt(5)` dans l'ordre Java :
+// son puis particules) et émis par l'app pour le joueur et les mobs ;
+// écarts documentés : les entités non-LivingEntity (wagonnets, TNT amorcé,
+// bateaux) n'émettent pas encore ces effets et le tirage utilise le PRNG du
+// moteur (`rand_int`) au lieu du `RandomSource` du niveau.
 use std::cell::{Cell, RefCell};
 use std::hash::Hasher;
 use std::sync::OnceLock;
@@ -496,6 +501,17 @@ pub fn honey_slide_movement(velocity: &mut Vector3<f32>, fall_distance: &mut f32
         velocity.y = -0.05;
     }
     *fall_distance = 0.0;
+}
+
+/// `HoneyBlock.maybeDoSlideEffects` : deux tirages `RandomSource.nextInt(5)`
+/// indépendants (son, puis particules côté serveur). Renvoie
+/// `(jouer_le_son, émettre_5_particules_bloc)`.
+///
+/// Vanilla n'appelle ces tirages que si l'entité est une `LivingEntity`, un
+/// wagonnet, un TNT amorcé ou un bateau (`doesEntityDoHoneyBlockSlideEffects`).
+#[inline]
+pub fn honey_slide_effect_rolls(sound_roll: u32, particle_roll: u32) -> (bool, bool) {
+    (sound_roll == 0, particle_roll == 0)
 }
 
 /// Drapeaux d'un état de bloc pour `Entity.checkInsideBlocks` (joueur et
@@ -2519,6 +2535,13 @@ mod tests {
         assert_eq!(v.z, -2.0);
         assert_eq!(fall, 0.0);
     }
+    #[test]
+    fn glissement_miel_tirages_effets_vanilla() {
+        assert_eq!(honey_slide_effect_rolls(0, 0), (true, true));
+        assert_eq!(honey_slide_effect_rolls(0, 1), (true, false));
+        assert_eq!(honey_slide_effect_rolls(4, 0), (false, true));
+        assert_eq!(honey_slide_effect_rolls(1, 4), (false, false));
+    }
 }
 
 /// `ServerLevel.tickChunk` — phase `iceandsnow` : un échantillon 1/16 par chunk
@@ -2641,4 +2664,5 @@ pub fn ice_and_snow_tick(
     dirty.sort_unstable();
     dirty.dedup();
     dirty
+
 }
