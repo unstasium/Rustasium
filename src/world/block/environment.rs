@@ -57,7 +57,12 @@
 // toute LivingEntity sauf renard/abeille) et `PowderSnowBlock` (0,9/1,5/0,9,
 // toute entité mais pour une LivingEntity seulement si son bloc aux pieds est
 // de la poudreuse), consommés par `Entity.move` ; règle de destruction de la
-// poudreuse par une entité en feu (`mobGriefing` ou joueur, `mayInteract`).
+// poudreuse par une entité en feu (`mobGriefing` ou joueur, `mayInteract`) ;
+// `HoneyBlock.entityInside` (`honey_slide_is_sliding_down` /
+// `honey_slide_movement` : vitesse verticale clampée à −0,05, horizontale
+// réduite si `vy < −0,13`, `fallDistance` remise à 0), appliqué au joueur et
+// aux mobs. Écart documenté : les effets/son aléatoires
+// (`maybeDoSlideEffects`, 1/5) ne sont pas encore émis côté app.
 use std::cell::{Cell, RefCell};
 use std::hash::Hasher;
 use std::sync::OnceLock;
@@ -448,6 +453,51 @@ pub fn powder_snow_breaks_on_fire(
     is_on_fire && (mob_griefing || is_player) && may_interact
 }
 
+/// `HoneyBlock.isSlidingDown` (1.20.1) : l'entité glisse le long du bloc de
+/// miel quand elle n'est pas au sol, que son `y` n'est pas au-dessus du
+/// dessus du bloc (`y > by + 0.9375 - 1e-7`), que sa vitesse verticale est
+/// `< -0.08` et qu'elle est assez décentrée (`|x - (bx + 0.5)|` ou `|z -
+/// (bz + 0.5)|` > `0.4375 + bbWidth / 2`).
+pub fn honey_slide_is_sliding_down(
+    block: (i32, i32, i32),
+    position: [f32; 3],
+    velocity_y: f32,
+    on_ground: bool,
+    bb_width: f32,
+) -> bool {
+    if on_ground {
+        return false;
+    }
+    let (bx, by, bz) = block;
+    let py = position[1] as f64;
+    if py > by as f64 + 0.9375 - 1.0e-7 {
+        return false;
+    }
+    if (velocity_y as f64) >= -0.08 {
+        return false;
+    }
+    let dx = ((bx as f64 + 0.5) - position[0] as f64).abs();
+    let dz = ((bz as f64 + 0.5) - position[2] as f64).abs();
+    let limit = 0.4375 + (bb_width as f64) / 2.0;
+    dx + 1.0e-7 > limit || dz + 1.0e-7 > limit
+}
+
+/// `HoneyBlock.doSlideMovement` : clampe la chute à `-0.05` (en réduisant
+/// aussi les composantes horizontales proportionnellement quand la vitesse
+/// verticale est `< -0.13`, `d0 = -0.05 / vy`) et remet `fallDistance` à 0.
+pub fn honey_slide_movement(velocity: &mut Vector3<f32>, fall_distance: &mut f32) {
+    let vy = velocity.y as f64;
+    if vy < -0.13 {
+        let d0 = -0.05 / vy;
+        velocity.x = (velocity.x as f64 * d0) as f32;
+        velocity.y = -0.05;
+        velocity.z = (velocity.z as f64 * d0) as f32;
+    } else {
+        velocity.y = -0.05;
+    }
+    *fall_distance = 0.0;
+}
+
 /// Drapeaux d'un état de bloc pour `Entity.checkInsideBlocks` (joueur et
 /// mobs) : la boucle chaude appelait `block_name` + une longue chaîne de
 /// `match`/`property` pour chaque cellule de l'AABB à chaque tick. Une table
@@ -481,6 +531,8 @@ pub const INSIDE_WITHER_ROSE: u16 = 1 << 10;
 pub const INSIDE_CAMPFIRE: u16 = 1 << 11;
 /// `BigDripleafBlock.entityInside` avec `tilt == none` (feuille à plat).
 pub const INSIDE_BIG_DRIPLEAF_NONE: u16 = 1 << 12;
+/// `HoneyBlock.entityInside` (glissement le long du bloc de miel).
+pub const INSIDE_HONEY: u16 = 1 << 13;
 
 /// Calcul direct des drapeaux `inside_state_flags` (référence exhaustive des
 /// tests et repli avant installation du registre).
@@ -518,6 +570,7 @@ fn inside_state_flags_direct(state: u16) -> u16 {
                 flags |= INSIDE_BIG_DRIPLEAF_NONE;
             }
         }
+        "honey_block" => flags |= INSIDE_HONEY,
         _ => {}
     }
     flags
@@ -2404,6 +2457,67 @@ mod tests {
             best_old / best_new.max(1e-9)
         );
         assert!(best_new < best_old);
+    }
+
+    /// `HoneyBlock.isSlidingDown` / `doSlideMovement` : seuils Vanilla.
+    #[test]
+    fn glissement_sur_bloc_de_miel_seuils_vanilla() {
+        // Chute assez rapide, décentré par rapport au centre du bloc : glisse.
+        assert!(honey_slide_is_sliding_down(
+            (0, 0, 0),
+            [1.3, 0.2, 0.0],
+            -0.5,
+            false,
+            0.6
+        ));
+        // Au sol : jamais.
+        assert!(!honey_slide_is_sliding_down(
+            (0, 0, 0),
+            [1.3, 0.2, 0.0],
+            -0.5,
+            true,
+            0.6
+        ));
+        // Au-dessus du dessus (0,9375) : non.
+        assert!(!honey_slide_is_sliding_down(
+            (0, 0, 0),
+            [0.0, 0.94, 0.0],
+            -0.5,
+            false,
+            0.6
+        ));
+        // Vitesse verticale >= -0,08 : non.
+        assert!(!honey_slide_is_sliding_down(
+            (0, 0, 0),
+            [0.0, 0.2, 0.0],
+            -0.08,
+            false,
+            0.6
+        ));
+        // Trop centré (|x - 0,5| <= 0,4375 + 0,3) : non.
+        assert!(!honey_slide_is_sliding_down(
+            (0, 0, 0),
+            [0.5, 0.2, 0.5],
+            -0.5,
+            false,
+            0.6
+        ));
+        // Chute > 0,13 : horizontales réduites par -0,05 / vy.
+        let mut v = Vector3::new(1.0, -0.5, -2.0);
+        let mut fall = 7.0;
+        honey_slide_movement(&mut v, &mut fall);
+        assert!((v.y + 0.05).abs() < 1e-6);
+        assert!((v.x - 0.1).abs() < 1e-6);
+        assert!((v.z + 0.2).abs() < 1e-6);
+        assert_eq!(fall, 0.0);
+        // Chute <= 0,13 : horizontales inchangées.
+        let mut v = Vector3::new(1.0, -0.1, -2.0);
+        let mut fall = 3.0;
+        honey_slide_movement(&mut v, &mut fall);
+        assert_eq!(v.y, -0.05);
+        assert_eq!(v.x, 1.0);
+        assert_eq!(v.z, -2.0);
+        assert_eq!(fall, 0.0);
     }
 }
 

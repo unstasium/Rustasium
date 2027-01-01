@@ -1,4 +1,20 @@
 ## [Unreleased]
+### Gameplay/blocs : glissement sur bloc de miel et nénuphars détruits par les bateaux
+- **`world/block/environment.rs`** : `honey_slide_is_sliding_down` et
+  `honey_slide_movement` (port de `HoneyBlock.isSlidingDown` /
+  `doSlideMovement` : hors sol, sous `by + 0.9375 - 1e-7`, `vy < -0.08`,
+  décentrage `> 0.4375 + bbWidth/2` ; vitesse verticale clampée à `-0.05`,
+  horizontales × `-0.05/vy` si `vy < -0.13`, `fallDistance` remise à 0) et
+  drapeau dense `INSIDE_HONEY` (`honey_block`). Appliqué au joueur
+  (`app/gameplay.rs`) et aux mobs (`entity/mob.rs::refresh_inside_blocks`,
+  `Mob::width()`).
+- **`app/mobs.rs`** : `WaterlilyBlock.entityInside` — un bateau dont l'AABB
+  recoupe un `lily_pad` le détruit (`BLOCK_AIR`, butin en file
+  `pending_piston_drops`, son `block.big_dripleaf.break` volume/pitch 1,0),
+  comme `destroyBlock(pos, true, boat)`.
+- **Tests** : `glissement_sur_bloc_de_miel_seuils_vanilla`,
+  `glissement_bloc_miel_clampe_la_chute_et_annule_les_degats`,
+  `bateau_detruit_les_nenuphars_du_waterlily_entity_inside`.
 ### Moteur/rendu : glyphes ASCII en table dense et quads d'icônes sans allocation
 - **`render/gui/text.rs`**, **`render/gui/mod.rs`** : table dense
   `ascii_glyphs: [FontGlyph; 128]` dérivée de `font_glyphs` (repli `?`

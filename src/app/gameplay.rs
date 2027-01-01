@@ -7443,6 +7443,7 @@ impl App {
         let mut campfire_burn: Option<f32> = None; // `CampfireBlock.entityInside`
         let mut big_dripleaf_cells: Vec<(i32, i32, i32)> = Vec::new();
         let mut bubble_columns: Vec<(bool, bool)> = Vec::new(); // `BubbleColumnBlock.entityInside`
+        let mut honey_slide_pos: Option<(i32, i32, i32)> = None; // `HoneyBlock.entityInside`
         let mut in_wall = false; // `Entity.isInWall` (boîte des yeux)
         let mut in_rain = false; // `Entity.isInRain`
         let mut cramming_total = 0usize; // `pushEntities` : entités poussables dans l'AABB
@@ -7560,6 +7561,21 @@ impl App {
                             // `tilt=none` sous l'entité au sol.
                             big_dripleaf_cells.push((x, y, z));
                         }
+                        if flags & env::INSIDE_HONEY != 0
+                            && honey_slide_pos.is_none()
+                            && env::honey_slide_is_sliding_down(
+                                (x, y, z),
+                                [player.position.x, player.position.y, player.position.z],
+                                player.velocity.y,
+                                player.on_ground,
+                                aabb.max.x - aabb.min.x,
+                            )
+                        {
+                            // `HoneyBlock.entityInside` → `isSlidingDown` :
+                            // glissement appliqué après le scan (comme les
+                            // colonnes de bulles, écart d'ordre < 1 tick).
+                            honey_slide_pos = Some((x, y, z));
+                        }
                     }
                 }
             }
@@ -7673,6 +7689,19 @@ impl App {
                         fall_distance = 0.0;
                     }
                 }
+            }
+        }
+
+        // `HoneyBlock.entityInside` → `doSlideMovement` : vitesse verticale
+        // clampée à −0,05 (horizontale réduite si `vy < −0,13`) et
+        // `resetFallDistance()` (aucun dégât de chute en glissant).
+        if honey_slide_pos.is_some() {
+            if let Some(p) = self.player.as_mut() {
+                crate::world::block::environment::honey_slide_movement(
+                    &mut p.velocity,
+                    &mut p.fall_distance,
+                );
+                fall_distance = 0.0;
             }
         }
 
@@ -26915,6 +26944,60 @@ mod tests {
             res.player_health.health, 20.0,
             "Fire Resistance : magma annulé"
         );
+    }
+
+    /// `HoneyBlock.entityInside` : glissement le long d'un bloc de miel
+    /// (vitesse verticale clampée à −0,05, horizontale réduite par −0,05/vy,
+    /// chute remise à zéro donc aucun dégât de chute).
+    #[test]
+    fn glissement_bloc_miel_clampe_la_chute_et_annule_les_degats() {
+        data();
+        let mut app = env_app(300.0);
+        {
+            let mut w = app.world.lock().unwrap();
+            let honey = crate::minecraft_data::id_by_name("honey_block").unwrap();
+            w.set_block_world(8, 300, 8, honey);
+        }
+        {
+            let p = app.player.as_mut().unwrap();
+            // Décentré du centre du bloc (8,5 ; 8,5) : |7,75 − 8,5| = 0,75 >
+            // 0,4375 + 0,3, tout en chevauchant le bloc.
+            p.position.x = 7.75;
+            p.position.z = 8.5;
+            p.on_ground = false;
+            p.velocity = cgmath::Vector3::new(1.0, -0.5, -2.0);
+            p.fall_distance = 18.0;
+        }
+        app.update_environment();
+        {
+            let p = app.player.as_ref().unwrap();
+            assert!((p.velocity.y + 0.05).abs() < 1e-6, "vy = {}", p.velocity.y);
+            assert!((p.velocity.x - 0.1).abs() < 1e-6, "vx = {}", p.velocity.x);
+            assert!((p.velocity.z + 0.2).abs() < 1e-6, "vz = {}", p.velocity.z);
+            assert_eq!(p.fall_distance, 0.0, "resetFallDistance");
+        }
+        assert_eq!(app.player_health.health, 20.0, "aucun dégât de chute");
+
+        // Centré (|x − 8,5| = 0) : pas de glissement, la chute reste intacte.
+        let mut centered = env_app(300.0);
+        {
+            let mut w = centered.world.lock().unwrap();
+            let honey = crate::minecraft_data::id_by_name("honey_block").unwrap();
+            w.set_block_world(8, 300, 8, honey);
+        }
+        {
+            let p = centered.player.as_mut().unwrap();
+            p.on_ground = false;
+            p.velocity = cgmath::Vector3::new(0.4, -0.5, 0.0);
+            p.fall_distance = 5.0;
+        }
+        centered.update_environment();
+        {
+            let p = centered.player.as_ref().unwrap();
+            assert!((p.velocity.y + 0.5).abs() < 1e-6, "vy intact = {}", p.velocity.y);
+            assert_eq!(p.velocity.x, 0.4);
+            assert_eq!(p.fall_distance, 5.0);
+        }
     }
 
     /// **Colonnes de bulles** (`BubbleColumnBlock.entityInside`) : poussée

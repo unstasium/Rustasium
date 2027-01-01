@@ -35886,6 +35886,7 @@ impl Mob {
         let mut cactus = false;
         let mut sweet_berry_aged = false;
         let mut bubble_reset_fall = false;
+        let mut honey_slide = false;
         let mut breaks = Vec::new();
         let mut cauldron_fire = Vec::new();
         let mut dripleaf_tilts = Vec::new();
@@ -35984,6 +35985,18 @@ impl Mob {
                     if flags & env::INSIDE_BIG_DRIPLEAF_NONE != 0 && self.on_ground {
                         dripleaf_tilts.push((x, y, z));
                     }
+                    if flags & env::INSIDE_HONEY != 0
+                        && !honey_slide
+                        && env::honey_slide_is_sliding_down(
+                            (x, y, z),
+                            [self.position.x, self.position.y, self.position.z],
+                            self.velocity.y,
+                            self.on_ground,
+                            self.width(),
+                        )
+                    {
+                        honey_slide = true;
+                    }
                     if ravager_trampling
                         && crate::world::block::crops::ravager_tramples(
                             crate::world::block::block_of_state(state),
@@ -35996,6 +36009,16 @@ impl Mob {
         }
         if bubble_reset_fall {
             self.fall_distance = 0.0;
+        }
+        // `HoneyBlock.entityInside` → `doSlideMovement` (vitesse verticale
+        // clampée à −0,05, horizontale réduite si `vy < −0,13`, chute remise
+        // à zéro). Les effets/son aléatoires de `maybeDoSlideEffects` restent
+        // hors de ce module (côté app).
+        if honey_slide {
+            crate::world::block::environment::honey_slide_movement(
+                &mut self.velocity,
+                &mut self.fall_distance,
+            );
         }
         self.stuck_speed_multiplier =
             stuck.unwrap_or_else(|| Vector3::new(0.0, 0.0, 0.0));

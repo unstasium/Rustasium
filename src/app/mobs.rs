@@ -9059,7 +9059,7 @@ impl App {
             // Même règle que les mobs : une entité d'un chunk déchargé n'est
             // pas tickée (Vanilla `EntityTickList`). Sinon le bateau/wagonnet
             // laissé derrière tombait à travers le vide.
-            let loaded = |p: cgmath::Vector3<f32>| {
+            let loaded = |world: &crate::world::world::World, p: cgmath::Vector3<f32>| {
                 let cx = (p.x.floor() as i32)
                     .div_euclid(crate::world::chunk::CHUNK_SIZE_X as i32);
                 let cz = (p.z.floor() as i32)
@@ -9067,10 +9067,45 @@ impl App {
                 world.get_chunk(cx, cz).is_some()
             };
             for boat in &mut self.worlds.boats {
-                if !loaded(boat.position) {
+                if !loaded(&world, boat.position) {
                     continue;
                 }
                 events.extend(boat.tick(&world));
+                // `WaterlilyBlock.entityInside` : un bateau dont l'AABB
+                // recoupe un `lily_pad` le détruit (`destroyBlock(pos, true,
+                // boat)`) — butin de bloc et son de casse différés vers les
+                // files du monde (mêmes drains que les autres blocs cassés).
+                let aabb = boat.aabb();
+                let x0 = (aabb[0] as f64 + 1.0e-7).floor() as i32;
+                let y0 = (aabb[1] as f64 + 1.0e-7).floor() as i32;
+                let z0 = (aabb[2] as f64 + 1.0e-7).floor() as i32;
+                let x1 = (aabb[3] as f64 - 1.0e-7).floor() as i32;
+                let y1 = (aabb[4] as f64 - 1.0e-7).floor() as i32;
+                let z1 = (aabb[5] as f64 - 1.0e-7).floor() as i32;
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        for z in z0..=z1 {
+                            let state = world.get_state_world(x, y, z);
+                            let block = crate::world::block::block_of_state(state);
+                            if crate::minecraft_data::block_name(block) != "lily_pad" {
+                                continue;
+                            }
+                            world.set_block_world(
+                                x,
+                                y,
+                                z,
+                                crate::world::chunk::BLOCK_AIR,
+                            );
+                            world.pending_piston_drops.push(((x, y, z), state));
+                            world.pending_block_sounds.push((
+                                (x, y, z),
+                                "block.big_dripleaf.break",
+                                1.0,
+                                1.0,
+                            ));
+                        }
+                    }
+                }
             }
             // Rails détecteurs/activateurs traversés ce tick
             // (`onMinecartPass`) : appliqués après le tick des wagonnets.
@@ -9079,7 +9114,7 @@ impl App {
             let game_time = world.ticks.now() as i64;
             for cart_index in 0..self.worlds.minecarts.len() {
                 let minecart = &mut self.worlds.minecarts[cart_index];
-                if !loaded(minecart.position) {
+                if !loaded(&world, minecart.position) {
                     continue;
                 }
                 events.extend(minecart.tick(&world));
@@ -16726,6 +16761,57 @@ mod tests {
         assert_eq!(
             app.player.as_ref().unwrap().riding,
             Some(VehicleRef::Minecart(0))
+        );
+    }
+
+    /// `WaterlilyBlock.entityInside` : un bateau qui recoupe un nénuphar le
+    /// détruit (bloc → air, butin en file, son `block.big_dripleaf.break`) ;
+    /// un nénuphar hors de l'AABB du bateau reste intact.
+    #[test]
+    fn bateau_detruit_les_nenuphars_du_waterlily_entity_inside() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = flat_app();
+        app.mob_spawn_cooldown = i32::MAX;
+        let h = app.player.as_ref().unwrap().position.y.floor() as i32;
+        let lily = crate::minecraft_data::id_by_name("lily_pad").expect("lily_pad");
+        let lily_state = crate::world::block::default_state(lily);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_state_world(10, h, 10, lily_state);
+            w.set_state_world(14, h, 14, lily_state);
+        }
+        app.worlds.boats.push(Boat::new(
+            BoatKind::Oak,
+            Vector3::new(10.5, h as f32, 10.5),
+        ));
+        app.tick_vehicles();
+        let w = app.world.lock().unwrap();
+        assert_eq!(
+            crate::minecraft_data::block_name(w.get_block_world(10, h, 10)),
+            "air",
+            "nénuphar sous le bateau détruit"
+        );
+        assert_eq!(
+            crate::minecraft_data::block_name(w.get_block_world(14, h, 14)),
+            "lily_pad",
+            "nénuphar hors AABB intact"
+        );
+        assert!(
+            w.pending_piston_drops
+                .iter()
+                .any(|(p, st)| *p == (10, h, 10) && *st == lily_state),
+            "butin du nénuphar en file : {:?}",
+            w.pending_piston_drops
+        );
+        assert!(
+            w.pending_block_sounds
+                .iter()
+                .any(|(p, n, v, pi)| *p == (10, h, 10)
+                    && *n == "block.big_dripleaf.break"
+                    && (*v - 1.0).abs() < 1e-6
+                    && (*pi - 1.0).abs() < 1e-6),
+            "son de casse du nénuphar : {:?}",
+            w.pending_block_sounds
         );
     }
 
