@@ -1,4 +1,25 @@
 ## [Unreleased]
+
+### Moteur/pathfinding : tampons de recherche réutilisés et `NodeMap` générationnel (×1,7–×1,95)
+- **`entity/pathfinding.rs`** : les sondages budgétés `find_path_budget` /
+  `find_swim_path_budget` (boucle de `pick_random_target` pour chaque candidat
+  d'errance/fuite) ainsi que les recherches volantes et aquatiques réutilisent
+  désormais les tampons thread-local `SearchScratch` (tables `NodeMap`, tas
+  ouvert `BinaryHeap` compris) au lieu d'allouer et vider leurs tables à
+  chaque appel.
+- **`entity/pathfinding.rs`** : `NodeMap` porte une **génération** (`u32`
+  atomique par table) ; `from_scratch` réutilise le tampon sans remplissage
+  O(capacité) et les entrées d'une génération antérieure sont vues comme
+  vides (croissance recopie uniquement la génération courante). Résultat strict
+  identique (les 28 tests `pathfinding` passent).
+- **Mesure reproductible** (`budget_pathfinding_bench`, `#[ignore]`, 1200
+  sondes terrestres dont 600 échecs budgétés) : **0,089 ms → 0,0458 ms/sonde
+  (×1,95)** ; `pathfinding_bench` (A* complet) : **0,109 ms → 0,064 ms/recherche
+  (×1,70)** ; `fly_pathfinding_bench` : **0,686 ms → 0,640 ms (×1,07)** ;
+  `swim_pathfinding_bench` : **0,567 ms → 0,488 ms (×1,16)** ; sondes
+  aquatiques budgétées : 0,024 ms → 0,0235 ms (≈ inchangé). Commande :
+  `cargo test --bin minecraft_rs --profile test pathfinding_bench -- --ignored
+  --nocapture --test-threads=1`.
 ### Gameplay/blocs : glissement sur bloc de miel et nénuphars détruits par les bateaux
 - **`world/block/environment.rs`** : `honey_slide_is_sliding_down` et
   `honey_slide_movement` (port de `HoneyBlock.isSlidingDown` /

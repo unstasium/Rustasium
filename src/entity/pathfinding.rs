@@ -32,10 +32,15 @@
 //     précompensés (`PATH_STATE_TABLE`, `FlyAccess::malus_table`) ; les deux essais de
 //     `find_path` partagent ces caches (`World` immuable pendant la
 //     recherche). Tampons réutilisés par thread (`SearchScratch` : tables
-//     `NodeMap`, tas ouvert, tampon de lissage) ; les requêtes ponctuelles
-//     (`aabb_collides`, `standable_mode`, `floor_node_mode`…) utilisent
-//     `PathAccess::uncached` (aucune allocation). Mesure reproductible :
-//     `pathfinding_bench` ;
+//     `NodeMap`, tas ouvert, tampon de lissage) y compris pour les sondages
+//     budgétés (`find_path_budget`/`find_swim_path_budget`) et les recherches
+//     volantes/aquatiques ; chaque `NodeMap` porte une génération (réutilisation
+//     sans remplissage O(capacité), entrées d'une génération antérieure vues
+//     comme vides). Les requêtes ponctuelles (`aabb_collides`,
+//     `standable_mode`, `floor_node_mode`…) utilisent `PathAccess::uncached`
+//     (aucune allocation). Mesures reproductibles : `pathfinding_bench`,
+//     `fly_pathfinding_bench`, `swim_pathfinding_bench`,
+//     `budget_pathfinding_bench` ;
 //   - **budget borné** : `MAX_EXPLORED_NODES` (200, consigne P5b) nœuds
 //     développés par recherche ; si le premier essai échoue (budget épuisé),
 //     un **second essai élargi** (`MAX_EXPLORED_NODES_RETRY` = 512) couvre les
@@ -1193,6 +1198,7 @@ pub fn find_fly_path_with(
             let mut a = Vec::new();
             let mut b = Vec::new();
             let mut n = Vec::new();
+            let mut o = Vec::new();
             return fly_search(
                 &mut access,
                 start,
@@ -1203,6 +1209,7 @@ pub fn find_fly_path_with(
                 &mut a,
                 &mut b,
                 &mut n,
+                &mut o,
             )
             .or_else(|| {
                 fly_search(
@@ -1215,12 +1222,14 @@ pub fn find_fly_path_with(
                     &mut a,
                     &mut b,
                     &mut n,
+                    &mut o,
                 )
             });
         };
         let mut fly_infos = std::mem::take(&mut scratch.fly_infos);
         let mut fly_closed = std::mem::take(&mut scratch.fly_closed);
         let mut fly_neighbors = std::mem::take(&mut scratch.fly_neighbors);
+        let mut fly_open = std::mem::take(&mut scratch.fly_open);
         let mut result = fly_search(
             &mut access,
             start,
@@ -1231,6 +1240,7 @@ pub fn find_fly_path_with(
             &mut fly_infos,
             &mut fly_closed,
             &mut fly_neighbors,
+            &mut fly_open,
         );
         if result.is_none() {
             result = fly_search(
@@ -1243,11 +1253,13 @@ pub fn find_fly_path_with(
                 &mut fly_infos,
                 &mut fly_closed,
                 &mut fly_neighbors,
+                &mut fly_open,
             );
         }
         scratch.fly_infos = fly_infos;
         scratch.fly_closed = fly_closed;
         scratch.fly_neighbors = fly_neighbors;
+        scratch.fly_open = fly_open;
         result
     });
     res
@@ -1260,9 +1272,10 @@ fn fly_search(
     reach_range: i32,
     max_distance: f32,
     budget: usize,
-    infos_scratch: &mut Vec<Option<(Node, FlyNodeInfo)>>,
-    closed_scratch: &mut Vec<Option<(Node, bool)>>,
+    infos_scratch: &mut Vec<Option<(Node, FlyNodeInfo, u32)>>,
+    closed_scratch: &mut Vec<Option<(Node, bool, u32)>>,
     neighbors_scratch: &mut Vec<(Node, f32)>,
+    open_scratch: &mut Vec<OpenEntry>,
 ) -> Option<Path> {
     let mut infos: NodeMap<FlyNodeInfo> =
         NodeMap::from_scratch(std::mem::take(infos_scratch), 128);
@@ -1275,7 +1288,9 @@ fn fly_search(
             parent: None,
         },
     );
-    let mut open: BinaryHeap<OpenEntry> = BinaryHeap::new();
+    let mut open_vec = std::mem::take(open_scratch);
+    open_vec.clear();
+    let mut open: BinaryHeap<OpenEntry> = BinaryHeap::from(open_vec);
     open.push(OpenEntry {
         f: euclid(start, goal),
         node: start,
@@ -1345,6 +1360,7 @@ fn fly_search(
     };
     *infos_scratch = infos.into_scratch();
     *closed_scratch = closed.into_scratch();
+    *open_scratch = open.into_vec();
     result
 }
 
@@ -1383,8 +1399,8 @@ impl<'a> SwimAccess<'a> {
         width: f32,
         height: f32,
         allow_breaching: bool,
-        states: Vec<Option<(Node, u16)>>,
-        types: Vec<Option<(Node, BlockPathType)>>,
+        states: Vec<Option<(Node, u16, u32)>>,
+        types: Vec<Option<(Node, BlockPathType, u32)>>,
     ) -> Self {
         Self {
             world,
@@ -1400,8 +1416,8 @@ impl<'a> SwimAccess<'a> {
     fn into_scratch(
         self,
     ) -> (
-        Vec<Option<(Node, u16)>>,
-        Vec<Option<(Node, BlockPathType)>>,
+        Vec<Option<(Node, u16, u32)>>,
+        Vec<Option<(Node, BlockPathType, u32)>>,
     ) {
         (self.states.into_scratch(), self.types.into_scratch())
     }
@@ -1593,6 +1609,7 @@ pub fn find_swim_path_with(
             let mut a = Vec::new();
             let mut b = Vec::new();
             let mut n = Vec::new();
+            let mut o = Vec::new();
             return swim_search(
                 &mut access,
                 start,
@@ -1603,6 +1620,7 @@ pub fn find_swim_path_with(
                 &mut a,
                 &mut b,
                 &mut n,
+                &mut o,
             )
             .or_else(|| {
                 swim_search(
@@ -1615,12 +1633,14 @@ pub fn find_swim_path_with(
                     &mut a,
                     &mut b,
                     &mut n,
+                    &mut o,
                 )
             });
         };
         let mut swim_infos = std::mem::take(&mut scratch.swim_infos);
         let mut swim_closed = std::mem::take(&mut scratch.swim_closed);
         let mut swim_neighbors = std::mem::take(&mut scratch.swim_neighbors);
+        let mut swim_open = std::mem::take(&mut scratch.swim_open);
         let mut result = swim_search(
             &mut access,
             start,
@@ -1631,6 +1651,7 @@ pub fn find_swim_path_with(
             &mut swim_infos,
             &mut swim_closed,
             &mut swim_neighbors,
+            &mut swim_open,
         );
         if result.is_none() {
             result = swim_search(
@@ -1643,11 +1664,13 @@ pub fn find_swim_path_with(
                 &mut swim_infos,
                 &mut swim_closed,
                 &mut swim_neighbors,
+                &mut swim_open,
             );
         }
         scratch.swim_infos = swim_infos;
         scratch.swim_closed = swim_closed;
         scratch.swim_neighbors = swim_neighbors;
+        scratch.swim_open = swim_open;
         result
     });
     res
@@ -1679,20 +1702,47 @@ fn find_swim_path_budget_with(
     if access.accepted(start.x, start.y, start.z).is_none() {
         return None;
     }
-    let mut infos = Vec::new();
-    let mut closed = Vec::new();
-    let mut neighbors = Vec::new();
-    swim_search(
-        &mut access,
-        start,
-        goal,
-        SWIM_REACH_RANGE,
-        SWIM_MAX_PATH_DISTANCE,
-        budget,
-        &mut infos,
-        &mut closed,
-        &mut neighbors,
-    )
+    SEARCH_SCRATCH.with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            let mut infos = Vec::new();
+            let mut closed = Vec::new();
+            let mut neighbors = Vec::new();
+            let mut open = Vec::new();
+            return swim_search(
+                &mut access,
+                start,
+                goal,
+                SWIM_REACH_RANGE,
+                SWIM_MAX_PATH_DISTANCE,
+                budget,
+                &mut infos,
+                &mut closed,
+                &mut neighbors,
+                &mut open,
+            );
+        };
+        let mut infos = std::mem::take(&mut scratch.swim_infos);
+        let mut closed = std::mem::take(&mut scratch.swim_closed);
+        let mut neighbors = std::mem::take(&mut scratch.swim_neighbors);
+        let mut open = std::mem::take(&mut scratch.swim_open);
+        let result = swim_search(
+            &mut access,
+            start,
+            goal,
+            SWIM_REACH_RANGE,
+            SWIM_MAX_PATH_DISTANCE,
+            budget,
+            &mut infos,
+            &mut closed,
+            &mut neighbors,
+            &mut open,
+        );
+        scratch.swim_infos = infos;
+        scratch.swim_closed = closed;
+        scratch.swim_neighbors = neighbors;
+        scratch.swim_open = open;
+        result
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1703,9 +1753,10 @@ fn swim_search(
     reach_range: i32,
     max_distance: f32,
     budget: usize,
-    infos_scratch: &mut Vec<Option<(Node, FlyNodeInfo)>>,
-    closed_scratch: &mut Vec<Option<(Node, bool)>>,
+    infos_scratch: &mut Vec<Option<(Node, FlyNodeInfo, u32)>>,
+    closed_scratch: &mut Vec<Option<(Node, bool, u32)>>,
     neighbors_scratch: &mut Vec<(Node, f32)>,
+    open_scratch: &mut Vec<OpenEntry>,
 ) -> Option<Path> {
     let mut infos: NodeMap<FlyNodeInfo> =
         NodeMap::from_scratch(std::mem::take(infos_scratch), 128);
@@ -1718,7 +1769,9 @@ fn swim_search(
             parent: None,
         },
     );
-    let mut open: BinaryHeap<OpenEntry> = BinaryHeap::new();
+    let mut open_vec = std::mem::take(open_scratch);
+    open_vec.clear();
+    let mut open: BinaryHeap<OpenEntry> = BinaryHeap::from(open_vec);
     open.push(OpenEntry {
         f: euclid(start, goal),
         node: start,
@@ -1954,16 +2007,31 @@ impl FlyingPathNavigation {
 /// Table plate bornée `Node -> V` (adressage ouvert, linéaire) utilisée par
 /// A* et ses caches de lecture : évite le coût de `std::collections::HashMap`
 /// (SipHash) sur les quelques centaines de nœuds d'une recherche.
+///
+/// Chaque table porte une **génération** (`u32`) : `from_scratch` réutilise
+/// le tampon sans le vider (les entrées d'une génération antérieure sont
+/// traitées comme vides), ce qui supprime le remplissage O(capacité) à chaque
+/// sondage budgété de `pick_random_target`.
 struct NodeMap<V: Copy> {
-    slots: Vec<Option<(Node, V)>>,
+    slots: Vec<Option<(Node, V, u32)>>,
+    generation: u32,
     len: usize,
+}
+
+fn next_node_map_generation() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    // 0 est réservé à « pas de génération » (`NodeMap::empty`).
+    NEXT.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
 }
 
 impl<V: Copy> NodeMap<V> {
     fn with_capacity(hint: usize) -> Self {
         let cap = (hint.saturating_mul(2)).next_power_of_two().max(16);
+        let generation = next_node_map_generation();
         Self {
             slots: vec![None; cap],
+            generation: if generation == 0 { 1 } else { generation },
             len: 0,
         }
     }
@@ -1975,21 +2043,35 @@ impl<V: Copy> NodeMap<V> {
     fn empty() -> Self {
         Self {
             slots: Vec::new(),
+            generation: 0,
             len: 0,
         }
     }
 
-    /// Récupère un tampon réutilisable (capacité conservée) et le vide.
-    fn from_scratch(slots: Vec<Option<(Node, V)>>, hint: usize) -> Self {
+    /// Récupère un tampon réutilisable (capacité conservée) et repart d'une
+    /// génération neuve sans effacer les cases.
+    fn from_scratch(slots: Vec<Option<(Node, V, u32)>>, hint: usize) -> Self {
         let cap = (hint.saturating_mul(2)).next_power_of_two().max(16);
         let mut slots = slots;
-        slots.clear();
-        slots.resize(cap, None);
-        Self { slots, len: 0 }
+        if slots.len() < cap {
+            slots.resize(cap, None);
+        }
+        let mut generation = next_node_map_generation();
+        if generation == 0 {
+            // Débordement du compteur (4 milliards de tables) : on repart
+            // d'un tampon vide pour ne jamais ressusciter une vieille entrée.
+            slots.fill(None);
+            generation = next_node_map_generation().max(1);
+        }
+        Self {
+            slots,
+            generation,
+            len: 0,
+        }
     }
 
     /// Rend le tampon au scratch (conservé pour la prochaine recherche).
-    fn into_scratch(self) -> Vec<Option<(Node, V)>> {
+    fn into_scratch(self) -> Vec<Option<(Node, V, u32)>> {
         self.slots
     }
 
@@ -2011,9 +2093,15 @@ impl<V: Copy> NodeMap<V> {
         let mut i = Self::hash(key) & mask;
         loop {
             match self.slots[i] {
-                Some((k, v)) if k == key => return Some(v),
-                None => return None,
-                _ => i = (i + 1) & mask,
+                Some((k, v, generation)) if generation == self.generation => {
+                    if k == key {
+                        return Some(v);
+                    }
+                    i = (i + 1) & mask;
+                }
+                // Case vide ou datée d'une génération précédente : la sonde
+                // s'arrête, comme sur une case `None` classique.
+                _ => return None,
             }
         }
     }
@@ -2026,13 +2114,17 @@ impl<V: Copy> NodeMap<V> {
         let mut i = Self::hash(key) & mask;
         loop {
             match self.slots[i] {
-                Some((k, _)) if k == key => {
-                    self.slots[i] = Some((key, value));
+                Some((k, _, generation))
+                    if generation == self.generation && k == key =>
+                {
+                    self.slots[i] = Some((key, value, self.generation));
                     return;
                 }
-                Some(_) => i = (i + 1) & mask,
-                None => {
-                    self.slots[i] = Some((key, value));
+                Some((_, _, generation)) if generation == self.generation => {
+                    i = (i + 1) & mask;
+                }
+                _ => {
+                    self.slots[i] = Some((key, value, self.generation));
                     self.len += 1;
                     return;
                 }
@@ -2044,8 +2136,10 @@ impl<V: Copy> NodeMap<V> {
         let new_cap = (self.slots.len() * 2).max(16);
         let old = std::mem::replace(&mut self.slots, vec![None; new_cap]);
         self.len = 0;
-        for (k, v) in old.into_iter().flatten() {
-            self.insert_raw(k, v);
+        for (k, v, generation) in old.into_iter().flatten() {
+            if generation == self.generation {
+                self.insert_raw(k, v);
+            }
         }
     }
 
@@ -2104,8 +2198,8 @@ impl<'a> PathAccess<'a> {
         width: f32,
         height: f32,
         lava_ok: bool,
-        states: Vec<Option<(Node, u16)>>,
-        floors: Vec<Option<(Node, Option<Node>)>>,
+        states: Vec<Option<(Node, u16, u32)>>,
+        floors: Vec<Option<(Node, Option<Node>, u32)>>,
     ) -> Self {
         Self {
             world,
@@ -2120,8 +2214,8 @@ impl<'a> PathAccess<'a> {
     fn into_scratch(
         self,
     ) -> (
-        Vec<Option<(Node, u16)>>,
-        Vec<Option<(Node, Option<Node>)>>,
+        Vec<Option<(Node, u16, u32)>>,
+        Vec<Option<(Node, Option<Node>, u32)>>,
     ) {
         (self.states.into_scratch(), self.floors.into_scratch())
     }
@@ -2416,17 +2510,19 @@ pub fn find_path(world: &World, width: f32, height: f32, start: Node, goal: Node
 /// allocations par recherche des mobs (mesure `pathfinding_bench`).
 #[derive(Default)]
 struct SearchScratch {
-    states: Vec<Option<(Node, u16)>>,
-    floors: Vec<Option<(Node, Option<Node>)>>,
-    infos: Vec<Option<(Node, NodeInfo)>>,
+    states: Vec<Option<(Node, u16, u32)>>,
+    floors: Vec<Option<(Node, Option<Node>, u32)>>,
+    infos: Vec<Option<(Node, NodeInfo, u32)>>,
     open: Vec<OpenEntry>,
     smooth: Vec<Node>,
-    fly_infos: Vec<Option<(Node, FlyNodeInfo)>>,
-    fly_closed: Vec<Option<(Node, bool)>>,
+    fly_infos: Vec<Option<(Node, FlyNodeInfo, u32)>>,
+    fly_closed: Vec<Option<(Node, bool, u32)>>,
     fly_neighbors: Vec<(Node, f32)>,
-    swim_infos: Vec<Option<(Node, FlyNodeInfo)>>,
-    swim_closed: Vec<Option<(Node, bool)>>,
+    fly_open: Vec<OpenEntry>,
+    swim_infos: Vec<Option<(Node, FlyNodeInfo, u32)>>,
+    swim_closed: Vec<Option<(Node, bool, u32)>>,
     swim_neighbors: Vec<(Node, f32)>,
+    swim_open: Vec<OpenEntry>,
 }
 
 thread_local! {
@@ -2505,8 +2601,23 @@ fn find_path_budget_for(
     budget: usize,
     lava_ok: bool,
 ) -> Option<Path> {
-    let mut access = PathAccess::new(world, width, height, lava_ok);
-    find_path_with_access(&mut access, start, goal, budget)
+    SEARCH_SCRATCH.with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            let mut access = PathAccess::new(world, width, height, lava_ok);
+            let mut local = SearchScratch::default();
+            return find_path_with_access_scratch(&mut access, start, goal, budget, &mut local);
+        };
+        let states = std::mem::take(&mut scratch.states);
+        let floors = std::mem::take(&mut scratch.floors);
+        let mut access =
+            PathAccess::from_scratch(world, width, height, lava_ok, states, floors);
+        let result =
+            find_path_with_access_scratch(&mut access, start, goal, budget, &mut scratch);
+        let (states, floors) = access.into_scratch();
+        scratch.states = states;
+        scratch.floors = floors;
+        result
+    })
 }
 
 /// Coût enregistré pour un nœud de la frontière (`g` + parent).
@@ -3533,6 +3644,87 @@ mod tests {
         );
     }
 
+
+    /// Mesure reproductible des vérifications d'accessibilité budgétées
+    /// (`find_path_budget` / `find_swim_path_budget`, utilisées en boucle par
+    /// `pick_random_target` pour chaque candidat d'errance/fuite).
+    /// `cargo test --bin minecraft_rs --profile test budget_pathfinding_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn budget_pathfinding_bench() {
+        use std::time::Instant;
+        let mut world = flat_world();
+        for y in 300..=302 {
+            for z in 0..=19 {
+                world.set_block_world(10, y, z, BLOCK_STONE);
+            }
+        }
+        for &(px, pz) in &[(20, 6), (20, 14), (24, 10), (26, 20), (14, 24)] {
+            for y in 300..=302 {
+                world.set_block_world(px, y, pz, BLOCK_STONE);
+            }
+        }
+        let queries = [
+            (Node::new(5, 300, 4), Node::new(15, 300, 4)),
+            (Node::new(2, 300, 2), Node::new(29, 300, 29)),
+            (Node::new(18, 300, 2), Node::new(18, 300, 26)),
+            (Node::new(5, 300, 18), Node::new(29, 300, 8)),
+            (Node::new(3, 300, 28), Node::new(30, 300, 3)),
+            // Cible enfermée : explore tout le budget (cas d'échec fréquent
+            // des candidats hors d'atteinte).
+            (Node::new(5, 300, 9), Node::new(10, 300, 9)),
+        ];
+        for &(a, b) in &queries {
+            let _ = find_path_budget(&world, W, H, a, b, MAX_EXPLORED_NODES);
+        }
+        let rounds = 200usize;
+        let start = Instant::now();
+        let mut ok = 0usize;
+        for _ in 0..rounds {
+            for &(a, b) in &queries {
+                if find_path_budget(&world, W, H, a, b, MAX_EXPLORED_NODES).is_some() {
+                    ok += 1;
+                }
+            }
+        }
+        let elapsed = start.elapsed();
+        let total = rounds * queries.len();
+        println!(
+            "[budget_pathfinding_bench] {total} sondes terrestres : {:.4} ms/sonde ({:.2} ms total), {ok} réussies",
+            elapsed.as_secs_f64() * 1000.0 / total as f64,
+            elapsed.as_secs_f64() * 1000.0,
+        );
+
+        let world = swim_world();
+        let swim_queries = [
+            (Node::new(4, 300, 4), Node::new(8, 300, 8)),
+            (Node::new(5, 300, 5), Node::new(9, 300, 9)),
+            (Node::new(4, 303, 4), Node::new(8, 301, 8)),
+            (Node::new(15, 300, 15), Node::new(11, 300, 11)),
+        ];
+        for &(a, b) in &swim_queries {
+            let _ = find_swim_path_budget(&world, SWIM_W, SWIM_H, a, b, MAX_EXPLORED_NODES);
+        }
+        let rounds = 200usize;
+        let start = Instant::now();
+        let mut ok = 0usize;
+        for _ in 0..rounds {
+            for &(a, b) in &swim_queries {
+                if find_swim_path_budget(&world, SWIM_W, SWIM_H, a, b, MAX_EXPLORED_NODES)
+                    .is_some()
+                {
+                    ok += 1;
+                }
+            }
+        }
+        let elapsed = start.elapsed();
+        let total = rounds * swim_queries.len();
+        println!(
+            "[budget_pathfinding_bench] {total} sondes aquatiques : {:.4} ms/sonde ({:.2} ms total), {ok} réussies",
+            elapsed.as_secs_f64() * 1000.0 / total as f64,
+            elapsed.as_secs_f64() * 1000.0,
+        );
+    }
 
     /// Dimensions d'un petit nageur (largeur/hauteur < 1 bloc : une seule
     /// cellule verticale dans la boîte d'entité `floor(bb+1)`).
