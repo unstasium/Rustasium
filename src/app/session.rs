@@ -1999,11 +1999,12 @@ fn mesh_chunk_keys(world: &mut World, keys: Vec<(i32, i32)>) {
             continue;
         };
         let nb = world.neighbor_borders_raw(key);
-        work.push((key, arc, nb));
+        let java_nb = world.java_biome_neighborhood(key);
+        work.push((key, arc, nb, java_nb));
     }
     let sections: Vec<(SectionKey, Option<GreedyMesh>)> = work
         .into_par_iter()
-        .flat_map_iter(|(key, arc, nb)| {
+        .flat_map_iter(|(key, arc, nb, java_nb)| {
             crate::world::mesher::set_world_seed(seed);
             let Ok(mut chunk) = arc.lock() else {
                 return Vec::new().into_iter();
@@ -2012,7 +2013,7 @@ fn mesh_chunk_keys(world: &mut World, keys: Vec<(i32, i32)>) {
                 return Vec::new().into_iter();
             }
             let out: Vec<(SectionKey, Option<GreedyMesh>)> =
-                GreedyMesher::mesh_column_sections(&chunk, &nb)
+                GreedyMesher::mesh_column_sections_with_java(&chunk, &nb, java_nb)
                     .into_iter()
                     .map(|(sy, mesh)| (SectionKey::at(key.0, key.1, sy as usize), mesh))
                     .collect();

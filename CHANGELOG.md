@@ -1,4 +1,23 @@
 ## [Unreleased]
+### Moteur/mesher : mélange des biomes entre chunks Java importés
+- **`world/chunk.rs`** : sections de biomes Anvil décodées une seule fois à
+  l'import (`Chunk::set_java_data` → `java_biomes::parse_biomes`) et
+  partagées par `Arc` via `Chunk::java_biome_sections` (aucune recopie ni
+  redécodage par le mesher).
+- **`world/mesher/biome_color.rs`** : `JavaBiomeNeighborhood` (couronne 3×3)
+  et `ChunkBiomeTints::with_java_neighborhood` ; `biomeBlendRadius` (0..7,
+  défaut 2) s'applique désormais aussi aux chunks importés de Java en lisant
+  les palettes des chunks voisins (comme `BiomeManager` côté Vanilla) au lieu
+  de désactiver le mélange. Les surcharges `/fillbiome` restent prioritaires,
+  et un voisin non chargé retombe sur le biome de la colonne source.
+- **`world/world.rs`**, **`world/mesher/mod.rs`**, **`app/session.rs`** :
+  `World::java_biome_neighborhood`, `GreedyMesher::mesh_column_sections_with_java`
+  et capture du voisinage dans les jobs de l'`AsyncMesher` (verrous de chunk
+  toujours pris un à la fois).
+- **Tests** : `melange_biomes_java_entre_chunks_voisins` (plains ↔ desert,
+  moyenne 5×5 exacte à la frontière) et
+  `teintes_biome_java_overworld_utilisent_la_palette` adapté au mélange ;
+  suite `biome_color` (14) verte.
 ### Gameplay/entités : identifiants runtime `Entity.getId()` globaux (mobs et wagonnets)
 - **`entity/mod.rs`** : compteur global `Entity.ENTITY_COUNTER` (atomique,
   strictement positif, `next_entity_id`/`reserve_entity_id`, non persisté

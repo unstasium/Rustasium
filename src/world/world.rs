@@ -3552,6 +3552,29 @@ impl World {
         }
     }
 
+    /// Sections de biomes Anvil des 3×3 chunks autour de `key` (partagées par
+    /// `Arc` avec chaque chunk). Sert au mélange `biomeBlendRadius` du mesher
+    /// sur les chunks importés de Java : un seul verrou de chunk à la fois,
+    /// `None` pour un chunk natif ou non chargé.
+    pub fn java_biome_neighborhood(
+        &self,
+        key: ChunkKey,
+    ) -> crate::world::mesher::JavaBiomeNeighborhood {
+        let mut slots: [Option<
+            Arc<Vec<crate::world::java_biomes::JavaBiomeSection>>,
+        >; 9] = std::array::from_fn(|_| None);
+        for dz in -1..=1i32 {
+            for dx in -1..=1i32 {
+                let Some(arc) = self.chunks.get(&(key.0 + dx, key.1 + dz)) else {
+                    continue;
+                };
+                let Ok(chunk) = arc.lock() else { continue };
+                slots[((dz + 1) * 3 + (dx + 1)) as usize] = chunk.java_biome_sections();
+            }
+        }
+        crate::world::mesher::JavaBiomeNeighborhood::new(key.0, key.1, slots)
+    }
+
     /// Copie des bordures **sans** passage du moteur de lumière (le moteur
     /// lui-même l'utilise : un `flush_light` récursif serait infini).
     pub(crate) fn neighbor_borders_raw(&self, key: ChunkKey) -> NeighborBorders {
@@ -5050,6 +5073,7 @@ impl AsyncMesher {
                     Arc<Mutex<Chunk>>,
                     NeighborBorders,
                     Vec<SectionKey>,
+                    crate::world::mesher::JavaBiomeNeighborhood,
                 )> = Vec::new();
                 {
                     let mut world_lock = match world.lock() {
@@ -5084,7 +5108,8 @@ impl AsyncMesher {
                         world_lock.neighbor_borders_window_into(
                             chunk_key, y0, y1, &mut nb,
                         );
-                        jobs.push((chunk_key, arc, nb, keys));
+                        let java_nb = world_lock.java_biome_neighborhood(chunk_key);
+                        jobs.push((chunk_key, arc, nb, keys, java_nb));
                     }
                 }
                 // Le lot effectif peut différer du lot demandé : chunks déchargés
@@ -5098,7 +5123,7 @@ impl AsyncMesher {
                 // Maillage parallèle HORS verrou du World. Les bordures de chaque
                 // colonne ont été copiées AVANT de verrouiller le chunk principal
                 // (jamais deux verrous de chunk tenus à la fois).
-                let recycled: Vec<NeighborBorders> = jobs.into_par_iter().map(|(_, chunk_arc, nb, keys)| {
+                let recycled: Vec<NeighborBorders> = jobs.into_par_iter().map(|(_, chunk_arc, nb, keys, java_nb)| {
                     // Pas d'invalidation globale sur `edit_revision` : une
                     // édition salit déjà précisément les sections concernées
                     // (chunk édité + voisins de bord, fenêtre de run comprise)
@@ -5121,9 +5146,10 @@ impl AsyncMesher {
                         // Une seule instance de teintes de biome par colonne,
                         // partagée entre toutes ses fenêtres de runs (et les
                         // sections isolées d'une même édition groupée).
-                        let tints = crate::world::mesher::ChunkBiomeTints::new(
+                        let tints = crate::world::mesher::ChunkBiomeTints::with_java_neighborhood(
                             &chunk,
                             crate::world::mesher::world_seed().map(|s| s as i64),
+                            java_nb,
                         );
                         for (first, indices) in windows {
                             if indices.len() == 1 {

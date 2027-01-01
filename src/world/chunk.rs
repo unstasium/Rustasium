@@ -25,6 +25,7 @@ use crate::world::gen::biome::BiomeId;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 // Moteur de lumière (`world/light.rs`) : déclaré depuis `chunk.rs` (son
 // stockage) avec `#[path]`, pour ne pas toucher `world/mod.rs` (hors
 // périmètre) — chemin public : `crate::world::chunk::light`.
@@ -403,6 +404,12 @@ pub struct Chunk {
     /// entities, ticks, heightmaps, biomes…). `None` pour un chunk natif.
     pub java: Option<Box<crate::world::java_chunk::JavaChunkData>>,
 
+    /// Sections de biomes Anvil décodées une seule fois à l'import
+    /// (`java_biomes::parse_biomes`), partagées par `Arc` avec le mesher
+    /// (mélange `biomeBlendRadius` entre chunks Java voisins). `None` pour un
+    /// chunk natif ou sans biomes.
+    java_biomes: Option<Arc<Vec<crate::world::java_biomes::JavaBiomeSection>>>,
+
     /// Spawns d'entités de structures (sorcière/chat, illagers, shulkers,
     /// gardiens…) produits avec ce chunk, en coordonnées monde moteur (`y`
     /// local 0..384). Vidés par `World::collect_structure_spawns` à
@@ -482,6 +489,7 @@ impl Chunk {
             inhabited_time: 0,
             dirty: true,
             java: None,
+            java_biomes: None,
             cauldron_cache: None,
             portal_cache: None,
             structure_entity_spawns: Vec::new(),
@@ -639,6 +647,7 @@ impl Chunk {
                 inhabited_time: 0,
                 dirty: true,
                 java: None,
+                java_biomes: None,
                 cauldron_cache: None,
                 portal_cache: None,
                 structure_entity_spawns: Vec::new(),
@@ -875,7 +884,18 @@ impl Chunk {
     /// `InhabitedTime` comme `ChunkSerializer.read`).
     pub fn set_java_data(&mut self, data: crate::world::java_chunk::JavaChunkData) {
         self.inhabited_time = data.inhabited_time;
+        let sections = crate::world::java_biomes::parse_biomes(&data);
+        self.java_biomes = (!sections.is_empty()).then(|| Arc::new(sections));
         self.java = Some(Box::new(data));
+    }
+
+    /// Sections de biomes décodées du chunk Java (partagées, sans recopie) :
+    /// lues par [`crate::world::mesher::GreedyMesher`] pour teinter les blocs
+    /// et mélanger les biomes entre chunks importés voisins.
+    pub fn java_biome_sections(
+        &self,
+    ) -> Option<Arc<Vec<crate::world::java_biomes::JavaBiomeSection>>> {
+        self.java_biomes.clone()
     }
 
     /// `ChunkAccess.getInhabitedTime()` (ticks).

@@ -41,10 +41,16 @@
 // `App::apply_options`, avec remesh des sections comme
 // `levelRenderer.allChanged()`).
 //
+// Mélange des chunks importés de Java : les sections de biomes Anvil des 3×3
+// chunks voisins sont partagées par `Arc` (`JavaBiomeNeighborhood`, cf.
+// `Chunk::java_biome_sections` et `World::java_biome_neighborhood`) ; le
+// mesher fusionne donc les palettes Java voisines exactement comme le client
+// Vanilla (`BiomeManager` lit les chunks chargés autour de la colonne).
+//
 // Écarts documentés :
-//   - chunks importés de Java (palette Anvil) : les palettes des chunks
-//     voisins ne sont pas exposées au mesher, le mélange est donc désactivé
-//     pour ces chunks (colonne exacte de la palette locale) ;
+//   - lorsque le chunk voisin d'un échantillon n'est pas chargé (bord du rayon
+//     de rendu), le mélange d'un chunk Java réutilise le biome de la colonne
+//     source pour cet échantillon au lieu de lire un biome absent ;
 //   - si les PNG colormap sont absents, les biomes sans override ne peuvent
 //     pas être calculés : le mesher retombe sur les teintes du registre
 //     (`render::init::tint_for`) ;
@@ -157,6 +163,7 @@ use std::sync::OnceLock;
 use crate::world::chunk::{Chunk, Face, BLOCK_AIR, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
 use crate::world::gen::biome::{self, Biome};
 use crate::world::java_biomes::{self, JavaBiomeSection, MIN_BUILD_HEIGHT};
+use std::sync::Arc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constantes Vanilla (référence : BiomeSpecialEffects / FoliageColor)
@@ -454,11 +461,103 @@ pub fn pack_tint_rgb_u8(tint: [f32; 3]) -> [u8; 3] {
 /// du blending sont relus pour chaque colonne du chunk).
 type BiomeMemo = HashMap<(i32, i32, i32), Option<&'static Biome>, std::hash::BuildHasherDefault<crate::world::world::ChunkHasher>>;
 
+/// Sections de biomes Anvil des 3×3 chunks autour de la colonne maillée
+/// (index `(dz + 1) * 3 + (dx + 1)` avec `dx`/`dz` dans `-1..=1`).
+///
+/// Chaque `Arc` est partagé avec le `Chunk` source (`Chunk::java_biome_sections`)
+/// : capturer les voisins dans les jobs de l'`AsyncMesher` ne recopie ni ne
+/// redécode leurs palettes. Les chunks natifs ou absents ont un emplacement
+/// `None`.
+#[derive(Clone)]
+pub struct JavaBiomeNeighborhood {
+    center: (i32, i32),
+    slots: [Option<Arc<Vec<JavaBiomeSection>>>; 9],
+}
+
+impl JavaBiomeNeighborhood {
+    /// Voisinage réduit au chunk lui-même (repli sans accès au monde).
+    pub fn single(chunk: &Chunk) -> Self {
+        Self::with_center(chunk.chunk_x, chunk.chunk_z, chunk.java_biome_sections())
+    }
+
+    /// Voisinage dont seul le chunk central est connu.
+    pub fn with_center(
+        cx: i32,
+        cz: i32,
+        center: Option<Arc<Vec<JavaBiomeSection>>>,
+    ) -> Self {
+        let mut slots: [Option<Arc<Vec<JavaBiomeSection>>>; 9] = std::array::from_fn(|_| None);
+        slots[4] = center;
+        Self {
+            center: (cx, cz),
+            slots,
+        }
+    }
+
+    /// Voisinage complet depuis ses 9 emplacements (`(dz+1)*3 + (dx+1)`).
+    pub fn new(
+        cx: i32,
+        cz: i32,
+        slots: [Option<Arc<Vec<JavaBiomeSection>>>; 9],
+    ) -> Self {
+        Self {
+            center: (cx, cz),
+            slots,
+        }
+    }
+
+    fn slot(&self, cx: i32, cz: i32) -> Option<&Arc<Vec<JavaBiomeSection>>> {
+        let dx = cx - self.center.0;
+        let dz = cz - self.center.1;
+        if !(-1..=1).contains(&dx) || !(-1..=1).contains(&dz) {
+            return None;
+        }
+        self.slots[((dz + 1) * 3 + (dx + 1)) as usize].as_ref()
+    }
+
+    fn sections_for(&self, cx: i32, cz: i32) -> Option<&[JavaBiomeSection]> {
+        self.slot(cx, cz).map(|sections| sections.as_slice())
+    }
+
+    fn has_chunk(&self, cx: i32, cz: i32) -> bool {
+        self.slot(cx, cz).is_some()
+    }
+}
+
+/// Biome lu dans une section de biomes Anvil, à la section et au quart
+/// contenant `local_y`.
+///
+/// L'import Anvil du moteur normalise **toutes** les dimensions sur
+/// `y local = y Java + 64` (`world::java::import_chunk`), donc
+/// `y Java = local_y + MIN_BUILD_HEIGHT` même pour le Nether et l'End.
+/// L'index de palette suit l'ordre Vanilla `y`, `z`, `x` d'une section
+/// 4×4×4 : `(y * 16 + z * 4 + x)` avec `x`/`z` par quart.
+fn java_biome_from_sections(
+    sections: &[JavaBiomeSection],
+    x: usize,
+    z: usize,
+    local_y: usize,
+) -> Option<&'static Biome> {
+    let world_y = local_y as i32 + MIN_BUILD_HEIGHT;
+    let section_y = world_y.div_euclid(16);
+    let section = sections.iter().find(|s| s.section_y == section_y)?;
+    let y_in_section = (world_y.rem_euclid(16) / 4) as usize;
+    let index = y_in_section * 16 + (z / 4) * 4 + (x / 4);
+    let value = *section.values.get(index)?;
+    let key = section.palette.get(value as usize)?;
+    // Tolère les palettes sans préfixe (données anciennes).
+    let registry = biome::biome_registry().ok()?;
+    let id = registry
+        .id(key)
+        .or_else(|| registry.id(&format!("minecraft:{key}")))?;
+    registry.biome(id)
+}
+
 pub struct ChunkBiomeTints<'a> {
     chunk: &'a Chunk,
     seed: Option<i64>,
-    /// Sections de biomes Java décodées **une seule fois** par chunk.
-    java_sections: OnceCell<Vec<JavaBiomeSection>>,
+    /// Sections de biomes Java des chunks voisins (centre inclus).
+    java_neighborhood: JavaBiomeNeighborhood,
     columns: [OnceCell<Option<ColumnTint>>; CHUNK_SIZE_X * CHUNK_SIZE_Z],
     /// Miroir quantifié de `columns` (cache paresseux par colonne).
     packed_columns: [OnceCell<Option<PackedColumnTint>>; CHUNK_SIZE_X * CHUNK_SIZE_Z],
@@ -475,10 +574,20 @@ impl<'a> ChunkBiomeTints<'a> {
     /// `seed = None` (aucun monde créé) ⇒ aucune teinte `worldgen` ; un chunk
     /// Java reste toutefois teinté par sa propre palette de biomes.
     pub fn new(chunk: &'a Chunk, seed: Option<i64>) -> Self {
+        Self::with_java_neighborhood(chunk, seed, JavaBiomeNeighborhood::single(chunk))
+    }
+
+    /// Comme [`Self::new`], avec les palettes Java des huit chunks voisins
+    /// (mélange `biomeBlendRadius` fidèle sur les mondes importés).
+    pub fn with_java_neighborhood(
+        chunk: &'a Chunk,
+        seed: Option<i64>,
+        java_neighborhood: JavaBiomeNeighborhood,
+    ) -> Self {
         Self {
             chunk,
             seed,
-            java_sections: OnceCell::new(),
+            java_neighborhood,
             columns: std::array::from_fn(|_| OnceCell::new()),
             packed_columns: std::array::from_fn(|_| OnceCell::new()),
             biome_memo: std::cell::RefCell::new(BiomeMemo::default()),
@@ -501,15 +610,15 @@ impl<'a> ChunkBiomeTints<'a> {
         let wx = self.chunk.chunk_x * CHUNK_SIZE_X as i32 + x as i32;
         let wz = self.chunk.chunk_z * CHUNK_SIZE_Z as i32 + z as i32;
         // `ClientLevel.calculateBlockTint` : rayon de mélange de l'option
-        // `biomeBlendRadius` (0..7). Les chunks Java (palette Anvil) ne peuvent
-        // pas échantillonner les chunks voisins : `blend = false`.
-        let blend = self.chunk.java_data().is_none();
-        let radius = if blend { biome_blend_radius() } else { 0 };
+        // `biomeBlendRadius` (0..7), appliqué aussi aux chunks Java grâce aux
+        // palettes Anvil des chunks voisins (`JavaBiomeNeighborhood`).
+        let radius = biome_blend_radius();
         // Cache global des colonnes natives (une fois par colonne, pas par
         // section) : la teinte ne dépend que de la graine, de la colonne et du
         // rayon de mélange — sauf si le chunk porte des surcharges `/fillbiome`
-        // (on saute alors le cache pour refléter le biome courant).
-        let native_key = if blend && !self.chunk.has_biome_overrides() {
+        // ou des biomes Java (on saute alors le cache pour refléter le biome
+        // courant / la palette importée).
+        let native_key = if self.chunk.java_data().is_none() && !self.chunk.has_biome_overrides() {
             self.seed.map(|seed| (seed, wx, wz, local_y as i32, radius))
         } else {
             None
@@ -520,25 +629,25 @@ impl<'a> ChunkBiomeTints<'a> {
             }
         }
 
-        // Données Java prioritaires ; génération procédurale en repli (chunk
-        // natif, ou clé de palette inconnue du registre).
-        let biome: &'static Biome = self
-            .java_biome(x, z, local_y)
-            .or_else(|| self.worldgen_biome(local_y, wx, wz))?;
+        // Données Java prioritaires (palette du chunk ou des voisins) ;
+        // génération procédurale en repli.
+        let biome: &'static Biome = self.column_biome(local_y, wx, wz)?;
+        let java_center = self
+            .java_neighborhood
+            .has_chunk(self.chunk.chunk_x, self.chunk.chunk_z);
 
         // `ClientLevel.calculateBlockTint` : moyenne (2r+1)² uniforme des
         // couleurs de biome autour de la colonne, r = `biomeBlendRadius`
-        // (défaut 2 → 5×5 ; 0 → colonne seule). Limite : les chunks Java
-        // n'exposent pas les palettes des chunks voisins ; on garde alors la
-        // colonne exacte (pas de mélange) plutôt que d'utiliser la graine du
-        // moteur (biomes potentiellement faux).
+        // (défaut 2 → 5×5 ; 0 → colonne seule). Pour un chunk Java, un
+        // échantillon dont le chunk voisin n'est pas chargé reprend le biome
+        // de la colonne source (pas de trou de teinte en bord de rayon).
         //
         // Les trois résolveurs (herbe, feuillage, eau) partagent le même carré
         // de biomes : un seul parcours de `(2r+1)²` (au lieu de trois) lit
         // chaque biome une seule fois et cumule les trois canaux RVB. Le
         // résultat est identique bit à bit à trois appels indépendants.
-        let (grass_color, foliage_color, water_color) = if !blend || radius == 0 {
-            // Rayon 0 (ou chunk Java) : `getColor(getBiome(pos), x, z)`.
+        let (grass_color, foliage_color, water_color) = if radius == 0 {
+            // Rayon 0 : `getColor(getBiome(pos), x, z)`.
             (
                 grass_color_of(biome, wx, wz),
                 foliage_color_of(biome),
@@ -557,7 +666,8 @@ impl<'a> ChunkBiomeTints<'a> {
             for dz in -r..=r {
                 for dx in -r..=r {
                     let (px, pz) = (wx + dx, wz + dz);
-                    let Some(b) = self.worldgen_biome(local_y, px, pz) else {
+                    let sample = self.column_biome(local_y, px, pz);
+                    let Some(b) = sample.or(if java_center { Some(biome) } else { None }) else {
                         grass_ok = false;
                         foliage_ok = false;
                         water_ok = false;
@@ -610,32 +720,29 @@ impl<'a> ChunkBiomeTints<'a> {
         Some(tint)
     }
 
-    /// Biome lu dans la palette Anvil du chunk importé (si présent), à la
-    /// section et au quart contenant la surface de la colonne.
-    ///
-    /// L'import Anvil du moteur normalise **toutes** les dimensions sur
-    /// `y local = y Java + 64` (`world::java::import_chunk`), donc
-    /// `y Java = local_y + MIN_BUILD_HEIGHT` même pour le Nether et l'End.
-    /// L'index de palette suit l'ordre Vanilla `y`, `z`, `x` d'une section
-    /// 4×4×4 : `(y * 16 + z * 4 + x)` avec `x`/`z` par quart.
-    fn java_biome(&self, x: usize, z: usize, local_y: usize) -> Option<&'static Biome> {
-        let data = self.chunk.java_data()?;
-        let sections = self
-            .java_sections
-            .get_or_init(|| java_biomes::parse_biomes(data));
-        let world_y = local_y as i32 + MIN_BUILD_HEIGHT;
-        let section_y = world_y.div_euclid(16);
-        let section = sections.iter().find(|s| s.section_y == section_y)?;
-        let y_in_section = (world_y.rem_euclid(16) / 4) as usize;
-        let index = y_in_section * 16 + (z / 4) * 4 + (x / 4);
-        let value = *section.values.get(index)?;
-        let key = section.palette.get(value as usize)?;
-        // Tolère les palettes sans préfixe (données anciennes).
-        let registry = biome::biome_registry().ok()?;
-        let id = registry
-            .id(key)
-            .or_else(|| registry.id(&format!("minecraft:{key}")))?;
-        registry.biome(id)
+    /// Biome d'une colonne monde `(wx, wz)` à `local_y` : surcharge
+    /// `/fillbiome` du chunk courant, puis palette Anvil du chunk (ou d'un
+    /// voisin de la couronne 3×3), puis génération procédurale.
+    fn column_biome(&self, local_y: usize, wx: i32, wz: i32) -> Option<&'static Biome> {
+        let key = (wx, local_y as i32, wz);
+        if let Some(cached) = self.biome_memo.borrow().get(&key).copied() {
+            return cached;
+        }
+        let ck = (wx.div_euclid(CHUNK_SIZE_X as i32), wz.div_euclid(CHUNK_SIZE_Z as i32));
+        let lx = wx.rem_euclid(CHUNK_SIZE_X as i32) as usize;
+        let lz = wz.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+        let resolved = self
+            .chunk
+            .biome_override_world(wx, local_y as i32, wz)
+            .and_then(biome::biome)
+            .or_else(|| {
+                self.java_neighborhood
+                    .sections_for(ck.0, ck.1)
+                    .and_then(|sections| java_biome_from_sections(sections, lx, lz, local_y))
+            })
+            .or_else(|| self.worldgen_biome(local_y, wx, wz));
+        self.biome_memo.borrow_mut().insert(key, resolved);
+        resolved
     }
 
     /// Biome de génération procédurale (chunk natif ou repli Java), surcharges
@@ -1056,7 +1163,9 @@ mod tests {
         chunk.set_java_data(java_data_0_0(&dir, "region"));
 
         // Sans graine : seule la palette Java peut résoudre une teinte.
+        let sections = chunk.java_biome_sections().expect("palette Java décodée");
         let tints = ChunkBiomeTints::new(&chunk, None);
+        let radius = biome_blend_radius().clamp(0, MAX_BIOME_BLEND_RADIUS);
         let mut counts: HashMap<&'static str, usize> = HashMap::new();
         let mut resolved = 0usize;
         for x in 0..CHUNK_SIZE_X {
@@ -1070,9 +1179,51 @@ mod tests {
                 let biome = biome_of(col.biome);
                 let wx = chunk.chunk_x * CHUNK_SIZE_X as i32 + x as i32;
                 let wz = chunk.chunk_z * CHUNK_SIZE_Z as i32 + z as i32;
-                assert_eq!(col.grass, grass_color_of(biome, wx, wz).map(color_tint));
-                assert_eq!(col.foliage, foliage_color_of(biome).map(color_tint));
-                assert_eq!(col.water, color_tint(water_color_of(biome)));
+                // Même mélange (2r+1)² que le mesher : échantillons dans le
+                // chunk lus dans la palette Anvil, hors chunk (voisin non
+                // chargé dans ce test) repli sur le biome de la colonne.
+                let local_y = chunk.highest_non_air_y(x, z).expect("surface");
+                let (mut gr, mut gg, mut gb) = (0u32, 0u32, 0u32);
+                let (mut fr, mut fg, mut fb) = (0u32, 0u32, 0u32);
+                let (mut wr, mut wg, mut wb) = (0u32, 0u32, 0u32);
+                let mut total = 0u32;
+                for dz in -radius..=radius {
+                    for dx in -radius..=radius {
+                        let (px, pz) = (x as i32 + dx, z as i32 + dz);
+                        let b = if (0..CHUNK_SIZE_X as i32).contains(&px)
+                            && (0..CHUNK_SIZE_Z as i32).contains(&pz)
+                        {
+                            java_biome_from_sections(
+                                &sections,
+                                px as usize,
+                                pz as usize,
+                                local_y,
+                            )
+                            .unwrap_or(biome)
+                        } else {
+                            biome
+                        };
+                        let g = grass_color_of(b, wx + dx, wz + dz).expect("herbe");
+                        gr += (g >> 16) & 0xFF;
+                        gg += (g >> 8) & 0xFF;
+                        gb += g & 0xFF;
+                        let f = foliage_color_of(b).expect("feuillage");
+                        fr += (f >> 16) & 0xFF;
+                        fg += (f >> 8) & 0xFF;
+                        fb += f & 0xFF;
+                        let w = water_color_of(b);
+                        wr += (w >> 16) & 0xFF;
+                        wg += (w >> 8) & 0xFF;
+                        wb += w & 0xFF;
+                        total += 1;
+                    }
+                }
+                let avg = |r: u32, g: u32, b: u32| {
+                    color_tint(((r / total) << 16) | ((g / total) << 8) | (b / total))
+                };
+                assert_eq!(col.grass, Some(avg(gr, gg, gb)));
+                assert_eq!(col.foliage, Some(avg(fr, fg, fb)));
+                assert_eq!(col.water, avg(wr, wg, wb));
             }
         }
         assert!(resolved > 0, "aucune colonne résolue");
@@ -1295,5 +1446,94 @@ mod tests {
             best_slow / best_fast.max(1e-9)
         );
     }
+    /// Chunks Java voisins : le mélange `biomeBlendRadius` lit les palettes
+    /// Anvil des chunks de la couronne 3×3 (`JavaBiomeNeighborhood` fourni par
+    /// `World::java_biome_neighborhood`), comme `BiomeManager` côté client.
+    #[test]
+    fn melange_biomes_java_entre_chunks_voisins() {
+        use crate::world::java_chunk::JavaChunkData;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let stone = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("stone").expect("stone"),
+        );
+        let make = |cx: i32, biome_key: &str| {
+            let mut chunk = Chunk::new(cx, 0);
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    chunk.set_state(x, 100, z, stone);
+                }
+            }
+            // Surface locale y=100 → y Java 36 → section 2.
+            let data = JavaChunkData {
+                biomes_raw: vec![mc_anvil::nbt::Tag::Compound(vec![(
+                    "palette".to_string(),
+                    mc_anvil::nbt::Tag::List {
+                        elem_type: 8,
+                        items: vec![mc_anvil::nbt::Tag::String(biome_key.to_string())],
+                    },
+                )])],
+                biome_section_y: vec![2],
+                min_section_y: Some(-4),
+                ..JavaChunkData::default()
+            };
+            chunk.set_java_data(data);
+            chunk
+        };
+        let c0 = make(0, "minecraft:plains");
+        let c1 = make(1, "minecraft:desert");
+        let mut world = crate::world::world::World::with_seed(1);
+        world
+            .chunks
+            .insert((0, 0), Arc::new(std::sync::Mutex::new(c0)));
+        world
+            .chunks
+            .insert((1, 0), Arc::new(std::sync::Mutex::new(c1)));
+        let neighborhood = world.java_biome_neighborhood((0, 0));
+        let arc = world.chunks.get(&(0, 0)).unwrap().clone();
+        let chunk = arc.lock().unwrap();
+        let tints = ChunkBiomeTints::with_java_neighborhood(&chunk, None, neighborhood);
+        let radius = biome_blend_radius().clamp(0, MAX_BIOME_BLEND_RADIUS);
+        let plains = biome_of("minecraft:plains");
+        let desert = biome_of("minecraft:desert");
+        // Colonne loin de la frontière : teinte pure du biome local.
+        let interior = tints.column(7, 7).expect("colonne intérieure");
+        assert_eq!(
+            interior.grass,
+            grass_color_of(plains, 7, 7).map(color_tint),
+            "intérieur sans voisin"
+        );
+        if radius == 0 {
+            return;
+        }
+        // Colonne x=15, z=7 : la fenêtre (2r+1)² déborde sur le chunk (1,0)
+        // au biome désert. La moyenne uniforme est exactement celle des
+        // fonctions de couleur Vanilla sur les deux biomes.
+        let (mut gr, mut gg, mut gb, mut total) = (0u32, 0u32, 0u32, 0u32);
+        for dz in -radius..=radius {
+            for dx in -radius..=radius {
+                let (px, pz) = (15 + dx, 7 + dz);
+                let b = if px >= 16 { desert } else { plains };
+                let c = grass_color_of(b, px, pz).expect("couleur herbe");
+                gr += (c >> 16) & 0xFF;
+                gg += (c >> 8) & 0xFF;
+                gb += c & 0xFF;
+                total += 1;
+            }
+        }
+        let expected = color_tint(
+            ((gr / total) << 16) | ((gg / total) << 8) | (gb / total),
+        );
+        let edge = tints.column(15, 7).expect("colonne frontière");
+        assert_eq!(
+            edge.grass,
+            Some(expected),
+            "mélange Java 5×5 entre plains et desert"
+        );
+        assert_ne!(
+            edge.grass, interior.grass,
+            "la frontière est bien mélangée avec le biome voisin"
+        );
+    }
+
 }
 

@@ -7,7 +7,8 @@ pub mod models;
 
 pub use atlas::{block_atlas_uv, set_block_atlas, set_texture_atlas, texture_uv, BlockAtlas};
 pub use biome_color::{
-    biome_blend_radius, color_tint, set_biome_blend_radius, tint_class, ChunkBiomeTints, TintClass,
+    biome_blend_radius, color_tint, set_biome_blend_radius, tint_class, ChunkBiomeTints,
+    JavaBiomeNeighborhood, TintClass,
 };
 pub use greedy::{GreedyMesh, GreedyMesher, GreedyVertex, MeshCtx};
 pub use models::{state_face_uv, state_variant};
@@ -295,6 +296,32 @@ impl GreedyMesher {
         nb: &NeighborBorders,
     ) -> Vec<(u8, Option<GreedyMesh>)> {
         let tints = ChunkBiomeTints::new(chunk, world_seed().map(|s| s as i64));
+        Self::mesh_column_sections_with_tints(chunk, nb, &tints)
+    }
+
+    /// Comme [`Self::mesh_column_sections`], avec les palettes de biomes des
+    /// 3×3 chunks voisins (mélange `biomeBlendRadius` fidèle sur les chunks
+    /// importés de Java).
+    pub fn mesh_column_sections_with_java(
+        chunk: &Chunk,
+        nb: &NeighborBorders,
+        java_neighborhood: JavaBiomeNeighborhood,
+    ) -> Vec<(u8, Option<GreedyMesh>)> {
+        let tints = ChunkBiomeTints::with_java_neighborhood(
+            chunk,
+            world_seed().map(|s| s as i64),
+            java_neighborhood,
+        );
+        Self::mesh_column_sections_with_tints(chunk, nb, &tints)
+    }
+
+    /// Variante interne/partagée de [`Self::mesh_column_sections`] avec des
+    /// teintes de biome déjà résolues (réutilisées par l'`AsyncMesher`).
+    pub fn mesh_column_sections_with_tints(
+        chunk: &Chunk,
+        nb: &NeighborBorders,
+        tints: &ChunkBiomeTints,
+    ) -> Vec<(u8, Option<GreedyMesh>)> {
         let total_sections = CHUNK_SIZE_Y / SECTION_SIZE;
         let mut out = Vec::with_capacity(total_sections);
         let mut sy_first = 0usize;
@@ -309,7 +336,7 @@ impl GreedyMesher {
                 }
             } else {
                 out.extend(Self::mesh_window_sections(
-                    chunk, nb, sy_first, count, &tints,
+                    chunk, nb, sy_first, count, tints,
                 ));
             }
             sy_first += RUN_SECTIONS;
