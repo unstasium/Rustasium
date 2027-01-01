@@ -1593,8 +1593,32 @@ pub fn render_visible_kind(kind: BlockEntityKind) -> bool {
             | BlockEntityKind::EnchantingTable
             | BlockEntityKind::ShulkerBox
             | BlockEntityKind::Lectern
+            | BlockEntityKind::Brushable
     )
 }
+
+/// Tous les types lus par la passe block entity de `app/frame.rs`
+/// (`render_visible_kind`). Le snapshot partagé ne parcourt que ces index du
+/// registre : les milliers de fourneaux/hoppers/tonneaux/panneaux de
+/// commande… ne sont ni parcourus ni clonés à chaque invalidation.
+pub const RENDER_VISIBLE_KINDS: [BlockEntityKind; 16] = [
+    BlockEntityKind::Chest,
+    BlockEntityKind::Sign,
+    BlockEntityKind::HangingSign,
+    BlockEntityKind::Campfire,
+    BlockEntityKind::Spawner,
+    BlockEntityKind::Beacon,
+    BlockEntityKind::Conduit,
+    BlockEntityKind::Banner,
+    BlockEntityKind::Structure,
+    BlockEntityKind::Skull,
+    BlockEntityKind::DecoratedPot,
+    BlockEntityKind::Bell,
+    BlockEntityKind::EnchantingTable,
+    BlockEntityKind::ShulkerBox,
+    BlockEntityKind::Lectern,
+    BlockEntityKind::Brushable,
+];
 
 /// Registre des block entities avec estampilles de mutation par position.
 ///
@@ -2209,9 +2233,11 @@ fn snapshot_cache() -> &'static Mutex<SnapshotCache> {
 /// l'instantané est reconstruit sous le verrou du registre (ordre
 /// registre → cache, jamais l'inverse).
 ///
-/// Écart documenté : les valeurs des types non rendus peuvent rester celles
-/// du dernier instantané construit (le rendu les ignore) ; `snapshot_all`
-/// reste la lecture complète et fraîche.
+/// Le snapshot ne contient **que** les types lus par le rendu
+/// (`RENDER_VISIBLE_KINDS`) : il est construit en parcourant l'index par type
+/// plutôt que tout le registre, ce qui évite de cloner/trier les fourneaux,
+/// hoppers, tonneaux, distributeurs… à chaque invalidation. `snapshot_all`
+/// reste la lecture complète et fraîche (tous types, non partagée).
 pub fn snapshot_all_shared() -> std::sync::Arc<Vec<(Pos, BlockEntity)>> {
     let Ok(reg) = registry().lock() else {
         return std::sync::Arc::new(Vec::new());
@@ -2222,11 +2248,16 @@ pub fn snapshot_all_shared() -> std::sync::Arc<Vec<(Pos, BlockEntity)>> {
             return cache.data.clone();
         }
     }
-    let mut out: Vec<(Pos, BlockEntity)> = reg
-        .entries
-        .iter()
-        .map(|(&pos, be)| (pos, be.clone()))
-        .collect();
+    let mut out: Vec<(Pos, BlockEntity)> = Vec::new();
+    for kind in RENDER_VISIBLE_KINDS {
+        let positions = &reg.by_kind[kind.index()];
+        out.reserve(positions.len());
+        for &pos in positions.iter() {
+            if let Some(be) = reg.entries.get(&pos) {
+                out.push((pos, be.clone()));
+            }
+        }
+    }
     out.sort_by_key(|(pos, _)| *pos);
     let arc = std::sync::Arc::new(out);
     if let Ok(mut cache) = snapshot_cache().lock() {
@@ -4617,6 +4648,136 @@ mod tests {
             _ => None,
         });
         assert_eq!(updated, Some(true));
+        clear_registry();
+    }
+
+    /// Le snapshot de rendu ne contient que les types lus par la passe block
+    /// entity (`RENDER_VISIBLE_KINDS`) : les fourneaux/hoppers restent dans le
+    /// registre complet mais ne sont ni exposés ni clonés dans le snapshot
+    /// partagé ; un bloc suspect (brossable) y figure et sa mutation de
+    /// brossage invalide le cache (le rendu de l'item dépassant est mis à
+    /// jour).
+    #[test]
+    fn snapshot_partage_filtre_les_types_non_rendus_et_suit_le_brossage() {
+        let _guard = test_lock();
+        data();
+        clear_registry();
+        let sign_pos = (100_200, 64, 0);
+        let furnace_pos = (100_201, 64, 0);
+        let brushable_pos = (100_202, 64, 0);
+        store(sign_pos, BlockEntity::Sign(sign::SignState::default()));
+        store(furnace_pos, BlockEntity::Furnace(FurnaceState::default()));
+        store(brushable_pos, BlockEntity::Brushable(brushable::BrushableState::new()));
+
+        let snap0 = snapshot_all_shared();
+        assert!(snap0.iter().any(|(p, _)| *p == sign_pos), "panneau rendu présent");
+        assert!(
+            snap0.iter().any(|(p, _)| *p == brushable_pos),
+            "bloc suspect rendu présent"
+        );
+        assert!(
+            !snap0.iter().any(|(p, _)| *p == furnace_pos),
+            "fourneau non rendu absent du snapshot partagé"
+        );
+        assert_eq!(snap0.len(), 2);
+
+        // Brossage : mutation de valeur du bloc suspect → nouvel instantané.
+        let changed = with_entity_mut(brushable_pos, |be| match be {
+            BlockEntity::Brushable(b) => {
+                b.brush_count = 3;
+                true
+            }
+            _ => false,
+        });
+        assert_eq!(changed, Some(true));
+        let snap1 = snapshot_all_shared();
+        assert!(
+            !std::sync::Arc::ptr_eq(&snap0, &snap1),
+            "le brossage d'un bloc suspect invalide le snapshot de rendu"
+        );
+        let dusted = snap1
+            .iter()
+            .find(|(p, _)| *p == brushable_pos)
+            .and_then(|(_, be)| match be {
+                BlockEntity::Brushable(b) => Some(b.completion_state()),
+                _ => None,
+            });
+        assert_eq!(dusted, Some(2), "état de brossage mis à jour (3 brossages → 2)");
+
+        // La lecture complète reste exhaustive (tous types).
+        assert_eq!(snapshot_all().len(), 3);
+        clear_registry();
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : reconstruction du snapshot de
+    /// rendu après une mutation visuelle, avec 2 000 fourneaux/hoppers non
+    /// rendus + 100 panneaux. Avant : parcours et clone de tout le registre.
+    /// Après : parcours du seul index `RENDER_VISIBLE_KINDS`.
+    /// `cargo test --bin minecraft_rs --profile test bench_snapshot_filtre_types_rendus -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn bench_snapshot_filtre_types_rendus() {
+        data();
+        clear_registry();
+        for i in 0..2000 {
+            store((i, 64, 0), BlockEntity::Furnace(FurnaceState::default()));
+        }
+        for i in 0..100 {
+            store(
+                (i, 65, 0),
+                BlockEntity::Sign(sign::SignState::default()),
+            );
+        }
+        let sign_pos = (0, 65, 0);
+        let iterations = 200usize;
+        // Référence « ancien coût » : clone + tri de tout le registre
+        // (4 200 entrées) après forçage de l'epoch.
+        let mut best_old = f64::INFINITY;
+        let mut best_new = f64::INFINITY;
+        let mut sink = 0usize;
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for n in 0..iterations {
+                let reg = registry().lock().unwrap();
+                let mut out: Vec<(Pos, BlockEntity)> = reg
+                    .entries
+                    .iter()
+                    .map(|(&pos, be)| (pos, be.clone()))
+                    .collect();
+                out.sort_by_key(|(pos, _)| *pos);
+                sink += out.len();
+                drop(reg);
+                let _ = n;
+                // Forcer l'invalidation du cache partagé pour mesurer une
+                // reconstruction complète à chaque itération.
+                if let Ok(mut cache) = snapshot_cache().lock() {
+                    cache.epoch = None;
+                }
+            }
+            best_old = best_old.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for _ in 0..iterations {
+                // Mutation visuelle du panneau : bump `render_epoch`.
+                with_entity_mut(sign_pos, |be| {
+                    if let BlockEntity::Sign(s) = be {
+                        s.front_glowing = !s.front_glowing;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                let snap = snapshot_all_shared();
+                sink += snap.len();
+            }
+            best_new = best_new.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        std::hint::black_box(sink);
+        println!(
+            "[SNAPSHOT-FILTRE] {iterations} reconstructions (2000 fourneaux + 100 panneaux) : ancien parcours complet {best_old:.3} ms, index types rendus {best_new:.3} ms (×{:.1})",
+            best_old / best_new.max(1e-9)
+        );
         clear_registry();
     }
 

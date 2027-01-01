@@ -1,4 +1,19 @@
 ## [Unreleased]
+### Moteur/rendu : snapshot partagé filtré aux types réellement rendus + brossage suivi
+- **`world/block_entity/mod.rs`** : `render_visible_kind` inclut désormais
+  `Brushable` (oublié : la progression de brossage d'un bloc suspect ne
+  bumpait pas `render_epoch`, l'item dépassant restait figé jusqu'à une autre
+  invalidation). `RENDER_VISIBLE_KINDS` liste les 16 types lus par la passe
+  block entity de `app/frame.rs` ; `snapshot_all_shared` reconstruit le
+  snapshot en parcourant l'index `by_kind` de ces seuls types au lieu de
+  cloner/trier tout le registre (fourneaux, hoppers, tonneaux, distributeurs…
+  exclus du snapshot). `snapshot_all` reste la lecture complète et fraîche.
+- **Mesure reproductible** : `bench_snapshot_filtre_types_rendus` (`#[ignore]`,
+  2 000 fourneaux + 100 panneaux, 200 reconstructions) : **147,5 ms** pour
+  l'ancien parcours complet contre **6,5 ms** avec l'index filtré (**×22,9**).
+- **Tests** : `snapshot_partage_filtre_les_types_non_rendus_et_suit_le_brossage`
+  vert (fourneau absent, bloc suspect présent, brossage → nouvel instantané,
+  `snapshot_all` exhaustif) ; suite `snapshot_` (8 tests) verte.
 ### Gameplay/véhicules : nom personnalisé des wagonnets posés par le joueur
 - **`app/gameplay.rs`** (`MinecartItem.useOn`) : un wagonnet posé depuis un
   item renommé reprend le nom personnalisé de la pile
