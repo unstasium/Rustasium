@@ -2689,6 +2689,47 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
     }
 }
 
+/// Espèce d'un œuf de spawn d'après son `EntityTag` (`SpawnEggItem.getType` :
+/// `EntityTag.id` s'il désigne un type d'entité du registre, sinon l'espèce
+/// par défaut de l'œuf). Un `id` non-mob (ou inconnu) retombe sur l'œuf.
+pub fn entity_tag_mob_kind(default: MobKind, entity_tag: Option<&Tag>) -> MobKind {
+    entity_tag
+        .and_then(|tag| tag.get("id"))
+        .and_then(Tag::as_str)
+        .and_then(|id| {
+            let name = id.strip_prefix("minecraft:").unwrap_or(id);
+            MobKind::from_name(name)
+        })
+        .unwrap_or(default)
+}
+
+/// `EntityType.updateCustomEntityTag` pour un mob fraîchement créé : applique
+/// les champs de l'`EntityTag` (nom, drapeaux, âge, variantes, équipement,
+/// santé…) sans toucher à la position ni à l'UUID. Les clés inconnues sont
+/// ignorées (le NBT brut reste conservé côté pile).
+pub fn apply_entity_tag_to_mob(raw: &Tag, mob: &mut Mob) {
+    if raw.as_compound().is_none() {
+        return;
+    }
+    apply_variant_nbt(raw, mob);
+    // `LivingEntity.readAdditionalSaveData` : `Health` (absent = PV maximaux,
+    // valeur négative/absente bornée aux PV maximaux comme `setHealth`).
+    if let Some(health) = raw.get("Health").and_then(tag_f32_value) {
+        let max = mob.max_health();
+        mob.health = if health > 0.0 {
+            health.min(max)
+        } else {
+            max
+        };
+    }
+    if let Some(flag) = raw.get("NoGravity").and_then(nbt_bool) {
+        mob.no_gravity = flag;
+    }
+    if let Some(flag) = raw.get("PersistenceRequired").and_then(nbt_bool) {
+        mob.persistence_required = flag;
+    }
+}
+
 /// Écrit les clés de variante connues dans `nbt`. Avec `fill_defaults`, les
 /// valeurs Vanilla par défaut sont écrites pour le type du mob (templates de
 /// mobs générés) ; sinon seuls les champs explicitement portés par le mob sont
@@ -3765,6 +3806,127 @@ pub fn armor_stand_nbt(
     }
     nbt.set("Pose", pose);
     nbt
+}
+
+/// `EntityType.updateCustomEntityTag` pour un armor stand posé depuis un item
+/// (`ArmorStandItem.useOn` → `createDefaultStackConfig`) : applique les
+/// champs présents de l'`EntityTag` (nom, drapeaux, slots désactivés, pose,
+/// équipement, gravité, santé, mouvement) sans écraser position/lacet fixés
+/// par la pose.
+pub fn apply_armor_stand_entity_tag(
+    raw: &Tag,
+    stand: &mut crate::entity::armor_stand::ArmorStand,
+) {
+    use crate::entity::armor_stand::{
+        PosePart, DEFAULT_BODY_POSE, DEFAULT_HEAD_POSE, DEFAULT_LEFT_ARM_POSE,
+        DEFAULT_LEFT_LEG_POSE, DEFAULT_RIGHT_ARM_POSE, DEFAULT_RIGHT_LEG_POSE,
+    };
+    if raw.as_compound().is_none() {
+        return;
+    }
+    if let Some(name) = raw.get("CustomName").and_then(Tag::as_str) {
+        stand.custom_name = Some(crate::minecraft_data::component_plain_text(name));
+    }
+    let flag = |key: &str| raw.get(key).and_then(nbt_bool);
+    if let Some(v) = flag("Invisible") {
+        stand.invisible = v;
+    }
+    if let Some(v) = flag("Small") {
+        stand.small = v;
+    }
+    if let Some(v) = flag("ShowArms") {
+        stand.show_arms = v;
+    }
+    if let Some(v) = flag("NoBasePlate") {
+        stand.no_base_plate = v;
+    }
+    if let Some(v) = flag("Marker") {
+        stand.marker = v;
+    }
+    if let Some(v) = flag("NoGravity") {
+        stand.no_gravity = v;
+    }
+    if let Some(v) = flag("OnGround") {
+        stand.on_ground = v;
+    }
+    if let Some(slots) = raw.get("DisabledSlots").and_then(nbt_int) {
+        stand.disabled_slots = slots;
+    }
+    if let Some(health) = raw.get("Health").and_then(tag_f32_value) {
+        let max = 20.0;
+        stand.health = if health > 0.0 { health.min(max) } else { max };
+    }
+    if let Some(motion) = raw.get("Motion").and_then(Tag::as_list) {
+        let axis = |i: usize| motion.get(i).and_then(tag_f32_value).unwrap_or(0.0);
+        stand.velocity = cgmath::Vector3::new(axis(0), axis(1), axis(2));
+    }
+    let slot = |key: &str, index: usize| {
+        raw.get(key)
+            .and_then(Tag::as_list)
+            .and_then(|list| list.get(index))
+            .map(|tag| parse_equipped_item(tag, DEFAULT_EQUIPMENT_DROP_CHANCE))
+    };
+    let mut any_item = false;
+    if let Some(item) = slot("ArmorItems", 0) {
+        stand.equipment.feet = item;
+        any_item = true;
+    }
+    if let Some(item) = slot("ArmorItems", 1) {
+        stand.equipment.legs = item;
+        any_item = true;
+    }
+    if let Some(item) = slot("ArmorItems", 2) {
+        stand.equipment.chest = item;
+        any_item = true;
+    }
+    if let Some(item) = slot("ArmorItems", 3) {
+        stand.equipment.head = item;
+        any_item = true;
+    }
+    if let Some(item) = slot("HandItems", 0) {
+        stand.equipment.main_hand = item;
+        any_item = true;
+    }
+    if let Some(item) = slot("HandItems", 1) {
+        stand.equipment.off_hand = item;
+        any_item = true;
+    }
+    if any_item {
+        stand.equipment.from_java = true;
+    }
+    if let Some(pose) = raw.get("Pose") {
+        let read = |part: PosePart, default| rotations_from_tag(pose.get(part.nbt_key()), default);
+        if pose.get("Head").is_some() {
+            stand.set_pose(PosePart::Head, read(PosePart::Head, DEFAULT_HEAD_POSE));
+        }
+        if pose.get("Body").is_some() {
+            stand.set_pose(PosePart::Body, read(PosePart::Body, DEFAULT_BODY_POSE));
+        }
+        if pose.get("LeftArm").is_some() {
+            stand.set_pose(
+                PosePart::LeftArm,
+                read(PosePart::LeftArm, DEFAULT_LEFT_ARM_POSE),
+            );
+        }
+        if pose.get("RightArm").is_some() {
+            stand.set_pose(
+                PosePart::RightArm,
+                read(PosePart::RightArm, DEFAULT_RIGHT_ARM_POSE),
+            );
+        }
+        if pose.get("LeftLeg").is_some() {
+            stand.set_pose(
+                PosePart::LeftLeg,
+                read(PosePart::LeftLeg, DEFAULT_LEFT_LEG_POSE),
+            );
+        }
+        if pose.get("RightLeg").is_some() {
+            stand.set_pose(
+                PosePart::RightLeg,
+                read(PosePart::RightLeg, DEFAULT_RIGHT_LEG_POSE),
+            );
+        }
+    }
 }
 
 /// Convertit une entité Java `minecraft:armor_stand` en armor stand moteur.
@@ -6623,6 +6785,84 @@ mod tests {
         let mut sheep = mob_of(MobKind::Sheep);
         apply_variant_nbt(&compound(&[("Color", Tag::Byte(-1))]), &mut sheep);
         assert_eq!(sheep.variants.sheep_color, None);
+    }
+
+    /// `EntityTag` d'une pile : surtype d'œuf (`id`), champs communs du mob
+    /// (`CustomName`, `NoAI`, `Age`, `Health`, `NoGravity`, `PersistenceRequired`)
+    /// et champs d'armor stand (drapeaux, pose, équipement, `DisabledSlots`).
+    #[test]
+    fn entity_tag_sur_oeuf_et_armor_stand() {
+        data();
+        let tag = compound(&[
+            ("id", Tag::String("minecraft:sheep".to_string())),
+            ("CustomName", Tag::String("{\"text\":\"Mouton\"}".to_string())),
+            ("NoAI", Tag::Byte(1)),
+            ("NoGravity", Tag::Byte(1)),
+            ("PersistenceRequired", Tag::Byte(1)),
+            ("Age", Tag::Int(-5)),
+            ("Health", Tag::Float(4.0)),
+        ]);
+        assert_eq!(
+            entity_tag_mob_kind(MobKind::Pig, Some(&tag)),
+            MobKind::Sheep
+        );
+        assert_eq!(
+            entity_tag_mob_kind(MobKind::Pig, Some(&compound(&[("id", Tag::String("minecraft:inconnu".to_string()))]))),
+            MobKind::Pig
+        );
+        assert_eq!(entity_tag_mob_kind(MobKind::Pig, None), MobKind::Pig);
+
+        let mut mob = mob_of(MobKind::Sheep);
+        apply_entity_tag_to_mob(&tag, &mut mob);
+        assert_eq!(mob.custom_name.as_deref(), Some("Mouton"));
+        assert!(mob.no_ai && mob.no_gravity && mob.persistence_required);
+        assert!(mob.baby);
+        assert_eq!(mob.baby_age, 5);
+        assert!((mob.health - 4.0).abs() < 1e-6);
+
+        // Armor stand : pose de tête, bras visibles, nom, slot désactivé.
+        let stand_tag = compound(&[
+            ("CustomName", Tag::String("{\"text\":\"Sentinelle\"}".to_string())),
+            ("ShowArms", Tag::Byte(1)),
+            ("NoBasePlate", Tag::Byte(1)),
+            ("Invisible", Tag::Byte(0)),
+            ("DisabledSlots", Tag::Int(48)),
+            (
+                "Pose",
+                compound(&[("Head", Tag::List {
+                    elem_type: 5,
+                    items: vec![Tag::Float(10.0), Tag::Float(20.0), Tag::Float(30.0)],
+                })]),
+            ),
+            (
+                "HandItems",
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![
+                        compound(&[
+                            ("id", Tag::String("minecraft:diamond_sword".to_string())),
+                            ("Count", Tag::Byte(1)),
+                        ]),
+                        Tag::Compound(Vec::new()),
+                    ],
+                },
+            ),
+        ]);
+        let mut stand = crate::entity::armor_stand::ArmorStand::new(
+            cgmath::Vector3::new(0.0, 64.0, 0.0),
+            90.0,
+            Some([1, 2, 3, 4]),
+        );
+        apply_armor_stand_entity_tag(&stand_tag, &mut stand);
+        assert_eq!(stand.custom_name.as_deref(), Some("Sentinelle"));
+        assert!(stand.show_arms && stand.no_base_plate && !stand.invisible);
+        assert_eq!(stand.disabled_slots, 48);
+        assert_eq!(
+            stand.pose(crate::entity::armor_stand::PosePart::Head),
+            crate::entity::armor_stand::Rotations::new(10.0, 20.0, 30.0)
+        );
+        assert!(!stand.equipment.main_hand.stack.is_empty());
+        assert_eq!(stand.yaw, 90.0, "lacet de pose conservé");
     }
 
     /// Templates de mobs générés (`new_mob_nbt`, aucun `raw`) : clés Vanilla

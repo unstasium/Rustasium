@@ -2027,6 +2027,11 @@ fn dispenser_dispense(
             // levelEvent 1000 (`DefaultDispenseItemBehavior.playSound`).
             let kind = crate::app::spawn_egg_kind(stack_name(stack));
             if let Some(kind) = kind {
+                let entity_tag = slot_meta.as_ref().and_then(|m| m.entity_tag());
+                let kind = crate::world::java_entity::entity_tag_mob_kind(
+                    kind,
+                    entity_tag.as_ref(),
+                );
                 let position = Vector3::new(
                     front.0 as f32 + 0.5,
                     front.1 as f32,
@@ -2039,6 +2044,10 @@ fn dispenser_dispense(
                     if let Some(name) = &meta.custom_name {
                         mob.custom_name = Some(name.clone());
                     }
+                }
+                // `EntityType.updateCustomEntityTag` : `EntityTag` de l'œuf.
+                if let Some(tag) = &entity_tag {
+                    crate::world::java_entity::apply_entity_tag_to_mob(tag, &mut mob);
                 }
                 world.pending_dispenser_spawn_eggs.push(mob);
                 crate::world::game_event::emit(

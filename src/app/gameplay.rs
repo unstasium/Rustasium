@@ -11087,11 +11087,17 @@ impl App {
     ///   · `EntityType.appendCustomNameConfig` : le nom personnalisé de l'œuf
     ///     (`display.Name`) est appliqué au mob après `finalizeSpawn`
     ///     (`Mob::set_custom_name`, donc règle `Johnny` du vindicator) ;
-    ///   · écart documenté : `SpawnEggItem.getType(tag)` (surtype via
-    ///     `EntityTag.id`) et `updateCustomEntityTag(EntityTag)` ne sont pas
-    ///     modélisés (`ItemMeta` ne conserve pas l'`EntityTag` brut d'un œuf).
+    ///   · `SpawnEggItem.getType(tag)` : `EntityTag.id` peut remplacer
+    ///     l'espèce par défaut de l'œuf ;
+    ///   · `EntityType.updateCustomEntityTag` : l'`EntityTag` brut de la pile
+    ///     (conservé par `ItemMeta::entity_tag_nbt`) est appliqué au mob créé
+    ///     (nom, `NoAI`, `Silent`, âge, variantes, équipement, santé…).
     fn use_spawn_egg(&mut self, kind: crate::entity::registry::MobKind) -> bool {
         let held_meta = self.inventory.held_meta().cloned();
+        let entity_tag = held_meta.as_ref().and_then(|m| m.entity_tag());
+        // `SpawnEggItem.getType(tag)` : `EntityTag.id` prioritaire sur
+        // l'espèce par défaut de l'œuf (repli si id inconnu/non-mob).
+        let kind = crate::world::java_entity::entity_tag_mob_kind(kind, entity_tag.as_ref());
         // Branche `blockstate.is(Blocks.SPAWNER)` : remplace l'entité du
         // spawner visé, sans spawn de mob.
         if let Some(block) = self.targeted_block {
@@ -11136,6 +11142,11 @@ impl App {
         // nom personnalisé de l'œuf appliqué après `finalizeSpawn` (`setCustomName`).
         if let Some(name) = held_meta.as_ref().and_then(|m| m.custom_name.clone()) {
             mob.set_custom_name(Some(name));
+        }
+        // `EntityType.updateCustomEntityTag` : `EntityTag` de la pile appliqué
+        // ensuite (il peut donc surcharger le nom de l'œuf, comme Vanilla).
+        if let Some(tag) = &entity_tag {
+            crate::world::java_entity::apply_entity_tag_to_mob(tag, &mut mob);
         }
         // Le mob fait face au joueur (comme `EntityType.spawn` à la position
         // du regard) ; `Mob::new` a déjà tiré un yaw aléatoire.
@@ -15132,6 +15143,19 @@ impl App {
         let yaw = crate::entity::armor_stand::ArmorStand::placement_yaw(java_yaw) + 90.0;
         let uuid = Some(crate::entity::new_java_uuid(&mut self.rng));
         let mut stand = crate::entity::armor_stand::ArmorStand::new(position, yaw, uuid);
+        stand.yaw_prev = yaw;
+        // `ArmorStandItem.useOn` → `createDefaultStackConfig` :
+        // `appendCustomNameConfig` + `updateCustomEntityTag(EntityTag)`.
+        let held_meta = self.inventory.held_meta().cloned();
+        if let Some(name) = held_meta.as_ref().and_then(|m| m.custom_name.clone()) {
+            stand.custom_name = Some(name);
+        }
+        if let Some(tag) = held_meta.as_ref().and_then(|m| m.entity_tag()) {
+            crate::world::java_entity::apply_armor_stand_entity_tag(&tag, &mut stand);
+        }
+        // `ArmorStandItem.useOn` appelle `moveTo(…, f, 0.0F)` après création :
+        // la rotation de pose reste prioritaire sur un éventuel `Rotation`.
+        stand.yaw = yaw;
         stand.yaw_prev = yaw;
         self.worlds.armor_stands.push(stand);
         // `ArmorStandItem.useOn` (sidedSuccess) via `ItemStack.useOn` :
@@ -29459,6 +29483,88 @@ mod tests {
             _ => panic!("block entity spawner attendu"),
         }
         crate::world::block_entity::forget(pos);
+    }
+
+    /// `EntityTag` d'un œuf de spawn : surtype (`id`), nom, `NoAI`, âge ;
+    /// l'`EntityTag` surcharge le nom de l'œuf comme `updateCustomEntityTag`.
+    #[test]
+    fn oeuf_de_spawn_entity_tag_surtype_et_champs() {
+        use crate::minecraft_data::ItemMeta;
+        use mc_anvil::nbt::Tag;
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 100.0, 0.5)));
+        app.targeted_block = Some((0, 99, 2));
+        app.targeted_face = Some(Face::Up);
+        hold_item(&mut app, "zombie_spawn_egg", 1);
+        let mut entity = Tag::Compound(Vec::new());
+        entity.set("id", Tag::String("minecraft:pig".to_string()));
+        entity.set("CustomName", Tag::String("{\"text\":\"Truie\"}".to_string()));
+        entity.set("NoAI", Tag::Byte(1));
+        entity.set("Age", Tag::Int(-40));
+        let mut meta = ItemMeta::default();
+        meta.custom_name = Some("Nom de l'œuf".to_string());
+        meta.set_entity_tag(&entity);
+        app.inventory.set_meta(0, Some(meta));
+        assert!(app.try_use_item());
+        assert_eq!(app.mobs.len(), 1);
+        let mob = &app.mobs[0];
+        assert_eq!(mob.kind, crate::entity::registry::MobKind::Pig);
+        assert_eq!(mob.custom_name.as_deref(), Some("Truie"));
+        assert!(mob.no_ai);
+        assert!(mob.baby);
+        assert_eq!(mob.baby_age, 40);
+    }
+
+    /// `EntityTag` d'un armor stand posé : nom, bras, slot désactivé et pose.
+    #[test]
+    fn armor_stand_entity_tag_applique_a_la_pose() {
+        use crate::minecraft_data::ItemMeta;
+        use mc_anvil::nbt::Tag;
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 64.0, 0.5)));
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(0, 90, 0, BLOCK_STONE);
+        }
+        let hit = flat_hit((0, 90, 0), Face::Up);
+        let player = app.player.clone().unwrap();
+        hold_item(&mut app, "armor_stand", 1);
+        let mut entity = Tag::Compound(Vec::new());
+        entity.set("CustomName", Tag::String("{\"text\":\"Garde\"}".to_string()));
+        entity.set("ShowArms", Tag::Byte(1));
+        entity.set("NoBasePlate", Tag::Byte(1));
+        entity.set("DisabledSlots", Tag::Int(48));
+        let mut pose = Tag::Compound(Vec::new());
+        pose.set(
+            "Head",
+            Tag::List {
+                elem_type: 5,
+                items: vec![Tag::Float(15.0), Tag::Float(0.0), Tag::Float(0.0)],
+            },
+        );
+        entity.set("Pose", pose);
+        let mut meta = ItemMeta::default();
+        meta.set_entity_tag(&entity);
+        app.inventory.set_meta(0, Some(meta));
+        {
+            let world = app.world.clone();
+            let mut w = world.lock().unwrap();
+            assert!(app.try_place_armor_stand(&mut w, &hit, &player));
+        }
+        assert_eq!(app.worlds.armor_stands.len(), 1);
+        let stand = &app.worlds.armor_stands[0];
+        assert_eq!(stand.custom_name.as_deref(), Some("Garde"));
+        assert!(stand.show_arms && stand.no_base_plate);
+        assert_eq!(stand.disabled_slots, 48);
+        assert_eq!(
+            stand.pose(crate::entity::armor_stand::PosePart::Head),
+            crate::entity::armor_stand::Rotations::new(15.0, 0.0, 0.0)
+        );
     }
 
     /// État d'un cadre de portail de l'End pour les tests de câblage.

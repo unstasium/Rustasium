@@ -297,6 +297,7 @@ fn remove_non_curses(
         // Variantes NBT `EntityTag`/`BlockStateTag` : hors enchantements,
         // conservées par la copie du tag dans `GrindstoneMenu.removeNonCurses`.
         painting_variant: base_meta.painting_variant.clone(),
+        entity_tag_nbt: base_meta.entity_tag_nbt.clone(),
         beehive_bees_nbt: base_meta.beehive_bees_nbt.clone(),
         beehive_honey_level: base_meta.beehive_honey_level,
         block_state_level: base_meta.block_state_level,

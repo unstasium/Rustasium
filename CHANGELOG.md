@@ -1,4 +1,30 @@
 ## [Unreleased]
+### Gameplay/objets : `EntityTag` des piles (œufs de spawn, armor stands, distributeur)
+- **`minecraft_data/item_meta.rs`** : `ItemMeta::entity_tag_nbt` conserve le
+  compound `EntityTag` brut (hexadécimal) de toute pile — œufs de spawn
+  (`EntityTag.id`, `CustomName`, `NoAI`, `Age`…), armor stands — hors cas du
+  seul `variant` d'un tableau (porté par `painting_variant`). Aller-retour NBT
+  complet (champs inconnus préservés), `entity_tag()`/`set_entity_tag()`,
+  `is_empty` mis à jour ; la meule conserve le champ.
+- **`world/java_entity.rs`** : `entity_tag_mob_kind` (`SpawnEggItem.getType` :
+  `EntityTag.id` prioritaire, repli sur l'œuf si inconnu/non-mob),
+  `apply_entity_tag_to_mob` (`EntityType.updateCustomEntityTag` : nom,
+  drapeaux, âge, variantes, équipement, `Health`, `NoGravity`,
+  `PersistenceRequired`) et `apply_armor_stand_entity_tag` (nom, drapeaux,
+  `DisabledSlots`, pose, équipement, gravité, santé, mouvement sans écraser la
+  position ni le lacet de pose).
+- **`app/gameplay.rs`** : `use_spawn_egg` applique `EntityTag.id` avant la
+  création du mob puis `apply_entity_tag_to_mob` après `appendCustomNameConfig`
+  (l'`EntityTag` surcharge le nom de l'œuf comme Vanilla) ; la pose d'armor
+  stand applique le nom de l'item et l'`EntityTag` avant de figer le lacet.
+- **`world/block_entity/dispenser.rs`** : le distributeur d'œufs de spawn
+  applique de même `EntityTag.id` et l'`EntityTag` au mob craché.
+- **Tests** : `entity_tag_brut_roundtrip_et_pose`,
+  `entity_tag_sur_oeuf_et_armor_stand`,
+  `oeuf_de_spawn_entity_tag_surtype_et_champs`,
+  `armor_stand_entity_tag_applique_a_la_pose` verts ; suites
+  `minecraft_data::item_meta::tests` (40), `world::java_entity::tests` (63)
+  et `world::block_entity::dispenser::tests` (51) vertes.
 ### Rendu/teintes : teinte `ItemColors` depuis `ItemMeta` (cuir, potion, feu d'artifice) en GUI et en jeu
 - **`render/item_tint.rs`** : `ItemTintContext::from_meta` construit le contexte
   Vanilla depuis `ItemMeta` — `display.color` (cuir), `potion_color()`

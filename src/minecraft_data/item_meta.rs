@@ -805,6 +805,13 @@ pub struct ItemMeta {
     /// `Painting.storeVariant`/`loadVariant`) : nom court (`kebab`,
     /// `donkey_kong`…). `None` = pas d'`EntityTag` (pose aléatoire).
     pub painting_variant: Option<String>,
+    /// Compound `EntityTag` brut (hexadécimal) d'une pile : œuf de spawn
+    /// (`SpawnEggItem.getType`/`EntityType.updateCustomEntityTag`), armor
+    /// stand (`ArmorStandItem` → `createDefaultStackConfig`), etc. `None` =
+    /// `EntityTag` absent, ou réduit au seul `variant` d'un tableau (porté par
+    /// [`ItemMeta::painting_variant`]). Les sous-champs inconnus sont
+    /// préservés tels quels à l'export NBT et à la pose.
+    pub entity_tag_nbt: Option<String>,
     /// `BlockEntityTag.Bees` d'une ruche/nid d'abeilles (`copy_nbt` du butin
     /// `blocks/beehive`/`blocks/bee_nest` + `BeehiveBlockEntity.saveAdditional`) :
     /// liste NBT `Bees` encodée en hexadécimal (mêmes compounds que
@@ -875,6 +882,7 @@ impl ItemMeta {
             && self.lodestone_dimension.is_none()
             && self.lodestone_tracked.is_none()
             && self.painting_variant.is_none()
+            && self.entity_tag_nbt.is_none()
             && self.beehive_bees_nbt.is_none()
             && self.beehive_honey_level.is_none()
             && self.block_state_level.filter(|level| *level < 15).is_none()
@@ -902,6 +910,23 @@ impl ItemMeta {
         } else {
             self.debug_properties
                 .push((key, property_name.to_string()));
+        }
+    }
+
+    /// Décode le compound `EntityTag` brut de la pile (`None` si absent ou
+    /// illisible). Utilisé à la pose d'un œuf de spawn ou d'un armor stand.
+    pub fn entity_tag(&self) -> Option<Tag> {
+        self.entity_tag_nbt
+            .as_deref()
+            .and_then(hex_to_tag)
+            .filter(|tag| matches!(tag, Tag::Compound(_)))
+    }
+
+    /// Fixe le compound `EntityTag` brut (hexadécimal), en ignorant un tag non
+    /// compound.
+    pub fn set_entity_tag(&mut self, tag: &Tag) {
+        if matches!(tag, Tag::Compound(_)) {
+            self.entity_tag_nbt = Some(tag_to_hex(tag));
         }
     }
 
@@ -1909,6 +1934,15 @@ impl ItemMeta {
             }
         }
 
+        // `EntityTag` brut (œuf de spawn, armor stand…) : réécrit tel quel
+        // quand la pile en porte (hors `variant` seul d'un tableau), avant
+        // l'éventuelle mise à jour de `variant` ci-dessous.
+        if let Some(raw) = self.entity_tag_nbt.as_deref().and_then(hex_to_tag) {
+            if matches!(raw, Tag::Compound(_)) {
+                tag.set("EntityTag", raw);
+            }
+        }
+
         // `Painting.storeVariant` : `EntityTag.variant` (`minecraft:<nom>`),
         // en préservant les autres sous-champs d'`EntityTag` d'une pile
         // importée (`facing`, etc.).
@@ -2340,6 +2374,16 @@ impl ItemMeta {
             .and_then(|v| v.as_str())
             .map(|name| normalize(name).to_string())
             .filter(|name| !name.is_empty());
+        // `EntityTag` brut : conservé dès qu'il porte autre chose que le
+        // seul `variant` d'un tableau (œuf de spawn, armor stand…).
+        meta.entity_tag_nbt = match tag.get("EntityTag") {
+            Some(entity @ Tag::Compound(entries))
+                if entries.iter().any(|(key, _)| key != "variant") =>
+            {
+                Some(tag_to_hex(entity))
+            }
+            _ => None,
+        };
         meta.block_state_level = tag
             .get("BlockStateTag")
             .and_then(|state| state.get("level"))
@@ -4223,6 +4267,36 @@ mod tests {
         assert_eq!(tag.get("LodestoneTracked"), Some(&Tag::Byte(0)));
         assert_eq!(ItemMeta::from_nbt(&tag).lodestone_tracked, Some(false));
     }
+    #[test]
+    fn entity_tag_brut_roundtrip_et_pose() {
+        // `EntityTag` d'un œuf de spawn : tout le compound est conservé.
+        let mut entity = Tag::Compound(Vec::new());
+        entity.set("id", Tag::String("minecraft:pig".to_string()));
+        entity.set("CustomName", Tag::String("{\"text\":\"Babe\"}".to_string()));
+        entity.set("NoAI", Tag::Byte(1));
+        let mut meta = ItemMeta::default();
+        assert!(meta.is_empty());
+        meta.set_entity_tag(&entity);
+        assert!(!meta.is_empty());
+        assert_eq!(meta.entity_tag().and_then(|t| t.get("id").and_then(Tag::as_str).map(str::to_string)).as_deref(), Some("minecraft:pig"));
+        let tag = meta.to_nbt();
+        let back = ItemMeta::from_nbt(&tag);
+        assert_eq!(back, meta);
+        assert_eq!(
+            back.entity_tag().and_then(|t| t.get("NoAI").and_then(Tag::as_i8)),
+            Some(1)
+        );
+        // Un `EntityTag` limité au `variant` d'un tableau reste porté par
+        // `painting_variant` (pas de compound brut dupliqué).
+        let painting = ItemMeta {
+            painting_variant: Some("kebab".to_string()),
+            ..Default::default()
+        };
+        let back_painting = ItemMeta::from_nbt(&painting.to_nbt());
+        assert_eq!(back_painting, painting);
+        assert!(back_painting.entity_tag_nbt.is_none());
+    }
+
     #[test]
     fn variantes_peinture_et_lumiere_nbt_et_preservation() {
         let meta = ItemMeta {
