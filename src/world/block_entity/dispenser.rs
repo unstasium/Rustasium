@@ -5039,6 +5039,12 @@ fn insert_one(target: &mut BlockEntity, stack: ItemStack) -> bool {
         BlockEntity::EnchantingTable(_) => false,
         // Bloc jigsaw : aucune exposition `Container`.
         BlockEntity::Jigsaw(_) => false,
+        // Lit, comparateur, détecteur de lumière, portail de l'End : aucun
+        // conteneur en 1.20.1.
+        BlockEntity::Bed(_)
+        | BlockEntity::Comparator(_)
+        | BlockEntity::DaylightDetector(_)
+        | BlockEntity::EndPortal(_) => false,
     }
 }
 

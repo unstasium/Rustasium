@@ -1422,6 +1422,20 @@ pub fn block_entity_to_nbt(pos: Pos, be: &BlockEntity, block_id: u16) -> Option<
             pos.1,
             pos.2,
         ),
+        BlockEntity::Bed(_) => super::bed::BedState::to_anvil(None, pos.0, pos.1, pos.2),
+        BlockEntity::Comparator(state) => super::comparator::ComparatorState::to_anvil(
+            None,
+            state,
+            pos.0,
+            pos.1,
+            pos.2,
+        ),
+        BlockEntity::DaylightDetector(_) => {
+            super::markers::DaylightDetectorState::to_anvil(None, pos.0, pos.1, pos.2)
+        }
+        BlockEntity::EndPortal(_) => {
+            super::markers::EndPortalState::to_anvil(None, pos.0, pos.1, pos.2)
+        }
         BlockEntity::SculkSensor(state) => {
             let id = if block == "calibrated_sculk_sensor" {
                 "minecraft:calibrated_sculk_sensor"
@@ -1998,6 +2012,18 @@ pub fn block_entity_from_nbt(pos: Pos, tag: &AnvilTag, block_id: u16) -> Option<
         ),
         "minecraft:jigsaw" => {
             BlockEntity::Jigsaw(super::jigsaw::JigsawState::from_anvil(tag))
+        }
+        "minecraft:bed" => BlockEntity::Bed(super::bed::BedState::new(
+            super::bed::color_from_block_id(block_id).unwrap_or(0),
+        )),
+        "minecraft:comparator" => {
+            BlockEntity::Comparator(super::comparator::ComparatorState::from_anvil(tag))
+        }
+        "minecraft:daylight_detector" => {
+            BlockEntity::DaylightDetector(super::markers::DaylightDetectorState::new())
+        }
+        "minecraft:end_portal" => {
+            BlockEntity::EndPortal(super::markers::EndPortalState::new())
         }
         "minecraft:banner" => BlockEntity::Banner(super::BannerState {
             base_color: super::banner::base_color_of_block(block_id).unwrap_or(0),

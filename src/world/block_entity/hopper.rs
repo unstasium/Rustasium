@@ -1292,6 +1292,12 @@ fn first_takeable_slot(target: &BlockEntity) -> Option<usize> {
         BlockEntity::EnchantingTable(_) => None,
         // Bloc jigsaw : pas un conteneur.
         BlockEntity::Jigsaw(_) => None,
+        // Lit, comparateur, détecteur de lumière, portail de l'End : pas des
+        // conteneurs en 1.20.1.
+        BlockEntity::Bed(_)
+        | BlockEntity::Comparator(_)
+        | BlockEntity::DaylightDetector(_)
+        | BlockEntity::EndPortal(_) => None,
     }
 }
 
@@ -1423,6 +1429,12 @@ fn insert_one(
         BlockEntity::EnchantingTable(_) => None,
         // Bloc jigsaw : aucun slot de conteneur.
         BlockEntity::Jigsaw(_) => None,
+        // Lit, comparateur, détecteur de lumière, portail de l'End : aucun
+        // slot de conteneur.
+        BlockEntity::Bed(_)
+        | BlockEntity::Comparator(_)
+        | BlockEntity::DaylightDetector(_)
+        | BlockEntity::EndPortal(_) => None,
         // Juke-box : `ContainerSingleItem.canPlaceItem` accepte un disque de
         // musique quand le slot est vide ; l'insertion démarre la lecture.
         BlockEntity::Jukebox(j) => {

@@ -888,6 +888,28 @@ fn block_entity_nbt_for(
             tag.set("seed", Tag::Long(state.seed));
             Some(tag)
         }
+        // Lit : `BedBlockEntity` n'a aucun `saveAdditional` (id/coordonnées
+        // seulement, couleur portée par l'état de bloc).
+        BlockEntity::Bed(_) => Some(crate::world::block_entity::bed::BedState::to_anvil(
+            original, x, world_y, z,
+        )),
+        // Comparateur : `OutputSignal` (Int), toujours écrit.
+        BlockEntity::Comparator(state) => Some(
+            crate::world::block_entity::comparator::ComparatorState::to_anvil(
+                original, state, x, world_y, z,
+            ),
+        ),
+        // Détecteur de lumière du jour / portail de l'End : aucun champ propre.
+        BlockEntity::DaylightDetector(_) => Some(
+            crate::world::block_entity::markers::DaylightDetectorState::to_anvil(
+                original, x, world_y, z,
+            ),
+        ),
+        BlockEntity::EndPortal(_) => Some(
+            crate::world::block_entity::markers::EndPortalState::to_anvil(
+                original, x, world_y, z,
+            ),
+        ),
         // Capteur sculk : `SculkSensorBlockEntity.saveAdditional` écrit
         // `last_vibration_frequency` et le compound `listener`.
         BlockEntity::SculkSensor(state) => {
@@ -1126,6 +1148,10 @@ fn imported_be_kind(id: &str) -> Option<BlockEntityKind> {
         "minecraft:bell" => Some(BlockEntityKind::Bell),
         "minecraft:enchanting_table" => Some(BlockEntityKind::EnchantingTable),
         "minecraft:jigsaw" => Some(BlockEntityKind::Jigsaw),
+        "minecraft:bed" => Some(BlockEntityKind::Bed),
+        "minecraft:comparator" => Some(BlockEntityKind::Comparator),
+        "minecraft:daylight_detector" => Some(BlockEntityKind::DaylightDetector),
+        "minecraft:end_portal" => Some(BlockEntityKind::EndPortal),
         _ => None,
     }
 }
@@ -1184,6 +1210,11 @@ fn java_be_block_matches(id: &str, block_id: u16) -> bool {
     }
     if name == "bell" {
         return crate::world::block_entity::bell::is_bell_block(block_id);
+    }
+    // `BlockEntityType.BED` est partagé par les seize lits colorés ; l'id NBT
+    // (`minecraft:bed`) ne porte pas la couleur du bloc.
+    if name == "bed" {
+        return crate::world::block_entity::bed::is_bed_block(block_id);
     }
     // `BlockEntityType.CAMPFIRE` couvre `campfire` et `soul_campfire` ; les
     // anciens exports pouvaient porter l'id `minecraft:soul_campfire`.
@@ -3948,6 +3979,36 @@ impl App {
                         }
                     }
                 }
+                (JavaBeKind::Bed, "minecraft:bed") => {
+                    // `BedBlockEntity` : couleur lue sur le bloc posé.
+                    let color = self
+                        .world
+                        .lock()
+                        .ok()
+                        .map(|world| {
+                            crate::world::block::block_of_state(
+                                world.get_state_world(pos.0, pos.1, pos.2),
+                            )
+                        })
+                        .and_then(crate::world::block_entity::bed::color_from_block_id)
+                        .unwrap_or(0);
+                    BlockEntity::Bed(crate::world::block_entity::BedState::new(color))
+                }
+                (JavaBeKind::Comparator { output_signal }, "minecraft:comparator") => {
+                    let mut state = crate::world::block_entity::ComparatorState::new();
+                    state.set_output_signal(*output_signal);
+                    BlockEntity::Comparator(state)
+                }
+                (JavaBeKind::DaylightDetector, "minecraft:daylight_detector") => {
+                    BlockEntity::DaylightDetector(
+                        crate::world::block_entity::DaylightDetectorState::new(),
+                    )
+                }
+                (JavaBeKind::Other, "minecraft:end_portal") => {
+                    BlockEntity::EndPortal(
+                        crate::world::block_entity::EndPortalState::new(),
+                    )
+                }
                 _ => {
                     skipped += 1;
                     continue;
@@ -5262,13 +5323,13 @@ mod tests {
             "aucune édition pour le brushable disparu"
         );
 
-        // Unknown raw BE (ex. comparateur non modélisé) : jamais retirée,
-        // même sans entrée moteur.
+        // Unknown raw BE (ex. piston, hors registre `BlockEntity`) : jamais
+        // retirée, même sans entrée moteur.
         let unknown_key = (50, 70, 50);
         app.java_block_entity_raw.insert(
             unknown_key,
             Tag::Compound(vec![
-                ("id".to_string(), Tag::String("minecraft:comparator".into())),
+                ("id".to_string(), Tag::String("minecraft:piston".into())),
                 ("x".to_string(), Tag::Int(50)),
                 ("y".to_string(), Tag::Int(6)),
                 ("z".to_string(), Tag::Int(50)),
@@ -9007,8 +9068,9 @@ mod tests {
 
     /// Block entities typées restantes : balise, conduit, capteurs/hurleur
     /// sculk, alambic/boîte de shulker avec `Lock`, distributeur à table de
-    /// butin en attente ; les types sans état moteur (comparateur, coffre
-    /// piégé…) restent en NBT brut sans retrait.
+    /// butin en attente ; les types sans état NBT propre (lit, détecteur de
+    /// lumière, portail de l'End) et le comparateur sont importés dans le
+    /// registre moteur ; les autres types restent en NBT brut sans retrait.
     #[test]
     fn block_entities_types_etendus_import_export() {
         use mc_anvil::nbt::Tag;
@@ -9249,7 +9311,10 @@ mod tests {
             }
             other => panic!("boîte de shulker attendue, obtenu {other:?}"),
         }
-        assert!(block_entity::get((7, 70, 2)).is_none());
+        match block_entity::get((7, 70, 2)) {
+            Some(BlockEntity::Comparator(state)) => assert_eq!(state.output_signal, 11),
+            other => panic!("comparateur attendu, obtenu {other:?}"),
+        }
         // Coffre piégé : hérite de `ChestBlockEntity`, importé en `ChestState`.
         match block_entity::get((8, 70, 2)) {
             Some(BlockEntity::Chest(state)) => {
@@ -9346,6 +9411,15 @@ mod tests {
             Some(1)
         );
         assert_eq!(shulker.nbt.get("Keep").and_then(Tag::as_str), Some("ok"));
+        // Comparateur : `OutputSignal` réécrit depuis l'état moteur, champs
+        // inconnus conservés.
+        let comparator = edit_at(7);
+        assert_eq!(
+            comparator.nbt.get("id").and_then(Tag::as_str),
+            Some("minecraft:comparator")
+        );
+        assert_eq!(comparator.nbt.get("OutputSignal"), Some(&Tag::Int(11)));
+        assert_eq!(comparator.nbt.get("Keep").and_then(Tag::as_str), Some("ok"));
         let trapped = edit_at(8);
         assert_eq!(
             trapped.nbt.get("id").and_then(Tag::as_str),
@@ -9715,4 +9789,106 @@ mod tests {
         assert!(tag.iter().any(|(k, _)| k == "Enchantments"));
         assert!(!tag.iter().any(|(k, _)| k == "StoredEnchantments"));
     }
+    /// Import Java des block entities sans NBT propre (lit, détecteur de
+    /// lumière du jour, portail de l'End) et du comparateur : ils entrent
+    /// désormais dans le registre moteur au lieu d'être ignorés, puis
+    /// reviennent à l'export avec leur `id`/coordonnées (`OutputSignal` pour
+    /// le comparateur, couleur du lit relue sur le bloc).
+    #[test]
+    fn block_entities_lit_daylight_end_portal_et_comparateur_import() {
+        use mc_anvil::nbt::Tag;
+        let _guard = block_entity::test_lock();
+        block_entity::clear_registry();
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = test_app();
+        let raw = |id: &str, x: i32| {
+            Tag::Compound(vec![
+                ("id".to_string(), Tag::String(format!("minecraft:{id}"))),
+                ("x".to_string(), Tag::Int(x)),
+                ("y".to_string(), Tag::Int(6)),
+                ("z".to_string(), Tag::Int(2)),
+            ])
+        };
+        let raws = vec![
+            raw("bed", 1),
+            raw("daylight_detector", 2),
+            raw("end_portal", 3),
+            Tag::Compound(vec![
+                ("id".to_string(), Tag::String("minecraft:comparator".into())),
+                ("x".to_string(), Tag::Int(4)),
+                ("y".to_string(), Tag::Int(6)),
+                ("z".to_string(), Tag::Int(2)),
+                ("OutputSignal".to_string(), Tag::Int(13)),
+            ]),
+        ];
+        {
+            let mut world = app.world.lock().unwrap();
+            let _ = world.get_or_create_chunk(0, 0);
+            for (x, name) in [
+                (1, "red_bed"),
+                (2, "daylight_detector"),
+                (3, "end_portal"),
+                (4, "comparator"),
+            ] {
+                let id = crate::minecraft_data::id_by_name(name).unwrap();
+                let state = crate::world::block::default_state(id);
+                world.set_state_world(x, 70, 2, state);
+            }
+        }
+        let list: Vec<_> = raws
+            .iter()
+            .map(|tag| crate::world::java_block_entities::parse_block_entity(tag).unwrap())
+            .collect();
+        app.java_block_entity_raw = raws
+            .iter()
+            .map(|tag| {
+                (
+                    (
+                        tag.get("x").and_then(Tag::as_i32).unwrap(),
+                        70,
+                        tag.get("z").and_then(Tag::as_i32).unwrap(),
+                    ),
+                    tag.clone(),
+                )
+            })
+            .collect();
+        app.import_java_block_entities(&list);
+
+        match block_entity::get((1, 70, 2)) {
+            Some(BlockEntity::Bed(state)) => assert_eq!(state.color, 14, "lit rouge"),
+            other => panic!("lit attendu, obtenu {other:?}"),
+        }
+        assert!(matches!(
+            block_entity::get((2, 70, 2)),
+            Some(BlockEntity::DaylightDetector(_))
+        ));
+        assert!(matches!(
+            block_entity::get((3, 70, 2)),
+            Some(BlockEntity::EndPortal(_))
+        ));
+        match block_entity::get((4, 70, 2)) {
+            Some(BlockEntity::Comparator(state)) => assert_eq!(state.output_signal, 13),
+            other => panic!("comparateur attendu, obtenu {other:?}"),
+        }
+        // Export : le comparateur réécrit `OutputSignal`, les marqueurs gardent
+        // leur `id` Java.
+        let (edits, removals) = app.java_block_entity_edits();
+        assert!(removals.is_empty());
+        let edit_id = |x: i32| {
+            edits
+                .iter()
+                .find(|e| e.x == x && e.z == 2)
+                .and_then(|e| e.nbt.get("id"))
+                .and_then(Tag::as_str)
+                .map(str::to_string)
+        };
+        assert_eq!(edit_id(1).as_deref(), Some("minecraft:bed"));
+        assert_eq!(edit_id(2).as_deref(), Some("minecraft:daylight_detector"));
+        assert_eq!(edit_id(3).as_deref(), Some("minecraft:end_portal"));
+        assert_eq!(edit_id(4).as_deref(), Some("minecraft:comparator"));
+        let comp = edits.iter().find(|e| e.x == 4 && e.z == 2).unwrap();
+        assert_eq!(comp.nbt.get("OutputSignal"), Some(&Tag::Int(13)));
+        block_entity::clear_registry();
+    }
+
 }

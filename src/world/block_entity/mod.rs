@@ -77,12 +77,14 @@
 
 pub mod banner;
 pub mod barrel;
+pub mod bed;
 pub mod beacon;
 pub mod beehive;
 pub mod bell;
 pub mod brushable;
 pub mod campfire;
 pub mod chest;
+pub mod comparator;
 pub mod chiseled_bookshelf;
 pub mod conduit;
 pub mod decorated_pot;
@@ -95,6 +97,7 @@ pub mod hopper;
 pub mod jigsaw;
 pub mod jukebox;
 pub mod lectern;
+pub mod markers;
 pub mod pending_loot;
 pub mod sculk_catalyst;
 pub mod sculk_sensor;
@@ -108,6 +111,9 @@ pub mod tnt;
 
 pub use crate::container::furnace::FurnaceState;
 pub use banner::{BannerState, MAX_PATTERNS as BANNER_MAX_PATTERNS};
+pub use bed::BedState;
+pub use comparator::ComparatorState;
+pub use markers::{DaylightDetectorState, EndPortalState};
 pub use barrel::{BarrelState, BARREL_SLOTS};
 pub use beacon::BeaconState;
 pub use bell::BellState;
@@ -203,11 +209,21 @@ pub enum BlockEntityKind {
     /// Bloc jigsaw (`JigsawBlockEntity`) : nom, cible, pool, état final et
     /// articulation.
     Jigsaw,
+    /// Lit (`BedBlockEntity`) : couleur `DyeColor` (aucun champ NBT Vanilla).
+    Bed,
+    /// Comparateur (`ComparatorBlockEntity`) : `OutputSignal` (Int).
+    Comparator,
+    /// Détecteur de lumière du jour (`DaylightDetectorBlockEntity`) : marqueur
+    /// sans champ persistant.
+    DaylightDetector,
+    /// Portail de l'End (`TheEndPortalBlockEntity`) : marqueur sans champ
+    /// persistant (`shouldRenderFace` d'axe Y).
+    EndPortal,
 }
 
 impl BlockEntityKind {
     /// Nombre de variantes de l'énumération (index dense du registre).
-    pub const COUNT: usize = BlockEntityKind::Jigsaw as usize + 1;
+    pub const COUNT: usize = BlockEntityKind::EndPortal as usize + 1;
 
     /// Index dense `0..COUNT` pour les tables indexées par type.
     #[inline]
@@ -254,6 +270,10 @@ impl BlockEntityKind {
             BlockEntityKind::Bell => "bell",
             BlockEntityKind::EnchantingTable => "enchanting_table",
             BlockEntityKind::Jigsaw => "jigsaw",
+            BlockEntityKind::Bed => "bed",
+            BlockEntityKind::Comparator => "comparator",
+            BlockEntityKind::DaylightDetector => "daylight_detector",
+            BlockEntityKind::EndPortal => "end_portal",
         }
     }
 
@@ -287,6 +307,10 @@ impl BlockEntityKind {
             "bell" => Some(BlockEntityKind::Bell),
             "enchanting_table" => Some(BlockEntityKind::EnchantingTable),
             "jigsaw" => Some(BlockEntityKind::Jigsaw),
+            "bed" => Some(BlockEntityKind::Bed),
+            "comparator" => Some(BlockEntityKind::Comparator),
+            "daylight_detector" => Some(BlockEntityKind::DaylightDetector),
+            "end_portal" => Some(BlockEntityKind::EndPortal),
             _ => None,
         }
     }
@@ -327,6 +351,10 @@ impl BlockEntityKind {
                 enchanting_table::is_enchanting_table_block(id)
             }
             BlockEntityKind::Jigsaw => jigsaw::is_jigsaw_block(id),
+            BlockEntityKind::Bed => bed::is_bed_block(id),
+            BlockEntityKind::Comparator => comparator::is_comparator_block(id),
+            BlockEntityKind::DaylightDetector => markers::is_daylight_detector_block(id),
+            BlockEntityKind::EndPortal => markers::is_end_portal_block(id),
         }
     }
 
@@ -402,6 +430,14 @@ pub enum BlockEntity {
     EnchantingTable(EnchantingTableState),
     /// Bloc jigsaw (`JigsawBlockEntity`).
     Jigsaw(JigsawState),
+    /// Lit (`BedBlockEntity`).
+    Bed(BedState),
+    /// Comparateur (`ComparatorBlockEntity`).
+    Comparator(ComparatorState),
+    /// Détecteur de lumière du jour (`DaylightDetectorBlockEntity`).
+    DaylightDetector(DaylightDetectorState),
+    /// Portail de l'End (`TheEndPortalBlockEntity`).
+    EndPortal(EndPortalState),
 }
 
 impl BlockEntity {
@@ -444,6 +480,10 @@ impl BlockEntity {
             BlockEntity::Bell(_) => BlockEntityKind::Bell,
             BlockEntity::EnchantingTable(_) => BlockEntityKind::EnchantingTable,
             BlockEntity::Jigsaw(_) => BlockEntityKind::Jigsaw,
+            BlockEntity::Bed(_) => BlockEntityKind::Bed,
+            BlockEntity::Comparator(_) => BlockEntityKind::Comparator,
+            BlockEntity::DaylightDetector(_) => BlockEntityKind::DaylightDetector,
+            BlockEntity::EndPortal(_) => BlockEntityKind::EndPortal,
         }
     }
 
@@ -477,6 +517,10 @@ impl BlockEntity {
             BlockEntity::Bell(_) => &[],
             BlockEntity::EnchantingTable(_) => &[],
             BlockEntity::Jigsaw(_) => &[],
+            BlockEntity::Bed(_) => &[],
+            BlockEntity::Comparator(_) => &[],
+            BlockEntity::DaylightDetector(_) => &[],
+            BlockEntity::EndPortal(_) => &[],
         }
     }
 
@@ -510,6 +554,10 @@ impl BlockEntity {
             BlockEntity::Bell(_) => &mut [],
             BlockEntity::EnchantingTable(_) => &mut [],
             BlockEntity::Jigsaw(_) => &mut [],
+            BlockEntity::Bed(_) => &mut [],
+            BlockEntity::Comparator(_) => &mut [],
+            BlockEntity::DaylightDetector(_) => &mut [],
+            BlockEntity::EndPortal(_) => &mut [],
         }
     }
 
@@ -673,6 +721,14 @@ impl BlockEntity {
             BlockEntity::EnchantingTable(_) => {}
             // `JigsawBlockEntity` : aucun `serverTick` en 1.20.1.
             BlockEntity::Jigsaw(_) => {}
+            // `BedBlockEntity`/`ComparatorBlockEntity`/
+            // `DaylightDetectorBlockEntity`/`TheEndPortalBlockEntity` : aucun
+            // `serverTick` en 1.20.1 (le comparateur est piloté par les ticks
+            // de bloc redstone).
+            BlockEntity::Bed(_) => {}
+            BlockEntity::Comparator(_) => {}
+            BlockEntity::DaylightDetector(_) => {}
+            BlockEntity::EndPortal(_) => {}
         }
     }
 
@@ -721,6 +777,10 @@ impl BlockEntity {
             BlockEntity::Bell(_) => Vec::new(),
             BlockEntity::EnchantingTable(_) => Vec::new(),
             BlockEntity::Jigsaw(_) => Vec::new(),
+            BlockEntity::Bed(_) => Vec::new(),
+            BlockEntity::Comparator(_) => Vec::new(),
+            BlockEntity::DaylightDetector(_) => Vec::new(),
+            BlockEntity::EndPortal(_) => Vec::new(),
         }
     }
 
@@ -979,6 +1039,16 @@ impl BlockEntity {
                 j.save_data(&mut extra);
                 Vec::new()
             }
+            BlockEntity::Bed(b) => {
+                b.save_data(&mut data);
+                Vec::new()
+            }
+            BlockEntity::Comparator(c) => {
+                c.save_data(&mut data);
+                Vec::new()
+            }
+            BlockEntity::DaylightDetector(_) => Vec::new(),
+            BlockEntity::EndPortal(_) => Vec::new(),
         };
         let mut saved = SavedBlockEntity {
             pos: [pos.0 as i64, pos.1 as i64, pos.2 as i64],
@@ -1277,6 +1347,14 @@ pub fn from_saved(saved: &SavedBlockEntity) -> Option<(Pos, BlockEntity)> {
         BlockEntityKind::Jigsaw => {
             BlockEntity::Jigsaw(JigsawState::load_data(&saved.extra))
         }
+        BlockEntityKind::Bed => BlockEntity::Bed(BedState::load_data(&saved.data)),
+        BlockEntityKind::Comparator => {
+            BlockEntity::Comparator(ComparatorState::load_data(&saved.data))
+        }
+        BlockEntityKind::DaylightDetector => {
+            BlockEntity::DaylightDetector(DaylightDetectorState::new())
+        }
+        BlockEntityKind::EndPortal => BlockEntity::EndPortal(EndPortalState::new()),
     };
     let mut be = be;
     // Verrou `Lock` : `ShulkerBoxState.lock` est relu par sa branche ; les
@@ -5746,7 +5824,7 @@ mod tests {
             assert!(names.insert(kind.name()), "nom unique : {}", kind.name());
         }
         assert_eq!(names.len(), BlockEntityKind::COUNT);
-        assert_eq!(BlockEntityKind::COUNT, 27);
+        assert_eq!(BlockEntityKind::COUNT, 31);
 
         let pos_a = (9100, 64, 9100);
         let pos_b = (9101, 64, 9100);
@@ -5766,6 +5844,73 @@ mod tests {
         assert!(forget(pos_b));
         assert!(!positions_of(BlockEntityKind::Hopper).contains(&pos_b));
         let _ = forget(pos_a);
+    }
+
+    /// Block entities jadis ignorées par l'import/export : lit, comparateur,
+    /// détecteur de lumière du jour et portail de l'End. Vérifie les noms
+    /// persistés, l'appariement aux blocs, la sauvegarde native (aller-retour
+    /// JSON) et la conversion Anvil.
+    #[test]
+    fn block_entities_lit_comparateur_daylight_end_portal() {
+        data();
+        let _guard = test_lock();
+        clear_registry();
+
+        let red_bed = crate::minecraft_data::id_by_name("red_bed").unwrap();
+        let comparator = crate::minecraft_data::id_by_name("comparator").unwrap();
+        let detector = crate::minecraft_data::id_by_name("daylight_detector").unwrap();
+        let portal = crate::minecraft_data::id_by_name("end_portal").unwrap();
+
+        assert!(BlockEntityKind::Bed.matches_block(red_bed));
+        assert!(BlockEntityKind::Comparator.matches_block(comparator));
+        assert!(BlockEntityKind::DaylightDetector.matches_block(detector));
+        assert!(BlockEntityKind::EndPortal.matches_block(portal));
+        assert!(!BlockEntityKind::Bed.matches_block(comparator));
+
+        for (kind, name) in [
+            (BlockEntityKind::Bed, "bed"),
+            (BlockEntityKind::Comparator, "comparator"),
+            (BlockEntityKind::DaylightDetector, "daylight_detector"),
+            (BlockEntityKind::EndPortal, "end_portal"),
+        ] {
+            assert_eq!(kind.name(), name);
+            assert_eq!(BlockEntityKind::from_name(name), Some(kind));
+        }
+
+        // Aller-retour natif (`block_entities.json`).
+        let bed = BlockEntity::Bed(BedState::new(14));
+        let comp_state = {
+            let mut c = ComparatorState::new();
+            c.set_output_signal(9);
+            c
+        };
+        let comp = BlockEntity::Comparator(comp_state);
+        let det = BlockEntity::DaylightDetector(DaylightDetectorState::new());
+        let endp = BlockEntity::EndPortal(EndPortalState::new());
+        for (i, be) in [bed, comp, det, endp].into_iter().enumerate() {
+            let pos = (9200 + i as i32, 64, 9200);
+            let saved = be.to_saved(pos);
+            let (back_pos, back) = from_saved(&saved).expect("relecture");
+            assert_eq!(back_pos, pos);
+            assert_eq!(back, be);
+        }
+
+        // Anvil : champs propres et conservation des inconnus.
+        let mut comp_state = ComparatorState::new();
+        comp_state.set_output_signal(12);
+        let tag = ComparatorState::to_anvil(None, &comp_state, 1, 70, 2);
+        assert_eq!(tag.get("id").and_then(|t| t.as_str()), Some("minecraft:comparator"));
+        assert_eq!(tag.get("OutputSignal"), Some(&mc_anvil::nbt::Tag::Int(12)));
+        let bed_tag = BedState::to_anvil(None, 1, 70, 2);
+        assert_eq!(bed_tag.get("id").and_then(|t| t.as_str()), Some("minecraft:bed"));
+        assert!(bed_tag.get("color").is_none(), "BedBlockEntity n'écrit aucun champ");
+        let det_tag = DaylightDetectorState::to_anvil(None, 1, 70, 2);
+        assert_eq!(
+            det_tag.get("id").and_then(|t| t.as_str()),
+            Some("minecraft:daylight_detector")
+        );
+        let end_tag = EndPortalState::to_anvil(None, 1, 70, 2);
+        assert_eq!(end_tag.get("id").and_then(|t| t.as_str()), Some("minecraft:end_portal"));
     }
 
     /// **Mesure reproductible** (`#[ignore]`) : 200 000 recherches dans la

@@ -1169,6 +1169,9 @@ fn template_block_entity_id(block_name: &str) -> Option<&'static str> {
     if block_name.ends_with("_head") || block_name.ends_with("_skull") {
         return Some("minecraft:skull");
     }
+    if block_name.ends_with("_bed") {
+        return Some("minecraft:bed");
+    }
     Some(match block_name {
         "chest" | "trapped_chest" => "minecraft:chest",
         "barrel" => "minecraft:barrel",
@@ -1196,6 +1199,9 @@ fn template_block_entity_id(block_name: &str) -> Option<&'static str> {
         "chiseled_bookshelf" => "minecraft:chiseled_bookshelf",
         "decorated_pot" => "minecraft:decorated_pot",
         "suspicious_sand" | "suspicious_gravel" => "minecraft:brushable_block",
+        "comparator" => "minecraft:comparator",
+        "daylight_detector" => "minecraft:daylight_detector",
+        "end_portal" => "minecraft:end_portal",
         _ => return None,
     })
 }

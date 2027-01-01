@@ -5296,6 +5296,35 @@ impl App {
                     crate::world::block_entity::ShulkerBoxState::new(),
                 ),
             );
+        } else if crate::world::block_entity::bed::is_bed_block(id) {
+            let color = crate::world::block_entity::bed::color_from_block_id(id).unwrap_or(0);
+            crate::world::block_entity::store(
+                (x, y, z),
+                crate::world::block_entity::BlockEntity::Bed(
+                    crate::world::block_entity::BedState::new(color),
+                ),
+            );
+        } else if crate::world::block_entity::comparator::is_comparator_block(id) {
+            crate::world::block_entity::store(
+                (x, y, z),
+                crate::world::block_entity::BlockEntity::Comparator(
+                    crate::world::block_entity::ComparatorState::new(),
+                ),
+            );
+        } else if crate::world::block_entity::markers::is_daylight_detector_block(id) {
+            crate::world::block_entity::store(
+                (x, y, z),
+                crate::world::block_entity::BlockEntity::DaylightDetector(
+                    crate::world::block_entity::DaylightDetectorState::new(),
+                ),
+            );
+        } else if crate::world::block_entity::markers::is_end_portal_block(id) {
+            crate::world::block_entity::store(
+                (x, y, z),
+                crate::world::block_entity::BlockEntity::EndPortal(
+                    crate::world::block_entity::EndPortalState::new(),
+                ),
+            );
         }
     }
 

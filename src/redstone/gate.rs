@@ -257,6 +257,7 @@ pub(crate) fn comparator_use(
     let output = comparator_output(world, pos, current);
     let previous = ticks.comparator_output(pos);
     ticks.set_comparator_output(pos, output);
+    crate::world::block_entity::comparator::set_output_signal(pos, i32::from(output));
     let powered = prop_bool(current, "powered").unwrap_or(false);
     let has_power = output > 0;
     if output != previous || next_mode == "compare" {
@@ -449,6 +450,7 @@ pub(crate) fn comparator_scheduled_tick(
     let output = comparator_output(world, pos, state);
     let previous = ticks.comparator_output(pos);
     ticks.set_comparator_output(pos, output);
+    crate::world::block_entity::comparator::set_output_signal(pos, i32::from(output));
     let powered = prop_bool(state, "powered").unwrap_or(false);
     let has_power = output > 0;
     if output != previous || super::props::prop(state, "mode") == Some("compare") {

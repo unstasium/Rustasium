@@ -19,6 +19,40 @@
   `rendu_des_portails_end_utilise_l_index_des_chunks` verts ; suite
   `world::chunk` et `app::frame::boss_bar_frame_tests` ciblées.
 
+### Gameplay/block entities : lit, comparateur, détecteur de lumière et portail de l'End
+- **`world/block_entity/bed.rs`, `comparator.rs`, `markers.rs`** : les quatre
+  `BlockEntity` 1.20.1 encore absentes du registre sont portées —
+  `BedBlockEntity` (`BedState.color`, couleur relue sur le bloc, aucun champ
+  NBT Vanilla), `ComparatorBlockEntity` (`ComparatorState.output_signal`,
+  clé `OutputSignal`), `DaylightDetectorBlockEntity` et
+  `TheEndPortalBlockEntity` (marqueurs sans champ, `should_render_face` d'axe
+  Y). Types persistés `"bed"`, `"comparator"`, `"daylight_detector"`,
+  `"end_portal"` (`BlockEntityKind`, `block_entities.json`,
+  `block_entity_to_nbt`/`block_entity_from_nbt`, templates de structure).
+- **`world/block_entity/mod.rs`** : variantes `BlockEntity::{Bed, Comparator,
+  DaylightDetector, EndPortal}`, appariement par bloc (`matches_block` :
+  seize lits colorés, comparateur, détecteur, portail), sauvegarde/relecture
+  native et sérialisation Anvil (`id`/coordonnées, `OutputSignal` toujours
+  écrit, champs inconnus conservés).
+- **`app/containers.rs` / `command/commands.rs`** : création par défaut à la
+  pose (`newBlockEntity`) et dans `/setblock`/`/fill`/`/clone` avec NBT.
+- **`app/java_import.rs`** : import des quatre types (plus aucun `skipped`
+  pour eux), export `OutputSignal`/`id`/coordonnées, correspondance
+  `minecraft:bed` ↔ `*_bed` pour ne pas retirer un lit intact ; le
+  comparateur importé réécrit bien `OutputSignal` et conserve ses champs
+  inconnus (`Keep`).
+- **`redstone/gate.rs`** : les mises à jour de sortie du comparateur
+  (`ComparatorBlock.refreshOutputState`) mettent en miroir le block entity
+  existant (`comparator::set_output_signal`), sans créer d'entrée dans les
+  tests purs de redstone.
+- **Tests** : `block_entities_lit_comparateur_daylight_end_portal`,
+  `comparateur_nbt_et_sauvegarde`,
+  `miroir_redstone_seulement_sur_entree_existante`,
+  `block_entities_lit_daylight_end_portal_et_comparateur_import` et
+  `block_entities_types_etendus_import_export` verts ; suites
+  `world::block_entity::` (366), `app::java_import::` (53) et `redstone::`
+  (109) vertes.
+
 ### Moteur/persistance : cache de lumière `light.bin` incrémental (révisions par chunk)
 - **`world/chunk.rs`** : `Chunk::light_revision` (u64) incrémentée à chaque
   écriture de lumière (`set_light*`, `reset_light`, `set_light_all`), lue par

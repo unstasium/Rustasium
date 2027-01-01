@@ -8901,7 +8901,7 @@ fn exec_kill(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExcep
 fn block_entity_kind_of(
     block_id: u16,
 ) -> Option<crate::world::block_entity::BlockEntityKind> {
-    const NAMES: [&str; 27] = [
+    const NAMES: [&str; 31] = [
         "chest",
         "hopper",
         "furnace",
@@ -8929,6 +8929,10 @@ fn block_entity_kind_of(
         "bell",
         "enchanting_table",
         "jigsaw",
+        "bed",
+        "comparator",
+        "daylight_detector",
+        "end_portal",
     ];
     NAMES
         .iter()
