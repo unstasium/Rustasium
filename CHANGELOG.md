@@ -1,4 +1,24 @@
 ## [Unreleased]
+### Gameplay/mobs : bonus générique de portée de poursuite au spawn (`Mob.finalizeSpawn`)
+- **`entity/mob.rs`** : `Mob::apply_random_spawn_bonus` porte le modificateur
+  permanent générique `"Random spawn bonus"` de `Mob.finalizeSpawn`
+  (`Mob.java:1029-1031`) : `AttributeModifier("Random spawn bonus",
+  triangle(0.0, 0.11485000000000001), MULTIPLY_BASE)` sur
+  `generic.follow_range`. UUID fixe par rôle (comme `Zombie.handleAttributes`)
+  ; le tirage utilise le PRNG moteur (`triangle` = `(rand01 − rand01) × écart`).
+- **`entity/spawn.rs` / `app/mobs.rs`** : appliqué aux spawns naturels
+  (`finalize_natural_spawn`, y compris le squelette jockey d'araignée) et aux
+  entités de templates de structures (`finalize_structure_mob`). Le test
+  zombie/squelette tient compte du bonus générique
+  (`FOLLOW_RANGE ≥ 35 × (1 − 0.11485)`).
+- **Écarts documentés** : le tirage générique est effectué avant les tirages
+  propres à l'espèce (ordre `super.finalizeSpawn` variable selon les
+  sous-classes Vanilla) ; `Mob.finalizeSpawn` `leftHanded` reste tiré dans
+  `Mob::new` (séquence RNG déjà documentée).
+- **Tests** : `finalize_spawn_bonus_generique_de_portee_de_poursuite` (mouton,
+  vache, cochon, poule sur 200 graines : valeur dans la plage Vanilla et
+  distribution variée) ; suites `finalize_spawn` (7 passés) vertes.
+
 ### Gameplay/mobs : conversions par le milieu (Zombie/Husk → Drowned/Zombie, Skeleton → Stray)
 - **`entity/mob.rs`** : port de `Zombie.tick` / `convertToZombieType`,
   `Husk.doUnderWaterConversion` et `Skeleton.tick` / `doFreezeConversion`
