@@ -1,4 +1,29 @@
 ## [Unreleased]
+### UI/liens : écran `ConfirmLinkScreen` et liens cliquables du chat
+- **`confirm_link.rs`** (nouveau) : portage fidèle de `ConfirmLinkScreen`
+  (1.20.1) — layout `ConfirmScreen` à trois boutons de 100×20
+  (`width/2 - 155`, `-50`, `+55`), avertissement `chat.link.warning` à
+  `y = 110` en `0xFFCCCC` pour les liens non fiables, boutons « Ouvrir »,
+  « Copier dans le presse-papiers » et « Non/Annuler ».
+- **`app/click_misc/confirm.rs`**, **`app/gui.rs`**, **`app/keyboard.rs`** :
+  `open_confirm_link` (liens de confiance : menu pause, crédits, options,
+  télémetrie, blocage social ; liens du chat : `chat.link.confirm` avec
+  avertissement), action `ConfirmAction::OpenLink`, retour à l'écran
+  précédent (Échap, Oui, Copier, Non), distinction avec la confirmation de
+  mort (`death_confirm_open` vérifie aussi l'action et l'absence d'URL).
+- **`chatscreen.rs`** : `chat_link_at` / `chat_link_at_with` — détection
+  géométrique exacte des mots `http://`/`https://` dans les lignes de chat
+  (wraps, défilement, `scale × chatScale`, option `chat.links`), et
+  **`app/click.rs`** : `on_chat_click` appelé avant les clics en jeu
+  (`ChatScreen.mouseClicked` → `ConfirmLinkScreen` ou `open_url` direct si
+  `chat.linksPrompt` désactivé).
+- **`app/settings.rs`** : `clipboard_write_commands` et `copy_to_clipboard`
+  (best-effort `wl-copy`/`xclip`/`xsel`/`pbcopy`).
+- **Tests** : `confirm_link::tests` (layout, hit-test), tests
+  `lien_de_confiance_libelles_et_retour`,
+  `lien_chat_non_fiable_avertissement_et_non_confusion_mort`,
+  `clic_sur_lien_web_dans_le_chat` ; suite `app::` (733 passés, 6 ignorés) et
+  `chatscreen::tests` (16) vertes.
 ### Gameplay/balise : son de désactivation à la casse (`BeaconBlockEntity.setRemoved`)
 - **`app/gameplay.rs`** : `block_entity_removed_sound` (son de retrait d'un
   bloc à entité, `beacon` → `block.beacon.deactivate`) ; la casse d'une

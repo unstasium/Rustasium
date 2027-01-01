@@ -39,7 +39,7 @@ impl App {
         }
 
         if let Some(url) = credits_link_at(&l, mx, my) {
-            crate::app::settings::open_url(url);
+            self.open_confirm_link(url, true);
         }
     }
 

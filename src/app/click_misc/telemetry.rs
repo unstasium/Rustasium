@@ -7,7 +7,7 @@ impl App {
         if menu::hit(l.done, mx, my) {
             self.game_state = self.telemetry_prev;
         } else if menu::hit(l.give_feedback, mx, my) {
-            crate::app::settings::open_url("https://aka.ms/javafeedback?ref=game");
+            self.open_confirm_link("https://aka.ms/javafeedback?ref=game", true);
         } else if menu::hit(l.open_data, mx, my) {
             crate::app::settings::open_url(".");
         } else if menu::hit(l.privacy, mx, my) {

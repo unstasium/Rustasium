@@ -27,7 +27,8 @@ use crate::inventory::Inventory;
 use crate::load_splash;
 use crate::world::world::World;
 use crate::{
-    audio, chatscreen, credits, gamerules, options, sharetolan, social, App, ConfirmAction,
+    audio, chatscreen, confirm_link, credits, gamerules, options, sharetolan, social, App,
+    ConfirmAction,
     GameState, WorldsUi,
 };
 
@@ -167,6 +168,8 @@ impl App {
             confirm_no: String::new(),
             confirm_action: ConfirmAction::None,
             confirm_prev: None,
+            confirm_link_url: None,
+            confirm_link_trusted: false,
             keybinds_scroll: 0.0,
             keybinds_selected: None,
             keybinds_prev: GameState::OptionsSub,

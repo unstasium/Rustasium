@@ -100,9 +100,9 @@ impl App {
                     self.stats_scroll = 0.0;
                     self.game_state = GameState::Statistics;
                 } else if menu::hit(l.feedback, mx, my) {
-                    crate::app::settings::open_url("https://aka.ms/javafeedback?ref=game");
+                    self.open_confirm_link("https://aka.ms/javafeedback?ref=game", true);
                 } else if menu::hit(l.report_bugs, mx, my) {
-                    crate::app::settings::open_url("https://aka.ms/JavaBugReport");
+                    self.open_confirm_link("https://aka.ms/JavaBugReport", true);
                 } else if menu::hit(l.quit, mx, my) {
                     self.save_world();
                     if let Some(a) = &mut self.audio {
@@ -149,6 +149,8 @@ impl App {
         self.confirm_yes = death::title_screen_text().to_string();
         self.confirm_no = death::respawn_text(false).to_string();
         self.confirm_action = ConfirmAction::None;
+        self.confirm_link_url = None;
+        self.confirm_link_trusted = false;
         self.confirm_prev = Some(GameState::Playing); // marqueur : confirmation de mort
         self.dead = false;
         self.death_ticks = 0;
@@ -158,7 +160,10 @@ impl App {
     /// La `ConfirmScreen` courante est-elle celle du DeathScreen ? (`confirm_prev`
     /// = `Playing` est le marqueur posé par [`Self::open_death_title_confirm`].)
     pub fn death_confirm_open(&self) -> bool {
-        self.game_state == GameState::Confirm && self.confirm_prev == Some(GameState::Playing)
+        self.game_state == GameState::Confirm
+            && self.confirm_prev == Some(GameState::Playing)
+            && matches!(self.confirm_action, ConfirmAction::None)
+            && self.confirm_link_url.is_none()
     }
 
     /// Clics de la `ConfirmScreen` de mort (oui = écran titre, non = respawn).

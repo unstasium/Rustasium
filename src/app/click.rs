@@ -47,6 +47,43 @@ impl App {
     }
 }
 
+impl App {
+    /// Clic gauche dans le chat ouvert (`ChatScreen.mouseClicked`) : un lien
+    /// web cliqué ouvre `ConfirmLinkScreen` (si `options.chat.linksPrompt`)
+    /// ou directement le navigateur (`Screen.openLink`). Le chat est refermé
+    /// comme quand `minecraft.setScreen(ConfirmLinkScreen)` remplace
+    /// `ChatScreen` (`ChatScreen.onClose` remet le défilement à zéro).
+    pub(crate) fn on_chat_click(&mut self, mx: f32, my: f32) {
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
+        let (sw, sh) = renderer.screen_size();
+        let scale = menu::gui_scale(sw, sh);
+        let gh = sh as f32 / scale;
+        let opts = chatscreen::ChatOptions::from_options(&self.opts);
+        let Some(url) = chatscreen::chat_link_at(
+            &renderer.gui,
+            scale,
+            gh,
+            self.chat_messages.lines(),
+            self.chat_scroll,
+            self.chat_open,
+            &opts,
+            mx,
+            my,
+        ) else {
+            return;
+        };
+        self.chat_open = false;
+        chatscreen::reset_chat_scroll(&mut self.chat_scroll, &mut self.chat_unread);
+        if opts.link_prompt_required() {
+            self.open_confirm_link(&url, false);
+        } else {
+            crate::app::settings::open_url(&url);
+        }
+    }
+}
+
 // ────────────────────────── Menu spectateur ──────────────────────────
 
 impl App {

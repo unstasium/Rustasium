@@ -83,8 +83,9 @@ impl App {
                 let lw = (renderer.gui.text_width(label, scale) / scale) as i32;
                 let rect = social::blocking_hint_rect(gw, gh, scale, lw);
                 if menu::hit(rect, mx, my) {
-                    // `ConfirmLinkScreen` non porté et hors multijoueur : le
-                    // bouton reste inactif, aucune URL n'est ouverte.
+                    // `SocialInteractionsScreen` → `ConfirmLinkScreen` (lien de
+                    // confiance `https://aka.ms/javablocking`), retour à l'écran.
+                    self.open_confirm_link("https://aka.ms/javablocking", true);
                     return;
                 }
             }

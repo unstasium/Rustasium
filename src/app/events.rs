@@ -467,6 +467,13 @@ impl ApplicationHandler for App {
                     }
                     // Clics dans les menus (toutes les fenêtres hors-jeu)
                     match self.game_state {
+                        // Chat ouvert : clic sur un lien web (`ChatScreen.mouseClicked`
+                        // → `Screen.handleComponentClicked`), avant tout clic en jeu.
+                        GameState::Playing if self.chat_open => {
+                            if *button == MouseButton::Left {
+                                self.on_chat_click(mx, my);
+                            }
+                        }
                         // Écran de mort (overlay en jeu) : Respawn / Title Screen
                         // (boutons inactifs les 20 premiers ticks, cf. death.rs).
                         GameState::Playing if self.dead => {

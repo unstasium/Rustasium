@@ -779,6 +779,126 @@ fn draw_line(
     }
 }
 
+/// Cible cliquable d'un lien web dans l'overlay de chat (`ChatScreen.mouseClicked`
+/// → `Screen.handleComponentClicked` avec `ClickEvent.Action.OPEN_URL`).
+///
+/// Reproduit la géométrie exacte du rendu ([`draw_chat_screen_with_options`]) :
+/// mêmes lignes visuelles (filtrage `chatVisibility`, wraps), même défilement
+/// borné, même échelle `scale × chatScale`, même origine `(4, i4 - 8 - 4×spacing)`.
+/// Un clic sur un mot `http://` / `https://` souligné par `options.chat.links`
+/// renvoie son URL ; sinon `None`. `links = false` désactive la détection,
+/// comme `Screen.handleComponentClicked` (`if (!options.chatLinks().get())`).
+#[allow(clippy::too_many_arguments)]
+pub fn chat_link_at_with<F>(
+    measure: F,
+    scale: f32,
+    gh: f32,
+    lines: &[ChatLine],
+    scroll: usize,
+    chat_open: bool,
+    opts: &ChatOptions,
+    mx: f32,
+    my: f32,
+) -> Option<String>
+where
+    F: Fn(&str, f32) -> f32,
+{
+    if !opts.links {
+        return None;
+    }
+    let geo = chat_geometry(gh, chat_open, opts);
+    if geo.scale <= 0.0 || geo.max_visible == 0 {
+        return None;
+    }
+    let filtered = filter_messages(lines, opts.visibility);
+    // Mêmes lignes visuelles que `expand_visual`, avec la mesure fournie.
+    let visual: Vec<Cow<'_, str>> = {
+        let mut out = Vec::new();
+        for l in &filtered {
+            let width_unit: f32 = parse_legacy_spans(&l.text)
+                .iter()
+                .map(|seg| measure(&seg.text, 1.0))
+                .sum();
+            if width_unit <= geo.width {
+                out.push(Cow::Borrowed(l.text.as_str()));
+            } else {
+                for piece in
+                    wrap_legacy_line(&l.text, geo.width, |s| measure(s, 1.0))
+                {
+                    out.push(Cow::Owned(piece));
+                }
+            }
+        }
+        out
+    };
+    let total = visual.len();
+    let page = geo.max_visible;
+    let max_scroll = chat_scroll_max(total, page);
+    let scroll = if chat_open { scroll.min(max_scroll) } else { 0 };
+    let end = total.saturating_sub(scroll);
+    let start = end.saturating_sub(page);
+    let fs = scale * geo.scale;
+    let spacing = opts.line_spacing.max(0.0);
+    for (j, text) in visual[start..end].iter().rev().enumerate() {
+        let i4 = geo.bottom - j as f32 * geo.line_height;
+        let top = (i4 - 8.0 - 4.0 * spacing) * fs;
+        if my < top || my >= top + 9.0 * fs {
+            continue;
+        }
+        let mut cursor = CHAT_OFFSET_X * fs;
+        for span in parse_legacy_spans(text) {
+            let bytes = span.text.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+                let word_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let word = &span.text[word_start..i];
+                if is_web_link(word) {
+                    let px = cursor + measure(&span.text[..word_start], fs);
+                    let w = measure(word, fs);
+                    if mx >= px && mx < px + w {
+                        return Some(word.to_string());
+                    }
+                }
+            }
+            cursor += measure(&span.text, fs);
+        }
+    }
+    None
+}
+
+/// Variante de [`chat_link_at_with`] mesurant avec `gui.text_width`.
+#[allow(clippy::too_many_arguments)]
+pub fn chat_link_at(
+    gui: &GuiRenderer,
+    scale: f32,
+    gh: f32,
+    lines: &[ChatLine],
+    scroll: usize,
+    chat_open: bool,
+    opts: &ChatOptions,
+    mx: f32,
+    my: f32,
+) -> Option<String> {
+    chat_link_at_with(
+        |s, fs| gui.text_width(s, fs),
+        scale,
+        gh,
+        lines,
+        scroll,
+        chat_open,
+        opts,
+        mx,
+        my,
+    )
+}
+
 /// Dessine l'overlay de chat avec les options Vanilla : messages empilés en bas
 /// (filtre `chatVisibility`, wraps, `chatScale`/`chatWidth`/`chatHeight`,
 /// `chatLineSpacing`, opacités, `chatColors`, `chatLinks`) + défilement +
@@ -1216,6 +1336,40 @@ mod tests {
         log.set_chat_delay(0.0);
         log.push(ChatLine::system("c"));
         assert_eq!(log.len(), 3);
+    }
+
+    #[test]
+    fn clic_sur_lien_web_dans_le_chat() {
+        use crate::chatscreen::ChatLine;
+        let measure = |s: &str, fs: f32| s.chars().count() as f32 * 6.0 * fs;
+        let lines = vec![ChatLine::plain("hello https://ok.example/x world")];
+        let opts = ChatOptions::default();
+        // Défaut : gh = 400 → bottom = 360, ligne 0 dessinée à y = 352..361 px.
+        let (mx, my) = (100.0, 355.0);
+        // « hello » = 30 px, URL « https://ok.example/x » = 120 px à partir de x=4+36=40.
+        let hit = chat_link_at_with(measure, 1.0, 400.0, &lines, 0, true, &opts, mx, my);
+        assert_eq!(hit.as_deref(), Some("https://ok.example/x"));
+        // Hors de l'URL : préfixe et suffixe.
+        assert_eq!(
+            chat_link_at_with(measure, 1.0, 400.0, &lines, 0, true, &opts, 10.0, 355.0),
+            None
+        );
+        assert_eq!(
+            chat_link_at_with(measure, 1.0, 400.0, &lines, 0, true, &opts, 250.0, 355.0),
+            None
+        );
+        // Hors de la ligne.
+        assert_eq!(
+            chat_link_at_with(measure, 1.0, 400.0, &lines, 0, true, &opts, 100.0, 100.0),
+            None
+        );
+        // Option « Web Links » désactivée : aucun lien cliquable.
+        let mut no_links = opts.clone();
+        no_links.links = false;
+        assert_eq!(
+            chat_link_at_with(measure, 1.0, 400.0, &lines, 0, true, &no_links, 100.0, 355.0),
+            None
+        );
     }
 
     // ── OptionsState ──

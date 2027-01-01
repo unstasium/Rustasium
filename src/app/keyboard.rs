@@ -725,6 +725,9 @@ impl App {
             }
             GameState::Confirm => {
                 if let PhysicalKey::Code(KeyCode::Escape) = key {
+                    // `ConfirmLinkScreen` / `ConfirmScreen` : Échap = callback(false).
+                    self.confirm_link_url = None;
+                    self.confirm_link_trusted = false;
                     self.game_state = self.confirm_prev.unwrap_or(GameState::MainMenu);
                 }
             }

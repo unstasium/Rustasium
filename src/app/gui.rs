@@ -371,17 +371,45 @@ impl App {
             }
             GameState::Confirm => {
                 let lines = self.confirm_lines.clone();
-                let l = confirm::confirm_layout_lines(gw, gh, scale, lines.len());
-                confirm::draw_confirm(
-                    &mut renderer.gui,
-                    scale,
-                    &l,
-                    &self.confirm_title,
-                    &lines,
-                    &self.confirm_yes,
-                    &self.confirm_no,
-                    (mx, my),
-                );
+                if let Some(url) = self.confirm_link_url.clone() {
+                    let _ = url;
+                    let l = confirm_link::confirm_link_layout_lines(
+                        gw,
+                        gh,
+                        scale,
+                        lines.len(),
+                    );
+                    let copy_label = crate::ui::lang_or("chat.copy", "Copy to Clipboard");
+                    let warning = crate::ui::lang_or(
+                        "chat.link.warning",
+                        "Never open links from people that you don't trust!",
+                    );
+                    confirm_link::draw_confirm_link(
+                        &mut renderer.gui,
+                        scale,
+                        &l,
+                        &self.confirm_title,
+                        &lines,
+                        &self.confirm_yes,
+                        &copy_label,
+                        &self.confirm_no,
+                        !self.confirm_link_trusted,
+                        &warning,
+                        (mx, my),
+                    );
+                } else {
+                    let l = confirm::confirm_layout_lines(gw, gh, scale, lines.len());
+                    confirm::draw_confirm(
+                        &mut renderer.gui,
+                        scale,
+                        &l,
+                        &self.confirm_title,
+                        &lines,
+                        &self.confirm_yes,
+                        &self.confirm_no,
+                        (mx, my),
+                    );
+                }
             }
             GameState::KeyBinds => {
                 let l = keybinds::keybinds_layout(gw, gh, scale);
@@ -1266,8 +1294,19 @@ impl App {
                 inside(l.cancel) || (inside(l.join) && !self.direct_ip.trim().is_empty())
             }
             GameState::Confirm => {
-                let l = confirm::confirm_layout_lines(gw, gh, scale, self.confirm_lines.len());
-                inside(l.yes) || inside(l.no)
+                if self.confirm_link_url.is_some() {
+                    let l = confirm_link::confirm_link_layout_lines(
+                        gw,
+                        gh,
+                        scale,
+                        self.confirm_lines.len(),
+                    );
+                    inside(l.yes) || inside(l.copy) || inside(l.no)
+                } else {
+                    let l =
+                        confirm::confirm_layout_lines(gw, gh, scale, self.confirm_lines.len());
+                    inside(l.yes) || inside(l.no)
+                }
             }
             GameState::KeyBinds => {
                 let l = keybinds::keybinds_layout(gw, gh, scale);

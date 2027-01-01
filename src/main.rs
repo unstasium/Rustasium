@@ -15,6 +15,7 @@ mod audio;
 mod chatscreen;
 mod command;
 mod confirm;
+mod confirm_link;
 mod container;
 mod credits;
 mod data;
@@ -129,11 +130,13 @@ enum GameState {
 }
 
 /// Action déclenchée par « Oui » dans une confirmation.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfirmAction {
     None,
     DeleteWorld(usize),
     DeleteServer(usize),
+    /// Ouvre `confirm_link_url` (lien de confiance ou lien de chat).
+    OpenLink,
 }
 
 /// Résultat d'une génération de monde en arrière-plan (thread worker).
@@ -621,6 +624,11 @@ struct App {
     confirm_no: String,
     confirm_action: ConfirmAction,
     confirm_prev: Option<GameState>,
+    /// URL de la `ConfirmLinkScreen` ouverte (`None` pour un `ConfirmScreen` normal).
+    confirm_link_url: Option<String>,
+    /// Lien de confiance (`true` : libellés `chat.link.confirmTrusted` /
+    /// `chat.link.open` / `gui.cancel`, sans avertissement).
+    confirm_link_trusted: bool,
     // Key Binds
     keybinds_scroll: f64,
     keybinds_selected: Option<usize>,

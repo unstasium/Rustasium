@@ -88,7 +88,7 @@ impl App {
                         20.0 * scale,
                     ];
                     if menu::hit(guide, mx, my) {
-                        crate::app::settings::open_url("https://aka.ms/MinecraftJavaAccessibility");
+                        self.open_confirm_link("https://aka.ms/MinecraftJavaAccessibility", true);
                         return;
                     }
                 }

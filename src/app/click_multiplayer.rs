@@ -132,6 +132,8 @@ impl App {
                             crate::minecraft_data::lang("selectServer.deleteButton").to_string();
                         self.confirm_no = crate::ui::lang_or("gui.cancel", "Cancel");
                         self.confirm_action = ConfirmAction::DeleteServer(orig);
+                        self.confirm_link_url = None;
+                        self.confirm_link_trusted = false;
                         self.confirm_prev = Some(GameState::Multiplayer);
                         self.game_state = GameState::Confirm;
                     }

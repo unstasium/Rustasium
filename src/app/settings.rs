@@ -339,6 +339,42 @@ pub fn open_url(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
+/// Commandes candidates de copie dans le presse-papiers, dans l'ordre
+/// d'essai (Wayland, X11, macOS). Chaque entrée est `(programme, arguments)`.
+/// Aucun crate presse-papiers n'est lié au moteur : `ConfirmLinkScreen.copyToClipboard`
+/// tente ces utilitaires système (best-effort, comme `open_url` avec `xdg-open`).
+pub fn clipboard_write_commands() -> &'static [(&'static str, &'static [&'static str])] {
+    &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+        ("pbcopy", &[]),
+    ]
+}
+
+/// Copie `text` dans le presse-papiers système (best-effort : essaie les
+/// utilitaires disponibles, ignore les échecs sans bloquer le jeu).
+pub fn copy_to_clipboard(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    for (program, args) in clipboard_write_commands() {
+        let Ok(mut child) = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+        return;
+    }
+}
+
 impl App {
     /// Ouvre un message d'information (PopupScreen à un seul bouton).
     pub fn open_message(&mut self, title: &str, message: &str) {

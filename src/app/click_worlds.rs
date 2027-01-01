@@ -94,6 +94,8 @@ impl App {
                         crate::minecraft_data::lang("selectWorld.deleteButton").to_string();
                     self.confirm_no = crate::minecraft_data::lang("gui.cancel").to_string();
                     self.confirm_action = ConfirmAction::DeleteWorld(orig);
+                    self.confirm_link_url = None;
+                    self.confirm_link_trusted = false;
                     self.confirm_prev = Some(GameState::SelectWorld);
                     self.game_state = GameState::Confirm;
                 } else if menu::hit(l.recreate, mx, my) {
