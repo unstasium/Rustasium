@@ -64,10 +64,14 @@
 // aux mobs. `maybeDoSlideEffects` (1/5 son `block.honey_block.slide`, 1/5
 // 5 particules `BLOCK` de miel aux coordonnées de l'entité) est calculé par
 // [`honey_slide_effect_rolls`] (deux tirages `nextInt(5)` dans l'ordre Java :
-// son puis particules) et émis par l'app pour le joueur et les mobs ;
-// écarts documentés : les entités non-LivingEntity (wagonnets, TNT amorcé,
-// bateaux) n'émettent pas encore ces effets et le tirage utilise le PRNG du
-// moteur (`rand_int`) au lieu du `RandomSource` du niveau.
+// son puis particules) et émis par l'app pour le joueur, les mobs, les
+// wagonnets, le TNT amorcé et les bateaux (`doesEntityDoHoneyBlockSlideEffects`,
+// [`entity_inside_honey_slide`] porte le glissement des entités non vivantes :
+// objets, orbes d'XP, blocs tombants, wagonnets, bateaux, TNT) ; écart
+// documenté : les projectiles (`AbstractArrow`/`ThrowableProjectile`/
+// `ShulkerBullet` appellent `checkInsideBlocks` en Vanilla) ne glissent pas
+// encore sur le miel ; le tirage utilise le PRNG du moteur (`rand_int`) au
+// lieu du `RandomSource` du niveau.
 use std::cell::{Cell, RefCell};
 use std::hash::Hasher;
 use std::sync::OnceLock;
@@ -512,6 +516,69 @@ pub fn honey_slide_movement(velocity: &mut Vector3<f32>, fall_distance: &mut f32
 #[inline]
 pub fn honey_slide_effect_rolls(sound_roll: u32, particle_roll: u32) -> (bool, bool) {
     (sound_roll == 0, particle_roll == 0)
+}
+
+/// `Entity.checkInsideBlocks` → `HoneyBlock.entityInside` pour une entité
+/// quelconque (objets, orbes d'XP, blocs tombants, wagonnets, bateaux, TNT) :
+/// balaie la boîte englobante `min..max` avec l'epsilon `1e-7` de Vanilla et,
+/// dès qu'une cellule de miel satisfait `isSlidingDown`, applique
+/// `doSlideMovement` (vitesse verticale clampée à `-0.05`, horizontale
+/// réduite si `vy < -0.13`) et remet `fall_distance` à zéro s'il est fourni.
+///
+/// Comme la version mobs, un seul `doSlideMovement` par tick est appliqué
+/// (idempotent) ; les tirages d'effets (`maybeDoSlideEffects`) restent à la
+/// charge de l'appelant, qui seul sait si l'espèce est éligible
+/// (`LivingEntity`/wagonnet/TNT/bateau).
+pub fn entity_inside_honey_slide(
+    world: &World,
+    min: [f32; 3],
+    max: [f32; 3],
+    position: [f32; 3],
+    on_ground: bool,
+    bb_width: f32,
+    velocity: &mut Vector3<f32>,
+    fall_distance: Option<&mut f32>,
+) -> bool {
+    if on_ground {
+        return false;
+    }
+    let x0 = (min[0] as f64 + 1.0e-7).floor() as i32;
+    let y0 = (min[1] as f64 + 1.0e-7).floor() as i32;
+    let z0 = (min[2] as f64 + 1.0e-7).floor() as i32;
+    let x1 = (max[0] as f64 - 1.0e-7).floor() as i32;
+    let y1 = (max[1] as f64 - 1.0e-7).floor() as i32;
+    let z1 = (max[2] as f64 - 1.0e-7).floor() as i32;
+    let mut sliding = false;
+    'scan: for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let state = world.get_state_world(x, y, z);
+                if inside_state_flags(state) & INSIDE_HONEY == 0 {
+                    continue;
+                }
+                if honey_slide_is_sliding_down(
+                    (x, y, z),
+                    position,
+                    velocity.y,
+                    on_ground,
+                    bb_width,
+                ) {
+                    sliding = true;
+                    break 'scan;
+                }
+            }
+        }
+    }
+    if sliding {
+        match fall_distance {
+            Some(fall) => honey_slide_movement(velocity, fall),
+            None => {
+                let mut fall = 0.0;
+                honey_slide_movement(velocity, &mut fall);
+            }
+        }
+    }
+    sliding
 }
 
 /// Drapeaux d'un état de bloc pour `Entity.checkInsideBlocks` (joueur et
@@ -2541,6 +2608,69 @@ mod tests {
         assert_eq!(honey_slide_effect_rolls(0, 1), (true, false));
         assert_eq!(honey_slide_effect_rolls(4, 0), (false, true));
         assert_eq!(honey_slide_effect_rolls(1, 4), (false, false));
+    }
+
+    /// `entity_inside_honey_slide` : balayage AABB `checkInsideBlocks` et
+    /// `doSlideMovement` sur une entité non vivante (bateau 1.375 de large au
+    /// bord d'un bloc de miel) ; aucun effet sans cellule de miel.
+    #[test]
+    fn glissement_miel_balayage_aabb_non_vivant() {
+        data();
+        let mut world = crate::world::world::World::with_seed(5);
+        world
+            .chunks
+            .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+        let honey = crate::minecraft_data::id_by_name("honey_block").unwrap();
+        world.set_block_world(5, 10, 5, honey);
+        let width = 1.375f32;
+        let hw = width * 0.5;
+        // Centre à 1.15 du centre du bloc (> 0.4375 + width/2 = 1.125) et
+        // sous le dessus 10.9375 : glisse.
+        let pos = [6.65f32, 10.93, 5.5];
+        let min = [pos[0] - hw, pos[1], pos[2] - hw];
+        let max = [pos[0] + hw, pos[1] + 0.5625, pos[2] + hw];
+        let mut v = Vector3::new(0.4, -0.2, 1.0);
+        let mut fall = 4.0;
+        assert!(entity_inside_honey_slide(
+            &world,
+            min,
+            max,
+            pos,
+            false,
+            width,
+            &mut v,
+            Some(&mut fall),
+        ));
+        assert!((v.y + 0.05).abs() < 1e-6);
+        assert!((v.x - 0.1).abs() < 1e-6);
+        assert!((v.z - 0.25).abs() < 1e-6);
+        assert_eq!(fall, 0.0);
+        // Au sol : aucun glissement, vitesse inchangée.
+        let mut v = Vector3::new(0.4, -0.2, 1.0);
+        assert!(!entity_inside_honey_slide(
+            &world,
+            min,
+            max,
+            pos,
+            true,
+            width,
+            &mut v,
+            None,
+        ));
+        assert_eq!(v, Vector3::new(0.4, -0.2, 1.0));
+        // Aucun bloc de miel dans l'AABB : rien.
+        let mut v = Vector3::new(0.4, -0.2, 1.0);
+        assert!(!entity_inside_honey_slide(
+            &world,
+            [2.0, 10.5, 2.0],
+            [2.5, 11.0, 2.5],
+            [2.25, 10.5, 2.25],
+            false,
+            0.5,
+            &mut v,
+            None,
+        ));
+        assert_eq!(v, Vector3::new(0.4, -0.2, 1.0));
     }
 }
 

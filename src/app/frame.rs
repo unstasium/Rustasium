@@ -1579,6 +1579,59 @@ impl App {
                         }
                     }
                 }
+                // `HoneyBlock.maybeDoSlideEffects` des bateaux et wagonnets :
+                // son `block.honey_block.slide` (1/5) et 5 particules `BLOCK`
+                // de miel (1/5), événements consommés comme la fumée des
+                // wagonnets-fourneaux.
+                if self
+                    .worlds
+                    .vehicle_events
+                    .iter()
+                    .any(|e| matches!(e, crate::world::vehicle::VehicleEvent::HoneySlide { .. }))
+                {
+                    let slides: Vec<(cgmath::Vector3<f32>, bool, bool)> = self
+                        .worlds
+                        .vehicle_events
+                        .iter()
+                        .filter_map(|e| match e {
+                            crate::world::vehicle::VehicleEvent::HoneySlide {
+                                position,
+                                sound,
+                                particles,
+                            } => Some((*position, *sound, *particles)),
+                            _ => None,
+                        })
+                        .collect();
+                    self.worlds.vehicle_events.retain(|e| {
+                        !matches!(
+                            e,
+                            crate::world::vehicle::VehicleEvent::HoneySlide { .. }
+                        )
+                    });
+                    let honey = crate::minecraft_data::id_by_name("honey_block");
+                    for (position, sound, particles) in slides {
+                        if sound {
+                            if let Some(a) = &mut self.audio {
+                                a.play_named(
+                                    "block.honey_block.slide",
+                                    crate::audio::SoundCategory::Neutral,
+                                    [position.x, position.y, position.z],
+                                    1.0,
+                                    1.0,
+                                );
+                            }
+                        }
+                        if particles {
+                            if let (Some(renderer), Some(block)) =
+                                (&mut self.renderer, honey)
+                            {
+                                renderer.particles_mut().spawn_block_particles(
+                                    block, position, 5,
+                                );
+                            }
+                        }
+                    }
+                }
                 self.apply_breeding_advancements();
                 if let Some(dmg) = mob_damage {
                     let applied = self.player_health.apply_damage(dmg);
@@ -2742,6 +2795,39 @@ impl App {
                                     ),
                                     cgmath::Vector3::new(0.0, 0.0, 0.0),
                                 );
+                            }
+                        }
+                        crate::world::block_entity::tnt::TntFx::HoneySlide {
+                            pos,
+                            sound,
+                            particles,
+                        } => {
+                            if sound {
+                                if let Some(a) = &mut self.audio {
+                                    a.play_named(
+                                        "block.honey_block.slide",
+                                        crate::audio::SoundCategory::Neutral,
+                                        [pos[0] as f32, pos[1] as f32, pos[2] as f32],
+                                        1.0,
+                                        1.0,
+                                    );
+                                }
+                            }
+                            if particles {
+                                if let (Some(renderer), Some(block)) = (
+                                    &mut self.renderer,
+                                    crate::minecraft_data::id_by_name("honey_block"),
+                                ) {
+                                    renderer.particles_mut().spawn_block_particles(
+                                        block,
+                                        cgmath::Vector3::new(
+                                            pos[0] as f32,
+                                            pos[1] as f32,
+                                            pos[2] as f32,
+                                        ),
+                                        5,
+                                    );
+                                }
                             }
                         }
                     }

@@ -344,6 +344,53 @@ impl PrimedTnt {
         }
         self.on_ground = on_ground;
 
+        // `Entity.move` → `tryCheckInsideBlocks` → `HoneyBlock.entityInside` :
+        // glissement le long du miel (`doSlideMovement`) puis
+        // `maybeDoSlideEffects` (deux tirages `nextInt(5)` : son
+        // `block.honey_block.slide` vol./ton 1, puis 5 particules `BLOCK` de
+        // miel via l'événement 53). Placé avant `scale(0.98)` comme Vanilla
+        // (`Entity.move` appelé au début de `PrimedTnt.tick`).
+        {
+            let aabb = self.aabb();
+            let mut rng = std::mem::replace(&mut world.random_tick_rng, 1);
+            if rng == 0 {
+                rng = 1;
+            }
+            let slid = crate::world::block::environment::entity_inside_honey_slide(
+                world,
+                [aabb.min.x, aabb.min.y, aabb.min.z],
+                [aabb.max.x, aabb.max.y, aabb.max.z],
+                [self.position.x, self.position.y, self.position.z],
+                on_ground,
+                TNT_WIDTH,
+                &mut self.velocity,
+                None,
+            );
+            world.random_tick_rng = rng;
+            if slid {
+                let mut rng = world.random_tick_rng;
+                let sound_roll = crate::entity::rand_int(&mut rng, 5);
+                let particle_roll = crate::entity::rand_int(&mut rng, 5);
+                world.random_tick_rng = rng;
+                let (sound, particles) =
+                    crate::world::block::environment::honey_slide_effect_rolls(
+                        sound_roll,
+                        particle_roll,
+                    );
+                PENDING_FX.with(|slot| {
+                    slot.borrow_mut().push(TntFx::HoneySlide {
+                        pos: [
+                            self.position.x as f64,
+                            self.position.y as f64,
+                            self.position.z as f64,
+                        ],
+                        sound,
+                        particles,
+                    })
+                });
+            }
+        }
+
         // Traînée ×0.98 puis rebond amorti au sol (`multiply(0.7, -0.5, 0.7)`).
         self.velocity *= 0.98;
         if on_ground {
@@ -427,6 +474,14 @@ pub enum TntFx {
     /// `ParticleTypes.SMOKE` à `(x, y + 0.5, z)` — `PrimedTnt.tick`, un par
     /// tick tant que la fuse est amorcée.
     Smoke { pos: [f64; 3] },
+    /// `HoneyBlock.maybeDoSlideEffects` sur un TNT amorcé qui glisse le long
+    /// d'un bloc de miel : son `block.honey_block.slide` si `sound`, puis
+    /// événement 53 → 5 particules `BLOCK` de miel si `particles`.
+    HoneySlide {
+        pos: [f64; 3],
+        sound: bool,
+        particles: bool,
+    },
 }
 
 /// Retire les effets en attente (l'app joue les sons, émet les particules).
@@ -1007,6 +1062,57 @@ mod tests {
             Some(TntOwner::Player),
             "`Explosion.getIndirectSourceEntity` = propriétaire du TNT"
         );
+        clear_primed();
+        clear_pending_fx();
+    }
+
+    /// `PrimedTnt.tick` → `Entity.move` → `tryCheckInsideBlocks` →
+    /// `HoneyBlock.entityInside` : un TNT amorcé qui frôle un bloc de miel
+    /// glisse (vitesse verticale ramenée à -0.05 puis ×0.98) et publie son
+    /// effet `HoneySlide` avec deux tirages `nextInt(5)`.
+    #[test]
+    fn primed_tnt_glisse_sur_le_miel_et_publie_ses_effets() {
+        data();
+        let _guard = test_lock();
+        clear_primed();
+        clear_pending_fx();
+        let mut world = flat_world(11);
+        let honey = crate::minecraft_data::id_by_name("honey_block").unwrap();
+        world.set_block_world(5, 301, 5, honey);
+        world.random_tick_rng = 77;
+        PRIMED.with(|slot| {
+            slot.borrow_mut().push(PrimedTnt {
+                position: Vector3::new(6.46, 300.9, 5.5),
+                prev_position: Vector3::new(6.46, 300.9, 5.5),
+                velocity: Vector3::new(0.0, -0.2, 0.0),
+                fuse: 5,
+                on_ground: false,
+                owner: None,
+            })
+        });
+        let mut ref_rng = 77u32;
+        let sound_roll = crate::entity::rand_int(&mut ref_rng, 5);
+        let particle_roll = crate::entity::rand_int(&mut ref_rng, 5);
+        let (sound, particles) = crate::world::block::environment::honey_slide_effect_rolls(
+            sound_roll,
+            particle_roll,
+        );
+        tick_all(&mut world);
+        let list = take_primed();
+        assert_eq!(list.len(), 1);
+        let vy = list[0].velocity.y;
+        // `doSlideMovement` (-0.05) puis `scale(0.98)` de `PrimedTnt.tick`.
+        assert!((vy + 0.049).abs() < 1e-5, "vy = {vy}");
+        let fx = take_pending_fx();
+        assert!(
+            fx.contains(&TntFx::HoneySlide {
+                pos: [list[0].position.x as f64, list[0].position.y as f64, list[0].position.z as f64],
+                sound,
+                particles,
+            }),
+            "effet HoneySlide attendu : {fx:?}"
+        );
+        assert_eq!(world.random_tick_rng, ref_rng);
         clear_primed();
         clear_pending_fx();
     }

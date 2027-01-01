@@ -201,6 +201,20 @@ impl XpOrb {
 
         let landed = self.move_and_collide(world);
         self.on_ground = landed;
+        // `Entity.move` → `tryCheckInsideBlocks` → `HoneyBlock.entityInside` :
+        // glissement le long du miel (sans effets, `ExperienceOrb` n'est pas
+        // éligible à `doesEntityDoHoneyBlockSlideEffects`).
+        let aabb = self.aabb();
+        crate::world::block::environment::entity_inside_honey_slide(
+            world,
+            [aabb.min.x, aabb.min.y, aabb.min.z],
+            [aabb.max.x, aabb.max.y, aabb.max.z],
+            [self.position.x, self.position.y, self.position.z],
+            landed,
+            XP_ORB_WIDTH,
+            &mut self.velocity,
+            None,
+        );
 
         // Friction du bloc sous les pieds (`getOnPos(0.999999F)`).
         let mut f = XP_ORB_DRAG;

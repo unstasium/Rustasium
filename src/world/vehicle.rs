@@ -195,6 +195,14 @@ pub const MINECART_TNT_RADIUS_RANDOM: f32 = 1.5;
 /// `MinecartTNT.explode` : vitesse horizontale (racine) plafonnée à `5.0`.
 pub const MINECART_TNT_RADIUS_MAX_SPEED: f32 = 5.0;
 
+/// `HoneyBlock.maybeDoSlideEffects` : deux tirages `nextInt(5)` (son puis
+/// particules), consommés par le PRNG fourni.
+pub fn honey_slide_rolls(rng: &mut u32) -> (bool, bool) {
+    let sound_roll = crate::entity::rand_int(rng, 5);
+    let particle_roll = crate::entity::rand_int(rng, 5);
+    crate::world::block::environment::honey_slide_effect_rolls(sound_roll, particle_roll)
+}
+
 /// `MinecartTNT.explode` (`MinecartTNT.java:97-106`) : rayon Vanilla
 /// `4.0 + random.nextDouble() * 1.5 * min(sqrt(vitesse²), 5.0)`.
 ///
@@ -499,6 +507,14 @@ pub enum VehicleEvent {
     /// Fumée d'un wagonnet-fourneau allumé (`MinecartFurnace.tick` :
     /// `ParticleTypes.LARGE_SMOKE` à `(x, y + 0.8, z)`).
     Smoke { position: Vector3<f32> },
+    /// `HoneyBlock.maybeDoSlideEffects` (bateau / wagonnet) : `sound` pour
+    /// `block.honey_block.slide` (volume/pitch 1), `particles` pour
+    /// l'événement 53 → 5 particules `BLOCK` de miel à la position du véhicule.
+    HoneySlide {
+        position: Vector3<f32>,
+        sound: bool,
+        particles: bool,
+    },
 }
 
 /// Type de rail détecté sous un wagonnet.
@@ -1148,6 +1164,38 @@ impl Boat {
         events
     }
 
+    /// `Entity.checkInsideBlocks` → `HoneyBlock.entityInside` d'un bateau :
+    /// `doSlideMovement` (vitesse verticale clampée à `-0.05`, horizontale
+    /// réduite si `vy < -0.13`) puis `maybeDoSlideEffects` (deux tirages
+    /// `nextInt(5)` : son puis 5 particules). `Boat.tick` (l.315) appelle
+    /// `checkInsideBlocks()` explicitement et `Entity.move` le fait aussi ;
+    /// le second passage ne glisse pas (vitesse déjà à `-0.05 > -0.08`).
+    /// `onGround` est approché par `Boat.Status.ON_LAND` (le bateau Rust ne
+    /// conserve pas le drapeau `Entity.onGround` séparé).
+    pub fn apply_honey_slide(&mut self, world: &World, rng: &mut u32) -> Option<VehicleEvent> {
+        let aabb = self.aabb();
+        let on_ground = self.status == BoatStatus::OnLand;
+        if crate::world::block::environment::entity_inside_honey_slide(
+            world,
+            [aabb[0], aabb[1], aabb[2]],
+            [aabb[3], aabb[4], aabb[5]],
+            [self.position.x, self.position.y, self.position.z],
+            on_ground,
+            BOAT_WIDTH,
+            &mut self.velocity,
+            None,
+        ) {
+            let (sound, particles) = honey_slide_rolls(rng);
+            Some(VehicleEvent::HoneySlide {
+                position: self.position,
+                sound,
+                particles,
+            })
+        } else {
+            None
+        }
+    }
+
     /// `Boat.onAboveBubbleCol(dragDown)` : mémorise le sens de la colonne et
     /// arme `bubbleTime` à 60 s'il était nul (pas de particules/sons locaux
     /// ici, côté rendu/audio).
@@ -1784,6 +1832,34 @@ impl Minecart {
             }
         }
         found
+    }
+
+    /// `AbstractMinecart.tick` → `checkInsideBlocks` → `HoneyBlock.entityInside` :
+    /// glissement le long du miel puis `maybeDoSlideEffects` (deux tirages
+    /// `nextInt(5)` : son puis particules). Même logique que le bateau ;
+    /// `onGround` vient de `on_ground_at` (aucun drapeau séparé dans `Minecart`).
+    pub fn apply_honey_slide(&mut self, world: &World, rng: &mut u32) -> Option<VehicleEvent> {
+        let aabb = self.aabb();
+        let on_ground = self.on_ground_at(world);
+        if crate::world::block::environment::entity_inside_honey_slide(
+            world,
+            [aabb[0], aabb[1], aabb[2]],
+            [aabb[3], aabb[4], aabb[5]],
+            [self.position.x, self.position.y, self.position.z],
+            on_ground,
+            MINECART_WIDTH,
+            &mut self.velocity,
+            None,
+        ) {
+            let (sound, particles) = honey_slide_rolls(rng);
+            Some(VehicleEvent::HoneySlide {
+                position: self.position,
+                sound,
+                particles,
+            })
+        } else {
+            None
+        }
     }
 
     /// `Entity.isInWater` (approximation par le fluide aux pieds).
@@ -2847,4 +2923,61 @@ mod tests {
         assert_ne!(cmd.command_block_id, 0);
     }
 
+    /// `HoneyBlock.maybeDoSlideEffects` sur un bateau et un wagonnet au bord
+    /// d'un bloc de miel : vitesse clampée à -0.05, événement `HoneySlide`
+    /// avec les deux tirages `nextInt(5)` (son puis particules) ; rien hors
+    /// de l'AABB du miel.
+    #[test]
+    fn bateau_et_wagonnet_glissent_sur_le_miel_avec_effets() {
+        let mut world = empty_world();
+        set_block(&mut world, 5, 10, 5, "honey_block");
+
+        let mut boat = Boat::new(BoatKind::Oak, Vector3::new(6.65, 10.93, 5.5));
+        boat.velocity = Vector3::new(0.4, -0.2, 1.0);
+        let mut rng = 1234u32;
+        let mut ref_rng = rng;
+        let expected = honey_slide_rolls(&mut ref_rng);
+        let ev = boat
+            .apply_honey_slide(&world, &mut rng)
+            .expect("bateau en glissement");
+        assert_eq!(
+            ev,
+            VehicleEvent::HoneySlide {
+                position: boat.position,
+                sound: expected.0,
+                particles: expected.1,
+            }
+        );
+        assert_eq!(rng, ref_rng);
+        assert!((boat.velocity.y + 0.05).abs() < 1e-6);
+        assert!((boat.velocity.x - 0.1).abs() < 1e-6);
+        assert!((boat.velocity.z - 0.25).abs() < 1e-6);
+
+        let mut cart = Minecart::new(MinecartKind::Rideable, Vector3::new(6.46, 10.93, 5.5));
+        cart.velocity = Vector3::new(0.4, -0.2, 1.0);
+        let mut rng = 99u32;
+        let mut ref_rng = rng;
+        let expected = honey_slide_rolls(&mut ref_rng);
+        let ev = cart
+            .apply_honey_slide(&world, &mut rng)
+            .expect("wagonnet en glissement");
+        assert_eq!(
+            ev,
+            VehicleEvent::HoneySlide {
+                position: cart.position,
+                sound: expected.0,
+                particles: expected.1,
+            }
+        );
+        assert_eq!(rng, ref_rng);
+        assert!((cart.velocity.y + 0.05).abs() < 1e-6);
+
+        // Loin du miel : aucun événement, vitesse inchangée.
+        let mut far = Boat::new(BoatKind::Oak, Vector3::new(2.5, 10.93, 2.5));
+        far.velocity = Vector3::new(0.0, -0.5, 0.0);
+        let mut rng = 7u32;
+        assert!(far.apply_honey_slide(&world, &mut rng).is_none());
+        assert_eq!(far.velocity.y, -0.5);
+        assert_eq!(rng, 7);
+    }
 }

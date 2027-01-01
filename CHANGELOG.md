@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Gameplay/blocs : glissement sur le miel des entités non vivantes (bateaux, wagonnets, TNT, objets, orbes, blocs tombants)
+- **`world/block/environment.rs`** : nouveau `entity_inside_honey_slide` —
+  équivalent `Entity.checkInsideBlocks` → `HoneyBlock.entityInside` pour une
+  entité quelconque : balayage de l'AABB avec l'epsilon `1e-7`, test
+  `isSlidingDown` sur chaque cellule `honey_block`, puis `doSlideMovement`
+  (`vy = -0.05`, horizontales réduites par `-0.05 / vy` si `vy < -0.13`,
+  `fallDistance` remise à 0). En-tête d'écarts mis à jour (projectiles
+  toujours non portés).
+- **`world/vehicle.rs`** : `VehicleEvent::HoneySlide { position, sound,
+  particles }` et `Boat::apply_honey_slide` / `Minecart::apply_honey_slide` :
+  `maybeDoSlideEffects` avec les deux tirages `nextInt(5)` (son
+  `block.honey_block.slide` volume/ton 1, puis 5 particules `BLOCK` de miel),
+  `Boat`/`Minecart` restant des entités éligibles Vanilla
+  (`doesEntityDoHoneyBlockSlideEffects`). `onGround` approché par
+  `Boat.Status.ON_LAND` / `on_ground_at` (écart documenté).
+- **`world/block_entity/tnt.rs`** : `PrimedTnt.tick` applique le glissement
+  dans `move` (avant `scale(0.98)`) et publie `TntFx::HoneySlide` (même ordre
+  de tirages) ; `app/frame.rs` joue le son et émet les 5 particules.
+- **`app/mobs.rs`** : `tick_vehicles` partage `world.random_tick_rng`
+  (`Level.random`) pour les bateaux et wagonnets et pousse les événements
+  `HoneySlide`, consommés par `app/frame.rs`.
+- **`entity/mod.rs` / `entity/xp_orb.rs` / `entity/falling_block.rs`** : les
+  objets, orbes d'XP et blocs tombants glissent aussi le long du miel
+  (`doSlideMovement` seul, sans effets comme `doesEntityDoHoneyBlockSlideEffects`
+  les exclut), au même point d'ordre que `tryCheckInsideBlocks` dans
+  `Entity.move`.
+- **Tests** : `glissement_miel_balayage_aabb_non_vivant`,
+  `bateau_et_wagonnet_glissent_sur_le_miel_avec_effets`,
+  `primed_tnt_glisse_sur_le_miel_et_publie_ses_effets` ; suites
+  `world::vehicle::tests` (25), `world::block::environment::tests` (24),
+  `world::block_entity::tnt::tests` (17), `entity::falling_block` (12),
+  `entity::xp_orb` (14) et `item_entity_` (12) vertes.
+
 ### Rendu/entités : objets tenus des illagers conditionnés au renderer Vanilla
 - **`entity/mob.rs`** : `Mob::render_visuals` masque l'objet tenu (main
   principale et secondaire, ainsi que son reflet) selon `ItemInHandLayer`

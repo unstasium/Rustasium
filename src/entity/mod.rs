@@ -383,36 +383,57 @@ impl ItemEntity {
         let y1 = (aabb.max.y as f64 - 1.0e-7).floor() as i32;
         let z1 = (aabb.max.z as f64 - 1.0e-7).floor() as i32;
         let mut hot = false;
+        let mut honey = false;
         for x in x0..=x1 {
             for y in y0..=y1 {
                 for z in z0..=z1 {
-                    let block = world.get_block_world(x, y, z);
-                    if block == 0 {
+                    let state = world.get_state_world(x, y, z);
+                    if state == 0 {
                         continue;
                     }
-                    let name = crate::minecraft_data::block_name(block);
-                    match name {
-                        "fire" | "soul_fire" => {
-                            hot = true;
-                            if !self.is_fire_immune() {
-                                self.remaining_fire_ticks += 1;
-                                if self.remaining_fire_ticks == 0 {
-                                    self.set_seconds_on_fire(8);
-                                }
-                            }
-                            let damage = if name == "soul_fire" { 2.0 } else { 1.0 };
-                            if !self.is_fire_immune() {
-                                self.hurt_item(damage);
+                    use crate::world::block::environment as env;
+                    let flags = env::inside_state_flags(state);
+                    if flags & env::INSIDE_FIRE != 0 {
+                        let block = crate::world::block::block_of_state(state);
+                        let name = crate::minecraft_data::block_name(block);
+                        hot = true;
+                        if !self.is_fire_immune() {
+                            self.remaining_fire_ticks += 1;
+                            if self.remaining_fire_ticks == 0 {
+                                self.set_seconds_on_fire(8);
                             }
                         }
-                        "cactus" => {
-                            self.hurt_item(1.0);
+                        let damage = if name == "soul_fire" { 2.0 } else { 1.0 };
+                        if !self.is_fire_immune() {
+                            self.hurt_item(damage);
                         }
-                        "lava" => hot = true,
-                        _ => {}
+                    }
+                    if flags & env::INSIDE_CACTUS != 0 {
+                        self.hurt_item(1.0);
+                    }
+                    if flags & env::INSIDE_LAVA != 0 {
+                        hot = true;
+                    }
+                    if flags & env::INSIDE_HONEY != 0
+                        && env::honey_slide_is_sliding_down(
+                            (x, y, z),
+                            [self.position.x, self.position.y, self.position.z],
+                            self.velocity.y,
+                            self.on_ground,
+                            ITEM_WIDTH,
+                        )
+                    {
+                        honey = true;
                     }
                 }
             }
+        }
+        if honey {
+            let mut fall = 0.0;
+            crate::world::block::environment::honey_slide_movement(
+                &mut self.velocity,
+                &mut fall,
+            );
         }
         hot
     }

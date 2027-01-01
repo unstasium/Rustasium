@@ -9130,11 +9130,23 @@ impl App {
                     .div_euclid(crate::world::chunk::CHUNK_SIZE_Z as i32);
                 world.get_chunk(cx, cz).is_some()
             };
+            // PRNG du niveau partagé (`Level.random`) pour
+            // `HoneyBlock.maybeDoSlideEffects` des bateaux/wagonnets (deux
+            // tirages `nextInt(5)` par entité qui glisse).
+            let mut world_rng = world.random_tick_rng;
+            if world_rng == 0 {
+                world_rng = 1;
+            }
             for boat in &mut self.worlds.boats {
                 if !loaded(&world, boat.position) {
                     continue;
                 }
                 events.extend(boat.tick(&world));
+                // `Boat.tick` → `checkInsideBlocks` → `HoneyBlock.entityInside` :
+                // glissement le long du miel et effets (son/particules 1/5).
+                if let Some(ev) = boat.apply_honey_slide(&world, &mut world_rng) {
+                    events.push(ev);
+                }
                 // `WaterlilyBlock.entityInside` : un bateau dont l'AABB
                 // recoupe un `lily_pad` le détruit (`destroyBlock(pos, true,
                 // boat)`) — butin de bloc et son de casse différés vers les
@@ -9182,6 +9194,11 @@ impl App {
                     continue;
                 }
                 events.extend(minecart.tick(&world));
+                // `AbstractMinecart.tick` → `checkInsideBlocks` →
+                // `HoneyBlock.entityInside` : glissement + effets.
+                if let Some(ev) = minecart.apply_honey_slide(&world, &mut world_rng) {
+                    events.push(ev);
+                }
                 // `MinecartCommandBlock.activateMinecart(..., powered=true)` :
                 // exécute la commande sur rail activateur alimenté (cooldown 4
                 // ticks, `BaseCommandBlock.performCommand`).
@@ -9242,6 +9259,7 @@ impl App {
                     );
                 }
             }
+            world.random_tick_rng = world_rng;
             if !rail_passes.is_empty() {
                 // Sondes à jour (positions après tick) pour
                 // `minecart_on_rail`/la sortie analogique lue par le rail

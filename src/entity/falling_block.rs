@@ -294,6 +294,20 @@ impl FallingBlock {
         if !on_ground && dy < 0.0 {
             self.fall_distance += -dy;
         }
+        // `Entity.move` → `tryCheckInsideBlocks` → `HoneyBlock.entityInside`
+        // (`doSlideMovement`, sans effets : `FallingBlockEntity` n'est pas une
+        // entité à effets de glissement Vanilla).
+        let aabb = self.aabb();
+        crate::world::block::environment::entity_inside_honey_slide(
+            world,
+            [aabb.min.x, aabb.min.y, aabb.min.z],
+            [aabb.max.x, aabb.max.y, aabb.max.z],
+            [self.position.x, self.position.y, self.position.z],
+            on_ground,
+            FALLING_BLOCK_WIDTH,
+            &mut self.velocity,
+            Some(&mut self.fall_distance),
+        );
 
         if on_ground {
             let (x, y, z) = self.block_pos();
