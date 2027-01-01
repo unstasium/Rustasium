@@ -1,4 +1,24 @@
 ## [Unreleased]
+### Moteur/rendu : cache par chunk des portails et passerelles de l'End
+- **`world/chunk.rs`** : `Chunk::portal_cache` + `portal_positions()` —
+  positions locales `(x, y, z, kind)` des blocs `end_portal` (0) et
+  `end_gateway` (1), pré-filtrées par palette puis balayées sur les seules
+  sections non vides au premier appel ; invalidées par `set_state` quand un
+  portail/passerelle est posé ou retiré (`from_states`/`replace_states_from_slice`
+  remettent le cache à vide).
+- **`app/frame.rs`** : `build_end_portal_render_data` consomme
+  `portal_positions()` au lieu de verrouiller chaque chunk de portail et de
+  parcourir ses 98 304 voxels avec `for_each_block` à chaque frame ; les faces
+  de passerelle (`should_render_face`), l'âge/cooldown et la lumière restent
+  calculés comme avant.
+- **Mesure reproductible** : `bench_end_portal_chunk_portail` (`#[ignore]`,
+  1 portail dans un chunk, 2 000 itérations) : **0,1167 ms/frame** par
+  balayage contre **0,0001 ms/frame** avec le cache (**×1 271**).
+- **Tests** : `cache_portails_invalide_par_set_state` (les deux natures, cache
+  chaud, invalidation ajout/retrait, ordre d'index) et
+  `rendu_des_portails_end_utilise_l_index_des_chunks` verts ; suite
+  `world::chunk` et `app::frame::boss_bar_frame_tests` ciblées.
+
 ### Moteur/persistance : cache de lumière `light.bin` incrémental (révisions par chunk)
 - **`world/chunk.rs`** : `Chunk::light_revision` (u64) incrémentée à chaque
   écriture de lumière (`set_light*`, `reset_light`, `set_light_all`), lue par

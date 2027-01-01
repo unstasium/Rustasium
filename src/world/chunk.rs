@@ -430,6 +430,13 @@ pub struct Chunk {
     /// eu lieu dans le chunk.
     cauldron_cache: Option<Vec<(u16, u16, u16)>>,
 
+    /// Cache des positions locales des blocs `end_portal`/`end_gateway`
+    /// (`(x, y, z, kind)` avec `kind` 0 = portail, 1 = passerelle). Le rendu
+    /// des portails de l'End (`app::frame::build_end_portal_render_data`) le
+    /// consulte à chaque frame au lieu de balayer 98 304 voxels par chunk.
+    /// Invalidé par `set_state` quand un portail/passerelle est posé ou retiré.
+    portal_cache: Option<Vec<(u16, u16, u16, u8)>>,
+
     /// Surcharges de biomes par cellule quart 4×4×4 (`/fillbiome`,
     /// `LevelChunk.fillBiomesFromNoise`). Index local = `(qy * 4 + qz) * 4 +
     /// qx` avec `qx`/`qz` dans `0..4` et `qy` dans `0..96` (y moteur / 4).
@@ -476,6 +483,7 @@ impl Chunk {
             dirty: true,
             java: None,
             cauldron_cache: None,
+            portal_cache: None,
             structure_entity_spawns: Vec::new(),
             structure_item_spawns: Vec::new(),
             structure_template_entity_spawns: Vec::new(),
@@ -632,6 +640,7 @@ impl Chunk {
                 dirty: true,
                 java: None,
                 cauldron_cache: None,
+                portal_cache: None,
                 structure_entity_spawns: Vec::new(),
                 structure_item_spawns: Vec::new(),
                 structure_template_entity_spawns: Vec::new(),
@@ -771,6 +780,7 @@ impl Chunk {
             self.light_stale = light_stale;
             self.dirty = true;
             self.cauldron_cache = None;
+            self.portal_cache = None;
         });
     }
 
@@ -1200,6 +1210,17 @@ impl Chunk {
                         || crate::world::block::cauldron::is_cauldron(new_block))
                 {
                     self.cauldron_cache = None;
+                }
+                if self.portal_cache.is_some() {
+                    let portal = crate::world::block::portal::end_portal_block_id();
+                    let gateway = crate::world::block::portal::end_gateway_block_id();
+                    if old_block == portal
+                        || old_block == gateway
+                        || new_block == portal
+                        || new_block == gateway
+                    {
+                        self.portal_cache = None;
+                    }
                 }
                 let sy = i / (16 * 16 * 16);
                 let old_non_air = old_block != 0;
@@ -1817,6 +1838,78 @@ impl Chunk {
             self.cauldron_cache = Some(out);
         }
         self.cauldron_cache.as_deref().unwrap_or(&[])
+    }
+
+    /// Positions locales `(x, y, z, kind)` des blocs `end_portal` (`kind = 0`)
+    /// et `end_gateway` (`kind = 1`), mises en cache et invalidées par
+    /// [`Chunk::set_state`] quand l'un de ces blocs est posé ou retiré.
+    ///
+    /// Même principe que [`Chunk::cauldron_positions`] : pré-filtre par palette
+    /// puis balayage des seules sections non vides au premier appel, O(1)
+    /// ensuite pour `build_end_portal_render_data` à chaque frame.
+    pub fn portal_positions(&mut self) -> &[(u16, u16, u16, u8)] {
+        if self.portal_cache.is_none() {
+            let portal = crate::world::block::portal::end_portal_block_id();
+            let gateway = crate::world::block::portal::end_gateway_block_id();
+            let mut out: Vec<(u16, u16, u16, u8)> = Vec::new();
+            let has_any = self.palette_blocks.iter().any(|&b| b == portal || b == gateway);
+            if has_any && self.section_non_air != 0 {
+                let pal_kind: Vec<u8> = self
+                    .palette_blocks
+                    .iter()
+                    .map(|&b| {
+                        if b == portal {
+                            1
+                        } else if b == gateway {
+                            2
+                        } else {
+                            0
+                        }
+                    })
+                    .collect();
+                for sy in 0..(CHUNK_SIZE_Y / 16) {
+                    if self.section_non_air & (1u32 << sy) == 0 {
+                        continue;
+                    }
+                    let start = sy * 4096;
+                    let end = start + 4096;
+                    match &self.indices16 {
+                        Some(indices16) => {
+                            for i in start..end {
+                                let k = pal_kind[indices16[i] as usize];
+                                if k != 0 {
+                                    let x = i % 16;
+                                    let yz = i / 16;
+                                    out.push((
+                                        x as u16,
+                                        (yz / 16) as u16,
+                                        (yz % 16) as u16,
+                                        k - 1,
+                                    ));
+                                }
+                            }
+                        }
+                        None => {
+                            for i in start..end {
+                                let k = pal_kind[self.indices[i] as usize];
+                                if k != 0 {
+                                    let x = i % 16;
+                                    let yz = i / 16;
+                                    out.push((
+                                        x as u16,
+                                        (yz / 16) as u16,
+                                        (yz % 16) as u16,
+                                        k - 1,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.portal_cache = Some(out);
+        }
+        self.portal_cache.as_deref().unwrap_or(&[])
     }
 
     /// Pré-filtre par palette pour une **liste triée** d'IDs de blocs
@@ -2637,6 +2730,40 @@ mod tests {
         assert!(chunk.set_state(3, 4, 5, 777));
         assert_eq!(chunk.get_state(3, 4, 5), 777);
         assert_eq!(chunk.get_block(3, 4, 5), block_of_state(777));
+    }
+
+    /// Cache `portal_positions` : positions et nature exactes de
+    /// `end_portal`/`end_gateway`, invalidé par `set_state` à la pose comme au
+    /// retrait (sans rescanner 98 304 voxels à chaque frame).
+    #[test]
+    fn cache_portails_invalide_par_set_state() {
+        let _ = crate::minecraft_data::init();
+        let portal_id = crate::world::block::portal::end_portal_block_id();
+        let gateway_id = crate::world::block::portal::end_gateway_block_id();
+        let portal = crate::world::block::default_state(portal_id);
+        let gateway = crate::world::block::default_state(gateway_id);
+        let mut chunk = Chunk::new(0, 0);
+        assert!(chunk.portal_positions().is_empty());
+        assert!(chunk.set_state(2, 70, 3, portal));
+        assert!(chunk.set_state(15, 5, 15, gateway));
+        let positions = chunk.portal_positions().to_vec();
+        assert_eq!(
+            positions,
+            vec![(15, 5, 15, 1), (2, 70, 3, 0)],
+            "ordre d'index (y croissant) : passerelle y=5 puis portail y=70"
+        );
+        // Lecture répétée : cache chaud, même résultat.
+        assert_eq!(chunk.portal_positions(), positions.as_slice());
+        // Retrait du portail : le cache est invalidé et ne garde que la passerelle.
+        assert!(chunk.set_state(2, 70, 3, 0));
+        assert_eq!(chunk.portal_positions(), &[(15, 5, 15, 1)]);
+        // Ajout d'un portail dans une section vierge : invalidation aussi.
+        assert!(chunk.set_state(7, 200, 9, portal));
+        assert_eq!(chunk.portal_positions(), &[(15, 5, 15, 1), (7, 200, 9, 0)]);
+        // Retrait de tout : cache vide.
+        assert!(chunk.set_state(15, 5, 15, 0));
+        assert!(chunk.set_state(7, 200, 9, 0));
+        assert!(chunk.portal_positions().is_empty());
     }
 
 }

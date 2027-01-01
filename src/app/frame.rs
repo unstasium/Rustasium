@@ -377,8 +377,6 @@ fn build_end_portal_render_data(
     if world.portal_chunks.is_empty() {
         return Vec::new();
     }
-    let portal_id = crate::world::block::portal::end_portal_block_id();
-    let gateway_id = crate::world::block::portal::end_gateway_block_id();
     let mut out = Vec::new();
     // Seuls les chunks indexés (palette contenant `end_portal`/`end_gateway`)
     // sont verrouillés : plus de scan O(chunks) verrouillé à chaque frame.
@@ -389,20 +387,21 @@ fn build_end_portal_render_data(
         let Some(chunk_arc) = world.chunks.get(&key) else {
             continue;
         };
-        let Ok(chunk) = chunk_arc.lock() else {
+        let Ok(mut chunk) = chunk_arc.lock() else {
             continue;
         };
-        let has_portal = chunk.contains_block(portal_id);
-        let has_gateway = chunk.contains_block(gateway_id);
-        if !has_portal && !has_gateway {
-            continue;
-        }
-        chunk.for_each_block(|x, y, z, block| {
-            let kind = if block == portal_id && has_portal {
+        // Positions en cache dans le chunk (invalidées quand un portail ou
+        // une passerelle est posé/retiré) : plus de balayage de 98 304 voxels
+        // par chunk et par frame. La copie est minuscule (quelques portails
+        // par chunk) et rend le verrou de chunk immuable pendant la boucle.
+        let positions = chunk.portal_positions().to_vec();
+        for (x, y, z, kind_tag) in positions {
+            let (xu, yu, zu) = (x as usize, y as usize, z as usize);
+            let kind = if kind_tag == 0 {
                 rb::BlockEntityKind::EndPortal {
                     layers: rb::END_PORTAL_LAYERS,
                 }
-            } else if block == gateway_id && has_gateway {
+            } else {
                 let mut faces = 0u8;
                 for (face, bit) in [
                     (Face::Down, rb::END_GATEWAY_FACE_DOWN),
@@ -412,7 +411,7 @@ fn build_end_portal_render_data(
                     (Face::West, rb::END_GATEWAY_FACE_WEST),
                     (Face::East, rb::END_GATEWAY_FACE_EAST),
                 ] {
-                    if chunk.should_render_face(x, y, z, face) {
+                    if chunk.should_render_face(xu, yu, zu, face) {
                         faces |= bit;
                     }
                 }
@@ -421,21 +420,20 @@ fn build_end_portal_render_data(
                 // `TheEndGatewayRenderer` : âge et cooldown réels pour le
                 // faisceau de spawn/refroidissement ; sans état tické, seul le
                 // cube est rendu (`age = 200` hors spawn).
-                let (age, cooldown) = crate::world::block_entity::end_gateway::render_state_at(
-                    world,
-                    (wx, y as i32, wz),
-                )
-                .unwrap_or((
-                    crate::world::block_entity::end_gateway::SPAWN_TIME,
-                    0,
-                ));
+                let (age, cooldown) =
+                    crate::world::block_entity::end_gateway::render_state_at(
+                        world,
+                        (wx, y as i32, wz),
+                    )
+                    .unwrap_or((
+                        crate::world::block_entity::end_gateway::SPAWN_TIME,
+                        0,
+                    ));
                 rb::BlockEntityKind::EndGatewayFaces {
                     age: age as f32,
                     teleport_cooldown: cooldown,
                     faces,
                 }
-            } else {
-                return;
             };
             out.push(rb::BlockEntityRenderData {
                 kind,
@@ -445,9 +443,9 @@ fn build_end_portal_render_data(
                     (chunk.chunk_z * 16 + z as i32) as f32,
                 ],
                 yaw: 0.0,
-                light: chunk.get_light(x, y, z),
+                light: chunk.get_light(xu, yu, zu),
             });
-        });
+        }
     }
     out
 }
@@ -6439,6 +6437,49 @@ mod boss_bar_frame_tests {
             sep_ms / grp_ms.max(1e-6)
         );
         assert!(grp_ms < sep_ms);
+    }
+
+    /// **Bench (ignoré)** : coût du rendu des portails dans un chunk contenant
+    /// réellement un portail : ancien balayage `for_each_block` (98 304 voxels)
+    /// contre cache `portal_positions` (`build_end_portal_render_data`).
+    /// `cargo test --bin minecraft_rs --profile test bench_end_portal_chunk_portail -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_end_portal_chunk_portail() {
+        use std::sync::{Arc, Mutex};
+        assert!(crate::minecraft_data::init(), "données requises");
+        let portal_id = crate::world::block::portal::end_portal_block_id();
+        let portal = crate::world::block::default_state(portal_id);
+        let mut chunk = crate::world::chunk::Chunk::new(0, 0);
+        chunk.set_state(4, 100, 4, portal);
+        let mut world = World::with_seed(9);
+        world.chunks.insert((0, 0), Arc::new(Mutex::new(chunk)));
+        world.portal_chunks.insert((0, 0));
+        let rounds = 2_000usize;
+        let mut acc = 0usize;
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            let arc = world.chunks.get(&(0, 0)).unwrap();
+            let chunk = arc.lock().unwrap();
+            chunk.for_each_block(|x, y, z, block| {
+                if block == portal_id {
+                    acc += x + y + z;
+                }
+            });
+        }
+        let legacy_ms = t.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        // Cache chaud (le premier appel remplit `portal_cache`).
+        let _ = build_end_portal_render_data(&world);
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            acc += build_end_portal_render_data(&world).len();
+        }
+        let cached_ms = t.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        eprintln!(
+            "[PORTAILS-CHUNK] 1 portail / chunk : ancien balayage {legacy_ms:.4} ms/frame, cache {cached_ms:.4} ms/frame (×{:.1}, acc={acc})",
+            legacy_ms / cached_ms.max(1e-9)
+        );
+        assert!(cached_ms < legacy_ms, "le cache doit être plus rapide");
     }
 
     /// **Bench (ignoré)** : coût de `build_end_portal_render_data` sur 3 025
