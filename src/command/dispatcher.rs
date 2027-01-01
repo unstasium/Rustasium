@@ -306,10 +306,10 @@ pub enum Relation {
 
 /// Entité représentable comme source d'exécution.
 ///
-/// Le moteur n'a pas d'identité d'entité générique : seul le joueur local et
-/// les véhicules qu'il monte (`Boat`/`Minecart`/cheval) exposent une position
-/// et une rotation. Les autres entités (`Mob`) ne sont pas adressables par
-/// commande.
+/// Le moteur n'a pas d'identité d'entité générique : les entités adressables
+/// par commande sont le joueur local, les mobs vivants (`App::mobs`) et les
+/// véhicules (`Boat`/`Minecart`/cheval). Un wagonnet n'expose pas de lacet
+/// (`entity_pose` le refuse pour `at`/`facing`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum SourceEntity {
     /// Joueur local, avec son pseudo (`CommandSourceStack.getTextName`).
@@ -1009,24 +1009,40 @@ impl CommandDispatcher {
                 parse.cursor,
             ));
         }
-        // `/execute` : source effective puis conditions, avant la commande.
-        if !parse.context.source_ops.is_empty() || parse.context.source.is_none() {
-            match resolve_source(app, &parse.context)? {
-                Some(source) => parse.context.source = Some(source),
-                // `as`/`at` sur une sélection non représentable (plusieurs
-                // entités) : aucune source n'exécute la commande.
-                None => return Ok(0),
-            }
+        // `/execute` : sources effectives (fork multi-entités), puis conditions
+        // et commande exécutées pour chaque source retenue (Brigadier).
+        let sources = if !parse.context.source_ops.is_empty() || parse.context.source.is_none()
+        {
+            resolve_sources(app, &parse.context)?
+        } else {
+            parse.context.source.clone().into_iter().collect()
+        };
+        if sources.is_empty() {
+            return Ok(0);
         }
-        for condition in parse.context.conditions.clone() {
-            if parse.context.bare_condition {
-                break;
+        // Conditions par source : une source dont la condition échoue est
+        // écartée du fork (les autres continuent), `bare_condition` laisse le
+        // nœud terminal rapporter lui-même le résultat.
+        let mut active: Vec<CommandSource> = Vec::new();
+        for source in sources {
+            parse.context.source = Some(source.clone());
+            if !parse.context.bare_condition {
+                let mut pass = true;
+                for condition in parse.context.conditions.clone() {
+                    let holds = condition_eval(app, &parse.context, &condition.kind)?;
+                    if holds == condition.negate {
+                        pass = false;
+                        break;
+                    }
+                }
+                if !pass {
+                    continue;
+                }
             }
-            let holds = condition_eval(app, &parse.context, &condition.kind)?;
-            if holds == condition.negate {
-                // Condition non remplie : `if`/`unless` silencieux (Vanilla).
-                return Ok(0);
-            }
+            active.push(source);
+        }
+        if active.is_empty() {
+            return Ok(0);
         }
         // `ObjectiveArgument` résout l'objectif au parse : erreur avant toute
         // exécution (y compris pour un `store`). De même, `/execute store …
@@ -1059,18 +1075,23 @@ impl CommandDispatcher {
                 ))
             }
         };
-        let result = f(app, &mut parse.context);
-        // `ResultConsumer` (`ContextChain.runExecutable`) : les stores sont
-        // appliqués dans les deux cas — échec ⇒ `(false, 0)`.
-        let (count, success) = match &result {
-            Ok(count) => (*count, true),
-            Err(_) => (0, false),
-        };
         let stores = parse.context.stores.clone();
-        for store in stores {
-            apply_store(app, &parse.context, &store, count, success);
+        let mut total: i32 = 0;
+        for source in active {
+            parse.context.source = Some(source);
+            let result = f(app, &mut parse.context);
+            // `ResultConsumer` (`ContextChain.runExecutable`) : les stores sont
+            // appliqués dans les deux cas — échec ⇒ `(false, 0)`.
+            let (count, success) = match &result {
+                Ok(count) => (*count, true),
+                Err(_) => (0, false),
+            };
+            for store in &stores {
+                apply_store(app, &parse.context, store, count, success);
+            }
+            total = total.wrapping_add(result?);
         }
-        result
+        Ok(total)
     }
 
     /// Marche dans l'arbre jusqu'au nœud le plus profond matché (pour le Tab
@@ -1614,8 +1635,8 @@ fn normalize_dimension(raw: &str) -> String {
 // (`App::mobs`), bateaux et wagonnets (`App::worlds`). Les sélecteurs portent
 // `@s`, `@p`, `@a`, `@r`, `@e` et un sous-ensemble d'options (`type`, `limit`,
 // `sort`, `distance`, `x/y/z/dx/dy/dz`, `name`, `gamemode`, `level`, `tag`) ;
-// une option inconnue est refusée explicitement. Un `fork` `/execute` sur
-// plusieurs entités reste non représentable (`None`).
+// une option inconnue est refusée explicitement. Les sélections multiples
+// alimentent les `fork` `/execute` (une source par entité, comme Brigadier).
 
 /// Entité adressable par une commande.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2353,18 +2374,27 @@ pub fn resolve_command_entities(
     select_entities(app, source, source_pos, raw)
 }
 
-/// Résout une sélection d'entités (`EntityArgument`) en une entité source
-/// unique, ou `None` si elle est vide ou multiple (fork non représentable).
+/// Résout une sélection d'entités (`EntityArgument`) en la liste des entités
+/// source représentables (une par entité retenue, dans l'ordre du sélecteur).
 ///
 /// Le moteur énumère le joueur local, les mobs vivants et les véhicules ;
-/// un fork multi-source `/execute` n'est pas représentable (échec silencieux
-/// comme avant).
-fn resolve_selection(app: &crate::App, source: &CommandSource, raw: &str) -> Option<SourceEntity> {
+/// chaque entité devient une source séparée du `fork` `/execute` (Brigadier
+/// `EntityArgument.getOptionalEntities`). Une sélection vide ou un sélecteur
+/// invalide produit une liste vide (fork silencieux, comme Vanilla).
+fn resolve_selection_all(
+    app: &crate::App,
+    source: &CommandSource,
+    raw: &str,
+) -> Vec<SourceEntity> {
     let role = source.entity.as_ref();
     select_entities(app, role, source.position, raw)
-        .ok()
-        .filter(|entities| entities.len() == 1)
-        .and_then(|entities| entities[0].to_source(app))
+        .map(|entities| {
+            entities
+                .into_iter()
+                .filter_map(|entity| entity.to_source(app))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Position (pieds) et rotation d'une entité représentable.
@@ -2435,28 +2465,31 @@ fn entity_anchor(app: &crate::App, entity: &SourceEntity, eyes: bool) -> Option<
     Some(position)
 }
 
-/// `ExecuteCommand.createRelationOperations` : entité liée à `current`.
+/// `ExecuteCommand.createRelationOperations` : entités liées à `current`.
 ///
-/// Le joueur local n'a d'état moteur que pour `vehicle` (`Player.vehicle`) et
-/// aucun passager. `attacker`/`target`/`leasher`/`origin` ne sont pas stockés
-/// (ou ne s'appliquent pas au joueur, qui n'implémente pas `Targeting`/
-/// `TraceableEntity`) : `fork` vide, comme Vanilla quand la relation est
-/// absente. Pour un véhicule, `passengers`/`controller` sont représentables
-/// (sièges `Boat`/`Minecart`, cheval monté par le joueur) et `leasher` pour un
-/// cheval attaché (`entity::leash`).
-fn resolve_relation(
+/// Chaque opération relationnelle est un `fork` Brigadier : `owner`,
+/// `leasher`, `target`, `attacker`, `vehicle`, `controller` et `origin` sont
+/// un-à-un (`expandOneToOneEntityRelation`), `passengers` est un-à-plusieurs
+/// (`expandOneToManyEntityRelation`). Le joueur local n'a d'état moteur que
+/// pour `vehicle` (`Player.vehicle`) ; les relations absentes ou non
+/// applicables produisent un fork vide, comme Vanilla.
+fn resolve_relations(
     app: &crate::App,
     current: Option<&SourceEntity>,
     relation: Relation,
-) -> Option<SourceEntity> {
-    let current = current?;
+) -> Vec<SourceEntity> {
+    let Some(current) = current else {
+        return Vec::new();
+    };
     match current {
         SourceEntity::Player(_) => match relation {
             Relation::Vehicle => app
                 .player
                 .as_ref()
                 .and_then(|p| p.riding)
-                .map(SourceEntity::Vehicle),
+                .map(SourceEntity::Vehicle)
+                .into_iter()
+                .collect(),
             // `LivingEntity` est `Attackable`, mais le moteur ne stocke pas
             // `lastHurtByMob` pour le joueur : relation absente.
             Relation::Attacker
@@ -2465,85 +2498,78 @@ fn resolve_relation(
             | Relation::Origin
             | Relation::Controller
             | Relation::Passengers
-            | Relation::Owner => None,
+            | Relation::Owner => Vec::new(),
         },
         SourceEntity::Vehicle(vehicle) => match relation {
-            Relation::Passengers => {
-                let passengers = vehicle_passengers(app, *vehicle)?;
-                // Un `fork` multiple n'est pas représentable par une source
-                // unique : ne pas exécuter plutôt que de choisir arbitrairement.
-                if passengers.len() == 1 {
-                    passengers.into_iter().next()
-                } else {
-                    None
-                }
-            }
-            Relation::Controller => vehicle_controller(app, *vehicle),
+            Relation::Passengers => vehicle_passengers(app, *vehicle),
+            Relation::Controller => vehicle_controller(app, *vehicle).into_iter().collect(),
             // Un cheval (Mob) peut être attaché au joueur : `Mob.getLeashHolder`
             // est modélisé (`entity::leash`). Les autres véhicules ne le sont
             // pas, et un nœud de clôture n'est pas une entité adressable.
-            Relation::Leasher => vehicle_leasher(app, *vehicle),
+            Relation::Leasher => vehicle_leasher(app, *vehicle).into_iter().collect(),
             // `OwnableEntity` : un cheval apprivoisé possède un propriétaire.
             Relation::Owner => match vehicle {
                 crate::world::vehicle::VehicleRef::Horse(index) => {
-                    mob_owner_source(app, *index)
+                    mob_owner_source(app, *index).into_iter().collect()
                 }
-                _ => None,
+                _ => Vec::new(),
             },
             // Un véhicule n'est pas lui-même monté, et ne porte ni cible, ni
             // attaquant, ni origine dans l'état du moteur.
             Relation::Vehicle
             | Relation::Attacker
             | Relation::Target
-            | Relation::Origin => None,
+            | Relation::Origin => Vec::new(),
         },
         SourceEntity::Mob { index, .. } => match relation {
-            Relation::Owner => mob_owner_source(app, *index),
-            Relation::Vehicle => mob_vehicle_source(app, *index),
-            Relation::Leasher => app.mobs.get(*index).and_then(|mob| match mob.leash.as_ref()? {
-                crate::entity::leash::LeashHolder::Player { .. } => app
-                    .player
-                    .as_ref()
-                    .map(|_| SourceEntity::Player(app.player_name.clone())),
-                crate::entity::leash::LeashHolder::Mob { uid, .. } => app
-                    .mobs
-                    .iter()
-                    .position(|m| m.uid == *uid)
-                    .map(|index| SourceEntity::Mob {
-                        index,
-                        kind: app.mobs[index].kind,
-                    }),
-                crate::entity::leash::LeashHolder::Knot { .. } => None,
-            }),
-            Relation::Passengers => {
-                let passengers = mob_passengers(app, *index);
-                if passengers.len() == 1 {
-                    passengers.into_iter().next()
-                } else {
-                    None
-                }
-            }
+            Relation::Owner => mob_owner_source(app, *index).into_iter().collect(),
+            Relation::Vehicle => mob_vehicle_source(app, *index).into_iter().collect(),
+            Relation::Leasher => app
+                .mobs
+                .get(*index)
+                .and_then(|mob| match mob.leash.as_ref()? {
+                    crate::entity::leash::LeashHolder::Player { .. } => app
+                        .player
+                        .as_ref()
+                        .map(|_| SourceEntity::Player(app.player_name.clone())),
+                    crate::entity::leash::LeashHolder::Mob { uid, .. } => app
+                        .mobs
+                        .iter()
+                        .position(|m| m.uid == *uid)
+                        .map(|index| SourceEntity::Mob {
+                            index,
+                            kind: app.mobs[index].kind,
+                        }),
+                    crate::entity::leash::LeashHolder::Knot { .. } => None,
+                })
+                .into_iter()
+                .collect(),
+            Relation::Passengers => mob_passengers(app, *index),
             Relation::Controller => {
                 let passengers = mob_passengers(app, *index);
                 if passengers.len() == 1 && passengers[0].is_player() {
-                    passengers.into_iter().next()
+                    passengers
                 } else {
-                    None
+                    Vec::new()
                 }
             }
             Relation::Target => app
                 .mobs
                 .get(*index)
                 .and_then(|mob| mob.ai.target)
-                .and_then(|id| entity_id_to_source(app, id)),
+                .and_then(|id| entity_id_to_source(app, id))
+                .into_iter()
+                .collect(),
             Relation::Attacker => app
                 .mobs
                 .get(*index)
                 .and_then(|mob| mob.ai.last_hurt_by_mob)
-                .and_then(|id| entity_id_to_source(app, id)),
+                .and_then(|id| entity_id_to_source(app, id))
+                .into_iter()
+                .collect(),
             // `TraceableEntity.getOwner()` : un mob n'est pas une entité
             // traçante en Vanilla (seuls projectiles/cristaux le sont).
-            Relation::Origin => None,
+            Relation::Origin => Vec::new(),
         },
     }
 }
@@ -2675,51 +2701,59 @@ fn mob_passengers(app: &crate::App, index: usize) -> Vec<SourceEntity> {
     out
 }
 
-/// Passagers d'un véhicule, uniquement s'ils sont tous représentables.
+/// Passagers d'un véhicule (`Entity.getPassengers`).
 ///
-/// Les sièges stockent des ids d'entité opaques (`PassengerId`) : seul l'id
-/// `0` (le joueur local, cf. `app::mobs`) est adressable. Un id inconnu rend la
-/// liste non représentable (`None`) au lieu d'ignorer silencieusement un
-/// passager.
+/// Les sièges stockent des ids d'entité opaques (`PassengerId`) : `0` est le
+/// joueur local (cf. `app::mobs`), `index + 1` un mob de `App::mobs` (cf.
+/// `mob_passenger_id` dans `commands.rs`). Un id sans entité vivante
+/// correspondante est ignoré (équivalent d'un passager retiré, `isRemoved`).
 fn vehicle_passengers(
     app: &crate::App,
     vehicle: crate::world::vehicle::VehicleRef,
-) -> Option<Vec<SourceEntity>> {
+) -> Vec<SourceEntity> {
     let player = || SourceEntity::Player(app.player_name.clone());
+    let mob = |id: crate::world::vehicle::PassengerId| {
+        (id > 0)
+            .then(|| app.mobs.get((id - 1) as usize).map(|mob| SourceEntity::Mob {
+                index: (id - 1) as usize,
+                kind: mob.kind,
+            }))
+            .flatten()
+    };
     match vehicle {
         crate::world::vehicle::VehicleRef::Boat(index) => {
-            let boat = app.worlds.boats.get(index)?;
+            let Some(boat) = app.worlds.boats.get(index) else {
+                return Vec::new();
+            };
             let mut out = Vec::new();
             for passenger in boat.passengers.iter().flatten() {
-                if *passenger == 0 && app.player.is_some() {
-                    out.push(player());
-                } else {
-                    return None;
+                if *passenger == 0 {
+                    if app.player.is_some() {
+                        out.push(player());
+                    }
+                } else if let Some(source) = mob(*passenger) {
+                    out.push(source);
                 }
             }
-            Some(out)
+            out
         }
         crate::world::vehicle::VehicleRef::Minecart(index) => {
-            let cart = app.worlds.minecarts.get(index)?;
+            let Some(cart) = app.worlds.minecarts.get(index) else {
+                return Vec::new();
+            };
             let mut out = Vec::new();
             for passenger in cart.passengers.iter().flatten() {
-                if *passenger == 0 && app.player.is_some() {
-                    out.push(player());
-                } else {
-                    return None;
+                if *passenger == 0 {
+                    if app.player.is_some() {
+                        out.push(player());
+                    }
+                } else if let Some(source) = mob(*passenger) {
+                    out.push(source);
                 }
             }
-            Some(out)
+            out
         }
-        crate::world::vehicle::VehicleRef::Horse(index) => {
-            if app.player.as_ref().and_then(|p| p.riding)
-                == Some(crate::world::vehicle::VehicleRef::Horse(index))
-            {
-                Some(vec![player()])
-            } else {
-                Some(Vec::new())
-            }
-        }
+        crate::world::vehicle::VehicleRef::Horse(index) => mob_passengers(app, index),
     }
 }
 
@@ -2777,16 +2811,21 @@ fn vehicle_leasher(
     }
 }
 
-/// Résout la source effective en appliquant les `SourceOp` dans l'ordre.
+/// Résout les sources effectives en appliquant les `SourceOp` dans l'ordre.
 ///
-/// Renvoie `Ok(None)` quand la sélection désigne plusieurs entités (fork non
-/// représentable : le moteur n'a qu'un joueur local) — aucune exécution.
-/// Une erreur (position hors monde/non chargée) remonte comme un échec de la
-/// commande, avant le `run` (Vanilla `BlockPosArgument.ERROR_NOT_LOADED`).
-fn resolve_source(
+/// Chaque opération `fork` (`as`, `at`, `positioned as`, `rotated as`,
+/// `facing entity`, `on`, `summon`…) transforme la liste courante de sources :
+/// une source produit zéro, une ou plusieurs sources, exactement comme les
+/// `RedirectModifier` de Brigadier (liste vide = fork vide, aucune exécution).
+/// Les opérations `redirect` (`positioned`, `rotated`, `align`, `anchored`,
+/// `in`) s'appliquent à chaque source sans changer leur nombre. Une erreur
+/// (position hors monde/non chargée, dimension non chargée) remonte comme un
+/// échec de la commande, avant le `run` (Vanilla
+/// `BlockPosArgument.ERROR_NOT_LOADED`).
+fn resolve_sources(
     app: &mut crate::App,
     ctx: &Context,
-) -> Result<Option<CommandSource>, CommandSyntaxException> {
+) -> Result<Vec<CommandSource>, CommandSyntaxException> {
     let (base_pos, base_yaw, base_pitch, base_entity, base_dimension) =
         if let Some(src) = &ctx.source_override {
             (
@@ -2824,7 +2863,7 @@ fn resolve_source(
                 ),
             }
         };
-    let mut source = CommandSource {
+    let base = CommandSource {
         position: base_pos,
         yaw: base_yaw,
         pitch: base_pitch,
@@ -2832,179 +2871,210 @@ fn resolve_source(
         entity: base_entity,
         dimension: base_dimension,
     };
+    let mut sources = vec![base];
     for op in &ctx.source_ops {
-        match op {
-            SourceOp::As(targets) => {
-                match resolve_selection(app, &source, targets) {
-                    Some(entity) => source.entity = Some(entity),
-                    None => return Ok(None),
+        let mut next: Vec<CommandSource> = Vec::new();
+        for source in sources {
+            match op {
+                SourceOp::As(targets) => {
+                    for entity in resolve_selection_all(app, &source, targets) {
+                        let mut out = source.clone();
+                        out.entity = Some(entity);
+                        next.push(out);
+                    }
                 }
-            }
-            SourceOp::At(targets) => {
-                let Some(entity) = resolve_selection(app, &source, targets) else {
-                    return Ok(None);
-                };
-                let Some((position, yaw, pitch)) = entity_pose(app, &entity) else {
-                    return Ok(None);
-                };
-                source.position = position;
-                source.yaw = yaw;
-                source.pitch = pitch;
-            }
-            SourceOp::Positioned(coords) => {
-                source.position = coords.resolve(source.position, source.yaw, source.pitch);
-            }
-            SourceOp::PositionedAs(targets) => {
-                let Some(entity) = resolve_selection(app, &source, targets) else {
-                    return Ok(None);
-                };
-                let Some((position, _, _)) = entity_pose(app, &entity) else {
-                    return Ok(None);
-                };
-                source.position = position;
-            }
-            SourceOp::PositionedIn(dimension) => {
-                let key = normalize_dimension(dimension);
-                let Some(key) = crate::world::dimension_key::DimensionKey::parse(&key) else {
-                    return Err(CommandSyntaxException::simple(format!(
-                        "Unknown dimension '{}'",
-                        dimension
-                    )));
-                };
-                let (current_key, current_dimension) = {
+                SourceOp::At(targets) => {
+                    for entity in resolve_selection_all(app, &source, targets) {
+                        let Some((position, yaw, pitch)) = entity_pose(app, &entity) else {
+                            continue;
+                        };
+                        let mut out = source.clone();
+                        out.position = position;
+                        out.yaw = yaw;
+                        out.pitch = pitch;
+                        next.push(out);
+                    }
+                }
+                SourceOp::Positioned(coords) => {
+                    let mut out = source.clone();
+                    out.position = coords.resolve(out.position, out.yaw, out.pitch);
+                    next.push(out);
+                }
+                SourceOp::PositionedAs(targets) => {
+                    for entity in resolve_selection_all(app, &source, targets) {
+                        let Some((position, _, _)) = entity_pose(app, &entity) else {
+                            continue;
+                        };
+                        let mut out = source.clone();
+                        out.position = position;
+                        next.push(out);
+                    }
+                }
+                SourceOp::PositionedIn(dimension) => {
+                    let key = normalize_dimension(dimension);
+                    let Some(key) = crate::world::dimension_key::DimensionKey::parse(&key) else {
+                        return Err(CommandSyntaxException::simple(format!(
+                            "Unknown dimension '{}'",
+                            dimension
+                        )));
+                    };
+                    let (current_key, current_dimension) = {
+                        let world = app
+                            .world
+                            .lock()
+                            .map_err(|_| CommandSyntaxException::simple("World lock poisoned"))?;
+                        (world.dimension_key, world.dimension)
+                    };
+                    if key != current_key {
+                        // `CommandSourceStack.withLevel` change de `ServerLevel` ;
+                        // le moteur n'en charge qu'un à la fois (aucune résolution
+                        // multi-niveaux en mémoire). Échouer explicitement plutôt
+                        // que d'exécuter dans la mauvaise dimension.
+                        return Err(CommandSyntaxException::simple(format!(
+                            "Cannot execute in dimension '{}': only '{}' is loaded",
+                            key, current_key
+                        )));
+                    }
+                    let mut out = source;
+                    out.dimension = current_dimension;
+                    next.push(out);
+                }
+                SourceOp::PositionedOver(heightmap) => {
+                    let x = source.position[0].floor() as i32;
+                    let z = source.position[2].floor() as i32;
                     let world = app
                         .world
                         .lock()
                         .map_err(|_| CommandSyntaxException::simple("World lock poisoned"))?;
-                    (world.dimension_key, world.dimension)
-                };
-                if key != current_key {
-                    // `CommandSourceStack.withLevel` change de `ServerLevel` ;
-                    // le moteur n'en charge qu'un à la fois (aucune résolution
-                    // multi-niveaux en mémoire). Échouer explicitement plutôt
-                    // que d'exécuter dans la mauvaise dimension.
-                    return Err(CommandSyntaxException::simple(format!(
-                        "Cannot execute in dimension '{}': only '{}' is loaded",
-                        key, current_key
-                    )));
+                    if world.get_chunk(x.div_euclid(16), z.div_euclid(16)).is_none() {
+                        return Err(CommandSyntaxException::simple(
+                            "That position is not loaded",
+                        ));
+                    }
+                    let y = heightmap_y(&world, heightmap, x, z) as f64;
+                    drop(world);
+                    let mut out = source;
+                    out.position[1] = y;
+                    next.push(out);
                 }
-                source.dimension = current_dimension;
-            }
-            SourceOp::PositionedOver(heightmap) => {
-                let x = source.position[0].floor() as i32;
-                let z = source.position[2].floor() as i32;
-                let world = app
-                    .world
-                    .lock()
-                    .map_err(|_| CommandSyntaxException::simple("World lock poisoned"))?;
-                if world.get_chunk(x.div_euclid(16), z.div_euclid(16)).is_none() {
-                    return Err(CommandSyntaxException::simple(
-                        "That position is not loaded",
-                    ));
+                SourceOp::Rotated(yaw, pitch) => {
+                    let mut out = source;
+                    out.yaw = if yaw.is_relative() {
+                        (out.yaw as f64 + yaw.value()) as f32
+                    } else {
+                        yaw.value() as f32
+                    };
+                    out.pitch = if pitch.is_relative() {
+                        (out.pitch as f64 + pitch.value()) as f32
+                    } else {
+                        pitch.value() as f32
+                    };
+                    next.push(out);
                 }
-                source.position[1] = heightmap_y(&world, heightmap, x, z) as f64;
-            }
-            SourceOp::Rotated(yaw, pitch) => {
-                source.yaw = if yaw.is_relative() {
-                    (source.yaw as f64 + yaw.value()) as f32
-                } else {
-                    yaw.value() as f32
-                };
-                source.pitch = if pitch.is_relative() {
-                    (source.pitch as f64 + pitch.value()) as f32
-                } else {
-                    pitch.value() as f32
-                };
-            }
-            SourceOp::RotatedAs(targets) => {
-                let Some(entity) = resolve_selection(app, &source, targets) else {
-                    return Ok(None);
-                };
-                let Some((_, yaw, pitch)) = entity_pose(app, &entity) else {
-                    return Ok(None);
-                };
-                source.yaw = yaw;
-                source.pitch = pitch;
-            }
-            SourceOp::FacingPos(coords) => {
-                let target = coords.resolve(source.position, source.yaw, source.pitch);
-                let (yaw, pitch) = look_towards(source.anchor_position(), target);
-                source.yaw = yaw;
-                source.pitch = pitch;
-            }
-            SourceOp::FacingEntity(targets, anchor) => {
-                let Some(entity) = resolve_selection(app, &source, targets) else {
-                    return Ok(None);
-                };
-                let Some(target) = entity_anchor(app, &entity, anchor == "eyes") else {
-                    return Ok(None);
-                };
-                let (yaw, pitch) = look_towards(source.anchor_position(), target);
-                source.yaw = yaw;
-                source.pitch = pitch;
-            }
-            SourceOp::On(relation) => {
-                let Some(entity) = resolve_relation(app, source.entity.as_ref(), *relation) else {
-                    // `fork` vide (relation absente) ou sélection multiple non
-                    // représentable : aucune source n'exécute la commande.
-                    return Ok(None);
-                };
-                source.entity = Some(entity);
-            }
-            SourceOp::Align(axes) => {
-                for (i, axis) in [(0usize, 'x'), (1, 'y'), (2, 'z')] {
-                    if axes.contains(axis) {
-                        source.position[i] = source.position[i].floor();
+                SourceOp::RotatedAs(targets) => {
+                    for entity in resolve_selection_all(app, &source, targets) {
+                        let Some((_, yaw, pitch)) = entity_pose(app, &entity) else {
+                            continue;
+                        };
+                        let mut out = source.clone();
+                        out.yaw = yaw;
+                        out.pitch = pitch;
+                        next.push(out);
                     }
                 }
-            }
-            SourceOp::Anchored(anchor) => {
-                source.eyes = anchor == "eyes";
-            }
-            SourceOp::Summon(entity_type) => {
-                // `ExecuteCommand.spawnEntityAndRedirect` : `SummonCommand
-                // .createEntity(...)` puis `withEntity(entity)`. La position et
-                // la rotation de la source sont conservées.
-                let name = entity_type
-                    .strip_prefix("minecraft:")
-                    .unwrap_or(entity_type);
-                let Some(kind) = crate::entity::registry::MobKind::from_name(name) else {
-                    return Err(CommandSyntaxException::simple(
-                        super::commands::msg(
-                            "commands.summon.failed",
-                            "Unable to summon entity",
-                        ),
-                    ));
-                };
-                let pos = source.position;
-                let (bx, by, bz) = (
-                    pos[0].floor() as i64,
-                    pos[1].floor() as i64,
-                    pos[2].floor() as i64,
-                );
-                if by < -20_000_000
-                    || by >= 20_000_000
-                    || bx < -30_000_000
-                    || bx >= 30_000_000
-                    || bz < -30_000_000
-                    || bz >= 30_000_000
-                {
-                    return Err(CommandSyntaxException::simple(
-                        super::commands::msg(
-                            "commands.summon.invalidPosition",
-                            "Invalid position for summon",
-                        ),
-                    ));
+                SourceOp::FacingPos(coords) => {
+                    let target = coords.resolve(source.position, source.yaw, source.pitch);
+                    let (yaw, pitch) = look_towards(source.anchor_position(), target);
+                    let mut out = source;
+                    out.yaw = yaw;
+                    out.pitch = pitch;
+                    next.push(out);
                 }
-                let position = cgmath::Vector3::new(pos[0] as f32, pos[1] as f32, pos[2] as f32);
-                let mob = crate::entity::mob::Mob::new(kind, position, &mut app.rng);
-                app.mobs.push(mob);
-                let index = app.mobs.len() - 1;
-                source.entity = Some(SourceEntity::Mob { index, kind });
+                SourceOp::FacingEntity(targets, anchor) => {
+                    for entity in resolve_selection_all(app, &source, targets) {
+                        let Some(target) = entity_anchor(app, &entity, anchor == "eyes") else {
+                            continue;
+                        };
+                        let (yaw, pitch) = look_towards(source.anchor_position(), target);
+                        let mut out = source.clone();
+                        out.yaw = yaw;
+                        out.pitch = pitch;
+                        next.push(out);
+                    }
+                }
+                SourceOp::On(relation) => {
+                    for entity in resolve_relations(app, source.entity.as_ref(), *relation) {
+                        let mut out = source.clone();
+                        out.entity = Some(entity);
+                        next.push(out);
+                    }
+                }
+                SourceOp::Align(axes) => {
+                    let mut out = source;
+                    for (i, axis) in [(0usize, 'x'), (1, 'y'), (2, 'z')] {
+                        if axes.contains(axis) {
+                            out.position[i] = out.position[i].floor();
+                        }
+                    }
+                    next.push(out);
+                }
+                SourceOp::Anchored(anchor) => {
+                    let mut out = source;
+                    out.eyes = anchor == "eyes";
+                    next.push(out);
+                }
+                SourceOp::Summon(entity_type) => {
+                    // `ExecuteCommand.spawnEntityAndRedirect` : `SummonCommand
+                    // .createEntity(...)` puis `withEntity(entity)`. La position et
+                    // la rotation de la source sont conservées.
+                    let name = entity_type
+                        .strip_prefix("minecraft:")
+                        .unwrap_or(entity_type);
+                    let Some(kind) = crate::entity::registry::MobKind::from_name(name) else {
+                        return Err(CommandSyntaxException::simple(
+                            super::commands::msg(
+                                "commands.summon.failed",
+                                "Unable to summon entity",
+                            ),
+                        ));
+                    };
+                    let pos = source.position;
+                    let (bx, by, bz) = (
+                        pos[0].floor() as i64,
+                        pos[1].floor() as i64,
+                        pos[2].floor() as i64,
+                    );
+                    if by < -20_000_000
+                        || by >= 20_000_000
+                        || bx < -30_000_000
+                        || bx >= 30_000_000
+                        || bz < -30_000_000
+                        || bz >= 30_000_000
+                    {
+                        return Err(CommandSyntaxException::simple(
+                            super::commands::msg(
+                                "commands.summon.invalidPosition",
+                                "Invalid position for summon",
+                            ),
+                        ));
+                    }
+                    let position =
+                        cgmath::Vector3::new(pos[0] as f32, pos[1] as f32, pos[2] as f32);
+                    let mob = crate::entity::mob::Mob::new(kind, position, &mut app.rng);
+                    app.mobs.push(mob);
+                    let index = app.mobs.len() - 1;
+                    let mut out = source;
+                    out.entity = Some(SourceEntity::Mob { index, kind });
+                    next.push(out);
+                }
             }
         }
+        sources = next;
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
     }
-    Ok(Some(source))
+    Ok(sources)
 }
 
 /// `ServerLevel.getHeight(Heightmap.Types, x, z)` : premier Y disponible

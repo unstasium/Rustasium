@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Commandes : `/execute` multi-entités (`fork` Brigadier complet)
+- **`command/dispatcher.rs`** : `resolve_sources` applique les `SourceOp` sur
+  une **liste** de sources (`CommandSourceStack`) au lieu d'une seule :
+  `as`, `at`, `positioned as`, `rotated as`, `facing entity`, `on` et
+  `summon` produisent zéro, une ou plusieurs sources par source d'entrée
+  (pour chaque entité du sélecteur, comme `CommandContextBuilder.fork` /
+  `RedirectModifier` de Brigadier) ; `positioned`, `rotated`, `align`,
+  `anchored`, `in` s'appliquent à chaque source. Conditions `if`/`unless`
+  évaluées **par source** (une source filtrée n'arrête pas les autres),
+  commande exécutée une fois par source et résultats additionnés
+  (`ContextChain.executeAll`), `store` appliqué par source.
+- **`command/dispatcher.rs`** : `resolve_relations` retourne les entités
+  liées en liste ; `on passengers` déploie tous les passagers (sièges `0` =
+  joueur local, `index + 1` = mob vivant, y compris pour un cheval monté),
+  les relations un-à-un deviennent un fork de zéro ou une source. Un siège
+  sans entité correspondante est ignoré (équivalent `isRemoved`).
+- **Tests** : `execute_fork_multi_entites_et_passagers` (`as @e at @s`,
+  condition par source, somme des forks, un `summon` par source,
+  `on passengers` joueur + mob) et mise à jour de
+  `execute_positioned_as_et_rotated_as` (fork `@e` = joueur + vache, deux
+  blocs posés) ; suite `command::` : 185 verts.
+
 ### Correctifs rendu/végétation/spawn/perf/menu titre (2e série de retours en jeu)
 - **Herbes/plantes** : suppression des faces arrière dupliquées des croix (les
   modèles Vanilla ont déjà leurs deux faces ; `RenderType.cutout` avec

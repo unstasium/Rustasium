@@ -170,9 +170,13 @@
 // wagonnets) et options `type`, `limit`, `sort`, `distance`, `x/y/z/dx/dy/dz`,
 // `name`, `gamemode`, `level`, `tag` ; une option inconnue est refusée.
 // Limites du modèle (pas de simulation) :
-//   · `as`/`at`/`on` ne produisent qu'**une** source : joueur local, mobs
-//     vivants, bateaux et wagonnets. Un fork multi-entités n'est pas
-//     représentable (`None` silencieux, comme avant) ;
+//   · `as`/`at`/`positioned as`/`rotated as`/`facing entity`/`on` sont des
+//     `fork` multi-entités fidèles à Brigadier : chaque entité retenue par le
+//     sélecteur devient une source séparée, les conditions `if`/`unless` sont
+//     évaluées par source, les commandes s'exécutent une fois par source et
+//     les résultats (et `store`) sont cumulés/appliqués par source ; les
+//     entités adressables restent le joueur local, les mobs vivants, les
+//     bateaux et les wagonnets ;
 //   · `positioned in <dimension>` (alias de `in <dimension>`, la syntaxe
 //     Vanilla 1.20.1) : la dimension est résolue via `world.dimension_key`
 //     (Overworld/Nether/End ou clé custom du monde chargé). Le moteur ne
@@ -185,14 +189,16 @@
 //   · `on <relation>` : pour le joueur local, `vehicle` lit
 //     `PlayerPhysics.riding` ; `attacker`/`target`/`leasher`/`origin` n'ont
 //     pas de champ moteur pour le joueur (fork vide comme Vanilla quand la
-//     relation est absente). Pour un véhicule, `passengers`/`controller` sont
-//     représentables via ses sièges et `leasher` pour un cheval attaché
+//     relation est absente). Pour un véhicule, `passengers` (fork un-à-plusieurs
+//     des sièges : id `0` = joueur local, id `index + 1` = mob vivant) et
+//     `controller` sont représentables, et `leasher` pour un cheval attaché
 //     (`Mob.leash`) ; un wagonnet n'expose pas de lacet, donc `at`/`facing`
 //     sur lui ne s'exécute pas. Pour un mob : `owner` résout le propriétaire
 //     s'il est le joueur local (UUID local/importé), `vehicle` lit `ai.riding`
-//     ou un siège de bateau/wagonnet (passager `index + 1`), `passengers`,
-//     `controller` et `leasher` sont portés ; `attacker`/`target`/`origin`
-//     restent absents (pas de champ moteur générique) ;
+//     ou un siège de bateau/wagonnet (passager `index + 1`), `passengers`
+//     (plusieurs passagers), `controller` et `leasher` sont portés ;
+//     `attacker`/`target`/`origin` restent absents (pas de champ moteur
+//     générique) ;
 //   · `summon <entity>` crée un mob (`MobKind`) à la position de la source et
 //     fork sur lui ; `/summon <entity> <pos> <nbt>` lit un compound SNBT
 //     (champs `Entity`/`Mob`/variantes/équipement/`Health`/`Rotation`/`Motion`).
@@ -19682,23 +19688,129 @@ mod tests {
         assert_eq!(app.world.lock().unwrap().get_block_world(9, 200, 8), stone);
         assert_ne!(app.world.lock().unwrap().get_block_world(8, 200, 9), stone);
 
-        // Sélection vide / non représentable : aucune source, silence.
-        // `@e` avec un mob en plus du joueur = fork multiple non représentable.
+        // `@e` = joueur + vache : `positioned as` est un fork Brigadier, une
+        // source par entité (chacune à sa propre position).
         app.mobs.push(Mob::new(
             MobKind::Cow,
-            Vector3::new(1.0, 200.0, 1.0),
+            Vector3::new(1.5, 200.0, 1.5),
             &mut app.rng,
         ));
         let lines = run_command(
             &mut app,
-            "/execute positioned as @e run setblock 1 200 1 stone",
+            "/execute positioned as @e run setblock ~ ~ ~ stone",
         );
-        assert_eq!(text(&lines), "");
+        assert_eq!(
+            text(&lines).matches("Changed the block").count(),
+            2,
+            "{}",
+            text(&lines)
+        );
+        assert_eq!(app.world.lock().unwrap().get_block_world(8, 200, 8), stone);
+        assert_eq!(app.world.lock().unwrap().get_block_world(1, 200, 1), stone);
+        // Sélection vide : fork vide, silence.
         let lines = run_command(
             &mut app,
             "/execute rotated as NoSuchPlayer run setblock 1 200 1 stone",
         );
         assert_eq!(text(&lines), "");
+    }
+
+    /// `/execute` : `fork` multi-entités (Brigadier `RedirectModifier` en
+    /// liste) pour `as`/`at`/`on passengers` et somme des résultats ; une
+    /// condition `if`/`unless` filtre chaque source indépendamment.
+    #[test]
+    fn execute_fork_multi_entites_et_passagers() {
+        use crate::world::vehicle::{Boat, BoatKind};
+        let mut app = test_app();
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let gold = crate::minecraft_data::id_by_name("gold_block").unwrap();
+        {
+            let mut world = app.world.lock().unwrap();
+            for (x, z) in [(2, 2), (6, 6), (8, 8)] {
+                world.set_state_world(x, 100, z, 0);
+            }
+        }
+        app.mobs.push(Mob::new(
+            MobKind::Zombie,
+            Vector3::new(2.5, 100.0, 2.5),
+            &mut app.rng,
+        ));
+        app.mobs.push(Mob::new(
+            MobKind::Zombie,
+            Vector3::new(6.5, 100.0, 6.5),
+            &mut app.rng,
+        ));
+
+        // `as <plusieurs> at @s` : une exécution par entité, au bon endroit.
+        let lines = run_command(
+            &mut app,
+            "/execute as @e[type=zombie] at @s run setblock ~ ~ ~ stone",
+        );
+        assert_eq!(
+            text(&lines).matches("Changed the block").count(),
+            2,
+            "{}",
+            text(&lines)
+        );
+        assert_eq!(app.world.lock().unwrap().get_block_world(2, 100, 2), stone);
+        assert_eq!(app.world.lock().unwrap().get_block_world(6, 100, 6), stone);
+
+        // La condition est évaluée source par source : seul le zombie de
+        // (6,100,6) voit `stone` sous ses pieds.
+        {
+            let mut world = app.world.lock().unwrap();
+            world.set_block_world(2, 100, 2, gold);
+        }
+        let lines = run_command(
+            &mut app,
+            "/execute as @e[type=zombie] at @s if block ~ ~ ~ stone run setblock ~ ~ ~ gold_block",
+        );
+        assert_eq!(
+            text(&lines).matches("Changed the block").count(),
+            1,
+            "{}",
+            text(&lines)
+        );
+        assert_eq!(app.world.lock().unwrap().get_block_world(6, 100, 6), gold);
+        assert_eq!(app.world.lock().unwrap().get_block_world(2, 100, 2), gold);
+
+        // Un `summon` par source : deux cochons créés et résultats cumulés
+        // (`summon` renvoie 1 par source, Brigadier additionne les forks).
+        let (count, _) = run_command_outcome(
+            &mut app,
+            "/execute as @e[type=zombie] run summon pig ~ ~ ~",
+        );
+        assert_eq!(count, 2);
+        assert_eq!(
+            app.mobs
+                .iter()
+                .filter(|m| m.kind == MobKind::Pig)
+                .count(),
+            2
+        );
+
+        // `on passengers` multi : sièges 0 (joueur) et 1 (mob d'index 0).
+        let mut boat = Boat::new(BoatKind::Oak, Vector3::new(5.5, 100.0, 5.5));
+        assert!(boat.add_passenger(0));
+        assert!(boat.add_passenger(1));
+        app.worlds.boats.push(boat);
+        {
+            let mut world = app.world.lock().unwrap();
+            world.set_state_world(8, 100, 8, 0);
+            world.set_state_world(2, 100, 2, 0);
+        }
+        let lines = run_command(
+            &mut app,
+            "/execute as @e[type=boat] on passengers at @s run setblock ~ ~ ~ stone",
+        );
+        assert_eq!(
+            text(&lines).matches("Changed the block").count(),
+            2,
+            "{}",
+            text(&lines)
+        );
+        assert_eq!(app.world.lock().unwrap().get_block_world(8, 100, 8), stone);
+        assert_eq!(app.world.lock().unwrap().get_block_world(2, 100, 2), stone);
     }
 
     #[test]
