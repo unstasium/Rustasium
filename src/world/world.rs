@@ -3155,6 +3155,13 @@ impl World {
         if !(0..(CHUNK_SIZE_Y / 4) as i32).contains(&qy) {
             return None;
         }
+        // Cas courant (aucun chunk vivant avec `/fillbiome`) : aucun verrou.
+        // Le compteur global est exact (incrément/décrément dans
+        // `Chunk::set_biome_override_local` et `Drop`) ; s'il est non nul, le
+        // verrou et la lecture par chunk ci-dessous restent la référence.
+        if !crate::world::chunk::any_biome_overrides_present() {
+            return None;
+        }
         let key = (qx.div_euclid(4), qz.div_euclid(4));
         let arc = self.chunks.get(&key)?;
         let chunk = arc.lock().ok()?;

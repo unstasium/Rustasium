@@ -25,7 +25,23 @@ use crate::world::gen::biome::BiomeId;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+/// Nombre de `Chunk` vivants portant au moins une surcharge `/fillbiome`
+/// (`biome_overrides` non vide). Permet à `World::biome_override_at_quart`
+/// d'éviter un verrou de chunk par interrogation de biome quand aucune
+/// surcharge n'existe (cas courant) : simple lecture atomique.
+static BIOME_OVERRIDE_CHUNKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Vrai si au moins un chunk vivant (toutes dimensions/threads confondus)
+/// porte une surcharge de biome. Faux ⇒ `biome_override_at_quart` renvoie
+/// toujours `None` sans verrouiller de chunk.
+#[inline]
+pub(crate) fn any_biome_overrides_present() -> bool {
+    BIOME_OVERRIDE_CHUNKS.load(Ordering::Relaxed) != 0
+}
+
 // Moteur de lumière (`world/light.rs`) : déclaré depuis `chunk.rs` (son
 // stockage) avec `#[path]`, pour ne pas toucher `world/mod.rs` (hors
 // périmètre) — chemin public : `crate::world::chunk::light`.
@@ -867,7 +883,8 @@ impl Chunk {
             return false;
         }
         let idx = (qy * 4 + qz) * 4 + qx;
-        match biome {
+        let was_empty = self.biome_overrides.is_empty();
+        let changed = match biome {
             Some(id) => {
                 if self.biome_overrides.get(&idx) == Some(&id) {
                     false
@@ -877,7 +894,15 @@ impl Chunk {
                 }
             }
             None => self.biome_overrides.remove(&idx).is_some(),
+        };
+        if was_empty != self.biome_overrides.is_empty() {
+            if self.biome_overrides.is_empty() {
+                BIOME_OVERRIDE_CHUNKS.fetch_sub(1, Ordering::Relaxed);
+            } else {
+                BIOME_OVERRIDE_CHUNKS.fetch_add(1, Ordering::Relaxed);
+            }
         }
+        changed
     }
 
     /// Surcharge de biome à une position **monde** (coordonnées moteur),
@@ -904,6 +929,10 @@ impl Chunk {
     pub fn has_biome_overrides(&self) -> bool {
         !self.biome_overrides.is_empty()
     }
+
+    // Compteur global des chunks surchargés : voir `BIOME_OVERRIDE_CHUNKS`.
+    // `Chunk` n'est pas `Clone` ; le décrément suit exactement la destruction
+    // du dernier propriétaire (Arc) pour garder le compteur exact.
 
     /// Surcharge de biome d'une cellule quart **globale** `(qx, qy, qz)` en
     /// coordonnées moteur (`qy` = y local / 4), `None` si hors de ce chunk.
@@ -2248,6 +2277,21 @@ impl fmt::Debug for Chunk {
             .field("non_air_blocks", &self.non_air_count())
             .field("dirty", &self.dirty)
             .finish()
+    }
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if !self.biome_overrides.is_empty() {
+            // Compteur saturant : un éventuel déséquilibre de test ne doit
+            // jamais faire déborder le compteur global (au pire on retombe
+            // sur le chemin lent avec verrou, toujours correct).
+            let _ = BIOME_OVERRIDE_CHUNKS.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |n| n.checked_sub(1),
+            );
+        }
     }
 }
 

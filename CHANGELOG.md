@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur/biomes : lecture des surcharges `/fillbiome` sans verrou de chunk (×1,47)
+- **`world/chunk.rs` + `world/world.rs`** : compteur atomique global des
+  `Chunk` vivants portant au moins une surcharge de biome
+  (`BIOME_OVERRIDE_CHUNKS`, maintenu par `Chunk::set_biome_override_local` et
+  `Drop for Chunk`) ; `World::biome_override_at_quart` sort immédiatement
+  `None` sans hacher ni verrouiller le chunk quand aucune surcharge n'existe
+  (cas courant : `biome_id_at` / `biome_id_at_quart` appelés des centaines de
+  fois par tick par les particules d'ambiance, la météo, les mobs et le
+  rendu). Dès qu'un chunk porte une surcharge (`/fillbiome`, tests), le
+  chemin verrouillé historique reste utilisé, résultat identique.
+- **Mesure reproductible** (`bench_animate_tick_tick_complet`, `#[ignore]`) :
+  balayage `ClientLevel.animateTick` complet (1 334 positions, 200 ticks,
+  3×3 chunks) — **0,109 ms/tick → 0,074 ms/tick (×1,47)**. Commande :
+  `cargo test --bin minecraft_rs --profile test bench_animate_tick_tick_complet -- --ignored --nocapture --test-threads=1`.
+- **Tests** : suites `world::chunk::tests` (16 passés, 1 ignoré),
+  `render::particles_ambient::tests` (33 passés, 2 ignorés), `fillbiome`
+  (`fillbiome_pose_filtre_et_erreurs`,
+  `surcharge_fillbiome_change_la_teinte_du_mesher`) vertes.
+
 ### Moteur/blocs : table dense du random tick monde (feu, feuilles, herbe, cultures…)
 - **`world/block/mod.rs`** : la chaîne de prédicats de `random_tick_world`
   (`crops::is_stem_block`, `fire`, `lava`, `leaves`, `copper`, `redstone_ore`,
