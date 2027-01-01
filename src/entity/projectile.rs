@@ -1533,6 +1533,17 @@ impl Projectile {
         p.position = Vector3::new(shooter.position.x, eye.y - 0.1, shooter.position.z);
         p.owner_pos = shooter.position;
         p.pickup = Pickup::Disallowed;
+        // `Stray.getArrow` (Stray.java:55-61) : `addEffect` Slow 600 ticks sur
+        // la flèche (`CustomPotionEffects`, durée pleine). Réutilise le canal
+        // `arrow_potion` : la potion de base est vide, l'effet est personnalisé.
+        if shooter.kind == MobKind::Stray {
+            p.arrow_potion = Some(PotionContents {
+                potion: "empty".to_string(),
+                custom_effects: vec![PotionEffectInstance::new(2, 600, 0, false, true)],
+                custom_color: None,
+                lingering: false,
+            });
+        }
         let target_y = target_position.y + target_height / 3.0;
         let dx = target_position.x - shooter.position.x;
         let dy = target_y - p.position.y;
@@ -6221,6 +6232,63 @@ mod tests {
         assert_eq!(fx.effects.len(), 1);
         assert_eq!(fx.effects[0].id, "minecraft:glowing");
         assert_eq!(fx.effects[0].duration, 200);
+    }
+
+    /// `Stray.getArrow` (Stray.java:55-61) : flèche de Stray portant
+    /// `CustomPotionEffects` Slow 600 ticks (contre `/8` pour la potion de
+    /// base) ; appliquée au joueur et aux mobs à l'impact.
+    #[test]
+    fn fleche_de_stray_applique_lenteur_600() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let world = flat_world();
+        let mut rng = 47u32;
+        let player = PlayerPhysics::new(Point3::new(12.5, 300.0, 8.5));
+        let stray = Mob::new(MobKind::Stray, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        let mut p = Projectile::arrow_from_mob(&stray, &player, 2, &mut rng);
+        assert!(p.arrow_potion.is_some(), "effet Stray sur la flèche");
+        let effects = p.arrow_potion_effects();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].name(), Some("slowness"));
+        assert_eq!(effects[0].amplifier, 0);
+        assert_eq!(effects[0].duration, 600, "durée pleine des effets personnalisés");
+        p.velocity = Vector3::new(1.6, 0.0, 0.0);
+        p.position = Vector3::new(8.0, 300.6, 8.5);
+        let mut n = 0;
+        while !p.is_removed() && n < 40 {
+            p.tick(&world, Some(&player), &mut [], &mut |_, _, _| true);
+            n += 1;
+        }
+        let fx = p.take_player_arrow_effects().expect("effets joueur");
+        assert_eq!(fx.effects.len(), 1);
+        assert_eq!(fx.effects[0].id, "minecraft:slowness");
+        assert_eq!(fx.effects[0].duration, 600);
+        assert_eq!(fx.effects[0].amplifier, 0);
+
+        // Une flèche de squelette ordinaire n'a pas d'effet.
+        let skeleton = Mob::new(MobKind::Skeleton, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        let plain = Projectile::arrow_from_mob(&skeleton, &player, 2, &mut rng);
+        assert!(plain.arrow_potion.is_none());
+
+        // Impact sur un mob : Lenteur 600 ticks ajoutée à l'effet actif.
+        let zombie = Mob::new(MobKind::Zombie, Vector3::new(12.5, 300.0, 8.5), &mut rng);
+        let mut mobs = vec![zombie];
+        let mut p = Projectile::arrow_from_mob_at(
+            &stray,
+            Vector3::new(12.5, 300.0, 8.5),
+            1.95,
+            2,
+            &mut rng,
+        );
+        p.velocity = Vector3::new(1.6, 0.0, 0.0);
+        p.position = Vector3::new(8.0, 300.6, 8.5);
+        let mut n = 0;
+        while !p.is_removed() && n < 40 {
+            let mut no_hit = |_d: f32, _k: Vector3<f32>, _f: bool| true;
+            p.tick(&world, None, &mut mobs, &mut no_hit);
+            n += 1;
+        }
+        let slow = mobs[0].effects.get("minecraft:slowness").expect("Lenteur mob");
+        assert_eq!((slow.duration, slow.amplifier), (600, 0));
     }
 
     /// Flèche trempée (`Arrow.setEffectsFromItem` / `doPostHurtEffects`) :

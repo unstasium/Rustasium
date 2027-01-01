@@ -1,4 +1,50 @@
 ## [Unreleased]
+### Gameplay/mobs : conversions par le milieu (Zombie/Husk → Drowned/Zombie, Skeleton → Stray)
+- **`entity/mob.rs`** : port de `Zombie.tick` / `convertToZombieType`,
+  `Husk.doUnderWaterConversion` et `Skeleton.tick` / `doFreezeConversion`
+  (1.20.1). Un `Zombie` ou `Husk` avec les yeux dans l'eau (fluide d'eau,
+  bulles comprises) pendant **600 ticks** démarre une conversion de
+  **300 ticks** (`InWaterTime`, `DrownedConversionTime`) ; la conversion
+  noyée continue même hors de l'eau une fois lancée. À l'échéance :
+  `Zombie` → `Drowned` (son `entity.zombie.converted_to_drowned`, événement
+  1040) ou `Husk` → `Zombie` (son `entity.husk.converted_to_zombie`,
+  événement 1041), `handle_zombie_spawn_attributes(special)` (difficulté
+  locale via `difficulty_instance`, fraction de journée et `inhabitedTime`),
+  puis `CanBreakDoors = supportsBreakDoorGoal && ancien` (faux pour Drowned).
+  `Drowned`, `ZombieVillager`, `ZombifiedPiglin` ne démarrent jamais de
+  conversion (`convertsInWater == false`). `Skeleton` dans la poudreuse
+  **140 ticks** → conversion **300 ticks** → `Stray` (son
+  `entity.skeleton.converted_to_stray`, événement 1048) ; sortir de la
+  poudreuse annule la conversion en cours. Conversion en place fidèle à
+  `Mob.convertTo(..., true)` : équipement et chances de drop, bébé,
+  `NoAI`, persistance, invulnérabilité et nom conservés ; attributs, effets,
+  santé, air, gel et objectifs reconstruits pour la nouvelle espèce.
+- **`entity/mob.rs`** : `Skeleton.canFreeze()` est faux (le squelette ne gèle
+  plus, il se convertit en Stray) ; `render_visuals` déclenche le
+  tremblement `isShaking` (`AbstractZombieRenderer.isUnderWaterConverting`,
+  `SkeletonRenderer.isFreezeConverting`) pour Zombie/Husk/Drowned et
+  Skeleton. NBT `InWaterTime` / `DrownedConversionTime` (toutes les
+  sous-classes de Zombie) et `StrayConversionTime` (Skeleton) écrits/relus
+  par `write_goal_nbt`/`apply_goal_nbt` (sauvegardes natives et import/export
+  Java).
+- **`entity/projectile.rs`** : flèches de `Stray` (`Stray.getArrow`) portant
+  `CustomPotionEffects` Lenteur 600 ticks (canal `arrow_potion`, potion de
+  base vide), appliquée au joueur (`take_player_arrow_effects`) et aux mobs
+  à l'impact.
+- **`app/mobs.rs`** : lecture du son `levelEvent` de conversion avec volume
+  2,0 et pitch `(rand − rand) × 0,2 + 1` (catégorie Hostile).
+- **Écarts documentés** : mutation en place (âge/`tickCount` et UUID moteur
+  conservés, passagers/laisse non transférés) ; la difficulté locale de
+  `handleAttributes` utilise la fraction de journée `world_time_of_day` au
+  lieu du jour absolu ; `Stray` n'émet pas de particules de potion sur sa
+  flèche au-delà de la couleur existante.
+- **Tests** : `conversion_noyee_zombie_husk_et_nbt` (600+300 ticks, sons,
+  équipement/effets/casse-porte, espèces immunisées, NBT),
+  `conversion_squelette_en_stray_poudreuse_et_nbt` (140+300 ticks, annulation
+  hors poudreuse, tremblement, NBT) et
+  `fleche_de_stray_applique_lenteur_600` (joueur et mob, squelette ordinaire
+  sans effet).
+
 ### Rendu/entités : laisses fidèles (rotation `yBodyRot`, interpolation, Camel animé)
 - **`render/entity/leash.rs`** : helpers purs de `Vec3.xRot/yRot/zRot`,
   `mob_leash_attach` (`MobRenderer.renderLeash` : offset local tourné par

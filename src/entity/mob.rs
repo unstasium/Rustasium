@@ -142,7 +142,15 @@
 // mobs encaissent les dégâts de chute, cf. `Mob::cause_fall_damage`) ; `Bat` ne consulte pas
 // émet `entity.bat.takeoff` au lieu de `levelEvent(1025)` ;
 // `Wither` poursuit le joueur du contexte (proxy de `getAlternativeTarget(0)`),
-// les crânes restent dans `entity::boss`/`app::mobs` ; `Vex` `noPhysics`
+// les crânes restent dans `entity::boss`/`app::mobs` ;
+// **conversions par le milieu** : `Zombie` / `Husk` → `Drowned` / `Zombie`
+// après 600 ticks les yeux dans l'eau puis 300 ticks (`DrownedConversionTime`,
+// son 1041/1040, `handle_zombie_spawn_attributes`, `CanBreakDoors` borné par
+// `supportsBreakDoorGoal`) et `Skeleton` → `Stray` après 140 ticks dans la
+// poudreuse puis 300 ticks (`StrayConversionTime`, son 1048, `Skeleton.canFreeze`
+// faux, flèches du Stray avec Lenteur 600) sont portées ; la mutation est faite
+// en place (âge/tickCount et UUID conservés, passagers/laisse non transférés) ;
+// `Vex` `noPhysics`
 // ignoré par le déplacement direct (`apply_vex_flight`) ; `Phantom` ignore
 // chats/spectateurs et le tri par Y ; `Parrot` `getTreePos` reconnaît les
 // feuilles/bois par nom de bloc.
@@ -1256,6 +1264,16 @@ pub const HOGLIN_ATTACK_INTERVAL: i32 = 40;
 pub const HOGLIN_BABY_ATTACK_INTERVAL: i32 = 15;
 /// `Hoglin.CONVERSION_TIME` = 300 ticks hors Nether (`piglinSafe`).
 pub const HOGLIN_CONVERSION_TIME: i32 = 300;
+/// `Zombie.tick` : 600 ticks de yeux dans l'eau avant de lancer la conversion
+/// en noyé (`this.inWaterTime >= 600`).
+pub const ZOMBIE_IN_WATER_TIME: i32 = 600;
+/// `Zombie.startUnderWaterConversion(300)` : durée de la conversion en noyé.
+pub const DROWNED_CONVERSION_TIME: i32 = 300;
+/// `Skeleton.tick` : 140 ticks dans la poudreuse avant de lancer la conversion
+/// en `Stray` (`this.inPowderSnowTime >= 140`).
+pub const SKELETON_IN_POWDER_SNOW_TIME: i32 = 140;
+/// `Skeleton.startFreezeConversion(300)` : durée de la conversion en `Stray`.
+pub const STRAY_CONVERSION_TIME: i32 = 300;
 /// `HoglinAi.REPELLENT_DETECTION_RANGE_HORIZONTAL` = 8 et
 /// `..._VERTICAL` = 4 (recherche de `#minecraft:hoglin_repellents`).
 pub const HOGLIN_REPELLENT_RANGE_H: i32 = 8;
@@ -1426,6 +1444,20 @@ pub const GHAST_TARGET_Y_RANGE: f32 = 4.0;
 /// `breeding.rs` qui n'ont pas de difficulté passent par là ; l'app transmet
 /// `App.worlds.difficulty` à `tick_ctx`.
 pub const DEFAULT_DIFFICULTY: i32 = 2;
+
+/// Sous-classes de `Zombie` (1.20.1) : `Zombie`, `Husk`, `Drowned`,
+/// `ZombieVillager`, `ZombifiedPiglin` (elles partagent `Zombie.tick` et ses
+/// sauvegardes `InWaterTime`/`DrownedConversionTime`).
+pub fn is_zombie_kind(kind: MobKind) -> bool {
+    matches!(
+        kind,
+        MobKind::Zombie
+            | MobKind::Husk
+            | MobKind::Drowned
+            | MobKind::ZombieVillager
+            | MobKind::ZombifiedPiglin
+    )
+}
 
 // ── Illagers : Evoker / Vex / Witch / Ravager ──────────────────────────────
 //
@@ -5408,6 +5440,22 @@ pub struct Mob {
     /// `Entity.wasInPowderSnow` : valeur d'`isInPowderSnow` au début du tick
     /// courant (`baseTick` : `wasInPowderSnow = isInPowderSnow`).
     pub was_in_powder_snow: bool,
+    /// `Zombie.inWaterTime` (`Zombie.java:85`) : ticks consécutifs avec les
+    /// yeux dans l'eau (`isEyeInFluid(FluidTags.WATER)`), remis à `-1` hors
+    /// eau ; à 600 déclenche la conversion en noyé (`startUnderWaterConversion(300)`).
+    pub in_water_time: i32,
+    /// `Zombie.conversionTime` quand `isUnderWaterConverting()` est vrai,
+    /// `-1` sinon (Vanilla : drapeau `DATA_DROWNED_CONVERSION_ID` + compteur).
+    pub drowned_conversion_time: i32,
+    /// `Skeleton.inPowderSnowTime` (`Skeleton.java:21`) : ticks consécutifs
+    /// dans la poudreuse ; à 140 déclenche la conversion en `Stray` (300 ticks).
+    pub stray_in_powder_snow_time: i32,
+    /// `Skeleton.conversionTime` quand `isFreezeConverting()` est vrai, `-1`
+    /// sinon (Vanilla : drapeau `DATA_STRAY_CONVERSION_ID` + compteur).
+    pub stray_conversion_time: i32,
+    /// `levelEvent` de conversion à jouer par l'app (1040 / 1041 / 1048),
+    /// consommé une fois par [`Mob::take_pending_conversion_sound`].
+    pub pending_conversion_sound: Option<&'static str>,
     /// `LivingEntity.jumping` : vrai pendant le `travel` du tick où un saut a
     /// été demandé (`JumpControl.tick`), lu par l'escalade de poudreuse.
     pub jumping: bool,
@@ -8713,6 +8761,11 @@ impl Mob {
             stuck_speed_multiplier: Vector3::new(0.0, 0.0, 0.0),
             in_powder_snow: false,
             was_in_powder_snow: false,
+            in_water_time: 0,
+            drowned_conversion_time: -1,
+            stray_in_powder_snow_time: 0,
+            stray_conversion_time: -1,
+            pending_conversion_sound: None,
             jumping: false,
             pending_powder_snow_breaks: Vec::new(),
             pending_ravager_destroy: Vec::new(),
@@ -11138,8 +11191,15 @@ impl Mob {
     pub fn can_freeze(&self) -> bool {
         if matches!(
             self.kind,
-            MobKind::Stray | MobKind::PolarBear | MobKind::SnowGolem | MobKind::Wither
+            MobKind::Skeleton
+                | MobKind::Stray
+                | MobKind::PolarBear
+                | MobKind::SnowGolem
+                | MobKind::Wither
         ) {
+            // `Skeleton.canFreeze()` (Skeleton.java:93-95) est faux : le
+            // squelette ne gèle pas, il se convertit en Stray
+            // (`Skeleton.tick`, 140 ticks dans la poudreuse).
             return false;
         }
         if self
@@ -12361,6 +12421,181 @@ impl Mob {
         finished
     }
 
+    // ── Conversions par le milieu (Zombie→Drowned, Husk→Zombie, Skeleton→Stray) ──
+    //
+    // Port de `Zombie.tick`/`convertToZombieType`, `Husk.doUnderWaterConversion`,
+    // `Skeleton.tick`/`doFreezeConversion` (`Zombie.java`, `Husk.java`,
+    // `Skeleton.java`, 1.20.1). La conversion réutilise `Mob::convertTo(..., true)` :
+    // position/rotation inchangées, équipement et chances de drop conservés
+    // (le champ `equipment` n'est pas touché), entité mutée en place.
+    // Écarts documentés : `age_ticks`/`tickCount` et l'UUID moteur sont
+    // conservés (Vanilla crée une entité neuve) ; les passagers/la laisse ne
+    // sont pas transférés ; `handleAttributes` lit la difficulté locale avec
+    // la fraction de journée `world_time_of_day` (pas le jour absolu).
+
+    /// `Zombie.isUnderWaterConverting()` (`DATA_DROWNED_CONVERSION_ID`).
+    pub fn is_under_water_converting(&self) -> bool {
+        self.drowned_conversion_time >= 0
+    }
+
+    /// `Skeleton.isFreezeConverting()` (`DATA_STRAY_CONVERSION_ID`).
+    pub fn is_freeze_converting(&self) -> bool {
+        self.stray_conversion_time >= 0
+    }
+
+    /// `Zombie.startUnderWaterConversion(duration)`.
+    pub fn start_under_water_conversion(&mut self, duration: i32) {
+        self.drowned_conversion_time = duration.max(0);
+    }
+
+    /// `Skeleton.startFreezeConversion(duration)`.
+    pub fn start_freeze_conversion(&mut self, duration: i32) {
+        self.stray_conversion_time = duration.max(0);
+    }
+
+    /// `Entity.isEyeInFluid(FluidTags.WATER)` : fluide d'eau à la position des
+    /// yeux (`BubbleColumnBlock.getFluidState` est de l'eau dans Vanilla, d'où
+    /// `is_water_or_bubble_state`).
+    fn eye_in_water_fluid(&self, world: &World) -> bool {
+        let eye = self.eye_position();
+        let state = world.get_state_world(
+            eye.x.floor() as i32,
+            eye.y.floor() as i32,
+            eye.z.floor() as i32,
+        );
+        crate::world::block::bubble_column::is_water_or_bubble_state(state)
+    }
+
+    /// `Level.getCurrentDifficultyAt(blockPosition()).getSpecialMultiplier()`
+    /// pour une conversion : difficulté du mob, `inhabitedTime` du chunk,
+    /// fraction de journée (`world_time_of_day` × 24000) et phase de lune.
+    fn conversion_special_multiplier(&self, world: &World) -> f32 {
+        let x = self.position.x.floor() as i32;
+        let z = self.position.z.floor() as i32;
+        let day_time = (self.world_time_of_day as f64 * 24000.0) as i64;
+        let moon = crate::ui::hud::moon_brightness(day_time);
+        let (_, special) = crate::ui::hud::difficulty_instance(
+            self.world_difficulty,
+            day_time,
+            world.inhabited_time_at(x, z),
+            moon,
+        );
+        special
+    }
+
+    /// `Zombie.tick` (Zombie.java:191-209) : œil dans l'eau 600 ticks →
+    /// `startUnderWaterConversion(300)`, puis décompte à `< 0` → conversion.
+    /// Retourne vrai si la conversion vient d'avoir lieu ce tick.
+    fn tick_zombie_underwater_conversion(&mut self, world: &World) -> bool {
+        if !self.is_alive() || self.no_ai {
+            return false;
+        }
+        if self.is_under_water_converting() {
+            self.drowned_conversion_time -= 1;
+            if self.drowned_conversion_time < 0 {
+                self.finish_underwater_conversion(world);
+                return true;
+            }
+        } else if matches!(self.kind, MobKind::Zombie | MobKind::Husk) {
+            // `Zombie.convertsInWater()` = true, surchargé à false par
+            // `Drowned`, `ZombieVillager` et `ZombifiedPiglin`.
+            if self.eye_in_water_fluid(world) {
+                self.in_water_time = self.in_water_time.saturating_add(1);
+                if self.in_water_time >= ZOMBIE_IN_WATER_TIME {
+                    self.start_under_water_conversion(DROWNED_CONVERSION_TIME);
+                }
+            } else {
+                self.in_water_time = -1;
+            }
+        }
+        false
+    }
+
+    /// `Zombie.doUnderWaterConversion` / `Husk.doUnderWaterConversion` +
+    /// `convertToZombieType` : Husk → Zombie (son 1041), les autres → Drowned
+    /// (son 1040), `handleAttributes(special)` puis `setCanBreakDoors`.
+    fn finish_underwater_conversion(&mut self, world: &World) {
+        let (target, sound) = if self.kind == MobKind::Husk {
+            (MobKind::Zombie, "entity.husk.converted_to_zombie")
+        } else {
+            (MobKind::Drowned, "entity.zombie.converted_to_drowned")
+        };
+        let old_can_break = self.ai.can_break_doors;
+        let special = self.conversion_special_multiplier(world);
+        self.convert_species(target);
+        let mut rng = self.rng;
+        self.handle_zombie_spawn_attributes(&mut rng, special);
+        self.rng = rng;
+        // `zombie.setCanBreakDoors(zombie.supportsBreakDoorGoal() && old)` :
+        // seul `Drowned` surcharge `supportsBreakDoorGoal()` à false.
+        self.ai.can_break_doors = !matches!(target, MobKind::Drowned) && old_can_break;
+        self.pending_conversion_sound = Some(sound);
+    }
+
+    /// `Skeleton.tick` (Skeleton.java:43-64) : poudreuse 140 ticks →
+    /// `startFreezeConversion(300)` ; hors poudreuse : compteurs remis à -1 et
+    /// conversion annulée (contrairement à la conversion noyée).
+    fn tick_skeleton_freeze_conversion(&mut self, _world: &World) -> bool {
+        if self.kind != MobKind::Skeleton || !self.is_alive() || self.no_ai {
+            return false;
+        }
+        if self.in_powder_snow {
+            if self.is_freeze_converting() {
+                self.stray_conversion_time -= 1;
+                if self.stray_conversion_time < 0 {
+                    self.convert_species(MobKind::Stray);
+                    self.pending_conversion_sound = Some("entity.skeleton.converted_to_stray");
+                    return true;
+                }
+            } else {
+                self.stray_in_powder_snow_time = self.stray_in_powder_snow_time.saturating_add(1);
+                if self.stray_in_powder_snow_time >= SKELETON_IN_POWDER_SNOW_TIME {
+                    self.start_freeze_conversion(STRAY_CONVERSION_TIME);
+                }
+            }
+        } else {
+            self.stray_in_powder_snow_time = -1;
+            self.stray_conversion_time = -1;
+        }
+        false
+    }
+
+    /// `Mob.convertTo(target, true)` réduit à une mutation en place : nouvelle
+    /// espèce avec attributs/effets/santé neufs, équipement et champs
+    /// d'entité (`Baby`, `NoAI`, `PersistenceRequired`, `Invulnerable`,
+    /// `CanPickUpLoot`, nom personnalisé) conservés.
+    fn convert_species(&mut self, target: MobKind) {
+        self.kind = target;
+        self.attributes = super::attributes::AttributeMap::new();
+        self.effects = ActiveEffects::default();
+        self.absorption = 0.0;
+        self.absorption_effect_amplifier = None;
+        self.health = self.max_health();
+        self.air_supply = self.kind.max_air_supply();
+        self.fire_ticks = 0;
+        self.ticks_frozen = 0;
+        self.frost_speed_modifier = 0.0;
+        self.fall_distance = 0.0;
+        self.in_water_time = 0;
+        self.drowned_conversion_time = -1;
+        self.stray_in_powder_snow_time = 0;
+        self.stray_conversion_time = -1;
+        self.ai.rebuild_goals_for(target);
+        self.ai.nav.stop();
+        self.ai.walk_target = None;
+        self.ai.door_break_pos = None;
+        self.ai.door_break_ticks = 0;
+        self.ai.panic_ticks = 0;
+        self.ai.attack_cooldown = 0;
+        self.ai.aggressive = false;
+    }
+
+    /// Son `levelEvent` de conversion produit ce tick (1040, 1041 ou 1048),
+    /// consommé par l'app.
+    pub fn take_pending_conversion_sound(&mut self) -> Option<&'static str> {
+        self.pending_conversion_sound.take()
+    }
+
     /// `ZombieVillager.finishConversion` : devient un `Villager` avec la même
     /// `VillagerData` (type/profession/niveau), les potins, l'XP et l'événement
     /// de réputation `ZOMBIE_VILLAGER_CURED` pour le joueur guérisseur.
@@ -12650,6 +12885,14 @@ impl Mob {
         view: Option<&EntityView>,
     ) -> Option<f32> {
         self.world_difficulty = difficulty;
+        // `Zombie.tick` (Zombie.java:191-209) et `Skeleton.tick`
+        // (Skeleton.java:43-64) : conversions par le milieu avant `super.tick()`.
+        if is_zombie_kind(self.kind) && self.tick_zombie_underwater_conversion(world) {
+            return None;
+        }
+        if self.kind == MobKind::Skeleton && self.tick_skeleton_freeze_conversion(world) {
+            return None;
+        }
         // `Slime.tick` (Slime.java:121-123) : lissage du squish **avant**
         // `super.tick()` (`oSquish` recopie la valeur lissée).
         if let Some(st) = self.slime.as_mut() {
@@ -22465,6 +22708,28 @@ impl Mob {
         ) {
             nbt.set("CanBreakDoors", Tag::Byte(self.ai.can_break_doors as i8));
         }
+        // `Zombie.addAdditionalSaveData` (Zombie.java:361-362) :
+        // `InWaterTime` si dans l'eau (`in_water_flag` du dernier tick), sinon
+        // -1 ; `DrownedConversionTime` si conversion en cours, sinon -1.
+        if is_zombie_kind(self.kind) {
+            let in_water = if self.in_water_flag { self.in_water_time } else { -1 };
+            nbt.set("InWaterTime", Tag::Int(in_water));
+            let conv = if self.is_under_water_converting() {
+                self.drowned_conversion_time
+            } else {
+                -1
+            };
+            nbt.set("DrownedConversionTime", Tag::Int(conv));
+        }
+        // `Skeleton.addAdditionalSaveData` (Skeleton.java:63-66).
+        if self.kind == MobKind::Skeleton {
+            let conv = if self.is_freeze_converting() {
+                self.stray_conversion_time
+            } else {
+                -1
+            };
+            nbt.set("StrayConversionTime", Tag::Int(conv));
+        }
         // `EnderMan.addAdditionalSaveData` (EnderMan.java:176-184) :
         // `carriedBlockState` (compound `Name`+`Properties`).
         if self.kind == MobKind::Enderman {
@@ -22744,6 +23009,28 @@ impl Mob {
         ) {
             if let Some(can_break) = raw.get("CanBreakDoors").and_then(|t| t.as_i8()) {
                 self.ai.can_break_doors = can_break != 0;
+            }
+        }
+        // `Zombie.readAdditionalSaveData` (Zombie.java:369-373) :
+        // `InWaterTime` (défaut 0) et `DrownedConversionTime` > -1 relance la
+        // conversion en cours (`startUnderWaterConversion`).
+        if is_zombie_kind(self.kind) {
+            self.in_water_time = raw
+                .get("InWaterTime")
+                .and_then(|t| t.as_i32())
+                .unwrap_or(0);
+            if let Some(conv) = raw.get("DrownedConversionTime").and_then(|t| t.as_i32()) {
+                if conv > -1 {
+                    self.start_under_water_conversion(conv);
+                }
+            }
+        }
+        // `Skeleton.readAdditionalSaveData` (Skeleton.java:68-73).
+        if self.kind == MobKind::Skeleton {
+            if let Some(conv) = raw.get("StrayConversionTime").and_then(|t| t.as_i32()) {
+                if conv > -1 {
+                    self.start_freeze_conversion(conv);
+                }
             }
         }
         // `EnderMan.readAdditionalSaveData` (EnderMan.java:186-198).
@@ -36891,8 +37178,15 @@ impl Mob {
         // `StriderRenderer.getTextureLocation` / `isShaking` : texture froide
         // et tremblement de `tickCount` quand `isSuffocating()`.
         animation.strider_suffocating = self.strider_is_suffocating();
+        // `LivingEntityRenderer.isShaking` (`isFullyFrozen`), surcharges
+        // `AbstractZombieRenderer` (`isUnderWaterConverting` pour Zombie,
+        // Husk, Drowned), `ZombieVillagerRenderer` (`isConverting`) et
+        // `SkeletonRenderer` (`Skeleton.isFreezeConverting`).
         animation.shaking = self.is_fully_frozen()
-            || (self.kind == MobKind::ZombieVillager && self.is_converting());
+            || (self.kind == MobKind::ZombieVillager && self.is_converting())
+            || (matches!(self.kind, MobKind::Zombie | MobKind::Husk | MobKind::Drowned)
+                && self.is_under_water_converting())
+            || (self.kind == MobKind::Skeleton && self.is_freeze_converting());
         animation.sleeping = self.villager.as_ref().is_some_and(|v| v.sleeping)
             || (self.kind == MobKind::Fox && v.fox_sleeping == Some(true));
         animation.creeper_swell = if self.kind == MobKind::Creeper {
@@ -41262,6 +41556,202 @@ mod tests {
             in_nether.tick(&mut nether, None);
         }
         assert_eq!(in_nether.kind, MobKind::PiglinBrute);
+    }
+
+    /// `Zombie.tick` : œil dans l'eau 600 ticks → conversion 300 ticks →
+    /// `Drowned` (son 1040), équipement conservé, `CanBreakDoors` forcé à faux
+    /// (`Drowned.supportsBreakDoorGoal`), effets/attributs remis à neuf ;
+    /// `Husk` → `Zombie` (son 1041, casse-porte conservée) ; `Drowned`,
+    /// `ZombieVillager` et `ZombifiedPiglin` ne se convertissent jamais seuls.
+    #[test]
+    fn conversion_noyee_zombie_husk_et_nbt() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        for x in 0..32 {
+            for z in 0..32 {
+                world.set_block_world(x, 300, z, BLOCK_WATER);
+                world.set_block_world(x, 301, z, BLOCK_WATER);
+            }
+        }
+        let boots = |level: i32| {
+            let mut meta = crate::minecraft_data::ItemMeta::default();
+            meta.enchantments
+                .push(crate::minecraft_data::EnchantmentInstance::new(
+                    "depth_strider",
+                    level,
+                ));
+            meta
+        };
+
+        let mut zombie = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
+        zombie.ai.clear_goals();
+        zombie.ai.can_break_doors = true;
+        zombie.equipment.feet.meta = Some(boots(2));
+        for _ in 0..(ZOMBIE_IN_WATER_TIME - 1) {
+            zombie.tick(&mut world, None);
+        }
+        assert!(!zombie.is_under_water_converting(), "pas avant 600 ticks");
+        assert_eq!(zombie.in_water_time, ZOMBIE_IN_WATER_TIME - 1);
+        zombie.add_effect(ActiveEffect {
+            id: "minecraft:strength".to_string(),
+            amplifier: 1,
+            duration: 1000,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        zombie.tick(&mut world, None);
+        assert!(zombie.is_under_water_converting());
+        assert_eq!(zombie.drowned_conversion_time, DROWNED_CONVERSION_TIME);
+        assert!(zombie.render_visuals().animation.shaking, "tremblement du Zombie");
+        for _ in 0..DROWNED_CONVERSION_TIME {
+            zombie.tick(&mut world, None);
+        }
+        assert_eq!(zombie.drowned_conversion_time, 0);
+        assert_eq!(zombie.kind, MobKind::Zombie);
+        zombie.tick(&mut world, None);
+        assert_eq!(zombie.kind, MobKind::Drowned);
+        assert!(!zombie.is_under_water_converting());
+        assert_eq!(
+            zombie.take_pending_conversion_sound(),
+            Some("entity.zombie.converted_to_drowned")
+        );
+        assert!(zombie.equipment.feet.meta.is_some(), "équipement conservé");
+        assert!(!zombie.ai.can_break_doors, "Drowned ne casse pas les portes");
+        assert!(!zombie.has_effect("minecraft:strength"), "effets neufs");
+        assert_eq!(zombie.health, 20.0);
+        assert!((zombie.max_health() - 20.0).abs() < 1e-4);
+
+        // Husk → Zombie : son 1041, `canBreakDoors` conservé.
+        let mut husk = spawn(MobKind::Husk, 8.5, 300.0, 8.5);
+        husk.ai.clear_goals();
+        husk.ai.can_break_doors = true;
+        for _ in 0..ZOMBIE_IN_WATER_TIME {
+            husk.tick(&mut world, None);
+        }
+        assert!(husk.is_under_water_converting());
+        for _ in 0..=DROWNED_CONVERSION_TIME {
+            husk.tick(&mut world, None);
+        }
+        assert_eq!(husk.kind, MobKind::Zombie);
+        assert_eq!(
+            husk.take_pending_conversion_sound(),
+            Some("entity.husk.converted_to_zombie")
+        );
+        assert!(husk.ai.can_break_doors);
+
+        // Espèces immunisées : aucune conversion même après 610 ticks.
+        for kind in [MobKind::Drowned, MobKind::ZombieVillager, MobKind::ZombifiedPiglin] {
+            let mut mob = spawn(kind, 8.5, 300.0, 8.5);
+            mob.ai.clear_goals();
+            for _ in 0..(ZOMBIE_IN_WATER_TIME + 10) {
+                mob.tick(&mut world, None);
+            }
+            assert_eq!(mob.kind, kind);
+            assert!(!mob.is_under_water_converting(), "{kind:?} ne se noie pas");
+        }
+
+        // NBT : `InWaterTime` et `DrownedConversionTime` (aller-retour).
+        let mut z = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
+        z.in_water_time = 42;
+        z.in_water_flag = true;
+        z.start_under_water_conversion(123);
+        let mut nbt = Tag::Compound(Vec::new());
+        z.write_goal_nbt(&mut nbt);
+        assert_eq!(nbt.get("InWaterTime").and_then(|t| t.as_i32()), Some(42));
+        assert_eq!(nbt.get("DrownedConversionTime").and_then(|t| t.as_i32()), Some(123));
+        let mut loaded = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
+        loaded.apply_goal_nbt(&nbt);
+        assert_eq!(loaded.in_water_time, 42);
+        assert!(loaded.is_under_water_converting());
+        assert_eq!(loaded.drowned_conversion_time, 123);
+        // Hors eau et sans conversion : -1 écrit (Vanilla).
+        let mut dry = spawn(MobKind::Husk, 8.5, 300.0, 8.5);
+        dry.in_water_flag = false;
+        let mut nbt = Tag::Compound(Vec::new());
+        dry.write_goal_nbt(&mut nbt);
+        assert_eq!(nbt.get("InWaterTime").and_then(|t| t.as_i32()), Some(-1));
+        assert_eq!(nbt.get("DrownedConversionTime").and_then(|t| t.as_i32()), Some(-1));
+        // `ZombifiedPiglin` porte aussi les clés (sous-classe de Zombie).
+        let mut pig = spawn(MobKind::ZombifiedPiglin, 8.5, 300.0, 8.5);
+        let mut nbt = Tag::Compound(Vec::new());
+        pig.write_goal_nbt(&mut nbt);
+        assert!(nbt.get("InWaterTime").is_some());
+        assert!(nbt.get("DrownedConversionTime").is_some());
+    }
+
+    /// `Skeleton.tick` : 140 ticks dans la poudreuse → conversion 300 ticks →
+    /// `Stray` (son 1048) ; sortir avant annule ; le squelette ne gèle pas
+    /// (`canFreeze` faux) ; NBT `StrayConversionTime`.
+    #[test]
+    fn conversion_squelette_en_stray_poudreuse_et_nbt() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let powder = crate::minecraft_data::id_by_name("powder_snow").unwrap();
+        let mut world = flat_world();
+        for x in 0..16 {
+            for z in 0..16 {
+                world.set_block_world(x, 300, z, powder);
+                world.set_block_world(x, 301, z, powder);
+            }
+        }
+        let mut sk = spawn(MobKind::Skeleton, 8.5, 300.0, 8.5);
+        sk.ai.clear_goals();
+        assert!(!sk.can_freeze(), "Skeleton.canFreeze() est faux");
+        let mut started = None;
+        for i in 1..=200 {
+            sk.tick(&mut world, None);
+            if sk.is_freeze_converting() {
+                started = Some(i);
+                break;
+            }
+        }
+        // Vanilla : au tick 1 le mob n'est pas encore marqué `isInPowderSnow`
+        // au début du tick → `inPowderSnowTime = -1`, puis `move` pose le
+        // drapeau ; les ticks 2..=142 comptent de -1 à 140 et démarrent.
+        assert_eq!(started, Some(SKELETON_IN_POWDER_SNOW_TIME + 2));
+        assert_eq!(sk.stray_conversion_time, STRAY_CONVERSION_TIME);
+        assert!(sk.render_visuals().animation.shaking, "tremblement du Squelette");
+        for _ in 0..STRAY_CONVERSION_TIME {
+            sk.tick(&mut world, None);
+        }
+        assert_eq!(sk.stray_conversion_time, 0);
+        assert_eq!(sk.kind, MobKind::Skeleton);
+        sk.tick(&mut world, None);
+        assert_eq!(sk.kind, MobKind::Stray);
+        assert_eq!(
+            sk.take_pending_conversion_sound(),
+            Some("entity.skeleton.converted_to_stray")
+        );
+        assert!(!sk.is_freeze_converting());
+        assert!(!sk.can_freeze());
+        assert!(!sk.is_fully_frozen());
+
+        // Hors poudreuse, la conversion en cours est annulée (contrairement
+        // à la conversion noyée).
+        let mut outside_world = flat_world();
+        let mut outside = spawn(MobKind::Skeleton, 8.5, 300.0, 8.5);
+        outside.ai.clear_goals();
+        outside.start_freeze_conversion(100);
+        outside.tick(&mut outside_world, None);
+        assert!(!outside.is_freeze_converting());
+        assert_eq!(outside.stray_conversion_time, -1);
+        assert_eq!(outside.kind, MobKind::Skeleton);
+
+        // NBT `StrayConversionTime` (Skeleton seulement).
+        let mut sk2 = spawn(MobKind::Skeleton, 8.5, 300.0, 8.5);
+        sk2.stray_in_powder_snow_time = 77;
+        sk2.start_freeze_conversion(88);
+        let mut nbt = Tag::Compound(Vec::new());
+        sk2.write_goal_nbt(&mut nbt);
+        assert_eq!(nbt.get("StrayConversionTime").and_then(|t| t.as_i32()), Some(88));
+        let mut loaded = spawn(MobKind::Skeleton, 8.5, 300.0, 8.5);
+        loaded.apply_goal_nbt(&nbt);
+        assert!(loaded.is_freeze_converting());
+        assert_eq!(loaded.stray_conversion_time, 88);
+        let mut stray = spawn(MobKind::Stray, 8.5, 300.0, 8.5);
+        let mut nbt = Tag::Compound(Vec::new());
+        stray.write_goal_nbt(&mut nbt);
+        assert!(nbt.get("StrayConversionTime").is_none());
     }
 
     /// NBT : `Zoglin.IsBaby`, `Hoglin.TimeInOverworld`/`IsImmuneToZombification`/

@@ -1686,6 +1686,24 @@ impl App {
                         );
                     }
                 }
+                // `levelEvent(1040/1041/1048)` : `Zombie` → Drowned, Husk →
+                // Zombie, Skeleton → Stray (`LevelRenderer.levelEvent` :
+                // volume 2,0, pitch `(rand − rand) × 0,2 + 1`, Hostile).
+                if let Some(sound) = mob.take_pending_conversion_sound() {
+                    let pos = mob.position;
+                    let r1 = crate::entity::rand01(&mut mob.rng);
+                    let r2 = crate::entity::rand01(&mut mob.rng);
+                    let pitch = (r1 - r2) * 0.2 + 1.0;
+                    if let Some(audio) = &mut self.audio {
+                        audio.play_named(
+                            sound,
+                            crate::audio::SoundCategory::Hostile,
+                            [pos.x, pos.y + 1.0, pos.z],
+                            2.0,
+                            pitch,
+                        );
+                    }
+                }
                 // Timers d'IA persistants : tient à jour le NBT Java d'origine
                 // (monde importé) pour que l'export réécrive `Fuse`/`AngerTime`
                 // avec l'état courant au lieu d'une valeur périmée.
