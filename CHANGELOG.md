@@ -1,4 +1,23 @@
 ## [Unreleased]
+### Moteur/tick : les block entities des chunks déchargés ne tickent plus (×62)
+- **`world/block_entity/mod.rs`** : `tick_filtered` filtre les entités
+  sélectionnées (et le voisinage des hoppers) sur les chunks réellement chargés
+  du `World` (`chunks.contains_key`, clé `(x >> 4, z >> 4)`), quand un monde non
+  vide est fourni — fidélité `ServerLevel.tickBlockEntities`. Les entités des
+  chunks déchargés restent dans le registre global (persistance des éditions)
+  mais ne cuisent plus, ne transfèrent plus et ne sont plus clonées/écrites à
+  chaque tick. Le filtre est inactif pour un `World` sans chunks (tests purs).
+- **`app/containers.rs`** : `tick_block_entity_step` fournit désormais toujours
+  le monde relâché (verrou court) à `tick_all_with_world_items_and_carts`, plus
+  seulement quand un hopper/une boîte de shulker est enregistré ; repli
+  `tick_all()` si le verrou est indisponible.
+- **Mesure reproductible** : `bench_tick_filtre_chunks_decharges` (`#[ignore]`,
+  400 hoppers en chunks déchargés, 2 000 ticks) : **367,2 ms** sans filtre
+  contre **5,9 ms** filtré (**×61,8**).
+- **Tests** : `tick_avec_monde_ignore_les_block_entities_hors_chunks_charges`
+  (hopper/coffre chargés transférés, paire déchargée intacte), suite
+  `app::containers::` (108) et `world::block_entity::` ciblées vertes.
+
 ### Moteur/rendu : cache par chunk des portails et passerelles de l'End
 - **`world/chunk.rs`** : `Chunk::portal_cache` + `portal_positions()` —
   positions locales `(x, y, z, kind)` des blocs `end_portal` (0) et

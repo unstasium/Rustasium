@@ -145,6 +145,7 @@ pub use structure::{StructureMode, StructureState};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Z};
 use crate::world::world::{PosMap, PosSet};
 
 use crate::inventory::ItemStack;
@@ -2446,6 +2447,24 @@ fn tick_filtered(
         let Ok(reg) = registry().lock() else {
             return;
         };
+        // Fidélité Vanilla : un `BlockEntity` hors des chunks **chargés** ne
+        // tique pas (`ServerLevel.tickBlockEntities` n'itère que les chunks
+        // « ticking »). Le registre étant global au moteur, un fourneau ou un
+        // hopper situé dans un chunk déchargé continuait sinon à cuire/transférer
+        // indéfiniment, et chaque tick clonait son état pour rien. Le filtre ne
+        // s'applique que si le monde a au moins un chunk chargé (les tests purs
+        // avec un `World` vide gardent le comportement historique sans chunks).
+        let filter_world: Option<&crate::world::world::World> = world
+            .as_deref()
+            .filter(|w| !w.chunks.is_empty());
+        let chunk_loaded = |pos: Pos| -> bool {
+            let Some(w) = filter_world else { return true };
+            let key = (
+                pos.0.div_euclid(CHUNK_SIZE_X as i32),
+                pos.2.div_euclid(CHUNK_SIZE_Z as i32),
+            );
+            w.chunks.contains_key(&key)
+        };
         let any_hopper = only.map_or(true, |k| k == BlockEntityKind::Hopper)
             && !reg.by_kind[BlockEntityKind::Hopper.index()].is_empty();
         // Un hopper ne lit/modifie que les conteneurs des 6 cases voisines
@@ -2455,6 +2474,9 @@ fn tick_filtered(
         let hopper_reach: PosSet = if any_hopper {
             let mut set = PosSet::default();
             for &p in &reg.by_kind[BlockEntityKind::Hopper.index()] {
+                if !chunk_loaded(p) {
+                    continue;
+                }
                 for (dx, dy, dz) in [
                     (1, 0, 0),
                     (-1, 0, 0),
@@ -2482,6 +2504,9 @@ fn tick_filtered(
                             map: &mut PosMap<BlockEntity>,
                             versions: &mut PosMap<u64>,
                             keys: &mut Vec<Pos>| {
+            if !chunk_loaded(pos) {
+                return;
+            }
             let neighbor = neighbor && hopper_reach.contains(&pos);
             if !selected_tick && !neighbor {
                 return;
@@ -5948,4 +5973,99 @@ mod tests {
         );
         assert!(best_new < best_old);
     }
+
+    /// Fidélité Vanilla (`ServerLevel.tickBlockEntities`) : un block entity
+    /// situé dans un chunk **déchargé** ne tique pas. Le registre global les
+    /// conserve (persistance des éditions), mais un hopper/fourneau hors zone
+    /// chargée n'avance plus et n'est plus cloné à chaque tick.
+    #[test]
+    fn tick_avec_monde_ignore_les_block_entities_hors_chunks_charges() {
+        data();
+        let _guard = test_lock();
+        clear_registry();
+        let mut world = World::with_seed(17);
+        world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(Mutex::new(crate::world::chunk::Chunk::new(0, 0))),
+        );
+        // Paire chargée (chunk 0,0) et paire déchargée (chunk 25,0).
+        let loaded_hopper = (4, 64, 4);
+        let loaded_chest = (4, 63, 4);
+        let far_hopper = (404, 64, 4);
+        let far_chest = (404, 63, 4);
+        for (hopper_pos, chest_pos) in [
+            (loaded_hopper, loaded_chest),
+            (far_hopper, far_chest),
+        ] {
+            let mut h = HopperState::default();
+            h.slots[0] = ItemStack::new(BLOCK_STONE, 1);
+            store(hopper_pos, BlockEntity::Hopper(h));
+            store(chest_pos, BlockEntity::Chest(ChestState::single()));
+        }
+
+        tick_all_with_world(&mut world);
+
+        match take(loaded_chest) {
+            Some(BlockEntity::Chest(c)) => {
+                assert_eq!(c.slots[0].count, 1, "hopper chargé transféré");
+            }
+            other => panic!("coffre chargé attendu, obtenu {other:?}"),
+        }
+        match get(far_chest) {
+            Some(BlockEntity::Chest(c)) => {
+                assert!(c.slots[0].is_empty(), "coffre déchargé intact");
+            }
+            other => panic!("coffre déchargé attendu, obtenu {other:?}"),
+        }
+        match get(far_hopper) {
+            Some(BlockEntity::Hopper(h)) => {
+                assert_eq!(h.slots[0].count, 1, "hopper déchargé n'a pas poussé");
+            }
+            other => panic!("hopper déchargé attendu, obtenu {other:?}"),
+        }
+        clear_registry();
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : 400 hoppers hors chunk chargé,
+    /// 2 000 ticks : ancien `tick_all` (clone tout le registre) contre le tick
+    /// filtré par chunks chargés.
+    /// `cargo test ... bench_tick_filtre_chunks_decharges -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_tick_filtre_chunks_decharges() {
+        data();
+        let _guard = test_lock();
+        clear_registry();
+        let mut world = World::with_seed(23);
+        world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(Mutex::new(crate::world::chunk::Chunk::new(0, 0))),
+        );
+        for i in 0..400i32 {
+            let pos = (400 + i * 2, 64, 400);
+            store(pos, BlockEntity::Hopper(HopperState::default()));
+        }
+        const N: usize = 2000;
+        let mut best_old = f64::MAX;
+        let mut best_new = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for _ in 0..N {
+                tick_all();
+            }
+            best_old = best_old.min(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            for _ in 0..N {
+                tick_all_with_world(&mut world);
+            }
+            best_new = best_new.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "[BENCH] tick 400 hoppers déchargés × {N} : sans filtre {best_old:.1} ms vs filtré {best_new:.1} ms (×{:.1})",
+            best_old / best_new.max(1e-9)
+        );
+        assert!(best_new < best_old);
+        clear_registry();
+    }
+
 }

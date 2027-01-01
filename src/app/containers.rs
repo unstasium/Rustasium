@@ -3355,14 +3355,12 @@ impl App {
         // Les hoppers et boîtes de shulker reçoivent le monde : la cible en
         // bas du hopper peut être un composteur (`ComposterBlock.InputContainer`),
         // et le couvercle de shulker lit `facing` / pousse les entités
-        // (`moveCollidedEntities`) et rejoue les formes voisines.
-        let needs_world = !block_entity::positions_of(block_entity::BlockEntityKind::Hopper)
-            .is_empty()
-            || !block_entity::positions_of(block_entity::BlockEntityKind::ShulkerBox)
-                .is_empty();
-        if !needs_world {
-            block_entity::tick_all();
-        } else if let Ok(mut world) = self.world.lock() {
+        // (`moveCollidedEntities`) et rejoue les formes voisines. Le monde sert
+        // aussi de filtre de chunks chargés pour tous les block entities : un
+        // fourneau/coffre dans un chunk déchargé ne tique plus (Vanilla
+        // `ServerLevel.tickBlockEntities`), et son état n'est pas cloné.
+        let world_arc = self.world.clone();
+        if let Ok(mut world) = world_arc.lock() {
             // Les entités item sont exposées aux hoppers (aspiration
             // `HopperBlockEntity.suckInItems` / `Hopper.SUCK`).
             block_entity::tick_all_with_world_items_and_carts(
