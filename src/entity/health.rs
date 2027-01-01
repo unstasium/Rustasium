@@ -1135,13 +1135,26 @@ impl PlayerHealth {
             item_cooldowns: self.item_cooldowns.to_vec(),
             breath_air: self.breath.air(),
             breath_ticks_frozen: self.breath.ticks_frozen(),
+            breath_tick_count: self.breath.tick_count(),
+            use_item: self.use_item.map(|use_item| crate::saves::SavedItemUse {
+                item_id: use_item.item_id,
+                is_item: use_item.is_item,
+                remaining: use_item.remaining,
+                duration: use_item.duration,
+            }),
+            effect_timers: crate::saves::SavedEffectTimers {
+                poison: self.effect_timers.poison,
+                wither: self.effect_timers.wither,
+                regeneration: self.effect_timers.regeneration,
+            },
         }
     }
 
     /// Restaure l'état de survie depuis `player.json`, après les effets
     /// (`max_health` / `resistance` / absorption dérivés des effets actifs).
-    /// Les compteurs transitoires non persistés (timers d'effets) repartent à
-    /// zéro.
+    /// L'usage d'item en cours, les compteurs d'effets périodiques et le
+    /// `tickCount` de `Breath` sont restaurés (`serde(default)` pour les
+    /// anciens fichiers).
     pub fn restore_from_saved(
         &mut self,
         saved: &crate::saves::SavedPlayerHealth,
@@ -1183,6 +1196,18 @@ impl PlayerHealth {
         self.breath
             .set_air(saved.breath_air.clamp(0, crate::entity::breath::MAX_AIR_SUPPLY));
         self.breath.set_ticks_frozen(saved.breath_ticks_frozen);
+        self.breath.set_tick_count(saved.breath_tick_count);
+        self.use_item = saved.use_item.map(|u| ItemUse {
+            item_id: u.item_id,
+            is_item: u.is_item,
+            remaining: u.remaining.max(0),
+            duration: u.duration.max(0),
+        });
+        self.effect_timers = EffectTimers {
+            poison: saved.effect_timers.poison.max(0),
+            wither: saved.effect_timers.wither.max(0),
+            regeneration: saved.effect_timers.regeneration.max(0),
+        };
     }
 }
 
@@ -2181,6 +2206,16 @@ mod tests {
         h.add_item_cooldown(10, 15);
         h.breath.set_air(120);
         h.breath.set_ticks_frozen(9);
+        h.breath.set_tick_count(4321);
+        h.use_item = Some(ItemUse {
+            item_id: 10,
+            is_item: true,
+            remaining: 17,
+            duration: 32,
+        });
+        h.effect_timers.poison = 5;
+        h.effect_timers.wither = 6;
+        h.effect_timers.regeneration = 7;
         let saved = h.to_saved();
         let mut effects = ActiveEffects::default();
         effects.add(ActiveEffect {
@@ -2202,6 +2237,9 @@ mod tests {
         assert_eq!(restored.item_cooldown(10), 15);
         assert_eq!(restored.breath.air(), 120);
         assert_eq!(restored.breath.ticks_frozen(), 9);
+        assert_eq!(restored.breath.tick_count(), 4321);
+        assert_eq!(restored.use_item, h.use_item);
+        assert_eq!(restored.effect_timers, h.effect_timers);
     }
     /// `LivingEntity.tick` (l. 2208-2239) : retrait progressif des flèches et
     /// des dards plantés (`20 × (30 − count)` ticks par retrait).

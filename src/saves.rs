@@ -57,10 +57,12 @@
 //   espèce ; les files transitoires d'un tick ne sont pas persistées, comme
 //   les paquets client d'un redémarrage serveur).
 //   Écarts résiduels : `XpSeed` n'existe pas dans `entity::experience` (le
-//   champ `xp_seed` est conservé tel quel), `ItemUse` en cours et les
-//   `EffectTimers` (Poison/Wither/Régénération) ne sont pas persistés, le
-//   `tickCount` de `Breath` repart à 0, et un curseur restauré sans fenêtre
-//   ouverte retombe dans le premier emplacement libre de l'inventaire.
+//   champ `xp_seed` est conservé tel quel) et un curseur restauré sans fenêtre
+//   ouverte retombe dans le premier emplacement libre de l'inventaire. L'usage
+//   d'item en cours (`ItemUse`), les compteurs d'effets périodiques
+//   (`EffectTimers` : poison/wither/régénération) et le `tickCount` de
+//   `Breath` sont désormais persistés (`player.json`, `serde(default)` pour
+//   les anciens fichiers).
 //
 // Écarts de persistance natifs (vérifiés dans ce module) :
 //   · `SavedStack` (slots de block entities) porte désormais `damage`
@@ -6028,6 +6030,37 @@ pub struct SavedPlayerHealth {
     pub item_cooldowns: Vec<(u16, i32)>,
     pub breath_air: i32,
     pub breath_ticks_frozen: i32,
+    /// `Entity.tickCount` du joueur (`Breath::tick_count`, cadence des dégâts
+    /// de gel et de la régénération en Paix).
+    #[serde(default)]
+    pub breath_tick_count: u64,
+    /// Consommation en cours (`LivingEntity.useItem` / `useItemRemaining`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_item: Option<SavedItemUse>,
+    /// Compteurs des effets à tick périodique (`EffectTimers`).
+    #[serde(default)]
+    pub effect_timers: SavedEffectTimers,
+}
+
+/// Consommation en cours persistée (`ItemUse` : item tenu, ticks restants,
+/// durée totale d'usage).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SavedItemUse {
+    pub item_id: u16,
+    pub is_item: bool,
+    pub remaining: i32,
+    pub duration: i32,
+}
+
+/// Compteurs des effets à tick périodique (`EffectTimers` : poison,
+/// wither, régénération).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SavedEffectTimers {
+    pub poison: i32,
+    pub wither: i32,
+    pub regeneration: i32,
 }
 
 impl Default for SavedPlayerHealth {
@@ -6042,6 +6075,9 @@ impl Default for SavedPlayerHealth {
             item_cooldowns: Vec::new(),
             breath_air: crate::entity::breath::MAX_AIR_SUPPLY,
             breath_ticks_frozen: 0,
+            breath_tick_count: 0,
+            use_item: None,
+            effect_timers: SavedEffectTimers::default(),
         }
     }
 }
@@ -9275,6 +9311,18 @@ mod tests {
                 item_cooldowns: vec![(10, 15)],
                 breath_air: 120,
                 breath_ticks_frozen: 9,
+                breath_tick_count: 1234,
+                use_item: Some(SavedItemUse {
+                    item_id: 10,
+                    is_item: true,
+                    remaining: 17,
+                    duration: 32,
+                }),
+                effect_timers: SavedEffectTimers {
+                    poison: 5,
+                    wither: 6,
+                    regeneration: 7,
+                },
             },
             food: SavedFood {
                 food_level: 12,

@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Persistance joueur : usage d'item, compteurs d'effets et `tickCount` de `Breath`
+- **`saves.rs`** : `SavedPlayerHealth` porte `use_item`
+  (`Option<SavedItemUse>` : `item_id`/`is_item`/`remaining`/`duration`),
+  `effect_timers` (`SavedEffectTimers` : `poison`/`wither`/`regeneration`) et
+  `breath_tick_count` (`u64`), tous en `serde(default)` (anciens `player.json`
+  lisibles, champs absents = défauts Vanilla).
+- **`entity/health.rs`** : `PlayerHealth::to_saved`/`restore_from_saved`
+  persistent et restaurent l'usage d'item en cours (`ItemUse`), les compteurs
+  `EffectTimers` et le compteur `Entity.tickCount` du joueur ; l'en-tête
+  « Écarts de persistance » est mis à jour (seuls `XpSeed` et le curseur sans
+  fenêtre restent documentés).
+- **`entity/breath.rs`** : accesseur `Breath::set_tick_count` pour restaurer
+  `tick_count` (cadence des dégâts de gel et de la régénération en Paix).
+- **Tests** : `saved_health_roundtrip` (aller-retour `ItemUse`, timers,
+  `tick_count`), `saved_player_roundtrip_defaults_and_unknown_keys` (JSON
+  complet + défauts des champs absents) ; suites `entity::health::tests`
+  (44 passés) et `saves::tests::saved_player` vertes.
+
+
 ### Moteur/balise : tick fidèle (`BeaconBlockEntity.tick`, 10 blocs/tick, 80 ticks) et balayage ×30,5
 - **`world/block_entity/beacon.rs`** : nouveau `tick_beacon` (port de
   `BeaconBlockEntity.tick` 1.20.1) remplaçant le recalcul complet du faisceau

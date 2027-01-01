@@ -165,6 +165,11 @@ impl Breath {
         self.tick_count
     }
 
+    /// Restaure le compteur de ticks (`player.json`, `Entity.tickCount`).
+    pub fn set_tick_count(&mut self, tick_count: u64) {
+        self.tick_count = tick_count;
+    }
+
     /// Respawn : air plein, aucun drapeau.
     pub fn reset(&mut self) {
         *self = Self::new();
