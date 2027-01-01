@@ -1,4 +1,23 @@
 ## [Unreleased]
+### Moteur/LOD : échantillonnage de surface accéléré par table dense de blocs (×1,41)
+- **`world/lod.rs`** : `lod_block_class` (table dense `u16 → u8` construite une
+  seule fois : air, eau, lave, solide, feuilles, neige/poudreuse, ignoré)
+  remplace la combinaison `block_of_state` + `registry::is_opaque` +
+  `lod_surface_class` à chaque voxel balayé par `sample_cell`. La lecture
+  groupée état + bloc et la lumière passent par les chemins en bornes
+  (`state_and_block_in_bounds`, `light_in_bounds`, `FULL_SKY` hors hauteur),
+  sans changer la sémantique de surface (premier solide du haut, fluide
+  au-dessus, canopée et couche de neige).
+- **Mesure reproductible** : `bench_lod_colonne_accidentee` (`#[ignore]`,
+  colonne accidentée) — stride 1 : **0,0577 ms → 0,0410 ms (×1,41)** ;
+  stride 2 : **0,0154 ms → 0,0109 ms (×1,41)** ; stride 4 : **0,0043 ms →
+  0,0031 ms (×1,39)** ; stride 8 : **0,0016 ms → 0,0012 ms** ; stride 16 :
+  **0,0008 ms → 0,0006 ms**. Commandes : `cargo test --bin minecraft_rs
+  --profile test bench_lod_colonne_accidentee -- --ignored --nocapture
+  --test-threads=1`.
+- **Tests** : suites `world::lod::tests` (18 passés, 7 ignorés) et
+  `render::lod_render::tests` (13) vertes.
+
 ### Gameplay/commandes : source positionnée des `run_command` de panneaux
 - **`command/dispatcher.rs`** : `Context::source_override` (source initiale
   imposée) pris en compte par `resolve_source` avant les modificateurs

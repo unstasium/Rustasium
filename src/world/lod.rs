@@ -407,6 +407,60 @@ fn lod_surface_class(id: u16) -> u8 {
     table.get(id as usize).copied().unwrap_or(LOD_SURFACE_NONE)
 }
 
+/// Classification dense d'un bloc pour [`sample_cell`] (table `u16 → u8`
+/// construite une fois) : évite `registry::is_opaque` + `lod_surface_class`
+/// + `block_of_state` à chaque voxel balayé d'une colonne LOD.
+const LOD_BLOCK_AIR: u8 = 0;
+const LOD_BLOCK_WATER: u8 = 1;
+const LOD_BLOCK_LAVA: u8 = 2;
+const LOD_BLOCK_SOLID: u8 = 3;
+const LOD_BLOCK_LEAVES: u8 = 4;
+const LOD_BLOCK_SNOW: u8 = 5;
+const LOD_BLOCK_SKIP: u8 = 6;
+
+/// Classification d'un bloc seul (repli sans données / hors table).
+fn lod_block_class_slow(id: u16) -> u8 {
+    if id == 0 {
+        return LOD_BLOCK_AIR;
+    }
+    if id == BLOCK_WATER {
+        return LOD_BLOCK_WATER;
+    }
+    if id == BLOCK_LAVA {
+        return LOD_BLOCK_LAVA;
+    }
+    let class = lod_surface_class(id);
+    if class == LOD_SURFACE_LEAVES {
+        return LOD_BLOCK_LEAVES;
+    }
+    if class == LOD_SURFACE_SNOW {
+        return LOD_BLOCK_SNOW;
+    }
+    if crate::registry::is_opaque(id) {
+        LOD_BLOCK_SOLID
+    } else {
+        LOD_BLOCK_SKIP
+    }
+}
+
+static LOD_BLOCK_CLASS_TABLE: std::sync::OnceLock<Box<[u8]>> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn lod_block_class(id: u16) -> u8 {
+    if crate::minecraft_data::block_count() > 0 {
+        let table = LOD_BLOCK_CLASS_TABLE.get_or_init(|| {
+            (0..crate::minecraft_data::block_count())
+                .map(|i| lod_block_class_slow(i as u16))
+                .collect()
+        });
+        if let Some(&class) = table.get(id as usize) {
+            return class;
+        }
+    }
+    lod_block_class_slow(id)
+}
+
 /// `SnowLayerBlock` : `layers / 8` blocs (`layers` 1..=8) ; `powder_snow`
 /// remplit le bloc.
 fn snow_surface_height(state: u16, id: u16) -> f32 {
@@ -453,7 +507,8 @@ fn sample_cell(
     max_y_exclusive: usize,
     tints: Option<&ChunkBiomeTints>,
 ) -> Option<LodCell> {
-    let mut solid: Option<(usize, u16, u8)> = None;
+    // `(y, état, bloc, classe)` du premier solide vu du haut.
+    let mut solid: Option<(usize, u16, u16, u8)> = None;
     let mut fluid: Option<(usize, u16)> = None;
     let top = max_y_exclusive.min(CHUNK_SIZE_Y);
     // Parcours des sections 16³ de haut en bas : `section_non_air` permet de
@@ -471,29 +526,40 @@ fn sample_cell(
         let start = sy * SECTION;
         let end = ((sy + 1) * SECTION).min(top);
         for yi in (start..end).rev() {
-            let state = chunk.get_state(lx, yi, lz);
-            let id = block_of_state(state);
-            if id == 0 {
-                continue;
-            }
-            if id == BLOCK_WATER || id == BLOCK_LAVA {
-                if fluid.is_none() {
-                    fluid = Some((yi, state));
+            // Chemin chaud : coordonnées déjà validées (`lx/lz < 16`,
+            // `yi < top <= 384`), lecture groupée état + bloc et table dense.
+            let (state, id) = chunk.state_and_block_in_bounds(lx, yi, lz);
+            match lod_block_class(id) {
+                LOD_BLOCK_AIR | LOD_BLOCK_SKIP => {}
+                LOD_BLOCK_WATER | LOD_BLOCK_LAVA => {
+                    if fluid.is_none() {
+                        fluid = Some((yi, state));
+                    }
                 }
-                continue;
-            }
-            let class = lod_surface_class(id);
-            if crate::registry::is_opaque(id) || class != LOD_SURFACE_NONE {
-                solid = Some((yi, state, class));
-                break 'sections;
+                class => {
+                    let surface_class = match class {
+                        LOD_BLOCK_LEAVES => LOD_SURFACE_LEAVES,
+                        LOD_BLOCK_SNOW => LOD_SURFACE_SNOW,
+                        _ => LOD_SURFACE_NONE,
+                    };
+                    solid = Some((yi, state, id, surface_class));
+                    break 'sections;
+                }
             }
         }
     }
-    let (solid_y, solid_state, class) = solid?;
+    let light_at = |y: usize| -> u8 {
+        if y < CHUNK_SIZE_Y {
+            chunk.light_in_bounds(lx, y, lz)
+        } else {
+            crate::world::chunk::light::FULL_SKY
+        }
+    };
+    let (solid_y, solid_state, solid_id, class) = solid?;
     if let Some((fluid_y, fluid_state)) = fluid {
         if fluid_y > solid_y {
             let y = fluid_y as f32 + 0.875;
-            let light = chunk.get_light(lx, fluid_y + 1, lz);
+            let light = light_at(fluid_y + 1);
             return Some(LodCell {
                 top_y: y,
                 rgb: tinted_surface_rgb(fluid_state, tints, lx, lz),
@@ -501,11 +567,10 @@ fn sample_cell(
             });
         }
     }
-    let light = chunk.get_light(lx, solid_y + 1, lz);
+    let light = light_at(solid_y + 1);
     let (top_y, rgb) = if class == LOD_SURFACE_SNOW {
-        let id = block_of_state(solid_state);
         (
-            solid_y as f32 + snow_surface_height(solid_state, id),
+            solid_y as f32 + snow_surface_height(solid_state, solid_id),
             state_rgb(solid_state),
         )
     } else {
