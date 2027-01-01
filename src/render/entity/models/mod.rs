@@ -159,6 +159,21 @@ pub fn raw_limb_swing(p: &AnimParams, raw: f32) -> f32 {
     }
 }
 
+/// `AxolotlModel.saveAnimationValues` pour une frame de rendu : calcule les
+/// rotations à mémoriser côté entité (`LerpingModel.getModelRotationValues`)
+/// depuis les données de rendu et l'état d'animation courant (qui porte la
+/// mémoire de la frame précédente). `None` pour un autre modèle.
+pub fn axolotl_save_rotation_values(
+    data: &EntityRenderData,
+    state: &super::EntityAnimationState,
+) -> Option<super::AxolotlRotationValues> {
+    if data.model != ModelKind::Axolotl {
+        return None;
+    }
+    let p = AnimParams::from(data);
+    Some(axolotl::save_rotation_values(&p, state))
+}
+
 /// Applique `pose` aux rotations de toutes les parties d'un modèle cloné,
 /// exactement comme `ModelPart::render_posed` (racine nommée `""`).
 pub fn apply_pose(model: &mut ModelPart, pose: &dyn Fn(&str, [f32; 3]) -> [f32; 3]) {

@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+### Rendu/entités : mémoire `LerpingModel` de l'axolotl et œil du gardien fidèles à Java
+- **`entity/mob.rs` + `render/entity/models/axolotl.rs` + `render/entity/models/mod.rs`** :
+  la mémoire cliente `LerpingModel.getModelRotationValues()` de l'axolotl
+  (`AxolotlModel.setupAnim` l.77-101, `saveAnimationValues` l.106-119) est
+  désormais portée par `Mob::axolotl_render_values` (non persistée, comme côté
+  client) et exposée dans `EntityAnimationState::axolotl_rotation_values` ; le
+  helper `axolotl_save_rotation_values(data, animation)` calcule les rotations
+  finales de la frame (`AnimParams` + machine à états du modèle).
+- **`app/frame.rs`** : à chaque frame rendue, la mémoire de l'axolotl est
+  avancée pour chaque instance visible (mêmes entités cullées que Vanilla, qui
+  n'appelle le renderer que pour les entités rendues) via
+  `axolotl_save_rotation_values`, puis réutilisée à la frame suivante (lerps
+  0,05/0,1/0,2, `wrapDegrees`, pattes miroir, branchies, queue).
+- **`entity/mob.rs`** : nouvel helper `guardian_eye_offsets_towards` portant
+  exactement `GuardianModel.setupAnim` l.82-116 et `Entity.calculateViewVector`
+  l.1472-1480 — le vecteur de vue tronqué à l'horizontale conserve désormais
+  le facteur `cos(xRot)` du tangage (`view = (cos(yaw)·cos(pitch),
+  sin(yaw)·cos(pitch))`, absent auparavant). `update_guardian_eye_for_camera`
+  complète l'œil avec la caméra joueur (`Minecraft.getCameraEntity()` =
+  `player.eye_position()`) quand `hasActiveAttackTarget()` est faux ; une cible
+  d'attaque active (`look_target`) prime toujours, comme Vanilla.
+- **En-têtes** mis à jour (`render/entity/animation.rs`,
+  `render/entity/models/axolotl.rs`).
+- **Tests** : `memoire_rotations_axolotl_portee_par_le_mob`,
+  `oeil_du_gardien_suit_la_camera_et_le_tangage`,
+  `render::entity::models::axolotl::tests::helper_rendu_sauvegarde_la_memoire_axolotl` ;
+  suites ciblées `axolotl` (17), `render_visuals_*` (4),
+  `models::guardian` (4), `models::axolotl` (11) vertes.
+
 ### Gameplay/blocs : glissement sur le miel des entités non vivantes (bateaux, wagonnets, TNT, objets, orbes, blocs tombants)
 - **`world/block/environment.rs`** : nouveau `entity_inside_honey_slide` —
   équivalent `Entity.checkInsideBlocks` → `HoneyBlock.entityInside` pour une

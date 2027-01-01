@@ -36,11 +36,15 @@
 //     `getDimensions` n'est pas mise à l'échelle ; les animations
 //     d'`AbstractHorse` sont alimentées même en monte (le repas d'herbe est
 //     coupé) ;
-//   - `axolotl_rotation_values` (mémoire `LerpingModel` par entité) n'est pas
-//     persistée dans le rendu, `guardian_eye_*` ne suit la caméra joueur que
-//     lorsqu'une cible de faisceau (`look_target`) existe ; `parrot_party`
-//     (jukebox proche) et `parrot_on_shoulder` (couche joueur
-//     `ParrotOnShoulderLayer`) sont désormais alimentés par `Mob`/l'app ;
+//   - `axolotl_rotation_values` (mémoire `LerpingModel` par entité) est
+//     désormais conservée dans `Mob::axolotl_render_values` et mise à jour à
+//     chaque frame rendue (`app/frame.rs` → `axolotl_save_rotation_values`) ;
+//     `guardian_eye_*` suit la cible d'attaque si elle existe, sinon la
+//     caméra joueur (`App` passe `player.eye_position()` à
+//     `Mob::update_guardian_eye_for_camera`), avec le facteur `cos(xRot)` de
+//     `calculateViewVector` ; `parrot_party` (jukebox proche) et
+//     `parrot_on_shoulder` (couche joueur `ParrotOnShoulderLayer`) sont
+//     alimentés par `Mob`/l'app ;
 //   - `main_arm_right` est alimenté par `Mob::left_handed` (NBT
 //     `LeftHanded` importé/exporté et tirage 5 % de `Mob.finalizeSpawn`).
 use super::model::PartPose;

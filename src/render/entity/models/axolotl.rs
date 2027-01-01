@@ -30,10 +30,11 @@
 // Le chemin historique `part_rotation` reste la valeur initiale sans état
 // (`body = (headPitch, headYaw, 0)`, autres parties à `base`).
 //
-// Écarts documentés : aucun sur le modèle ; `Mob::render_visuals` fournit
-// `isPlayingDead`/`in_water`/`on_ground`/rotation changée, mais la mémoire de
-// rotations par entité (`LerpingModel.getModelRotationValues`) n'est pas
-// persistée par le rendu (`axolotl_rotation_values` reste `None`).
+// Écarts documentés : aucun sur le modèle ni sur la mémoire cliente
+// (`LerpingModel.getModelRotationValues`) : `Mob::render_visuals` fournit
+// `isPlayingDead`/`in_water`/`on_ground`/rotation changée et la mémoire
+// `Mob::axolotl_render_values`, que l'app met à jour à chaque frame rendue
+// via `axolotl_save_rotation_values`.
 use super::{apply_pose, clamp_head_yaw, AnimParams};
 use crate::render::entity::animation::{AxolotlRotationValues, EntityAnimationState};
 use crate::render::entity::model::{ModelPart, PartPose};
@@ -838,5 +839,37 @@ mod tests {
         // L'offset `body.y` n'est pas mémorisé : il est recalculé à chaque
         // frame depuis la base 20.
         assert!((body.offset[1] + 0.15).abs() < 1e-5);
+    }
+
+
+    /// Helper public `axolotl_save_rotation_values` : lit les données de
+    /// rendu (`AnimParams`), applique `setupAnim` avec la mémoire fournie et
+    /// renvoie les rotations à réinjecter dans `Mob::axolotl_render_values`.
+    #[test]
+    fn helper_rendu_sauvegarde_la_memoire_axolotl() {
+        use super::super::axolotl_save_rotation_values;
+        use crate::render::entity::{EntityRenderData, ModelKind};
+        let data = EntityRenderData {
+            renderer_scale: [1.0; 3],
+            model: ModelKind::Axolotl,
+            position: [0.0; 3],
+            yaw: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            limb_swing: 0.0,
+            limb_swing_amount: 0.0,
+            scale: 1.0,
+        };
+        let mut state = EntityAnimationState {
+            in_water: true,
+            age_in_ticks: 0.0,
+            ..EntityAnimationState::default()
+        };
+        let first = axolotl_save_rotation_values(&data, &state).expect("axolotl");
+        state.axolotl_rotation_values = Some(first);
+        let second = axolotl_save_rotation_values(&data, &state).expect("axolotl");
+        assert_ne!(first, second, "la mémoire est relue à la frame suivante");
+        let other = EntityRenderData { model: ModelKind::Cow, ..data };
+        assert!(axolotl_save_rotation_values(&other, &state).is_none());
     }
 }

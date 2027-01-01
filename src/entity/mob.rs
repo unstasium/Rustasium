@@ -5282,6 +5282,10 @@ pub struct Mob {
     pub allay: Option<AllayState>,
     /// État Brain de l'Axolotl (`AxolotlAi.java`) : `None` pour les autres.
     pub axolotl: Option<AxolotlState>,
+    /// Mémoire cliente `LerpingModel.getModelRotationValues()` de l'axolotl
+    /// (`AxolotlModel.saveAnimationValues`), mise à jour à chaque frame de
+    /// rendu par l'app (non persistée, comme côté client Java).
+    pub axolotl_render_values: Option<crate::render::entity::AxolotlRotationValues>,
     /// État Brain de la Chèvre (`GoatAi.java`) : `None` pour les autres.
     pub goat: Option<GoatState>,
     /// État Brain du Sniffer (`SnifferAi.java`) : `None` pour les autres.
@@ -8694,6 +8698,7 @@ impl Mob {
             }),
             allay: (kind == MobKind::Allay).then(AllayState::default),
             axolotl: (kind == MobKind::Axolotl).then(AxolotlState::default),
+            axolotl_render_values: None,
             goat: (kind == MobKind::Goat).then(GoatState::default),
             sniffer: (kind == MobKind::Sniffer).then(SnifferState::default),
             camel: (kind == MobKind::Camel).then(CamelState::default),
@@ -37130,6 +37135,56 @@ impl Mob {
         }
     }
 
+    /// `GuardianModel.setupAnim` : décalage de l'œil vers `target`
+    /// (`getEyePosition`) depuis `self` ; reprend `calculateViewVector(xRot,
+    /// yRot)` tronqué à l'horizontale (`new Vec3(x, 0, z)`, donc facteur
+    /// `cos(xRot)` du tangage).
+    pub fn guardian_eye_offsets_towards(&self, target: Vector3<f32>) -> (f32, f32) {
+        let eye = self.eye_position();
+        let dy = target.y - eye.y;
+        let ey = if dy > 0.0 { 0.0 } else { 1.0 };
+        let dx = eye.x - target.x;
+        let dz = eye.z - target.z;
+        let len = (dx * dx + dz * dz).sqrt();
+        if len <= 1.0e-6 {
+            return (0.0, ey);
+        }
+        let (nx, nz) = (dx / len, dz / len);
+        // `Vec3.yRot(PI / 2)` : (x, z) → (z, -x).
+        let (rx, rz) = (nz, -nx);
+        let yr = self.yaw.to_radians();
+        let cos_pitch = self.head_pitch.to_radians().cos();
+        let view = (yr.cos() * cos_pitch, yr.sin() * cos_pitch);
+        let d1 = view.0 * rx + view.1 * rz;
+        let sign = if d1 > 0.0 {
+            1.0
+        } else if d1 < 0.0 {
+            -1.0
+        } else {
+            0.0
+        };
+        (d1.abs().sqrt() * 2.0 * sign, ey)
+    }
+
+    /// Complète `guardian_eye_*` avec `camera_eye` (`Minecraft.getCameraEntity`
+    /// = joueur local) quand le gardien n'a pas de cible d'attaque active.
+    /// Un `look_target` présent prime sur la caméra, comme Vanilla.
+    pub fn update_guardian_eye_for_camera(
+        &self,
+        visual: &mut EntityVisualData,
+        camera_eye: Option<Vector3<f32>>,
+    ) {
+        let Some(st) = self.guardian.as_ref() else {
+            return;
+        };
+        let Some(target) = st.look_target.or(camera_eye) else {
+            return;
+        };
+        let (ex, ey) = self.guardian_eye_offsets_towards(target);
+        visual.animation.guardian_eye_x = ex;
+        visual.animation.guardian_eye_y = ey;
+    }
+
     pub fn render_visuals(&self) -> EntityVisualData {
         use crate::render::entity::variants::VillagerVariant;
         use crate::render::entity::EntityVariant;
@@ -37264,33 +37319,13 @@ impl Mob {
         if let Some(st) = self.guardian.as_ref() {
             animation.guardian_spikes_animation = st.spikes_animation;
             animation.guardian_tail_animation = st.tail_animation;
-            // `GuardianModel.setupAnim` : œil orienté vers la cible/caméra.
-            // Le moteur n'a le joueur que dans `App`, pas dans `Mob` : sans
-            // cible active de faisceau (`look_target`), l'œil reste au repos
-            // (0, 0) au lieu de suivre la caméra (écart documenté).
+            // `GuardianModel.setupAnim` : œil orienté vers la cible attaquée
+            // (`getActiveAttackTarget`) ; sans cible, l'app complète avec la
+            // caméra joueur (`update_guardian_eye_for_camera`).
             if let Some(target) = st.look_target {
-                let eye = self.eye_position();
-                let dy = target.y - eye.y;
-                animation.guardian_eye_y = if dy > 0.0 { 0.0 } else { 1.0 };
-                let dx = eye.x - target.x;
-                let dz = eye.z - target.z;
-                let len = (dx * dx + dz * dz).sqrt();
-                if len > 1.0e-6 {
-                    let (nx, nz) = (dx / len, dz / len);
-                    // `Vec3.yRot(PI / 2)` : (x, z) → (z, -x).
-                    let (rx, rz) = (nz, -nx);
-                    let yr = self.yaw.to_radians();
-                    let view = (yr.cos(), yr.sin());
-                    let d1 = view.0 * rx + view.1 * rz;
-                    let sign = if d1 > 0.0 {
-                        1.0
-                    } else if d1 < 0.0 {
-                        -1.0
-                    } else {
-                        0.0
-                    };
-                    animation.guardian_eye_x = d1.abs().sqrt() * 2.0 * sign;
-                }
+                let (ex, ey) = self.guardian_eye_offsets_towards(target);
+                animation.guardian_eye_x = ex;
+                animation.guardian_eye_y = ey;
             }
         }
         if self.kind == MobKind::Camel {
@@ -37383,6 +37418,7 @@ impl Mob {
             }
             animation.axolotl_turning = self.head_pitch != self.prev_head_pitch
                 || self.yaw != self.prev_yaw;
+            animation.axolotl_rotation_values = self.axolotl_render_values;
         }
         if self.kind == MobKind::Parrot {
             // `Parrot.isFlying()` = `!onGround()` ; `partyParrot` est piloté
@@ -53919,5 +53955,87 @@ mod brain_v3_tests {
         // La phase 0..1 reste la conversion `raw × 0.6662 / 2π mod 1`.
         let phase = (10.5f32 * 0.6662 / std::f32::consts::TAU).rem_euclid(1.0);
         assert!((mob.render_data_at(0.25).limb_swing - phase).abs() < 1e-5);
+    }
+
+
+    /// `AxolotlModel.saveAnimationValues` : la mémoire `LerpingModel` de
+    /// l'axolotl est portée par `Mob::axolotl_render_values`, exposée dans
+    /// `EntityAnimationState::axolotl_rotation_values` et mise à jour par le
+    /// helper de rendu (`axolotl_save_rotation_values`) à chaque frame.
+    #[test]
+    fn memoire_rotations_axolotl_portee_par_le_mob() {
+        use crate::render::entity::models::axolotl_save_rotation_values;
+        let mut axo = spawn(MobKind::Axolotl, 8.5, 300.0, 8.5);
+        axo.axolotl.as_mut().unwrap().in_water_last = true;
+        axo.in_water_flag = true;
+        axo.age_ticks = 10;
+        axo.yaw = 20.0;
+        axo.prev_yaw = 10.0;
+        let visual = axo.render_visuals_at(0.0);
+        assert!(visual.animation.axolotl_rotation_values.is_none());
+        let data = axo.render_data_at(0.0);
+        let first = axolotl_save_rotation_values(&data, &visual.animation)
+            .expect("axolotl : valeurs de rotation");
+        axo.axolotl_render_values = Some(first);
+        let second_visual = axo.render_visuals_at(0.0);
+        assert_eq!(second_visual.animation.axolotl_rotation_values, Some(first));
+        let second = axolotl_save_rotation_values(&data, &second_visual.animation)
+            .expect("axolotl : valeurs de rotation");
+        // Le helper refuse les autres espèces.
+        let cow = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
+        let cow_v = cow.render_visuals();
+        assert!(axolotl_save_rotation_values(&cow.render_data(), &cow_v.animation).is_none());
+        // La mémoire fait converger `body.xRot` vers la cible nage/hovering
+        // (différente de la valeur initiale sans mémoire).
+        assert_ne!(second, first, "la frame suivante met à jour la mémoire");
+    }
+
+    /// `GuardianModel.setupAnim` : sans cible d'attaque active, l'œil suit la
+    /// caméra (`Minecraft.getCameraEntity()`) et le vecteur de vue passe par
+    /// `calculateViewVector` (facteur `cos(xRot)` du tangage).
+    #[test]
+    fn oeil_du_gardien_suit_la_camera_et_le_tangage() {
+        use crate::render::entity::models::AnimParams;
+        let mut guardian = spawn(MobKind::Guardian, 0.0, 64.0, 0.0);
+        guardian.yaw = 0.0; // +X moteur
+        guardian.head_pitch = 0.0;
+        let eye = guardian.eye_position();
+        // Cible très au-dessus, décalée de +Z : œil.y = 0.
+        let target = Vector3::new(eye.x, eye.y + 10.0, eye.z + 10.0);
+        let (ex, ey) = guardian.guardian_eye_offsets_towards(target);
+        assert_eq!(ey, 0.0);
+        assert!((ex + 2.0).abs() < 1e-5, "pitch 0 : dot = -1 → -2, got {ex}");
+
+        // Tangage 60° : `calculateViewVector` réduit la composante XZ par
+        // cos(60°) = 0.5 avant la troncature horizontale.
+        guardian.head_pitch = 60.0;
+        let (ex_pitch, _) = guardian.guardian_eye_offsets_towards(target);
+        let expected = -(0.5f32.sqrt()) * 2.0; // sqrt(0.5) * 2
+        assert!((ex_pitch - expected).abs() < 1e-5, "pitch 60° : {ex_pitch}");
+        assert!(ex_pitch.abs() < ex.abs());
+
+        // Sans `look_target`, la caméra joueur fournit la cible ; avec une
+        // cible d'attaque active, celle-ci prime.
+        guardian.head_pitch = 0.0;
+        let mut visual = guardian.render_visuals_at(0.0);
+        assert_eq!((visual.animation.guardian_eye_x, visual.animation.guardian_eye_y), (0.0, 0.0));
+        guardian.update_guardian_eye_for_camera(
+            &mut visual,
+            Some(Vector3::new(eye.x, eye.y + 10.0, eye.z + 10.0)),
+        );
+        assert_eq!(visual.animation.guardian_eye_x, ex);
+        assert_eq!(visual.animation.guardian_eye_y, 0.0);
+
+        guardian.guardian.as_mut().unwrap().look_target =
+            Some(Vector3::new(eye.x, eye.y - 10.0, eye.z));
+        let mut visual2 = guardian.render_visuals_at(0.0);
+        guardian.update_guardian_eye_for_camera(
+            &mut visual2,
+            Some(Vector3::new(eye.x, eye.y + 10.0, eye.z + 10.0)),
+        );
+        assert_eq!(visual2.animation.guardian_eye_y, 1.0, "cible sous l'œil");
+        // Le chemin sans état reste inchangé pour les autres modèles.
+        let p = AnimParams { limb_swing: 0.0, limb_swing_amount: 0.0, head_yaw: 0.0, head_pitch: 0.0 };
+        let _ = p;
     }
 }

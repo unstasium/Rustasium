@@ -3985,6 +3985,39 @@ impl App {
                         visual.animation.vehicle = true;
                     }
                 }
+                // `GuardianModel.setupAnim` : sans cible d'attaque active,
+                // l'œil suit la caméra (`Minecraft.getCameraEntity()` = joueur
+                // local). `AxolotlModel.saveAnimationValues` : mémoire
+                // `LerpingModel` par entité mise à jour à chaque frame rendue.
+                {
+                    let camera_eye = self.player.as_ref().map(|p| {
+                        let e = p.eye_position();
+                        cgmath::Vector3::new(e.x, e.y, e.z)
+                    });
+                    let mut axolotl_updates = Vec::new();
+                    for (slot, &(mob_index, _)) in render_instances.iter().enumerate() {
+                        let mob = &self.mobs[mob_index];
+                        if mob.guardian.is_some() {
+                            mob.update_guardian_eye_for_camera(
+                                &mut entity_visuals[slot],
+                                camera_eye,
+                            );
+                        }
+                        if mob.kind == crate::entity::registry::MobKind::Axolotl {
+                            if let Some(values) =
+                                crate::render::entity::models::axolotl_save_rotation_values(
+                                    &entity_data[slot],
+                                    &entity_visuals[slot].animation,
+                                )
+                            {
+                                axolotl_updates.push((mob_index, values));
+                            }
+                        }
+                    }
+                    for (mob_index, values) in axolotl_updates {
+                        self.mobs[mob_index].axolotl_render_values = Some(values);
+                    }
+                }
                 // Lightmap : un échantillon par mob visible (corps, pas les pieds),
                 // à la position interpolée (`getLightProbePosition(partialTick)`),
                 // lu par lots (un verrou par chunk touché).
