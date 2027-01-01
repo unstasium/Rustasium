@@ -226,7 +226,7 @@ use crate::world::gen::feature::Pos;
 use crate::world::poi::{PoiError, PoiManager, PoiType};
 use crate::world::world::World;
 use mc_anvil::nbt::Tag;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 // ───────────────────────────────────────────────────────────────────────────
 // Potins (`GossipContainer` / `GossipType`, Java 1.20.1)
@@ -5055,6 +5055,44 @@ fn social_eligible(mob: &Mob) -> bool {
         })
 }
 
+/// Indices des villageois d'un ensemble de mobs, dans l'ordre croissant des
+/// indices (même ordre que le balayage historique `0..mobs.len()`).
+///
+/// Les passes inter-villageois (`villager_social_tick`,
+/// `villager_breeding_tick`, `share_villager_gossip`, `tick_village_golems`)
+/// ne parcourent plus tous les mobs pour chaque villageois : avec beaucoup
+/// d'animaux/monstres autour d'un village, les paires et recherches de cible
+/// coûtaient O(villageois × mobs) par tick. L'ordre croissant et les filtres
+/// internes restent strictement identiques, donc les mêmes paires sont
+/// traitées dans le même ordre et les tirages RNG sont inchangés.
+fn villager_indices(mobs: &[Mob]) -> Vec<usize> {
+    mobs.iter()
+        .enumerate()
+        .filter(|(_, mob)| mob.kind == MobKind::Villager)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Indices des chats, dans l'ordre croissant des indices.
+fn cat_indices(mobs: &[Mob]) -> Vec<usize> {
+    mobs.iter()
+        .enumerate()
+        .filter(|(_, mob)| mob.kind == MobKind::Cat)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Première occurrence de chaque `Mob::uid` (indices croissants) : équivalent
+/// exact de `mobs.iter().position(|m| m.uid == uid)` sans balayage linéaire
+/// répété pour chaque villageois en reproduction/socialisation.
+fn first_uid_indices(mobs: &[Mob]) -> HashMap<u64, usize> {
+    let mut map = HashMap::with_capacity(mobs.len());
+    for (i, mob) in mobs.iter().enumerate() {
+        map.entry(mob.uid).or_insert(i);
+    }
+    map
+}
+
 /// Un villageois `target` est-il dans le champ du capteur
 /// `NearestLivingEntitySensor` (AABB gonflée de 16) et visible (ligne de
 /// vue des yeux) du villageois `observer` ?
@@ -5199,12 +5237,23 @@ fn land_random_pos(
 /// `TradeWithVillager`/`SocializeAtBell`) ; une cible chat (`InteractWith`
 /// `EntityType.CAT`) reste valide tant qu'elle est vivante et chargée
 /// (`EntityTracker` la suit après le démarrage du comportement).
-fn validate_social_interaction_targets(mobs: &mut [Mob], world: &World) {
-    let n = mobs.len();
-    for i in 0..n {
-        if mobs[i].kind != MobKind::Villager {
-            continue;
-        }
+fn validate_social_interaction_targets(
+    mobs: &mut [Mob],
+    world: &World,
+    villagers: &[usize],
+) {
+    // Sans cible d'interaction à valider, rien à faire (évite la table d'UID).
+    let has_target = villagers.iter().any(|&i| {
+        mobs[i]
+            .villager
+            .as_ref()
+            .is_some_and(|s| s.interaction_target.is_some())
+    });
+    if !has_target {
+        return;
+    }
+    let uid_map = first_uid_indices(mobs);
+    for &i in villagers {
         let Some(uid) = mobs[i]
             .villager
             .as_ref()
@@ -5212,22 +5261,18 @@ fn validate_social_interaction_targets(mobs: &mut [Mob], world: &World) {
         else {
             continue;
         };
-        let valid = (0..n).any(|j| {
-            if i == j
-                || mobs[j].uid != uid
-                || mobs[j].is_dead()
-                || mobs[j].discarded
-                || !mob_chunk_loaded(world, &mobs[j])
-            {
-                return false;
-            }
-            match mobs[j].kind {
-                MobKind::Villager => {
-                    villager_visible(world, &mobs[i], &mobs[j], VILLAGER_SENSOR_RANGE)
+        let valid = uid_map.get(&uid).is_some_and(|&j| {
+            j != i
+                && !mobs[j].is_dead()
+                && !mobs[j].discarded
+                && mob_chunk_loaded(world, &mobs[j])
+                && match mobs[j].kind {
+                    MobKind::Villager => {
+                        villager_visible(world, &mobs[i], &mobs[j], VILLAGER_SENSOR_RANGE)
+                    }
+                    MobKind::Cat => true,
+                    _ => false,
                 }
-                MobKind::Cat => true,
-                _ => false,
-            }
         });
         if !valid {
             if let Some(state) = mobs[i].villager.as_mut() {
@@ -5237,7 +5282,7 @@ fn validate_social_interaction_targets(mobs: &mut [Mob], world: &World) {
     }
     // `EntityTracker` : la cible d'interaction (chat, ou villageois hors
     // paire commerciale) continue d'être suivie à sa position courante.
-    for i in 0..n {
+    for &i in villagers {
         let Some(state) = mobs[i].villager.as_ref() else {
             continue;
         };
@@ -5247,9 +5292,12 @@ fn validate_social_interaction_targets(mobs: &mut [Mob], world: &World) {
         let Some(uid) = state.interaction_target else {
             continue;
         };
-        let Some(j) = (0..n).find(|&j| j != i && mobs[j].uid == uid) else {
+        let Some(&j) = uid_map.get(&uid) else {
             continue;
         };
+        if j == i {
+            continue;
+        }
         if mobs[j].kind == MobKind::Cat || state.target.is_none() {
             let pos = mobs[j].position;
             if let Some(state) = mobs[i].villager.as_mut() {
@@ -5385,24 +5433,17 @@ fn nearest_visible_type(
     mobs: &[Mob],
     i: usize,
     world: &World,
-    cat: bool,
+    candidates: &[usize],
 ) -> Option<usize> {
     let me = &mobs[i];
     let mut best: Option<(usize, f32)> = None;
-    for (j, other) in mobs.iter().enumerate() {
+    for &j in candidates {
+        let other = &mobs[j];
         if i == j
             || other.is_dead()
             || other.discarded
             || !mob_chunk_loaded(world, other)
         {
-            continue;
-        }
-        let matches = if cat {
-            other.kind == MobKind::Cat
-        } else {
-            other.kind == MobKind::Villager
-        };
-        if !matches {
             continue;
         }
         let d2 = (other.position - me.position).magnitude2();
@@ -5476,7 +5517,14 @@ fn idle_run_one_eligible(mob: &Mob) -> bool {
 /// indisponibles sont exclus avant le tirage ; le PRNG est `behavior_rng`
 /// (équivalent `ShufflingList.random` séparé du RNG du mob). Un `JumpOnBed`
 /// actif est tické en priorité (enfant `RUN_ONE` en cours).
-fn run_one_idle_or_play(mobs: &mut [Mob], i: usize, world: &World, play_pkg: bool) {
+fn run_one_idle_or_play(
+    mobs: &mut [Mob],
+    i: usize,
+    world: &World,
+    play_pkg: bool,
+    villagers: &[usize],
+    cats: &[usize],
+) {
     if mobs[i].kind != MobKind::Villager || mobs[i].is_dead() || mobs[i].discarded {
         return;
     }
@@ -5520,14 +5568,14 @@ fn run_one_idle_or_play(mobs: &mut [Mob], i: usize, world: &World, play_pkg: boo
     let anchor = state.anchor;
 
     let mut actions: Vec<(IdleAction, u32)> = Vec::with_capacity(7);
-    if let Some(j) = nearest_visible_type(mobs, i, world, false) {
+    if let Some(j) = nearest_visible_type(mobs, i, world, villagers) {
         actions.push((IdleAction::InteractVillager(j), 2));
     }
-    if let Some(j) = nearest_visible_type(mobs, i, world, true) {
+    if let Some(j) = nearest_visible_type(mobs, i, world, cats) {
         actions.push((IdleAction::InteractCat(j), 1));
     }
     if !play_pkg && !baby && villager_breed_start_eligible(&mobs[i]) {
-        let has_partner = (0..mobs.len()).any(|j| {
+        let has_partner = villagers.iter().copied().any(|j| {
             j != i
                 && mobs[j].uid != mobs[i].uid
                 && (mobs[j].position - mobs[i].position).magnitude2()
@@ -5663,13 +5711,31 @@ fn run_one_idle_or_play(mobs: &mut [Mob], i: usize, world: &World, play_pkg: boo
 /// Écarts documentés : le tirage pondéré suit l'ordre fixe des candidats (pas
 /// de `ShufflingList` permuté), le tri des cibles chassées départage les
 /// égalités par uid (HashMap Java non déterministe).
-fn tick_baby_play(mobs: &mut [Mob], world: &World) {
+fn tick_baby_play(
+    mobs: &mut [Mob],
+    world: &World,
+    villagers: &[usize],
+    cats: &[usize],
+) {
     let n = mobs.len();
     if n == 0 {
         return;
     }
+    // Cas courant d'un village sans bébé en activité PLAY : aucune des trois
+    // sections ci-dessous n'a d'effet, on évite les allocations par tick
+    // (`uids`/`targets`/`positions`/`visible` sur tous les mobs du monde).
+    let any_play = villagers.iter().any(|&i| {
+        play_active(&mobs[i])
+            || mobs[i].villager.as_ref().is_some_and(|s| {
+                s.move_goal == VillagerMoveGoal::Play && s.target.is_some()
+            })
+    });
+    if !any_play {
+        return;
+    }
     // 1) `EntityTracker` : actualise la position de la cible poursuivie.
-    for i in 0..n {
+    let uid_map = first_uid_indices(mobs);
+    for &i in villagers {
         let following = mobs[i].villager.as_ref().is_some_and(|s| {
             s.move_goal == VillagerMoveGoal::Play && s.target.is_some()
         });
@@ -5683,9 +5749,8 @@ fn tick_baby_play(mobs: &mut [Mob], world: &World) {
         else {
             continue; // fuite sans cible d'interaction
         };
-        let found = (0..n).find(|&j| {
+        let found = uid_map.get(&uid_t).copied().filter(|&j| {
             j != i
-                && mobs[j].uid == uid_t
                 && mobs[j].kind == MobKind::Villager
                 && mobs[j].baby
                 && !mobs[j].is_dead()
@@ -5711,14 +5776,13 @@ fn tick_baby_play(mobs: &mut [Mob], world: &World) {
     let positions: Vec<Vector3<f32>> = mobs.iter().map(|m| m.position).collect();
     // 2) `VillagerBabiesSensor` : bébés villageois visibles (triés par distance).
     let mut visible: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for i in 0..n {
+    for &i in villagers {
         if !play_active(&mobs[i]) {
             continue;
         }
         let mut list: Vec<(usize, f32)> = Vec::new();
-        for j in 0..n {
+        for &j in villagers {
             if i == j
-                || mobs[j].kind != MobKind::Villager
                 || !mobs[j].baby
                 || mobs[j].is_dead()
                 || mobs[j].discarded
@@ -5735,7 +5799,7 @@ fn tick_baby_play(mobs: &mut [Mob], world: &World) {
         visible[i] = list.into_iter().map(|(j, _)| j).collect();
     }
     // 3) Comportement (`absent(WALK_TARGET)` puis 1/10).
-    for i in 0..n {
+    for &i in villagers {
         if !play_active(&mobs[i]) {
             continue;
         }
@@ -5753,7 +5817,7 @@ fn tick_baby_play(mobs: &mut [Mob], world: &World) {
                     stop_bed_jump(state);
                 }
             } else {
-                run_one_idle_or_play(mobs, i, world, true);
+                run_one_idle_or_play(mobs, i, world, true, villagers, cats);
                 continue;
             }
         }
@@ -5770,7 +5834,7 @@ fn tick_baby_play(mobs: &mut [Mob], world: &World) {
             // `RunOne` de repli prend la main (`InteractWith`,
             // `VillageBoundRandomStroll`, `SetWalkTargetFromLookTarget`,
             // `JumpOnBed`, `DoNothing`) — aucun tirage 1/10.
-            run_one_idle_or_play(mobs, i, world, true);
+            run_one_idle_or_play(mobs, i, world, true, villagers, cats);
             continue;
         }
         let mut rng = mobs[i].rng;
@@ -5862,9 +5926,8 @@ fn tick_baby_play(mobs: &mut [Mob], world: &World) {
 /// blocs (`closerToCenterThan`), au moins un villageois visible, et cible la
 /// villageoise visible la plus proche à distance² ≤ 32 : pose
 /// `INTERACTION_TARGET`, `LOOK_TARGET` et `WALK_TARGET` (0.3, arrêt 1).
-fn tick_socialize_at_bell(mobs: &mut [Mob], world: &World) {
-    let n = mobs.len();
-    for i in 0..n {
+fn tick_socialize_at_bell(mobs: &mut [Mob], world: &World, villagers: &[usize]) {
+    for &i in villagers {
         if !bell_social_eligible(&mobs[i]) {
             continue;
         }
@@ -5883,9 +5946,8 @@ fn tick_socialize_at_bell(mobs: &mut [Mob], world: &World) {
         }
         let mut any_visible = false;
         let mut best: Option<(usize, f32)> = None;
-        for j in 0..n {
+        for &j in villagers {
             if i == j
-                || mobs[j].kind != MobKind::Villager
                 || mobs[j].is_dead()
                 || mobs[j].discarded
                 || !mob_chunk_loaded(world, &mobs[j])
@@ -5934,7 +5996,8 @@ fn tick_socialize_at_bell(mobs: &mut [Mob], world: &World) {
 ///     approche mutuelle à 0.5 (`Socialize`) au-delà de `sqrt(5)` blocs, puis
 ///     `trade_with_villager` (potins, partage de nourriture/objets).
 pub fn villager_social_tick(mobs: &mut [Mob], world: &World, rng: &mut u32) {
-    let len = mobs.len();
+    let villagers = villager_indices(mobs);
+    let cats = cat_indices(mobs);
     // `JumpOnBed` actif n'est valide que dans les packages IDLE/PLAY d'un
     // bébé éveillé, hors panique/raid/HIDE/commerce ; sinon `stop`.
     for mob in mobs.iter_mut() {
@@ -5962,13 +6025,12 @@ pub fn villager_social_tick(mobs: &mut [Mob], world: &World, rng: &mut u32) {
         }
     }
     // Validation d'`INTERACTION_TARGET` puis packages MEET/PLAY inter-mobs.
-    validate_social_interaction_targets(mobs, world);
-    tick_baby_play(mobs, world);
-    tick_socialize_at_bell(mobs, world);
+    validate_social_interaction_targets(mobs, world, &villagers);
+    tick_baby_play(mobs, world, &villagers, &cats);
+    tick_socialize_at_bell(mobs, world, &villagers);
     // YieldJobSite
-    for i in 0..len {
-        if mobs[i].kind != MobKind::Villager
-            || mobs[i].baby
+    for &i in &villagers {
+        if mobs[i].baby
             || mobs[i].is_dead()
             || mobs[i].discarded
         {
@@ -5982,9 +6044,8 @@ pub fn villager_social_tick(mobs: &mut [Mob], world: &World, rng: &mut u32) {
         if !needs_yield {
             continue;
         }
-        for j in 0..len {
+        for &j in &villagers {
             if i == j
-                || mobs[j].kind != MobKind::Villager
                 || mobs[j].baby
                 || mobs[j].is_dead()
                 || mobs[j].discarded
@@ -6023,12 +6084,14 @@ pub fn villager_social_tick(mobs: &mut [Mob], world: &World, rng: &mut u32) {
             }
         }
     }
-    // TradeWithVillager (paires uniques i < j)
-    let len = mobs.len();
-    for i in 0..len {
-        if !social_eligible(&mobs[i]) {
-            continue;
-        }
+    // TradeWithVillager (paires uniques i < j) : seuls les villageois
+    // socialement éligibles sont comparés (liste croissante → même ordre).
+    let eligible: Vec<usize> = villagers
+        .iter()
+        .copied()
+        .filter(|&i| social_eligible(&mobs[i]))
+        .collect();
+    for (a, &i) in eligible.iter().enumerate() {
         let pos_i = mobs[i].position;
         let game_time = mobs[i]
             .villager
@@ -6039,10 +6102,7 @@ pub fn villager_social_tick(mobs: &mut [Mob], world: &World, rng: &mut u32) {
             .as_ref()
             .and_then(|s| s.interaction_target);
         let mut partner: Option<(usize, f32)> = None;
-        for j in (i + 1)..len {
-            if !social_eligible(&mobs[j]) {
-                continue;
-            }
+        for &j in &eligible[(a + 1)..] {
             // `TradeWithVillager` : `INTERACTION_TARGET` présent impose la
             // cible (`targetIsValid`), sinon la paire est la plus proche.
             if want_i.is_some_and(|u| mobs[j].uid != u) {
@@ -6098,8 +6158,8 @@ pub fn villager_social_tick(mobs: &mut [Mob], world: &World, rng: &mut u32) {
     // villageois/chat, `SetWalkTargetFromLookTarget`, `JumpOnBed`,
     // `VillageBoundRandomStroll` et `DoNothing` (priorité 2, après que
     // `TradeWithVillager` a pu poser sa propre cible).
-    for i in 0..mobs.len() {
-        run_one_idle_or_play(mobs, i, world, false);
+    for &i in &villagers {
+        run_one_idle_or_play(mobs, i, world, false, &villagers, &cats);
     }
 }
 
@@ -6237,11 +6297,11 @@ pub fn villager_breeding_tick(
     spawned: &mut Vec<Mob>,
     _rng: &mut u32,
 ) -> usize {
-    let len = mobs.len();
+    let villagers = villager_indices(mobs);
+    let uid_map = first_uid_indices(mobs);
     let mut born = 0usize;
-    for i in 0..len {
-        if mobs[i].kind != MobKind::Villager
-            || mobs[i].villager.is_none()
+    for &i in &villagers {
+        if mobs[i].villager.is_none()
             || mobs[i].is_dead()
             || mobs[i].discarded
             || !mob_chunk_loaded(world, &mobs[i])
@@ -6254,7 +6314,7 @@ pub fn villager_breeding_tick(
         match (target, birth_time) {
             (Some(uid), Some(bt)) => {
                 // `canStillUse` : `now <= birthTimestamp` et paire valide.
-                let j = mobs.iter().position(|m| m.uid == uid);
+                let j = uid_map.get(&uid).copied();
                 let valid = j.is_some_and(|j| {
                     j != i
                         && mob_chunk_loaded(world, &mobs[j])
@@ -6425,7 +6485,7 @@ pub fn villager_breeding_tick(
                 // Cible posée, comportement pas encore démarré :
                 // `checkExtraStartConditions` = `isBreedingPossible` (et
                 // package IDLE actif).
-                let j = mobs.iter().position(|m| m.uid == uid);
+                let j = uid_map.get(&uid).copied();
                 let valid = j.is_some_and(|j| {
                     j != i
                         && mob_chunk_loaded(world, &mobs[j])
@@ -6486,7 +6546,7 @@ pub fn villager_breeding_tick(
                 let eye = mobs[i].eye_position();
                 let pos_i = mobs[i].position;
                 let mut best: Option<(usize, f32)> = None;
-                for j in 0..len {
+                for &j in &villagers {
                     if j == i
                         || !villager_can_breed(&mobs[j])
                         || !mob_chunk_loaded(world, &mobs[j])
@@ -10904,4 +10964,179 @@ mod tests {
         assert!(state.wants_to_spawn_golem(), "pas de scan avant 200 ticks");
     }
 
+    /// **Non-régression** : la passe sociale inter-villageois ne dépend pas
+    /// des mobs non villageois (listes d'indices) : mêmes décisions avec ou
+    /// sans une foule de zombies insérée entre/autour des villageois.
+    #[test]
+    fn passe_sociale_independante_des_non_villageois() {
+        data();
+        let world = flat_world();
+        let build = |with_crowd: bool| {
+            let mut vrng = 0x00C0_FFEEu32;
+            let mut a = spawn_villager(
+                Profession::Farmer,
+                Some("plains"),
+                Vector3::new(8.5, 65.0, 8.5),
+                &mut vrng,
+            );
+            let mut b = spawn_villager(
+                Profession::Farmer,
+                Some("plains"),
+                Vector3::new(9.5, 65.0, 8.5),
+                &mut vrng,
+            );
+            for (m, uid) in [(&mut a, 101u64), (&mut b, 102u64)] {
+                m.uid = uid;
+                let state = m.villager.as_mut().unwrap();
+                state.schedule = VillagerSchedule::Idle;
+                state.activity = VillagerActivity::Idle;
+                state.day_time = 500;
+                state.game_time = 1_200;
+                state.target = None;
+                state.move_goal = VillagerMoveGoal::None;
+            }
+            a.villager.as_mut().unwrap().inventory[0] = stack_of("bread", 64);
+            let mut mobs = Vec::new();
+            if with_crowd {
+                let mut zrng = 0x2222_3333u32;
+                for i in 0..200 {
+                    let mut z = Mob::new(
+                        MobKind::Zombie,
+                        Vector3::new(8.0 + (i % 20) as f32 * 0.2, 65.0, 8.5),
+                        &mut zrng,
+                    );
+                    z.uid = 10_000 + i as u64;
+                    mobs.push(z);
+                    if i == 100 {
+                        mobs.push(a.clone());
+                    }
+                }
+                if mobs.len() < 201 {
+                    mobs.push(a.clone());
+                }
+                mobs.push(b.clone());
+            } else {
+                mobs.push(a.clone());
+                mobs.push(b.clone());
+            }
+            mobs
+        };
+        let snap = |mobs: &[Mob]| -> Vec<(
+            Option<u64>,
+            Option<Vector3<f32>>,
+            i32,
+            usize,
+            usize,
+        )> {
+            mobs.iter()
+                .filter(|m| m.kind == MobKind::Villager)
+                .map(|m| {
+                    let s = m.villager.as_ref().unwrap();
+                    (
+                        s.interaction_target,
+                        s.target,
+                        s.move_goal as i32,
+                        s.pending_drops.len(),
+                        s.count_item("bread") as usize,
+                    )
+                })
+                .collect()
+        };
+        let mut without = build(false);
+        let mut with = build(true);
+        let mut rng_a = 0x1357_9BDFu32;
+        let mut rng_b = 0x1357_9BDFu32;
+        villager_social_tick(&mut without, &world, &mut rng_a);
+        villager_social_tick(&mut with, &world, &mut rng_b);
+        assert_eq!(snap(&without), snap(&with), "mêmes décisions villageoises");
+        assert_eq!(rng_a, rng_b, "même consommation RNG");
+    }
+
+    /// **Mesure reproductible** (`#[ignore]` : dépend de la machine) : coût du
+    /// balayage des paires `TradeWithVillager` (48 villageois + 2 048 zombies)
+    /// avant (tous les mobs) et après (liste d'indices villageois), et durée
+    /// par tick de `villager_social_tick` sur cet ensemble.
+    /// `cargo test --bin minecraft_rs --profile test bench_passes_sociales_index_villageois -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn bench_passes_sociales_index_villageois() {
+        data();
+        let world = flat_world();
+        let mut rng = 0xABCD_1234u32;
+        let mut mobs = Vec::new();
+        for i in 0..48 {
+            let mut m = spawn_villager(
+                Profession::Farmer,
+                Some("plains"),
+                Vector3::new(2.0 + (i % 12) as f32, 65.0, 2.0 + (i / 12) as f32 * 2.0),
+                &mut rng,
+            );
+            let state = m.villager.as_mut().unwrap();
+            state.schedule = VillagerSchedule::Idle;
+            state.activity = VillagerActivity::Idle;
+            state.day_time = 500;
+            state.game_time = 1_200;
+            state.target = None;
+            state.move_goal = VillagerMoveGoal::None;
+            mobs.push(m);
+        }
+        for i in 0..2048 {
+            mobs.push(Mob::new(
+                MobKind::Zombie,
+                Vector3::new(
+                    1.0 + (i % 64) as f32 * 0.4,
+                    65.0,
+                    1.0 + (i / 64) as f32 * 0.4,
+                ),
+                &mut rng,
+            ));
+        }
+        let rounds = 100usize;
+        let mut acc = 0usize;
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            for i in 0..mobs.len() {
+                if !social_eligible(&mobs[i]) {
+                    continue;
+                }
+                for j in (i + 1)..mobs.len() {
+                    if !social_eligible(&mobs[j]) {
+                        continue;
+                    }
+                    if (mobs[j].position - mobs[i].position).magnitude2() <= 64.0 {
+                        acc += 1;
+                    }
+                }
+            }
+        }
+        let old_ms = t.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            let villagers = villager_indices(&mobs);
+            let eligible: Vec<usize> = villagers
+                .iter()
+                .copied()
+                .filter(|&i| social_eligible(&mobs[i]))
+                .collect();
+            for (a, &i) in eligible.iter().enumerate() {
+                for &j in &eligible[(a + 1)..] {
+                    if (mobs[j].position - mobs[i].position).magnitude2() <= 64.0 {
+                        acc += 1;
+                    }
+                }
+            }
+        }
+        let new_ms = t.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            let mut r = 0x55AA_1234u32;
+            villager_social_tick(&mut mobs, &world, &mut r);
+        }
+        let tick_ms = t.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        eprintln!(
+            "[SOCIAL-INDEX] 48 villageois + 2048 zombies : balayage paires {old_ms:.4} ms → liste {new_ms:.4} ms (×{:.1}), passe complète {tick_ms:.4} ms/tick (acc={acc})",
+            old_ms / new_ms.max(1e-9)
+        );
+        assert!(new_ms < old_ms);
+    }
 }

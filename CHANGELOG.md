@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Moteur/IA : passes sociales villageoises indexées (`villager_social_tick`, potins)
+- **`entity/villager.rs`** : `villager_social_tick` et `villager_breeding_tick`
+  précalculent une seule fois par tick la liste croissante des indices
+  villageois (`villager_indices`), des chats (`cat_indices`) et la première
+  occurrence des UID (`first_uid_indices`) au lieu de rebalayer tous les mobs
+  pour chaque villageois : `YieldJobSite`, `TradeWithVillager`, `RunOne`
+  (`nearest_visible_type`, partenaire de reproduction), `SocializeAtBell`,
+  validation d'`INTERACTION_TARGET` / `EntityTracker`, `PlayTag` et recherche
+  du partenaire de `VillagerMakeLove` ne parcourent que les candidats
+  pertinents, dans l'ordre croissant d'origine (mêmes paires, mêmes tirages
+  RNG). `tick_baby_play` sort immédiatement quand aucun villageois n'a
+  d'activité `Play` (cas courant d'un village sans bébé), évitant les
+  allocations `uids`/`targets`/`positions`/`visible` sur tous les mobs.
+- **`app/mobs.rs`** : `share_villager_gossip` (1 Hz) ne compare plus que les
+  paires de villageois (indices croissants, même ordre `(i, j)` et même RNG).
+- **Mesure reproductible** (`bench_passes_sociales_index_villageois`,
+  `#[ignore]`) : 48 villageois + 2 048 zombies — balayage des paires
+  `TradeWithVillager` **0,0554 ms → 0,0027 ms (×20,5)** ; passe sociale
+  complète `villager_social_tick` **0,0540 ms/tick**. Commande :
+  `cargo test --bin minecraft_rs --profile test bench_passes_sociales_index_villageois -- --ignored --nocapture --test-threads=1`.
+- **Tests** : `passe_sociale_independante_des_non_villageois` (mêmes décisions
+  et même consommation RNG avec ou sans foule de zombies) ; suite
+  `entity::villager::tests` (65 passés, 1 ignoré).
+
 ### Tests : référence du mesher mise à jour (croix sans faces arrière dupliquées)
 - **`world/world.rs`** : `reference_chunk_vertex_counts_stable` attendait encore
   `cutout_v=52` (avant `a45633e`, qui a supprimé les faces arrière dupliquées des

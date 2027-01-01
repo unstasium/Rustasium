@@ -10004,14 +10004,20 @@ impl App {
     /// 10 potins, au plus toutes les 1200 ticks (`lastGossipTime`).
     fn share_villager_gossip(&mut self) {
         let mut rng = self.rng;
-        let len = self.mobs.len();
-        for i in 0..len {
-            for j in (i + 1)..len {
-                let (pos_i, has_i) = (self.mobs[i].position, self.mobs[i].villager.is_some());
-                let (pos_j, has_j) = (self.mobs[j].position, self.mobs[j].villager.is_some());
-                if !has_i || !has_j {
-                    continue;
-                }
+        // Seuls les villageois forment des paires : indices croissants pour
+        // conserver exactement l'ordre `(i, j)` et les tirages RNG de l'ancien
+        // double balayage sur tous les mobs.
+        let villagers: Vec<usize> = self
+            .mobs
+            .iter()
+            .enumerate()
+            .filter(|(_, mob)| mob.villager.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        for (a_idx, &i) in villagers.iter().enumerate() {
+            let pos_i = self.mobs[i].position;
+            for &j in &villagers[(a_idx + 1)..] {
+                let pos_j = self.mobs[j].position;
                 let delta = pos_i - pos_j;
                 if delta.magnitude2() > 4.0 * 4.0 {
                     continue;
