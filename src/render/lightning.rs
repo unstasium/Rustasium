@@ -9,6 +9,12 @@
 //     `SRC_ALPHA / ONE` (`RenderStateShard.LIGHTNING_TRANSPARENCY`) ;
 //   - hauteur des segments `j1 * 16` blocs au-dessus du pied de l'éclair.
 //
+// Le même pipeline sert les rayons de mort de l'Ender Dragon
+// (`EnderDragonRenderer.render`, `RenderType.lightning()`, couleur/alpha par
+// sommet, `SRC_ALPHA / ONE`) : sommets supplémentaires produits par
+// `render/entity/models/ender_dragon.rs::build_death_lightning` et publiés par
+// `Renderer::set_dragon_death_rays`.
+//
 // Écart documenté : en 1.20.1 `RenderType.lightning()` est un format
 // `POSITION_COLOR` **sans texture** (le shader `rendertype_lightning` ne
 // prélève rien ; `LightningBoltRenderer.getTextureLocation` renvoie l'atlas de
@@ -196,6 +202,8 @@ pub struct LightningRenderer {
     vertex_capacity: usize,
     vertex_count: u32,
     bolts: Vec<LightningBolt>,
+    /// Sommets `RenderType.lightning()` des dragons en mort (espace monde).
+    dragon_rays: Vec<LightningVertex>,
 }
 
 impl LightningRenderer {
@@ -312,6 +320,7 @@ impl LightningRenderer {
             vertex_capacity,
             vertex_count: 0,
             bolts: Vec::new(),
+            dragon_rays: Vec::new(),
         }
     }
 
@@ -327,9 +336,25 @@ impl LightningRenderer {
         self.bolts.len()
     }
 
+    /// Publie les rayons de mort des dragons (`EnderDragonRenderer`,
+    /// `RenderType.lightning()`), en espace monde. Vide hors des dragons en
+    /// `tickDeath`.
+    pub fn set_dragon_rays(&mut self, rays: &[LightningVertex]) {
+        self.dragon_rays.clear();
+        self.dragon_rays.extend_from_slice(rays);
+    }
+
+    /// Nombre de sommets de rayons de dragon (diagnostic/tests).
+    pub fn dragon_ray_count(&self) -> usize {
+        self.dragon_rays.len()
+    }
+
     /// Reconstruit la géométrie et upload les uniforms avant les passes.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mvp: &[[f32; 4]; 4]) {
-        let vertices = build_vertices(&self.bolts);
+        let mut vertices = build_vertices(&self.bolts);
+        if !self.dragon_rays.is_empty() {
+            vertices.extend_from_slice(&self.dragon_rays);
+        }
         self.vertex_count = vertices.len() as u32;
         if vertices.is_empty() {
             return;

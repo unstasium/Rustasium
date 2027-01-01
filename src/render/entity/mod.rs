@@ -475,6 +475,11 @@ impl EntityVertex {
     }
 }
 
+/// `EnderDragonRenderer.DRAGON_EXPLODING_LOCATION` : texture blanche de la
+/// passe alpha de mort (`RenderType.dragonExplosionAlpha`).
+pub const DRAGON_EXPLODING_TEXTURE: &str =
+    "minecraft/textures/entity/enderdragon/dragon_exploding.png";
+
 /// Géométrie d'une entité : modèle + animation (`setupAnim`) + transformation
 /// monde. Pure, testable sans GPU.
 pub fn entity_vertices(data: &EntityRenderData) -> (Vec<EntityVertex>, Vec<u32>) {
@@ -507,6 +512,13 @@ pub const ENTITY_EMISSIVE_WGSL: &str = include_str!("entity_emissive.wgsl");
 
 /// Source WGSL des couches « énergie swirl » (`EnergySwirlLayer`).
 pub const ENTITY_SWIRL_WGSL: &str = include_str!("energy_swirl.wgsl");
+
+/// Source WGSL de la passe `RenderType.dragonExplosionAlpha`
+/// (`dragon_exploding.png` en mort).
+pub const ENTITY_ALPHA_WGSL: &str = include_str!("entity_alpha.wgsl");
+
+/// Source WGSL de la passe `RenderType.entityDecal` (corps du dragon en mort).
+pub const ENTITY_DECAL_WGSL: &str = include_str!("entity_decal.wgsl");
 
 /// Décalage UV de `EnergySwirlLayer.render` pour `f = tickCount + partialTick` :
 /// `x = xOffset(f) % 1`, `y = f × 0,01 % 1` (Java `float` modulo, même
@@ -724,7 +736,7 @@ pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) ->
     visit_entity_layers(
         data,
         visuals,
-        |texture_path, tint, item_atlas, emissive, energy_swirl, vertices, indices| {
+        |texture_path, tint, item_atlas, emissive, energy_swirl, explosion, decal, vertices, indices| {
             layers.push(EntityLayer {
                 texture_path: texture_path.to_string(),
                 tint,
@@ -733,6 +745,8 @@ pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) ->
                 item_atlas,
                 emissive,
                 energy_swirl,
+                explosion,
+                decal,
             });
         },
     );
@@ -919,9 +933,19 @@ fn apply_visual_transforms(
     // condition exacte depuis `Mob::render_visuals_at` ; les valeurs
     // fractionnaires restent acceptées pour les appelants directs/tests qui
     // ne renseignent que `hurt_time`/`death_time`.
-    let damage = visuals.animation.damage_overlay
-        || visuals.animation.hurt_time > 0.0
-        || visuals.animation.death_time > 0.0;
+    // `EnderDragonRenderer.render` ne passe que `OverlayTexture.pack(0.0F,
+    // dragon.hurtTime > 0)` : la mort (`dragonDeathTime > 0`) n'ajoute pas
+    // l'overlay rouge au corps/decal.
+    let damage = if data.model == ModelKind::EnderDragon {
+        visuals
+            .dragon
+            .as_ref()
+            .map_or(visuals.animation.hurt_time > 0.0, |state| state.hurt_overlay)
+    } else {
+        visuals.animation.damage_overlay
+            || visuals.animation.hurt_time > 0.0
+            || visuals.animation.death_time > 0.0
+    };
     let offset = visuals.render_offset;
     let has_offset = offset != [0.0; 3];
     let render_transform = visuals.render_transform;
@@ -1014,7 +1038,7 @@ fn visit_entity_layers_scratch<F>(
     temp_i: &mut Vec<u32>,
     mut emit: F,
 ) where
-    F: FnMut(&str, [f32; 4], bool, bool, bool, &[EntityVertex], &[u32]),
+    F: FnMut(&str, [f32; 4], bool, bool, bool, bool, bool, &[EntityVertex], &[u32]),
 {
     let prepared = prepare_entity(data, visuals);
     let d = &prepared.data;
@@ -1023,7 +1047,62 @@ fn visit_entity_layers_scratch<F>(
     base_i.clear();
     render_base_geometry(&prepared, visuals, base_v, base_i);
 
-    emit(prepared.base_path, prepared.base_tint, false, false, false, base_v, base_i);
+    // `EnderDragonRenderer.render` : quand `dragonDeathTime > 0`, le corps
+    // n'utilise plus `RENDER_TYPE` mais deux passes :
+    //   1. `RenderType.dragonExplosionAlpha` (`dragon_exploding.png`,
+    //      `OverlayTexture.NO_OVERLAY`, vert alpha = `dragonDeathTime / 200`) ;
+    //   2. `DECAL` (`RenderType.entityDecal`, texture du dragon, overlay rouge
+    //      seulement si `hurtTime > 0`) ;
+    // suivies de la passe `EYES` commune. Sinon le corps normal est émis.
+    let dragon_death_time = if d.model == ModelKind::EnderDragon {
+        visuals
+            .dragon
+            .as_ref()
+            .map(|state| state.death_time)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if d.model == ModelKind::EnderDragon && dragon_death_time > 0 {
+        let f2 = dragon_death_time as f32 / 200.0;
+        temp_v.clear();
+        temp_v.extend_from_slice(base_v);
+        multiply_tint(temp_v, [1.0, 1.0, 1.0, f2]);
+        emit(
+            DRAGON_EXPLODING_TEXTURE,
+            [1.0, 1.0, 1.0, f2],
+            false,
+            false,
+            false,
+            true,
+            false,
+            temp_v,
+            base_i,
+        );
+        emit(
+            prepared.base_path,
+            prepared.base_tint,
+            false,
+            false,
+            false,
+            false,
+            true,
+            base_v,
+            base_i,
+        );
+    } else {
+        emit(
+            prepared.base_path,
+            prepared.base_tint,
+            false,
+            false,
+            false,
+            false,
+            false,
+            base_v,
+            base_i,
+        );
+    }
 
     // `WardenRenderer` : cinq `WardenEmissiveLayer` après le modèle de base
     // (`entityTranslucentEmissive`, sans éclairage, alpha de `tint[3]`) :
@@ -1092,6 +1171,8 @@ fn visit_entity_layers_scratch<F>(
                 false,
                 true,
                 false,
+                false,
+                false,
                 temp_v,
                 temp_i,
             );
@@ -1108,7 +1189,7 @@ fn visit_entity_layers_scratch<F>(
             _ => None,
         };
         if let Some(path) = saddle_path {
-            emit(path, variants::NO_TINT, false, false, false, base_v, base_i);
+            emit(path, variants::NO_TINT, false, false, false, false, false, base_v, base_i);
         }
     }
 
@@ -1121,6 +1202,8 @@ fn visit_entity_layers_scratch<F>(
             variants::NO_TINT,
             false,
             true,
+            false,
+            false,
             false,
             base_v,
             base_i,
@@ -1135,6 +1218,8 @@ fn visit_entity_layers_scratch<F>(
             false,
             true,
             false,
+            false,
+            false,
             base_v,
             base_i,
         );
@@ -1146,6 +1231,8 @@ fn visit_entity_layers_scratch<F>(
             false,
             true,
             false,
+            false,
+            false,
             base_v,
             base_i,
         );
@@ -1156,6 +1243,8 @@ fn visit_entity_layers_scratch<F>(
             variants::NO_TINT,
             false,
             true,
+            false,
+            false,
             false,
             base_v,
             base_i,
@@ -1181,6 +1270,8 @@ fn visit_entity_layers_scratch<F>(
             false,
             false,
             true,
+            false,
+            false,
             temp_v,
             base_i,
         );
@@ -1217,6 +1308,8 @@ fn visit_entity_layers_scratch<F>(
             false,
             false,
             true,
+            false,
+            false,
             temp_v,
             temp_i,
         );
@@ -1273,12 +1366,12 @@ fn visit_entity_layers_scratch<F>(
                 prepared.panda_transform.as_ref(),
             );
             multiply_tint(temp_v, tint);
-            emit(path, tint, false, false, false, temp_v, temp_i);
+            emit(path, tint, false, false, false, false, false, temp_v, temp_i);
         } else {
             temp_v.clear();
             temp_v.extend_from_slice(base_v);
             multiply_tint(temp_v, tint);
-            emit(path, tint, false, false, false, temp_v, base_i);
+            emit(path, tint, false, false, false, false, false, temp_v, base_i);
         }
     }
 
@@ -1287,7 +1380,7 @@ fn visit_entity_layers_scratch<F>(
     // texture `iron_golem_crackiness_{high,medium,low}.png`).
     if d.model == ModelKind::IronGolem {
         if let Some(path) = iron_golem_crack_texture(visuals.animation.iron_golem_crackiness) {
-            emit(path, variants::NO_TINT, false, false, false, base_v, base_i);
+            emit(path, variants::NO_TINT, false, false, false, false, false, base_v, base_i);
         }
     }
 
@@ -1315,6 +1408,8 @@ fn visit_entity_layers_scratch<F>(
                 layer.item_atlas,
                 layer.emissive,
                 false,
+                false,
+                false,
                 &layer.vertices,
                 &layer.indices,
             );
@@ -1336,6 +1431,8 @@ fn visit_entity_layers_scratch<F>(
             layer.tint,
             layer.item_atlas,
             layer.emissive,
+            false,
+            false,
             false,
             &layer.vertices,
             &layer.indices,
@@ -1366,6 +1463,8 @@ fn visit_entity_layers_scratch<F>(
         emit(
             "minecraft/textures/entity/zombie/drowned_outer_layer.png",
             variants::NO_TINT,
+            false,
+            false,
             false,
             false,
             false,
@@ -1401,6 +1500,8 @@ fn visit_entity_layers_scratch<F>(
             false,
             false,
             false,
+            false,
+            false,
             temp_v,
             temp_i,
         );
@@ -1413,7 +1514,7 @@ fn visit_entity_layers<F>(
     visuals: &EntityVisualData,
     mut emit: F,
 ) where
-    F: FnMut(&str, [f32; 4], bool, bool, bool, &[EntityVertex], &[u32]),
+    F: FnMut(&str, [f32; 4], bool, bool, bool, bool, bool, &[EntityVertex], &[u32]),
 {
     let mut base_v = Vec::new();
     let mut base_i = Vec::new();
@@ -1426,13 +1527,15 @@ fn visit_entity_layers<F>(
         &mut base_i,
         &mut temp_v,
         &mut temp_i,
-        |path, tint, item_atlas, emissive, energy_swirl, vertices, indices| {
+        |path, tint, item_atlas, emissive, energy_swirl, explosion, decal, vertices, indices| {
             emit(
                 path,
                 tint,
                 item_atlas,
                 emissive,
                 energy_swirl,
+                explosion,
+                decal,
                 vertices,
                 indices,
             );
@@ -1460,6 +1563,10 @@ pub struct EntityTextureBatch {
     /// `WitherArmorLayer`, `RenderType.energySwirl`) : pipeline additif sans
     /// culling, UV décalées côté CPU et sampler `Repeat`.
     pub energy_swirl: bool,
+    /// `true` pour `RenderType.dragonExplosionAlpha` (passe alpha de mort).
+    pub explosion: bool,
+    /// `true` pour `RenderType.entityDecal` (passe decal de mort).
+    pub decal: bool,
     pub first_vertex: u32,
     pub vertex_count: u32,
     pub first_index: u32,
@@ -1479,13 +1586,15 @@ pub fn batch_entity_layers(
     // Regroupement sans allocation par couche : les lots uniques sont peu
     // nombreux (une entité = 1..4 textures), une recherche linéaire sur les
     // clés déjà vues évite un `HashMap` + deux clones de `String` par couche.
-    let mut order: Vec<(String, bool, bool, bool)> = Vec::new();
+    let mut order: Vec<(String, bool, bool, bool, bool, bool)> = Vec::new();
     let mut groups: Vec<Vec<EntityLayer>> = Vec::new();
     for layer in layers {
-        let found = order.iter().position(|(path, atlas, emissive, swirl)| {
+        let found = order.iter().position(|(path, atlas, emissive, swirl, explosion, decal)| {
             *atlas == layer.item_atlas
                 && *emissive == layer.emissive
                 && *swirl == layer.energy_swirl
+                && *explosion == layer.explosion
+                && *decal == layer.decal
                 && path == &layer.texture_path
         });
         let index = match found {
@@ -1496,6 +1605,8 @@ pub fn batch_entity_layers(
                     layer.item_atlas,
                     layer.emissive,
                     layer.energy_swirl,
+                    layer.explosion,
+                    layer.decal,
                 ));
                 groups.push(Vec::new());
                 groups.len() - 1
@@ -1523,6 +1634,8 @@ pub fn batch_entity_layers(
                 item_atlas: key.1,
                 emissive: key.2,
                 energy_swirl: key.3,
+                explosion: key.4,
+                decal: key.5,
                 first_vertex,
                 vertex_count,
                 first_index,
@@ -1550,12 +1663,14 @@ struct LayerMeta {
 pub struct EntityBatchScratch {
     slab_v: Vec<EntityVertex>,
     slab_i: Vec<u32>,
-    keys: Vec<(String, bool, bool, bool)>,
+    keys: Vec<(String, bool, bool, bool, bool, bool)>,
     lookup_opaque: FastStringMap<usize>,
     lookup_atlas: FastStringMap<usize>,
     lookup_emissive_opaque: FastStringMap<usize>,
     lookup_emissive_atlas: FastStringMap<usize>,
     lookup_swirl: FastStringMap<usize>,
+    lookup_explosion: FastStringMap<usize>,
+    lookup_decal: FastStringMap<usize>,
     by_key: Vec<Vec<LayerMeta>>,
     base_v: Vec<EntityVertex>,
     base_i: Vec<u32>,
@@ -1618,6 +1733,8 @@ impl EntityBatchScratch {
         self.lookup_emissive_opaque.clear();
         self.lookup_emissive_atlas.clear();
         self.lookup_swirl.clear();
+        self.lookup_explosion.clear();
+        self.lookup_decal.clear();
         for list in &mut self.by_key {
             list.clear();
         }
@@ -1643,6 +1760,8 @@ impl EntityBatchScratch {
             lookup_emissive_opaque,
             lookup_emissive_atlas,
             lookup_swirl,
+            lookup_explosion,
+            lookup_decal,
             by_key,
             base_v,
             base_i,
@@ -1667,11 +1786,15 @@ impl EntityBatchScratch {
                 base_i,
                 temp_v,
                 temp_i,
-                |path, _tint, item_atlas, emissive, energy_swirl, vertices, indices| {
+                |path, _tint, item_atlas, emissive, energy_swirl, explosion, decal, vertices, indices| {
                     if vertices.is_empty() || indices.is_empty() {
                         return;
                     }
-                    let map = if energy_swirl {
+                    let map = if explosion {
+                        &mut *lookup_explosion
+                    } else if decal {
+                        &mut *lookup_decal
+                    } else if energy_swirl {
                         &mut *lookup_swirl
                     } else {
                         match (item_atlas, emissive) {
@@ -1685,7 +1808,7 @@ impl EntityBatchScratch {
                         Some(&found) => found,
                         None => {
                             let id = keys.len();
-                            keys.push((path.to_string(), item_atlas, emissive, energy_swirl));
+                            keys.push((path.to_string(), item_atlas, emissive, energy_swirl, explosion, decal));
                             if id >= by_key.len() {
                                 by_key.push(Vec::new());
                             }
@@ -1728,7 +1851,7 @@ impl EntityBatchScratch {
         vertices.reserve(slab_v.len());
         indices.reserve(slab_i.len());
         batches.reserve(keys.len());
-        for (key_index, (texture_path, item_atlas, emissive, energy_swirl)) in
+        for (key_index, (texture_path, item_atlas, emissive, energy_swirl, explosion, decal)) in
             keys.drain(..).enumerate()
         {
             let first_vertex = vertices.len() as u32;
@@ -1752,6 +1875,8 @@ impl EntityBatchScratch {
                     item_atlas,
                     emissive,
                     energy_swirl,
+                    explosion,
+                    decal,
                     first_vertex,
                     vertex_count,
                     first_index,
@@ -3518,6 +3643,8 @@ mod tests {
             item_atlas: atlas,
             emissive: false,
             energy_swirl: false,
+            explosion: false,
+            decal: false,
         }
     }
 
@@ -3588,6 +3715,8 @@ mod tests {
                     item_atlas: key.1,
                     emissive: key.2,
                     energy_swirl: false,
+                    explosion: false,
+                    decal: false,
                     first_vertex,
                     vertex_count: vertices.len() as u32 - first_vertex,
                     first_index,

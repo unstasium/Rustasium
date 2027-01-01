@@ -38,12 +38,24 @@
 // (`render_animated` + `render_world_transform`) porte `renderToBuffer` ligne
 // à ligne (5 segments de cou, tête + mâchoire, corps, ailes/ailerons, pattes,
 // 12 segments de queue, 65 cubes émis).
-// Écarts restants documentés : les passes `dragon_exploding.png` (alpha de
-// mort `dragonDeathTime / 200`) et `DECAL` (`RenderType.entityDecal`) de
-// `EnderDragonRenderer.render` ne sont pas encore émises (la géométrie et la
-// couche d'yeux `dragon_eyes.png` le sont).
+// Passes de mort (`EnderDragonRenderer.render`, l. 44-110) :
+//   · `dragon_exploding.png` (`RenderType.dragonExplosionAlpha`, vert alpha
+//     `dragonDeathTime / 200`, shader `entity_alpha` : `discard` si
+//     `texel.a < vertexColor.a`) et `DECAL` (`RenderType.entityDecal`,
+//     texture du dragon, overlay rouge seulement si `hurtTime > 0`) remplacent
+//     le corps (`render/entity/mod.rs`) ;
+//   · `RenderType.lightning()` : 3 triangles par rayon, `i` de 0 à
+//     `(f5 + f5²) / 2 × 60` (strictement), `f5 = (dragonDeathTime +
+//     partialTick) / 200`, `f7 = min((f5 − 0.8) / 0.2, 1)` si `f5 > 0.8`,
+//     six rotations `RandomSource.create(432L)`, longueurs `f3`/`f4`,
+//     couleur `(255,255,255,j)` à l'origine (`j = 255 × (1 − f7)`) et
+//     `(255,0,255,0)` aux pointes, mélange additif `SRC_ALPHA / ONE`
+//     (`render/lightning.rs`). [`build_death_lightning`] produit ces sommets
+//     dans l'espace monde ; `app/frame.rs` les publie au `LightningRenderer`.
 use super::{apply_pose, AnimParams};
 use crate::render::entity::model::ModelPart;
+use crate::render::lightning::LightningVertex;
+use crate::world::gen::rng::LegacyRandomSource;
 
 /// `EnderDragonRenderer.createBodyLayer()`.
 pub fn build() -> ModelPart {
@@ -375,6 +387,85 @@ pub fn render_animated(
     }
 }
 
+/// `EnderDragonRenderer.render` (l. 81-110) : rayons `RenderType.lightning()`
+/// émis pendant `dragonDeathTime > 0`, dans l'espace monde (transformée du
+/// dragon puis translation `(0, -1, -2)`), prêts pour le mélange additif
+/// `SRC_ALPHA / ONE` du `LightningRenderer`. Graine Vanilla `432L` et ordre
+/// exact des tirages `nextFloat()`.
+pub fn build_death_lightning(
+    data: &EntityRenderData,
+    dragon: Option<&DragonRenderState>,
+) -> Vec<LightningVertex> {
+    use cgmath::{Matrix4, Rad, Transform as _, Vector3};
+    let Some(anim) = dragon else {
+        return Vec::new();
+    };
+    if anim.death_time <= 0 {
+        return Vec::new();
+    }
+    let f5 = (anim.death_time as f32 + anim.partial_tick) / 200.0;
+    let f7 = if f5 > 0.8 {
+        ((f5 - 0.8) / 0.2).min(1.0)
+    } else {
+        0.0
+    };
+    let mut randomsource = LegacyRandomSource::new(432);
+    let base = render_world_transform(data, dragon)
+        * Matrix4::from_translation(Vector3::new(0.0, -1.0, -2.0));
+    const HALF_SQRT_3: f32 = 0.866_025_4; // Math.sqrt(3.0) / 2.0
+    let j = (255.0 * (1.0 - f7)) as i32;
+    let origin_color = [1.0, 1.0, 1.0, (j as f32) / 255.0];
+    let tip_color = [1.0, 0.0, 1.0, 0.0];
+    let limit = (f5 + f5 * f5) / 2.0 * 60.0;
+    let mut out = Vec::new();
+    let mut i = 0i32;
+    while (i as f32) < limit {
+        let mut m = base;
+        m = m * Matrix4::from_angle_x(Rad((randomsource.next_float() * 360.0).to_radians()));
+        m = m * Matrix4::from_angle_y(Rad((randomsource.next_float() * 360.0).to_radians()));
+        m = m * Matrix4::from_angle_z(Rad((randomsource.next_float() * 360.0).to_radians()));
+        m = m * Matrix4::from_angle_x(Rad((randomsource.next_float() * 360.0).to_radians()));
+        m = m * Matrix4::from_angle_y(Rad((randomsource.next_float() * 360.0).to_radians()));
+        m = m * Matrix4::from_angle_z(Rad(
+            (randomsource.next_float() * 360.0 + f5 * 90.0).to_radians(),
+        ));
+        let f3 = randomsource.next_float() * 20.0 + 5.0 + f7 * 10.0;
+        let f4 = randomsource.next_float() * 2.0 + 1.0 + f7 * 2.0;
+        let v0 = m.transform_point(cgmath::Point3::new(0.0, 0.0, 0.0));
+        let v2 = m.transform_point(cgmath::Point3::new(
+            -HALF_SQRT_3 * f4,
+            f3,
+            -0.5 * f4,
+        ));
+        let v3 = m.transform_point(cgmath::Point3::new(
+            HALF_SQRT_3 * f4,
+            f3,
+            -0.5 * f4,
+        ));
+        let v4 = m.transform_point(cgmath::Point3::new(0.0, f3, f4));
+        let origin = LightningVertex {
+            position: [v0.x, v0.y, v0.z],
+            color: origin_color,
+        };
+        let a = LightningVertex {
+            position: [v2.x, v2.y, v2.z],
+            color: tip_color,
+        };
+        let b = LightningVertex {
+            position: [v3.x, v3.y, v3.z],
+            color: tip_color,
+        };
+        let c = LightningVertex {
+            position: [v4.x, v4.y, v4.z],
+            color: tip_color,
+        };
+        // Ordre Vanilla `vertex01/vertex2/vertex3`, puis `01/3/4`, `01/4/2`.
+        out.extend_from_slice(&[origin, a, b, origin, b, c, origin, c, a]);
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,5 +671,152 @@ mod tests {
             render_world_transform(&data, None),
             crate::render::entity::model::world_transform(&data)
         );
+    }
+
+    fn dragon_render_data() -> (EntityRenderData, crate::render::entity::EntityVisualData) {
+        use crate::render::entity::{EntityRenderData, EntityVisualData, ModelKind};
+        let data = EntityRenderData {
+            model: ModelKind::EnderDragon,
+            position: [0.0, 100.0, 0.0],
+            yaw: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            limb_swing: 0.0,
+            limb_swing_amount: 0.0,
+            scale: 1.0,
+            renderer_scale: [1.0; 3],
+        };
+        let mut visuals = EntityVisualData::default();
+        visuals.animation.damage_overlay = true;
+        visuals.animation.death_time = 0.5;
+        (data, visuals)
+    }
+
+    /// `EnderDragonRenderer.render` l. 44-67 : `dragonDeathTime > 0` remplace
+    /// le corps par `dragonExplosionAlpha` (alpha `deathTime / 200`) puis
+    /// `DECAL` (sans overlay rouge si `hurtTime == 0`), suivi des yeux ; le
+    /// corps vivant reste une passe normale.
+    #[test]
+    fn passes_de_mort_exploding_decal_et_yeux() {
+        use crate::render::entity::animation::DragonRenderState;
+        use crate::render::entity::{entity_layers_ext, DRAGON_EXPLODING_TEXTURE};
+        let (data, mut visuals) = dragon_render_data();
+
+        // Mort à dragonDeathTime = 100 (alpha 0.5), hurtTime = 0.
+        visuals.dragon = Some(Box::new(DragonRenderState {
+            death_time: 100,
+            hurt_overlay: false,
+            partial_tick: 0.5,
+            ..Default::default()
+        }));
+        let layers = entity_layers_ext(&data, &visuals);
+        assert_eq!(layers.len(), 3, "explosion + decal + yeux");
+        assert_eq!(layers[0].texture_path, DRAGON_EXPLODING_TEXTURE);
+        assert!(layers[0].explosion && !layers[0].decal);
+        assert!((layers[0].tint[3] - 0.5).abs() < 1e-6);
+        assert!(layers[0]
+            .vertices
+            .iter()
+            .all(|v| (v.tint[3] - 0.5).abs() < 1e-6));
+        assert_eq!(
+            layers[1].texture_path,
+            "minecraft/textures/entity/enderdragon/dragon.png"
+        );
+        assert!(!layers[1].explosion && layers[1].decal);
+        // Mort sans `hurtTime > 0` : pas d'overlay rouge sur le decal, même
+        // si `damage_overlay`/`death_time` (LivingEntity) sont vrais.
+        assert!(layers[1]
+            .vertices
+            .iter()
+            .all(|v| (v.tint[1] - 1.0).abs() < 1e-6 && (v.tint[2] - 1.0).abs() < 1e-6));
+        assert_eq!(
+            layers[2].texture_path,
+            "minecraft/textures/entity/enderdragon/dragon_eyes.png"
+        );
+        assert!(layers[2].emissive && !layers[2].explosion && !layers[2].decal);
+
+        // Avec `hurtTime > 0` : le decal porte l'overlay rouge Vanilla
+        // (`1 - 178/255` sur G et B).
+        visuals.dragon = Some(Box::new(DragonRenderState {
+            death_time: 100,
+            hurt_overlay: true,
+            partial_tick: 0.0,
+            ..Default::default()
+        }));
+        let layers = entity_layers_ext(&data, &visuals);
+        let factor = 1.0 - 178.0 / 255.0;
+        assert!(layers[1]
+            .vertices
+            .iter()
+            .all(|v| (v.tint[1] - factor).abs() < 1e-5 && (v.tint[2] - factor).abs() < 1e-5));
+
+        // Dragon vivant : pas de passe explosion/decal spéciale.
+        visuals.animation.damage_overlay = false;
+        visuals.animation.death_time = 0.0;
+        visuals.dragon = Some(Box::new(DragonRenderState::default()));
+        let layers = entity_layers_ext(&data, &visuals);
+        assert!(layers.iter().all(|l| !l.explosion && !l.decal));
+        assert_eq!(
+            layers[0].texture_path,
+            "minecraft/textures/entity/enderdragon/dragon.png"
+        );
+        assert_eq!(
+            layers[1].texture_path,
+            "minecraft/textures/entity/enderdragon/dragon_eyes.png"
+        );
+    }
+
+    /// `EnderDragonRenderer.render` l. 81-110 : rayons `RenderType.lightning()`
+    /// déterministes (`RandomSource.create(432L)`), compte
+    /// `ceil((f5 + f5²)/2 × 60)`, 3 triangles par rayon, couleurs
+    /// `(255,255,255,j)` et `(255,0,255,0)`.
+    #[test]
+    fn rayons_de_mort_lightning_fideles_a_enderdragonrenderer() {
+        use crate::render::entity::animation::DragonRenderState;
+        let (data, _) = dragon_render_data();
+        let mut state = DragonRenderState {
+            death_time: 100,
+            partial_tick: 0.5,
+            ..Default::default()
+        };
+        let rays = build_death_lightning(&data, Some(&state));
+        let f5 = (100.0f32 + 0.5) / 200.0;
+        let limit = (f5 + f5 * f5) / 2.0 * 60.0;
+        let mut expected_rays = 0;
+        while (expected_rays as f32) < limit {
+            expected_rays += 1;
+        }
+        assert_eq!(expected_rays, 23, "borne Java (f5 + f5²)/2×60");
+        assert_eq!(rays.len(), expected_rays * 9, "3 triangles = 9 sommets/rayon");
+        // Première rayon : f7 = 0, j = 255 → origine blanche alpha 1, pointes
+        // magenta alpha 0 ; positions finies.
+        assert_eq!(rays[0].color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(rays[1].color, [1.0, 0.0, 1.0, 0.0]);
+        assert_eq!(rays[2].color, [1.0, 0.0, 1.0, 0.0]);
+        assert!(rays.iter().all(|v| v.position.iter().all(|c| c.is_finite())));
+        assert_eq!(rays, build_death_lightning(&data, Some(&state)), "déterministe");
+        // Tous les sommets d'un même rayon partagent leur origine (vertex01).
+        for tri in rays.chunks(9) {
+            assert_eq!(tri[0], tri[3]);
+            assert_eq!(tri[0], tri[6]);
+        }
+
+        // f5 = 0.9 → f7 = min((0.9−0.8)/0.2, 1) = 0.5 ; j = 127.
+        state.death_time = 180;
+        state.partial_tick = 0.0;
+        let rays = build_death_lightning(&data, Some(&state));
+        let f5 = 180.0f32 / 200.0;
+        let limit = (f5 + f5 * f5) / 2.0 * 60.0;
+        let mut expected_rays = 0;
+        while (expected_rays as f32) < limit {
+            expected_rays += 1;
+        }
+        assert_eq!(rays.len(), expected_rays * 9);
+        assert!((rays[0].color[3] - 127.0 / 255.0).abs() < 1e-6);
+
+        // DeathTime nul : aucun rayon.
+        state.death_time = 0;
+        assert!(build_death_lightning(&data, Some(&state)).is_empty());
+        assert!(build_death_lightning(&data, None).is_empty());
     }
 }

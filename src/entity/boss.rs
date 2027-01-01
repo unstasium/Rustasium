@@ -2015,6 +2015,12 @@ impl EnderDragon {
         }
     }
 
+    /// `EnderDragon.dragonDeathTime` (entier, ticks depuis `tickDeath` ; 0
+    /// hors de la mort). Lu par `app::frame` pour `EnderDragonRenderer`.
+    pub fn death_ticks(&self) -> i32 {
+        self.death_ticks
+    }
+
     /// Cible actuellement mémorisée (dernier contexte).
     pub fn target(&self) -> Option<BossTarget> {
         self.target

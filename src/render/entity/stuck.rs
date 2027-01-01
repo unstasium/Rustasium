@@ -353,6 +353,8 @@ pub fn build_stuck_layers(
             item_atlas: false,
             emissive: false,
             energy_swirl: false,
+            explosion: false,
+            decal: false,
         });
     }
     if stinger_count > 0 {
@@ -386,6 +388,8 @@ pub fn build_stuck_layers(
             item_atlas: false,
             emissive: false,
             energy_swirl: false,
+            explosion: false,
+            decal: false,
         });
     }
     layers

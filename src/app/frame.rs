@@ -4002,15 +4002,39 @@ impl App {
                         continue;
                     };
                     if let crate::entity::boss::Boss::Dragon(dragon) = &runtime.boss {
-                        let samples = dragon.render_samples(partial.clamp(0.0, 1.0));
+                        let a = partial.clamp(0.0, 1.0);
+                        let samples = dragon.render_samples(a);
                         visual.dragon = Some(Box::new(
                             crate::render::entity::animation::DragonRenderState {
                                 latency: samples.latency,
                                 head_y_offsets: samples.head_y_offsets,
                                 flap: samples.flap,
+                                death_time: dragon.death_ticks(),
+                                hurt_overlay: mob.hurt_time > 0,
+                                partial_tick: a,
                             },
                         ));
                     }
+                }
+                // `EnderDragonRenderer.render` : rayons `RenderType.lightning()`
+                // pendant `dragonDeathTime > 0`, en espace monde (même
+                // transformée que le modèle), publiés au `LightningRenderer`.
+                {
+                    let mut rays = Vec::new();
+                    for slot in 0..render_instances.len() {
+                        let Some(state) = entity_visuals[slot].dragon.as_deref() else {
+                            continue;
+                        };
+                        if state.death_time > 0 {
+                            rays.extend(
+                                crate::render::entity::models::ender_dragon::build_death_lightning(
+                                    &entity_data[slot],
+                                    Some(state),
+                                ),
+                            );
+                        }
+                    }
+                    renderer.set_dragon_death_rays(&rays);
                 }
                 // `GuardianModel.setupAnim` : sans cible d'attaque active,
                 // l'œil suit la caméra (`Minecraft.getCameraEntity()` = joueur
@@ -4169,6 +4193,7 @@ impl App {
             } else {
                 renderer.set_armor_stands(&[]);
                 renderer.set_entities_layers(&[], &[]);
+                renderer.set_dragon_death_rays(&[]);
             }
 
             // Aides de débogage F3 : hitboxes (F3+B) et bordures de chunks

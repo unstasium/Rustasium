@@ -99,6 +99,8 @@ pub fn base_layers(
                 item_atlas: false,
                 emissive: false,
                 energy_swirl: false,
+                explosion: false,
+                decal: false,
             });
         }
     }
@@ -129,6 +131,8 @@ pub fn pattern_layers(
             item_atlas: false,
             emissive: false,
             energy_swirl: false,
+            explosion: false,
+            decal: false,
         });
     }
     layers

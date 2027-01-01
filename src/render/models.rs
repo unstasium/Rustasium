@@ -1283,6 +1283,8 @@ fn generated_item_layer_thickness(
         item_atlas: true,
         emissive: false,
         energy_swirl: false,
+        explosion: false,
+        decal: false,
     }
 }
 
@@ -1456,6 +1458,8 @@ fn player_shoulder_parrot_layers(data: &PlayerRenderData) -> Vec<crate::render::
             item_atlas: false,
             emissive: false,
             energy_swirl: false,
+            explosion: false,
+            decal: false,
         });
     }
     layers
@@ -1490,6 +1494,8 @@ pub fn player_preview_layers(
         item_atlas: false,
         emissive: false,
         energy_swirl: false,
+        explosion: false,
+        decal: false,
     }];
 
     // L'armure utilise **la pose du joueur** (`HumanoidArmorLayer` :
@@ -1582,6 +1588,8 @@ fn player_spin_attack_layers(data: &PlayerRenderData) -> Vec<crate::render::enti
         item_atlas: false,
         emissive: false,
         energy_swirl: false,
+        explosion: false,
+        decal: false,
     }]
 }
 
@@ -1780,6 +1788,8 @@ fn player_elytra_layer_from_pose(
         item_atlas: false,
         emissive: false,
         energy_swirl: false,
+        explosion: false,
+        decal: false,
     }
 }
 
@@ -1832,6 +1842,8 @@ pub fn player_cape_layer(
         item_atlas: false,
         emissive: false,
         energy_swirl: false,
+        explosion: false,
+        decal: false,
     }
 }
 
@@ -1910,6 +1922,8 @@ fn player_armor_layers(
                 item_atlas: false,
                 emissive: false,
                 energy_swirl: false,
+                explosion: false,
+                decal: false,
             };
             let mut out = Vec::with_capacity(2);
             if let Some(trim_path) = layer.trim_texture_path() {
@@ -1921,6 +1935,8 @@ fn player_armor_layers(
                     item_atlas: false,
                     emissive: false,
                     energy_swirl: false,
+                    explosion: false,
+                    decal: false,
                 });
             }
             out.insert(0, base);
@@ -2291,6 +2307,8 @@ pub fn player_trident_layer(
         item_atlas: true,
         emissive: false,
         energy_swirl: false,
+        explosion: false,
+        decal: false,
     }
 }
 

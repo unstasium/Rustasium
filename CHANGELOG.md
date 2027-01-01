@@ -1,5 +1,40 @@
 ## [Unreleased]
 
+### Rendu/entités : passes de mort de l'Ender Dragon (`EnderDragonRenderer.render`)
+- **`render/entity/mod.rs`** : `dragonDeathTime > 0` remplace le corps par les
+  deux passes Vanilla (`EnderDragonRenderer.java:44-67`) :
+  `RenderType.dragonExplosionAlpha` (`dragon_exploding.png`, texture blanche,
+  alpha `dragonDeathTime / 200`, shader `entity_alpha` : `discard` si
+  `texel.a < vertexColor.a`) puis `DECAL` (`RenderType.entityDecal`, texture
+  `dragon.png`, `depth_compare == Equal`, mélange alpha) avant la couche
+  d'yeux. L'overlay rouge du corps suit `hurtTime > 0` (entier) et non plus
+  `deathTime > 0`, comme `EnderDragonRenderer.render` (`flag = hurtTime > 0`).
+- **`render/entity/entity_alpha.wgsl` + `entity_decal.wgsl`** et pipelines
+  `entity_alpha_pipeline` / `entity_decal_pipeline` (mélange alpha, sans
+  culling, profondeur `LessEqual`/`Equal`) ; drapeaux `explosion`/`decal`
+  dans `EntityLayer`/`EntityTextureBatch`.
+- **`render/entity/models/ender_dragon.rs`** : `build_death_lightning` porte
+  `RenderType.lightning()` de `EnderDragonRenderer.render` (l. 81-110) :
+  `f5 = (dragonDeathTime + partialTick) / 200`, `f7`, boucle
+  `i < (f5 + f5²) / 2 × 60`, six rotations `RandomSource.create(432L)`,
+  longueurs `f3`/`f4`, 3 triangles par rayon, couleurs `(255,255,255,j)` et
+  `(255,0,255,0)`.
+- **`render/lightning.rs` + `render/mod.rs` + `render/passes.rs`** : le
+  `LightningRenderer` accepte les sommets de rayons de dragon
+  (`set_dragon_death_rays`) et les dessine avec le même mélange additif
+  `SRC_ALPHA / ONE`, en toutes dimensions (l'End).
+- **`entity/boss.rs` + `render/entity/animation.rs` + `app/frame.rs`** :
+  `DragonRenderState` porte `death_time` (`EnderDragon::death_ticks()`),
+  `hurt_overlay` (`mob.hurt_time > 0`) et `partial_tick` ; `app/frame.rs`
+  publie les rayons de mort des dragons visibles.
+- **Tests** : `ender_dragon::tests::passes_de_mort_exploding_decal_et_yeux`,
+  `rayons_de_mort_lightning_fideles_a_enderdragonrenderer` ; suite
+  `render::entity::models::ender_dragon::tests` (7 passés),
+  `render::entity::tests` (35 passés, 2 ignorés), `render::lightning` (3),
+  `shader_validation::tous_les_shaders_wgsl_compilent` et
+  `render::` (950 passés, 1 test parallèle connu-flaky repassé seul).
+
+
 ### Moteur/redstone : déduplication O(1) des cellules de déclencheurs d'entités (×7,6)
 - **`redstone/mod.rs`** : `process_entity_triggers` remplace le
   `positions.contains(&(x, y, z))` quadratique par un `PosSet`

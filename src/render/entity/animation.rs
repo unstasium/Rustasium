@@ -544,6 +544,18 @@ pub struct DragonRenderState {
     pub latency: [[f32; 2]; 24],
     pub head_y_offsets: [f32; 6],
     pub flap: f32,
+    /// `EnderDragon.dragonDeathTime` (entier, ticks depuis le début de
+    /// `tickDeath` ; 0 = pas en mort). Pilote `EnderDragonRenderer.render` :
+    /// passes `dragon_exploding.png` (alpha `dragonDeathTime / 200`) et
+    /// `DECAL` à la place du corps, puis `RenderType.lightning()`.
+    pub death_time: i32,
+    /// `EnderDragonRenderer.render` : `flag = dragon.hurtTime > 0` (entier)
+    /// pour `OverlayTexture.pack(0.0F, flag)` du corps/decal ; distinct de
+    /// `damage_overlay` qui inclut aussi `deathTime > 0`.
+    pub hurt_overlay: bool,
+    /// `partialTick` de la frame (`f5 = (dragonDeathTime + partialTick) / 200`
+    /// des rayons de mort).
+    pub partial_tick: f32,
 }
 
 impl Default for DragonRenderState {
@@ -552,6 +564,9 @@ impl Default for DragonRenderState {
             latency: [[0.0; 2]; 24],
             head_y_offsets: [0.0; 6],
             flap: 0.0,
+            death_time: 0,
+            hurt_overlay: false,
+            partial_tick: 0.0,
         }
     }
 }

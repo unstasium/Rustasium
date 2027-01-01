@@ -1402,7 +1402,7 @@ impl Renderer {
             for batch in self
                 .entity_layer_batches
                 .iter()
-                .filter(|b| !b.emissive && !b.energy_swirl)
+                .filter(|b| !b.emissive && !b.energy_swirl && !b.explosion && !b.decal)
             {
                 // Lots vides (entité sans géométrie après filtrage) : aucun draw.
                 if batch.index_count == 0 {
@@ -1418,6 +1418,56 @@ impl Renderer {
                     0,
                     0..1,
                 );
+            }
+            // `EnderDragonRenderer.render` en mort : passe
+            // `RenderType.dragonExplosionAlpha` (texture blanche, alpha
+            // `dragonDeathTime / 200`, discard seuil) puis passe `DECAL`
+            // (`RenderType.entityDecal`, profondeur `EQUAL`) avant les yeux.
+            if self
+                .entity_layer_batches
+                .iter()
+                .any(|b| b.explosion && b.index_count > 0)
+            {
+                render_pass.set_pipeline(&self.entity_alpha_pipeline);
+                for batch in self.entity_layer_batches.iter().filter(|b| b.explosion) {
+                    if batch.index_count == 0 {
+                        continue;
+                    }
+                    render_pass.set_bind_group(
+                        0,
+                        self.entity_layer_bind_group(&batch.texture_path, batch.item_atlas, false),
+                        &[],
+                    );
+                    render_pass.draw_indexed(
+                        batch.first_index..batch.first_index + batch.index_count,
+                        0,
+                        0..1,
+                    );
+                }
+                render_pass.set_pipeline(&self.entity_pipeline);
+            }
+            if self
+                .entity_layer_batches
+                .iter()
+                .any(|b| b.decal && b.index_count > 0)
+            {
+                render_pass.set_pipeline(&self.entity_decal_pipeline);
+                for batch in self.entity_layer_batches.iter().filter(|b| b.decal) {
+                    if batch.index_count == 0 {
+                        continue;
+                    }
+                    render_pass.set_bind_group(
+                        0,
+                        self.entity_layer_bind_group(&batch.texture_path, batch.item_atlas, false),
+                        &[],
+                    );
+                    render_pass.draw_indexed(
+                        batch.first_index..batch.first_index + batch.index_count,
+                        0,
+                        0..1,
+                    );
+                }
+                render_pass.set_pipeline(&self.entity_pipeline);
             }
             // Couches émissives (`WardenEmissiveLayer`, `entityTranslucentEmissive`) :
             // par-dessus le modèle de base, sans écriture de profondeur, mélange
@@ -1641,9 +1691,12 @@ impl Renderer {
 
         // Pass 1b6: Éclairs (`RenderType.lightning`) — quads additifs, après
         // la pluie/neige, avec écriture de profondeur (`COLOR_DEPTH_WRITE`).
+        // Les rayons de mort de l'Ender Dragon utilisent le même pipeline en
+        // toutes dimensions (`EnderDragonRenderer.render` dans l'End).
         if !self.panorama_visible
-            && self.dimension == crate::world::gen::dimension::Dimension::Overworld
-            && self.lightning.bolt_count() > 0
+            && ((self.dimension == crate::world::gen::dimension::Dimension::Overworld
+                && self.lightning.bolt_count() > 0)
+                || self.lightning.dragon_ray_count() > 0)
         {
             self.lightning.draw(&mut render_pass);
         }

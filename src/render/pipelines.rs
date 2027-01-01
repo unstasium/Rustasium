@@ -867,6 +867,125 @@ pub(super) fn create_entity_emissive_pipeline(
     })
 }
 
+/// Shader de la passe `RenderType.dragonExplosionAlpha`
+/// (`entity_alpha.wgsl`).
+pub(super) fn create_entity_alpha_shader(device: &wgpu::Device) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Entity Alpha Shader"),
+        source: wgpu::ShaderSource::Wgsl(
+            crate::render::entity::ENTITY_ALPHA_WGSL.into(),
+        ),
+    })
+}
+
+/// Pipeline `RenderType.dragonExplosionAlpha` : mélange alpha
+/// (`SRCALPHA / 1-SRCALPHA`, blend du shader JSON `rendertype_entity_alpha`),
+/// sans culling, avec écriture de profondeur (`COLOR_DEPTH_WRITE`), sans
+/// lightmap.
+pub(super) fn create_entity_alpha_pipeline(
+    device: &wgpu::Device,
+    pipeline_layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    shader: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Entity Alpha Pipeline"),
+        layout: Some(pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: "vs_main",
+            buffers: &[crate::render::entity::EntityVertex::desc()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: "fs_main",
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    })
+}
+
+/// Shader de la passe `RenderType.entityDecal` (`entity_decal.wgsl`).
+pub(super) fn create_entity_decal_shader(device: &wgpu::Device) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Entity Decal Shader"),
+        source: wgpu::ShaderSource::Wgsl(
+            crate::render::entity::ENTITY_DECAL_WGSL.into(),
+        ),
+    })
+}
+
+/// Pipeline `RenderType.entityDecal` : mélange alpha, sans culling, test de
+/// profondeur `EQUAL` (`RenderType.entityDecal` l. 80), lightmap + overlay.
+pub(super) fn create_entity_decal_pipeline(
+    device: &wgpu::Device,
+    pipeline_layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    shader: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Entity Decal Pipeline"),
+        layout: Some(pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: "vs_main",
+            buffers: &[crate::render::entity::EntityVertex::desc()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: "fs_main",
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::Equal,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    })
+}
+
 /// Shader des couches « énergie swirl » (`EnergySwirlLayer`,
 /// `energy_swirl.wgsl`).
 pub(super) fn create_entity_swirl_shader(device: &wgpu::Device) -> wgpu::ShaderModule {

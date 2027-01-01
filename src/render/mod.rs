@@ -598,6 +598,8 @@ pub struct Renderer {
     // buffer réutilisé. Les textures sont dans `entity_texture_cache` (une
     // entrée par chemin : familles, variantes, overlays, armures).
     entity_pipeline: wgpu::RenderPipeline,
+    entity_alpha_pipeline: wgpu::RenderPipeline,
+    entity_decal_pipeline: wgpu::RenderPipeline,
     /// Couches émissives (Warden) : pipeline translucide sans éclairage.
     entity_emissive_pipeline: wgpu::RenderPipeline,
     /// Couches « énergie swirl » (creeper chargé, armure du Wither) :
@@ -892,6 +894,20 @@ impl Renderer {
             &entity_shader,
         );
         let entity_emissive_shader = pipelines::create_entity_emissive_shader(&device);
+        let entity_alpha_shader = pipelines::create_entity_alpha_shader(&device);
+        let entity_alpha_pipeline = pipelines::create_entity_alpha_pipeline(
+            &device,
+            &pipeline_layout,
+            config.format,
+            &entity_alpha_shader,
+        );
+        let entity_decal_shader = pipelines::create_entity_decal_shader(&device);
+        let entity_decal_pipeline = pipelines::create_entity_decal_pipeline(
+            &device,
+            &pipeline_layout,
+            config.format,
+            &entity_decal_shader,
+        );
         let entity_emissive_pipeline = pipelines::create_entity_emissive_pipeline(
             &device,
             &pipeline_layout,
@@ -1330,6 +1346,8 @@ impl Renderer {
             projectile_index_capacity: 384,
             projectile_index_count: 0,
             entity_pipeline,
+            entity_alpha_pipeline,
+            entity_decal_pipeline,
             entity_emissive_pipeline,
             entity_swirl_pipeline,
             entity_vertex_buffer,
@@ -1575,6 +1593,15 @@ impl Renderer {
     /// Éclairs actifs de la frame (`LevelRenderer` : entités `LightningBolt`).
     pub fn set_lightning_bolts(&mut self, bolts: &[crate::entity::lightning::LightningBolt]) {
         self.lightning.set_bolts(bolts);
+    }
+
+    /// Rayons de mort des dragons (`EnderDragonRenderer.render`,
+    /// `RenderType.lightning()`), en espace monde.
+    pub fn set_dragon_death_rays(
+        &mut self,
+        rays: &[lightning::LightningVertex],
+    ) {
+        self.lightning.set_dragon_rays(rays);
     }
 
     /// Option « Clouds » : 0 = Off, 1 = Fast, 2 = Fancy.

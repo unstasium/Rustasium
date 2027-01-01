@@ -853,6 +853,13 @@ pub struct EntityLayer {
     /// `RenderType.energySwirl`) : pipeline additif, sampler `Repeat`, UV
     /// déjà décalées dans les sommets (`energy_swirl_uv_offset`).
     pub energy_swirl: bool,
+    /// `true` pour la passe `RenderType.dragonExplosionAlpha`
+    /// (`EnderDragonRenderer.render` pendant `dragonDeathTime > 0`) : shader
+    /// `entity_alpha` (`texel.a < tint.a` → `discard`), mélange alpha.
+    pub explosion: bool,
+    /// `true` pour la passe `RenderType.entityDecal` (`DECAL` du dragon en
+    /// mort) : mélange alpha, `depth_compare == Equal`.
+    pub decal: bool,
 }
 
 /// Familles humanoïdes qui peuvent porter une armure.
@@ -1442,6 +1449,8 @@ pub fn elytra_layer(
         item_atlas: false,
         emissive: false,
         energy_swirl: false,
+        explosion: false,
+        decal: false,
     }
 }
 
@@ -1645,6 +1654,8 @@ pub fn custom_head_transform_layer_animated(
         item_atlas: false,
         emissive: false,
         energy_swirl: false,
+        explosion: false,
+        decal: false,
     }
 }
 
@@ -1740,6 +1751,8 @@ pub fn armor_layers(data: &EntityRenderData, equipment: &EntityEquipment) -> Vec
                 item_atlas: false,
                 emissive: false,
                 energy_swirl: false,
+                explosion: false,
+                decal: false,
             };
             let mut out = Vec::with_capacity(2);
             if let Some(trim_path) = layer.trim_texture_path() {
@@ -1751,6 +1764,8 @@ pub fn armor_layers(data: &EntityRenderData, equipment: &EntityEquipment) -> Vec
                     item_atlas: false,
                     emissive: false,
                     energy_swirl: false,
+                    explosion: false,
+                    decal: false,
                 });
             }
             out.insert(0, base);
@@ -1948,6 +1963,8 @@ pub(crate) fn generated_item_layer(
         item_atlas: true,
         emissive: false,
         energy_swirl: false,
+        explosion: false,
+        decal: false,
     }
 }
 
@@ -1997,6 +2014,8 @@ pub(crate) fn faces_to_layers(
                     item_atlas: true,
                     emissive: false,
                     energy_swirl: false,
+                    explosion: false,
+                    decal: false,
                 });
                 layers.len() - 1
             }
